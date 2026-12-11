@@ -11,6 +11,23 @@ use crate::mig::registry::MigSubsystem;
 
 pub struct PortSubsystem;
 
+impl PortSubsystem {
+    fn write_port_status_words(process: &Process, name: u32, buf: &mut [u8], base: usize, qlimit: u32) {
+        let pset_count = process.ports.member_pset_count(name);
+        let srights = u32::from(process.ports.has_send(name));
+        let (pdrequest, nsrequest) = match process.ports.notification_info(name) {
+            Some((id, _)) if id == NotifyRoutine::PortDestroyed.raw() => (1, 0),
+            Some((id, _)) if id == NotifyRoutine::NoSenders.raw() => (0, 1),
+            _ => (0, 0),
+        };
+        MigEncoder::write_word(buf, base, pset_count); // mps_pset
+        MigEncoder::write_word(buf, base + 12, qlimit); // mps_qlimit
+        MigEncoder::write_word(buf, base + 24, srights); // mps_srights
+        MigEncoder::write_word(buf, base + 28, pdrequest); // mps_pdrequest
+        MigEncoder::write_word(buf, base + 32, nsrequest); // mps_nsrequest
+    }
+}
+
 impl MigSubsystem for PortSubsystem {
     fn subsystem_id(&self) -> u32 {
         MigSubsystemId::MachPort.raw()
@@ -29,8 +46,7 @@ impl MigSubsystem for PortSubsystem {
         if request.remote != IdentityPort::Task.raw() {
             return None;
         }
-        let a = frame.arguments;
-        let rcv_cap = a[6] as u32;
+        let rcv_cap = frame.arguments[6] as u32;
         match MachPortRoutine::from_raw(request.id)? {
             MachPortRoutine::Type => {
                 if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
@@ -60,8 +76,6 @@ impl MigSubsystem for PortSubsystem {
                 })
             }
             MachPortRoutine::Allocate => {
-                // __Request__mach_port_allocate_t (36B): NDR(24..32), right(32..36).
-                // __Reply__mach_port_allocate_t (40B): NDR(24..32), RetCode(32..36), name(36..40).
                 if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -77,7 +91,53 @@ impl MigSubsystem for PortSubsystem {
                         .ports
                         .allocate_port_set()
                         .ok_or(KernReturn::ResourceShortage.code()),
-                    _ => Err(KernReturn::InvalidValue.code()),
+                    MachPortRight::DeadName => process
+                        .ports
+                        .allocate_dead_name()
+                        .ok_or(KernReturn::ResourceShortage.code()),
+                    MachPortRight::Send | MachPortRight::SendOnce => {
+                        Err(KernReturn::InvalidValue.code())
+                    }
+                };
+                match allocated {
+                    Ok(name) => {
+                        let mut reply = [0u8; 72];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, name);
+                        Some(MigReply::Buffer {
+                            bytes: reply,
+                            size: 40,
+                            complex: false,
+                        })
+                    }
+                    Err(err) => Some(MigReply::failure(err)),
+                }
+            }
+            MachPortRoutine::AllocateQos | MachPortRoutine::AllocateFull => {
+                // Allocate a receive right (and return its name at offset 36).
+                if !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 40 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let Some(right) = MachPortRight::from_raw(request.word(32)?) else {
+                    return Some(MigReply::kern_return(KernReturn::InvalidValue));
+                };
+                let allocated = match right {
+                    MachPortRight::Receive => process.ports.construct(0),
+                    MachPortRight::PortSet => process
+                        .ports
+                        .allocate_port_set()
+                        .ok_or(KernReturn::ResourceShortage.code()),
+                    MachPortRight::DeadName => process
+                        .ports
+                        .allocate_dead_name()
+                        .ok_or(KernReturn::ResourceShortage.code()),
+                    MachPortRight::Send | MachPortRight::SendOnce => {
+                        Err(KernReturn::InvalidValue.code())
+                    }
                 };
                 match allocated {
                     Ok(name) => {
@@ -95,7 +155,6 @@ impl MigSubsystem for PortSubsystem {
                 }
             }
             MachPortRoutine::Destroy => {
-                // __Request__mach_port_destroy_t (36B): NDR(24..32), name(32..36).
                 if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -111,7 +170,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::Deallocate => {
-                // __Request__mach_port_deallocate_t (36B): NDR(24..32), name(32..36).
                 if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -130,7 +188,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::GetRefs => {
-                // __Request__mach_port_get_refs_t (40B): NDR(24..32), name(32..36), right(36..40).
                 if request.size != 40 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -157,7 +214,6 @@ impl MigSubsystem for PortSubsystem {
                 }
             }
             MachPortRoutine::ModRefs => {
-                // __Request__mach_port_mod_refs_t (44B): NDR(24..32), name(32), right(36), delta(40).
                 if request.size != 44 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -191,8 +247,7 @@ impl MigSubsystem for PortSubsystem {
                 };
                 Some(MigReply::success_scalar(ret))
             }
-            MachPortRoutine::SetMscount => {
-                // __Request__mach_port_set_mscount_t (40B): NDR(24..32), name(32), mscount(36).
+            MachPortRoutine::SetMscount | MachPortRoutine::SetSeqno => {
                 if request.size != 40 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -209,7 +264,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::kern_return(KernReturn::Success))
             }
             MachPortRoutine::MoveMember => {
-                // __Request__mach_port_move_member_t (40B): NDR(24..32), member(32), after(36).
                 if request.size != 40 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -222,10 +276,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::RequestNotification => {
-                // __Request__mach_port_request_notification_t (60B, complex):
-                // msgh_body(24), notify port desc(28..40), NDR(40..48), name(48), msgid(52), sync(56).
-                // __Reply__mach_port_request_notification_t (40B, complex):
-                // msgh_body(24), previous port desc(28..40).
                 if request.size != 60
                     || !request.is_complex()
                     || request.word(24)? != 1
@@ -248,12 +298,12 @@ impl MigSubsystem for PortSubsystem {
                     Ok(previous) => {
                         let mut reply = [0u8; 72];
                         MigEncoder::write_word(&mut reply, 24, 1);
-                        let disp = if previous != 0 {
-                            PortDisposition::MoveSendOnce
-                        } else {
-                            PortDisposition::MoveSendOnce
-                        };
-                        MigEncoder::write_port_descriptor(&mut reply, 28, previous, disp);
+                        MigEncoder::write_port_descriptor(
+                            &mut reply,
+                            28,
+                            previous,
+                            PortDisposition::MoveSendOnce,
+                        );
                         Some(MigReply::Buffer {
                             bytes: reply,
                             size: 40,
@@ -264,8 +314,6 @@ impl MigSubsystem for PortSubsystem {
                 }
             }
             MachPortRoutine::InsertRight => {
-                // __Request__mach_port_insert_right_t (52B, complex):
-                // msgh_body(24), poly port desc(28..40), NDR(40..48), name(48).
                 if request.size != 52
                     || !request.is_complex()
                     || request.word(24)? != 1
@@ -289,14 +337,17 @@ impl MigSubsystem for PortSubsystem {
                     PortDisposition::CopySend | PortDisposition::MoveSend => {
                         process.ports.insert_send(name, false)
                     }
-                    _ => KernReturn::NotSupported.code(),
+                    PortDisposition::MoveReceive
+                    | PortDisposition::MoveSendOnce
+                    | PortDisposition::MakeSendOnce
+                    | PortDisposition::CopyReceive
+                    | PortDisposition::DisposeReceive
+                    | PortDisposition::DisposeSend
+                    | PortDisposition::DisposeSendOnce => KernReturn::NotSupported.code(),
                 };
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::ExtractRight => {
-                // Layout checked against Apple MIG generated from mach_port.defs:
-                // request=40; success=40 with one port descriptor and no NDR;
-                // failure=36 with NDR/kern_return_t. See run_apple_mig_oracle.py.
                 if request.size != 40 || request.is_complex() || !request.has_ndr_at(24) {
                     if rcv_cap < 36 {
                         return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
@@ -307,28 +358,29 @@ impl MigSubsystem for PortSubsystem {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 let name = request.word(32)?;
-                match PortDisposition::from_raw(request.word(36)?) {
-                    Some(PortDisposition::MakeSendOnce) => {
-                        match process.ports.make_send_once(name) {
-                            Ok(alias) => {
-                                let mut bytes = [0u8; 72];
-                                MigEncoder::write_word(&mut bytes, 24, 1);
-                                MigEncoder::write_port_descriptor(
-                                    &mut bytes,
-                                    28,
-                                    alias,
-                                    PortDisposition::MoveSendOnce,
-                                );
-                                Some(MigReply::Buffer {
-                                    bytes,
-                                    size: 40,
-                                    complex: true,
-                                })
-                            }
-                            Err(error) => Some(MigReply::failure(error)),
+                let Some(disp) = PortDisposition::from_raw(request.word(36)?) else {
+                    return Some(MigReply::kern_return(KernReturn::InvalidValue));
+                };
+                match disp {
+                    PortDisposition::MakeSendOnce => match process.ports.make_send_once(name) {
+                        Ok(alias) => {
+                            let mut bytes = [0u8; 72];
+                            MigEncoder::write_word(&mut bytes, 24, 1);
+                            MigEncoder::write_port_descriptor(
+                                &mut bytes,
+                                28,
+                                alias,
+                                PortDisposition::MoveSendOnce,
+                            );
+                            Some(MigReply::Buffer {
+                                bytes,
+                                size: 40,
+                                complex: true,
+                            })
                         }
-                    }
-                    Some(PortDisposition::MakeSend) => {
+                        Err(error) => Some(MigReply::failure(error)),
+                    },
+                    PortDisposition::MakeSend => {
                         if let Err(err) = process.ports.port_type(name) {
                             return Some(MigReply::failure(err));
                         }
@@ -352,7 +404,7 @@ impl MigSubsystem for PortSubsystem {
                             complex: true,
                         })
                     }
-                    Some(PortDisposition::CopySend) => {
+                    PortDisposition::CopySend => {
                         if let Err(err) = process.ports.port_type(name) {
                             return Some(MigReply::failure(err));
                         }
@@ -376,12 +428,18 @@ impl MigSubsystem for PortSubsystem {
                             complex: true,
                         })
                     }
-                    _ => Some(MigReply::kern_return(KernReturn::NotSupported)),
+                    PortDisposition::MoveReceive
+                    | PortDisposition::MoveSend
+                    | PortDisposition::MoveSendOnce
+                    | PortDisposition::CopyReceive
+                    | PortDisposition::DisposeReceive
+                    | PortDisposition::DisposeSend
+                    | PortDisposition::DisposeSendOnce => {
+                        Some(MigReply::kern_return(KernReturn::NotSupported))
+                    }
                 }
             }
             MachPortRoutine::GetAttributes => {
-                // __Request__mach_port_get_attributes_t (44B):
-                // NDR(24..32), name(32), flavor(36), port_info_outCnt(40).
                 if request.size != 44 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -428,7 +486,6 @@ impl MigSubsystem for PortSubsystem {
                         })
                     }
                     MachPortFlavor::ReceiveStatus => {
-                        // mach_port_status_t = 10 u32 words (40 bytes), reply = 80 bytes.
                         const STATUS_WORDS: u32 = 10;
                         const REPLY_SIZE: usize = 40 + (STATUS_WORDS as usize) * 4;
                         if max_count < STATUS_WORDS {
@@ -441,28 +498,42 @@ impl MigSubsystem for PortSubsystem {
                         if rcv_cap < REPLY_SIZE as u32 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
-                        let pset_count = process.ports.member_pset_count(name);
-                        let srights = u32::from(process.ports.has_send(name));
-                        let (pdrequest, nsrequest) = match process.ports.notification_info(name) {
-                            Some((id, _)) if id == NotifyRoutine::PortDestroyed.raw() => (1, 0),
-                            Some((id, _)) if id == NotifyRoutine::NoSenders.raw() => (0, 1),
-                            _ => (0, 0),
-                        };
                         let mut reply = vec![0u8; REPLY_SIZE];
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, STATUS_WORDS);
-                        MigEncoder::write_word(&mut reply, 40, pset_count); // mps_pset
-                        MigEncoder::write_word(&mut reply, 52, qlimit); // mps_qlimit
-                        MigEncoder::write_word(&mut reply, 64, srights); // mps_srights
-                        MigEncoder::write_word(&mut reply, 68, pdrequest); // mps_pdrequest
-                        MigEncoder::write_word(&mut reply, 72, nsrequest); // mps_nsrequest
+                        Self::write_port_status_words(process, name, &mut reply, 40, qlimit);
                         Some(MigReply::LargeBuffer {
                             bytes: reply,
                             complex: false,
                         })
                     }
-                    MachPortFlavor::DnrequestsSize => {
+                    MachPortFlavor::InfoExt => {
+                        // mach_port_info_ext_t = 17 words (68B): mach_port_status_t(40B) +
+                        // mpie_boost_cnt(4B) + reserved[6](24B).
+                        const EXT_WORDS: u32 = 17;
+                        const REPLY_SIZE: usize = 40 + (EXT_WORDS as usize) * 4;
+                        if max_count < EXT_WORDS {
+                            return Some(MigReply::kern_return(KernReturn::Failure));
+                        }
+                        let qlimit = match process.ports.queue_limit(name) {
+                            Ok(v) => v,
+                            Err(err) => return Some(MigReply::failure(err)),
+                        };
+                        if rcv_cap < REPLY_SIZE as u32 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let mut reply = vec![0u8; REPLY_SIZE];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, EXT_WORDS);
+                        Self::write_port_status_words(process, name, &mut reply, 40, qlimit);
+                        Some(MigReply::LargeBuffer {
+                            bytes: reply,
+                            complex: false,
+                        })
+                    }
+                    MachPortFlavor::DnrequestsSize | MachPortFlavor::ServiceThrottled => {
                         if max_count < 1 {
                             return Some(MigReply::kern_return(KernReturn::Failure));
                         }
@@ -508,7 +579,11 @@ impl MigSubsystem for PortSubsystem {
                             complex: false,
                         })
                     }
-                    _ => Some(MigReply::kern_return(KernReturn::InvalidArgument)),
+                    MachPortFlavor::Tempowner
+                    | MachPortFlavor::ImportanceReceiver
+                    | MachPortFlavor::DenapReceiver => {
+                        Some(MigReply::kern_return(KernReturn::InvalidArgument))
+                    }
                 }
             }
             MachPortRoutine::SetAttributes => {
@@ -523,8 +598,11 @@ impl MigSubsystem for PortSubsystem {
                     return None;
                 }
                 let name = request.word(32)?;
-                let error = match MachPortFlavor::from_raw(request.word(36)?) {
-                    Some(MachPortFlavor::Limits) => {
+                let Some(flavor) = MachPortFlavor::from_raw(request.word(36)?) else {
+                    return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                };
+                let error = match flavor {
+                    MachPortFlavor::Limits => {
                         if count == 0 {
                             KernReturn::Failure.code()
                         } else {
@@ -535,11 +613,10 @@ impl MigSubsystem for PortSubsystem {
                                 .unwrap_or(KernReturn::Success.code())
                         }
                     }
-                    Some(
-                        MachPortFlavor::Tempowner
-                        | MachPortFlavor::ImportanceReceiver
-                        | MachPortFlavor::DenapReceiver,
-                    ) => {
+                    MachPortFlavor::Tempowner
+                    | MachPortFlavor::ImportanceReceiver
+                    | MachPortFlavor::DenapReceiver
+                    | MachPortFlavor::DnrequestsSize => {
                         if let Err(err) = process.ports.port_type(name) {
                             err
                         } else if !process.ports.has_receive(name) {
@@ -548,9 +625,117 @@ impl MigSubsystem for PortSubsystem {
                             KernReturn::Success.code()
                         }
                     }
-                    _ => KernReturn::InvalidArgument.code(),
+                    MachPortFlavor::ReceiveStatus
+                    | MachPortFlavor::InfoExt
+                    | MachPortFlavor::GuardInfo
+                    | MachPortFlavor::ServiceThrottled => KernReturn::InvalidArgument.code(),
                 };
                 Some(MigReply::success_scalar(error))
+            }
+            MachPortRoutine::AssertAttributes => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let name = request.word(32)?;
+                if let Err(err) = process.ports.port_type(name) {
+                    return Some(MigReply::failure(err));
+                }
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            MachPortRoutine::GetSrights => {
+                if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 40 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let name = request.word(32)?;
+                if let Err(err) = process.ports.port_type(name) {
+                    return Some(MigReply::failure(err));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_ndr(&mut reply, 24);
+                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                MigEncoder::write_word(&mut reply, 36, u32::from(process.ports.has_send(name)));
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: false,
+                })
+            }
+            MachPortRoutine::DnrequestInfo => {
+                if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 44 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let name = request.word(32)?;
+                if let Err(err) = process.ports.port_type(name) {
+                    return Some(MigReply::failure(err));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_ndr(&mut reply, 24);
+                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                MigEncoder::write_word(&mut reply, 36, 0); // total
+                MigEncoder::write_word(&mut reply, 40, 0); // used
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 44,
+                    complex: false,
+                })
+            }
+            MachPortRoutine::KernelObject | MachPortRoutine::Kobject => {
+                if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 44 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let name = request.word(32)?;
+                if let Err(err) = process.ports.port_type(name) {
+                    return Some(MigReply::failure(err));
+                }
+                // IKOT_NONE=0, IKOT_THREAD_CONTROL=1, IKOT_TASK_CONTROL=2, IKOT_HOST=3
+                let otype = if name == IdentityPort::Thread.raw() {
+                    1
+                } else if name == IdentityPort::Task.raw() {
+                    2
+                } else if name == IdentityPort::Host.raw() {
+                    3
+                } else {
+                    0
+                };
+                let mut reply = [0u8; 72];
+                MigEncoder::write_ndr(&mut reply, 24);
+                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                MigEncoder::write_word(&mut reply, 36, otype);
+                MigEncoder::write_word(&mut reply, 40, 0);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 44,
+                    complex: false,
+                })
+            }
+            MachPortRoutine::IsConnectionForService => {
+                if request.size != 40 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 44 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_ndr(&mut reply, 24);
+                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                MigEncoder::write_quad(&mut reply, 36, 0);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 44,
+                    complex: false,
+                })
             }
             MachPortRoutine::InsertMember => {
                 if request.size != 40 || !request.has_ndr_at(24) || request.is_complex() {
@@ -604,15 +789,15 @@ impl MigSubsystem for PortSubsystem {
                 })
             }
             MachPortRoutine::SetContext => {
-                // Apple ARM64 packed MIG layout (__Request__mach_port_set_context_t):
-                // size = 44 (name@32, context@36). Also accept 48-byte unpacked form (context@40).
                 if !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
-                let ctx = match request.size {
-                    44 => request.quad(36)?,
-                    48 => request.quad(40)?,
-                    _ => return None,
+                let ctx = if request.size == 44 {
+                    request.quad(36)?
+                } else if request.size == 48 {
+                    request.quad(40)?
+                } else {
+                    return None;
                 };
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
@@ -622,9 +807,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::success_scalar(ret_code))
             }
             MachPortRoutine::Construct => {
-                // __Request__mach_port_construct_t (60B, complex):
-                // msgh_body(24), options OOL descriptor(28..44), NDR(44..52), context(52..60).
-                // __Reply__mach_port_construct_t (40B): NDR(24..32), RetCode(32), name(36).
                 if request.size != 60
                     || !request.is_complex()
                     || request.word(24)? != 1
@@ -671,7 +853,7 @@ impl MigSubsystem for PortSubsystem {
                     }
                 }
                 if flags & MPO_CONTEXT_AS_GUARD != 0 {
-                    let strict = (flags & 0x04) != 0; // MPO_STRICT
+                    let strict = (flags & 0x04) != 0;
                     let err = process.ports.apply_guard(name, context, strict);
                     if err != KernReturn::Success.code() {
                         process.ports.discard_unpublished(name);
@@ -704,7 +886,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::success_scalar(ret_code))
             }
             MachPortRoutine::Guard => {
-                // __Request__mach_port_guard_t (48B): NDR(24..32), name(32), guard(36..44), strict(44).
                 if request.size != 48 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -719,7 +900,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::Unguard => {
-                // __Request__mach_port_unguard_t (44B): NDR(24..32), name(32), guard(36..44).
                 if request.size != 44 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -732,7 +912,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::GuardWithFlags => {
-                // __Request__mach_port_guard_with_flags_t (52B): NDR(24..32), name(32), guard(36..44), flags(44..52).
                 if request.size != 52 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -740,14 +919,13 @@ impl MigSubsystem for PortSubsystem {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 let flags = request.quad(44)?;
-                let strict = (flags & 0x1) != 0; // MPG_STRICT
+                let strict = (flags & 0x1) != 0;
                 let ret = process
                     .ports
                     .apply_guard(request.word(32)?, request.quad(36)?, strict);
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::SwapGuard => {
-                // __Request__mach_port_swap_guard_t (52B): NDR(24..32), name(32), old_guard(36..44), new_guard(44..52).
                 if request.size != 52 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -762,8 +940,6 @@ impl MigSubsystem for PortSubsystem {
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::SpaceBasicInfo => {
-                // __Request__mach_port_space_basic_info_t (24B).
-                // __Reply__mach_port_space_basic_info_t (60B): NDR(24..32), RetCode(32), ipc_info_space_basic_t(36..60).
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
@@ -774,7 +950,7 @@ impl MigSubsystem for PortSubsystem {
                 let mut reply = [0u8; 72];
                 MigEncoder::write_ndr(&mut reply, 24);
                 MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 0xfc); // iisb_genno_mask
+                MigEncoder::write_word(&mut reply, 36, 0xfc);
                 MigEncoder::write_word(&mut reply, 40, table_size);
                 MigEncoder::write_word(&mut reply, 44, table_next);
                 MigEncoder::write_word(&mut reply, 48, table_inuse);
@@ -797,7 +973,23 @@ impl MigSubsystem for PortSubsystem {
                 }
                 Some(MigReply::kern_return(KernReturn::Success))
             }
-            _ => {
+            MachPortRoutine::TaskSetPortSpace => {
+                if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            MachPortRoutine::Names
+            | MachPortRoutine::Rename
+            | MachPortRoutine::AllocateName
+            | MachPortRoutine::Peek
+            | MachPortRoutine::GetSetStatus
+            | MachPortRoutine::SpaceInfo
+            | MachPortRoutine::KobjectDescription
+            | MachPortRoutine::GetServicePortInfo => {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }

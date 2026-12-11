@@ -18,6 +18,41 @@ const KERNEL_VERSION: &[u8] =
 
 pub struct HostSubsystem;
 
+impl HostSubsystem {
+    fn encode_zeroed_words(rcv_cap: u32, count: u32, words: u32) -> MigReply {
+        if count < words {
+            return MigReply::kern_return(KernReturn::Failure);
+        }
+        let size = 40 + (words as usize) * 4;
+        if rcv_cap < size as u32 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = vec![0u8; size];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+        MigEncoder::write_word(&mut reply, 36, words);
+        MigReply::LargeBuffer {
+            bytes: reply,
+            complex: false,
+        }
+    }
+
+    fn encode_u32_reply(rcv_cap: u32, value: u32) -> MigReply {
+        if rcv_cap < 40 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = [0u8; 72];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+        MigEncoder::write_word(&mut reply, 36, value);
+        MigReply::Buffer {
+            bytes: reply,
+            size: 40,
+            complex: false,
+        }
+    }
+}
+
 impl MigSubsystem for HostSubsystem {
     fn subsystem_id(&self) -> u32 {
         MigSubsystemId::Host.raw()
@@ -46,7 +81,6 @@ impl MigSubsystem for HostSubsystem {
                 let count = request.word(36)?;
                 match flavor {
                     HostInfoFlavor::Basic => {
-                        // HOST_BASIC_INFO (12 u32 words = 48 bytes; old = 5 words)
                         let ncpu = std::thread::available_parallelism()
                             .map(|n| n.get().clamp(1, 32) as u32)
                             .unwrap_or(8);
@@ -54,14 +88,14 @@ impl MigSubsystem for HostSubsystem {
                         let words: [u32; 12] = [
                             ncpu,
                             ncpu,
-                            0x8000_0000, // 2 GiB 32-bit cap
+                            0x8000_0000,
                             CPU_TYPE_ARM64,
                             CPU_SUBTYPE_ARM64E,
-                            0,    // cpu_threadtype
-                            ncpu, // physical_cpu
-                            ncpu, // physical_cpu_max
-                            ncpu, // logical_cpu
-                            ncpu, // logical_cpu_max
+                            0,
+                            ncpu,
+                            ncpu,
+                            ncpu,
+                            ncpu,
                             max_mem as u32,
                             (max_mem >> 32) as u32,
                         ];
@@ -97,7 +131,6 @@ impl MigSubsystem for HostSubsystem {
                         })
                     }
                     HostInfoFlavor::Sched => {
-                        // HOST_SCHED_INFO (2 words: min_timeout=10ms, min_quantum=10ms)
                         let size = if count >= 2 { 48 } else { 36 };
                         if rcv_cap < size {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
@@ -118,8 +151,11 @@ impl MigSubsystem for HostSubsystem {
                             complex: false,
                         })
                     }
+                    HostInfoFlavor::ResourceSizes => {
+                        // kernel_resource_sizes_t = 5 words
+                        Some(Self::encode_zeroed_words(rcv_cap, count, 5))
+                    }
                     HostInfoFlavor::PreferredUserArch => {
-                        // HOST_PREFERRED_USER_ARCH (2 words: cpu_type=ARM64, cpu_subtype=ALL)
                         let size = if count >= 2 { 48 } else { 36 };
                         if rcv_cap < size {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
@@ -141,7 +177,6 @@ impl MigSubsystem for HostSubsystem {
                         })
                     }
                     HostInfoFlavor::Priority => {
-                        // HOST_PRIORITY_INFO (8 words)
                         let size = if count >= 8 { 72 } else { 36 };
                         if rcv_cap < size {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
@@ -164,7 +199,6 @@ impl MigSubsystem for HostSubsystem {
                         })
                     }
                     HostInfoFlavor::CanHasDebugger => {
-                        // HOST_CAN_HAS_DEBUGGER (1 word: 0)
                         let size = if count >= 1 { 44 } else { 36 };
                         if rcv_cap < size {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
@@ -185,30 +219,25 @@ impl MigSubsystem for HostSubsystem {
                         })
                     }
                     HostInfoFlavor::SemaphoreTraps | HostInfoFlavor::MachMsgTrap => {
-                        if rcv_cap < 40 {
-                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                        }
-                        let mut reply = [0u8; 72];
-                        MigEncoder::write_ndr(&mut reply, 24);
-                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                        MigEncoder::write_word(&mut reply, 36, 0);
-                        Some(MigReply::Buffer {
-                            bytes: reply,
-                            size: 40,
-                            complex: false,
-                        })
+                        Some(Self::encode_u32_reply(rcv_cap, 0))
                     }
-                    _ => {
+                    HostInfoFlavor::VmPurgable => {
+                        // vm_purgeable_info_t: bounded zeroed stats up to 68 words
+                        let words = count.min(68);
+                        if words == 0 {
+                            return Some(MigReply::kern_return(KernReturn::Failure));
+                        }
+                        Some(Self::encode_zeroed_words(rcv_cap, count, words))
+                    }
+                    HostInfoFlavor::DebugInfoInternal => {
                         if rcv_cap < 36 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
-                        Some(MigReply::kern_return(KernReturn::InvalidArgument))
+                        Some(MigReply::kern_return(KernReturn::NotSupported))
                     }
                 }
             }
             HostRoutine::KernelVersion => {
-                // __Reply__host_kernel_version_t:
-                // NDR(24..32), RetCode(32), offset(36=0), cnt(40), padded cstring(44..).
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
@@ -230,7 +259,6 @@ impl MigSubsystem for HostSubsystem {
                 })
             }
             HostRoutine::PageSize => {
-                // __Reply___host_page_size_t (44B): NDR(24..32), RetCode(32), out_page_size(36..44).
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
@@ -271,7 +299,7 @@ impl MigSubsystem for HostSubsystem {
                     complex: true,
                 })
             }
-            HostRoutine::GetClockService => {
+            HostRoutine::GetClockService | HostRoutine::GetClockControl => {
                 if request.size != 36 || !request.has_ndr_at(24) || request.word(32)? > 1 {
                     return None;
                 }
@@ -295,7 +323,7 @@ impl MigSubsystem for HostSubsystem {
                     complex: true,
                 })
             }
-            HostRoutine::Statistics | HostRoutine::Statistics64 => {
+            HostRoutine::Statistics | HostRoutine::Statistics64 | HostRoutine::PrivStatistics => {
                 if request.size != 40 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
@@ -304,43 +332,9 @@ impl MigSubsystem for HostSubsystem {
                 };
                 let count = request.word(36)?;
                 match flavor {
-                    HostStatisticsFlavor::Load => {
-                        const WORDS: u32 = 6;
-                        if count < WORDS {
-                            return Some(MigReply::kern_return(KernReturn::Failure));
-                        }
-                        let size = 40 + (WORDS as usize) * 4;
-                        if rcv_cap < size as u32 {
-                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                        }
-                        let mut reply = [0u8; 72];
-                        MigEncoder::write_ndr(&mut reply, 24);
-                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                        MigEncoder::write_word(&mut reply, 36, WORDS);
-                        Some(MigReply::Buffer {
-                            bytes: reply,
-                            size,
-                            complex: false,
-                        })
-                    }
+                    HostStatisticsFlavor::Load => Some(Self::encode_zeroed_words(rcv_cap, count, 6)),
                     HostStatisticsFlavor::CpuLoad => {
-                        const WORDS: u32 = 4;
-                        if count < WORDS {
-                            return Some(MigReply::kern_return(KernReturn::Failure));
-                        }
-                        let size = 40 + (WORDS as usize) * 4;
-                        if rcv_cap < size as u32 {
-                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                        }
-                        let mut reply = [0u8; 72];
-                        MigEncoder::write_ndr(&mut reply, 24);
-                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                        MigEncoder::write_word(&mut reply, 36, WORDS);
-                        Some(MigReply::Buffer {
-                            bytes: reply,
-                            size,
-                            complex: false,
-                        })
+                        Some(Self::encode_zeroed_words(rcv_cap, count, 4))
                     }
                     HostStatisticsFlavor::Vm => {
                         const MAX_WORDS: u32 = 15;
@@ -356,7 +350,6 @@ impl MigSubsystem for HostSubsystem {
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, words);
-                        // 6 GiB / 16 KiB = 393216 pages: report ~262144 free, 65536 active, 32768 inactive, 32768 wire.
                         MigEncoder::write_word(&mut reply, 40, 262_144);
                         MigEncoder::write_word(&mut reply, 44, 65_536);
                         MigEncoder::write_word(&mut reply, 48, 32_768);
@@ -389,7 +382,19 @@ impl MigSubsystem for HostSubsystem {
                             complex: false,
                         })
                     }
-                    _ => Some(MigReply::kern_return(KernReturn::InvalidArgument)),
+                    HostStatisticsFlavor::Extmod64 => {
+                        Some(Self::encode_zeroed_words(rcv_cap, count, 20))
+                    }
+                    HostStatisticsFlavor::ExpiredTask => {
+                        let words = count.min(24);
+                        if words < 12 {
+                            return Some(MigReply::kern_return(KernReturn::Failure));
+                        }
+                        Some(Self::encode_zeroed_words(rcv_cap, count, words))
+                    }
+                    HostStatisticsFlavor::CpuCounters => {
+                        Some(Self::encode_zeroed_words(rcv_cap, count, 8))
+                    }
                 }
             }
             HostRoutine::RequestNotification => {
@@ -397,6 +402,14 @@ impl MigSubsystem for HostSubsystem {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 Some(MigReply::kern_return(KernReturn::Success))
+            }
+            HostRoutine::GetAtmDiagnosticFlag
+            | HostRoutine::GetMultiuserConfigFlags
+            | HostRoutine::CheckMultiuserMode => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                Some(Self::encode_u32_reply(rcv_cap, 0))
             }
             HostRoutine::GetSpecialPort => {
                 if request.size != 40 || !request.has_ndr_at(24) || request.word(32)? != u32::MAX {
@@ -418,7 +431,38 @@ impl MigSubsystem for HostSubsystem {
                         };
                         (svc, PortDisposition::MoveSend)
                     }
-                    _ => return Some(MigReply::kern_return(KernReturn::Failure)),
+                    HostSpecialPort::Security
+                    | HostSpecialPort::DynamicPager
+                    | HostSpecialPort::AuditControl
+                    | HostSpecialPort::UserNotification
+                    | HostSpecialPort::Automountd
+                    | HostSpecialPort::Lockd
+                    | HostSpecialPort::KtraceBackground
+                    | HostSpecialPort::Seatbelt
+                    | HostSpecialPort::Kextd
+                    | HostSpecialPort::Launchctl
+                    | HostSpecialPort::Unfreed
+                    | HostSpecialPort::Amfid
+                    | HostSpecialPort::Gssd
+                    | HostSpecialPort::Telemetry
+                    | HostSpecialPort::AtmNotification
+                    | HostSpecialPort::Coalition
+                    | HostSpecialPort::Sysdiagnose
+                    | HostSpecialPort::XpcException
+                    | HostSpecialPort::Containerd
+                    | HostSpecialPort::Node
+                    | HostSpecialPort::ResourceNotify
+                    | HostSpecialPort::Closured
+                    | HostSpecialPort::Syspolicyd
+                    | HostSpecialPort::Filecoordinationd
+                    | HostSpecialPort::Fairplayd
+                    | HostSpecialPort::Iocompressionstats
+                    | HostSpecialPort::MemoryError
+                    | HostSpecialPort::Managedappdistd
+                    | HostSpecialPort::Doubleagentd
+                    | HostSpecialPort::Diskimagesiod => {
+                        return Some(MigReply::kern_return(KernReturn::Failure));
+                    }
                 };
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
@@ -429,14 +473,77 @@ impl MigSubsystem for HostSubsystem {
                     complex: true,
                 })
             }
-            HostRoutine::CreateMachVoucher => {
-                // host_create_mach_voucher (222): return KERN_NOT_SUPPORTED cleanly.
+            HostRoutine::GetExceptionPorts => {
+                if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
+                    return None;
+                }
+                const EMPTY_REPLY_SIZE: u32 = 424;
+                if rcv_cap < EMPTY_REPLY_SIZE {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = vec![0u8; EMPTY_REPLY_SIZE as usize];
+                MigEncoder::write_word(&mut reply, 24, 32);
+                MigEncoder::write_ndr(&mut reply, 412);
+                MigEncoder::write_word(&mut reply, 420, 0);
+                Some(MigReply::LargeBuffer {
+                    bytes: reply,
+                    complex: true,
+                })
+            }
+            HostRoutine::SetExceptionPorts => {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
-                Some(MigReply::kern_return(KernReturn::NotSupported))
+                Some(MigReply::kern_return(KernReturn::Success))
             }
-            _ => {
+            HostRoutine::SwapExceptionPorts => {
+                const EMPTY_REPLY_SIZE: u32 = 424;
+                if rcv_cap < EMPTY_REPLY_SIZE {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = vec![0u8; EMPTY_REPLY_SIZE as usize];
+                MigEncoder::write_word(&mut reply, 24, 32);
+                MigEncoder::write_ndr(&mut reply, 412);
+                MigEncoder::write_word(&mut reply, 420, 0);
+                Some(MigReply::LargeBuffer {
+                    bytes: reply,
+                    complex: true,
+                })
+            }
+            HostRoutine::CreateMachVoucher
+            | HostRoutine::MemoryObjectMemoryEntry
+            | HostRoutine::ProcessorInfo
+            | HostRoutine::KmodGetInfo
+            | HostRoutine::VirtualPhysicalTableInfo
+            | HostRoutine::ProcessorSetDefault
+            | HostRoutine::ProcessorSetCreate
+            | HostRoutine::MemoryObjectMemoryEntry64
+            | HostRoutine::LockgroupInfo
+            | HostRoutine::MachZoneInfo
+            | HostRoutine::RegisterMachVoucherAttrManager
+            | HostRoutine::RegisterWellKnownMachVoucherAttrManager
+            | HostRoutine::SetAtmDiagnosticFlag
+            | HostRoutine::MachMemoryInfo
+            | HostRoutine::SetMultiuserConfigFlags
+            | HostRoutine::MachZoneInfoForZone
+            | HostRoutine::MachMemoryInfoRedacted
+            | HostRoutine::GetBootInfo
+            | HostRoutine::Reboot
+            | HostRoutine::DefaultMemoryManager
+            | HostRoutine::VmWire
+            | HostRoutine::ThreadWire
+            | HostRoutine::VmAllocateCpm
+            | HostRoutine::Processors
+            | HostRoutine::KmodCreate
+            | HostRoutine::KmodDestroy
+            | HostRoutine::KmodControl
+            | HostRoutine::SetSpecialPort
+            | HostRoutine::MachVmWire
+            | HostRoutine::ProcessorSets
+            | HostRoutine::ProcessorSetPriv
+            | HostRoutine::SetUndServer
+            | HostRoutine::GetUndServer
+            | HostRoutine::KextRequest => {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
@@ -464,7 +571,7 @@ mod tests {
         raw[20..24].copy_from_slice(&HostRoutine::Info.raw().to_le_bytes());
         raw[24..32].copy_from_slice(&NDR);
         raw[32..36].copy_from_slice(&HostInfoFlavor::PreferredUserArch.raw().to_le_bytes());
-        raw[36..40].copy_from_slice(&2u32.to_le_bytes()); // count
+        raw[36..40].copy_from_slice(&2u32.to_le_bytes());
         let req = MachMessage::parse(&raw).expect("valid mach message");
         let frame = TrapFrame {
             number: Syscall::MachMsg2 as i64,

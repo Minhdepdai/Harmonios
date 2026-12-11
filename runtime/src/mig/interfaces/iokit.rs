@@ -6,8 +6,51 @@ use crate::mig::encoder::MigEncoder;
 use crate::mig::ids::{IOKitRoutine, IOReturn, MachMsgDescriptorType, MigSubsystemId};
 use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
+use std::sync::atomic::Ordering;
 
 pub struct IOKitSubsystem;
+
+impl IOKitSubsystem {
+    fn encode_cstring_reply(rcv_cap: u32, text: &[u8]) -> MigReply {
+        let padded = (text.len() + 3) & !3;
+        let size = 44 + padded;
+        if rcv_cap < size as u32 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = vec![0u8; size];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, IOReturn::Success.code());
+        MigEncoder::write_word(&mut reply, 36, 0);
+        MigEncoder::write_word(&mut reply, 40, text.len() as u32);
+        reply[44..44 + text.len()].copy_from_slice(text);
+        MigReply::LargeBuffer {
+            bytes: reply,
+            complex: false,
+        }
+    }
+
+    fn encode_u32_reply(rcv_cap: u32, value: u32) -> MigReply {
+        if rcv_cap < 40 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = [0u8; 72];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, IOReturn::Success.code());
+        MigEncoder::write_word(&mut reply, 36, value);
+        MigReply::Buffer {
+            bytes: reply,
+            size: 40,
+            complex: false,
+        }
+    }
+
+    fn encode_status(rcv_cap: u32, status: IOReturn) -> MigReply {
+        if rcv_cap < 36 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        MigReply::success_scalar(status.code())
+    }
+}
 
 impl MigSubsystem for IOKitSubsystem {
     fn subsystem_id(&self) -> u32 {
@@ -15,24 +58,7 @@ impl MigSubsystem for IOKitSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(
-            IOKitRoutine::from_raw(id),
-            Some(
-                IOKitRoutine::ObjectGetClass
-                    | IOKitRoutine::ObjectConformsTo
-                    | IOKitRoutine::IteratorReset
-                    | IOKitRoutine::RegistryEntryFromPath
-                    | IOKitRoutine::RegistryEntryGetName
-                    | IOKitRoutine::RegistryGetRootEntry
-                    | IOKitRoutine::ObjectGetRetainCount
-                    | IOKitRoutine::IteratorIsValid
-                    | IOKitRoutine::RegistryEntryGetRegistryEntryId
-                    | IOKitRoutine::ServerVersion
-                    | IOKitRoutine::ServiceGetMatchingServiceBin
-                    | IOKitRoutine::DeviceTreeEntryExistsWithName
-                    | IOKitRoutine::RegistryEntryGetPropertyBinBuf
-            )
-        )
+        IOKitRoutine::from_raw(id).is_some()
     }
 
     fn dispatch(
@@ -42,96 +68,72 @@ impl MigSubsystem for IOKitSubsystem {
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
         let rcv_cap = frame.arguments[6] as u32;
+        let is_display_port = request.remote != 0
+            && request.remote == process.io_display_service_port.load(Ordering::Acquire);
         match IOKitRoutine::from_raw(request.id)? {
             IOKitRoutine::ObjectGetClass => {
-                // io_object_get_class(object) -> io_name_t (128B inline cstring)
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
-                let class_name: &[u8] = if request.remote
-                    == process
-                        .io_display_service_port
-                        .load(std::sync::atomic::Ordering::Acquire)
-                {
+                let class_name: &[u8] = if is_display_port {
                     b"AppleCLCD\0"
                 } else {
                     b"IOPlatformExpertDevice\0"
                 };
-                let padded = (class_name.len() + 3) & !3;
-                let size = 44 + padded;
-                if rcv_cap < size as u32 {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                }
-                let mut reply = vec![0u8; size];
-                MigEncoder::write_ndr(&mut reply, 24);
-                MigEncoder::write_word(&mut reply, 32, IOReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 0);
-                MigEncoder::write_word(&mut reply, 40, class_name.len() as u32);
-                reply[44..44 + class_name.len()].copy_from_slice(class_name);
-                Some(MigReply::LargeBuffer {
-                    bytes: reply,
-                    complex: false,
-                })
+                Some(Self::encode_cstring_reply(rcv_cap, class_name))
             }
             IOKitRoutine::ObjectConformsTo => {
                 if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
-                if rcv_cap < 40 {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                }
-                let mut reply = [0u8; 72];
-                MigEncoder::write_ndr(&mut reply, 24);
-                MigEncoder::write_word(&mut reply, 32, IOReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 0);
-                Some(MigReply::Buffer {
-                    bytes: reply,
-                    size: 40,
-                    complex: false,
-                })
+                let name_len = request.word(36)? as usize;
+                let conforms = if let Some(raw_name) = request.raw.get(40..40 + name_len) {
+                    let trimmed = raw_name.strip_suffix(b"\0").unwrap_or(raw_name);
+                    matches!(
+                        trimmed,
+                        b"OSObject" | b"IORegistryEntry" | b"IOService"
+                    ) || (is_display_port && trimmed == b"AppleCLCD")
+                        || (!is_display_port && trimmed == b"IOPlatformExpertDevice")
+                } else {
+                    false
+                };
+                Some(Self::encode_u32_reply(rcv_cap, u32::from(conforms)))
+            }
+            IOKitRoutine::IteratorNext => {
+                Some(Self::encode_status(rcv_cap, IOReturn::NoDevice))
             }
             IOKitRoutine::IteratorReset => {
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
-                if rcv_cap < 36 {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                }
-                Some(MigReply::success_scalar(IOReturn::Success.code()))
+                Some(Self::encode_status(rcv_cap, IOReturn::Success))
             }
             IOKitRoutine::IteratorIsValid => {
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
-                if rcv_cap < 40 {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                }
-                let mut reply = [0u8; 72];
-                MigEncoder::write_ndr(&mut reply, 24);
-                MigEncoder::write_word(&mut reply, 32, IOReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 1);
-                Some(MigReply::Buffer {
-                    bytes: reply,
-                    size: 40,
-                    complex: false,
-                })
+                Some(Self::encode_u32_reply(rcv_cap, 1))
             }
             IOKitRoutine::ObjectGetRetainCount => {
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
-                if rcv_cap < 40 {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                Some(Self::encode_u32_reply(rcv_cap, 1))
+            }
+            IOKitRoutine::ObjectGetSuperclass => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
                 }
-                let mut reply = [0u8; 72];
-                MigEncoder::write_ndr(&mut reply, 24);
-                MigEncoder::write_word(&mut reply, 32, IOReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 1);
-                Some(MigReply::Buffer {
-                    bytes: reply,
-                    size: 40,
-                    complex: false,
-                })
+                Some(Self::encode_cstring_reply(rcv_cap, b"IOService\0"))
+            }
+            IOKitRoutine::ObjectGetBundleIdentifier => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                Some(Self::encode_cstring_reply(
+                    rcv_cap,
+                    b"com.apple.iokit.IOPlatformFamily\0",
+                ))
             }
             IOKitRoutine::RegistryGetRootEntry => {
                 if request.size != 24 || request.is_complex() {
@@ -157,6 +159,51 @@ impl MigSubsystem for IOKitSubsystem {
                     complex: true,
                 })
             }
+            IOKitRoutine::RegistryEntryGetName => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                let entry_name: &[u8] = if is_display_port {
+                    b"disp0\0"
+                } else {
+                    b"product\0"
+                };
+                Some(Self::encode_cstring_reply(rcv_cap, entry_name))
+            }
+            IOKitRoutine::RegistryEntryGetNameInPlane => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                let entry_name: &[u8] = if is_display_port {
+                    b"disp0\0"
+                } else {
+                    b"product\0"
+                };
+                Some(Self::encode_cstring_reply(rcv_cap, entry_name))
+            }
+            IOKitRoutine::RegistryEntryGetLocationInPlane => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                Some(Self::encode_cstring_reply(rcv_cap, b"0\0"))
+            }
+            IOKitRoutine::RegistryEntryGetPath => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                let path: &[u8] = if is_display_port {
+                    b"IODeviceTree:/arm-io/disp0\0"
+                } else {
+                    b"IODeviceTree:/product\0"
+                };
+                Some(Self::encode_cstring_reply(rcv_cap, path))
+            }
+            IOKitRoutine::RegistryEntryInPlane => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                Some(Self::encode_u32_reply(rcv_cap, 1))
+            }
             IOKitRoutine::RegistryEntryGetRegistryEntryId => {
                 if request.size != 24 || request.is_complex() {
                     return None;
@@ -174,22 +221,83 @@ impl MigSubsystem for IOKitSubsystem {
                     complex: false,
                 })
             }
-            IOKitRoutine::DeviceTreeEntryExistsWithName => {
-                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+            IOKitRoutine::ServiceGetBusyState => {
+                if request.size != 24 || request.is_complex() {
                     return None;
                 }
-                if rcv_cap < 40 {
+                Some(Self::encode_u32_reply(rcv_cap, 0))
+            }
+            IOKitRoutine::ServiceWaitQuiet | IOKitRoutine::ServiceWaitQuietWithOptions => {
+                Some(Self::encode_status(rcv_cap, IOReturn::Success))
+            }
+            IOKitRoutine::ServiceGetState => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 56 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 let mut reply = [0u8; 72];
                 MigEncoder::write_ndr(&mut reply, 24);
                 MigEncoder::write_word(&mut reply, 32, IOReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 0);
+                MigEncoder::write_quad(&mut reply, 36, 0x3); // registered | matched
+                MigEncoder::write_word(&mut reply, 44, 0); // busy_state
+                MigEncoder::write_quad(&mut reply, 48, 0); // accumulated_busy_time
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 56,
+                    complex: false,
+                })
+            }
+            IOKitRoutine::ServiceMatchPropertyTable
+            | IOKitRoutine::ServiceMatchPropertyTableOol
+            | IOKitRoutine::ServiceMatchPropertyTableBin => {
+                Some(Self::encode_u32_reply(rcv_cap, 0))
+            }
+            IOKitRoutine::ConnectGetService => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 40 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let Some(service) = io_registry_service(process) else {
+                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                };
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_port_descriptor(
+                    &mut reply,
+                    28,
+                    service,
+                    PortDisposition::MoveSend,
+                );
                 Some(MigReply::Buffer {
                     bytes: reply,
                     size: 40,
-                    complex: false,
+                    complex: true,
                 })
+            }
+            IOKitRoutine::ServiceClose => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                Some(Self::encode_status(rcv_cap, IOReturn::Success))
+            }
+            IOKitRoutine::DeviceTreeEntryExistsWithName => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                let name_len = request.word(36)? as usize;
+                let exists = request
+                    .raw
+                    .get(40..40 + name_len)
+                    .map(|raw| {
+                        let s = raw.strip_suffix(b"\0").unwrap_or(raw);
+                        s == b"product" || s == b"disp0" || s == b"arm-io"
+                    })
+                    .unwrap_or(false);
+                Some(Self::encode_u32_reply(rcv_cap, u32::from(exists)))
             }
             IOKitRoutine::RegistryEntryFromPath => {
                 if !(44..=552).contains(&request.size)
@@ -327,70 +435,100 @@ impl MigSubsystem for IOKitSubsystem {
                     return None;
                 }
                 let property = &request.raw[name_start..name_end - 1];
-                if property != b"APTDevice"
-                    && property != b"supports-apt"
-                    && property != b"artwork-display-gamut"
-                {
-                    if rcv_cap < 36 {
-                        return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                    }
-                    let mut reply = [0u8; 72];
-                    MigEncoder::write_ndr(&mut reply, 24);
-                    MigEncoder::write_word(&mut reply, 32, IOReturn::NotFound.code());
-                    Some(MigReply::Buffer {
-                        bytes: reply,
-                        size: 36,
-                        complex: false,
-                    })
-                } else {
-                    let value_size = match property {
-                        b"supports-apt" => 8,
-                        b"artwork-display-gamut" => 12,
-                        _ => 16,
-                    };
-                    let output = request.quad(output_offset)?;
-                    let capacity = request.quad(capacity_offset)?;
-                    if output == 0 || capacity < value_size as u64 {
-                        return None;
-                    }
-                    if rcv_cap < 64 {
-                        return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                    }
-                    let Some(write) = process.copy_out else {
-                        return Some(MigReply::msg_status(MachMsgReturn::RcvInvalidData));
-                    };
-                    let mut value = [0u8; 16];
-                    value[..4].copy_from_slice(&[0xd3, 0, 0, 0]);
-                    if property == b"supports-apt" {
-                        value[4..8].copy_from_slice(&0x8b00_0001u32.to_le_bytes());
-                    } else if property == b"artwork-display-gamut" {
-                        value[4..8].copy_from_slice(&0x8900_0002u32.to_le_bytes());
-                        value[8..12].copy_from_slice(b"P3\0\0");
-                    } else {
-                        value[4..8].copy_from_slice(&0x8400_0040u32.to_le_bytes());
-                        value[8..].copy_from_slice(&1u64.to_le_bytes());
-                    }
-                    if unsafe { write(process.host_context, output, value.as_ptr(), value_size) }
-                        != 0
-                    {
-                        return Some(MigReply::msg_status(MachMsgReturn::RcvInvalidData));
-                    }
-                    let mut reply = [0u8; 72];
-                    MigEncoder::write_word(&mut reply, 24, 1);
-                    MigEncoder::write_word(&mut reply, 36, MachMsgDescriptorType::Ool.type_word());
-                    MigEncoder::write_word(&mut reply, 40, 0);
-                    MigEncoder::write_ndr(&mut reply, 44);
-                    MigEncoder::write_quad(&mut reply, 52, value_size as u64);
-                    MigEncoder::write_word(&mut reply, 60, 0);
-                    Some(MigReply::Buffer {
-                        bytes: reply,
-                        size: 64,
-                        complex: true,
-                    })
+                let value_size = match property {
+                    b"supports-apt" => 8,
+                    b"artwork-display-gamut" => 12,
+                    b"APTDevice" => 16,
+                    _ => return Some(Self::encode_status(rcv_cap, IOReturn::NotFound)),
+                };
+                let output = request.quad(output_offset)?;
+                let capacity = request.quad(capacity_offset)?;
+                if output == 0 || capacity < value_size as u64 {
+                    return None;
                 }
+                if rcv_cap < 64 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let Some(write) = process.copy_out else {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvInvalidData));
+                };
+                let mut value = [0u8; 16];
+                value[..4].copy_from_slice(&[0xd3, 0, 0, 0]);
+                if property == b"supports-apt" {
+                    value[4..8].copy_from_slice(&0x8b00_0001u32.to_le_bytes());
+                } else if property == b"artwork-display-gamut" {
+                    value[4..8].copy_from_slice(&0x8900_0002u32.to_le_bytes());
+                    value[8..12].copy_from_slice(b"P3\0\0");
+                } else {
+                    value[4..8].copy_from_slice(&0x8400_0040u32.to_le_bytes());
+                    value[8..].copy_from_slice(&1u64.to_le_bytes());
+                }
+                if unsafe { write(process.host_context, output, value.as_ptr(), value_size) } != 0 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvInvalidData));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_word(&mut reply, 36, MachMsgDescriptorType::Ool.type_word());
+                MigEncoder::write_word(&mut reply, 40, 0);
+                MigEncoder::write_ndr(&mut reply, 44);
+                MigEncoder::write_quad(&mut reply, 52, value_size as u64);
+                MigEncoder::write_word(&mut reply, 60, 0);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 64,
+                    complex: true,
+                })
             }
-            IOKitRoutine::RegistryEntryGetName => None,
-            _ => None,
+            IOKitRoutine::ServiceGetMatchingService
+            | IOKitRoutine::ServiceGetMatchingServiceOol
+            | IOKitRoutine::RegistryEntryFromPathOol
+            | IOKitRoutine::RegistryEntryGetProperty
+            | IOKitRoutine::RegistryEntryGetPropertyBytes
+            | IOKitRoutine::RegistryEntryGetPropertyRecursively
+            | IOKitRoutine::RegistryEntryGetPropertyBin
+            | IOKitRoutine::RegistryEntryGetProperties
+            | IOKitRoutine::RegistryEntryGetPropertiesBin
+            | IOKitRoutine::RegistryEntryGetPropertiesBinBuf => {
+                Some(Self::encode_status(rcv_cap, IOReturn::NotFound))
+            }
+            IOKitRoutine::ServiceGetMatchingServices
+            | IOKitRoutine::ServiceGetMatchingServicesOol
+            | IOKitRoutine::ServiceGetMatchingServicesBin
+            | IOKitRoutine::RegistryCreateIterator
+            | IOKitRoutine::RegistryIteratorEnterEntry
+            | IOKitRoutine::RegistryIteratorExitEntry
+            | IOKitRoutine::RegistryEntryGetChildIterator
+            | IOKitRoutine::RegistryEntryGetParentIterator
+            | IOKitRoutine::RegistryEntryCreateIterator
+            | IOKitRoutine::RegistryEntryGetPathOol
+            | IOKitRoutine::RegistryEntrySetProperties
+            | IOKitRoutine::ConnectMapSharedMemory
+            | IOKitRoutine::ConnectAddClient
+            | IOKitRoutine::ConnectSetProperties
+            | IOKitRoutine::ConnectGetNotificationSemaphore
+            | IOKitRoutine::ConnectMapMemoryIntoTask
+            | IOKitRoutine::ConnectUnmapMemoryFromTask
+            | IOKitRoutine::ConnectMethod
+            | IOKitRoutine::ConnectAsyncMethod
+            | IOKitRoutine::ConnectMethodVarOutput
+            | IOKitRoutine::ConnectSetNotificationPort
+            | IOKitRoutine::ServiceOpenExtended
+            | IOKitRoutine::ServiceAddNotification
+            | IOKitRoutine::ServiceAddInterestNotification
+            | IOKitRoutine::ServiceAddNotificationOol
+            | IOKitRoutine::ServiceAddNotificationBin
+            | IOKitRoutine::ServiceRequestProbe
+            | IOKitRoutine::ServiceGetAuthorizationId
+            | IOKitRoutine::ServiceSetAuthorizationId
+            | IOKitRoutine::ServiceGetWaitInfo
+            | IOKitRoutine::CatalogSendData
+            | IOKitRoutine::CatalogTerminate
+            | IOKitRoutine::CatalogGetData
+            | IOKitRoutine::CatalogGetGenCount
+            | IOKitRoutine::CatalogModuleLoaded
+            | IOKitRoutine::CatalogReset => {
+                Some(Self::encode_status(rcv_cap, IOReturn::Unsupported))
+            }
         }
     }
 }

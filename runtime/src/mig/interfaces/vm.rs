@@ -14,7 +14,6 @@ impl VmSubsystem {
         rcv_cap: u32,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        // __Request__mach_vm_allocate_t (52B): NDR(24..32), address(32..40), size(40..48), flags(48..52).
         if request.size != 52 || request.is_complex() || !request.has_ndr_at(24) {
             return None;
         }
@@ -34,7 +33,7 @@ impl VmSubsystem {
                 size,
                 ARM64_PAGE_MASK,
                 flags,
-                3, // VM_PROT_READ | VM_PROT_WRITE
+                3,
             )
         };
         let mut reply = [0u8; 72];
@@ -58,7 +57,6 @@ impl VmSubsystem {
         rcv_cap: u32,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        // __Request__mach_vm_deallocate_t (48B): NDR(24..32), address(32..40), size(40..48).
         if request.size != 48 || request.is_complex() || !request.has_ndr_at(24) {
             return None;
         }
@@ -77,7 +75,6 @@ impl VmSubsystem {
         rcv_cap: u32,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        // __Request__mach_vm_protect_t (56B): NDR(24..32), address(32..40), size(40..48), set_max(48), prot(52).
         if request.size != 56 || request.is_complex() || !request.has_ndr_at(24) {
             return None;
         }
@@ -104,8 +101,6 @@ impl VmSubsystem {
         rcv_cap: u32,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        // __Request__mach_vm_write_t (64B, complex):
-        // msgh_body(24), ool data(28..44), NDR(44..52), address(52..60), dataCnt(60..64).
         if request.size != 64
             || !request.is_complex()
             || request.word(24)? != 1
@@ -143,8 +138,6 @@ impl VmSubsystem {
         rcv_cap: u32,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        // __Request__mach_vm_copy_t (56B): NDR(24..32), source(32..40), size(40..48), dest(48..56).
-        // __Reply__mach_vm_copy_t (36B): NDR(24..32), RetCode(32).
         if request.size != 56 || request.is_complex() || !request.has_ndr_at(24) {
             return None;
         }
@@ -163,8 +156,6 @@ impl VmSubsystem {
         rcv_cap: u32,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        // __Request__mach_vm_read_overwrite_t (56B): NDR(24..32), address(32..40), size(40..48), data(48..56).
-        // __Reply__mach_vm_read_overwrite_t (44B): NDR(24..32), RetCode(32), outsize(36..44).
         if request.size != 56 || request.is_complex() || !request.has_ndr_at(24) {
             return None;
         }
@@ -365,9 +356,27 @@ impl VmSubsystem {
         })
     }
 
+    fn handle_page_query(rcv_cap: u32, request: &MachMessage<'_>) -> Option<MigReply> {
+        if request.size != 40 || request.is_complex() || !request.has_ndr_at(24) {
+            return None;
+        }
+        if rcv_cap < 44 {
+            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+        }
+        // VM_PAGE_QUERY_PAGE_PRESENT (0x1) | VM_PAGE_QUERY_PAGE_REF (0x4)
+        let mut reply = [0u8; 72];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+        MigEncoder::write_word(&mut reply, 36, 0x5);
+        MigEncoder::write_word(&mut reply, 40, 1);
+        Some(MigReply::Buffer {
+            bytes: reply,
+            size: 44,
+            complex: false,
+        })
+    }
+
     fn handle_purgable_control(rcv_cap: u32, request: &MachMessage<'_>) -> Option<MigReply> {
-        // __Request__mach_vm_purgable_control_t (48B): NDR(24..32), address(32..40), control(40), state(44).
-        // __Reply__mach_vm_purgable_control_t (40B): NDR(24..32), RetCode(32), state(36).
         if request.size != 48 || request.is_complex() || !request.has_ndr_at(24) {
             return None;
         }
@@ -377,7 +386,7 @@ impl VmSubsystem {
         let mut reply = [0u8; 72];
         MigEncoder::write_ndr(&mut reply, 24);
         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-        MigEncoder::write_word(&mut reply, 36, 0); // VM_PURGABLE_NONVOLATILE
+        MigEncoder::write_word(&mut reply, 36, 0);
         Some(MigReply::Buffer {
             bytes: reply,
             size: 40,
@@ -460,11 +469,25 @@ impl MigSubsystem for VmSubsystem {
                     Self::handle_read_overwrite(process, rcv_cap, request)
                 }
                 MachVmRoutine::Map => Self::handle_map(process, request),
+                MachVmRoutine::PageQuery => Self::handle_page_query(rcv_cap, request),
                 MachVmRoutine::MakeMemoryEntry => Self::handle_make_memory_entry(process, request),
                 MachVmRoutine::Remap => Self::handle_remap(process, request),
                 MachVmRoutine::PurgableControl => Self::handle_purgable_control(rcv_cap, request),
                 MachVmRoutine::Reallocate => Self::handle_reallocate(process, request),
-                _ => {
+                MachVmRoutine::Read
+                | MachVmRoutine::ReadList
+                | MachVmRoutine::MachineAttribute
+                | MachVmRoutine::RegionRecurse
+                | MachVmRoutine::Region
+                | MachVmRoutine::PageInfo
+                | MachVmRoutine::PageRangeQuery
+                | MachVmRoutine::RemapNew
+                | MachVmRoutine::DeferredReclamationBufferAllocate
+                | MachVmRoutine::DeferredReclamationBufferFlush
+                | MachVmRoutine::RangeCreate
+                | MachVmRoutine::DeferredReclamationBufferResize
+                | MachVmRoutine::UpdatePointersWithRemoteTags
+                | MachVmRoutine::DeferredReclamationBufferQuery => {
                     if rcv_cap < 36 {
                         return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                     }
@@ -489,13 +512,26 @@ impl MigSubsystem for VmSubsystem {
                     Self::handle_read_overwrite(process, rcv_cap, request)
                 }
                 VmMapRoutine::Map | VmMapRoutine::Map64 => Self::handle_map(process, request),
+                VmMapRoutine::PageQuery => Self::handle_page_query(rcv_cap, request),
                 VmMapRoutine::MakeMemoryEntry | VmMapRoutine::MakeMemoryEntry64 => {
                     Self::handle_make_memory_entry(process, request)
                 }
                 VmMapRoutine::Remap => Self::handle_remap(process, request),
                 VmMapRoutine::PurgableControl => Self::handle_purgable_control(rcv_cap, request),
                 VmMapRoutine::Reallocate => Self::handle_reallocate(process, request),
-                _ => {
+                VmMapRoutine::Region
+                | VmMapRoutine::Read
+                | VmMapRoutine::ReadList
+                | VmMapRoutine::MachineAttribute
+                | VmMapRoutine::TaskWire
+                | VmMapRoutine::MachVmRegionInfo
+                | VmMapRoutine::MappedPagesInfo
+                | VmMapRoutine::RegionRecurse
+                | VmMapRoutine::RegionRecurse64
+                | VmMapRoutine::MachVmRegionInfo64
+                | VmMapRoutine::Region64
+                | VmMapRoutine::ExecLockdown
+                | VmMapRoutine::RemapNew => {
                     if rcv_cap < 36 {
                         return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                     }

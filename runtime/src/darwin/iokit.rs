@@ -652,6 +652,10 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             let kind = match request.get(56..56 + type_len)? {
                 b"IOServiceFirstMatch\0" => 1,
                 b"IOServiceTerminate\0" => 2,
+                b"IOServicePublish\0" => 3,
+                b"IOServiceFirstPublish\0" => 4,
+                b"IOServiceMatched\0" => 5,
+                b"IOServiceWillTerminate\0" => 6,
                 _ => return None,
             };
             let count_offset = 56 + align(type_len)?;

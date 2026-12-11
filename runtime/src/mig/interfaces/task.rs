@@ -13,6 +13,26 @@ use std::sync::atomic::Ordering;
 
 pub struct TaskSubsystem;
 
+impl TaskSubsystem {
+    fn encode_zeroed_info(rcv_cap: u32, count: u32, words: u32) -> MigReply {
+        if count < words {
+            return MigReply::kern_return(KernReturn::InvalidArgument);
+        }
+        let reply_size = 40 + words * 4;
+        if rcv_cap < reply_size {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = vec![0u8; reply_size as usize];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+        MigEncoder::write_word(&mut reply, 36, words);
+        MigReply::LargeBuffer {
+            bytes: reply,
+            complex: false,
+        }
+    }
+}
+
 impl MigSubsystem for TaskSubsystem {
     fn subsystem_id(&self) -> u32 {
         MigSubsystemId::Task.raw()
@@ -44,8 +64,6 @@ impl MigSubsystem for TaskSubsystem {
                 if rcv_cap < 40 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
-                // TASK_FLAVOR_CONTROL is the only task capability represented
-                // by this compatibility kernel's fixed self-task port.
                 let flavor = TaskFlavor::from_raw(request.word(32)?);
                 if !process.ports.has_receive(request.remote)
                     || flavor != Some(TaskFlavor::Control)
@@ -95,7 +113,6 @@ impl MigSubsystem for TaskSubsystem {
                 })
             }
             TaskRoutine::Threads => {
-                // task_threads: return KERN_FAILURE cleanly instead of terminating worker.
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
@@ -114,44 +131,12 @@ impl MigSubsystem for TaskSubsystem {
                 let count = request.word(36)?;
                 match flavor {
                     TaskInfoFlavor::AbsoluteTime | TaskInfoFlavor::Events => {
-                        const WORDS: u32 = 8;
-                        const REPLY_SIZE: u32 = 40 + WORDS * 4;
-                        if count < WORDS {
-                            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
-                        }
-                        if rcv_cap < REPLY_SIZE {
-                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                        }
-                        let mut reply = [0u8; 72];
-                        MigEncoder::write_ndr(&mut reply, 24);
-                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                        MigEncoder::write_word(&mut reply, 36, WORDS);
-                        Some(MigReply::Buffer {
-                            bytes: reply,
-                            size: REPLY_SIZE as usize,
-                            complex: false,
-                        })
+                        Some(Self::encode_zeroed_info(rcv_cap, count, 8))
                     }
                     TaskInfoFlavor::ThreadTimes => {
-                        const WORDS: u32 = 4;
-                        const REPLY_SIZE: u32 = 40 + WORDS * 4;
-                        if count < WORDS {
-                            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
-                        }
-                        if rcv_cap < REPLY_SIZE {
-                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                        }
-                        let mut reply = [0u8; 72];
-                        MigEncoder::write_ndr(&mut reply, 24);
-                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                        MigEncoder::write_word(&mut reply, 36, WORDS);
-                        Some(MigReply::Buffer {
-                            bytes: reply,
-                            size: REPLY_SIZE as usize,
-                            complex: false,
-                        })
+                        Some(Self::encode_zeroed_info(rcv_cap, count, 4))
                     }
-                    TaskInfoFlavor::TaskBasic32 => {
+                    TaskInfoFlavor::TaskBasic32 | TaskInfoFlavor::TaskBasic2_32 => {
                         const WORDS: u32 = 8;
                         const REPLY_SIZE: u32 = 40 + WORDS * 4;
                         if count < WORDS {
@@ -174,7 +159,6 @@ impl MigSubsystem for TaskSubsystem {
                         })
                     }
                     TaskInfoFlavor::TaskBasic64 | TaskInfoFlavor::TaskBasic64_2 => {
-                        // TASK_BASIC_INFO_64: 40 bytes (10 natural_t words).
                         const BASIC64_WORDS: u32 = 10;
                         const REPLY_SIZE: u32 = 40 + BASIC64_WORDS * 4;
                         if count < BASIC64_WORDS {
@@ -195,6 +179,13 @@ impl MigSubsystem for TaskSubsystem {
                             complex: false,
                         })
                     }
+                    TaskInfoFlavor::KernelMemory => {
+                        Some(Self::encode_zeroed_info(rcv_cap, count, 4))
+                    }
+                    TaskInfoFlavor::SchedTimeshare
+                    | TaskInfoFlavor::SchedRr
+                    | TaskInfoFlavor::SchedFifo
+                    | TaskInfoFlavor::Sched => Some(Self::encode_zeroed_info(rcv_cap, count, 5)),
                     TaskInfoFlavor::SecurityToken => {
                         const WORDS: u32 = 2;
                         const REPLY_SIZE: u32 = 40 + WORDS * 4;
@@ -230,13 +221,13 @@ impl MigSubsystem for TaskSubsystem {
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, TOKEN_WORDS);
                         let token = [
-                            u32::MAX,    // unset audit id
-                            501,         // effective uid
-                            501,         // effective gid
-                            501,         // real uid
-                            501,         // real gid
-                            process.pid, // process id
-                            100,         // default audit session id
+                            u32::MAX,
+                            501,
+                            501,
+                            501,
+                            501,
+                            process.pid,
+                            100,
                             process.thread_id as u32,
                         ];
                         for (index, value) in token.into_iter().enumerate() {
@@ -248,8 +239,10 @@ impl MigSubsystem for TaskSubsystem {
                             complex: false,
                         })
                     }
+                    TaskInfoFlavor::AffinityTag | TaskInfoFlavor::SecurityConfig | TaskInfoFlavor::IpcSpacePolicy => {
+                        Some(Self::encode_zeroed_info(rcv_cap, count, 1))
+                    }
                     TaskInfoFlavor::Dyld => {
-                        // task_dyld_info_data_t: 5 words (addr u64, size u64, format u32 = 1 for 64-bit)
                         const WORDS: u32 = 5;
                         const REPLY_SIZE: u32 = 40 + WORDS * 4;
                         if count < WORDS {
@@ -262,15 +255,15 @@ impl MigSubsystem for TaskSubsystem {
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, WORDS);
-                        MigEncoder::write_word(&mut reply, 56, 1); // TASK_DYLD_ALL_IMAGE_INFO_64
+                        MigEncoder::write_word(&mut reply, 56, 1);
                         Some(MigReply::Buffer {
                             bytes: reply,
                             size: REPLY_SIZE as usize,
                             complex: false,
                         })
                     }
+                    TaskInfoFlavor::Extmod => Some(Self::encode_zeroed_info(rcv_cap, count, 20)),
                     TaskInfoFlavor::MachTaskBasic => {
-                        // MACH_TASK_BASIC_INFO: 48 bytes (12 natural_t words).
                         const BASIC_WORDS: u32 = 12;
                         const REPLY_SIZE: u32 = 40 + BASIC_WORDS * 4;
                         if count < BASIC_WORDS {
@@ -292,8 +285,17 @@ impl MigSubsystem for TaskSubsystem {
                             complex: false,
                         })
                     }
-                    TaskInfoFlavor::TaskVmInfo | TaskInfoFlavor::TaskVmInfoPurgeable => {
-                        // TASK_VM_INFO: rev0..rev7 spans 22..96 natural_t words.
+                    TaskInfoFlavor::Power => Some(Self::encode_zeroed_info(rcv_cap, count, 12)),
+                    TaskInfoFlavor::PowerV2 => {
+                        let words = count.min(24);
+                        if words < 12 {
+                            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                        }
+                        Some(Self::encode_zeroed_info(rcv_cap, count, words))
+                    }
+                    TaskInfoFlavor::TaskVmInfo
+                    | TaskInfoFlavor::TaskVmInfoPurgeable
+                    | TaskInfoFlavor::TaskVmInfoPurgeableAccount => {
                         const MAX_VM_WORDS: u32 = 96;
                         let words = count.min(MAX_VM_WORDS);
                         if words < 8 {
@@ -336,7 +338,6 @@ impl MigSubsystem for TaskSubsystem {
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, WORDS);
-                        // TF_LP64 (0x1) | TF_64B_DATA (0x2)
                         MigEncoder::write_word(&mut reply, 40, 0x3);
                         Some(MigReply::Buffer {
                             bytes: reply,
@@ -344,7 +345,7 @@ impl MigSubsystem for TaskSubsystem {
                             complex: false,
                         })
                     }
-                    TaskInfoFlavor::SharedRegion => {
+                    TaskInfoFlavor::VmSharedCache | TaskInfoFlavor::SharedRegion => {
                         const WORDS: u32 = 4;
                         const REPLY_SIZE: u32 = 40 + WORDS * 4;
                         if count < WORDS {
@@ -364,7 +365,11 @@ impl MigSubsystem for TaskSubsystem {
                             complex: false,
                         })
                     }
-                    _ => Some(MigReply::kern_return(KernReturn::InvalidArgument)),
+                    TaskInfoFlavor::TraceMemory
+                    | TaskInfoFlavor::WaitState
+                    | TaskInfoFlavor::DebugInfoInternal => {
+                        Some(MigReply::kern_return(KernReturn::NotSupported))
+                    }
                 }
             }
             TaskRoutine::ThreadCreate => {
@@ -524,7 +529,9 @@ impl MigSubsystem for TaskSubsystem {
                 {
                     return None;
                 }
-                let which = TaskSpecialPort::from_raw(request.word(48)?)?;
+                let Some(which) = TaskSpecialPort::from_raw(request.word(48)?) else {
+                    return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                };
                 let port = request.word(28)? & 0x0fff_ffff;
                 if !process.ports.has_send(port) {
                     return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
@@ -541,7 +548,17 @@ impl MigSubsystem for TaskSubsystem {
                         process.bootstrap_port.store(port, Ordering::Release);
                         Some(MigReply::kern_return(KernReturn::Success))
                     }
-                    _ => None,
+                    TaskSpecialPort::ResourceNotify => {
+                        Some(MigReply::kern_return(KernReturn::Success))
+                    }
+                    TaskSpecialPort::Kernel
+                    | TaskSpecialPort::Host
+                    | TaskSpecialPort::Name
+                    | TaskSpecialPort::Inspect
+                    | TaskSpecialPort::Read
+                    | TaskSpecialPort::RenderServer => {
+                        Some(MigReply::kern_return(KernReturn::InvalidArgument))
+                    }
                 }
             }
             TaskRoutine::SetExceptionPorts => {
@@ -585,6 +602,23 @@ impl MigSubsystem for TaskSubsystem {
                 Some(MigReply::LargeBuffer {
                     bytes: reply,
                     complex: true,
+                })
+            }
+            TaskRoutine::GetExceptionPortsInfo => {
+                if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
+                    return None;
+                }
+                if rcv_cap < 40 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_ndr(&mut reply, 24);
+                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                MigEncoder::write_word(&mut reply, 36, 0);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: false,
                 })
             }
             TaskRoutine::SemaphoreCreate => {
@@ -635,7 +669,7 @@ impl MigSubsystem for TaskSubsystem {
                 let mut reply = [0u8; 72];
                 MigEncoder::write_ndr(&mut reply, 24);
                 MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 0); // TASK_EXC_GUARD_NONE
+                MigEncoder::write_word(&mut reply, 36, 0);
                 Some(MigReply::Buffer {
                     bytes: reply,
                     size: 40,
@@ -665,6 +699,41 @@ impl MigSubsystem for TaskSubsystem {
                     complex: false,
                 })
             }
+            TaskRoutine::GetMachVoucher => {
+                if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
+                    return None;
+                }
+                if rcv_cap < 40 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_port_descriptor(&mut reply, 28, 0, PortDisposition::MoveSend);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: true,
+                })
+            }
+            TaskRoutine::SetMachVoucher => {
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            TaskRoutine::SwapMachVoucher => {
+                if rcv_cap < 40 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_port_descriptor(&mut reply, 28, 0, PortDisposition::MoveSend);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: true,
+                })
+            }
             TaskRoutine::RestartableRangesRegister => {
                 if request.size < 36 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
@@ -689,13 +758,56 @@ impl MigSubsystem for TaskSubsystem {
                 }
                 Some(MigReply::kern_return(KernReturn::Success))
             }
-            TaskRoutine::Suspend | TaskRoutine::Resume | TaskRoutine::PolicySet => {
+            TaskRoutine::SetInfo
+            | TaskRoutine::Suspend
+            | TaskRoutine::Resume
+            | TaskRoutine::PolicySet
+            | TaskRoutine::SetPolicy
+            | TaskRoutine::SetPhysFootprintLimit
+            | TaskRoutine::SetCorpseForkingBehavior
+            | TaskRoutine::RegisterDyldImageInfos
+            | TaskRoutine::UnregisterDyldImageInfos
+            | TaskRoutine::RegisterDyldSharedCacheImageInfo
+            | TaskRoutine::RegisterDyldSetDyldState => {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 Some(MigReply::kern_return(KernReturn::Success))
             }
-            _ => {
+            TaskRoutine::Create
+            | TaskRoutine::Terminate
+            | TaskRoutine::PortsRegister
+            | TaskRoutine::PortsLookup
+            | TaskRoutine::LockSetCreate
+            | TaskRoutine::LockSetDestroy
+            | TaskRoutine::PolicyGet
+            | TaskRoutine::Sample
+            | TaskRoutine::Policy
+            | TaskRoutine::SetEmulation
+            | TaskRoutine::GetEmulationVector
+            | TaskRoutine::SetEmulationVector
+            | TaskRoutine::SetRasPc
+            | TaskRoutine::ZoneInfo
+            | TaskRoutine::Assign
+            | TaskRoutine::AssignDefault
+            | TaskRoutine::GetAssignment
+            | TaskRoutine::GetState
+            | TaskRoutine::SetState
+            | TaskRoutine::Suspend2
+            | TaskRoutine::Resume2
+            | TaskRoutine::PurgableInfo
+            | TaskRoutine::GenerateCorpse
+            | TaskRoutine::MapCorpseInfo
+            | TaskRoutine::GetDyldImageInfos
+            | TaskRoutine::RegisterDyldGetProcessState
+            | TaskRoutine::MapCorpseInfo64
+            | TaskRoutine::Inspect
+            | TaskRoutine::DyldProcessInfoNotifyRegister
+            | TaskRoutine::DyldProcessInfoNotifyDeregister
+            | TaskRoutine::TestSyncUpcall
+            | TaskRoutine::TestAsyncUpcallPropagation
+            | TaskRoutine::MapKcdataObject64
+            | TaskRoutine::RegisterHardenedExceptionHandler => {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }

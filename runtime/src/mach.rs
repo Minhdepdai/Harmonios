@@ -559,6 +559,10 @@ impl Space {
         self.allocate_slot(PORT_SET)
     }
 
+    pub fn allocate_dead_name(&self) -> Option<u32> {
+        self.allocate_slot(DEAD_NAME | SEND_ONE)
+    }
+
     pub fn construct_timer(&self) -> Option<u32> {
         let name = self.allocate_slot(RECEIVE | TIMER)?;
         if self.acquire_send(name) {
