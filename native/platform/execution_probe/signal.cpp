@@ -683,8 +683,13 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 (unsigned long long)sel, (unsigned long long)msgSend);
         }
         if (gBase && state.pc == gBase + 0x5b4584ULL && state.regs[1] == 0) {
-            // libxpc reply handler block without reply dictionary (x1 == NULL).
-            // Skip the invocation and jump straight to the function epilogue at 0x5b46d0.
+            // libxpc reply handler block called with NULL reply context (x1 == NULL).
+            // Clear x20 before jumping to the epilogue at 0x5b46d0 (which tail-calls
+            // _objc_release(x20)) so we never double-release the caller's dmsg!
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "libxpc 0x5b4584 NULL reply context recovered (x0=0x%{public}llx x2=0x%{public}llx)",
+                (unsigned long long)state.regs[0], (unsigned long long)state.regs[2]);
+            state.regs[20] = 0;
             state.pc = gBase + 0x5b46d0ULL;
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;

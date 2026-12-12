@@ -96,6 +96,7 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/kits/opengles/opengles_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/logging/logging_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/document_picker/document_picker_kit.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/kits/drag/drag_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/share/share_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/network/dns_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/network/urlsession_kit.cpp"

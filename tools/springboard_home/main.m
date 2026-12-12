@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 #import <stdio.h>
 #import <stdlib.h>
 
@@ -68,6 +69,8 @@ static NSString *const kIconsDirPath = @"/var/mobile/Library/SpringBoard/icons";
 static NSString *const kLaunchRequestPath = @"/var/mobile/Library/SpringBoard/launch_request.json";
 static NSString *const kUninstallRequestPath = @"/var/mobile/Library/SpringBoard/uninstall_request.json";
 static NSString *const kHiddenAppsPath = @"/var/mobile/Library/SpringBoard/hidden_apps.json";
+static NSString *const kIconStatePath = @"/var/mobile/Library/SpringBoard/IconState.plist";
+static NSString *const kDesiredIconStatePath = @"/var/mobile/Library/SpringBoard/DesiredIconState.plist";
 
 static void WriteJSONFile(NSString *path, id object) {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -158,6 +161,22 @@ static UIImage *RenderUprightIcon(UIImage *source, SBIconImageInfo info, BOOL ap
     UIImage *res = [UIImage imageWithCGImage:outCG scale:scale orientation:UIImageOrientationUp];
     CGImageRelease(outCG);
     return res;
+}
+
+static UIImage *RenderUprightImageForUIKit(UIImage *source, CGSize size, CGFloat cornerRadius) {
+    if (!source.CGImage) return source;
+    CGFloat scale = MAX([UIScreen mainScreen].scale, 2.0);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = scale;
+    fmt.opaque = NO;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGRect r = CGRectMake(0, 0, size.width, size.height);
+        if (cornerRadius > 0) {
+            [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:cornerRadius] addClip];
+        }
+        [source drawInRect:r];
+    }];
 }
 
 // ============================================================================
@@ -284,6 +303,148 @@ static UIImage *RenderUprightIcon(UIImage *source, SBIconImageInfo info, BOOL ap
 @end
 
 // ============================================================================
+// SBHLibraryCategoryMapProviderSource backed by installed HarmonyOS guest apps
+// ============================================================================
+@interface HMAppLibraryCategoryMapSource : NSObject
+@property (weak, nonatomic) id delegate;
+@property (weak, nonatomic) HMHomeAppDataSource *appDataSource;
+@end
+
+@implementation HMAppLibraryCategoryMapSource
+
+- (NSString *)sourceName {
+    return @"HarmoniosAppLibrarySource";
+}
+
+- (NSString *)categoryNameForBundleId:(NSString *)bid {
+    NSString *lower = bid.lowercaseString;
+    if ([lower isEqualToString:@"com.apple.preferences"] || [lower isEqualToString:@"com.apple.calculator"] ||
+        [lower isEqualToString:@"com.apple.mobiletimer"] || [lower isEqualToString:@"com.apple.compass"] ||
+        [lower isEqualToString:@"com.apple.measure"] || [lower isEqualToString:@"com.apple.magnifier"] ||
+        [lower isEqualToString:@"com.apple.passwords"] || [lower isEqualToString:@"com.apple.shortcuts"] ||
+        [lower isEqualToString:@"com.apple.voicememos"] || [lower isEqualToString:@"com.apple.translate"] ||
+        [lower isEqualToString:@"com.apple.tips"] || [lower isEqualToString:@"com.apple.preview"]) {
+        return @"Utilities";
+    }
+    if ([lower isEqualToString:@"com.apple.mobilenotes"] || [lower isEqualToString:@"com.apple.reminders"] ||
+        [lower isEqualToString:@"com.apple.mobilecal"] || [lower isEqualToString:@"com.apple.documentsapp"] ||
+        [lower isEqualToString:@"com.apple.stocks"] || [lower isEqualToString:@"com.apple.passbook"] ||
+        [lower isEqualToString:@"com.apple.mobileaddressbook"] || [lower containsString:@"code"] ||
+        [lower containsString:@"filza"]) {
+        return @"Productivity & Finance";
+    }
+    if ([lower isEqualToString:@"com.apple.camera"] || [lower isEqualToString:@"com.apple.mobileslideshow"] ||
+        [lower isEqualToString:@"com.apple.journal"]) {
+        return @"Creativity";
+    }
+    if ([lower isEqualToString:@"com.apple.weather"] || [lower isEqualToString:@"com.apple.ibooks"]) {
+        return @"Information & Reading";
+    }
+    if ([lower containsString:@"minecraft"] || [lower containsString:@"piggies"] || [lower containsString:@"candy"] ||
+        [lower containsString:@"fishing"] || [lower containsString:@"game"] || [lower containsString:@"rovio"] ||
+        [lower containsString:@"king."] || [lower containsString:@"mojang"]) {
+        return @"Games";
+    }
+    return @"Other";
+}
+
+- (void)requestLibraryCategoryMapWithOptions:(unsigned long long)options
+                  existingLibraryCategoryMap:(id)existingMap
+             forbiddenApplicationIdentifiers:(NSSet *)forbidden
+                                   sessionId:(unsigned long long)sessionId
+                                       queue:(dispatch_queue_t)queue
+                                  completion:(void (^)(id map, NSError *error))completion {
+    (void)options; (void)existingMap; (void)sessionId;
+    Class mutMapCls = NSClassFromString(@"SBHLibraryMutableCategoryMap");
+    Class catIdCls = NSClassFromString(@"SBHLibraryCategoryIdentifier");
+    if (!mutMapCls || !catIdCls || !completion) {
+        if (completion) {
+            dispatch_async(queue ?: dispatch_get_main_queue(), ^{ completion(nil, nil); });
+        }
+        return;
+    }
+    id mutMap = [[mutMapCls alloc] init];
+    if ([mutMap respondsToSelector:@selector(setGeneratedDate:)]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(mutMap, @selector(setGeneratedDate:), [NSDate date]);
+    }
+
+    NSArray<HMHomeAppEntry *> *allApps = self.appDataSource.apps ?: @[];
+    NSMutableArray<NSString *> *suggestions = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *buckets = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *orderedNames = @[
+        @"Suggestions", @"Utilities", @"Productivity & Finance", @"Creativity",
+        @"Information & Reading", @"Games", @"Other"
+    ];
+    for (NSString *catName in orderedNames) {
+        buckets[catName] = [NSMutableArray array];
+    }
+
+    for (HMHomeAppEntry *app in allApps) {
+        NSString *bid = app.bundleIdentifier;
+        if (bid.length == 0 || [forbidden containsObject:bid]) continue;
+        if (suggestions.count < 4) [suggestions addObject:bid];
+        NSString *cat = [self categoryNameForBundleId:bid];
+        [buckets[cat] addObject:bid];
+    }
+    buckets[@"Suggestions"] = suggestions;
+
+    // Prediction category IDs: 3=Suggestions, 6002=Utilities, 6007=Productivity, 6008=Creativity,
+    // 6009=Info & Reading, 6014=Games, 6000=Other
+    NSDictionary<NSString *, NSNumber *> *catIds = @{
+        @"Suggestions": @(3ULL),
+        @"Utilities": @(6002ULL),
+        @"Productivity & Finance": @(6007ULL),
+        @"Creativity": @(6008ULL),
+        @"Information & Reading": @(6009ULL),
+        @"Games": @(6014ULL),
+        @"Other": @(6000ULL),
+    };
+
+    NSInteger idx = 0;
+    for (NSString *catName in orderedNames) {
+        NSArray<NSString *> *appIds = buckets[catName];
+        if (appIds.count == 0) continue;
+        unsigned long long cid = [catIds[catName] unsignedLongLongValue];
+        id catIdent = nil;
+        if ([catIdCls respondsToSelector:@selector(categoryWithLocalizedDisplayName:categoryID:categoryIndex:)]) {
+            catIdent = ((id (*)(id, SEL, id, unsigned long long, long long))objc_msgSend)(
+                catIdCls, @selector(categoryWithLocalizedDisplayName:categoryID:categoryIndex:),
+                catName, cid, (long long)idx);
+        } else if ([catIdCls instancesRespondToSelector:@selector(initWithPredictionCategoryID:categoryIndex:localizedDisplayName:localizedDisplayNameKey:)]) {
+            catIdent = ((id (*)(id, SEL, unsigned long long, unsigned long long, id, id))objc_msgSend)(
+                [catIdCls alloc],
+                @selector(initWithPredictionCategoryID:categoryIndex:localizedDisplayName:localizedDisplayNameKey:),
+                cid, (unsigned long long)idx, catName, catName);
+        }
+        if (!catIdent) continue;
+        if ([mutMap respondsToSelector:@selector(addCategoryIdentifier:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(mutMap, @selector(addCategoryIdentifier:), catIdent);
+        }
+        if ([mutMap respondsToSelector:@selector(setLocalizedCategoryName:forCategoryIdentifier:)]) {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(mutMap, @selector(setLocalizedCategoryName:forCategoryIdentifier:), catName, catIdent);
+        }
+        if ([mutMap respondsToSelector:@selector(setSortedApplicationIdentifiers:forCategoryIdentifier:)]) {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(mutMap, @selector(setSortedApplicationIdentifiers:forCategoryIdentifier:), appIds, catIdent);
+        } else if ([mutMap respondsToSelector:@selector(addApplicationIdentifier:forCategoryIdentifier:)]) {
+            for (NSString *bid in appIds) {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(mutMap, @selector(addApplicationIdentifier:forCategoryIdentifier:), bid, catIdent);
+            }
+        }
+        idx++;
+    }
+
+    fprintf(stderr, "VPM [AppLibrary] Built SBHLibraryCategoryMap categories=%ld apps=%lu\n",
+            (long)idx, (unsigned long)allApps.count);
+    fflush(stderr);
+
+    id finalMap = [mutMap copy] ?: mutMap;
+    dispatch_async(queue ?: dispatch_get_main_queue(), ^{
+        completion(finalMap, nil);
+    });
+}
+@end
+
+// ============================================================================
 // Minimal SpringBoardHome runtime hooks (no hand-drawn UI!)
 // ============================================================================
 @class HMHomeViewController;
@@ -292,6 +453,8 @@ static __weak HMHomeViewController *gHomeVC = nil;
 @interface HMHomeViewController : UIViewController <UIGestureRecognizerDelegate>
 @property (strong, nonatomic) CAGradientLayer *wallpaperGradient;
 @property (strong, nonatomic) HMHomeAppDataSource *appDataSource;
+@property (strong, nonatomic) HMAppLibraryCategoryMapSource *libraryMapSource;
+@property (strong, nonatomic) id libraryMapProvider;
 @property (strong, nonatomic) SBHIconManager *iconManager;
 @property (strong, nonatomic) SBHIconModel *iconModel;
 @property (strong, nonatomic) UIViewController *todayVC;
@@ -300,19 +463,60 @@ static __weak HMHomeViewController *gHomeVC = nil;
 - (void)handleCloseBoxTappedForIconView:(UIView *)iconView;
 @end
 
+static IMP gOrigIconTapped = NULL;
+static IMP gOrigIconTappedFlags = NULL;
+static void HMHandleIconTapCommon(id self, id iconView, void (^callOrig)(void)) {
+    if ([self respondsToSelector:@selector(isEditing)] && ((BOOL (*)(id, SEL))objc_msgSend)(self, @selector(isEditing))) {
+        if (callOrig) callOrig();
+        return;
+    }
+    id icon = [iconView respondsToSelector:@selector(icon)] ? [iconView performSelector:@selector(icon)] : nil;
+    Class folderIconCls = NSClassFromString(@"SBFolderIcon");
+    BOOL isFolder = (folderIconCls && [icon isKindOfClass:folderIconCls]);
+    if (!isFolder) {
+        NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
+        if (bid.length == 0 && [icon respondsToSelector:@selector(leafIdentifier)]) {
+            bid = [icon performSelector:@selector(leafIdentifier)];
+        }
+        if (bid.length > 0) {
+            fprintf(stderr, "VPM [Launch] iconTapped bundleId=%s\n", bid.UTF8String);
+            fflush(stderr);
+            WriteLaunchRequest(bid);
+            return;
+        }
+    }
+    if (callOrig) callOrig();
+}
+static void HMIconTapped(id self, SEL _cmd, id iconView) {
+    HMHandleIconTapCommon(self, iconView, ^{
+        if (gOrigIconTapped) ((void (*)(id, SEL, id))gOrigIconTapped)(self, _cmd, iconView);
+    });
+}
+static void HMIconTappedFlags(id self, SEL _cmd, id iconView, long long flags) {
+    HMHandleIconTapCommon(self, iconView, ^{
+        if (gOrigIconTappedFlags) ((void (*)(id, SEL, id, long long))gOrigIconTappedFlags)(self, _cmd, iconView, flags);
+    });
+}
+
 static IMP gOrigLaunchFromIconView = NULL;
 static void HMLaunchFromIconView(id self, SEL _cmd, id iconView, id actions, long long flags) {
     if ([self respondsToSelector:@selector(isEditing)] && ((BOOL (*)(id, SEL))objc_msgSend)(self, @selector(isEditing))) {
         return;
     }
     id icon = [iconView respondsToSelector:@selector(icon)] ? [iconView performSelector:@selector(icon)] : nil;
-    NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
-    if (bid.length == 0 && [icon respondsToSelector:@selector(leafIdentifier)]) {
-        bid = [icon performSelector:@selector(leafIdentifier)];
-    }
-    if (bid.length > 0 && ![icon respondsToSelector:@selector(folder)]) {
-        WriteLaunchRequest(bid);
-        return;
+    Class folderIconCls = NSClassFromString(@"SBFolderIcon");
+    BOOL isFolder = (folderIconCls && [icon isKindOfClass:folderIconCls]);
+    if (!isFolder) {
+        NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
+        if (bid.length == 0 && [icon respondsToSelector:@selector(leafIdentifier)]) {
+            bid = [icon performSelector:@selector(leafIdentifier)];
+        }
+        if (bid.length > 0) {
+            fprintf(stderr, "VPM [Launch] Launching app icon bundleId=%s\n", bid.UTF8String);
+            fflush(stderr);
+            WriteLaunchRequest(bid);
+            return;
+        }
     }
     if (gOrigLaunchFromIconView) {
         ((void (*)(id, SEL, id, id, long long))gOrigLaunchFromIconView)(self, _cmd, iconView, actions, flags);
@@ -398,12 +602,30 @@ static void HMIconSessionWillBegin(id self, SEL _cmd, id interaction, id session
         ((void (*)(id, SEL, id, id))gOrigIconSessionWillBegin)(self, _cmd, interaction, session);
     }
 }
-static IMP gOrigDruidBeginDrag = NULL;
-static void HMDruidBeginDrag(id self, SEL _cmd, id config, id completion) {
-    HMLog(@"_UIDruidSourceConnection beginDragWithConfiguration:%@ self=%@", config, self);
-    if (gOrigDruidBeginDrag) {
-        ((void (*)(id, SEL, id, id))gOrigDruidBeginDrag)(self, _cmd, config, completion);
+static IMP gOrigDropCanHandle = NULL;
+static BOOL HMDropCanHandle(id self, SEL _cmd, id interaction, id session) {
+    BOOL res = gOrigDropCanHandle
+        ? ((BOOL (*)(id, SEL, id, id))gOrigDropCanHandle)(self, _cmd, interaction, session) : NO;
+    id localSess = [session respondsToSelector:@selector(localDragSession)] ? [session performSelector:@selector(localDragSession)] : nil;
+    NSArray *items = [session respondsToSelector:@selector(items)] ? [session performSelector:@selector(items)] : nil;
+    fprintf(stderr, "VPM [DropProbe] canHandleSession=%d self=%p localDrag=%p items=%lu\n",
+            res ? 1 : 0, self, localSess, (unsigned long)items.count);
+    fflush(stderr);
+    return res;
+}
+static IMP gOrigDropDidUpdate = NULL;
+static id HMDropDidUpdate(id self, SEL _cmd, id interaction, id session) {
+    id prop = gOrigDropDidUpdate
+        ? ((id (*)(id, SEL, id, id))gOrigDropDidUpdate)(self, _cmd, interaction, session) : nil;
+    static int updLogs = 0;
+    if (updLogs < 8) {
+        updLogs++;
+        unsigned long long op = [prop respondsToSelector:@selector(operation)]
+            ? ((unsigned long long (*)(id, SEL))objc_msgSend)(prop, @selector(operation)) : 0ULL;
+        fprintf(stderr, "VPM [DropProbe] sessionDidUpdate op=%llu self=%p\n", op, self);
+        fflush(stderr);
     }
+    return prop;
 }
 
 static unsigned long long SelectModernIPhoneScreenType(void) {
@@ -461,6 +683,39 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
     wallTap.delegate = self;
     [wallTap requireGestureRecognizerToFail:wallLongPress];
     [self.view addGestureRecognizer:wallTap];
+
+    // Pull-down Spotlight gesture on Home Screen pages (when not editing)
+    UISwipeGestureRecognizer *pullDownSpotlight =
+        [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(handlePullDownSpotlight:)];
+    pullDownSpotlight.direction = UISwipeGestureRecognizerDirectionDown;
+    pullDownSpotlight.cancelsTouchesInView = NO;
+    pullDownSpotlight.delegate = self;
+    [self.view addGestureRecognizer:pullDownSpotlight];
+}
+
+- (void)handlePullDownSpotlight:(UISwipeGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateEnded || self.iconManager.isEditing) return;
+    // Use Apple's native SpringBoardHome App Library search controller (SBHLibrarySearchController)
+    UIViewController *rootVC = self.iconManager.rootFolderController;
+    UIViewController *lib = self.libraryVC;
+    if (rootVC && [rootVC respondsToSelector:@selector(trailingCustomViewPageIndex)] &&
+        [rootVC respondsToSelector:@selector(setCurrentPageIndex:animated:)]) {
+        long long libIdx = ((long long (*)(id, SEL))objc_msgSend)(rootVC, @selector(trailingCustomViewPageIndex));
+        ((BOOL (*)(id, SEL, long long, BOOL))objc_msgSend)(rootVC, @selector(setCurrentPageIndex:animated:), libIdx, YES);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (lib && [lib respondsToSelector:@selector(containerViewController)]) {
+            id searchCtrl = [lib performSelector:@selector(containerViewController)];
+            if (searchCtrl && [searchCtrl respondsToSelector:@selector(setActive:)]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(searchCtrl, @selector(setActive:), YES);
+            }
+            if (searchCtrl && [searchCtrl respondsToSelector:@selector(beginEditingForSearchField)]) {
+                [searchCtrl performSelector:@selector(beginEditingForSearchField)];
+            }
+            fprintf(stderr, "VPM [Search] Activated real Apple SBHLibrarySearchController=%p\n", searchCtrl);
+            fflush(stderr);
+        }
+    });
 }
 
 - (BOOL)viewIsInsideIconOrControl:(UIView *)view {
@@ -476,6 +731,9 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
+    if ([gr isKindOfClass:[UISwipeGestureRecognizer class]]) {
+        return !self.iconManager.isEditing;
+    }
     if ([self viewIsInsideIconOrControl:touch.view]) return NO;
     if ([gr isKindOfClass:[UITapGestureRecognizer class]]) {
         return self.iconManager.isEditing;
@@ -585,6 +843,10 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
         Method m;
         if ((m = class_getInstanceMethod(mgrCls, @selector(launchFromIconView:withActions:modifierFlags:))) && !gOrigLaunchFromIconView)
             gOrigLaunchFromIconView = method_setImplementation(m, (IMP)HMLaunchFromIconView);
+        if ((m = class_getInstanceMethod(mgrCls, @selector(iconTapped:))) && !gOrigIconTapped)
+            gOrigIconTapped = method_setImplementation(m, (IMP)HMIconTapped);
+        if ((m = class_getInstanceMethod(mgrCls, @selector(iconTapped:modifierFlags:))) && !gOrigIconTappedFlags)
+            gOrigIconTappedFlags = method_setImplementation(m, (IMP)HMIconTappedFlags);
         if ((m = class_getInstanceMethod(mgrCls, @selector(iconModel:iconClassForApplicationWithBundleIdentifier:proposedClass:))) && !gOrigIconClassForApp)
             gOrigIconClassForApp = method_setImplementation(m, (IMP)HMIconClassForApp);
         if ((m = class_getInstanceMethod(mgrCls, @selector(iconView:labelImageWithParameters:))))
@@ -609,10 +871,12 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
             if ((m = class_getInstanceMethod(iconViewCls, @selector(dragInteraction:sessionWillBegin:))) && !gOrigIconSessionWillBegin)
                 gOrigIconSessionWillBegin = method_setImplementation(m, (IMP)HMIconSessionWillBegin);
         }
-        Class druidSrcCls = NSClassFromString(@"_UIDruidSourceConnection");
-        if (druidSrcCls) {
-            if ((m = class_getInstanceMethod(druidSrcCls, @selector(beginDragWithConfiguration:completion:))) && !gOrigDruidBeginDrag)
-                gOrigDruidBeginDrag = method_setImplementation(m, (IMP)HMDruidBeginDrag);
+        Class dropDelCls = NSClassFromString(@"SBIconListViewDraggingDestinationDelegate");
+        if (dropDelCls) {
+            if ((m = class_getInstanceMethod(dropDelCls, @selector(dropInteraction:canHandleSession:))) && !gOrigDropCanHandle)
+                gOrigDropCanHandle = method_setImplementation(m, (IMP)HMDropCanHandle);
+            if ((m = class_getInstanceMethod(dropDelCls, @selector(dropInteraction:sessionDidUpdate:))) && !gOrigDropDidUpdate)
+                gOrigDropDidUpdate = method_setImplementation(m, (IMP)HMDropDidUpdate);
         }
 
         // Use Apple's own SBIconSimpleLabelView (instead of blank _UILegibilityView)
@@ -631,8 +895,28 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
         }
 
         self.appDataSource = [[HMHomeAppDataSource alloc] init];
-        NSDictionary *state = [self buildInitialIconState];
-        SBIconModelMemoryStore *store = [[SBIconModelMemoryStore alloc] initWithCurrentState:state desiredState:state];
+        NSDictionary *initialState = [self buildInitialIconState];
+        id store = nil;
+        Class plistStoreCls = NSClassFromString(@"SBIconModelPropertyListFileStore");
+        if (plistStoreCls && [plistStoreCls instancesRespondToSelector:@selector(initWithIconStateURL:desiredIconStateURL:)]) {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            [fm createDirectoryAtPath:[kIconStatePath stringByDeletingLastPathComponent]
+          withIntermediateDirectories:YES attributes:nil error:nil];
+            if (![fm fileExistsAtPath:kIconStatePath]) {
+                [initialState writeToFile:kIconStatePath atomically:YES];
+            }
+            if (![fm fileExistsAtPath:kDesiredIconStatePath]) {
+                [initialState writeToFile:kDesiredIconStatePath atomically:YES];
+            }
+            NSURL *curURL = [NSURL fileURLWithPath:kIconStatePath];
+            NSURL *desURL = [NSURL fileURLWithPath:kDesiredIconStatePath];
+            store = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                [plistStoreCls alloc], @selector(initWithIconStateURL:desiredIconStateURL:), curURL, desURL);
+            fprintf(stderr, "VPM [Boot] Using persistent SBIconModelPropertyListFileStore=%p\n", store);
+        }
+        if (!store) {
+            store = [[SBIconModelMemoryStore alloc] initWithCurrentState:initialState desiredState:initialState];
+        }
         self.iconModel = [[SBHIconModel alloc] initWithStore:store applicationDataSource:self.appDataSource];
 
         unsigned long long screenType = SelectModernIPhoneScreenType();
@@ -690,13 +974,14 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
         }
 
         @try {
-            Class srcCls = NSClassFromString(@"SBHLibraryCategoryMapProviderDefaultSource");
             Class provCls = NSClassFromString(@"SBHLibraryCategoryMapProvider");
             Class libCls = NSClassFromString(@"SBHLibraryViewController");
-            fprintf(stderr, "VPM [Boot] Library classes src=%p prov=%p lib=%p\n", srcCls, provCls, libCls);
-            if (srcCls && provCls && libCls) {
-                id catSource = ((id (*)(id, SEL, id))objc_msgSend)([srcCls alloc], @selector(initWithIconModel:), self.iconModel);
-                id catProvider = catSource ? ((id (*)(id, SEL, id))objc_msgSend)([provCls alloc], @selector(initWithSource:), catSource) : nil;
+            if (provCls && libCls) {
+                HMAppLibraryCategoryMapSource *catSource = [[HMAppLibraryCategoryMapSource alloc] init];
+                catSource.appDataSource = self.appDataSource;
+                self.libraryMapSource = catSource;
+                id catProvider = ((id (*)(id, SEL, id))objc_msgSend)([provCls alloc], @selector(initWithSource:), catSource);
+                self.libraryMapProvider = catProvider;
                 UIViewController *lvc = catProvider ? ((id (*)(id, SEL, id))objc_msgSend)([libCls alloc], @selector(initWithCategoryMapProvider:), catProvider) : nil;
                 fprintf(stderr, "VPM [Boot] Library objs src=%p prov=%p lvc=%p\n", catSource, catProvider, lvc);
                 if (lvc) {
@@ -732,6 +1017,13 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
 
         self.iconManager.iconModel = self.iconModel;
         [self.iconModel layout];
+        [self populateDefaultTodayWidgets];
+        if (self.libraryMapProvider && [self.libraryMapProvider respondsToSelector:@selector(requestLibraryCategoryMapRefreshWithOptions:reason:)]) {
+            ((id (*)(id, SEL, unsigned long long, id))objc_msgSend)(
+                self.libraryMapProvider,
+                @selector(requestLibraryCategoryMapRefreshWithOptions:reason:),
+                1ULL, @"HarmoniosInitialPopulation");
+        }
         if ([self.iconManager respondsToSelector:@selector(_ensureRootFolderController)]) {
             [self.iconManager _ensureRootFolderController];
         }
@@ -768,7 +1060,7 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
                 HMLog(@"Native SpringBoardHome dragMgr=%@ sampleIconView=%@ interactions=%@",
                       dragMgr, sampleIV, sampleIV.interactions);
             });
-            [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer * _Nonnull t) {
+            [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull t) {
                 [self ensureAllPagesVisible];
             }];
         }
@@ -777,36 +1069,201 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
     }
 }
 
-// Keep off-screen Page 1+ SBIconListViews marked visible so lazily created icons (Code/Filza) load cleanly
-- (void)ensureAllPagesVisible {
-    UIView *rfv = [self rootFolderView];
-    if (rfv && [rfv respondsToSelector:@selector(iconListViews)]) {
-        for (UIView *lv in [rfv performSelector:@selector(iconListViews)]) {
-            if ([lv respondsToSelector:@selector(setContentVisibility:)]) {
-                ((void (*)(id, SEL, unsigned long long))objc_msgSend)(lv, @selector(setContentVisibility:), 0ULL);
+// Keep off-screen Page 1+ SBIconListViews and App Library pods rendered cleanly
+- (void)fixIconsInViewHierarchy:(UIView *)root isLibrary:(BOOL)isLib {
+    if (!root) return;
+    static Class sIconViewCls = Nil;
+    static Class sFolderImgCls = Nil;
+    if (!sIconViewCls) sIconViewCls = NSClassFromString(@"SBIconView");
+    if (!sFolderImgCls) sFolderImgCls = NSClassFromString(@"SBFolderIconImageView");
+    NSString *clsName = NSStringFromClass([root class]);
+    if (isLib && ([clsName isEqualToString:@"SBHLibraryCategoryPodBackgroundView"] ||
+                  [clsName isEqualToString:@"SBFolderBackgroundView"])) {
+        root.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
+        root.layer.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        root.layer.cornerRadius = 24.0;
+        root.layer.masksToBounds = YES;
+        root.layer.borderWidth = 0.75;
+        root.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        root.clipsToBounds = YES;
+    }
+    if ([clsName isEqualToString:@"SBHEditButton"] || [clsName isEqualToString:@"SBHEditingDoneButton"]) {
+        root.layer.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
+        root.layer.cornerRadius = root.bounds.size.height > 4.0 ? root.bounds.size.height * 0.5 : 15.0;
+        root.layer.masksToBounds = YES;
+        root.layer.borderWidth = 0.75;
+        root.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.26].CGColor;
+    }
+    if (sIconViewCls && [root isKindOfClass:sIconViewCls]) {
+        if ([root respondsToSelector:@selector(labelView)]) {
+            UIView *lblV = ((id (*)(id, SEL))objc_msgSend)(root, @selector(labelView));
+            if (lblV) lblV.tintColor = [UIColor whiteColor];
+        }
+        id icon = [root respondsToSelector:@selector(icon)] ? [root performSelector:@selector(icon)] : nil;
+        UIView *iv = [root respondsToSelector:@selector(iconImageView)] ? [root performSelector:@selector(iconImageView)] : nil;
+        if (iv && sFolderImgCls && [iv isKindOfClass:sFolderImgCls]) {
+            // Render crisp 2x2 mini-icons for App Library additional-items folder pod
+            if ([iv respondsToSelector:@selector(setPageGridHidden:)]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(iv, @selector(setPageGridHidden:), YES);
             }
-            for (UIView *sub in lv.subviews) {
-                if (![NSStringFromClass([sub class]) isEqualToString:@"SBIconView"]) continue;
-                if ([sub respondsToSelector:@selector(labelView)]) {
-                    UIView *lblV = ((id (*)(id, SEL))objc_msgSend)(sub, @selector(labelView));
-                    if (lblV) lblV.tintColor = [UIColor whiteColor];
+            for (UIView *sub in iv.subviews) {
+                sub.hidden = YES;
+            }
+            id folder = [icon respondsToSelector:@selector(folder)] ? [icon performSelector:@selector(folder)] : nil;
+            NSArray *folderIcons = nil;
+            if (folder && [folder respondsToSelector:@selector(icons)]) {
+                id rawIcons = [folder performSelector:@selector(icons)];
+                if ([rawIcons isKindOfClass:[NSSet class]]) folderIcons = [(NSSet *)rawIcons allObjects];
+                else if ([rawIcons isKindOfClass:[NSArray class]]) folderIcons = (NSArray *)rawIcons;
+            }
+            if ((!folderIcons || folderIcons.count == 0) && folder && [folder respondsToSelector:@selector(allIcons)]) {
+                id rawIcons = [folder performSelector:@selector(allIcons)];
+                if ([rawIcons isKindOfClass:[NSSet class]]) folderIcons = [(NSSet *)rawIcons allObjects];
+                else if ([rawIcons isKindOfClass:[NSArray class]]) folderIcons = (NSArray *)rawIcons;
+            }
+            CGSize sz = iv.bounds.size;
+            if (sz.width > 12.0 && sz.height > 12.0 && folderIcons.count > 0) {
+                CGFloat scale = [UIScreen mainScreen].scale;
+                UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+                fmt.scale = scale;
+                fmt.opaque = NO;
+                UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+                UIImage *gridImg = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                    CGContextRef cg = ctx.CGContext;
+                    CGContextTranslateCTM(cg, 0, sz.height);
+                    CGContextScaleCTM(cg, 1.0, -1.0);
+                    if (!isLib) {
+                        CGRect bgRect = CGRectMake(0.5, 0.5, sz.width - 1.0, sz.height - 1.0);
+                        UIBezierPath *bgPath = [UIBezierPath bezierPathWithRoundedRect:bgRect cornerRadius:sz.width * 0.235];
+                        [[UIColor colorWithWhite:1.0 alpha:0.22] setFill];
+                        [bgPath fill];
+                        [[UIColor colorWithWhite:1.0 alpha:0.28] setStroke];
+                        bgPath.lineWidth = 1.0;
+                        [bgPath stroke];
+                    }
+                    CGFloat pad = isLib ? 3.0 : 8.0;
+                    CGFloat gap = isLib ? 5.0 : 5.0;
+                    CGFloat cell = (sz.width - pad * 2.0 - gap) * 0.5;
+                    CGFloat r = cell * 0.24;
+                    NSUInteger maxCount = MIN(folderIcons.count, (NSUInteger)4);
+                    for (NSUInteger idx = 0; idx < maxCount; idx++) {
+                        id subIcon = folderIcons[idx];
+                        NSString *sbid = [subIcon respondsToSelector:@selector(applicationBundleID)]
+                            ? [subIcon performSelector:@selector(applicationBundleID)] : nil;
+                        HMHomeAppEntry *entry = sbid ? self.appDataSource.appsByBundleId[sbid] : nil;
+                        UIImage *src = [entry loadSourceImage];
+                        NSUInteger row = idx / 2;
+                        NSUInteger col = idx % 2;
+                        CGRect rect = CGRectMake(pad + col * (cell + gap), pad + row * (cell + gap), cell, cell);
+                        CGContextSaveGState(cg);
+                        UIBezierPath *clip = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:r];
+                        [clip addClip];
+                        if (src) {
+                            [src drawInRect:rect];
+                        } else {
+                            [[UIColor colorWithWhite:1.0 alpha:0.25] setFill];
+                            UIRectFill(rect);
+                        }
+                        CGContextRestoreGState(cg);
+                    }
+                }];
+                if (gridImg.CGImage) {
+                    iv.layer.contents = (__bridge id)gridImg.CGImage;
+                    iv.layer.contentsScale = gridImg.scale;
+                    iv.layer.contentsRect = CGRectMake(0, 0, 1, 1);
+                    iv.layer.contentsGravity = kCAGravityResizeAspectFill;
                 }
-                id icon = [sub respondsToSelector:@selector(icon)] ? [sub performSelector:@selector(icon)] : nil;
-                UIView *iv = [sub respondsToSelector:@selector(iconImageView)] ? [sub performSelector:@selector(iconImageView)] : nil;
-                if (!iv || iv.layer.contents != NULL || [NSStringFromClass([iv class]) isEqualToString:@"SBHClockApplicationIconImageView"]) continue;
+            }
+        } else if (iv && ![NSStringFromClass([iv class]) isEqualToString:@"SBHClockApplicationIconImageView"]) {
+            if (iv.layer.contents == NULL || isLib) {
                 NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
                 HMHomeAppEntry *entry = bid ? self.appDataSource.appsByBundleId[bid] : nil;
-                if (entry && iv.bounds.size.width > 10.0) {
+                if (entry && iv.bounds.size.width > 8.0 && iv.bounds.size.height > 8.0) {
                     SBIconImageInfo info = { .size = iv.bounds.size, .scale = [UIScreen mainScreen].scale, .continuousCornerRadius = iv.bounds.size.width * 0.225 };
                     UIImage *img = [entry icon:icon imageWithInfo:info];
                     if (img.CGImage) {
                         iv.layer.contents = (__bridge id)img.CGImage;
                         iv.layer.contentsScale = img.scale;
+                        iv.layer.contentsRect = CGRectMake(0, 0, 1, 1);
+                        iv.layer.contentsGravity = kCAGravityResizeAspectFill;
                     }
                 }
             }
         }
+        // Keep recursing for nested pod icon views (e.g. SBHLibraryCategoryPodIconView containing mini SBIconViews)
+        if (!isLib) return;
     }
+    for (UIView *sub in root.subviews) {
+        [self fixIconsInViewHierarchy:sub isLibrary:isLib];
+    }
+}
+
+- (void)ensureAllPagesVisible {
+    UIView *rfv = [self rootFolderView];
+    if (rfv) {
+        [self fixIconsInViewHierarchy:rfv isLibrary:NO];
+    }
+    if (rfv && [rfv respondsToSelector:@selector(iconListViews)]) {
+        for (UIView *lv in [rfv performSelector:@selector(iconListViews)]) {
+            if ([lv respondsToSelector:@selector(setContentVisibility:)]) {
+                ((void (*)(id, SEL, unsigned long long))objc_msgSend)(lv, @selector(setContentVisibility:), 0ULL);
+            }
+            [self fixIconsInViewHierarchy:lv isLibrary:NO];
+        }
+    }
+    if (self.libraryVC && self.libraryVC.isViewLoaded) {
+        [self fixIconsInViewHierarchy:self.libraryVC.view isLibrary:YES];
+    }
+}
+
+static NSString *ResolveGridSizeClassConstant(NSString *symbolName, NSString *fallback) {
+    void *sym = dlsym(RTLD_DEFAULT, symbolName.UTF8String);
+    if (sym) {
+        NSString *val = *(__unsafe_unretained NSString **)sym;
+        if ([val isKindOfClass:[NSString class]] && val.length > 0) return val;
+    }
+    return fallback;
+}
+
+- (void)populateDefaultTodayWidgets {
+    // Pure real Apple SBHTodayViewController bound to rootFolder (zero hand-drawn widget cards).
+    id rootFolder = self.iconModel.rootFolder;
+    if (!rootFolder) return;
+    if (self.todayVC && [self.todayVC respondsToSelector:@selector(setRootFolder:)]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(self.todayVC, @selector(setRootFolder:), rootFolder);
+    }
+    if (self.todayVC && [self.todayVC respondsToSelector:@selector(setContentVisibility:)]) {
+        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(self.todayVC, @selector(setContentVisibility:), 0ULL);
+    }
+    fprintf(stderr, "VPM [TodayView] Bound native SBHTodayViewController=%p to rootFolder=%p\n",
+            self.todayVC, rootFolder);
+    fflush(stderr);
+}
+
+- (BOOL)iconManager:(id)manager isWidgetValid:(id)widget { (void)manager; (void)widget; return YES; }
+- (void)iconManager:(id)manager widgetWantsLaunchForBundleIdentifier:(NSString *)bid withAction:(id)action {
+    (void)manager; (void)action;
+    WriteLaunchRequest(bid);
+}
+- (void)iconManagerWillPresentWidgetEditing:(id)manager {
+    (void)manager;
+    fprintf(stderr, "VPM [Widgets] iconManagerWillPresentWidgetEditing (real SBHAddWidgetSheetViewController)\n");
+    fflush(stderr);
+}
+- (UIViewController *)addWidgetSheetViewControllerForIconManager:(id)manager {
+    if ([manager respondsToSelector:@selector(addWidgetSheetConfigurationManagerCreatingIfNecessary:)] &&
+        [manager respondsToSelector:@selector(addWidgetSheetViewControllerForAddWidgetSheetConfigurationManager:)]) {
+        id cfgMgr = ((id (*)(id, SEL, BOOL))objc_msgSend)(
+            manager, @selector(addWidgetSheetConfigurationManagerCreatingIfNecessary:), YES);
+        if (cfgMgr) {
+            UIViewController *sheet = ((id (*)(id, SEL, id))objc_msgSend)(
+                manager, @selector(addWidgetSheetViewControllerForAddWidgetSheetConfigurationManager:), cfgMgr);
+            fprintf(stderr, "VPM [Widgets] Created real Apple SBHAddWidgetSheetViewController=%p (cfgMgr=%p)\n", sheet, cfgMgr);
+            fflush(stderr);
+            return sheet;
+        }
+    }
+    return nil;
 }
 
 - (void)handleCloseBoxTappedForIconView:(UIView *)iconView {
@@ -834,6 +1291,28 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
 }
 
 // SBHIconManagerDelegate (exact iOS 27 SpringBoardHome.framework protocol selectors)
+- (void)iconManager:(id)manager launchIconForIconView:(id)iconView withActions:(id)actions modifierFlags:(long long)flags {
+    (void)manager; (void)actions; (void)flags;
+    if (self.iconManager.isEditing) return;
+    id icon = [iconView respondsToSelector:@selector(icon)] ? [iconView performSelector:@selector(icon)] : nil;
+    Class folderIconCls = NSClassFromString(@"SBFolderIcon");
+    if (folderIconCls && [icon isKindOfClass:folderIconCls]) return;
+    NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
+    if (bid.length == 0 && [icon respondsToSelector:@selector(leafIdentifier)]) {
+        bid = [icon performSelector:@selector(leafIdentifier)];
+    }
+    if (bid.length > 0) {
+        fprintf(stderr, "VPM [Launch] Delegate launchIconForIconView bundleId=%s\n", bid.UTF8String);
+        fflush(stderr);
+        WriteLaunchRequest(bid);
+    }
+}
+- (void)iconManager:(id)manager launchIconForIconView:(id)iconView withActions:(id)actions {
+    [self iconManager:manager launchIconForIconView:iconView withActions:actions modifierFlags:0];
+}
+- (void)iconManager:(id)manager launchIconForIconView:(id)iconView {
+    [self iconManager:manager launchIconForIconView:iconView withActions:nil modifierFlags:0];
+}
 - (BOOL)isEditingAllowedForIconManager:(id)manager { return YES; }
 - (BOOL)iconManager:(id)manager isEditingAllowedForIconView:(id)iconView { return YES; }
 - (BOOL)iconManagerCanBeginIconDrags:(id)manager { return YES; }
@@ -841,7 +1320,7 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
 - (BOOL)iconManager:(id)manager dragsSupportSystemDragsForIconView:(id)iconView { return YES; }
 - (BOOL)iconManager:(id)manager canAcceptDropInSession:(id)session inIconListView:(id)listView { return YES; }
 - (BOOL)iconManager:(id)manager canAddDragItemsToSession:(id)session fromIconView:(id)iconView { return YES; }
-- (BOOL)iconManagerCanSaveIconState:(id)manager { return NO; }
+- (BOOL)iconManagerCanSaveIconState:(id)manager { (void)manager; return YES; }
 - (BOOL)iconManagerCanUseSeparateWindowForRotation:(id)manager { return NO; }
 - (BOOL)isRootFolderContentVisibleForIconManager:(id)manager { return YES; }
 - (UIInterfaceOrientation)interfaceOrientationForIconManager:(id)manager { return UIInterfaceOrientationPortrait; }

@@ -36,6 +36,7 @@ interface SpringBoardGuestMeta {
 
 interface SpringBoardLaunchReq {
   bundleId?: string;
+  url?: string;
   ts?: number;
 }
 
@@ -1111,6 +1112,10 @@ struct AppRunner {
     }
     const params = want.parameters;
     if (params) {
+      const openUrlParam = params['openUrl'];
+      if (typeof openUrlParam === 'string' && openUrlParam.length > 0 && uris.indexOf(openUrlParam) < 0) {
+        uris.push(openUrlParam);
+      }
       const streamA = params['ability.params.stream'];
       if (Array.isArray(streamA)) {
         for (let i = 0; i < streamA.length; i++) {
@@ -1403,6 +1408,38 @@ struct AppRunner {
     }
   }
 
+  private resolveBundleIdForUrl(rawUrl: string): string {
+    const idx = rawUrl.indexOf(':');
+    if (idx <= 0) return '';
+    const scheme = rawUrl.slice(0, idx).toLowerCase();
+    if (scheme === 'prefs' || scheme === 'app-prefs') return 'com.apple.Preferences';
+    if (scheme === 'weather') return 'com.apple.weather';
+    if (scheme === 'mobilenotes' || scheme === 'notes') return 'com.apple.mobilenotes';
+    if (scheme === 'calshow') return 'com.apple.mobilecal';
+    if (scheme === 'photos-redirect') return 'com.apple.mobileslideshow';
+    if (scheme === 'shortcuts') return 'com.apple.shortcuts';
+    if (scheme.startsWith('clock-')) return 'com.apple.mobiletimer';
+    if (scheme === 'calculator') return 'com.apple.calculator';
+    if (scheme === 'x-apple-reminderkit' || scheme === 'reminders') return 'com.apple.reminders';
+    if (scheme === 'shareddocuments' || scheme === 'files') return 'com.apple.DocumentsApp';
+    if (scheme === 'camera') return 'com.apple.camera';
+    if (scheme === 'stocks') return 'com.apple.stocks';
+    if (scheme === 'books' || scheme === 'ibooks') return 'com.apple.iBooks';
+    if (scheme === 'shoebox' || scheme === 'wallet') return 'com.apple.Passbook';
+    if (scheme === 'voicememos') return 'com.apple.VoiceMemos';
+    if (scheme === 'passwords') return 'com.apple.Passwords';
+    if (scheme === 'journal') return 'com.apple.journal';
+    if (scheme === 'tips') return 'com.apple.tips';
+    if (scheme === 'translate') return 'com.apple.Translate';
+    if (scheme === 'compass') return 'com.apple.compass';
+    if (scheme === 'measure') return 'com.apple.measure';
+    if (scheme === 'magnifier') return 'com.apple.Magnifier';
+    if (scheme === 'contacts') return 'com.apple.MobileAddressBook';
+    if (scheme === 'code') return 'thebaselab.VS-Code';
+    if (scheme === 'harmonioshome' || scheme === 'harmonios') return 'fun.oboard.harmonios.home';
+    return '';
+  }
+
   private pollSpringBoardHomeLaunch(): void {
     if (!this.guestDataRoot) return;
     const reqPath = `${this.guestDataRoot}/Library/SpringBoard/launch_request.json`;
@@ -1411,12 +1448,30 @@ struct AppRunner {
       const text = fs.readTextSync(reqPath);
       try { fs.unlinkSync(reqPath); } catch (_) {}
       const req = JSON.parse(text) as SpringBoardLaunchReq;
-      const bid = req.bundleId?.trim() ?? '';
+      const reqUrl = req.url?.trim() ?? '';
+      let bid = req.bundleId?.trim() ?? '';
       const ts = req.ts ?? 0;
-      if (bid.length === 0 || (ts > 0 && ts === this.lastSpringBoardLaunchTs)) return;
+      if ((bid.length === 0 && reqUrl.length === 0) || (ts > 0 && ts === this.lastSpringBoardLaunchTs)) return;
       this.lastSpringBoardLaunchTs = ts;
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      hilog.info(0x484d, 'AppRunner', 'Foreground SpringBoardHome launch request: %{public}s', bid);
+      if (bid.length === 0 && reqUrl.length > 0) {
+        const lowerUrl = reqUrl.toLowerCase();
+        if (lowerUrl.startsWith('http://') || lowerUrl.startsWith('https://')) {
+          hilog.info(0x484d, 'AppRunner', 'Opening external URL in HarmonyOS browser: %{public}s', reqUrl);
+          context.startAbility({
+            action: 'ohos.want.action.viewData',
+            entities: ['entity.system.browsable'],
+            uri: reqUrl
+          }).catch((err: Object) => hilog.error(0x484d, 'AppRunner', 'External URL launch failed: %{public}s', String(err)));
+          return;
+        }
+        bid = this.resolveBundleIdForUrl(reqUrl);
+      }
+      if (bid.length === 0) {
+        hilog.warn(0x484d, 'AppRunner', 'No target bundleId resolved for URL: %{public}s', reqUrl);
+        return;
+      }
+      hilog.info(0x484d, 'AppRunner', 'Cross-app launch request: %{public}s (url=%{public}s)', bid, reqUrl);
       if (bid === 'fun.oboard.harmonios.installer') {
         context.startAbility({ bundleName: 'fun.oboard.harmonios.installer', abilityName: 'InstallerAbility' })
           .catch((err: Object) => hilog.error(0x484d, 'AppRunner', 'Installer launch failed: %{public}s', String(err)));
@@ -1435,11 +1490,19 @@ struct AppRunner {
             const guest = JSON.parse(m.value) as SpringBoardGuestMeta;
             if (guest.bundleId && guest.bundleId.toLowerCase() === bid.toLowerCase() &&
               guest.moduleName && guest.abilityName) {
+              const params: Record<string, Object> = {
+                'bundleId': guest.bundleId,
+                'appName': guest.name || guest.bundleId
+              };
+              if (reqUrl.length > 0) {
+                params['openUrl'] = reqUrl;
+              }
               const want: Want = {
                 bundleName: 'fun.oboard.harmonios',
                 moduleName: guest.moduleName,
                 abilityName: guest.abilityName,
-                parameters: { 'bundleId': guest.bundleId, 'appName': guest.name || guest.bundleId }
+                uri: reqUrl.length > 0 ? reqUrl : undefined,
+                parameters: params
               };
               hilog.info(0x484d, 'AppRunner', 'Launching %{public}s via foreground GuestAbility (%{public}s/%{public}s)',
                 guest.bundleId, guest.moduleName, guest.abilityName);
@@ -1941,9 +2004,8 @@ struct AppRunner {
         }, 400);
         this.textFocusTimer = setInterval(() => { this.updateTextFocus(); }, 200);
         this.webViewTimer = setInterval(() => { this.pollWebViews(); }, 33);
-        if (this.bundleId === 'fun.oboard.harmonios.home') {
-          this.springBoardLaunchTimer = setInterval(() => { this.pollSpringBoardHomeLaunch(); }, 100);
-        }
+        const launchPollMs = this.bundleId === 'fun.oboard.harmonios.home' ? 100 : 200;
+        this.springBoardLaunchTimer = setInterval(() => { this.pollSpringBoardHomeLaunch(); }, launchPollMs);
         this.deliverIncomingWant(this.currentWant);
         return;
       }

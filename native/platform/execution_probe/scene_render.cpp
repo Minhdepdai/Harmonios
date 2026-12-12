@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "kits/drag/drag_kit.h"
 #include "text_editing.h"
 #include "harmony_surface.h"
 #include "bgra_frame.h"
@@ -389,6 +390,34 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             syncPersistentTouch();
             activeProbe = prevProbe;
             continue;
+        }
+
+        kits::NoteDragTouchLocation(touchX, touchY);
+        if (kits::IsDragSessionActive()) {
+            if (kits::ConsumePendingDragTouchCancel() && slotIndex >= 0 &&
+                session.activeTouches[slotIndex].active && session.activeTouches[slotIndex].touch) {
+                void *cancelTouch = session.activeTouches[slotIndex].touch;
+                if (void *sp = lookup(cancelTouch, "setPhase:")) {
+                    reinterpret_cast<SetPhaseFn>(sp)(cancelTouch, selector("setPhase:"), 4LL);
+                }
+                if (void *ev = acquireTouchesEvent()) {
+                    callObject(ev, "_clearTouches");
+                    callObjects(ev, "_addTouch:", cancelTouch);
+                    callObjects(application, "sendEvent:", ev);
+                }
+                session.activeTouches[slotIndex] = {};
+                syncPersistentTouch();
+                slotIndex = -1;
+            }
+            if (kits::DeliverDragTouch(*this, window, application, type, touchX, touchY)) {
+                if (slotIndex >= 0 && (phase == 3 || phase == 4)) {
+                    session.activeTouches[slotIndex] = {};
+                    syncPersistentTouch();
+                }
+                activeProbe = prevProbe;
+                ++eventsDeliveredThisTurn;
+                continue;
+            }
         }
 
         void *touch = nullptr;

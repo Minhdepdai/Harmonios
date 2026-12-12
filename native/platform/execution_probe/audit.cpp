@@ -120,7 +120,7 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
         const auto *text = reinterpret_cast<const char *>(bytes);
         const bool isVpmTrace = (fd == 2) && (
             memmem(bytes, size, "VPM ", 4) != nullptr ||
-            memmem(bytes, size, "druid", 5) != nullptr ||
+            (memmem(bytes, size, "druid", 5) != nullptr && memmem(bytes, size, "CFPreferences", 13) == nullptr) ||
             memmem(bytes, size, "containermanagerd", 17) != nullptr);
         const bool isNoise = !isVpmTrace && (fd == 2) && (
             (size >= 15 && !std::memcmp(text, "[open-attempt] ", 15)) ||

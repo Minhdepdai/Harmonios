@@ -6,6 +6,7 @@
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/cloudkit/cloudkit_kit.h"
 #include "kits/document_picker/document_picker_kit.h"
+#include "kits/drag/drag_kit.h"
 #include "kits/foundation/foundation_kit.h"
 #include "kits/haptics/haptics_kit.h"
 #include "kits/iconservices/iconservices_kit.h"
@@ -50,6 +51,7 @@ void CleanupSessionKitBridges()
     kits::ResetOpenGLESKit();
     kits::ResetLoggingKit();
     kits::ResetDocumentPickerKit();
+    kits::ResetDragKit();
     kits::ResetShareKit();
     kits::ResetDnsKit();
     kits::ResetUrlSessionKit();
@@ -79,6 +81,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallOpenGLESKit(calls) ? 1 : 0;
     installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
     installedNow += kits::InstallDocumentPickerKit(calls) ? 1 : 0;
+    installedNow += kits::InstallDragKit(calls) ? 1 : 0;
     installedNow += kits::InstallShareKit(calls) ? 1 : 0;
     installedNow += kits::InstallDnsKit(calls) ? 1 : 0;
     installedNow += kits::InstallUrlSessionKit(calls) ? 1 : 0;

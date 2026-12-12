@@ -996,10 +996,19 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
         const auto getHostR = reinterpret_cast<GetDouble>(calls.lookup(sdfHost, "cornerRadius"));
         double hostRadius = getHostR ? getHostR(sdfHost, calls.selector("cornerRadius")) : 0.0;
         if (hostRadius <= 0.5) {
-            if (void *sup = calls.callObject(sdfHost, "superlayer")) {
-                if (const auto getSupR = reinterpret_cast<GetDouble>(calls.lookup(sup, "cornerRadius")))
-                    hostRadius = getSupR(sup, calls.selector("cornerRadius"));
+            void *anc = calls.callObject(sdfHost, "superlayer");
+            for (int depth = 0; anc && depth < 3 && hostRadius <= 0.5; ++depth) {
+                if (const auto getSupR = reinterpret_cast<GetDouble>(calls.lookup(anc, "cornerRadius")))
+                    hostRadius = getSupR(anc, calls.selector("cornerRadius"));
+                anc = calls.callObject(anc, "superlayer");
             }
+        }
+        if (hostRadius <= 0.5 &&
+            hostBounds.size.width >= 20.0 && hostBounds.size.width <= 140.0 &&
+            hostBounds.size.height >= 18.0 && hostBounds.size.height <= 48.0) {
+            // Compact capsule glass controls (e.g. SBHEditButton / SBHEditingDoneButton 64x26)
+            // whose cornerRadius is applied via CASDF capsule geometry rather than CALayer.cornerRadius.
+            hostRadius = hostBounds.size.height * 0.5;
         }
         const bool isFullWidthContainer = hostBounds.size.width > 355.0 && hostBounds.size.height > 60.0;
         if (hostRadius > 0.5 && !isFullWidthContainer &&

@@ -1555,6 +1555,12 @@ fn encode_trailer(
 ) {
     bytes[length..length + trailer].fill(0);
     put(bytes, length + 4, trailer as u32);
+    let dest_port = word(bytes, 12).unwrap_or(0);
+    if trailer >= 60 && dest_port != 0 {
+        if let Ok(ctx) = process.ports.get_context(dest_port) {
+            bytes[length + 52..length + 60].copy_from_slice(&ctx.to_le_bytes());
+        }
+    }
     if matches!(sender, ReplySender::Kernel) {
         // XNU's kernel security token is {0,1}; its audit token is all zero.
         if trailer >= 20 {
@@ -1903,6 +1909,7 @@ fn encode_trailer_explicit(
     uid: u32,
     pid: u32,
     tid: u32,
+    context: u64,
 ) {
     bytes[length..length + trailer].fill(0);
     put(bytes, length + 4, trailer as u32);
@@ -1916,6 +1923,9 @@ fn encode_trailer_explicit(
             {
                 put(bytes, length + 20 + field * 4, value);
             }
+        }
+        if trailer >= 60 {
+            bytes[length + 52..length + 60].copy_from_slice(&context.to_le_bytes());
         }
     }
 }
@@ -1976,6 +1986,7 @@ fn deliver_vpm_message_bytes(
     let body_len = msg.bytes.len();
     let mut out = vec![0u8; body_len + trailer];
     out[..body_len].copy_from_slice(&msg.bytes);
+    let port_context = process.ports.get_context(msg.dest_port).unwrap_or(0);
     encode_trailer_explicit(
         &mut out,
         body_len,
@@ -1983,6 +1994,7 @@ fn deliver_vpm_message_bytes(
         msg.sender_uid,
         msg.sender_pid,
         msg.sender_tid,
+        port_context,
     );
     if unsafe { write(process.host_context, dest_address, out.as_ptr(), out.len()) } != 0 {
         if let Some(deallocate) = process.vm_deallocate {
@@ -2281,6 +2293,7 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 }
             }
         }
+        reply.bytes[12..16].copy_from_slice(&reply.port.to_le_bytes());
         encode_trailer(process, &mut reply.bytes, length, trailer, reply.sender);
         if unsafe {
             write(
@@ -3637,6 +3650,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(receive_once(&process, &scalar_check), None);
+    }
+
+    #[test]
+    fn trailer_ctx_populates_mach_port_context_and_guard() {
+        let process = Process::new(1000, 1, 1);
+        let guarded = process.ports.construct(0x10).unwrap();
+        assert!(process.ports.set_guard(guarded, 0x0000_61a0_1234_5678));
+        assert_eq!(
+            process.ports.get_context(guarded),
+            Ok(0x0000_61a0_1234_5678)
+        );
+        let mut msg = [0u8; 24 + 68];
+        msg[12..16].copy_from_slice(&guarded.to_le_bytes());
+        encode_trailer(&process, &mut msg, 24, 60, ReplySender::LocalProcess);
+        assert_eq!(
+            u64::from_le_bytes(msg[24 + 52..24 + 60].try_into().unwrap()),
+            0x0000_61a0_1234_5678
+        );
+
+        let mut vpm = [0u8; 24 + 68];
+        encode_trailer_explicit(&mut vpm, 24, 68, 501, 1001, 1001, 0x0000_61b0_cafe_babe);
+        assert_eq!(
+            u64::from_le_bytes(vpm[24 + 52..24 + 60].try_into().unwrap()),
+            0x0000_61b0_cafe_babe
+        );
     }
 
     #[test]

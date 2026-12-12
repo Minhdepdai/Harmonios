@@ -1,8 +1,10 @@
 #include "share_kit.h"
 
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -401,6 +403,119 @@ void DeliverOpenUrlToGuest(GuestSceneCalls &calls, const std::string &urlStr)
         "DeliverOpenUrlToGuest url=%{public}s delivered=%{public}d", urlStr.c_str(), int(delivered));
 }
 
+bool WriteCrossAppLaunchRequest(const std::string &bundleId, const std::string &urlStr)
+{
+    auto &session = CurrentSession();
+    const std::string dataRoot = (session.g_activeGuest && !session.g_activeGuest->dataRoot.empty())
+        ? session.g_activeGuest->dataRoot : std::string();
+    if (dataRoot.empty() || (bundleId.empty() && urlStr.empty())) return false;
+    const std::string libDir = dataRoot + "/Library";
+    const std::string sbDir = libDir + "/SpringBoard";
+    EnsureDir(libDir);
+    EnsureDir(sbDir);
+    struct timespec ts {};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    const uint64_t tsMs = static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+    const std::string reqPath = sbDir + "/launch_request.json";
+    const std::string tmpPath = reqPath + ".tmp";
+    FILE *fp = std::fopen(tmpPath.c_str(), "wb");
+    if (!fp) return false;
+    std::string json = "{\"bundleId\":\"" + EscapeJson(bundleId) +
+        "\",\"url\":\"" + EscapeJson(urlStr) +
+        "\",\"ts\":" + std::to_string(tsMs) + "}";
+    std::fwrite(json.data(), 1, json.size(), fp);
+    std::fclose(fp);
+    std::rename(tmpPath.c_str(), reqPath.c_str());
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosShare",
+        "Wrote cross-app launch request bundleId=%{public}s url=%{public}s",
+        bundleId.c_str(), urlStr.c_str());
+    return true;
+}
+
+std::string ExtractUrlString(GuestSceneCalls &calls, void *nsUrl)
+{
+    if (!nsUrl) return {};
+    void *absStr = calls.lookup(nsUrl, "absoluteString") ? calls.callObject(nsUrl, "absoluteString") : nullptr;
+    if (!absStr) return {};
+    return GuestStringToUtf8(calls, absStr);
+}
+
+void InvokeBoolCompletionBlock(void *block, bool success)
+{
+    if (!block) return;
+    struct ObjCBlockLiteral {
+        void *isa;
+        int flags;
+        int reserved;
+        void *invoke;
+    };
+    auto *lit = reinterpret_cast<ObjCBlockLiteral *>(block);
+    if (!lit->invoke) return;
+    const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+    if (!fnAddr) return;
+    SyncCurrentGuestX18();
+    using BoolBlockFn = void (*)(void *, bool);
+    reinterpret_cast<BoolBlockFn>(fnAddr)(block, success);
+}
+
+void HookUIAppOpenUrlOptionsCompletion(void *, void *, void *nsUrl, void *, void *completion)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string urlStr = ExtractUrlString(calls, nsUrl);
+    const bool ok = !urlStr.empty() && WriteCrossAppLaunchRequest("", urlStr);
+    if (completion) InvokeBoolCompletionBlock(completion, ok);
+}
+
+bool HookUIAppOpenUrlLegacy(void *, void *, void *nsUrl)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string urlStr = ExtractUrlString(calls, nsUrl);
+    return !urlStr.empty() && WriteCrossAppLaunchRequest("", urlStr);
+}
+
+bool HookUIAppCanOpenUrl(void *, void *, void *nsUrl)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string urlStr = ExtractUrlString(calls, nsUrl);
+    const size_t colon = urlStr.find(':');
+    if (colon == std::string::npos || colon == 0) return false;
+    std::string scheme = urlStr.substr(0, colon);
+    for (char &c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static const char *kSupported[] = {
+        "http", "https", "prefs", "app-prefs", "weather", "mobilenotes", "notes",
+        "calshow", "photos-redirect", "shortcuts", "clock-alarm", "clock-timer",
+        "clock-worldclock", "clock-stopwatch", "calculator", "x-apple-reminderkit",
+        "reminders", "shareddocuments", "files", "camera", "stocks", "books",
+        "ibooks", "shoebox", "wallet", "voicememos", "passwords", "journal",
+        "tips", "translate", "compass", "measure", "magnifier", "contacts",
+        "code", "harmonios", "harmonioshome", "mailto", "tel", "sms", "maps"
+    };
+    for (const char *s : kSupported) {
+        if (scheme == s) return true;
+    }
+    return false;
+}
+
+bool HookLSOpenAppWithBundleId(void *, void *, void *nsBundleId)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string bid = nsBundleId ? GuestStringToUtf8(calls, nsBundleId) : std::string();
+    if (bid.empty()) return false;
+    return WriteCrossAppLaunchRequest(bid, "");
+}
+
+bool HookLSOpenUrlWithOptions(void *, void *, void *nsUrl, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string urlStr = ExtractUrlString(calls, nsUrl);
+    return !urlStr.empty() && WriteCrossAppLaunchRequest("", urlStr);
+}
+
 } // namespace
 
 void ResetShareKit()
@@ -435,6 +550,22 @@ bool InstallShareKit(GuestSceneCalls &calls)
         gs.origInitActivityVC = SwizzleInstanceMethod(
             calls, actCls, "initWithActivityItems:applicationActivities:",
             reinterpret_cast<void *>(&HookInitWithActivityItems));
+    }
+    if (void *appCls = calls.getClass("UIApplication")) {
+        SwizzleInstanceMethod(calls, appCls, "openURL:options:completionHandler:",
+            reinterpret_cast<void *>(&HookUIAppOpenUrlOptionsCompletion));
+        SwizzleInstanceMethod(calls, appCls, "openURL:",
+            reinterpret_cast<void *>(&HookUIAppOpenUrlLegacy));
+        SwizzleInstanceMethod(calls, appCls, "canOpenURL:",
+            reinterpret_cast<void *>(&HookUIAppCanOpenUrl));
+    }
+    if (void *lsCls = calls.getClass("LSApplicationWorkspace")) {
+        SwizzleInstanceMethod(calls, lsCls, "openApplicationWithBundleID:",
+            reinterpret_cast<void *>(&HookLSOpenAppWithBundleId));
+        SwizzleInstanceMethod(calls, lsCls, "openSensitiveURL:withOptions:",
+            reinterpret_cast<void *>(&HookLSOpenUrlWithOptions));
+        SwizzleInstanceMethod(calls, lsCls, "openURL:withOptions:",
+            reinterpret_cast<void *>(&HookLSOpenUrlWithOptions));
     }
     gs.installed = true;
     return true;

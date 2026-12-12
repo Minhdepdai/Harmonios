@@ -218,6 +218,10 @@ impl Space {
             return KernReturn::InvalidArgument.code();
         }
         self.guards[index].store(context, Ordering::Release);
+        // XNU stores both the port guard and trailer msgh_context in the single
+        // `ip_context` field (osfmk/ipc/mach_port.c). Keep `contexts` in sync so
+        // MACH_RCV_TRAILER_CTX delivers the guard/context pointer to libxpc.
+        self.contexts[index].store(context, Ordering::Release);
         slot.fetch_or(
             GUARDED | if strict { STRICT_GUARD } else { 0 },
             Ordering::AcqRel,
@@ -241,6 +245,7 @@ impl Space {
         }
         slot.fetch_and(!(GUARDED | STRICT_GUARD), Ordering::AcqRel);
         self.guards[index].store(0, Ordering::Release);
+        self.contexts[index].store(0, Ordering::Release);
         KernReturn::Success.code()
     }
 
@@ -266,6 +271,7 @@ impl Space {
             return KernReturn::InvalidArgument.code();
         }
         self.guards[index].store(new_guard, Ordering::Release);
+        self.contexts[index].store(new_guard, Ordering::Release);
         KernReturn::Success.code()
     }
 

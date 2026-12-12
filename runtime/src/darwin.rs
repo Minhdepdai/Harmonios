@@ -1011,6 +1011,9 @@ impl Process {
                 KernReturn::InvalidArgument.code()
             }
             Ok(name) => {
+                if !guard && frame.arguments[2] != 0 {
+                    let _ = self.ports.set_context(name, frame.arguments[2]);
+                }
                 if flags & MPO_QLIMIT != 0 {
                     let limit = u32::from_le_bytes(options[4..8].try_into().unwrap());
                     if let Err(error) = self.ports.set_queue_limit(name, limit) {
