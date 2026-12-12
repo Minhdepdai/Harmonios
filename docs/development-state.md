@@ -1,3 +1,12 @@
+### 2026-12-12 启动页实时阶段信息与耗时计时（`ms` → `s`）（MRT-AL10）
+
+1. **替换静态 `Preparing guest` 为实时阶段与耗时展示**（[AppRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/AppRunner.ets)、[AppRunner.ets](file:///Users/oboard/Development/Harmonios/templates/apphost/src/main/ets/pages/AppRunner.ets)）：
+   - 按真实启动阶段动态展示状态与关键指标：资源解压（`i / total 个文件`）、系统库准备、Mach-O/共享缓存映射、dyld 动态链接（含按需缺页页数 `dataFaultLoaded`）、应用入口初始化、UIWindow/场景创建、Metal 管线/纹理编译首帧渲染与 OpenGL ES 渲染。
+   - 新增 50ms 刷新启动计时器：`< 1000 ms` 显示 `${ms} ms`，`≥ 1000 ms` 自动转为 `${(ms / 1000).toFixed(2)} s`；首帧可见、崩溃或退出时自动停止。
+   - 默认加载页显示主状态、细节指标行与「已耗时」胶囊；有 iOS `LaunchScreen`（`splashSpec`）的应用也在底部叠加半透明实时状态与耗时胶囊。
+2. **编译与部署状态**：
+   - `hvigorw assembleHap -p module=harmonios@default` 与 `guest_settings_dde06ef3` 均零错误通过，已同步重建 `tools/installer/.cache/templates/guest-shell-unsigned.hap` 并打包热更新至 MRT-AL10（`vCode 1000107`；此前已安装的旧 guest HAP 需重装后生效新模板）。
+
 ### 2026-12-12 `ohos-installer` 支持多选安装包与串行排队安装（MRT-AL10）
 
 1. **多选安装包与串行队列状态机**（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）：

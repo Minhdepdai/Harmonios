@@ -88,11 +88,15 @@ struct AppRunner {
   @LocalStorageLink('guestActive') @Watch('guestActiveChanged') guestActive: boolean = true;
   @State appName: string = 'Harmonios';
   @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
-  @State rendererStatus: string = 'Connecting';
+  @State rendererStatus: string = '正在初始化图形表面';
+  @State rendererDetail: string = '';
+  @State launchElapsedText: string = '0 ms';
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
   @State splashSpec: SplashSpec | null = null;
   private splashImages: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
+  private launchStartMs: number = 0;
+  private launchElapsedTimer: number = -1;
 
   @LocalStorageLink('guestInterfaceStyle') @Watch('guestInterfaceStyleChanged') guestInterfaceStyle: number = 0;
   @LocalStorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
@@ -120,6 +124,72 @@ struct AppRunner {
   private lastOrientationMask: number = 0;
   private guestExitHandled: boolean = false;
 
+  private formatElapsedMs(ms: number): string {
+    const clamped = Math.max(0, Math.round(ms));
+    if (clamped >= 1000) {
+      return `${(clamped / 1000).toFixed(2)} s`;
+    }
+    return `${clamped} ms`;
+  }
+
+  private startLaunchTimer(): void {
+    this.stopLaunchTimer();
+    this.launchStartMs = Date.now();
+    this.launchElapsedText = '0 ms';
+    this.launchElapsedTimer = setInterval(() => {
+      if (this.frameVisible) {
+        this.stopLaunchTimer();
+        return;
+      }
+      this.launchElapsedText = this.formatElapsedMs(Date.now() - this.launchStartMs);
+    }, 50);
+  }
+
+  private stopLaunchTimer(): void {
+    if (this.launchElapsedTimer >= 0) {
+      clearInterval(this.launchElapsedTimer);
+      this.launchElapsedTimer = -1;
+    }
+  }
+
+  private updateBootStatusFromRaw(parsed: Record<string, Object>): void {
+    if (this.frameVisible) return;
+    const glesActive = parsed['glesActive'] === true;
+    const appExecuted = parsed['appExecuted'] === true;
+    const dyldEntryNs = typeof parsed['dyldEntryNs'] === 'number' ? parsed['dyldEntryNs'] as number : 0;
+    const dataFaultLoaded = typeof parsed['dataFaultLoaded'] === 'number' ? parsed['dataFaultLoaded'] as number : 0;
+    const liveMetalTextures = typeof parsed['liveMetalTextures'] === 'number' ? parsed['liveMetalTextures'] as number : 0;
+    const liveMetalPipelines = typeof parsed['liveMetalPipelines'] === 'number' ? parsed['liveMetalPipelines'] as number : 0;
+    const scenePaints = typeof parsed['scenePaints'] === 'number' ? parsed['scenePaints'] as number : 0;
+    const sceneReady = parsed['sceneFrameObserverReady'] === true;
+    const windowPtr = typeof parsed['window'] === 'string' ? parsed['window'] as string : '';
+    const hasWindow = windowPtr.length > 0 && windowPtr !== '0x0';
+
+    if (glesActive) {
+      this.rendererStatus = '正在初始化 OpenGL ES 渲染';
+      this.rendererDetail = dataFaultLoaded > 0 ? `已加载 ${dataFaultLoaded} 页缓存` : this.bundleId;
+    } else if (liveMetalPipelines > 0 || liveMetalTextures > 0 || scenePaints > 0) {
+      this.rendererStatus = '正在编译着色器并渲染首帧';
+      const parts: string[] = [];
+      if (liveMetalPipelines > 0) parts.push(`Metal 管线 ${liveMetalPipelines}`);
+      if (liveMetalTextures > 0) parts.push(`纹理 ${liveMetalTextures}`);
+      if (dataFaultLoaded > 0) parts.push(`缓存 ${dataFaultLoaded} 页`);
+      this.rendererDetail = parts.join(' · ');
+    } else if (hasWindow || sceneReady) {
+      this.rendererStatus = '正在创建窗口与 UI 场景';
+      this.rendererDetail = dataFaultLoaded > 0 ? `已按需加载 ${dataFaultLoaded} 页缓存` : this.bundleId;
+    } else if (appExecuted) {
+      this.rendererStatus = '正在执行应用入口与初始化';
+      this.rendererDetail = dataFaultLoaded > 0 ? `已按需加载 ${dataFaultLoaded} 页缓存` : this.bundleId;
+    } else if (dyldEntryNs > 0) {
+      this.rendererStatus = '正在通过 dyld 动态链接系统库';
+      this.rendererDetail = dataFaultLoaded > 0 ? `已按需加载 ${dataFaultLoaded} 页缓存` : this.bundleId;
+    } else {
+      this.rendererStatus = '正在映射 Mach-O 与共享缓存';
+      this.rendererDetail = this.bundleId;
+    }
+  }
+
   private syncGuestStatusBarFromRaw(rawState: string): void {
     try {
       const parsed = JSON.parse(rawState) as Record<string, Object>;
@@ -130,11 +200,13 @@ struct AppRunner {
         hostContext?.terminateSelf().catch(() => {});
         return;
       }
+      this.updateBootStatusFromRaw(parsed);
       const glesActive = parsed['glesActive'] === true;
       if (glesActive !== this.glesOverlayActive) {
         this.glesOverlayActive = glesActive;
         if (glesActive && !this.frameVisible) {
           this.frameVisible = true;
+          this.stopLaunchTimer();
         }
         hilog.info(0x484d, 'AppRunner', 'glesOverlayActive=%{public}d handle=%{public}d',
           glesActive ? 1 : 0, this.managedHandle);
@@ -224,6 +296,7 @@ struct AppRunner {
   }
 
   aboutToDisappear(): void {
+    this.stopLaunchTimer();
     if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
     this.managedStateTimer = -1;
     this.releaseSplashImages();
@@ -436,7 +509,8 @@ struct AppRunner {
             (frame.source === 'apple-transaction' || frame.source === 'guest-layer-snapshot')) ?? false;
           if (validFrame) {
             this.frameVisible = true;
-            this.rendererStatus = 'First valid guest frame';
+            this.stopLaunchTimer();
+            this.rendererStatus = '首帧已就绪';
             hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible for %{public}s', this.bundleId);
             hilog.info(0x484d, 'RecoveryFrames', 'guest=%{public}s frames=%{public}s', this.bundleId, JSON.stringify(diagnostics));
           }
@@ -449,7 +523,9 @@ struct AppRunner {
 
   private async runApp(): Promise<void> {
     this.frameVisible = false;
-    this.rendererStatus = 'Starting guest';
+    this.startLaunchTimer();
+    this.rendererStatus = '正在读取应用配置';
+    this.rendererDetail = this.bundleId;
     this.watchFrames();
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -497,7 +573,13 @@ struct AppRunner {
       if (!fs.accessSync(appDirectory)) {
         fs.mkdirSync(appDirectory, true);
       }
-      for (const relative of manifest.bundleFiles) {
+      const totalBundleFiles = manifest.bundleFiles.length;
+      for (let idx = 0; idx < totalBundleFiles; idx++) {
+        const relative = manifest.bundleFiles[idx];
+        if (idx === 0 || (idx + 1) % 32 === 0 || idx + 1 === totalBundleFiles) {
+          this.rendererStatus = '正在解压应用资源';
+          this.rendererDetail = `${idx + 1} / ${totalBundleFiles} 个文件`;
+        }
         if (relative.startsWith('/') || relative.split('/').includes('..')) {
           throw new Error('Target bundle manifest contains an invalid path');
         }
@@ -572,7 +654,12 @@ struct AppRunner {
         if (!stagingCurrent) {
         hilog.info(0x484d, 'AppRunner', 'Staging %{public}d shared sysroot files', sysrootFiles.length);
         let stagedBytes = 0;
-        for (const relative of sysrootFiles) {
+        for (let sIdx = 0; sIdx < sysrootFiles.length; sIdx++) {
+          const relative = sysrootFiles[sIdx];
+          if (sIdx === 0 || (sIdx + 1) % 8 === 0 || sIdx + 1 === sysrootFiles.length) {
+            this.rendererStatus = '正在准备系统运行库';
+            this.rendererDetail = `${sIdx + 1} / ${sysrootFiles.length} 个文件`;
+          }
           if (relative.startsWith('/') || relative.split('/').includes('..')) {
             throw new Error('Runtime library manifest contains an invalid path');
           }
@@ -608,6 +695,8 @@ struct AppRunner {
       hilog.info(0x484d, 'AppRunner', 'sysroot=%{public}s default.metallib exists=%{public}d', sysrootDirectory, fs.accessSync(metalLibraryPath) ? 1 : 0);
       hilog.info(0x484d, 'AppRunner', 'Starting iOS Userspace execution for %{public}s (%{public}s)', manifest.name, manifest.bundleId);
       if (this.managedTarget) {
+        this.rendererStatus = '正在启动 iOS 运行环境';
+        this.rendererDetail = this.bundleId;
         const preLandscape = await this.preOrientFromInfoPlist(appDirectory);
         hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed');
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
@@ -690,7 +779,11 @@ struct AppRunner {
       const result = this.managedHandle > 0 ?
         runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, width, height, this.getUIContext().vp2px(1)) :
         runtime.attachRenderSurface(surfaceId, width, height, this.getUIContext().vp2px(1));
-      this.rendererStatus = result.success ? 'Preparing guest' : `Failed: ${result.status}`;
+      if (!result.success) {
+        this.rendererStatus = `图形表面初始化失败: ${result.status}`;
+      } else if (!this.launchStarted) {
+        this.rendererStatus = '正在加载应用配置';
+      }
       hilog.info(0x484d, 'AppRunner', 'attachRenderSurface: %{public}s (%{public}d x %{public}d)', result.status, width, height);
       if (result.success) {
         this.surfaceId = surfaceId;
@@ -839,13 +932,39 @@ struct AppRunner {
                 .textAlign(TextAlign.Center)
             }
           }, (_el: SplashElementSpec, idx: number) => `splash_${idx}`)
+          Row({ space: 8 }) {
+            LoadingProgress()
+              .width(14)
+              .height(14)
+              .color('#FFFFFF')
+            Text(this.rendererStatus)
+              .fontSize(12)
+              .fontColor('#F2F2F7')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: '65%' })
+            Text('·')
+              .fontSize(12)
+              .fontColor('#AEAEB2')
+            Text(this.launchElapsedText)
+              .fontSize(12)
+              .fontFamily('monospace')
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+          .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+          .borderRadius(18)
+          .backgroundColor('#991C1C1E')
+          .position({ x: '50%', y: '100%' })
+          .markAnchor({ x: '50%', y: '100%' })
+          .offset({ x: 0, y: -(Math.max(this.safeBottom, 24) + 18) })
         }
         .width('100%')
         .height('100%')
         .backgroundColor(this.isSplashDark() ? this.splashSpec.backgroundColorDark : this.splashSpec.backgroundColor)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       } else if (!this.frameVisible) {
-        Column({ space: 14 }) {
+        Column({ space: 10 }) {
           LoadingProgress()
             .width(38)
             .height(38)
@@ -855,8 +974,28 @@ struct AppRunner {
             .fontWeight(FontWeight.Medium)
             .fontColor($r('sys.color.ohos_id_color_text_primary'))
           Text(this.rendererStatus)
-            .fontSize(13)
+            .fontSize(13.5)
             .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            .textAlign(TextAlign.Center)
+            .padding({ left: 24, right: 24 })
+          if (this.rendererDetail.length > 0) {
+            Text(this.rendererDetail)
+              .fontSize(11.5)
+              .fontFamily('monospace')
+              .fontColor($r('sys.color.ohos_id_color_text_tertiary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .padding({ left: 24, right: 24 })
+          }
+          Text(`已耗时 ${this.launchElapsedText}`)
+            .fontSize(12)
+            .fontFamily('monospace')
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+            .borderRadius(12)
+            .backgroundColor($r('sys.color.ohos_id_color_card_bg'))
+            .margin({ top: 4 })
         }
         .width('100%')
         .height('100%')
