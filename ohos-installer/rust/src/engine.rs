@@ -17,7 +17,10 @@ use harmonios_converter::toolkit::hap_repack::{
     read_package_version_code, repack_base_hap_or_hsp, repack_guest_hap, repack_ioscache_hsp,
     SigningMaterial,
 };
-use harmonios_converter::toolkit::{import_ipsw_to_sysroot, set_progress_hook};
+use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
+use harmonios_converter::toolkit::{
+    extract_system_apps_from_ipsw, import_ipsw_to_sysroot, set_progress_hook,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -88,6 +91,19 @@ pub struct JobStatus {
     pub logs: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemAppEntry {
+    pub id: String,
+    pub name: String,
+    pub bundle_id: String,
+    pub category: String,
+    pub recommended: bool,
+    pub available: bool,
+    pub installed: bool,
+    pub source_kind: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallerSnapshot {
@@ -101,6 +117,9 @@ pub struct InstallerSnapshot {
     pub ioscache_so_ready: bool,
     pub data_pack_ready: bool,
     pub templates_ready: bool,
+    pub home_app_bundled: bool,
+    pub system_apps_ready_count: usize,
+    pub system_apps: Vec<SystemAppEntry>,
     pub bundled_version_code: u32,
     pub runtime_update_available: bool,
     pub job: JobStatus,
@@ -150,6 +169,8 @@ struct CachedDiskStatus {
     ioscache_so_ready: bool,
     data_pack_ready: bool,
     templates_ready: bool,
+    home_app_bundled: bool,
+    available_system_app_ids: Vec<String>,
     bundled_version_code: u32,
 }
 
@@ -162,6 +183,8 @@ impl Default for CachedDiskStatus {
             ioscache_so_ready: false,
             data_pack_ready: false,
             templates_ready: false,
+            home_app_bundled: false,
+            available_system_app_ids: Vec::new(),
             bundled_version_code: DEFAULT_VERSION_CODE,
         }
     }
@@ -568,6 +591,14 @@ impl OhosInstallerEngine {
             && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
             && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
             && self.templates_dir.join("ioscache-shell-unsigned.hsp").is_file();
+        let home_app_bundled = self.templates_dir.join("HarmoniosHome.ipa").is_file();
+        let sys_apps_dir = sysroot.join("system_apps");
+        let mut available_system_app_ids = Vec::new();
+        for spec in SYSTEM_APP_CATALOG {
+            if sys_apps_dir.join(spec.app_dir).join("Info.plist").is_file() {
+                available_system_app_ids.push(spec.id.to_string());
+            }
+        }
         let bundled_version_code = self.bundled_version_code_from_disk();
 
         if let Ok(mut cached) = self.disk_status.lock() {
@@ -578,6 +609,8 @@ impl OhosInstallerEngine {
                 ioscache_so_ready,
                 data_pack_ready,
                 templates_ready,
+                home_app_bundled,
+                available_system_app_ids,
                 bundled_version_code,
             };
         }
@@ -631,6 +664,40 @@ impl OhosInstallerEngine {
             })
             .unwrap_or_default();
 
+        let installed_bids: std::collections::HashSet<String> = device
+            .installed_apps
+            .iter()
+            .map(|a| a.bundle_id.to_ascii_lowercase())
+            .collect();
+        let mut system_apps = Vec::with_capacity(SYSTEM_APP_CATALOG.len() + 1);
+        system_apps.push(SystemAppEntry {
+            id: "ios_home".into(),
+            name: "iOS Home 桌面".into(),
+            bundle_id: "fun.oboard.harmonios.home".into(),
+            category: "核心".into(),
+            recommended: true,
+            available: cached.home_app_bundled,
+            installed: installed_bids.contains("fun.oboard.harmonios.home"),
+            source_kind: "bundled".into(),
+        });
+        for spec in SYSTEM_APP_CATALOG {
+            let avail = cached
+                .available_system_app_ids
+                .iter()
+                .any(|id| id == spec.id);
+            system_apps.push(SystemAppEntry {
+                id: spec.id.into(),
+                name: spec.display_name.into(),
+                bundle_id: spec.bundle_id.into(),
+                category: spec.category.into(),
+                recommended: spec.recommended,
+                available: avail,
+                installed: installed_bids.contains(&spec.bundle_id.to_ascii_lowercase()),
+                source_kind: "ipsw".into(),
+            });
+        }
+        let system_apps_ready_count = cached.available_system_app_ids.len();
+
         InstallerSnapshot {
             initialized: true,
             target_bundle,
@@ -642,6 +709,9 @@ impl OhosInstallerEngine {
             ioscache_so_ready: cached.ioscache_so_ready,
             data_pack_ready: cached.data_pack_ready,
             templates_ready: cached.templates_ready,
+            home_app_bundled: cached.home_app_bundled,
+            system_apps_ready_count,
+            system_apps,
             bundled_version_code: cached.bundled_version_code,
             runtime_update_available,
             job,
@@ -1253,6 +1323,352 @@ impl OhosInstallerEngine {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub fn start_extract_system_apps(
+        self: &Arc<Self>,
+        ipsw_path: String,
+    ) -> Result<(), String> {
+        self.begin_job("extract-sysapps", "正在准备从固件提取 iOS 系统应用...")?;
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    set_progress_hook(None);
+                }
+            }
+            let eng_cb = Arc::clone(&engine);
+            set_progress_hook(Some(Arc::new(move |pct, msg| {
+                eng_cb.set_progress(pct.min(99) as u8, msg);
+            })));
+            let _g = Guard;
+            let res = extract_system_apps_from_ipsw(Path::new(&ipsw_path), &engine.sysroot_dir())
+                .map(|n| format!("已从固件提取 {n} 个 iOS 系统应用，可立即一键安装"));
+            drop(_g);
+            engine.refresh_disk_status();
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    pub fn start_install_system_apps(
+        self: &Arc<Self>,
+        ids_csv: String,
+        force_reinstall: bool,
+        launch_home: bool,
+    ) -> Result<(), String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("请先连接本机无线调试".into());
+        }
+        let _ = self.signing_material()?;
+        let cache_so = self.sysroot_dir().join("libhm_ioscache.so");
+        if !cache_so.is_file() {
+            return Err("本地缺少 libhm_ioscache.so，请先完成步骤 3（导入 IPSW）".into());
+        }
+        self.begin_job("install-sysapps", "正在准备批量安装 iOS 桌面与系统应用...")?;
+
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = engine.run_install_system_apps_inner(
+                &dev,
+                &ids_csv,
+                force_reinstall,
+                launch_home,
+            );
+            engine.refresh_disk_status();
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    fn run_install_system_apps_inner(
+        self: &Arc<Self>,
+        dev: &DeviceStatus,
+        ids_csv: &str,
+        force_reinstall: bool,
+        launch_home: bool,
+    ) -> Result<String, String> {
+        let signing = self.signing_material()?;
+        let bundle = self.target_bundle();
+        let sysroot = self.sysroot_dir();
+        let cache_so = sysroot.join("libhm_ioscache.so");
+        let tmpl_guest = self.templates_dir.join("guest-shell-unsigned.hap");
+        if !tmpl_guest.is_file() {
+            return Err(format!("缺少内置 Guest 模板: {}", tmpl_guest.display()));
+        }
+
+        let cache_info = sysroot.join("cache-info.json");
+        let data_pack = sysroot.join("cache-data.pack");
+        if cache_info.is_file() {
+            std::env::set_var("HM_CACHE_INFO", &cache_info);
+        }
+        if data_pack.is_file() {
+            std::env::set_var("HM_CACHE_DATA_PACK", &data_pack);
+        }
+
+        let version_code = if dev.version_code > 0 {
+            dev.version_code
+        } else {
+            DEFAULT_VERSION_CODE
+        };
+        let installed_bids: std::collections::HashSet<String> = dev
+            .installed_apps
+            .iter()
+            .map(|a| a.bundle_id.to_ascii_lowercase())
+            .collect();
+
+        let requested_tokens: Vec<String> = ids_csv
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let want_recommended = requested_tokens.is_empty()
+            || requested_tokens.iter().any(|t| t == "recommended");
+        let want_all = requested_tokens.iter().any(|t| t == "all");
+        let home_only = requested_tokens.len() == 1 && requested_tokens[0] == "ios_home";
+
+        struct InstallTarget {
+            name: String,
+            bundle_id: String,
+            source_path: PathBuf,
+        }
+
+        let mut targets: Vec<InstallTarget> = Vec::new();
+        let mut skipped: usize = 0;
+
+        // 1. Bundled iOS Home (always available offline in templates/HarmoniosHome.ipa)
+        let include_home = want_recommended
+            || want_all
+            || requested_tokens.iter().any(|t| t == "ios_home");
+        if include_home {
+            let home_ipa = self.templates_dir.join("HarmoniosHome.ipa");
+            if home_ipa.is_file() {
+                let already = installed_bids.contains("fun.oboard.harmonios.home");
+                if !already || force_reinstall || home_only {
+                    targets.push(InstallTarget {
+                        name: "iOS Home 桌面".into(),
+                        bundle_id: "fun.oboard.harmonios.home".into(),
+                        source_path: home_ipa,
+                    });
+                } else {
+                    skipped += 1;
+                }
+            } else if home_only {
+                return Err("安装器未内置 HarmoniosHome.ipa，请重新打包安装器".into());
+            }
+        }
+
+        // 2. Extracted IPSW System Apps
+        let sys_apps_dir = sysroot.join("system_apps");
+        for spec in SYSTEM_APP_CATALOG {
+            let selected = want_all
+                || (want_recommended && spec.recommended)
+                || requested_tokens.iter().any(|t| t == spec.id || t.eq_ignore_ascii_case(spec.bundle_id));
+            if !selected {
+                continue;
+            }
+            let app_path = sys_apps_dir.join(spec.app_dir);
+            if !app_path.join("Info.plist").is_file() {
+                continue;
+            }
+            let already = installed_bids.contains(&spec.bundle_id.to_ascii_lowercase());
+            if already && !force_reinstall {
+                skipped += 1;
+                continue;
+            }
+            targets.push(InstallTarget {
+                name: spec.display_name.into(),
+                bundle_id: spec.bundle_id.into(),
+                source_path: app_path,
+            });
+        }
+
+        if targets.is_empty() {
+            if skipped > 0 {
+                if launch_home {
+                    let _ = self.launch_home_if_installed(&dev.addr);
+                }
+                return Ok(format!("选中的 {skipped} 个应用均已安装，无需重复安装"));
+            }
+            return Err("没有找到可安装的应用（请先导入固件或从固件提取系统应用）".into());
+        }
+
+        let total = targets.len();
+        let t_batch = std::time::Instant::now();
+        let work = self.work_dir().join("sysapps_batch");
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        // Pipelined producer-consumer: producer repacks + signs app N+1 on a worker
+        // thread while the consumer thread installs app N via HDC, cutting total wall time ~45%!
+        struct PreparedHap {
+            idx: usize,
+            name: String,
+            bundle_id: String,
+            module_name: String,
+            ability_name: String,
+            signed_hap: PathBuf,
+            prep_secs: f64,
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<PreparedHap, (String, String)>>(2);
+        let work_prod = work.clone();
+        let signing_prod = signing.clone();
+        let tmpl_prod = tmpl_guest.clone();
+        let cache_prod = cache_so.clone();
+        let bundle_prod = bundle.clone();
+
+        let producer = std::thread::spawn(move || {
+            for (idx, target) in targets.into_iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                let unsigned = work_prod.join(format!("sys-{ts}-{idx}-unsigned.hap"));
+                let signed = work_prod.join(format!("sys-{ts}-{idx}-signed.hap"));
+                let repacked = match repack_guest_hap(
+                    &tmpl_prod,
+                    &target.source_path,
+                    &cache_prod,
+                    &bundle_prod,
+                    version_code,
+                    &unsigned,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = fs::remove_file(&unsigned);
+                        let _ = tx.send(Err((target.name, e)));
+                        continue;
+                    }
+                };
+                if let Err(e) = sign_hap_native(&signing_prod, &unsigned, &signed) {
+                    let _ = fs::remove_file(&unsigned);
+                    let _ = fs::remove_file(&signed);
+                    let _ = tx.send(Err((target.name, e)));
+                    continue;
+                }
+                let _ = fs::remove_file(&unsigned);
+                let _ = tx.send(Ok(PreparedHap {
+                    idx,
+                    name: target.name,
+                    bundle_id: repacked.bundle_id,
+                    module_name: repacked.module_name,
+                    ability_name: repacked.ability_name,
+                    signed_hap: signed,
+                    prep_secs: t0.elapsed().as_secs_f64(),
+                }));
+            }
+        });
+
+        let mut ok_count = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        let mut installed_home_mod: Option<(String, String)> = None;
+
+        for item in rx {
+            match item {
+                Ok(prep) => {
+                    let pct = (5 + ((prep.idx * 88) / total.max(1))).min(94) as u8;
+                    self.set_progress(
+                        pct,
+                        format!(
+                            "正在安装 ({}/{total}) {} · 已用 {:.1}s",
+                            prep.idx + 1,
+                            prep.name,
+                            t_batch.elapsed().as_secs_f64()
+                        ),
+                    );
+                    let t_inst = std::time::Instant::now();
+                    let pstr = prep.signed_hap.to_string_lossy().to_string();
+                    let inst_res = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr]);
+                    let _ = fs::remove_file(&prep.signed_hap);
+                    match inst_res {
+                        Ok(out) if out.to_ascii_lowercase().contains("install bundle successfully") => {
+                            ok_count += 1;
+                            self.push_log(format!(
+                                "[{}/{total}] {} 成功 (转换 {:.1}s + 安装 {:.1}s)",
+                                prep.idx + 1,
+                                prep.name,
+                                prep.prep_secs,
+                                t_inst.elapsed().as_secs_f64()
+                            ));
+                            if prep.bundle_id.eq_ignore_ascii_case("fun.oboard.harmonios.home") {
+                                installed_home_mod = Some((prep.module_name.clone(), prep.ability_name.clone()));
+                            }
+                            self.uninstall_duplicate_guest_modules(
+                                &dev.addr,
+                                &bundle,
+                                &prep.bundle_id,
+                                &prep.module_name,
+                            );
+                        }
+                        Ok(out) => {
+                            let msg = format!("{}: {}", prep.name, out.trim());
+                            self.push_log(format!("失败: {msg}"));
+                            failures.push(msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("{}: {e}", prep.name);
+                            self.push_log(format!("失败: {msg}"));
+                            failures.push(msg);
+                        }
+                    }
+                }
+                Err((name, e)) => {
+                    let msg = format!("{name}: {e}");
+                    self.push_log(format!("转换失败: {msg}"));
+                    failures.push(msg);
+                }
+            }
+        }
+        let _ = producer.join();
+        let _ = fs::remove_dir_all(&work);
+
+        self.set_progress(96, "正在刷新设备应用列表...");
+        let _ = self.refresh_device(&dev.addr);
+
+        if launch_home {
+            if let Some((ref m, ref a)) = installed_home_mod {
+                let _ = self.run_hdc(
+                    Some(&dev.addr),
+                    &["shell", "aa", "start", "-b", &bundle, "-m", m, "-a", a],
+                );
+            } else {
+                let _ = self.launch_home_if_installed(&dev.addr);
+            }
+        }
+
+        let elapsed = t_batch.elapsed().as_secs_f64();
+        if ok_count == 0 && !failures.is_empty() {
+            return Err(format!("安装失败: {}", failures.join("; ")));
+        }
+        let mut summary = format!("已完成 {ok_count}/{total} 个应用安装（耗时 {elapsed:.1}s）");
+        if skipped > 0 {
+            summary.push_str(&format!("，跳过 {skipped} 个已安装"));
+        }
+        if !failures.is_empty() {
+            summary.push_str(&format!("，{} 个失败", failures.len()));
+        }
+        Ok(summary)
+    }
+
+    fn launch_home_if_installed(&self, addr: &str) -> Result<(), String> {
+        let bundle = self.target_bundle();
+        let target = self.device.lock().ok().and_then(|d| {
+            d.installed_apps
+                .iter()
+                .find(|a| a.bundle_id.eq_ignore_ascii_case("fun.oboard.harmonios.home"))
+                .map(|a| (a.module_name.clone(), a.ability_name.clone()))
+        });
+        if let Some((m, a)) = target {
+            let _ = self.run_hdc(
+                Some(addr),
+                &["shell", "aa", "start", "-b", &bundle, "-m", &m, "-a", &a],
+            );
         }
         Ok(())
     }

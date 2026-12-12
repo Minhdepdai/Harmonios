@@ -47,6 +47,17 @@ export interface JobStatus {
   logs: string[];
 }
 
+export interface SystemAppEntry {
+  id: string;
+  name: string;
+  bundleId: string;
+  category: string;
+  recommended: boolean;
+  available: boolean;
+  installed: boolean;
+  sourceKind: string;
+}
+
 export interface InstallerSnapshot {
   initialized: boolean;
   targetBundle: string;
@@ -58,6 +69,9 @@ export interface InstallerSnapshot {
   ioscacheSoReady: boolean;
   dataPackReady: boolean;
   templatesReady: boolean;
+  homeAppBundled: boolean;
+  systemAppsReadyCount: number;
+  systemApps: SystemAppEntry[];
   bundledVersionCode: number;
   runtimeUpdateAvailable: boolean;
   job: JobStatus;
@@ -78,7 +92,8 @@ const TEMPLATE_FILES: string[] = [
   'harmonios-unsigned.hap',
   'hmruntime-unsigned.hsp',
   'guest-shell-unsigned.hap',
-  'ioscache-shell-unsigned.hsp'
+  'ioscache-shell-unsigned.hsp',
+  'HarmoniosHome.ipa'
 ];
 
 function parseEnvelope<T>(raw: string): T {
@@ -187,6 +202,14 @@ export function startUpdateRuntime(): void {
 
 export function startInstallIpa(ipaPath: string, launch: boolean): void {
   parseEnvelope<Object>(native.startInstallIpa(ipaPath, launch));
+}
+
+export function startExtractSystemApps(ipswPath: string): void {
+  parseEnvelope<Object>(native.startExtractSystemApps(ipswPath));
+}
+
+export function startInstallSystemApps(idsCsv: string, forceReinstall: boolean, launchHome: boolean): void {
+  parseEnvelope<Object>(native.startInstallSystemApps(idsCsv, forceReinstall, launchHome));
 }
 
 export async function launchApp(moduleName: string, abilityName: string): Promise<void> {

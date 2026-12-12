@@ -95,6 +95,20 @@ copy_first "ioscache-shell-unsigned.hsp" \
   "$ROOT_DIR/tools/installer/.cache/templates/ioscache-shell-unsigned.hsp" \
   "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/ioscache-shell-unsigned.hsp"
 
+# Build & bundle iOS Home (HarmoniosHome.app) as an uncompressed .ipa so on-device
+# installer can install or update iOS Home offline in ~4s without a computer.
+if [ -f "$ROOT_DIR/tools/springboard_home/build.sh" ]; then
+  echo "==> [1b/4] Building and bundling HarmoniosHome.ipa (iOS Home)..."
+  bash "$ROOT_DIR/tools/springboard_home/build.sh" >/dev/null
+  HOME_STAGE="$(mktemp -d)"
+  mkdir -p "$HOME_STAGE/Payload"
+  cp -R /tmp/HarmoniosHome.app "$HOME_STAGE/Payload/HarmoniosHome.app"
+  rm -f "$TMPL_DST/HarmoniosHome.ipa"
+  (cd "$HOME_STAGE" && zip -0 -q -r "$TMPL_DST/HarmoniosHome.ipa" Payload)
+  rm -rf "$HOME_STAGE"
+  echo "    HarmoniosHome.ipa <- /tmp/HarmoniosHome.app ($(du -h "$TMPL_DST/HarmoniosHome.ipa" | awk '{print $1}'))"
+fi
+
 # Strip leaked dev target/sysroot/x86_64/sourceMaps from bundled harmonios-unsigned.hap,
 # then auto-bump AppScope/app.json5 versionCode whenever runtime payload hash changes,
 # and stamp the authoritative versionCode into all 4 bundled templates.

@@ -147,6 +147,30 @@ pub extern "C" fn hm_ohos_inst_start_install_ipa(
 }
 
 #[no_mangle]
+pub extern "C" fn hm_ohos_inst_start_extract_system_apps(ipsw_path: *const c_char) -> *mut c_char {
+    let path = cstr(ipsw_path);
+    match OhosInstallerEngine::get().and_then(|eng| eng.start_extract_system_apps(path)) {
+        Ok(()) => ok_json(json!({ "started": true })),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_start_install_system_apps(
+    ids_csv: *const c_char,
+    force_reinstall: bool,
+    launch_home: bool,
+) -> *mut c_char {
+    let csv = cstr(ids_csv);
+    match OhosInstallerEngine::get()
+        .and_then(|eng| eng.start_install_system_apps(csv, force_reinstall, launch_home))
+    {
+        Ok(()) => ok_json(json!({ "started": true })),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn hm_ohos_inst_launch_app(
     module_name: *const c_char,
     ability_name: *const c_char,

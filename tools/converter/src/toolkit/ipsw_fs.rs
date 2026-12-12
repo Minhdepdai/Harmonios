@@ -687,6 +687,18 @@ impl ApfsReader {
 
     /// Recursively extract a directory tree from APFS into `dest_dir`.
     pub fn extract_tree(&mut self, vol_idx: usize, rel_root: &str, dest_dir: &Path) -> Result<usize> {
+        self.extract_tree_filtered(vol_idx, rel_root, dest_dir, &[])
+    }
+
+    /// Recursively extract a directory tree from APFS into `dest_dir`, skipping any
+    /// subdirectories whose name matches `skip_dirs` (e.g. `PlugIns`, `_CodeSignature`).
+    pub fn extract_tree_filtered(
+        &mut self,
+        vol_idx: usize,
+        rel_root: &str,
+        dest_dir: &Path,
+        skip_dirs: &[&str],
+    ) -> Result<usize> {
         let Some(root_entries) = self.list_dir(vol_idx, rel_root)? else {
             return Ok(0);
         };
@@ -696,6 +708,9 @@ impl ApfsReader {
             std::fs::create_dir_all(&cur_dest).map_err(|e| e.to_string())?;
             for entry in entries {
                 if entry.name == "." || entry.name == ".." || entry.is_symlink {
+                    continue;
+                }
+                if entry.is_dir && skip_dirs.iter().any(|s| *s == entry.name) {
                     continue;
                 }
                 let child_rel = format!("{cur_rel}/{}", entry.name);
@@ -711,6 +726,279 @@ impl ApfsReader {
         }
         Ok(count)
     }
+}
+
+/// Curated iOS system app specification for fast single-pass APFS extraction.
+#[derive(Clone, Copy, Debug)]
+pub struct SystemAppSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub bundle_id: &'static str,
+    pub category: &'static str,
+    pub recommended: bool,
+    pub app_dir: &'static str,
+    pub apfs_candidates: &'static [&'static str],
+}
+
+pub const SYSTEM_APP_CATALOG: &[SystemAppSpec] = &[
+    SystemAppSpec {
+        id: "preferences",
+        display_name: "设置",
+        bundle_id: "com.apple.Preferences",
+        category: "核心",
+        recommended: true,
+        app_dir: "Preferences.app",
+        apfs_candidates: &["Applications/Preferences.app", "var/staged_system_apps/Preferences.app"],
+    },
+    SystemAppSpec {
+        id: "weather",
+        display_name: "天气",
+        bundle_id: "com.apple.weather",
+        category: "核心",
+        recommended: true,
+        app_dir: "Weather.app",
+        apfs_candidates: &["var/staged_system_apps/Weather.app", "Applications/Weather.app"],
+    },
+    SystemAppSpec {
+        id: "notes",
+        display_name: "备忘录",
+        bundle_id: "com.apple.mobilenotes",
+        category: "核心",
+        recommended: true,
+        app_dir: "MobileNotes.app",
+        apfs_candidates: &["var/staged_system_apps/MobileNotes.app", "Applications/MobileNotes.app"],
+    },
+    SystemAppSpec {
+        id: "photos",
+        display_name: "照片",
+        bundle_id: "com.apple.mobileslideshow",
+        category: "核心",
+        recommended: true,
+        app_dir: "Photos.app",
+        apfs_candidates: &[
+            "var/staged_system_apps/Photos.app",
+            "Applications/Photos.app",
+            "Applications/MobileSlideShow.app",
+        ],
+    },
+    SystemAppSpec {
+        id: "camera",
+        display_name: "相机",
+        bundle_id: "com.apple.camera",
+        category: "核心",
+        recommended: true,
+        app_dir: "Camera.app",
+        apfs_candidates: &["var/staged_system_apps/Camera.app", "Applications/Camera.app"],
+    },
+    SystemAppSpec {
+        id: "calculator",
+        display_name: "计算器",
+        bundle_id: "com.apple.calculator",
+        category: "核心",
+        recommended: true,
+        app_dir: "Calculator.app",
+        apfs_candidates: &["var/staged_system_apps/Calculator.app", "Applications/Calculator.app"],
+    },
+    SystemAppSpec {
+        id: "clock",
+        display_name: "时钟",
+        bundle_id: "com.apple.mobiletimer",
+        category: "核心",
+        recommended: true,
+        app_dir: "MobileTimer.app",
+        apfs_candidates: &["var/staged_system_apps/MobileTimer.app", "Applications/MobileTimer.app"],
+    },
+    SystemAppSpec {
+        id: "calendar",
+        display_name: "日历",
+        bundle_id: "com.apple.mobilecal",
+        category: "核心",
+        recommended: true,
+        app_dir: "MobileCal.app",
+        apfs_candidates: &["var/staged_system_apps/MobileCal.app", "Applications/MobileCal.app"],
+    },
+    SystemAppSpec {
+        id: "reminders",
+        display_name: "提醒事项",
+        bundle_id: "com.apple.reminders",
+        category: "核心",
+        recommended: true,
+        app_dir: "Reminders.app",
+        apfs_candidates: &["var/staged_system_apps/Reminders.app", "Applications/Reminders.app"],
+    },
+    SystemAppSpec {
+        id: "files",
+        display_name: "文件",
+        bundle_id: "com.apple.DocumentsApp",
+        category: "核心",
+        recommended: true,
+        app_dir: "Files.app",
+        apfs_candidates: &["var/staged_system_apps/Files.app", "Applications/Files.app"],
+    },
+    SystemAppSpec {
+        id: "contacts",
+        display_name: "通讯录",
+        bundle_id: "com.apple.MobileAddressBook",
+        category: "效率",
+        recommended: false,
+        app_dir: "Contacts.app",
+        apfs_candidates: &["var/staged_system_apps/Contacts.app", "Applications/Contacts.app"],
+    },
+    SystemAppSpec {
+        id: "stocks",
+        display_name: "股市",
+        bundle_id: "com.apple.stocks",
+        category: "效率",
+        recommended: false,
+        app_dir: "Stocks.app",
+        apfs_candidates: &["var/staged_system_apps/Stocks.app", "Applications/Stocks.app"],
+    },
+    SystemAppSpec {
+        id: "wallet",
+        display_name: "钱包",
+        bundle_id: "com.apple.Passbook",
+        category: "效率",
+        recommended: false,
+        app_dir: "Passbook.app",
+        apfs_candidates: &["var/staged_system_apps/Passbook.app", "Applications/Passbook.app"],
+    },
+    SystemAppSpec {
+        id: "voicememos",
+        display_name: "语音备忘录",
+        bundle_id: "com.apple.VoiceMemos",
+        category: "工具",
+        recommended: false,
+        app_dir: "VoiceMemos.app",
+        apfs_candidates: &["var/staged_system_apps/VoiceMemos.app", "Applications/VoiceMemos.app"],
+    },
+    SystemAppSpec {
+        id: "shortcuts",
+        display_name: "快捷指令",
+        bundle_id: "com.apple.shortcuts",
+        category: "工具",
+        recommended: false,
+        app_dir: "Shortcuts.app",
+        apfs_candidates: &["var/staged_system_apps/Shortcuts.app", "Applications/Shortcuts.app"],
+    },
+    SystemAppSpec {
+        id: "passwords",
+        display_name: "密码",
+        bundle_id: "com.apple.Passwords",
+        category: "工具",
+        recommended: false,
+        app_dir: "Passwords.app",
+        apfs_candidates: &["var/staged_system_apps/Passwords.app", "Applications/Passwords.app"],
+    },
+    SystemAppSpec {
+        id: "journal",
+        display_name: "手记",
+        bundle_id: "com.apple.journal",
+        category: "创作",
+        recommended: false,
+        app_dir: "Journal.app",
+        apfs_candidates: &["var/staged_system_apps/Journal.app", "Applications/Journal.app"],
+    },
+    SystemAppSpec {
+        id: "books",
+        display_name: "图书",
+        bundle_id: "com.apple.iBooks",
+        category: "阅读",
+        recommended: false,
+        app_dir: "Books.app",
+        apfs_candidates: &["var/staged_system_apps/Books.app", "Applications/Books.app"],
+    },
+    SystemAppSpec {
+        id: "compass",
+        display_name: "指南针",
+        bundle_id: "com.apple.compass",
+        category: "工具",
+        recommended: false,
+        app_dir: "Compass.app",
+        apfs_candidates: &["var/staged_system_apps/Compass.app", "Applications/Compass.app"],
+    },
+    SystemAppSpec {
+        id: "measure",
+        display_name: "测距仪",
+        bundle_id: "com.apple.measure",
+        category: "工具",
+        recommended: false,
+        app_dir: "Measure.app",
+        apfs_candidates: &["var/staged_system_apps/Measure.app", "Applications/Measure.app"],
+    },
+    SystemAppSpec {
+        id: "magnifier",
+        display_name: "放大器",
+        bundle_id: "com.apple.Magnifier",
+        category: "工具",
+        recommended: false,
+        app_dir: "Magnifier.app",
+        apfs_candidates: &["var/staged_system_apps/Magnifier.app", "Applications/Magnifier.app"],
+    },
+    SystemAppSpec {
+        id: "tips",
+        display_name: "提示",
+        bundle_id: "com.apple.tips",
+        category: "工具",
+        recommended: false,
+        app_dir: "Tips.app",
+        apfs_candidates: &["var/staged_system_apps/Tips.app", "Applications/Tips.app"],
+    },
+    SystemAppSpec {
+        id: "translate",
+        display_name: "翻译",
+        bundle_id: "com.apple.Translate",
+        category: "工具",
+        recommended: false,
+        app_dir: "SequoiaTranslator.app",
+        apfs_candidates: &["var/staged_system_apps/SequoiaTranslator.app", "Applications/Translate.app"],
+    },
+    SystemAppSpec {
+        id: "preview",
+        display_name: "预览",
+        bundle_id: "com.apple.Preview",
+        category: "效率",
+        recommended: false,
+        app_dir: "Preview.app",
+        apfs_candidates: &["var/staged_system_apps/Preview.app", "Applications/Preview.app"],
+    },
+];
+
+/// Extract all curated iOS system `.app` bundles from an already-decrypted RootFS DMG
+/// in a single APFS pass into `output_dir/<AppName>.app`, skipping already-extracted
+/// bundles and heavy `PlugIns`/`_CodeSignature` subtrees for fast on-device performance.
+pub fn extract_system_apps_from_dmg(dmg_path: &Path, output_dir: &Path) -> Result<usize> {
+    std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+    let mut reader = ApfsReader::open(dmg_path)?;
+    let total = SYSTEM_APP_CATALOG.len().max(1);
+    let mut extracted = 0usize;
+    let skip_dirs = ["PlugIns", "_CodeSignature", "Watch"];
+
+    for (idx, spec) in SYSTEM_APP_CATALOG.iter().enumerate() {
+        let dest = output_dir.join(spec.app_dir);
+        if dest.join("Info.plist").is_file() {
+            extracted += 1;
+            continue;
+        }
+        super::emit_progress(
+            95 + ((idx * 4) / total).min(4) as u32,
+            &format!("提取 iOS 系统应用 ({}/{total}): {}...", idx + 1, spec.display_name),
+        );
+        let mut found = false;
+        'cand: for &rel in spec.apfs_candidates {
+            for vol_idx in 0..reader.volumes().len() {
+                if reader.extract_tree_filtered(vol_idx, rel, &dest, &skip_dirs)? > 0 {
+                    found = true;
+                    break 'cand;
+                }
+            }
+        }
+        if found {
+            extracted += 1;
+        } else {
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+    }
+    Ok(extracted)
 }
 
 fn find_apfs_container_offset(image: &mut DiskImage) -> Result<u64> {

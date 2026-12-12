@@ -635,7 +635,7 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
             } else {
                 rf_raw
             };
-            emit_progress(95, "Extracting Fonts, CoreEmoji & QuartzCore shaders...");
+            emit_progress(94, "Extracting Fonts, CoreEmoji & QuartzCore shaders...");
             let _ = ipsw_fs::extract_sysroot_resources(
                 &summary.build_version,
                 Some(&rf_dmg),
@@ -644,6 +644,8 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
                 false,
                 sysroot_dir,
             );
+            emit_progress(95, "Extracting iOS System Apps from RootFS...");
+            let _ = ipsw_fs::extract_system_apps_from_dmg(&rf_dmg, &sysroot_dir.join("system_apps"));
             let _ = std::fs::remove_file(&rf_dmg);
         }
     }
@@ -651,4 +653,54 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
     let _ = std::fs::remove_dir_all(&work_dir);
     emit_progress(100, &format!("Ready ({ver_label})"));
     Ok(())
+}
+
+/// Extract only iOS System Apps from an IPSW into `sysroot_dir/system_apps`
+/// without rebuilding `libhm_ioscache.so` or `cache-data.pack`.
+pub fn extract_system_apps_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Result<usize> {
+    std::fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
+    let work_dir = sysroot_dir.join(".ipsw_sysapps_work");
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let fcs_cache = sysroot_dir.join(".fcs_keys");
+
+    emit_progress(5, "正在读取 IPSW 清单...");
+    let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+    let rootfs_member = summary
+        .rootfs_member
+        .clone()
+        .ok_or("IPSW BuildManifest.plist missing RootFS OS entry")?;
+    let rf_leaf = Path::new(&rootfs_member)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("RootFS.dmg");
+    let rf_raw = work_dir.join(rf_leaf);
+    emit_progress(15, "正在从 IPSW 解包 RootFS 镜像...");
+    ipsw_fs::extract_ipsw_member(ipsw_path, &rootfs_member, &rf_raw)?;
+    let rf_dmg = if rf_leaf.ends_with(".aea") {
+        let dec = work_dir.join(rf_leaf.trim_end_matches(".aea"));
+        emit_progress(35, "正在解密 RootFS (AEA)...");
+        aea_decrypt::decrypt_aea_file(&rf_raw, &dec, &fcs_cache, |written, total| {
+            if total > 0 {
+                let pct = 35 + ((written.saturating_mul(55)) / total).min(55) as u32;
+                emit_progress(
+                    pct,
+                    &format!(
+                        "正在解密 RootFS ({:.1} / {:.1} GB)...",
+                        written as f64 / 1e9,
+                        total as f64 / 1e9
+                    ),
+                );
+            }
+        })?;
+        let _ = std::fs::remove_file(&rf_raw);
+        dec
+    } else {
+        rf_raw
+    };
+    let count = ipsw_fs::extract_system_apps_from_dmg(&rf_dmg, &sysroot_dir.join("system_apps"))?;
+    let _ = std::fs::remove_file(&rf_dmg);
+    let _ = std::fs::remove_dir_all(&work_dir);
+    emit_progress(100, &format!("已提取 {count} 个 iOS 系统应用"));
+    Ok(count)
 }

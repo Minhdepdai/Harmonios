@@ -8,5 +8,7 @@ export const startImportIpsw: (ipswPath: string) => string;
 export const startInstallEnv: () => string;
 export const startUpdateRuntime: () => string;
 export const startInstallIpa: (ipaPath: string, launch: boolean) => string;
+export const startExtractSystemApps: (ipswPath: string) => string;
+export const startInstallSystemApps: (idsCsv: string, forceReinstall: boolean, launchHome: boolean) => string;
 export const launchApp: (moduleName: string, abilityName: string) => Promise<string>;
 export const uninstallApp: (moduleName: string) => Promise<string>;

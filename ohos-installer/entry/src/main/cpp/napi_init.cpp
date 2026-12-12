@@ -22,6 +22,8 @@ char *hm_ohos_inst_start_import_ipsw(const char *ipsw_path);
 char *hm_ohos_inst_start_install_env();
 char *hm_ohos_inst_start_update_runtime();
 char *hm_ohos_inst_start_install_ipa(const char *ipa_path, bool launch);
+char *hm_ohos_inst_start_extract_system_apps(const char *ipsw_path);
+char *hm_ohos_inst_start_install_system_apps(const char *ids_csv, bool force_reinstall, bool launch_home);
 char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name);
 char *hm_ohos_inst_uninstall_app(const char *module_name);
 }
@@ -172,6 +174,30 @@ napi_value NapiStartInstallIpa(napi_env env, napi_callback_info info) {
     return TakeRustString(env, hm_ohos_inst_start_install_ipa(path.c_str(), launch));
 }
 
+napi_value NapiStartExtractSystemApps(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string path = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    return TakeRustString(env, hm_ohos_inst_start_extract_system_apps(path.c_str()));
+}
+
+napi_value NapiStartInstallSystemApps(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string csv = argc >= 1 ? ReadStringArg(env, argv[0]) : "recommended";
+    bool forceReinstall = false;
+    bool launchHome = false;
+    if (argc >= 2) {
+        napi_get_value_bool(env, argv[1], &forceReinstall);
+    }
+    if (argc >= 3) {
+        napi_get_value_bool(env, argv[2], &launchHome);
+    }
+    return TakeRustString(env, hm_ohos_inst_start_install_system_apps(csv.c_str(), forceReinstall, launchHome));
+}
+
 napi_value NapiLaunchApp(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2] = {nullptr, nullptr};
@@ -205,6 +231,8 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"startInstallEnv", nullptr, NapiStartInstallEnv, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startUpdateRuntime", nullptr, NapiStartUpdateRuntime, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startInstallIpa", nullptr, NapiStartInstallIpa, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startExtractSystemApps", nullptr, NapiStartExtractSystemApps, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startInstallSystemApps", nullptr, NapiStartInstallSystemApps, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"launchApp", nullptr, NapiLaunchApp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"uninstallApp", nullptr, NapiUninstallApp, nullptr, nullptr, nullptr, napi_default, nullptr},
     };

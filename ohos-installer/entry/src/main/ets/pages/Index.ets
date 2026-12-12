@@ -22,7 +22,10 @@ import {
   startImportIpsw,
   startInstallEnv,
   startInstallIpa,
+  startExtractSystemApps,
+  startInstallSystemApps,
   startUpdateRuntime,
+  SystemAppEntry,
   uninstallApp
 } from '../model/InstallerBridge';
 
@@ -86,6 +89,9 @@ struct Index {
   @State authSheetVisible: boolean = false;
   @State authUrl: string = '';
   @State aboutSheetVisible: boolean = false;
+  @State systemAppsSheetVisible: boolean = false;
+  @State selectedSysAppIds: string[] = [];
+  @State forceReinstallSysApps: boolean = false;
   @State showJobLogs: boolean = false;
   @State showSystemApps: boolean = true;
   @State installerVersionName: string = '1.0.0';
@@ -591,6 +597,117 @@ struct Index {
     }
   }
 
+  private findInstalledHomeApp(): InstalledGuestItem | undefined {
+    const apps = this.snapshot?.device.installedApps ?? [];
+    for (let i = 0; i < apps.length; i++) {
+      if ((apps[i].bundleId || '').toLowerCase() === 'fun.oboard.harmonios.home') {
+        return apps[i];
+      }
+    }
+    return undefined;
+  }
+
+  private openSystemAppsSheet(): void {
+    const list = this.snapshot?.systemApps ?? [];
+    const preselected: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item.available && item.recommended && !item.installed) {
+        preselected.push(item.id);
+      }
+    }
+    if (preselected.length === 0) {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].available && list[i].id === 'ios_home') {
+          preselected.push('ios_home');
+          break;
+        }
+      }
+    }
+    this.selectedSysAppIds = preselected;
+    this.forceReinstallSysApps = false;
+    this.systemAppsSheetVisible = true;
+  }
+
+  private toggleSysAppSelection(id: string): void {
+    const idx = this.selectedSysAppIds.indexOf(id);
+    if (idx >= 0) {
+      this.selectedSysAppIds = this.selectedSysAppIds.filter((v: string) => v !== id);
+    } else {
+      this.selectedSysAppIds = [...this.selectedSysAppIds, id];
+    }
+  }
+
+  private selectSysAppsPreset(preset: 'recommended' | 'uninstalled' | 'all' | 'none'): void {
+    if (preset === 'none') {
+      this.selectedSysAppIds = [];
+      return;
+    }
+    const list = this.snapshot?.systemApps ?? [];
+    const next: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (!item.available) continue;
+      if (preset === 'all') {
+        next.push(item.id);
+      } else if (preset === 'uninstalled' && !item.installed) {
+        next.push(item.id);
+      } else if (preset === 'recommended' && item.recommended) {
+        next.push(item.id);
+      }
+    }
+    this.selectedSysAppIds = next;
+  }
+
+  private async onInstallHomeOnly(): Promise<void> {
+    try {
+      startInstallSystemApps('ios_home', true, true);
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.showToast(String(err));
+    }
+  }
+
+  private async onInstallSelectedSystemApps(): Promise<void> {
+    if (this.selectedSysAppIds.length === 0) {
+      this.showToast('请至少选择一个要安装的应用');
+      return;
+    }
+    try {
+      const csv = this.selectedSysAppIds.join(',');
+      const launchHome = this.selectedSysAppIds.indexOf('ios_home') >= 0;
+      this.systemAppsSheetVisible = false;
+      startInstallSystemApps(csv, this.forceReinstallSysApps, launchHome);
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.showToast(String(err));
+    }
+  }
+
+  private async onPickIpswForSystemApps(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker = new picker.DocumentViewPicker(context);
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = ['iOS Firmware|.ipsw'];
+      const uris = await docPicker.select(opts);
+      if (uris.length === 0) {
+        return;
+      }
+      this.closeActiveIpswFd();
+      const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+      this.activeIpswFile = opened;
+      const fdPath = `/proc/self/fd/${opened.fd}`;
+      this.systemAppsSheetVisible = false;
+      startExtractSystemApps(fdPath);
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.closeActiveIpswFd();
+      this.showToast(`提取系统应用失败: ${String(err)}`);
+    }
+  }
+
   private hasActiveInstallQueue(): boolean {
     return this.installQueue.some((item: QueuedInstallItem) =>
       item.status === 'pending' || item.status === 'copying' || item.status === 'installing');
@@ -951,7 +1068,8 @@ struct Index {
       return kind === 'ipsw-env' || kind === 'install-env' || kind === 'update-runtime';
     }
     if (this.step === 3) {
-      return kind === 'install-ipa' || kind === 'update-runtime';
+      return kind === 'install-ipa' || kind === 'update-runtime' ||
+        kind === 'install-sysapps' || kind === 'extract-sysapps';
     }
     return false;
   }
@@ -1523,6 +1641,90 @@ struct Index {
       }
 
       Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+            .fontSize(18)
+            .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+          Text('iOS 桌面与系统应用')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+            .layoutWeight(1)
+          Text(this.findInstalledHomeApp() ? 'iOS Home 已安装' : '可一键安装')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.findInstalledHomeApp() ? $r('app.color.status_success') : $r('sys.color.ohos_id_color_emphasize'))
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .backgroundColor($r('app.color.inset_background'))
+            .borderRadius(999)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Text('内置原生 iOS Home 桌面，支持并行流水线批量安装 iOS 系统应用（已安装项自动跳过）。')
+          .fontSize(12.5)
+          .lineHeight(18)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+
+        Row({ space: 10 }) {
+          Button(this.findInstalledHomeApp() ? '更新 iOS Home' : '安装 iOS Home')
+            .layoutWeight(1)
+            .height(42)
+            .borderRadius(12)
+            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
+              this.snapshot.signingReady && this.snapshot.ioscacheSoReady &&
+              this.snapshot.homeAppBundled && !this.snapshot.job.running)
+            .onClick(() => this.onInstallHomeOnly())
+
+          if (this.findInstalledHomeApp()) {
+            Button('打开 iOS Home')
+              .layoutWeight(1)
+              .height(42)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.inset_background'))
+              .fontColor($r('app.color.text_primary'))
+              .onClick(() => {
+                const home = this.findInstalledHomeApp();
+                if (home) {
+                  this.onLaunchGuest(home);
+                }
+              })
+          }
+        }
+        .width('100%')
+
+        Button(
+          this.snapshot && this.snapshot.systemAppsReadyCount > 0
+            ? `批量安装 iOS 系统应用（已就绪 ${this.snapshot.systemAppsReadyCount} 个）`
+            : '管理 / 提取 iOS 系统应用'
+        )
+          .width('100%')
+          .height(40)
+          .borderRadius(12)
+          .backgroundColor($r('app.color.inset_background'))
+          .fontColor($r('app.color.text_primary'))
+          .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
+            this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running)
+          .onClick(() => this.openSystemAppsSheet())
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(16)
+      .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      .bindSheet(this.systemAppsSheetVisible, this.systemAppsSheet(), {
+        height: SheetSize.LARGE,
+        dragBar: true,
+        showClose: false,
+        backgroundColor: $r('app.color.page_background'),
+        onDisappear: () => {
+          this.systemAppsSheetVisible = false;
+        }
+      })
+
+      Column({ space: 10 }) {
         Button(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
           .width('100%')
           .height(46)
@@ -1650,6 +1852,205 @@ struct Index {
       }
     }
     .width('100%')
+  }
+
+  @Builder
+  private systemAppsSheet() {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text('iOS 桌面与系统应用')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Text(`已选 ${this.selectedSysAppIds.length} 项 · 并行流水线转换安装`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Button('关闭')
+          .fontSize(13)
+          .height(32)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.inset_background'))
+          .fontColor($r('app.color.text_primary'))
+          .onClick(() => {
+            this.systemAppsSheetVisible = false;
+          })
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 14 })
+
+      if (this.snapshot && this.snapshot.systemAppsReadyCount === 0) {
+        Column({ space: 8 }) {
+          Text('尚未从 IPSW 固件提取系统应用包（设置、天气、备忘录、照片等）。iOS Home 已内置可直接安装，如需安装更多系统应用，请选择 .ipsw 快速提取。')
+            .fontSize(12.5)
+            .lineHeight(18)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+          Button('选择 .ipsw 提取系统应用（零拷贝）')
+            .width('100%')
+            .height(40)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.inset_background'))
+            .fontColor($r('sys.color.ohos_id_color_emphasize'))
+            .onClick(() => this.onPickIpswForSystemApps())
+        }
+        .width('100%')
+        .padding(14)
+        .margin({ left: 20, right: 20 })
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(14)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      }
+
+      Row({ space: 8 }) {
+        Button('推荐')
+          .fontSize(12)
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .borderRadius(15)
+          .backgroundColor($r('app.color.card_background'))
+          .fontColor($r('app.color.text_primary'))
+          .onClick(() => this.selectSysAppsPreset('recommended'))
+        Button('全部未装')
+          .fontSize(12)
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .borderRadius(15)
+          .backgroundColor($r('app.color.card_background'))
+          .fontColor($r('app.color.text_primary'))
+          .onClick(() => this.selectSysAppsPreset('uninstalled'))
+        Button('全选')
+          .fontSize(12)
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .borderRadius(15)
+          .backgroundColor($r('app.color.card_background'))
+          .fontColor($r('app.color.text_primary'))
+          .onClick(() => this.selectSysAppsPreset('all'))
+        Button('清空')
+          .fontSize(12)
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .borderRadius(15)
+          .backgroundColor($r('app.color.card_background'))
+          .fontColor($r('app.color.text_secondary'))
+          .onClick(() => this.selectSysAppsPreset('none'))
+        Blank()
+        Row({ space: 4 }) {
+          Text('覆盖')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+          Toggle({ type: ToggleType.Switch, isOn: this.forceReinstallSysApps })
+            .selectedColor($r('sys.color.ohos_id_color_emphasize'))
+            .onChange((v: boolean) => {
+              this.forceReinstallSysApps = v;
+            })
+        }
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20 })
+
+      Scroll() {
+        Column({ space: 8 }) {
+          ForEach(this.snapshot?.systemApps ?? [], (item: SystemAppEntry) => {
+            Row({ space: 12 }) {
+              Checkbox()
+                .select(this.selectedSysAppIds.indexOf(item.id) >= 0)
+                .enabled(item.available)
+                .selectedColor($r('sys.color.ohos_id_color_emphasize'))
+                .onChange((checked: boolean) => {
+                  const has = this.selectedSysAppIds.indexOf(item.id) >= 0;
+                  if (checked !== has) {
+                    this.toggleSysAppSelection(item.id);
+                  }
+                })
+
+              Column({ space: 2 }) {
+                Row({ space: 6 }) {
+                  Text(item.name)
+                    .fontSize(15)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(item.available ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
+                  Text(item.category)
+                    .fontSize(10.5)
+                    .fontColor($r('app.color.text_secondary'))
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .backgroundColor($r('app.color.inset_background'))
+                    .borderRadius(6)
+                }
+                Text(item.bundleId)
+                  .fontSize(11.5)
+                  .fontColor($r('app.color.text_secondary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              if (item.installed) {
+                Text('已安装')
+                  .fontSize(11.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.status_success'))
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                  .backgroundColor($r('app.color.inset_background'))
+                  .borderRadius(999)
+              } else if (!item.available) {
+                Text('待提取')
+                  .fontSize(11.5)
+                  .fontColor($r('app.color.text_secondary'))
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                  .backgroundColor($r('app.color.inset_background'))
+                  .borderRadius(999)
+              } else if (item.recommended) {
+                Text('推荐')
+                  .fontSize(11.5)
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                  .backgroundColor($r('app.color.inset_background'))
+                  .borderRadius(999)
+              }
+            }
+            .width('100%')
+            .padding({ left: 12, right: 14, top: 10, bottom: 10 })
+            .backgroundColor($r('app.color.card_background'))
+            .borderRadius(14)
+            .border({ width: 0.5, color: $r('app.color.border_subtle') })
+            .opacity(item.available ? 1.0 : 0.55)
+            .onClick(() => {
+              if (item.available) {
+                this.toggleSysAppSelection(item.id);
+              }
+            })
+          }, (item: SystemAppEntry) => `${item.id}:${item.available}:${item.installed}`)
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, bottom: 16 })
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+
+      Row({ space: 10 }) {
+        Button(`一键安装选中项 (${this.selectedSysAppIds.length})`)
+          .width('100%')
+          .height(46)
+          .borderRadius(12)
+          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+          .enabled(this.selectedSysAppIds.length > 0 && this.snapshot !== undefined && !this.snapshot.job.running)
+          .onClick(() => this.onInstallSelectedSystemApps())
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 10, bottom: Math.max(18, this.safeBottom + 10) })
+      .backgroundColor($r('app.color.card_background'))
+      .border({ width: { top: 0.5 }, color: $r('app.color.border_subtle') })
+    }
+    .width('100%')
+    .height('100%')
   }
 
   build() {
