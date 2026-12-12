@@ -1,3 +1,12 @@
+### 2026-12-12 `ohos-installer` 支持多选安装包与串行排队安装（MRT-AL10）
+
+1. **多选安装包与串行队列状态机**（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）：
+   - 将「选择安装包」的 `DocumentSelectOptions.maxSelectNumber` 由 `1` 提升至 `50`，支持一次多选 `.ipa`/`.tipa`/`.deb` 安装包，且在安装进行中可点击「继续添加安装包」动态追加到队尾。
+   - 实现串行安装队列（`pending` → `copying` → `installing` → `done`/`failed`），逐项按需拷贝至沙箱 `work/queue_<id><ext>` 并在每项完成后立即清理临时文件，单个安装包失败不阻塞后续队列项。
+   - 新增「安装队列」卡片（2 项及以上时展示），实时显示队列总进度、每项状态图标与错误信息，支持移除未开始项与清空待装/已完列表。
+2. **验证状态**：
+   - `./ohos-installer/scripts/package_installer.sh --sign && harmonios installer deploy --device 10.0.0.140:37269` 编译签名并部署至 MRT-AL10，启动 `InstallerAbility` 截图确认界面与文案渲染正常且零 ArkTS/JS 异常（注：队列实际多包连续安装需用户点选多文件在真机验证）。
+
 ### 2026-12-12 完整安装并跑通《我的世界》Minecraft 1.26.62（主菜单 80 FPS + 3D 创造模式实机进世界）（MRT-AL10）
 
 针对 `/Users/oboard/Downloads/Minecraft-1.26.62.ipa`（`com.mojang.minecraftpe`，670 MB IPA / 313.9 MB 主二进制 / 14,224 文件，模块 `guest_minecraf_c125b1b8` / `Guest_ce5922d1Ability`），在 MRT-AL10（`10.0.0.140:37269`，`versionCode=1000042`）历时 14 轮真机验证，定位并修复 13 项 AOT 转换、内核、安全、线程调度、MSL 编译与 Metal 渲染根因：

@@ -30,6 +30,17 @@ const DOMAIN = 0x484d;
 const AUTHOR_GITHUB_HANDLE = '@oboard';
 const AUTHOR_GITHUB_URL = 'https://github.com/oboard';
 
+type QueueItemStatus = 'pending' | 'copying' | 'installing' | 'done' | 'failed';
+
+interface QueuedInstallItem {
+  id: number;
+  name: string;
+  sourceUri: string;
+  localPath: string;
+  status: QueueItemStatus;
+  error: string;
+}
+
 @Component
 struct CheckItemRow {
   @Prop title: string = '';
@@ -78,6 +89,7 @@ struct Index {
   @State showJobLogs: boolean = false;
   @State installerVersionName: string = '1.0.0';
   @State installerVersionCode: number = 0;
+  @State installQueue: QueuedInstallItem[] = [];
 
   private pollTimer: number = -1;
   private pollInFlight: boolean = false;
@@ -88,6 +100,10 @@ struct Index {
   private engineReady: boolean = false;
   private filesDir: string = '';
   private handledIncomingSeq: number = 0;
+  private nextQueueId: number = 0;
+  private activeQueueItemId: number = 0;
+  private activeQueueJobSubmitted: boolean = false;
+  private queueAdvancing: boolean = false;
 
   aboutToAppear(): void {
     this.pageVisible = true;
@@ -359,6 +375,7 @@ struct Index {
   private pollIntervalMs(): number {
     const active = this.connecting
       || this.authSheetVisible
+      || this.hasActiveInstallQueue()
       || (this.snapshot?.job.running ?? false)
       || ((this.snapshot?.pendingAuthUrl.length ?? 0) > 0);
     return active ? 350 : 1500;
@@ -380,6 +397,15 @@ struct Index {
     }
     if (!snap.job.running && this.activeIpswFile) {
       this.closeActiveIpswFd();
+    }
+    if (this.activeQueueItemId > 0 && this.activeQueueJobSubmitted &&
+        snap.job.kind === 'install-ipa' && !snap.job.running && snap.job.done) {
+      this.onActiveQueueItemFinished(snap.job.ok, snap.job.error);
+    } else if (this.activeQueueItemId === 0 && !this.queueAdvancing &&
+        !snap.job.running && this.hasPendingInstallQueue()) {
+      setTimeout(() => {
+        this.advanceInstallQueue();
+      }, 0);
     }
     return snap;
   }
@@ -548,33 +574,176 @@ struct Index {
     }
   }
 
-  private async onPickAndInstallIpa(): Promise<void> {
+  private hasActiveInstallQueue(): boolean {
+    return this.installQueue.some((item: QueuedInstallItem) =>
+      item.status === 'pending' || item.status === 'copying' || item.status === 'installing');
+  }
+
+  private hasPendingInstallQueue(): boolean {
+    return this.installQueue.some((item: QueuedInstallItem) => item.status === 'pending');
+  }
+
+  private isNonIpaJobRunning(): boolean {
+    return this.snapshot !== undefined && this.snapshot.job.running && this.snapshot.job.kind !== 'install-ipa';
+  }
+
+  private extractDisplayName(uri: string): string {
+    const slash = uri.lastIndexOf('/');
+    const rawName = slash >= 0 ? uri.substring(slash + 1) : uri;
     try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const options = new picker.DocumentSelectOptions();
-      options.fileSuffixFilters = ['iOS 安装包|.ipa,.tipa,.deb'];
-      options.maxSelectNumber = 1;
-      const uris = await new picker.DocumentViewPicker(context).select(options);
-      if (uris.length === 0) {
-        return;
+      return decodeURIComponent(rawName);
+    } catch (_) {
+      return rawName;
+    }
+  }
+
+  private updateQueueItem(
+    id: number,
+    status: QueueItemStatus,
+    error: string = '',
+    localPath?: string
+  ): void {
+    this.installQueue = this.installQueue.map((item: QueuedInstallItem): QueuedInstallItem => {
+      if (item.id !== id) {
+        return item;
       }
+      return {
+        id: item.id,
+        name: item.name,
+        sourceUri: item.sourceUri,
+        localPath: localPath !== undefined ? localPath : item.localPath,
+        status,
+        error
+      };
+    });
+  }
+
+  private cleanupLocalPkg(path: string): void {
+    if (!path || path.length === 0) {
+      return;
+    }
+    try {
+      if (fs.accessSync(path)) {
+        fs.unlinkSync(path);
+      }
+    } catch (_) {}
+  }
+
+  private onActiveQueueItemFinished(ok: boolean, error: string): void {
+    const finishedId = this.activeQueueItemId;
+    const finishedItem = this.installQueue.find((item: QueuedInstallItem) => item.id === finishedId);
+    this.activeQueueItemId = 0;
+    this.activeQueueJobSubmitted = false;
+    if (finishedItem) {
+      this.cleanupLocalPkg(finishedItem.localPath);
+      this.updateQueueItem(finishedId, ok ? 'done' : 'failed', ok ? '' : (error || '安装失败'), '');
+    }
+    setTimeout(() => {
+      this.advanceInstallQueue();
+    }, 0);
+  }
+
+  private onRemoveQueuedItem(id: number): void {
+    this.installQueue = this.installQueue.filter((item: QueuedInstallItem) =>
+      !(item.id === id && item.status === 'pending'));
+  }
+
+  private onClearInstallQueue(): void {
+    if (this.hasActiveInstallQueue()) {
+      this.installQueue = this.installQueue.filter((item: QueuedInstallItem) => item.status !== 'pending');
+    } else {
+      this.installQueue = [];
+    }
+  }
+
+  private async advanceInstallQueue(): Promise<void> {
+    if (this.queueAdvancing || this.activeQueueItemId > 0) {
+      return;
+    }
+    if (this.snapshot?.job.running) {
+      return;
+    }
+    const nextItem = this.installQueue.find((item: QueuedInstallItem) => item.status === 'pending');
+    if (!nextItem) {
+      if (this.installQueue.length > 1) {
+        const doneCount = this.installQueue.filter((item: QueuedInstallItem) => item.status === 'done').length;
+        const failCount = this.installQueue.filter((item: QueuedInstallItem) => item.status === 'failed').length;
+        if (failCount === 0) {
+          this.showToast(`排队安装完成：成功 ${doneCount} 个`);
+        } else {
+          this.showToast(`排队安装完成：成功 ${doneCount} 个，失败 ${failCount} 个`);
+        }
+      }
+      return;
+    }
+
+    this.queueAdvancing = true;
+    this.activeQueueItemId = nextItem.id;
+    let localPkg = '';
+    try {
+      this.updateQueueItem(nextItem.id, 'copying');
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const workDir = `${context.getApplicationContext().filesDir}/work`;
       if (!fs.accessSync(workDir)) {
         fs.mkdirSync(workDir, true);
       }
-      const lowerUri = uris[0].toLowerCase();
+      const lowerUri = nextItem.sourceUri.toLowerCase();
       const ext = lowerUri.endsWith('.deb') ? '.deb' : (lowerUri.endsWith('.tipa') ? '.tipa' : '.ipa');
-      const localPkg = `${workDir}/selected${ext}`;
-      const src = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+      localPkg = `${workDir}/queue_${nextItem.id}${ext}`;
+      const src = fs.openSync(nextItem.sourceUri, fs.OpenMode.READ_ONLY);
       try {
         await fs.copyFile(src.fd, localPkg);
       } finally {
         fs.closeSync(src);
       }
+      this.updateQueueItem(nextItem.id, 'installing', '', localPkg);
       startInstallIpa(localPkg, false);
+      this.activeQueueJobSubmitted = true;
+      this.queueAdvancing = false;
       await this.refreshSnapshotNow();
     } catch (err) {
-      this.showToast(`安装失败: ${String(err)}`);
+      this.cleanupLocalPkg(localPkg);
+      this.activeQueueItemId = 0;
+      this.activeQueueJobSubmitted = false;
+      this.queueAdvancing = false;
+      this.updateQueueItem(nextItem.id, 'failed', String(err), '');
+      setTimeout(() => {
+        this.advanceInstallQueue();
+      }, 0);
+    }
+  }
+
+  private async onPickAndInstallIpa(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const options = new picker.DocumentSelectOptions();
+      options.fileSuffixFilters = ['iOS 安装包|.ipa,.tipa,.deb'];
+      options.maxSelectNumber = 50;
+      const uris = await new picker.DocumentViewPicker(context).select(options);
+      if (uris.length === 0) {
+        return;
+      }
+      const baseQueue: QueuedInstallItem[] = this.hasActiveInstallQueue() ? this.installQueue.slice() : [];
+      for (const uri of uris) {
+        this.nextQueueId += 1;
+        baseQueue.push({
+          id: this.nextQueueId,
+          name: this.extractDisplayName(uri),
+          sourceUri: uri,
+          localPath: '',
+          status: 'pending',
+          error: ''
+        });
+      }
+      this.installQueue = baseQueue;
+      if (uris.length > 1) {
+        this.showToast(`已添加 ${uris.length} 个安装包到队列`);
+      } else if (this.activeQueueItemId > 0 || this.snapshot?.job.running) {
+        this.showToast('已加入安装队列');
+      }
+      await this.advanceInstallQueue();
+    } catch (err) {
+      this.showToast(`选择安装包失败: ${String(err)}`);
     }
   }
 
@@ -768,6 +937,113 @@ struct Index {
       return kind === 'install-ipa' || kind === 'update-runtime';
     }
     return false;
+  }
+
+  private queueStatusLabel(item: QueuedInstallItem): string {
+    if (item.status === 'copying') {
+      return '正在读取安装包...';
+    }
+    if (item.status === 'installing') {
+      return '正在转换并安装...';
+    }
+    if (item.status === 'done') {
+      return '已完成';
+    }
+    if (item.status === 'failed') {
+      return item.error.length > 0 ? `失败：${item.error}` : '安装失败';
+    }
+    return '排队等待中';
+  }
+
+  private queueDoneCount(): number {
+    return this.installQueue.filter((item: QueuedInstallItem) =>
+      item.status === 'done' || item.status === 'failed').length;
+  }
+
+  @Builder
+  private installQueueCard() {
+    if (this.installQueue.length > 1) {
+      Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          Text(`安装队列 (${this.queueDoneCount()}/${this.installQueue.length})`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+          Blank()
+          if (this.hasPendingInstallQueue() || !this.hasActiveInstallQueue()) {
+            Text(this.hasActiveInstallQueue() ? '清空待装' : '清空')
+              .fontSize(12)
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              .onClick(() => this.onClearInstallQueue())
+          }
+        }
+        .width('100%')
+
+        Column({ space: 6 }) {
+          ForEach(this.installQueue, (item: QueuedInstallItem) => {
+            Row({ space: 10 }) {
+              if (item.status === 'copying' || item.status === 'installing') {
+                LoadingProgress()
+                  .width(16)
+                  .height(16)
+                  .color($r('sys.color.ohos_id_color_emphasize'))
+              } else {
+                SymbolGlyph(item.status === 'done'
+                  ? $r('sys.symbol.checkmark_circle_fill')
+                  : (item.status === 'failed'
+                    ? $r('sys.symbol.xmark_circle_fill')
+                    : $r('sys.symbol.clock')))
+                  .fontSize(16)
+                  .fontColor([item.status === 'done'
+                    ? $r('app.color.status_success')
+                    : (item.status === 'failed'
+                      ? $r('app.color.status_danger')
+                      : $r('app.color.text_secondary'))])
+              }
+
+              Column({ space: 2 }) {
+                Text(item.name)
+                  .fontSize(13.5)
+                  .fontWeight(item.status === 'installing' || item.status === 'copying'
+                    ? FontWeight.Medium : FontWeight.Regular)
+                  .fontColor($r('app.color.text_primary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(this.queueStatusLabel(item))
+                  .fontSize(11.5)
+                  .fontColor(item.status === 'failed'
+                    ? $r('app.color.status_danger')
+                    : (item.status === 'installing' || item.status === 'copying'
+                      ? $r('sys.color.ohos_id_color_emphasize')
+                      : $r('app.color.text_secondary')))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              if (item.status === 'pending') {
+                Text('移除')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_secondary'))
+                  .padding({ left: 6, right: 2, top: 4, bottom: 4 })
+                  .onClick(() => this.onRemoveQueuedItem(item.id))
+              }
+            }
+            .width('100%')
+            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+            .backgroundColor($r('app.color.inset_background'))
+            .borderRadius(10)
+          }, (item: QueuedInstallItem) => `${item.id}_${item.status}_${item.error}`)
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding(14)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(16)
+      .border({ width: 0.5, color: $r('app.color.border_subtle') })
+    }
   }
 
   @Builder
@@ -1109,7 +1385,7 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('支持 .ipa、.tipa、.deb、.app 安装包，安装完成后可在下方列表中打开或卸载。')
+        Text('支持多选 .ipa、.tipa、.deb 安装包排队自动安装，完成后可在下方列表中打开或卸载。')
           .fontSize(13)
           .lineHeight(20)
           .fontColor($r('app.color.text_secondary'))
@@ -1167,12 +1443,12 @@ struct Index {
       }
 
       Column({ space: 10 }) {
-        Button('选择安装包')
+        Button(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
           .width('100%')
           .height(46)
           .borderRadius(12)
           .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running)
+          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
           .onClick(() => this.onPickAndInstallIpa())
 
         if (this.snapshot && this.snapshot.device.hasLauncher) {
@@ -1190,6 +1466,8 @@ struct Index {
       .backgroundColor($r('app.color.card_background'))
       .borderRadius(16)
       .border({ width: 0.5, color: $r('app.color.border_subtle') })
+
+      this.installQueueCard()
 
       this.jobProgressCard()
 
