@@ -6,6 +6,11 @@ use super::{Process, TrapFrame};
 
 const PROC_INFO_CALL_LISTPIDS: u64 = 1;
 const PROC_INFO_CALL_PIDINFO: u64 = 2;
+const PROC_INFO_CALL_SETCONTROL: u64 = 5;
+const PROC_SELFSET_PCONTROL: u64 = 1;
+const PROC_SELFSET_THREADNAME: u64 = 2;
+const PROC_SELFSET_VMRSRCOWNER: u64 = 3;
+const PROC_SELFSET_DELAYIDLESLEEP: u64 = 4;
 const PROC_PIDPATHINFO_LEGACY: u64 = 2;
 const PROC_PIDTBSDINFO: u64 = 3;
 const PROC_PIDTASKINFO: u64 = 4;
@@ -137,6 +142,18 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
         let error =
             unsafe { copy_out(process.host_context, buffer, pid_bytes.as_ptr(), pid_bytes.len()) };
         return Some(if error == 0 { (0, 4) } else { (EFAULT, 0) });
+    }
+    if call == PROC_INFO_CALL_SETCONTROL {
+        if pid != process.pid && pid != 0 {
+            return Some((ESRCH, 0));
+        }
+        return match flavor {
+            PROC_SELFSET_PCONTROL
+            | PROC_SELFSET_THREADNAME
+            | PROC_SELFSET_VMRSRCOWNER
+            | PROC_SELFSET_DELAYIDLESLEEP => Some((0, 0)),
+            _ => Some((EINVAL, 0)),
+        };
     }
     if call != PROC_INFO_CALL_PIDINFO {
         return Some((EINVAL, 0));
@@ -300,5 +317,20 @@ mod tests {
         assert_eq!(query(&process, &frame), Some((ENOMEM, 0)));
         frame.arguments[5] = (PROC_PIDPATHINFO_MAXSIZE + 1) as u64;
         assert_eq!(query(&process, &frame), Some((ENOMEM, 0)));
+    }
+
+    #[test]
+    fn setcontrol_threadname_succeeds_for_current_process() {
+        let process = Process::new(1234, 1, 2);
+        let mut f = frame(1234, PROC_SELFSET_THREADNAME, 64);
+        f.arguments[0] = PROC_INFO_CALL_SETCONTROL;
+        assert_eq!(query(&process, &f), Some((0, 0)));
+        f.arguments[1] = 0;
+        assert_eq!(query(&process, &f), Some((0, 0)));
+        f.arguments[1] = 9999;
+        assert_eq!(query(&process, &f), Some((ESRCH, 0)));
+        f.arguments[1] = 1234;
+        f.arguments[2] = 99;
+        assert_eq!(query(&process, &f), Some((EINVAL, 0)));
     }
 }

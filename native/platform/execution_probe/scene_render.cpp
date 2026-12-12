@@ -108,11 +108,20 @@ void SamplerWatchdog()
         timespec now {};
         clock_gettime(CLOCK_MONOTONIC, &now);
         const uint64_t nowNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
-        const uint64_t progressNs = gSamplerProgressNs.load(std::memory_order_acquire);
-        const bool noFirstFrame = !gSamplerFirstFramePresented.load(std::memory_order_acquire);
-        if (noFirstFrame && progressNs != 0 && nowNs > progressNs &&
-                nowNs - progressNs > 10'000'000'000ULL &&
-                nowNs - lastStallSampleNs > 2'000'000'000ULL) {
+        const uint64_t progressNs = std::max(
+            gSamplerProgressNs.load(std::memory_order_acquire),
+            CurrentSession().lastMetalDirectPresentNs.load(std::memory_order_acquire));
+        static uint64_t lastStallProgressNs = 0;
+        static unsigned stallSamplesForWindow = 0;
+        if (progressNs != lastStallProgressNs) {
+            lastStallProgressNs = progressNs;
+            stallSamplesForWindow = 0;
+        }
+        if (progressNs != 0 && nowNs > progressNs &&
+                nowNs - progressNs > 8'000'000'000ULL &&
+                nowNs - lastStallSampleNs > 3'000'000'000ULL &&
+                stallSamplesForWindow < 4) {
+            ++stallSamplesForWindow;
             const int64_t activeSys = gRootActiveDarwinSyscall.load(std::memory_order_acquire);
             const uint64_t activePc = gRootActiveDarwinPc.load(std::memory_order_relaxed);
             const uint64_t activeLr = gRootActiveDarwinLr.load(std::memory_order_relaxed);

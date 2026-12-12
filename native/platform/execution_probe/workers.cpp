@@ -568,7 +568,8 @@ bool GuestWorkers::Start() {
             }
         }
         hm_process_set_dynamic_thread_validator(process, ValidateDynamicThreadState);
-        GuestWaitEnter(); // Main guest owns the initial execution timeslice.
+        // Main guest enters userspace with guestGate released (matching Run and
+        // RunDynamic) and reacquires it on Darwin traps via DynamicGuestGateGuard.
         guestStopping = &stopping;
         for (size_t i = 0; i < std::size(workers); ++i)
             workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });

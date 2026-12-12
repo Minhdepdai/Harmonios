@@ -2,7 +2,12 @@
 //! No dependency loading or Objective-C/Swift initialization occurs here.
 use super::{range, string, u32le, u64le, DyldInfoData, Image};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Upper bound on fixup/import counts to reject malformed or looping chains
+/// while accommodating large C++/Unity/Bedrock binaries (e.g. Minecraft has
+/// >1,030,000 chained fixups).
+const MAX_FIXUP_LOCATIONS: usize = 4_000_000;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,7 +78,7 @@ fn read_imports(payload: &[u8], image: &Image) -> Result<Vec<Import>, String> {
         3 => 16,
         _ => return Err("unsupported chained import format".into()),
     };
-    if offset < 28 || symbols_offset < 28 || count > 1_000_000 {
+    if offset < 28 || symbols_offset < 28 || count > MAX_FIXUP_LOCATIONS {
         return Err("invalid chained import table".into());
     }
     let entries = range(
@@ -239,7 +244,7 @@ pub fn parse(bytes: &[u8], image: &Image) -> Result<Plan, String> {
         return Err("chained segment count exceeds load commands".into());
     }
     range(payload, starts + 4, count * 4)?;
-    let mut visited = BTreeSet::new();
+    let mut visited = HashSet::new();
     for (index, segment) in image.segments.iter().take(count).enumerate() {
         let relative = u32le(payload, starts + 4 + index * 4)? as usize;
         if relative == 0 {
@@ -302,7 +307,7 @@ pub fn parse(bytes: &[u8], image: &Image) -> Result<Plan, String> {
                         return Err("fixup escapes segment file bytes".into());
                     }
                     let vm_offset = segment_offset + within;
-                    if plan.fixups.len() >= 1_000_000 || !visited.insert(vm_offset) {
+                    if plan.fixups.len() >= MAX_FIXUP_LOCATIONS || !visited.insert(vm_offset) {
                         return Err("duplicate or excessive fixup locations".into());
                     }
                     let file_offset = segment.file_offset + within;
@@ -462,7 +467,7 @@ fn parse_legacy_dyld_info(
             }) {
                 return Err("legacy rebase target outside mapped image".into());
             }
-            if plan.fixups.len() >= 1_000_000 {
+            if plan.fixups.len() >= MAX_FIXUP_LOCATIONS {
                 return Err("excessive legacy fixup locations".into());
             }
             let fixup = Fixup {
@@ -576,7 +581,7 @@ fn parse_legacy_dyld_info(
                 if let Some(&idx) = slot_index.get(&vm_offset) {
                     plan.fixups[idx] = fixup;
                 } else {
-                    if plan.fixups.len() >= 1_000_000 {
+                    if plan.fixups.len() >= MAX_FIXUP_LOCATIONS {
                         return Err("excessive legacy fixup locations".into());
                     }
                     let idx = plan.fixups.len();

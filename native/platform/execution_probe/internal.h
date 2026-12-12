@@ -327,7 +327,10 @@ struct GuestX18Guard {
 struct DynamicGuestGateGuard {
     bool acquired = false;
     DynamicGuestGateGuard() {
-        if (guestWorker && !guestGateHeld) {
+        // Every guest thread (main, GCD workqueue, and dynamic pthread) runs
+        // guest userspace with guestGate released so a pure-userspace spin-wait
+        // on one thread can never starve another thread at a Darwin syscall.
+        if (!guestGateHeld) {
             GuestWaitEnter();
             acquired = true;
         }

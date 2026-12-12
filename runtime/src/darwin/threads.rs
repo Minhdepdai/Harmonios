@@ -507,6 +507,7 @@ pub unsafe extern "C" fn hm_process_finish_bsdthread(
     };
     if sem != 0 {
         process.semaphores.signal(sem);
+        process.xpc.notify();
     }
     if kport != 0 {
         process.ports.deallocate(kport);

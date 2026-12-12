@@ -18,7 +18,7 @@ constexpr uint32_t EmbeddedSignatureMagic = 0xfade0cc0;
 constexpr uint32_t XmlEntitlementsMagic = 0xfade7171;
 constexpr uint32_t DerEntitlementsMagic = 0xfade7172;
 constexpr uint32_t MaxCommandBytes = 16 * 1024 * 1024;
-constexpr uint32_t MaxSignatureBytes = 4 * 1024 * 1024;
+constexpr uint32_t MaxSignatureBytes = 32 * 1024 * 1024;
 
 uint32_t Le32(const uint8_t *p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 uint32_t Be32(const uint8_t *p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }

@@ -360,7 +360,19 @@ impl<'a> Parser<'a> {
             self.pos += 2;
         }
         let name = self.expect_ident()?;
-        let mut base = if name == "texture2d" || name == "depth2d" {
+        let tex_kind = match name.as_str() {
+            "texture1d" => Some(TextureKind::Tex1D),
+            "texture2d" | "texture2d_ms" => Some(TextureKind::Tex2D),
+            "texture2d_array" => Some(TextureKind::Tex2DArray),
+            "texture3d" => Some(TextureKind::Tex3D),
+            "texturecube" => Some(TextureKind::TexCube),
+            "texturecube_array" => Some(TextureKind::TexCubeArray),
+            "depth2d" | "depth2d_ms" => Some(TextureKind::Depth2D),
+            "depth2d_array" => Some(TextureKind::Depth2DArray),
+            "depthcube" | "depthcube_array" => Some(TextureKind::DepthCube),
+            _ => None,
+        };
+        let mut base = if let Some(kind) = tex_kind {
             let mut elem = ScalarTy::Float;
             if self.eat(&Token::Lt) {
                 let tname = self.expect_ident()?;
@@ -370,7 +382,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(&Token::Gt)?;
             }
-            MslType::Texture2D(elem)
+            MslType::Texture(kind, elem)
         } else if name == "sampler" {
             MslType::Sampler
         } else if let Some(ty) = parse_builtin_type(&name) {
@@ -400,14 +412,46 @@ impl<'a> Parser<'a> {
         };
         if matches!(
             s.as_str(),
-            "const" | "constant" | "device" | "thread" | "struct" | "texture2d" | "depth2d" | "sampler"
+            "const"
+                | "constant"
+                | "device"
+                | "thread"
+                | "struct"
+                | "texture1d"
+                | "texture2d"
+                | "texture2d_ms"
+                | "texture2d_array"
+                | "texture3d"
+                | "texturecube"
+                | "texturecube_array"
+                | "depth2d"
+                | "depth2d_ms"
+                | "depth2d_array"
+                | "depthcube"
+                | "depthcube_array"
+                | "sampler"
         ) {
             return true;
         }
         if *self.peek_at(1) == Token::ColonColon {
             if let Token::Ident(s2) = self.peek_at(2) {
                 return parse_builtin_type(s2).is_some()
-                    || matches!(s2.as_str(), "texture2d" | "sampler");
+                    || matches!(
+                        s2.as_str(),
+                        "texture1d"
+                            | "texture2d"
+                            | "texture2d_ms"
+                            | "texture2d_array"
+                            | "texture3d"
+                            | "texturecube"
+                            | "texturecube_array"
+                            | "depth2d"
+                            | "depth2d_ms"
+                            | "depth2d_array"
+                            | "depthcube"
+                            | "depthcube_array"
+                            | "sampler"
+                    );
             }
         }
         if parse_builtin_type(s).is_some() || self.struct_names.contains(s) {

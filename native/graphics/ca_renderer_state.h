@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -218,6 +219,12 @@ struct RendererSessionState {
     bool scene1Ready = false, scene3Ready = false;
     std::string runtimeError;
     std::mutex runtimeMutex, facadeMutex, selectorMutex, handleMutex;
+    std::recursive_mutex cbDrainMutex;
+    std::mutex cbCompleteMutex;
+    std::condition_variable cbCompleteCv;
+    uint64_t cbCompleteNotifySeq = 0;
+    std::atomic<bool> cbCompleteThreadStarted {false};
+    std::atomic<bool> cbCompleteThreadStop {false};
     std::set<std::string> seenSelectors;
     std::vector<std::string> unimplementedSelectors;
     std::array<void *, kFacadeCount> facadeClasses {};

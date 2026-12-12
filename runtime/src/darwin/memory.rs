@@ -44,6 +44,8 @@ pub(super) fn protect(process: &Process, frame: &TrapFrame) -> Option<u32> {
 const MAP_SHARED: u32 = 0x0001;
 const MAP_PRIVATE: u32 = 0x0002;
 const MAP_FIXED: u32 = 0x0010;
+const MAP_NORESERVE: u32 = 0x0040;
+const MAP_NOCACHE: u32 = 0x0400;
 const MAP_ANON: u32 = 0x1000;
 const MAP_RESILIENT_CODESIGN: u32 = 0x2000;
 const MAP_RESILIENT_MEDIA: u32 = 0x4000;
@@ -100,6 +102,8 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
             let allowed = MAP_SHARED
                 | MAP_PRIVATE
                 | MAP_FIXED
+                | MAP_NORESERVE
+                | MAP_NOCACHE
                 | MAP_ANON
                 | MAP_RESILIENT_CODESIGN
                 | MAP_RESILIENT_MEDIA
@@ -160,8 +164,14 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     // Both MAP_PRIVATE and MAP_SHARED (including writable SQLite WAL -shm
     // mappings on sandbox-validated VFS descriptors) are allowed as long as
     // PROT_EXEC is excluded (enforced above).
-    let allowed =
-        MAP_SHARED | MAP_PRIVATE | MAP_ANON | MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA | MAP_UNIX03;
+    let allowed = MAP_SHARED
+        | MAP_PRIVATE
+        | MAP_NORESERVE
+        | MAP_NOCACHE
+        | MAP_ANON
+        | MAP_RESILIENT_CODESIGN
+        | MAP_RESILIENT_MEDIA
+        | MAP_UNIX03;
     if flags & !allowed != 0 {
         return Some(Err(Errno::Enotsup.code()));
     }

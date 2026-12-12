@@ -284,4 +284,121 @@ fragment float4 colored_fragment(VertexOut in [[stage_in]]) {
         assert_eq!(pipeline.stages[0].spirv[0], 0x0723_0203);
         assert_eq!(pipeline.stages[1].spirv[0], 0x0723_0203);
     }
+
+    #[test]
+    fn compiles_transpose_cross_sign_reflect_and_rint_builtins() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Uniforms {
+    float4x4 mvp;
+    float3 normal;
+};
+
+struct VOut {
+    float4 pos [[position]];
+    float3 dir;
+};
+
+vertex VOut vertMain(
+    constant Uniforms& u [[buffer(0)]],
+    uint vid [[vertex_id]]
+) {
+    VOut o;
+    float4x4 mt = transpose(u.mvp);
+    float3 c = cross(u.normal, float3(0.0, 1.0, 0.0));
+    float3 r = reflect(c, u.normal);
+    float3 s = sign(r);
+    o.pos = mt * float4(rint(s.x), s.y, s.z, 1.0);
+    o.dir = r;
+    return o;
+}
+"#;
+        let air = compile_msl_to_air(msl).expect("MSL builtins compile must succeed");
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("metal2vulkan must accept AIR with transpose/cross/sign/reflect/rint");
+        assert!(lib.function("vertMain").is_ok());
+    }
+
+    #[test]
+    fn compiles_texturecube_and_exposes_vertex_attributes_and_buffer_reflection() {
+        let msl = r#"
+#include <metal_stdlib>
+#include <simd/simd.h>
+using namespace metal;
+
+struct xlatMtlMain_in {
+    float3 a_position [[attribute(0)]];
+    float2 a_texcoord0 [[attribute(1)]];
+};
+
+struct xlatMtlMain_out {
+    float4 gl_Position [[position]];
+    float3 v_texcoord0 [[user(locn0)]];
+};
+
+struct VUniforms {
+    float4x4 u_modelViewProj;
+    float4 u_tint;
+    float4 u_params[2];
+};
+
+vertex xlatMtlMain_out vertCube(
+    xlatMtlMain_in in [[stage_in]],
+    constant VUniforms& _mtl_u [[buffer(0)]]
+) {
+    xlatMtlMain_out out;
+    out.gl_Position = _mtl_u.u_modelViewProj * float4(in.a_position, 1.0);
+    out.v_texcoord0 = float3(in.a_texcoord0, 1.0) + _mtl_u.u_tint.xyz + _mtl_u.u_params[0].xyz;
+    return out;
+}
+
+struct FragOut {
+    float4 bgfx_FragData0 [[color(0)]];
+};
+
+fragment FragOut fragCube(
+    xlatMtlMain_out in [[stage_in]],
+    texturecube<float> s_texCube [[texture(0)]],
+    sampler _mtlsmp_s_texCube [[sampler(0)]]
+) {
+    FragOut out;
+    out.bgfx_FragData0 = s_texCube.sample(_mtlsmp_s_texCube, in.v_texcoord0, level(0.0));
+    return out;
+}
+"#;
+        let air = compile_msl_to_air(msl).expect("texturecube MSL compile must succeed");
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("metal2vulkan must accept texturecube AIR");
+        let vfn = lib.function("vertCube").expect("vertCube exists");
+        let ffn = lib.function("fragCube").expect("fragCube exists");
+        let props = vfn.properties(&metal2vulkan::Budget::standard()).expect("properties");
+        let attrs = props.vertex_attributes().expect("vertex attributes present");
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].attribute_index(), 0);
+        assert_eq!(attrs[1].attribute_index(), 1);
+
+        let mut rp = metal2vulkan::pipeline::RenderPipelineDescriptor::new(
+            metal2vulkan::pipeline::StageSource::Function(
+                metal2vulkan::pipeline::FunctionDescriptor::new(vfn),
+            ),
+        );
+        rp.fragment = Some(metal2vulkan::pipeline::StageSource::Function(
+            metal2vulkan::pipeline::FunctionDescriptor::new(ffn),
+        ));
+        let refl = rp.reflection(&metal2vulkan::Budget::standard()).expect("reflection");
+        let vb = refl.vertex_bindings();
+        let buf = vb.iter().find(|b| b.buffer().is_some()).expect("uniform buffer binding");
+        let bi = buf.buffer().unwrap();
+        assert_eq!(bi.buffer_data_size(), 64 + 16 + 32);
+        let st = bi.buffer_struct_type().expect("buffer_struct_type present");
+        assert_eq!(st.members().len(), 3);
+        assert_eq!(st.members()[0].name(), "u_modelViewProj");
+        assert_eq!(st.members()[0].offset(), 0);
+        assert_eq!(st.members()[1].name(), "u_tint");
+        assert_eq!(st.members()[1].offset(), 64);
+        assert_eq!(st.members()[2].name(), "u_params");
+        assert_eq!(st.members()[2].offset(), 80);
+    }
 }

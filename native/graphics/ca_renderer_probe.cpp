@@ -63,6 +63,7 @@
 uint64_t HmGuestObjcRuntimeSymbol(const char *name);
 #if defined(__aarch64__) && !defined(__APPLE__)
 uint64_t hm_guest_sign_pointer(uint64_t,uint64_t,uint32_t);
+namespace hm::probe { void SyncCurrentGuestX18() noexcept; }
 #endif
 
 extern "C" {
@@ -105,6 +106,7 @@ uint64_t hm_metal_objc_queue_clone(uint64_t queue);
 void hm_metal_objc_queue_release(uint64_t queue);
 uint64_t hm_metal_objc_queue_device(uint64_t queue);
 uint64_t hm_metal_objc_queue_command_buffer(uint64_t queue);
+uint64_t hm_metal_objc_command_buffer_clone(uint64_t command_buffer);
 void hm_metal_objc_command_buffer_release(uint64_t command_buffer);
 uint64_t hm_metal_objc_command_buffer_device(uint64_t command_buffer);
 int32_t hm_metal_objc_command_buffer_commit(uint64_t command_buffer);
@@ -203,6 +205,48 @@ struct HmMetalFunctionConstantInfo { uint64_t index, data_type; };
 uint64_t hm_metal_objc_function_constant_count(uint64_t function);
 int32_t hm_metal_objc_function_constant_info(uint64_t function, uint64_t ordinal,
     HmMetalFunctionConstantInfo *info, char *name, size_t name_len);
+struct HmMetalVertexAttrReflection {
+    char name[128];
+    uint64_t attribute_index;
+    uint64_t attribute_type;
+    uint8_t active;
+    uint8_t patch_data;
+    uint8_t patch_control_point_data;
+    uint8_t _pad[5];
+};
+struct HmMetalArgumentReflection {
+    char name[128];
+    uint32_t stage;
+    uint32_t binding_type;
+    uint32_t access;
+    uint32_t index;
+    uint8_t active;
+    uint8_t _pad[7];
+    uint64_t buffer_alignment;
+    uint64_t buffer_data_size;
+    uint64_t buffer_data_type;
+    uint64_t texture_type;
+    uint64_t texture_data_type;
+    uint32_t member_start;
+    uint32_t member_count;
+};
+struct HmMetalStructMemberReflection {
+    char name[128];
+    uint64_t offset;
+    uint64_t data_type;
+    uint32_t argument_index;
+    uint32_t array_length;
+    uint64_t array_stride;
+    uint64_t array_element_type;
+    uint32_t child_member_start;
+    uint32_t child_member_count;
+};
+size_t hm_metal_objc_function_vertex_attributes(uint64_t function,
+    HmMetalVertexAttrReflection *out, size_t capacity);
+size_t hm_metal_objc_render_pipeline_reflection(uint64_t vertex, uint64_t fragment,
+    HmMetalArgumentReflection *out_args, size_t args_cap,
+    HmMetalStructMemberReflection *out_members, size_t members_cap,
+    size_t *out_member_count);
 uint64_t hm_metal_objc_pipeline_clone(uint64_t pipeline);
 void hm_metal_objc_pipeline_release(uint64_t pipeline);
 uint64_t hm_metal_objc_texture_protection_options(uint64_t texture);
@@ -1295,6 +1339,7 @@ void *LibraryNewFunctionDescriptor(void *self, void *, void *descriptor, void *a
 void LibraryNewFunctionDescriptorAsync(void *self, void *, void *descriptor, void *completionHandler);
 void *FunctionName(void *self, void *);
 uint64_t FunctionType(void *self, void *);
+void *FunctionVertexAttributes(void *self, void *);
 void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive,
     void *cache, void **error);
 void FunctionNewSpecializedAsync(void *self, void *, void *descriptor, void *archive,
@@ -1586,6 +1631,8 @@ bool EnsureFacades()
     const MethodSpec functionMethods[] = {
         {"name", reinterpret_cast<void *>(&FunctionName), "@16@0:8"},
         {"functionType", reinterpret_cast<void *>(&FunctionType), "Q16@0:8"},
+        {"vertexAttributes", reinterpret_cast<void *>(&FunctionVertexAttributes), "@16@0:8"},
+        {"stageInputAttributes", reinterpret_cast<void *>(&FunctionVertexAttributes), "@16@0:8"},
         {"newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:error:",
             reinterpret_cast<void *>(&FunctionNewSpecialized), "@48@0:8@16@24@32^@40"},
         {"newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:sync:completionHandler:",
@@ -1785,6 +1832,566 @@ void *Autorelease(void *object)
 {
     return object ? CallObject(object, "autorelease") : nullptr;
 }
+
+// ============================================================================
+// Metal Reflection Objective-C Objects (MTLVertexAttribute,
+// MTLRenderPipelineReflection, MTLArgument, MTLStructType, MTLStructMember,
+// MTLArrayType)
+// ============================================================================
+namespace {
+
+struct ReflectionVertexAttrData {
+    void *name = nullptr; // retained NSString
+    uint64_t attributeIndex = 0;
+    uint64_t attributeType = 0;
+    bool active = false;
+    bool patchData = false;
+    bool patchControlPointData = false;
+};
+
+struct ReflectionPipelineData {
+    void *vertexArguments = nullptr;   // retained NSArray
+    void *fragmentArguments = nullptr; // retained NSArray
+};
+
+struct ReflectionArgumentData {
+    void *name = nullptr;             // retained NSString
+    uint64_t type = 0;
+    uint64_t access = 0;
+    uint64_t index = 0;
+    bool active = false;
+    uint64_t bufferAlignment = 0;
+    uint64_t bufferDataSize = 0;
+    uint64_t bufferDataType = 0;
+    void *bufferStructType = nullptr; // retained HMMetalStructType
+    uint64_t textureType = 0;
+    uint64_t textureDataType = 0;
+};
+
+struct ReflectionStructTypeData {
+    void *members = nullptr; // retained NSArray
+    std::unordered_map<std::string, void *> byName; // non-owning; members array retains them
+};
+
+struct ReflectionStructMemberData {
+    void *name = nullptr;       // retained NSString
+    uint64_t offset = 0;
+    uint64_t dataType = 0;
+    uint64_t argumentIndex = 0;
+    void *structType = nullptr; // retained HMMetalStructType
+    void *arrayType = nullptr;  // retained HMMetalArrayType
+};
+
+struct ReflectionArrayTypeData {
+    uint64_t arrayLength = 0;
+    uint64_t elementType = 0;
+    uint64_t stride = 0;
+    void *elementStructType = nullptr; // retained HMMetalStructType
+};
+
+struct ReflectionStore {
+    std::mutex mutex;
+    std::unordered_map<void *, ReflectionVertexAttrData> vertexAttrs;
+    std::unordered_map<void *, ReflectionPipelineData> pipelines;
+    std::unordered_map<void *, ReflectionArgumentData> arguments;
+    std::unordered_map<void *, ReflectionStructTypeData> structs;
+    std::unordered_map<void *, ReflectionStructMemberData> members;
+    std::unordered_map<void *, ReflectionArrayTypeData> arrays;
+    void *clsVertexAttr = nullptr;
+    void *clsPipeline = nullptr;
+    void *clsArgument = nullptr;
+    void *clsStructType = nullptr;
+    void *clsStructMember = nullptr;
+    void *clsArrayType = nullptr;
+};
+
+ReflectionStore &ReflStore()
+{
+    static auto *s = new ReflectionStore();
+    return *s;
+}
+
+void DisposeNSObject(void *self)
+{
+    void *nsobj = GetClass("NSObject");
+    void *dealloc = nsobj ? Renderer().runtime.class_getMethodImplementation(nsobj, Selector("dealloc")) : nullptr;
+    if (dealloc) {
+        using Dispose = void (*)(void *, void *);
+        CodePointer<Dispose>(reinterpret_cast<uint64_t>(dealloc))(self, Selector("dealloc"));
+    } else {
+        Renderer().runtime.object_dispose(self);
+    }
+}
+
+void *MakeRetainedNSString(const char *utf8)
+{
+    const char *s = utf8 ? utf8 : "";
+    void *str = CallObjects(GetClass("NSString"), "stringWithUTF8String:", const_cast<char *>(s));
+    return str ? CallObject(str, "retain") : nullptr;
+}
+
+void *MakeRetainedNSArray(const std::vector<void *> &items)
+{
+    void *arr = items.empty()
+        ? CallObject(GetClass("NSArray"), "array")
+        : CallObjects(GetClass("NSArray"), "arrayWithObjects:count:",
+              const_cast<void **>(items.data()), reinterpret_cast<void *>(items.size()));
+    return arr ? CallObject(arr, "retain") : nullptr;
+}
+
+// --- HMMetalVertexAttribute ---
+void *ReflVAttrName(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().vertexAttrs.find(self);
+    return it != ReflStore().vertexAttrs.end() ? it->second.name : nullptr;
+}
+uint64_t ReflVAttrIndex(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().vertexAttrs.find(self);
+    return it != ReflStore().vertexAttrs.end() ? it->second.attributeIndex : 0;
+}
+uint64_t ReflVAttrType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().vertexAttrs.find(self);
+    return it != ReflStore().vertexAttrs.end() ? it->second.attributeType : 0;
+}
+bool ReflVAttrActive(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().vertexAttrs.find(self);
+    return it != ReflStore().vertexAttrs.end() ? it->second.active : false;
+}
+bool ReflVAttrPatchData(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().vertexAttrs.find(self);
+    return it != ReflStore().vertexAttrs.end() ? it->second.patchData : false;
+}
+bool ReflVAttrPatchCP(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().vertexAttrs.find(self);
+    return it != ReflStore().vertexAttrs.end() ? it->second.patchControlPointData : false;
+}
+void ReflVAttrDealloc(void *self, void *) {
+    ReflectionVertexAttrData d {};
+    {
+        std::lock_guard<std::mutex> lock(ReflStore().mutex);
+        auto it = ReflStore().vertexAttrs.find(self);
+        if (it != ReflStore().vertexAttrs.end()) { d = it->second; ReflStore().vertexAttrs.erase(it); }
+    }
+    if (d.name) CallVoid(d.name, "release");
+    DisposeNSObject(self);
+}
+
+// --- HMMetalRenderPipelineReflection ---
+void *ReflPipeVertexArgs(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().pipelines.find(self);
+    return it != ReflStore().pipelines.end() ? it->second.vertexArguments : nullptr;
+}
+void *ReflPipeFragmentArgs(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().pipelines.find(self);
+    return it != ReflStore().pipelines.end() ? it->second.fragmentArguments : nullptr;
+}
+void ReflPipeDealloc(void *self, void *) {
+    ReflectionPipelineData d {};
+    {
+        std::lock_guard<std::mutex> lock(ReflStore().mutex);
+        auto it = ReflStore().pipelines.find(self);
+        if (it != ReflStore().pipelines.end()) { d = it->second; ReflStore().pipelines.erase(it); }
+    }
+    if (d.vertexArguments) CallVoid(d.vertexArguments, "release");
+    if (d.fragmentArguments) CallVoid(d.fragmentArguments, "release");
+    DisposeNSObject(self);
+}
+
+// --- HMMetalArgument ---
+void *ReflArgName(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.name : nullptr;
+}
+uint64_t ReflArgType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.type : 0;
+}
+uint64_t ReflArgAccess(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.access : 0;
+}
+uint64_t ReflArgIndex(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.index : 0;
+}
+bool ReflArgActive(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.active : false;
+}
+bool ReflArgIsArgument(void *, void *) { return true; }
+uint64_t ReflArgBufAlign(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.bufferAlignment : 0;
+}
+uint64_t ReflArgBufSize(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.bufferDataSize : 0;
+}
+uint64_t ReflArgBufType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.bufferDataType : 0;
+}
+void *ReflArgBufStruct(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.bufferStructType : nullptr;
+}
+uint64_t ReflArgTexType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.textureType : 0;
+}
+uint64_t ReflArgTexDataType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arguments.find(self);
+    return it != ReflStore().arguments.end() ? it->second.textureDataType : 0;
+}
+bool ReflArgIsDepthTex(void *, void *) { return false; }
+uint64_t ReflArgArrayLength(void *, void *) { return 1; }
+void ReflArgDealloc(void *self, void *) {
+    ReflectionArgumentData d {};
+    {
+        std::lock_guard<std::mutex> lock(ReflStore().mutex);
+        auto it = ReflStore().arguments.find(self);
+        if (it != ReflStore().arguments.end()) { d = it->second; ReflStore().arguments.erase(it); }
+    }
+    if (d.name) CallVoid(d.name, "release");
+    if (d.bufferStructType) CallVoid(d.bufferStructType, "release");
+    DisposeNSObject(self);
+}
+
+// --- HMMetalStructType ---
+void *ReflStructMembers(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().structs.find(self);
+    return it != ReflStore().structs.end() ? it->second.members : nullptr;
+}
+void *ReflStructMemberByName(void *self, void *, void *nameObj) {
+    const char *utf8 = nameObj ? reinterpret_cast<const char *>(CallObject(nameObj, "UTF8String")) : nullptr;
+    if (!utf8) return nullptr;
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().structs.find(self);
+    if (it == ReflStore().structs.end()) return nullptr;
+    auto mit = it->second.byName.find(utf8);
+    return mit != it->second.byName.end() ? mit->second : nullptr;
+}
+void ReflStructDealloc(void *self, void *) {
+    void *members = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ReflStore().mutex);
+        auto it = ReflStore().structs.find(self);
+        if (it != ReflStore().structs.end()) { members = it->second.members; ReflStore().structs.erase(it); }
+    }
+    if (members) CallVoid(members, "release");
+    DisposeNSObject(self);
+}
+
+// --- HMMetalStructMember ---
+void *ReflMemberName(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().members.find(self);
+    return it != ReflStore().members.end() ? it->second.name : nullptr;
+}
+uint64_t ReflMemberOffset(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().members.find(self);
+    return it != ReflStore().members.end() ? it->second.offset : 0;
+}
+uint64_t ReflMemberDataType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().members.find(self);
+    return it != ReflStore().members.end() ? it->second.dataType : 0;
+}
+uint64_t ReflMemberArgIndex(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().members.find(self);
+    return it != ReflStore().members.end() ? it->second.argumentIndex : 0;
+}
+void *ReflMemberStructType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().members.find(self);
+    return it != ReflStore().members.end() ? it->second.structType : nullptr;
+}
+void *ReflMemberArrayType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().members.find(self);
+    return it != ReflStore().members.end() ? it->second.arrayType : nullptr;
+}
+void ReflMemberDealloc(void *self, void *) {
+    ReflectionStructMemberData d {};
+    {
+        std::lock_guard<std::mutex> lock(ReflStore().mutex);
+        auto it = ReflStore().members.find(self);
+        if (it != ReflStore().members.end()) { d = it->second; ReflStore().members.erase(it); }
+    }
+    if (d.name) CallVoid(d.name, "release");
+    if (d.structType) CallVoid(d.structType, "release");
+    if (d.arrayType) CallVoid(d.arrayType, "release");
+    DisposeNSObject(self);
+}
+
+// --- HMMetalArrayType ---
+uint64_t ReflArrayLength(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arrays.find(self);
+    return it != ReflStore().arrays.end() ? it->second.arrayLength : 0;
+}
+uint64_t ReflArrayElemType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arrays.find(self);
+    return it != ReflStore().arrays.end() ? it->second.elementType : 0;
+}
+uint64_t ReflArrayStride(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arrays.find(self);
+    return it != ReflStore().arrays.end() ? it->second.stride : 0;
+}
+uint64_t ReflArrayArgIndexStride(void *, void *) { return 0; }
+void *ReflArrayElemStruct(void *self, void *) {
+    std::lock_guard<std::mutex> lock(ReflStore().mutex);
+    auto it = ReflStore().arrays.find(self);
+    return it != ReflStore().arrays.end() ? it->second.elementStructType : nullptr;
+}
+void *ReflArrayElemArray(void *, void *) { return nullptr; }
+void ReflArrayDealloc(void *self, void *) {
+    void *elemStruct = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ReflStore().mutex);
+        auto it = ReflStore().arrays.find(self);
+        if (it != ReflStore().arrays.end()) { elemStruct = it->second.elementStructType; ReflStore().arrays.erase(it); }
+    }
+    if (elemStruct) CallVoid(elemStruct, "release");
+    DisposeNSObject(self);
+}
+
+bool EnsureReflectionClasses()
+{
+    auto &store = ReflStore();
+    static std::atomic<bool> ready {false};
+    if (ready.load(std::memory_order_acquire)) return true;
+    static std::mutex regMutex;
+    std::lock_guard<std::mutex> lock(regMutex);
+    if (ready.load(std::memory_order_relaxed)) return true;
+    void *nsobject = GetClass("NSObject");
+    if (!nsobject) return false;
+    auto reg = [&](const char *name, const MethodSpec *ms, size_t cnt, const char *proto1 = nullptr) -> void * {
+        void *cls = GetClass(name);
+        if (cls) return cls;
+        cls = Renderer().runtime.objc_allocateClassPair(nsobject, name, 0);
+        if (!cls || !AddMethods(cls, ms, cnt)) return nullptr;
+        if (proto1) AddProtocol(cls, proto1);
+        Renderer().runtime.objc_registerClassPair(cls);
+        return cls;
+    };
+    const MethodSpec vattrMethods[] = {
+        {"name", reinterpret_cast<void *>(&ReflVAttrName), "@16@0:8"},
+        {"attributeIndex", reinterpret_cast<void *>(&ReflVAttrIndex), "Q16@0:8"},
+        {"attributeType", reinterpret_cast<void *>(&ReflVAttrType), "Q16@0:8"},
+        {"isActive", reinterpret_cast<void *>(&ReflVAttrActive), "B16@0:8"},
+        {"isPatchData", reinterpret_cast<void *>(&ReflVAttrPatchData), "B16@0:8"},
+        {"isPatchControlPointData", reinterpret_cast<void *>(&ReflVAttrPatchCP), "B16@0:8"},
+        {"dealloc", reinterpret_cast<void *>(&ReflVAttrDealloc), "v16@0:8"},
+    };
+    const MethodSpec pipeMethods[] = {
+        {"vertexArguments", reinterpret_cast<void *>(&ReflPipeVertexArgs), "@16@0:8"},
+        {"fragmentArguments", reinterpret_cast<void *>(&ReflPipeFragmentArgs), "@16@0:8"},
+        {"vertexBindings", reinterpret_cast<void *>(&ReflPipeVertexArgs), "@16@0:8"},
+        {"fragmentBindings", reinterpret_cast<void *>(&ReflPipeFragmentArgs), "@16@0:8"},
+        {"dealloc", reinterpret_cast<void *>(&ReflPipeDealloc), "v16@0:8"},
+    };
+    const MethodSpec argMethods[] = {
+        {"name", reinterpret_cast<void *>(&ReflArgName), "@16@0:8"},
+        {"type", reinterpret_cast<void *>(&ReflArgType), "Q16@0:8"},
+        {"access", reinterpret_cast<void *>(&ReflArgAccess), "Q16@0:8"},
+        {"index", reinterpret_cast<void *>(&ReflArgIndex), "Q16@0:8"},
+        {"isActive", reinterpret_cast<void *>(&ReflArgActive), "B16@0:8"},
+        {"isUsed", reinterpret_cast<void *>(&ReflArgActive), "B16@0:8"},
+        {"isArgument", reinterpret_cast<void *>(&ReflArgIsArgument), "B16@0:8"},
+        {"bufferAlignment", reinterpret_cast<void *>(&ReflArgBufAlign), "Q16@0:8"},
+        {"bufferDataSize", reinterpret_cast<void *>(&ReflArgBufSize), "Q16@0:8"},
+        {"bufferDataType", reinterpret_cast<void *>(&ReflArgBufType), "Q16@0:8"},
+        {"bufferStructType", reinterpret_cast<void *>(&ReflArgBufStruct), "@16@0:8"},
+        {"textureType", reinterpret_cast<void *>(&ReflArgTexType), "Q16@0:8"},
+        {"textureDataType", reinterpret_cast<void *>(&ReflArgTexDataType), "Q16@0:8"},
+        {"isDepthTexture", reinterpret_cast<void *>(&ReflArgIsDepthTex), "B16@0:8"},
+        {"arrayLength", reinterpret_cast<void *>(&ReflArgArrayLength), "Q16@0:8"},
+        {"dealloc", reinterpret_cast<void *>(&ReflArgDealloc), "v16@0:8"},
+    };
+    const MethodSpec structMethods[] = {
+        {"members", reinterpret_cast<void *>(&ReflStructMembers), "@16@0:8"},
+        {"memberByName:", reinterpret_cast<void *>(&ReflStructMemberByName), "@24@0:8@16"},
+        {"dealloc", reinterpret_cast<void *>(&ReflStructDealloc), "v16@0:8"},
+    };
+    const MethodSpec memberMethods[] = {
+        {"name", reinterpret_cast<void *>(&ReflMemberName), "@16@0:8"},
+        {"offset", reinterpret_cast<void *>(&ReflMemberOffset), "Q16@0:8"},
+        {"dataType", reinterpret_cast<void *>(&ReflMemberDataType), "Q16@0:8"},
+        {"argumentIndex", reinterpret_cast<void *>(&ReflMemberArgIndex), "Q16@0:8"},
+        {"structType", reinterpret_cast<void *>(&ReflMemberStructType), "@16@0:8"},
+        {"arrayType", reinterpret_cast<void *>(&ReflMemberArrayType), "@16@0:8"},
+        {"dealloc", reinterpret_cast<void *>(&ReflMemberDealloc), "v16@0:8"},
+    };
+    const MethodSpec arrayMethods[] = {
+        {"arrayLength", reinterpret_cast<void *>(&ReflArrayLength), "Q16@0:8"},
+        {"elementType", reinterpret_cast<void *>(&ReflArrayElemType), "Q16@0:8"},
+        {"stride", reinterpret_cast<void *>(&ReflArrayStride), "Q16@0:8"},
+        {"argumentIndexStride", reinterpret_cast<void *>(&ReflArrayArgIndexStride), "Q16@0:8"},
+        {"elementStructType", reinterpret_cast<void *>(&ReflArrayElemStruct), "@16@0:8"},
+        {"elementArrayType", reinterpret_cast<void *>(&ReflArrayElemArray), "@16@0:8"},
+        {"dealloc", reinterpret_cast<void *>(&ReflArrayDealloc), "v16@0:8"},
+    };
+    store.clsVertexAttr = reg("HMMetalVertexAttribute", vattrMethods, std::size(vattrMethods));
+    store.clsArgument = reg("HMMetalArgument", argMethods, std::size(argMethods), "MTLBinding");
+    store.clsStructType = reg("HMMetalStructType", structMethods, std::size(structMethods));
+    store.clsStructMember = reg("HMMetalStructMember", memberMethods, std::size(memberMethods));
+    store.clsArrayType = reg("HMMetalArrayType", arrayMethods, std::size(arrayMethods));
+    store.clsPipeline = reg("HMMetalRenderPipelineReflection", pipeMethods, std::size(pipeMethods));
+    const bool ok = store.clsPipeline != nullptr;
+    if (ok) ready.store(true, std::memory_order_release);
+    return ok;
+}
+
+void *BuildStructTypeObj(const std::vector<HmMetalStructMemberReflection> &allMembers,
+    uint32_t start, uint32_t count)
+{
+    auto &store = ReflStore();
+    if (!store.clsStructType || count == 0 || start + count > allMembers.size()) return nullptr;
+    std::vector<void *> memberObjs;
+    memberObjs.reserve(count);
+    std::unordered_map<std::string, void *> byName;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &m = allMembers[start + i];
+        void *mObj = CallObject(CallObject(store.clsStructMember, "alloc"), "init");
+        if (!mObj) continue;
+        ReflectionStructMemberData md {};
+        md.name = MakeRetainedNSString(m.name);
+        md.offset = m.offset;
+        md.dataType = m.data_type;
+        md.argumentIndex = m.argument_index;
+        if (m.array_length > 0) {
+            void *arrObj = CallObject(CallObject(store.clsArrayType, "alloc"), "init");
+            if (arrObj) {
+                ReflectionArrayTypeData ad {};
+                ad.arrayLength = m.array_length;
+                ad.elementType = m.array_element_type;
+                ad.stride = m.array_stride;
+                if (m.child_member_count > 0) {
+                    ad.elementStructType = BuildStructTypeObj(allMembers, m.child_member_start, m.child_member_count);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(store.mutex);
+                    store.arrays.emplace(arrObj, ad);
+                }
+                md.arrayType = arrObj;
+            }
+        } else if (m.child_member_count > 0) {
+            md.structType = BuildStructTypeObj(allMembers, m.child_member_start, m.child_member_count);
+        }
+        {
+            std::lock_guard<std::mutex> lock(store.mutex);
+            store.members.emplace(mObj, md);
+        }
+        memberObjs.push_back(mObj);
+        if (m.name[0]) byName[m.name] = mObj;
+    }
+    void *stObj = CallObject(CallObject(store.clsStructType, "alloc"), "init");
+    if (!stObj) {
+        for (void *o : memberObjs) CallVoid(o, "release");
+        return nullptr;
+    }
+    ReflectionStructTypeData sd {};
+    sd.members = MakeRetainedNSArray(memberObjs);
+    sd.byName = std::move(byName);
+    for (void *o : memberObjs) CallVoid(o, "release");
+    {
+        std::lock_guard<std::mutex> lock(store.mutex);
+        store.structs.emplace(stObj, std::move(sd));
+    }
+    return stObj;
+}
+
+void *MakePipelineReflection(uint64_t vertexHandle, uint64_t fragmentHandle)
+{
+    if (!vertexHandle || !EnsureReflectionClasses()) return nullptr;
+    size_t memberCount = 0;
+    const size_t totalArgs = hm_metal_objc_render_pipeline_reflection(
+        vertexHandle, fragmentHandle, nullptr, 0, nullptr, 0, &memberCount);
+    std::vector<HmMetalArgumentReflection> args(totalArgs);
+    std::vector<HmMetalStructMemberReflection> members(memberCount);
+    if (totalArgs > 0) {
+        hm_metal_objc_render_pipeline_reflection(
+            vertexHandle, fragmentHandle, args.data(), args.size(),
+            members.empty() ? nullptr : members.data(), members.size(), &memberCount);
+    }
+    auto &store = ReflStore();
+    std::vector<void *> vArgs;
+    std::vector<void *> fArgs;
+    for (const auto &a : args) {
+        void *aObj = CallObject(CallObject(store.clsArgument, "alloc"), "init");
+        if (!aObj) continue;
+        ReflectionArgumentData ad {};
+        ad.name = MakeRetainedNSString(a.name);
+        ad.type = a.binding_type;
+        ad.access = a.access;
+        ad.index = a.index;
+        ad.active = a.active != 0;
+        ad.bufferAlignment = a.buffer_alignment;
+        ad.bufferDataSize = a.buffer_data_size;
+        ad.bufferDataType = a.buffer_data_type;
+        if (a.member_count > 0) {
+            ad.bufferStructType = BuildStructTypeObj(members, a.member_start, a.member_count);
+        }
+        ad.textureType = a.texture_type;
+        ad.textureDataType = a.texture_data_type;
+        {
+            std::lock_guard<std::mutex> lock(store.mutex);
+            store.arguments.emplace(aObj, ad);
+        }
+        if (a.stage == 0) vArgs.push_back(aObj);
+        else fArgs.push_back(aObj);
+    }
+    void *reflObj = CallObject(CallObject(store.clsPipeline, "alloc"), "init");
+    if (!reflObj) {
+        for (void *o : vArgs) CallVoid(o, "release");
+        for (void *o : fArgs) CallVoid(o, "release");
+        return nullptr;
+    }
+    ReflectionPipelineData pd {};
+    pd.vertexArguments = MakeRetainedNSArray(vArgs);
+    pd.fragmentArguments = MakeRetainedNSArray(fArgs);
+    for (void *o : vArgs) CallVoid(o, "release");
+    for (void *o : fArgs) CallVoid(o, "release");
+    {
+        std::lock_guard<std::mutex> lock(store.mutex);
+        store.pipelines.emplace(reflObj, pd);
+    }
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> reflLogs {0};
+    if (reflLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLRenderPipelineReflection vArgs=%{public}zu fArgs=%{public}zu members=%{public}zu",
+            vArgs.size(), fArgs.size(), members.size());
+    }
+#endif
+    return reflObj;
+}
+
+} // namespace
 
 void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent)
 {
@@ -2203,8 +2810,39 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
         t_facadeError = BridgeError();
         Log("ERROR", "CA_FETCH_AUDIT failed fragment=" + std::to_string(fragment ? Handle(fragment) : 0));
         Log("ERROR", "newRenderPipelineStateWithDescriptor: " + t_facadeError);
+#if HM_CA_HAS_HILOG
+        static std::atomic<unsigned> psoFailLogs {0};
+        if (psoFailLogs.fetch_add(1, std::memory_order_relaxed) < 32) {
+            char vname[64] {}, fname[64] {};
+            hm_metal_objc_function_name(Handle(vertex), vname, sizeof(vname));
+            if (fragment) hm_metal_objc_function_name(Handle(fragment), fname, sizeof(fname));
+            std::string attrSummary;
+            for (size_t ai = 0; ai < std::min<size_t>(vertexAttributes.size(), 6); ++ai) {
+                const auto &a = vertexAttributes[ai];
+                attrSummary += " [" + std::to_string(a.index) + ":fmt=" + std::to_string(a.format) +
+                    ",off=" + std::to_string(a.offset) + ",buf=" + std::to_string(a.buffer_index) + "]";
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "MTLDevice newRenderPipeline failed: %{public}s vs=%{public}s fs=%{public}s colorFmt=%{public}llu depthFmt=%{public}llu stencilFmt=%{public}llu samples=%{public}llu vdesc=%{public}p attrs=%{public}zu%{public}s",
+                t_facadeError.c_str(), vname, fname, (unsigned long long)info.pixel_format,
+                (unsigned long long)depthFormat, (unsigned long long)stencilFormat,
+                (unsigned long long)rasterSamples, vertexDescriptor,
+                vertexAttributes.size(), attrSummary.c_str());
+        }
+#endif
         return nullptr;
     }
+#if HM_CA_HAS_HILOG
+    {
+        static std::atomic<unsigned> psoOkLogs {0};
+        if (psoOkLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+                "MTLDevice newRenderPipeline ok handle=%{public}llu colorFmt=%{public}llu depthFmt=%{public}llu attrs=%{public}zu",
+                (unsigned long long)pipeline, (unsigned long long)info.pixel_format,
+                (unsigned long long)depthFormat, vertexAttributes.size());
+        }
+    }
+#endif
     auto *facade = MakeFacade(FacadeKind::Pipeline, pipeline);
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     if (facade) {
@@ -2305,6 +2943,50 @@ void *FunctionName(void *self, void *)
         return nullptr;
     }
     return CallObjects(GetClass("NSString"), "stringWithUTF8String:", name);
+}
+
+void *FunctionVertexAttributes(void *self, void *)
+{
+    const uint64_t fnHandle = Handle(self);
+    if (!fnHandle || !EnsureReflectionClasses()) return nullptr;
+    const size_t total = hm_metal_objc_function_vertex_attributes(fnHandle, nullptr, 0);
+    if (total == 0) return nullptr;
+    std::vector<HmMetalVertexAttrReflection> attrs(total);
+    const size_t written = hm_metal_objc_function_vertex_attributes(fnHandle, attrs.data(), attrs.size());
+    auto &store = ReflStore();
+    std::vector<void *> objs;
+    objs.reserve(written);
+    for (size_t i = 0; i < written; ++i) {
+        const auto &a = attrs[i];
+        void *obj = CallObject(CallObject(store.clsVertexAttr, "alloc"), "init");
+        if (!obj) continue;
+        ReflectionVertexAttrData d {};
+        d.name = MakeRetainedNSString(a.name);
+        d.attributeIndex = a.attribute_index;
+        d.attributeType = a.attribute_type;
+        d.active = a.active != 0;
+        d.patchData = a.patch_data != 0;
+        d.patchControlPointData = a.patch_control_point_data != 0;
+        {
+            std::lock_guard<std::mutex> lock(store.mutex);
+            store.vertexAttrs.emplace(obj, d);
+        }
+        objs.push_back(obj);
+    }
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> attrLogs {0};
+    if (attrLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLFunction vertexAttributes count=%{public}zu first=%{public}s(idx=%{public}llu,type=%{public}llu)",
+            written, written > 0 ? attrs[0].name : "",
+            written > 0 ? (unsigned long long)attrs[0].attribute_index : 0ULL,
+            written > 0 ? (unsigned long long)attrs[0].attribute_type : 0ULL);
+    }
+#endif
+    void *arr = CallObjects(GetClass("NSArray"), "arrayWithObjects:count:",
+        objs.data(), reinterpret_cast<void *>(objs.size()));
+    for (void *o : objs) CallVoid(o, "release");
+    return arr;
 }
 
 size_t FunctionConstantSize(uint64_t type)
@@ -2693,7 +3375,16 @@ void *DeviceNewRenderPipelineOptionsReflection(void *self, void *, void *descrip
     uint64_t, void **reflection, void **error)
 {
     if (reflection) *reflection = nullptr;
-    return DeviceNewRenderPipeline(self, nullptr, descriptor, error);
+    void *pso = DeviceNewRenderPipeline(self, nullptr, descriptor, error);
+    if (pso && reflection && descriptor) {
+        void *vertex = CallObject(descriptor, "vertexFunction");
+        void *fragment = CallObject(descriptor, "fragmentFunction");
+        if (vertex) {
+            void *refl = MakePipelineReflection(Handle(vertex), fragment ? Handle(fragment) : 0);
+            if (refl) *reflection = Autorelease(refl);
+        }
+    }
+    return pso;
 }
 
 void DeviceNewRenderPipelineOptionsAsync(void *self, void *, void *descriptor,
@@ -2701,8 +3392,17 @@ void DeviceNewRenderPipelineOptionsAsync(void *self, void *, void *descriptor,
 {
     void *err = nullptr;
     void *pso = DeviceNewRenderPipeline(self, nullptr, descriptor, &err);
+    void *refl = nullptr;
+    if (pso && descriptor) {
+        void *vertex = CallObject(descriptor, "vertexFunction");
+        void *fragment = CallObject(descriptor, "fragmentFunction");
+        if (vertex) {
+            refl = MakePipelineReflection(Handle(vertex), fragment ? Handle(fragment) : 0);
+        }
+    }
     if (!pso && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 1);
-    InvokeMetalBlock3(completionHandler, pso, nullptr, err);
+    InvokeMetalBlock3(completionHandler, pso, refl, err);
+    if (refl) CallVoid(refl, "release");
     if (pso) CallVoid(pso, "release");
 }
 
@@ -2720,10 +3420,10 @@ void *DeviceNewLibrarySource(void *self, void *, void *source, void *, void **er
     if (!library) {
         const std::string errStr = BridgeError();
         static std::atomic<unsigned> failLogs {0};
-        if (failLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        if (failLogs.fetch_add(1, std::memory_order_relaxed) < 32) {
 #if HM_CA_HAS_HILOG
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
-                "MTLDevice newLibraryWithSource compile failed len=%{public}zu err=%{public}s preview=%.240{public}s",
+                "MTLDevice newLibraryWithSource compile failed len=%{public}zu err=%{public}s preview=%{public}.240s",
                 len, errStr.c_str(), utf8);
 #endif
         }
@@ -2732,7 +3432,7 @@ void *DeviceNewLibrarySource(void *self, void *, void *source, void *, void **er
         return nullptr;
     }
     static std::atomic<unsigned> okLogs {0};
-    if (okLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+    if (okLogs.fetch_add(1, std::memory_order_relaxed) < 48) {
 #if HM_CA_HAS_HILOG
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
             "MTLDevice newLibraryWithSource compiled len=%{public}zu handle=%{public}llu",
@@ -2814,6 +3514,13 @@ void *MarkUnsupported(void *self, void *selector)
     NoteUnimplemented(self, selector);
     const char *name = selector ? Renderer().runtime.sel_getName(selector) : nullptr;
     t_facadeError = std::string("Metal selector is not implemented: ") + (name ? name : "<nil>");
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> unsupLogs {0};
+    if (unsupLogs.fetch_add(1, std::memory_order_relaxed) < 32) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+            "Metal selector not implemented: %{public}s", name ? name : "<nil>");
+    }
+#endif
     return nullptr;
 }
 
@@ -3360,6 +4067,7 @@ void *CommandBufferBackendError(uint64_t handle)
 
 bool DrainReadyCommandBuffers()
 {
+    std::lock_guard<std::recursive_mutex> drainLock(Renderer().cbDrainMutex);
     std::vector<std::pair<uint64_t, void *>> pending;
     {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
@@ -3436,6 +4144,112 @@ bool DrainReadyCommandBuffers()
     return ok;
 }
 
+#if defined(__aarch64__) && !defined(__APPLE__)
+void *CommandBufferCompletionThreadMain(void *arg)
+{
+    auto *renderer = static_cast<hm::graphics::RendererSessionState *>(arg);
+    if (!renderer) return nullptr;
+    using PoolPushFn = void *(*)();
+    using PoolPopFn = void (*)(void *);
+    auto poolPush = CodePointer<PoolPushFn>(HmGuestObjcRuntimeSymbol("_objc_autoreleasePoolPush"));
+    auto poolPop = CodePointer<PoolPopFn>(HmGuestObjcRuntimeSymbol("_objc_autoreleasePoolPop"));
+#if HM_CA_HAS_HILOG
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+        "Metal command-buffer completion guest pthread started");
+#endif
+    while (!renderer->cbCompleteThreadStop.load(std::memory_order_acquire) &&
+           !hm::probe::CurrentSession().stopRequested.load(std::memory_order_acquire) &&
+           hm::probe::CurrentSession().renderer.get() == renderer) {
+        uint64_t seenSeq = 0;
+        {
+            std::lock_guard<std::mutex> lock(renderer->cbCompleteMutex);
+            seenSeq = renderer->cbCompleteNotifySeq;
+        }
+        uint64_t clonedHandle = 0;
+        {
+            std::lock_guard<std::mutex> lock(renderer->handleMutex);
+            uint64_t bestSeq = std::numeric_limits<uint64_t>::max();
+            uint64_t bestHandle = 0;
+            for (const auto &item : renderer->handles) {
+                if (item.second.kind == FacadeKind::CommandBuffer &&
+                    item.second.committed && !item.second.completedNotified &&
+                    item.second.commitSequence < bestSeq) {
+                    bestSeq = item.second.commitSequence;
+                    bestHandle = item.second.handle;
+                }
+            }
+            if (bestHandle) {
+                clonedHandle = hm_metal_objc_command_buffer_clone(bestHandle);
+            }
+        }
+        if (!clonedHandle) {
+            GraphicsWaitScope wait;
+            std::unique_lock<std::mutex> lock(renderer->cbCompleteMutex);
+            renderer->cbCompleteCv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+                return renderer->cbCompleteNotifySeq != seenSeq ||
+                       renderer->cbCompleteThreadStop.load(std::memory_order_acquire) ||
+                       hm::probe::CurrentSession().stopRequested.load(std::memory_order_acquire);
+            });
+            continue;
+        }
+        {
+            GraphicsWaitScope wait;
+            (void)hm_metal_objc_command_buffer_wait(clonedHandle, 50);
+            hm_metal_objc_command_buffer_release(clonedHandle);
+        }
+        if (renderer->cbCompleteThreadStop.load(std::memory_order_acquire) ||
+            hm::probe::CurrentSession().stopRequested.load(std::memory_order_acquire) ||
+            hm::probe::CurrentSession().renderer.get() != renderer) {
+            break;
+        }
+        hm::probe::SyncCurrentGuestX18();
+        void *pool = poolPush ? poolPush() : nullptr;
+        DrainReadyCommandBuffers();
+        if (poolPop && pool) {
+            hm::probe::SyncCurrentGuestX18();
+            poolPop(pool);
+        }
+    }
+    renderer->cbCompleteThreadStarted.store(false, std::memory_order_release);
+    return nullptr;
+}
+
+void EnsureCommandBufferCompletionThread()
+{
+    auto &r = Renderer();
+    bool expected = false;
+    if (!r.cbCompleteThreadStarted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    using PthreadCreateFn = int (*)(void **, const void *, void *(*)(void *), void *);
+    using PthreadDetachFn = int (*)(void *);
+    if (!r.runtime.dlsym) {
+        r.cbCompleteThreadStarted.store(false, std::memory_order_release);
+        return;
+    }
+    void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+    hm::probe::SyncCurrentGuestX18();
+    const auto ptCreate = CodePointer<PthreadCreateFn>(
+        reinterpret_cast<uint64_t>(r.runtime.dlsym(rtldDefault, "pthread_create")));
+    const auto ptDetach = CodePointer<PthreadDetachFn>(
+        reinterpret_cast<uint64_t>(r.runtime.dlsym(rtldDefault, "pthread_detach")));
+    if (!ptCreate) {
+        r.cbCompleteThreadStarted.store(false, std::memory_order_release);
+        return;
+    }
+    void *guestTid = nullptr;
+    hm::probe::SyncCurrentGuestX18();
+    if (ptCreate(&guestTid, nullptr, &CommandBufferCompletionThreadMain, &r) == 0) {
+        if (ptDetach && guestTid) {
+            hm::probe::SyncCurrentGuestX18();
+            ptDetach(guestTid);
+        }
+    } else {
+        r.cbCompleteThreadStarted.store(false, std::memory_order_release);
+    }
+}
+#endif
+
 void CommandBufferCommit(void *self, void *)
 {
     const auto handle = Handle(self);
@@ -3476,6 +4290,14 @@ void CommandBufferCommit(void *self, void *)
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
             "MTLCommandBuffer commit ok handle=%{public}llu", (unsigned long long)handle);
     }
+#endif
+#if defined(__aarch64__) && !defined(__APPLE__)
+    EnsureCommandBufferCompletionThread();
+    {
+        std::lock_guard<std::mutex> lock(Renderer().cbCompleteMutex);
+        ++Renderer().cbCompleteNotifySeq;
+    }
+    Renderer().cbCompleteCv.notify_one();
 #endif
     DrainReadyCommandBuffers();
 }

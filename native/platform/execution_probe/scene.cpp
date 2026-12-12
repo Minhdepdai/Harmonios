@@ -397,12 +397,14 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
         using StringWithUTF8 = void *(*)(void *, void *, const char *);
         void *configurationName = nullptr;
         void *storyboardNameFromPlist = nullptr;
+        void *mainNibNameFromPlist = nullptr;
+        void *mainBundle = nullptr;
         if (stringImplementation) {
             auto makeNS = [&](const char *s) -> void * {
                 return reinterpret_cast<StringWithUTF8>(stringImplementation)(stringClass, stringWithUTF8, s);
             };
             void *bundleCls = getClass("NSBundle");
-            void *mainBundle = bundleCls ? callObject(bundleCls, "mainBundle") : nullptr;
+            mainBundle = bundleCls ? callObject(bundleCls, "mainBundle") : nullptr;
             void *infoDict = mainBundle ? callObject(mainBundle, "infoDictionary") : nullptr;
             if (infoDict) {
                 void *manifest = callObjects(infoDict, "objectForKey:", makeNS("UIApplicationSceneManifest"));
@@ -422,14 +424,20 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 if (!storyboardNameFromPlist) {
                     storyboardNameFromPlist = callObjects(infoDict, "objectForKey:", makeNS("UIMainStoryboardFile"));
                 }
+                if (!storyboardNameFromPlist) {
+                    mainNibNameFromPlist = callObjects(infoDict, "objectForKey:", makeNS("NSMainNibFile"));
+                    if (!mainNibNameFromPlist) {
+                        mainNibNameFromPlist = callObjects(infoDict, "objectForKey:", makeNS("NSMainNibFile~iphone"));
+                    }
+                }
             }
             if (!configurationName) {
                 configurationName = makeNS("Default Configuration");
             }
         }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "SceneSession prerequisites: sessionClass=%{public}p uuid=%{public}p configurationName=%{public}p storyboard=%{public}p",
-            sessionClass, uuid, configurationName, storyboardNameFromPlist);
+            "SceneSession prerequisites: sessionClass=%{public}p uuid=%{public}p configurationName=%{public}p storyboard=%{public}p mainNib=%{public}p",
+            sessionClass, uuid, configurationName, storyboardNameFromPlist, mainNibNameFromPlist);
 
         if (!session && sessionClass && uuid && configurationName) {
             void *role = callObjects(stringClass, "stringWithUTF8String:",
@@ -1226,11 +1234,35 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
                         } else if (!hasExistingWindow && !curDelegate) {
                             // Classic pre-UIScene UIKit app (no UIApplicationSceneManifest / UISceneDelegate):
-                            // load UIMainStoryboardFile (if declared) and invoke UIApplicationDelegate launch callbacks.
+                            // load NSMainNibFile or UIMainStoryboardFile (if declared) and invoke UIApplicationDelegate launch callbacks.
                             void *appDel = callObject(application, "delegate");
+                            if (!appDel && mainNibNameFromPlist && mainBundle) {
+                                void *topLevel = callObjects(mainBundle, "loadNibNamed:owner:options:",
+                                    mainNibNameFromPlist, application, nullptr);
+                                if (topLevel) {
+                                    // Match UIApplication._loadMainNibFileNamed:bundle: by keeping
+                                    // the top-level NIB objects (app delegate, main window, root VC) alive.
+                                    callObject(topLevel, "retain");
+                                }
+                                appDel = callObject(application, "delegate");
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Classic NSMainNibFile loaded: topLevel=%{public}p count=%{public}zu appDel=%{public}p (%{public}s)",
+                                    topLevel, topLevel ? callCount(topLevel, "count") : 0,
+                                    appDel, appDel ? getClassName(getObjectClass(appDel)) : "null");
+                            }
                             if (appDel) {
                                 uiSnapshot.stage = 28;
                                 void *appDelCls = getObjectClass(appDel);
+                                if (mainNibNameFromPlist && scene) {
+                                    void *nibWin = respondsToSelector(appDelCls, selector("window"))
+                                        ? callObject(appDel, "window") : nullptr;
+                                    if (nibWin && !callObject(nibWin, "windowScene") &&
+                                        respondsToSelector(getObjectClass(nibWin), selector("setWindowScene:"))) {
+                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                            "Pre-attaching NIB UIWindow %{public}p to scene %{public}p", nibWin, scene);
+                                        callObjects(nibWin, "setWindowScene:", scene);
+                                    }
+                                }
                                 if (storyboardNameFromPlist) {
                                     void *existingAppWin = respondsToSelector(appDelCls, selector("window"))
                                         ? callObject(appDel, "window") : nullptr;
@@ -1270,6 +1302,10 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                             "Calling application:didFinishLaunchingWithOptions: on %{public}p", appDel);
                                         callObjects(appDel, "application:didFinishLaunchingWithOptions:", application, nullptr);
+                                    } else if (respondsToSelector(appDelCls, selector("applicationDidFinishLaunching:"))) {
+                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                            "Calling applicationDidFinishLaunching: on %{public}p", appDel);
+                                        callObjects(appDel, "applicationDidFinishLaunching:", application);
                                     }
                                 }
                                 void *win = callObject(appDel, "window");

@@ -6,6 +6,9 @@ extern "C" uint64_t hm_direct_dispatch(uint32_t number, uint64_t a0, uint64_t a1
 {
     directCallCount.fetch_add(1, std::memory_order_relaxed);
     if (!activeProcess) return static_cast<uint64_t>(-1);
+#if defined(__aarch64__)
+    DynamicGuestGateGuard dynamicGate;
+#endif
     HmDarwinTrap frame {};
     frame.number = static_cast<int64_t>(static_cast<int32_t>(number));
     frame.arguments[0] = a0;
@@ -27,6 +30,9 @@ extern "C" int64_t hm_syscall_dispatch(HMRuntimeContext *ctx, uint32_t number, c
     directCallCount.fetch_add(1, std::memory_order_relaxed);
     HmProcess *p = ctx ? ctx->process : activeProcess;
     if (!p) return -1;
+#if defined(__aarch64__)
+    DynamicGuestGateGuard dynamicGate;
+#endif
     HmDarwinTrap frame {};
     frame.number = static_cast<int64_t>(static_cast<int32_t>(number));
     if (args) {

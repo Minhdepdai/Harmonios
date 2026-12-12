@@ -330,7 +330,7 @@ enum ParamBinding {
     /// Standalone `[[buffer(n)]]`
     Buffer { slot: u32, addr_space: AddrSpace, pointee: MslType },
     /// Standalone `[[texture(n)]]`
-    Texture { slot: u32, elem: ScalarTy },
+    Texture { slot: u32, kind: TextureKind, elem: ScalarTy },
     /// Standalone `[[sampler(n)]]`
     Sampler { slot: u32 },
     /// Builtin like `[[vertex_id]]`, `[[instance_id]]`, `[[front_facing]]`, `[[position]]`
@@ -376,7 +376,7 @@ impl<'a> Codegen<'a> {
                 let col_ty = self.lower_type(&MslType::Vec(sc.clone(), *rows))?;
                 self.air.ty_array(*cols as u64, col_ty)
             }
-            MslType::Texture2D(_) => self.air.ty_ptr(AddrSpace::Device),
+            MslType::Texture(_, _) => self.air.ty_ptr(AddrSpace::Device),
             MslType::Sampler => self.air.ty_ptr(AddrSpace::Constant),
             MslType::Array(elem, n) => {
                 let e = self.lower_type(elem)?;
@@ -416,14 +416,100 @@ impl<'a> Codegen<'a> {
             MslType::Mat(sc, c, r) => {
                 format!("{}{c}x{r}", self.msl_type_name(&MslType::Scalar(sc.clone())))
             }
-            MslType::Texture2D(sc) => {
-                format!("texture2d<{}, sample>", self.msl_type_name(&MslType::Scalar(sc.clone())))
+            MslType::Texture(kind, sc) => {
+                format!(
+                    "{}<{}, sample>",
+                    kind.air_prefix(),
+                    self.msl_type_name(&MslType::Scalar(sc.clone()))
+                )
             }
             MslType::Sampler => "sampler".to_owned(),
             MslType::Struct(n) => n.clone(),
             MslType::Array(e, _) => self.msl_type_name(e),
             MslType::Ptr(_, e) | MslType::Ref(_, e) => self.msl_type_name(e),
         }
+    }
+
+    fn msl_type_size_align(&self, ty: &MslType) -> (u32, u32) {
+        match ty {
+            MslType::Scalar(sc) => match sc {
+                ScalarTy::Void => (0, 1),
+                ScalarTy::Bool | ScalarTy::Char | ScalarTy::UChar => (1, 1),
+                ScalarTy::Short | ScalarTy::UShort | ScalarTy::Half => (2, 2),
+                ScalarTy::Int | ScalarTy::UInt | ScalarTy::Float => (4, 4),
+            },
+            MslType::Vec(sc, n) => {
+                let (es, _) = self.msl_type_size_align(&MslType::Scalar(sc.clone()));
+                let count = if *n == 3 { 4 } else { *n as u32 };
+                (es * count, es * count)
+            }
+            MslType::Mat(sc, cols, rows) => {
+                let (cs, ca) = self.msl_type_size_align(&MslType::Vec(sc.clone(), *rows));
+                (cs * (*cols as u32), ca)
+            }
+            MslType::Array(elem, n) => {
+                let (es, ea) = self.msl_type_size_align(elem);
+                let stride = (es + ea - 1) & !(ea - 1);
+                (stride * (*n as u32), ea)
+            }
+            MslType::Struct(name) => {
+                let Some(st) = self.structs.get(name) else {
+                    return (0, 1);
+                };
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                for f in &st.fields {
+                    let (fs, fa) = self.msl_type_size_align(&f.ty);
+                    let fa = fa.max(1);
+                    max_align = max_align.max(fa);
+                    offset = (offset + fa - 1) & !(fa - 1);
+                    offset += fs;
+                }
+                let total = (offset + max_align - 1) & !(max_align - 1);
+                (total, max_align)
+            }
+            MslType::Texture(_, _) | MslType::Sampler | MslType::Ptr(_, _) | MslType::Ref(_, _) => (8, 8),
+        }
+    }
+
+    fn emit_struct_type_info_md(&mut self, struct_name: &str, i32_ty: u32) -> Option<u32> {
+        let st = *self.structs.get(struct_name)?;
+        let fields: Vec<(String, MslType)> = st
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), f.ty.clone()))
+            .collect();
+        let mut ops: Vec<Option<u32>> = Vec::new();
+        let mut offset = 0u32;
+        for (fname, fty) in fields {
+            let (fs, fa) = self.msl_type_size_align(&fty);
+            let fa = fa.max(1);
+            offset = (offset + fa - 1) & !(fa - 1);
+            let (elem_ty, elem_size, arr_len) = match &fty {
+                MslType::Array(inner, n) => {
+                    let (es, ea) = self.msl_type_size_align(inner);
+                    let stride = (es + ea - 1) & !(ea - 1);
+                    (inner.as_ref(), stride, *n as u32)
+                }
+                other => (other, fs, 0u32),
+            };
+            if let MslType::Struct(sub_name) = elem_ty {
+                if let Some(sub_md) = self.emit_struct_type_info_md(sub_name, i32_ty) {
+                    ops.push(Some(self.air.md_string("air.struct_type_info")));
+                    ops.push(Some(sub_md));
+                }
+            }
+            let c_off = self.air.intern_global_const(AirConst::Int(i32_ty, offset as i64));
+            let c_sz = self.air.intern_global_const(AirConst::Int(i32_ty, elem_size as i64));
+            let c_arr = self.air.intern_global_const(AirConst::Int(i32_ty, arr_len as i64));
+            ops.push(Some(self.air.md_value(i32_ty, c_off)));
+            ops.push(Some(self.air.md_value(i32_ty, c_sz)));
+            ops.push(Some(self.air.md_value(i32_ty, c_arr)));
+            ops.push(Some(self.air.md_string(&self.msl_type_name(elem_ty))));
+            ops.push(Some(self.air.md_string(&fname)));
+            offset += fs;
+        }
+        Some(self.air.md_node(ops))
     }
 
     fn declare_intrinsic(&mut self, name: &str, ret: u32, params: Vec<u32>) -> (u32, u32) {
@@ -519,11 +605,11 @@ impl<'a> Codegen<'a> {
                     MslAttr::Texture(n) => Some(*n),
                     _ => None,
                 }) {
-                    let elem = match &p.ty {
-                        MslType::Texture2D(sc) => sc.clone(),
-                        _ => ScalarTy::Float,
+                    let (kind, elem) = match &p.ty {
+                        MslType::Texture(k, sc) => (*k, sc.clone()),
+                        _ => (TextureKind::Tex2D, ScalarTy::Float),
                     };
-                    ParamBinding::Texture { slot, elem }
+                    ParamBinding::Texture { slot, kind, elem }
                 } else if let Some(slot) = p.attrs.iter().find_map(|a| match a {
                     MslAttr::Sampler(n) => Some(*n),
                     _ => None,
@@ -603,7 +689,7 @@ impl<'a> Codegen<'a> {
             for (i, p) in f.params.iter().enumerate() {
                 let pval = fb.param_val(i as u32);
                 match &p.ty {
-                    MslType::Ptr(_, _) | MslType::Ref(_, _) | MslType::Texture2D(_) | MslType::Sampler => {
+                    MslType::Ptr(_, _) | MslType::Ref(_, _) | MslType::Texture(_, _) | MslType::Sampler => {
                         fb.define_var(
                             p.name.clone(),
                             LocalVar { ptr: pval, ty: p.ty.clone(), is_direct_val: true },
@@ -879,27 +965,53 @@ impl<'a> Codegen<'a> {
                         let s_read = self.air.md_string("air.read");
                         let s_as = self.air.md_string("air.address_space");
                         let ty_s = self.air.md_string(&self.msl_type_name(pointee));
-                        self.air.md_node(vec![
+                        let (sz, align) = self.msl_type_size_align(pointee);
+                        let c_sz = self.air.intern_global_const(AirConst::Int(i32_ty, sz as i64));
+                        let mv_sz = self.air.md_value(i32_ty, c_sz);
+                        let c_al = self.air.intern_global_const(AirConst::Int(i32_ty, align as i64));
+                        let mv_al = self.air.md_value(i32_ty, c_al);
+                        let mut ops = vec![
                             Some(mv_pi),
                             Some(s_buf),
+                        ];
+                        if sz > 0 {
+                            ops.push(Some(self.air.md_string("air.buffer_size")));
+                            ops.push(Some(mv_sz));
+                        }
+                        ops.extend([
                             Some(s_loc),
                             Some(mv_slot),
                             Some(mv_1),
                             Some(s_read),
                             Some(s_as),
                             Some(mv_sp),
+                        ]);
+                        if let MslType::Struct(st_name) = pointee {
+                            if let Some(st_md) = self.emit_struct_type_info_md(st_name, i32_ty) {
+                                ops.push(Some(self.air.md_string("air.struct_type_info")));
+                                ops.push(Some(st_md));
+                            }
+                        }
+                        if sz > 0 {
+                            ops.push(Some(self.air.md_string("air.arg_type_size")));
+                            ops.push(Some(mv_sz));
+                            ops.push(Some(self.air.md_string("air.arg_type_align_size")));
+                            ops.push(Some(mv_al));
+                        }
+                        ops.extend([
                             Some(s_tyname),
                             Some(ty_s),
                             Some(s_argname),
                             Some(name_s),
-                        ])
+                        ]);
+                        self.air.md_node(ops)
                     }
-                    ParamBinding::Texture { slot, elem } => {
+                    ParamBinding::Texture { slot, kind, elem } => {
                         let c_slot = self.air.intern_global_const(AirConst::Int(i32_ty, *slot as i64));
                         let mv_slot = self.air.md_value(i32_ty, c_slot);
                         let s_tex = self.air.md_string("air.texture");
                         let s_smp = self.air.md_string("air.sample");
-                        let ty_s = self.air.md_string(&self.msl_type_name(&MslType::Texture2D(elem.clone())));
+                        let ty_s = self.air.md_string(&self.msl_type_name(&MslType::Texture(*kind, elem.clone())));
                         self.air.md_node(vec![
                             Some(mv_pi),
                             Some(s_tex),
@@ -2153,42 +2265,265 @@ impl<'a> Codegen<'a> {
     fn emit_method_call(&mut self, fb: &mut FnBuilder, recv: &Expr, method: &str, args: &[Expr]) -> Result<TypedVal, String> {
         let rv = self.emit_expr(fb, recv)?;
         match (&rv.ty, method) {
-            (MslType::Texture2D(elem_sc), "sample") => {
+            (MslType::Texture(kind, elem_sc), "sample") => {
                 if args.len() < 2 {
-                    return Err("texture2d.sample requires (sampler, coord)".to_owned());
+                    return Err("texture.sample requires (sampler, coord)".to_owned());
                 }
                 let smp = self.emit_expr(fb, &args[0])?;
-                let uv = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 2))?;
+                let p1 = self.air.ty_ptr(AddrSpace::Device);
+                let p2 = self.air.ty_ptr(AddrSpace::Constant);
+                let f32_ty = self.air.ty_float();
+                let v2f32 = self.air.ty_vec(2, f32_ty);
+                let v3f32 = self.air.ty_vec(3, f32_ty);
+                let i1_ty = self.air.ty_i1();
+                let i8_ty = self.air.ty_i8();
+                let i32_ty = self.air.ty_i32();
+                let v2i32 = self.air.ty_vec(2, i32_ty);
+                let v3i32 = self.air.ty_vec(3, i32_ty);
+                let c_false = self.const_i1(fb, false);
+                let c_true = self.const_i1(fb, true);
+                let c_zero_i32 = self.const_i32(fb, 0);
+                let c_one_i32 = self.const_i32(fb, 1);
+                let c_zero_f32 = self.const_f32(fb, 0.0);
+
+                // Parse optional level(x) / bias(x) trailing argument
+                let extra_start = match kind {
+                    TextureKind::Tex2DArray | TextureKind::TexCubeArray | TextureKind::Depth2DArray => 3,
+                    _ => 2,
+                };
+                let mut is_lod = false;
+                let mut lod_or_bias = c_zero_f32;
+                for extra in args.iter().skip(extra_start) {
+                    if let Expr::Call(name, sub) = extra {
+                        if name == "level" && !sub.is_empty() {
+                            is_lod = true;
+                            lod_or_bias = self.emit_expr_as(fb, &sub[0], &MslType::Scalar(ScalarTy::Float))?.val;
+                        } else if name == "bias" && !sub.is_empty() {
+                            is_lod = false;
+                            lod_or_bias = self.emit_expr_as(fb, &sub[0], &MslType::Scalar(ScalarTy::Float))?.val;
+                        }
+                    }
+                }
+                let c_is_lod = if is_lod { c_true } else { c_false };
+                let (ret_msl, sfx) = if kind.is_depth() {
+                    (MslType::Scalar(ScalarTy::Float), "f32")
+                } else if *elem_sc == ScalarTy::Half {
+                    (MslType::Vec(ScalarTy::Half, 4), "v4f16")
+                } else {
+                    (MslType::Vec(ScalarTy::Float, 4), "v4f32")
+                };
+                let ret_aty = self.lower_type(&ret_msl)?;
+                let sparse_ret = self.air.ty_struct(false, vec![ret_aty, i8_ty]);
+
+                match kind {
+                    TextureKind::Tex2D => {
+                        let uv = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 2))?;
+                        let intr_name = format!("air.sample_texture_2d.{sfx}");
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            &intr_name,
+                            sparse_ret,
+                            vec![p1, p2, v2f32, i1_ty, v2i32, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let c_zero_off = fb.const_val(AirConst::Null(v2i32));
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, uv.val, c_false, c_zero_off, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                    TextureKind::Tex2DArray => {
+                        let uv = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 2))?;
+                        let layer = if args.len() >= 3 {
+                            self.emit_expr_as(fb, &args[2], &MslType::Scalar(ScalarTy::Int))?.val
+                        } else {
+                            c_zero_i32
+                        };
+                        let intr_name = format!("air.sample_texture_2d_array.{sfx}");
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            &intr_name,
+                            sparse_ret,
+                            vec![p1, p2, v2f32, i32_ty, i1_ty, v2i32, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let c_zero_off = fb.const_val(AirConst::Null(v2i32));
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, uv.val, layer, c_false, c_zero_off, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                    TextureKind::Tex3D => {
+                        let uvw = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 3))?;
+                        let intr_name = format!("air.sample_texture_3d.{sfx}");
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            &intr_name,
+                            sparse_ret,
+                            vec![p1, p2, v3f32, i1_ty, v3i32, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let c_zero_off = fb.const_val(AirConst::Null(v3i32));
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, uvw.val, c_false, c_zero_off, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                    TextureKind::TexCube => {
+                        let uvw = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 3))?;
+                        let intr_name = format!("air.sample_texture_cube.{sfx}");
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            &intr_name,
+                            sparse_ret,
+                            vec![p1, p2, v3f32, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, uvw.val, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                    TextureKind::TexCubeArray => {
+                        let uvw = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 3))?;
+                        let layer = if args.len() >= 3 {
+                            self.emit_expr_as(fb, &args[2], &MslType::Scalar(ScalarTy::Int))?.val
+                        } else {
+                            c_zero_i32
+                        };
+                        let intr_name = format!("air.sample_texture_cube_array.{sfx}");
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            &intr_name,
+                            sparse_ret,
+                            vec![p1, p2, v3f32, i32_ty, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, uvw.val, layer, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                    TextureKind::Tex1D => {
+                        let u = self.emit_expr_as(fb, &args[1], &MslType::Scalar(ScalarTy::Float))?;
+                        let intr_name = format!("air.sample_texture_1d.{sfx}");
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            &intr_name,
+                            sparse_ret,
+                            vec![p1, p2, f32_ty, i1_ty, i32_ty, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, u.val, c_false, c_zero_i32, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                    TextureKind::Depth2D => {
+                        let uv = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 2))?;
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            "air.sample_depth_2d.f32",
+                            sparse_ret,
+                            vec![p1, p2, i32_ty, v2f32, i1_ty, v2i32, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let c_zero_off = fb.const_val(AirConst::Null(v2i32));
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, c_one_i32, uv.val, c_false, c_zero_off, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                    TextureKind::Depth2DArray => {
+                        let uv = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 2))?;
+                        let layer = if args.len() >= 3 {
+                            self.emit_expr_as(fb, &args[2], &MslType::Scalar(ScalarTy::Int))?.val
+                        } else {
+                            c_zero_i32
+                        };
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            "air.sample_depth_2d_array.f32",
+                            sparse_ret,
+                            vec![p1, p2, i32_ty, v2f32, i32_ty, i1_ty, v2i32, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let c_zero_off = fb.const_val(AirConst::Null(v2i32));
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, c_one_i32, uv.val, layer, c_false, c_zero_off, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                    TextureKind::DepthCube => {
+                        let uvw = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 3))?;
+                        let (callee, fn_ty) = self.declare_intrinsic(
+                            "air.sample_depth_cube.f32",
+                            sparse_ret,
+                            vec![p1, p2, i32_ty, v3f32, i1_ty, f32_ty, f32_ty, i32_ty],
+                        );
+                        let pair = fb.emit(AirInst::Call {
+                            fn_ty,
+                            callee,
+                            args: vec![rv.val, smp.val, c_one_i32, uvw.val, c_is_lod, lod_or_bias, c_zero_f32, c_zero_i32],
+                            is_void: false,
+                        });
+                        let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                        Ok(TypedVal { val: res, ty: ret_msl })
+                    }
+                }
+            }
+            (MslType::Texture(kind, _), "sample_compare") if kind.is_depth() => {
+                if args.len() < 3 {
+                    return Err("depth.sample_compare requires (sampler, coord, compare_value)".to_owned());
+                }
+                let smp = self.emit_expr(fb, &args[0])?;
                 let p1 = self.air.ty_ptr(AddrSpace::Device);
                 let p2 = self.air.ty_ptr(AddrSpace::Constant);
                 let f32_ty = self.air.ty_float();
                 let v2f32 = self.air.ty_vec(2, f32_ty);
                 let i1_ty = self.air.ty_i1();
+                let i8_ty = self.air.ty_i8();
                 let i32_ty = self.air.ty_i32();
                 let v2i32 = self.air.ty_vec(2, i32_ty);
-                let (ret_msl, intr_name) = if *elem_sc == ScalarTy::Half {
-                    (MslType::Vec(ScalarTy::Half, 4), "air.sample_texture_2d.v4f16")
-                } else {
-                    (MslType::Vec(ScalarTy::Float, 4), "air.sample_texture_2d.v4f32")
-                };
-                let ret_aty = self.lower_type(&ret_msl)?;
-                let (callee, fn_ty) = self.declare_intrinsic(
-                    intr_name,
-                    ret_aty,
-                    vec![p1, p2, v2f32, i1_ty, v2i32, i1_ty, f32_ty],
-                );
+                let sparse_ret = self.air.ty_struct(false, vec![f32_ty, i8_ty]);
+                let uv = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 2))?;
+                let cmp_val = self.emit_expr_as(fb, &args[2], &MslType::Scalar(ScalarTy::Float))?;
                 let c_false = self.const_i1(fb, false);
-                let c_zero_off = fb.const_val(AirConst::Null(v2i32));
-                let c_lod = self.const_f32(fb, 0.0);
-                let res = fb.emit(AirInst::Call {
+                let c_one = self.const_i32(fb, 1);
+                let c_zero = self.const_i32(fb, 0);
+                let c_zoff = fb.const_val(AirConst::Null(v2i32));
+                let c_zf = self.const_f32(fb, 0.0);
+                let (callee, fn_ty) = self.declare_intrinsic(
+                    "air.sample_compare_depth_2d.f32",
+                    sparse_ret,
+                    vec![p1, p2, i32_ty, v2f32, f32_ty, i1_ty, v2i32, i1_ty, f32_ty, f32_ty, i32_ty],
+                );
+                let pair = fb.emit(AirInst::Call {
                     fn_ty,
                     callee,
-                    args: vec![rv.val, smp.val, uv.val, c_false, c_zero_off, c_false, c_lod],
+                    args: vec![rv.val, smp.val, c_one, uv.val, cmp_val.val, c_false, c_zoff, c_false, c_zf, c_zf, c_zero],
                     is_void: false,
                 });
-                Ok(TypedVal { val: res, ty: ret_msl })
+                let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                Ok(TypedVal { val: res, ty: MslType::Scalar(ScalarTy::Float) })
             }
-            (MslType::Texture2D(elem_sc), "read") => {
+            (MslType::Texture(TextureKind::Tex2D, elem_sc), "read") => {
                 if args.is_empty() {
                     return Err("texture2d.read requires coord".to_owned());
                 }
@@ -2611,6 +2946,111 @@ impl<'a> Codegen<'a> {
                         Ok(TypedVal { val: acc, ty: MslType::Scalar(ScalarTy::Bool) })
                     }
                     _ => Ok(TypedVal { val: self.coerce_to_bool(fb, x)?, ty: MslType::Scalar(ScalarTy::Bool) }),
+                }
+            }
+            "rint" => {
+                let x = vals.into_iter().next().ok_or("rint needs 1 arg")?;
+                self.emit_unary_air_float(fb, "round", x)
+            }
+            "sign" => {
+                let x = vals.into_iter().next().ok_or("sign needs 1 arg")?;
+                let z = self.emit_zero_const(fb, &x.ty)?;
+                if is_float_ty(&x.ty) {
+                    let pos = self.emit_float_splat(fb, &x.ty, 1.0)?;
+                    let neg = self.emit_float_splat(fb, &x.ty, -1.0)?;
+                    let gt = fb.emit(AirInst::Cmp { pred: CmpPred::FCmpOgt, lhs: x.val, rhs: z });
+                    let lt = fb.emit(AirInst::Cmp { pred: CmpPred::FCmpOlt, lhs: x.val, rhs: z });
+                    let neg_or_zero = fb.emit(AirInst::Select { cond: lt, true_val: neg, false_val: z });
+                    let res = fb.emit(AirInst::Select { cond: gt, true_val: pos, false_val: neg_or_zero });
+                    Ok(TypedVal { val: res, ty: x.ty })
+                } else {
+                    let pos = self.emit_int_splat(fb, &x.ty, 1)?;
+                    let neg = self.emit_int_splat(fb, &x.ty, -1)?;
+                    let gt = fb.emit(AirInst::Cmp { pred: CmpPred::ICmpSgt, lhs: x.val, rhs: z });
+                    let lt = fb.emit(AirInst::Cmp { pred: CmpPred::ICmpSlt, lhs: x.val, rhs: z });
+                    let neg_or_zero = fb.emit(AirInst::Select { cond: lt, true_val: neg, false_val: z });
+                    let res = fb.emit(AirInst::Select { cond: gt, true_val: pos, false_val: neg_or_zero });
+                    Ok(TypedVal { val: res, ty: x.ty })
+                }
+            }
+            "cross" => {
+                if vals.len() < 2 {
+                    return Err("cross needs 2 args".to_owned());
+                }
+                let ty = common_type(&vals[0].ty, &vals[1].ty);
+                let a = self.convert_val(fb, vals[0].clone(), &ty)?;
+                let b = self.convert_val(fb, vals[1].clone(), &ty)?;
+                match &ty {
+                    MslType::Vec(sc, 3) => {
+                        let a_yzx = self.emit_swizzle_read(fb, a.val, sc, 3, "yzx")?;
+                        let b_zxy = self.emit_swizzle_read(fb, b.val, sc, 3, "zxy")?;
+                        let a_zxy = self.emit_swizzle_read(fb, a.val, sc, 3, "zxy")?;
+                        let b_yzx = self.emit_swizzle_read(fb, b.val, sc, 3, "yzx")?;
+                        let p1 = fb.emit(AirInst::BinOp { op: BinOpCode::Mul, lhs: a_yzx.val, rhs: b_zxy.val });
+                        let p2 = fb.emit(AirInst::BinOp { op: BinOpCode::Mul, lhs: a_zxy.val, rhs: b_yzx.val });
+                        let res = fb.emit(AirInst::BinOp { op: BinOpCode::Sub, lhs: p1, rhs: p2 });
+                        Ok(TypedVal { val: res, ty })
+                    }
+                    _ => Err("cross requires 3-component vector".to_owned()),
+                }
+            }
+            "reflect" => {
+                if vals.len() < 2 {
+                    return Err("reflect needs 2 args".to_owned());
+                }
+                let ty = common_type(&vals[0].ty, &vals[1].ty);
+                let i_vec = self.convert_val(fb, vals[0].clone(), &ty)?;
+                let n_vec = self.convert_val(fb, vals[1].clone(), &ty)?;
+                let d = match &ty {
+                    MslType::Vec(sc, n) => self.emit_dot(fb, n_vec.val, i_vec.val, sc, *n)?,
+                    _ => TypedVal {
+                        val: fb.emit(AirInst::BinOp { op: BinOpCode::Mul, lhs: n_vec.val, rhs: i_vec.val }),
+                        ty: ty.clone(),
+                    },
+                };
+                let two = self.emit_float_splat(fb, &d.ty, 2.0)?;
+                let two_d = TypedVal {
+                    val: fb.emit(AirInst::BinOp { op: BinOpCode::Mul, lhs: two, rhs: d.val }),
+                    ty: d.ty,
+                };
+                let scaled = self.emit_arith(fb, BinaryOp::Mul, two_d, n_vec)?;
+                self.emit_arith(fb, BinaryOp::Sub, i_vec, scaled)
+            }
+            "transpose" => {
+                let x = vals.into_iter().next().ok_or("transpose needs 1 arg")?;
+                match &x.ty {
+                    MslType::Mat(sc, cols, rows) => {
+                        let out_ty = MslType::Mat(sc.clone(), *rows, *cols);
+                        let out_aty = self.lower_type(&out_ty)?;
+                        let out_col_aty = self.lower_type(&MslType::Vec(sc.clone(), *cols))?;
+                        let in_cols: Vec<u32> = (0..*cols)
+                            .map(|c| fb.emit(AirInst::ExtractValue { agg: x.val, indices: vec![c as u32] }))
+                            .collect();
+                        let mut acc = fb.const_val(AirConst::Undef(out_aty));
+                        for r in 0..*rows {
+                            let r_idx = self.const_i32(fb, r as i64);
+                            let mut out_col = fb.const_val(AirConst::Undef(out_col_aty));
+                            for c in 0..*cols {
+                                let elem = fb.emit(AirInst::ExtractElement {
+                                    vec: in_cols[c as usize],
+                                    idx: r_idx,
+                                });
+                                let c_idx = self.const_i32(fb, c as i64);
+                                out_col = fb.emit(AirInst::InsertElement {
+                                    vec: out_col,
+                                    elt: elem,
+                                    idx: c_idx,
+                                });
+                            }
+                            acc = fb.emit(AirInst::InsertValue {
+                                agg: acc,
+                                val: out_col,
+                                indices: vec![r as u32],
+                            });
+                        }
+                        Ok(TypedVal { val: acc, ty: out_ty })
+                    }
+                    _ => Err("transpose requires a matrix".to_owned()),
                 }
             }
             _ => Err(format!("unsupported MSL builtin function '{name}'")),

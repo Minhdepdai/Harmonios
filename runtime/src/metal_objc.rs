@@ -249,6 +249,219 @@ pub struct HmMetalFunctionConstantInfo {
     pub data_type: u64,
 }
 
+/// Reflection metadata for one `MTLVertexAttribute`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HmMetalVertexAttrReflection {
+    pub name: [c_char; 128],
+    pub attribute_index: u64,
+    pub attribute_type: u64,
+    pub active: u8,
+    pub patch_data: u8,
+    pub patch_control_point_data: u8,
+    pub _pad: [u8; 5],
+}
+
+impl Default for HmMetalVertexAttrReflection {
+    fn default() -> Self {
+        Self {
+            name: [0; 128],
+            attribute_index: 0,
+            attribute_type: 0,
+            active: 0,
+            patch_data: 0,
+            patch_control_point_data: 0,
+            _pad: [0; 5],
+        }
+    }
+}
+
+/// Reflection metadata for one `MTLArgument` / `MTLBinding`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HmMetalArgumentReflection {
+    pub name: [c_char; 128],
+    pub stage: u32, // 0 = vertex, 1 = fragment
+    pub binding_type: u32,
+    pub access: u32,
+    pub index: u32,
+    pub active: u8,
+    pub _pad: [u8; 7],
+    pub buffer_alignment: u64,
+    pub buffer_data_size: u64,
+    pub buffer_data_type: u64,
+    pub texture_type: u64,
+    pub texture_data_type: u64,
+    pub member_start: u32,
+    pub member_count: u32,
+}
+
+impl Default for HmMetalArgumentReflection {
+    fn default() -> Self {
+        Self {
+            name: [0; 128],
+            stage: 0,
+            binding_type: 0,
+            access: 0,
+            index: 0,
+            active: 0,
+            _pad: [0; 7],
+            buffer_alignment: 0,
+            buffer_data_size: 0,
+            buffer_data_type: 0,
+            texture_type: 0,
+            texture_data_type: 0,
+            member_start: 0,
+            member_count: 0,
+        }
+    }
+}
+
+/// Reflection metadata for one `MTLStructMember` (with optional `MTLArrayType` / nested struct).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HmMetalStructMemberReflection {
+    pub name: [c_char; 128],
+    pub offset: u64,
+    pub data_type: u64,
+    pub argument_index: u32,
+    pub array_length: u32,
+    pub array_stride: u64,
+    pub array_element_type: u64,
+    pub child_member_start: u32,
+    pub child_member_count: u32,
+}
+
+impl Default for HmMetalStructMemberReflection {
+    fn default() -> Self {
+        Self {
+            name: [0; 128],
+            offset: 0,
+            data_type: 0,
+            argument_index: 0,
+            array_length: 0,
+            array_stride: 0,
+            array_element_type: 0,
+            child_member_start: 0,
+            child_member_count: 0,
+        }
+    }
+}
+
+fn write_fixed_c_str(dst: &mut [c_char; 128], text: &str) {
+    dst.fill(0);
+    let bytes = text.as_bytes();
+    let count = bytes.len().min(dst.len() - 1);
+    for (i, &b) in bytes[..count].iter().enumerate() {
+        dst[i] = b as c_char;
+    }
+}
+
+fn flatten_struct_members(
+    st: &metal2vulkan::reflection::StructType,
+    out: &mut Vec<HmMetalStructMemberReflection>,
+) -> (u32, u32) {
+    let start = out.len() as u32;
+    let count = st.members().len() as u32;
+    // Reserve contiguous slots for this struct's direct members so member_start..member_start+member_count is contiguous.
+    out.resize(out.len() + st.members().len(), HmMetalStructMemberReflection::default());
+    for (i, m) in st.members().iter().enumerate() {
+        let mut entry = HmMetalStructMemberReflection::default();
+        write_fixed_c_str(&mut entry.name, m.name());
+        entry.offset = m.offset();
+        entry.data_type = u64::from(m.data_type().as_raw());
+        entry.argument_index = m.argument_index();
+        if let Some(arr) = m.array_type() {
+            entry.array_length = arr.array_length();
+            entry.array_stride = arr.stride();
+            entry.array_element_type = u64::from(arr.element_type().as_raw());
+            if let Some(elem_st) = arr.element_struct_type() {
+                let (cs, cc) = flatten_struct_members(elem_st, out);
+                entry.child_member_start = cs;
+                entry.child_member_count = cc;
+            }
+        } else if let Some(sub_st) = m.struct_type() {
+            let (cs, cc) = flatten_struct_members(sub_st, out);
+            entry.child_member_start = cs;
+            entry.child_member_count = cc;
+        }
+        out[start as usize + i] = entry;
+    }
+    (start, count)
+}
+
+fn fallback_vertex_descriptor_from_function(vertex: &Function) -> Option<VertexDescriptor> {
+    let attrs = vertex.vertex_attributes().ok()??;
+    if attrs.is_empty() {
+        return None;
+    }
+    // Choose a vertex buffer slot that does not collide with any vertex uniform/storage buffer binding.
+    let mut used_buffers = std::collections::HashSet::new();
+    let probe_desc = RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
+    if let Ok(refl) = probe_desc.reflection(&metal2vulkan::Budget::standard()) {
+        for b in refl.vertex_bindings() {
+            if b.binding_type() == metal2vulkan::metal::BindingType::Buffer {
+                used_buffers.insert(b.index());
+            }
+        }
+    }
+    let buffer_index = (0u32..=30).rev().find(|idx| !used_buffers.contains(idx)).unwrap_or(30);
+    let mut vd = VertexDescriptor::new();
+    let mut offset = 0u32;
+    for attr in &attrs {
+        let (fmt, size) = match attr.attribute_type() {
+            DataType::Float => (VertexFormat::Float, 4u32),
+            DataType::Float2 => (VertexFormat::Float2, 8),
+            DataType::Float3 => (VertexFormat::Float3, 12),
+            DataType::Float4 => (VertexFormat::Float4, 16),
+            DataType::Half => (VertexFormat::Half, 2),
+            DataType::Half2 => (VertexFormat::Half2, 4),
+            DataType::Half3 => (VertexFormat::Half3, 6),
+            DataType::Half4 => (VertexFormat::Half4, 8),
+            DataType::Int => (VertexFormat::Int, 4),
+            DataType::Int2 => (VertexFormat::Int2, 8),
+            DataType::Int3 => (VertexFormat::Int3, 12),
+            DataType::Int4 => (VertexFormat::Int4, 16),
+            DataType::UInt => (VertexFormat::UInt, 4),
+            DataType::UInt2 => (VertexFormat::UInt2, 8),
+            DataType::UInt3 => (VertexFormat::UInt3, 12),
+            DataType::UInt4 => (VertexFormat::UInt4, 16),
+            DataType::Short => (VertexFormat::Short, 2),
+            DataType::Short2 => (VertexFormat::Short2, 4),
+            DataType::Short3 => (VertexFormat::Short3, 6),
+            DataType::Short4 => (VertexFormat::Short4, 8),
+            DataType::UShort => (VertexFormat::UShort, 2),
+            DataType::UShort2 => (VertexFormat::UShort2, 4),
+            DataType::UShort3 => (VertexFormat::UShort3, 6),
+            DataType::UShort4 => (VertexFormat::UShort4, 8),
+            DataType::Char => (VertexFormat::Char, 1),
+            DataType::Char2 => (VertexFormat::Char2, 2),
+            DataType::Char3 => (VertexFormat::Char3, 3),
+            DataType::Char4 => (VertexFormat::Char4, 4),
+            DataType::UChar => (VertexFormat::UChar, 1),
+            DataType::UChar2 => (VertexFormat::UChar2, 2),
+            DataType::UChar3 => (VertexFormat::UChar3, 3),
+            DataType::UChar4 => (VertexFormat::UChar4, 4),
+            _ => (VertexFormat::Float4, 16),
+        };
+        offset = (offset + 3) & !3;
+        vd.attributes.insert(
+            attr.attribute_index(),
+            VertexAttributeDescriptor::new(fmt, offset, buffer_index),
+        );
+        offset += size;
+    }
+    if offset == 0 {
+        return None;
+    }
+    let stride = (offset + 3) & !3;
+    let mut layout = VertexBufferLayoutDescriptor::new(Some(stride));
+    layout.step_function = VertexStepFunction::PerVertex;
+    layout.step_rate = 1;
+    vd.layouts.insert(buffer_index, layout);
+    Some(vd)
+}
+
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new(Vec::<u8>::new()).unwrap());
 }
@@ -1151,6 +1364,15 @@ pub unsafe extern "C" fn hm_metal_objc_queue_command_buffer(queue: u64) -> u64 {
 /// # Safety
 /// `command_buffer` must be zero or a live command buffer owned by the caller.
 #[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_command_buffer_clone(command_buffer: u64) -> u64 {
+    protect(0, || {
+        Ok(owned_handle(
+            unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }.clone(),
+        ))
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_release(command_buffer: u64) {
     protect((), || {
         unsafe { release_handle::<CommandBuffer>(command_buffer) };
@@ -1574,6 +1796,104 @@ pub unsafe extern "C" fn hm_metal_objc_function_constant_info(
     })
 }
 
+/// Reflect a vertex function's `MTLVertexAttribute` array.
+/// Returns the total attribute count (writing up to `capacity` entries if `out` is non-null).
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_function_vertex_attributes(
+    function: u64,
+    out: *mut HmMetalVertexAttrReflection,
+    capacity: usize,
+) -> usize {
+    protect(0, || {
+        let func = unsafe { handle_ref::<Function>(function, "function")? };
+        let Some(attrs) = func.vertex_attributes().map_err(|e| e.to_string())? else {
+            return Ok(0);
+        };
+        if !out.is_null() && capacity > 0 {
+            let n = attrs.len().min(capacity);
+            let slice = unsafe { std::slice::from_raw_parts_mut(out, n) };
+            for (dst, attr) in slice.iter_mut().zip(attrs.iter()) {
+                *dst = HmMetalVertexAttrReflection::default();
+                write_fixed_c_str(&mut dst.name, attr.name());
+                dst.attribute_index = u64::from(attr.attribute_index());
+                dst.attribute_type = u64::from(attr.attribute_type().as_raw());
+                dst.active = u8::from(attr.is_active());
+                dst.patch_data = u8::from(attr.is_patch_data());
+                dst.patch_control_point_data = u8::from(attr.is_patch_control_point_data());
+            }
+        }
+        Ok(attrs.len())
+    })
+}
+
+/// Reflect a render pipeline's vertex and fragment bindings (`MTLRenderPipelineReflection`).
+/// Returns total binding count written (or available if `out_args` is null).
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_render_pipeline_reflection(
+    vertex: u64,
+    fragment: u64,
+    out_args: *mut HmMetalArgumentReflection,
+    args_cap: usize,
+    out_members: *mut HmMetalStructMemberReflection,
+    members_cap: usize,
+    out_member_count: *mut usize,
+) -> usize {
+    protect(0, || {
+        let vertex_fn = unsafe { handle_ref::<Function>(vertex, "vertex function")? };
+        let mut descriptor =
+            RenderPipelineDescriptor::new(StageSource::Function(vertex_fn.function_descriptor()));
+        if fragment != 0 {
+            let fragment_fn = unsafe { handle_ref::<Function>(fragment, "fragment function")? };
+            descriptor.fragment = Some(StageSource::Function(fragment_fn.function_descriptor()));
+        }
+        let refl = descriptor
+            .reflection(&metal2vulkan::Budget::standard())
+            .map_err(|e| e.to_string())?;
+        let mut args_vec = Vec::new();
+        let mut members_vec = Vec::new();
+        let mut push_stage = |stage: u32, bindings: &[metal2vulkan::reflection::Binding]| {
+            for b in bindings {
+                let mut entry = HmMetalArgumentReflection::default();
+                write_fixed_c_str(&mut entry.name, b.name());
+                entry.stage = stage;
+                entry.binding_type = b.binding_type().as_raw();
+                entry.access = b.access().as_raw();
+                entry.index = b.index();
+                entry.active = u8::from(b.is_used());
+                if let Some(buf) = b.buffer() {
+                    entry.buffer_alignment = buf.buffer_alignment();
+                    entry.buffer_data_size = buf.buffer_data_size();
+                    entry.buffer_data_type = u64::from(buf.buffer_data_type().as_raw());
+                    if let Some(st) = buf.buffer_struct_type() {
+                        let (ms, mc) = flatten_struct_members(st, &mut members_vec);
+                        entry.member_start = ms;
+                        entry.member_count = mc;
+                    }
+                }
+                if let Some(tex) = b.texture() {
+                    entry.texture_type = u64::from(tex.texture_type().as_raw());
+                    entry.texture_data_type = u64::from(tex.texture_data_type().as_raw());
+                }
+                args_vec.push(entry);
+            }
+        };
+        push_stage(0, refl.vertex_bindings());
+        push_stage(1, refl.fragment_bindings());
+        if !out_member_count.is_null() {
+            unsafe { *out_member_count = members_vec.len() };
+        }
+        if !out_members.is_null() && members_cap > 0 && !members_vec.is_empty() {
+            let n = members_vec.len().min(members_cap);
+            unsafe { ptr::copy_nonoverlapping(members_vec.as_ptr(), out_members, n) };
+        }
+        if !out_args.is_null() && args_cap > 0 && !args_vec.is_empty() {
+            let n = args_vec.len().min(args_cap);
+            unsafe { ptr::copy_nonoverlapping(args_vec.as_ptr(), out_args, n) };
+        }
+        Ok(args_vec.len())
+    })
+}
+
 /// Create a render pipeline from real vertex/fragment functions.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
@@ -1670,6 +1990,8 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
                 vertex_descriptor.layouts.insert(buffer_index, converted);
             }
             descriptor.vertex_descriptor = Some(vertex_descriptor);
+        } else if let Some(fallback_vd) = fallback_vertex_descriptor_from_function(vertex) {
+            descriptor.vertex_descriptor = Some(fallback_vd);
         }
         let pipeline = unsafe { handle_ref::<Device>(device, "device")? }
             .new_render_pipeline_state(&descriptor, &PipelineOptions::default())
@@ -2355,6 +2677,8 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline_ex(
                 vertex_descriptor.layouts.insert(buffer_index, converted);
             }
             descriptor.vertex_descriptor = Some(vertex_descriptor);
+        } else if let Some(fallback_vd) = fallback_vertex_descriptor_from_function(vertex) {
+            descriptor.vertex_descriptor = Some(fallback_vd);
         }
         let pipeline = unsafe { handle_ref::<Device>(device, "device")? }
             .new_render_pipeline_state(&descriptor, &PipelineOptions::default())
@@ -3295,6 +3619,131 @@ mod volume_texture_tests {
                 count >= expected_min,
                 "{name} parsed only {count} functions (expected >= {expected_min})"
             );
+        }
+    }
+
+    #[test]
+    fn msl_source_reflection_and_empty_vertex_descriptor_fallback() {
+        let src = br#"
+using namespace metal;
+struct xlatMtlShaderInput {
+    float3 a_position [[attribute(0)]];
+    float2 a_texcoord0 [[attribute(1)]];
+};
+struct xlatMtlShaderOutput {
+    float4 gl_Position [[position]];
+    float2 v_uv;
+};
+struct xlatMtlShaderUniform {
+    float4x4 u_modelViewProj;
+    float4 u_tint[2];
+};
+vertex xlatMtlShaderOutput xlatMtlMain(
+    xlatMtlShaderInput _mtl_i [[stage_in]],
+    constant xlatMtlShaderUniform& _mtl_u [[buffer(0)]]
+) {
+    xlatMtlShaderOutput _mtl_o;
+    _mtl_o.gl_Position = _mtl_u.u_modelViewProj * float4(_mtl_i.a_position, 1.0);
+    _mtl_o.v_uv = _mtl_i.a_texcoord0;
+    return _mtl_o;
+}
+fragment float4 fragMain(
+    xlatMtlShaderOutput _mtl_i [[stage_in]],
+    constant xlatMtlShaderUniform& _mtl_u [[buffer(0)]],
+    texturecube<float> s_tex [[texture(0)]],
+    sampler _mtlsmp_s_tex [[sampler(0)]]
+) {
+    return s_tex.sample(_mtlsmp_s_tex, float3(_mtl_i.v_uv, 1.0)) * _mtl_u.u_tint[0];
+}
+"#;
+        let device = hm_metal_objc_device_create();
+        if device == 0 {
+            return;
+        }
+        unsafe {
+            let lib = hm_metal_objc_device_new_library_with_source(device, src.as_ptr(), src.len());
+            assert_ne!(lib, 0, "compile failed: {:?}", std::ffi::CStr::from_ptr(hm_metal_objc_last_error()));
+            let vname = CString::new("xlatMtlMain").unwrap();
+            let fname = CString::new("fragMain").unwrap();
+            let vfn = hm_metal_objc_library_new_function(lib, vname.as_ptr());
+            let ffn = hm_metal_objc_library_new_function(lib, fname.as_ptr());
+            assert_ne!(vfn, 0);
+            assert_ne!(ffn, 0);
+
+            let mut attrs = [HmMetalVertexAttrReflection::default(); 8];
+            let attr_count = hm_metal_objc_function_vertex_attributes(vfn, attrs.as_mut_ptr(), attrs.len());
+            assert_eq!(attr_count, 2);
+            let name0 = std::ffi::CStr::from_ptr(attrs[0].name.as_ptr()).to_str().unwrap();
+            let name1 = std::ffi::CStr::from_ptr(attrs[1].name.as_ptr()).to_str().unwrap();
+            assert_eq!(name0, "a_position");
+            assert_eq!(attrs[0].attribute_index, 0);
+            assert_eq!(attrs[0].attribute_type, u64::from(DataType::Float3.as_raw()));
+            assert_eq!(attrs[0].active, 1);
+            assert_eq!(name1, "a_texcoord0");
+            assert_eq!(attrs[1].attribute_index, 1);
+            assert_eq!(attrs[1].attribute_type, u64::from(DataType::Float2.as_raw()));
+
+            let mut args = [HmMetalArgumentReflection::default(); 16];
+            let mut members = [HmMetalStructMemberReflection::default(); 32];
+            let mut member_count = 0usize;
+            let arg_count = hm_metal_objc_render_pipeline_reflection(
+                vfn,
+                ffn,
+                args.as_mut_ptr(),
+                args.len(),
+                members.as_mut_ptr(),
+                members.len(),
+                &mut member_count,
+            );
+            assert!(arg_count >= 4, "expected >= 4 bindings, got {arg_count}");
+            assert!(member_count >= 2, "expected >= 2 struct members, got {member_count}");
+            let vbuf = args[..arg_count]
+                .iter()
+                .find(|a| a.stage == 0 && a.binding_type == 0)
+                .expect("vertex uniform buffer");
+            assert_eq!(vbuf.index, 0);
+            assert_eq!(vbuf.buffer_data_size, 96);
+            assert_eq!(vbuf.member_count, 2);
+            let m0 = &members[vbuf.member_start as usize];
+            assert_eq!(std::ffi::CStr::from_ptr(m0.name.as_ptr()).to_str().unwrap(), "u_modelViewProj");
+            assert_eq!(m0.offset, 0);
+            let m1 = &members[vbuf.member_start as usize + 1];
+            assert_eq!(std::ffi::CStr::from_ptr(m1.name.as_ptr()).to_str().unwrap(), "u_tint");
+            assert_eq!(m1.offset, 64);
+            assert_eq!(m1.array_length, 2);
+            assert_eq!(m1.array_stride, 16);
+
+            let ftex = args[..arg_count]
+                .iter()
+                .find(|a| a.stage == 1 && a.binding_type == 2)
+                .expect("fragment texturecube");
+            assert_eq!(ftex.index, 0);
+            assert_eq!(ftex.texture_type, u64::from(TextureType::Cube.as_raw()));
+
+            // Pipeline creation with 0 explicit vertex attributes should succeed via fallback VertexDescriptor.
+            let mut attachments = [HmMetalColorAttachmentInfo::default(); 8];
+            attachments[0].pixel_format = u64::from(PixelFormat::BGRA8Unorm.as_raw());
+            attachments[0].write_mask = 15;
+            let pso = hm_metal_objc_device_new_render_pipeline_ex(
+                device,
+                vfn,
+                ffn,
+                attachments.as_ptr(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                0,
+                0,
+                1,
+            );
+            assert_ne!(pso, 0, "fallback pipeline failed: {:?}", std::ffi::CStr::from_ptr(hm_metal_objc_last_error()));
+
+            hm_metal_objc_pipeline_release(pso);
+            hm_metal_objc_function_release(ffn);
+            hm_metal_objc_function_release(vfn);
+            hm_metal_objc_library_release(lib);
+            hm_metal_objc_device_release(device);
         }
     }
 }

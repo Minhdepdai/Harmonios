@@ -2096,6 +2096,10 @@ impl Process {
                     self.complete_bsd_errno(frame, Errno::Esrch)
                 }
             }
+            Syscall::DisableThreadsignal => self.complete_bsd_ok(frame, 0),
+            Syscall::MemorystatusAvailableMemory => {
+                self.complete_bsd_ok(frame, 2 * 1024 * 1024 * 1024)
+            }
             Syscall::ProcInfo => match proc_info::query(self, frame) {
                 Some((0, result)) => self.complete_bsd_ok(frame, result),
                 Some((error, _)) => self.complete_bsd_err(frame, error),
@@ -2595,10 +2599,13 @@ impl Process {
             | Syscall::KdebugTraceString
             | Syscall::Iopolicysys => self.complete_bsd_ok(frame, 0),
             Syscall::Madvise => {
-                // Only advisory hints MADV_NORMAL(0)..MADV_FREE(5) are safe no-ops;
-                // MADV_FREE_REUSABLE(7)/REUSE(8)/CAN_REUSE(9)/ZERO(11) carry zeroing
-                // semantics that libsystem_malloc relies on, so return ENOTSUP quietly.
-                if frame.arguments[2] <= 5 {
+                // Advisory hints MADV_NORMAL(0)..MADV_PAGEOUT(10), including
+                // MADV_FREE_REUSABLE(7)/MADV_FREE_REUSE(8)/MADV_CAN_REUSE(9)
+                // used by V8's DiscardSystemPages/SetPermissions and libmalloc,
+                // do not guarantee immediate zeroing on Darwin and are valid
+                // no-ops returning 0. MADV_ZERO(11) requires guaranteed zeroing
+                // and remains ENOTSUP until backed by explicit zeroing.
+                if frame.arguments[2] <= 10 {
                     self.complete_bsd_ok(frame, 0)
                 } else {
                     self.complete_bsd_errno(frame, Errno::Enotsup)
@@ -4688,6 +4695,29 @@ mod tests {
         };
         assert!(process.dispatch(&mut cl));
         assert_eq!(cl.nzcv & CARRY, 0);
+    }
+
+    #[test]
+    fn madvise_accepts_reusable_hints_and_rejects_madv_zero() {
+        let process = Process::new(1000, 1, 1);
+        for advice in [0u64, 4, 5, 7, 8, 9, 10] {
+            let mut frame = TrapFrame {
+                number: Syscall::Madvise as i64,
+                arguments: [0x10000, 0x4000, advice, 0, 0, 0, 0, 0],
+                ..Default::default()
+            };
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.nzcv & CARRY, 0, "advice {advice} should succeed");
+            assert_eq!(frame.result[0], 0);
+        }
+        let mut zero = TrapFrame {
+            number: Syscall::Madvise as i64,
+            arguments: [0x10000, 0x4000, 11, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut zero));
+        assert_ne!(zero.nzcv & CARRY, 0);
+        assert_eq!(zero.result[0], u64::from(Errno::Enotsup.code()));
     }
 }
 

@@ -485,8 +485,8 @@ bool DispatchDarwinTrap(int number, void *context)
             gBegin + 0x67024000ULL + 4016,
             reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
     }
-    if (activeGuest) EnsureRenderServerPort(activeGuest, proc);
     DynamicGuestGateGuard dynamicGate;
+    if (activeGuest) EnsureRenderServerPort(activeGuest, proc);
     MarkAppCodeExecuted(pc);
     if (instruction == 0xd4360020) {
         // brk #0xb001: __os_unfair_lock_recursive_abort / corruption abort in libsystem_platform.

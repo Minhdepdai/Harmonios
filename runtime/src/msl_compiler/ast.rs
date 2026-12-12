@@ -33,12 +33,45 @@ pub enum ScalarTy {
     Float,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureKind {
+    Tex1D,
+    Tex2D,
+    Tex2DArray,
+    Tex3D,
+    TexCube,
+    TexCubeArray,
+    Depth2D,
+    Depth2DArray,
+    DepthCube,
+}
+
+impl TextureKind {
+    pub fn air_prefix(self) -> &'static str {
+        match self {
+            Self::Tex1D => "texture1d",
+            Self::Tex2D => "texture2d",
+            Self::Tex2DArray => "texture2d_array",
+            Self::Tex3D => "texture3d",
+            Self::TexCube => "texturecube",
+            Self::TexCubeArray => "texturecube_array",
+            Self::Depth2D => "depth2d",
+            Self::Depth2DArray => "depth2d_array",
+            Self::DepthCube => "depthcube",
+        }
+    }
+
+    pub fn is_depth(self) -> bool {
+        matches!(self, Self::Depth2D | Self::Depth2DArray | Self::DepthCube)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MslType {
     Scalar(ScalarTy),
     Vec(ScalarTy, u8),       // 2, 3, 4
     Mat(ScalarTy, u8, u8),   // (elem, cols, rows), e.g. float3x3
-    Texture2D(ScalarTy),     // texture2d<T, access::sample>
+    Texture(TextureKind, ScalarTy),
     Sampler,
     Struct(String),
     Array(Box<MslType>, usize),

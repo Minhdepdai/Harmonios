@@ -1094,6 +1094,9 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 }
             }
 #endif
+#if defined(__aarch64__)
+            GuestWaitLeave();
+#endif
             siglongjmp(*activeProbe, 1);
         }
         caughtSignal = number;
@@ -1188,6 +1191,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             }
         }
         faultAddress = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+        GuestWaitLeave();
 #endif
         siglongjmp(*activeProbe, 1);
     }
