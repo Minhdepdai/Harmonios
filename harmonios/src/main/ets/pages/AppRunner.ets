@@ -88,8 +88,7 @@ struct AppRunner {
   @LocalStorageLink('guestActive') @Watch('guestActiveChanged') guestActive: boolean = true;
   @State appName: string = 'Harmonios';
   @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
-  @State rendererStatus: string = '正在初始化图形表面';
-  @State rendererDetail: string = '';
+  @State rendererStatus: string = '初始化渲染表面';
   @State launchElapsedText: string = '0 ms';
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
@@ -166,27 +165,20 @@ struct AppRunner {
     const hasWindow = windowPtr.length > 0 && windowPtr !== '0x0';
 
     if (glesActive) {
-      this.rendererStatus = '正在初始化 OpenGL ES 渲染';
-      this.rendererDetail = dataFaultLoaded > 0 ? `已加载 ${dataFaultLoaded} 页缓存` : this.bundleId;
+      this.rendererStatus = dataFaultLoaded > 0 ? `初始化 OpenGL ES · ${dataFaultLoaded} 页` : '初始化 OpenGL ES';
     } else if (liveMetalPipelines > 0 || liveMetalTextures > 0 || scenePaints > 0) {
-      this.rendererStatus = '正在编译着色器并渲染首帧';
       const parts: string[] = [];
-      if (liveMetalPipelines > 0) parts.push(`Metal 管线 ${liveMetalPipelines}`);
+      if (liveMetalPipelines > 0) parts.push(`管线 ${liveMetalPipelines}`);
       if (liveMetalTextures > 0) parts.push(`纹理 ${liveMetalTextures}`);
-      if (dataFaultLoaded > 0) parts.push(`缓存 ${dataFaultLoaded} 页`);
-      this.rendererDetail = parts.join(' · ');
+      this.rendererStatus = parts.length > 0 ? `渲染首帧 · ${parts.join(' · ')}` : '渲染首帧';
     } else if (hasWindow || sceneReady) {
-      this.rendererStatus = '正在创建窗口与 UI 场景';
-      this.rendererDetail = dataFaultLoaded > 0 ? `已按需加载 ${dataFaultLoaded} 页缓存` : this.bundleId;
+      this.rendererStatus = dataFaultLoaded > 0 ? `创建窗口场景 · ${dataFaultLoaded} 页` : '创建窗口场景';
     } else if (appExecuted) {
-      this.rendererStatus = '正在执行应用入口与初始化';
-      this.rendererDetail = dataFaultLoaded > 0 ? `已按需加载 ${dataFaultLoaded} 页缓存` : this.bundleId;
+      this.rendererStatus = dataFaultLoaded > 0 ? `初始化应用 · ${dataFaultLoaded} 页` : '初始化应用';
     } else if (dyldEntryNs > 0) {
-      this.rendererStatus = '正在通过 dyld 动态链接系统库';
-      this.rendererDetail = dataFaultLoaded > 0 ? `已按需加载 ${dataFaultLoaded} 页缓存` : this.bundleId;
+      this.rendererStatus = dataFaultLoaded > 0 ? `链接系统库 · ${dataFaultLoaded} 页` : '链接系统库';
     } else {
-      this.rendererStatus = '正在映射 Mach-O 与共享缓存';
-      this.rendererDetail = this.bundleId;
+      this.rendererStatus = '映射共享缓存';
     }
   }
 
@@ -524,8 +516,7 @@ struct AppRunner {
   private async runApp(): Promise<void> {
     this.frameVisible = false;
     this.startLaunchTimer();
-    this.rendererStatus = '正在读取应用配置';
-    this.rendererDetail = this.bundleId;
+    this.rendererStatus = '加载应用配置';
     this.watchFrames();
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -577,8 +568,7 @@ struct AppRunner {
       for (let idx = 0; idx < totalBundleFiles; idx++) {
         const relative = manifest.bundleFiles[idx];
         if (idx === 0 || (idx + 1) % 32 === 0 || idx + 1 === totalBundleFiles) {
-          this.rendererStatus = '正在解压应用资源';
-          this.rendererDetail = `${idx + 1} / ${totalBundleFiles} 个文件`;
+          this.rendererStatus = `解压资源 ${idx + 1}/${totalBundleFiles}`;
         }
         if (relative.startsWith('/') || relative.split('/').includes('..')) {
           throw new Error('Target bundle manifest contains an invalid path');
@@ -657,8 +647,7 @@ struct AppRunner {
         for (let sIdx = 0; sIdx < sysrootFiles.length; sIdx++) {
           const relative = sysrootFiles[sIdx];
           if (sIdx === 0 || (sIdx + 1) % 8 === 0 || sIdx + 1 === sysrootFiles.length) {
-            this.rendererStatus = '正在准备系统运行库';
-            this.rendererDetail = `${sIdx + 1} / ${sysrootFiles.length} 个文件`;
+            this.rendererStatus = `准备系统库 ${sIdx + 1}/${sysrootFiles.length}`;
           }
           if (relative.startsWith('/') || relative.split('/').includes('..')) {
             throw new Error('Runtime library manifest contains an invalid path');
@@ -695,8 +684,7 @@ struct AppRunner {
       hilog.info(0x484d, 'AppRunner', 'sysroot=%{public}s default.metallib exists=%{public}d', sysrootDirectory, fs.accessSync(metalLibraryPath) ? 1 : 0);
       hilog.info(0x484d, 'AppRunner', 'Starting iOS Userspace execution for %{public}s (%{public}s)', manifest.name, manifest.bundleId);
       if (this.managedTarget) {
-        this.rendererStatus = '正在启动 iOS 运行环境';
-        this.rendererDetail = this.bundleId;
+        this.rendererStatus = '启动运行环境';
         const preLandscape = await this.preOrientFromInfoPlist(appDirectory);
         hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed');
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
@@ -780,9 +768,9 @@ struct AppRunner {
         runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, width, height, this.getUIContext().vp2px(1)) :
         runtime.attachRenderSurface(surfaceId, width, height, this.getUIContext().vp2px(1));
       if (!result.success) {
-        this.rendererStatus = `图形表面初始化失败: ${result.status}`;
+        this.rendererStatus = `表面初始化失败: ${result.status}`;
       } else if (!this.launchStarted) {
-        this.rendererStatus = '正在加载应用配置';
+        this.rendererStatus = '加载应用配置';
       }
       hilog.info(0x484d, 'AppRunner', 'attachRenderSurface: %{public}s (%{public}d x %{public}d)', result.status, width, height);
       if (result.success) {
@@ -864,14 +852,19 @@ struct AppRunner {
         .onDestroy(() => this.detachRenderSurface())
         .onTouch((event: TouchEvent) => {
           if (event) {
-            const touch = (event.touches && event.touches.length > 0) ? event.touches[0] :
-              (event.changedTouches && event.changedTouches.length > 0) ? event.changedTouches[0] : null;
-            if (touch) {
+            const list = (event.changedTouches && event.changedTouches.length > 0) ? event.changedTouches :
+              (event.touches && event.touches.length > 0) ? event.touches : [];
+            for (let i = 0; i < list.length; i++) {
+              const touch = list[i];
+              const tType = touch.type !== undefined ? touch.type : event.type;
+              const pointerId = touch.id !== undefined ? touch.id : 0;
               const handled = this.managedHandle > 0 ?
-                this.ensureRuntime().dispatchGuestSessionTouch(this.managedHandle, event.type, touch.x, touch.y) :
-                this.ensureRuntime().dispatchTouchEvent(event.type, touch.x, touch.y);
-              hilog.info(0x484d, 'AppRunner', 'onTouch: type=%{public}d x=%{public}s y=%{public}s handled=%{public}d',
-                event.type, `${touch.x}`, `${touch.y}`, handled ? 1 : 0);
+                this.ensureRuntime().dispatchGuestSessionTouch(this.managedHandle, tType, touch.x, touch.y, pointerId) :
+                this.ensureRuntime().dispatchTouchEvent(tType, touch.x, touch.y, pointerId);
+              if (tType !== TouchType.Move) {
+                hilog.info(0x484d, 'AppRunner', 'onTouch: type=%{public}d id=%{public}d x=%{public}s y=%{public}s handled=%{public}d',
+                  tType, pointerId, `${touch.x}`, `${touch.y}`, handled ? 1 : 0);
+              }
             }
           }
         })
@@ -890,116 +883,112 @@ struct AppRunner {
           .onDestroy(() => this.detachGlesSurface())
       }
       if (!this.frameVisible && this.splashSpec !== null) {
-        Stack({ alignContent: Alignment.TopStart }) {
-          ForEach(this.splashSpec.elements, (el: SplashElementSpec) => {
-            if (el.kind === 'image') {
-              if (el.fullScreen) {
-                Image(this.getSplashPixelMap(el))
+        Stack({ alignContent: Alignment.Bottom }) {
+          Stack({ alignContent: Alignment.TopStart }) {
+            ForEach(this.splashSpec.elements, (el: SplashElementSpec) => {
+              if (el.kind === 'image') {
+                if (el.fullScreen) {
+                  Image(this.getSplashPixelMap(el))
+                    .width('100%')
+                    .height('100%')
+                    .objectFit(this.splashObjectFit(el.contentMode))
+                } else if (el.contentMode === 'center' && el.pointWidth && el.pointHeight) {
+                  Column() {
+                    Image(this.getSplashPixelMap(el))
+                      .width(el.pointWidth)
+                      .height(el.pointHeight)
+                      .objectFit(ImageFit.Contain)
+                  }
                   .width('100%')
                   .height('100%')
-                  .objectFit(this.splashObjectFit(el.contentMode))
-              } else if (el.contentMode === 'center' && el.pointWidth && el.pointHeight) {
-                Column() {
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(HorizontalAlign.Center)
+                } else {
                   Image(this.getSplashPixelMap(el))
-                    .width(el.pointWidth)
-                    .height(el.pointHeight)
-                    .objectFit(ImageFit.Contain)
+                    .position({ x: `${(el.x * 100).toFixed(2)}%`, y: `${(el.y * 100).toFixed(2)}%` })
+                    .width(`${(el.width * 100).toFixed(2)}%`)
+                    .height(`${(el.height * 100).toFixed(2)}%`)
+                    .objectFit(this.splashObjectFit(el.contentMode))
                 }
-                .width('100%')
-                .height('100%')
-                .justifyContent(FlexAlign.Center)
-                .alignItems(HorizontalAlign.Center)
-              } else {
-                Image(this.getSplashPixelMap(el))
+              } else if (el.kind === 'rect') {
+                Column()
                   .position({ x: `${(el.x * 100).toFixed(2)}%`, y: `${(el.y * 100).toFixed(2)}%` })
                   .width(`${(el.width * 100).toFixed(2)}%`)
                   .height(`${(el.height * 100).toFixed(2)}%`)
-                  .objectFit(this.splashObjectFit(el.contentMode))
+                  .backgroundColor(this.isSplashDark() ? (el.colorDark || el.color || '#000000') : (el.color || '#FFFFFF'))
+              } else if (el.kind === 'label' && el.text) {
+                Text(el.text)
+                  .position({ x: `${(el.x * 100).toFixed(2)}%`, y: `${(el.y * 100).toFixed(2)}%` })
+                  .width(`${(el.width * 100).toFixed(2)}%`)
+                  .height(`${(el.height * 100).toFixed(2)}%`)
+                  .fontSize(el.fontSize || 20)
+                  .fontColor(this.isSplashDark() ? (el.colorDark || el.color || '#FFFFFF') : (el.color || '#000000'))
+                  .textAlign(TextAlign.Center)
               }
-            } else if (el.kind === 'rect') {
-              Column()
-                .position({ x: `${(el.x * 100).toFixed(2)}%`, y: `${(el.y * 100).toFixed(2)}%` })
-                .width(`${(el.width * 100).toFixed(2)}%`)
-                .height(`${(el.height * 100).toFixed(2)}%`)
-                .backgroundColor(this.isSplashDark() ? (el.colorDark || el.color || '#000000') : (el.color || '#FFFFFF'))
-            } else if (el.kind === 'label' && el.text) {
-              Text(el.text)
-                .position({ x: `${(el.x * 100).toFixed(2)}%`, y: `${(el.y * 100).toFixed(2)}%` })
-                .width(`${(el.width * 100).toFixed(2)}%`)
-                .height(`${(el.height * 100).toFixed(2)}%`)
-                .fontSize(el.fontSize || 20)
-                .fontColor(this.isSplashDark() ? (el.colorDark || el.color || '#FFFFFF') : (el.color || '#000000'))
-                .textAlign(TextAlign.Center)
-            }
-          }, (_el: SplashElementSpec, idx: number) => `splash_${idx}`)
+            }, (_el: SplashElementSpec, idx: number) => `splash_${idx}`)
+          }
+          .width('100%')
+          .height('100%')
+
           Row({ space: 8 }) {
             LoadingProgress()
-              .width(14)
-              .height(14)
+              .width(13)
+              .height(13)
               .color('#FFFFFF')
             Text(this.rendererStatus)
               .fontSize(12)
               .fontColor('#F2F2F7')
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .constraintSize({ maxWidth: '65%' })
-            Text('·')
-              .fontSize(12)
-              .fontColor('#AEAEB2')
+              .constraintSize({ maxWidth: 220 })
             Text(this.launchElapsedText)
               .fontSize(12)
               .fontFamily('monospace')
               .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
+              .fontColor('#D1D1D6')
           }
-          .padding({ left: 14, right: 14, top: 7, bottom: 7 })
-          .borderRadius(18)
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .borderRadius(16)
           .backgroundColor('#991C1C1E')
-          .position({ x: '50%', y: '100%' })
-          .markAnchor({ x: '50%', y: '100%' })
-          .offset({ x: 0, y: -(Math.max(this.safeBottom, 24) + 18) })
+          .margin({ bottom: Math.max(this.safeBottom, 16) + 12 })
         }
         .width('100%')
         .height('100%')
         .backgroundColor(this.isSplashDark() ? this.splashSpec.backgroundColorDark : this.splashSpec.backgroundColor)
-        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
       } else if (!this.frameVisible) {
-        Column({ space: 10 }) {
-          LoadingProgress()
-            .width(38)
-            .height(38)
-            .color($r('sys.color.ohos_id_color_emphasize'))
-          Text(`正在启动 ${this.appName}`)
-            .fontSize(19)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.ohos_id_color_text_primary'))
-          Text(this.rendererStatus)
-            .fontSize(13.5)
-            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-            .textAlign(TextAlign.Center)
-            .padding({ left: 24, right: 24 })
-          if (this.rendererDetail.length > 0) {
-            Text(this.rendererDetail)
-              .fontSize(11.5)
-              .fontFamily('monospace')
-              .fontColor($r('sys.color.ohos_id_color_text_tertiary'))
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column({ space: 12 }) {
+            LoadingProgress()
+              .width(34)
+              .height(34)
+              .color($r('sys.color.ohos_id_color_emphasize'))
+            Text(this.appName)
+              .fontSize(20)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.ohos_id_color_text_primary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .padding({ left: 24, right: 24 })
+            Text(this.rendererStatus)
+              .fontSize(13)
+              .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
-          Text(`已耗时 ${this.launchElapsedText}`)
+          .width('100%')
+          .height('100%')
+          .padding({ left: 32, right: 32 })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+
+          Text(this.launchElapsedText)
             .fontSize(12)
             .fontFamily('monospace')
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-            .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-            .borderRadius(12)
-            .backgroundColor($r('sys.color.ohos_id_color_card_bg'))
-            .margin({ top: 4 })
+            .fontColor($r('sys.color.ohos_id_color_text_tertiary'))
+            .margin({ bottom: Math.max(this.safeBottom, 16) + 16 })
         }
         .width('100%')
         .height('100%')
-        .justifyContent(FlexAlign.Center)
         .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
       }
     }
