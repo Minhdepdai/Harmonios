@@ -79,7 +79,8 @@ interface AppItem {
   moduleName: string;
   abilityName: string;
   icon: ResourceStr;
-  versionInfo: string;
+  version: string;
+  subtitle: string;
   isRunnable: boolean;
 }
 
@@ -717,16 +718,14 @@ struct Index {
               hilog.warn(0x484d, 'Harmonios', 'Ignoring incomplete guest metadata in %{public}s', moduleInfo.name);
               continue;
             }
-            if (guest.bundleId === 'com.apple.DragUI.druid' ||
-                guest.bundleId === 'com.apple.pluginkit.pkd' ||
-                guest.bundleId === 'com.apple.lsd' ||
-                guest.bundleId === 'com.apple.runningboardd' ||
-                guest.bundleId === 'com.apple.chronod') {
+            if (this.isBackgroundSystemDaemon(guest.bundleId)) {
+              if (hostContext) {
+                this.stageBackgroundDaemonBundle(hostContext, guest.moduleName, guest.bundleId);
+              }
               continue;
             }
             const version = guest.version || '1.0';
-            const versionInfo = guest.size ? `${version} · ${guest.bundleId} · ${guest.size}` :
-              `${version} · ${guest.bundleId}`;
+            const subtitle = guest.size ? `${guest.bundleId} · ${guest.size}` : guest.bundleId;
             byBundle.set(guest.bundleId, {
               id: guest.bundleId,
               name: guest.name,
@@ -734,7 +733,8 @@ struct Index {
               moduleName: guest.moduleName,
               abilityName: guest.abilityName,
               icon: this.resolveGuestIcon(hostContext, guest),
-              versionInfo: versionInfo,
+              version: version,
+              subtitle: subtitle,
               isRunnable: true
             });
           } catch (error) {
@@ -764,13 +764,73 @@ struct Index {
     return `${context.getApplicationContext().filesDir}/guest-data/fun.oboard.harmonios.home/Library/SpringBoard`;
   }
 
+  private stageBackgroundDaemonBundle(
+    hostContext: common.UIAbilityContext,
+    moduleName: string,
+    bundleId: string
+  ): void {
+    try {
+      const moduleContext = hostContext.createModuleContext(moduleName);
+      const manifestRaw = moduleContext.resourceManager.getRawFileContentSync('target/manifest.json');
+      const manifestText = util.TextDecoder.create('utf-8').decodeToString(
+        new Uint8Array(manifestRaw.buffer.slice(manifestRaw.byteOffset, manifestRaw.byteOffset + manifestRaw.byteLength))
+      );
+      const manifest = JSON.parse(manifestText) as TargetManifest;
+      if (!manifest.bundleDirectory || !manifest.bundleFiles || manifest.bundleFiles.length === 0) {
+        return;
+      }
+      const appDir = `${moduleContext.filesDir}/apps/${manifest.bundleDirectory}`;
+      const manifestPath = `${appDir}/manifest.json`;
+      if (fs.accessSync(manifestPath)) {
+        return;
+      }
+      if (!fs.accessSync(appDir)) {
+        fs.mkdirSync(appDir, true);
+      }
+      for (const relative of manifest.bundleFiles) {
+        if (relative.startsWith('/') || relative.split('/').includes('..')) {
+          continue;
+        }
+        const outPath = `${appDir}/${relative}`;
+        const parent = outPath.substring(0, outPath.lastIndexOf('/'));
+        if (!fs.accessSync(parent)) {
+          fs.mkdirSync(parent, true);
+        }
+        const encodedRaw = relative.split('/').map((part: string) =>
+          part.startsWith('.') ? `__hm_dot__${part.substring(1)}` : part
+        ).join('/');
+        const bytes = moduleContext.resourceManager.getRawFileContentSync(`target/bundle/${encodedRaw}`);
+        const file = fs.openSync(outPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        } finally {
+          fs.closeSync(file);
+        }
+      }
+      const mf = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(mf.fd, manifestText);
+      } finally {
+        fs.closeSync(mf);
+      }
+      hilog.info(0x484d, 'HarmoniosVPM', 'Silently staged background VPM module %{public}s (%{public}s) -> %{public}s',
+        bundleId, moduleName, appDir);
+    } catch (error) {
+      hilog.warn(0x484d, 'HarmoniosVPM', 'Failed to stage background VPM module %{public}s: %{public}s',
+        moduleName, String(error));
+    }
+  }
+
   private isBackgroundSystemDaemon(bundleId: string): boolean {
     return bundleId === 'com.apple.DragUI.druid' ||
       bundleId === 'com.apple.runningboardd' ||
       bundleId === 'com.apple.lsd' ||
       bundleId === 'com.apple.pluginkit.pkd' ||
       bundleId === 'com.apple.chronod' ||
-      bundleId.endsWith('.appex');
+      bundleId === 'com.apple.containermanagerd' ||
+      bundleId.endsWith('.appex') ||
+      bundleId.endsWith('Widget') ||
+      bundleId.endsWith('WidgetExtension');
   }
 
   private syncSpringBoardHomeCatalog(): void {
@@ -1289,6 +1349,90 @@ struct Index {
     }
   }
 
+  private requestUninstallViaInstaller(app: AppItem): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        bundleName: 'fun.oboard.harmonios.installer',
+        abilityName: 'InstallerAbility',
+        parameters: {
+          'cliAction': 'uninstall',
+          'uninstallModule': app.moduleName,
+          'uninstallAppName': app.name
+        }
+      };
+      context.startAbility(want).catch((err: BusinessError) => {
+        hilog.warn(0x484d, 'Harmonios', 'requestUninstallViaInstaller failed: %{public}s', err.message);
+        this.getUIContext().getPromptAction().showToast({
+          message: '请先安装「果易通安装器」以卸载应用',
+          duration: 2400
+        });
+      });
+    } catch (err) {
+      hilog.warn(0x484d, 'Harmonios', 'requestUninstallViaInstaller error: %{public}s', String(err));
+    }
+  }
+
+  private confirmUninstallApp(app: AppItem): void {
+    this.getUIContext().showAlertDialog({
+      title: `卸载「${app.name}」`,
+      message: `确定要卸载 ${app.name} (${app.bundleId}) 吗？`,
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '卸载',
+        fontColor: '#E53935',
+        action: () => {
+          this.requestUninstallViaInstaller(app);
+        }
+      }
+    });
+  }
+
+  @Builder
+  private appActionMenu(app: AppItem) {
+    Menu() {
+      MenuItem({
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.play_circle'))
+          .fontSize(18)
+          .fontColor([$r('app.color.text_primary')]),
+        content: '打开'
+      })
+        .enabled(app.isRunnable)
+        .onClick(() => {
+          if (app.isRunnable) {
+            this.openInstalledApp(app);
+          }
+        })
+
+      MenuItem({
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.house'))
+          .fontSize(18)
+          .fontColor([$r('app.color.text_primary')]),
+        content: '添加到桌面'
+      })
+        .enabled(app.isRunnable && this.shortcutBusyId.length === 0)
+        .onClick(() => {
+          this.addAppToHomeScreen(app);
+        })
+
+      MenuItem({
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
+          .fontSize(18)
+          .fontColor(['#E53935']),
+        content: '卸载'
+      })
+        .contentFontColor('#E53935')
+        .onClick(() => {
+          this.confirmUninstallApp(app);
+        })
+    }
+  }
+
   // --- Tab 0: Applications (Harmonios Launcher Catalog & Runner) ---
   @Builder
   private applicationsCatalogView() {
@@ -1389,71 +1533,79 @@ struct Index {
         List({ space: 12, scroller: this.appsListScroller }) {
           ForEach(this.appsList.filter((app: AppItem) => !this.isBackgroundSystemDaemon(app.bundleId)), (app: AppItem) => {
             ListItem() {
-              Row({ space: 14 }) {
-                Image(app.icon)
-                  .alt($r('app.media.startIcon'))
-                  .width(52)
-                  .height(52)
-                  .borderRadius(13)
-                  .objectFit(ImageFit.Cover)
-                  .shadow({ radius: 6, color: '#14000000', offsetY: 2 })
+              Row({ space: 10 }) {
+                Row({ space: 12 }) {
+                  Image(app.icon)
+                    .alt($r('app.media.startIcon'))
+                    .width(52)
+                    .height(52)
+                    .borderRadius(13)
+                    .objectFit(ImageFit.Cover)
+                    .shadow({ radius: 6, color: '#14000000', offsetY: 2 })
 
-                Column({ space: 3 }) {
-                  Text(app.name)
-                    .fontSize(16)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.text_primary'))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(app.versionInfo)
-                    .fontSize(11.5)
-                    .lineHeight(16)
-                    .fontColor($r('app.color.text_secondary'))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
-
-                Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                  Row({ space: 4 }) {
-                    if (this.shortcutBusyId === app.id) {
-                      LoadingProgress()
-                        .width(14)
-                        .height(14)
-                        .color($r('sys.color.ohos_id_color_emphasize'))
-                    } else {
-                      SymbolGlyph($r('sys.symbol.house'))
-                        .fontSize(13)
-                        .fontColor([$r('sys.color.ohos_id_color_emphasize')])
-                      Text('桌面')
-                        .fontSize(12)
+                  Column({ space: 4 }) {
+                    Row({ space: 6 }) {
+                      Text(app.name)
+                        .fontSize(16)
                         .fontWeight(FontWeight.Medium)
-                        .fontColor($r('sys.color.ohos_id_color_emphasize'))
-                    }
-                  }
-                  .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-                }
-                .backgroundColor($r('app.color.inset_background'))
-                .enabled(app.isRunnable && this.shortcutBusyId.length === 0)
-                .accessibilityText(`将 ${app.name} 添加到桌面`)
-                .onClick(() => this.addAppToHomeScreen(app))
+                        .fontColor($r('app.color.text_primary'))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
 
-                Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                  Text('打开')
-                    .fontSize(13)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(app.isRunnable ? $r('sys.color.ohos_id_color_text_primary_contrary') : $r('app.color.text_tertiary'))
-                    .padding({ left: 16, right: 16, top: 7, bottom: 7 })
+                      Text(app.version.startsWith('v') ? app.version : `v${app.version}`)
+                        .fontSize(11)
+                        .fontFamily('monospace')
+                        .fontColor($r('app.color.text_secondary'))
+                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        .backgroundColor($r('app.color.inset_background'))
+                        .borderRadius(6)
+                        .flexShrink(0)
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
+
+                    Text(app.subtitle)
+                      .fontSize(12)
+                      .lineHeight(16)
+                      .fontColor($r('app.color.text_secondary'))
+                      .maxLines(1)
+                      .wordBreak(WordBreak.BREAK_ALL)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
                 }
-                .backgroundColor(app.isRunnable ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.inset_background'))
-                .enabled(app.isRunnable)
+                .layoutWeight(1)
+                .alignItems(VerticalAlign.Center)
                 .onClick(() => {
-                  if (app.isRunnable) this.openInstalledApp(app);
+                  if (app.isRunnable) {
+                    this.openInstalledApp(app);
+                  }
                 })
+
+                Button({ type: ButtonType.Circle, stateEffect: true }) {
+                  if (this.shortcutBusyId === app.id) {
+                    LoadingProgress()
+                      .width(16)
+                      .height(16)
+                      .color($r('sys.color.ohos_id_color_emphasize'))
+                  } else {
+                    SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+                      .fontSize(18)
+                      .fontColor([$r('app.color.text_secondary')])
+                  }
+                }
+                .width(34)
+                .height(34)
+                .backgroundColor($r('app.color.inset_background'))
+                .accessibilityText(`${app.name} 更多操作`)
+                .bindMenu(this.appActionMenu(app))
               }
               .width('100%')
-              .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+              .alignItems(VerticalAlign.Center)
+              .padding({ left: 14, right: 12, top: 12, bottom: 12 })
               .backgroundColor($r('app.color.card_background'))
               .borderRadius(16)
               .border({ width: 0.5, color: $r('app.color.border_subtle') })

@@ -1626,18 +1626,9 @@ impl InstallerBackend {
         sign_hap_native(&material, &unsigned_hap, &signed_hap)?;
         self.push_log("info", format!("Signed guest HAP: {}", signed_hap.display()));
 
-        // 3. Uninstall any stale module for the same Bundle ID so no duplicates accumulate
+        // 3. Install guest HAP in-place (`-r`), then remove any legacy differently-named
+        //    modules sharing the same iOS Bundle ID so no duplicates coexist.
         self.update_job("Deploying guest HAP to device via HDC", 80);
-        for existing in &env.installed_apps {
-            if existing.bundle_id == inspected.bundle_id {
-                self.push_log(
-                    "info",
-                    format!("Removing previous module {} for {}", existing.module_name, existing.bundle_id),
-                );
-                let _ = self.uninstall_app(target, &existing.module_name);
-            }
-        }
-
         let install_out = self.run_hdc(
             Some(target),
             &["install", "-r", &signed_hap.to_string_lossy()],
@@ -1645,6 +1636,21 @@ impl InstallerBackend {
         self.push_log("info", format!("hdc install: {}", install_out.trim()));
         if install_out.contains("error:") || install_out.contains("failed") {
             return Err(format_hdc_install_error("设备拒绝安装应用", &install_out));
+        }
+
+        for existing in &env.installed_apps {
+            if existing.bundle_id == inspected.bundle_id
+                && existing.module_name != repacked.module_name
+            {
+                self.push_log(
+                    "info",
+                    format!(
+                        "Removing previous module {} for {}",
+                        existing.module_name, existing.bundle_id
+                    ),
+                );
+                let _ = self.uninstall_app(target, &existing.module_name);
+            }
         }
 
         // 4. Optional launch

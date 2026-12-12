@@ -189,16 +189,17 @@ pub(crate) fn component(kind: &str) -> Result<&'static str> {
     }
 }
 fn module_name(manifest: &Value) -> Result<String> {
-    let name = manifest["name"].as_str().ok_or("manifest missing name")?;
     let bundle = manifest["bundleId"]
         .as_str()
-        .ok_or("manifest missing bundleId")?;
-    let sha = manifest["sha256"]
-        .as_str()
-        .ok_or("manifest missing sha256")?;
+        .ok_or("manifest missing bundleId")?
+        .trim();
+    let stem_source = bundle
+        .rsplit('.')
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or(bundle);
     let mut stem = String::new();
     let mut underscore = false;
-    for ch in name.to_lowercase().chars() {
+    for ch in stem_source.to_lowercase().chars() {
         if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
             stem.push(ch);
             underscore = false;
@@ -211,7 +212,7 @@ fn module_name(manifest: &Value) -> Result<String> {
     // characters. Its value has a leading `:`, so reserve 16 bytes for that,
     // `guest_`, the separator, and the deterministic eight-hex suffix.
     let stem = stem.trim_matches('_').chars().take(15).collect::<String>();
-    let hash = format!("{:x}", Sha256::digest(format!("{bundle}:{sha}").as_bytes()));
+    let hash = format!("{:x}", Sha256::digest(bundle.as_bytes()));
     Ok(format!(
         "guest_{}_{}",
         if stem.is_empty() { "app" } else { &stem },
@@ -1148,9 +1149,10 @@ mod tests {
     #[test]
     fn module_name_is_stable_and_safe() {
         let manifest = j!({"name":"Weather !","bundleId":"org.example.weather","sha256":"abc"});
+        let updated = j!({"name":"Weather Pro","bundleId":"org.example.weather","sha256":"def"});
         assert_eq!(
             module_name(&manifest).unwrap(),
-            module_name(&manifest).unwrap()
+            module_name(&updated).unwrap()
         );
         assert!(module_name(&manifest)
             .unwrap()

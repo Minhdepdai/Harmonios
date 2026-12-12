@@ -2743,33 +2743,90 @@ async fn handle_server_file_send(
             offset += n as u64;
         }
 
-        // Step 4: Send FileFinish and wait for daemon completion
-        let file_finish = TaskMessage {
-            channel_id,
-            command: HdcCommand::FileFinish,
-            payload: vec![1],
-        };
-        let data = concat_pack(&file_finish);
-        send_to_session(tcp_map, usb_map, session_id, &data).await?;
+        // Step 4: Wait for daemon to finish writing all file_size bytes to disk.
+        //
+        // CRITICAL: hdcd writes FileData chunks asynchronously via libuv's fs
+        // worker pool and sends FileFinish once all `file_size` bytes have been
+        // flushed and closed. Sending FileFinish from host *before* hdcd sends
+        // its write-completion FileFinish causes hdcd to abort in-flight async
+        // writes and silently truncate multi-GB files (e.g. 2.3 GB cache-data.pack).
+        // Only empty (0-byte) files need an immediate host FileFinish because no
+        // FileData packets are sent.
+        if file_size == 0 {
+            let file_finish = TaskMessage {
+                channel_id,
+                command: HdcCommand::FileFinish,
+                payload: vec![0],
+            };
+            let data = concat_pack(&file_finish);
+            send_to_session(tcp_map, usb_map, session_id, &data).await?;
+        }
 
-        // Daemon may send FileFinish payload=[1] first (write completion notify),
-        // then FileFinish payload=[0] (reply to our FileFinish). Wait for the final one.
         // daemon 写完成后还需 fsync 大文件到存储，耗时与文件大小成正比
         // （实测 2GB 超过固定 30s），按大小自适应：60s 基础 + 每 GB 180s。
         let finish_timeout_secs = 60u64.saturating_add((file_size / (1024 * 1024 * 1024)).saturating_mul(180));
         let timeout = tokio::time::Duration::from_secs(finish_timeout_secs.max(60));
         let result = tokio::time::timeout(timeout, async {
+            let mut host_finish_acked = file_size == 0;
+            let mut last_error: Option<String> = None;
             loop {
                 match rx.recv().await {
                     Some(task) => {
                         match task.command {
                             HdcCommand::FileFinish => {
-                                if task.payload.is_empty() || task.payload[0] == 0 {
+                                let daemon_flag = task.payload.first().copied().unwrap_or(0);
+                                if daemon_flag != 0 && !host_finish_acked {
+                                    // Daemon reports all `file_size` bytes written & closed;
+                                    // reply FileFinish[0] ("no more files in batch") and complete.
+                                    let ack = TaskMessage {
+                                        channel_id,
+                                        command: HdcCommand::FileFinish,
+                                        payload: vec![0],
+                                    };
+                                    let data = concat_pack(&ack);
+                                    let _ = send_to_session(tcp_map, usb_map, session_id, &data).await;
+                                    host_finish_acked = true;
+                                    // Wait briefly for daemon's final close/ack so channel drains cleanly.
+                                    let _ = tokio::time::timeout(
+                                        tokio::time::Duration::from_secs(2),
+                                        async {
+                                            while let Some(next) = rx.recv().await {
+                                                if matches!(
+                                                    next.command,
+                                                    HdcCommand::FileFinish | HdcCommand::KernelChannelClose
+                                                ) {
+                                                    break;
+                                                }
+                                            }
+                                        },
+                                    )
+                                    .await;
                                     return Ok::<_, io::Error>("FileTransfer finish\r\n");
                                 }
-                                // payload=[1] is daemon's write completion, keep waiting
+                                if let Some(err) = last_error {
+                                    return Err(Error::new(ErrorKind::Other, err));
+                                }
+                                return Ok::<_, io::Error>("FileTransfer finish\r\n");
+                            }
+                            HdcCommand::KernelEcho | HdcCommand::KernelEchoRaw => {
+                                let msg = String::from_utf8_lossy(&task.payload).trim().to_string();
+                                if !msg.is_empty() {
+                                    let lower = msg.to_ascii_lowercase();
+                                    if lower.contains("[fail]") || lower.contains("error") || lower.contains("no space") {
+                                        last_error = Some(msg);
+                                    }
+                                }
                             }
                             HdcCommand::KernelChannelClose => {
+                                if let Some(err) = last_error {
+                                    return Err(Error::new(ErrorKind::Other, err));
+                                }
+                                if file_size > 0 && !host_finish_acked {
+                                    return Err(Error::new(
+                                        ErrorKind::UnexpectedEof,
+                                        "Daemon closed channel before FileFinish confirmation",
+                                    ));
+                                }
                                 return Ok("FileTransfer finish\r\n");
                             }
                             _ => {}

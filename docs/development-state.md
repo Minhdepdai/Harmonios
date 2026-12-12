@@ -186,6 +186,23 @@
    - 重编 `hmruntime` HSP 并经 `install_system_app --update-runtime` 热更至 MRT-AL10（`10.0.0.140:37269`，`versionCode=1000042`）。
    - **MRT-AL10 真机验证**：冷启 `com.rovio.BadPiggies`（`Guest_0d124868Ability`），hilog 确认 `[containermanagerd] lookup new port=0x9d03` 与 `[containermanagerd] xpc cmd=39 class=13 id=systemgroup.com.apple.configurationprofiles -> /HarmoniosData/SystemGroupContainers/systemgroup.com.apple.configurationprofiles` 正常完成，无新崩溃日志，`status=running`、`crashed=false`、`validFrameCount=8`、`CAMetalDrawable direct-VkSwapchain size=2860x1272 present=0.23ms`。
 
+### 2026-12-12 修复重装环境 `cache-data-header-invalid`、同包名重复共存及安装器/果易通列表布局（MRT-AL10）
+
+1. **修复重装环境后全应用报 `cache-data-header-invalid`（无需重装任何 APP）**（[server.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/muka_rust_hdc/hdc/src/server.rs)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)）：
+   - **根因**：`muka_hdc` 的 `handle_file_send` 在发完最后一个 `FileData` 后不等 `hdcd` 异步 `uv_fs_write` 落盘完成就抢先发送 `FileFinish[1]`，导致 `hdcd` 提前关闭文件句柄并静默截断 2.3 GB 的 `cache-data.pack`（`2,329,690,112 → 2,218,891,200` 字节），触发 `data_pager.cpp` 中 `Q(header + 48) != info.st_size` 报 `cache-data-header-invalid`。与已安装 guest APP 无关，无需重装应用。
+   - **修复**：`handle_file_send` 对非空文件不再抢先发 `FileFinish`，改为等待 `hdcd` 发送写完成 `FileFinish[1]` 后再回复 `FileFinish[0]`；`sync_sysroot_to_sandbox` 新增前置完整性检查（设备已有同大小且 `cache-data.pack.json` 一致时跳过重复推送）与推送后精确字节数校验（`remote_file_size == local_size`）。
+   - **踩坑备忘**：HarmonyOS `shell -b` 的 `sharefs`（`sharefs_debug_file:s0`）禁止 `rename()`（`mv` 报 `Permission denied`），因此 `cache-data.pack` 须直接推送至目标路径并做字节数校验，不可使用 `.tmp` + `mv`。
+2. **修复同 `bundleId` 安装共存问题，保证每个 iOS 包名唯一覆盖**（[hap_repack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/hap_repack.rs)、[native_install.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/native_install.rs)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[backend.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/harmonios-installer-native/src/backend.rs)）：
+   - `make_fixed_module_name` 与 `module_name` 改为仅由 `bundle_id` 派生（移除对二进制 `sha256` 与显示名 `app_name` 的依赖），同包名升级/重装始终映射到同一 `moduleName` 并通过 `hdc install -r` 原地覆盖；安装成功后自动扫描 `bm dump` 并卸载同 `bundleId` 的旧哈希 `guest_*` 模块（兼容 `.ipa`/`.tipa`/`.deb`/`.app` 与预打包 `.hap`），且用户数据位于 `guest-data/<bundleId>` 不受影响。
+3. **优化安装器列表分组与果易通主界面卡片布局**（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)、[InstallerAbility.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/entryability/InstallerAbility.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/Index.ets)）：
+   - **安装器**：按 `bundleId` 将「用户应用」置顶、「系统应用」单独分组（支持展开/收起），同时过滤后台守护进程/小组件；新增 `cliAction=uninstall` 以便果易通主界面直连卸载。
+   - **果易通主界面**：去掉每行右侧占用宽度的「桌面」「打开」双按钮，改为点击图标与标题区域直接打开应用；标题右侧显示紧凑版本徽章、下方整行清晰展示 `bundleId`（`WordBreak.BREAK_ALL` 不再截断在版本号后）；右侧仅保留一个圆形 `⋮` 菜单按钮，弹出「打开 / 添加到桌面 / 卸载」。
+4. **验证证据（MRT-AL10，`10.0.0.140:37269`）**：
+   - `cargo test --manifest-path tools/converter/Cargo.toml --lib`：**77 passed, 0 failed**。
+   - 真机实测修复后的 `muka_hdc` 推送 `cache-data.pack` 完整落盘 **`2,329,690,112` 字节**；直接启动未重装的旧 `Settings` 模块无 `cache-data-header-invalid` 报错。
+   - 真机实测重装 `Calculator_UI`（改版本号与显示名）、`Bad Piggies`、`Candy Crush Saga` 均自动替换旧哈希模块，设备内每包名严格唯一。
+   - 真机截图确认果易通主界面 `bundleId` 完整可读且布局整洁，安装器「用户应用」置顶并与「系统应用」分离。
+
 ### 2026-12-11 修复 `ohos-installer` 每半秒周期性卡顿（主线程阻塞与重复重绘）（MRT-AL10）
 
 1. **根因定位**：

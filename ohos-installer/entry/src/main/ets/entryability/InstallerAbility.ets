@@ -76,6 +76,13 @@ export default class InstallerAbility extends UIAbility {
     const autoLaunch = launchRaw === true || launchRaw === 'true' || launchRaw === '1';
 
     if (cliAction.length > 0) {
+      if (cliAction === 'uninstall') {
+        const mod = (want.parameters?.['uninstallModule'] as string | undefined) ?? '';
+        const appName = (want.parameters?.['uninstallAppName'] as string | undefined) ?? '';
+        AppStorage.setOrCreate('incomingUninstallAppName', appName);
+        this.publishIncomingTask(mod, false, cliJobId, cliAction);
+        return;
+      }
       const cliPkg = (want.parameters?.['autoInstallIpa'] as string | undefined) ?? '';
       this.publishIncomingTask(cliPkg, autoLaunch, cliJobId, cliAction);
       return;

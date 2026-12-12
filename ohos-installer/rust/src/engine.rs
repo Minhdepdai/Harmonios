@@ -13,8 +13,9 @@ use harmonios_installer_core::native_sign::{
     generate_keystore_and_csr, sign_hap_native, verify_keystore_matches_cert,
 };
 use harmonios_converter::toolkit::hap_repack::{
-    fast_file_fingerprint, inspect_p7b_profile, read_package_version_code, repack_base_hap_or_hsp,
-    repack_guest_hap, repack_ioscache_hsp, SigningMaterial,
+    fast_file_fingerprint, inspect_p7b_profile, read_guest_hap_identity,
+    read_package_version_code, repack_base_hap_or_hsp, repack_guest_hap, repack_ioscache_hsp,
+    SigningMaterial,
 };
 use harmonios_converter::toolkit::{import_ipsw_to_sysroot, set_progress_hook};
 use serde::{Deserialize, Serialize};
@@ -1079,6 +1080,27 @@ impl OhosInstallerEngine {
         Ok("果易通运行环境安装完成".into())
     }
 
+    fn remote_file_size(&self, addr: &str, bundle: &str, remote_path: &str) -> Option<u64> {
+        let cmd = format!("stat -c %s '{remote_path}' 2>/dev/null || ls -ln '{remote_path}' 2>/dev/null");
+        let out = self.run_hdc(Some(addr), &["shell", "-b", bundle, &cmd]).ok()?;
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(sz) = trimmed.parse::<u64>() {
+                return Some(sz);
+            }
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() >= 5 {
+                if let Ok(sz) = cols[4].parse::<u64>() {
+                    return Some(sz);
+                }
+            }
+        }
+        None
+    }
+
     fn sync_sysroot_to_sandbox(&self, addr: &str, bundle: &str, sysroot: &Path) -> Result<(), String> {
         let mut small_files: Vec<(PathBuf, String)> = Vec::new();
         for name in ["cache-data.pack.json", "cache-info.json"] {
@@ -1113,15 +1135,62 @@ impl OhosInstallerEngine {
             &["shell", "-b", bundle, "mkdir", "-p", "data/storage/el2/base/files/sysroot"],
         );
 
-        // 1. Push large cache-data.pack directly (no duplicate copy into tar).
+        // 1. Push large cache-data.pack directly with exact byte-size verification,
+        //    skipping re-transfer when the sandbox already holds the identical intact pack.
+        //    Note: HarmonyOS `sharefs` (`shell -b`) denies `rename()` (`mv`) with EACCES,
+        //    so we write directly to `cache-data.pack` and verify `remote_size == local_size`.
         let data_pack = sysroot.join("cache-data.pack");
         if data_pack.is_file() {
-            self.set_progress(96, "正在同步 cache-data.pack...");
-            let lstr = data_pack.to_string_lossy().to_string();
+            let local_size = fs::metadata(&data_pack).map(|m| m.len()).unwrap_or(0);
             let remote = "data/storage/el2/base/files/sysroot/cache-data.pack";
-            let out = self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, remote])?;
-            if out.contains("[Fail]") {
-                return Err(format!("推送 {remote} 失败: {}", out.trim()));
+            let _ = self.run_hdc(
+                Some(addr),
+                &[
+                    "shell",
+                    "-b",
+                    bundle,
+                    "rm -f data/storage/el2/base/files/sysroot/cache-data.pack.tmp",
+                ],
+            );
+            let local_meta = fs::read_to_string(sysroot.join("cache-data.pack.json")).ok();
+            let remote_size = self.remote_file_size(addr, bundle, remote);
+            let remote_meta = self
+                .run_hdc(
+                    Some(addr),
+                    &[
+                        "shell",
+                        "-b",
+                        bundle,
+                        "cat data/storage/el2/base/files/sysroot/cache-data.pack.json 2>/dev/null",
+                    ],
+                )
+                .ok();
+            let already_intact = local_size > 64
+                && remote_size == Some(local_size)
+                && match (&local_meta, &remote_meta) {
+                    (Some(l), Some(r)) => l.trim() == r.trim(),
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+            if already_intact {
+                self.push_log(format!(
+                    "cache-data.pack already intact ({local_size} bytes), skipping re-transfer"
+                ));
+            } else {
+                self.set_progress(96, "正在同步 cache-data.pack...");
+                let lstr = data_pack.to_string_lossy().to_string();
+                let out =
+                    self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, remote])?;
+                if out.contains("[Fail]") {
+                    return Err(format!("推送 {remote} 失败: {}", out.trim()));
+                }
+                let got_size = self.remote_file_size(addr, bundle, remote).unwrap_or(0);
+                if local_size == 0 || got_size != local_size {
+                    return Err(format!(
+                        "推送 cache-data.pack 不完整（预期 {local_size} 字节，实际 {got_size} 字节），请重试"
+                    ));
+                }
+                self.push_log(format!("synced cache-data.pack ({got_size} bytes verified)"));
             }
         }
 
@@ -1212,6 +1281,40 @@ impl OhosInstallerEngine {
         Ok(())
     }
 
+    fn uninstall_duplicate_guest_modules(
+        &self,
+        addr: &str,
+        host_bundle: &str,
+        bundle_id: &str,
+        keep_module: &str,
+    ) {
+        let target_bid = bundle_id.trim();
+        if target_bid.is_empty() {
+            return;
+        }
+        let Ok(dump) = self.run_hdc(Some(addr), &["shell", "bm", "dump", "-n", host_bundle]) else {
+            return;
+        };
+        for (mod_name, bid) in parse_all_guest_bundle_modules(&dump) {
+            if bid == target_bid && mod_name != keep_module && mod_name.starts_with("guest_") {
+                self.push_log(format!(
+                    "removing previous module {mod_name} for {target_bid}"
+                ));
+                match self.run_hdc(
+                    Some(addr),
+                    &["shell", "bm", "uninstall", "-n", host_bundle, "-m", &mod_name],
+                ) {
+                    Ok(out) => {
+                        self.push_log(format!("uninstall {mod_name}: {}", out.trim()));
+                    }
+                    Err(e) => {
+                        self.push_log(format!("warn: failed to remove old module {mod_name}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
     fn run_install_ipa_inner(
         self: &Arc<Self>,
         addr: &str,
@@ -1260,6 +1363,19 @@ impl OhosInstallerEngine {
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "hap" || ext == "hsp" {
+            let prebuilt_id = if ext == "hap" {
+                read_guest_hap_identity(ipa_path).ok()
+            } else {
+                None
+            };
+            if let Some((ref mod_name, ref bid, ref app_name, ref abil_name)) = prebuilt_id {
+                if let Ok(mut job) = self.job.lock() {
+                    job.module_name = mod_name.clone();
+                    job.bundle_id = bid.clone();
+                    job.app_name = app_name.clone();
+                    job.ability_name = abil_name.clone();
+                }
+            }
             let signed_pkg = work.join(format!("prebuilt-{ts}-signed.{ext}"));
             self.set_progress(65, "正在签名预打包模块...");
             sign_hap_native(&signing, ipa_path, &signed_pkg)?;
@@ -1268,6 +1384,15 @@ impl OhosInstallerEngine {
             let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
             let _ = fs::remove_file(&signed_pkg);
             self.push_log(format!("prebuilt {ext} install: {}", out.trim()));
+            if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                return Err(format!("安装预打包模块失败: {}", out.trim()));
+            }
+            if let Some((ref mod_name, ref bid, _, _)) = prebuilt_id {
+                if !bid.is_empty() && !mod_name.is_empty() {
+                    self.uninstall_duplicate_guest_modules(addr, &bundle, bid, mod_name);
+                }
+            }
+            let _ = self.refresh_device(addr);
             self.set_progress(100, "预打包模块安装成功");
             return Ok("预打包模块安装成功".to_string());
         }
@@ -1333,6 +1458,15 @@ impl OhosInstallerEngine {
         if !out.to_ascii_lowercase().contains("install bundle successfully") {
             return Err(format!("安装 {} 失败: {}", repacked.app_name, out.trim()));
         }
+
+        // Remove any legacy/duplicate guest_* modules sharing the same iOS bundle ID
+        // (e.g. older installs whose module name included a binary SHA-256 suffix).
+        self.uninstall_duplicate_guest_modules(
+            addr,
+            &bundle,
+            &repacked.bundle_id,
+            &repacked.module_name,
+        );
 
         let _ = self.refresh_device(addr);
         if launch {
@@ -1490,6 +1624,39 @@ fn parse_df_k_avail(out: &str) -> Option<u64> {
     None
 }
 
+fn parse_all_guest_bundle_modules(dump: &str) -> Vec<(String, String)> {
+    let Some(start) = dump.find('{') else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&dump[start..]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(modules) = root.get("hapModuleInfos").and_then(|v| v.as_array()) {
+        for m in modules {
+            let name = m.get("moduleName").and_then(|v| v.as_str()).unwrap_or("");
+            if !name.starts_with("guest_") {
+                continue;
+            }
+            if let Some(metas) = m.get("metadata").and_then(|v| v.as_array()) {
+                for meta in metas {
+                    if meta.get("name").and_then(|v| v.as_str()) == Some("harmonios.guest") {
+                        if let Some(val_str) = meta.get("value").and_then(|v| v.as_str()) {
+                            if let Ok(g) = serde_json::from_str::<Value>(val_str) {
+                                let bid = g["bundleId"].as_str().unwrap_or("").trim();
+                                if !bid.is_empty() {
+                                    out.push((name.to_string(), bid.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>) {
     let start = match dump.find('{') {
         Some(idx) => idx,
@@ -1534,7 +1701,11 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>)
                                         | "com.apple.lsd"
                                         | "com.apple.runningboardd"
                                         | "com.apple.chronod"
-                                ) {
+                                        | "com.apple.containermanagerd"
+                                ) || bid.ends_with(".appex")
+                                    || bid.ends_with("Widget")
+                                    || bid.ends_with("WidgetExtension")
+                                {
                                     continue;
                                 }
                                 apps.push(InstalledGuestItem {

@@ -24,10 +24,14 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 /// `target_len` (default 27, matching `guest_packing_list_1bc4f62d`) so Panda
 /// `.abc` bytecode and `libhm_load_probe` `.so` strings can be patched in-place
 /// without shifting a single byte offset.
+///
+/// The name is derived solely from `bundle_id` (ignoring `app_name` and binary
+/// `sha256`) so reinstalling or upgrading the same iOS bundle ID always maps to
+/// the exact same OpenHarmony module name and overwrites in place.
 pub fn make_fixed_module_name(
-    app_name: &str,
+    _app_name: &str,
     bundle_id: &str,
-    sha256: &str,
+    _sha256: &str,
     target_len: usize,
 ) -> Result<String> {
     if target_len < 16 || target_len > 31 {
@@ -35,14 +39,19 @@ pub fn make_fixed_module_name(
             "target module name length must be 16..=31, got {target_len}"
         ));
     }
-    let hash_hex = format!("{:x}", Sha256::digest(format!("{bundle_id}:{sha256}").as_bytes()));
+    let normalized_bid = bundle_id.trim();
+    let hash_hex = format!("{:x}", Sha256::digest(normalized_bid.as_bytes()));
     let suffix = &hash_hex[..8];
     let prefix = "guest_";
     // format: guest_<slug>_<8hex>
     let slug_len = target_len - prefix.len() - 1 - suffix.len();
+    let slug_source = normalized_bid
+        .rsplit('.')
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or(normalized_bid);
     let mut slug = String::new();
     let mut last_us = false;
-    for ch in app_name.to_ascii_lowercase().chars() {
+    for ch in slug_source.to_ascii_lowercase().chars() {
         if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
             slug.push(ch);
             last_us = false;
@@ -1406,6 +1415,37 @@ pub fn read_package_version_code(pkg: &Path) -> Result<u32> {
     Ok(mj["app"]["versionCode"].as_u64().unwrap_or(1000041) as u32)
 }
 
+/// Read `(module_name, guest_bundle_id, app_name, ability_name)` from a prebuilt
+/// guest HAP's `module.json` so installers can deduplicate by iOS bundle ID.
+pub fn read_guest_hap_identity(pkg: &Path) -> Result<(String, String, String, String)> {
+    let f = File::open(pkg).map_err(|e| format!("open {}: {e}", pkg.display()))?;
+    let mut zip = ZipArchive::new(f).map_err(|e| e.to_string())?;
+    let mut entry = zip
+        .by_name("module.json")
+        .map_err(|e| format!("{} missing module.json: {e}", pkg.display()))?;
+    let mut s = String::new();
+    entry.read_to_string(&mut s).map_err(|e| e.to_string())?;
+    let mj: Value = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    let module_name = mj["module"]["name"].as_str().unwrap_or("").to_string();
+    let mut bundle_id = String::new();
+    let mut app_name = String::new();
+    let mut ability_name = String::new();
+    if let Some(metas) = mj["module"]["metadata"].as_array() {
+        for meta in metas {
+            if meta["name"].as_str() == Some("harmonios.guest") {
+                if let Some(val_str) = meta["value"].as_str() {
+                    if let Ok(g) = serde_json::from_str::<Value>(val_str) {
+                        bundle_id = g["bundleId"].as_str().unwrap_or("").to_string();
+                        app_name = g["name"].as_str().unwrap_or("").to_string();
+                        ability_name = g["abilityName"].as_str().unwrap_or("").to_string();
+                    }
+                }
+            }
+        }
+    }
+    Ok((module_name, bundle_id, app_name, ability_name))
+}
+
 /// Read a HAP/HSP package's module name, `versionCode`, `versionName`, and deterministic
 /// 16-hex `payloadSha256` (from embedded `harmonios.build` metadata or key payload entries).
 pub fn read_package_build_info(pkg: &Path) -> Result<ModuleBuildInfo> {
@@ -2062,6 +2102,10 @@ mod tests {
             assert!(m.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
         }
         assert_ne!(m1, m2);
+        // Same bundle ID with a different display name and binary SHA-256 must map
+        // to the exact same module name so upgrades overwrite instead of coexisting.
+        let m1_v2 = make_fixed_module_name("Packing List Pro", "org.harmonios.tasklist", "9999999999999999", 27).unwrap();
+        assert_eq!(m1, m1_v2);
     }
 
     #[test]

@@ -87,6 +87,7 @@ struct Index {
   @State authUrl: string = '';
   @State aboutSheetVisible: boolean = false;
   @State showJobLogs: boolean = false;
+  @State showSystemApps: boolean = true;
   @State installerVersionName: string = '1.0.0';
   @State installerVersionCode: number = 0;
   @State installQueue: QueuedInstallItem[] = [];
@@ -256,6 +257,7 @@ struct Index {
     const cliJobId = AppStorage.get<string>('incomingCliJobId') ?? '';
     const cliAction = AppStorage.get<string>('incomingCliAction') ?? 'install';
     const autoLaunch = AppStorage.get<boolean>('incomingPkgLaunch') ?? false;
+    const uninstallAppName = AppStorage.get<string>('incomingUninstallAppName') ?? '';
     if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'installEnv')) {
       return;
     }
@@ -264,6 +266,7 @@ struct Index {
     AppStorage.setOrCreate('incomingCliJobId', '');
     AppStorage.setOrCreate('incomingCliAction', '');
     AppStorage.setOrCreate('incomingPkgLaunch', false);
+    AppStorage.setOrCreate('incomingUninstallAppName', '');
 
     let snap = await this.refreshSnapshotNow() ?? await getSnapshot();
     if (!snap.device.connected && snap.device.addr && snap.device.addr.length > 0 && !this.connecting) {
@@ -282,6 +285,20 @@ struct Index {
       const msg = '已收到任务，请先连接本机无线调试';
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
+      return;
+    }
+    if (cliAction === 'uninstall') {
+      this.step = 3;
+      const label = uninstallAppName.length > 0 ? uninstallAppName : pkgPath;
+      try {
+        await uninstallApp(pkgPath);
+        await this.refreshSnapshotNow();
+        this.showToast(`已卸载 ${label}`);
+      } catch (err) {
+        const msg = `卸载失败: ${String(err)}`;
+        this.writeCliPreconditionError(cliJobId, 'uninstall', msg);
+        this.showToast(msg);
+      }
       return;
     }
     if (!snap.signingReady) {
@@ -1376,6 +1393,69 @@ struct Index {
     .width('100%')
   }
 
+  private isSystemApp(app: InstalledGuestItem): boolean {
+    const bid = (app.bundleId || '').toLowerCase();
+    return bid.startsWith('com.apple.') || bid === 'fun.oboard.harmonios.home';
+  }
+
+  private userInstalledApps(): InstalledGuestItem[] {
+    const all = this.snapshot?.device.installedApps ?? [];
+    return all
+      .filter((app: InstalledGuestItem) => !this.isSystemApp(app))
+      .sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
+  }
+
+  private systemInstalledApps(): InstalledGuestItem[] {
+    const all = this.snapshot?.device.installedApps ?? [];
+    return all
+      .filter((app: InstalledGuestItem) => this.isSystemApp(app))
+      .sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
+  }
+
+  @Builder
+  private installedAppRow(app: InstalledGuestItem) {
+    Row({ space: 10 }) {
+      Column({ space: 3 }) {
+        Text(app.name)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(`${app.version} · ${app.bundleId}`)
+          .fontSize(11.5)
+          .fontColor($r('app.color.text_secondary'))
+          .maxLines(1)
+          .wordBreak(WordBreak.BREAK_ALL)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Button('卸载')
+        .fontSize(12)
+        .height(30)
+        .padding({ left: 12, right: 12 })
+        .borderRadius(15)
+        .backgroundColor($r('app.color.danger_soft'))
+        .fontColor($r('app.color.status_danger'))
+        .onClick(() => this.onConfirmUninstallGuest(app))
+
+      Button('打开')
+        .fontSize(12)
+        .height(30)
+        .padding({ left: 12, right: 12 })
+        .borderRadius(15)
+        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+        .onClick(() => this.onLaunchGuest(app))
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+    .backgroundColor($r('app.color.card_background'))
+    .borderRadius(16)
+    .border({ width: 0.5, color: $r('app.color.border_subtle') })
+  }
+
   @Builder
   private step4InstallIpa() {
     Column({ space: 14 }) {
@@ -1426,7 +1506,7 @@ struct Index {
             .fontColor($r('app.color.update_card_text'))
             .width('100%')
 
-          Button('立即更新果易通与运行环境')
+          Button('更新')
             .width('100%')
             .height(42)
             .borderRadius(12)
@@ -1472,26 +1552,24 @@ struct Index {
       this.jobProgressCard()
 
       if (this.snapshot) {
-        Column({ space: 8 }) {
-          Row() {
-            Text(this.snapshot.device.installedApps.length > 0
-              ? `已安装应用 (${this.snapshot.device.installedApps.length})`
-              : '已安装应用')
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_secondary'))
-            Blank()
-            if (this.snapshot.device.versionCode > 0) {
-              Text(`vCode ${this.snapshot.device.versionCode}`)
-                .fontSize(11.5)
-                .fontFamily('monospace')
-                .fontColor($r('app.color.text_secondary'))
-            }
-          }
-          .padding({ left: 4, right: 4 })
-          .width('100%')
-
+        Column({ space: 12 }) {
           if (this.snapshot.device.installedApps.length === 0) {
+            Row() {
+              Text('已安装应用')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              if (this.snapshot.device.versionCode > 0) {
+                Text(`vCode ${this.snapshot.device.versionCode}`)
+                  .fontSize(11.5)
+                  .fontFamily('monospace')
+                  .fontColor($r('app.color.text_secondary'))
+              }
+            }
+            .padding({ left: 4, right: 4 })
+            .width('100%')
+
             Text('暂无已安装的应用，点击上方「选择安装包」开始安装。')
               .fontSize(13)
               .fontColor($r('app.color.text_secondary'))
@@ -1502,47 +1580,70 @@ struct Index {
               .borderRadius(16)
               .border({ width: 0.5, color: $r('app.color.border_subtle') })
           } else {
-            ForEach(this.snapshot.device.installedApps, (app: InstalledGuestItem) => {
-              Row({ space: 10 }) {
-                Column({ space: 3 }) {
-                  Text(app.name)
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.text_primary'))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(`${app.version} · ${app.bundleId}`)
+            // User-installed apps always pinned at the top
+            Column({ space: 8 }) {
+              Row() {
+                Text(`用户应用 (${this.userInstalledApps().length})`)
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_secondary'))
+                Blank()
+                if (this.snapshot.device.versionCode > 0) {
+                  Text(`vCode ${this.snapshot.device.versionCode}`)
                     .fontSize(11.5)
+                    .fontFamily('monospace')
                     .fontColor($r('app.color.text_secondary'))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
+              }
+              .padding({ left: 4, right: 4 })
+              .width('100%')
 
-                Button('卸载')
-                  .fontSize(12)
-                  .height(30)
-                  .padding({ left: 12, right: 12 })
-                  .borderRadius(15)
-                  .backgroundColor($r('app.color.danger_soft'))
-                  .fontColor($r('app.color.status_danger'))
-                  .onClick(() => this.onConfirmUninstallGuest(app))
+              if (this.userInstalledApps().length === 0) {
+                Text('暂无用户安装的应用，点击上方「选择安装包」开始安装。')
+                  .fontSize(13)
+                  .fontColor($r('app.color.text_secondary'))
+                  .textAlign(TextAlign.Center)
+                  .width('100%')
+                  .padding({ top: 18, bottom: 18, left: 16, right: 16 })
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(16)
+                  .border({ width: 0.5, color: $r('app.color.border_subtle') })
+              } else {
+                ForEach(this.userInstalledApps(), (app: InstalledGuestItem) => {
+                  this.installedAppRow(app)
+                }, (app: InstalledGuestItem) => app.moduleName)
+              }
+            }
+            .width('100%')
 
-                Button('打开')
-                  .fontSize(12)
-                  .height(30)
-                  .padding({ left: 12, right: 12 })
-                  .borderRadius(15)
-                  .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-                  .onClick(() => this.onLaunchGuest(app))
+            // System apps cleanly separated below user apps
+            if (this.systemInstalledApps().length > 0) {
+              Column({ space: 8 }) {
+                Row() {
+                  Text(`系统应用 (${this.systemInstalledApps().length})`)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_secondary'))
+                  Blank()
+                  Text(this.showSystemApps ? '收起' : '展开')
+                    .fontSize(12)
+                    .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                    .padding({ left: 8, top: 2, bottom: 2 })
+                    .onClick(() => {
+                      this.showSystemApps = !this.showSystemApps;
+                    })
+                }
+                .padding({ left: 4, right: 4, top: 4 })
+                .width('100%')
+
+                if (this.showSystemApps) {
+                  ForEach(this.systemInstalledApps(), (app: InstalledGuestItem) => {
+                    this.installedAppRow(app)
+                  }, (app: InstalledGuestItem) => app.moduleName)
+                }
               }
               .width('100%')
-              .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-              .backgroundColor($r('app.color.card_background'))
-              .borderRadius(16)
-              .border({ width: 0.5, color: $r('app.color.border_subtle') })
-            }, (app: InstalledGuestItem) => app.moduleName)
+            }
           }
         }
         .width('100%')
