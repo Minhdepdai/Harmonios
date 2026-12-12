@@ -1,4 +1,4 @@
-import { bundleManager, common, Want } from '@kit.AbilityKit';
+import { bundleManager, common, OpenLinkOptions, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
@@ -298,6 +298,7 @@ struct HostWebViewItem {
   onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => void =
     () => {};
   onExecuteCommand: (item: HostWebViewOverlay, cmd: WebViewCommand) => void = () => {};
+  onOpenExternalUrl: (url: string) => void = () => {};
 
   private proxy: WebViewBridgeProxy = new WebViewBridgeProxy((name: string, bodyJson: string) => {
     this.onPostEvent('scriptMessage', this.item.id, 0, name, bodyJson, '', 0);
@@ -435,6 +436,37 @@ struct HostWebViewItem {
       .fileAccess(true)
       .metaViewport(true)
       .mixedMode(MixedMode.All)
+      .multiWindowAccess(true)
+      .onLoadIntercept((event: OnLoadInterceptEvent): boolean => {
+        try {
+          const url = event?.data?.getRequestUrl() || '';
+          const colonIdx = url.indexOf(':');
+          if (colonIdx <= 0) return false;
+          const scheme = url.slice(0, colonIdx).toLowerCase();
+          if (scheme === 'http' || scheme === 'https' || scheme === 'file' ||
+            scheme === 'data' || scheme === 'about' || scheme === 'javascript' || scheme === 'blob') {
+            return false;
+          }
+          if (this.item.schemes.indexOf(scheme) >= 0 || scheme === 'capacitor' || scheme === 'ionic') {
+            return false;
+          }
+          hilog.info(0x484d, 'HarmoniosWebKit', 'Intercepting external URL scheme in WebView: %{public}s', url);
+          this.onOpenExternalUrl(url);
+          return true;
+        } catch (_) {
+          return false;
+        }
+      })
+      .onWindowNew((event: OnWindowNewEvent) => {
+        try {
+          const url = event?.targetUrl || '';
+          if (url.length > 0 && url !== 'about:blank') {
+            hilog.info(0x484d, 'HarmoniosWebKit', 'Opening target=_blank / window.open externally: %{public}s', url);
+            this.onOpenExternalUrl(url);
+          }
+          event?.handler?.setWebController(null);
+        } catch (_) {}
+      })
       .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse | null => {
         try {
           const url = event?.request?.getRequestUrl() || '';
@@ -499,6 +531,7 @@ struct HostWebViewItem {
 struct AppRunner {
   @LocalStorageLink('benchmarkTrace') benchmark?: BenchmarkTrace = undefined;
   @LocalStorageLink('currentAppWant') @Watch('targetAppChanged') currentWant: Want = {};
+  @LocalStorageLink('incomingWantSeq') @Watch('incomingWantSeqChanged') incomingWantSeq: number = 0;
   @LocalStorageLink('guestActive') @Watch('guestActiveChanged') guestActive: boolean = true;
   @State appName: string = 'Harmonios';
   @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
@@ -1134,7 +1167,7 @@ struct AppRunner {
       }
     }
     if (uris.length === 0) return;
-    const wantKey = `${this.managedHandle}:${uris.join('|')}`;
+    const wantKey = `${this.managedHandle}:${this.incomingWantSeq}:${uris.join('|')}`;
     if (wantKey === this.lastDeliveredWantKey) return;
     this.lastDeliveredWantKey = wantKey;
 
@@ -1440,48 +1473,97 @@ struct AppRunner {
     return '';
   }
 
-  private pollSpringBoardHomeLaunch(): void {
-    if (!this.guestDataRoot) return;
-    const reqPath = `${this.guestDataRoot}/Library/SpringBoard/launch_request.json`;
-    try {
-      if (!fs.accessSync(reqPath)) return;
-      const text = fs.readTextSync(reqPath);
-      try { fs.unlinkSync(reqPath); } catch (_) {}
-      const req = JSON.parse(text) as SpringBoardLaunchReq;
-      const reqUrl = req.url?.trim() ?? '';
-      let bid = req.bundleId?.trim() ?? '';
-      const ts = req.ts ?? 0;
-      if ((bid.length === 0 && reqUrl.length === 0) || (ts > 0 && ts === this.lastSpringBoardLaunchTs)) return;
-      this.lastSpringBoardLaunchTs = ts;
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      if (bid.length === 0 && reqUrl.length > 0) {
-        const lowerUrl = reqUrl.toLowerCase();
-        if (lowerUrl.startsWith('http://') || lowerUrl.startsWith('https://')) {
-          hilog.info(0x484d, 'AppRunner', 'Opening external URL in HarmonyOS browser: %{public}s', reqUrl);
-          context.startAbility({
-            action: 'ohos.want.action.viewData',
-            entities: ['entity.system.browsable'],
-            uri: reqUrl
-          }).catch((err: Object) => hilog.error(0x484d, 'AppRunner', 'External URL launch failed: %{public}s', String(err)));
+  private openInHarmonyOS(context: common.UIAbilityContext, url: string, isWebUrl: boolean): void {
+    const opts: OpenLinkOptions = { appLinkingOnly: false };
+    hilog.info(0x484d, 'AppRunner', 'Opening external URL in HarmonyOS via openLink: %{public}s', url);
+    context.openLink(url, opts).catch((openLinkErr: Object) => {
+      hilog.warn(0x484d, 'AppRunner', 'openLink failed (%{public}s), falling back to viewData: %{public}s',
+        String(openLinkErr), url);
+      context.startAbility({
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: url
+      }).catch((browsableErr: Object) => {
+        if (isWebUrl) {
+          hilog.error(0x484d, 'AppRunner', 'External URL launch failed: %{public}s', String(browsableErr));
           return;
         }
-        bid = this.resolveBundleIdForUrl(reqUrl);
+        context.startAbility({
+          action: 'ohos.want.action.viewData',
+          uri: url
+        }).catch((plainErr: Object) => {
+          hilog.error(0x484d, 'AppRunner', 'External URL plain viewData failed: %{public}s', String(plainErr));
+        });
+      });
+    });
+  }
+
+  private openExternalOrGuestUrl(reqUrl: string, explicitBundleId: string = ''): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const trimmedUrl = reqUrl.trim();
+    let bid = explicitBundleId.trim();
+    if (bid.length === 0 && trimmedUrl.length === 0) return;
+
+    if (bid === 'fun.oboard.harmonios.installer') {
+      context.startAbility({ bundleName: 'fun.oboard.harmonios.installer', abilityName: 'InstallerAbility' })
+        .catch((err: Object) => hilog.error(0x484d, 'AppRunner', 'Installer launch failed: %{public}s', String(err)));
+      return;
+    }
+
+    const colonIdx = trimmedUrl.indexOf(':');
+    const scheme = colonIdx > 0 ? trimmedUrl.substring(0, colonIdx).toLowerCase() : '';
+    if (bid.length === 0 && (scheme === 'http' || scheme === 'https')) {
+      this.openInHarmonyOS(context, trimmedUrl, true);
+      return;
+    }
+
+    const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_ABILITY |
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_SKILL |
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_METADATA;
+    const info = bundleManager.getBundleInfoForSelfSync(flags);
+    const modules = info.hapModulesInfo || [];
+
+    // 1. Dynamic scheme match across installed iOS guest skills when no explicit bundleId
+    if (bid.length === 0 && scheme.length > 0) {
+      for (const mod of modules) {
+        const abilities = mod.abilitiesInfo || [];
+        let matchedSkill = false;
+        for (const ab of abilities) {
+          const skills = ab.skills || [];
+          for (const sk of skills) {
+            const uris = sk.uris || [];
+            for (const u of uris) {
+              if ((u.scheme || '').trim().toLowerCase() === scheme) {
+                matchedSkill = true;
+                break;
+              }
+            }
+            if (matchedSkill) break;
+          }
+          if (matchedSkill) break;
+        }
+        if (matchedSkill) {
+          const metas = mod.metadata || [];
+          for (const m of metas) {
+            if (m.name !== 'harmonios.guest') continue;
+            try {
+              const guest = JSON.parse(m.value) as SpringBoardGuestMeta;
+              if (guest.bundleId) {
+                bid = guest.bundleId;
+                break;
+              }
+            } catch (_) {}
+          }
+        }
+        if (bid.length > 0) break;
       }
       if (bid.length === 0) {
-        hilog.warn(0x484d, 'AppRunner', 'No target bundleId resolved for URL: %{public}s', reqUrl);
-        return;
+        bid = this.resolveBundleIdForUrl(trimmedUrl);
       }
-      hilog.info(0x484d, 'AppRunner', 'Cross-app launch request: %{public}s (url=%{public}s)', bid, reqUrl);
-      if (bid === 'fun.oboard.harmonios.installer') {
-        context.startAbility({ bundleName: 'fun.oboard.harmonios.installer', abilityName: 'InstallerAbility' })
-          .catch((err: Object) => hilog.error(0x484d, 'AppRunner', 'Installer launch failed: %{public}s', String(err)));
-        return;
-      }
-      const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_ABILITY |
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_METADATA;
-      const info = bundleManager.getBundleInfoForSelfSync(flags);
-      const modules = info.hapModulesInfo || [];
+    }
+
+    if (bid.length > 0) {
       for (const mod of modules) {
         const metas = mod.metadata || [];
         for (const m of metas) {
@@ -1494,14 +1576,14 @@ struct AppRunner {
                 'bundleId': guest.bundleId,
                 'appName': guest.name || guest.bundleId
               };
-              if (reqUrl.length > 0) {
-                params['openUrl'] = reqUrl;
+              if (trimmedUrl.length > 0) {
+                params['openUrl'] = trimmedUrl;
               }
               const want: Want = {
                 bundleName: 'fun.oboard.harmonios',
                 moduleName: guest.moduleName,
                 abilityName: guest.abilityName,
-                uri: reqUrl.length > 0 ? reqUrl : undefined,
+                uri: trimmedUrl.length > 0 ? trimmedUrl : undefined,
                 parameters: params
               };
               hilog.info(0x484d, 'AppRunner', 'Launching %{public}s via foreground GuestAbility (%{public}s/%{public}s)',
@@ -1514,6 +1596,27 @@ struct AppRunner {
           } catch (_) {}
         }
       }
+    }
+
+    if (trimmedUrl.length > 0) {
+      this.openInHarmonyOS(context, trimmedUrl, false);
+    }
+  }
+
+  private pollSpringBoardHomeLaunch(): void {
+    if (!this.guestDataRoot) return;
+    const reqPath = `${this.guestDataRoot}/Library/SpringBoard/launch_request.json`;
+    try {
+      if (!fs.accessSync(reqPath)) return;
+      const text = fs.readTextSync(reqPath);
+      try { fs.unlinkSync(reqPath); } catch (_) {}
+      const req = JSON.parse(text) as SpringBoardLaunchReq;
+      const reqUrl = req.url?.trim() ?? '';
+      const bid = req.bundleId?.trim() ?? '';
+      const ts = req.ts ?? 0;
+      if ((bid.length === 0 && reqUrl.length === 0) || (ts > 0 && ts === this.lastSpringBoardLaunchTs)) return;
+      this.lastSpringBoardLaunchTs = ts;
+      this.openExternalOrGuestUrl(reqUrl, bid);
     } catch (_) {}
   }
 
@@ -1631,6 +1734,12 @@ struct AppRunner {
       hilog.info(0x484d, 'AppRunner', 'Guest suspended in background; diagnostics cancelled, frame state retained');
     } catch (error) {
       hilog.warn(0x484d, 'AppRunner', 'Guest suspend failed: %{public}s', String(error));
+    }
+  }
+
+  private incomingWantSeqChanged(): void {
+    if (this.launchStarted && this.managedHandle > 0) {
+      this.deliverIncomingWant(this.currentWant);
     }
   }
 
@@ -2213,6 +2322,9 @@ struct AppRunner {
           },
           onExecuteCommand: (target: HostWebViewOverlay, cmd: WebViewCommand) => {
             this.executeWebViewCommand(target, cmd);
+          },
+          onOpenExternalUrl: (url: string) => {
+            this.openExternalOrGuestUrl(url, '');
           }
         })
       }, (item: HostWebViewOverlay) => String(item.id))

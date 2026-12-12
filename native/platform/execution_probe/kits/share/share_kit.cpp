@@ -6,9 +6,11 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <dlfcn.h>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -40,21 +42,52 @@ struct PendingShareResult {
 struct PendingOpenUrl {
     uint64_t handle = 0;
     std::string url;
+    int attempts = 0;
+};
+
+struct PendingOutboundUrl {
+    uint64_t handle = 0;
+    std::string bundleId;
+    std::string url;
+};
+
+struct CapturedAuthSession {
+    uint64_t handle = 0;
+    std::string url;
+    std::string callbackScheme;
+    void *completionHandler = nullptr; // retained ASWebAuthenticationSessionCompletionHandler
+    bool started = false;
 };
 
 std::mutex gShareMutex;
 struct ShareGuestState {
     bool installed = false;
+    bool safariHooked = false;
+    bool authSessionHooked = false;
     void *origPresentVC = nullptr;
     void *origInitActivityVC = nullptr;
+    void *origInitSafariConfig = nullptr;
+    void *origInitSafariUrl = nullptr;
+    void *origInitAuthScheme = nullptr;
+    void *origInitAuthCallback = nullptr;
 };
 PerGuestState<ShareGuestState> gShareGuest;
 std::atomic<uint64_t> gNextRequestId {1};
+std::atomic<uint64_t> gNextUrlBridgeSeq {1};
 std::unordered_map<void *, void *> gCapturedActivityItems; // UIActivityViewController* -> retained NSArray*
+std::unordered_map<void *, std::string> gCapturedSafariUrls; // SFSafariViewController* -> URL
+std::unordered_map<void *, CapturedAuthSession> gCapturedAuthSessions; // ASWebAuthenticationSession* -> state
 std::deque<PendingShareRequest> gPendingRequests;
 std::vector<PendingShareRequest> gActiveRequests;
 std::deque<PendingShareResult> gPendingResults;
 std::deque<PendingOpenUrl> gPendingOpenUrls;
+std::deque<PendingOutboundUrl> gPendingOutboundUrls;
+
+bool WriteCrossAppLaunchRequest(const std::string &bundleId, const std::string &urlStr);
+std::string ExtractUrlString(GuestSceneCalls &calls, void *nsUrl);
+void InvokeTwoArgCompletionBlock(void *block, void *arg1, void *arg2);
+void InvokeBoolErrorCompletionBlock(void *block, bool success, void *err);
+void InstallLazySafariAndAuthHooks(GuestSceneCalls &calls);
 
 std::string EscapeJson(const std::string &in)
 {
@@ -260,9 +293,48 @@ void HookPresentViewControllerForShare(void *self, void *cmd, void *vcToPresent,
     GuestX18Guard guard;
     if (vcToPresent) {
         GuestSceneCalls calls;
-        void *activityCls = calls.getClass("UIActivityViewController");
         void *isKindImp = calls.lookup(vcToPresent, "isKindOfClass:");
         using IsKindFn = bool (*)(void *, void *, void *);
+        void *safariCls = calls.getClass("SFSafariViewController");
+        const bool isSafariVC = safariCls && isKindImp &&
+            reinterpret_cast<IsKindFn>(isKindImp)(vcToPresent, calls.selector("isKindOfClass:"), safariCls);
+        if (isSafariVC) {
+            std::string safariUrl;
+            {
+                std::lock_guard<std::mutex> lock(gShareMutex);
+                auto it = gCapturedSafariUrls.find(vcToPresent);
+                if (it != gCapturedSafariUrls.end()) {
+                    safariUrl = it->second;
+                    gCapturedSafariUrls.erase(it);
+                }
+            }
+            if (safariUrl.empty() && calls.lookup(vcToPresent, "initialURL")) {
+                safariUrl = ExtractUrlString(calls, calls.callObject(vcToPresent, "initialURL"));
+            }
+            if (safariUrl.empty() && calls.lookup(vcToPresent, "valueForKey:")) {
+                void *k = Utf8ToGuestString(calls, "_initialURL");
+                if (k) {
+                    void *uObj = calls.callObjects(vcToPresent, "valueForKey:", k);
+                    safariUrl = ExtractUrlString(calls, uObj);
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosShare",
+                "Intercepted SFSafariViewController present: url=%{public}s", safariUrl.c_str());
+            if (!safariUrl.empty()) {
+                WriteCrossAppLaunchRequest("", safariUrl);
+            }
+            if (completion) InvokeVoidBlock(completion);
+            void *sfDel = calls.lookup(vcToPresent, "delegate") ? calls.callObject(vcToPresent, "delegate") : nullptr;
+            if (sfDel && calls.lookup(sfDel, "respondsToSelector:")) {
+                using RespondsFn = bool (*)(void *, void *, void *);
+                if (reinterpret_cast<RespondsFn>(calls.lookup(sfDel, "respondsToSelector:"))(
+                        sfDel, calls.selector("respondsToSelector:"), calls.selector("safariViewControllerDidFinish:"))) {
+                    calls.callObjects(sfDel, "safariViewControllerDidFinish:", vcToPresent);
+                }
+            }
+            return;
+        }
+        void *activityCls = calls.getClass("UIActivityViewController");
         const bool isActivityVC = activityCls && isKindImp &&
             reinterpret_cast<IsKindFn>(isKindImp)(vcToPresent, calls.selector("isKindOfClass:"), activityCls);
         if (isActivityVC) {
@@ -316,13 +388,24 @@ void HookPresentViewControllerForShare(void *self, void *cmd, void *vcToPresent,
     }
 }
 
-void DeliverOpenUrlToGuest(GuestSceneCalls &calls, const std::string &urlStr)
+std::string ExtractLowercaseScheme(const std::string &urlStr)
+{
+    const size_t colon = urlStr.find(':');
+    if (colon == std::string::npos || colon == 0) return {};
+    std::string scheme = urlStr.substr(0, colon);
+    for (char &c : scheme) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return scheme;
+}
+
+bool DeliverOpenUrlToGuest(GuestSceneCalls &calls, const std::string &urlStr)
 {
     void *nsUrlCls = calls.getClass("NSURL");
     void *uiAppCls = calls.getClass("UIApplication");
-    if (!nsUrlCls || !uiAppCls) return;
+    if (!nsUrlCls || !uiAppCls) return false;
     void *app = calls.callObject(uiAppCls, "sharedApplication");
-    if (!app) return;
+    if (!app) return false;
 
     void *nsUrl = nullptr;
     if (urlStr.rfind("file://", 0) == 0) {
@@ -333,7 +416,34 @@ void DeliverOpenUrlToGuest(GuestSceneCalls &calls, const std::string &urlStr)
         void *nsStr = Utf8ToGuestString(calls, urlStr.c_str());
         if (nsStr) nsUrl = calls.callObjects(nsUrlCls, "URLWithString:", nsStr);
     }
-    if (!nsUrl) return;
+    if (!nsUrl) return false;
+
+    // 0. Check if an active ASWebAuthenticationSession is waiting for this callback scheme.
+    const std::string incomingScheme = ExtractLowercaseScheme(urlStr);
+    if (!incomingScheme.empty()) {
+        void *matchedBlock = nullptr;
+        const uint64_t currentHandle = CurrentSession().logicalPid;
+        {
+            std::lock_guard<std::mutex> lock(gShareMutex);
+            for (auto it = gCapturedAuthSessions.begin(); it != gCapturedAuthSessions.end(); ++it) {
+                const auto &sess = it->second;
+                if (!sess.started || sess.callbackScheme.empty()) continue;
+                if (currentHandle != 0 && sess.handle != 0 && sess.handle != currentHandle) continue;
+                if (sess.callbackScheme == incomingScheme) {
+                    matchedBlock = sess.completionHandler;
+                    gCapturedAuthSessions.erase(it);
+                    break;
+                }
+            }
+        }
+        if (matchedBlock) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosShare",
+                "Delivering OAuth callback to ASWebAuthenticationSession url=%{public}s", urlStr.c_str());
+            InvokeTwoArgCompletionBlock(matchedBlock, nsUrl, nullptr);
+            calls.callObject(matchedBlock, "release");
+            return true;
+        }
+    }
 
     using RespondsFn = bool (*)(void *, void *, void *);
     auto respondsTo = [&](void *obj, const char *selName) -> bool {
@@ -374,6 +484,7 @@ void DeliverOpenUrlToGuest(GuestSceneCalls &calls, const std::string &urlStr)
         void *arr = calls.callObject(scenes, "allObjects");
         const unsigned long scCount = arr ? calls.callCount(arr, "count") : 0;
         void *ctxCls = calls.getClass("UIOpenURLContext");
+        void *optsCls = calls.getClass("UISceneOpenURLOptions");
         void *setCls = calls.getClass("NSSet");
         for (unsigned long i = 0; i < scCount; ++i) {
             void *scene = calls.callObjects(arr, "objectAtIndex:", reinterpret_cast<void *>(i));
@@ -381,12 +492,20 @@ void DeliverOpenUrlToGuest(GuestSceneCalls &calls, const std::string &urlStr)
             void *sceneDel = calls.lookup(scene, "delegate") ? calls.callObject(scene, "delegate") : nullptr;
             if (!sceneDel || !respondsTo(sceneDel, "scene:openURLContexts:")) continue;
             if (ctxCls && setCls) {
+                void *opts = nullptr;
+                if (optsCls) {
+                    opts = calls.callObject(optsCls, "alloc");
+                    if (opts) opts = calls.callObject(opts, "init");
+                }
                 void *ctx = calls.callObject(ctxCls, "alloc");
-                if (ctx && calls.lookup(ctx, "initWithURL:options:")) {
-                    ctx = calls.callObjects(ctx, "initWithURL:options:", nsUrl, nullptr);
+                if (ctx && calls.lookup(ctx, "_initWithURL:options:")) {
+                    ctx = calls.callObjects(ctx, "_initWithURL:options:", nsUrl, opts);
+                } else if (ctx && calls.lookup(ctx, "initWithURL:options:")) {
+                    ctx = calls.callObjects(ctx, "initWithURL:options:", nsUrl, opts);
                 } else if (ctx) {
                     ctx = calls.callObject(ctx, "init");
                 }
+                if (opts) calls.callObject(opts, "release");
                 if (ctx) {
                     void *ctxSet = calls.callObjects(setCls, "setWithObject:", ctx);
                     if (ctxSet) {
@@ -401,34 +520,39 @@ void DeliverOpenUrlToGuest(GuestSceneCalls &calls, const std::string &urlStr)
 
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosShare",
         "DeliverOpenUrlToGuest url=%{public}s delivered=%{public}d", urlStr.c_str(), int(delivered));
+    return delivered;
+}
+
+std::string ResolveHostFilesDir(const std::string &dataRoot)
+{
+    if (dataRoot.empty()) return {};
+    const size_t hapsPos = dataRoot.find("/haps/");
+    if (hapsPos != std::string::npos) {
+        return dataRoot.substr(0, hapsPos) + "/files";
+    }
+    return dataRoot;
 }
 
 bool WriteCrossAppLaunchRequest(const std::string &bundleId, const std::string &urlStr)
 {
+    if (bundleId.empty() && urlStr.empty()) return false;
     auto &session = CurrentSession();
-    const std::string dataRoot = (session.g_activeGuest && !session.g_activeGuest->dataRoot.empty())
-        ? session.g_activeGuest->dataRoot : std::string();
-    if (dataRoot.empty() || (bundleId.empty() && urlStr.empty())) return false;
-    const std::string libDir = dataRoot + "/Library";
-    const std::string sbDir = libDir + "/SpringBoard";
-    EnsureDir(libDir);
-    EnsureDir(sbDir);
-    struct timespec ts {};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    const uint64_t tsMs = static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
-    const std::string reqPath = sbDir + "/launch_request.json";
-    const std::string tmpPath = reqPath + ".tmp";
-    FILE *fp = std::fopen(tmpPath.c_str(), "wb");
-    if (!fp) return false;
-    std::string json = "{\"bundleId\":\"" + EscapeJson(bundleId) +
-        "\",\"url\":\"" + EscapeJson(urlStr) +
-        "\",\"ts\":" + std::to_string(tsMs) + "}";
-    std::fwrite(json.data(), 1, json.size(), fp);
-    std::fclose(fp);
-    std::rename(tmpPath.c_str(), reqPath.c_str());
+    const uint64_t seq = gNextUrlBridgeSeq.fetch_add(1, std::memory_order_relaxed);
+
+    // Primary path: in-memory queue drained every 100ms on the foreground guest's
+    // ArkUI main thread inside hmruntime HSP (works for ALL old and new guest HAPs).
+    {
+        PendingOutboundUrl out;
+        out.handle = session.logicalPid;
+        out.bundleId = bundleId;
+        out.url = urlStr;
+        std::lock_guard<std::mutex> lock(gShareMutex);
+        gPendingOutboundUrls.push_back(std::move(out));
+    }
+
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosShare",
-        "Wrote cross-app launch request bundleId=%{public}s url=%{public}s",
-        bundleId.c_str(), urlStr.c_str());
+        "Queued outbound URL bridge request seq=%{public}llu handle=%{public}llu bundleId=%{public}s url=%{public}s",
+        (unsigned long long)seq, (unsigned long long)session.logicalPid, bundleId.c_str(), urlStr.c_str());
     return true;
 }
 
@@ -458,6 +582,42 @@ void InvokeBoolCompletionBlock(void *block, bool success)
     reinterpret_cast<BoolBlockFn>(fnAddr)(block, success);
 }
 
+void InvokeTwoArgCompletionBlock(void *block, void *arg1, void *arg2)
+{
+    if (!block) return;
+    struct ObjCBlockLiteral {
+        void *isa;
+        int flags;
+        int reserved;
+        void *invoke;
+    };
+    auto *lit = reinterpret_cast<ObjCBlockLiteral *>(block);
+    if (!lit->invoke) return;
+    const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+    if (!fnAddr) return;
+    SyncCurrentGuestX18();
+    using TwoArgBlockFn = void (*)(void *, void *, void *);
+    reinterpret_cast<TwoArgBlockFn>(fnAddr)(block, arg1, arg2);
+}
+
+void InvokeBoolErrorCompletionBlock(void *block, bool success, void *err)
+{
+    if (!block) return;
+    struct ObjCBlockLiteral {
+        void *isa;
+        int flags;
+        int reserved;
+        void *invoke;
+    };
+    auto *lit = reinterpret_cast<ObjCBlockLiteral *>(block);
+    if (!lit->invoke) return;
+    const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+    if (!fnAddr) return;
+    SyncCurrentGuestX18();
+    using BoolErrBlockFn = void (*)(void *, bool, void *);
+    reinterpret_cast<BoolErrBlockFn>(fnAddr)(block, success, err);
+}
+
 void HookUIAppOpenUrlOptionsCompletion(void *, void *, void *nsUrl, void *, void *completion)
 {
     GuestX18Guard guard;
@@ -480,23 +640,25 @@ bool HookUIAppCanOpenUrl(void *, void *, void *nsUrl)
     GuestX18Guard guard;
     GuestSceneCalls calls;
     const std::string urlStr = ExtractUrlString(calls, nsUrl);
-    const size_t colon = urlStr.find(':');
-    if (colon == std::string::npos || colon == 0) return false;
-    std::string scheme = urlStr.substr(0, colon);
-    for (char &c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    static const char *kSupported[] = {
-        "http", "https", "prefs", "app-prefs", "weather", "mobilenotes", "notes",
-        "calshow", "photos-redirect", "shortcuts", "clock-alarm", "clock-timer",
-        "clock-worldclock", "clock-stopwatch", "calculator", "x-apple-reminderkit",
-        "reminders", "shareddocuments", "files", "camera", "stocks", "books",
-        "ibooks", "shoebox", "wallet", "voicememos", "passwords", "journal",
-        "tips", "translate", "compass", "measure", "magnifier", "contacts",
-        "code", "harmonios", "harmonioshome", "mailto", "tel", "sms", "maps"
-    };
-    for (const char *s : kSupported) {
-        if (scheme == s) return true;
+    const std::string scheme = ExtractLowercaseScheme(urlStr);
+    if (scheme.empty()) return false;
+    if (!std::isalpha(static_cast<unsigned char>(scheme[0]))) return false;
+    for (char c : scheme) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (!std::isalnum(uc) && c != '+' && c != '-' && c != '.') return false;
     }
-    return false;
+    // Reject known jailbreak-detection probe schemes so apps do not misdetect jailbreak.
+    static const char *kBlockedProbes[] = {
+        "cydia", "sileo", "zbra", "zebra", "filza", "undecimus", "activator",
+        "ssh", "apt", "trollstore", "dopamine", "palera1n", "checkra1n",
+        "electra", "chimera", "odyssey", "taurine", "icy", "installer5"
+    };
+    for (const char *b : kBlockedProbes) {
+        if (scheme == b) return false;
+    }
+    // Allow all well-formed schemes so iOS apps can jump to HarmonyOS browser,
+    // HarmonyOS third-party apps (WeChat, Alipay, etc.), and installed iOS guests.
+    return true;
 }
 
 bool HookLSOpenAppWithBundleId(void *, void *, void *nsBundleId)
@@ -508,12 +670,235 @@ bool HookLSOpenAppWithBundleId(void *, void *, void *nsBundleId)
     return WriteCrossAppLaunchRequest(bid, "");
 }
 
+void HookLSOpenAppWithBundleIdConfigCompletion(void *, void *, void *nsBundleId, void *, void *completion)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string bid = nsBundleId ? GuestStringToUtf8(calls, nsBundleId) : std::string();
+    const bool ok = !bid.empty() && WriteCrossAppLaunchRequest(bid, "");
+    if (completion) InvokeBoolErrorCompletionBlock(completion, ok, nullptr);
+}
+
 bool HookLSOpenUrlWithOptions(void *, void *, void *nsUrl, void *)
 {
     GuestX18Guard guard;
     GuestSceneCalls calls;
     const std::string urlStr = ExtractUrlString(calls, nsUrl);
     return !urlStr.empty() && WriteCrossAppLaunchRequest("", urlStr);
+}
+
+bool HookLSOpenUrlWithOptionsError(void *, void *, void *nsUrl, void *, void **outErr)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (outErr) *outErr = nullptr;
+    const std::string urlStr = ExtractUrlString(calls, nsUrl);
+    return !urlStr.empty() && WriteCrossAppLaunchRequest("", urlStr);
+}
+
+void HookLSOpenUrlWithConfigCompletion(void *, void *, void *nsUrl, void *, void *completion)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string urlStr = ExtractUrlString(calls, nsUrl);
+    const bool ok = !urlStr.empty() && WriteCrossAppLaunchRequest("", urlStr);
+    if (completion) {
+        void *dictCls = calls.getClass("NSDictionary");
+        void *emptyDict = (ok && dictCls) ? calls.callObject(dictCls, "dictionary") : nullptr;
+        InvokeTwoArgCompletionBlock(completion, emptyDict, nullptr);
+    }
+}
+
+void *HookInitSafariWithUrlConfig(void *self, void *cmd, void *nsUrl, void *config)
+{
+    GuestX18Guard guard;
+    void *result = self;
+    if (void *orig = gShareGuest.current().origInitSafariConfig) {
+        using OrigFn = void *(*)(void *, void *, void *, void *);
+        result = reinterpret_cast<OrigFn>(orig)(self, cmd, nsUrl, config);
+    }
+    if (result && nsUrl) {
+        GuestSceneCalls calls;
+        std::string u = ExtractUrlString(calls, nsUrl);
+        if (!u.empty()) {
+            std::lock_guard<std::mutex> lock(gShareMutex);
+            gCapturedSafariUrls[result] = std::move(u);
+        }
+    }
+    return result;
+}
+
+void *HookInitSafariWithUrl(void *self, void *cmd, void *nsUrl)
+{
+    GuestX18Guard guard;
+    void *result = self;
+    if (void *orig = gShareGuest.current().origInitSafariUrl) {
+        using OrigFn = void *(*)(void *, void *, void *);
+        result = reinterpret_cast<OrigFn>(orig)(self, cmd, nsUrl);
+    }
+    if (result && nsUrl) {
+        GuestSceneCalls calls;
+        std::string u = ExtractUrlString(calls, nsUrl);
+        if (!u.empty()) {
+            std::lock_guard<std::mutex> lock(gShareMutex);
+            gCapturedSafariUrls[result] = std::move(u);
+        }
+    }
+    return result;
+}
+
+void *HookInitAuthSessionScheme(void *self, void *cmd, void *nsUrl, void *nsScheme, void *completionHandler)
+{
+    GuestX18Guard guard;
+    void *result = self;
+    if (void *orig = gShareGuest.current().origInitAuthScheme) {
+        using OrigFn = void *(*)(void *, void *, void *, void *, void *);
+        result = reinterpret_cast<OrigFn>(orig)(self, cmd, nsUrl, nsScheme, completionHandler);
+    }
+    if (result && nsUrl) {
+        GuestSceneCalls calls;
+        CapturedAuthSession sess;
+        sess.handle = CurrentSession().logicalPid;
+        sess.url = ExtractUrlString(calls, nsUrl);
+        if (nsScheme) {
+            sess.callbackScheme = GuestStringToUtf8(calls, nsScheme);
+            for (char &c : sess.callbackScheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (completionHandler) {
+            sess.completionHandler = calls.callObject(completionHandler, "copy");
+            if (!sess.completionHandler) {
+                calls.callObject(completionHandler, "retain");
+                sess.completionHandler = completionHandler;
+            }
+        }
+        std::lock_guard<std::mutex> lock(gShareMutex);
+        auto it = gCapturedAuthSessions.find(result);
+        if (it != gCapturedAuthSessions.end() && it->second.completionHandler) {
+            calls.callObject(it->second.completionHandler, "release");
+        }
+        gCapturedAuthSessions[result] = std::move(sess);
+    }
+    return result;
+}
+
+void *HookInitAuthSessionCallback(void *self, void *cmd, void *nsUrl, void *callbackObj, void *completionHandler)
+{
+    GuestX18Guard guard;
+    void *result = self;
+    if (void *orig = gShareGuest.current().origInitAuthCallback) {
+        using OrigFn = void *(*)(void *, void *, void *, void *, void *);
+        result = reinterpret_cast<OrigFn>(orig)(self, cmd, nsUrl, callbackObj, completionHandler);
+    }
+    if (result && nsUrl) {
+        GuestSceneCalls calls;
+        CapturedAuthSession sess;
+        sess.handle = CurrentSession().logicalPid;
+        sess.url = ExtractUrlString(calls, nsUrl);
+        if (callbackObj && calls.lookup(callbackObj, "customScheme")) {
+            void *scObj = calls.callObject(callbackObj, "customScheme");
+            if (scObj) {
+                sess.callbackScheme = GuestStringToUtf8(calls, scObj);
+                for (char &c : sess.callbackScheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+        }
+        if (completionHandler) {
+            sess.completionHandler = calls.callObject(completionHandler, "copy");
+            if (!sess.completionHandler) {
+                calls.callObject(completionHandler, "retain");
+                sess.completionHandler = completionHandler;
+            }
+        }
+        std::lock_guard<std::mutex> lock(gShareMutex);
+        auto it = gCapturedAuthSessions.find(result);
+        if (it != gCapturedAuthSessions.end() && it->second.completionHandler) {
+            calls.callObject(it->second.completionHandler, "release");
+        }
+        gCapturedAuthSessions[result] = std::move(sess);
+    }
+    return result;
+}
+
+bool HookAuthSessionStart(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::string urlToOpen;
+    std::string cbScheme;
+    {
+        std::lock_guard<std::mutex> lock(gShareMutex);
+        auto it = gCapturedAuthSessions.find(self);
+        if (it != gCapturedAuthSessions.end() && !it->second.url.empty()) {
+            it->second.started = true;
+            urlToOpen = it->second.url;
+            cbScheme = it->second.callbackScheme;
+        }
+    }
+    if (!urlToOpen.empty()) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosShare",
+            "Intercepted ASWebAuthenticationSession start: url=%{public}s callbackScheme=%{public}s",
+            urlToOpen.c_str(), cbScheme.c_str());
+        return WriteCrossAppLaunchRequest("", urlToOpen);
+    }
+    return false;
+}
+
+void HookAuthSessionCancel(void *self, void *)
+{
+    GuestX18Guard guard;
+    void *block = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gShareMutex);
+        auto it = gCapturedAuthSessions.find(self);
+        if (it != gCapturedAuthSessions.end()) {
+            block = it->second.completionHandler;
+            gCapturedAuthSessions.erase(it);
+        }
+    }
+    if (block) {
+        GuestSceneCalls calls;
+        void *errCls = calls.getClass("NSError");
+        void *err = nullptr;
+        if (errCls && calls.lookup(errCls, "errorWithDomain:code:userInfo:")) {
+            void *dom = Utf8ToGuestString(calls, "com.apple.AuthenticationServices.WebAuthenticationSession");
+            using ErrFn = void *(*)(void *, void *, void *, long, void *);
+            err = reinterpret_cast<ErrFn>(calls.lookup(errCls, "errorWithDomain:code:userInfo:"))(
+                errCls, calls.selector("errorWithDomain:code:userInfo:"), dom, 1L, nullptr);
+        }
+        InvokeTwoArgCompletionBlock(block, nullptr, err);
+        calls.callObject(block, "release");
+    }
+}
+
+void InstallLazySafariAndAuthHooks(GuestSceneCalls &calls)
+{
+    auto &gs = gShareGuest.current();
+    if (!gs.safariHooked) {
+        if (void *safariCls = calls.getClass("SFSafariViewController")) {
+            gs.origInitSafariConfig = SwizzleInstanceMethod(
+                calls, safariCls, "initWithURL:configuration:",
+                reinterpret_cast<void *>(&HookInitSafariWithUrlConfig));
+            gs.origInitSafariUrl = SwizzleInstanceMethod(
+                calls, safariCls, "initWithURL:",
+                reinterpret_cast<void *>(&HookInitSafariWithUrl));
+            gs.safariHooked = true;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosShare", "Installed SFSafariViewController hooks");
+        }
+    }
+    if (!gs.authSessionHooked) {
+        if (void *authCls = calls.getClass("ASWebAuthenticationSession")) {
+            gs.origInitAuthScheme = SwizzleInstanceMethod(
+                calls, authCls, "initWithURL:callbackURLScheme:completionHandler:",
+                reinterpret_cast<void *>(&HookInitAuthSessionScheme));
+            gs.origInitAuthCallback = SwizzleInstanceMethod(
+                calls, authCls, "initWithURL:callback:completionHandler:",
+                reinterpret_cast<void *>(&HookInitAuthSessionCallback));
+            SwizzleInstanceMethod(calls, authCls, "start",
+                reinterpret_cast<void *>(&HookAuthSessionStart));
+            SwizzleInstanceMethod(calls, authCls, "cancel",
+                reinterpret_cast<void *>(&HookAuthSessionCancel));
+            gs.authSessionHooked = true;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosShare", "Installed ASWebAuthenticationSession hooks");
+        }
+    }
 }
 
 } // namespace
@@ -532,6 +917,13 @@ void ResetShareKit()
     gActiveRequests.erase(
         std::remove_if(gActiveRequests.begin(), gActiveRequests.end(), matchHandle),
         gActiveRequests.end());
+    for (auto it = gCapturedAuthSessions.begin(); it != gCapturedAuthSessions.end(); ) {
+        if (myHandle == 0 || it->second.handle == myHandle) {
+            it = gCapturedAuthSessions.erase(it);
+        } else {
+            ++it;
+        }
+    }
     // Preserve gPendingOpenUrls and other guests' captured items / results.
 }
 
@@ -556,26 +948,47 @@ bool InstallShareKit(GuestSceneCalls &calls)
             reinterpret_cast<void *>(&HookUIAppOpenUrlOptionsCompletion));
         SwizzleInstanceMethod(calls, appCls, "openURL:",
             reinterpret_cast<void *>(&HookUIAppOpenUrlLegacy));
+        SwizzleInstanceMethod(calls, appCls, "_openURL:",
+            reinterpret_cast<void *>(&HookUIAppOpenUrlLegacy));
         SwizzleInstanceMethod(calls, appCls, "canOpenURL:",
             reinterpret_cast<void *>(&HookUIAppCanOpenUrl));
+    }
+    if (void *sceneCls = calls.getClass("UIScene")) {
+        SwizzleInstanceMethod(calls, sceneCls, "openURL:options:completionHandler:",
+            reinterpret_cast<void *>(&HookUIAppOpenUrlOptionsCompletion));
+    }
+    if (void *winSceneCls = calls.getClass("UIWindowScene")) {
+        SwizzleInstanceMethod(calls, winSceneCls, "openURL:options:completionHandler:",
+            reinterpret_cast<void *>(&HookUIAppOpenUrlOptionsCompletion));
     }
     if (void *lsCls = calls.getClass("LSApplicationWorkspace")) {
         SwizzleInstanceMethod(calls, lsCls, "openApplicationWithBundleID:",
             reinterpret_cast<void *>(&HookLSOpenAppWithBundleId));
+        SwizzleInstanceMethod(calls, lsCls, "openApplicationWithBundleIdentifier:configuration:completionHandler:",
+            reinterpret_cast<void *>(&HookLSOpenAppWithBundleIdConfigCompletion));
         SwizzleInstanceMethod(calls, lsCls, "openSensitiveURL:withOptions:",
             reinterpret_cast<void *>(&HookLSOpenUrlWithOptions));
+        SwizzleInstanceMethod(calls, lsCls, "openSensitiveURL:withOptions:error:",
+            reinterpret_cast<void *>(&HookLSOpenUrlWithOptionsError));
         SwizzleInstanceMethod(calls, lsCls, "openURL:withOptions:",
             reinterpret_cast<void *>(&HookLSOpenUrlWithOptions));
+        SwizzleInstanceMethod(calls, lsCls, "openURL:withOptions:error:",
+            reinterpret_cast<void *>(&HookLSOpenUrlWithOptionsError));
+        SwizzleInstanceMethod(calls, lsCls, "openURL:configuration:completionHandler:",
+            reinterpret_cast<void *>(&HookLSOpenUrlWithConfigCompletion));
     }
+    InstallLazySafariAndAuthHooks(calls);
     gs.installed = true;
     return true;
 }
 
 void DispatchShareEvents(GuestSceneCalls &calls)
 {
+    InstallLazySafariAndAuthHooks(calls);
+
     // 1. Outgoing share completions
     std::vector<std::pair<PendingShareRequest, PendingShareResult>> ready;
-    std::vector<std::string> openUrls;
+    std::vector<PendingOpenUrl> openUrls;
     const uint64_t currentHandle = CurrentSession().logicalPid;
     {
         std::lock_guard<std::mutex> lock(gShareMutex);
@@ -604,7 +1017,7 @@ void DispatchShareEvents(GuestSceneCalls &calls)
         gPendingResults.swap(remaining);
         for (auto it = gPendingOpenUrls.begin(); it != gPendingOpenUrls.end(); ) {
             if (it->handle == 0 || currentHandle == 0 || it->handle == currentHandle) {
-                openUrls.push_back(std::move(it->url));
+                openUrls.push_back(std::move(*it));
                 it = gPendingOpenUrls.erase(it);
             } else {
                 ++it;
@@ -625,9 +1038,20 @@ void DispatchShareEvents(GuestSceneCalls &calls)
         if (req.activityVC) calls.callObject(req.activityVC, "release");
     }
 
-    // 2. Incoming share / Open-In URLs
-    for (const auto &u : openUrls) {
-        DeliverOpenUrlToGuest(calls, u);
+    // 2. Incoming share / Open-In / URL Scheme URLs (re-queue briefly during cold launch until delegate/scene ready)
+    std::vector<PendingOpenUrl> retryUrls;
+    for (auto &item : openUrls) {
+        const bool delivered = DeliverOpenUrlToGuest(calls, item.url);
+        if (!delivered && item.attempts < 120) {
+            item.attempts++;
+            retryUrls.push_back(std::move(item));
+        }
+    }
+    if (!retryUrls.empty()) {
+        std::lock_guard<std::mutex> lock(gShareMutex);
+        for (auto &item : retryUrls) {
+            gPendingOpenUrls.push_back(std::move(item));
+        }
     }
 }
 
@@ -685,6 +1109,31 @@ extern "C" bool hm_share_post_open_url(uint64_t handle, const char *url)
     }
     return true;
 }
+
+extern "C" bool hm_share_poll_outbound_url(
+    uint64_t handle, char *outUrl, size_t urlCap, char *outBundleId, size_t bidCap)
+{
+    if (outUrl && urlCap > 0) outUrl[0] = '\0';
+    if (outBundleId && bidCap > 0) outBundleId[0] = '\0';
+    std::lock_guard<std::mutex> lock(hm::probe::kits::gShareMutex);
+    for (auto it = hm::probe::kits::gPendingOutboundUrls.begin();
+         it != hm::probe::kits::gPendingOutboundUrls.end(); ++it) {
+        if (handle != 0 && it->handle != 0 && it->handle != handle) continue;
+        if (outUrl && urlCap > 1 && !it->url.empty()) {
+            const size_t n = it->url.size() < urlCap - 1 ? it->url.size() : urlCap - 1;
+            std::memcpy(outUrl, it->url.data(), n);
+            outUrl[n] = '\0';
+        }
+        if (outBundleId && bidCap > 1 && !it->bundleId.empty()) {
+            const size_t n = it->bundleId.size() < bidCap - 1 ? it->bundleId.size() : bidCap - 1;
+            std::memcpy(outBundleId, it->bundleId.data(), n);
+            outBundleId[n] = '\0';
+        }
+        hm::probe::kits::gPendingOutboundUrls.erase(it);
+        return true;
+    }
+    return false;
+}
 #else
 namespace hm::probe::kits {
 void ResetShareKit() {}
@@ -698,4 +1147,10 @@ extern "C" size_t hm_share_poll_request(uint64_t, char *outJson, size_t)
 }
 extern "C" bool hm_share_post_result(uint64_t, uint64_t, bool) { return false; }
 extern "C" bool hm_share_post_open_url(uint64_t, const char *) { return false; }
+extern "C" bool hm_share_poll_outbound_url(uint64_t, char *outUrl, size_t urlCap, char *outBundleId, size_t bidCap)
+{
+    if (outUrl && urlCap > 0) outUrl[0] = '\0';
+    if (outBundleId && bidCap > 0) outBundleId[0] = '\0';
+    return false;
+}
 #endif

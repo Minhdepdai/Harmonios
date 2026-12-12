@@ -13,6 +13,7 @@ bool hm_docpicker_post_result(uint64_t handle, uint64_t requestId, bool cancelle
 size_t hm_share_poll_request(uint64_t handle, char *outJson, size_t capacity);
 bool hm_share_post_result(uint64_t handle, uint64_t requestId, bool completed);
 bool hm_share_post_open_url(uint64_t handle, const char *url);
+bool hm_share_poll_outbound_url(uint64_t handle, char *outUrl, size_t urlCap, char *outBundleId, size_t bidCap);
 size_t hm_urlsession_poll_requests(uint64_t handle, char *outJson, size_t capacity);
 bool hm_urlsession_post_response(
     uint64_t handle, uint64_t requestId, int32_t statusCode, const char *headersJson,
@@ -1007,12 +1008,120 @@ napi_value GuestDocPickerResult(napi_env env, napi_callback_info info) {
     napi_get_boolean(env, hm_docpicker_post_result(handle, static_cast<uint64_t>(reqId), cancelled, pathsJson.c_str()), &result);
     return result;
 }
+void ClearPendingNapiException(napi_env env) {
+    bool hasExc = false;
+    if (napi_is_exception_pending(env, &hasExc) == napi_ok && hasExc) {
+        napi_value exc = nullptr;
+        napi_get_and_clear_last_exception(env, &exc);
+    }
+}
+
+void DispatchOutboundUrlOnArkThread(napi_env env, const char *url, const char *bundleId) {
+    napi_value global = nullptr;
+    if (napi_get_global(env, &global) != napi_ok || !global) return;
+
+    napi_value getCtxFn = nullptr;
+    napi_valuetype fnType = napi_undefined;
+    if (napi_get_named_property(env, global, "getContext", &getCtxFn) != napi_ok ||
+        napi_typeof(env, getCtxFn, &fnType) != napi_ok || fnType != napi_function) {
+        ClearPendingNapiException(env);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosUrlBridge", "global.getContext unavailable on N-API env");
+        return;
+    }
+
+    napi_value ctxObj = nullptr;
+    if (napi_call_function(env, global, getCtxFn, 0, nullptr, &ctxObj) != napi_ok || !ctxObj) {
+        ClearPendingNapiException(env);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosUrlBridge", "global.getContext() returned null/error");
+        return;
+    }
+    napi_valuetype ctxType = napi_undefined;
+    if (napi_typeof(env, ctxObj, &ctxType) != napi_ok || ctxType != napi_object) {
+        ClearPendingNapiException(env);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosUrlBridge", "global.getContext() non-object type=%{public}d", int(ctxType));
+        return;
+    }
+
+    // 1. Primary path: invoke hmruntime HSP dispatchOutboundUrl(ctx, url, bundleId)
+    const char *hmPaths[2] = { "hmruntime", "hmruntime/Index" };
+    for (int i = 0; i < 2; ++i) {
+        napi_value hmMod = nullptr;
+        if (napi_load_module_with_info(env, hmPaths[i], "fun.oboard.harmonios/hmruntime", &hmMod) == napi_ok && hmMod) {
+            napi_value dispatchFn = nullptr;
+            napi_valuetype dispType = napi_undefined;
+            if (napi_get_named_property(env, hmMod, "dispatchOutboundUrl", &dispatchFn) == napi_ok &&
+                napi_typeof(env, dispatchFn, &dispType) == napi_ok && dispType == napi_function) {
+                napi_value callArgs[3] = { ctxObj, Text(env, url ? url : ""), Text(env, bundleId ? bundleId : "") };
+                napi_value ret = nullptr;
+                if (napi_call_function(env, hmMod, dispatchFn, 3, callArgs, &ret) == napi_ok) {
+                    ClearPendingNapiException(env);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosUrlBridge",
+                        "Dispatched outbound URL via %{public}s url=%{public}s bid=%{public}s",
+                        hmPaths[i], url ? url : "", bundleId ? bundleId : "");
+                    return;
+                }
+                ClearPendingNapiException(env);
+            }
+        } else {
+            ClearPendingNapiException(env);
+        }
+    }
+
+    // 2. Fallback path: call ctx.openLink(url, { appLinkingOnly: false }) directly via N-API
+    if (url && url[0]) {
+        napi_value openLinkFn = nullptr;
+        napi_valuetype openLinkType = napi_undefined;
+        if (napi_get_named_property(env, ctxObj, "openLink", &openLinkFn) == napi_ok &&
+            napi_typeof(env, openLinkFn, &openLinkType) == napi_ok && openLinkType == napi_function) {
+            napi_value opts = nullptr;
+            napi_create_object(env, &opts);
+            napi_value falseVal = nullptr;
+            napi_get_boolean(env, false, &falseVal);
+            napi_set_named_property(env, opts, "appLinkingOnly", falseVal);
+            napi_value callArgs[2] = { Text(env, url), opts };
+            napi_value promise = nullptr;
+            napi_status st = napi_call_function(env, ctxObj, openLinkFn, 2, callArgs, &promise);
+            ClearPendingNapiException(env);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosUrlBridge",
+                "Fallback N-API ctx.openLink(%{public}s) status=%{public}d", url, int(st));
+            if (st == napi_ok) return;
+        }
+        ClearPendingNapiException(env);
+
+        // 3. Final fallback: ctx.startAbility({ action: 'ohos.want.action.viewData', entities: ['entity.system.browsable'], uri: url })
+        napi_value startFn = nullptr;
+        napi_valuetype startType = napi_undefined;
+        if (napi_get_named_property(env, ctxObj, "startAbility", &startFn) == napi_ok &&
+            napi_typeof(env, startFn, &startType) == napi_ok && startType == napi_function) {
+            napi_value want = nullptr;
+            napi_create_object(env, &want);
+            napi_set_named_property(env, want, "action", Text(env, "ohos.want.action.viewData"));
+            napi_set_named_property(env, want, "uri", Text(env, url));
+            napi_value entities = nullptr;
+            napi_create_array_with_length(env, 1, &entities);
+            napi_set_element(env, entities, 0, Text(env, "entity.system.browsable"));
+            napi_set_named_property(env, want, "entities", entities);
+            napi_value promise = nullptr;
+            napi_status st = napi_call_function(env, ctxObj, startFn, 1, &want, &promise);
+            ClearPendingNapiException(env);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosUrlBridge",
+                "Fallback N-API ctx.startAbility(viewData, %{public}s) status=%{public}d", url, int(st));
+        }
+        ClearPendingNapiException(env);
+    }
+}
+
 napi_value GuestSharePoll(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc != 1 || !ReadGuestHandle(env, args[0], handle)) {
         napi_throw_type_error(env, nullptr, "Expected guest handle");
         return nullptr;
+    }
+    char outUrl[2048] {};
+    char outBid[256] {};
+    if (hm_share_poll_outbound_url(handle, outUrl, sizeof(outUrl), outBid, sizeof(outBid))) {
+        DispatchOutboundUrlOnArkThread(env, outUrl, outBid);
     }
     char buf[8192] {};
     hm_share_poll_request(handle, buf, sizeof(buf));

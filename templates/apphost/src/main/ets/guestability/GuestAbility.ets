@@ -10,6 +10,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   private localState: LocalStorage = new LocalStorage();
   private mainWindow: window.Window | undefined = undefined;
   private benchmark?: BenchmarkTrace;
+  private incomingWantSeq: number = 0;
   private readonly avoidAreaListener = (): void => { this.updateSafeArea(); };
 
   // px -> vp without relying on window.getUIContext(), which can be unavailable
@@ -77,8 +78,10 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
     this.benchmark = BenchmarkTrace.begin(this.context, String(want.parameters?.benchmarkRun ?? ''));
     this.benchmark?.mark('ability-created');
     if (this.benchmark) this.localState.setOrCreate('benchmarkTrace', this.benchmark);
-    hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onCreate: %{public}s', JSON.stringify(want.parameters));
+    hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onCreate: uri=%{public}s params=%{public}s',
+      want.uri ?? '', JSON.stringify(want.parameters));
     this.localState.setOrCreate('currentAppWant', want);
+    this.localState.setOrCreate('incomingWantSeq', ++this.incomingWantSeq);
     this.localState.setOrCreate('guestActive', true);
     this.updateSystemBars();
   }
@@ -88,8 +91,10 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onNewWant: %{public}s', JSON.stringify(want.parameters));
+    hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onNewWant: uri=%{public}s params=%{public}s',
+      want.uri ?? '', JSON.stringify(want.parameters));
     this.localState.setOrCreate('currentAppWant', want);
+    this.localState.setOrCreate('incomingWantSeq', ++this.incomingWantSeq);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
