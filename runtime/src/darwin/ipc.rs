@@ -170,7 +170,6 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
             && !(is_move_send_once
                 && (process.ports.send_once_target(remote).is_some()
                     || process.mach_hub.is_remote_port(process.pid, remote))))
-        || (voucher != 0 && !process.ports.has_send(voucher))
     {
         return Some(MachMsgReturn::SendInvalidDest.code());
     }

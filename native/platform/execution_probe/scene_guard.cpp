@@ -9,6 +9,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
     GuestX18Guard x18Guard;
     if (earlyHooksPending) {
         earlyHooksPending = false;
+        const uint64_t savedResumePc = sceneResumePc;
         auto *previousProbe = activeProbe;
         const bool previousInspecting = inspectingUiSnapshot;
         sigjmp_buf hookJump;
@@ -16,13 +17,19 @@ extern "C" uint64_t hm_scene_probe_from_guest()
             activeProbe = &hookJump;
             inspectingUiSnapshot = true;
             InstallGuestEarlyRuntimeHooks();
+            if (CurrentSession().widgetExtDirectStart.exchange(false, std::memory_order_acq_rel)) {
+                activeProbe = previousProbe;
+                inspectingUiSnapshot = previousInspecting;
+                GuestWidgetExtensionStartMachListener(nullptr, nullptr);
+                return savedResumePc;
+            }
         } else {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                 "Early runtime hooks faulted; continuing UIApplicationMain");
         }
         activeProbe = previousProbe;
         inspectingUiSnapshot = previousInspecting;
-        return sceneResumePc;
+        return savedResumePc;
     }
     auto *previousProbe = activeProbe;
     const bool previousInspecting = inspectingUiSnapshot;

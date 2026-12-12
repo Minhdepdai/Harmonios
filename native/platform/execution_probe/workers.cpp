@@ -150,7 +150,8 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             // workloop/Machport delivery fails, service the real registered
             // manager event before root queues; complete its lease after park.
             const bool managerEvent = !managerPoisoned.load(std::memory_order_acquire) &&
-                (CurrentSession().applicationEstablished.load(std::memory_order_acquire)
+                (CurrentSession().applicationEstablished.load(std::memory_order_acquire) ||
+                 CurrentSession().widgetExtListenerStarted.load(std::memory_order_acquire)
 #ifdef HM_HAS_AOT_TARGET
                 || HM_TARGET_ENTRY_OFFSET == 16384
 #endif

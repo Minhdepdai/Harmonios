@@ -257,6 +257,11 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
     owner.session.logicalPid=record->id;owner.session.diagnosticTimeoutSeconds=0;
     owner.session.headless.store(headless, std::memory_order_relaxed);
     if(headless) {
+        const bool isAppex =
+            executable.find(".appex/") != std::string::npos ||
+            (executable.size() > 6 && executable.substr(executable.size() - 6) == "Widget") ||
+            (executable.size() > 15 && executable.substr(executable.size() - 15) == "WidgetExtension");
+        owner.session.isWidgetExtension.store(isAppex, std::memory_order_relaxed);
         owner.cache.dataRoot = headlessDataRoot;
         owner.session.publishedContextId.store(hm::graphics::hm_ca_context_alloc_id(), std::memory_order_relaxed);
     } else if(surface) {

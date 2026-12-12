@@ -825,10 +825,47 @@ bool ReadInterfaceStyle(napi_env env, napi_value value, int32_t &style)
     return true;
 }
 
+static void ClearPendingNapiException(napi_env env);
+
+static void SyncHostBatteryEnvFromHmruntime(napi_env env) {
+    const char *hmPaths[2] = { "hmruntime", "hmruntime/Index" };
+    for (int i = 0; i < 2; ++i) {
+        napi_value hmMod = nullptr;
+        if (napi_load_module_with_info(env, hmPaths[i], "fun.oboard.harmonios/hmruntime", &hmMod) == napi_ok && hmMod) {
+            napi_value fn = nullptr;
+            napi_valuetype t = napi_undefined;
+            if (napi_get_named_property(env, hmMod, "getDeviceBatteryStatus", &fn) == napi_ok &&
+                napi_typeof(env, fn, &t) == napi_ok && t == napi_function) {
+                napi_value ret = nullptr;
+                if (napi_call_function(env, hmMod, fn, 0, nullptr, &ret) == napi_ok && ret) {
+                    std::string val;
+                    if (ReadString(env, ret, val) && !val.empty()) {
+                        size_t sep = val.find(':');
+                        if (sep != std::string::npos) {
+                            std::string soc = val.substr(0, sep);
+                            std::string chg = val.substr(sep + 1);
+                            if (!soc.empty()) setenv("HM_BATTERY_LEVEL", soc.c_str(), 1);
+                            if (!chg.empty()) setenv("HM_BATTERY_CHARGING", chg.c_str(), 1);
+                            ClearPendingNapiException(env);
+                            return;
+                        }
+                    }
+                }
+                ClearPendingNapiException(env);
+            }
+        } else {
+            ClearPendingNapiException(env);
+        }
+    }
+}
+
 napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
     size_t argc=4;napi_value args[4] {};void *mode=nullptr;
     napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
     auto work=std::make_unique<GuestRegistryWork>();work->stop=mode!=nullptr;
+    if (!work->stop) {
+        SyncHostBatteryEnvFromHmruntime(env);
+    }
     void *target=nullptr;
     if(work->stop ? (argc!=1||!ReadGuestHandle(env,args[0],work->handle)) :
             ((argc!=3&&argc!=4)||napi_get_value_external(env,args[0],&target)!=napi_ok||!target||

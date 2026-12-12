@@ -185,6 +185,34 @@ struct HubState {
     /// Shared VM memory entries (`mach_make_memory_entry_64` -> `(addr, size)`)
     /// keyed by `GlobalPortId` so `xpc_shmem_t` transfers across virtual processes.
     memory_entries: HashMap<GlobalPortId, (u64, u64)>,
+    /// Kernel-owned Darwin fileports (`fileport_makeport` / `fileport_makefd`)
+    /// keyed by `GlobalPortId` so `NSFileHandle` / `xpc_fd_t` transfers cleanly
+    /// across virtual processes via `MACH_MSG_PORT_DESCRIPTOR`.
+    fileports: HashMap<GlobalPortId, FileportEntry>,
+}
+
+struct FileportEntry {
+    host_fd: i32,
+    path: Vec<u8>,
+    kind: crate::vfs::DescriptorKind,
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "close"]
+    fn host_close_fd(fd: i32) -> i32;
+}
+
+impl Drop for FileportEntry {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.host_fd >= 0 {
+            unsafe {
+                host_close_fd(self.host_fd);
+            }
+            self.host_fd = -1;
+        }
+    }
 }
 
 impl Default for HubState {
@@ -199,6 +227,7 @@ impl Default for HubState {
             activating: HashMap::new(),
             failed_services: HashMap::new(),
             memory_entries: HashMap::new(),
+            fileports: HashMap::new(),
         }
     }
 }
@@ -265,6 +294,17 @@ impl MachHub {
         for obj in state.ports.values_mut() {
             obj.send_holders.retain(|(p, _)| *p != pid);
         }
+        let orphan_fileports: Vec<GlobalPortId> = state
+            .ports
+            .iter()
+            .filter_map(|(id, obj)| {
+                (obj.owner_pid == 0 && obj.send_holders.is_empty()).then_some(*id)
+            })
+            .collect();
+        for id in orphan_fileports {
+            state.ports.remove(&id);
+            state.fileports.remove(&id);
+        }
         self.service_ready.notify_all();
     }
 
@@ -326,6 +366,62 @@ impl MachHub {
         let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let binding = state.bindings.get(&(pid, port))?;
         state.memory_entries.get(&binding.global_id).copied()
+    }
+
+    /// Register a Darwin fileport (`fileport_makeport`) backed by a duplicated
+    /// host OS fd and return a send-right Mach port name in `process`.
+    /// Ownership of `host_fd` transfers to `MachHub` (closed when all holders exit).
+    pub fn register_fileport(
+        &self,
+        process: &Process,
+        host_fd: i32,
+        path: &[u8],
+        kind: crate::vfs::DescriptorKind,
+    ) -> Option<u32> {
+        let port = process.ports.construct_send()?;
+        let global_id = self.alloc_global_id();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .processes
+            .entry(process.pid)
+            .or_insert(process as *const Process as usize);
+        state.ports.insert(
+            global_id,
+            PortObject {
+                owner_pid: 0,
+                owner_port: 0,
+                send_holders: vec![(process.pid, port)],
+            },
+        );
+        state.bindings.insert(
+            (process.pid, port),
+            PortBinding {
+                global_id,
+                is_send_once: false,
+            },
+        );
+        state.fileports.insert(
+            global_id,
+            FileportEntry {
+                host_fd,
+                path: path.to_vec(),
+                kind,
+            },
+        );
+        Some(port)
+    }
+
+    /// Look up the host OS fd, guest path, and kind for a Darwin fileport
+    /// (`fileport_makefd`) in `pid`.
+    pub fn lookup_fileport(
+        &self,
+        pid: u32,
+        port: u32,
+    ) -> Option<(i32, Vec<u8>, crate::vfs::DescriptorKind)> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let binding = state.bindings.get(&(pid, port))?;
+        let entry = state.fileports.get(&binding.global_id)?;
+        Some((entry.host_fd, entry.path.clone(), entry.kind))
     }
 
     /// Check in a Mach service on behalf of a virtual daemon process
@@ -420,9 +516,22 @@ impl MachHub {
 
         // If an on-demand daemon spawner is installed, trigger it once and wait
         // briefly for the virtual daemon to call `bootstrap_check_in`.
-        // Note: never invoke `process.wait_leave()` here because `xpc::send`
-        // holds `process.xpc.buffers`, which would create an AB-BA lock order
-        // inversion with `guestMutex` against sibling worker threads.
+        // `xpc::send` releases `process.xpc.buffers` before invoking
+        // `lookup_service`, so it is safe to release `guestGate` (`wait_leave`)
+        // across the spawn and condvar wait.
+        // CRITICAL: `_wait_guard` MUST be dropped ONLY AFTER `self.inner` lock
+        // is dropped (never acquire `guestGate` while holding `MachHub::inner`,
+        // which would AB-BA deadlock with sibling threads holding `guestGate`).
+        struct WaitLeaveGuard<'a>(&'a Process, bool);
+        impl Drop for WaitLeaveGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    if let Some(enter) = self.0.wait_enter {
+                        unsafe { enter() };
+                    }
+                }
+            }
+        }
         let spawner = state.spawner.clone()?;
         let should_spawn = state
             .activating
@@ -430,44 +539,74 @@ impl MachHub {
             .is_none_or(|t| t.elapsed() > Duration::from_secs(3));
         if should_spawn {
             state.activating.insert(name.to_string(), Instant::now());
-            drop(state);
-            let started = spawner(name);
-            state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !started {
-                state.activating.remove(name);
-                return None;
-            }
         }
+        drop(state);
 
-        let deadline = Instant::now() + Duration::from_millis(3500);
-        loop {
-            if let Some(port) = Self::grant_service_send_locked(&mut state, process, name) {
-                crate::darwin::xpc::console_line(
-                    process,
-                    format_args!("VPM MachHub lookup ready: pid={} service={} port=0x{:x}", process.pid, name, port),
-                );
-                return Some(port);
-            }
-            if state
-                .failed_services
-                .get(name)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-            {
-                return None;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || process.stopping.load(Ordering::Acquire) {
-                state.activating.remove(name);
-                if remaining.is_zero() {
-                    state.failed_services.insert(name.to_string(), Instant::now());
+        let left_gate = if let Some(leave) = process.wait_leave {
+            unsafe { leave() };
+            true
+        } else {
+            false
+        };
+        let _wait_guard = WaitLeaveGuard(process, left_gate);
+
+        // Inner block guarantees `inner_state` (MachHub::inner) is ALWAYS
+        // dropped before `_wait_guard` calls `process.wait_enter()`!
+        {
+            let mut inner_state = if should_spawn {
+                let started = spawner(name);
+                let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !started {
+                    s.activating.remove(name);
+                    return None;
                 }
-                return None;
+                s
+            } else {
+                self.inner.lock().unwrap_or_else(|e| e.into_inner())
+            };
+
+            let timeout = if name.starts_with("com.harmonios.widgetkit.") {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_millis(3500)
+            };
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(port) = Self::grant_service_send_locked(&mut inner_state, process, name)
+                {
+                    drop(inner_state);
+                    crate::darwin::xpc::console_line(
+                        process,
+                        format_args!(
+                            "VPM MachHub lookup ready: pid={} service={} port=0x{:x}",
+                            process.pid, name, port
+                        ),
+                    );
+                    return Some(port);
+                }
+                if inner_state
+                    .failed_services
+                    .get(name)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                {
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || process.stopping.load(Ordering::Acquire) {
+                    inner_state.activating.remove(name);
+                    if remaining.is_zero() {
+                        inner_state
+                            .failed_services
+                            .insert(name.to_string(), Instant::now());
+                    }
+                    return None;
+                }
+                let (guard, _) = self
+                    .service_ready
+                    .wait_timeout(inner_state, remaining.min(Duration::from_millis(50)))
+                    .unwrap_or_else(|e| e.into_inner());
+                inner_state = guard;
             }
-            let (guard, _) = self
-                .service_ready
-                .wait_timeout(state, remaining.min(Duration::from_millis(50)))
-                .unwrap_or_else(|e| e.into_inner());
-            state = guard;
         }
     }
 
@@ -524,7 +663,7 @@ impl MachHub {
         state
             .ports
             .get(&binding.global_id)
-            .is_some_and(|obj| obj.owner_pid != pid)
+            .is_some_and(|obj| obj.owner_pid != 0 && obj.owner_pid != pid)
     }
 
     /// Attempt to route a Mach send (`mach_msg` / `mach_msg2`) from `sender`

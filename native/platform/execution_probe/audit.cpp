@@ -110,7 +110,11 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     }
     const bool afterAppEntry = CurrentSession().appEntryNs.load(std::memory_order_relaxed) != 0;
     const auto mirror = CurrentSession().guestConsoleMirrors.fetch_add(1, std::memory_order_relaxed);
-    if (!afterAppEntry) {
+    const bool isEarlyVpmTrace = (fd == 2) && (
+        memmem(bytes, size, "VPM ", 4) != nullptr ||
+        memmem(bytes, size, "widgetkit", 9) != nullptr ||
+        memmem(bytes, size, "WidgetArchive", 13) != nullptr);
+    if (!afterAppEntry && !isEarlyVpmTrace) {
         if (mirror < 32) {
             OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
                 "guest %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",
@@ -120,6 +124,8 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
         const auto *text = reinterpret_cast<const char *>(bytes);
         const bool isVpmTrace = (fd == 2) && (
             memmem(bytes, size, "VPM ", 4) != nullptr ||
+            memmem(bytes, size, "widgetkit", 9) != nullptr ||
+            memmem(bytes, size, "WidgetArchive", 13) != nullptr ||
             (memmem(bytes, size, "druid", 5) != nullptr && memmem(bytes, size, "CFPreferences", 13) == nullptr) ||
             memmem(bytes, size, "containermanagerd", 17) != nullptr);
         const bool isNoise = !isVpmTrace && (fd == 2) && (
@@ -152,7 +158,7 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
                 postStderrMirrors.store(0, std::memory_order_relaxed);
                 postHighMirrors.store(0, std::memory_order_relaxed);
             }
-            if (isHighPriority && postHighMirrors.fetch_add(1, std::memory_order_relaxed) < 256) {
+            if (isHighPriority && postHighMirrors.fetch_add(1, std::memory_order_relaxed) < 2048) {
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
                     "app stderr[fatal]: %{public}.*s", static_cast<int>(size), text);
             } else {

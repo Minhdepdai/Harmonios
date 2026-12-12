@@ -779,9 +779,12 @@ struct Index {
       if (!manifest.bundleDirectory || !manifest.bundleFiles || manifest.bundleFiles.length === 0) {
         return;
       }
-      const appDir = `${moduleContext.filesDir}/apps/${manifest.bundleDirectory}`;
+      const moduleFilesDir = `/data/storage/el2/base/haps/${moduleName}/files`;
+      const appDir = `${moduleFilesDir}/apps/${manifest.bundleDirectory}`;
       const manifestPath = `${appDir}/manifest.json`;
-      if (fs.accessSync(manifestPath)) {
+      const execName = manifest.executable || '';
+      const execPath = execName ? `${appDir}/${execName}` : '';
+      if (fs.accessSync(manifestPath) && (!execPath || fs.accessSync(execPath))) {
         return;
       }
       if (!fs.accessSync(appDir)) {
@@ -799,13 +802,26 @@ struct Index {
         const encodedRaw = relative.split('/').map((part: string) =>
           part.startsWith('.') ? `__hm_dot__${part.substring(1)}` : part
         ).join('/');
-        const bytes = moduleContext.resourceManager.getRawFileContentSync(`target/bundle/${encodedRaw}`);
-        const file = fs.openSync(outPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
         try {
-          fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-        } finally {
-          fs.closeSync(file);
-        }
+          const bytes = moduleContext.resourceManager.getRawFileContentSync(`target/bundle/${encodedRaw}`);
+          const file = fs.openSync(outPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+          } finally {
+            fs.closeSync(file);
+          }
+        } catch (_) {}
+      }
+      if (execPath && !fs.accessSync(execPath)) {
+        try {
+          const execBytes = moduleContext.resourceManager.getRawFileContentSync('target/executable');
+          const ef = fs.openSync(execPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            fs.writeSync(ef.fd, execBytes.buffer.slice(execBytes.byteOffset, execBytes.byteOffset + execBytes.byteLength));
+          } finally {
+            fs.closeSync(ef);
+          }
+        } catch (_) {}
       }
       const mf = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {
@@ -822,15 +838,17 @@ struct Index {
   }
 
   private isBackgroundSystemDaemon(bundleId: string): boolean {
+    const lower = bundleId.toLowerCase();
     return bundleId === 'com.apple.DragUI.druid' ||
       bundleId === 'com.apple.runningboardd' ||
       bundleId === 'com.apple.lsd' ||
       bundleId === 'com.apple.pluginkit.pkd' ||
       bundleId === 'com.apple.chronod' ||
       bundleId === 'com.apple.containermanagerd' ||
-      bundleId.endsWith('.appex') ||
-      bundleId.endsWith('Widget') ||
-      bundleId.endsWith('WidgetExtension');
+      lower.endsWith('.appex') ||
+      lower.endsWith('.widget') ||
+      lower.endsWith('widget') ||
+      lower.endsWith('widgetextension');
   }
 
   private syncSpringBoardHomeCatalog(): void {

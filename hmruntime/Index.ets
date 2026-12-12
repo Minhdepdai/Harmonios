@@ -1,4 +1,5 @@
 import { bundleManager, common, OpenLinkOptions, Want } from '@kit.AbilityKit';
+import { batteryInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 // Native N-API exports are loaded through the small per-HAP load probe after
@@ -203,4 +204,16 @@ export function dispatchOutboundUrl(
 
   openExternalInHarmonyOS(uiContext, reqUrl, false);
   return true;
+}
+
+export function getDeviceBatteryStatus(): string {
+  try {
+    const soc = batteryInfo.batterySOC;
+    const st = batteryInfo.chargingStatus;
+    const charging = (st === batteryInfo.BatteryChargeState.ENABLE || st === batteryInfo.BatteryChargeState.FULL) ? 1 : 0;
+    if (soc >= 0 && soc <= 100) {
+      return `${soc}:${charging}`;
+    }
+  } catch (_) {}
+  return '';
 }

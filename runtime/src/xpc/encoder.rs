@@ -701,9 +701,9 @@ impl XpcEncoder {
     ) -> usize {
         let mut b = XpcReplyBuilder::new_simple(bytes, port).expect("buffer space");
         b.put_int64(b"error", 3).expect("put error"); // ESRCH
-        b.put_int64(b"req_pid", i64::from(request_pid))
+        b.put_uint64(b"req_pid", u64::from(request_pid))
             .expect("put req_pid");
-        b.put_int64(b"rec_execcnt", i64::from(request_execcnt))
+        b.put_uint64(b"rec_execcnt", u64::from(request_execcnt))
             .expect("put rec_execcnt");
         b.finish().expect("finish")
     }

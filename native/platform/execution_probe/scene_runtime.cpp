@@ -643,14 +643,323 @@ void InstallGuestDisplayConfigurationFallback(GuestSceneCalls &calls)
     }
 }
 
+bool GuestWidgetExtListenerShouldAccept(void *self, void *sel, void *listener, void *conn)
+{
+    (void)self;
+    (void)sel;
+    (void)listener;
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    void *server = reinterpret_cast<void *>(session.widgetExtServerObj.load(std::memory_order_acquire));
+    void *runner = reinterpret_cast<void *>(session.widgetExtRunnerObj.load(std::memory_order_acquire));
+    // Ensure the accepted peer NSXPCConnection also uses a dispatch_workloop so
+    // its Mach receive port registers via kevent_id (workloop EVFILT_MACHPORT).
+    using DlsymFn = void *(*)(void *, const char *);
+    if (const auto dlsymFn = reinterpret_cast<DlsymFn>(HmGuestObjcRuntimeSymbol("_dlsym"))) {
+        void *globalHandle = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        SyncCurrentGuestX18();
+        using CreateWorkloopFn = void *(*)(const char *);
+        using SetTargetQueueFn = void (*)(void *, void *);
+        const auto createWorkloop = reinterpret_cast<CreateWorkloopFn>(
+            dlsymFn(globalHandle, "dispatch_workloop_create"));
+        const auto setTargetQueue = reinterpret_cast<SetTargetQueueFn>(
+            dlsymFn(globalHandle, "xpc_connection_set_target_queue"));
+        if (createWorkloop && conn) {
+            SyncCurrentGuestX18();
+            if (void *peerWl = createWorkloop("com.harmonios.widgetkit.peer")) {
+                CallGuestObject(conn, "_setQueue:", peerWl);
+                if (setTargetQueue) {
+                    if (void *peerXpc = CallGuestObject(conn, "_xpcConnection")) {
+                        SyncCurrentGuestX18();
+                        setTargetQueue(peerXpc, peerWl);
+                    }
+                }
+            }
+        }
+    }
+    bool accepted = false;
+    if (server) {
+        void *ret = CallGuestObject(server, "shouldAcceptConnection:", conn);
+        accepted = (reinterpret_cast<uintptr_t>(ret) & 0xffULL) != 0;
+    }
+    if (!accepted && runner) {
+        void *ret = CallGuestObject(runner, "shouldAcceptXPCConnection:", conn);
+        accepted = (reinterpret_cast<uintptr_t>(ret) & 0xffULL) != 0;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWidgetExt",
+        "shouldAcceptNewConnection conn=%{public}p server=%{public}p runner=%{public}p -> %{public}d",
+        conn, server, runner, accepted ? 1 : 0);
+    return accepted;
+}
+
+void GuestWidgetExtensionStartMachListener(void *selfObj, void *sel)
+{
+    (void)sel;
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    // Apple WidgetKit .appex binaries have LC_MAIN pointing to _NSExtensionMain
+    // while their Swift `@main WidgetBundle.main()` lives at exported `_main`.
+    // Invoke `_main` once BEFORE starting NSXPCListener so the extension's real
+    // WidgetBundle registers itself with WidgetKit (otherwise WidgetExtensionXPCServer
+    // traps at WidgetKit+0x49904 when serving getAllCurrentDescriptorsWithCompletion:).
+    if (!session.widgetExtMainCalled.exchange(true, std::memory_order_acq_rel)) {
+        using DlsymFn = void *(*)(void *, const char *);
+        if (const auto dlsymFn = reinterpret_cast<DlsymFn>(HmGuestObjcRuntimeSymbol("_dlsym"))) {
+            void *rtldMainOnly = reinterpret_cast<void *>(static_cast<intptr_t>(-5));
+            SyncCurrentGuestX18();
+            void *mainSym = dlsymFn(rtldMainOnly, "main");
+            if (!mainSym) {
+                void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+                SyncCurrentGuestX18();
+                mainSym = dlsymFn(rtldDefault, "main");
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWidgetExt",
+                "Invoking .appex Swift @main=%{public}p before NSXPCListener (self=%{public}p)",
+                mainSym, selfObj);
+            if (mainSym) {
+                using ExtMainFn = int (*)(int, char **);
+                static char arg0[] = "WidgetExtension";
+                char *argv[2] = { arg0, nullptr };
+                auto *previousProbe = activeProbe;
+                const bool previousInspecting = inspectingUiSnapshot;
+                const bool wasGateHeld = guestGateHeld;
+                sigjmp_buf extMainJump;
+                if (sigsetjmp(extMainJump, 1) == 0) {
+                    activeProbe = &extMainJump;
+                    inspectingUiSnapshot = true;
+                    SyncCurrentGuestX18();
+                    const int rc = reinterpret_cast<ExtMainFn>(mainSym)(1, argv);
+                    activeProbe = previousProbe;
+                    inspectingUiSnapshot = previousInspecting;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWidgetExt",
+                        ".appex Swift @main returned rc=%{public}d", rc);
+                } else {
+                    // WidgetBundle.main() registered the extension's real Swift
+                    // WidgetBundle into WidgetKit and then trapped when handing
+                    // off to ExtensionFoundation._EXRunningExtension.sharedInstance
+                    // (no LaunchServices EXExtensionPoint). Recover cleanly and
+                    // start our VPM NSXPCListener with the WidgetBundle live!
+                    activeProbe = previousProbe;
+                    inspectingUiSnapshot = previousInspecting;
+                    caughtSignal = 0;
+                    unsupportedDarwinCall = false;
+                    if (wasGateHeld) GuestWaitEnter();
+                    SyncCurrentGuestX18();
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWidgetExt",
+                        ".appex Swift @main registered WidgetBundle and yielded at ExtensionFoundation (sig=%{public}d)",
+                        uiSnapshot.signal);
+                }
+            }
+        }
+    }
+    if (session.widgetExtListenerStarted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    GuestSceneCalls calls;
+    void *nsBundleCls = calls.getClass("NSBundle");
+    void *mainBundle = nsBundleCls ? CallGuestObject(nsBundleCls, "mainBundle") : nullptr;
+    void *bundleIdObj = mainBundle ? CallGuestObject(mainBundle, "bundleIdentifier") : nullptr;
+    const char *bidCStr = bundleIdObj
+        ? reinterpret_cast<const char *>(CallGuestObject(bundleIdObj, "UTF8String"))
+        : nullptr;
+    if (!bidCStr || !bidCStr[0]) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosWidgetExt",
+            "Missing mainBundle bundleIdentifier in headless .appex");
+        return;
+    }
+    const std::string svcNameStr = std::string("com.harmonios.widgetkit.") + bidCStr;
+
+    void *nsStrCls = calls.getClass("NSString");
+    void *svcNameObj = nsStrCls
+        ? CallGuestObject(nsStrCls, "stringWithUTF8String:", const_cast<char *>(svcNameStr.c_str()))
+        : nullptr;
+
+    // Retain runner (if it implements shouldAcceptXPCConnection:) and create
+    // Apple's real WidgetKit.WidgetExtensionXPCServer.
+    if (selfObj) {
+        CallGuestObject(selfObj, "retain");
+        session.widgetExtRunnerObj.store(reinterpret_cast<uint64_t>(selfObj), std::memory_order_release);
+    }
+    void *wkServerCls = calls.getClass("_TtC9WidgetKit24WidgetExtensionXPCServer");
+    if (!wkServerCls) {
+        using DlopenFn = void *(*)(const char *, int);
+        if (const auto dlopenFn = reinterpret_cast<DlopenFn>(HmGuestObjcRuntimeSymbol("_dlopen"))) {
+            SyncCurrentGuestX18();
+            dlopenFn("/System/Library/Frameworks/WidgetKit.framework/WidgetKit", 1);
+            wkServerCls = calls.getClass("_TtC9WidgetKit24WidgetExtensionXPCServer");
+        }
+    }
+    void *wkServer = nullptr;
+    if (wkServerCls) {
+        void *allocd = CallGuestObject(wkServerCls, "alloc");
+        wkServer = allocd ? CallGuestObject(allocd, "init") : nullptr;
+        if (wkServer) {
+            session.widgetExtServerObj.store(reinterpret_cast<uint64_t>(wkServer), std::memory_order_release);
+        }
+    }
+
+    // Dynamically register a clean NSXPCListenerDelegate class in this virtual process.
+    void *delegateCls = calls.getClass("HMWidgetExtXpcListenerDelegate");
+    if (!delegateCls) {
+        using AllocPair = void *(*)(void *, const char *, size_t);
+        using AddMethod = bool (*)(void *, void *, void *, const char *);
+        using RegPair = void (*)(void *);
+        const auto allocPair = reinterpret_cast<AllocPair>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+        const auto addMethod = reinterpret_cast<AddMethod>(GuestObjcRuntimeSymbol("_class_addMethod"));
+        const auto regPair = reinterpret_cast<RegPair>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+        void *nsObjCls = calls.getClass("NSObject");
+        if (allocPair && addMethod && regPair && nsObjCls) {
+            delegateCls = allocPair(nsObjCls, "HMWidgetExtXpcListenerDelegate", 0);
+            if (delegateCls) {
+                addMethod(delegateCls, calls.selector("listener:shouldAcceptNewConnection:"),
+                    reinterpret_cast<void *>(GuestWidgetExtListenerShouldAccept), "B@:@@");
+                regPair(delegateCls);
+            }
+        }
+    }
+    void *delegate = delegateCls ? CallGuestObject(CallGuestObject(delegateCls, "alloc"), "init") : nullptr;
+    void *listenerCls = calls.getClass("NSXPCListener");
+    void *listener = (listenerCls && svcNameObj)
+        ? CallGuestObject(CallGuestObject(listenerCls, "alloc"), "initWithMachServiceName:", svcNameObj)
+        : nullptr;
+    if (!listener || !delegate) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosWidgetExt",
+            "Failed to create NSXPCListener for %{public}s (listener=%{public}p delegate=%{public}p)",
+            svcNameStr.c_str(), listener, delegate);
+        return;
+    }
+    // Attach a dedicated dispatch_workloop so libxpc registers the listener's
+    // Mach receive port via kevent_id (workloop EVFILT_MACHPORT) just like
+    // system daemons (druid, containermanagerd).
+    using DlsymFn = void *(*)(void *, const char *);
+    const auto dlsymFn = reinterpret_cast<DlsymFn>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    void *globalHandle = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+    if (dlsymFn) {
+        SyncCurrentGuestX18();
+        using CreateWorkloopFn = void *(*)(const char *);
+        using SetTargetQueueFn = void (*)(void *, void *);
+        const auto createWorkloop = reinterpret_cast<CreateWorkloopFn>(
+            dlsymFn(globalHandle, "dispatch_workloop_create"));
+        const auto setTargetQueue = reinterpret_cast<SetTargetQueueFn>(
+            dlsymFn(globalHandle, "xpc_connection_set_target_queue"));
+        if (createWorkloop) {
+            SyncCurrentGuestX18();
+            if (void *wl = createWorkloop("com.harmonios.widgetkit.wl")) {
+                CallGuestObject(listener, "_setQueue:", wl);
+                if (setTargetQueue) {
+                    if (void *xpcConnPre = CallGuestObject(listener, "_xpcConnection")) {
+                        SyncCurrentGuestX18();
+                        setTargetQueue(xpcConnPre, wl);
+                    }
+                }
+            }
+        }
+    }
+    CallGuestObject(listener, "setDelegate:", delegate);
+    session.widgetExtDelegateObj.store(reinterpret_cast<uint64_t>(delegate), std::memory_order_release);
+    session.widgetExtListenerObj.store(reinterpret_cast<uint64_t>(listener), std::memory_order_release);
+    CallGuestObject(listener, "resume");
+
+    void *xpcConn = CallGuestObject(listener, "_xpcConnection");
+    void *curDelegate = CallGuestObject(listener, "delegate");
+    void *curQueue = CallGuestObject(listener, "_queue");
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWidgetExt",
+        "WidgetKit extension checked in service=%{public}s server=%{public}p runner=%{public}p listener=%{public}p xpc=%{public}p del=%{public}p q=%{public}p",
+        svcNameStr.c_str(), wkServer, selfObj, listener, xpcConn, curDelegate, curQueue);
+
+    // Attach a keepalive NSMachPort to NSRunLoop so CFRunLoopRunInMode blocks
+    // cleanly in mach_msg2 (zero CPU spin) while servicing main-queue GCD blocks.
+    if (void *rlCls = calls.getClass("NSRunLoop")) {
+        if (void *rl = CallGuestObject(rlCls, "currentRunLoop")) {
+            if (void *portCls = calls.getClass("NSMachPort")) {
+                if (void *keepAlivePort = CallGuestObject(portCls, "port")) {
+                    void *modeStr = nsStrCls
+                        ? CallGuestObject(nsStrCls, "stringWithUTF8String:", const_cast<char *>("kCFRunLoopDefaultMode"))
+                        : nullptr;
+                    if (modeStr) {
+                        CallGuestObject(rl, "addPort:forMode:", keepAlivePort, modeStr);
+                    }
+                }
+            }
+        }
+    }
+
+    // Park the extension main thread in CoreFoundation RunLoop so XPC dispatch
+    // queues serve getAllCurrentDescriptors / getPlaceholders / getTimelines.
+    if (dlsymFn) {
+        SyncCurrentGuestX18();
+        void *modeSym = dlsymFn(globalHandle, "kCFRunLoopDefaultMode");
+        void *defaultMode = modeSym ? *reinterpret_cast<void **>(modeSym) : nullptr;
+        const auto runMode = reinterpret_cast<int (*)(void *, double, bool)>(
+            dlsymFn(globalHandle, "CFRunLoopRunInMode"));
+        if (runMode && defaultMode) {
+            while (!session.stopRequested.load(std::memory_order_acquire)) {
+                SyncCurrentGuestX18();
+                runMode(defaultMode, 0.5, false);
+            }
+            return;
+        }
+    }
+    void *rlCls = calls.getClass("NSRunLoop");
+    void *rl = rlCls ? CallGuestObject(rlCls, "currentRunLoop") : nullptr;
+    if (rl) CallGuestObject(rl, "run");
+}
+
+void InstallGuestWidgetExtensionBootstrap(GuestSceneCalls &calls)
+{
+    auto &session = CurrentSession();
+    if (!session.isWidgetExtension.load(std::memory_order_acquire)) return;
+    using DlopenFn = void *(*)(const char *, int);
+    if (const auto dlopenFn = reinterpret_cast<DlopenFn>(HmGuestObjcRuntimeSymbol("_dlopen"))) {
+        SyncCurrentGuestX18();
+        dlopenFn("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation", 1);
+        dlopenFn("/System/Library/Frameworks/WidgetKit.framework/WidgetKit", 1);
+    }
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return;
+
+    int hooked = 0;
+    const char *runningClasses[] = {
+        "_TtC19ExtensionFoundation32_EXRunningLibXPCServiceExtension",
+        "_TtC19ExtensionFoundation19_EXRunningExtension",
+    };
+    for (const char *clsName : runningClasses) {
+        void *cls = calls.getClass(clsName);
+        if (!cls) continue;
+        if (void *m = getMethod(cls, calls.selector("resume"))) {
+            SyncCurrentGuestX18();
+            setImplementation(m, reinterpret_cast<void *>(GuestWidgetExtensionStartMachListener));
+            ++hooked;
+        }
+    }
+    if (void *pkCls = calls.getClass("EXPKService")) {
+        if (void *m = getMethod(pkCls, calls.selector("run"))) {
+            SyncCurrentGuestX18();
+            setImplementation(m, reinterpret_cast<void *>(GuestWidgetExtensionStartMachListener));
+            ++hooked;
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWidgetExt",
+        "Installed generic .appex VPM XPC bootstrap hooks (count=%{public}d)", hooked);
+}
+
 void InstallGuestEarlyRuntimeHooks()
 {
     auto &session = CurrentSession();
     if (session.earlyRuntimeHooksInstalled.exchange(true, std::memory_order_acq_rel)) return;
     GuestSceneCalls calls;
     InstallGuestAppGroupContainerFallback(calls);
-    InstallGuestPropertyAnimatorGuard(calls);
     InstallGuestDisplayConfigurationFallback(calls);
+    if (session.isWidgetExtension.load(std::memory_order_acquire)) {
+        InstallGuestWidgetExtensionBootstrap(calls);
+        CacheGuestStubSelectors(calls);
+        InstallExceptionObserver();
+        return;
+    }
+    InstallGuestPropertyAnimatorGuard(calls);
     InstallGuestBackgroundSessionFallback(calls);
     InstallGuestByteCountFormatterFallback(calls);
     InstallGuestDateFormatterFallback(calls);

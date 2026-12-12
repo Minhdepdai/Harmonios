@@ -156,7 +156,12 @@ void AutoDiscoverInstalledDaemons(const std::string &filesDir) {
             const bool isWidgetExt =
                 (appName.size() > 6 && appName.substr(appName.size() - 6) == ".appex") ||
                 (bundleId.size() > 6 && bundleId.substr(bundleId.size() - 6) == "Widget") ||
-                (bundleId.size() > 15 && bundleId.substr(bundleId.size() - 15) == "WidgetExtension");
+                (bundleId.size() > 7 && bundleId.substr(bundleId.size() - 7) == ".widget") ||
+                (bundleId.size() > 15 && bundleId.substr(bundleId.size() - 15) == "WidgetExtension") ||
+                (content.find("com.apple.widgetkit-extension") != std::string::npos);
+            if (isWidgetExt) {
+                services.push_back("com.harmonios.widgetkit." + bundleId);
+            }
             if (services.empty() && !isWidgetExt) continue;
             const std::string execPath = appsDir + "/" + appName + "/" + executable;
             struct stat st {};

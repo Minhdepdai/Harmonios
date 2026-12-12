@@ -871,6 +871,12 @@ impl Process {
             }
         }
         let name = self.ports.construct(MPO_INSERT_SEND_RIGHT).unwrap_or(0);
+        // Keep an extra kernel-owned send ref on the voucher port so shared
+        // libdispatch/XPC threads carrying the same voucher port don't drop
+        // its send right to 0 before sibling threads finish attaching it.
+        if name != 0 {
+            let _ = self.ports.acquire_send(name);
+        }
         let status = if name == 0 {
             KernReturn::ResourceShortage
         } else if let Some(write) = self.copy_out {
@@ -1122,6 +1128,68 @@ impl Process {
         } else {
             self.complete_bsd_err(frame, error)
         })
+    }
+
+    fn dispatch_fileport_makeport(&self, frame: &mut TrapFrame) -> bool {
+        let (Some(duplicate), Some(close), Some(copy_out)) =
+            (self.duplicate, self.close, self.copy_out)
+        else {
+            return self.complete_bsd_errno(frame, Errno::Enosys);
+        };
+        let guest_fd = frame.arguments[0] as u32;
+        let out_ptr = frame.arguments[1];
+        if out_ptr == 0 {
+            return self.complete_bsd_errno(frame, Errno::Efault);
+        }
+        let mut path = [0u8; 1024];
+        let Some(lease) = self.files.lease(guest_fd, self.host_context, Some(close)) else {
+            return self.complete_bsd_errno(frame, Errno::Ebadf);
+        };
+        let path_slice = match self.files.path(guest_fd, &mut path) {
+            Some(size) if size > 0 => &path[..size - 1],
+            _ => b"/dev/fd",
+        };
+        let mut cloned = -1;
+        let dup_err = unsafe { duplicate(self.host_context, lease.host(), &mut cloned) };
+        if dup_err != 0 || cloned < 0 {
+            return self.complete_bsd_err(frame, if dup_err != 0 { dup_err } else { Errno::Ebadf.code() });
+        }
+        let Some(port) = self
+            .mach_hub
+            .register_fileport(self, cloned, path_slice, lease.kind())
+        else {
+            unsafe {
+                close(self.host_context, cloned);
+            }
+            return self.complete_bsd_errno(frame, Errno::Enomem);
+        };
+        let bytes = port.to_le_bytes();
+        if unsafe { copy_out(self.host_context, out_ptr, bytes.as_ptr(), bytes.len()) } != 0 {
+            return self.complete_bsd_errno(frame, Errno::Efault);
+        }
+        self.complete_bsd_ok(frame, 0)
+    }
+
+    fn dispatch_fileport_makefd(&self, frame: &mut TrapFrame) -> bool {
+        let (Some(duplicate), Some(close)) = (self.duplicate, self.close) else {
+            return self.complete_bsd_errno(frame, Errno::Enosys);
+        };
+        let port = frame.arguments[0] as u32;
+        let Some((host_fd, path, kind)) = self.mach_hub.lookup_fileport(self.pid, port) else {
+            return self.complete_bsd_errno(frame, Errno::Einval);
+        };
+        let mut cloned = -1;
+        let dup_err = unsafe { duplicate(self.host_context, host_fd, &mut cloned) };
+        if dup_err != 0 || cloned < 0 {
+            return self.complete_bsd_err(frame, if dup_err != 0 { dup_err } else { Errno::Ebadf.code() });
+        }
+        let Some(guest_fd) = self.files.insert_typed(cloned, &path, kind) else {
+            unsafe {
+                close(self.host_context, cloned);
+            }
+            return self.complete_bsd_errno(frame, Errno::Emfile);
+        };
+        self.complete_bsd_ok(frame, u64::from(guest_fd))
     }
 
     fn dispatch_readv(&self, frame: &mut TrapFrame) -> bool {
@@ -2206,19 +2274,8 @@ impl Process {
                 .dispatch_bsdthread_ctl(frame)
                 .unwrap_or_else(|| self.complete_unsupported(frame, syscall.raw())),
 
-            Syscall::FileportMakeport | Syscall::FileportMakefd => {
-                // Unimplemented today; witness every call and report ENOSYS.
-                xpc::console_line(
-                    self,
-                    format_args!(
-                        "fileport syscall {}: arg0=0x{:x} arg1=0x{:x}",
-                        syscall.raw(),
-                        frame.arguments[0],
-                        frame.arguments[1]
-                    ),
-                );
-                self.complete_unsupported(frame, syscall.raw())
-            }
+            Syscall::FileportMakeport => self.dispatch_fileport_makeport(frame),
+            Syscall::FileportMakefd => self.dispatch_fileport_makefd(frame),
 
             Syscall::KeventQos => match kevent::qos(self, frame) {
                 Some(result) => self.complete_bsd_result(frame, result),

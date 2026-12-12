@@ -19,6 +19,53 @@ pub fn build_stack(
 
 pub(crate) const GUEST_DATA_HOME: &str = "/HarmoniosData";
 
+/// Format the host's current UTC offset as a `TZ=GMT±HHMM` environment entry
+/// understood directly by Apple CoreFoundation/Foundation `CFTimeZone` without
+/// requiring `/var/db/timezone/zoneinfo` files inside the guest sysroot.
+fn host_gmt_offset_tz() -> Option<String> {
+    if let Ok(explicit) = std::env::var("HM_TZ") {
+        if !explicit.is_empty() {
+            return Some(format!("TZ={explicit}"));
+        }
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    unsafe {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const u8,
+        }
+        extern "C" {
+            fn time(tloc: *mut isize) -> isize;
+            fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
+        }
+        let now = time(std::ptr::null_mut());
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&now, &mut tm).is_null() {
+            return None;
+        }
+        let secs = tm.tm_gmtoff;
+        let sign = if secs >= 0 { '+' } else { '-' };
+        let abs = secs.unsigned_abs();
+        let hours = abs / 3600;
+        let mins = (abs % 3600) / 60;
+        return Some(format!("TZ=GMT{sign}{hours:02}{mins:02}"));
+    }
+    #[cfg(not(all(unix, target_pointer_width = "64")))]
+    {
+        None
+    }
+}
+
 fn build_stack_inner(
     bytes: &mut [u8],
     base: u64,
@@ -70,6 +117,24 @@ fn build_stack_inner(
     let tmp = format!("TMPDIR={GUEST_DATA_HOME}/tmp/");
     if data_mount {
         env_entries.extend([home.as_str(), fixed_home.as_str(), tmp.as_str()]);
+    }
+    let tz_entry = host_gmt_offset_tz();
+    if let Some(ref tz) = tz_entry {
+        env_entries.push(tz.as_str());
+    }
+    let bat_level = std::env::var("HM_BATTERY_LEVEL")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("HM_BATTERY_LEVEL={v}"));
+    if let Some(ref b) = bat_level {
+        env_entries.push(b.as_str());
+    }
+    let bat_charging = std::env::var("HM_BATTERY_CHARGING")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("HM_BATTERY_CHARGING={v}"));
+    if let Some(ref c) = bat_charging {
+        env_entries.push(c.as_str());
     }
     let apple_entries = [
         format!("executable_path={executable}"),
@@ -275,15 +340,17 @@ mod tests {
         assert_eq!(word(1), 1);
         assert_eq!(word(2), layout.argument_pointer);
         assert_eq!(word(3), 0);
-        const ENVS: usize = 10;
-        for i in 0..ENVS {
+        let mut env_count = 0usize;
+        while word(4 + env_count) != 0 {
             assert!(
-                i == 0 || word(4 + i) > word(4 + i - 1),
+                env_count == 0 || word(4 + env_count) > word(4 + env_count - 1),
                 "env pointers ascend"
             );
+            env_count += 1;
         }
-        assert_eq!(word(4 + ENVS), 0);
-        let apple_index = 4 + ENVS + 1;
+        assert!(env_count >= 10, "expected at least 10 env entries, got {env_count}");
+        assert_eq!(word(4 + env_count), 0);
+        let apple_index = 4 + env_count + 1;
         assert_eq!(word(apple_index), layout.apple_pointer);
         assert!(word(apple_index + 1) > word(apple_index));
         assert!(word(apple_index + 2) > word(apple_index + 1));

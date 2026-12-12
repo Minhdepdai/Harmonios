@@ -395,6 +395,15 @@ struct GuestSessionState {
     // run on background threads without an OHNativeWindow and publish any
     // offscreen CAContext frames into CaContextRegistry for CALayerHost.
     std::atomic<bool> headless {false};
+    std::atomic<bool> isWidgetExtension {false};
+    std::atomic<bool> widgetExtListenerStarted {false};
+    std::atomic<bool> widgetExtMainCalled {false};
+    std::atomic<bool> widgetExtDirectStart {false};
+    std::atomic<bool> widgetExtAwaitReplyDrain {false};
+    std::atomic<uint64_t> widgetExtRunnerObj {0};
+    std::atomic<uint64_t> widgetExtServerObj {0};
+    std::atomic<uint64_t> widgetExtListenerObj {0};
+    std::atomic<uint64_t> widgetExtDelegateObj {0};
     std::atomic<bool> enteredUIApplicationMain {false};
     std::atomic<bool> syntheticDidFinishLaunchingDone {false};
     std::atomic<uint32_t> publishedContextId {0};

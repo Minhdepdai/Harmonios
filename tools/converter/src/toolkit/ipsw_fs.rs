@@ -153,6 +153,16 @@ pub const BUILD_LOCKED_RESOURCE_TREES: &[&str] = &[
     "System/Library/PrivateFrameworks/NotesUI.framework",
     "System/Library/PrivateFrameworks/NotesShared.framework",
     "System/Library/PrivateFrameworks/WeatherCore.framework",
+    // Real Apple WidgetKit & Today View system framework resources
+    "System/Library/PrivateFrameworks/BatteryCenterUI.framework",
+    "System/Library/PrivateFrameworks/BatteryCenter.framework",
+    "System/Library/PrivateFrameworks/MobileTimerUI.framework",
+    "System/Library/PrivateFrameworks/AppPredictionUIWidget.framework",
+    "System/Library/PrivateFrameworks/Weather.framework",
+    "System/Library/PrivateFrameworks/CalendarUIKit.framework",
+    "System/Library/PrivateFrameworks/CalendarWidget.framework",
+    "System/Library/PrivateFrameworks/ChronoServices.framework",
+    "System/Library/PrivateFrameworks/ChronoUIServices.framework",
 ];
 
 /// Core dyld shared cache and standalone loader paths inside an iOS IPSW SystemOS/RamDisk.

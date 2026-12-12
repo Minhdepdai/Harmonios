@@ -17,7 +17,7 @@ use crate::mig::{MachMessage, MigDecoder};
 use crate::xpc::{XpcDecoder, XpcEncoder, XpcReplyBuilder};
 use std::cell::UnsafeCell;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ const DOMAIN_LOOKUP_ENDPOINT_PIPE_REQUEST: u32 = MiscMachRoutine::DomainLookupEn
 const DOMAIN_CHECK_IN_PIPE_REQUEST: u32 = MiscMachRoutine::DomainCheckInPipe.raw();
 const BOOTSTRAP_USER_SESSIONS_REQUEST: u32 = MiscMachRoutine::BootstrapUserSessions.raw();
 const XPC_PIPE_REPLY: u32 = MiscMachRoutine::XpcPipeReply.raw();
-const REPLY_CAPACITY: usize = 8;
+const REPLY_CAPACITY: usize = 32;
 // QuartzCore's DisplayInfo MIG reply has a 1096-byte maximum body.
 const MACH_SERVICE_REPLY_CAPACITY: usize = 1096;
 const LOCAL_MESSAGE_CAPACITY: usize = 8;
@@ -159,51 +159,91 @@ struct Buffers {
     reply_count: usize,
     local_messages: [LocalMessage; LOCAL_MESSAGE_CAPACITY],
     local_message_count: usize,
-    connections: [u32; 8],
+    connections: [u32; 64],
     /// The launchd-pipe endpoint handed to the guest after the "w00t"
     /// registration. Modern (launchd-managed) bootstrap lookups arrive here.
     pipe_port: u32,
 }
 
+fn current_thread_token() -> u64 {
+    // Use pthread_self() directly (signal-handler safe, zero TLS lock/alloc).
+    // Bit 0 ensures the token is always non-zero.
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn pthread_self() -> usize;
+        }
+        (unsafe { pthread_self() } as u64) | 1
+    }
+    #[cfg(not(unix))]
+    {
+        static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+        thread_local! {
+            static TOKEN: u64 = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        }
+        TOKEN.with(|t| *t)
+    }
+}
+
 pub(crate) struct State {
-    busy: AtomicBool,
+    owner_tid: AtomicU64,
+    waiters: AtomicU32,
+    lock_mu: Mutex<()>,
+    lock_cv: Condvar,
     scene_port: AtomicU32,
     scene_sent: AtomicU64,
     scene_received: AtomicU64,
-    buffers: UnsafeCell<Buffers>,
+    buffers: UnsafeCell<Box<Buffers>>,
     pub(crate) ready: Condvar,
     pub(crate) epoch: Mutex<u64>,
 }
 
 impl Default for State {
     fn default() -> Self {
+        // Heap-allocate Buffers directly via alloc_zeroed so Process::new never
+        // places ~180 KB on a thread's stack (critical on 128 KB musl stacks).
+        let layout = std::alloc::Layout::new::<Buffers>();
+        let boxed = unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut Buffers;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            // Write valid default values for any non-all-zero fields (Option::None
+            // with niche or enums) in place without a stack temporary.
+            for slot in &mut (*ptr).replies {
+                std::ptr::write(slot, PendingReply::default());
+            }
+            for slot in &mut (*ptr).local_messages {
+                std::ptr::write(slot, LocalMessage::default());
+            }
+            Box::from_raw(ptr)
+        };
         Self {
-            busy: AtomicBool::new(false),
+            owner_tid: AtomicU64::new(0),
+            waiters: AtomicU32::new(0),
+            lock_mu: Mutex::new(()),
+            lock_cv: Condvar::new(),
             scene_port: AtomicU32::new(0),
             scene_sent: AtomicU64::new(0),
             scene_received: AtomicU64::new(0),
             ready: Condvar::new(),
             epoch: Mutex::new(0),
-            buffers: UnsafeCell::new(Buffers {
-                request: [0; 4096],
-                replies: [PendingReply::default(); REPLY_CAPACITY],
-                reply_count: 0,
-                local_messages: [LocalMessage::default(); LOCAL_MESSAGE_CAPACITY],
-                local_message_count: 0,
-                connections: [0; 8],
-                pipe_port: 0,
-            }),
+            buffers: UnsafeCell::new(boxed),
         }
     }
 }
 
-// Every access to the buffers is guarded by a nonblocking atomic claim. A
-// nested/concurrent trap fails rather than aliasing mutable buffers or spinning.
+// Same-thread re-entrant access returns None (no deadlock), while concurrent
+// sibling threads wait briefly instead of dropping XPC messages.
 unsafe impl Sync for State {}
-struct Claim<'a>(&'a AtomicBool);
+struct Claim<'a>(&'a State);
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.owner_tid.store(0, Ordering::Release);
+        if self.0.waiters.load(Ordering::Acquire) > 0 {
+            let _guard = self.0.lock_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.lock_cv.notify_all();
+        }
     }
 }
 
@@ -236,11 +276,41 @@ impl State {
     }
 
     fn with<T>(&self, operation: impl FnOnce(&mut Buffers) -> T) -> Option<T> {
-        self.busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()?;
-        let _claim = Claim(&self.busy);
-        Some(operation(unsafe { &mut *self.buffers.get() }))
+        let me = current_thread_token();
+        match self
+            .owner_tid
+            .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) => {}
+            Err(cur) if cur == me => return None,
+            Err(_) => {
+                self.waiters.fetch_add(1, Ordering::AcqRel);
+                let mut guard = self.lock_mu.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    match self
+                        .owner_tid
+                        .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+                    {
+                        Ok(_) => break,
+                        Err(cur) if cur == me => {
+                            self.waiters.fetch_sub(1, Ordering::Release);
+                            return None;
+                        }
+                        Err(_) => {
+                            guard = self
+                                .lock_cv
+                                .wait_timeout(guard, Duration::from_millis(2))
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                    }
+                }
+                drop(guard);
+                self.waiters.fetch_sub(1, Ordering::Release);
+            }
+        }
+        let _claim = Claim(self);
+        Some(operation(unsafe { &mut **self.buffers.get() }))
     }
 }
 
@@ -463,6 +533,13 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         return None;
     }
     let read = process.copy_in?;
+    struct DeferredBootstrapLookup {
+        name: [u8; 192],
+        name_len: usize,
+        reply_port: u32,
+        is_pipe_reply: bool,
+    }
+    let mut deferred_lookup: Option<DeferredBootstrapLookup> = None;
     let result = process.xpc.with(|buffers| {
         if unsafe {
             read(
@@ -643,8 +720,21 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             // with EPIPE(32). The first experiment queued the endpoint to d1;
             // the delivery witness proved the guest never receives there.
             let client_recv = aux;
-            if buffers.pipe_port == 0 && process.ports.has_receive(client_recv) {
-                if let Ok(pipe) = process.ports.construct(0x10) {
+            let is_bootstrap_w00t =
+                (frame.arguments[3] as u32) == process.bootstrap_port.load(Ordering::Acquire);
+            if (buffers.pipe_port == 0 || is_bootstrap_w00t)
+                && process.ports.has_receive(client_recv)
+            {
+                let pipe_opt = if buffers.pipe_port != 0 {
+                    process.ports.acquire_send(buffers.pipe_port);
+                    Some(buffers.pipe_port)
+                } else {
+                    process.ports.construct(0x10).ok().map(|p| {
+                        buffers.pipe_port = p;
+                        p
+                    })
+                };
+                if let Some(pipe) = pipe_opt {
                     let mut msg = [0u8; 44];
                     put(&mut msg, 0, 0x8000_1200);
                     put(&mut msg, 4, 44);
@@ -659,7 +749,6 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                         m.length = 44;
                         m.port = client_recv;
                         buffers.local_message_count += 1;
-                        buffers.pipe_port = pipe;
                         if let Some(console) = process.console {
                             let mut writer = FixedWriter::<96>::new();
                             let _ = writeln!(
@@ -686,6 +775,16 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             return None;
         }
         let payload = request.get(24..)?;
+        let bits_hdr = word(request, 0)?;
+        let bootstrap_payload: &[u8] = if bits_hdr & 0x8000_0000 == 0 {
+            payload
+        } else {
+            MachMessage::parse(request)
+                .and_then(|msg| MigDecoder::body_end_offset(&msg))
+                .filter(|&off| word(request, off) == Some(crate::xpc::XPC_MAGIC))
+                .and_then(|off| request.get(off..))
+                .unwrap_or(payload)
+        };
         let remote_dest = frame.arguments[3] as u32;
         let bootstrap_endpoint = remote_dest != 0
             && (remote_dest == process.bootstrap_port.load(Ordering::Acquire)
@@ -693,7 +792,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         if id == BOOTSTRAP_USER_SESSIONS_REQUEST && bootstrap_endpoint {
             if reply_port == 0
                 || word(request, 0)? & 0x8000_ffff != 0x1513
-                || !XpcDecoder::parse_root(payload).is_some_and(|root| root.count == 0)
+                || !XpcDecoder::parse_root(bootstrap_payload).is_some_and(|root| root.count == 0)
             {
                 return Some(INVALID_DATA);
             }
@@ -712,9 +811,9 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             process.xpc.notify();
             return Some(0);
         }
-        if let Some(name) = bootstrap_lookup_name(payload) {
+        if let Some(name) = bootstrap_lookup_name(bootstrap_payload) {
             let is_pipe_msg = bootstrap_endpoint && (id & 0x4000_0000 != 0);
-            let routine = xpc_routine_field(payload);
+            let routine = xpc_routine_field(bootstrap_payload);
             let is_checkin = bootstrap_endpoint
                 && (id == BOOTSTRAP_CHECK_IN_PIPE_REQUEST
                     || id == DOMAIN_CHECK_IN_PIPE_REQUEST
@@ -769,136 +868,53 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 process.xpc.notify();
                 return Some(0);
             }
-            if let Some(console) = process.console {
-                let mut writer = FixedWriter::<128>::new();
-                let _ = writeln!(writer, "bootstrap lookup request: {}", name_str);
-                unsafe {
-                    console(
-                        process.host_context,
-                        2,
-                        writer.as_bytes().as_ptr(),
-                        writer.as_bytes().len(),
-                    );
-                }
+            // Defer MachHub/namespace lookup outside `process.xpc.with(...)` so
+            // on-demand daemon activation (which can block up to 3.5s) never
+            // starves sibling threads' XPC sends/receives or breaks libxpc's
+            // bootstrap pipe.
+            let mut name_buf = [0u8; 192];
+            let name_len = name_str.len().min(name_buf.len());
+            name_buf[..name_len].copy_from_slice(&name_str.as_bytes()[..name_len]);
+            deferred_lookup = Some(DeferredBootstrapLookup {
+                name: name_buf,
+                name_len,
+                reply_port,
+                is_pipe_reply: is_pipe_lookup || is_pipe_msg,
+            });
+            return Some(0);
+        }
+        // Any other launchd xpc_pipe_routine request on bootstrap_port/pipe_port
+        // must receive an XPC_PIPE_REPLY (msgh_id=0x20000000) rather than an
+        // error/drop, otherwise libxpc permanently marks xpc_bootstrap_pipe
+        // broken (state=2 -> EPIPE 32 for all future bootstrap_look_up calls).
+        if bootstrap_endpoint && (id & 0x4000_0000 != 0) && reply_port != 0 {
+            console_line(
+                process,
+                format_args!(
+                    "VPM bootstrap fallback: pid={} id=0x{:x} bits=0x{:x} remote=0x{:x} reply=0x{:x} size={}",
+                    process.pid, id, bits_hdr, remote_dest, reply_port, size
+                ),
+            );
+            if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
+                let length = bootstrap_lookup_error(reply, reply_port, process);
+                put(reply, 20, XPC_PIPE_REPLY);
+                length
+            }) {
+                return Some(SEND_TIMED_OUT);
             }
-            // Prefer real checked-in virtual daemon services in MachHub before
-            // falling back to local Rust mock SystemServices.
-            if let Some(service_port) = process.mach_hub.lookup_service(process, name_str) {
-                let mut name_copy = [0u8; 128];
-                let nlen = name_str.len().min(name_copy.len());
-                name_copy[..nlen].copy_from_slice(&name_str.as_bytes()[..nlen]);
-                if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                    let length = bootstrap_service_reply(
-                        reply,
-                        reply_port,
-                        service_port,
-                        process.pid,
-                        process.thread_id as u32,
-                    );
-                    if is_pipe_lookup || is_pipe_msg {
-                        put(reply, 20, XPC_PIPE_REPLY);
-                    }
-                    length
-                }) {
-                    return Some(SEND_TIMED_OUT);
-                }
-                process.workqueue.machport_message_arrived(reply_port);
-                process.workqueue.dispatch_manager_message_arrived();
-                process.xpc.notify();
-                let logged_name = std::str::from_utf8(&name_copy[..nlen]).unwrap_or("");
-                console_line(
-                    process,
-                    format_args!(
-                        "VPM bootstrap lookup: pid={} service={} -> send_port=0x{:x}",
-                        process.pid, logged_name, service_port
-                    ),
-                );
-                return Some(0);
-            }
-            if !process.bootstrap_namespace.is_registered(name_str) {
-                if let Some(console) = process.console {
-                    let mut writer = FixedWriter::<128>::new();
-                    let _ = write!(writer, "bootstrap lookup unregistered service: ");
-                    let _ = writer.write_all(name);
-                    let _ = writer.write_all(b"\n");
-                    unsafe {
-                        console(
-                            process.host_context,
-                            2,
-                            writer.as_bytes().as_ptr(),
-                            writer.as_bytes().len(),
-                        );
-                    }
-                }
-                if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                    let length = bootstrap_lookup_error(reply, reply_port, process);
-                    if is_pipe_lookup {
-                        put(reply, 20, XPC_PIPE_REPLY);
-                    }
-                    length
-                }) {
-                    return Some(SEND_TIMED_OUT);
-                }
-                process.workqueue.machport_message_arrived(reply_port);
-                process.workqueue.dispatch_manager_message_arrived();
-                process.xpc.notify();
-                return Some(0);
-            }
-            let matched_service = process.bootstrap_namespace.get_service_by_name(name_str);
-            if let Some(service) = matched_service {
-                if let Some(service_port) = service.bootstrap_port(process) {
-                    let _ = process.ports.acquire_send(service_port);
-                    if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                        let length = bootstrap_service_reply(
-                            reply,
-                            reply_port,
-                            service_port,
-                            process.pid,
-                            process.thread_id as u32,
-                        );
-                        if is_pipe_lookup || is_pipe_msg {
-                            put(reply, 20, XPC_PIPE_REPLY);
-                        }
-                        length
-                    }) {
-                        return Some(SEND_TIMED_OUT);
-                    }
-                    process.workqueue.machport_message_arrived(reply_port);
-                    process.workqueue.dispatch_manager_message_arrived();
-                    process.xpc.notify();
-                    if let Some(console) = process.console {
-                        let mut writer = FixedWriter::<128>::new();
-                        let _ =
-                            writeln!(writer, "local XPC: {} lookup -> local port", service.name());
-                        unsafe {
-                            console(
-                                process.host_context,
-                                2,
-                                writer.as_bytes().as_ptr(),
-                                writer.as_bytes().len(),
-                            );
-                        }
-                    }
-                    return Some(0);
-                }
-                if let Some(console) = process.console {
-                    let mut writer = FixedWriter::<128>::new();
-                    let _ = writeln!(
-                        writer,
-                        "local XPC: {} lookup dropped (no bootstrap port)",
-                        name_str
-                    );
-                    unsafe {
-                        console(
-                            process.host_context,
-                            2,
-                            writer.as_bytes().as_ptr(),
-                            writer.as_bytes().len(),
-                        );
-                    }
-                }
-            }
-            return None;
+            process.workqueue.machport_message_arrived(reply_port);
+            process.workqueue.dispatch_manager_message_arrived();
+            process.xpc.notify();
+            return Some(0);
+        }
+        if bootstrap_endpoint {
+            console_line(
+                process,
+                format_args!(
+                    "VPM bootstrap unmatched: pid={} id=0x{:x} bits=0x{:x} remote=0x{:x} reply=0x{:x} size={}",
+                    process.pid, id, bits_hdr, remote_dest, reply_port, size
+                ),
+            );
         }
 
         for service in process.bootstrap_namespace.all_services() {
@@ -1093,6 +1109,120 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
 
         None
     })?;
+    if let Some(lookup) = deferred_lookup {
+        let name_str = std::str::from_utf8(&lookup.name[..lookup.name_len]).unwrap_or("");
+        if let Some(console) = process.console {
+            let mut writer = FixedWriter::<128>::new();
+            let _ = writeln!(writer, "bootstrap lookup request: {}", name_str);
+            unsafe {
+                console(
+                    process.host_context,
+                    2,
+                    writer.as_bytes().as_ptr(),
+                    writer.as_bytes().len(),
+                );
+            }
+        }
+        // Prefer real checked-in virtual daemon services in MachHub before
+        // falling back to local Rust mock SystemServices.
+        let hub_port = process.mach_hub.lookup_service(process, name_str);
+        let local_port = if hub_port.is_none() && process.bootstrap_namespace.is_registered(name_str)
+        {
+            process
+                .bootstrap_namespace
+                .get_service_by_name(name_str)
+                .and_then(|svc| {
+                    let p = svc.bootstrap_port(process)?;
+                    let _ = process.ports.acquire_send(p);
+                    Some((p, svc.name()))
+                })
+        } else {
+            None
+        };
+        let reply_status = process.xpc.with(|buffers| {
+            let queued = if let Some(service_port) = hub_port {
+                buffers.push_reply(lookup.reply_port, ReplySender::Bootstrap, |reply| {
+                    let length = bootstrap_service_reply(
+                        reply,
+                        lookup.reply_port,
+                        service_port,
+                        process.pid,
+                        process.thread_id as u32,
+                    );
+                    if lookup.is_pipe_reply {
+                        put(reply, 20, XPC_PIPE_REPLY);
+                    }
+                    length
+                })
+            } else if let Some((service_port, _)) = local_port {
+                buffers.push_reply(lookup.reply_port, ReplySender::Bootstrap, |reply| {
+                    let length = bootstrap_service_reply(
+                        reply,
+                        lookup.reply_port,
+                        service_port,
+                        process.pid,
+                        process.thread_id as u32,
+                    );
+                    if lookup.is_pipe_reply {
+                        put(reply, 20, XPC_PIPE_REPLY);
+                    }
+                    length
+                })
+            } else {
+                buffers.push_reply(lookup.reply_port, ReplySender::Bootstrap, |reply| {
+                    let length = bootstrap_lookup_error(reply, lookup.reply_port, process);
+                    if lookup.is_pipe_reply {
+                        put(reply, 20, XPC_PIPE_REPLY);
+                    }
+                    length
+                })
+            };
+            if queued {
+                Some(0)
+            } else {
+                Some(SEND_TIMED_OUT)
+            }
+        })?;
+        if reply_status == Some(0) {
+            process.workqueue.machport_message_arrived(lookup.reply_port);
+            process.workqueue.dispatch_manager_message_arrived();
+            process.xpc.notify();
+            if let Some(service_port) = hub_port {
+                console_line(
+                    process,
+                    format_args!(
+                        "VPM bootstrap lookup: pid={} service={} -> send_port=0x{:x}",
+                        process.pid, name_str, service_port
+                    ),
+                );
+            } else if let Some((_, svc_name)) = local_port {
+                if let Some(console) = process.console {
+                    let mut writer = FixedWriter::<128>::new();
+                    let _ = writeln!(writer, "local XPC: {} lookup -> local port", svc_name);
+                    unsafe {
+                        console(
+                            process.host_context,
+                            2,
+                            writer.as_bytes().as_ptr(),
+                            writer.as_bytes().len(),
+                        );
+                    }
+                }
+            } else if let Some(console) = process.console {
+                let mut writer = FixedWriter::<128>::new();
+                let _ = writeln!(writer, "bootstrap lookup unregistered service: {}", name_str);
+                unsafe {
+                    console(
+                        process.host_context,
+                        2,
+                        writer.as_bytes().as_ptr(),
+                        writer.as_bytes().len(),
+                    );
+                }
+            }
+        }
+        return reply_status;
+    }
     if result == Some(0) {
         process.xpc.notify();
     }

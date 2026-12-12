@@ -241,6 +241,19 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     if (reg != 31) state.regs[reg] = expectedTsd;
     if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
         MarkAppCodeExecuted(pc);
+#if defined(HM_HAS_AOT_TARGET)
+    if (!guestWorker && isHeadless &&
+            CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
+            CurrentSession().appCodeExecuted.load(std::memory_order_acquire) &&
+            !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+            !inspectingUiSnapshot) {
+        earlyHooksPending = true;
+        sceneResumePc = pc + 4;
+        state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+#endif
     state.pc = pc + 4;
     trapCount.fetch_add(1, std::memory_order_relaxed);
     const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -444,7 +457,10 @@ bool DispatchDarwinTrap(int number, void *context)
                 state.sp, state.regs, std::size(state.regs), HM_TARGET_ENTRY_ORIGINAL_WORD)) return false;
         CurrentSession().entryWitnessTrapCount.fetch_add(1, std::memory_order_relaxed);
         MarkAppCodeExecuted(pc);
-        if (!guestWorker && sceneInjectionAllowed && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+        const bool allowWidgetEarly = isHeadless &&
+            CurrentSession().isWidgetExtension.load(std::memory_order_acquire);
+        if (!guestWorker && (sceneInjectionAllowed || allowWidgetEarly) &&
+            !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
             HM_TARGET_ENTRY_OFFSET != 16384) {
             earlyHooksPending = true;
             sceneResumePc = pc + 4;
@@ -585,9 +601,11 @@ bool DispatchDarwinTrap(int number, void *context)
             state.pc = pc + 4;
             return true;
         }
-        if (fastNum == 116 && state.regs[1] == 0 && state.regs[0] != 0 &&
+        if (fastNum == 116 && state.regs[1] == 0 && state.regs[2] == 0 && state.regs[0] != 0 &&
             hm_guest_range_writable(fastGuest, state.regs[0], 16)) {
-            // gettimeofday(tp, NULL): write Darwin timeval directly.
+            // gettimeofday(tp, NULL, NULL): write Darwin timeval directly.
+            // 3-arg XNU gettimeofday(tp, tz, &mach_abs_time) falls through to
+            // parallel time::gettimeofday so mach_absolute_time is written.
             timeval tv {};
             if (gettimeofday(&tv, nullptr) == 0) {
                 recordSyscallPerf(fastNum, true, 0, 0, 0);
@@ -608,7 +626,7 @@ bool DispatchDarwinTrap(int number, void *context)
         const bool isParallelSyscall =
             fastNum == 3 || fastNum == 4 || fastNum == 5 || fastNum == 6 ||
             fastNum == 20 || fastNum == 33 || fastNum == 39 ||
-            fastNum == 92 || fastNum == 95 ||
+            fastNum == 92 || fastNum == 95 || fastNum == 116 ||
             fastNum == 153 || fastNum == 154 ||
             fastNum == 194 || fastNum == 195 || fastNum == 199 ||
             fastNum == 286 ||
@@ -1196,6 +1214,53 @@ bool DispatchDarwinTrap(int number, void *context)
         uiSnapshot.stage = 90;
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+    } else if (!guestWorker && !inspectingUiSnapshot &&
+            CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
+            frame.number == -47) {
+        // Apple .appex extensions have LC_MAIN inside Foundation (_NSExtensionMain)
+        // rather than app __TEXT, so install WidgetKit XPC bootstrap hooks once
+        // libnotify/ExtensionFoundation initializes, and intercept xpc_main's
+        // self-check 0x400002ce ONLY AFTER its reply has been drained from the
+        // thread's XPC reply port (otherwise the stale 0x400002ce error reply
+        // stays in the reply port FIFO and corrupts NSXPCListener's subsequent
+        // bootstrap_check_in 0x40000325!).
+        const uint32_t widgetMsgId = static_cast<uint32_t>(frame.arguments[4] >> 32);
+        const bool rcvCompleted = ((frame.arguments[1] & 2ULL) != 0) && (frame.result[0] == 0);
+        bool triggerEarlyHooks = false;
+        bool triggerDirectStart = false;
+        if (!CurrentSession().widgetExtListenerStarted.load(std::memory_order_acquire)) {
+            if (CurrentSession().widgetExtAwaitReplyDrain.load(std::memory_order_acquire)) {
+                if (rcvCompleted) {
+                    CurrentSession().widgetExtAwaitReplyDrain.store(false, std::memory_order_release);
+                    triggerDirectStart = true;
+                }
+            } else if (widgetMsgId == 0x400002ceU) {
+                if (rcvCompleted) {
+                    triggerDirectStart = true;
+                } else {
+                    CurrentSession().widgetExtAwaitReplyDrain.store(true, std::memory_order_release);
+                }
+            } else if (!CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+                    rcvCompleted && (widgetMsgId == 0x401U || widgetMsgId == 0x400002c7U)) {
+                triggerEarlyHooks = true;
+            }
+        }
+        if (triggerDirectStart || triggerEarlyHooks) {
+            if (triggerDirectStart) {
+                CurrentSession().widgetExtDirectStart.store(true, std::memory_order_release);
+            }
+            earlyHooksPending = true;
+            sceneResumePc = resumePc;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else {
+            if (!guestWorker && !dispatchingSceneEvent && idleMachReceive && guestStopping) {
+                GuestWaitLeave();
+                const timespec yield {0, 1000000};
+                nanosleep(&yield, nullptr);
+                GuestWaitEnter();
+            }
+            state.pc = resumePc;
+        }
     } else {
         // An empty timed receive is currently a polling boundary, not a host
         // blocking sleep. Release the guest gate briefly so registered main /

@@ -1088,11 +1088,28 @@ fn dispatch_changes(
         let apply = || {
             if note.filter == EVFILT_MACHPORT {
                 if !workloop {
+                    super::xpc::console_line(
+                        process,
+                        format_args!(
+                            "VPM kevent machport ERR(!wl): pid={} port=0x{:x} flags=0x{:x}",
+                            process.pid, note.ident, note.flags
+                        ),
+                    );
                     return Err(ENOTSUP);
                 }
-                return process
+                let res = process
                     .workqueue
                     .apply_machport(process, frame.arguments[0], note, &event);
+                if let Err(err) = res {
+                    super::xpc::console_line(
+                        process,
+                        format_args!(
+                            "VPM kevent machport ERR: pid={} wl=0x{:x} port=0x{:x} flags=0x{:x} err={}",
+                            process.pid, frame.arguments[0], note.ident, note.flags, err
+                        ),
+                    );
+                }
+                return res;
             }
             if note.filter == EVFILT_TIMER {
                 return process.workqueue.apply_timer(process, &event);
