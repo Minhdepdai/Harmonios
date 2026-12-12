@@ -64,6 +64,20 @@ impl TextureKind {
     pub fn is_depth(self) -> bool {
         matches!(self, Self::Depth2D | Self::Depth2DArray | Self::DepthCube)
     }
+
+    pub fn air_query_suffix(self) -> &'static str {
+        match self {
+            Self::Tex1D => "texture_1d",
+            Self::Tex2D => "texture_2d",
+            Self::Tex2DArray => "texture_2d_array",
+            Self::Tex3D => "texture_3d",
+            Self::TexCube => "texture_cube",
+            Self::TexCubeArray => "texture_cube_array",
+            Self::Depth2D => "depth_2d",
+            Self::Depth2DArray => "depth_2d_array",
+            Self::DepthCube => "depth_cube",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,6 +169,12 @@ pub struct TranslationUnit {
 }
 
 #[derive(Clone, Debug)]
+pub struct SwitchCase {
+    pub labels: Vec<Option<i64>>, // Some(n) for `case n:`, None for `default:`
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Block(Vec<Stmt>),
     VarDecl {
@@ -167,6 +187,10 @@ pub enum Stmt {
         cond: Expr,
         then_br: Box<Stmt>,
         else_br: Option<Box<Stmt>>,
+    },
+    Switch {
+        cond: Expr,
+        cases: Vec<SwitchCase>,
     },
     For {
         init: Option<Box<Stmt>>,
@@ -244,4 +268,5 @@ pub enum Expr {
     Bitcast(MslType, Box<Expr>),
     StructLit(String, Vec<(Option<String>, Expr)>),
     InitList(Vec<Expr>),
+    Comma(Vec<Expr>),
 }

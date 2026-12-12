@@ -271,9 +271,91 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
     GuestTouchEvent input {};
     unsigned movesDeliveredThisTurn = 0;
+    unsigned eventsDeliveredThisTurn = 0;
+    auto &session = CurrentSession();
+    auto syncPersistentTouch = [&]() {
+        session.persistentTouch = nullptr;
+        for (const auto &slot : session.activeTouches) {
+            if (slot.active && slot.touch) {
+                session.persistentTouch = slot.touch;
+                break;
+            }
+        }
+    };
+    auto findTouchSlot = [&](int32_t pid) -> int {
+        for (size_t i = 0; i < GuestSessionState::kMaxActiveTouches; ++i) {
+            if (session.activeTouches[i].active && session.activeTouches[i].pointerId == pid)
+                return static_cast<int>(i);
+        }
+        return -1;
+    };
+    auto allocTouchSlot = [&]() -> int {
+        for (size_t i = 0; i < GuestSessionState::kMaxActiveTouches; ++i) {
+            if (!session.activeTouches[i].active) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    auto acquireTouchesEvent = [&]() -> void * {
+        void *ev = callObject(application, "_touchesEvent");
+        if (!ev) ev = callObjects(application, "_touchesEventForWindow:", window);
+        if (!ev) {
+            void *evtClass = getClass("UITouchesEvent");
+            if (!evtClass) evtClass = getClass("UIEvent");
+            if (evtClass) {
+                void *allocEvt = callObject(evtClass, "alloc");
+                ev = lookup(allocEvt, "_init") ? callObject(allocEvt, "_init") : callObject(allocEvt, "init");
+            }
+        }
+        return ev;
+    };
+    auto endStaleTouchSlot = [&](int staleSlot, uint64_t endNs) {
+        if (staleSlot < 0 || staleSlot >= static_cast<int>(GuestSessionState::kMaxActiveTouches)) return;
+        auto &entry = session.activeTouches[staleSlot];
+        if (!entry.active || !entry.touch) {
+            entry = {};
+            syncPersistentTouch();
+            return;
+        }
+        void *staleTouch = entry.touch;
+        void *ev = acquireTouchesEvent();
+        if (void *setPhase = lookup(staleTouch, "setPhase:")) {
+            reinterpret_cast<SetPhaseFn>(setPhase)(staleTouch, selector("setPhase:"), 3LL);
+        }
+        if (void *setTs = lookup(staleTouch, "setTimestamp:")) {
+            reinterpret_cast<SetTsFn>(setTs)(staleTouch, selector("setTimestamp:"), static_cast<double>(endNs) * 1e-9);
+        }
+        for (size_t i = 0; i < GuestSessionState::kMaxActiveTouches; ++i) {
+            if (static_cast<int>(i) == staleSlot) continue;
+            if (session.activeTouches[i].active && session.activeTouches[i].touch) {
+                void *sib = session.activeTouches[i].touch;
+                if (void *sp = lookup(sib, "setPhase:")) {
+                    reinterpret_cast<SetPhaseFn>(sp)(sib, selector("setPhase:"), 2LL);
+                }
+            }
+        }
+        if (ev) {
+            callObject(ev, "_clearTouches");
+            void *addImp = lookup(ev, "_addTouch:forDelayedDelivery:");
+            for (size_t i = 0; i < GuestSessionState::kMaxActiveTouches; ++i) {
+                if (!session.activeTouches[i].active || !session.activeTouches[i].touch) continue;
+                if (addImp) {
+                    reinterpret_cast<AddTouchFn>(addImp)(ev, selector("_addTouch:forDelayedDelivery:"), session.activeTouches[i].touch, false);
+                } else {
+                    callObjects(ev, "_addTouch:", session.activeTouches[i].touch);
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                "Synthetically ending stale touch slot=%{public}d id=%{public}d touch=%{public}p",
+                staleSlot, entry.pointerId, staleTouch);
+            callObjects(application, "sendEvent:", ev);
+        }
+        entry = {};
+        syncPersistentTouch();
+    };
     while (PopGuestTouch(input)) {
         const auto inputData = input;
         const auto type = inputData.type;
+        const auto pointerId = inputData.pointerId;
         const auto touchX = inputData.x;
         const auto touchY = inputData.y;
         const auto timestampNs = inputData.timestampNs;
@@ -286,47 +368,90 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             default: continue;
         }
 
+        int slotIndex = findTouchSlot(pointerId);
         sigjmp_buf touchJump;
         auto *prevProbe = activeProbe;
         if (sigsetjmp(touchJump, 1) != 0) {
             activeProbe = prevProbe;
-            if (phase == 3 || phase == 4) {
-                CurrentSession().persistentTouch = nullptr;
+            if (slotIndex >= 0 && (phase == 3 || phase == 4)) {
+                session.activeTouches[slotIndex] = {};
             }
+            syncPersistentTouch();
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosTouch", "Touch event dispatch caught a signal; recovering");
             continue;
         }
         activeProbe = &touchJump;
 
         if (HandleTextEditMenuTouch(CurrentSession(), *this, window, phase, touchX, touchY)) {
-            if (phase == 3 || phase == 4) {
-                CurrentSession().persistentTouch = nullptr;
+            if (slotIndex >= 0 && (phase == 3 || phase == 4)) {
+                session.activeTouches[slotIndex] = {};
             }
+            syncPersistentTouch();
             activeProbe = prevProbe;
             continue;
         }
 
-        void *touch = CurrentSession().persistentTouch;
-        if (phase == 0 || !touch) {
+        void *touch = nullptr;
+        if (phase == 0) {
+            // Never overwrite an active UITouch for the same pointerId without
+            // ending it first; otherwise apps tracking UITouch* identity (e.g.
+            // Minecraft's tracked[12]) leak that finger as permanently held down.
+            if (slotIndex >= 0) {
+                endStaleTouchSlot(slotIndex, timestampNs);
+                slotIndex = -1;
+            }
+            slotIndex = allocTouchSlot();
+            if (slotIndex < 0) {
+                endStaleTouchSlot(0, timestampNs);
+                slotIndex = 0;
+            }
             void *allocTouch = callObject(touchClass, "alloc");
             touch = allocTouch ? callObject(allocTouch, "init") : nullptr;
-            CurrentSession().persistentTouch = touch;
+            if (touch) {
+                session.activeTouches[slotIndex] = {true, pointerId, touch, touchX, touchY};
+                syncPersistentTouch();
+            }
+        } else if (phase == 1) {
+            if (slotIndex >= 0 && session.activeTouches[slotIndex].touch) {
+                touch = session.activeTouches[slotIndex].touch;
+                session.activeTouches[slotIndex].lastX = touchX;
+                session.activeTouches[slotIndex].lastY = touchY;
+            } else {
+                // Promote an orphan Move (e.g. from legacy single-ID hosts after a
+                // second finger lifted) to a full Began so hit-test and _responder
+                // are properly bound instead of delivering with responder=(nil).
+                slotIndex = allocTouchSlot();
+                if (slotIndex < 0) {
+                    endStaleTouchSlot(0, timestampNs);
+                    slotIndex = 0;
+                }
+                void *allocTouch = callObject(touchClass, "alloc");
+                touch = allocTouch ? callObject(allocTouch, "init") : nullptr;
+                if (touch) {
+                    phase = 0;
+                    session.activeTouches[slotIndex] = {true, pointerId, touch, touchX, touchY};
+                    syncPersistentTouch();
+                }
+            }
+        } else {
+            // phase == 3 (Ended) or phase == 4 (Cancelled):
+            // Must match an active touch; never fabricate a brand-new UITouch with
+            // responder=(nil) that the app never saw in touchesBegan:.
+            if (slotIndex >= 0 && session.activeTouches[slotIndex].touch) {
+                touch = session.activeTouches[slotIndex].touch;
+                session.activeTouches[slotIndex].lastX = touchX;
+                session.activeTouches[slotIndex].lastY = touchY;
+            } else {
+                activeProbe = prevProbe;
+                continue;
+            }
         }
         if (!touch) {
             activeProbe = prevProbe;
             continue;
         }
 
-        void *event = callObject(application, "_touchesEvent");
-        if (!event) event = callObjects(application, "_touchesEventForWindow:", window);
-        if (!event) {
-            void *evtClass = getClass("UITouchesEvent");
-            if (!evtClass) evtClass = getClass("UIEvent");
-            if (evtClass) {
-                void *allocEvt = callObject(evtClass, "alloc");
-                event = lookup(allocEvt, "_init") ? callObject(allocEvt, "_init") : callObject(allocEvt, "init");
-            }
-        }
+        void *event = acquireTouchesEvent();
 
         // UIKit binds a touch to its initial window & hit view for the entire sequence.
         // Walk all visible windows in reverse z-order (topmost / highest windowLevel first)
@@ -464,7 +589,25 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         }
 
         if (phase == 0 && lookup(touch, "_setIsFirstTouchForView:")) {
-            reinterpret_cast<SetFirstFn>(lookup(touch, "_setIsFirstTouchForView:"))(touch, selector("_setIsFirstTouchForView:"), true);
+            bool firstForView = true;
+            for (size_t i = 0; i < GuestSessionState::kMaxActiveTouches; ++i) {
+                if (static_cast<int>(i) == slotIndex) continue;
+                if (session.activeTouches[i].active && session.activeTouches[i].touch &&
+                        callObject(session.activeTouches[i].touch, "view") == targetView) {
+                    firstForView = false;
+                    break;
+                }
+            }
+            reinterpret_cast<SetFirstFn>(lookup(touch, "_setIsFirstTouchForView:"))(touch, selector("_setIsFirstTouchForView:"), firstForView);
+        }
+        if (phase == 0) {
+            using SetU8Fn = void (*)(void *, void *, uint8_t);
+            if (void *imp = lookup(touch, "_setPathIndex:")) {
+                reinterpret_cast<SetU8Fn>(imp)(touch, selector("_setPathIndex:"), static_cast<uint8_t>(slotIndex + 1));
+            }
+            if (void *imp = lookup(touch, "_setPathIdentity:")) {
+                reinterpret_cast<SetU8Fn>(imp)(touch, selector("_setPathIdentity:"), static_cast<uint8_t>(slotIndex + 2));
+            }
         }
 
         void *handEvent = nullptr;
@@ -477,21 +620,43 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 #endif
             const uint32_t mask = (phase == 1) ? 4 : (1 | 2);
             const bool isTouching = phase != 3 && phase != 4;
+            bool anyTouching = isTouching;
+            for (size_t i = 0; i < GuestSessionState::kMaxActiveTouches; ++i) {
+                if (static_cast<int>(i) == slotIndex) continue;
+                if (session.activeTouches[i].active && session.activeTouches[i].touch) {
+                    anyTouching = true;
+                    break;
+                }
+            }
 #if !defined(__APPLE__)
             handEvent = createDigitizer(nullptr, mTime, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0,
-                isTouching ? 1U : 0U, HIDContactOptions {isTouching ? 1U : 0U, 0});
+                anyTouching ? 1U : 0U, HIDContactOptions {anyTouching ? 1U : 0U, 0});
 #else
             handEvent = createDigitizer(nullptr, mTime, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0,
-                isTouching ? 1U : 0U, isTouching ? 1U : 0U, 0);
+                anyTouching ? 1U : 0U, anyTouching ? 1U : 0U, 0);
 #endif
             if (handEvent) {
                 setInteger(handEvent, 0xb0019, 1);
-                void *finger = createFinger(nullptr, mTime, 1, 2, mask, touchX, touchY, 0.0, 0.0, 0.0,
+                void *finger = createFinger(nullptr, mTime, static_cast<uint32_t>(slotIndex + 1),
+                    static_cast<uint32_t>(slotIndex + 2), mask, touchX, touchY, 0.0, 0.0, 0.0,
                     5.0, 5.0, 1.0, 1.0, 1.0, isTouching, isTouching, 0);
                 if (finger) {
                     setInteger(finger, 0xb0019, 1);
                     appendEvent(handEvent, finger);
                     if (cfRelease) cfRelease(finger);
+                }
+                for (size_t i = 0; i < GuestSessionState::kMaxActiveTouches; ++i) {
+                    if (static_cast<int>(i) == slotIndex) continue;
+                    const auto &sib = session.activeTouches[i];
+                    if (!sib.active || !sib.touch) continue;
+                    void *sibFinger = createFinger(nullptr, mTime, static_cast<uint32_t>(i + 1),
+                        static_cast<uint32_t>(i + 2), 0, sib.lastX, sib.lastY, 0.0, 0.0, 0.0,
+                        5.0, 5.0, 1.0, 1.0, 1.0, 1, 1, 0);
+                    if (sibFinger) {
+                        setInteger(sibFinger, 0xb0019, 1);
+                        appendEvent(handEvent, sibFinger);
+                        if (cfRelease) cfRelease(sibFinger);
+                    }
                 }
                 if (lookup(touch, "_setHidEvent:")) {
                     callObjects(touch, "_setHidEvent:", handEvent);
@@ -673,20 +838,35 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 }
 #endif
             }
+            // Set all sibling active touches to UITouchPhaseStationary (2) and
+            // include every active touch in UITouchesEvent so UIKit delivers
+            // accurate multi-touch sets and event.allTouches.
             void *addTouchImp = lookup(event, "_addTouch:forDelayedDelivery:");
-            if (addTouchImp) {
-                reinterpret_cast<AddTouchFn>(addTouchImp)(event, selector("_addTouch:forDelayedDelivery:"), touch, false);
-            } else {
-                callObjects(event, "_addTouch:", touch);
+            for (size_t i = 0; i < GuestSessionState::kMaxActiveTouches; ++i) {
+                if (!session.activeTouches[i].active || !session.activeTouches[i].touch) continue;
+                void *t = session.activeTouches[i].touch;
+                if (static_cast<int>(i) != slotIndex) {
+                    if (void *sp = lookup(t, "setPhase:")) {
+                        reinterpret_cast<SetPhaseFn>(sp)(t, selector("setPhase:"), 2LL);
+                    }
+                    if (void *sts = lookup(t, "setTimestamp:")) {
+                        reinterpret_cast<SetTsFn>(sts)(t, selector("setTimestamp:"), touchTime);
+                    }
+                }
+                if (addTouchImp) {
+                    reinterpret_cast<AddTouchFn>(addTouchImp)(event, selector("_addTouch:forDelayedDelivery:"), t, false);
+                } else {
+                    callObjects(event, "_addTouch:", t);
+                }
             }
 
             if (phase != 1) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-                    "Touch source time: phase=%{public}lld ns=%{public}llu responder=%{public}p",
-                    phase, (unsigned long long)timestampNs, callObject(touch, "_responder"));
+                    "Touch source time: phase=%{public}lld id=%{public}d slot=%{public}d ns=%{public}llu responder=%{public}p",
+                    phase, pointerId, slotIndex, (unsigned long long)timestampNs, callObject(touch, "_responder"));
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-                    "Delivering touch type=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
-                    type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
+                    "Delivering touch type=%{public}d id=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
+                    type, pointerId, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
             }
             const bool hostText = targetView && lookup(targetView, "insertText:") &&
                 lookup(targetView, "deleteBackward") && lookup(targetView, "setText:") &&
@@ -820,7 +1000,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
             hm_frame_schedule_arm_touch(CurrentSession().frameSchedule);
         } else if (phase == 3 || phase == 4) {
-            CurrentSession().persistentTouch = nullptr;
+            if (slotIndex >= 0 && slotIndex < static_cast<int>(GuestSessionState::kMaxActiveTouches)) {
+                session.activeTouches[slotIndex] = {};
+            }
+            syncPersistentTouch();
             // Control callbacks that mutate SwiftUI state run here; ask the
             // hosting view to lay out once the touch has fully ended.
             CurrentSession().guestTapCompleted.store(true, std::memory_order_release);
@@ -834,19 +1017,25 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
         activeProbe = prevProbe;
         if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire)) {
-            // Drain consecutive queued TouchMove events in chronological order
-            // (preserving every UIKit velocity and swipe sample) so painting is
-            // never starved by 90-120Hz touch arrivals, while keeping phase
-            // transitions cleanly paced.
-            auto &session = CurrentSession();
+            // Drain consecutive queued TouchMove events, Move->Up/Cancel releases,
+            // and concurrent multi-touch pointer events in chronological order so
+            // finger lifts and multi-touch controls never lag frames behind.
             {
                 GuestTouchEvent pending {};
                 if (!hm_touch_queue_front(session.guestTouchQueue, &pending)) break;
                 if (phase == 1 && pending.type == 2) {
-                    if (++movesDeliveredThisTurn < 6) continue;
+                    if (++movesDeliveredThisTurn < 8) continue;
                     break;
                 }
-                if (phase != 0 || pending.type != 1 || pending.timestampNs < timestampNs ||
+                if (phase == 1 && (pending.type == 1 || pending.type == 3)) {
+                    if (++eventsDeliveredThisTurn < 12) continue;
+                    break;
+                }
+                if (pending.pointerId != pointerId && ++eventsDeliveredThisTurn < 12) {
+                    continue;
+                }
+                if (phase != 0 || pending.type != 1 || pending.pointerId != pointerId ||
+                    pending.timestampNs < timestampNs ||
                     pending.timestampNs - timestampNs > 160000000ULL) break;
             }
             if (dlsym && cfRelease && session.sceneEventDispatching) {

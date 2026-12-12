@@ -401,7 +401,7 @@ fn unavailable_reply(bytes: &mut [u8; 512], port: u32) -> usize {
 }
 
 pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usize) -> Option<u32> {
-    if !(24..=65536).contains(&size) {
+    if !(24..=1_048_576).contains(&size) {
         return None;
     }
     // Cross-virtual-process Mach routing takes priority over local/mock dispatch.
@@ -409,6 +409,57 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         return Some(routed);
     }
     if size > 4096 {
+        let read = process.copy_in?;
+        let mut header = [0u8; 24];
+        if unsafe {
+            read(
+                process.host_context,
+                address,
+                header.as_mut_ptr(),
+                header.len(),
+            )
+        } != 0
+        {
+            return Some(INVALID_DATA);
+        }
+        let remote_dest = word(&header, 8)?;
+        let reply_port = word(&header, 12)?;
+        if remote_dest != 0 && !process.ports.has_receive(remote_dest) {
+            let result = process.xpc.with(|buffers| {
+                let is_cfprefsd = buffers.connections.contains(&remote_dest);
+                if reply_port != 0 && process.ports.has_receive(reply_port) {
+                    let queued = buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
+                        if is_cfprefsd {
+                            XpcEncoder::build_preferences_unavailable_reply(reply, reply_port)
+                        } else {
+                            console_line(
+                                process,
+                                format_args!(
+                                    "VPM large non-vpm send: pid={} remote=0x{:x} reply=0x{:x} size={} -> invalid",
+                                    process.pid, remote_dest, reply_port, size
+                                ),
+                            );
+                            XpcEncoder::build_connection_invalid_reply(reply, reply_port)
+                        }
+                    });
+                    if !queued {
+                        return Some(SEND_TIMED_OUT);
+                    }
+                    process.workqueue.machport_message_arrived(reply_port);
+                    process.workqueue.dispatch_manager_message_arrived();
+                    process.xpc.notify();
+                    return Some(0);
+                }
+                if is_cfprefsd {
+                    return Some(0);
+                }
+                Some(SEND_INVALID_DEST)
+            })?;
+            if result == Some(0) {
+                process.xpc.notify();
+            }
+            return result;
+        }
         return None;
     }
     let read = process.copy_in?;
@@ -913,8 +964,8 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             }
             return None;
         }
-        let xpc_payload: &[u8] = if !is_complex_req {
-            payload
+        let xpc_payload: Option<&[u8]> = if !is_complex_req {
+            Some(payload)
         } else {
             let parsed_end = MachMessage::parse(request)
                 .and_then(|msg| MigDecoder::body_end_offset(&msg))
@@ -930,60 +981,62 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                     off += 4;
                 }
                 None
-            })?
+            })
         };
 
-        for service in process.bootstrap_namespace.all_services() {
-            if service.can_handle_xpc(xpc_payload, remote_dest, process, &buffers.connections) {
-                let mut temp_reply = [0u8; MACH_SERVICE_REPLY_CAPACITY];
-                let reply_len = service
-                    .handle_xpc(xpc_payload, reply_port, remote_dest, process, &mut temp_reply)
-                    .unwrap_or(0);
-                if service.name() != "com.apple.cfprefsd.daemon" {
-                    console_line(
-                        process,
-                        format_args!(
-                            "[local-xpc] svc={} id=0x{:x} bits=0x{:x} remote=0x{:x} reply=0x{:x} len={} reply_id=0x{:x}",
-                            service.name(),
-                            id,
-                            bits,
-                            remote_dest,
-                            reply_port,
-                            reply_len,
-                            word(&temp_reply, 20).unwrap_or(0),
-                        ),
-                    );
-                }
-                if reply_len > temp_reply.len() {
-                    return Some(INVALID_DATA);
-                }
-                if !buffers.push_mach_reply(
-                    reply_port,
-                    ReplySender::LocalProcess,
-                    None,
-                    |reply| {
-                        reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
-                        reply_len
-                    },
-                ) {
-                    return Some(SEND_TIMED_OUT);
-                }
-                process.workqueue.machport_message_arrived(reply_port);
-                process.workqueue.dispatch_manager_message_arrived();
-                process.xpc.notify();
-                if let Some(console) = process.console {
-                    let mut writer = FixedWriter::<128>::new();
-                    let _ = writeln!(writer, "local XPC: {} request -> reply", service.name());
-                    unsafe {
-                        console(
-                            process.host_context,
-                            2,
-                            writer.as_bytes().as_ptr(),
-                            writer.as_bytes().len(),
+        if let Some(xpc_payload) = xpc_payload {
+            for service in process.bootstrap_namespace.all_services() {
+                if service.can_handle_xpc(xpc_payload, remote_dest, process, &buffers.connections) {
+                    let mut temp_reply = [0u8; MACH_SERVICE_REPLY_CAPACITY];
+                    let reply_len = service
+                        .handle_xpc(xpc_payload, reply_port, remote_dest, process, &mut temp_reply)
+                        .unwrap_or(0);
+                    if service.name() != "com.apple.cfprefsd.daemon" {
+                        console_line(
+                            process,
+                            format_args!(
+                                "[local-xpc] svc={} id=0x{:x} bits=0x{:x} remote=0x{:x} reply=0x{:x} len={} reply_id=0x{:x}",
+                                service.name(),
+                                id,
+                                bits,
+                                remote_dest,
+                                reply_port,
+                                reply_len,
+                                word(&temp_reply, 20).unwrap_or(0),
+                            ),
                         );
                     }
+                    if reply_len > temp_reply.len() {
+                        return Some(INVALID_DATA);
+                    }
+                    if !buffers.push_mach_reply(
+                        reply_port,
+                        ReplySender::LocalProcess,
+                        None,
+                        |reply| {
+                            reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
+                            reply_len
+                        },
+                    ) {
+                        return Some(SEND_TIMED_OUT);
+                    }
+                    process.workqueue.machport_message_arrived(reply_port);
+                    process.workqueue.dispatch_manager_message_arrived();
+                    process.xpc.notify();
+                    if let Some(console) = process.console {
+                        let mut writer = FixedWriter::<128>::new();
+                        let _ = writeln!(writer, "local XPC: {} request -> reply", service.name());
+                        unsafe {
+                            console(
+                                process.host_context,
+                                2,
+                                writer.as_bytes().as_ptr(),
+                                writer.as_bytes().len(),
+                            );
+                        }
+                    }
+                    return Some(0);
                 }
-                return Some(0);
             }
         }
 
@@ -1017,15 +1070,24 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             }
         }
 
+        let is_cfprefsd = buffers.connections.contains(&remote_dest);
         if reply_port != 0 {
             if !buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
-                XpcEncoder::build_connection_invalid_reply(reply, reply_port)
+                if is_cfprefsd {
+                    XpcEncoder::build_preferences_unavailable_reply(reply, reply_port)
+                } else {
+                    XpcEncoder::build_connection_invalid_reply(reply, reply_port)
+                }
             }) {
                 return Some(SEND_TIMED_OUT);
             }
             process.workqueue.machport_message_arrived(reply_port);
             process.workqueue.dispatch_manager_message_arrived();
             process.xpc.notify();
+            return Some(0);
+        }
+
+        if is_cfprefsd {
             return Some(0);
         }
 

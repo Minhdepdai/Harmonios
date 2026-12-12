@@ -62,13 +62,17 @@ pub(super) fn suspend(process: &Process, _frame: &TrapFrame) -> Option<u32> {
 }
 
 pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    let timeout = frame.arguments[2];
-    let relative = frame.arguments[3];
+    // Darwin ABI: int __semwait_signal(int cond_sem, int mutex_sem, int timeout,
+    // int relative, int64_t tv_sec, int32_t tv_nsec). Mask 32-bit args since
+    // ARM64 callers may leave upper 32 bits dirty.
+    let timeout = frame.arguments[2] as u32;
+    let relative = frame.arguments[3] as u32;
     let seconds = frame.arguments[4];
-    let nanoseconds = frame.arguments[5];
-    if !matches!(relative, 0 | 1) || nanoseconds >= 1_000_000_000 {
+    let nanoseconds_i32 = frame.arguments[5] as i32;
+    if !matches!(relative, 0 | 1) || !(0..1_000_000_000).contains(&nanoseconds_i32) {
         return Some(EINVAL);
     }
+    let nanoseconds = nanoseconds_i32 as u64;
     if timeout > 1 || seconds > i64::MAX as u64 {
         return Some(EINVAL);
     }
@@ -90,9 +94,43 @@ pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
         None
     } else if relative == 1 {
         Some(now.checked_add(duration).unwrap_or(u64::MAX))
+    } else if duration >= 1_000_000_000_000_000_000 {
+        // Absolute CLOCK_REALTIME (Unix epoch) deadline: convert relative to
+        // wall-clock time so we never sleep 50+ years against monotonic clock_now.
+        let realtime_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let delta = duration.saturating_sub(realtime_now);
+        Some(now.checked_add(delta).unwrap_or(u64::MAX))
     } else {
         Some(duration)
     };
+    if let Some(deadline) = deadline {
+        // Timed sleep (usleep / nanosleep / timed semwait): never wake
+        // spuriously on unrelated Mach-timer/XPC notifications, and release
+        // the native scheduler gate once for the entire sleep duration.
+        unsafe { leave() };
+        loop {
+            if process.stopping.load(Ordering::Acquire) {
+                unsafe { enter() };
+                return Some(EINTR);
+            }
+            let now = match clock_now(process) {
+                Ok(value) => value,
+                Err(error) => {
+                    unsafe { enter() };
+                    return Some(error);
+                }
+            };
+            if now >= deadline {
+                unsafe { enter() };
+                return Some(ETIMEDOUT);
+            }
+            let remaining = Duration::from_nanos(deadline - now);
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+    }
     loop {
         if consume_event(process)
             || consume_signal(process)
@@ -107,20 +145,8 @@ pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
         {
             return Some(EINTR);
         }
-        let remaining = if let Some(deadline) = deadline {
-            let now = match clock_now(process) {
-                Ok(value) => value,
-                Err(error) => return Some(error),
-            };
-            if now >= deadline {
-                return Some(ETIMEDOUT);
-            }
-            Some(Duration::from_nanos(deadline - now))
-        } else {
-            None
-        };
         unsafe { leave() };
-        process.xpc.wait_for_notification(observed, remaining);
+        process.xpc.wait_for_notification(observed, None);
         unsafe { enter() };
     }
 }
@@ -199,5 +225,33 @@ mod tests {
             );
         }
         assert_eq!(semwait(&process, &frame(0, 1, 0, 0)), None);
+    }
+
+    #[test]
+    fn timed_wait_ignores_unrelated_timer_signal_notifications() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CLOCK_NS: AtomicU64 = AtomicU64::new(1_000_000);
+        unsafe extern "C" fn leave() {}
+        unsafe extern "C" fn enter() {}
+        unsafe extern "C" fn clock(_: *const std::ffi::c_void, _: u32, value: *mut u64) -> u32 {
+            // Advance 5ms on each poll so the 2ms timed wait reaches its deadline cleanly.
+            *value = CLOCK_NS.fetch_add(5_000_000, Ordering::Relaxed);
+            0
+        }
+        let mut process = Process::new(1, 0, 2);
+        process.clock = Some(clock);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        notify_signal(&process);
+        assert_eq!(
+            semwait(&process, &frame(1, 1, 0, 2_000_000)),
+            Some(ETIMEDOUT)
+        );
+        // Absolute Unix-epoch deadline in the past returns ETIMEDOUT immediately
+        // instead of comparing against monotonic uptime.
+        assert_eq!(
+            semwait(&process, &frame(1, 0, 1_500_000_000, 0)),
+            Some(ETIMEDOUT)
+        );
     }
 }

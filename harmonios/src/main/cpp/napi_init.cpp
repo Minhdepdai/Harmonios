@@ -695,17 +695,18 @@ napi_value SetGuestSafeArea(napi_env env, napi_callback_info info)
 
 napi_value DispatchTouchEvent(napi_env env, napi_callback_info info)
 {
-    size_t argc = 3;
-    napi_value args[3] {};
+    size_t argc = 4;
+    napi_value args[4] {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc < 3) return nullptr;
-    int32_t type = 0;
+    int32_t type = 0, pointerId = 0;
     double x = 0.0, y = 0.0;
     napi_get_value_int32(env, args[0], &type);
     napi_get_value_double(env, args[1], &x);
     napi_get_value_double(env, args[2], &y);
+    if (argc >= 4) napi_get_value_int32(env, args[3], &pointerId);
 
-    const bool handled = hm_dispatch_guest_touch(type, x, y);
+    const bool handled = hm_dispatch_guest_touch_with_id(type, x, y, pointerId);
     napi_value result;
     napi_get_boolean(env, handled, &result);
     return result;
@@ -880,13 +881,14 @@ napi_value GuestRegistryState(napi_env env,napi_callback_info info) {
     return Text(env,mode?hm_guest_registry_frames(handle):hm_guest_registry_state(handle,sample));
 }
 napi_value GuestRegistryTouch(napi_env env,napi_callback_info info) {
-    size_t argc=4;napi_value args[4],value;uint64_t handle=0;int32_t type=0;double x=0,y=0;
+    size_t argc=5;napi_value args[5],value;uint64_t handle=0;int32_t type=0,pointerId=0;double x=0,y=0;
     napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
-    if(argc!=4||!ReadGuestHandle(env,args[0],handle)||napi_get_value_int32(env,args[1],&type)!=napi_ok||
-            napi_get_value_double(env,args[2],&x)!=napi_ok||napi_get_value_double(env,args[3],&y)!=napi_ok) {
-        napi_throw_type_error(env,nullptr,"Expected guest handle/type/x/y");return nullptr;
+    if((argc!=4&&argc!=5)||!ReadGuestHandle(env,args[0],handle)||napi_get_value_int32(env,args[1],&type)!=napi_ok||
+            napi_get_value_double(env,args[2],&x)!=napi_ok||napi_get_value_double(env,args[3],&y)!=napi_ok||
+            (argc==5&&napi_get_value_int32(env,args[4],&pointerId)!=napi_ok)) {
+        napi_throw_type_error(env,nullptr,"Expected guest handle/type/x/y[/pointerId]");return nullptr;
     }
-    napi_get_boolean(env,hm_guest_registry_touch(handle,type,x,y),&value);return value;
+    napi_get_boolean(env,hm_guest_registry_touch(handle,type,x,y,pointerId),&value);return value;
 }
 napi_value SetGuestInterfaceStyle(napi_env env, napi_callback_info info)
 {

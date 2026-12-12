@@ -101,7 +101,7 @@ export interface RuntimeExports {
   stopGuestSession: (handle: number) => Promise<boolean>;
   getGuestSessionState: (handle: number, sampleRoot?: boolean) => string;
   getGuestSessionFrames: (handle: number) => string;
-  dispatchGuestSessionTouch: (handle: number, type: number, x: number, y: number) => boolean;
+  dispatchGuestSessionTouch: (handle: number, type: number, x: number, y: number, pointerId?: number) => boolean;
   getGuestSessionTextFocus: (handle: number) => boolean;
   dispatchGuestSessionText: (handle: number, operation: number, text: string, count: number) => boolean;
   pollGuestSessionWebViews: (handle: number) => string;
@@ -122,7 +122,7 @@ export interface RuntimeExports {
   attachRenderSurface: (id: string, width: number, height: number, pixelRatio?: number) => RenderSurfaceResult;
   detachRenderSurface: () => RenderSurfaceResult;
   setGuestSafeArea: (top: number, left: number, bottom: number, right: number) => void;
-  dispatchTouchEvent: (type: number, x: number, y: number) => boolean;
+  dispatchTouchEvent: (type: number, x: number, y: number, pointerId?: number) => boolean;
   cancelDiagnostics: () => void;
   vulkanPreflight: () => string;
   metalRenderProbe: () => string;

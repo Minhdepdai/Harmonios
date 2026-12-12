@@ -47,14 +47,21 @@ struct Slot {
 
 type Key = (usize, u64);
 
-static WAITERS: Mutex<Option<HashMap<Key, Vec<Weak<Slot>>>>> = Mutex::new(None);
+const SHARDS: usize = 64;
+static WAITERS: std::sync::OnceLock<[Mutex<HashMap<Key, Vec<Weak<Slot>>>>; SHARDS]> =
+    std::sync::OnceLock::new();
 
-fn with_table<R>(f: impl FnOnce(&mut HashMap<Key, Vec<Weak<Slot>>>) -> R) -> R {
-    let mut guard = WAITERS.lock().unwrap_or_else(|error| error.into_inner());
-    if guard.is_none() {
-        *guard = Some(HashMap::new());
-    }
-    f(guard.as_mut().unwrap())
+#[inline]
+fn shard_index(key: Key) -> usize {
+    (((key.1 >> 4) ^ (key.0 as u64 >> 4)) as usize) & (SHARDS - 1)
+}
+
+fn with_bucket<R>(key: Key, f: impl FnOnce(&mut HashMap<Key, Vec<Weak<Slot>>>) -> R) -> R {
+    let shards = WAITERS.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
+    let mut guard = shards[shard_index(key)]
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    f(&mut guard)
 }
 
 fn lock_size(opcode: u32) -> Option<usize> {
@@ -167,13 +174,21 @@ pub(super) fn wait_controlled(
         return Err(EFAULT);
     }
     let key = (owner, address);
+    // Lock-free fast pre-check: if the lock word already changed before we
+    // allocate a Slot or acquire the waiter shard mutex, bail out immediately
+    // with zero heap allocation and zero mutex contention.
+    match read_lock_value(copy_in, context, address, size) {
+        Err(error) => return Err(error),
+        Ok(value) if value != expected => return Ok(0),
+        _ => {}
+    }
     let slot = std::sync::Arc::new(Slot {
         woken: Mutex::new(false),
         cond: Condvar::new(),
     });
-    // Register before comparing so a concurrent wake cannot be lost between
+    // Register before re-comparing so a concurrent wake cannot be lost between
     // the value check and the block.
-    with_table(|table| {
+    with_bucket(key, |table| {
         let list = table.entry(key).or_default();
         list.retain(|weak| weak.strong_count() > 0);
         list.push(std::sync::Arc::downgrade(&slot));
@@ -181,7 +196,7 @@ pub(super) fn wait_controlled(
     // Remove this slot and report the remaining waiter count. Never touches
     // the slot's own lock, so it cannot deadlock against a waker.
     let finish = |result: Result<u64, u32>| -> Result<u64, u32> {
-        let remaining = with_table(|table| {
+        let remaining = with_bucket(key, |table| {
             if let Some(list) = table.get_mut(&key) {
                 list.retain(|weak| {
                     weak.upgrade()
@@ -303,7 +318,7 @@ pub(super) fn wake(owner: usize, frame: &TrapFrame) -> Result<u64, u32> {
     }
     let key = (owner, address);
     // Phase 1: detach the target slots under the table lock only.
-    let detached = with_table(|table| -> Result<Vec<std::sync::Arc<Slot>>, u32> {
+    let detached = with_bucket(key, |table| -> Result<Vec<std::sync::Arc<Slot>>, u32> {
         let Some(list) = table.get_mut(&key) else {
             return Err(ENOENT);
         };
@@ -589,7 +604,7 @@ mod tests {
             )
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while with_table(|table| !table.contains_key(&(owner, address))) {
+        while with_bucket((owner, address), |table| !table.contains_key(&(owner, address))) {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
@@ -651,7 +666,9 @@ mod tests {
             result
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while with_table(|table| !table.contains_key(&(owner, &LOCK as *const _ as u64))) {
+        while with_bucket((owner, &LOCK as *const _ as u64), |table| {
+            !table.contains_key(&(owner, &LOCK as *const _ as u64))
+        }) {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }

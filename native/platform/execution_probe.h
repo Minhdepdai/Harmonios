@@ -64,6 +64,7 @@ extern "C" int hm_safe_probe_ui_scene();
 extern "C" void hm_set_guest_interface_style(int32_t style);
 extern "C" void hm_set_guest_safe_area(double top, double left, double bottom, double right);
 extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y);
+extern "C" bool hm_dispatch_guest_touch_with_id(int32_t type, double x, double y, int32_t pointerId);
 extern "C" void hm_guest_surface_geometry_changed(double pixelRatio);
 extern "C" void hm_cancel_execution_probe();
 uint64_t HmGuestObjcRuntimeSymbol(const char *name);

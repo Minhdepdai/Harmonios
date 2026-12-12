@@ -67,15 +67,38 @@ extern "C" void hm_graphics_wait_enter()
     GuestWaitEnter();
 #endif
 }
-extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
+extern "C" bool hm_dispatch_guest_touch_with_id(int32_t type, double x, double y, int32_t pointerId)
 {
     if (type < 0 || type > 3 || !std::isfinite(x) || !std::isfinite(y)) return false;
     timespec now {};
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return false;
-    const GuestTouchEvent event {type, x, y, uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec};
+    const GuestTouchEvent event {type, pointerId, x, y, uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec};
     std::lock_guard<std::mutex> lock(CurrentSession().sceneEventMutex);
     auto &session = CurrentSession();
+    PointerInputState *pState = nullptr;
+    for (auto &slot : session.pointerStates) {
+        if (slot.active && slot.pointerId == pointerId) {
+            pState = &slot;
+            break;
+        }
+    }
     if (type == 0) {
+        if (!pState) {
+            for (auto &slot : session.pointerStates) {
+                if (!slot.active) {
+                    pState = &slot;
+                    break;
+                }
+            }
+            if (!pState) pState = &session.pointerStates[0];
+        }
+        pState->active = true;
+        pState->moved = false;
+        pState->longPressSent = false;
+        pState->pointerId = pointerId;
+        pState->downNs = event.timestampNs;
+        pState->downX = pState->lastX = x;
+        pState->downY = pState->lastY = y;
         session.touchActive = true;
         session.touchMoved = false;
         session.touchLongPressSent = false;
@@ -83,35 +106,46 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
         session.touchDownX = session.touchLastX = x;
         session.touchDownY = session.touchLastY = y;
     } else if (type == 2) {
-        if (session.touchActive) {
-            const double dxDown = x - session.touchDownX;
-            const double dyDown = y - session.touchDownY;
+        if (pState && pState->active) {
+            const double dxDown = x - pState->downX;
+            const double dyDown = y - pState->downY;
             const bool textLongPressReady =
                 session.guestTextFocused.load(std::memory_order_acquire) &&
-                !session.touchLongPressSent &&
-                event.timestampNs >= session.touchDownNs + 280000000ULL;
+                !pState->longPressSent &&
+                event.timestampNs >= pState->downNs + 280000000ULL;
             if (textLongPressReady) {
-                session.touchLongPressSent = true;
-                session.touchLastX = x;
-                session.touchLastY = y;
+                pState->longPressSent = true;
+                pState->lastX = x;
+                pState->lastY = y;
             } else {
-                if (!session.touchMoved && (dxDown * dxDown + dyDown * dyDown) < 1.0) {
+                if (!pState->moved && (dxDown * dxDown + dyDown * dyDown) < 1.0) {
                     return true;
                 }
-                if (session.touchMoved &&
-                        std::fabs(x - session.touchLastX) < 0.01 &&
-                        std::fabs(y - session.touchLastY) < 0.01) {
+                if (pState->moved &&
+                        std::fabs(x - pState->lastX) < 0.01 &&
+                        std::fabs(y - pState->lastY) < 0.01) {
                     return true;
                 }
-                session.touchMoved = true;
-                session.touchLastX = x;
-                session.touchLastY = y;
+                pState->moved = true;
+                pState->lastX = x;
+                pState->lastY = y;
             }
         }
     } else {
-        session.touchActive = false;
-        session.touchMoved = false;
-        session.touchLongPressSent = false;
+        if (pState) {
+            pState->active = false;
+            pState->moved = false;
+            pState->longPressSent = false;
+        }
+        bool anyActive = false;
+        for (const auto &slot : session.pointerStates) {
+            if (slot.active) { anyActive = true; break; }
+        }
+        if (!anyActive) {
+            session.touchActive = false;
+            session.touchMoved = false;
+            session.touchLongPressSent = false;
+        }
     }
     // First touch arms the pager-fault address table: boot already fills
     // the 16 slots with one-shot page faults, so clear them here to make
@@ -131,8 +165,8 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
     }
     if (type != 2) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-            "hm_dispatch_guest_touch: type=%{public}d x=%{public}f y=%{public}f ns=%{public}llu process=%{public}p",
-            type, x, y, (unsigned long long)event.timestampNs, CurrentSession().g_activeProcess);
+            "hm_dispatch_guest_touch: type=%{public}d id=%{public}d x=%{public}f y=%{public}f ns=%{public}llu process=%{public}p",
+            type, pointerId, x, y, (unsigned long long)event.timestampNs, CurrentSession().g_activeProcess);
     }
     if (type == 0 || type == 1 || type == 2) hm_frame_schedule_arm_touch(CurrentSession().frameSchedule);
     hm_touch_queue_push(CurrentSession().guestTouchQueue, event);
@@ -145,6 +179,11 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
     return true;
 }
 
+extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
+{
+    return hm_dispatch_guest_touch_with_id(type, x, y, 0);
+}
+
 extern "C" void hm_cancel_execution_probe()
 {
     std::lock_guard<std::mutex> lock(CurrentSession().sceneEventMutex);
@@ -155,11 +194,14 @@ extern "C" void hm_cancel_execution_probe()
     CurrentSession().g_establishedWindow.store(0, std::memory_order_release);
     CurrentSession().touchActive = false;
     CurrentSession().touchMoved = false;
+    for (auto &slot : CurrentSession().pointerStates) slot = {};
+    for (auto &slot : CurrentSession().activeTouches) slot = {};
+    CurrentSession().persistentTouch = nullptr;
     hm_touch_queue_clear(CurrentSession().guestTouchQueue);
 }
 
-bool DispatchSessionTouch(GuestSessionState &session,int32_t type,double x,double y) {
-    GuestSessionScope scope(session);return hm_dispatch_guest_touch(type,x,y);
+bool DispatchSessionTouch(GuestSessionState &session,int32_t type,double x,double y,int32_t pointerId) {
+    GuestSessionScope scope(session);return hm_dispatch_guest_touch_with_id(type,x,y,pointerId);
 }
 void CancelGuestSession(GuestSessionState &session) {
     // Join the presenter before the surface goes away.

@@ -494,10 +494,10 @@ bool hm_guest_registry_stop(uint64_t id) {
         "Reclaimed guest session handle=%{public}llu", (unsigned long long)id);
     return true;
 }
-bool hm_guest_registry_touch(uint64_t id,int32_t type,double x,double y) {
+bool hm_guest_registry_touch(uint64_t id,int32_t type,double x,double y,int32_t pointerId) {
     auto record=Find(id);if(!record||record->owner->session.stopRequested.load())return false;
     {std::lock_guard<std::mutex> status(record->statusMutex);if(record->finished)return false;}
-    return hm::probe::DispatchSessionTouch(record->owner->session,type,x,y);
+    return hm::probe::DispatchSessionTouch(record->owner->session,type,x,y,pointerId);
 }
 bool hm_guest_registry_text_focus(uint64_t id) {
     auto record=Find(id);return record && !record->owner->session.stopRequested.load() &&

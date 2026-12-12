@@ -551,6 +551,47 @@ impl<'a> Parser<'a> {
             out.push(Stmt::DoWhile { body, cond });
             return Ok(());
         }
+        if self.eat_ident("switch") {
+            self.expect(&Token::LParen)?;
+            let cond = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            self.expect(&Token::LBrace)?;
+            let mut cases = Vec::new();
+            while !self.eat(&Token::RBrace) {
+                let mut labels = Vec::new();
+                loop {
+                    if self.eat_ident("case") {
+                        let neg = self.eat(&Token::Minus);
+                        let val = match self.bump() {
+                            Token::IntLit(v, _) => if neg { -(v as i64) } else { v as i64 },
+                            other => return Err(format!("expected integer case label, got {other:?}")),
+                        };
+                        self.expect(&Token::Colon)?;
+                        labels.push(Some(val));
+                    } else if self.eat_ident("default") {
+                        self.expect(&Token::Colon)?;
+                        labels.push(None);
+                    } else {
+                        break;
+                    }
+                }
+                if labels.is_empty() {
+                    return Err(format!("expected case/default in switch, got {:?} at tok {}", self.peek(), self.pos));
+                }
+                let mut body = Vec::new();
+                while *self.peek() != Token::RBrace
+                    && !matches!(self.peek(), Token::Ident(s) if s == "case" || s == "default")
+                {
+                    if self.eat(&Token::Semi) {
+                        continue;
+                    }
+                    self.parse_stmt_into(&mut body)?;
+                }
+                cases.push(SwitchCase { labels, body });
+            }
+            out.push(Stmt::Switch { cond, cases });
+            return Ok(());
+        }
         if self.eat_ident("for") {
             self.expect(&Token::LParen)?;
             let init = if self.eat(&Token::Semi) {
@@ -573,7 +614,7 @@ impl<'a> Parser<'a> {
             let step = if *self.peek() == Token::RParen {
                 None
             } else {
-                Some(self.parse_expr()?)
+                Some(self.parse_comma_expr()?)
             };
             self.expect(&Token::RParen)?;
             let body = Box::new(self.parse_stmt()?);
@@ -603,10 +644,22 @@ impl<'a> Parser<'a> {
             self.expect(&Token::Semi)?;
             return Ok(());
         }
-        let expr = self.parse_expr()?;
+        let expr = self.parse_comma_expr()?;
         self.expect(&Token::Semi)?;
         out.push(Stmt::Expr(expr));
         Ok(())
+    }
+
+    fn parse_comma_expr(&mut self) -> Result<Expr, String> {
+        let first = self.parse_expr()?;
+        if *self.peek() != Token::Comma {
+            return Ok(first);
+        }
+        let mut exprs = vec![first];
+        while self.eat(&Token::Comma) {
+            exprs.push(self.parse_expr()?);
+        }
+        Ok(Expr::Comma(exprs))
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {

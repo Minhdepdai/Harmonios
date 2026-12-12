@@ -1519,10 +1519,75 @@ impl<'a> Codegen<'a> {
 
                 fb.switch_to(exit_bb);
             }
+            Stmt::Switch { cond, cases } => {
+                let cv = self.emit_expr_as(fb, cond, &MslType::Scalar(ScalarTy::Int))?;
+                let exit_bb = fb.new_block();
+                let case_bbs: Vec<usize> = (0..cases.len()).map(|_| fb.new_block()).collect();
+                let mut default_bb = exit_bb;
+                for (i, c) in cases.iter().enumerate() {
+                    if c.labels.iter().any(|l| l.is_none()) {
+                        default_bb = case_bbs[i];
+                    }
+                }
+                for (i, c) in cases.iter().enumerate() {
+                    for lbl in &c.labels {
+                        if let Some(val) = lbl {
+                            let next_check = fb.new_block();
+                            let k = self.const_i32(fb, *val);
+                            let eq = fb.emit(AirInst::Cmp {
+                                pred: CmpPred::ICmpEq,
+                                lhs: cv.val,
+                                rhs: k,
+                            });
+                            fb.emit(AirInst::CondBr {
+                                cond: eq,
+                                true_bb: case_bbs[i] as u32,
+                                false_bb: next_check as u32,
+                            });
+                            fb.switch_to(next_check);
+                        }
+                    }
+                }
+                if !fb.cur_terminated {
+                    fb.emit(AirInst::Br { dest_bb: default_bb as u32 });
+                }
+                let outer_cont = fb.loop_stack.last().map(|&(c, _)| c).unwrap_or(exit_bb);
+                fb.loop_stack.push((outer_cont, exit_bb));
+                for (i, c) in cases.iter().enumerate() {
+                    fb.switch_to(case_bbs[i]);
+                    fb.push_scope();
+                    for s in &c.body {
+                        if fb.cur_terminated {
+                            break;
+                        }
+                        self.emit_stmt(fb, s)?;
+                    }
+                    fb.pop_scope();
+                    if !fb.cur_terminated {
+                        let fallthrough = if i + 1 < case_bbs.len() {
+                            case_bbs[i + 1]
+                        } else {
+                            exit_bb
+                        };
+                        fb.emit(AirInst::Br { dest_bb: fallthrough as u32 });
+                    }
+                }
+                fb.loop_stack.pop();
+                fb.switch_to(exit_bb);
+            }
             Stmt::For { init, cond, step, body } => {
                 fb.push_scope();
                 if let Some(i) = init {
-                    self.emit_stmt(fb, i)?;
+                    if let Stmt::Block(stmts) = i.as_ref() {
+                        for s in stmts {
+                            if fb.cur_terminated {
+                                break;
+                            }
+                            self.emit_stmt(fb, s)?;
+                        }
+                    } else {
+                        self.emit_stmt(fb, i)?;
+                    }
                 }
                 let cond_bb = fb.new_block();
                 let body_bb = fb.new_block();
@@ -1771,6 +1836,13 @@ impl<'a> Codegen<'a> {
             Expr::BoolLit(b) => {
                 let c = self.const_i1(fb, *b);
                 Ok(TypedVal { val: c, ty: MslType::Scalar(ScalarTy::Bool) })
+            }
+            Expr::Comma(exprs) => {
+                let mut last = None;
+                for e in exprs {
+                    last = Some(self.emit_expr(fb, e)?);
+                }
+                last.ok_or_else(|| "empty comma expression".to_owned())
             }
             Expr::Ident(name) => {
                 if let Some(var) = fb.lookup_var(name) {
@@ -2523,6 +2595,96 @@ impl<'a> Codegen<'a> {
                 let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
                 Ok(TypedVal { val: res, ty: MslType::Scalar(ScalarTy::Float) })
             }
+            (MslType::Texture(TextureKind::Tex2D, elem_sc), "gather") => {
+                if args.len() < 2 {
+                    return Err("texture2d.gather requires sampler and uv".to_owned());
+                }
+                let smp = self.emit_expr(fb, &args[0])?;
+                let uv = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 2))?;
+                let mut offset_val = None;
+                let mut comp_idx: i64 = 0;
+                for arg in &args[2..] {
+                    if let Expr::Ident(s) = arg {
+                        match s.as_str() {
+                            "x" => { comp_idx = 0; continue; }
+                            "y" => { comp_idx = 1; continue; }
+                            "z" => { comp_idx = 2; continue; }
+                            "w" => { comp_idx = 3; continue; }
+                            _ => {}
+                        }
+                    }
+                    if offset_val.is_none() {
+                        offset_val = Some(self.emit_expr_as(fb, arg, &MslType::Vec(ScalarTy::Int, 2))?.val);
+                    }
+                }
+                let p1 = self.air.ty_ptr(AddrSpace::Device);
+                let p2 = self.air.ty_ptr(AddrSpace::Constant);
+                let f32_ty = self.air.ty_float();
+                let v2f32 = self.air.ty_vec(2, f32_ty);
+                let i1_ty = self.air.ty_i1();
+                let i8_ty = self.air.ty_i8();
+                let i32_ty = self.air.ty_i32();
+                let v2i32 = self.air.ty_vec(2, i32_ty);
+                let (ret_msl, intr_name) = match *elem_sc {
+                    ScalarTy::Half => (MslType::Vec(ScalarTy::Half, 4), "air.gather_texture_2d.v4f16"),
+                    ScalarTy::UInt => (MslType::Vec(ScalarTy::UInt, 4), "air.gather_texture_2d.v4u32"),
+                    ScalarTy::Int => (MslType::Vec(ScalarTy::Int, 4), "air.gather_texture_2d.v4i32"),
+                    _ => (MslType::Vec(ScalarTy::Float, 4), "air.gather_texture_2d.v4f32"),
+                };
+                let ret_vec = self.lower_type(&ret_msl)?;
+                let pair_ty = self.air.ty_struct(false, vec![ret_vec, i8_ty]);
+                let (callee, fn_ty) = self.declare_intrinsic(
+                    intr_name,
+                    pair_ty,
+                    vec![p1, p2, v2f32, i1_ty, v2i32, i32_ty, i32_ty],
+                );
+                let c_true = self.const_i1(fb, true);
+                let c_off = match offset_val {
+                    Some(v) => v,
+                    None => fb.const_val(AirConst::Null(v2i32)),
+                };
+                let c_comp = self.const_i32(fb, comp_idx);
+                let c_zero = self.const_i32(fb, 0);
+                let pair = fb.emit(AirInst::Call {
+                    fn_ty,
+                    callee,
+                    args: vec![rv.val, smp.val, uv.val, c_true, c_off, c_comp, c_zero],
+                    is_void: false,
+                });
+                let res = fb.emit(AirInst::ExtractValue { agg: pair, indices: vec![0] });
+                Ok(TypedVal { val: res, ty: ret_msl })
+            }
+            (MslType::Texture(kind, _), "get_width" | "get_height" | "get_depth") => {
+                let lod = if !args.is_empty() {
+                    self.emit_expr_as(fb, &args[0], &MslType::Scalar(ScalarTy::Int))?.val
+                } else {
+                    self.const_i32(fb, 0)
+                };
+                let p1 = self.air.ty_ptr(AddrSpace::Device);
+                let i32_ty = self.air.ty_i32();
+                let intr_name = format!("air.{}_{}", method, kind.air_query_suffix());
+                let (callee, fn_ty) = self.declare_intrinsic(&intr_name, i32_ty, vec![p1, i32_ty]);
+                let res = fb.emit(AirInst::Call {
+                    fn_ty,
+                    callee,
+                    args: vec![rv.val, lod],
+                    is_void: false,
+                });
+                Ok(TypedVal { val: res, ty: MslType::Scalar(ScalarTy::UInt) })
+            }
+            (MslType::Texture(kind, _), "get_num_mip_levels" | "get_array_size") => {
+                let p1 = self.air.ty_ptr(AddrSpace::Device);
+                let i32_ty = self.air.ty_i32();
+                let intr_name = format!("air.{}_{}", method, kind.air_query_suffix());
+                let (callee, fn_ty) = self.declare_intrinsic(&intr_name, i32_ty, vec![p1]);
+                let res = fb.emit(AirInst::Call {
+                    fn_ty,
+                    callee,
+                    args: vec![rv.val],
+                    is_void: false,
+                });
+                Ok(TypedVal { val: res, ty: MslType::Scalar(ScalarTy::UInt) })
+            }
             (MslType::Texture(TextureKind::Tex2D, elem_sc), "read") => {
                 if args.is_empty() {
                     return Err("texture2d.read requires coord".to_owned());
@@ -2536,10 +2698,11 @@ impl<'a> Codegen<'a> {
                 let p1 = self.air.ty_ptr(AddrSpace::Device);
                 let i32_ty = self.air.ty_i32();
                 let v2i32 = self.air.ty_vec(2, i32_ty);
-                let (ret_msl, intr_name) = if *elem_sc == ScalarTy::Half {
-                    (MslType::Vec(ScalarTy::Half, 4), "air.read_texture_2d.v4f16")
-                } else {
-                    (MslType::Vec(ScalarTy::Float, 4), "air.read_texture_2d.v4f32")
+                let (ret_msl, intr_name) = match *elem_sc {
+                    ScalarTy::Half => (MslType::Vec(ScalarTy::Half, 4), "air.read_texture_2d.v4f16"),
+                    ScalarTy::UInt => (MslType::Vec(ScalarTy::UInt, 4), "air.read_texture_2d.v4u32"),
+                    ScalarTy::Int => (MslType::Vec(ScalarTy::Int, 4), "air.read_texture_2d.v4i32"),
+                    _ => (MslType::Vec(ScalarTy::Float, 4), "air.read_texture_2d.v4f32"),
                 };
                 let ret_aty = self.lower_type(&ret_msl)?;
                 let (callee, fn_ty) = self.declare_intrinsic(intr_name, ret_aty, vec![p1, v2i32, i32_ty]);

@@ -106,7 +106,8 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let at = index * 24;
         let data = quad(&vectors, at);
         let send_size = word(&vectors, at + 16) as usize;
-        if send_size > 4096 || (send_size != 0 && data == 0) {
+        let max_vec_size = if index == 0 { 1_048_576 } else { 4096 };
+        if send_size > max_vec_size || (send_size != 0 && data == 0) {
             return Some(MachMsgReturn::SendInvalidData.code());
         }
         if index == 1 && send_size != 0 {
@@ -474,7 +475,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // The message header's own msgh_size (offset 4) is authoritative; a[2]'s
         // size packing varies between legacy and mach_msg2 callers.
         let msg_size = word(&header, 4) as usize;
-        let body_size = if (24..=4096).contains(&msg_size) {
+        let body_size = if (24..=1_048_576).contains(&msg_size) {
             msg_size
         } else {
             request_size

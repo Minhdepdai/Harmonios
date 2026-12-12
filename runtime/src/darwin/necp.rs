@@ -303,11 +303,22 @@ pub(crate) fn client_action(process: &Process, frame: &mut TrapFrame) -> bool {
             }
             process.complete_bsd_ok(frame, copy_len as u64)
         }
+        NECP_CLIENT_ACTION_COPY_CLIENT_UPDATE => {
+            if let Ok(mut inner) = process.necp.inner.lock() {
+                if let Some(state) = inner.fds.get_mut(&fd) {
+                    for unread in state.clients.values_mut() {
+                        *unread = false;
+                    }
+                }
+            }
+            // XNU necp_client_copy_client_update returns ENOENT when update_list
+            // is empty; returning 0 causes Network.framework to loop forever.
+            process.complete_bsd_errno(frame, Errno::Enoent)
+        }
         NECP_CLIENT_ACTION_COPY_PARAMETERS
         | NECP_CLIENT_ACTION_CLAIM
         | NECP_CLIENT_ACTION_SIGN
         | NECP_CLIENT_ACTION_UPDATE_CACHE
-        | NECP_CLIENT_ACTION_COPY_CLIENT_UPDATE
         | NECP_CLIENT_ACTION_COPY_ROUTE_STATISTICS
         | NECP_CLIENT_ACTION_GET_INTERFACE_ADDRESS => process.complete_bsd_ok(frame, 0),
         NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE | NECP_CLIENT_ACTION_AGENT => {
@@ -368,5 +379,24 @@ mod tests {
         );
         let flags = u32::from_le_bytes(details[32..36].try_into().unwrap());
         assert_ne!(flags & NECP_INTERFACE_FLAG_HAS_DNS, 0);
+    }
+
+    #[test]
+    fn copy_client_update_clears_unread_readability() {
+        let process = Process::new(1, 0, 2);
+        let fd = process.necp.open().expect("open necp fd");
+        {
+            let mut inner = process.necp.inner.lock().unwrap();
+            inner.fds.get_mut(&fd).unwrap().clients.insert([1u8; 16], true);
+        }
+        assert_eq!(process.necp.poll_readable(fd), Some(1));
+        let mut frame = TrapFrame {
+            number: 502,
+            arguments: [fd as u64, NECP_CLIENT_ACTION_COPY_CLIENT_UPDATE as u64, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(client_action(&process, &mut frame));
+        assert_eq!(frame.result[0], Errno::Enoent as u64);
+        assert_eq!(process.necp.poll_readable(fd), None);
     }
 }

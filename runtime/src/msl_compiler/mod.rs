@@ -401,4 +401,113 @@ fragment FragOut fragCube(
         assert_eq!(st.members()[2].name(), "u_params");
         assert_eq!(st.members()[2].offset(), 80);
     }
+
+    #[test]
+    fn compiles_comma_for_step_switch_and_texture_queries_gather() {
+        let msl = r#"
+#include <metal_stdlib>
+#include <simd/simd.h>
+using namespace metal;
+
+struct FragIn {
+    float2 uv [[user(locn0)]];
+};
+struct FragOut {
+    float4 color [[color(0)]];
+};
+
+fragment FragOut fragGameface(
+    FragIn in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler smp [[sampler(0)]]
+) {
+    FragOut out = {};
+    uint2 dim = uint2(tex.get_width(), tex.get_height());
+    float acc = 0.0;
+    float tmp = 0.0;
+    for (int i = 0, j = 0; i < 4; acc = tmp, j++, i++) {
+        tmp = acc + float(i + j) / float(max(dim.x, 1u));
+    }
+    float4 g = tex.gather(smp, in.uv, int2(0), component::x);
+    float4 res = float4(0.0);
+    switch (int(dim.y & 3u)) {
+        case 0:
+            res = g;
+            break;
+        case 1:
+        case 2:
+            res = g * acc;
+            break;
+        default:
+            res = float4(acc);
+            break;
+    }
+    out.color = res;
+    return out;
+}
+"#;
+        let air = compile_msl_to_air(msl).expect("comma-for/switch/get_width/gather MSL must compile");
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("metal2vulkan must accept AIR with switch/get_width/gather");
+        assert!(lib.function("fragGameface").is_ok());
+    }
+
+    #[test]
+    #[ignore]
+    fn sweep_external_msl_corpus() {
+        let path = std::env::var("HM_MSL_SWEEP_FILE").expect("set HM_MSL_SWEEP_FILE");
+        let data = std::fs::read(&path).expect("read corpus");
+        let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+        let mut off = 4usize;
+        let mut ok_air = 0usize;
+        let mut ok_lib = 0usize;
+        let mut air_errs: std::collections::BTreeMap<String, (usize, String)> = Default::default();
+        let mut lib_errs: std::collections::BTreeMap<String, (usize, String)> = Default::default();
+        for i in 0..count {
+            let nlen = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            let slen = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+            off += 8;
+            let name = String::from_utf8_lossy(&data[off..off + nlen]).to_string();
+            off += nlen;
+            let src = std::str::from_utf8(&data[off..off + slen]).unwrap();
+            off += slen;
+            match compile_msl_to_air(src) {
+                Ok(air) => {
+                    ok_air += 1;
+                    match metal2vulkan::library::Library::from_air(&air) {
+                        Ok(_) => ok_lib += 1,
+                        Err(e) => {
+                            let key = e.to_string();
+                            let entry = lib_errs.entry(key).or_insert((0, format!("{name}#{i} len={slen}")));
+                            entry.0 += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Normalize token numbers for grouping
+                    let key = if let Some(idx) = e.find(" at tok ") {
+                        e[..idx].to_string()
+                    } else {
+                        e.clone()
+                    };
+                    let entry = air_errs.entry(key).or_insert((0, format!("{name}#{i} len={slen} ({e})")));
+                    entry.0 += 1;
+                }
+            }
+        }
+        eprintln!("SWEEP total={count} ok_air={ok_air} ok_lib={ok_lib}");
+        eprintln!("--- AIR COMPILE ERRORS ({}) ---", air_errs.len());
+        let mut sorted: Vec<_> = air_errs.into_iter().collect();
+        sorted.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        for (k, (c, sample)) in sorted {
+            eprintln!("  [{c:4}] {k}  | sample: {sample}");
+        }
+        eprintln!("--- LIB LOAD ERRORS ({}) ---", lib_errs.len());
+        let mut sorted2: Vec<_> = lib_errs.into_iter().collect();
+        sorted2.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        for (k, (c, sample)) in sorted2 {
+            eprintln!("  [{c:4}] {k}  | sample: {sample}");
+        }
+        assert_eq!(ok_lib, count, "some shaders failed");
+    }
 }

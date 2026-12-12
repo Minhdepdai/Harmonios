@@ -23,7 +23,7 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *,const std::string &e
 uint64_t hm_guest_registry_start_headless(const HmTargetDescriptor *,const std::string &executable,
     const std::string &sysroot,const std::string &dataRoot,std::string &error);
 bool hm_guest_registry_stop(uint64_t handle);
-bool hm_guest_registry_touch(uint64_t handle,int32_t type,double x,double y);
+bool hm_guest_registry_touch(uint64_t handle,int32_t type,double x,double y,int32_t pointerId=0);
 bool hm_guest_registry_text_focus(uint64_t handle);
 bool hm_guest_registry_text_input(uint64_t handle,int32_t operation,const std::string &text,int32_t count);
 std::string hm_guest_registry_poll_webviews(uint64_t handle);

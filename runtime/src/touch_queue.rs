@@ -11,12 +11,13 @@ use std::{
     },
 };
 
-const CAPACITY: usize = 64;
+const CAPACITY: usize = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TouchEvent {
     pub kind: i32,
+    pub pointer_id: i32,
     pub x: f64,
     pub y: f64,
     pub timestamp_ns: u64,
@@ -31,11 +32,38 @@ pub struct TouchQueue {
 impl TouchQueue {
     pub fn push(&self, event: TouchEvent) {
         let mut events = self.events.lock().unwrap();
-        if event.kind == 2 && events.back().is_some_and(|last| last.kind == 2) {
-            *events.back_mut().unwrap() = event;
+        if event.kind == 2 {
+            // Coalesce consecutive Move events for the same pointer even when
+            // interleaved with other fingers' events, stopping if a phase
+            // transition (Down/Up/Cancel) for this pointer lies ahead.
+            let mut replaced = false;
+            for existing in events.iter_mut().rev() {
+                if existing.pointer_id == event.pointer_id {
+                    if existing.kind == 2 {
+                        *existing = event;
+                        replaced = true;
+                    }
+                    break;
+                }
+            }
+            if !replaced {
+                if events.len() == CAPACITY {
+                    if let Some(pos) = events.iter().position(|e| e.kind == 2) {
+                        events.remove(pos);
+                    } else {
+                        events.pop_front();
+                    }
+                }
+                events.push_back(event);
+            }
         } else {
             if events.len() == CAPACITY {
-                events.pop_front();
+                // Never drop Down/Up/Cancel if an expendable Move can be evicted.
+                if let Some(pos) = events.iter().position(|e| e.kind == 2) {
+                    events.remove(pos);
+                } else {
+                    events.pop_front();
+                }
             }
             events.push_back(event);
         }
@@ -153,8 +181,13 @@ mod tests {
     use super::*;
 
     fn event(kind: i32, timestamp_ns: u64) -> TouchEvent {
+        event_with_id(kind, 0, timestamp_ns)
+    }
+
+    fn event_with_id(kind: i32, pointer_id: i32, timestamp_ns: u64) -> TouchEvent {
         TouchEvent {
             kind,
+            pointer_id,
             x: 10.0,
             y: 20.0,
             timestamp_ns,
@@ -187,9 +220,27 @@ mod tests {
     }
 
     #[test]
+    fn coalesces_interleaved_multitouch_moves_per_pointer_without_dropping_up() {
+        let queue = TouchQueue::default();
+        queue.push(event_with_id(0, 0, 1));
+        queue.push(event_with_id(2, 0, 2));
+        queue.push(event_with_id(0, 1, 3));
+        queue.push(event_with_id(2, 1, 4));
+        queue.push(event_with_id(2, 0, 5));
+        queue.push(event_with_id(2, 1, 6));
+        queue.push(event_with_id(1, 0, 7));
+        assert_eq!(queue.pop(), Some(event_with_id(0, 0, 1)));
+        assert_eq!(queue.pop(), Some(event_with_id(2, 0, 5)));
+        assert_eq!(queue.pop(), Some(event_with_id(0, 1, 3)));
+        assert_eq!(queue.pop(), Some(event_with_id(2, 1, 6)));
+        assert_eq!(queue.pop(), Some(event_with_id(1, 0, 7)));
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
     fn bounded_queue_drops_oldest_and_peek_does_not_consume() {
         let queue = TouchQueue::default();
-        for timestamp in 0..65 {
+        for timestamp in 0..=(CAPACITY as u64) {
             queue.push(event(0, timestamp));
         }
         assert_eq!(queue.front(), Some(event(0, 1)));

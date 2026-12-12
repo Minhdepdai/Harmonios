@@ -11,6 +11,8 @@
 #include "mach_receive.h"
 #include "render_server.h"
 #include "ca_renderer_state.h"
+#include <sched.h>
+#include <sys/time.h>
 
 namespace hm::probe {
 namespace {
@@ -485,6 +487,157 @@ bool DispatchDarwinTrap(int number, void *context)
             gBegin + 0x67024000ULL + 4016,
             reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
     }
+    auto recordSyscallPerf = [](int64_t num, bool isFast, uint64_t a1, uint64_t a3, uint64_t res) {
+        static constexpr size_t kHistSize = 768; // maps syscall [-128 .. 639] -> [0 .. 767]
+        static std::atomic<uint32_t> sHist[kHistSize] {};
+        static std::atomic<uint64_t> sTotal {0};
+        static std::atomic<uint64_t> sFast {0};
+        static std::atomic<uint64_t> sSlow {0};
+        static std::atomic<uint64_t> sOorCnt {0};
+        static std::atomic<int64_t> sOorNum {0};
+        static std::atomic<uint64_t> s502Act {0}, s502A3 {0}, s502Res {0};
+        static std::atomic<uint64_t> sLastFlushNs {0};
+        const int64_t idx = num + 128;
+        if (idx >= 0 && idx < static_cast<int64_t>(kHistSize)) {
+            sHist[idx].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            sOorCnt.fetch_add(1, std::memory_order_relaxed);
+            sOorNum.store(num, std::memory_order_relaxed);
+        }
+        if (num == 502) {
+            s502Act.store(a1, std::memory_order_relaxed);
+            s502A3.store(a3, std::memory_order_relaxed);
+            s502Res.store(res, std::memory_order_relaxed);
+        }
+        if (isFast) sFast.fetch_add(1, std::memory_order_relaxed);
+        else sSlow.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t n = sTotal.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & 2047ULL) == 0) {
+            timespec ts {};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const uint64_t nowNs = uint64_t(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+            uint64_t prev = sLastFlushNs.load(std::memory_order_relaxed);
+            if (prev == 0) {
+                sLastFlushNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed);
+            } else if (nowNs > prev && nowNs - prev >= 2000000000ULL &&
+                       sLastFlushNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+                struct Entry { int32_t num; uint32_t cnt; };
+                Entry top[6] {};
+                uint64_t windowTotal = 0;
+                for (size_t i = 0; i < kHistSize; ++i) {
+                    const uint32_t c = sHist[i].exchange(0, std::memory_order_relaxed);
+                    if (!c) continue;
+                    windowTotal += c;
+                    if (c > top[5].cnt) {
+                        top[5] = {static_cast<int32_t>(i) - 128, c};
+                        for (int k = 5; k > 0 && top[k].cnt > top[k - 1].cnt; --k) std::swap(top[k], top[k - 1]);
+                    }
+                }
+                const uint64_t fastCnt = sFast.exchange(0, std::memory_order_relaxed);
+                const uint64_t slowCnt = sSlow.exchange(0, std::memory_order_relaxed);
+                const uint64_t oorCnt = sOorCnt.exchange(0, std::memory_order_relaxed);
+                const int64_t oorNum = sOorNum.load(std::memory_order_relaxed);
+                const double secs = double(nowNs - prev) / 1e9;
+                if (windowTotal + oorCnt >= 2000) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSyscallPerf",
+                        "traps/s=%{public}.0f (fast=%{public}.0f slow=%{public}.0f oor=%{public}llu@0x%{public}llx 502[act=%{public}llu,a3=%{public}llu,res=%{public}llu]) top: %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u",
+                        double(windowTotal + oorCnt) / secs, double(fastCnt) / secs, double(slowCnt) / secs,
+                        (unsigned long long)oorCnt, (unsigned long long)oorNum,
+                        (unsigned long long)s502Act.load(std::memory_order_relaxed),
+                        (unsigned long long)s502A3.load(std::memory_order_relaxed),
+                        (unsigned long long)s502Res.load(std::memory_order_relaxed),
+                        top[0].num, top[0].cnt, top[1].num, top[1].cnt,
+                        top[2].num, top[2].cnt, top[3].num, top[3].cnt,
+                        top[4].num, top[4].cnt, top[5].num, top[5].cnt);
+                }
+            }
+        }
+    };
+    const auto *fastGuest = CurrentSession().g_activeGuest;
+    if (instruction == 0xd42909a0 && proc && fastGuest && !inspectingUiSnapshot &&
+        CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire)) {
+        // Lock-free fast paths BEFORE acquiring the global guestGate mutex.
+        // Eliminates cross-thread serialization across 10-16 Minecraft worker
+        // threads during map/asset loading (madvise, swtch_pri, gettimeofday,
+        // __pthread_canceled, and parallel thread-safe VFS file I/O).
+        const int64_t fastNum = static_cast<int64_t>(state.regs[16]);
+        if (fastNum == 75 && state.regs[2] <= 10) {
+            // madvise(addr, len, MADV_NORMAL..MADV_PAGEOUT): advisory no-op.
+            recordSyscallPerf(fastNum, true, 0, 0, 0);
+            state.regs[0] = 0;
+            state.pstate &= ~(1ULL << 29);
+            state.pc = pc + 4;
+            return true;
+        }
+        if (fastNum == -59 || fastNum == -60) {
+            // swtch_pri / swtch: yield without holding guestGate.
+            recordSyscallPerf(fastNum, true, 0, 0, 0);
+            sched_yield();
+            state.regs[0] = 0;
+            state.pc = pc + 4;
+            return true;
+        }
+        if (fastNum == 333) {
+            // __pthread_canceled: always not canceled.
+            recordSyscallPerf(fastNum, true, 0, 0, 0);
+            state.regs[0] = 0;
+            state.pstate &= ~(1ULL << 29);
+            state.pc = pc + 4;
+            return true;
+        }
+        if (fastNum == 116 && state.regs[1] == 0 && state.regs[0] != 0 &&
+            hm_guest_range_writable(fastGuest, state.regs[0], 16)) {
+            // gettimeofday(tp, NULL): write Darwin timeval directly.
+            timeval tv {};
+            if (gettimeofday(&tv, nullptr) == 0) {
+                recordSyscallPerf(fastNum, true, 0, 0, 0);
+                struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
+                const DarwinTimeval dtv {static_cast<int64_t>(tv.tv_sec), static_cast<int32_t>(tv.tv_usec), 0};
+                std::memcpy(reinterpret_cast<void *>(state.regs[0]), &dtv, sizeof(dtv));
+                state.regs[0] = 0;
+                state.pstate &= ~(1ULL << 29);
+                state.pc = pc + 4;
+                return true;
+            }
+        }
+        // Pure-parallel syscalls: Process::files, psynch, ulock, semwait,
+        // semaphores, and read-only queries are internally thread-safe and
+        // DarwinWaitLeave/Enter only touches guestGate when already held.
+        // Running without guestGate lets all Minecraft map-loading, LevelDB,
+        // and Bedrock worker threads execute and synchronize concurrently.
+        const bool isParallelSyscall =
+            fastNum == 3 || fastNum == 4 || fastNum == 5 || fastNum == 6 ||
+            fastNum == 20 || fastNum == 33 || fastNum == 39 ||
+            fastNum == 92 || fastNum == 95 ||
+            fastNum == 153 || fastNum == 154 ||
+            fastNum == 194 || fastNum == 195 || fastNum == 199 ||
+            fastNum == 286 ||
+            (fastNum >= 301 && fastNum <= 308) || fastNum == 312 ||
+            fastNum == 327 || fastNum == 334 ||
+            fastNum == 338 || fastNum == 339 || fastNum == 340 || fastNum == 344 ||
+            fastNum == 396 || fastNum == 397 || fastNum == 398 || fastNum == 399 ||
+            fastNum == 406 || fastNum == 408 || fastNum == 414 || fastNum == 415 ||
+            fastNum == 463 || fastNum == 466 || fastNum == 469 ||
+            fastNum == 515 || fastNum == 516 || fastNum == 544 ||
+            fastNum == -36 || fastNum == -35 || fastNum == -34 || fastNum == -33;
+        if (isParallelSyscall) {
+            HmDarwinTrap fastFrame {};
+            fastFrame.number = fastNum;
+            for (size_t i = 0; i < 8; ++i) fastFrame.arguments[i] = state.regs[i];
+            fastFrame.nzcv = state.pstate;
+            const bool wasHeld = guestGateHeld;
+            const int fastDispatched = hm_darwin_dispatch(proc, &fastFrame);
+            if (!wasHeld && guestGateHeld) GuestWaitLeave();
+            if (fastDispatched == 0) {
+                recordSyscallPerf(fastNum, true, fastFrame.arguments[1], fastFrame.arguments[3], fastFrame.result[0]);
+                state.regs[0] = fastFrame.result[0];
+                state.regs[1] = fastFrame.result[1];
+                state.pstate = fastFrame.nzcv;
+                state.pc = pc + 4;
+                return true;
+            }
+        }
+    }
     DynamicGuestGateGuard dynamicGate;
     if (activeGuest) EnsureRenderServerPort(activeGuest, proc);
     MarkAppCodeExecuted(pc);
@@ -701,6 +854,7 @@ bool DispatchDarwinTrap(int number, void *context)
         hm_process_save_current_thread_state(proc, &savedState);
     }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
+    recordSyscallPerf(frame.number, false, frame.arguments[1], frame.arguments[3], frame.result[0]);
     if (!guestWorker && !isHeadless) {
         gRootActiveDarwinSyscall.store(0, std::memory_order_release);
     }

@@ -6,6 +6,9 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -38,6 +41,105 @@ void Store(uint8_t *output, size_t at, T value)
     std::memcpy(output + at, &value, sizeof(value));
 }
 
+int CachedRootDirFd(const char *root)
+{
+    static std::shared_mutex cacheMutex;
+    static std::unordered_map<std::string, int> cache;
+    {
+        std::shared_lock<std::shared_mutex> lock(cacheMutex);
+        auto it = cache.find(root);
+        if (it != cache.end()) return it->second;
+    }
+    const int dirFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    const int opened = open(root, dirFlags);
+    if (opened < 0) return -1;
+    std::unique_lock<std::shared_mutex> lock(cacheMutex);
+    auto [it, inserted] = cache.emplace(root, opened);
+    if (!inserted) {
+        close(opened);
+        return it->second;
+    }
+    // Keep cache bounded; guests only ever have ~4 roots (bundle, .hm_sysroot, dataRoot, sysroot).
+    if (cache.size() > 64) {
+        // Leave existing entries open until process exit; avoid closing in-use FDs.
+    }
+    return opened;
+}
+
+// Bounded thread-safe cache of verified intermediate directory FDs (opened
+// with O_DIRECTORY | O_NOFOLLOW via component walk beneath cachedRoot).
+// Reduces deep bundle/LevelDB opens on OHOS (where SYS_openat2 is blocked by
+// seccomp) from ~15 syscalls down to 1 openat() syscall.
+struct ParentDirCache {
+    static constexpr size_t kMaxEntries = 512;
+    std::shared_mutex mutex;
+    std::unordered_map<std::string, int> entries;
+    std::vector<std::string> order;
+    size_t cursor = 0;
+    std::atomic<uint64_t> hits {0}, misses {0}, evicts {0};
+
+    int TryOpenLeaf(const std::string &key, const char *leaf, int flags, mode_t mode, int &outErr) {
+        std::shared_lock<std::shared_mutex> lock(mutex);
+        auto it = entries.find(key);
+        if (it == entries.end()) {
+            misses.fetch_add(1, std::memory_order_relaxed);
+            return -2;
+        }
+        const uint64_t h = hits.fetch_add(1, std::memory_order_relaxed) + 1;
+#if defined(__OHOS__)
+        if ((h & 16383ULL) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosFiles",
+                "ParentDirCache hits=%{public}llu misses=%{public}llu evicts=%{public}llu size=%{public}zu",
+                (unsigned long long)h,
+                (unsigned long long)misses.load(std::memory_order_relaxed),
+                (unsigned long long)evicts.load(std::memory_order_relaxed),
+                entries.size());
+        }
+#endif
+        const int res = openat(it->second, leaf, flags, mode);
+        if (res >= 0) return res;
+        outErr = errno;
+        return -1;
+    }
+
+    void Insert(const std::string &key, int dirFd) {
+        if (dirFd < 0) return;
+        std::unique_lock<std::shared_mutex> lock(mutex);
+        if (entries.find(key) != entries.end()) {
+            close(dirFd);
+            return;
+        }
+        if (entries.size() >= kMaxEntries && !order.empty()) {
+            evicts.fetch_add(1, std::memory_order_relaxed);
+            const size_t victim = cursor % order.size();
+            cursor = victim + 1;
+            auto it = entries.find(order[victim]);
+            if (it != entries.end()) {
+                close(it->second);
+                entries.erase(it);
+            }
+            order[victim] = key;
+            entries.emplace(key, dirFd);
+        } else {
+            order.push_back(key);
+            entries.emplace(key, dirFd);
+        }
+    }
+
+    void InvalidateAll() {
+        std::unique_lock<std::shared_mutex> lock(mutex);
+        for (auto &kv : entries) close(kv.second);
+        entries.clear();
+        order.clear();
+        cursor = 0;
+    }
+};
+
+ParentDirCache &GetParentDirCache() {
+    static ParentDirCache cache;
+    return cache;
+}
+
 uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descriptor, mode_t mode = 0)
 {
     std::vector<std::string_view> parts;
@@ -68,23 +170,118 @@ uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descr
     if (trailingDot && (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))) {
         return 21; // EISDIR
     }
-    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return DarwinError(errno);
+    const int cachedRoot = CachedRootDirFd(root);
+    if (cachedRoot < 0) return DarwinError(errno);
+    if (parts.empty()) {
+        const int duped = openat(cachedRoot, ".", flags, mode);
+        if (duped < 0) return DarwinError(errno == ELOOP ? EACCES : errno);
+        *descriptor = duped;
+        return 0;
+    }
+    // Fast path for nested paths (parts.size() >= 2): look up the verified
+    // parent directory FD in ParentDirCache -> 1 openat() syscall instead of
+    // walking every intermediate directory component.
+    std::string parentKey;
+    const bool useParentCache = parts.size() >= 2 && parts.back().size() < 1024;
+    if (useParentCache) {
+        const size_t rootLen = std::strlen(root);
+        size_t keyLen = rootLen + 1;
+        for (size_t i = 0; i + 1 < parts.size(); ++i) keyLen += parts[i].size() + 1;
+        parentKey.reserve(keyLen);
+        parentKey.append(root, rootLen);
+        for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            parentKey.push_back('/');
+            parentKey.append(parts[i].data(), parts[i].size());
+        }
+        char leafBuf[1024] {};
+        std::memcpy(leafBuf, parts.back().data(), parts.back().size());
+        int cachedErr = 0;
+        const int hit = GetParentDirCache().TryOpenLeaf(parentKey, leafBuf, flags, mode, cachedErr);
+        if (hit >= 0) {
+            *descriptor = hit;
+            return 0;
+        }
+        if (hit == -1 && cachedErr != ESTALE && cachedErr != ENOTDIR && cachedErr != EBADF) {
+            return DarwinError(cachedErr == ELOOP ? EACCES : cachedErr);
+        }
+    }
+#if defined(__linux__) && !defined(__OHOS__)
+    // HarmonyOS appspawn seccomp terminates processes with SIGSYS(31) on SYS_openat2(437).
+    static std::atomic<bool> sOpenat2Available {true};
+    if (sOpenat2Available.load(std::memory_order_relaxed)) {
+        char joined[1024];
+        size_t pos = 0;
+        bool tooLong = false;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i > 0) {
+                if (pos + 1 >= sizeof(joined)) { tooLong = true; break; }
+                joined[pos++] = '/';
+            }
+            if (parts[i].size() >= 1024 || pos + parts[i].size() >= sizeof(joined)) {
+                tooLong = true;
+                break;
+            }
+            std::memcpy(joined + pos, parts[i].data(), parts[i].size());
+            pos += parts[i].size();
+        }
+        if (tooLong) return 63; // ENAMETOOLONG
+        joined[pos] = '\0';
+        struct HmOpenHow {
+            uint64_t flags;
+            uint64_t mode;
+            uint64_t resolve;
+        };
+        constexpr uint64_t kResolveNoSymlinks = 0x04ULL;
+        constexpr uint64_t kResolveBeneath = 0x08ULL;
+        HmOpenHow how {};
+        how.flags = static_cast<uint64_t>(static_cast<uint32_t>(flags));
+        how.mode = (flags & O_CREAT) ? static_cast<uint64_t>(mode & 07777U) : 0ULL;
+        how.resolve = kResolveBeneath | kResolveNoSymlinks;
+#ifndef SYS_openat2
+        constexpr long kSysOpenat2 = 437;
+#else
+        constexpr long kSysOpenat2 = SYS_openat2;
+#endif
+        const long res = syscall(kSysOpenat2, cachedRoot, joined, &how, sizeof(how));
+        if (res >= 0) {
+            *descriptor = static_cast<int>(res);
+            return 0;
+        }
+        const int err = errno;
+        if (err == ENOSYS || err == EPERM) {
+            sOpenat2Available.store(false, std::memory_order_relaxed);
+        } else {
+            return DarwinError((err == ELOOP || err == EXDEV) ? EACCES : err);
+        }
+    }
+#endif
+    int fd = cachedRoot;
+    bool ownsFd = false;
     for (size_t i = 0; i < parts.size(); ++i) {
         const auto &seg = parts[i];
         if (seg.size() >= 1024) {
-            close(fd);
+            if (ownsFd) close(fd);
             return 63; // ENAMETOOLONG
         }
         char component[1024] {};
         std::memcpy(component, seg.data(), seg.size());
         const bool isLast = (i + 1 == parts.size());
-        const int next = openat(fd, component, !isLast ?
-            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW : flags, mode);
+        const bool isParentOfLeaf = useParentCache && (i + 2 == parts.size());
+#if defined(O_PATH)
+        constexpr int kDirOpenFlags = O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+#else
+        constexpr int kDirOpenFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+#endif
+        const int next = openat(fd, component, !isLast ? kDirOpenFlags : flags, mode);
         const int error = errno;
-        close(fd);
+        if (ownsFd) close(fd);
         if (next < 0) return DarwinError(error == ELOOP ? EACCES : error);
+        if (isParentOfLeaf) {
+            const int dupParent = fcntl(next, F_DUPFD_CLOEXEC, 3);
+            if (dupParent >= 0) GetParentDirCache().Insert(parentKey, dupParent);
+        }
         fd = next;
+        ownsFd = true;
     }
     *descriptor = fd;
     return 0;
@@ -509,8 +706,8 @@ void FillDarwinStat(const struct stat &info, uint8_t *output)
 {
     std::memset(output, 0, 144);
     uint16_t mode = static_cast<uint16_t>(info.st_mode);
-    const uid_t hostUid = getuid();
-    const gid_t hostGid = getgid();
+    static const uid_t hostUid = getuid();
+    static const gid_t hostGid = getgid();
     const bool ownedByHostApp = (info.st_uid == hostUid);
     // Align HarmonyOS app-owned files (uid 2002xxxx, mode 0660) with Darwin's
     // sandbox uid/gid (501/501) and world-readable bundle permissions (0644/0755),
@@ -620,7 +817,9 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
     if (flags & 0x00100000U) nativeFlags |= O_DIRECTORY;
     int fd = -1;
     const uint32_t error = OpenConfined(image, path, nativeFlags, &fd);
-    {
+    static std::atomic<uint32_t> sOpenAttemptLogs {0};
+    if (sOpenAttemptLogs.load(std::memory_order_relaxed) < 64 &&
+        sOpenAttemptLogs.fetch_add(1, std::memory_order_relaxed) < 64) {
         const char tag[] = "[open-attempt] ";
         hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(tag), sizeof(tag) - 1);
         hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(path), std::strlen(path));
@@ -629,23 +828,9 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(errBuf), errLen);
     }
     if (error) {
-        const char prefix[] = "[open failed] ";
-        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(prefix), sizeof(prefix) - 1);
-        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(path), std::strlen(path));
-        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>("\n"), 1);
         return error;
     }
     *descriptor = fd;
-    // Diagnostics for resource resolution: which font/asset/symbol files the
-    // guest actually reaches (failures are always logged above).
-    if (std::strstr(path, "SFS") || std::strstr(path, "Assets") || std::strstr(path, ".car") ||
-        std::strstr(path, "Font") || std::strstr(path, "font") || std::strstr(path, "Glyphs") ||
-        std::strstr(path, "Symbols") || std::strstr(path, ".ttf") || std::strstr(path, ".otf")) {
-        const char opened[] = "[open] ";
-        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(opened), sizeof(opened) - 1);
-        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(path), std::strlen(path));
-        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>("\n"), 1);
-    }
     return 0;
 }
 
@@ -677,7 +862,25 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
     char guest[1024] {};
     std::memcpy(guest, bytes, length);
     int descriptor = -1;
-    const uint32_t error = OpenConfined(image, guest, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, &descriptor);
+#if defined(O_PATH)
+    const int statOpenFlags = O_PATH | O_CLOEXEC | O_NOFOLLOW;
+#else
+    const int statOpenFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+#endif
+    uint32_t error = OpenConfined(image, guest, statOpenFlags, &descriptor);
+    bool gotStat = false;
+    if (!error) {
+        const int result = fstat(descriptor, &info);
+        const int statError = errno;
+        close(descriptor);
+        descriptor = -1;
+        if (result) return DarwinError(statError);
+        if (S_ISLNK(info.st_mode)) {
+            error = 13;
+        } else {
+            gotStat = true;
+        }
+    }
     if (error == 13) {
         if (const char *relative = DataRelative(image, guest)) {
             static thread_local int statSymlinkDepth = 0;
@@ -695,11 +898,7 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
         }
     }
 
-    if (error) return error;
-    const int result = fstat(descriptor, &info);
-    const int statError = errno;
-    close(descriptor);
-    if (result) return DarwinError(statError);
+    if (error || !gotStat) return error ? error : 13;
     FillDarwinStat(info, output);
     return 0;
 }
@@ -852,6 +1051,10 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
         }
     }
     close(sourceParent);
+    if (!result && ((operation == 10 && argument != 0) || operation == 128)) {
+        // Directory removal (rmdir) or rename can relocate cached parent dirs.
+        GetParentDirCache().InvalidateAll();
+    }
     if (result) {
 #if defined(__OHOS__)
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",

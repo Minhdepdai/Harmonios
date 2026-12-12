@@ -557,7 +557,7 @@ void GuestWorkers::RunDynamic() {
     }
 
 bool GuestWorkers::Start() {
-        hm_process_set_wait_hooks(process, GuestWaitLeave, GuestWaitEnter);
+        hm_process_set_wait_hooks(process, DarwinWaitLeave, DarwinWaitEnter);
         // All mappings are registered before concurrent host threads exist.
         for (auto &worker : workers) {
             if (hm_guest_vm_map(cache, &worker.allocation, Allocation, Guard - 1, 1, 3) ||

@@ -26,7 +26,25 @@ extern "C" void hm_touch_queue_clear(HmTouchQueue *);
 namespace hm::graphics { struct RendererSessionState; struct GuestSurfaceState; }
 namespace hm::probe {
 struct GuestWorkers;
-struct GuestTouchEvent { int32_t type; double x, y; uint64_t timestampNs; };
+struct GuestTouchEvent { int32_t type; int32_t pointerId; double x, y; uint64_t timestampNs; };
+struct ActiveGuestTouch {
+    bool active = false;
+    int32_t pointerId = 0;
+    void *touch = nullptr;
+    double lastX = 0.0;
+    double lastY = 0.0;
+};
+struct PointerInputState {
+    bool active = false;
+    bool moved = false;
+    bool longPressSent = false;
+    int32_t pointerId = 0;
+    uint64_t downNs = 0;
+    double downX = 0.0;
+    double downY = 0.0;
+    double lastX = 0.0;
+    double lastY = 0.0;
+};
 struct GuestTextEvent { int32_t operation; std::string text; int32_t count; };
 struct XpcServiceNameAudit {
     char name[256] {};
@@ -331,6 +349,9 @@ struct GuestSessionState {
     uint32_t renderLastToken=0;
     bool renderWatchInit=false,renderWatchArmed=false,renderLoggedBootstrap=false,renderLoggedTask=false;
     void *persistentTouch=nullptr;
+    static constexpr size_t kMaxActiveTouches = 12;
+    ActiveGuestTouch activeTouches[kMaxActiveTouches] {};
+    PointerInputState pointerStates[kMaxActiveTouches] {};
     void *(*g_orig_systemFontOfSize)(void *,void *,double)=nullptr;
     void *(*g_orig_systemFontOfSizeWeight)(void *,void *,double,double)=nullptr;
     void *(*g_orig_fontWithNameSize)(void *,void *,void *,double)=nullptr;
@@ -390,9 +411,11 @@ private:
     GuestSessionState *previous_;
 };
 void SetSessionProcess(HmProcess *process);
-bool DispatchSessionTouch(GuestSessionState &,int32_t type,double x,double y);
+bool DispatchSessionTouch(GuestSessionState &,int32_t type,double x,double y,int32_t pointerId=0);
 void CancelGuestSession(GuestSessionState &);
 extern thread_local bool guestGateHeld;
 extern "C" void GuestWaitLeave();
 extern "C" void GuestWaitEnter();
+extern "C" void DarwinWaitLeave();
+extern "C" void DarwinWaitEnter();
 } // namespace hm::probe

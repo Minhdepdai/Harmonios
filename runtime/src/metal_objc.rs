@@ -463,13 +463,12 @@ fn fallback_vertex_descriptor_from_function(vertex: &Function) -> Option<VertexD
 }
 
 thread_local! {
+    static LAST_ERROR_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new(Vec::<u8>::new()).unwrap());
 }
 
 fn clear_error() {
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = CString::new(Vec::<u8>::new()).unwrap();
-    });
+    LAST_ERROR_SET.with(|flag| flag.set(false));
 }
 
 fn set_error(error: impl ToString) {
@@ -477,6 +476,7 @@ fn set_error(error: impl ToString) {
     LAST_ERROR.with(|slot| {
         *slot.borrow_mut() = CString::new(text).unwrap_or_default();
     });
+    LAST_ERROR_SET.with(|flag| flag.set(true));
 }
 
 pub(crate) fn protect<T>(fallback: T, operation: impl FnOnce() -> Result<T, String>) -> T {
@@ -613,7 +613,12 @@ fn command_buffer_failure(command_buffer: &CommandBuffer) -> String {
 /// The pointer remains valid until the next bridge call on the same thread.
 #[no_mangle]
 pub extern "C" fn hm_metal_objc_last_error() -> *const c_char {
-    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+    static EMPTY: &[u8] = b"\0";
+    if LAST_ERROR_SET.with(|flag| flag.get()) {
+        LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+    } else {
+        EMPTY.as_ptr().cast()
+    }
 }
 
 /// Create the system default runtime device using the Harmony Vulkan loader
@@ -1191,7 +1196,51 @@ pub unsafe extern "C" fn hm_metal_objc_texture_get_bytes(
         }
         let region = unsafe { *region };
         let bytes = unsafe { std::slice::from_raw_parts_mut(output.cast::<u8>(), output_len) };
-        unsafe { handle_ref::<Texture>(texture, "texture")? }
+        let texture = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        if texture.storage_mode() == StorageMode::Private {
+            use metal2vulkan_runtime::{BlitOption, Origin, Size};
+            let device = texture.device();
+            let options = ResourceOptions::from_raw(0).map_err(|e| e.to_string())?;
+            let staging = device
+                .new_buffer(output_len as u64, options)
+                .map_err(|e| e.to_string())?;
+            let queue = device.new_command_queue().map_err(|e| e.to_string())?;
+            let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+            let mut blit = cmd.blit_command_encoder().map_err(|e| e.to_string())?;
+            let bpi = if bytes_per_image != 0 {
+                bytes_per_image
+            } else {
+                bytes_per_row.saturating_mul(region.height)
+            };
+            blit.copy_from_texture_to_buffer(
+                texture,
+                slice,
+                level,
+                Origin::new(region.origin_x, region.origin_y, region.origin_z),
+                Size::new(region.width, region.height, region.depth),
+                &staging,
+                0,
+                bytes_per_row,
+                bpi,
+                BlitOption::None,
+            )
+            .map_err(|e| e.to_string())?;
+            blit.end_encoding().map_err(|e| e.to_string())?;
+            cmd.commit().map_err(|e| e.to_string())?;
+            cmd.wait_until_completed_for(Duration::from_secs(10))
+                .map_err(|_| "private texture readback timed out".to_string())?;
+            if cmd.status() != CommandBufferStatus::Completed {
+                return Err(command_buffer_failure(&cmd));
+            }
+            let contents = staging
+                .contents()
+                .ok_or_else(|| "staging buffer has no CPU contents".to_string())?;
+            unsafe {
+                ptr::copy_nonoverlapping(contents.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), output_len)
+            };
+            return Ok(0);
+        }
+        texture
             .get_bytes(
                 bytes,
                 bytes_per_row,
@@ -2539,12 +2588,14 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex(
         descriptor.array_length = array_length.max(1);
         descriptor.sample_count = sample_count.max(1);
         descriptor.usage = usage;
-        // Depth/stencil and multisample textures must use Private storage on Vulkan.
-        // Color textures use Shared unless Private/Memoryless was explicitly requested
-        // (except keep Shared when ShaderRead or RenderTarget color may be read back).
+        // Depth/stencil, multisample, and explicitly Private/Memoryless textures
+        // use StorageMode::Private (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), which
+        // enables GPU tile/AFBC framebuffer compression on mobile GPUs instead of
+        // forcing uncached host-visible DRAM bandwidth on every render pass.
         let sm = if is_depth_or_stencil_format(raw_fmt)
             || sample_count > 1
             || texture_type == 4
+            || storage_mode == 2
             || storage_mode == 3
         {
             StorageMode::Private

@@ -6,6 +6,7 @@ namespace {
 GuestSessionState legacySession;
 thread_local GuestSessionState *selectedSession=nullptr;
 thread_local pthread_mutex_t *heldGate=nullptr;
+thread_local uint32_t darwinWaitReleaseDepth=0;
 }
 thread_local bool guestGateHeld=false;
 GuestSessionState::GuestSessionState()
@@ -37,6 +38,18 @@ extern "C" void GuestWaitEnter() {
     if (!guestGateHeld) {
         auto *gate=&CurrentSession().guestGate;
         pthread_mutex_lock(gate);heldGate=gate;guestGateHeld=true;
+    }
+}
+extern "C" void DarwinWaitLeave() {
+    if (guestGateHeld) {
+        ++darwinWaitReleaseDepth;
+        GuestWaitLeave();
+    }
+}
+extern "C" void DarwinWaitEnter() {
+    if (darwinWaitReleaseDepth > 0) {
+        --darwinWaitReleaseDepth;
+        GuestWaitEnter();
     }
 }
 } // namespace hm::probe

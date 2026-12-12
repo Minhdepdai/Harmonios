@@ -548,7 +548,44 @@ struct FacadeProfile {
     }
 };
 static FacadeProfile g_facadeProfile;
-static std::atomic<bool> g_profileFrameActive {true};
+static std::atomic<bool> g_profileFrameActive {false};
+static std::atomic<bool> gAnySnapshotOrAuditPipeline {false};
+
+// Ultra-lightweight 2s Metal render perf counters (relaxed atomics; 0 syscalls per draw).
+struct MetalPerfCounters {
+    std::atomic<uint64_t> draws {0};
+    std::atomic<uint64_t> pipelines {0};
+    std::atomic<uint64_t> buffers {0};
+    std::atomic<uint64_t> textures {0};
+    std::atomic<uint64_t> encoders {0};
+    std::atomic<uint64_t> encodeNs {0};
+    std::atomic<uint64_t> commitNs {0};
+    std::atomic<uint64_t> gpuWaitNs {0};
+};
+static MetalPerfCounters gMetalPerf;
+
+uint64_t Handle(void *object);
+
+struct ThreadActiveEncoderCache {
+    void *obj = nullptr;
+    uint64_t handle = 0;
+    hm::graphics::RenderGeometry geometry {};
+    uint64_t openNs = 0;
+};
+static thread_local ThreadActiveEncoderCache t_activeEnc {};
+
+inline uint64_t FastEncoderHandle(void *self)
+{
+    if (t_activeEnc.obj == self && t_activeEnc.handle) return t_activeEnc.handle;
+    return Handle(self);
+}
+
+inline uint64_t MonotonicNsFast()
+{
+    timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+}
 
 class FacadeSlotTimer {
 public:
@@ -2857,6 +2894,9 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
             return a.index == 0 && a.buffer_index == 1 && a.offset == 0 && a.format == 31;
         });
         entry.snapshotPipeline = snapshot;
+        if (snapshot || entry.auditPositions) {
+            gAnySnapshotOrAuditPipeline.store(true, std::memory_order_release);
+        }
         if (named) std::memcpy(entry.auditPipelineName.data(), name, sizeof(name));
     }
 #endif
@@ -4193,9 +4233,12 @@ void *CommandBufferCompletionThreadMain(void *arg)
             continue;
         }
         {
+            const uint64_t w0 = MonotonicNsFast();
             GraphicsWaitScope wait;
             (void)hm_metal_objc_command_buffer_wait(clonedHandle, 50);
             hm_metal_objc_command_buffer_release(clonedHandle);
+            const uint64_t w1 = MonotonicNsFast();
+            if (w1 > w0) gMetalPerf.gpuWaitNs.fetch_add(w1 - w0, std::memory_order_relaxed);
         }
         if (renderer->cbCompleteThreadStop.load(std::memory_order_acquire) ||
             hm::probe::CurrentSession().stopRequested.load(std::memory_order_acquire) ||
@@ -4270,8 +4313,11 @@ void CommandBufferCommit(void *self, void *)
     }
     int result;
     {
+        const uint64_t c0 = MonotonicNsFast();
         GraphicsWaitScope wait;
         result = hm_metal_objc_command_buffer_commit(handle);
+        const uint64_t c1 = MonotonicNsFast();
+        if (c1 > c0) gMetalPerf.commitNs.fetch_add(c1 - c0, std::memory_order_relaxed);
     }
     {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
@@ -4549,18 +4595,26 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
     if (!facade && snapshotTarget) hm_metal_objc_texture_release(snapshotTarget);
 #endif
     if (facade) {
-        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        auto &entry = Renderer().handles.at(facade);
-        if (firstTexture) {
-            auto foundTex = Renderer().handles.find(firstTexture);
-            if (foundTex != Renderer().handles.end()) entry.geometry = foundTex->second.geometry;
-        }
+        RenderGeometry encGeom {};
+        {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            auto &entry = Renderer().handles.at(facade);
+            if (firstTexture) {
+                auto foundTex = Renderer().handles.find(firstTexture);
+                if (foundTex != Renderer().handles.end()) {
+                    entry.geometry = foundTex->second.geometry;
+                    encGeom = entry.geometry;
+                }
+            }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-        entry.snapshotTarget = snapshotTarget;
-        entry.auditTargetHandle = color.texture;
-        entry.auditTargetWidth = textureInfo.width;
-        entry.auditTargetHeight = textureInfo.height;
+            entry.snapshotTarget = snapshotTarget;
+            entry.auditTargetHandle = color.texture;
+            entry.auditTargetWidth = textureInfo.width;
+            entry.auditTargetHeight = textureInfo.height;
 #endif
+        }
+        t_activeEnc = {facade, encoder, encGeom, MonotonicNsFast()};
+        gMetalPerf.encoders.fetch_add(1, std::memory_order_relaxed);
     }
     {
         FastSpinGuard guard;
@@ -4707,7 +4761,8 @@ void EncoderSetScissor(void *self, void *, MTLScissorRect rect)
 
 void EncoderSetBufferOffset(void *self, uint64_t offset, uint64_t index, bool fragment)
 {
-    if (hm_metal_objc_encoder_set_buffer_offset(Handle(self), offset, index, fragment ? 1 : 0) != 0) {
+    gMetalPerf.buffers.fetch_add(1, std::memory_order_relaxed);
+    if (hm_metal_objc_encoder_set_buffer_offset(FastEncoderHandle(self), offset, index, fragment ? 1 : 0) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "set buffer offset: " + t_facadeError);
     } else {
@@ -4720,7 +4775,7 @@ void EncoderSetBufferOffset(void *self, uint64_t offset, uint64_t index, bool fr
             }
         }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-        if (!fragment && index >= 1 && index <= 3) {
+        if (!fragment && index >= 1 && index <= 3 && gAnySnapshotOrAuditPipeline.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(Renderer().handleMutex);
             Renderer().handles.at(self).auditVertexOffsets[index - 1] = offset;
         }
@@ -4809,47 +4864,54 @@ void EncoderSetFragmentBufferOffset(void *self, void *, uint64_t offset, uint64_
 void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
     uint64_t indexType, void *indexBuffer, uint64_t indexOffset)
 {
+    gMetalPerf.draws.fetch_add(1, std::memory_order_relaxed);
     FacadeSlotTimer profileTimer(0);
-    if (TryRunInlineGlassDraw(self)) return;
-    if (Kind(indexBuffer) != FacadeKind::Buffer) {
+    if (gGlassAnyRegistered.load(std::memory_order_relaxed) && TryRunInlineGlassDraw(self)) return;
+    uint64_t ibHandle = 0;
+    FacadeKind ibKind = FacadeKind::Count;
+    LookupHandleFast(indexBuffer, ibHandle, ibKind);
+    if (ibKind != FacadeKind::Buffer) {
         t_facadeError = "indexed draw received an invalid index buffer";
         Log("ERROR", t_facadeError);
         return;
     }
-    const auto encoder = Handle(self);
+    const auto encoder = FastEncoderHandle(self);
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    if (primitive == 3 && indexType == 0) AuditIndexedPositions(self, indexBuffer, indexOffset, count);
-    bool snapshot = false, slotOccupied = false;
-    uint64_t target = 0;
-    std::array<double, 6> viewport {};
-    {
-        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        const auto &entry = Renderer().handles.at(self);
-        snapshot = entry.snapshotPipeline;
-        target = entry.snapshotTarget;
-        slotOccupied = entry.slot31Bound;
-        viewport = entry.originalViewport;
-    }
-    if (snapshot) {
-        if (!target || slotOccupied || primitive != 3 || count > 4096 || indexType != 0 ||
-            hm_metal_objc_probe_bind_target_copy(encoder, target) != 0) {
-            t_facadeError = "CA snapshot candidate rejected indexed draw";
-            Log("ERROR", t_facadeError);
-            return;
+    bool snapshot = false;
+    if (gAnySnapshotOrAuditPipeline.load(std::memory_order_relaxed)) {
+        if (primitive == 3 && indexType == 0) AuditIndexedPositions(self, indexBuffer, indexOffset, count);
+        bool slotOccupied = false;
+        uint64_t target = 0;
+        std::array<double, 6> viewport {};
+        {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            const auto &entry = Renderer().handles.at(self);
+            snapshot = entry.snapshotPipeline;
+            target = entry.snapshotTarget;
+            slotOccupied = entry.slot31Bound;
+            viewport = entry.originalViewport;
         }
-        if (viewport[2] > 0 && viewport[3] > 0 &&
-            hm_metal_objc_encoder_set_viewport(encoder, viewport[0], viewport[1],
-                viewport[2], viewport[3], viewport[4], viewport[5]) != 0) {
-            t_facadeError = "CA snapshot candidate could not restore the target viewport";
-            Log("ERROR", t_facadeError);
-            return;
+        if (snapshot) {
+            if (!target || slotOccupied || primitive != 3 || count > 4096 || indexType != 0 ||
+                hm_metal_objc_probe_bind_target_copy(encoder, target) != 0) {
+                t_facadeError = "CA snapshot candidate rejected indexed draw";
+                Log("ERROR", t_facadeError);
+                return;
+            }
+            if (viewport[2] > 0 && viewport[3] > 0 &&
+                hm_metal_objc_encoder_set_viewport(encoder, viewport[0], viewport[1],
+                    viewport[2], viewport[3], viewport[4], viewport[5]) != 0) {
+                t_facadeError = "CA snapshot candidate could not restore the target viewport";
+                Log("ERROR", t_facadeError);
+                return;
+            }
         }
     }
 #endif
     const int result = [&] {
         BridgePhaseTimer backendTimer(0);
         return hm_metal_objc_encoder_draw_indexed(encoder, primitive, count, indexType,
-            Handle(indexBuffer), indexOffset, 1, 0, 0);
+            ibHandle, indexOffset, 1, 0, 0);
     }();
     if (result != 0) {
         t_facadeError = BridgeError();
@@ -4882,8 +4944,9 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
         }
     }
     const int result = pipeKind != FacadeKind::Pipeline ? 1 : [&] {
+        gMetalPerf.pipelines.fetch_add(1, std::memory_order_relaxed);
         BridgePhaseTimer backendTimer(2);
-        return hm_metal_objc_encoder_set_pipeline(Handle(self), pipeHandle);
+        return hm_metal_objc_encoder_set_pipeline(FastEncoderHandle(self), pipeHandle);
     }();
     if (FacadeVerbose()) Log("INFO", "encoder setRenderPipelineState returned " + std::to_string(result));
     if (result != 0) {
@@ -4901,7 +4964,7 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
             }
         }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-        {
+        if (gAnySnapshotOrAuditPipeline.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(Renderer().handleMutex);
             Renderer().handles.at(self).snapshotPipeline = Renderer().handles.at(pipeline).snapshotPipeline;
             Renderer().handles.at(self).auditPositions = Renderer().handles.at(pipeline).auditPositions;
@@ -4913,6 +4976,7 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
 
 void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index, bool fragment)
 {
+    gMetalPerf.buffers.fetch_add(1, std::memory_order_relaxed);
     FacadeSlotTimer profileTimer(1);
     if (FacadeVerbose()) {
         std::ostringstream debug;
@@ -4920,15 +4984,19 @@ void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index,
               << " index=" << index << " offset=" << offset;
         Log("INFO", debug.str());
     }
-    if (buffer && Kind(buffer) != FacadeKind::Buffer) {
-        t_facadeError = "render encoder received a non-buffer binding";
-        Log("ERROR", t_facadeError);
-        return;
+    uint64_t bufHandle = 0;
+    if (buffer) {
+        FacadeKind bufKind = FacadeKind::Count;
+        LookupHandleFast(buffer, bufHandle, bufKind);
+        if (bufKind != FacadeKind::Buffer) {
+            t_facadeError = "render encoder received a non-buffer binding";
+            Log("ERROR", t_facadeError);
+            return;
+        }
     }
-    const uint64_t bufHandle = Handle(buffer);
     if ([&] {
         BridgePhaseTimer backendTimer(1);
-        return hm_metal_objc_encoder_set_buffer(Handle(self), bufHandle, offset, index,
+        return hm_metal_objc_encoder_set_buffer(FastEncoderHandle(self), bufHandle, offset, index,
             fragment ? 1 : 0);
     }() != 0) {
         t_facadeError = BridgeError();
@@ -4945,7 +5013,7 @@ void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index,
             }
         }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-        if (!fragment && index >= 1 && index <= 3) {
+        if (!fragment && index >= 1 && index <= 3 && gAnySnapshotOrAuditPipeline.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(Renderer().handleMutex);
             auto &entry = Renderer().handles.at(self);
             entry.auditVertexBuffers[index - 1] = buffer;
@@ -4993,8 +5061,9 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
             texGlassId = found->second.glassId;
     }
     if ([&] {
+        gMetalPerf.textures.fetch_add(1, std::memory_order_relaxed);
         BridgePhaseTimer backendTimer(3);
-        return hm_metal_objc_encoder_set_fragment_texture(Handle(self), textureHandle, index);
+        return hm_metal_objc_encoder_set_fragment_texture(FastEncoderHandle(self), textureHandle, index);
     }() != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setFragmentTexture: " + t_facadeError);
@@ -5032,7 +5101,7 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
         }
     }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    {
+    if (gAnySnapshotOrAuditPipeline.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto &entry = Renderer().handles.at(self);
         if (index == 31) entry.slot31Bound = texture != nullptr;
@@ -5076,8 +5145,9 @@ void EncoderSetFragmentSampler(void *self, void *, void *sampler, uint64_t index
 void EncoderDrawCall(void *self, uint64_t primitive, uint64_t start, uint64_t count,
     uint64_t instances, uint64_t baseInstance)
 {
-    if (TryRunInlineGlassDraw(self)) return;
-    if (hm_metal_objc_encoder_draw(Handle(self), primitive, start, count, instances, baseInstance) != 0) {
+    gMetalPerf.draws.fetch_add(1, std::memory_order_relaxed);
+    if (gGlassAnyRegistered.load(std::memory_order_relaxed) && TryRunInlineGlassDraw(self)) return;
+    if (hm_metal_objc_encoder_draw(FastEncoderHandle(self), primitive, start, count, instances, baseInstance) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "drawPrimitives: " + t_facadeError);
         return;
@@ -5112,6 +5182,13 @@ void EncoderDrawBaseInstance(void *self, void *, uint64_t primitive, uint64_t st
 
 void EncoderEnd(void *self, void *)
 {
+    if (t_activeEnc.obj == self) {
+        const uint64_t endNs = MonotonicNsFast();
+        if (t_activeEnc.openNs && endNs > t_activeEnc.openNs) {
+            gMetalPerf.encodeNs.fetch_add(endNs - t_activeEnc.openNs, std::memory_order_relaxed);
+        }
+        t_activeEnc = {};
+    }
     {
         FastSpinGuard guard;
         if (g_encCache.encoder == self) g_encCache.reset();
@@ -5246,10 +5323,14 @@ void EncoderSetBlendColor(void *self, void *, float r, float g, float b, float a
 void EncoderDrawIndexedInstances(void *self, void *, uint64_t primitive, uint64_t count,
     uint64_t indexType, void *indexBuffer, uint64_t indexOffset, uint64_t instanceCount)
 {
-    if (TryRunInlineGlassDraw(self)) return;
-    if (Kind(indexBuffer) != FacadeKind::Buffer) return;
-    if (hm_metal_objc_encoder_draw_indexed(Handle(self), primitive, count, indexType,
-            Handle(indexBuffer), indexOffset, instanceCount, 0, 0) != 0) {
+    gMetalPerf.draws.fetch_add(1, std::memory_order_relaxed);
+    if (gGlassAnyRegistered.load(std::memory_order_relaxed) && TryRunInlineGlassDraw(self)) return;
+    uint64_t ibHandle = 0;
+    FacadeKind ibKind = FacadeKind::Count;
+    LookupHandleFast(indexBuffer, ibHandle, ibKind);
+    if (ibKind != FacadeKind::Buffer) return;
+    if (hm_metal_objc_encoder_draw_indexed(FastEncoderHandle(self), primitive, count, indexType,
+            ibHandle, indexOffset, instanceCount, 0, 0) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "drawIndexedPrimitives(instanced): " + t_facadeError);
     }
@@ -5259,10 +5340,14 @@ void EncoderDrawIndexedBaseVertex(void *self, void *, uint64_t primitive, uint64
     uint64_t indexType, void *indexBuffer, uint64_t indexOffset, uint64_t instanceCount,
     int64_t baseVertex, uint64_t baseInstance)
 {
-    if (TryRunInlineGlassDraw(self)) return;
-    if (Kind(indexBuffer) != FacadeKind::Buffer) return;
-    if (hm_metal_objc_encoder_draw_indexed(Handle(self), primitive, count, indexType,
-            Handle(indexBuffer), indexOffset, instanceCount, baseVertex, baseInstance) != 0) {
+    gMetalPerf.draws.fetch_add(1, std::memory_order_relaxed);
+    if (gGlassAnyRegistered.load(std::memory_order_relaxed) && TryRunInlineGlassDraw(self)) return;
+    uint64_t ibHandle = 0;
+    FacadeKind ibKind = FacadeKind::Count;
+    LookupHandleFast(indexBuffer, ibHandle, ibKind);
+    if (ibKind != FacadeKind::Buffer) return;
+    if (hm_metal_objc_encoder_draw_indexed(FastEncoderHandle(self), primitive, count, indexType,
+            ibHandle, indexOffset, instanceCount, baseVertex, baseInstance) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "drawIndexedPrimitives(baseVertex): " + t_facadeError);
     }
@@ -5342,6 +5427,7 @@ static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder)
         if (auto ef = Renderer().handles.find(encoderFacade); ef != Renderer().handles.end())
             ef->second.handle = 0;
         g_handleCacheGen.fetch_add(1, std::memory_order_relaxed);
+        if (t_activeEnc.obj == encoderFacade) t_activeEnc.handle = 0;
         { FastSpinGuard guard; g_encCache.reset(); }
         return true;
     }
@@ -5357,6 +5443,7 @@ static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder)
             ef->second.handle = newEncHandle;
         g_handleCacheGen.fetch_add(1, std::memory_order_relaxed);
     }
+    if (t_activeEnc.obj == encoderFacade) t_activeEnc.handle = newEncHandle;
     { FastSpinGuard guard; g_encCache.reset(encoderFacade); }
     if (!newEncHandle) return true;
 
@@ -5659,9 +5746,20 @@ void PresentMetalDrawable(void *drawable)
                     const double dt = (t1Ns > sFpsWinStartNs) ? double(t1Ns - sFpsWinStartNs) : 1e9;
                     const double fps = double(sFpsWinFrames) * 1e9 / dt;
                     const double avgMs = double(sPresentNsAcc) / (1e6 * double(sFpsWinFrames));
+                    const uint64_t dCnt = gMetalPerf.draws.exchange(0, std::memory_order_relaxed);
+                    const uint64_t pCnt = gMetalPerf.pipelines.exchange(0, std::memory_order_relaxed);
+                    const uint64_t bCnt = gMetalPerf.buffers.exchange(0, std::memory_order_relaxed);
+                    const uint64_t tCnt = gMetalPerf.textures.exchange(0, std::memory_order_relaxed);
+                    const uint64_t eCnt = gMetalPerf.encoders.exchange(0, std::memory_order_relaxed);
+                    const double encMs = double(gMetalPerf.encodeNs.exchange(0, std::memory_order_relaxed)) / (1e6 * double(sFpsWinFrames));
+                    const double cmtMs = double(gMetalPerf.commitNs.exchange(0, std::memory_order_relaxed)) / (1e6 * double(sFpsWinFrames));
+                    const double waitMs = double(gMetalPerf.gpuWaitNs.exchange(0, std::memory_order_relaxed)) / (1e6 * double(sFpsWinFrames));
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
-                        "CAMetalDrawable direct-VkSwapchain count=%{public}llu size=%{public}ux%{public}u fps=%{public}.1f present=%{public}.2fms",
-                        (unsigned long long)count, w, h, fps, avgMs);
+                        "CAMetalDrawable direct-VkSwapchain count=%{public}llu size=%{public}ux%{public}u fps=%{public}.1f present=%{public}.2fms enc=%{public}.2fms cmt=%{public}.2fms wait=%{public}.2fms perFrame[draws=%{public}.0f encs=%{public}.1f pipes=%{public}.0f bufs=%{public}.0f texs=%{public}.0f]",
+                        (unsigned long long)count, w, h, fps, avgMs, encMs, cmtMs, waitMs,
+                        double(dCnt) / double(sFpsWinFrames), double(eCnt) / double(sFpsWinFrames),
+                        double(pCnt) / double(sFpsWinFrames), double(bCnt) / double(sFpsWinFrames),
+                        double(tCnt) / double(sFpsWinFrames));
                     sFpsWinStartNs = t1Ns;
                     sFpsWinFrames = 0;
                     sPresentNsAcc = 0;
@@ -5921,12 +6019,16 @@ void *HookMetalLayerNextDrawable(void *self, void *)
         }
         if (desc) {
             SetUint(desc, "setUsage:", kTextureUsageRenderTarget | kTextureUsageShaderRead);
+            // CAMetalLayer drawables present via GPU-to-GPU direct-VkSwapchain;
+            // StorageMode::Private (2) enables DEVICE_LOCAL + AFBC tile compression.
+            // Rare UIKit overlay readbacks fall back to a staging blit inside get_bytes.
+            SetUint(desc, "setStorageMode:", 2);
         }
         texture = desc ? DeviceNewTexture(device, nullptr, desc) : nullptr;
         if (!texture) {
             uint64_t texHandle = hm_metal_objc_device_new_texture_ex(Handle(device), w, h, 1, 1, 1, 1,
                 kTextureType2D, static_cast<uint32_t>(kTextureUsageRenderTarget | kTextureUsageShaderRead),
-                pixelFormat, 0);
+                pixelFormat, 2);
             if (!texHandle) return nullptr;
             texture = MakeFacade(FacadeKind::Texture, texHandle);
         }

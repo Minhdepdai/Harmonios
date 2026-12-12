@@ -185,21 +185,25 @@ constexpr char cachePath[] = "/System/Cryptexes/OS/System/Library/Caches/com.app
 struct Anonymous {
     // PURGABLE allocations start nonvolatile; no pages may be discarded until
     // a supported state transition explicitly permits it.
-    bool purgeable = false;
-    uint8_t *base = nullptr;
+    std::atomic<uint8_t *> base {nullptr};
     uint64_t size = 0;
-    // One GiB per region with a Darwin 16 KiB granule. Metadata is fixed
-    // storage so the synchronous trap path never calls the host allocator.
-    std::array<uint8_t, 65536> permissions {};
+    bool purgeable = false;
 };
 } // namespace
 struct HmCacheMemory {
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
     HmDataPager dataPager;
+    // Compact hot metadata (24 B * 2048 = 48 KiB) kept separate from the
+    // 134 MiB page-permission table so FindMapping / mmap / munmap scans stay
+    // in L1/L2 instead of striding 64 KiB per slot across L3.
     std::array<Anonymous, 2048> anonymousRegions;
+    std::atomic<size_t> anonymousHighWater {0};
+    std::array<std::array<uint8_t, 65536>, 2048> anonymousPermissions {};
     std::shared_ptr<HmObjcAotState> objc;
     ~HmCacheMemory() {
-        for (auto &region : anonymousRegions) if (region.base) munmap(region.base, region.size);
+        for (auto &region : anonymousRegions) {
+            if (auto *p = region.base.load(std::memory_order_relaxed)) munmap(p, region.size);
+        }
     }
 };
 namespace {
@@ -228,11 +232,41 @@ MappingView FindMapping(const HmCacheImage *cache, uint64_t address, uint64_t si
                 return {r.pageProtection.data(), r.protection, offset - r.start};
         }
     }
-    for (auto &r : anonymousRegions) {
-        if (!r.base) continue;
-        const auto base = reinterpret_cast<uintptr_t>(r.base);
-        if (address >= base && size <= r.size && address - base <= r.size - size)
-            return {r.permissions.data(), 3, address - base};
+    // Fast thread-local 4-entry MRU cache for hot anonymous heap/stack regions
+    // (validated against the slot's atomic base/size on every hit).
+    struct AnonMruEntry {
+        const HmCacheMemory *mem = nullptr;
+        size_t slot = 0;
+        uintptr_t base = 0;
+        uint64_t size = 0;
+    };
+    static thread_local AnonMruEntry tMru[4] {};
+    static thread_local unsigned tMruCursor = 0;
+    const auto *memPtr = cache->memory.get();
+    for (unsigned k = 0; k < 4; ++k) {
+        const auto &m = tMru[k];
+        if (m.mem == memPtr && address >= m.base && size <= m.size && address - m.base <= m.size - size) {
+            auto &r = anonymousRegions[m.slot];
+            auto *curBase = r.base.load(std::memory_order_acquire);
+            if (reinterpret_cast<uintptr_t>(curBase) == m.base && r.size == m.size) {
+                return {cache->memory->anonymousPermissions[m.slot].data(), 3, address - m.base};
+            }
+        }
+    }
+    const size_t hi = std::min<size_t>(
+        cache->memory->anonymousHighWater.load(std::memory_order_acquire),
+        anonymousRegions.size());
+    for (size_t i = 0; i < hi; ++i) {
+        auto &r = anonymousRegions[i];
+        auto *ptr = r.base.load(std::memory_order_acquire);
+        if (!ptr) continue;
+        const auto base = reinterpret_cast<uintptr_t>(ptr);
+        const auto rSize = r.size;
+        if (address >= base && size <= rSize && address - base <= rSize - size) {
+            tMru[tMruCursor & 3] = {memPtr, i, base, rSize};
+            ++tMruCursor;
+            return {cache->memory->anonymousPermissions[i].data(), 3, address - base};
+        }
     }
     return {};
 }
@@ -723,13 +757,19 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
         const uint32_t targetProt = protection & 7;
         if (!setMaximum && (targetProt & 4) == 0 && address <= UINT64_MAX - size) {
             auto &anonymousRegions = cache->memory->anonymousRegions;
+            auto &anonymousPerms = cache->memory->anonymousPermissions;
+            const size_t hi = std::min<size_t>(
+                cache->memory->anonymousHighWater.load(std::memory_order_acquire),
+                anonymousRegions.size());
             const uint64_t end = address + size;
             uint64_t cursor = address;
             while (cursor < end) {
                 bool advanced = false;
-                for (const auto &r : anonymousRegions) {
-                    if (!r.base) continue;
-                    const auto base = reinterpret_cast<uintptr_t>(r.base);
+                for (size_t idx = 0; idx < hi; ++idx) {
+                    const auto &r = anonymousRegions[idx];
+                    auto *ptr = r.base.load(std::memory_order_acquire);
+                    if (!ptr) continue;
+                    const auto base = reinterpret_cast<uintptr_t>(ptr);
                     if (cursor >= base && cursor < base + r.size) {
                         cursor = std::min<uint64_t>(end, base + r.size);
                         advanced = true;
@@ -740,17 +780,20 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
             }
             if (cursor == end) {
                 if (mprotect(reinterpret_cast<void *>(address), size, targetProt)) return 2;
-                for (auto &r : anonymousRegions) {
-                    if (!r.base) continue;
-                    const auto base = reinterpret_cast<uintptr_t>(r.base);
+                for (size_t idx = 0; idx < hi; ++idx) {
+                    auto &r = anonymousRegions[idx];
+                    auto *ptr = r.base.load(std::memory_order_acquire);
+                    if (!ptr) continue;
+                    const auto base = reinterpret_cast<uintptr_t>(ptr);
                     const uint64_t rEnd = base + r.size;
                     const uint64_t ovStart = std::max<uint64_t>(address, base);
                     const uint64_t ovEnd = std::min<uint64_t>(end, rEnd);
                     if (ovStart < ovEnd) {
                         const size_t first = (ovStart - base) / 0x4000;
                         const size_t count = (ovEnd - ovStart) / 0x4000;
-                        if (first + count <= r.permissions.size()) {
-                            std::fill_n(r.permissions.begin() + first, count, targetProt);
+                        auto &perms = anonymousPerms[idx];
+                        if (first + count <= perms.size()) {
+                            std::fill_n(perms.begin() + first, count, targetProt);
                         }
                     }
                 }
@@ -915,6 +958,13 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     const auto *cache = static_cast<const HmCacheImage *>(context);
     if (!cache || !cache->memory || !addressPointer) return 4;
     auto &anonymousRegions = cache->memory->anonymousRegions;
+    auto &anonymousPerms = cache->memory->anonymousPermissions;
+    auto bumpHighWater = [&](size_t slotIdx) {
+        size_t cur = cache->memory->anonymousHighWater.load(std::memory_order_relaxed);
+        while (slotIdx + 1 > cur &&
+               !cache->memory->anonymousHighWater.compare_exchange_weak(
+                   cur, slotIdx + 1, std::memory_order_release, std::memory_order_relaxed)) {}
+    };
     if (protection & ~3U) return 2; // Executable pages must come from signed AOT mappings.
     if (!size || size > (1ULL << 30) || mask > (1ULL << 30) - 1 || (mask & (mask + 1))) return 4;
     const uint64_t rounded = (size + 0x3fff) & ~0x3fffULL;
@@ -925,15 +975,20 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
         const uint64_t address = *addressPointer;
         if (!address || address % 0x4000 || address > UINT64_MAX - rounded) return 4;
         const uint64_t end = address + rounded;
+        const size_t hi = std::min<size_t>(
+            cache->memory->anonymousHighWater.load(std::memory_order_acquire),
+            anonymousRegions.size());
         // Check if [address, end) is covered by one or more contiguous
         // anonymousRegions (Boehm GC coalesces adjacent heap allocations and
         // unmaps/remaps across region boundaries via mmap(MAP_FIXED|MAP_ANON)).
         uint64_t cursor = address;
         while (cursor < end) {
             bool advanced = false;
-            for (const auto &r : anonymousRegions) {
-                if (!r.base) continue;
-                const auto base = reinterpret_cast<uintptr_t>(r.base);
+            for (size_t idx = 0; idx < hi; ++idx) {
+                const auto &r = anonymousRegions[idx];
+                auto *ptr = r.base.load(std::memory_order_acquire);
+                if (!ptr) continue;
+                const auto base = reinterpret_cast<uintptr_t>(ptr);
                 if (cursor >= base && cursor < base + r.size) {
                     cursor = std::min<uint64_t>(end, base + r.size);
                     advanced = true;
@@ -959,17 +1014,20 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
         auto *mapped = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(address), rounded,
             protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
         if (mapped == MAP_FAILED || reinterpret_cast<uintptr_t>(mapped) != address) return 3;
-        for (auto &r : anonymousRegions) {
-            if (!r.base) continue;
-            const auto base = reinterpret_cast<uintptr_t>(r.base);
+        for (size_t idx = 0; idx < hi; ++idx) {
+            auto &r = anonymousRegions[idx];
+            auto *ptr = r.base.load(std::memory_order_acquire);
+            if (!ptr) continue;
+            const auto base = reinterpret_cast<uintptr_t>(ptr);
             const uint64_t rEnd = base + r.size;
             const uint64_t ovStart = std::max<uint64_t>(address, base);
             const uint64_t ovEnd = std::min<uint64_t>(end, rEnd);
             if (ovStart < ovEnd) {
                 const auto startPage = (ovStart - base) / 0x4000;
                 const auto pageCount = (ovEnd - ovStart) / 0x4000;
-                if (startPage + pageCount <= r.permissions.size()) {
-                    std::fill_n(r.permissions.begin() + startPage, pageCount, protection);
+                auto &perms = anonymousPerms[idx];
+                if (startPage + pageCount <= perms.size()) {
+                    std::fill_n(perms.begin() + startPage, pageCount, protection);
                 }
                 if (ovStart == base && ovEnd == rEnd) {
                     r.purgeable = false;
@@ -980,9 +1038,11 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     }
     const auto allocFlags = userFlags & ~0x88U; // Allow optional RANDOM_ADDR (0x08) / PERMANENT (0x80).
     if (allocFlags != 1 && allocFlags != 3) return 46; // ANYWHERE [| PURGABLE], plus alias tag.
-    Anonymous *slot = nullptr;
-    for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
-    if (!slot) return 3;
+    size_t slotIndex = anonymousRegions.size();
+    for (size_t i = 0; i < anonymousRegions.size(); ++i) {
+        if (!anonymousRegions[i].base.load(std::memory_order_relaxed)) { slotIndex = i; break; }
+    }
+    if (slotIndex == anonymousRegions.size()) return 3;
     const uint64_t alignment = std::max<uint64_t>(0x4000, mask + 1);
     uint64_t hint = 0;
     hint = *addressPointer;
@@ -996,10 +1056,12 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     const uint64_t suffix = allocationSize - prefix - rounded;
     if (prefix) munmap(raw, prefix);
     if (suffix) munmap(reinterpret_cast<void *>(aligned + rounded), suffix);
-    slot->size = rounded;
-    std::fill_n(slot->permissions.begin(), rounded / 0x4000, protection);
-    slot->purgeable = (userFlags & 2) != 0;
-    slot->base = reinterpret_cast<uint8_t *>(aligned);
+    auto &slot = anonymousRegions[slotIndex];
+    slot.size = rounded;
+    std::fill_n(anonymousPerms[slotIndex].begin(), rounded / 0x4000, protection);
+    slot.purgeable = (userFlags & 2) != 0;
+    slot.base.store(reinterpret_cast<uint8_t *>(aligned), std::memory_order_release);
+    bumpHighWater(slotIndex);
     *addressPointer = aligned;
     return 0;
 #else
@@ -1014,13 +1076,16 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     const auto *cache = static_cast<const HmCacheImage *>(context);
     if (!cache || !cache->memory || !address || descriptor < 0) return 22;
     auto &anonymousRegions = cache->memory->anonymousRegions;
+    auto &anonymousPerms = cache->memory->anonymousPermissions;
     if (!size || size > (1ULL << 30) || offset > UINT64_MAX - size || offset % 0x4000) return 22;
     if (protection & ~3U) return 45; // Signed AOT images own executable mappings.
     if (flags != 1 && flags != 2) return 22;
     const uint64_t rounded = (size + 0x3fff) & ~0x3fffULL;
-    Anonymous *slot = nullptr;
-    for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
-    if (!slot) return 12;
+    size_t slotIndex = anonymousRegions.size();
+    for (size_t i = 0; i < anonymousRegions.size(); ++i) {
+        if (!anonymousRegions[i].base.load(std::memory_order_relaxed)) { slotIndex = i; break; }
+    }
+    if (slotIndex == anonymousRegions.size()) return 12;
     const uint64_t hint = *address & ~0x3fffULL;
     constexpr uint64_t alignment = 0x4000;
     const uint64_t reservation = rounded + alignment;
@@ -1048,9 +1113,14 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
             default: return 5;
         }
     }
-    slot->base = static_cast<uint8_t *>(mapped);
-    slot->size = rounded;
-    std::fill_n(slot->permissions.begin(), rounded / 0x4000, protection);
+    auto &slot = anonymousRegions[slotIndex];
+    slot.size = rounded;
+    std::fill_n(anonymousPerms[slotIndex].begin(), rounded / 0x4000, protection);
+    slot.base.store(static_cast<uint8_t *>(mapped), std::memory_order_release);
+    size_t curHi = cache->memory->anonymousHighWater.load(std::memory_order_relaxed);
+    while (slotIndex + 1 > curHi &&
+           !cache->memory->anonymousHighWater.compare_exchange_weak(
+               curHi, slotIndex + 1, std::memory_order_release, std::memory_order_relaxed)) {}
     *address = reinterpret_cast<uintptr_t>(mapped);
     if (offset == 0 && protection == 1) {
         hm_objc_aot_note_mapped_fd(context, descriptor);
@@ -1066,6 +1136,7 @@ extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address
     const auto *cache = static_cast<const HmCacheImage *>(context);
     if (!cache || !cache->memory) return 4;
     auto &anonymousRegions = cache->memory->anonymousRegions;
+    auto &anonymousPerms = cache->memory->anonymousPermissions;
     if (!size) return 0;
     if (address % 0x4000 || size > UINT64_MAX - 0x3fff) return 4;
     const auto rounded = (size + 0x3fff) & ~0x3fffULL;
@@ -1073,56 +1144,65 @@ extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address
     const auto end = address + rounded;
     const auto aot = hm_objc_aot_deallocate(cache,address, rounded);
     if (aot >= 0) return static_cast<uint32_t>(aot);
-    for (size_t index = 0; index < anonymousRegions.size(); ++index) {
+    const size_t hi = std::min<size_t>(
+        cache->memory->anonymousHighWater.load(std::memory_order_acquire),
+        anonymousRegions.size());
+    for (size_t index = 0; index < hi; ++index) {
         auto &region = anonymousRegions[index];
-        if (!region.base) continue;
-        const auto regionStart = reinterpret_cast<uintptr_t>(region.base);
-        if (address < regionStart || end > regionStart + region.size) continue;
+        auto *ptr = region.base.load(std::memory_order_acquire);
+        if (!ptr) continue;
+        const auto regionStart = reinterpret_cast<uintptr_t>(ptr);
+        const auto regionSize = region.size;
+        if (address < regionStart || end > regionStart + regionSize) continue;
         const auto prefix = address - regionStart;
-        const auto suffix = regionStart + region.size - end;
+        const auto suffix = regionStart + regionSize - end;
         const auto startPage = prefix / 0x4000;
         const auto pageCount = rounded / 0x4000;
-        Anonymous *suffixRegion = nullptr;
+        const auto totalPages = regionSize / 0x4000;
         size_t suffixIndex = anonymousRegions.size();
         if (prefix && suffix) {
             for (size_t candidate = 0; candidate < anonymousRegions.size(); ++candidate) {
-                if (!anonymousRegions[candidate].base) {
-                    suffixRegion = &anonymousRegions[candidate];
+                if (!anonymousRegions[candidate].base.load(std::memory_order_relaxed)) {
                     suffixIndex = candidate;
                     break;
                 }
             }
-            if (!suffixRegion) return 3;
+            if (suffixIndex == anonymousRegions.size()) return 3;
         }
         if (munmap(reinterpret_cast<void *>(address), rounded)) return 1;
+        auto &perms = anonymousPerms[index];
         if (!prefix && !suffix) {
-            region.base = nullptr;
+            region.base.store(nullptr, std::memory_order_release);
             region.purgeable = false;
             region.size = 0;
-            region.permissions.fill(0);
+            std::fill_n(perms.begin(), totalPages, 0);
         } else if (!prefix) {
-            std::move(region.permissions.begin() + pageCount,
-                region.permissions.begin() + pageCount + suffix / 0x4000,
-                region.permissions.begin());
-            std::fill(region.permissions.begin() + suffix / 0x4000, region.permissions.end(), 0);
-            region.base = reinterpret_cast<uint8_t *>(end);
+            const auto suffixPages = suffix / 0x4000;
+            std::move(perms.begin() + pageCount, perms.begin() + pageCount + suffixPages, perms.begin());
+            std::fill_n(perms.begin() + suffixPages, totalPages - suffixPages, 0);
             region.size = suffix;
+            region.base.store(reinterpret_cast<uint8_t *>(end), std::memory_order_release);
         } else if (!suffix) {
+            const auto prefixPages = prefix / 0x4000;
             region.size = prefix;
-            std::fill(region.permissions.begin() + prefix / 0x4000, region.permissions.end(), 0);
+            std::fill_n(perms.begin() + prefixPages, totalPages - prefixPages, 0);
         } else {
             const auto suffixPages = suffix / 0x4000;
-            std::copy(region.permissions.begin() + startPage + pageCount,
-                region.permissions.begin() + startPage + pageCount + suffixPages,
-                suffixRegion->permissions.begin());
-            std::fill(suffixRegion->permissions.begin() + suffixPages,
-                suffixRegion->permissions.end(), 0);
-            suffixRegion->purgeable = region.purgeable;
-            suffixRegion->base = reinterpret_cast<uint8_t *>(end);
-            suffixRegion->size = suffix;
+            const auto prefixPages = prefix / 0x4000;
+            auto &suffixPerms = anonymousPerms[suffixIndex];
+            auto &suffixRegion = anonymousRegions[suffixIndex];
+            std::copy(perms.begin() + startPage + pageCount,
+                perms.begin() + startPage + pageCount + suffixPages,
+                suffixPerms.begin());
+            suffixRegion.purgeable = region.purgeable;
+            suffixRegion.size = suffix;
+            suffixRegion.base.store(reinterpret_cast<uint8_t *>(end), std::memory_order_release);
+            size_t curHi = cache->memory->anonymousHighWater.load(std::memory_order_relaxed);
+            while (suffixIndex + 1 > curHi &&
+                   !cache->memory->anonymousHighWater.compare_exchange_weak(
+                       curHi, suffixIndex + 1, std::memory_order_release, std::memory_order_relaxed)) {}
             region.size = prefix;
-            std::fill(region.permissions.begin() + prefix / 0x4000,
-                region.permissions.end(), 0);
+            std::fill_n(perms.begin() + prefixPages, totalPages - prefixPages, 0);
         }
         return 0;
     }

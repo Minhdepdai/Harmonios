@@ -2130,6 +2130,7 @@ impl Process {
                 Some(error) => self.complete_bsd_err(frame, error),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
+            Syscall::PthreadCanceled => self.complete_bsd_ok(frame, 0),
             Syscall::SemwaitSignal | Syscall::SemwaitSignalNocancel => {
                 match semwait::semwait(self, frame) {
                     Some(error) => self.complete_bsd_status(frame, error),
@@ -2254,14 +2255,14 @@ impl Process {
             | Syscall::PsynchCvbroad
             | Syscall::PsynchCvsignal
             | Syscall::PsynchCvwait
-            | Syscall::PsynchCvclrprepost => {
+            | Syscall::PsynchCvclrprepost
+            | Syscall::PsynchRwRdlock
+            | Syscall::PsynchRwWrlock
+            | Syscall::PsynchRwUnlock => {
                 psynch::dispatch(self, frame);
                 self.handled.fetch_add(1, Ordering::Relaxed);
                 true
             }
-            Syscall::PsynchRwRdlock
-            | Syscall::PsynchRwWrlock
-            | Syscall::PsynchRwUnlock => self.complete_unsupported(frame, syscall.raw()),
             Syscall::UlockWait | Syscall::UlockWake | Syscall::UlockWait2 => {
                 let owner = self as *const Self as usize;
                 let result = if syscall != Syscall::UlockWake {
