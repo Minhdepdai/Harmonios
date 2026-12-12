@@ -11,6 +11,7 @@ export interface InstalledGuestItem {
   moduleName: string;
   abilityName: string;
   version: string;
+  iconPath?: string;
 }
 
 export interface DeviceStatus {

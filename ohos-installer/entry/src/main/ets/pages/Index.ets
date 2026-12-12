@@ -1283,7 +1283,17 @@ struct Index {
             this.hdcAddrInput = val;
           })
 
-        Button(this.connecting ? '正在连接...' : (this.snapshot?.device.connected ? '重新连接' : '连接无线调试'))
+        Button() {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.wifi'))
+              .fontSize(16)
+              .fontColor(['#FFFFFF'])
+            Text(this.connecting ? '正在连接...' : (this.snapshot?.device.connected ? '重新连接' : '连接无线调试'))
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+        }
           .width('100%')
           .height(44)
           .borderRadius(12)
@@ -1367,7 +1377,17 @@ struct Index {
               ok: true
             })
           }
-          Button(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.person'))
+                .fontSize(16)
+                .fontColor(['#FFFFFF'])
+              Text(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+            }
+          }
             .width('100%')
             .height(44)
             .borderRadius(12)
@@ -1417,24 +1437,50 @@ struct Index {
         .width('100%')
 
         Row({ space: 10 }) {
-          Button('下载固件')
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.arrow_down_circle'))
+                .fontSize(15)
+                .fontColor([$r('app.color.text_primary')])
+              Text('下载固件')
+                .fontSize(14)
+                .fontColor($r('app.color.text_primary'))
+            }
+          }
             .layoutWeight(1)
             .height(40)
             .borderRadius(12)
             .backgroundColor($r('app.color.inset_background'))
-            .fontColor($r('app.color.text_primary'))
             .onClick(() => this.onOpenIpswDownload())
-          Button('复制链接')
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.link'))
+                .fontSize(15)
+                .fontColor([$r('app.color.text_primary')])
+              Text('复制链接')
+                .fontSize(14)
+                .fontColor($r('app.color.text_primary'))
+            }
+          }
             .layoutWeight(1)
             .height(40)
             .borderRadius(12)
             .backgroundColor($r('app.color.inset_background'))
-            .fontColor($r('app.color.text_primary'))
             .onClick(() => this.onCopyIpswUrl())
         }
         .width('100%')
 
-        Button('选择 .ipsw 文件')
+        Button() {
+          Row({ space: 7 }) {
+            SymbolGlyph($r('sys.symbol.folder_fill'))
+              .fontSize(16)
+              .fontColor(['#FFFFFF'])
+            Text('选择 .ipsw 文件')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+        }
           .width('100%')
           .height(44)
           .borderRadius(12)
@@ -1530,9 +1576,36 @@ struct Index {
       .sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
   }
 
+  private appInitial(name: string): string {
+    const trimmed = (name || '').trim();
+    return trimmed.length > 0 ? trimmed.substring(0, 1).toUpperCase() : '?';
+  }
+
   @Builder
   private installedAppRow(app: InstalledGuestItem) {
-    Row({ space: 10 }) {
+    Row({ space: 12 }) {
+      if (app.iconPath && app.iconPath.length > 0) {
+        Image(`file://${app.iconPath}`)
+          .width(40)
+          .height(40)
+          .borderRadius(10)
+          .objectFit(ImageFit.Cover)
+          .backgroundColor($r('app.color.inset_background'))
+      } else {
+        Column() {
+          Text(this.appInitial(app.name))
+            .fontSize(17)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('sys.color.ohos_id_color_emphasize'))
+        }
+        .width(40)
+        .height(40)
+        .borderRadius(10)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor($r('app.color.inset_background'))
+      }
+
       Column({ space: 2 }) {
         Text(app.name)
           .fontSize(15)
@@ -1550,25 +1623,27 @@ struct Index {
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
 
-      Button('卸载')
-        .fontSize(12)
-        .height(28)
-        .padding({ left: 11, right: 11 })
-        .borderRadius(14)
+      Button() {
+        SymbolGlyph($r('sys.symbol.trash'))
+          .fontSize(14)
+          .fontColor([$r('app.color.status_danger')])
+      }
+        .width(30)
+        .height(30)
+        .borderRadius(15)
         .backgroundColor($r('app.color.danger_soft'))
-        .fontColor($r('app.color.status_danger'))
         .onClick(() => this.onConfirmUninstallGuest(app))
 
       Button('打开')
-        .fontSize(12)
-        .height(28)
-        .padding({ left: 11, right: 11 })
-        .borderRadius(14)
+        .fontSize(12.5)
+        .height(30)
+        .padding({ left: 13, right: 13 })
+        .borderRadius(15)
         .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
         .onClick(() => this.onLaunchGuest(app))
     }
     .width('100%')
-    .padding({ top: 11, bottom: 11 })
+    .padding({ top: 10, bottom: 10 })
   }
 
   @Builder
@@ -1616,11 +1691,19 @@ struct Index {
 
       // Primary action card: single prominent blue CTA + compact quick-launch row
       Column({ space: 10 }) {
-        Button(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
+        Button() {
+          Row({ space: 8 }) {
+            SymbolGlyph(this.hasActiveInstallQueue() ? $r('sys.symbol.plus') : $r('sys.symbol.folder_fill'))
+              .fontSize(17)
+              .fontColor(['#FFFFFF'])
+            Text(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
+              .fontSize(15.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+        }
           .width('100%')
-          .height(44)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
+          .height(46)
           .borderRadius(12)
           .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
           .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
@@ -1628,24 +1711,38 @@ struct Index {
 
         Row({ space: 10 }) {
           if (this.snapshot && this.snapshot.device.hasLauncher) {
-            Button('打开果易通')
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.play_circle'))
+                  .fontSize(15)
+                  .fontColor([$r('app.color.text_primary')])
+                Text('打开果易通')
+                  .fontSize(13.5)
+                  .fontColor($r('app.color.text_primary'))
+              }
+            }
               .layoutWeight(1)
               .height(38)
-              .fontSize(13.5)
               .borderRadius(10)
               .backgroundColor($r('app.color.inset_background'))
-              .fontColor($r('app.color.text_primary'))
               .onClick(() => this.onOpenHarmonios())
           }
 
           if (this.findInstalledHomeApp()) {
-            Button('打开 iOS Home')
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.house_fill'))
+                  .fontSize(15)
+                  .fontColor([$r('app.color.text_primary')])
+                Text('打开 iOS Home')
+                  .fontSize(13.5)
+                  .fontColor($r('app.color.text_primary'))
+              }
+            }
               .layoutWeight(1)
               .height(38)
-              .fontSize(13.5)
               .borderRadius(10)
               .backgroundColor($r('app.color.inset_background'))
-              .fontColor($r('app.color.text_primary'))
               .onClick(() => {
                 const home = this.findInstalledHomeApp();
                 if (home) {
@@ -1653,13 +1750,20 @@ struct Index {
                 }
               })
           } else {
-            Button('安装 iOS Home')
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.house_fill'))
+                  .fontSize(15)
+                  .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+                Text('安装 iOS Home')
+                  .fontSize(13.5)
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              }
+            }
               .layoutWeight(1)
               .height(38)
-              .fontSize(13.5)
               .borderRadius(10)
               .backgroundColor($r('app.color.inset_background'))
-              .fontColor($r('sys.color.ohos_id_color_emphasize'))
               .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
                 this.snapshot.signingReady && this.snapshot.ioscacheSoReady &&
                 this.snapshot.homeAppBundled && !this.snapshot.job.running)
@@ -1674,12 +1778,21 @@ struct Index {
       .borderRadius(16)
       .border({ width: 0.5, color: $r('app.color.border_subtle') })
 
-      // Compact Settings-style entries for iOS system apps & iOS Home maintenance
+      // Compact Settings-style entries with icon badges
       Column() {
-        Row({ space: 10 }) {
-          SymbolGlyph($r('sys.symbol.square_grid_2x2'))
-            .fontSize(18)
-            .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+        Row({ space: 12 }) {
+          Column() {
+            SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+              .fontSize(16)
+              .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+          }
+          .width(30)
+          .height(30)
+          .borderRadius(8)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .backgroundColor($r('app.color.inset_background'))
+
           Text('iOS 系统应用')
             .fontSize(14.5)
             .fontWeight(FontWeight.Medium)
@@ -1695,7 +1808,7 @@ struct Index {
             .fontColor([$r('app.color.text_secondary')])
         }
         .width('100%')
-        .padding({ top: 12, bottom: 12 })
+        .padding({ top: 11, bottom: 11 })
         .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
           this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running)
         .opacity(this.snapshot !== undefined && this.snapshot.device.connected &&
@@ -1704,10 +1817,19 @@ struct Index {
 
         if (this.findInstalledHomeApp()) {
           Divider().color($r('app.color.border_subtle'))
-          Row({ space: 10 }) {
-            SymbolGlyph($r('sys.symbol.house'))
-              .fontSize(18)
-              .fontColor([$r('app.color.status_success')])
+          Row({ space: 12 }) {
+            Column() {
+              SymbolGlyph($r('sys.symbol.house_fill'))
+                .fontSize(16)
+                .fontColor([$r('app.color.status_success')])
+            }
+            .width(30)
+            .height(30)
+            .borderRadius(8)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+            .backgroundColor($r('app.color.inset_background'))
+
             Column({ space: 1 }) {
               Text('iOS Home 桌面')
                 .fontSize(14.5)
@@ -1720,13 +1842,20 @@ struct Index {
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            Button('更新')
-              .fontSize(12)
+            Button() {
+              Row({ space: 4 }) {
+                SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
+                  .fontSize(13)
+                  .fontColor([$r('app.color.text_primary')])
+                Text('更新')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_primary'))
+              }
+            }
               .height(28)
-              .padding({ left: 12, right: 12 })
+              .padding({ left: 10, right: 11 })
               .borderRadius(14)
               .backgroundColor($r('app.color.inset_background'))
-              .fontColor($r('app.color.text_primary'))
               .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
                 this.snapshot.signingReady && this.snapshot.ioscacheSoReady &&
                 this.snapshot.homeAppBundled && !this.snapshot.job.running)
@@ -1819,7 +1948,7 @@ struct Index {
                       Divider().color($r('app.color.border_subtle'))
                     }
                     this.installedAppRow(app)
-                  }, (app: InstalledGuestItem) => app.moduleName)
+                  }, (app: InstalledGuestItem) => `${app.moduleName}_${app.iconPath ?? ''}`)
                 }
                 .width('100%')
                 .padding({ left: 14, right: 14 })
@@ -1857,7 +1986,7 @@ struct Index {
                         Divider().color($r('app.color.border_subtle'))
                       }
                       this.installedAppRow(app)
-                    }, (app: InstalledGuestItem) => app.moduleName)
+                    }, (app: InstalledGuestItem) => `${app.moduleName}_${app.iconPath ?? ''}`)
                   }
                   .width('100%')
                   .padding({ left: 14, right: 14 })

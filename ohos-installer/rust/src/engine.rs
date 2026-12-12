@@ -60,6 +60,8 @@ pub struct InstalledGuestItem {
     pub module_name: String,
     pub ability_name: String,
     pub version: String,
+    #[serde(default)]
+    pub icon_path: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -532,8 +534,9 @@ impl OhosInstallerEngine {
         let dump = self
             .run_hdc(Some(addr), &["shell", "bm", "dump", "-n", &bundle])
             .unwrap_or_default();
-        let (version_code, has_launcher, has_runtime, has_ioscache, installed_apps) =
+        let (version_code, has_launcher, has_runtime, has_ioscache, mut installed_apps) =
             parse_bm_dump(&dump);
+        self.sync_installed_app_icons(addr, &bundle, &mut installed_apps);
 
         let status = DeviceStatus {
             connected: true,
@@ -552,6 +555,63 @@ impl OhosInstallerEngine {
             *d = status.clone();
         }
         Ok(status)
+    }
+
+    fn sync_installed_app_icons(
+        &self,
+        addr: &str,
+        bundle: &str,
+        apps: &mut [InstalledGuestItem],
+    ) {
+        if apps.is_empty() {
+            return;
+        }
+        let icons_dir = self.files_dir.join("guest-icons");
+        let _ = fs::create_dir_all(&icons_dir);
+        let mut need_remote = false;
+        for app in apps.iter_mut() {
+            let local = icons_dir.join(format!("{}.png", app.module_name));
+            if fs::metadata(&local).map(|m| m.len() > 0).unwrap_or(false) {
+                app.icon_path = local.to_string_lossy().into_owned();
+            } else {
+                need_remote = true;
+            }
+        }
+        if !need_remote {
+            return;
+        }
+        let remote_dir = "data/storage/el2/base/haps/harmonios/files/guest-icons";
+        let listing = match self.run_hdc(Some(addr), &["shell", "-b", bundle, &format!("ls {remote_dir}")]) {
+            Ok(out) => out,
+            Err(_) => return,
+        };
+        let remote_files: Vec<&str> = listing
+            .split_whitespace()
+            .filter(|f| f.ends_with(".png"))
+            .collect();
+        if remote_files.is_empty() {
+            return;
+        }
+        for app in apps.iter_mut() {
+            if !app.icon_path.is_empty() {
+                continue;
+            }
+            let prefix = format!("{}_", app.module_name);
+            if let Some(fname) = remote_files.iter().find(|f| f.starts_with(&prefix)) {
+                let remote = format!("{remote_dir}/{fname}");
+                let local = icons_dir.join(format!("{}.png", app.module_name));
+                if let Ok(b64) = self.run_hdc(Some(addr), &["shell", "-b", bundle, &format!("base64 {remote}")]) {
+                    let bytes = decode_base64_loose(&b64);
+                    if bytes.len() > 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                        if fs::write(&local, &bytes).is_ok() {
+                            app.icon_path = local.to_string_lossy().into_owned();
+                        }
+                    } else {
+                        let _ = fs::remove_file(&local);
+                    }
+                }
+            }
+        }
     }
 
     fn bundled_version_code_from_disk(&self) -> u32 {
@@ -2028,6 +2088,30 @@ fn write_uncompressed_ustar(tar_path: &Path, files: &[(PathBuf, String)]) -> Res
     Ok(())
 }
 
+fn decode_base64_loose(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
 fn parse_df_k_avail(out: &str) -> Option<u64> {
     for line in out.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -2130,6 +2214,7 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>)
                                     module_name: g["moduleName"].as_str().unwrap_or(name).to_string(),
                                     ability_name: g["abilityName"].as_str().unwrap_or("").to_string(),
                                     version: g["version"].as_str().unwrap_or("1.0").to_string(),
+                                    icon_path: String::new(),
                                 });
                             }
                         }

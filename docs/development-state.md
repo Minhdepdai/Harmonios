@@ -140,6 +140,16 @@
 2. **验证状态**：
    - `./ohos-installer/scripts/package_installer.sh --sign && harmonios installer deploy --device 10.0.0.140:37269` 编译签名并部署至 MRT-AL10，启动 `InstallerAbility` 截图确认界面与文案渲染正常且零 ArkTS/JS 异常（注：队列实际多包连续安装需用户点选多文件在真机验证）。
 
+### 2026-12-13 `ohos-installer` 按钮/入口图标美化与已安装应用真实图标显示（MRT-AL10）
+
+1. **同步已安装 iOS 应用真实图标**（[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)）：
+   - 为 `InstalledGuestItem` 新增 `iconPath` 字段；在 `refresh_device_status` 中通过 `shell -b fun.oboard.harmonios` 枚举 `guest-icons/` 并按需 `base64` 拉取校验 PNG 头后缓存到安装器本地 `${files_dir}/guest-icons/<module>.png`（首次同步后零开销复用）。
+2. **全向导按钮与列表图标美化**（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）：
+   - 「选择安装包」与「选择 .ipsw 文件」加入文件夹图标，「打开果易通」「打开 / 安装 iOS Home」「下载固件」「复制链接」「连接无线调试」「登录华为账号」均配齐语义 `SymbolGlyph` 图标；「iOS 系统应用」与「iOS Home 桌面」改为 30×30 圆角底色图标徽章。
+   - 「已安装应用」每行左侧展示 40×40 圆角真实 iOS 应用图标（缺省时显示首字母圆角徽章），右侧将「卸载」精简为 30×30 红色圆角垃圾桶图标按钮 + 「打开」胶囊按钮。
+3. **真机验证（MRT-AL10，`10.0.0.140:37269`）**：
+   - `./ohos-installer/scripts/package_installer.sh --sign && harmonios installer deploy` 编译部署成功；验证安装器沙箱 `guest-icons/` 已落盘全部真实 PNG 图标（如 `guest_badpiggi_0d124868.png` 28,158B、`guest_candycru_c873d106.png` 54,344B、`guest_app_49_bc225298.png` 43,449B）。
+
 ### 2026-12-13 重整 `ohos-installer`「应用」页信息层级与紧凑分组布局（MRT-AL10）
 
 1. **重整 Step 4「应用」页面布局**（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）：
