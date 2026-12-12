@@ -794,7 +794,16 @@ impl MachHub {
                         });
                         offset += 16;
                     }
-                    _ => return Some(MACH_SEND_INVALID_DATA),
+                    _ => {
+                        crate::darwin::xpc::console_line(
+                            sender,
+                            format_args!(
+                                "VPM route unsupported desc: pid={} -> pid={} type={} off={} size={}",
+                                sender.pid, dest_pid, desc_type, offset, bytes.len()
+                            ),
+                        );
+                        return Some(MACH_SEND_INVALID_DATA);
+                    }
                 }
             }
         }

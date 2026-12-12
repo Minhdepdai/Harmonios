@@ -1119,13 +1119,28 @@ pub(super) fn local_message_waiting(process: &Process, port: u32) -> bool {
 
 /// Complete EVFILT_MACHPORT using the same local FIFO as mach_msg.
 /// XNU ipc_pset.c:filt_machportprocess returns a receive result in fflags,
-/// never the registration's MACH_RCV_* options. With no output area, a
-/// zero-sized buffer reports TOO_LARGE and leaves the message for userspace.
-pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -> bool {
+/// never the registration's MACH_RCV_* options. When the knote specifies no
+/// receive buffer (ext[0]==0 && ext[1]==0) and the workqueue supplies a stack
+/// data region (`data_bottom`, `data_size`), carve the message from the top of
+/// that region (XNU KEVENT_FLAG_STACK_DATA) and report its address in ext[0].
+pub(super) fn complete_machport_event_with_data(
+    process: &Process,
+    event: &mut [u8; 72],
+    data_bottom: u64,
+    data_size: u64,
+    mut data_left: Option<&mut u64>,
+) -> bool {
     let ident = u64::from_le_bytes(event[0..8].try_into().unwrap()) as u32;
     let options = u32::from_le_bytes(event[24..28].try_into().unwrap());
-    let address = u64::from_le_bytes(event[40..48].try_into().unwrap());
-    let capacity = u64::from_le_bytes(event[48..56].try_into().unwrap());
+    let reg_address = u64::from_le_bytes(event[40..48].try_into().unwrap());
+    let reg_capacity = u64::from_le_bytes(event[48..56].try_into().unwrap());
+    let use_stack_data =
+        reg_address == 0 && reg_capacity == 0 && data_bottom != 0 && data_size > 0;
+    let effective_options = if use_stack_data {
+        options | 0x4 | 0x8 // MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY (XNU ipc_pset.c:1087)
+    } else {
+        options
+    };
     let local_delivered = process
         .xpc
         .with(|buffers| {
@@ -1141,12 +1156,28 @@ pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -
                 return true;
             }
             let length = message.length;
-            let trailer = requested_trailer(u64::from(options));
+            let trailer = requested_trailer(u64::from(effective_options));
             let mut result = RCV_TOO_LARGE;
             let mut received = false;
+            let mut target_address = reg_address;
             if let Some(trailer) = trailer {
                 let needed = length + trailer + message.auxiliary_length;
-                if address != 0 && capacity >= needed as u64 {
+                let (addr, cap) = if use_stack_data {
+                    if (needed as u64) <= data_size {
+                        let dst = (data_bottom + data_size - needed as u64) & !7u64;
+                        if dst >= data_bottom {
+                            (dst, needed as u64)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (reg_address, reg_capacity)
+                };
+                if addr != 0 && cap >= needed as u64 {
+                    target_address = addr;
                     message.bytes[12..16].copy_from_slice(&message.port.to_le_bytes());
                     encode_trailer(process, &mut message.bytes, length, trailer, message.sender);
                     result = RCV_INVALID_DATA;
@@ -1154,7 +1185,7 @@ pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -
                         let body_ok = unsafe {
                             write(
                                 process.host_context,
-                                address,
+                                addr,
                                 message.bytes.as_ptr(),
                                 length + trailer,
                             )
@@ -1164,7 +1195,7 @@ pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -
                                 && unsafe {
                                     write(
                                         process.host_context,
-                                        address + (length + trailer) as u64,
+                                        addr + (length + trailer) as u64,
                                         message.auxiliary.as_ptr(),
                                         message.auxiliary_length,
                                     )
@@ -1185,11 +1216,21 @@ pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -
             } else {
                 0
             };
-            let port = if result == RCV_TOO_LARGE && options & 8 != 0 {
+            let port = if result == RCV_TOO_LARGE && effective_options & 8 != 0 {
                 message.port
             } else {
                 0
             };
+            if use_stack_data {
+                if received {
+                    event[40..48].copy_from_slice(&target_address.to_le_bytes());
+                    if let Some(left) = data_left.as_deref_mut() {
+                        *left = target_address - data_bottom;
+                    }
+                } else {
+                    event[40..48].fill(0);
+                }
+            }
             event[24..28].copy_from_slice(&result.to_le_bytes());
             event[32..40].copy_from_slice(&u64::from(port).to_le_bytes());
             event[48..56].copy_from_slice(&(size as u64).to_le_bytes());
@@ -1209,14 +1250,27 @@ pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -
     if local_delivered {
         return true;
     }
-    complete_vpm_machport_event(process, event)
+    complete_vpm_machport_event_with_data(process, event, data_bottom, data_size, data_left)
 }
 
-fn complete_vpm_machport_event(process: &Process, event: &mut [u8; 72]) -> bool {
+fn complete_vpm_machport_event_with_data(
+    process: &Process,
+    event: &mut [u8; 72],
+    data_bottom: u64,
+    data_size: u64,
+    data_left: Option<&mut u64>,
+) -> bool {
     let ident = u64::from_le_bytes(event[0..8].try_into().unwrap()) as u32;
     let options = u32::from_le_bytes(event[24..28].try_into().unwrap());
-    let address = u64::from_le_bytes(event[40..48].try_into().unwrap());
-    let capacity = u64::from_le_bytes(event[48..56].try_into().unwrap());
+    let reg_address = u64::from_le_bytes(event[40..48].try_into().unwrap());
+    let reg_capacity = u64::from_le_bytes(event[48..56].try_into().unwrap());
+    let use_stack_data =
+        reg_address == 0 && reg_capacity == 0 && data_bottom != 0 && data_size > 0;
+    let effective_options = if use_stack_data {
+        options | 0x4 | 0x8 // MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY (XNU ipc_pset.c:1087)
+    } else {
+        options
+    };
 
     if options & 2 == 0 {
         let Some((dest_port, _, _)) = process.vpm_inbox.peek_matching(&process.ports, ident) else {
@@ -1231,21 +1285,39 @@ fn complete_vpm_machport_event(process: &Process, event: &mut [u8; 72]) -> bool 
     };
     let length = msg.bytes.len();
     let aux_len = msg.auxiliary.len();
-    let trailer = requested_trailer(u64::from(options));
+    let trailer = requested_trailer(u64::from(effective_options));
     let mut result = RCV_TOO_LARGE;
     let mut received = false;
+    let mut target_address = reg_address;
+    let mut effective_cap = reg_capacity;
 
     if let Some(trailer) = trailer {
         let needed = length + trailer + aux_len;
-        if address != 0 && capacity >= needed as u64 {
+        let (addr, cap) = if use_stack_data {
+            if (needed as u64) <= data_size {
+                let dst = (data_bottom + data_size - needed as u64) & !7u64;
+                if dst >= data_bottom {
+                    (dst, needed as u64)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            }
+        } else {
+            (reg_address, reg_capacity)
+        };
+        effective_cap = cap;
+        if addr != 0 && cap >= needed as u64 {
+            target_address = addr;
             if let Some(write) = process.copy_out {
-                match deliver_vpm_message_bytes(process, write, address, &mut msg, trailer) {
+                match deliver_vpm_message_bytes(process, write, addr, &mut msg, trailer) {
                     Ok(()) => {
                         let aux_ok = aux_len == 0
                             || unsafe {
                                 write(
                                     process.host_context,
-                                    address + (length + trailer) as u64,
+                                    addr + (length + trailer) as u64,
                                     msg.auxiliary.as_ptr(),
                                     aux_len,
                                 )
@@ -1274,14 +1346,37 @@ fn complete_vpm_machport_event(process: &Process, event: &mut [u8; 72]) -> bool 
     } else {
         0
     };
-    let port = if result == RCV_TOO_LARGE && options & 8 != 0 {
+    let port = if result == RCV_TOO_LARGE && effective_options & 8 != 0 {
         msg.dest_port
     } else {
         0
     };
+    let msg_id = word(&msg.bytes, 20).unwrap_or(0);
+    let msg_dest = msg.dest_port;
     if result == RCV_TOO_LARGE {
         // Peek failed due to insufficient buffer: leave message at front for retry.
         process.vpm_inbox.push_front(msg);
+    }
+    static VPM_RX_KEVENT_LOGS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    if VPM_RX_KEVENT_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+        console_line(
+            process,
+            format_args!(
+                "VPM rx kevent: pid={} ident=0x{:x} dest=0x{:x} id=0x{:x} len={} cap={} stack={} addr=0x{:x} res=0x{:x}",
+                process.pid, ident, msg_dest, msg_id, length, effective_cap, use_stack_data as u8, target_address, result
+            ),
+        );
+    }
+    if use_stack_data {
+        if received {
+            event[40..48].copy_from_slice(&target_address.to_le_bytes());
+            if let Some(left) = data_left {
+                *left = target_address - data_bottom;
+            }
+        } else {
+            event[40..48].fill(0);
+        }
     }
     event[24..28].copy_from_slice(&result.to_le_bytes());
     event[32..40].copy_from_slice(&u64::from(port).to_le_bytes());
@@ -1320,7 +1415,7 @@ pub(super) fn send_local_with_auxiliary(
     let Some(read) = process.copy_in else {
         return INVALID_DATA;
     };
-    if address == 0 || !(24..=LOCAL_MESSAGE_BODY_CAPACITY).contains(&message_size) {
+    if address == 0 || message_size < 24 {
         return INVALID_DATA;
     }
     // Read the message header first so the destination port comes from the
@@ -1353,6 +1448,9 @@ pub(super) fn send_local_with_auxiliary(
     } else { destination };
     if !process.ports.has_receive(port) {
         return SEND_INVALID_DEST;
+    }
+    if message_size > LOCAL_MESSAGE_BODY_CAPACITY {
+        return INVALID_DATA;
     }
     let result = process.xpc.with(|buffers| {
         for index in (0..buffers.local_message_count).rev() {
@@ -1928,9 +2026,18 @@ fn receive_vpm_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
         return Some(RCV_TOO_LARGE);
     }
+    let msg_id = word(&msg.bytes, 20).unwrap_or(0);
+    let msg_dest = msg.dest_port;
     if let Err(err) = deliver_vpm_message_bytes(process, write, layout.address, &mut msg, trailer) {
         return Some(err);
     }
+    console_line(
+        process,
+        format_args!(
+            "VPM rx mach_msg: pid={} port=0x{:x} dest=0x{:x} id=0x{:x} len={}",
+            process.pid, port, msg_dest, msg_id, length
+        ),
+    );
     let empty_aux = [0u8; 8];
     let aux = if msg.auxiliary.is_empty() {
         &empty_aux[..]

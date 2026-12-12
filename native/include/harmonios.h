@@ -166,6 +166,9 @@ int32_t hm_build_boot_stack(uint8_t *stack, size_t len, uint64_t header,
     const char *executable, uint64_t *stack_pointer);
 int32_t hm_build_boot_stack_with_data(uint8_t *stack, size_t len, uint64_t header,
     const char *executable, uint64_t *stack_pointer, bool data_mount);
+int32_t hm_build_boot_stack_with_args(uint8_t *stack, size_t len, uint64_t header,
+    const char *executable, const char *const *extra_argv, size_t extra_argc,
+    uint64_t *stack_pointer, bool data_mount);
 typedef uint64_t (*HmSignPointer)(uint64_t pointer, uint64_t storage,
     uint16_t diversity, uint8_t key, uint8_t address_diversity);
 int32_t hm_apply_bootstrap_rebases(const uint8_t *original, size_t len,

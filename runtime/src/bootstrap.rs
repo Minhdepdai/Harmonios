@@ -14,7 +14,7 @@ pub fn build_stack(
     header: u64,
     executable: &str,
 ) -> Result<StackLayout, String> {
-    build_stack_inner(bytes, base, header, executable, false)
+    build_stack_inner(bytes, base, header, executable, &[], false)
 }
 
 pub(crate) const GUEST_DATA_HOME: &str = "/HarmoniosData";
@@ -24,12 +24,14 @@ fn build_stack_inner(
     base: u64,
     header: u64,
     executable: &str,
+    extra_args: &[&str],
     data_mount: bool,
 ) -> Result<StackLayout, String> {
     if bytes.len() < 4096
         || header == 0
         || executable.is_empty()
         || executable.as_bytes().contains(&0)
+        || extra_args.iter().any(|arg| arg.as_bytes().contains(&0))
     {
         return Err("invalid bootstrap stack configuration".into());
     }
@@ -86,25 +88,36 @@ fn build_stack_inner(
         .sum::<usize>()
         .checked_add(env_entries.len())
         .ok_or("stack string overflow")?;
-    let strings = executable
-        .len()
+    let mut argv_entries = Vec::with_capacity(1 + extra_args.len());
+    argv_entries.push(executable);
+    argv_entries.extend_from_slice(extra_args);
+    let argv_size = argv_entries
+        .iter()
+        .map(|entry| entry.len())
+        .sum::<usize>()
+        .checked_add(argv_entries.len())
+        .ok_or("stack string overflow")?;
+    let strings = argv_size
         .checked_add(apple_size)
         .and_then(|v| v.checked_add(env_size))
-        .and_then(|v| v.checked_add(1))
         .ok_or("stack string overflow")?;
     if strings + 128 > bytes.len() {
         return Err("bootstrap strings exceed stack space".into());
     }
-    let argv_offset = bytes.len() - executable.len() - 1;
+    let argv_offset = bytes.len() - argv_size;
     let env_offset = argv_offset - env_size;
     let apple_offset = env_offset - apple_size;
-    let sp_slots = 4 + env_entries.len() as u64 + 1 + apple_entries.len() as u64 + 1;
+    let sp_slots = 2 + argv_entries.len() as u64 + 1 + env_entries.len() as u64 + 1 + apple_entries.len() as u64 + 1;
     let sp = (base + apple_offset as u64 - sp_slots * 8) & !15;
     if sp < base + 1024 || sp >= end {
         return Err("insufficient guest stack space".into());
     }
     bytes.fill(0);
-    bytes[argv_offset..argv_offset + executable.len()].copy_from_slice(executable.as_bytes());
+    let mut argv_at = argv_offset;
+    for entry in &argv_entries {
+        bytes[argv_at..argv_at + entry.len()].copy_from_slice(entry.as_bytes());
+        argv_at += entry.len() + 1;
+    }
     let mut apple_at = apple_offset;
     for entry in &apple_entries {
         bytes[apple_at..apple_at + entry.len()].copy_from_slice(entry.as_bytes());
@@ -115,6 +128,13 @@ fn build_stack_inner(
         bytes[env_at..env_at + entry.len()].copy_from_slice(entry.as_bytes());
         env_at += entry.len() + 1;
     }
+    let argv_ptr = |index: usize| -> u64 {
+        base + argv_offset as u64
+            + argv_entries[..index]
+                .iter()
+                .map(|entry| entry.len() as u64 + 1)
+                .sum::<u64>()
+    };
     let apple_ptr = |index: usize| -> u64 {
         base + apple_offset as u64
             + apple_entries[..index]
@@ -129,7 +149,11 @@ fn build_stack_inner(
                 .map(|entry| entry.len() as u64 + 1)
                 .sum::<u64>()
     };
-    let mut words = vec![header, 1, base + argv_offset as u64, 0];
+    let mut words = Vec::with_capacity(sp_slots as usize);
+    words.push(header);
+    words.push(argv_entries.len() as u64);
+    words.extend((0..argv_entries.len()).map(argv_ptr));
+    words.push(0);
     words.extend((0..env_entries.len()).map(env_ptr));
     words.push(0);
     words.extend((0..apple_entries.len()).map(apple_ptr));
@@ -173,14 +197,54 @@ pub unsafe extern "C" fn hm_build_boot_stack_with_data(
     out: *mut u64,
     data_mount: bool,
 ) -> i32 {
-    if stack.is_null() || executable.is_null() || out.is_null() || len > 64 * 1024 * 1024 {
+    hm_build_boot_stack_with_args(
+        stack,
+        len,
+        header,
+        executable,
+        std::ptr::null(),
+        0,
+        out,
+        data_mount,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_build_boot_stack_with_args(
+    stack: *mut u8,
+    len: usize,
+    header: u64,
+    executable: *const c_char,
+    extra_argv: *const *const c_char,
+    extra_argc: usize,
+    out: *mut u64,
+    data_mount: bool,
+) -> i32 {
+    if stack.is_null()
+        || executable.is_null()
+        || out.is_null()
+        || len > 64 * 1024 * 1024
+        || extra_argc > 64
+        || (extra_argc > 0 && extra_argv.is_null())
+    {
         return -1;
     }
     let Ok(path) = CStr::from_ptr(executable).to_str() else {
         return -2;
     };
+    let mut extras = Vec::with_capacity(extra_argc);
+    for i in 0..extra_argc {
+        let ptr = *extra_argv.add(i);
+        if ptr.is_null() {
+            return -2;
+        }
+        let Ok(arg) = CStr::from_ptr(ptr).to_str() else {
+            return -2;
+        };
+        extras.push(arg);
+    }
     let bytes = std::slice::from_raw_parts_mut(stack, len);
-    match build_stack_inner(bytes, stack as u64, header, path, data_mount) {
+    match build_stack_inner(bytes, stack as u64, header, path, &extras, data_mount) {
         Ok(layout) => {
             *out = layout.stack_pointer;
             0
@@ -236,6 +300,40 @@ mod tests {
         assert_ne!(token, b"0x0000000000000000");
         let third = (word(apple_index + 2) - base) as usize;
         assert!(bytes[third..].starts_with(b"ptrauth_disabled=1\0"));
+    }
+
+    #[test]
+    fn extra_argv_entries_are_placed_on_guest_stack() {
+        let mut bytes = vec![0u8; 8192];
+        let base = 0x2000_0000;
+        let extras = ["--runmode=agent", "--kernel-upcall=no"];
+        let layout = build_stack_inner(
+            &mut bytes,
+            base,
+            0x3000_0000,
+            "/usr/libexec/containermanagerd",
+            &extras,
+            true,
+        )
+        .unwrap();
+        assert_eq!(layout.stack_pointer & 15, 0);
+        let offset = (layout.stack_pointer - base) as usize;
+        let word = |i: usize| {
+            u64::from_le_bytes(
+                bytes[offset + i * 8..offset + i * 8 + 8]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(word(0), 0x3000_0000);
+        assert_eq!(word(1), 3);
+        let s0 = (word(2) - base) as usize;
+        let s1 = (word(3) - base) as usize;
+        let s2 = (word(4) - base) as usize;
+        assert!(bytes[s0..].starts_with(b"/usr/libexec/containermanagerd\0"));
+        assert!(bytes[s1..].starts_with(b"--runmode=agent\0"));
+        assert!(bytes[s2..].starts_with(b"--kernel-upcall=no\0"));
+        assert_eq!(word(5), 0);
     }
 
     #[test]

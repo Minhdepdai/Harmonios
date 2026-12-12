@@ -43,6 +43,8 @@ const EV_ENABLE: u16 = 0x0004;
 const EV_DISABLE: u16 = 0x0008;
 const EV_RECEIPT: u16 = 0x0040;
 const EV_ONESHOT: u16 = 0x0010;
+const EV_DISPATCH: u16 = 0x0080;
+const EV_VANISHED: u16 = 0x0200;
 const EV_ERROR: u16 = 0x4000;
 
 const EVFILT_READ: i16 = -1;
@@ -508,7 +510,9 @@ impl State {
             | 0x0080
             | 0x0100
             | 0x0200;
-        if note.flags & !CONTROL_FLAGS != 0 || note.flags & (EV_ADD | EV_DELETE) == 0 {
+        if note.flags & !CONTROL_FLAGS != 0
+            || note.flags & (EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE) == 0
+        {
             return Err(EINVAL);
         }
         if workloop == 0 || note.ident == 0 || note.ident > u32::MAX as u64 {
@@ -533,6 +537,9 @@ impl State {
             registration.workloop.store(0, Ordering::Release);
             return Ok(());
         }
+        if existing.is_none() && note.flags & EV_ADD == 0 {
+            return Err(ENOENT);
+        }
         let index = match existing.or_else(|| {
             self.machports
                 .iter()
@@ -542,18 +549,41 @@ impl State {
             None => return Err(35),
         };
         let registration = &self.machports[index];
-        for (i, word) in registration.event.iter().enumerate() {
-            word.store(read_u64(event, i * 8), Ordering::Relaxed);
+        if note.flags & EV_ADD != 0 {
+            for (i, word) in registration.event.iter().enumerate() {
+                word.store(read_u64(event, i * 8), Ordering::Relaxed);
+            }
+            registration.ident.store(note.ident, Ordering::Relaxed);
+            registration
+                .flags
+                .store(note.flags as u32, Ordering::Relaxed);
+        } else {
+            let mut cur_flags = registration.flags.load(Ordering::Acquire);
+            if note.flags & EV_ENABLE != 0 {
+                cur_flags &= !u32::from(EV_DISABLE);
+                cur_flags |= u32::from(EV_ENABLE);
+            }
+            if note.flags & EV_DISABLE != 0 {
+                cur_flags |= u32::from(EV_DISABLE);
+            }
+            registration.flags.store(cur_flags, Ordering::Relaxed);
         }
-        registration.ident.store(note.ident, Ordering::Relaxed);
+        let enabled = registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0;
+        let has_waiting = super::xpc::local_message_waiting(process, port)
+            || process.vpm_inbox.has_pending_for(&process.ports, port);
         registration
-            .flags
-            .store(note.flags as u32, Ordering::Relaxed);
-        registration.ready.store(
-            note.flags & EV_DISABLE == 0 && super::xpc::local_message_waiting(process, port),
-            Ordering::Release,
-        );
+            .ready
+            .store(enabled && has_waiting, Ordering::Release);
         registration.workloop.store(workloop, Ordering::Release);
+        if process.pid != 1000 && note.flags & EV_ADD != 0 {
+            super::xpc::console_line(
+                process,
+                format_args!(
+                    "VPM kevent machport reg: pid={} wl=0x{:x} port=0x{:x} flags=0x{:x} waiting={}",
+                    process.pid, workloop, port, note.flags, has_waiting as u8
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -606,7 +636,15 @@ impl State {
         0
     }
 
-    fn pop_machport(&self, process: &Process, workloop: u64, output: *mut u8) -> bool {
+    fn pop_machport(
+        &self,
+        process: &Process,
+        workloop: u64,
+        output: *mut u8,
+        data_bottom: u64,
+        data_size: u64,
+        data_left: Option<&mut u64>,
+    ) -> bool {
         // Reserve the machport lease atomically with workloop_requests under
         // workloop_lock so a workloop can never be simultaneously delivered to
         // two workers (one via machport_leases and one via workloop_requests),
@@ -626,9 +664,11 @@ impl State {
             self.machport_leases[slot].store(workloop, Ordering::Release);
             slot
         };
+        let mut data_left = data_left;
         for registration in &self.machports {
+            let reg_flags = registration.flags.load(Ordering::Acquire);
             if registration.workloop.load(Ordering::Acquire) != workloop
-                || registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) != 0
+                || reg_flags & u32::from(EV_DISABLE) != 0
             {
                 continue;
             }
@@ -642,13 +682,25 @@ impl State {
             for (i, word) in registration.event.iter().enumerate() {
                 write_u64(&mut bytes, i * 8, word.load(Ordering::Relaxed));
             }
+            // Strip control/input-only flags (and EV_VANISHED, which is an output
+            // notification meaning the port was destroyed) before delivering.
             let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
-                & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
+                & !(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT | EV_VANISHED);
             bytes[10..12].copy_from_slice(&flags.to_le_bytes());
-            if !super::xpc::complete_machport_event(process, &mut bytes) {
+            if !super::xpc::complete_machport_event_with_data(
+                process,
+                &mut bytes,
+                data_bottom,
+                data_size,
+                data_left.as_deref_mut(),
+            ) {
                 continue;
             }
-            if ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident) {
+            if reg_flags & (u32::from(EV_DISPATCH) | u32::from(EV_ONESHOT)) != 0 {
+                registration
+                    .flags
+                    .fetch_or(u32::from(EV_DISABLE), Ordering::Release);
+            } else if ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident) {
                 registration.ready.store(true, Ordering::Release);
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
@@ -1363,13 +1415,36 @@ pub unsafe extern "C" fn hm_process_pop_machport_event(
     workloop: u64,
     output: *mut u8,
 ) -> bool {
+    hm_process_pop_machport_event_with_data(process, workloop, output, 0, 0, std::ptr::null_mut())
+}
+
+/// Pop one real EVFILT_MACHPORT readiness record with an optional workqueue
+/// stack data buffer (`[data_bottom, data_bottom + data_size)`). When the
+/// registered knote has `ext[0] == 0 && ext[1] == 0` with `MACH_RCV_MSG`,
+/// the received message is carved from the top of the stack data region and
+/// `*data_left` receives the remaining bytes from `data_bottom`.
+/// # Safety
+/// The process is live, `output` points to 72 writable bytes, and `data_left`
+/// is either null or points to a writable `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_pop_machport_event_with_data(
+    process: *const Process,
+    workloop: u64,
+    output: *mut u8,
+    data_bottom: u64,
+    data_size: u64,
+    data_left: *mut u64,
+) -> bool {
     let Some(process) = process.as_ref() else {
         return false;
     };
     if output.is_null() || workloop == 0 {
         return false;
     }
-    process.workqueue.pop_machport(process, workloop, output)
+    let left_ref = data_left.as_mut();
+    process
+        .workqueue
+        .pop_machport(process, workloop, output, data_bottom, data_size, left_ref)
 }
 
 #[cfg(test)]
@@ -2608,6 +2683,118 @@ mod tests {
         write_u64(&mut memory.0, state_offset, pended_state | (0x14u64 << 32));
         assert!(unsafe { hm_process_pop_workloop_event(&process, out.as_mut_ptr()) });
         assert_eq!(read_u64(&out, 0), workloop);
+        unsafe { hm_process_finish_workloop(&process, workloop) };
+    }
+
+    #[test]
+    fn machport_zero_buffer_uses_stack_data_and_disables_ev_dispatch() {
+        let mut memory = Memory(vec![0u8; 0x1000]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        let workloop = 0x7777u64;
+
+        // Register EVFILT_MACHPORT exactly like libdispatch XPC listeners:
+        // ext[0]=0, ext[1]=0, flags=EV_ADD|EV_ENABLE|EV_DISPATCH|EV_UDATA_SPECIFIC|EV_VANISHED (0x385),
+        // fflags=MACH_RCV_MSG|MACH_RCV_LARGE|MACH_RCV_LARGE_IDENTITY|audit trailer (0x0300_000e).
+        let mut note = manager_note(EV_ADD | EV_ENABLE | EV_DISPATCH | 0x0100 | EV_VANISHED, 0x0300_000e);
+        note.filter = EVFILT_MACHPORT;
+        note.ident = port as u64;
+        write_event(&mut memory, 0, note);
+        write_u64(&mut memory.0, 40, 0);
+        write_u64(&mut memory.0, 48, 0);
+        let mut trap = frame(BASE, 1, BASE + 0x100, 1, 0x403);
+        trap.number = 375;
+        trap.arguments[0] = workloop;
+        assert!(process.dispatch(&mut trap));
+        assert_eq!(trap.result, [0, 0]);
+
+        // Enqueue two messages back-to-back into VPM inbox.
+        for id in [0x7730_3074u32, 0x1000_0000u32] {
+            let mut raw = vec![0u8; 24];
+            raw[0..4].copy_from_slice(&0x1100u32.to_le_bytes());
+            raw[4..8].copy_from_slice(&24u32.to_le_bytes());
+            raw[12..16].copy_from_slice(&port.to_le_bytes());
+            raw[20..24].copy_from_slice(&id.to_le_bytes());
+            process.vpm_inbox.push(crate::mach_hub::DeliveredMessage {
+                dest_port: port,
+                bytes: raw,
+                auxiliary: Vec::new(),
+                ool_segments: Vec::new(),
+                sender_uid: 2000,
+                sender_pid: 1000,
+                sender_tid: 1,
+            });
+        }
+
+        let data_bottom = BASE + 0x400;
+        let data_size = 0x400u64;
+        let mut data_left = data_size;
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        assert!(unsafe {
+            hm_process_pop_machport_event_with_data(
+                &process,
+                workloop,
+                event.as_mut_ptr(),
+                data_bottom,
+                data_size,
+                &mut data_left,
+            )
+        });
+        // Delivered cleanly with fflags == 0, EV_VANISHED stripped, ext[0] inside stack data.
+        assert_eq!(u32::from_le_bytes(event[24..28].try_into().unwrap()), 0);
+        let out_flags = u16::from_le_bytes(event[10..12].try_into().unwrap());
+        assert_eq!(out_flags & (EV_ADD | EV_ENABLE | EV_VANISHED), 0);
+        assert_ne!(out_flags & EV_DISPATCH, 0);
+        let msg_addr = read_u64(&event, 40);
+        let msg_size = read_u64(&event, 48);
+        assert!(msg_addr >= data_bottom && msg_addr < data_bottom + data_size);
+        assert_eq!(msg_addr & 7, 0);
+        assert_eq!(msg_size, 76); // 24-byte header + 52-byte audit trailer
+        assert_eq!(data_left, msg_addr - data_bottom);
+        let mem_off = (msg_addr - BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(memory.0[mem_off + 20..mem_off + 24].try_into().unwrap()),
+            0x7730_3074
+        );
+
+        // Finishing workloop must NOT immediately re-fire because EV_DISPATCH disabled the knote.
+        unsafe { hm_process_finish_workloop(&process, workloop) };
+        assert_eq!(unsafe { hm_process_next_machport_workloop(&process) }, 0);
+
+        // Re-arm with EV_ENABLE (without EV_ADD), like libdispatch's WQOPS_THREAD_WORKLOOP_RETURN.
+        let mut rearm = manager_note(EV_ENABLE | EV_DISPATCH | 0x0100, 0);
+        rearm.filter = EVFILT_MACHPORT;
+        rearm.ident = port as u64;
+        write_event(&mut memory, 0, rearm);
+        let mut trap2 = frame(BASE, 1, 0, 0, 0x403);
+        trap2.number = 375;
+        trap2.arguments[0] = workloop;
+        assert!(process.dispatch(&mut trap2));
+        assert_eq!(trap2.result, [0, 0]);
+
+        // Now the second queued message is immediately deliverable!
+        assert_eq!(
+            unsafe { hm_process_next_machport_workloop(&process) },
+            workloop
+        );
+        data_left = data_size;
+        assert!(unsafe {
+            hm_process_pop_machport_event_with_data(
+                &process,
+                workloop,
+                event.as_mut_ptr(),
+                data_bottom,
+                data_size,
+                &mut data_left,
+            )
+        });
+        assert_eq!(u32::from_le_bytes(event[24..28].try_into().unwrap()), 0);
+        let msg2_addr = read_u64(&event, 40);
+        let mem2_off = (msg2_addr - BASE) as usize;
+        assert_eq!(
+            u32::from_le_bytes(memory.0[mem2_off + 20..mem2_off + 24].try_into().unwrap()),
+            0x1000_0000
+        );
         unsafe { hm_process_finish_workloop(&process, workloop) };
     }
 }
