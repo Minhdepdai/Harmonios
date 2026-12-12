@@ -118,8 +118,8 @@ void SamplerWatchdog()
             stallSamplesForWindow = 0;
         }
         if (progressNs != 0 && nowNs > progressNs &&
-                nowNs - progressNs > 8'000'000'000ULL &&
-                nowNs - lastStallSampleNs > 3'000'000'000ULL &&
+                nowNs - progressNs > 4'000'000'000ULL &&
+                nowNs - lastStallSampleNs > 2'000'000'000ULL &&
                 stallSamplesForWindow < 4) {
             ++stallSamplesForWindow;
             const int64_t activeSys = gRootActiveDarwinSyscall.load(std::memory_order_acquire);
@@ -473,6 +473,18 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     if (!dup) allWins.push_back(w);
                 }
             };
+            if (scene && lookup(scene, "_allWindowsIncludingInternalWindows:onlyVisibleWindows:")) {
+                using AllWinsFn = void *(*)(void *, void *, bool, bool);
+                appendWins(reinterpret_cast<AllWinsFn>(lookup(scene, "_allWindowsIncludingInternalWindows:onlyVisibleWindows:"))(
+                    scene, selector("_allWindowsIncludingInternalWindows:onlyVisibleWindows:"), true, true));
+            }
+            if (void *winCls = getClass("UIWindow")) {
+                if (void *imp = lookup(winCls, "allWindowsIncludingInternalWindows:onlyVisibleWindows:")) {
+                    using AllWinsFn = void *(*)(void *, void *, bool, bool);
+                    appendWins(reinterpret_cast<AllWinsFn>(imp)(
+                        winCls, selector("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), true, true));
+                }
+            }
             if (scene && lookup(scene, "windows")) appendWins(callObject(scene, "windows"));
             if (lookup(application, "windows")) appendWins(callObject(application, "windows"));
             using FloatFn = double (*)(void *, void *);
@@ -524,8 +536,8 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 void *w = allWins[idx - 1];
                 if (!w) continue;
                 const char *wCls = getClassName(getObjectClass(w));
+                const bool isTextEffects = wCls && std::strstr(wCls, "TextEffects") != nullptr;
                 if (wCls && (std::strstr(wCls, "Keyboard") != nullptr ||
-                        std::strstr(wCls, "TextEffects") != nullptr ||
                         std::strstr(wCls, "Snapshot") != nullptr)) {
                     continue;
                 }
@@ -538,6 +550,22 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 void *wHitImp = lookup(w, "hitTest:withEvent:");
                 if (!wHitImp) continue;
                 void *hit = reinterpret_cast<HitTestFn>(wHitImp)(w, selector("hitTest:withEvent:"), touchX, touchY, event);
+                if (isTextEffects && hit) {
+                    if (hit == w) {
+                        hit = nullptr;
+                    } else {
+                        for (void *cur = hit; cur && cur != w; cur = callObject(cur, "superview")) {
+                            const char *cCls = getClassName(getObjectClass(cur));
+                            if (cCls && (std::strstr(cCls, "InputSet") != nullptr ||
+                                    std::strstr(cCls, "Keyboard") != nullptr ||
+                                    std::strstr(cCls, "EditingOverlay") != nullptr ||
+                                    std::strstr(cCls, "RemoteInput") != nullptr)) {
+                                hit = nullptr;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (hit) {
                     activeWindow = w;
                     targetView = hit;

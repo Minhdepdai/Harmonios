@@ -118,9 +118,25 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared");
     if (!signature.empty()) { munmap(allocation, stackSize + 2 * guardSize); result.status = signature; return result; }
     uint64_t sp = 0;
+    std::vector<const char *> extraArgv;
+    if (executable.size() >= 18 &&
+        executable.compare(executable.size() - 18, 18, "/containermanagerd") == 0) {
+        // Match /System/Library/LaunchDaemons/com.apple.containermanagerd.plist
+        // with global bundle/system container mode and kernel-upcall disabled for
+        // single-host-PID VPM execution.
+        extraArgv = {
+            "--runmode=agent",
+            "--user-container-mode=fixed",
+            "--bundle-container-mode=global",
+            "--system-container-mode=global",
+            "--kernel-upcall=no",
+        };
+    }
     if (mprotect(stack, stackSize, PROT_READ | PROT_WRITE) ||
-        hm_build_boot_stack_with_data(stack, stackSize, reinterpret_cast<uintptr_t>(appHeader),
-            executable.c_str(), &sp, !cache.dataRoot.empty())) {
+        hm_build_boot_stack_with_args(stack, stackSize, reinterpret_cast<uintptr_t>(appHeader),
+            executable.c_str(),
+            extraArgv.empty() ? nullptr : extraArgv.data(), extraArgv.size(),
+            &sp, !cache.dataRoot.empty())) {
         result.status = "dyld-stack-setup-failed";
         result.error = errno;
     } else {

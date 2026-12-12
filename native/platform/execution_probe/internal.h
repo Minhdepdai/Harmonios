@@ -42,6 +42,8 @@ extern "C" int hm_enter_apple_dyld(void *entry, void *stack);
 extern "C" void hm_process_set_vm_reallocate(HmProcess *, decltype(&hm_guest_vm_reallocate));
 extern "C" uint64_t hm_process_next_machport_workloop(const HmProcess *);
 extern "C" bool hm_process_pop_machport_event(const HmProcess *, uint64_t, uint8_t *);
+extern "C" bool hm_process_pop_machport_event_with_data(
+    const HmProcess *, uint64_t, uint8_t *, uint64_t, uint64_t, uint64_t *);
 extern "C" bool hm_process_next_manager_event(const HmProcess *);
 extern "C" bool hm_process_pop_manager_event(const HmProcess *, uint8_t *);
 extern "C" void hm_process_finish_manager(const HmProcess *);

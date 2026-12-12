@@ -1446,6 +1446,10 @@ void TextureReplaceRegionSlice(void *self, void *, MTLRegion region, uint64_t le
 void *QueueDevice(void *self, void *);
 void *QueueCommandBuffer(void *self, void *);
 void *QueueCommandBufferDescriptor(void *self, void *, void *);
+uint64_t QueueGetGPUPriority(void *, void *) { return 2; } // MTLGPUPriorityNormal
+bool QueueSetGPUPriority(void *, void *, uint64_t) { return true; }
+bool QueueSetGPUPriorityOffset(void *, void *, uint64_t, uint16_t) { return true; }
+bool QueueSetGPUPriorityBoth(void *, void *, uint64_t, uint64_t) { return true; }
 void *CommandBufferDevice(void *self, void *);
 void CommandBufferCommit(void *self, void *);
 void CommandBufferAddHandler(void *self, void *selector, void *block);
@@ -1632,6 +1636,13 @@ bool EnsureFacades()
         {"device", reinterpret_cast<void *>(&QueueDevice), "@16@0:8"},
         {"commandBuffer", reinterpret_cast<void *>(&QueueCommandBuffer), "@16@0:8"},
         {"commandBufferWithDescriptor:", reinterpret_cast<void *>(&QueueCommandBufferDescriptor), "@24@0:8@16"},
+        {"getGPUPriority", reinterpret_cast<void *>(&QueueGetGPUPriority), "Q16@0:8"},
+        {"getBackgroundGPUPriority", reinterpret_cast<void *>(&QueueGetGPUPriority), "Q16@0:8"},
+        {"setGPUPriority:", reinterpret_cast<void *>(&QueueSetGPUPriority), "B24@0:8Q16"},
+        {"setGPUPriority:offset:", reinterpret_cast<void *>(&QueueSetGPUPriorityOffset), "B26@0:8Q16S24"},
+        {"setBackgroundGPUPriority:", reinterpret_cast<void *>(&QueueSetGPUPriority), "B24@0:8Q16"},
+        {"setBackgroundGPUPriority:offset:", reinterpret_cast<void *>(&QueueSetGPUPriorityOffset), "B26@0:8Q16S24"},
+        {"_setGPUPriority:backgroundPriority:", reinterpret_cast<void *>(&QueueSetGPUPriorityBoth), "B32@0:8Q16Q24"},
     };
     const MethodSpec bufferMethods[] = {
         {"device", reinterpret_cast<void *>(&CommandBufferDevice), "@16@0:8"},

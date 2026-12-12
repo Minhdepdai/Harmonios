@@ -625,8 +625,21 @@ bool DispatchDarwinTrap(int number, void *context)
             fastFrame.number = fastNum;
             for (size_t i = 0; i < 8; ++i) fastFrame.arguments[i] = state.regs[i];
             fastFrame.nzcv = state.pstate;
+            if (!guestWorker && !isHeadless) {
+                gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
+                gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
+                gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                gRootActiveDarwinFp.store(state.regs[29], std::memory_order_relaxed);
+                gRootActiveDarwinArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
+                gRootActiveDarwinArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
+                gRootActiveDarwinArg2.store(fastFrame.arguments[2], std::memory_order_relaxed);
+                gRootActiveDarwinSyscall.store(fastNum, std::memory_order_release);
+            }
             const bool wasHeld = guestGateHeld;
             const int fastDispatched = hm_darwin_dispatch(proc, &fastFrame);
+            if (!guestWorker && !isHeadless) {
+                gRootActiveDarwinSyscall.store(0, std::memory_order_release);
+            }
             if (!wasHeld && guestGateHeld) GuestWaitLeave();
             if (fastDispatched == 0) {
                 recordSyscallPerf(fastNum, true, fastFrame.arguments[1], fastFrame.arguments[3], fastFrame.result[0]);

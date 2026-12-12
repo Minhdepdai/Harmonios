@@ -83,6 +83,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
         sigaddset(&unblock, SIGSEGV);
         sigaddset(&unblock, SIGBUS);
         sigaddset(&unblock, SIGILL);
+        sigaddset(&unblock, SIGUSR2);
         pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
     }
 #if defined(__aarch64__)

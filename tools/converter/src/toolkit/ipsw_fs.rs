@@ -118,7 +118,13 @@ pub const BUILD_LOCKED_RESOURCE_FILES: &[&str] = &[
     // Standalone SystemCryptex dylib required by real Apple `pkd`
     "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
     "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/Info.plist",
+    // UIKitCore metadata, localization, and indexed collation plists (needed by App Library / Contacts / Tables)
+    "System/Library/PrivateFrameworks/UIKitCore.framework/Info.plist",
+    "System/Library/PrivateFrameworks/UIKitCore.framework/Localizable.loctable",
+    "System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj/UITableViewLocalizedSectionIndex.plist",
+    "System/Library/PrivateFrameworks/UIKitCore.framework/zh_CN.lproj/UITableViewLocalizedSectionIndex.plist",
     // Real Apple VPM system daemon executables in their canonical iOS paths
+    "usr/libexec/containermanagerd",
     "usr/libexec/pkd",
     "usr/libexec/lsd",
     "usr/libexec/runningboardd",
@@ -1068,6 +1074,14 @@ pub fn extract_sysroot_resources(
             );
         }
         let dest = output_dir.join(rel);
+        if dest.is_file() {
+            items.push(ResourceResolution {
+                relative_path: rel.into(),
+                source_kind: "cached".into(),
+                staged_path: Some(dest.to_string_lossy().into_owned()),
+            });
+            continue;
+        }
         let mut resolved = None;
         if prefer_simulator_for_common && try_dir_file(simulator_root, rel, &dest)? {
             resolved = Some("xcode-simulator");
@@ -1105,6 +1119,14 @@ pub fn extract_sysroot_resources(
     // 2. Build-locked files (SFSymbols metadata, langid.inv, cache backing file)
     for &rel in BUILD_LOCKED_RESOURCE_FILES {
         let dest = output_dir.join(rel);
+        if dest.is_file() {
+            items.push(ResourceResolution {
+                relative_path: rel.into(),
+                source_kind: "cached".into(),
+                staged_path: Some(dest.to_string_lossy().into_owned()),
+            });
+            continue;
+        }
         let mut resolved = None;
         if try_apfs_file(&mut apfs, rel, &dest)? {
             resolved = Some("ipsw-apfs");
@@ -1158,6 +1180,14 @@ pub fn extract_sysroot_resources(
             &format!("提取系统资源包 ({}/{total_trees}): {leaf}", idx + 1),
         );
         let dest = output_dir.join(rel);
+        if dest.is_dir() && std::fs::read_dir(&dest).map(|mut d| d.next().is_some()).unwrap_or(false) {
+            items.push(ResourceResolution {
+                relative_path: rel.into(),
+                source_kind: "cached".into(),
+                staged_path: Some(dest.to_string_lossy().into_owned()),
+            });
+            continue;
+        }
         let mut extracted_from: Option<&str> = None;
         if let Some(reader) = apfs.as_mut() {
             for vol_idx in 0..reader.volumes().len() {
@@ -1208,6 +1238,14 @@ pub fn extract_sysroot_resources(
     // 4. Common directory trees (UnicodeSupport fonts, zoneinfo)
     for &rel in COMMON_SYSTEM_RESOURCE_TREES {
         let dest = output_dir.join(rel);
+        if dest.is_dir() && std::fs::read_dir(&dest).map(|mut d| d.next().is_some()).unwrap_or(false) {
+            items.push(ResourceResolution {
+                relative_path: rel.into(),
+                source_kind: "cached".into(),
+                staged_path: Some(dest.to_string_lossy().into_owned()),
+            });
+            continue;
+        }
         let mut extracted_from: Option<&str> = None;
         if prefer_simulator_for_common {
             if let Some(sim) = simulator_root {

@@ -123,12 +123,24 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             const bool timerEvent = poppedEvent && eventFilter == -7;
             const bool workloopEvent = poppedEvent && !timerEvent;
             if (poppedEvent && workloopEvent) std::memcpy(&workloop, event, 8);
+            // Reserve a full page below `self` (`pthread_t`) for the event list so
+            // libdispatch can write multiple deferred kevent_qos_s entries back
+            // in-place without overflowing into `self->sig`. Directly below the
+            // 8-byte workloop ID (`eventList - 8`), reserve a 32 KB stack-data
+            // region for XNU KEVENT_FLAG_STACK_DATA EVFILT_MACHPORT direct receive
+            // when a knote registers ext[0]=0, ext[1]=0.
+            auto *eventList = reinterpret_cast<uint8_t *>(self - 0x1000);
+            constexpr uint64_t KeventDataSize = 32 * 1024;
+            const uint64_t dataTop = reinterpret_cast<uintptr_t>(eventList) - 16;
+            const uint64_t dataBottom = dataTop - KeventDataSize;
+            uint64_t dataLeft = KeventDataSize;
             bool machportEvent = false;
             if (!poppedEvent) {
                 if (const uint64_t ready = hm_process_next_machport_workloop(process)) {
                     // The dynamic workloop ID and the event's port/port-set ident
                     // are distinct. Never derive one from the other.
-                    machportEvent = hm_process_pop_machport_event(process, ready, event);
+                    machportEvent = hm_process_pop_machport_event_with_data(
+                        process, ready, event, dataBottom, KeventDataSize, &dataLeft);
                     if (machportEvent) workloop = ready;
                 }
             }
@@ -202,14 +214,14 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 HmDarwinTrap identity {}; identity.number = -27;
                 hm_darwin_dispatch(process, &identity); port = identity.result[0];
             }
-            // Reserve a full page below `self` (`pthread_t`) for the event list so
-            // libdispatch can write multiple deferred kevent_qos_s entries back
-            // in-place without overflowing into `self->sig` (which caused
-            // "pthread_t was corrupted"). The ABI places the 8-byte workloop ID
-            // immediately before the event list.
-            auto *eventList = reinterpret_cast<uint8_t *>(self - 0x1000);
+            // Copy the 8-byte workloop ID immediately before the event list,
+            // and place the worker's initial SP safely below any stack-allocated
+            // Machport message data carved from `[dataBottom, dataTop)`.
             std::memcpy(eventList - 8, &workloop, 8);
             std::memcpy(eventList, event, sizeof(event));
+            const uint64_t workerSp = (machportEvent && dataLeft < KeventDataSize)
+                ? (((dataBottom + dataLeft) - 0x100) & ~15ULL)
+                : (reinterpret_cast<uintptr_t>(eventList) - 0x100);
             sigjmp_buf jump;
             workerParked = false; caughtSignal = 0; trapCount = 0; cancelledByScheduler = false;
             faultPc = faultLr = 0; lastSyscall = 0; unsupportedDarwinCall = false;
@@ -239,7 +251,8 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 // authentication stays invalid and is caught by this guard.
                 const auto authenticated = hm_pac_auth_function(entry);
                 hm_set_guest_x18(self + tsd);
-                hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated), eventList - 0x100,
+                hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated),
+                    reinterpret_cast<void *>(workerSp),
                     reinterpret_cast<void *>(self), port,
                     reinterpret_cast<void *>(worker.allocation + Guard), eventUpcall ? eventList : nullptr,
                     flags, eventUpcall ? 1 : 0);

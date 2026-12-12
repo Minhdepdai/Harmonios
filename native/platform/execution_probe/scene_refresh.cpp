@@ -623,6 +623,13 @@ bool InstallGpuGlassSentinel(GuestSceneCalls &calls, void *layer, double radiusP
     if (id != existingId) {
         if (void *hd = MakeNSDataCopy(calls, &id, sizeof(id)))
             SetAssociatedObj(layer, &kGlassIdKey, hd, 1);
+        const char *lCls = calls.getClassName(calls.getObjectClass(layer));
+        void *del = calls.callObject(layer, "delegate");
+        const char *dCls = del ? calls.getClassName(calls.getObjectClass(del)) : "(nil)";
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
+            "Glass alloc id=%{public}u layer=%{public}s del=%{public}s rect=(%{public}.0f,%{public}.0f %{public}.0fx%{public}.0f) r=%{public}.1f",
+            id, lCls ? lCls : "?", dCls ? dCls : "(nil)",
+            desc.x, desc.y, desc.width, desc.height, desc.corner_radius);
     }
     if (calls.callObject(layer, "contents") != sentinel) {
         WithoutLayerActions actions(calls);
@@ -807,8 +814,13 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
             self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), out);
     };
 
-    // Walk the SwiftUI.SDFLayer tree to extract base glass pills + tint groups,
-    // saving kind & tint metadata before neutralizing CASDFLayer/CABackdropLayer.
+    // Walk the SwiftUI.SDFLayer / UIKit glass container tree to extract base glass
+    // pills + tint groups, saving kind & tint metadata before neutralizing
+    // CASDFLayer/CABackdropLayer. Capture hostHidden before walkSdf in case
+    // sdfHost itself is a CABackdropLayer (e.g. UIKit.UISDFBackdropView).
+    const char *sdfHostCls = calls.getClassName(calls.getObjectClass(sdfHost));
+    const bool uiKitGlassHost = !sdfHostCls || std::strcmp(sdfHostCls, "SwiftUI.SDFLayer") != 0;
+    const bool hostHidden = calls.callCount(sdfHost, "isHidden") != 0;
     void *existingProxy = GetAssociatedObj(sdfHost, &kGlassProxyContainerKey);
     const auto walkSdf = [&](auto &self, void *node, bool underGlassBackdrop) -> void {
         if (!node || node == existingProxy) return;
@@ -820,7 +832,7 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
             GuestColorMatrix mat {};
             bool isGlassBg = false, isVib = false;
             ExtractColorMatrixFromFilters(calls, flts, mat, isGlassBg, isVib);
-            const bool glassBd = underGlassBackdrop || isGlassBg || calls.callCount(node, "isHidden") != 0;
+            const bool glassBd = underGlassBackdrop || isGlassBg || calls.callCount(node, "isHidden") != 0 || (node == sdfHost);
             // Walk children first to capture base CASDFLayer before hiding.
             void *subs = calls.callObject(node, "sublayers");
             const unsigned long n = subs ? calls.callCount(subs, "count") : 0;
@@ -832,7 +844,12 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
             if (calls.callObject(node, "filters")) calls.callObjects(node, "setFilters:", nullptr);
             if (calls.callObject(node, "backgroundFilters")) calls.callObjects(node, "setBackgroundFilters:", nullptr);
             if (calls.callObject(node, "compositingFilter")) calls.callObjects(node, "setCompositingFilter:", nullptr);
-            if (!calls.callCount(node, "isHidden")) calls.callObjects(node, "setHidden:", reinterpret_cast<void *>(1));
+            if (node == sdfHost) {
+                if (calls.callObject(node, "contents")) calls.callObjects(node, "setContents:", nullptr);
+                if (calls.callObject(node, "backgroundColor")) calls.callObjects(node, "setBackgroundColor:", nullptr);
+            } else if (!calls.callCount(node, "isHidden")) {
+                calls.callObjects(node, "setHidden:", reinterpret_cast<void *>(1));
+            }
             return;
         }
 
@@ -873,7 +890,7 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
             const bool hasMat = ExtractColorMatrixFromFilters(calls, nodeFlts, mat, isGlassBg, isVib);
 
             if (kind == 0) {
-                if (isDestIn) {
+                if (isDestIn && !uiKitGlassHost) {
                     kind = 3;
                 } else if (underGlassBackdrop || (effCls && std::strcmp(effCls, "CASDFOutputEffect") == 0)) {
                     kind = 1;
@@ -967,7 +984,31 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
         for (unsigned long i = 0; i < n; ++i)
             self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), underGlassBackdrop);
     };
-    walkSdf(walkSdf, sdfHost, false);
+    walkSdf(walkSdf, sdfHost, uiKitGlassHost);
+
+    // iOS 27 UIKit._GlassGroupView single-pill hosts (e.g. SBDockView 343x93 r=34,
+    // SBXCloseBoxView 26x26 r=13, editing pill buttons 64x26 r=13) carry their own
+    // pill bounds + cornerRadius while their nested CASDFElementLayer has 0x0 bounds
+    // (or no CASDFElementLayer at all). When walkSdf found no sized SDF elements,
+    // synthesize one exact pill from sdfHost's own rounded bounds — never for
+    // unrounded (r == 0) full-width group containers like 364x139 search containers.
+    if (uiKitGlassHost && pills.empty() && !hostHidden) {
+        const auto getHostR = reinterpret_cast<GetDouble>(calls.lookup(sdfHost, "cornerRadius"));
+        double hostRadius = getHostR ? getHostR(sdfHost, calls.selector("cornerRadius")) : 0.0;
+        if (hostRadius <= 0.5) {
+            if (void *sup = calls.callObject(sdfHost, "superlayer")) {
+                if (const auto getSupR = reinterpret_cast<GetDouble>(calls.lookup(sup, "cornerRadius")))
+                    hostRadius = getSupR(sup, calls.selector("cornerRadius"));
+            }
+        }
+        const bool isFullWidthContainer = hostBounds.size.width > 355.0 && hostBounds.size.height > 60.0;
+        if (hostRadius > 0.5 && !isFullWidthContainer &&
+            std::isfinite(hostBounds.size.width) && std::isfinite(hostBounds.size.height) &&
+            hostBounds.size.width > 8.0 && hostBounds.size.height > 8.0) {
+            const hm::graphics::CGRect pillRect {{0.0, 0.0}, hostBounds.size};
+            pills.push_back(GlassPill{pillRect, hostRadius, baseR, baseG, baseB, baseA, 0.0f, false});
+        }
+    }
 
     // Composite tint groups onto matching base glass pills.
     for (const auto &tg : tintGroups) {
@@ -1009,7 +1050,6 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
     if (!sdfParent) return;
     const auto getHostFrame = reinterpret_cast<GetRect>(calls.lookup(sdfHost, "frame"));
     const hm::graphics::CGRect hostFrame = getHostFrame ? getHostFrame(sdfHost, calls.selector("frame")) : hm::graphics::CGRect{};
-    const bool hostHidden = calls.callCount(sdfHost, "isHidden") != 0;
 
     auto ensureProxyBehind = [&]() -> bool {
         if (!existingProxy || !sdfParent) return false;
@@ -1327,7 +1367,83 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     // 1. SwiftUI.SDFLayer (iOS 26/27 Liquid Glass container): synthesize fast
     //    hardware CALayer glass pills with exact geometry, cornerRadius, and tint,
     //    then neutralize nested CASDFLayer/CABackdropLayer so CARenderer runs at 60 FPS.
-    if (layerClass && std::strcmp(layerClass, "SwiftUI.SDFLayer") == 0) {
+    const auto hasSdfElementDescendant = [&](auto &self, void *node, int depth) -> bool {
+        if (!node || depth > 4) return false;
+        const char *cls = calls.getClassName(calls.getObjectClass(node));
+        if (cls && std::strcmp(cls, "CASDFElementLayer") == 0) return true;
+        void *subs = calls.callObject(node, "sublayers");
+        const unsigned long n = subs ? calls.callCount(subs, "count") : 0;
+        for (unsigned long i = 0; i < n; ++i) {
+            if (self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), depth + 1))
+                return true;
+        }
+        return false;
+    };
+    if (delegateClass && (std::strcmp(delegateClass, "UIKit._GlassGroupView") == 0 ||
+            std::strcmp(delegateClass, "UIKit.UISDFBackdropView") == 0)) {
+        static char kLoggedUiGlassKey = 0;
+        static std::atomic<unsigned> uiGlassLogCount {0};
+        if (!GetAssociatedObj(layer, &kLoggedUiGlassKey) && uiGlassLogCount.fetch_add(1, std::memory_order_relaxed) < 24) {
+            uint8_t one = 1;
+            if (void *d = MakeNSDataCopy(calls, &one, sizeof(one)))
+                SetAssociatedObj(layer, &kLoggedUiGlassKey, d, 1);
+            using GetRect = hm::graphics::CGRect (*)(void *, void *);
+            using GetDouble = double (*)(void *, void *);
+            const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+            const auto getR = reinterpret_cast<GetDouble>(calls.lookup(layer, "cornerRadius"));
+            const auto lb = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
+            const double rad = getR ? getR(layer, calls.selector("cornerRadius")) : 0.0;
+            std::string anc;
+            void *p = calls.callObject(layer, "superlayer");
+            for (int u = 0; p && u < 5; ++u) {
+                void *pd = calls.callObject(p, "delegate");
+                const char *pdc = pd ? calls.getClassName(calls.getObjectClass(pd)) : calls.getClassName(calls.getObjectClass(p));
+                if (!anc.empty()) anc += " <- ";
+                anc += pdc ? pdc : "?";
+                p = calls.callObject(p, "superlayer");
+            }
+            std::string subInfo;
+            auto dumpSubs = [&](auto &self, void *n, int depth) -> void {
+                if (!n || depth > 4 || subInfo.size() > 360) return;
+                void *ss = calls.callObject(n, "sublayers");
+                const unsigned long cnt = ss ? calls.callCount(ss, "count") : 0;
+                for (unsigned long i = 0; i < cnt && i < 6 && subInfo.size() <= 360; ++i) {
+                    void *c = calls.callObjects(ss, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    const char *cc = c ? calls.getClassName(calls.getObjectClass(c)) : "?";
+                    void *cd = c ? calls.callObject(c, "delegate") : nullptr;
+                    const char *cdc = cd ? calls.getClassName(calls.getObjectClass(cd)) : "";
+                    const auto gb = c ? reinterpret_cast<GetRect>(calls.lookup(c, "bounds")) : nullptr;
+                    const auto cb = gb ? gb(c, calls.selector("bounds")) : hm::graphics::CGRect{};
+                    char buf[128];
+                    std::snprintf(buf, sizeof(buf), "[d%d:%s/%s %.0fx%.0f] ", depth, cc ? cc : "?", cdc ? cdc : "", cb.size.width, cb.size.height);
+                    subInfo += buf;
+                    self(self, c, depth + 1);
+                }
+            };
+            dumpSubs(dumpSubs, layer, 1);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
+                "UiGlass l=%{public}s del=%{public}s sz=(%{public}.0fx%{public}.0f) r=%{public}.1f anc=[%{public}s] subs=%{public}s",
+                layerClass ? layerClass : "?", delegateClass, lb.size.width, lb.size.height, rad, anc.c_str(), subInfo.c_str());
+        }
+    }
+    const auto hasSdfDescendant = [&](auto &self, void *node, int depth) -> bool {
+        if (!node || depth > 5) return false;
+        const char *cls = calls.getClassName(calls.getObjectClass(node));
+        if (cls && (std::strcmp(cls, "CASDFElementLayer") == 0 ||
+                    std::strcmp(cls, "CASDFLayer") == 0 ||
+                    std::strcmp(cls, "CABackdropLayer") == 0)) return true;
+        void *subs = calls.callObject(node, "sublayers");
+        const unsigned long n = subs ? calls.callCount(subs, "count") : 0;
+        for (unsigned long i = 0; i < n; ++i) {
+            if (self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), depth + 1))
+                return true;
+        }
+        return false;
+    };
+    if ((layerClass && std::strcmp(layerClass, "SwiftUI.SDFLayer") == 0) ||
+        (delegateClass && std::strcmp(delegateClass, "UIKit._GlassGroupView") == 0 &&
+            (GetAssociatedObj(layer, &kGlassProxyContainerKey) != nullptr ||
+             hasSdfDescendant(hasSdfDescendant, layer, 0)))) {
         SyncGlassProxyForSDFLayer(calls, layer);
         return;
     }
@@ -1478,13 +1594,19 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     //    or UIKit UIVisualEffectView): replace expensive/unsupported backdrop pass
     //    with a clean frosted fill + specular border at 60 FPS.
     if (layerClass && std::strcmp(layerClass, "CABackdropLayer") == 0) {
-        if (calls.callCount(layer, "isHidden")) return;
-        // UIKit's UISDFBackdropView (inside UIKit._GlassGroupView) spans the
-        // entire screen (363x817) or full tab bar (363x90) and expects its
-        // child CASDFLayer to clip it. Since CASDFLayer SDF effects are
-        // neutralized, installing a backdrop sentinel here blurs the whole
-        // screen or draws a full-width gray bar behind floating tab pills.
+        // UIKit's UISDFBackdropView (inside UIKit._GlassGroupView or glass button
+        // groups) spans the full container width (e.g. 363x65 editing header or
+        // 363x90 tab bar) and relies on child CASDFLayer/CASDFElementLayer shapes
+        // to clip it. Synthesize exact per-element glass pills when CASDFLayer is
+        // present, or hide wide non-card backdrops so they never draw giant bars.
         if (delegateClass && std::strcmp(delegateClass, "UIKit.UISDFBackdropView") == 0) {
+            const bool hasSdfChild = (GetAssociatedObj(layer, &kGlassProxyContainerKey) != nullptr) ||
+                hasSdfElementDescendant(hasSdfElementDescendant, layer, 0);
+            if (hasSdfChild) {
+                SyncGlassProxyForSDFLayer(calls, layer);
+                return;
+            }
+            if (calls.callCount(layer, "isHidden")) return;
             using GetRect = hm::graphics::CGRect (*)(void *, void *);
             const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
             const auto lb = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
@@ -1501,6 +1623,17 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 }
                 sup = calls.callObject(sup, "superlayer");
             }
+            // Never allow a full-width UIKit.UISDFBackdropView (e.g. 363x65 editing header)
+            // without CASDFElementLayer pills to draw a giant top-bar capsule.
+            if (lb.size.width > 350.0 && lb.size.height > 44.0) {
+                if (calls.lookup(layer, "setEnabled:"))
+                    calls.callObjects(layer, "setEnabled:", nullptr);
+                if (calls.callObject(layer, "filters")) calls.callObjects(layer, "setFilters:", nullptr);
+                if (calls.callObject(layer, "backgroundFilters")) calls.callObjects(layer, "setBackgroundFilters:", nullptr);
+                if (calls.callObject(layer, "compositingFilter")) calls.callObjects(layer, "setCompositingFilter:", nullptr);
+                calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+                return;
+            }
             if (!isMaterialCard && lb.size.width > 300.0 && lb.size.height > 70.0) {
                 if (calls.lookup(layer, "setEnabled:"))
                     calls.callObjects(layer, "setEnabled:", nullptr);
@@ -1511,6 +1644,7 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 return;
             }
         }
+        if (calls.callCount(layer, "isHidden")) return;
         const bool darkMode = IsLayerDarkMode(calls, layer);
         struct CachedBackdropFilterInfo {
             GuestColorMatrix mat;
@@ -2114,8 +2248,13 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     // _UIUpdateScheduler, those additive modifiers stay frozen at their initial
     // -delta forever (e.g. holding _UIContextMenuListView at opacity=0.00 even
     // though model opacity=1.00, and holding _UILiquidLensView at the old tab).
-    // Clear stuck presentationModifiers so every layer renders its model state.
-    if (calls.lookup(layer, "presentationModifiers")) {
+    // Clear stuck presentationModifiers so every layer renders its model state,
+    // except active drag platters/previews driven by UIViewPropertyAnimator.
+    const bool isDragPreviewDelegate = delegateClass && (
+        std::strcmp(delegateClass, "_UIContentPlatterView") == 0 ||
+        std::strstr(delegateClass, "DragPreview") != nullptr ||
+        std::strstr(delegateClass, "PlatterView") != nullptr);
+    if (!isDragPreviewDelegate && calls.lookup(layer, "presentationModifiers")) {
         if (void *mods = calls.callObject(layer, "presentationModifiers")) {
             const unsigned long mc = calls.callCount(mods, "count");
             if (mc > 0) {
@@ -4190,6 +4329,7 @@ static void UpdateGuestStatusBar(
 
 bool GuestSceneCalls::RefreshEstablishedWindow()
 {
+    MarkSamplerProgress();
     auto &session = CurrentSession();
     void *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
     if (!window || guestWorker || session.stopRequested.load(std::memory_order_acquire)) return false;
@@ -4257,8 +4397,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // on top of the main window layer during walk + flush + CARenderer render,
     // then restore immediately afterward.
     struct ScopedOverlayWindows {
+        struct ReparentedSublayer {
+            void *layer = nullptr;
+            void *origSuper = nullptr;
+        };
         GuestSceneCalls &calls;
         std::vector<void *> attachedLayers;
+        std::vector<ReparentedSublayer> textEffectsSublayers;
         void *accLayer = nullptr;
         void *accOrigSuper = nullptr;
         hm::graphics::CGPoint accOrigPos {};
@@ -4278,6 +4423,18 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                     if (!dup) candidates.push_back(w);
                 }
             };
+            if (scene && calls.lookup(scene, "_allWindowsIncludingInternalWindows:onlyVisibleWindows:")) {
+                using AllWinsFn = void *(*)(void *, void *, bool, bool);
+                collect(reinterpret_cast<AllWinsFn>(calls.lookup(scene, "_allWindowsIncludingInternalWindows:onlyVisibleWindows:"))(
+                    scene, calls.selector("_allWindowsIncludingInternalWindows:onlyVisibleWindows:"), true, true));
+            }
+            if (void *winCls = calls.getClass("UIWindow")) {
+                if (void *imp = calls.lookup(winCls, "allWindowsIncludingInternalWindows:onlyVisibleWindows:")) {
+                    using AllWinsFn = void *(*)(void *, void *, bool, bool);
+                    collect(reinterpret_cast<AllWinsFn>(imp)(
+                        winCls, calls.selector("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), true, true));
+                }
+            }
             if (scene && calls.lookup(scene, "windows")) collect(calls.callObject(scene, "windows"));
             if (app && calls.lookup(app, "windows")) collect(calls.callObject(app, "windows"));
             if (app && calls.lookup(app, "keyWindow")) {
@@ -4362,6 +4519,49 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                         }
                     }
                 }
+                // Composite non-keyboard overlay subviews hosted inside UITextEffectsWindow
+                // (e.g. _UIContextMenuContainerView, UIDragInteraction / SBIconView lift platters,
+                // _UIPortalView previews, UIPopover views) while skipping iOS software keyboard
+                // containers (UIInputSetContainerView / UIKeyboard*).
+                if (void *teSubs = calls.callObject(textEffectsWin, "subviews")) {
+                    const unsigned long teCnt = calls.callCount(teSubs, "count");
+                    WithoutLayerActions actions(calls);
+                    for (unsigned long ti = 0; ti < teCnt; ++ti) {
+                        void *sv = calls.callObjects(teSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(ti));
+                        if (!sv || sv == accView) continue;
+                        if (calls.lookup(sv, "isHidden") && calls.callCount(sv, "isHidden")) continue;
+                        if (calls.lookup(sv, "alpha")) {
+                            const double a = reinterpret_cast<FloatFn>(calls.lookup(sv, "alpha"))(sv, calls.selector("alpha"));
+                            if (a < 0.01) continue;
+                        }
+                        const char *svCls = calls.getClassName(calls.getObjectClass(sv));
+                        if (svCls && (std::strstr(svCls, "InputSet") != nullptr ||
+                                std::strstr(svCls, "Keyboard") != nullptr ||
+                                std::strstr(svCls, "EditingOverlay") != nullptr ||
+                                std::strstr(svCls, "RemoteInput") != nullptr)) {
+                            continue;
+                        }
+                        if (calls.lookup(sv, "layoutIfNeeded")) calls.callObject(sv, "layoutIfNeeded");
+                        void *sl = calls.callObject(sv, "layer");
+                        if (!sl || sl == mainLayer || sl == accLayer) continue;
+                        const auto getB = reinterpret_cast<GetRect>(calls.lookup(sl, "bounds"));
+                        const auto sb = getB ? getB(sl, calls.selector("bounds")) : hm::graphics::CGRect{};
+                        if (sb.size.width < 1.0 || sb.size.height < 1.0) continue;
+                        void *origSuper = calls.callObject(sl, "superlayer");
+                        if (origSuper == mainLayer) continue;
+                        calls.callObject(sl, "retain");
+                        if (origSuper) calls.callObject(origSuper, "retain");
+                        if (origSuper) calls.callObject(sl, "removeFromSuperlayer");
+                        calls.callObjects(mainLayer, "addSublayer:", sl);
+                        textEffectsSublayers.push_back({sl, origSuper});
+                        static std::atomic<unsigned> teOvLogs {0};
+                        if (teOvLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Compositing TextEffects overlay subview=%{public}p cls=%{public}s bounds=%.0fx%.0f",
+                                sv, svCls ? svCls : "?", sb.size.width, sb.size.height);
+                        }
+                    }
+                }
             }
             if (candidates.empty()) return;
             std::vector<std::pair<double, void *>> visibleOverlays;
@@ -4411,11 +4611,19 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             }
         }
         ~ScopedOverlayWindows() {
-            if (attachedLayers.empty() && !accLayer) return;
+            if (attachedLayers.empty() && textEffectsSublayers.empty() && !accLayer) return;
             WithoutLayerActions actions(calls);
             for (void *wLayer : attachedLayers) {
                 calls.callObject(wLayer, "removeFromSuperlayer");
                 calls.callObject(wLayer, "release");
+            }
+            for (const auto &entry : textEffectsSublayers) {
+                calls.callObject(entry.layer, "removeFromSuperlayer");
+                if (entry.origSuper) {
+                    calls.callObjects(entry.origSuper, "addSublayer:", entry.layer);
+                    calls.callObject(entry.origSuper, "release");
+                }
+                calls.callObject(entry.layer, "release");
             }
             if (accLayer) {
                 calls.callObject(accLayer, "removeFromSuperlayer");
@@ -4437,10 +4645,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // UIKit presentations (UIAlertController, consent sheets, overlay windows)
     // must temporarily disable the direct-VkSwapchain shortcut so CARenderer
     // composites both the Metal background and the UIKit overlay together.
-    bool hasUiOverlay = !overlayWindows.attachedLayers.empty() || overlayWindows.accLayer != nullptr;
+    bool hasUiOverlay = !overlayWindows.attachedLayers.empty() || !overlayWindows.textEffectsSublayers.empty() || overlayWindows.accLayer != nullptr;
     const char *overlayReason = !overlayWindows.attachedLayers.empty()
         ? "overlayWindow"
-        : (overlayWindows.accLayer ? "inputAccessory" : "none");
+        : (!overlayWindows.textEffectsSublayers.empty()
+            ? "textEffectsOverlay"
+            : (overlayWindows.accLayer ? "inputAccessory" : "none"));
     if (!hasUiOverlay && controller) {
         auto hasPresentedVc = [&](auto &selfRef, void *vc, int depth) -> bool {
             if (!vc || depth > 4) return false;

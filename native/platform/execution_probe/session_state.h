@@ -376,6 +376,10 @@ struct GuestSessionState {
     std::atomic<uint64_t> origDateFormatterLocalizedString {0};
     std::atomic<uint64_t> origContainerUrlForGroup {0};
     std::atomic<uint64_t> origCreateDirectoryAtURL {0};
+    std::atomic<uint64_t> origAnimatorFinishAtPosition {0};
+    std::atomic<uint64_t> origFbsSettingsDisplayConfig {0};
+    std::atomic<uint64_t> origFbsMonitorMainConfig {0};
+    std::atomic<uint64_t> cachedHostDisplayConfig {0};
     std::atomic<bool> earlyRuntimeHooksInstalled {false};
     std::atomic<uint64_t> appleHidDeliveryManager {0};
     std::atomic<uint64_t> appleHidObserverServer {0};

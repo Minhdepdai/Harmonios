@@ -116,15 +116,33 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
 {
     if (validOut) *validOut=false;
     uint32_t width=0,height=0;
-    const double scale=hm_process_display_scale(CurrentSession().g_activeProcess);
-    if (!hm_harmony_surface_get_geometry(&width,&height) || !width || !height ||
-            !std::isfinite(scale) || scale<=0) return nullptr;
+    double scale=hm_process_display_scale(CurrentSession().g_activeProcess);
+    bool haveGeom = hm_harmony_surface_get_geometry(&width,&height) && width && height;
 
     uint32_t hz=0;uint64_t displayId=0;
 #if defined(__OHOS__)
     void *library=dlopen("libnative_display_manager.so",RTLD_NOW|RTLD_LOCAL);
+    if (!haveGeom && library) {
+        using GetInt=NativeDisplayManager_ErrorCode (*)(int32_t *);
+        using GetFloat=NativeDisplayManager_ErrorCode (*)(float *);
+        auto getWidth=reinterpret_cast<GetInt>(dlsym(library,"OH_NativeDisplayManager_GetDefaultDisplayWidth"));
+        auto getHeight=reinterpret_cast<GetInt>(dlsym(library,"OH_NativeDisplayManager_GetDefaultDisplayHeight"));
+        auto getScale=reinterpret_cast<GetFloat>(dlsym(library,"OH_NativeDisplayManager_GetDefaultDisplayVirtualPixelRatio"));
+        int32_t dw=0,dh=0; float ds=0.0f;
+        if (getWidth && getHeight && getWidth(&dw)==DISPLAY_MANAGER_OK && getHeight(&dh)==DISPLAY_MANAGER_OK && dw>0 && dh>0) {
+            width=static_cast<uint32_t>(dw);
+            height=static_cast<uint32_t>(dh);
+            haveGeom=true;
+        }
+        if ((!std::isfinite(scale) || scale<=0) && getScale && getScale(&ds)==DISPLAY_MANAGER_OK && ds>0.0f) {
+            scale=double(ds);
+        }
+    }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay", "Host geometry %{public}ux%{public}u scale=%{public}.3f library=%{public}p",width,height,scale,library);
-    if (!library) return nullptr;
+    if (!library || !haveGeom || !std::isfinite(scale) || scale<=0) {
+        if (library) dlclose(library);
+        return nullptr;
+    }
     using GetRate=NativeDisplayManager_ErrorCode (*)(uint32_t *);
     using GetId=NativeDisplayManager_ErrorCode (*)(uint64_t *);
     auto getRate=reinterpret_cast<GetRate>(dlsym(library,"OH_NativeDisplayManager_GetDefaultDisplayRefreshRate"));

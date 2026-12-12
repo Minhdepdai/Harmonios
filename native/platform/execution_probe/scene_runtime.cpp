@@ -479,12 +479,178 @@ bool InstallGuestAppGroupContainerFallback(GuestSceneCalls &calls)
     return false;
 }
 
+void GuestAnimatorFinishAtPosition(void *self, void *sel, int64_t position)
+{
+    auto &session = CurrentSession();
+    const uint64_t origAddr = session.origAnimatorFinishAtPosition.load(std::memory_order_acquire);
+    if (!origAddr || !self) return;
+    GuestSceneCalls calls;
+    // UIViewAnimatingState: 0 = Inactive, 1 = Active, 2 = Stopped.
+    // finishAnimationAtPosition: throws NSInternalInconsistencyException unless
+    // the animator is strictly in Stopped state (state == 2 && _animationState == 2).
+    const long long state = static_cast<long long>(calls.callCount(self, "state"));
+    const bool hasAnimState = calls.lookup(self, "_animationState") != nullptr;
+    const long long animState = hasAnimState
+        ? static_cast<long long>(calls.callCount(self, "_animationState"))
+        : state;
+    const bool running = calls.callCount(self, "isRunning") != 0;
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosAnim",
+        "finishAnimationAtPosition:%{public}lld self=%{public}p state=%{public}lld animState=%{public}lld running=%{public}d",
+        (long long)position, self, state, animState, running ? 1 : 0);
+    // In UIKitCore, a paused interactive UIViewPropertyAnimator can report
+    // state/animState == 5 (active-paused) as well as 1 (active-running).
+    // Call stopAnimation:NO for any non-Inactive, non-Stopped state so it
+    // transitions cleanly to Stopped (2) before finishAnimationAtPosition:.
+    if ((state != 0 && state != 2) || (animState != 0 && animState != 2)) {
+        using StopFn = void (*)(void *, void *, bool);
+        if (void *stopImp = calls.lookup(self, "stopAnimation:")) {
+            reinterpret_cast<StopFn>(stopImp)(self, calls.selector("stopAnimation:"), false);
+        }
+    }
+    const long long afterState = static_cast<long long>(calls.callCount(self, "state"));
+    const long long afterAnimState = hasAnimState
+        ? static_cast<long long>(calls.callCount(self, "_animationState"))
+        : afterState;
+    if (afterState != 2 || afterAnimState != 2) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosAnim",
+            "Skipping finishAnimationAtPosition:%{public}lld self=%{public}p afterState=%{public}lld afterAnimState=%{public}lld",
+            (long long)position, self, afterState, afterAnimState);
+        // If the animator still did not enter Stopped (2), ensure any queued
+        // completion blocks still fire so UIKit drag/click interactions do not
+        // wedge waiting for this animator forever.
+        if (void *execComp = calls.lookup(self, "_executeCompletionHandlerWithFinalPosition:")) {
+            using ExecCompFn = void (*)(void *, void *, int64_t);
+            reinterpret_cast<ExecCompFn>(execComp)(
+                self, calls.selector("_executeCompletionHandlerWithFinalPosition:"), position);
+        }
+        return;
+    }
+    using OrigFn = void (*)(void *, void *, int64_t);
+    reinterpret_cast<OrigFn>(origAddr)(self, sel, position);
+}
+
+void InstallGuestPropertyAnimatorGuard(GuestSceneCalls &calls)
+{
+    auto &session = CurrentSession();
+    if (session.origAnimatorFinishAtPosition.load(std::memory_order_acquire)) return;
+    void *cls = calls.getClass("UIViewPropertyAnimator");
+    if (!cls) return;
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return;
+    if (void *m = getMethod(cls, calls.selector("finishAnimationAtPosition:"))) {
+        SyncCurrentGuestX18();
+        void *orig = setImplementation(m, reinterpret_cast<void *>(GuestAnimatorFinishAtPosition));
+        session.origAnimatorFinishAtPosition.store(
+            hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)), std::memory_order_release);
+    }
+}
+
+void *EnsureCachedHostDisplayConfiguration(GuestSceneCalls &calls)
+{
+    auto &session = CurrentSession();
+    if (uint64_t cached = session.cachedHostDisplayConfig.load(std::memory_order_acquire)) {
+        return reinterpret_cast<void *>(cached);
+    }
+    static thread_local bool inBuild = false;
+    if (inBuild) return nullptr;
+    inBuild = true;
+    // Prefer UIScreen.mainScreen.displayConfiguration if already populated.
+    void *cfg = nullptr;
+    if (void *scrCls = calls.getClass("UIScreen")) {
+        if (void *mainScr = calls.callObject(scrCls, "mainScreen")) {
+            cfg = calls.callObject(mainScr, "displayConfiguration");
+            if (cfg) calls.callObject(cfg, "retain");
+        }
+    }
+    if (!cfg) {
+        bool valid = false;
+        cfg = CreateGuestDisplayConfiguration(calls, &valid);
+    }
+    inBuild = false;
+    if (cfg) {
+        uint64_t expected = 0;
+        if (!session.cachedHostDisplayConfig.compare_exchange_strong(
+                expected, reinterpret_cast<uint64_t>(cfg), std::memory_order_acq_rel)) {
+            calls.callObject(cfg, "release");
+            cfg = reinterpret_cast<void *>(expected);
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                "Cached fallback FBSDisplayConfiguration=%{public}p headless=%{public}d",
+                cfg, session.headless.load(std::memory_order_relaxed) ? 1 : 0);
+        }
+    }
+    return cfg;
+}
+
+void *GuestFbsSettingsDisplayConfiguration(void *self, void *sel)
+{
+    auto &session = CurrentSession();
+    const uint64_t origAddr = session.origFbsSettingsDisplayConfig.load(std::memory_order_acquire);
+    if (!origAddr) return nullptr;
+    using OrigFn = void *(*)(void *, void *);
+    void *res = reinterpret_cast<OrigFn>(origAddr)(self, sel);
+    if (res) return res;
+    if (!session.headless.load(std::memory_order_relaxed)) return nullptr;
+    GuestSceneCalls calls;
+    return EnsureCachedHostDisplayConfiguration(calls);
+}
+
+void *GuestFbsMonitorMainConfiguration(void *self, void *sel)
+{
+    auto &session = CurrentSession();
+    const uint64_t origAddr = session.origFbsMonitorMainConfig.load(std::memory_order_acquire);
+    if (!origAddr) return nullptr;
+    using OrigFn = void *(*)(void *, void *);
+    void *res = reinterpret_cast<OrigFn>(origAddr)(self, sel);
+    if (res) return res;
+    if (!session.headless.load(std::memory_order_relaxed)) return nullptr;
+    GuestSceneCalls calls;
+    return EnsureCachedHostDisplayConfiguration(calls);
+}
+
+void InstallGuestDisplayConfigurationFallback(GuestSceneCalls &calls)
+{
+    auto &session = CurrentSession();
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return;
+    if (!session.origFbsSettingsDisplayConfig.load(std::memory_order_acquire)) {
+        void *cls = calls.getClass("FBSSceneSettingsCore");
+        if (!cls) cls = calls.getClass("FBSSceneSettings");
+        if (cls) {
+            if (void *m = getMethod(cls, calls.selector("displayConfiguration"))) {
+                SyncCurrentGuestX18();
+                void *orig = setImplementation(m, reinterpret_cast<void *>(GuestFbsSettingsDisplayConfiguration));
+                session.origFbsSettingsDisplayConfig.store(
+                    hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)), std::memory_order_release);
+            }
+        }
+    }
+    if (!session.origFbsMonitorMainConfig.load(std::memory_order_acquire)) {
+        if (void *cls = calls.getClass("FBSDisplayMonitor")) {
+            if (void *m = getMethod(cls, calls.selector("mainConfiguration"))) {
+                SyncCurrentGuestX18();
+                void *orig = setImplementation(m, reinterpret_cast<void *>(GuestFbsMonitorMainConfiguration));
+                session.origFbsMonitorMainConfig.store(
+                    hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)), std::memory_order_release);
+            }
+        }
+    }
+}
+
 void InstallGuestEarlyRuntimeHooks()
 {
     auto &session = CurrentSession();
     if (session.earlyRuntimeHooksInstalled.exchange(true, std::memory_order_acq_rel)) return;
     GuestSceneCalls calls;
     InstallGuestAppGroupContainerFallback(calls);
+    InstallGuestPropertyAnimatorGuard(calls);
+    InstallGuestDisplayConfigurationFallback(calls);
     InstallGuestBackgroundSessionFallback(calls);
     InstallGuestByteCountFormatterFallback(calls);
     InstallGuestDateFormatterFallback(calls);

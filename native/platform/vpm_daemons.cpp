@@ -98,6 +98,10 @@ std::vector<std::string> KnownMachServicesForBundleId(const std::string &bundleI
             "com.apple.lsd.xpc",
             "com.apple.lsd.installation",
             "com.apple.lsd.diagnostics",
+            "com.apple.lsd.advertisingidentifiers",
+            "com.apple.lsd.appprotection",
+            "com.apple.lsd.personaobserver",
+            "com.apple.lsd.rebuild",
         };
     }
     if (bundleId == "com.apple.runningboardd") {
@@ -114,6 +118,12 @@ std::vector<std::string> KnownMachServicesForBundleId(const std::string &bundleI
             "com.apple.chrono.controlcenter",
             "com.apple.chrono.accessoryLiveActivities",
             "com.apple.chronod.replicator",
+        };
+    }
+    if (bundleId == "com.apple.containermanagerd") {
+        return {
+            "com.apple.containermanagerd",
+            "com.apple.containermanagerd.system",
         };
     }
     return {};
@@ -143,7 +153,10 @@ void AutoDiscoverInstalledDaemons(const std::string &filesDir) {
             const std::string executable = ExtractJsonStringField(content, "executable");
             if (bundleId.empty() || executable.empty()) continue;
             auto services = KnownMachServicesForBundleId(bundleId);
-            const bool isWidgetExt = appName.size() > 6 && appName.substr(appName.size() - 6) == ".appex";
+            const bool isWidgetExt =
+                (appName.size() > 6 && appName.substr(appName.size() - 6) == ".appex") ||
+                (bundleId.size() > 6 && bundleId.substr(bundleId.size() - 6) == "Widget") ||
+                (bundleId.size() > 15 && bundleId.substr(bundleId.size() - 15) == "WidgetExtension");
             if (services.empty() && !isWidgetExt) continue;
             const std::string execPath = appsDir + "/" + appName + "/" + executable;
             struct stat st {};

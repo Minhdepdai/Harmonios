@@ -756,6 +756,10 @@ const FIRMWARE_RESOURCE_FILES: &[&str] = &[
     "System/Library/PrivateFrameworks/SFSymbols.framework/Localizable.loctable",
     "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist",
     "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/metadata.store",
+    "System/Library/PrivateFrameworks/UIKitCore.framework/Info.plist",
+    "System/Library/PrivateFrameworks/UIKitCore.framework/Localizable.loctable",
+    "System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj/UITableViewLocalizedSectionIndex.plist",
+    "System/Library/PrivateFrameworks/UIKitCore.framework/zh_CN.lproj/UITableViewLocalizedSectionIndex.plist",
     "System/Library/PrivateFrameworks/SFSymbols.framework/_CodeSignature/CodeResources",
 ];
 /// Glyph catalogs staged as whole trees. SFSymbols is required for every

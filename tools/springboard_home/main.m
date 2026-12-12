@@ -289,11 +289,14 @@ static UIImage *RenderUprightIcon(UIImage *source, SBIconImageInfo info, BOOL ap
 @class HMHomeViewController;
 static __weak HMHomeViewController *gHomeVC = nil;
 
-@interface HMHomeViewController : UIViewController
+@interface HMHomeViewController : UIViewController <UIGestureRecognizerDelegate>
 @property (strong, nonatomic) CAGradientLayer *wallpaperGradient;
 @property (strong, nonatomic) HMHomeAppDataSource *appDataSource;
 @property (strong, nonatomic) SBHIconManager *iconManager;
 @property (strong, nonatomic) SBHIconModel *iconModel;
+@property (strong, nonatomic) UIViewController *todayVC;
+@property (strong, nonatomic) UIViewController *libraryVC;
+@property (strong, nonatomic) UIWindow *dragPreviewWindow;
 - (void)handleCloseBoxTappedForIconView:(UIView *)iconView;
 @end
 
@@ -373,6 +376,36 @@ static void HMCloseBoxTapped(id self, SEL _cmd, id iv) {
     [gHomeVC handleCloseBoxTappedForIconView:iv];
 }
 
+static IMP gOrigIconItemsForBeginning = NULL;
+static id HMIconItemsForBeginning(id self, SEL _cmd, id interaction, id session) {
+    id res = gOrigIconItemsForBeginning
+        ? ((id (*)(id, SEL, id, id))gOrigIconItemsForBeginning)(self, _cmd, interaction, session) : nil;
+    HMLog(@"SBIconView dragInteraction:itemsForBeginningSession: view=%@ items=%lu",
+          self, (unsigned long)([res isKindOfClass:[NSArray class]] ? [(NSArray *)res count] : 0));
+    return res;
+}
+static IMP gOrigIconWillAnimateLift = NULL;
+static void HMIconWillAnimateLift(id self, SEL _cmd, id interaction, id animator, id session) {
+    HMLog(@"SBIconView dragInteraction:willAnimateLiftWithAnimator: view=%@ anim=%@ session=%@", self, animator, session);
+    if (gOrigIconWillAnimateLift) {
+        ((void (*)(id, SEL, id, id, id))gOrigIconWillAnimateLift)(self, _cmd, interaction, animator, session);
+    }
+}
+static IMP gOrigIconSessionWillBegin = NULL;
+static void HMIconSessionWillBegin(id self, SEL _cmd, id interaction, id session) {
+    HMLog(@"SBIconView dragInteraction:sessionWillBegin: view=%@ session=%@", self, session);
+    if (gOrigIconSessionWillBegin) {
+        ((void (*)(id, SEL, id, id))gOrigIconSessionWillBegin)(self, _cmd, interaction, session);
+    }
+}
+static IMP gOrigDruidBeginDrag = NULL;
+static void HMDruidBeginDrag(id self, SEL _cmd, id config, id completion) {
+    HMLog(@"_UIDruidSourceConnection beginDragWithConfiguration:%@ self=%@", config, self);
+    if (gOrigDruidBeginDrag) {
+        ((void (*)(id, SEL, id, id))gOrigDruidBeginDrag)(self, _cmd, config, completion);
+    }
+}
+
 static unsigned long long SelectModernIPhoneScreenType(void) {
     CGSize bounds = [UIScreen mainScreen].bounds.size;
     NSArray<NSString *> *targets = (bounds.width < 385.0)
@@ -391,6 +424,7 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
 @implementation HMHomeViewController
 
 - (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+- (BOOL)prefersStatusBarHidden { return self.iconManager.isEditing; }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -411,6 +445,68 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
     self.wallpaperGradient = grad;
 
     [self setupRealSpringBoardHome];
+
+    // Native iOS wallpaper long-press -> enter SpringBoardHome editing (jiggle) mode;
+    // tapping empty wallpaper while editing exits jiggle mode.
+    UILongPressGestureRecognizer *wallLongPress =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleWallpaperLongPress:)];
+    wallLongPress.minimumPressDuration = 0.65;
+    wallLongPress.cancelsTouchesInView = NO;
+    wallLongPress.delegate = self;
+    [self.view addGestureRecognizer:wallLongPress];
+
+    UITapGestureRecognizer *wallTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleWallpaperTapToEndEditing:)];
+    wallTap.cancelsTouchesInView = NO;
+    wallTap.delegate = self;
+    [wallTap requireGestureRecognizerToFail:wallLongPress];
+    [self.view addGestureRecognizer:wallTap];
+}
+
+- (BOOL)viewIsInsideIconOrControl:(UIView *)view {
+    for (UIView *cur = view; cur && cur != self.view; cur = cur.superview) {
+        if ([cur isKindOfClass:[UIControl class]]) return YES;
+        NSString *cls = NSStringFromClass([cur class]);
+        if ([cls containsString:@"SBIconView"] || [cls containsString:@"PageControl"] ||
+            [cls containsString:@"Button"] || [cls containsString:@"ContextMenu"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
+    if ([self viewIsInsideIconOrControl:touch.view]) return NO;
+    if ([gr isKindOfClass:[UITapGestureRecognizer class]]) {
+        return self.iconManager.isEditing;
+    }
+    return !self.iconManager.isEditing;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+
+- (void)handleWallpaperLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateBegan && !self.iconManager.isEditing) {
+        fprintf(stderr, "VPM [Home] Wallpaper long-press -> entering native SpringBoardHome editing (jiggle) mode\n");
+        fflush(stderr);
+        @try {
+            self.iconManager.editing = YES;
+        } @catch (NSException *ex) {
+            fprintf(stderr, "VPM [EditExc] %s: %s\n%s\n",
+                    ex.name.UTF8String, ex.reason.UTF8String,
+                    [[ex callStackSymbols] description].UTF8String);
+            fflush(stderr);
+        }
+    }
+}
+
+- (void)handleWallpaperTapToEndEditing:(UITapGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateEnded && self.iconManager.isEditing) {
+        HMLog(@"Wallpaper tap -> exiting native SpringBoardHome editing mode");
+        self.iconManager.editing = NO;
+    }
 }
 
 - (void)viewDidLayoutSubviews {
@@ -478,6 +574,13 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
     HMLog(@"Bootstrapping pure Apple SpringBoardHome.framework...");
     [[NSFileManager defaultManager] removeItemAtPath:@"/var/mobile/Library/Caches" error:nil];
     @try {
+        // SpringBoardHome.framework's native Edit/Brush button & editMenu require
+        // UIApplication's +_isUIKitSystemProcess check (do NOT override -_isSpringBoard,
+        // which causes UIKit's status-bar window recursion outside real SpringBoard).
+        Class appCls = [UIApplication class];
+        Method mSys;
+        if ((mSys = class_getClassMethod(appCls, NSSelectorFromString(@"_isUIKitSystemProcess"))))
+            method_setImplementation(mSys, (IMP)HMReturnYES);
         Class mgrCls = [SBHIconManager class];
         Method m;
         if ((m = class_getInstanceMethod(mgrCls, @selector(launchFromIconView:withActions:modifierFlags:))) && !gOrigLaunchFromIconView)
@@ -496,6 +599,21 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
             method_setImplementation(m, (IMP)HMReturnYES1);
         if ((m = class_getInstanceMethod(mgrCls, @selector(iconCloseBoxTapped:))))
             method_setImplementation(m, (IMP)HMCloseBoxTapped);
+
+        Class iconViewCls = NSClassFromString(@"SBIconView");
+        if (iconViewCls) {
+            if ((m = class_getInstanceMethod(iconViewCls, @selector(dragInteraction:itemsForBeginningSession:))) && !gOrigIconItemsForBeginning)
+                gOrigIconItemsForBeginning = method_setImplementation(m, (IMP)HMIconItemsForBeginning);
+            if ((m = class_getInstanceMethod(iconViewCls, @selector(dragInteraction:willAnimateLiftWithAnimator:session:))) && !gOrigIconWillAnimateLift)
+                gOrigIconWillAnimateLift = method_setImplementation(m, (IMP)HMIconWillAnimateLift);
+            if ((m = class_getInstanceMethod(iconViewCls, @selector(dragInteraction:sessionWillBegin:))) && !gOrigIconSessionWillBegin)
+                gOrigIconSessionWillBegin = method_setImplementation(m, (IMP)HMIconSessionWillBegin);
+        }
+        Class druidSrcCls = NSClassFromString(@"_UIDruidSourceConnection");
+        if (druidSrcCls) {
+            if ((m = class_getInstanceMethod(druidSrcCls, @selector(beginDragWithConfiguration:completion:))) && !gOrigDruidBeginDrag)
+                gOrigDruidBeginDrag = method_setImplementation(m, (IMP)HMDruidBeginDrag);
+        }
 
         // Use Apple's own SBIconSimpleLabelView (instead of blank _UILegibilityView)
         Class defFactory = NSClassFromString(@"SBIconLabelViewDefaultFactory");
@@ -523,7 +641,12 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
         self.iconManager.delegate = self;
         // Enable Apple's native Edit & Done buttons on SBRootFolderView
         self.iconManager.showsDoneButtonWhileEditing = YES;
-        self.iconManager.showsEditMenuButtonWhileEditing = YES;
+        if ([self.iconManager respondsToSelector:@selector(setShowsAddWidgetButtonWhileEditing:)]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(self.iconManager, @selector(setShowsAddWidgetButtonWhileEditing:), YES);
+        }
+        if ([self.iconManager respondsToSelector:@selector(setShowsEditMenuButtonWhileEditing:)]) {
+            self.iconManager.showsEditMenuButtonWhileEditing = YES;
+        }
 
         SBHLegibilitySettings *legibility =
             [[SBHLegibilitySettings alloc] initWithStyle:1
@@ -534,6 +657,79 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
         if (legibility) self.iconManager.legibilitySettings = legibility;
         self.view.tintColor = [UIColor whiteColor];
 
+        // Wire Apple's native Today View (负一屏: SBHTodayViewController) and
+        // native App Library (App 资源库: SBHLibraryViewController) BEFORE setting
+        // iconManager.iconModel so SBRootFolderControllerConfiguration receives both!
+        @try {
+            Class todayCls = NSClassFromString(@"SBHTodayViewController");
+            if (todayCls && [todayCls instancesRespondToSelector:@selector(initWithListLayoutProvider:iconViewProvider:location:)]) {
+                UIViewController *tvc = ((id (*)(id, SEL, id, id, long long))objc_msgSend)(
+                    [todayCls alloc],
+                    @selector(initWithListLayoutProvider:iconViewProvider:location:),
+                    self.iconManager.listLayoutProvider,
+                    self.iconManager,
+                    1LL);
+                if (tvc) {
+                    if ([tvc respondsToSelector:@selector(setIconManager:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(tvc, @selector(setIconManager:), self.iconManager);
+                    if ([tvc respondsToSelector:@selector(setRootFolder:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(tvc, @selector(setRootFolder:), self.iconModel.rootFolder);
+                    if (legibility && [tvc respondsToSelector:@selector(setLegibilitySettings:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(tvc, @selector(setLegibilitySettings:), legibility);
+                    if ([tvc respondsToSelector:@selector(setContentVisibility:)])
+                        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(tvc, @selector(setContentVisibility:), 0ULL);
+                    self.todayVC = tvc;
+                    if ([self.iconManager respondsToSelector:@selector(setLeadingCustomViewControllers:)]) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(self.iconManager, @selector(setLeadingCustomViewControllers:), @[tvc]);
+                    }
+                    fprintf(stderr, "VPM [Boot] Wired SBHTodayViewController=%p\n", tvc);
+                }
+            }
+        } @catch (NSException *ex) {
+            fprintf(stderr, "VPM [Boot] SBHTodayViewController exc: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+        }
+
+        @try {
+            Class srcCls = NSClassFromString(@"SBHLibraryCategoryMapProviderDefaultSource");
+            Class provCls = NSClassFromString(@"SBHLibraryCategoryMapProvider");
+            Class libCls = NSClassFromString(@"SBHLibraryViewController");
+            fprintf(stderr, "VPM [Boot] Library classes src=%p prov=%p lib=%p\n", srcCls, provCls, libCls);
+            if (srcCls && provCls && libCls) {
+                id catSource = ((id (*)(id, SEL, id))objc_msgSend)([srcCls alloc], @selector(initWithIconModel:), self.iconModel);
+                id catProvider = catSource ? ((id (*)(id, SEL, id))objc_msgSend)([provCls alloc], @selector(initWithSource:), catSource) : nil;
+                UIViewController *lvc = catProvider ? ((id (*)(id, SEL, id))objc_msgSend)([libCls alloc], @selector(initWithCategoryMapProvider:), catProvider) : nil;
+                fprintf(stderr, "VPM [Boot] Library objs src=%p prov=%p lvc=%p\n", catSource, catProvider, lvc);
+                if (lvc) {
+                    if ([lvc respondsToSelector:@selector(setIconModel:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(lvc, @selector(setIconModel:), self.iconModel);
+                    if ([lvc respondsToSelector:@selector(setListLayoutProvider:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(lvc, @selector(setListLayoutProvider:), self.iconManager.listLayoutProvider);
+                    if ([lvc respondsToSelector:@selector(setIconViewProvider:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(lvc, @selector(setIconViewProvider:), self.iconManager);
+                    if ([lvc respondsToSelector:@selector(setIconViewDelegate:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(lvc, @selector(setIconViewDelegate:), self.iconManager);
+                    if ([lvc respondsToSelector:@selector(setPresenter:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(lvc, @selector(setPresenter:), self.iconManager);
+                    if ([self.iconManager respondsToSelector:@selector(iconImageCache)] && [lvc respondsToSelector:@selector(setIconImageCache:)]) {
+                        id ic = [self.iconManager performSelector:@selector(iconImageCache)];
+                        if (ic) ((void (*)(id, SEL, id))objc_msgSend)(lvc, @selector(setIconImageCache:), ic);
+                    }
+                    if (legibility && [lvc respondsToSelector:@selector(setLegibilitySettings:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(lvc, @selector(setLegibilitySettings:), legibility);
+                    if ([lvc respondsToSelector:@selector(setContentVisibility:)])
+                        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(lvc, @selector(setContentVisibility:), 0ULL);
+                    self.libraryVC = lvc;
+                    if ([self.iconManager respondsToSelector:@selector(setTrailingCustomViewControllers:)]) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(self.iconManager, @selector(setTrailingCustomViewControllers:), @[lvc]);
+                    }
+                    fprintf(stderr, "VPM [Boot] Wired SBHLibraryViewController=%p\n", lvc);
+                }
+            }
+        } @catch (NSException *ex) {
+            fprintf(stderr, "VPM [Boot] SBHLibraryViewController exc: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+        }
+        fflush(stderr);
+
         self.iconManager.iconModel = self.iconModel;
         [self.iconModel layout];
         if ([self.iconManager respondsToSelector:@selector(_ensureRootFolderController)]) {
@@ -541,6 +737,8 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
         }
 
         UIViewController *rootVC = self.iconManager.rootFolderController;
+        fprintf(stderr, "VPM [Boot] rootVC=%p view=%p\n", rootVC, rootVC.view);
+        fflush(stderr);
         if (rootVC) {
             if (legibility && [rootVC respondsToSelector:@selector(setLegibilitySettings:)]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(rootVC, @selector(setLegibilitySettings:), legibility);
@@ -635,14 +833,104 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-// SBHIconManagerDelegate (native Apple SBIconDragManager + druid VPM)
+// SBHIconManagerDelegate (exact iOS 27 SpringBoardHome.framework protocol selectors)
 - (BOOL)isEditingAllowedForIconManager:(id)manager { return YES; }
-- (BOOL)isIconDraggingAllowedForIconManager:(id)manager { return YES; }
-- (BOOL)iconManager:(id)manager canBeginIconDragForIconView:(id)iconView { return YES; }
-- (BOOL)iconManager:(id)manager canSaveIconState:(id)state { return NO; }
+- (BOOL)iconManager:(id)manager isEditingAllowedForIconView:(id)iconView { return YES; }
+- (BOOL)iconManagerCanBeginIconDrags:(id)manager { return YES; }
+- (BOOL)iconManager:(id)manager canBeginDragForIconView:(id)iconView { return YES; }
+- (BOOL)iconManager:(id)manager dragsSupportSystemDragsForIconView:(id)iconView { return YES; }
+- (BOOL)iconManager:(id)manager canAcceptDropInSession:(id)session inIconListView:(id)listView { return YES; }
+- (BOOL)iconManager:(id)manager canAddDragItemsToSession:(id)session fromIconView:(id)iconView { return YES; }
+- (BOOL)iconManagerCanSaveIconState:(id)manager { return NO; }
 - (BOOL)iconManagerCanUseSeparateWindowForRotation:(id)manager { return NO; }
+- (BOOL)isRootFolderContentVisibleForIconManager:(id)manager { return YES; }
+- (UIInterfaceOrientation)interfaceOrientationForIconManager:(id)manager { return UIInterfaceOrientationPortrait; }
 - (UIInterfaceOrientation)iconManager:(id)manager interfaceOrientationForWindow:(id)window { return UIInterfaceOrientationPortrait; }
+- (UIWindowScene *)primaryWindowSceneForIconManager:(id)manager { return self.view.window.windowScene; }
+- (UIViewController *)viewControllerForPresentingViewControllersForIconManager:(id)manager { return self; }
+- (UIView *)iconManager:(id)manager containerViewForPresentingContextMenuForIconView:(id)iconView { return self.view; }
+- (UIView *)iconManager:(id)manager containerViewForModalInteractionFromIconView:(id)iconView { return self.view; }
+- (UIViewController *)iconManager:(id)manager containerViewControllerForModalInteractionFromIconView:(id)iconView { return self; }
+- (UIView *)iconManager:(id)manager homeScreenContentViewForModalInteractionFromIconView:(id)iconView { return self.view; }
+- (void)iconManager:(id)manager willUseRootFolderControllerConfiguration:(id)config {
+    if (!config) return;
+    if ([config respondsToSelector:@selector(setShowsDoneButtonWhileEditing:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(config, @selector(setShowsDoneButtonWhileEditing:), YES);
+    if ([config respondsToSelector:@selector(setShowsAddWidgetButtonWhileEditingAllowedOrientations:)])
+        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(config, @selector(setShowsAddWidgetButtonWhileEditingAllowedOrientations:), (unsigned long long)UIInterfaceOrientationMaskAll);
+    if ([config respondsToSelector:@selector(setFolderPageManagementAllowedOrientations:)])
+        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(config, @selector(setFolderPageManagementAllowedOrientations:), (unsigned long long)UIInterfaceOrientationMaskAll);
+    if ([config respondsToSelector:@selector(setShowsIconSizeToggleButtonWhileEditing:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(config, @selector(setShowsIconSizeToggleButtonWhileEditing:), YES);
+    if ([config respondsToSelector:@selector(setShowsIconTintButtonWhileEditing:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(config, @selector(setShowsIconTintButtonWhileEditing:), YES);
+    if (self.todayVC && [config respondsToSelector:@selector(setLeadingCustomViewControllers:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(config, @selector(setLeadingCustomViewControllers:), @[self.todayVC]);
+    if (self.libraryVC && [config respondsToSelector:@selector(setTrailingCustomViewControllers:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(config, @selector(setTrailingCustomViewControllers:), @[self.libraryVC]);
+    fprintf(stderr, "VPM [Home] Configured native SBRootFolderControllerConfiguration: done=1 editBrushOrient=all pageMgmt=all today=%p library=%p\n",
+            self.todayVC, self.libraryVC);
+    fflush(stderr);
+}
+- (NSArray *)libraryViewControllersForIconManager:(id)manager {
+    return self.libraryVC ? @[self.libraryVC] : @[];
+}
+- (UIWindow *)windowForIconDragPreviewsForIconManager:(id)manager forWindowScene:(UIWindowScene *)scene {
+    if (!self.dragPreviewWindow) {
+        Class previewWinCls = NSClassFromString(@"SBDefaultIconDragPreviewWindow") ?: [UIWindow class];
+        UIWindowScene *useScene = scene ?: self.view.window.windowScene;
+        UIWindow *win = (useScene && [previewWinCls instancesRespondToSelector:@selector(initWithWindowScene:)])
+            ? [[previewWinCls alloc] initWithWindowScene:useScene]
+            : [[previewWinCls alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        win.frame = [UIScreen mainScreen].bounds;
+        win.windowLevel = UIWindowLevelStatusBar + 10.0;
+        win.backgroundColor = [UIColor clearColor];
+        win.opaque = NO;
+        win.userInteractionEnabled = NO;
+        win.hidden = NO;
+        self.dragPreviewWindow = win;
+        HMLog(@"Created real Apple %@=%@ scene=%@", NSStringFromClass([win class]), win, useScene);
+    }
+    return self.dragPreviewWindow;
+}
+- (void)iconManagerEditingDidChange:(id)manager {
+    BOOL editing = self.iconManager.isEditing;
+    fprintf(stderr, "VPM [Home] SpringBoardHome editing changed -> isEditing=%d\n", editing ? 1 : 0);
+    [self setNeedsStatusBarAppearanceUpdate];
+    if (editing) {
+        UIView *rfv = [self rootFolderView];
+        [rfv layoutIfNeeded];
+        UIView *doneBtn = (rfv && [rfv respondsToSelector:@selector(doneButton)]) ? [rfv performSelector:@selector(doneButton)] : nil;
+        UIView *widgetBtn = (rfv && [rfv respondsToSelector:@selector(widgetButton)]) ? [rfv performSelector:@selector(widgetButton)] : nil;
+        fprintf(stderr, "VPM [TopUI] doneBtn=%s(%.1f,%.1f %.1fx%.1f) widgetBtn=%s(%.1f,%.1f %.1fx%.1f)\n",
+                doneBtn ? NSStringFromClass([doneBtn class]).UTF8String : "nil",
+                doneBtn.frame.origin.x, doneBtn.frame.origin.y, doneBtn.frame.size.width, doneBtn.frame.size.height,
+                widgetBtn ? NSStringFromClass([widgetBtn class]).UTF8String : "nil",
+                widgetBtn.frame.origin.x, widgetBtn.frame.origin.y, widgetBtn.frame.size.width, widgetBtn.frame.size.height);
+    }
+    fflush(stderr);
+}
+- (void)iconManager:(id)manager willBeginIconDragWithUniqueIdentifier:(id)uid numberOfDraggedItems:(NSUInteger)count {
+    HMLog(@"SpringBoardHome willBeginIconDrag uid=%@ count=%lu", uid, (unsigned long)count);
+}
+- (void)iconManager:(id)manager didEndIconDragWithUniqueIdentifier:(id)uid numberOfDraggedItems:(NSUInteger)count {
+    HMLog(@"SpringBoardHome didEndIconDrag uid=%@ count=%lu", uid, (unsigned long)count);
+}
+- (void)iconManager:(id)manager wantsUninstallForIcon:(id)icon location:(id)location {
+    NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
+    NSString *name = [icon respondsToSelector:@selector(displayNameForLocation:)]
+        ? ((id (*)(id, SEL, id))objc_msgSend)(icon, @selector(displayNameForLocation:), location ?: @"SBIconLocationRoot") : @"App";
+    if (bid.length > 0) {
+        id rootFolder = self.iconModel.rootFolder;
+        if (rootFolder && [rootFolder respondsToSelector:@selector(removeIcon:options:)]) {
+            ((void (*)(id, SEL, id, unsigned long long))objc_msgSend)(rootFolder, @selector(removeIcon:options:), icon, 0ULL);
+        }
+        WriteUninstallRequest(bid, name);
+    }
+}
 - (UIView *)iconManager:(id)manager backgroundViewForComponentsOfType:(long long)type {
+    fprintf(stderr, "VPM [TopUI] backgroundViewForComponentsOfType:%lld\n", type);
+    fflush(stderr);
     return [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
 }
 @end
@@ -659,6 +947,25 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
 }
 @end
 
+static NSString *(*gOrigBundleId)(id, SEL) = NULL;
+static NSString *HMMainBundleIdentifier(id self, SEL _cmd) {
+    NSString *bid = gOrigBundleId ? gOrigBundleId(self, _cmd) : nil;
+    if (self == [NSBundle mainBundle] && [bid isEqualToString:@"fun.oboard.harmonios.home"]) {
+        return @"com.apple.springboard";
+    }
+    return bid;
+}
+
 int main(int argc, char *argv[]) {
-    @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass([HMAppDelegate class])); }
+    @autoreleasepool {
+        // UIKitCore gates SpringBoardHome editing controls on
+        // [_UIMainBundleIdentifier() hasPrefix:@"com.apple."]. Present the main
+        // bundle as com.apple.springboard before UIApplicationMain caches it.
+        Method mBid = class_getInstanceMethod([NSBundle class], @selector(bundleIdentifier));
+        if (mBid) {
+            gOrigBundleId = (NSString *(*)(id, SEL))method_getImplementation(mBid);
+            method_setImplementation(mBid, (IMP)HMMainBundleIdentifier);
+        }
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass([HMAppDelegate class]));
+    }
 }
