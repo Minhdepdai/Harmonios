@@ -1533,7 +1533,7 @@ struct Index {
   @Builder
   private installedAppRow(app: InstalledGuestItem) {
     Row({ space: 10 }) {
-      Column({ space: 3 }) {
+      Column({ space: 2 }) {
         Text(app.name)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
@@ -1552,137 +1552,98 @@ struct Index {
 
       Button('卸载')
         .fontSize(12)
-        .height(30)
-        .padding({ left: 12, right: 12 })
-        .borderRadius(15)
+        .height(28)
+        .padding({ left: 11, right: 11 })
+        .borderRadius(14)
         .backgroundColor($r('app.color.danger_soft'))
         .fontColor($r('app.color.status_danger'))
         .onClick(() => this.onConfirmUninstallGuest(app))
 
       Button('打开')
         .fontSize(12)
-        .height(30)
-        .padding({ left: 12, right: 12 })
-        .borderRadius(15)
+        .height(28)
+        .padding({ left: 11, right: 11 })
+        .borderRadius(14)
         .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
         .onClick(() => this.onLaunchGuest(app))
     }
     .width('100%')
-    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-    .backgroundColor($r('app.color.card_background'))
-    .borderRadius(16)
-    .border({ width: 0.5, color: $r('app.color.border_subtle') })
+    .padding({ top: 11, bottom: 11 })
   }
 
   @Builder
   private step4InstallIpa() {
-    Column({ space: 14 }) {
-      Column({ space: 6 }) {
-        Text('安装应用')
-          .fontSize(24)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-          .width('100%')
-        Text('支持多选 .ipa、.tipa、.deb 安装包排队自动安装，完成后可在下方列表中打开或卸载。')
-          .fontSize(13)
-          .lineHeight(20)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
-      }
-      .width('100%')
-
+    Column({ space: 12 }) {
       if (this.snapshot && this.snapshot.runtimeUpdateAvailable) {
         Column({ space: 10 }) {
           Row({ space: 8 }) {
             SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
-              .fontSize(18)
+              .fontSize(17)
               .fontColor([$r('app.color.status_success')])
-            Text('发现新版果易通与运行环境')
-              .fontSize(15)
+            Text('发现新版运行环境')
+              .fontSize(14.5)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.update_card_title'))
               .layoutWeight(1)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          Row() {
-            Text(`vCode ${this.snapshot.device.versionCode} → ${this.snapshot.bundledVersionCode}`)
-              .fontSize(11.5)
+            Text(`${this.snapshot.device.versionCode} → ${this.snapshot.bundledVersionCode}`)
+              .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontFamily('monospace')
               .fontColor($r('app.color.update_badge_text'))
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .backgroundColor($r('app.color.update_badge_bg'))
               .borderRadius(6)
           }
           .width('100%')
+          .alignItems(VerticalAlign.Center)
 
-          Text('当前安装器内置新版运行环境，点击一键更新并保留已安装的应用与数据。')
-            .fontSize(12.5)
-            .lineHeight(18)
-            .fontColor($r('app.color.update_card_text'))
+          Button('更新果易通与运行环境')
             .width('100%')
-
-          Button('更新')
-            .width('100%')
-            .height(42)
-            .borderRadius(12)
+            .height(38)
+            .fontSize(14)
+            .borderRadius(10)
             .backgroundColor($r('app.color.update_button_bg'))
             .fontColor('#FFFFFF')
             .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
             .onClick(() => this.onUpdateRuntime())
         }
         .width('100%')
-        .padding(16)
+        .padding(14)
         .backgroundColor($r('app.color.update_card_bg'))
         .borderRadius(16)
         .border({ width: 1, color: $r('app.color.update_card_border') })
       }
 
+      // Primary action card: single prominent blue CTA + compact quick-launch row
       Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.square_grid_2x2'))
-            .fontSize(18)
-            .fontColor([$r('sys.color.ohos_id_color_emphasize')])
-          Text('iOS 桌面与系统应用')
-            .fontSize(15)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-            .layoutWeight(1)
-          Text(this.findInstalledHomeApp() ? 'iOS Home 已安装' : '可一键安装')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.findInstalledHomeApp() ? $r('app.color.status_success') : $r('sys.color.ohos_id_color_emphasize'))
-            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-            .backgroundColor($r('app.color.inset_background'))
-            .borderRadius(999)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Text('内置原生 iOS Home 桌面，支持并行流水线批量安装 iOS 系统应用（已安装项自动跳过）。')
-          .fontSize(12.5)
-          .lineHeight(18)
-          .fontColor($r('app.color.text_secondary'))
+        Button(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
           .width('100%')
+          .height(44)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .borderRadius(12)
+          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
+          .onClick(() => this.onPickAndInstallIpa())
 
         Row({ space: 10 }) {
-          Button(this.findInstalledHomeApp() ? '更新 iOS Home' : '安装 iOS Home')
-            .layoutWeight(1)
-            .height(42)
-            .borderRadius(12)
-            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-            .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
-              this.snapshot.signingReady && this.snapshot.ioscacheSoReady &&
-              this.snapshot.homeAppBundled && !this.snapshot.job.running)
-            .onClick(() => this.onInstallHomeOnly())
+          if (this.snapshot && this.snapshot.device.hasLauncher) {
+            Button('打开果易通')
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13.5)
+              .borderRadius(10)
+              .backgroundColor($r('app.color.inset_background'))
+              .fontColor($r('app.color.text_primary'))
+              .onClick(() => this.onOpenHarmonios())
+          }
 
           if (this.findInstalledHomeApp()) {
             Button('打开 iOS Home')
               .layoutWeight(1)
-              .height(42)
-              .borderRadius(12)
+              .height(38)
+              .fontSize(13.5)
+              .borderRadius(10)
               .backgroundColor($r('app.color.inset_background'))
               .fontColor($r('app.color.text_primary'))
               .onClick(() => {
@@ -1691,26 +1652,92 @@ struct Index {
                   this.onLaunchGuest(home);
                 }
               })
+          } else {
+            Button('安装 iOS Home')
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13.5)
+              .borderRadius(10)
+              .backgroundColor($r('app.color.inset_background'))
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
+                this.snapshot.signingReady && this.snapshot.ioscacheSoReady &&
+                this.snapshot.homeAppBundled && !this.snapshot.job.running)
+              .onClick(() => this.onInstallHomeOnly())
           }
         }
         .width('100%')
-
-        Button(
-          this.snapshot && this.snapshot.systemAppsReadyCount > 0
-            ? `批量安装 iOS 系统应用（已就绪 ${this.snapshot.systemAppsReadyCount} 个）`
-            : '管理 / 提取 iOS 系统应用'
-        )
-          .width('100%')
-          .height(40)
-          .borderRadius(12)
-          .backgroundColor($r('app.color.inset_background'))
-          .fontColor($r('app.color.text_primary'))
-          .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
-            this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running)
-          .onClick(() => this.openSystemAppsSheet())
       }
       .width('100%')
-      .padding(16)
+      .padding(14)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(16)
+      .border({ width: 0.5, color: $r('app.color.border_subtle') })
+
+      // Compact Settings-style entries for iOS system apps & iOS Home maintenance
+      Column() {
+        Row({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+            .fontSize(18)
+            .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+          Text('iOS 系统应用')
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .layoutWeight(1)
+          Text(this.snapshot && this.snapshot.systemAppsReadyCount > 0
+            ? `已就绪 ${this.snapshot.systemAppsReadyCount} 个`
+            : '管理 / 提取')
+            .fontSize(12.5)
+            .fontColor($r('app.color.text_secondary'))
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(13)
+            .fontColor([$r('app.color.text_secondary')])
+        }
+        .width('100%')
+        .padding({ top: 12, bottom: 12 })
+        .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
+          this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running)
+        .opacity(this.snapshot !== undefined && this.snapshot.device.connected &&
+          this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running ? 1 : 0.45)
+        .onClick(() => this.openSystemAppsSheet())
+
+        if (this.findInstalledHomeApp()) {
+          Divider().color($r('app.color.border_subtle'))
+          Row({ space: 10 }) {
+            SymbolGlyph($r('sys.symbol.house'))
+              .fontSize(18)
+              .fontColor([$r('app.color.status_success')])
+            Column({ space: 1 }) {
+              Text('iOS Home 桌面')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+              Text('已安装')
+                .fontSize(11.5)
+                .fontColor($r('app.color.status_success'))
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Button('更新')
+              .fontSize(12)
+              .height(28)
+              .padding({ left: 12, right: 12 })
+              .borderRadius(14)
+              .backgroundColor($r('app.color.inset_background'))
+              .fontColor($r('app.color.text_primary'))
+              .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
+                this.snapshot.signingReady && this.snapshot.ioscacheSoReady &&
+                this.snapshot.homeAppBundled && !this.snapshot.job.running)
+              .onClick(() => this.onInstallHomeOnly())
+          }
+          .width('100%')
+          .padding({ top: 10, bottom: 10 })
+        }
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14 })
       .backgroundColor($r('app.color.card_background'))
       .borderRadius(16)
       .border({ width: 0.5, color: $r('app.color.border_subtle') })
@@ -1724,31 +1751,6 @@ struct Index {
         }
       })
 
-      Column({ space: 10 }) {
-        Button(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
-          .width('100%')
-          .height(46)
-          .borderRadius(12)
-          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
-          .onClick(() => this.onPickAndInstallIpa())
-
-        if (this.snapshot && this.snapshot.device.hasLauncher) {
-          Button('打开果易通')
-            .width('100%')
-            .height(42)
-            .borderRadius(12)
-            .backgroundColor($r('app.color.inset_background'))
-            .fontColor($r('app.color.text_primary'))
-            .onClick(() => this.onOpenHarmonios())
-        }
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
-
       this.installQueueCard()
 
       this.jobProgressCard()
@@ -1758,7 +1760,7 @@ struct Index {
           if (this.snapshot.device.installedApps.length === 0) {
             Row() {
               Text('已安装应用')
-                .fontSize(13)
+                .fontSize(12.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.text_secondary'))
               Blank()
@@ -1772,21 +1774,21 @@ struct Index {
             .padding({ left: 4, right: 4 })
             .width('100%')
 
-            Text('暂无已安装的应用，点击上方「选择安装包」开始安装。')
+            Text('暂无已安装的应用，支持多选 .ipa / .tipa / .deb 排队安装。')
               .fontSize(13)
               .fontColor($r('app.color.text_secondary'))
               .textAlign(TextAlign.Center)
               .width('100%')
-              .padding({ top: 24, bottom: 24, left: 16, right: 16 })
+              .padding({ top: 22, bottom: 22, left: 16, right: 16 })
               .backgroundColor($r('app.color.card_background'))
               .borderRadius(16)
               .border({ width: 0.5, color: $r('app.color.border_subtle') })
           } else {
-            // User-installed apps always pinned at the top
-            Column({ space: 8 }) {
+            // User-installed apps grouped in one clean card
+            Column({ space: 6 }) {
               Row() {
                 Text(`用户应用 (${this.userInstalledApps().length})`)
-                  .fontSize(13)
+                  .fontSize(12.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.text_secondary'))
                 Blank()
@@ -1801,7 +1803,7 @@ struct Index {
               .width('100%')
 
               if (this.userInstalledApps().length === 0) {
-                Text('暂无用户安装的应用，点击上方「选择安装包」开始安装。')
+                Text('暂无用户安装的应用，支持多选 .ipa / .tipa / .deb 排队安装。')
                   .fontSize(13)
                   .fontColor($r('app.color.text_secondary'))
                   .textAlign(TextAlign.Center)
@@ -1811,19 +1813,29 @@ struct Index {
                   .borderRadius(16)
                   .border({ width: 0.5, color: $r('app.color.border_subtle') })
               } else {
-                ForEach(this.userInstalledApps(), (app: InstalledGuestItem) => {
-                  this.installedAppRow(app)
-                }, (app: InstalledGuestItem) => app.moduleName)
+                Column() {
+                  ForEach(this.userInstalledApps(), (app: InstalledGuestItem, idx: number) => {
+                    if (idx > 0) {
+                      Divider().color($r('app.color.border_subtle'))
+                    }
+                    this.installedAppRow(app)
+                  }, (app: InstalledGuestItem) => app.moduleName)
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14 })
+                .backgroundColor($r('app.color.card_background'))
+                .borderRadius(16)
+                .border({ width: 0.5, color: $r('app.color.border_subtle') })
               }
             }
             .width('100%')
 
-            // System apps cleanly separated below user apps
+            // System apps cleanly separated in a collapsible grouped card
             if (this.systemInstalledApps().length > 0) {
-              Column({ space: 8 }) {
+              Column({ space: 6 }) {
                 Row() {
                   Text(`系统应用 (${this.systemInstalledApps().length})`)
-                    .fontSize(13)
+                    .fontSize(12.5)
                     .fontWeight(FontWeight.Medium)
                     .fontColor($r('app.color.text_secondary'))
                   Blank()
@@ -1835,13 +1847,23 @@ struct Index {
                       this.showSystemApps = !this.showSystemApps;
                     })
                 }
-                .padding({ left: 4, right: 4, top: 4 })
+                .padding({ left: 4, right: 4, top: 2 })
                 .width('100%')
 
                 if (this.showSystemApps) {
-                  ForEach(this.systemInstalledApps(), (app: InstalledGuestItem) => {
-                    this.installedAppRow(app)
-                  }, (app: InstalledGuestItem) => app.moduleName)
+                  Column() {
+                    ForEach(this.systemInstalledApps(), (app: InstalledGuestItem, idx: number) => {
+                      if (idx > 0) {
+                        Divider().color($r('app.color.border_subtle'))
+                      }
+                      this.installedAppRow(app)
+                    }, (app: InstalledGuestItem) => app.moduleName)
+                  }
+                  .width('100%')
+                  .padding({ left: 14, right: 14 })
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(16)
+                  .border({ width: 0.5, color: $r('app.color.border_subtle') })
                 }
               }
               .width('100%')
@@ -2141,27 +2163,27 @@ struct Index {
           }
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: 8, bottom: 20 })
+        .padding({ left: 20, right: 20, top: 8, bottom: this.step < 3 ? 20 : Math.max(24, this.safeBottom + 16) })
       }
       .width('100%')
       .layoutWeight(1)
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
 
-      // Bottom wizard navigation bar
-      Row({ space: 12 }) {
-        if (this.step > 0) {
-          Button('上一步')
-            .layoutWeight(1)
-            .height(44)
-            .borderRadius(12)
-            .backgroundColor($r('app.color.inset_background'))
-            .fontColor($r('app.color.text_primary'))
-            .onClick(() => {
-              this.step = Math.max(0, this.step - 1);
-            })
-        }
-        if (this.step < 3) {
+      // Bottom wizard navigation bar (hidden on Step 4 where top tabs suffice)
+      if (this.step < 3) {
+        Row({ space: 12 }) {
+          if (this.step > 0) {
+            Button('上一步')
+              .layoutWeight(1)
+              .height(44)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.inset_background'))
+              .fontColor($r('app.color.text_primary'))
+              .onClick(() => {
+                this.step = Math.max(0, this.step - 1);
+              })
+          }
           Button('下一步')
             .layoutWeight(1)
             .height(44)
@@ -2170,11 +2192,11 @@ struct Index {
               this.step = Math.min(3, this.step + 1);
             })
         }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 10, bottom: Math.max(16, this.safeBottom + 10) })
+        .backgroundColor($r('app.color.card_background'))
+        .border({ width: { top: 0.5 }, color: $r('app.color.border_subtle') })
       }
-      .width('100%')
-      .padding({ left: 20, right: 20, top: 10, bottom: Math.max(16, this.safeBottom + 10) })
-      .backgroundColor($r('app.color.card_background'))
-      .border({ width: { top: 0.5 }, color: $r('app.color.border_subtle') })
     }
     .width('100%')
     .height('100%')

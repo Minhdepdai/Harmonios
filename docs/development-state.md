@@ -140,6 +140,15 @@
 2. **验证状态**：
    - `./ohos-installer/scripts/package_installer.sh --sign && harmonios installer deploy --device 10.0.0.140:37269` 编译签名并部署至 MRT-AL10，启动 `InstallerAbility` 截图确认界面与文案渲染正常且零 ArkTS/JS 异常（注：队列实际多包连续安装需用户点选多文件在真机验证）。
 
+### 2026-12-13 重整 `ohos-installer`「应用」页信息层级与紧凑分组布局（MRT-AL10）
+
+1. **重整 Step 4「应用」页面布局**（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）：
+   - 去除重复页面大标题与长段说明文字，主操作区收口为单一蓝色主按钮（「选择安装包」）+ 同排双快捷入口（「打开果易通」/「打开或安装 iOS Home」），消除此前双蓝色主按钮视觉冲突。
+   - 将「iOS 系统应用」管理/提取与「iOS Home 桌面」更新收口为紧凑设置项分组卡片（带分割线与右箭头/轻量更新胶囊）。
+   - 将「用户应用」与「系统应用」列表改为单卡片分组 + 细分割线，并在 Step 4 隐藏底部冗余的「上一步」导航栏（顶部 4 步标签始终可点），首屏即可直接展示全部已装用户应用与系统应用入口。
+2. **真机验证（MRT-AL10，`10.0.0.140:37269`）**：
+   - `./ohos-installer/scripts/package_installer.sh --sign && harmonios installer deploy` 编译部署成功，启动 `InstallerAbility` 截屏确认深色模式下主操作区、系统应用入口与 6 个用户应用全部清晰呈现在首屏。
+
 ### 2026-12-12 完整安装并跑通《我的世界》Minecraft 1.26.62（主菜单 80 FPS + 3D 创造模式实机进世界）（MRT-AL10）
 
 针对 `/Users/oboard/Downloads/Minecraft-1.26.62.ipa`（`com.mojang.minecraftpe`，670 MB IPA / 313.9 MB 主二进制 / 14,224 文件，模块 `guest_minecraf_c125b1b8` / `Guest_ce5922d1Ability`），在 MRT-AL10（`10.0.0.140:37269`，`versionCode=1000042`）历时 14 轮真机验证，定位并修复 13 项 AOT 转换、内核、安全、线程调度、MSL 编译与 Metal 渲染根因：
