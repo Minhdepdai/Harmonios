@@ -408,7 +408,13 @@ bool DispatchDarwinTrap(int number, void *context)
                 "AppCode entered via UIApplicationMain (lr=0x%{public}llx, traps=%{public}llu)",
                 (unsigned long long)callerPc, (unsigned long long)trapCount.load(std::memory_order_relaxed));
         }
-        if (!guestWorker && allowUiKitEarly && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+        if (isFullSim && !guestWorker &&
+            CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
+            !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
+            simMetalRegisterPending = true;
+            sceneResumePc = pc + 4;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else if (!guestWorker && allowUiKitEarly && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
             HM_TARGET_ENTRY_OFFSET != 16384) {
             earlyHooksPending = true;
             sceneResumePc = pc + 4;
@@ -466,7 +472,13 @@ bool DispatchDarwinTrap(int number, void *context)
         MarkAppCodeExecuted(pc);
         const bool allowWidgetEarly = !isFullSim && isHeadless &&
             CurrentSession().isWidgetExtension.load(std::memory_order_acquire);
-        if (!guestWorker && (sceneInjectionAllowed || allowWidgetEarly) &&
+        if (isFullSim && !guestWorker &&
+            CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
+            !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
+            simMetalRegisterPending = true;
+            sceneResumePc = pc + 4;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else if (!guestWorker && (sceneInjectionAllowed || allowWidgetEarly) &&
             !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
             HM_TARGET_ENTRY_OFFSET != 16384) {
             earlyHooksPending = true;
@@ -650,20 +662,32 @@ bool DispatchDarwinTrap(int number, void *context)
             fastFrame.number = fastNum;
             for (size_t i = 0; i < 8; ++i) fastFrame.arguments[i] = state.regs[i];
             fastFrame.nzcv = state.pstate;
-            if (!guestWorker && !isHeadless) {
-                gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
-                gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
-                gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
-                gRootActiveDarwinFp.store(state.regs[29], std::memory_order_relaxed);
-                gRootActiveDarwinArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
-                gRootActiveDarwinArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
-                gRootActiveDarwinArg2.store(fastFrame.arguments[2], std::memory_order_relaxed);
-                gRootActiveDarwinSyscall.store(fastNum, std::memory_order_release);
+            if (!guestWorker) {
+                auto &sess = CurrentSession();
+                sess.activeRootPc.store(pc, std::memory_order_relaxed);
+                sess.activeRootLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
+                sess.activeRootArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
+                sess.activeRootArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
+                sess.activeRootSyscall.store(fastNum, std::memory_order_release);
+                if (!isHeadless) {
+                    gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
+                    gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
+                    gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                    gRootActiveDarwinFp.store(state.regs[29], std::memory_order_relaxed);
+                    gRootActiveDarwinArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
+                    gRootActiveDarwinArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
+                    gRootActiveDarwinArg2.store(fastFrame.arguments[2], std::memory_order_relaxed);
+                    gRootActiveDarwinSyscall.store(fastNum, std::memory_order_release);
+                }
             }
             const bool wasHeld = guestGateHeld;
             const int fastDispatched = hm_darwin_dispatch(proc, &fastFrame);
-            if (!guestWorker && !isHeadless) {
-                gRootActiveDarwinSyscall.store(0, std::memory_order_release);
+            if (!guestWorker) {
+                CurrentSession().activeRootSyscall.store(0, std::memory_order_release);
+                if (!isHeadless) {
+                    gRootActiveDarwinSyscall.store(0, std::memory_order_release);
+                }
             }
             if (!wasHeld && guestGateHeld) GuestWaitLeave();
             if (fastDispatched == 0) {
@@ -680,6 +704,7 @@ bool DispatchDarwinTrap(int number, void *context)
     if (activeGuest && !isFullSim) EnsureRenderServerPort(activeGuest, proc);
     MarkAppCodeExecuted(pc);
     if (instruction == 0xd4360020) {
+        if (inspectingUiSnapshot) return false;
         // brk #0xb001: __os_unfair_lock_recursive_abort / corruption abort in libsystem_platform.
         // Recover from redundant lock aborts in interrupted guest threads by returning to caller.
         state.pc = state.regs[30];
@@ -836,11 +861,18 @@ bool DispatchDarwinTrap(int number, void *context)
                 (unsigned long long)state.regs[30]);
         }
     }
-    if (frame.number == 1 /* SYS_exit */ || frame.number == 520 /* SYS_terminate_with_payload */) {
-        const int exitCode = static_cast<int>(frame.arguments[0]);
+    const bool isSelfExit =
+        frame.number == 1 /* SYS_exit */ ||
+        (frame.number == 520 /* SYS_terminate_with_payload */ &&
+         (!isFullSim || frame.arguments[0] == 0 ||
+          static_cast<uint32_t>(frame.arguments[0]) == CurrentSession().logicalPid));
+    if (isSelfExit) {
+        const int exitCode = frame.number == 1 ? static_cast<int>(frame.arguments[0]) : 9;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Guest requested process exit via syscall %{public}lld (status=%{public}d fullSim=%{public}d)",
-            static_cast<long long>(frame.number), exitCode, isFullSim ? 1 : 0);
+            "Guest requested process exit via syscall %{public}lld (pid=%{public}llu status=%{public}d fullSim=%{public}d)",
+            static_cast<long long>(frame.number),
+            static_cast<unsigned long long>(CurrentSession().logicalPid),
+            exitCode, isFullSim ? 1 : 0);
         CurrentSession().stopRequested.store(true, std::memory_order_release);
         if (!isFullSim) {
             kits::ResetAudioKit();
@@ -889,15 +921,38 @@ bool DispatchDarwinTrap(int number, void *context)
         CurrentSession().scenePaints.load(std::memory_order_relaxed);
     const auto timerDeliveriesBefore = auditReceive ? hm_process_timer_delivery_count(proc) : 0;
 #endif
-    if (!guestWorker && !isHeadless) {
-        gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
-        gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
-        gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
-        gRootActiveDarwinFp.store(state.regs[29], std::memory_order_relaxed);
-        gRootActiveDarwinArg0.store(frame.arguments[0], std::memory_order_relaxed);
-        gRootActiveDarwinArg1.store(frame.arguments[1], std::memory_order_relaxed);
-        gRootActiveDarwinArg2.store(frame.arguments[2], std::memory_order_relaxed);
-        gRootActiveDarwinSyscall.store(frame.number, std::memory_order_release);
+    if (!guestWorker) {
+        auto &sess = CurrentSession();
+        sess.activeRootPc.store(pc, std::memory_order_relaxed);
+        sess.activeRootLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+        sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
+        sess.activeRootArg0.store(frame.arguments[0], std::memory_order_relaxed);
+        sess.activeRootArg1.store(frame.arguments[1], std::memory_order_relaxed);
+        sess.activeRootSyscall.store(frame.number, std::memory_order_release);
+        if (!isHeadless) {
+            gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
+            gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
+            gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+            gRootActiveDarwinFp.store(state.regs[29], std::memory_order_relaxed);
+            gRootActiveDarwinArg0.store(frame.arguments[0], std::memory_order_relaxed);
+            gRootActiveDarwinArg1.store(frame.arguments[1], std::memory_order_relaxed);
+            gRootActiveDarwinArg2.store(frame.arguments[2], std::memory_order_relaxed);
+            gRootActiveDarwinSyscall.store(frame.number, std::memory_order_release);
+        }
+    } else if (guestWorkerSlot < 16) {
+        auto &w = CurrentSession().activeWorkers[guestWorkerSlot];
+        w.workloop.store(workerWorkloop, std::memory_order_relaxed);
+        w.pc.store(pc, std::memory_order_relaxed);
+        w.lr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+        w.fp.store(state.regs[29], std::memory_order_relaxed);
+        w.syscall.store(frame.number, std::memory_order_release);
+    } else if (guestDynamicSlot < 16) {
+        auto &d = CurrentSession().activeDynamic[guestDynamicSlot];
+        d.workloop.store(frame.arguments[5] >> 32, std::memory_order_relaxed);
+        d.pc.store(pc, std::memory_order_relaxed);
+        d.lr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+        d.fp.store(state.regs[29], std::memory_order_relaxed);
+        d.syscall.store(frame.number, std::memory_order_release);
     }
     {
         // Keep the thread's live register/SP snapshot up to date before any
@@ -915,8 +970,15 @@ bool DispatchDarwinTrap(int number, void *context)
     }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
     recordSyscallPerf(frame.number, false, frame.arguments[1], frame.arguments[3], frame.result[0]);
-    if (!guestWorker && !isHeadless) {
-        gRootActiveDarwinSyscall.store(0, std::memory_order_release);
+    if (!guestWorker) {
+        CurrentSession().activeRootSyscall.store(0, std::memory_order_release);
+        if (!isHeadless) {
+            gRootActiveDarwinSyscall.store(0, std::memory_order_release);
+        }
+    } else if (guestWorkerSlot < 16) {
+        CurrentSession().activeWorkers[guestWorkerSlot].syscall.store(0, std::memory_order_release);
+    } else if (guestDynamicSlot < 16) {
+        CurrentSession().activeDynamic[guestDynamicSlot].syscall.store(0, std::memory_order_release);
     }
 #ifdef HM_CA_HOLD_EVENT_PROBE
     if (!guestWorker && (frame.number >= -95 && frame.number <= -91) &&
@@ -1039,10 +1101,11 @@ bool DispatchDarwinTrap(int number, void *context)
             "IOServiceOpen dispatched=%{public}d handlerCount=%{public}u result=0x%{public}llx",
             dispatched, hm_darwin_debug_iokit_open(proc), (unsigned long long)frame.result[0]);
     }
-    if (frame.number == -47 && (frame.arguments[4] >> 32) == 2865) {
+    if (frame.number == -47 && (frame.arguments[4] >> 32) == 2865 && frame.result[0] != 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "IOConnectMethod dispatched=%{public}d handlerCount=%{public}u result=0x%{public}llx",
-            dispatched, hm_darwin_debug_iokit_open(proc), (unsigned long long)frame.result[0]);
+            "IOConnectMethod err: remote=0x%{public}x dispatched=%{public}d result=0x%{public}llx",
+            static_cast<uint32_t>(frame.arguments[3]), dispatched,
+            (unsigned long long)frame.result[0]);
     }
     if (kLogMachMessages && inspectingUiSnapshot && frame.number == -47 && (frame.arguments[1] & 1)) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -1244,6 +1307,14 @@ bool DispatchDarwinTrap(int number, void *context)
         sceneBootstrapAttempted = true;
         uiSnapshot.attempted = true;
         uiSnapshot.stage = 90;
+        sceneResumePc = resumePc;
+        state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+    } else if (isFullSim && !guestWorker && !inspectingUiSnapshot &&
+            frame.number == -47 &&
+            (frame.arguments[4] >> 32) == 2862 &&
+            CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
+            !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
+        simMetalRegisterPending = true;
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
     } else if (!isFullSim && !guestWorker && !inspectingUiSnapshot &&

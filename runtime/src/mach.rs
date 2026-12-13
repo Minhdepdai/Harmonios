@@ -2,7 +2,8 @@
 //! independent of the host allocator and signal-unsafe locks.
 use crate::darwin::abi::{KernReturn, MachNotifyId, MPO_INSERT_SEND_RIGHT, MPO_REPLY_PORT};
 use crate::mig::PortDisposition;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const GENERATION: u64 = 3;
 const RECEIVE: u64 = 1 << 8;
@@ -34,6 +35,8 @@ pub struct SpaceTables {
 
 pub struct Space {
     tables: Box<SpaceTables>,
+    trace_enabled: AtomicBool,
+    slot_trace: Mutex<std::collections::HashMap<usize, Vec<(u32, &'static str, u32, u64, u64)>>>,
 }
 
 impl std::ops::Deref for Space {
@@ -67,11 +70,54 @@ impl Default for Space {
             slot.store(GENERATION | KERNEL, Ordering::Relaxed);
         }
         let _ = &mut tables;
-        Self { tables }
+        Self {
+            tables,
+            trace_enabled: AtomicBool::new(false),
+            slot_trace: Mutex::new(std::collections::HashMap::new()),
+        }
     }
 }
 
 impl Space {
+    pub fn enable_slot_trace(&self) {
+        self.trace_enabled.store(true, Ordering::Release);
+    }
+
+    pub fn debug_slot_raw(&self, name: u32) -> u64 {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        self.slots
+            .get(index)
+            .map_or(0, |slot| slot.load(Ordering::Acquire))
+    }
+
+    fn record_slot(&self, index: usize, op: &'static str, name: u32, old: u64, new: u64) {
+        if !self.trace_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        static NEXT_TID: AtomicU32 = AtomicU32::new(1);
+        thread_local! {
+            static THIS_TID: u32 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+        }
+        let tid = THIS_TID.with(|id| *id);
+        if let Ok(mut map) = self.slot_trace.lock() {
+            let entry = map.entry(index).or_default();
+            if entry.len() >= 32 {
+                // Keep the earliest 12 transitions (birth + initial teardown) and
+                // the latest 20 transitions so early port lifecycle bugs are never evicted.
+                entry.remove(12);
+            }
+            entry.push((tid, op, name, old, new));
+        }
+    }
+
+    pub fn slot_history(&self, name: u32) -> Vec<(u32, &'static str, u32, u64, u64)> {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        self.slot_trace
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&index).cloned())
+            .unwrap_or_default()
+    }
     /// Construct an ordinary or reply receive right, optionally with one send
     /// user ref for ordinary ports. Retain the reply designation for IPC.
     /// Guarding, typed ports and message queue options need separate semantics.
@@ -111,6 +157,7 @@ impl Space {
                     .compare_exchange(value, 0, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
             {
+                self.record_slot(index, "discard", name, value, 0);
                 self.guards[index].store(0, Ordering::Release);
                 self.notifications[index].store(0, Ordering::Release);
             }
@@ -374,7 +421,10 @@ impl Space {
                 (old & 65535) | ((next as u64) << 16)
             };
             match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return KernReturn::Success.code(),
+                Ok(_) => {
+                    self.record_slot(index, "mod_dead", name, old, value);
+                    return KernReturn::Success.code();
+                }
                 Err(actual) => old = actual,
             }
         }
@@ -404,6 +454,7 @@ impl Space {
             };
             match slot.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    self.record_slot(index, "destroy_name", name, old, next);
                     if next == 0 {
                         self.guards[index].store(0, Ordering::Release);
                         self.contexts[index].store(0, Ordering::Release);
@@ -521,7 +572,7 @@ impl Space {
         let Some(slot) = self.slots.get(index) else {
             return false;
         };
-        self.send_once_targets[index].load(Ordering::Acquire) != 0
+        let ok = self.send_once_targets[index].load(Ordering::Acquire) != 0
             && slot
                 .compare_exchange(
                     u64::from(name & 255),
@@ -529,7 +580,11 @@ impl Space {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
-                .is_ok()
+                .is_ok();
+        if ok {
+            self.record_slot(index, "discard_so", name, u64::from(name & 255), 0);
+        }
+        ok
     }
 
     /// A user send right to an object backed by a compatibility service or
@@ -574,7 +629,10 @@ impl Space {
             }
             let next = current | RECEIVE;
             match slot.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    self.record_slot(index, "grant_recv", name, current, next);
+                    return true;
+                }
                 Err(actual) => current = actual,
             }
         }
@@ -621,6 +679,7 @@ impl Space {
             };
             match slot.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    self.record_slot(index, "revoke_recv", name, current, next);
                     // Guard, context, timer, and port-set membership belong to the
                     // receive right and must be cleared even if send refs remain,
                     // so subsequent `deallocate()` to `slot == 0` never leaves a
@@ -693,7 +752,9 @@ impl Space {
                     self.members[index]
                         .iter()
                         .for_each(|word| word.store(0, Ordering::Release));
-                    (((index + 1) as u32) << 8) | generation
+                    let name = (((index + 1) as u32) << 8) | generation;
+                    self.record_slot(index, "alloc", name, 0, u64::from(generation) | kind);
+                    name
                 })
             })
     }
@@ -881,6 +942,7 @@ impl Space {
             };
             match slot.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    self.record_slot(index, "destruct", name, old, new);
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
                     self.notifications[index].store(0, Ordering::Release);
@@ -938,6 +1000,7 @@ impl Space {
             };
             match slot.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    self.record_slot(index, if rescued { "destruct_res" } else { "destruct_rlx" }, name, old, new);
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
                     self.notifications[index].store(0, Ordering::Release);
@@ -972,6 +1035,7 @@ impl Space {
             }
             match slot.compare_exchange_weak(old, 0, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    self.record_slot(index, "destroy", name, old, 0);
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
                     self.notifications[index].store(0, Ordering::Release);
@@ -1235,6 +1299,7 @@ impl Space {
             };
             match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    self.record_slot(index, "dealloc", name, old, value);
                     if value == 0 {
                         self.guards[index].store(0, Ordering::Release);
                         self.contexts[index].store(0, Ordering::Release);
@@ -1268,6 +1333,7 @@ impl Space {
                 -1 => match slot.compare_exchange_weak(old, 0, Ordering::AcqRel, Ordering::Acquire)
                 {
                     Ok(_) => {
+                        self.record_slot(index, "mod_pset", name, old, 0);
                         self.members[index]
                             .iter()
                             .for_each(|word| word.store(0, Ordering::Release));
@@ -1313,6 +1379,7 @@ impl Space {
             };
             match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    self.record_slot(index, "mod_send", name, old, value);
                     if value == 0 {
                         self.guards[index].store(0, Ordering::Release);
                         self.contexts[index].store(0, Ordering::Release);

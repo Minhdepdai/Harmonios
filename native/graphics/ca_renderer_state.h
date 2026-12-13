@@ -88,6 +88,8 @@ struct HandleEntry {
     std::array<double, 6> originalViewport {0, 0, 0, 0, 0, 1};
     bool auditPositions = false;
     uint8_t glassId = 0;
+    uint32_t iosurfaceId = 0;
+    std::vector<uint32_t> writtenIosurfaceIds {};
 };
 
 struct EntryPoints {
@@ -216,6 +218,7 @@ struct RendererSessionState {
     bool hasPresentationModifiers = true;
     RuntimeApi runtime;
     bool runtimeReady = false, facadesReady = false, entriesReady = false;
+    bool defaultDeviceAdded = false;
     bool scene1Ready = false, scene3Ready = false;
     std::string runtimeError;
     std::mutex runtimeMutex, facadeMutex, selectorMutex, handleMutex;

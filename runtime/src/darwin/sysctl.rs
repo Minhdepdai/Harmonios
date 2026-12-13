@@ -370,6 +370,9 @@ enum NameLookup {
 }
 
 fn lookup_name(name: &[u8]) -> Option<NameLookup> {
+    if name == b"security.codesigning.config" {
+        return Some(NameLookup::Oid(PRIV_OPT_ZERO));
+    }
     if name.starts_with(b"security.mac.") {
         if vpm_proc::is_simulator_mode() {
             return match name {

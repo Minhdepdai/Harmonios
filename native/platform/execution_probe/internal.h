@@ -201,6 +201,7 @@ extern thread_local bool sceneBootstrapAttempted;
 extern thread_local uint64_t sceneRetryAfterNs;
 extern thread_local uint64_t sceneResumePc;
 extern thread_local bool earlyHooksPending;
+extern thread_local bool simMetalRegisterPending;
 extern thread_local uint64_t idleMachReceiveCount;
 extern thread_local uint32_t lastIdleMachReceivePort;
 extern thread_local uint64_t lastIdleTrapCount;
@@ -272,6 +273,8 @@ extern thread_local size_t trapTraceNext;
 #if defined(__aarch64__)
 extern thread_local bool guestGateHeld;
 extern thread_local bool guestWorker;
+extern thread_local uint32_t guestWorkerSlot;
+extern thread_local uint32_t guestDynamicSlot;
 extern thread_local bool dynamicGuest;
 extern thread_local bool dynamicNormalExit;
 extern thread_local uint64_t dynamicExitStackAddr;

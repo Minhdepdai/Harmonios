@@ -1,7 +1,10 @@
 //! BSD file metadata calls resolve through the same guest-owned descriptor
 //! table as open/close. Paths are composed from registered virtual paths and
 //! the native layer confines their canonical targets to the extracted sysroot.
+use super::vpm_proc;
 use super::{Process, TrapFrame};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 const STAT64_SIZE: usize = 144;
 const MAX_PATH: usize = 1024;
@@ -294,6 +297,642 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     Some(0)
 }
 
+fn bulk_dir_cache() -> &'static Mutex<HashMap<(u32, i32), VecDeque<Vec<u8>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u32, i32), VecDeque<Vec<u8>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn on_close_host_fd(pid: u32, host_fd: i32) {
+    if let Ok(mut map) = bulk_dir_cache().lock() {
+        map.remove(&(pid, host_fd));
+    }
+}
+
+/// Pack a single XNU `getattrlist` / `getattrlistbulk` record for `guest_path` + `metadata`
+/// into `out`, returning the unpadded byte length (with `out[..4]` set to `used as u32`).
+/// Returns `Err(errno)` if unsupported attributes are requested without `ATTR_CMN_RETURNED_ATTRS`
+/// or if `out` is too small.
+fn pack_attrlist_record(
+    process: &Process,
+    guest_path: &[u8],
+    metadata: &[u8; STAT64_SIZE],
+    list: &[u8; 24],
+    flags: u64,
+    is_bulk: bool,
+    out: &mut [u8],
+) -> Result<usize, u32> {
+    if u16::from_le_bytes(list[..2].try_into().unwrap()) != 5 {
+        return Err(EINVAL);
+    }
+    let sim = vpm_proc::is_simulator_mode() || is_bulk;
+    let in_data_home = [
+        crate::bootstrap::GUEST_DATA_HOME.as_bytes(),
+        b"/var/mobile",
+        b"/private/var/mobile",
+        b"/var/jb",
+        b"/private/var/jb",
+    ]
+    .iter()
+    .any(|prefix| {
+        guest_path
+            .strip_prefix(*prefix)
+            .is_some_and(|relative| relative.is_empty() || relative[0] == b'/')
+    });
+
+    const RETURNED_ATTRS: u32 = 0x8000_0000;
+    const NAME: u32 = 0x0000_0001;
+    const DEVID: u32 = 0x0000_0002;
+    const FSID: u32 = 0x0000_0004;
+    const OBJECT_TYPE: u32 = 0x0000_0008;
+    const OBJTAG: u32 = 0x0000_0010;
+    const OBJID: u32 = 0x0000_0020;
+    const OBJPERMANENTID: u32 = 0x0000_0040;
+    const PAROBJID: u32 = 0x0000_0080;
+    const SCRIPT: u32 = 0x0000_0100;
+    const CRTIME: u32 = 0x0000_0200;
+    const MODTIME: u32 = 0x0000_0400;
+    const CHGTIME: u32 = 0x0000_0800;
+    const ACCTIME: u32 = 0x0000_1000;
+    const BKUPTIME: u32 = 0x0000_2000;
+    const FNDRINFO: u32 = 0x0000_4000;
+    const OWNER: u32 = 0x0000_8000;
+    const GROUP: u32 = 0x0001_0000;
+    const ACCESS_MASK: u32 = 0x0002_0000;
+    const FILE_FLAGS: u32 = 0x0004_0000;
+    const GEN_COUNT: u32 = 0x0008_0000;
+    const DOCUMENT_ID: u32 = 0x0010_0000;
+    const USERACCESS: u32 = 0x0020_0000;
+    const EXTENDED_SECURITY: u32 = 0x0040_0000;
+    const UUID: u32 = 0x0080_0000;
+    const GRPUUID: u32 = 0x0100_0000;
+    const FILE_ID: u32 = 0x0200_0000;
+    const PARENT_ID: u32 = 0x0400_0000;
+    const FULL_PATH: u32 = 0x0800_0000;
+    const ADDEDTIME: u32 = 0x1000_0000;
+    const CMN_ERROR: u32 = 0x2000_0000;
+    const DATA_PROTECT_FLAGS: u32 = 0x4000_0000;
+
+    const DIR_LINKCOUNT: u32 = 0x0000_0001;
+    const DIR_ENTRYCOUNT: u32 = 0x0000_0002;
+    const DIR_MOUNTSTATUS: u32 = 0x0000_0004;
+    const DIR_ALLOCSIZE: u32 = 0x0000_0008;
+    const DIR_IOBLOCKSIZE: u32 = 0x0000_0010;
+    const DIR_DATALENGTH: u32 = 0x0000_0020;
+
+    const LINK_COUNT: u32 = 0x0000_0001;
+    const FILE_TOTALSIZE: u32 = 0x0000_0002;
+    const FILE_ALLOCSIZE: u32 = 0x0000_0004;
+    const FILE_IOBLOCKSIZE: u32 = 0x0000_0008;
+    const FILE_CLUMPSIZE: u32 = 0x0000_0010;
+    const FILE_DEVTYPE: u32 = 0x0000_0020;
+    const FILE_FORKCOUNT: u32 = 0x0000_0040;
+    const FILE_FORKLIST: u32 = 0x0000_0080;
+    const FILE_DATALENGTH: u32 = 0x0000_0200;
+    const FILE_DATAALLOCSIZE: u32 = 0x0000_0400;
+    const FILE_RSRCLENGTH: u32 = 0x0000_1000;
+    const FILE_RSRCALLOCSIZE: u32 = 0x0000_2000;
+
+    const LEGACY_CMN: u32 = RETURNED_ATTRS
+        | NAME
+        | FSID
+        | OBJECT_TYPE
+        | CRTIME
+        | MODTIME
+        | CHGTIME
+        | ACCTIME
+        | OWNER
+        | GROUP
+        | ACCESS_MASK
+        | FILE_FLAGS
+        | FILE_ID
+        | FULL_PATH
+        | ADDEDTIME
+        | DATA_PROTECT_FLAGS;
+    const SIM_CMN: u32 = 0xffff_ffff;
+    const LEGACY_FILES: u32 =
+        LINK_COUNT | FILE_TOTALSIZE | FILE_ALLOCSIZE | FILE_DATALENGTH | FILE_DATAALLOCSIZE;
+    const SIM_FILES: u32 = LINK_COUNT
+        | FILE_TOTALSIZE
+        | FILE_ALLOCSIZE
+        | FILE_IOBLOCKSIZE
+        | FILE_CLUMPSIZE
+        | FILE_DEVTYPE
+        | FILE_FORKCOUNT
+        | FILE_FORKLIST
+        | FILE_DATALENGTH
+        | FILE_DATAALLOCSIZE
+        | FILE_RSRCLENGTH
+        | FILE_RSRCALLOCSIZE;
+    const SIM_DIR: u32 = DIR_LINKCOUNT
+        | DIR_ENTRYCOUNT
+        | DIR_MOUNTSTATUS
+        | DIR_ALLOCSIZE
+        | DIR_IOBLOCKSIZE
+        | DIR_DATALENGTH;
+    const VOL_SUPPORTED: u32 = 0x8000_0000 // ATTR_VOL_INFO
+        | 0x4000_0000 // ATTR_VOL_ATTRIBUTES
+        | 0x2000_0000 // ATTR_VOL_RESERVED_SIZE
+        | 0x1000_0000 // ATTR_VOL_QUOTA_SIZE
+        | 0x0080_0000 // ATTR_VOL_SPACEUSED
+        | 0x0040_0000 // ATTR_VOL_OWNER
+        | 0x0020_0000 // ATTR_VOL_FSSUBTYPE
+        | 0x0010_0000 // ATTR_VOL_FSTYPENAME
+        | 0x0008_0000 // ATTR_VOL_MOUNTEXTFLAGS
+        | 0x0004_0000 // ATTR_VOL_UUID
+        | 0x0002_0000 // ATTR_VOL_CAPABILITIES
+        | 0x0001_0000 // ATTR_VOL_ENCODINGSUSED
+        | 0x0000_8000 // ATTR_VOL_MOUNTEDDEVICE
+        | 0x0000_4000 // ATTR_VOL_MOUNTFLAGS
+        | 0x0000_2000 // ATTR_VOL_NAME
+        | 0x0000_1000 // ATTR_VOL_MOUNTPOINT
+        | 0x0000_0fff; // FSTYPE..MAXOBJCOUNT
+
+    let requested = u32::from_le_bytes(list[4..8].try_into().unwrap());
+    let vol_req = u32::from_le_bytes(list[8..12].try_into().unwrap());
+    let dir_req = u32::from_le_bytes(list[12..16].try_into().unwrap());
+    let files = u32::from_le_bytes(list[16..20].try_into().unwrap());
+    let fork_req = u32::from_le_bytes(list[20..24].try_into().unwrap());
+
+    let mode = u16::from_le_bytes(metadata[4..6].try_into().unwrap()) as u32;
+    let file_type: u32 = match mode & 0o170000 {
+        0o100000 => 1, // VREG
+        0o040000 => 2, // VDIR
+        0o060000 => 3, // VBLK
+        0o020000 => 4, // VCHR
+        0o120000 => 5, // VLNK
+        0o140000 => 6, // VSOCK
+        0o010000 => 7, // VFIFO
+        _ => 0,
+    };
+
+    let cmn_mask = if sim { SIM_CMN } else { LEGACY_CMN };
+    let file_mask = if sim { SIM_FILES } else { LEGACY_FILES };
+    let dir_mask = if sim { SIM_DIR } else { DIR_LINKCOUNT };
+
+    let mut returned = requested & cmn_mask;
+    if is_bulk {
+        returned |= RETURNED_ATTRS;
+    }
+    let returned_vol = if sim {
+        vol_req & VOL_SUPPORTED & !0x8000_0000
+    } else {
+        0
+    };
+    let returned_dir = if file_type == 2 {
+        dir_req & dir_mask
+    } else {
+        0
+    };
+    let returned_files = if file_type == 2 { 0 } else { files & file_mask };
+
+    let foundation_path_query = flags == 0x2001
+        && requested == (FULL_PATH | ACCESS_MASK | OBJECT_TYPE)
+        && files == LINK_COUNT;
+    let cfurl_resource_query = (flags & !0x827 == 0)
+        && vol_req == 0
+        && (returned & RETURNED_ATTRS != 0);
+
+    if !sim
+        && (((flags & !0x827 != 0) && !foundation_path_query && !cfurl_resource_query)
+            || (vol_req != 0)
+            || (returned & RETURNED_ATTRS == 0
+                && (requested != returned
+                    || files != returned_files
+                    || dir_req != returned_dir
+                    || fork_req != 0)))
+    {
+        return Err(45);
+    }
+
+    let path_str = String::from_utf8_lossy(guest_path);
+    let mnt = vpm_proc::mount_for_guest_path(&path_str);
+    let is_data_vol = path_str == "/private/var"
+        || path_str.starts_with("/private/var/")
+        || path_str == "/var"
+        || path_str.starts_with("/var/");
+
+    let mut used = 4usize;
+    let has_returned = returned & RETURNED_ATTRS != 0;
+    // XNU attr_pack_common: ATTR_CMN_ERROR comes right after attribute_set_t, out of bit
+    // order, and is omitted when ATTR_CMN_RETURNED_ATTRS is requested without
+    // FSOPT_PACK_INVAL_ATTRS (0x8) and there is no per-entry error.
+    let error_packed = (returned & CMN_ERROR != 0) && (!has_returned || (flags & 0x8 != 0));
+    let reported_cmn = if error_packed {
+        returned
+    } else {
+        returned & !CMN_ERROR
+    };
+
+    let mut ref_fixups: [(usize, &[u8]); 8] = [(0, b""); 8];
+    let mut ref_count = 0usize;
+    let put_u32 = |buf: &mut [u8], off: &mut usize, val: u32| -> Result<(), u32> {
+        if *off + 4 > buf.len() {
+            return Err(34);
+        }
+        buf[*off..*off + 4].copy_from_slice(&val.to_le_bytes());
+        *off += 4;
+        Ok(())
+    };
+    let put_u64 = |buf: &mut [u8], off: &mut usize, val: u64| -> Result<(), u32> {
+        if *off + 8 > buf.len() {
+            return Err(34);
+        }
+        buf[*off..*off + 8].copy_from_slice(&val.to_le_bytes());
+        *off += 8;
+        Ok(())
+    };
+    let put_bytes = |buf: &mut [u8], off: &mut usize, src: &[u8]| -> Result<(), u32> {
+        if *off + src.len() > buf.len() {
+            return Err(34);
+        }
+        buf[*off..*off + src.len()].copy_from_slice(src);
+        *off += src.len();
+        Ok(())
+    };
+
+    if has_returned {
+        put_u32(out, &mut used, reported_cmn)?;
+        put_u32(out, &mut used, returned_vol)?;
+        put_u32(out, &mut used, returned_dir)?;
+        put_u32(out, &mut used, returned_files)?;
+        put_u32(out, &mut used, 0)?;
+    }
+    if error_packed {
+        put_u32(out, &mut used, 0)?;
+    }
+
+    let trimmed = match guest_path.iter().rposition(|&b| b != b'/') {
+        Some(last) => &guest_path[..=last],
+        None => b"/",
+    };
+    let leaf = match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(slash) if slash + 1 < trimmed.len() => &trimmed[slash + 1..],
+        _ => trimmed,
+    };
+
+    let name_ref_off = if returned & NAME != 0 {
+        let pos = used;
+        put_u64(out, &mut used, 0)?;
+        Some(pos)
+    } else {
+        None
+    };
+    if returned & DEVID != 0 {
+        if sim {
+            put_u32(out, &mut used, mnt.fsid as u32)?;
+        } else {
+            put_bytes(out, &mut used, &metadata[0..4])?;
+        }
+    }
+    if returned & FSID != 0 {
+        if sim {
+            put_u32(out, &mut used, mnt.fsid as u32)?;
+            put_u32(out, &mut used, 26)?; // VT_APFS
+        } else {
+            put_bytes(out, &mut used, &metadata[0..4])?;
+            put_u32(out, &mut used, 0)?;
+        }
+    }
+    if returned & OBJECT_TYPE != 0 {
+        put_u32(out, &mut used, file_type)?;
+    }
+    if returned & OBJTAG != 0 {
+        put_u32(out, &mut used, 29)?; // VT_APFS
+    }
+    let is_vol_root = guest_path == b"/" || guest_path == b"/private/var" || guest_path == b"/var";
+    let ino = if sim && is_vol_root {
+        2u64
+    } else {
+        u64::from_le_bytes(metadata[8..16].try_into().unwrap())
+    };
+    let parent_ino: u64 = if is_vol_root { 1 } else { 2 };
+    if returned & OBJID != 0 {
+        put_u64(out, &mut used, ino)?;
+    }
+    if returned & OBJPERMANENTID != 0 {
+        put_u64(out, &mut used, ino)?;
+    }
+    if returned & PAROBJID != 0 {
+        put_u64(out, &mut used, parent_ino)?;
+    }
+    if returned & SCRIPT != 0 {
+        put_u32(out, &mut used, 0)?;
+    }
+    if returned & CRTIME != 0 {
+        put_bytes(out, &mut used, &metadata[80..96])?;
+    }
+    if returned & MODTIME != 0 {
+        put_bytes(out, &mut used, &metadata[48..64])?;
+    }
+    if returned & CHGTIME != 0 {
+        put_bytes(out, &mut used, &metadata[64..80])?;
+    }
+    if returned & ACCTIME != 0 {
+        put_bytes(out, &mut used, &metadata[32..48])?;
+    }
+    if returned & BKUPTIME != 0 {
+        put_bytes(out, &mut used, &[0u8; 16])?;
+    }
+    if returned & FNDRINFO != 0 {
+        put_bytes(out, &mut used, &[0u8; 32])?;
+    }
+    let owner = if sim {
+        u32::from_le_bytes(metadata[16..20].try_into().unwrap())
+    } else if in_data_home {
+        2000
+    } else {
+        0
+    };
+    let group = if sim {
+        u32::from_le_bytes(metadata[20..24].try_into().unwrap())
+    } else {
+        owner
+    };
+    if returned & OWNER != 0 {
+        put_u32(out, &mut used, owner)?;
+    }
+    if returned & GROUP != 0 {
+        put_u32(out, &mut used, group)?;
+    }
+    if returned & ACCESS_MASK != 0 {
+        let mask = if sim { mode & 0o177777 } else { mode & 0o7777 };
+        put_u32(out, &mut used, mask)?;
+    }
+    if returned & FILE_FLAGS != 0 {
+        put_u32(out, &mut used, 0)?;
+    }
+    if returned & GEN_COUNT != 0 {
+        put_u32(out, &mut used, 0)?;
+    }
+    if returned & DOCUMENT_ID != 0 {
+        put_u32(out, &mut used, 0)?;
+    }
+    if returned & USERACCESS != 0 {
+        put_u32(out, &mut used, 7)?; // R|W|X
+    }
+    if returned & EXTENDED_SECURITY != 0 {
+        put_u64(out, &mut used, 0)?; // empty attrreference_t
+    }
+    if returned & UUID != 0 {
+        put_bytes(out, &mut used, &[0u8; 16])?;
+    }
+    if returned & GRPUUID != 0 {
+        put_bytes(out, &mut used, &[0u8; 16])?;
+    }
+    if returned & FILE_ID != 0 {
+        put_u64(out, &mut used, ino)?;
+    }
+    if returned & PARENT_ID != 0 {
+        put_u64(out, &mut used, parent_ino)?;
+    }
+    let fullpath_ref_off = if returned & FULL_PATH != 0 {
+        let pos = used;
+        put_u64(out, &mut used, 0)?;
+        Some(pos)
+    } else {
+        None
+    };
+    if returned & ADDEDTIME != 0 {
+        put_bytes(out, &mut used, &metadata[64..80])?;
+    }
+    if returned & DATA_PROTECT_FLAGS != 0 {
+        put_u32(out, &mut used, 4)?; // PROTECTION_CLASS_D
+    }
+
+    // Volume attributes in exact XNU vfs_attrlist.c fixed-field order.
+    if returned_vol != 0 {
+        const ROOT_UUID: [u8; 16] = [
+            0x2e, 0x2a, 0xb4, 0x7b, 0x9c, 0x29, 0x3d, 0x5b,
+            0x9f, 0x11, 0x2f, 0x6e, 0x6c, 0x2c, 0x1a, 0x27,
+        ];
+        const DATA_UUID: [u8; 16] = [
+            0x2e, 0x2a, 0xb4, 0x7b, 0x9c, 0x29, 0x3d, 0x5b,
+            0x9f, 0x11, 0x2f, 0x6e, 0x6c, 0x2c, 0x1a, 0x28,
+        ];
+        let mountpoint: &[u8] = mnt.on.as_bytes();
+        let vol_name: &[u8] = if is_data_vol { b"Data" } else { b"System" };
+        let mount_dev: &[u8] = mnt.from.as_bytes();
+        let fstype_name: &[u8] = mnt.fstype.as_bytes();
+        const VOL_ORDER: [u32; 27] = [
+            0, 1, 2, 3, 4, 23, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 28, 29, 30,
+            20, 22, 21,
+        ];
+        for bit in VOL_ORDER {
+            if returned_vol & (1u32 << bit) == 0 {
+                continue;
+            }
+            match bit {
+                0 => put_u32(out, &mut used, 26)?,
+                1 => put_u32(out, &mut used, 0x4244)?,
+                2 => put_u64(out, &mut used, 128u64 << 30)?,
+                3 => put_u64(out, &mut used, 64u64 << 30)?,
+                4 => put_u64(out, &mut used, 64u64 << 30)?,
+                23 => put_u64(out, &mut used, 64u64 << 30)?,
+                5 => put_u64(out, &mut used, 4096)?,
+                6 => put_u64(out, &mut used, 4096)?,
+                7 => put_u32(out, &mut used, 1 << 20)?,
+                8 => put_u32(out, &mut used, 65536)?,
+                9 => put_u32(out, &mut used, 49152)?,
+                10 => put_u32(out, &mut used, 16384)?,
+                11 => put_u32(out, &mut used, u32::MAX / 2)?,
+                12 => {
+                    ref_fixups[ref_count] = (used, mountpoint);
+                    ref_count += 1;
+                    put_u64(out, &mut used, 0)?;
+                }
+                13 => {
+                    ref_fixups[ref_count] = (used, vol_name);
+                    ref_count += 1;
+                    put_u64(out, &mut used, 0)?;
+                }
+                14 => put_u32(out, &mut used, mnt.flags)?,
+                15 => {
+                    ref_fixups[ref_count] = (used, mount_dev);
+                    ref_count += 1;
+                    put_u64(out, &mut used, 0)?;
+                }
+                16 => put_u64(out, &mut used, 0)?,
+                17 => {
+                    // Full iOS APFS capabilities (matching XNU/iDroid): persistent IDs,
+                    // symlinks, hard links, case-sensitive/preserving, fast statfs, 2TB,
+                    // hidden files, decmpfs, 64-bit IDs, plus extended attrs & attrlist.
+                    let fmt_caps: u32 = 0x0000_0001
+                        | 0x0000_0002
+                        | 0x0000_0004
+                        | 0x0000_0040
+                        | 0x0000_0080
+                        | 0x0000_0100
+                        | 0x0000_0200
+                        | 0x0000_0400
+                        | 0x0000_0800
+                        | 0x0000_2000
+                        | 0x0001_0000
+                        | 0x0002_0000
+                        | if !is_data_vol && mnt.on == "/" {
+                            0x0200_0000 // VOL_CAP_FMT_SEALED
+                        } else {
+                            0
+                        };
+                    let int_caps: u32 = 0x0000_0002
+                        | 0x0000_0008
+                        | 0x0000_0040
+                        | 0x0000_0080
+                        | 0x0000_0100
+                        | 0x0000_0200
+                        | 0x0000_0400
+                        | 0x0000_0800
+                        | 0x0000_4000
+                        | 0x0001_0000
+                        | 0x0004_0000
+                        | 0x0008_0000;
+                    put_u32(out, &mut used, fmt_caps)?;
+                    put_u32(out, &mut used, int_caps)?;
+                    put_u32(out, &mut used, 0)?;
+                    put_u32(out, &mut used, 0)?;
+                    put_u32(out, &mut used, 0xffff_ffff)?;
+                    put_u32(out, &mut used, 0xffff_ffff)?;
+                    put_u32(out, &mut used, 0)?;
+                    put_u32(out, &mut used, 0)?;
+                }
+                18 => {
+                    let uuid = if is_data_vol { &DATA_UUID } else { &ROOT_UUID };
+                    put_bytes(out, &mut used, uuid)?;
+                }
+                19 => put_u32(out, &mut used, 0)?,
+                28 => put_u64(out, &mut used, 0)?,
+                29 => put_u64(out, &mut used, 0)?,
+                30 => {
+                    for _ in 0..2 {
+                        put_u32(out, &mut used, cmn_mask)?;
+                        put_u32(out, &mut used, VOL_SUPPORTED)?;
+                        put_u32(out, &mut used, dir_mask)?;
+                        put_u32(out, &mut used, file_mask)?;
+                        put_u32(out, &mut used, 0)?;
+                    }
+                }
+                20 => {
+                    ref_fixups[ref_count] = (used, fstype_name);
+                    ref_count += 1;
+                    put_u64(out, &mut used, 0)?;
+                }
+                22 => put_u32(out, &mut used, 0)?,
+                21 => put_u32(out, &mut used, 0)?,
+                _ => {}
+            }
+        }
+    }
+
+    // Directory attributes.
+    if returned_dir != 0 {
+        let links = (u16::from_le_bytes(metadata[6..8].try_into().unwrap()) as u32).max(2);
+        if returned_dir & DIR_LINKCOUNT != 0 {
+            put_u32(out, &mut used, links)?;
+        }
+        if returned_dir & DIR_ENTRYCOUNT != 0 {
+            put_u32(out, &mut used, links.saturating_sub(2))?;
+        }
+        if returned_dir & DIR_MOUNTSTATUS != 0 {
+            put_u32(out, &mut used, u32::from(is_vol_root))?;
+        }
+        if returned_dir & DIR_ALLOCSIZE != 0 {
+            put_u64(out, &mut used, 4096)?;
+        }
+        if returned_dir & DIR_IOBLOCKSIZE != 0 {
+            put_u32(out, &mut used, 4096)?;
+        }
+        if returned_dir & DIR_DATALENGTH != 0 {
+            put_u64(out, &mut used, 4096)?;
+        }
+    }
+
+    // File attributes.
+    if returned_files != 0 {
+        let links = u16::from_le_bytes(metadata[6..8].try_into().unwrap()) as u32;
+        let file_size = u64::from_le_bytes(metadata[96..104].try_into().unwrap());
+        let alloc_size =
+            u64::from_le_bytes(metadata[104..112].try_into().unwrap()).saturating_mul(512);
+        if returned_files & LINK_COUNT != 0 {
+            put_u32(out, &mut used, links)?;
+        }
+        if returned_files & FILE_TOTALSIZE != 0 {
+            put_u64(out, &mut used, file_size)?;
+        }
+        if returned_files & FILE_ALLOCSIZE != 0 {
+            put_u64(out, &mut used, alloc_size)?;
+        }
+        if returned_files & FILE_IOBLOCKSIZE != 0 {
+            put_u32(out, &mut used, 4096)?;
+        }
+        if returned_files & FILE_CLUMPSIZE != 0 {
+            put_u32(out, &mut used, 4096)?;
+        }
+        if returned_files & FILE_DEVTYPE != 0 {
+            put_u32(out, &mut used, 0)?;
+        }
+        if returned_files & FILE_FORKCOUNT != 0 {
+            put_u32(out, &mut used, 0)?;
+        }
+        if returned_files & FILE_FORKLIST != 0 {
+            put_u32(out, &mut used, 0)?;
+        }
+        if returned_files & FILE_DATALENGTH != 0 {
+            put_u64(out, &mut used, file_size)?;
+        }
+        if returned_files & FILE_DATAALLOCSIZE != 0 {
+            put_u64(out, &mut used, alloc_size)?;
+        }
+        if returned_files & FILE_RSRCLENGTH != 0 {
+            put_u64(out, &mut used, 0)?;
+        }
+        if returned_files & FILE_RSRCALLOCSIZE != 0 {
+            put_u64(out, &mut used, 0)?;
+        }
+    }
+
+    // Variable-length strings placed AFTER all fixed fields (4-byte aligned).
+    if let Some(ref_off) = name_ref_off {
+        let padded = (leaf.len() + 4) & !3;
+        if used + padded > out.len() {
+            return Err(34);
+        }
+        out[ref_off..ref_off + 4].copy_from_slice(&((used - ref_off) as u32).to_le_bytes());
+        out[ref_off + 4..ref_off + 8].copy_from_slice(&((leaf.len() + 1) as u32).to_le_bytes());
+        out[used..used + leaf.len()].copy_from_slice(leaf);
+        out[used + leaf.len()..used + padded].fill(0);
+        used += padded;
+    }
+    if let Some(ref_off) = fullpath_ref_off {
+        let padded = (guest_path.len() + 4) & !3;
+        if used + padded > out.len() {
+            return Err(34);
+        }
+        out[ref_off..ref_off + 4].copy_from_slice(&((used - ref_off) as u32).to_le_bytes());
+        out[ref_off + 4..ref_off + 8]
+            .copy_from_slice(&((guest_path.len() + 1) as u32).to_le_bytes());
+        out[used..used + guest_path.len()].copy_from_slice(guest_path);
+        out[used + guest_path.len()..used + padded].fill(0);
+        used += padded;
+    }
+    for &(ref_off, bytes) in &ref_fixups[..ref_count] {
+        let with_nul = bytes.len() + 1;
+        let padded = (with_nul + 3) & !3;
+        if used + padded > out.len() {
+            return Err(34);
+        }
+        let data_off = (used - ref_off) as i32;
+        let data_len = with_nul as u32;
+        out[ref_off..ref_off + 4].copy_from_slice(&data_off.to_le_bytes());
+        out[ref_off + 4..ref_off + 8].copy_from_slice(&data_len.to_le_bytes());
+        out[used..used + bytes.len()].copy_from_slice(bytes);
+        out[used + bytes.len()..used + padded].fill(0);
+        used += padded;
+    }
+
+    let _ = process;
+    out[..4].copy_from_slice(&(used as u32).to_le_bytes());
+    Ok(used)
+}
+
 pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let stat = process.file_stat?;
     let copy_in = process.copy_in?;
@@ -304,19 +943,6 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Ok(size) => size,
         Err(error) => return Some(error),
     };
-    let in_data_home = [
-        crate::bootstrap::GUEST_DATA_HOME.as_bytes(),
-        b"/var/mobile",
-        b"/private/var/mobile",
-        b"/var/jb",
-        b"/private/var/jb",
-    ]
-    .iter()
-    .any(|prefix| {
-        path[..size]
-            .strip_prefix(*prefix)
-            .is_some_and(|relative| relative.is_empty() || relative[0] == b'/')
-    });
     let mut list = [0u8; 24];
     if unsafe {
         copy_in(
@@ -333,7 +959,7 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(EINVAL);
     }
     let mut metadata = [0; STAT64_SIZE];
-    let getattr_stat_flags = if super::vpm_proc::is_simulator_mode() && (flags & 1) != 0 {
+    let getattr_stat_flags = if vpm_proc::is_simulator_mode() && (flags & 1) != 0 {
         1
     } else {
         0
@@ -352,317 +978,22 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if error != 0 {
         return Some(error);
     }
-    const RETURNED_ATTRS: u32 = 0x8000_0000;
-    const NAME: u32 = 0x0000_0001;
-    const DEVID: u32 = 0x0000_0002;
-    const FSID: u32 = 0x0000_0004;
-    const OBJECT_TYPE: u32 = 0x0000_0008;
-    const OBJTAG: u32 = 0x0000_0010;
-    const OBJID: u32 = 0x0000_0020;
-    const PAROBJID: u32 = 0x0000_0080;
-    const CRTIME: u32 = 0x0000_0200;
-    const MODTIME: u32 = 0x0000_0400;
-    const CHGTIME: u32 = 0x0000_0800;
-    const ACCTIME: u32 = 0x0000_1000;
-    const OWNER: u32 = 0x0000_8000;
-    const GROUP: u32 = 0x0001_0000;
-    const ACCESS_MASK: u32 = 0x0002_0000;
-    const FILE_FLAGS: u32 = 0x0004_0000;
-    const FILE_ID: u32 = 0x0200_0000;
-    const PARENT_ID: u32 = 0x0400_0000;
-    const FULL_PATH: u32 = 0x0800_0000;
-    const ADDEDTIME: u32 = 0x1000_0000;
-    const DATA_PROTECT_FLAGS: u32 = 0x4000_0000;
-    const LINK_COUNT: u32 = 0x0000_0001;
-    const FILE_TOTALSIZE: u32 = 0x0000_0002;
-    const FILE_ALLOCSIZE: u32 = 0x0000_0004;
-    const FILE_DATALENGTH: u32 = 0x0000_0200;
-    const FILE_DATAALLOCSIZE: u32 = 0x0000_0400;
-    const SUPPORTED: u32 = RETURNED_ATTRS
-        | NAME
-        | FSID
-        | OBJECT_TYPE
-        | CRTIME
-        | MODTIME
-        | CHGTIME
-        | ACCTIME
-        | OWNER
-        | GROUP
-        | ACCESS_MASK
-        | FILE_FLAGS
-        | FILE_ID
-        | FULL_PATH
-        | ADDEDTIME
-        | DATA_PROTECT_FLAGS;
-    const SUPPORTED_FILES: u32 =
-        LINK_COUNT | FILE_TOTALSIZE | FILE_ALLOCSIZE | FILE_DATALENGTH | FILE_DATAALLOCSIZE;
-    let requested = u32::from_le_bytes(list[4..8].try_into().unwrap());
-    let vol_req = u32::from_le_bytes(list[8..12].try_into().unwrap());
-    let dir_req = u32::from_le_bytes(list[12..16].try_into().unwrap());
-    let files = u32::from_le_bytes(list[16..20].try_into().unwrap());
-    let fork_req = u32::from_le_bytes(list[20..24].try_into().unwrap());
-    let mode = u16::from_le_bytes(metadata[4..6].try_into().unwrap()) as u32;
-    let file_type: u32 = match mode & 0o170000 {
-        0o100000 => 1,
-        0o040000 => 2,
-        0o120000 => 5,
-        _ => 0,
+    let mut bytes = [0u8; MAX_PATH * 2 + 512];
+    let used = match pack_attrlist_record(
+        process,
+        &path[..size],
+        &metadata,
+        &list,
+        flags,
+        false,
+        &mut bytes,
+    ) {
+        Ok(n) => n,
+        Err(err) => return Some(err),
     };
-    let returned = requested & SUPPORTED;
-    let returned_files = if file_type == 2 {
-        0
-    } else {
-        files & SUPPORTED_FILES
-    };
-    let foundation_path_query = flags == 0x2001
-        && requested == (FULL_PATH | ACCESS_MASK | OBJECT_TYPE)
-        && files == LINK_COUNT;
-    let cfurl_resource_query = (flags & !0x827 == 0)
-        && vol_req == 0
-        && (returned & RETURNED_ATTRS != 0);
-    // Simulator Mode volume UUID / volume attributes queries (e.g. `fseventsd` querying
-    // `ATTR_VOL_UUID = 0x40000`, `securityd`/`bluetoothd` querying `ATTR_VOL_INFO|ATTR_VOL_ATTRIBUTES = 0xc0000000`).
-    if super::vpm_proc::is_simulator_mode()
-        && vol_req != 0
-        && (vol_req & !(0x8000_0000 | 0x4000_0000 | 0x0004_0000)) == 0
-        && (vol_req & (0x4000_0000 | 0x0004_0000)) != 0
-        && (requested & !RETURNED_ATTRS) == 0
-        && dir_req == 0
-        && files == 0
-        && fork_req == 0
-    {
-        const VOL_UUID: [u8; 16] = [
-            0x2e, 0x2a, 0xb4, 0x7b, 0x9c, 0x29, 0x3d, 0x5b,
-            0x9f, 0x11, 0x2f, 0x6e, 0x6c, 0x2c, 0x1a, 0x27,
-        ];
-        let mut vbuf = [0u8; 96];
-        let mut vused = 4usize;
-        if requested & RETURNED_ATTRS != 0 {
-            vbuf[4..8].copy_from_slice(&RETURNED_ATTRS.to_le_bytes());
-            vbuf[8..12].copy_from_slice(&(vol_req & (0x4000_0000 | 0x0004_0000)).to_le_bytes());
-            vused += 20;
-        }
-        if vol_req & 0x0004_0000 != 0 {
-            vbuf[vused..vused + 16].copy_from_slice(&VOL_UUID);
-            vused += 16;
-        }
-        if vol_req & 0x4000_0000 != 0 {
-            // `vol_attributes_attr_t`: two `attribute_set_t` (validattr[20] + nativeattr[20]).
-            for off in [0usize, 20usize] {
-                vbuf[vused + off..vused + off + 4].copy_from_slice(&SUPPORTED.to_le_bytes());
-                vbuf[vused + off + 4..vused + off + 8]
-                    .copy_from_slice(&(0x8000_0000u32 | 0x4000_0000 | 0x0004_0000).to_le_bytes());
-                vbuf[vused + off + 8..vused + off + 12].copy_from_slice(&1u32.to_le_bytes());
-                vbuf[vused + off + 12..vused + off + 16]
-                    .copy_from_slice(&SUPPORTED_FILES.to_le_bytes());
-            }
-            vused += 40;
-        }
-        if capacity < vused as u64 && flags & 4 == 0 {
-            return Some(34);
-        }
-        vbuf[..4].copy_from_slice(&(vused as u32).to_le_bytes());
-        return Some(
-            if unsafe {
-                copy_out(
-                    process.host_context,
-                    output,
-                    vbuf.as_ptr(),
-                    vused.min(capacity as usize),
-                )
-            } == 0
-            {
-                0
-            } else {
-                EFAULT
-            },
-        );
-    }
-    const DIR_LINKCOUNT: u32 = 0x0000_0001;
-    let returned_dir = if file_type == 2 {
-        dir_req & DIR_LINKCOUNT
-    } else {
-        0
-    };
-    // When returned attributes are requested, unsupported attributes can be
-    // omitted provided the caller did not ask for their packed placeholders
-    // (FSOPT_PACK_INVAL_ATTRS = 0x8). Volume queries keep ENOTSUP.
-    if ((flags & !0x827 != 0) && !foundation_path_query && !cfurl_resource_query)
-        || (vol_req != 0)
-        || (returned & RETURNED_ATTRS == 0
-            && (requested != returned
-                || files != returned_files
-                || dir_req != returned_dir
-                || fork_req != 0))
-    {
-        static LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        // 0x2b (NAME | DEVID | OBJTYPE | OBJID) is Darwin libc realpath()'s fast-path
-        // probe, which intentionally receives ENOTSUP (45) to fall back to lstat/readlink.
-        if requested != 0x2b && LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
-            super::xpc::console_line(
-                process,
-                format_args!(
-                    "getattrlist ENOTSUP flags=0x{flags:x} cmn=0x{requested:x} vol=0x{vol_req:x} dir=0x{dir_req:x} file=0x{files:x} fork=0x{fork_req:x} path={}",
-                    String::from_utf8_lossy(&path[..size])
-                ),
-            );
-        }
-        return Some(45);
-    }
-    let mut bytes = [0u8; MAX_PATH * 2 + 256];
-    let mut used = 4;
-    if returned & RETURNED_ATTRS != 0 {
-        bytes[used..used + 4].copy_from_slice(&returned.to_le_bytes());
-        bytes[used + 8..used + 12].copy_from_slice(&returned_dir.to_le_bytes());
-        bytes[used + 12..used + 16].copy_from_slice(&returned_files.to_le_bytes());
-        used += 20;
-    }
-    let name_reference = used;
-    if returned & NAME != 0 {
-        used += 8;
-    }
-    if returned & DEVID != 0 {
-        bytes[used..used + 4].copy_from_slice(&metadata[0..4]);
-        used += 4;
-    }
-    if returned & FSID != 0 {
-        bytes[used..used + 4].copy_from_slice(&metadata[0..4]);
-        bytes[used + 4..used + 8].copy_from_slice(&0u32.to_le_bytes());
-        used += 8;
-    }
-    if returned & OBJECT_TYPE != 0 {
-        bytes[used..used + 4].copy_from_slice(&file_type.to_le_bytes());
-        used += 4;
-    }
-    if returned & OBJTAG != 0 {
-        bytes[used..used + 4].copy_from_slice(&26u32.to_le_bytes()); // VT_APFS
-        used += 4;
-    }
-    if returned & OBJID != 0 {
-        bytes[used..used + 8].copy_from_slice(&metadata[8..16]);
-        used += 8;
-    }
-    if returned & PAROBJID != 0 {
-        let parent_ino: u64 = if &path[..size] == b"/" || &path[..size] == b"/private/var" {
-            1
-        } else {
-            2
-        };
-        bytes[used..used + 8].copy_from_slice(&parent_ino.to_le_bytes());
-        used += 8;
-    }
-    if returned & CRTIME != 0 {
-        bytes[used..used + 16].copy_from_slice(&metadata[80..96]);
-        used += 16;
-    }
-    if returned & MODTIME != 0 {
-        bytes[used..used + 16].copy_from_slice(&metadata[48..64]);
-        used += 16;
-    }
-    if returned & CHGTIME != 0 {
-        bytes[used..used + 16].copy_from_slice(&metadata[64..80]);
-        used += 16;
-    }
-    if returned & ACCTIME != 0 {
-        bytes[used..used + 16].copy_from_slice(&metadata[32..48]);
-        used += 16;
-    }
-    let owner = if in_data_home { 2000 } else { 0 };
-    for (attribute, value) in [
-        (OWNER, owner),
-        (GROUP, owner),
-        (ACCESS_MASK, mode & 0o7777),
-        (FILE_FLAGS, 0),
-    ] {
-        if returned & attribute != 0 {
-            bytes[used..used + 4].copy_from_slice(&value.to_le_bytes());
-            used += 4;
-        }
-    }
-    if returned & FILE_ID != 0 {
-        bytes[used..used + 8].copy_from_slice(&metadata[8..16]);
-        used += 8;
-    }
-    if returned & PARENT_ID != 0 {
-        let parent_ino: u64 = if &path[..size] == b"/" || &path[..size] == b"/private/var" {
-            1
-        } else {
-            2
-        };
-        bytes[used..used + 8].copy_from_slice(&parent_ino.to_le_bytes());
-        used += 8;
-    }
-    let path_reference = used;
-    if returned & FULL_PATH != 0 {
-        used += 8;
-    }
-    if returned & ADDEDTIME != 0 {
-        bytes[used..used + 16].copy_from_slice(&metadata[64..80]);
-        used += 16;
-    }
-    if returned & DATA_PROTECT_FLAGS != 0 {
-        // Class D (PROTECTION_CLASS_D = 4, readable while locked / no per-file encryption),
-        // required by keybagd, timed, Foundation, and PosterBoard.
-        bytes[used..used + 4].copy_from_slice(&4u32.to_le_bytes());
-        used += 4;
-    }
-    if returned_dir & DIR_LINKCOUNT != 0 {
-        let links = (u16::from_le_bytes(metadata[6..8].try_into().unwrap()) as u32).max(2);
-        bytes[used..used + 4].copy_from_slice(&links.to_le_bytes());
-        used += 4;
-    }
-    if returned_files & LINK_COUNT != 0 {
-        let links = u16::from_le_bytes(metadata[6..8].try_into().unwrap()) as u32;
-        bytes[used..used + 4].copy_from_slice(&links.to_le_bytes());
-        used += 4;
-    }
-    let file_size = u64::from_le_bytes(metadata[96..104].try_into().unwrap());
-    let alloc_size = u64::from_le_bytes(metadata[104..112].try_into().unwrap()).saturating_mul(512);
-    if returned_files & FILE_TOTALSIZE != 0 {
-        bytes[used..used + 8].copy_from_slice(&file_size.to_le_bytes());
-        used += 8;
-    }
-    if returned_files & FILE_ALLOCSIZE != 0 {
-        bytes[used..used + 8].copy_from_slice(&alloc_size.to_le_bytes());
-        used += 8;
-    }
-    if returned_files & FILE_DATALENGTH != 0 {
-        bytes[used..used + 8].copy_from_slice(&file_size.to_le_bytes());
-        used += 8;
-    }
-    if returned_files & FILE_DATAALLOCSIZE != 0 {
-        bytes[used..used + 8].copy_from_slice(&alloc_size.to_le_bytes());
-        used += 8;
-    }
-    if returned & NAME != 0 {
-        let trimmed = &path[..size];
-        let trimmed = match trimmed.iter().rposition(|&b| b != b'/') {
-            Some(last) => &trimmed[..=last],
-            None => b"/",
-        };
-        let leaf = match trimmed.iter().rposition(|&b| b == b'/') {
-            Some(slash) if slash + 1 < trimmed.len() => &trimmed[slash + 1..],
-            _ => trimmed,
-        };
-        bytes[name_reference..name_reference + 4]
-            .copy_from_slice(&((used - name_reference) as u32).to_le_bytes());
-        bytes[name_reference + 4..name_reference + 8]
-            .copy_from_slice(&((leaf.len() + 1) as u32).to_le_bytes());
-        bytes[used..used + leaf.len()].copy_from_slice(leaf);
-        used += (leaf.len() + 4) & !3;
-    }
-    if returned & FULL_PATH != 0 {
-        bytes[path_reference..path_reference + 4]
-            .copy_from_slice(&((used - path_reference) as u32).to_le_bytes());
-        bytes[path_reference + 4..path_reference + 8]
-            .copy_from_slice(&((size + 1) as u32).to_le_bytes());
-        bytes[used..used + size].copy_from_slice(&path[..size]);
-        used += (size + 4) & !3;
-    }
     if capacity < used as u64 && flags & 4 == 0 {
         return Some(34);
     }
-    bytes[..4].copy_from_slice(&(used as u32).to_le_bytes());
     Some(
         if unsafe {
             copy_out(
@@ -678,6 +1009,348 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
             EFAULT
         },
     )
+}
+
+pub(super) fn fgetattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let stat = process.file_stat?;
+    let copy_in = process.copy_in?;
+    let copy_out = process.copy_out?;
+    let [raw_fd, attributes, output, capacity, flags, ..] = frame.arguments;
+    let Ok(guest_fd) = u32::try_from(raw_fd) else {
+        return Some(EBADF);
+    };
+    let Some(host_fd) = process.files.host(guest_fd) else {
+        return Some(EBADF);
+    };
+    let mut list = [0u8; 24];
+    if unsafe {
+        copy_in(
+            process.host_context,
+            attributes,
+            list.as_mut_ptr(),
+            list.len(),
+        )
+    } != 0
+    {
+        return Some(EFAULT);
+    }
+    if u16::from_le_bytes(list[..2].try_into().unwrap()) != 5 || capacity < 4 {
+        return Some(EINVAL);
+    }
+    let mut metadata = [0; STAT64_SIZE];
+    let error = unsafe {
+        stat(
+            process.host_context,
+            host_fd,
+            std::ptr::null(),
+            0,
+            0,
+            metadata.as_mut_ptr(),
+            metadata.len(),
+        )
+    };
+    if error != 0 {
+        return Some(error);
+    }
+    let mut path_buf = [0u8; MAX_PATH];
+    let plen = process
+        .files
+        .path(guest_fd, &mut path_buf)
+        .map(|n| n.saturating_sub(1))
+        .unwrap_or(0);
+    let guest_path = if plen > 0 {
+        &path_buf[..plen]
+    } else {
+        b"/" as &[u8]
+    };
+    let mut bytes = [0u8; MAX_PATH * 2 + 512];
+    let used = match pack_attrlist_record(
+        process,
+        guest_path,
+        &metadata,
+        &list,
+        flags,
+        false,
+        &mut bytes,
+    ) {
+        Ok(n) => n,
+        Err(err) => return Some(err),
+    };
+    if capacity < used as u64 && flags & 4 == 0 {
+        return Some(34);
+    }
+    Some(
+        if unsafe {
+            copy_out(
+                process.host_context,
+                output,
+                bytes.as_ptr(),
+                used.min(capacity as usize),
+            )
+        } == 0
+        {
+            0
+        } else {
+            EFAULT
+        },
+    )
+}
+
+pub(super) fn getattrlistat(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let stat = process.file_stat?;
+    let copy_in = process.copy_in?;
+    let copy_out = process.copy_out?;
+    let [dirfd, address, attributes, output, capacity, flags, ..] = frame.arguments;
+    let mut raw_path = [0u8; MAX_PATH];
+    let raw_len = match read_path(process, address, &mut raw_path) {
+        Ok(n) => n,
+        Err(error) => return Some(error),
+    };
+    let (path, size) = match fstatat_path(process, dirfd as i32, &raw_path[..raw_len]) {
+        Ok(res) => res,
+        Err(error) => return Some(error),
+    };
+    let mut list = [0u8; 24];
+    if unsafe {
+        copy_in(
+            process.host_context,
+            attributes,
+            list.as_mut_ptr(),
+            list.len(),
+        )
+    } != 0
+    {
+        return Some(EFAULT);
+    }
+    if u16::from_le_bytes(list[..2].try_into().unwrap()) != 5 || capacity < 4 {
+        return Some(EINVAL);
+    }
+    let mut metadata = [0; STAT64_SIZE];
+    let stat_flags = if (flags & 1) != 0 { 1 } else { 0 };
+    let error = unsafe {
+        stat(
+            process.host_context,
+            -1,
+            path.as_ptr(),
+            size,
+            stat_flags,
+            metadata.as_mut_ptr(),
+            metadata.len(),
+        )
+    };
+    if error != 0 {
+        return Some(error);
+    }
+    let mut bytes = [0u8; MAX_PATH * 2 + 512];
+    let used = match pack_attrlist_record(
+        process,
+        &path[..size],
+        &metadata,
+        &list,
+        flags,
+        false,
+        &mut bytes,
+    ) {
+        Ok(n) => n,
+        Err(err) => return Some(err),
+    };
+    if capacity < used as u64 && flags & 4 == 0 {
+        return Some(34);
+    }
+    Some(
+        if unsafe {
+            copy_out(
+                process.host_context,
+                output,
+                bytes.as_ptr(),
+                used.min(capacity as usize),
+            )
+        } == 0
+        {
+            0
+        } else {
+            EFAULT
+        },
+    )
+}
+
+pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
+    let read_dir = process.read_directory?;
+    let stat = process.file_stat?;
+    let copy_in = process.copy_in?;
+    let copy_out = process.copy_out?;
+    let [raw_fd, attributes, output, capacity, flags, ..] = frame.arguments;
+    let Ok(guest_fd) = u32::try_from(raw_fd) else {
+        return Some(Err(EBADF));
+    };
+    let Some(host_fd) = process.files.host(guest_fd) else {
+        return Some(Err(EBADF));
+    };
+    if (flags & 0x40) != 0 {
+        // FSOPT_LIST_SNAPSHOT: volumes have no APFS snapshots.
+        return Some(Ok(0));
+    }
+    let mut list = [0u8; 24];
+    if unsafe {
+        copy_in(
+            process.host_context,
+            attributes,
+            list.as_mut_ptr(),
+            list.len(),
+        )
+    } != 0
+    {
+        return Some(Err(EFAULT));
+    }
+    if u16::from_le_bytes(list[..2].try_into().unwrap()) != 5 || capacity < 4 {
+        return Some(Err(EINVAL));
+    }
+    let mut dir_buf = [0u8; MAX_PATH];
+    let dlen = process
+        .files
+        .path(guest_fd, &mut dir_buf)
+        .map(|n| n.saturating_sub(1))
+        .unwrap_or(0);
+    let mut dir_guest = if dlen > 0 { &dir_buf[..dlen] } else { b"/" };
+    while dir_guest.len() > 1 && dir_guest.ends_with(b"/") {
+        dir_guest = &dir_guest[..dir_guest.len() - 1];
+    }
+
+    let mut pending = bulk_dir_cache()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&(process.pid, host_fd)))
+        .unwrap_or_default();
+
+    let cap = capacity.min(1024 * 1024) as usize;
+    let mut out_used = 0usize;
+    let mut count = 0u64;
+    let mut rec_buf = vec![0u8; MAX_PATH * 2 + 512];
+    let mut raw_dir = vec![0u8; 4096];
+    let rec_flags = 1u64 | (flags & 0x8); // FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS
+
+    loop {
+        if pending.is_empty() {
+            let mut nbytes = 0usize;
+            let mut position = 0i64;
+            let err = unsafe {
+                read_dir(
+                    process.host_context,
+                    host_fd,
+                    raw_dir.as_mut_ptr(),
+                    raw_dir.len(),
+                    &mut nbytes,
+                    &mut position,
+                )
+            };
+            if err != 0 {
+                if count > 0 {
+                    break;
+                }
+                return Some(Err(err));
+            }
+            if nbytes == 0 {
+                break;
+            }
+            let mut at = 0usize;
+            while at + 21 <= nbytes {
+                let reclen = u16::from_le_bytes([raw_dir[at + 16], raw_dir[at + 17]]) as usize;
+                let namlen = u16::from_le_bytes([raw_dir[at + 18], raw_dir[at + 19]]) as usize;
+                if reclen < 21 || at + reclen > nbytes {
+                    break;
+                }
+                if at + 21 + namlen <= nbytes {
+                    let name = &raw_dir[at + 21..at + 21 + namlen];
+                    if name != b"." && name != b".." && !name.is_empty() {
+                        pending.push_back(name.to_vec());
+                    }
+                }
+                at += reclen;
+            }
+            if pending.is_empty() {
+                continue;
+            }
+        }
+
+        let Some(name) = pending.pop_front() else {
+            break;
+        };
+        let mut child_path = Vec::with_capacity(dir_guest.len() + 1 + name.len());
+        if dir_guest != b"/" {
+            child_path.extend_from_slice(dir_guest);
+        }
+        child_path.push(b'/');
+        child_path.extend_from_slice(&name);
+        if child_path.len() >= MAX_PATH {
+            continue;
+        }
+        let mut metadata = [0u8; STAT64_SIZE];
+        let st_err = unsafe {
+            stat(
+                process.host_context,
+                -1,
+                child_path.as_ptr(),
+                child_path.len(),
+                1, // AT_SYMLINK_NOFOLLOW
+                metadata.as_mut_ptr(),
+                metadata.len(),
+            )
+        };
+        if st_err != 0 {
+            continue; // entry disappeared or unreadable
+        }
+        let Ok(len) = pack_attrlist_record(
+            process,
+            &child_path,
+            &metadata,
+            &list,
+            rec_flags,
+            true,
+            &mut rec_buf,
+        ) else {
+            continue;
+        };
+        let adv = (len + 7) & !7;
+        if adv > rec_buf.len() {
+            continue;
+        }
+        if out_used + adv > cap {
+            pending.push_front(name);
+            if count == 0 {
+                if let Ok(mut map) = bulk_dir_cache().lock() {
+                    map.insert((process.pid, host_fd), pending);
+                }
+                return Some(Err(34)); // ERANGE
+            }
+            break;
+        }
+        rec_buf[len..adv].fill(0);
+        rec_buf[..4].copy_from_slice(&(adv as u32).to_le_bytes());
+        if unsafe {
+            copy_out(
+                process.host_context,
+                output + out_used as u64,
+                rec_buf.as_ptr(),
+                adv,
+            )
+        } != 0
+        {
+            pending.push_front(name);
+            if let Ok(mut map) = bulk_dir_cache().lock() {
+                map.insert((process.pid, host_fd), pending);
+            }
+            return Some(Err(EFAULT));
+        }
+        out_used += adv;
+        count += 1;
+    }
+
+    if !pending.is_empty() {
+        if let Ok(mut map) = bulk_dir_cache().lock() {
+            map.insert((process.pid, host_fd), pending);
+        }
+    }
+    Some(Ok(count))
 }
 
 pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
@@ -1153,6 +1826,7 @@ pub(super) fn seek(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     let Some(host) = process.files.host(guest) else {
         return Some(Err(EBADF));
     };
+    on_close_host_fd(process.pid, host);
     if frame.arguments[2] > 2 {
         return Some(Err(EINVAL));
     }

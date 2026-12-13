@@ -87,6 +87,10 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                                 return Some(KernReturn::Success.code());
                             }
                         }
+                        if !process.ports.has_send(name) && !process.ports.has_receive(name) {
+                            super::iokit_sim::remove_port(process.pid, name);
+                            process.mach_hub.unbind_deallocated_port(process.pid, name);
+                        }
                         process.iokit.reap(process);
                         res
                     }
@@ -102,7 +106,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                                 if rescued {
                                     process.ports.destruct_relaxed_with_rescue(name, 0, true)
                                 } else {
-                                    process.ports.destroy(name)
+                                    process.ports.destruct_relaxed_with_rescue(name, 0, false)
                                 }
                             }
                         } else if delta == 0 && process.ports.has_receive(name) {
@@ -198,6 +202,11 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             let delta = frame.arguments[2] as u32 as i32;
             let guard = frame.arguments[3];
             if vpm_proc::is_simulator_mode() {
+                if !process.ports.has_receive(name) {
+                    if let Some(res) = xpc::drop_send_once(process, name) {
+                        return Some(res);
+                    }
+                }
                 let mut rescued = false;
                 if process.ports.has_receive(name) && delta <= 0 {
                     let keep_send = process.ports.remaining_send_after_delta(name, delta) > 0;
@@ -205,7 +214,12 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                         .mach_hub
                         .notify_receive_port_destroyed(process.pid, name, keep_send);
                 }
-                return Some(process.ports.destruct_relaxed_with_rescue(name, delta, rescued));
+                let r = process.ports.destruct_relaxed_with_rescue(name, delta, rescued);
+                if !process.ports.has_send(name) && !process.ports.has_receive(name) {
+                    super::iokit_sim::remove_port(process.pid, name);
+                    process.mach_hub.unbind_deallocated_port(process.pid, name);
+                }
+                return Some(r);
             }
             let mut error = process.ports.destruct(name, delta, guard);
             if KernReturn::from_raw(error) == Some(KernReturn::NotSupported) {
@@ -391,7 +405,30 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             Some(error)
         }
         Syscall::MachPortInsertMember => {
-            Some(process.ports.insert_member(name, frame.arguments[2] as u32))
+            let pset = frame.arguments[2] as u32;
+            let res = process.ports.insert_member(name, pset);
+            if res != 0 && vpm_proc::is_simulator_mode() {
+                let mraw = process.ports.debug_slot_raw(name);
+                let sraw = process.ports.debug_slot_raw(pset);
+                xpc::console_line(
+                    process,
+                    format_args!(
+                        "SimInsertMemberFail: pid={} member=0x{name:x} pset=0x{pset:x} res={res} mraw=0x{mraw:x} sraw=0x{sraw:x}",
+                        process.pid
+                    ),
+                );
+                for (tid, op, hname, old, new) in process.ports.slot_history(name) {
+                    xpc::console_line(
+                        process,
+                        format_args!(
+                            "SimSlotHist: pid={} slot=0x{:x} tid=0x{tid:x} op={op} name=0x{hname:x} 0x{old:x}->0x{new:x}",
+                            process.pid,
+                            name >> 8
+                        ),
+                    );
+                }
+            }
+            Some(res)
         }
         Syscall::MachPortMoveMember => {
             Some(process.ports.move_member(name, frame.arguments[2] as u32))

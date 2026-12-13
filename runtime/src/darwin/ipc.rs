@@ -185,6 +185,20 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 && (process.ports.send_once_target(remote).is_some()
                     || process.mach_hub.is_remote_port(process.pid, remote))))
     {
+        if super::vpm_proc::is_simulator_mode() && (id == 0x7730_3074 || id == 0x7749_4e74) {
+            super::xpc::console_line(
+                process,
+                format_args!(
+                    "SimSendFail(vec-hdr): pid={} id=0x{id:x} remote=0x{remote:x} a3lo=0x{:x} local=0x{local:x} a3hi=0x{:x} msz={message_size} vsz={vec_send_size} hasS={} hasR={} ptype={:?}",
+                    process.pid,
+                    a[3] as u32,
+                    (a[3] >> 32) as u32,
+                    u8::from(process.ports.has_send(remote)),
+                    u8::from(process.ports.has_receive(remote)),
+                    process.ports.port_type(remote)
+                ),
+            );
+        }
         return Some(MachMsgReturn::SendInvalidDest.code());
     }
     let send_result = if let Some(routed) = process.mach_hub.try_route_send(
@@ -513,6 +527,17 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // Accept a local receive destination even without an explicit send ref.
         let dest_ok = process.ports.has_send(remote) || process.ports.has_receive(remote);
         if !dest_ok {
+            let msg_id = word(&header, 20);
+            if sim_mode && (msg_id == 0x7730_3074 || msg_id == 0x7749_4e74) {
+                super::xpc::console_line(
+                    process,
+                    format_args!(
+                        "SimSendFail(mq-dest): pid={} id=0x{msg_id:x} remote=0x{remote:x} ptype={:?}",
+                        process.pid,
+                        process.ports.port_type(remote)
+                    ),
+                );
+            }
             return Some(MachMsgReturn::SendInvalidDest.code());
         }
         if a[1] & MACH_RCV_MSG == 0 {

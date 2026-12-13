@@ -90,6 +90,10 @@ uint64_t hm_metal_objc_device_new_texture(
     uint64_t device, uint64_t width, uint64_t height, uint32_t usage, uint64_t pixel_format);
 uint64_t hm_metal_objc_device_new_shaped_texture(uint64_t device, uint64_t width,
     uint64_t height, uint64_t depth, uint64_t texture_type, uint32_t usage, uint64_t pixel_format);
+uint64_t hm_metal_objc_iosurface_ensure_texture(uint64_t device, uint32_t surface_id,
+    uint64_t width, uint64_t height, uint64_t pixel_format, uint32_t usage,
+    uint64_t storage_mode, uint32_t owner_pid);
+uint64_t hm_iosurface_mark_gpu_written(uint32_t surface_id);
 #if defined(HM_CA_APPLE_SPECIALIZATION_PROBE) || defined(HM_CA_SNAPSHOT_CANDIDATE)
 uint64_t hm_metal_objc_probe_function_with_air(uint64_t, const uint8_t *, size_t);
 int32_t hm_metal_objc_probe_bind_target_copy(uint64_t, uint64_t);
@@ -1313,9 +1317,7 @@ bool AddProtocol(void *cls, const char *name)
 void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent = nullptr);
 
 void *DeviceNewTexture(void *self, void *, void *descriptor);
-void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *, uint64_t) {
-    return DeviceNewTexture(self, nullptr, descriptor);
-}
+void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *ioSurface, uint64_t plane);
 void *DeviceNewQueue(void *self, void *);
 void *DeviceNewQueueDescriptor(void *self, void *, void *);
 void *DeviceName(void *self, void *);
@@ -2522,6 +2524,61 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
     return facade;
 }
 
+uint32_t ResolveGuestIOSurfaceID(void *ioSurface)
+{
+    if (!ioSurface) return 0;
+    using GetIdFn = uint32_t (*)(void *);
+    static std::atomic<uintptr_t> sGetIdPtr {0};
+    uintptr_t raw = sGetIdPtr.load(std::memory_order_acquire);
+    if (raw == 0 && Renderer().runtime.dlsym) {
+        void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        if (void *sym = Renderer().runtime.dlsym(rtldDefault, "IOSurfaceGetID")) {
+            raw = reinterpret_cast<uintptr_t>(sym);
+            sGetIdPtr.store(raw, std::memory_order_release);
+        }
+    }
+    if (raw != 0) {
+        return reinterpret_cast<GetIdFn>(raw)(ioSurface);
+    }
+    return 0;
+}
+
+void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *ioSurface, uint64_t /*plane*/)
+{
+    if (!descriptor) return nullptr;
+    const uint32_t surfaceId = ResolveGuestIOSurfaceID(ioSurface);
+    if (surfaceId == 0) {
+        return DeviceNewTexture(self, nullptr, descriptor);
+    }
+    const uint64_t pixelFormat = CallUint(descriptor, "pixelFormat");
+    const uint64_t storageMode = CallUint(descriptor, "storageMode");
+    void *privateDescriptor = CallObject(descriptor, "descriptorPrivate");
+    const auto *privateValues = static_cast<const MTLTextureDescriptorPrivatePrefix *>(privateDescriptor);
+    const uint64_t width = privateValues ? privateValues->width : CallUint(descriptor, "width");
+    const uint64_t height = privateValues ? privateValues->height : CallUint(descriptor, "height");
+    const uint64_t usage = privateValues ? privateValues->usage : CallUint(descriptor, "usage");
+    if (!width || !height || usage > std::numeric_limits<uint32_t>::max()) {
+        return DeviceNewTexture(self, nullptr, descriptor);
+    }
+    const uint32_t ownerPid = hm::probe::CurrentSession().logicalPid;
+    uint64_t texture = hm_metal_objc_iosurface_ensure_texture(
+        Handle(self), surfaceId, width, height, pixelFormat,
+        static_cast<uint32_t>(usage), storageMode, ownerPid);
+    hm::probe::SyncCurrentGuestX18();
+    if (!texture) {
+        return DeviceNewTexture(self, nullptr, descriptor);
+    }
+    void *facade = MakeFacade(FacadeKind::Texture, texture, descriptor);
+    if (facade) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto it = Renderer().handles.find(facade);
+        if (it != Renderer().handles.end()) {
+            it->second.iosurfaceId = surfaceId;
+        }
+    }
+    return facade;
+}
+
 void *DepthLabel(void *, void *)
 {
     Log("INFO", "DepthLabel");
@@ -2577,12 +2634,14 @@ void *DeviceNewDepthStencil(void *self, void *, void *descriptor)
 
 void *DeviceNewQueue(void *self, void *)
 {
-    uint64_t queue = hm_metal_objc_device_new_command_queue(Handle(self));
+    const uint64_t devHandle = Handle(self);
+    uint64_t queue = hm_metal_objc_device_new_command_queue(devHandle);
     if (!queue) {
         t_facadeError = BridgeError();
         Log("ERROR", "newCommandQueue: " + t_facadeError);
         return nullptr;
     }
+    hm_harmony_surface_set_shared_device(devHandle, queue);
     return MakeFacade(FacadeKind::Queue, queue, self);
 }
 
@@ -4330,16 +4389,24 @@ void CommandBufferCommit(void *self, void *)
         const uint64_t c1 = MonotonicNsFast();
         if (c1 > c0) gMetalPerf.commitNs.fetch_add(c1 - c0, std::memory_order_relaxed);
     }
+    std::vector<uint32_t> writtenSurfaces;
     {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto &entry = Renderer().handles.at(self);
         entry.committed = result == 0;
-        if (result != 0) entry.completionRetain = false;
+        if (result != 0) {
+            entry.completionRetain = false;
+        } else if (!entry.writtenIosurfaceIds.empty()) {
+            writtenSurfaces.swap(entry.writtenIosurfaceIds);
+        }
     }
     if (result != 0) {
         Log("ERROR", "command buffer commit: " + BridgeError());
         CallVoid(self, "release");
         return;
+    }
+    for (uint32_t sid : writtenSurfaces) {
+        if (sid != 0) (void)hm_iosurface_mark_gpu_written(sid);
     }
 #if HM_CA_HAS_HILOG
     static std::atomic<unsigned> commitLogs {0};
@@ -4509,6 +4576,20 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
             return nullptr;
         }
         if (!firstTexture) firstTexture = texture;
+        {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            auto texIt = Renderer().handles.find(texture);
+            if (texIt != Renderer().handles.end() && texIt->second.iosurfaceId != 0) {
+                auto cbIt = Renderer().handles.find(self);
+                if (cbIt != Renderer().handles.end()) {
+                    const uint32_t sid = texIt->second.iosurfaceId;
+                    auto &list = cbIt->second.writtenIosurfaceIds;
+                    if (std::find(list.begin(), list.end(), sid) == list.end()) {
+                        list.push_back(sid);
+                    }
+                }
+            }
+        }
         const auto clear = CallClearColor(attachment, "clearColor");
         auto &slot = info.colors[index];
         slot.base = {
@@ -5704,14 +5785,16 @@ void PresentMetalDrawable(void *drawable)
     // Fast path: full-screen CAMetalLayer (e.g. Unity / Flutter / Metal games)
     // presents the Vulkan-backed MTLTexture directly to the OHNativeWindow
     // VkSwapchain on the GPU, avoiding 14+ MB CPU readback + CGImage + CARenderer.
+    // Supports render-scaled drawables (down to 0.40x) linearly upscaled via vkCmdBlitImage.
     uint32_t surfW = 0, surfH = 0;
     const bool fullScreenMetalLayer =
         hm_harmony_surface_is_visible() &&
         hm_harmony_surface_get_geometry(&surfW, &surfH) &&
         surfW > 0 && surfH > 0 &&
-        w >= (surfW * 3) / 4 && h >= (surfH * 3) / 4;
+        w >= (surfW * 2) / 5 && h >= (surfH * 2) / 5;
     const bool uiOverlayActive =
-        hm::probe::CurrentSession().metalDirectBlockedByUiOverlay.load(std::memory_order_acquire);
+        hm::probe::CurrentSession().metalDirectBlockedByUiOverlay.load(std::memory_order_acquire) ||
+        hm_harmony_surface_get_overlay_count() > 0;
     if (fullScreenMetalLayer && !uiOverlayActive && Renderer().defaultDevice) {
         const uint64_t devHandle = Handle(Renderer().defaultDevice);
         uint64_t queueHandle = 0;
@@ -5732,7 +5815,7 @@ void PresentMetalDrawable(void *drawable)
             {
                 GraphicsWaitScope wait;
                 directOk = hm_harmony_surface_present_vk_texture(
-                    devHandle, queueHandle, texHandle, surfW, surfH);
+                    devHandle, queueHandle, texHandle, w, h);
             }
             if (directOk) {
                 clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -6430,6 +6513,7 @@ bool RegisterDefaultDevice(std::string &error)
 {
     if (Renderer().defaultDevice && Kind(Renderer().defaultDevice) == FacadeKind::Device) return true;
     uint64_t handle = hm_metal_objc_device_create();
+    hm::probe::SyncCurrentGuestX18();
     if (!handle) {
         error = "Metal device creation: " + BridgeError();
         return false;
@@ -6441,8 +6525,11 @@ bool RegisterDefaultDevice(std::string &error)
     }
     Renderer().registeredDevice = Renderer().defaultDevice; // Keep the direct device alive for this offscreen probe.
     Renderer().devicesBeforeRegistration = 0;
+    hm_harmony_surface_set_shared_device(handle, 0);
+    hm::probe::SyncCurrentGuestX18();
     Log("INFO", std::string("Vulkan enabled dualSrcBlend=") +
         (hm_metal_objc_device_dual_source_blend(handle) ? "1" : "0"));
+    hm::probe::SyncCurrentGuestX18();
     return true;
 }
 
@@ -8236,9 +8323,18 @@ extern "C" bool hm_ca_renderer_register_default_metal_device()
         }
         return false;
     }
-    if (Renderer().defaultDevice && Renderer().entries.addDevice &&
-        (!Renderer().entries.createDefaultDevice || !Renderer().entries.createDefaultDevice())) {
+    if (Renderer().defaultDevice && Renderer().entries.addDevice && !Renderer().defaultDeviceAdded) {
+        Renderer().defaultDeviceAdded = true;
+        hm::probe::SyncCurrentGuestX18();
+        if (Renderer().entries.copyAllDevices) {
+            // Ensure Metal.framework initializes its internal `_deviceArray`
+            // before MTLAddDevice() (avoids `_deviceArray != NULL` assert).
+            void *existing = Renderer().entries.copyAllDevices();
+            (void)existing;
+            hm::probe::SyncCurrentGuestX18();
+        }
         Renderer().entries.addDevice(Renderer().defaultDevice);
+        hm::probe::SyncCurrentGuestX18();
         Log("INFO", "Registered Harmonios Vulkan MTLDevice via MTLAddDevice");
     }
     return Renderer().defaultDevice != nullptr;

@@ -1010,24 +1010,70 @@ bool IsSimMobileOwnedPath(std::string_view canonicalGuest)
         HasGuestPrefix(canonicalGuest, "/Users/mobile");
 }
 
+bool IsSimLogdOwnedPath(std::string_view canonicalGuest)
+{
+    return HasGuestPrefix(canonicalGuest, "/private/var/db/diagnostics") ||
+        HasGuestPrefix(canonicalGuest, "/var/db/diagnostics") ||
+        HasGuestPrefix(canonicalGuest, "/private/var/db/uuidtext") ||
+        HasGuestPrefix(canonicalGuest, "/var/db/uuidtext");
+}
+
+bool IsSimInstalldOwnedPath(std::string_view canonicalGuest)
+{
+    return HasGuestPrefix(canonicalGuest, "/private/var/installd") ||
+        HasGuestPrefix(canonicalGuest, "/var/installd");
+}
+
+std::string CanonicalGuestPathFromFd(const HmCacheImage *image, int fd)
+{
+    if (!image || !image->sysroot || !image->sysroot[0] || fd < 0) return "/";
+    char linkPath[64] {};
+    std::snprintf(linkPath, sizeof(linkPath), "/proc/self/fd/%d", fd);
+    char target[4096] {};
+    const ssize_t n = readlink(linkPath, target, sizeof(target) - 1);
+    if (n <= 0) return "/";
+    target[n] = '\0';
+    std::string_view hostPath(target, static_cast<size_t>(n));
+    std::string_view root(image->sysroot);
+    while (root.size() > 1 && root.back() == '/') root.remove_suffix(1);
+    if (hostPath == root) return "/";
+    if (hostPath.size() > root.size() &&
+        hostPath.substr(0, root.size()) == root &&
+        hostPath[root.size()] == '/') {
+        return std::string(hostPath.substr(root.size()));
+    }
+    return "/";
+}
+
 void FillDarwinStatSim(const struct stat &info, std::string_view canonicalGuest, uint8_t *output)
 {
     std::memset(output, 0, 144);
     uint16_t mode = static_cast<uint16_t>(info.st_mode);
-    if (mode & 0400) {
+    const bool logdOwned = IsSimLogdOwnedPath(canonicalGuest);
+    const bool installdOwned = !logdOwned && IsSimInstalldOwnedPath(canonicalGuest);
+    const bool exactDiagnosticsRoot =
+        canonicalGuest == "/private/var/db/diagnostics" ||
+        canonicalGuest == "/var/db/diagnostics";
+    if (exactDiagnosticsRoot && S_ISDIR(info.st_mode)) {
+        // logd validates `/private/var/db/diagnostics` is owned by _logd (272:272)
+        // with exact mode 0751; otherwise it calls uncompiled logd_helper and traps.
+        mode = static_cast<uint16_t>((info.st_mode & S_IFMT) | 0751U);
+    } else if ((logdOwned || installdOwned) && S_ISDIR(info.st_mode)) {
+        mode = static_cast<uint16_t>((info.st_mode & S_IFMT) | 0755U);
+    } else if (mode & 0400) {
         mode |= 0044;
         if (S_ISDIR(info.st_mode) && (mode & 0100)) {
             mode |= 0011;
         }
     }
-    const bool mobileOwned = IsSimMobileOwnedPath(canonicalGuest);
-    if (!mobileOwned && !S_ISLNK(info.st_mode)) {
+    const bool mobileOwned = !logdOwned && !installdOwned && IsSimMobileOwnedPath(canonicalGuest);
+    if (!mobileOwned && !logdOwned && !installdOwned && !S_ISLNK(info.st_mode)) {
         // launchd strictly rejects LaunchDaemons/LaunchAgents/etc plists that are
         // group- or world-writable or not owned by root (uid 0).
         mode &= static_cast<uint16_t>(~0022U);
     }
-    const uint32_t darwinUid = mobileOwned ? 501U : 0U;
-    const uint32_t darwinGid = mobileOwned ? 501U : 0U;
+    const uint32_t darwinUid = logdOwned ? 272U : (installdOwned ? 33U : (mobileOwned ? 501U : 0U));
+    const uint32_t darwinGid = logdOwned ? 272U : (installdOwned ? 33U : (mobileOwned ? 501U : 0U));
     Store<uint32_t>(output, 0, static_cast<uint32_t>(info.st_dev));
     Store<uint16_t>(output, 4, mode);
     Store<uint16_t>(output, 6, static_cast<uint16_t>(info.st_nlink));
@@ -1224,7 +1270,8 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
         if (!bytes || length == 0) {
             if (parent < 0) return 9;
             if (fstat(parent, &info)) return DarwinError(errno);
-            FillDarwinStatSim(info, "/", output);
+            const std::string guestPath = CanonicalGuestPathFromFd(image, parent);
+            FillDarwinStatSim(info, guestPath, output);
             return 0;
         }
         if (length >= 1024) return 63;

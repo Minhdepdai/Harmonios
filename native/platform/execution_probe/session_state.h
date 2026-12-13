@@ -370,6 +370,19 @@ struct GuestSessionState {
     uint64_t lastExceptionTimestampNs=0;
     // Cached ObjC runtime symbols for async-signal-safe stub recovery & formatters.
     std::atomic<uint64_t> cachedObjcMsgSend {0};
+    std::atomic<int64_t> activeRootSyscall {0};
+    std::atomic<uint64_t> activeRootPc {0};
+    std::atomic<uint64_t> activeRootLr {0};
+    std::atomic<uint64_t> activeRootFp {0};
+    std::atomic<uint64_t> activeRootArg0 {0};
+    std::atomic<uint64_t> activeRootArg1 {0};
+    struct ActiveWorkerSnap {
+        std::atomic<int64_t> syscall {0};
+        std::atomic<uint64_t> workloop {0};
+        std::atomic<uint64_t> pc {0};
+        std::atomic<uint64_t> lr {0};
+        std::atomic<uint64_t> fp {0};
+    } activeWorkers[16], activeDynamic[16];
     std::atomic<uint64_t> cachedSelValueWithBytesObjCType {0};
     std::atomic<uint64_t> cachedSelObjCType {0};
     std::atomic<uint64_t> cachedSelGetValueSize {0};
@@ -382,6 +395,8 @@ struct GuestSessionState {
     std::atomic<uint64_t> origFbsMonitorMainConfig {0};
     std::atomic<uint64_t> cachedHostDisplayConfig {0};
     std::atomic<bool> earlyRuntimeHooksInstalled {false};
+    std::atomic<bool> simNeedsMetalDevice {false};
+    std::atomic<bool> simMetalDeviceRegistered {false};
     std::atomic<uint64_t> appleHidDeliveryManager {0};
     std::atomic<uint64_t> appleHidObserverServer {0};
     std::atomic<uint64_t> appleHidManagerServer {0};
@@ -396,6 +411,7 @@ struct GuestSessionState {
     // run on background threads without an OHNativeWindow and publish any
     // offscreen CAContext frames into CaContextRegistry for CALayerHost.
     std::atomic<bool> headless {false};
+    std::atomic<uint32_t> workqueueWorkerCount {0};
     std::atomic<bool> isWidgetExtension {false};
     std::atomic<bool> widgetExtListenerStarted {false};
     std::atomic<bool> widgetExtMainCalled {false};

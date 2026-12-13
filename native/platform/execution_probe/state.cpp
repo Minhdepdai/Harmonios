@@ -18,6 +18,7 @@ thread_local bool sceneBootstrapAttempted = false;
 thread_local uint64_t sceneRetryAfterNs = 0;
 thread_local uint64_t sceneResumePc = 0;
 thread_local bool earlyHooksPending = false;
+thread_local bool simMetalRegisterPending = false;
 thread_local uint64_t idleMachReceiveCount = 0;
 thread_local uint32_t lastIdleMachReceivePort = 0;
 thread_local uint64_t lastIdleTrapCount = 0;
@@ -98,6 +99,8 @@ thread_local size_t trapTraceNext = 0;
 
 #if defined(__aarch64__)
 thread_local bool guestWorker = false;
+thread_local uint32_t guestWorkerSlot = 0xffffffffU;
+thread_local uint32_t guestDynamicSlot = 0xffffffffU;
 thread_local bool dynamicGuest = false;
 thread_local bool dynamicNormalExit = false;
 thread_local uint64_t dynamicExitStackAddr = 0;

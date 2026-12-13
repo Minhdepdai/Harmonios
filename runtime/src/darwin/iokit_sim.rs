@@ -15,8 +15,9 @@ use crate::mig::ids::{IOKitRoutine, IOReturn};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
 
@@ -47,7 +48,8 @@ const USAGE_RINGER: u32 = 0x2E;
 const USAGE_PAGE_APPLE_VENDOR_MOTION: u32 = 0xFF0C;
 const USAGE_DEVICE_MOTION: u32 = 0x05;
 
-/// Host frame presentation callback invoked synchronously/asynchronously on `IOMobileFramebuffer` `SwapEnd`.
+/// Legacy CPU-pixel host frame presentation callback invoked on `IOMobileFramebuffer` `SwapEnd`
+/// when a surface has no shared Vulkan `VkImage` backing yet.
 pub type PresentSurfaceCallback = extern "C" fn(
     swap_id: u32,
     surface_id: u32,
@@ -59,6 +61,18 @@ pub type PresentSurfaceCallback = extern "C" fn(
     byte_len: usize,
 );
 
+/// Zero-copy Vulkan GPU presentation callback invoked on `IOMobileFramebuffer` `SwapEnd`
+/// before any CPU fallback. Returns `true` when presented directly on GPU (either via
+/// HWC Direct-Scanout bypass when `direct_scanout == true` or Vulkan multi-layer GPU
+/// composition when overlays are active).
+pub type PresentGpuSurfaceCallback = extern "C" fn(
+    swap_id: u32,
+    base_surface_id: u32,
+    overlay_surface_ids: *const u32,
+    overlay_count: usize,
+    direct_scanout: bool,
+) -> bool;
+
 static PANEL_WIDTH: AtomicU32 = AtomicU32::new(1284);
 static PANEL_HEIGHT: AtomicU32 = AtomicU32::new(2778);
 static PANEL_PPI: AtomicU32 = AtomicU32::new(458);
@@ -68,12 +82,476 @@ static RINGER_ON: AtomicBool = AtomicBool::new(true);
 static SWAP_COUNTER: AtomicU32 = AtomicU32::new(0);
 static FRONT_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
 
+/// Render resolution scaling factor encoded as `f32::to_bits()`.
+/// `0` means auto-select based on `HM_SIM_RENDER_SCALE` env var or 3K panel heuristic.
+static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+static RENDER_SCALE_ENV_LOADED: AtomicBool = AtomicBool::new(false);
+
 static BATTERY_PERCENT: AtomicU32 = AtomicU32::new(85);
 static BATTERY_CHARGING: AtomicBool = AtomicBool::new(false);
 static BATTERY_EXTERNAL: AtomicBool = AtomicBool::new(false);
 static BATTERY_ENV_LOADED: AtomicBool = AtomicBool::new(false);
 
 static PRESENT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static PRESENT_GPU_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+// Real 120Hz OH_NativeVSync pacing state (zero lock contention on read path)
+static VSYNC_LAST_TIMESTAMP_NS: AtomicU64 = AtomicU64::new(0);
+static VSYNC_PERIOD_NS: AtomicU64 = AtomicU64::new(8_333_333); // 120 Hz default
+static VSYNC_SEQ: AtomicU64 = AtomicU64::new(0);
+static VSYNC_HARDWARE_BACKED: AtomicBool = AtomicBool::new(false);
+static VSYNC_WAITER: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+// VPM Game-Mode & Overlay state (lock-free atomics for hot scheduler / scanout paths)
+static GAME_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FOREGROUND_GAME_PID: AtomicU32 = AtomicU32::new(0);
+static SYSTEM_OVERLAY_COUNT: AtomicU32 = AtomicU32::new(0);
+static GAME_MODE_THROTTLE_DELAY_MS: AtomicU32 = AtomicU32::new(50);
+
+/// Named render resolution scaling tiers for beating mobile GPU (e.g. Maleoon 920C)
+/// fill-rate bottlenecks on 3K panels while keeping linear GPU upscaling crisp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RenderScaleTier {
+    /// Full native `XComponent` panel resolution (`1.0x`).
+    Native,
+    /// Balanced ~1080p / `2.0x` tier (caps short edge at ~1080px on 3K panels).
+    Balanced1080p,
+    /// High-FPS performance tier (`0.65x` linear dimension -> ~42% pixel fill rate).
+    Performance,
+    /// Explicit custom scale factor clamped to `0.40..=1.00`.
+    Custom(f32),
+}
+
+/// Effective virtual framebuffer dimensions reported by `IOMobileFramebufferShim`
+/// after applying the active render resolution scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaledDisplayMetrics {
+    pub native_width: u32,
+    pub native_height: u32,
+    pub render_width: u32,
+    pub render_height: u32,
+    pub effective_ppi: u32,
+    pub display_scale: u8,
+    pub scale_factor: f32,
+}
+
+/// Hardware presentation path selected on `IOMobileFramebuffer` `SwapEnd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanoutMode {
+    /// Fullscreen foreground GPU `IOSurface` with zero active overlays: direct
+    /// `vkCmdCopyImage` / `vkCmdBlitImage` to `VK_OHOS_surface` Swapchain bypassing
+    /// `backboardd` secondary composition and CPU staging.
+    DirectScanout { surface_id: u32 },
+    /// GPU base surface + active system overlay or multi-layer `SwapEnd`: composite
+    /// all layers on Vulkan GPU onto Swapchain with zero CPU readback.
+    GpuComposite {
+        base_surface_id: u32,
+        overlay_surface_ids: [u32; 4],
+        overlay_count: usize,
+    },
+    /// Legacy CPU-only `IOSurface` with no `VkImage` registered yet.
+    LegacyCpuFallback { surface_id: u32 },
+}
+
+/// Compute scaled framebuffer dimensions and proportional PPI for a target scale factor.
+pub fn compute_scaled_framebuffer_dims(
+    native_w: u32,
+    native_h: u32,
+    native_ppi: u32,
+    scale_factor: f32,
+) -> ScaledDisplayMetrics {
+    let nw = native_w.max(320);
+    let nh = native_h.max(320);
+    let nppi = native_ppi.max(227);
+    let clamped = if scale_factor.is_finite() {
+        scale_factor.clamp(0.40, 1.0)
+    } else {
+        1.0
+    };
+    let round_even = |v: f32, max_v: u32| -> u32 {
+        let raw = (v.round() as u32).clamp(320.min(max_v), max_v);
+        (raw & !1).max(320.min(max_v))
+    };
+    let (rw, rh) = if clamped >= 0.995 {
+        (nw, nh)
+    } else {
+        (round_even(nw as f32 * clamped, nw), round_even(nh as f32 * clamped, nh))
+    };
+    let actual_scale = (rw as f32) / (nw as f32);
+    let effective_ppi = ((nppi as f32 * actual_scale).round() as u32).max(160);
+    let display_scale: u8 = if effective_ppi < 340 || actual_scale <= 0.72 {
+        2
+    } else {
+        3
+    };
+    ScaledDisplayMetrics {
+        native_width: nw,
+        native_height: nh,
+        render_width: rw,
+        render_height: rh,
+        effective_ppi,
+        display_scale,
+        scale_factor: actual_scale,
+    }
+}
+
+/// Smart default scale factor for the host panel: 3K panels (>= 2.8 MP, e.g. MRT-AL10
+/// `1260x2800` / `1284x2778`) default to the ~1080p balanced tier so Maleoon 920C
+/// sustains 120 FPS and linearly upscales via `vkCmdBlitImage` (`VK_FILTER_LINEAR`).
+pub fn default_render_scale_for_panel(native_w: u32, native_h: u32) -> f32 {
+    let pixels = u64::from(native_w) * u64::from(native_h);
+    let short_side = native_w.min(native_h);
+    if pixels >= 2_800_000 && short_side > 1080 {
+        (1080.0 / short_side as f32).clamp(0.50, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Parse `HM_SIM_RENDER_SCALE` env string (`"native"`, `"balanced"`, `"1080p"`, `"2x"`,
+/// `"performance"`, or a numeric float in `0.40..=1.00`).
+pub fn parse_render_scale_spec(spec: &str, native_w: u32, native_h: u32) -> Option<f32> {
+    let s = spec.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "auto" {
+        return Some(default_render_scale_for_panel(native_w, native_h));
+    }
+    match s.as_str() {
+        "native" | "full" | "1x" => Some(1.0),
+        "balanced" | "1080p" => {
+            let short_side = native_w.min(native_h).max(1);
+            Some((1080.0 / short_side as f32).clamp(0.50, 1.0))
+        }
+        "2x" | "2.0x" => Some(0.667),
+        "performance" | "perf" | "720p" => Some(0.65),
+        _ => s
+            .trim_end_matches('x')
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.40, 1.0)),
+    }
+}
+
+fn ensure_render_scale_from_env() {
+    if RENDER_SCALE_ENV_LOADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if RENDER_SCALE_BITS.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    if let Ok(raw) = std::env::var("HM_SIM_RENDER_SCALE") {
+        let pw = PANEL_WIDTH.load(Ordering::Acquire);
+        let ph = PANEL_HEIGHT.load(Ordering::Acquire);
+        if let Some(scale) = parse_render_scale_spec(&raw, pw, ph) {
+            RENDER_SCALE_BITS.store(scale.to_bits(), Ordering::Release);
+        }
+    }
+}
+
+/// Set the active render resolution scale factor (`0.40..=1.00`, or `<= 0.0` to reset to auto).
+pub fn set_display_render_scale(scale_factor: f32) {
+    RENDER_SCALE_ENV_LOADED.store(true, Ordering::Release);
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        RENDER_SCALE_BITS.store(0, Ordering::Release);
+    } else {
+        let clamped = scale_factor.clamp(0.40, 1.0);
+        RENDER_SCALE_BITS.store(clamped.to_bits(), Ordering::Release);
+    }
+    let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
+    if reg.loaded {
+        sync_display_timing(&mut reg);
+    }
+}
+
+/// Set the active render resolution scale using a named [`RenderScaleTier`].
+pub fn set_display_render_tier(tier: RenderScaleTier) {
+    let pw = PANEL_WIDTH.load(Ordering::Acquire);
+    let ph = PANEL_HEIGHT.load(Ordering::Acquire);
+    let factor = match tier {
+        RenderScaleTier::Native => 1.0,
+        RenderScaleTier::Balanced1080p => {
+            let short_side = pw.min(ph).max(1);
+            (1080.0 / short_side as f32).clamp(0.50, 1.0)
+        }
+        RenderScaleTier::Performance => 0.65,
+        RenderScaleTier::Custom(f) => f.clamp(0.40, 1.0),
+    };
+    set_display_render_scale(factor);
+}
+
+/// Query the active render resolution scale factor (`0.40..=1.00`).
+pub fn display_render_scale() -> f32 {
+    ensure_render_scale_from_env();
+    let bits = RENDER_SCALE_BITS.load(Ordering::Acquire);
+    if bits != 0 {
+        f32::from_bits(bits).clamp(0.40, 1.0)
+    } else {
+        default_render_scale_for_panel(
+            PANEL_WIDTH.load(Ordering::Acquire),
+            PANEL_HEIGHT.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// Compute the active [`ScaledDisplayMetrics`] for `IOMobileFramebufferShim`.
+pub fn render_display_metrics() -> ScaledDisplayMetrics {
+    let nw = PANEL_WIDTH.load(Ordering::Acquire);
+    let nh = PANEL_HEIGHT.load(Ordering::Acquire);
+    let nppi = PANEL_PPI.load(Ordering::Acquire);
+    compute_scaled_framebuffer_dims(nw, nh, nppi, display_render_scale())
+}
+
+// ============================================================================
+// Real 120Hz `OH_NativeVSync` Pacing & Waiter
+// ============================================================================
+
+/// Deliver a VSync tick from HarmonyOS `OH_NativeVSync` (or fallback timer).
+pub fn on_vsync_tick(timestamp_ns: u64, period_ns: u64, seq: u64, hardware_backed: bool) {
+    let ts = if timestamp_ns != 0 {
+        timestamp_ns
+    } else {
+        monotonic_now_ns()
+    };
+    VSYNC_LAST_TIMESTAMP_NS.store(ts, Ordering::Release);
+    if (2_000_000..=50_000_000).contains(&period_ns) {
+        VSYNC_PERIOD_NS.store(period_ns, Ordering::Release);
+        let hz = (1_000_000_000u64 + period_ns / 2) / period_ns;
+        if (30..=240).contains(&hz) {
+            PANEL_REFRESH_HZ.store(hz as u32, Ordering::Release);
+        }
+    }
+    VSYNC_HARDWARE_BACKED.store(hardware_backed, Ordering::Release);
+    let next_seq = if seq != 0 {
+        VSYNC_SEQ.store(seq, Ordering::Release);
+        seq
+    } else {
+        VSYNC_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+    };
+    let (lock, cv) = VSYNC_WAITER.get_or_init(|| (Mutex::new(0), Condvar::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = next_seq;
+    cv.notify_all();
+}
+
+/// Block until the next hardware VSync tick (or until `timeout_ms` elapses).
+/// Returns `(seq, timestamp_ns)`.
+pub fn wait_next_vsync(timeout_ms: u64) -> (u64, u64) {
+    let start_seq = VSYNC_SEQ.load(Ordering::Acquire);
+    let (lock, cv) = VSYNC_WAITER.get_or_init(|| (Mutex::new(0), Condvar::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard > start_seq {
+        return (*guard, VSYNC_LAST_TIMESTAMP_NS.load(Ordering::Acquire));
+    }
+    let timeout = Duration::from_millis(timeout_ms.clamp(1, 250));
+    let (guard, _) = cv
+        .wait_timeout_while(guard, timeout, |cur| *cur <= start_seq)
+        .unwrap_or_else(|e| e.into_inner());
+    (*guard, VSYNC_LAST_TIMESTAMP_NS.load(Ordering::Acquire))
+}
+
+/// Snapshot of current VSync pacing telemetry: `(last_timestamp_ns, period_ns, seq, hardware_backed)`.
+pub fn vsync_stats() -> (u64, u64, u64, bool) {
+    (
+        VSYNC_LAST_TIMESTAMP_NS.load(Ordering::Acquire),
+        VSYNC_PERIOD_NS.load(Ordering::Acquire),
+        VSYNC_SEQ.load(Ordering::Acquire),
+        VSYNC_HARDWARE_BACKED.load(Ordering::Acquire),
+    )
+}
+
+// ============================================================================
+// VPM Game-Mode State & Lock-Free Background Daemon Throttling Policy
+// ============================================================================
+
+/// Non-critical iOS background daemons safe to throttle/suspend while a fullscreen
+/// hardware-accelerated foreground app/game is active in VPM Game Mode.
+const THROTTLABLE_BACKGROUND_DAEMONS: &[&str] = &[
+    "PerfPowerServices",
+    "chronod",
+    "dasd",
+    "UserEventAgent",
+    "photoanalysisd",
+    "aonsensed",
+    "hangtracerd",
+    "duetexpertd",
+    "suggestd",
+    "biomeagent",
+    "biomesyncd",
+    "cloudd",
+    "bird",
+    "mediaanalysisd",
+    "mlruntime",
+    "proactiveeventtracker",
+    "parsec-fbf",
+    "triald",
+    "symptomsd",
+    "analyticsd",
+    "searchpartyd",
+    "remindd",
+    "calaccessd",
+    "spotlightknowledged",
+    "corespotlightd",
+    "backupd",
+    "mobileassetd",
+];
+
+/// Returns `true` when VPM Game Mode is active (a fullscreen hardware-accelerated
+/// foreground app/game owns the screen). Lock-free atomic read.
+#[inline]
+pub fn is_game_mode_active() -> bool {
+    GAME_MODE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns the VPM PID of the active foreground game, or `0` when inactive.
+#[inline]
+pub fn foreground_game_pid() -> u32 {
+    FOREGROUND_GAME_PID.load(Ordering::Acquire)
+}
+
+/// Set or clear the foreground fullscreen game PID. Setting `pid != 0` activates
+/// VPM Game Mode; setting `pid == 0` deactivates it immediately.
+pub fn set_foreground_game_pid(pid: u32) {
+    FOREGROUND_GAME_PID.store(pid, Ordering::Release);
+    GAME_MODE_ACTIVE.store(pid != 0, Ordering::Release);
+}
+
+/// Track the number of active system overlays (notification banners, Control Center,
+/// app switcher). When `count == 0`, fullscreen GPU surfaces use HWC Direct-Scanout.
+pub fn set_system_overlay_count(count: u32) {
+    SYSTEM_OVERLAY_COUNT.store(count, Ordering::Release);
+}
+
+#[inline]
+pub fn system_overlay_count() -> u32 {
+    SYSTEM_OVERLAY_COUNT.load(Ordering::Acquire)
+}
+
+/// Returns `true` if `exe_name` (either full path or basename) names a non-critical
+/// background daemon eligible for throttling during VPM Game Mode.
+pub fn is_throttlable_background_daemon(exe_name: &str) -> bool {
+    let base = exe_name.rsplit('/').next().unwrap_or(exe_name);
+    if base.is_empty() {
+        return false;
+    }
+    THROTTLABLE_BACKGROUND_DAEMONS.contains(&base)
+}
+
+/// Lock-free check for the VPM scheduler / kevent loop: returns `true` when the
+/// daemon `exe_name` (running as `pid`) should be throttled/deprioritized because
+/// a fullscreen foreground game is active.
+#[inline]
+pub fn should_throttle_background_daemon(exe_name: &str, pid: u32) -> bool {
+    if !is_game_mode_active() || pid == 0 {
+        return false;
+    }
+    let fg = foreground_game_pid();
+    if fg == 0 || pid == fg {
+        return false;
+    }
+    is_throttlable_background_daemon(exe_name)
+}
+
+/// Returns the suggested scheduler yield/throttle interval in milliseconds (`0` if unthrottled).
+#[inline]
+pub fn background_daemon_throttle_delay_ms(exe_name: &str, pid: u32) -> u32 {
+    if should_throttle_background_daemon(exe_name, pid) {
+        GAME_MODE_THROTTLE_DELAY_MS.load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+/// Configure the throttle delay (in ms, clamped `1..=500`) applied to throttled daemons.
+pub fn set_game_mode_throttle_delay_ms(delay_ms: u32) {
+    GAME_MODE_THROTTLE_DELAY_MS.store(delay_ms.clamp(1, 500), Ordering::Release);
+}
+
+/// Decide whether `IOMobileFramebuffer` `SwapEnd` should use:
+/// - `ScanoutMode::DirectScanout` (fullscreen GPU `VkImage`, zero system overlays, single layer),
+/// - `ScanoutMode::GpuComposite` (GPU base layer + system overlay or multi-layer GPU surfaces), or
+/// - `ScanoutMode::LegacyCpuFallback` (surface has no GPU `VkImage` registered yet).
+pub fn decide_scanout_mode(
+    layers: &[u32],
+    system_overlay_count: u32,
+    panel_w: u32,
+    panel_h: u32,
+) -> Option<ScanoutMode> {
+    let mut nonzero = [0u32; 4];
+    let mut nonzero_count = 0usize;
+    for &sid in layers.iter().take(4) {
+        if sid != 0 && !nonzero[..nonzero_count].contains(&sid) {
+            nonzero[nonzero_count] = sid;
+            nonzero_count += 1;
+        }
+    }
+    if nonzero_count == 0 {
+        return None;
+    }
+
+    let surf_table = crate::iosurface::table();
+    let is_fullscreen_dims = |w: u64, h: u64| -> bool {
+        w >= u64::from(panel_w) / 2 && h >= u64::from(panel_h) / 2
+    };
+
+    // Pick the primary base layer: prefer an explicit fullscreen GPU candidate,
+    // else the first fullscreen-sized layer, else layer 0.
+    let mut base_idx = None;
+    for (i, &sid) in nonzero[..nonzero_count].iter().enumerate() {
+        if let Some(gpu) = surf_table.lookup_gpu_image(sid) {
+            if gpu.is_fullscreen_candidate
+                && is_fullscreen_dims(u64::from(gpu.width), u64::from(gpu.height))
+            {
+                base_idx = Some(i);
+                break;
+            }
+        }
+    }
+    if base_idx.is_none() {
+        for (i, &sid) in nonzero[..nonzero_count].iter().enumerate() {
+            let full = surf_table
+                .lookup_gpu_image(sid)
+                .map(|g| is_fullscreen_dims(u64::from(g.width), u64::from(g.height)))
+                .or_else(|| {
+                    surf_table
+                        .surface_props(sid)
+                        .map(|p| is_fullscreen_dims(p.width, p.height))
+                })
+                .unwrap_or(i == 0);
+            if full {
+                base_idx = Some(i);
+                break;
+            }
+        }
+    }
+    let base_idx = base_idx.unwrap_or(0);
+    let base_id = nonzero[base_idx];
+
+    let Some(_base_gpu) = surf_table.lookup_gpu_image(base_id) else {
+        return Some(ScanoutMode::LegacyCpuFallback { surface_id: base_id });
+    };
+
+    let mut overlays = [0u32; 4];
+    let mut overlay_count = 0usize;
+    for (i, &sid) in nonzero[..nonzero_count].iter().enumerate() {
+        if i == base_idx {
+            continue;
+        }
+        if surf_table.lookup_gpu_image(sid).is_some() {
+            overlays[overlay_count] = sid;
+            overlay_count += 1;
+        }
+    }
+
+    if system_overlay_count == 0 && overlay_count == 0 {
+        Some(ScanoutMode::DirectScanout { surface_id: base_id })
+    } else {
+        Some(ScanoutMode::GpuComposite {
+            base_surface_id: base_id,
+            overlay_surface_ids: overlays,
+            overlay_count,
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct RegNode {
@@ -322,6 +800,10 @@ pub fn load_registry_from_value(root: &OsValue) {
 
 pub fn set_present_callback(cb: Option<PresentSurfaceCallback>) {
     PRESENT_CALLBACK.store(cb.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+}
+
+pub fn set_gpu_present_callback(cb: Option<PresentGpuSurfaceCallback>) {
+    PRESENT_GPU_CALLBACK.store(cb.map(|f| f as usize).unwrap_or(0), Ordering::Release);
 }
 
 pub fn front_surface_id() -> u32 {
@@ -709,14 +1191,29 @@ fn post_process_registry(reg: &mut SimRegistry) {
 }
 
 fn sync_display_timing(reg: &mut SimRegistry) {
-    let w = PANEL_WIDTH.load(Ordering::Acquire);
-    let h = PANEL_HEIGHT.load(Ordering::Acquire);
-    let ppi = PANEL_PPI.load(Ordering::Acquire).max(227);
+    let metrics = render_display_metrics();
+    let w = metrics.render_width;
+    let h = metrics.render_height;
+    let ppi = metrics.effective_ppi;
     let hz = PANEL_REFRESH_HZ.load(Ordering::Acquire);
     if w == 0 || h == 0 {
         return;
     }
     for n in &mut reg.nodes {
+        if n.name == "chosen" {
+            if let Some(d) = n.props.as_dict_mut() {
+                for (k, val) in d.iter_mut() {
+                    if k == "display-scale" {
+                        if let OsValue::Data(bytes) = val {
+                            if bytes.len() == 4 {
+                                bytes[0] = metrics.display_scale;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if n.cls != "IOMobileFramebufferShim" {
             continue;
         }
@@ -1379,6 +1876,7 @@ fn alloc_handle_port(process: &Process, handle: IoHandle) -> u32 {
     let Some(port) = process.ports.construct_send() else {
         return 0;
     };
+    process.mach_hub.unbind_deallocated_port(process.pid, port);
     // Keep one kernel send ref so subsequent calls or duplicate lookups remain valid,
     // while `MOVE_SEND` in the MIG reply hands the caller its own send right.
     let mut map = handles_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1424,6 +1922,14 @@ fn lookup_handle(process: &Process, port: u32) -> Option<IoHandle> {
         return Some(IoHandle::Object { node: idx });
     }
     None
+}
+
+pub(crate) fn remove_port(pid: u32, port: u32) {
+    if port == 0 {
+        return;
+    }
+    let mut map = handles_lock().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&(pid, port));
 }
 
 pub(crate) fn is_iokit_port(process: &Process, port: u32) -> bool {
@@ -2307,6 +2813,56 @@ fn handle_home_button_method(
     }
 }
 
+fn present_iosurface_layers(swap_id: u32, layers: &[u32], panel_w: u32, panel_h: u32) {
+    let Some(mode) = decide_scanout_mode(
+        layers,
+        SYSTEM_OVERLAY_COUNT.load(Ordering::Acquire),
+        panel_w,
+        panel_h,
+    ) else {
+        return;
+    };
+
+    let base_surface_id = match mode {
+        ScanoutMode::DirectScanout { surface_id } => surface_id,
+        ScanoutMode::GpuComposite {
+            base_surface_id, ..
+        } => base_surface_id,
+        ScanoutMode::LegacyCpuFallback { surface_id } => surface_id,
+    };
+    FRONT_SURFACE_ID.store(base_surface_id, Ordering::Release);
+
+    // Zero-copy Vulkan GPU path first (Direct-Scanout bypass or GPU multi-layer composite).
+    let raw_gpu_cb = PRESENT_GPU_CALLBACK.load(Ordering::Acquire);
+    if raw_gpu_cb != 0 {
+        let gpu_cb: PresentGpuSurfaceCallback = unsafe { std::mem::transmute(raw_gpu_cb) };
+        match mode {
+            ScanoutMode::DirectScanout { surface_id } => {
+                if gpu_cb(swap_id, surface_id, std::ptr::null(), 0, true) {
+                    return;
+                }
+            }
+            ScanoutMode::GpuComposite {
+                base_surface_id,
+                overlay_surface_ids,
+                overlay_count,
+            } => {
+                let ptr = if overlay_count > 0 {
+                    overlay_surface_ids.as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+                if gpu_cb(swap_id, base_surface_id, ptr, overlay_count, false) {
+                    return;
+                }
+            }
+            ScanoutMode::LegacyCpuFallback { .. } => {}
+        }
+    }
+
+    present_iosurface_swap(swap_id, base_surface_id);
+}
+
 fn present_iosurface_swap(swap_id: u32, surface_id: u32) {
     if surface_id == 0 {
         return;
@@ -2985,6 +3541,18 @@ fn serve_iokit_request(
                         return Some(out);
                     }
                 } else if connect_type != HID_EVENT_SERVICE_CLIENT_TYPE {
+                    {
+                        let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
+                        if let Some(n) = reg.nodes.get(idx) {
+                            super::xpc::console_line(
+                                process,
+                                format_args!(
+                                    "SimIOServiceOpenErr: pid={} cls={} name={} type=0x{connect_type:x} -> UNSUPPORTED",
+                                    process.pid, n.cls, n.name
+                                ),
+                            );
+                        }
+                    }
                     out.ret = K_IO_RETURN_UNSUPPORTED;
                     return Some(out);
                 } else {
@@ -3563,9 +4131,27 @@ fn serve_iokit_request(
                     }
                 }
             } else if cls == "IOMobileFramebufferShim" {
-                let pw = PANEL_WIDTH.load(Ordering::Acquire);
-                let ph = PANEL_HEIGHT.load(Ordering::Acquire);
-                let ppi = PANEL_PPI.load(Ordering::Acquire).max(227);
+                static FB_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+                if selector != 4 && selector != 5 && selector != 6 {
+                    if FB_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 32 {
+                        super::xpc::console_line(
+                            process,
+                            format_args!(
+                                "SimFB method: pid={} sel={} in_s={} in_b={} out_s={} out_b={}",
+                                process.pid,
+                                selector,
+                                scalars.len(),
+                                inband.len(),
+                                scalar_out,
+                                inband_out
+                            ),
+                        );
+                    }
+                }
+                let metrics = render_display_metrics();
+                let pw = metrics.render_width;
+                let ph = metrics.render_height;
+                let ppi = metrics.effective_ppi;
                 if selector == 8 && scalar_out >= 2 {
                     oscal[0] = pw as u64;
                     oscal[1] = ph as u64;
@@ -3580,38 +4166,60 @@ fn serve_iokit_request(
                     PANEL_ON.store(scalars[0] != 0, Ordering::Release);
                 } else if selector == 18 && scalar_out >= 1 {
                     oscal[0] = 1;
+                } else if selector == 19 && scalar_out >= 1 {
+                    // Wait/query real 120Hz OH_NativeVSync timestamp
+                    let (_, ts) = wait_next_vsync(20);
+                    oscal[0] = if ts != 0 { ts } else { monotonic_now_ns() };
+                    if scalar_out >= 2 {
+                        oscal[1] = VSYNC_PERIOD_NS.load(Ordering::Acquire);
+                    }
+                } else if selector == 20 && scalar_out >= 1 {
+                    oscal[0] = VSYNC_PERIOD_NS.load(Ordering::Acquire);
                 } else if selector == 25 && scalar_out >= 1 {
                     oscal[0] = u64::from(PANEL_ON.load(Ordering::Acquire));
                 } else if selector == 4 && scalar_out >= 1 {
                     let sid = SWAP_COUNTER
                         .fetch_add(1, Ordering::Relaxed)
                         .wrapping_add(1);
-                    oscal[0] = sid as u64;
-                } else if selector == 5 && inband.len() >= 0xac {
-                    let swap_id = u32::from_le_bytes(inband[0x98..0x9c].try_into().unwrap());
-                    let mut chosen_surface = 0u32;
-                    for layer in 1..=4usize {
-                        let off = 0x98 + layer * 4;
-                        let sid = u32::from_le_bytes(inband[off..off + 4].try_into().unwrap());
-                        if sid == 0 {
-                            continue;
-                        }
-                        if layer > 1 {
-                            let is_full = crate::iosurface::table()
-                                .with_surface_pixels(sid, |props, _| {
-                                    props.width >= (pw as u64) / 2
-                                        && props.height >= (ph as u64) / 2
-                                })
-                                .unwrap_or(false);
-                            if !is_full {
-                                continue;
-                            }
-                        }
-                        chosen_surface = sid;
-                        break;
+                    if sid <= 5 {
+                        super::xpc::console_line(
+                            process,
+                            format_args!("SimFB SwapBegin: pid={} sid={sid}", process.pid),
+                        );
                     }
-                    if chosen_surface != 0 {
-                        present_iosurface_swap(swap_id, chosen_surface);
+                    oscal[0] = sid as u64;
+                } else if selector == 5 {
+                    static SWAP_END_LOGS: AtomicU32 = AtomicU32::new(0);
+                    if inband.len() >= 0xac {
+                        let swap_id = u32::from_le_bytes(inband[0x98..0x9c].try_into().unwrap());
+                        let mut layers = [0u32; 4];
+                        for (idx, layer) in (1..=4usize).enumerate() {
+                            let off = 0x98 + layer * 4;
+                            layers[idx] =
+                                u32::from_le_bytes(inband[off..off + 4].try_into().unwrap());
+                        }
+                        if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                            super::xpc::console_line(
+                                process,
+                                format_args!(
+                                    "SimFB SwapEnd: pid={} swap={swap_id} in_b={} layers={:?}",
+                                    process.pid,
+                                    inband.len(),
+                                    layers
+                                ),
+                            );
+                        }
+                        present_iosurface_layers(swap_id, &layers, pw, ph);
+                    } else if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        super::xpc::console_line(
+                            process,
+                            format_args!(
+                                "SimFB SwapEnd short: pid={} in_b={} in_s={}",
+                                process.pid,
+                                inband.len(),
+                                scalars.len()
+                            ),
+                        );
                     }
                 }
             } else if conforms_smc {
@@ -3919,6 +4527,123 @@ pub extern "C" fn hm_iokit_set_present_callback(cb: Option<PresentSurfaceCallbac
 }
 
 #[no_mangle]
+pub extern "C" fn hm_iokit_set_gpu_present_callback(cb: Option<PresentGpuSurfaceCallback>) {
+    set_gpu_present_callback(cb);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_sim_set_display_render_scale(scale_factor: f32) {
+    set_display_render_scale(scale_factor);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_sim_get_display_render_scale() -> f32 {
+    display_render_scale()
+}
+
+/// # Safety
+/// Output pointers may be null; non-null pointers must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn hm_sim_get_render_geometry(
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_native_width: *mut u32,
+    out_native_height: *mut u32,
+) {
+    let m = render_display_metrics();
+    if !out_width.is_null() {
+        unsafe { *out_width = m.render_width };
+    }
+    if !out_height.is_null() {
+        unsafe { *out_height = m.render_height };
+    }
+    if !out_native_width.is_null() {
+        unsafe { *out_native_width = m.native_width };
+    }
+    if !out_native_height.is_null() {
+        unsafe { *out_native_height = m.native_height };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_on_vsync_tick(
+    timestamp_ns: u64,
+    period_ns: u64,
+    seq: u64,
+    hardware_backed: bool,
+) {
+    on_vsync_tick(timestamp_ns, period_ns, seq, hardware_backed);
+}
+
+/// # Safety
+/// `out_ts_ns` may be null or point to writable `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_iokit_wait_next_vsync(timeout_ms: u64, out_ts_ns: *mut u64) -> u64 {
+    let (seq, ts) = wait_next_vsync(timeout_ms);
+    if !out_ts_ns.is_null() {
+        unsafe { *out_ts_ns = ts };
+    }
+    seq
+}
+
+#[no_mangle]
+pub extern "C" fn hm_game_mode_is_active() -> bool {
+    is_game_mode_active()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_game_mode_set_foreground_pid(pid: u32) {
+    set_foreground_game_pid(pid);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_game_mode_foreground_pid() -> u32 {
+    foreground_game_pid()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_game_mode_set_overlay_count(count: u32) {
+    set_system_overlay_count(count);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_game_mode_overlay_count() -> u32 {
+    system_overlay_count()
+}
+
+/// # Safety
+/// `exe_name` must be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn hm_game_mode_should_throttle_daemon(
+    exe_name: *const c_char,
+    pid: u32,
+) -> bool {
+    if exe_name.is_null() {
+        return false;
+    }
+    let Ok(name) = unsafe { std::ffi::CStr::from_ptr(exe_name) }.to_str() else {
+        return false;
+    };
+    should_throttle_background_daemon(name, pid)
+}
+
+/// # Safety
+/// `exe_name` must be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn hm_game_mode_daemon_throttle_delay_ms(
+    exe_name: *const c_char,
+    pid: u32,
+) -> u32 {
+    if exe_name.is_null() {
+        return 0;
+    }
+    let Ok(name) = unsafe { std::ffi::CStr::from_ptr(exe_name) }.to_str() else {
+        return 0;
+    };
+    background_daemon_throttle_delay_ms(name, pid)
+}
+
+#[no_mangle]
 pub extern "C" fn hm_iokit_front_surface_id() -> u32 {
     front_surface_id()
 }
@@ -4014,5 +4739,193 @@ mod tests {
         )
         .is_empty());
         assert!(entry_from_path(&reg, "IODeviceTree:/chosen").is_some());
+    }
+
+    #[test]
+    fn direct_scanout_bypass_switches_to_gpu_composite_when_overlay_present() {
+        use crate::iosurface::{table as surf_table, GpuBacking};
+
+        let base_id = surf_table().insert_test_surface(1080, 2400, 0x4247_5241);
+        let overlay_id = surf_table().insert_test_surface(1080, 240, 0x4247_5241);
+        let cpu_only_id = surf_table().insert_test_surface(1080, 2400, 0x4247_5241);
+
+        assert!(surf_table().register_gpu_image(
+            base_id,
+            GpuBacking {
+                vk_image: 0x1001,
+                width: 1080,
+                height: 2400,
+                vk_format: 44,
+                is_private_gpu: true,
+                owner_pid: 99,
+                is_fullscreen_candidate: true,
+                ..Default::default()
+            }
+        ));
+        assert!(surf_table().register_gpu_image(
+            overlay_id,
+            GpuBacking {
+                vk_image: 0x2002,
+                width: 1080,
+                height: 240,
+                vk_format: 44,
+                is_private_gpu: true,
+                owner_pid: 26,
+                is_fullscreen_candidate: false,
+                ..Default::default()
+            }
+        ));
+
+        // 1. Fullscreen GPU surface + 0 system overlays + single SwapEnd layer -> DirectScanout
+        assert_eq!(
+            decide_scanout_mode(&[base_id, 0, 0, 0], 0, 1080, 2400),
+            Some(ScanoutMode::DirectScanout {
+                surface_id: base_id
+            })
+        );
+
+        // 2. System overlay active (e.g. notification banner / Control Center) -> GpuComposite
+        assert_eq!(
+            decide_scanout_mode(&[base_id, 0, 0, 0], 1, 1080, 2400),
+            Some(ScanoutMode::GpuComposite {
+                base_surface_id: base_id,
+                overlay_surface_ids: [0, 0, 0, 0],
+                overlay_count: 0,
+            })
+        );
+
+        // 3. Multi-layer SwapEnd (base + overlay GPU IOSurface) -> GpuComposite with overlay listed
+        assert_eq!(
+            decide_scanout_mode(&[base_id, overlay_id, 0, 0], 0, 1080, 2400),
+            Some(ScanoutMode::GpuComposite {
+                base_surface_id: base_id,
+                overlay_surface_ids: [overlay_id, 0, 0, 0],
+                overlay_count: 1,
+            })
+        );
+
+        // 4. Legacy CPU-only surface without VkImage -> LegacyCpuFallback
+        assert_eq!(
+            decide_scanout_mode(&[cpu_only_id, 0, 0, 0], 0, 1080, 2400),
+            Some(ScanoutMode::LegacyCpuFallback {
+                surface_id: cpu_only_id
+            })
+        );
+
+        surf_table().release_global(base_id);
+        surf_table().release_global(overlay_id);
+        surf_table().release_global(cpu_only_id);
+    }
+
+    #[test]
+    fn render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb() {
+        // MRT-AL10 3K panel (~1260x2800 @ 460ppi)
+        let default_scale = default_render_scale_for_panel(1260, 2800);
+        assert!(default_scale < 0.90 && default_scale > 0.80);
+        let balanced = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
+        assert_eq!(balanced.render_width, 1080);
+        assert_eq!(balanced.render_height, 2400);
+        assert_eq!(balanced.render_width % 2, 0);
+        assert_eq!(balanced.render_height % 2, 0);
+        // Physical width in mm stays consistent with proportional effective PPI
+        let native_mm = 1260.0 * 25.4 / 460.0;
+        let scaled_mm = balanced.render_width as f32 * 25.4 / balanced.effective_ppi as f32;
+        assert!((native_mm - scaled_mm).abs() < 0.3);
+
+        // Performance tier (0.65x) drops to 2x display scale and cuts pixel count by >55%
+        let perf = compute_scaled_framebuffer_dims(1260, 2800, 460, 0.65);
+        assert_eq!(perf.display_scale, 2);
+        assert!(
+            u64::from(perf.render_width) * u64::from(perf.render_height)
+                < (1260u64 * 2800u64) / 2
+        );
+
+        // Spec parser handles named tiers and floats
+        assert_eq!(parse_render_scale_spec("native", 1260, 2800), Some(1.0));
+        assert_eq!(parse_render_scale_spec("performance", 1260, 2800), Some(0.65));
+        assert_eq!(parse_render_scale_spec("0.75", 1260, 2800), Some(0.75));
+        assert_eq!(parse_render_scale_spec("0.10", 1260, 2800), Some(0.40)); // clamped
+
+        // Verify IOMobileFramebufferShim registry sync reflects scaled dimensions
+        let prev_w = PANEL_WIDTH.swap(1260, Ordering::SeqCst);
+        let prev_h = PANEL_HEIGHT.swap(2800, Ordering::SeqCst);
+        let prev_ppi = PANEL_PPI.swap(460, Ordering::SeqCst);
+        let prev_scale = RENDER_SCALE_BITS.load(Ordering::SeqCst);
+        set_display_render_tier(RenderScaleTier::Performance);
+        let mut reg = SimRegistry::default();
+        build_fallback_minimal_registry(&mut reg);
+        post_process_registry(&mut reg);
+        let fb = reg
+            .nodes
+            .iter()
+            .find(|n| n.cls == "IOMobileFramebufferShim")
+            .unwrap();
+        assert_eq!(
+            fb.props.get("NormalModeWidth").and_then(|v| v.integer()),
+            Some(u64::from(perf.render_width))
+        );
+        assert_eq!(
+            fb.props.get("NormalModeHeight").and_then(|v| v.integer()),
+            Some(u64::from(perf.render_height))
+        );
+        // Restore globals
+        PANEL_WIDTH.store(prev_w, Ordering::SeqCst);
+        PANEL_HEIGHT.store(prev_h, Ordering::SeqCst);
+        PANEL_PPI.store(prev_ppi, Ordering::SeqCst);
+        RENDER_SCALE_BITS.store(prev_scale, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn game_mode_throttles_only_non_critical_background_daemons() {
+        static GM_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = GM_LOCK.lock().unwrap();
+
+        set_foreground_game_pid(0);
+        assert!(!is_game_mode_active());
+        assert!(!should_throttle_background_daemon("/usr/libexec/chronod", 50));
+
+        // Activate Game Mode for foreground game PID 120
+        set_foreground_game_pid(120);
+        assert!(is_game_mode_active());
+        assert_eq!(foreground_game_pid(), 120);
+
+        // Non-critical background daemons are throttled (both full path and basename)
+        assert!(should_throttle_background_daemon("/usr/libexec/PerfPowerServices", 30));
+        assert!(should_throttle_background_daemon("/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod", 31));
+        assert!(should_throttle_background_daemon("dasd", 32));
+        assert!(should_throttle_background_daemon("UserEventAgent", 33));
+        assert!(should_throttle_background_daemon("photoanalysisd", 34));
+        assert!(should_throttle_background_daemon("aonsensed", 35));
+        assert!(should_throttle_background_daemon("hangtracerd", 36));
+        assert!(background_daemon_throttle_delay_ms("chronod", 31) > 0);
+
+        // Foreground game itself and critical system daemons are NEVER throttled
+        assert!(!should_throttle_background_daemon("chronod", 120));
+        assert!(!should_throttle_background_daemon("/sbin/launchd", 1));
+        assert!(!should_throttle_background_daemon("/usr/libexec/backboardd", 10));
+        assert!(!should_throttle_background_daemon("SpringBoard", 11));
+        assert!(!should_throttle_background_daemon("audiomxd", 12));
+        assert!(!should_throttle_background_daemon("containermanagerd", 13));
+        assert!(!should_throttle_background_daemon("runningboardd", 14));
+        assert_eq!(background_daemon_throttle_delay_ms("backboardd", 10), 0);
+
+        set_foreground_game_pid(0);
+        assert!(!is_game_mode_active());
+    }
+
+    #[test]
+    fn vsync_tick_wakes_waiter_and_tracks_120hz_period() {
+        let before = VSYNC_SEQ.load(Ordering::Acquire);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            on_vsync_tick(123_456_789_000, 8_333_333, before + 1, true);
+        });
+        let (seq, ts) = wait_next_vsync(100);
+        handle.join().unwrap();
+        assert!(seq >= before + 1);
+        assert_eq!(ts, 123_456_789_000);
+        let (_, period, _, hw) = vsync_stats();
+        assert_eq!(period, 8_333_333);
+        assert!(hw);
     }
 }

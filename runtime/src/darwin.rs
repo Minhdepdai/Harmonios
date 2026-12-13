@@ -2279,6 +2279,7 @@ impl Process {
                     #[cfg(unix)]
                     if let Some(hfd) = self.files.host(close_fd) {
                         sim_socket::on_close_host_fd(hfd);
+                        files::on_close_host_fd(self.pid, hfd);
                     }
                     self.ordinary_kqueue.close_fd(close_fd);
                     let error = self
@@ -2435,20 +2436,30 @@ impl Process {
             | Syscall::Utimes
             | Syscall::Futimes
             | Syscall::ChmodExtended
-            | Syscall::FchmodExtended => self.complete_bsd_ok(frame, 0),
-
-            // APFS/HFS-only fast-copy and attrlist syscalls: report ENOTSUP (45)
-            // rather than ENOSYS (78) so Darwin copyfile() / NSFileManager
-            // copyItemAtURL: cleanly falls back to standard read/write copy.
-            Syscall::Clonefileat
-            | Syscall::Fclonefileat
-            | Syscall::Copyfile
+            | Syscall::FchmodExtended
             | Syscall::Setattrlist
-            | Syscall::Fgetattrlist
             | Syscall::Fsetattrlist
-            | Syscall::Setattrlistat
-            | Syscall::Getattrlistbulk
-            | Syscall::Getattrlistat => self.complete_bsd_errno(frame, Errno::Enotsup),
+            | Syscall::Setattrlistat => self.complete_bsd_ok(frame, 0),
+
+            // APFS/HFS-only fast-copy syscalls: report ENOTSUP (45) rather than
+            // ENOSYS (78) so Darwin copyfile() / NSFileManager copyItemAtURL:
+            // cleanly falls back to standard read/write copy.
+            Syscall::Clonefileat | Syscall::Fclonefileat | Syscall::Copyfile => {
+                self.complete_bsd_errno(frame, Errno::Enotsup)
+            }
+            Syscall::Fgetattrlist => match files::fgetattrlist(self, frame) {
+                Some(error) => self.complete_bsd_status(frame, error),
+                None => self.complete_bsd_errno(frame, Errno::Enotsup),
+            },
+            Syscall::Getattrlistat => match files::getattrlistat(self, frame) {
+                Some(error) => self.complete_bsd_status(frame, error),
+                None => self.complete_bsd_errno(frame, Errno::Enotsup),
+            },
+            Syscall::Getattrlistbulk => match files::getattrlistbulk(self, frame) {
+                Some(Ok(count)) => self.complete_bsd_ok(frame, count),
+                Some(Err(error)) => self.complete_bsd_status(frame, error),
+                None => self.complete_bsd_errno(frame, Errno::Enotsup),
+            },
 
             Syscall::Pathconf | Syscall::Fpathconf => {
                 // Darwin _PC_* constants used by copyfile() and Foundation.
@@ -3191,6 +3202,10 @@ impl Process {
                         r
                     }
                 };
+                if !self.ports.has_send(name) && !self.ports.has_receive(name) {
+                    iokit_sim::remove_port(self.pid, name);
+                    self.mach_hub.unbind_deallocated_port(self.pid, name);
+                }
                 self.iokit.reap(self);
                 self.complete_mach(frame, u64::from(result))
             }
@@ -3222,8 +3237,80 @@ impl Process {
             // Additional Darwin BSD syscalls absorbed from XNU / iDroid kernel audit.
             Syscall::KdebugTrace
             | Syscall::KdebugTrace64
-            | Syscall::KdebugTraceString
-            | Syscall::Iopolicysys => self.complete_bsd_ok(frame, 0),
+            | Syscall::KdebugTraceString => self.complete_bsd_ok(frame, 0),
+            Syscall::Iopolicysys => {
+                // (cmd, struct _iopol_param_t { int iop_scope, iop_iotype, iop_policy }):
+                // IOPOL_CMD_GET = 1, IOPOL_CMD_SET = 2; scope 0=PROCESS, 1=THREAD, 2=DARWIN_BG.
+                // Needed by Foundation `NSFileCoordinator` (`IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES`).
+                use std::cell::RefCell;
+                use std::collections::HashMap;
+                use std::sync::{Mutex, OnceLock};
+                static PROC_IOPOL: OnceLock<Mutex<HashMap<(u32, i32, i32), i32>>> =
+                    OnceLock::new();
+                thread_local! {
+                    static THREAD_IOPOL: RefCell<[i32; 32]> = const { RefCell::new([0i32; 32]) };
+                }
+                let cmd = frame.arguments[0];
+                let param_addr = frame.arguments[1];
+                let (Some(read), Some(write)) = (self.copy_in, self.copy_out) else {
+                    return self.complete_bsd_ok(frame, 0);
+                };
+                if param_addr == 0 {
+                    return self.complete_bsd_errno(frame, Errno::Efault);
+                }
+                let mut raw = [0u8; 12];
+                if unsafe { read(self.host_context, param_addr, raw.as_mut_ptr(), raw.len()) } != 0
+                {
+                    return self.complete_bsd_errno(frame, Errno::Efault);
+                }
+                let scope = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+                let iotype = i32::from_le_bytes(raw[4..8].try_into().unwrap());
+                let policy = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+                if !(0..=2).contains(&scope) || !(0..32).contains(&iotype) {
+                    return self.complete_bsd_errno(frame, Errno::Einval);
+                }
+                match cmd {
+                    2 => {
+                        // IOPOL_CMD_SET
+                        if scope == 1 {
+                            THREAD_IOPOL.with(|t| t.borrow_mut()[iotype as usize] = policy);
+                        } else {
+                            let map = PROC_IOPOL.get_or_init(|| Mutex::new(HashMap::new()));
+                            map.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert((self.pid, scope, iotype), policy);
+                        }
+                        self.complete_bsd_ok(frame, 0)
+                    }
+                    1 => {
+                        // IOPOL_CMD_GET
+                        let val = if scope == 1 {
+                            THREAD_IOPOL.with(|t| t.borrow()[iotype as usize])
+                        } else {
+                            let map = PROC_IOPOL.get_or_init(|| Mutex::new(HashMap::new()));
+                            *map.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&(self.pid, scope, iotype))
+                                .unwrap_or(&0)
+                        };
+                        let bytes = val.to_le_bytes();
+                        if unsafe {
+                            write(
+                                self.host_context,
+                                param_addr.wrapping_add(8),
+                                bytes.as_ptr(),
+                                bytes.len(),
+                            )
+                        } != 0
+                        {
+                            self.complete_bsd_errno(frame, Errno::Efault)
+                        } else {
+                            self.complete_bsd_ok(frame, 0)
+                        }
+                    }
+                    _ => self.complete_bsd_errno(frame, Errno::Einval),
+                }
+            }
             Syscall::Madvise => {
                 // Advisory hints MADV_NORMAL(0)..MADV_PAGEOUT(10), including
                 // MADV_FREE_REUSABLE(7)/MADV_FREE_REUSE(8)/MADV_CAN_REUSE(9)
@@ -3535,6 +3622,12 @@ pub unsafe extern "C" fn hm_process_set_executable(
     if let Some(process) = process.as_mut() {
         process.executable = path;
         process.executable_len = length;
+        if !path.is_null() && length > 0 {
+            let slice = std::slice::from_raw_parts(path as *const u8, length);
+            if slice.ends_with(b"/SpringBoard") {
+                process.ports.enable_slot_trace();
+            }
+        }
     }
 }
 

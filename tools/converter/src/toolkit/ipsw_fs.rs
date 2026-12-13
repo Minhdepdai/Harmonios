@@ -973,12 +973,11 @@ pub const SYSTEM_APP_CATALOG: &[SystemAppSpec] = &[
     },
 ];
 
-/// Extract all curated iOS system `.app` bundles from an already-decrypted RootFS DMG
-/// in a single APFS pass into `output_dir/<AppName>.app`, skipping already-extracted
-/// bundles and heavy `PlugIns`/`_CodeSignature` subtrees for fast on-device performance.
-pub fn extract_system_apps_from_dmg(dmg_path: &Path, output_dir: &Path) -> Result<usize> {
+/// Extract all curated iOS system `.app` bundles from an already-open `ApfsReader`
+/// into `output_dir/<AppName>.app`, skipping already-extracted bundles and heavy
+/// `PlugIns`/`_CodeSignature` subtrees for fast on-device performance.
+pub fn extract_system_apps_from_reader(reader: &mut ApfsReader, output_dir: &Path) -> Result<usize> {
     std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
-    let mut reader = ApfsReader::open(dmg_path)?;
     let total = SYSTEM_APP_CATALOG.len().max(1);
     let mut extracted = 0usize;
     let skip_dirs = ["PlugIns", "_CodeSignature", "Watch"];
@@ -1009,6 +1008,13 @@ pub fn extract_system_apps_from_dmg(dmg_path: &Path, output_dir: &Path) -> Resul
         }
     }
     Ok(extracted)
+}
+
+/// Extract all curated iOS system `.app` bundles from an already-decrypted RootFS DMG
+/// in a single APFS pass into `output_dir/<AppName>.app`.
+pub fn extract_system_apps_from_dmg(dmg_path: &Path, output_dir: &Path) -> Result<usize> {
+    let mut reader = ApfsReader::open(dmg_path)?;
+    extract_system_apps_from_reader(&mut reader, output_dir)
 }
 
 fn find_apfs_container_offset(image: &mut DiskImage) -> Result<u64> {
@@ -1308,12 +1314,29 @@ pub fn extract_sysroot_resources(
     prefer_simulator_for_common: bool,
     output_dir: &Path,
 ) -> Result<SysrootExtractionReport> {
-    std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
-
     let mut apfs = match ipsw_dmg {
         Some(p) if p.is_file() => Some(ApfsReader::open(p)?),
         _ => None,
     };
+    extract_sysroot_resources_with_reader(
+        target_build,
+        apfs.as_mut(),
+        local_firmware_dir,
+        simulator_root,
+        prefer_simulator_for_common,
+        output_dir,
+    )
+}
+
+pub fn extract_sysroot_resources_with_reader(
+    target_build: &str,
+    mut apfs: Option<&mut ApfsReader>,
+    local_firmware_dir: Option<&Path>,
+    simulator_root: Option<&Path>,
+    prefer_simulator_for_common: bool,
+    output_dir: &Path,
+) -> Result<SysrootExtractionReport> {
+    std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
 
     let sim_build = simulator_root
         .and_then(|r| read_system_version(&r.join("System/Library/CoreServices/SystemVersion.plist")).ok())
@@ -1327,8 +1350,8 @@ pub fn extract_sysroot_resources(
     let mut missing = Vec::new();
 
     // Helper to extract a single relative file from APFS across all volumes
-    let try_apfs_file = |apfs: &mut Option<ApfsReader>, rel: &str, dest: &Path| -> Result<bool> {
-        let Some(reader) = apfs.as_mut() else {
+    let try_apfs_file = |apfs: &mut Option<&mut ApfsReader>, rel: &str, dest: &Path| -> Result<bool> {
+        let Some(reader) = apfs.as_deref_mut() else {
             return Ok(false);
         };
         for vol_idx in 0..reader.volumes().len() {
@@ -1487,7 +1510,7 @@ pub fn extract_sysroot_resources(
             continue;
         }
         let mut extracted_from: Option<&str> = None;
-        if let Some(reader) = apfs.as_mut() {
+        if let Some(reader) = apfs.as_deref_mut() {
             for vol_idx in 0..reader.volumes().len() {
                 if reader.extract_tree(vol_idx, rel, &dest)? > 0 {
                     extracted_from = Some("ipsw-apfs");
@@ -1556,7 +1579,7 @@ pub fn extract_sysroot_resources(
             }
         }
         if extracted_from.is_none() {
-            if let Some(reader) = apfs.as_mut() {
+            if let Some(reader) = apfs.as_deref_mut() {
                 for vol_idx in 0..reader.volumes().len() {
                     if reader.extract_tree(vol_idx, rel, &dest)? > 0 {
                         extracted_from = Some("ipsw-apfs");
@@ -1606,11 +1629,12 @@ pub fn extract_sysroot_resources(
     })
 }
 
-/// Extract `dyld_shared_cache_arm64e*`, `/usr/lib/dyld`, and
-/// `/usr/lib/libobjc-trampolines.dylib` from a decrypted `.dmg` directly via
-/// our pure-Rust APFS reader (zero `hdiutil`!).
-pub fn extract_cache_from_dmg_no_hdiutil(dmg: &Path, out_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    let mut reader = ApfsReader::open(dmg)?;
+/// Extract all `dyld_shared_cache_arm64e*` split files plus `/usr/lib/dyld` and
+/// `/usr/lib/libobjc-trampolines.dylib` from an already-open `ApfsReader`.
+pub fn extract_cache_from_apfs_reader(
+    reader: &mut ApfsReader,
+    out_dir: &Path,
+) -> Result<BTreeMap<String, PathBuf>> {
     let mut extracted = BTreeMap::new();
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
 
@@ -1649,6 +1673,14 @@ pub fn extract_cache_from_dmg_no_hdiutil(dmg: &Path, out_dir: &Path) -> Result<B
         return Err("no dyld shared cache or usr/lib/dyld found in APFS image".into());
     }
     Ok(extracted)
+}
+
+/// Extract `dyld_shared_cache_arm64e*`, `/usr/lib/dyld`, and
+/// `/usr/lib/libobjc-trampolines.dylib` from a decrypted `.dmg` directly via
+/// our pure-Rust APFS reader (zero `hdiutil`!).
+pub fn extract_cache_from_dmg_no_hdiutil(dmg: &Path, out_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let mut reader = ApfsReader::open(dmg)?;
+    extract_cache_from_apfs_reader(&mut reader, out_dir)
 }
 
 fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<()> {

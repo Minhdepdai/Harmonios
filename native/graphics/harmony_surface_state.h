@@ -40,6 +40,14 @@ struct GuestSurfaceState {
     void (*destroySwapchain)(uint64_t) = nullptr;
     void (*releaseSwapchainWindow)(void *) = nullptr;
 
+    // Shared single-process Vulkan device/queue handles & HWC Direct-Scanout state.
+    uint64_t sharedDeviceHandle = 0;
+    uint64_t sharedQueueHandle = 0;
+    uint32_t overlayCount = 0;
+    uint64_t directScanoutFrames = 0;
+    uint64_t gpuCompositeFrames = 0;
+    float renderScale = 1.0f;
+
     void clearMappedBuffers() {
         for (auto &entry : mappedBuffers) {
             if (entry.addr && entry.unmap) entry.unmap(entry.addr, entry.size);

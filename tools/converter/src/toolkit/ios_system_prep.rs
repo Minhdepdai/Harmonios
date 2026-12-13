@@ -27,6 +27,7 @@ pub const LAUNCHD_CORE_KEEP_LABELS: &[&str] = &[
     "com.apple.logd",
     "com.apple.UserEventAgent-System",
     "com.apple.containermanagerd",
+    "com.apple.containermanagerd.system",
     "com.apple.configd",
     "com.apple.distnoted.xpc.daemon",
     "com.apple.fseventsd",
@@ -77,6 +78,8 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     "com.apple.donotdisturbd",
     "com.apple.liveactivitiesd",
     "com.apple.photoanalysisd",
+    "com.apple.systemstatusd",
+    "com.apple.mobilegestalt.xpc",
 ];
 
 pub const LAUNCHD_DISABLED_LABELS: &[&str] = &[
@@ -281,6 +284,9 @@ const EXTRA_BOOT_DAEMON_PATHS: &[&str] = &[
     "usr/libexec/xpcproxy",
     "usr/libexec/backboardd",
     "System/Library/CoreServices/SpringBoard.app/SpringBoard",
+    "System/Library/CoreServices/coreservicesd",
+    "usr/libexec/misd",
+    "System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/com.apple.MobileInstallationHelperService",
     "usr/libexec/mobileactivationd",
     "usr/libexec/nanoregistryd",
     "usr/libexec/nanoregistrylaunchd",
@@ -309,6 +315,12 @@ const EXTRA_BOOT_DAEMON_PATHS: &[&str] = &[
     "System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
     "System/Library/PrivateFrameworks/LiveActivities.framework/Support/liveactivitiesd",
     "Applications/PosterBoard.app/PosterBoard",
+    "System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
+    "usr/libexec/MobileGestaltHelper",
+    "usr/libexec/corebrightnessd",
+    "System/Library/PrivateFrameworks/AssistantServices.framework/assistantd",
+    "System/Library/PrivateFrameworks/UserNotificationsServer.framework/Support/usernotificationsd",
+    "usr/libexec/usernotificationsd",
 ];
 
 /// Core files and directory trees required in `ios-root/` for real `launchd` ->
@@ -323,24 +335,69 @@ const SIMULATOR_ROOT_FILES: &[&str] = &[
     "System/Library/CoreServices/SystemVersion.plist",
 ];
 
-const SIMULATOR_ROOT_TREES: &[&str] = &[
+pub const SIMULATOR_ROOT_TREES: &[&str] = &[
     "private/etc",
     "System/Library/LaunchDaemons",
     "System/Library/CoreServices/SpringBoard.app",
+    "System/Library/CoreServices/SpringBoard.app/_CodeSignature",
+    "System/Library/CoreServices/MobileCoreTypes.bundle",
+    "System/Library/ExtensionKit",
+    "System/Library/PrivateFrameworks/MobileInstallation.framework",
     "System/Library/CoreServices/powerd.bundle",
+    "System/Library/CoreServices/CoreTypes.bundle",
     "System/Library/HIDPlugins",
+    "System/Library/BackBoard",
     "System/Library/BackBoardPlugins",
+    "System/Library/RunningBoard",
+    "System/Library/LifecyclePolicy",
+    "System/Library/LaunchAngels",
+    "System/Library/Extensions/IOHIDFamily.kext",
+    "System/Library/Display",
+    "System/Library/Displays",
+    "System/Library/DisplayOverrides",
+    "System/Library/ColorSync",
+    "System/Library/Colors",
+    "System/Library/ControlCenter",
+    "System/Library/CoreAccessories",
+    "System/Library/Keychains",
+    "System/Library/TextInput",
+    "System/Library/Wallpapers",
+    "System/Library/Audio",
+    "System/Library/LaunchAgents",
     "System/Library/SpringBoardPlugins",
     "System/Library/UserEventPlugins",
+    "System/Library/Preferences/Logging",
+    "System/Library/Sandbox/Profiles",
+    "System/Library/Security",
+    "System/Library/PrivateFrameworks/ProgressUI.framework",
+    "System/Library/PrivateFrameworks/BoardServices.framework",
+    "System/Library/PrivateFrameworks/AttentionAwareness.framework",
+    "System/Library/PrivateFrameworks/MobileInstallation.framework",
+    "System/Library/PrivateFrameworks/AppSupport.framework",
+    "System/Library/PrivateFrameworks/CoreGlyphs.framework",
+    "System/Library/PrivateFrameworks/CoreSVG.framework",
+    "System/Library/PrivateFrameworks/RenderBox.framework",
+    "System/Library/PrivateFrameworks/ContainerManagerCommon.framework",
+    "System/Library/PrivateFrameworks/MobileContainerManager.framework",
+    "System/Library/PrivateFrameworks/UserManagement.framework",
+    "System/Library/PrivateFrameworks/UserManagementLayout.framework",
+    "System/Library/PrivateFrameworks/MobileKeyBag.framework",
+    "System/Library/PrivateFrameworks/LoggingSupport.framework",
     "System/Library/PrivateFrameworks/SpringBoard.framework",
     "System/Library/PrivateFrameworks/SpringBoardHome.framework",
     "System/Library/PrivateFrameworks/SpringBoardFoundation.framework",
+    "System/Library/PrivateFrameworks/SpringBoardUI.framework",
     "System/Library/PrivateFrameworks/SpringBoardUIServices.framework",
     "System/Library/PrivateFrameworks/SpringBoardServices.framework",
     "System/Library/PrivateFrameworks/FrontBoard.framework",
     "System/Library/PrivateFrameworks/FrontBoardServices.framework",
     "System/Library/PrivateFrameworks/BackBoardServices.framework",
     "System/Library/PrivateFrameworks/BackBoardHIDEventFoundation.framework",
+    "System/Library/PrivateFrameworks/BackBoardHIDEventProcessors.framework",
+    "System/Library/PrivateFrameworks/HIDDisplay.framework",
+    "System/Library/PrivateFrameworks/HID.framework",
+    "System/Library/PrivateFrameworks/CoreDisplay.framework",
+    "System/Library/PrivateFrameworks/IOMobileFramebuffer.framework",
     "System/Library/PrivateFrameworks/BaseBoard.framework",
     "System/Library/PrivateFrameworks/BaseBoardUI.framework",
     "System/Library/PrivateFrameworks/CoverSheet.framework",
@@ -350,11 +407,23 @@ const SIMULATOR_ROOT_TREES: &[&str] = &[
     "System/Library/PrivateFrameworks/PosterBoard.framework",
     "System/Library/PrivateFrameworks/PosterBoardServices.framework",
     "System/Library/PrivateFrameworks/PosterBoardUIServices.framework",
+    "System/Library/PrivateFrameworks/PosterKit.framework",
+    "System/Library/PrivateFrameworks/PosterFoundation.framework",
+    "System/Library/PrivateFrameworks/WallpaperKit.framework",
+    "System/Library/PrivateFrameworks/SystemStatus.framework",
+    "System/Library/PrivateFrameworks/SystemStatusServer.framework",
+    "System/Library/PrivateFrameworks/SystemStatusUI.framework",
+    "System/Library/PrivateFrameworks/TraitsArbiter.framework",
+    "System/Library/PrivateFrameworks/UIKitServices.framework",
+    "System/Library/PrivateFrameworks/UIFoundation.framework",
+    "System/Library/PrivateFrameworks/GraphicsServices.framework",
     "System/Library/PrivateFrameworks/RunningBoard.framework",
     "System/Library/PrivateFrameworks/RunningBoardServices.framework",
+    "System/Library/PrivateFrameworks/AssertionServices.framework",
     "System/Library/PrivateFrameworks/MobileIcons.framework",
     "System/Library/PrivateFrameworks/IconServices.framework",
     "System/Library/PrivateFrameworks/CoreUI.framework",
+    "System/Library/PrivateFrameworks/CoreEmoji.framework",
     "System/Library/PrivateFrameworks/UIKitCore.framework",
     "System/Library/PrivateFrameworks/SFSymbols.framework",
     "System/Library/PrivateFrameworks/MaterialKit.framework",
@@ -362,10 +431,27 @@ const SIMULATOR_ROOT_TREES: &[&str] = &[
     "System/Library/PrivateFrameworks/CoreMaterial.framework",
     "System/Library/PrivateFrameworks/CoreBrightness.framework",
     "System/Library/PrivateFrameworks/ChronoCore.framework",
+    "System/Library/PrivateFrameworks/ChronoServices.framework",
+    "System/Library/PrivateFrameworks/ChronoKit.framework",
     "System/Library/PrivateFrameworks/DragUI.framework",
     "System/Library/PrivateFrameworks/PlugInKitDaemon.framework",
+    "System/Library/PrivateFrameworks/PowerLog.framework",
+    "System/Library/PrivateFrameworks/PowerlogCore.framework",
+    "System/Library/PrivateFrameworks/AudioSession.framework",
+    "System/Library/PrivateFrameworks/MobileSystemServices.framework",
+    "System/Library/PrivateFrameworks/ManagedConfiguration.framework",
+    "System/Library/Frameworks/CoreServices.framework",
+    "System/Library/Frameworks/Security.framework",
+    "System/Library/Frameworks/AudioToolbox.framework",
+    "System/Library/Frameworks/WidgetKit.framework",
+    "System/Library/Frameworks/SwiftUI.framework",
     "System/Library/Frameworks/UIKit.framework",
     "System/Library/Frameworks/QuartzCore.framework",
+    "System/Library/Frameworks/CoreGraphics.framework",
+    "System/Library/Frameworks/CoreText.framework",
+    "System/Library/Frameworks/Metal.framework",
+    "System/Library/Frameworks/IOKit.framework",
+    "System/Library/Frameworks/IOSurface.framework",
     "System/Library/Frameworks/CoreFoundation.framework",
     "System/Library/Frameworks/Foundation.framework",
     "System/Library/FeatureFlags",
@@ -831,6 +917,17 @@ pub fn resolve_quartzcore_windowserver_patches(
     primary_cache: &Path,
     cryptex_dmg: Option<&Path>,
 ) -> Result<QuartzCorePatchSpec> {
+    let mut reader = match cryptex_dmg.filter(|p| p.is_file()) {
+        Some(dmg) => Some(ipsw_fs::ApfsReader::open(dmg)?),
+        None => None,
+    };
+    resolve_quartzcore_windowserver_patches_with_reader(primary_cache, reader.as_mut())
+}
+
+pub fn resolve_quartzcore_windowserver_patches_with_reader(
+    primary_cache: &Path,
+    cryptex_reader: Option<&mut ipsw_fs::ApfsReader>,
+) -> Result<QuartzCorePatchSpec> {
     const QC_PATH: &str = "/System/Library/Frameworks/QuartzCore.framework/QuartzCore";
     const SYM_ACCEL: &str = "__ZN2CA12WindowServer11AccelServer8rendererEv";
     const SYM_SW: &str = "__ZN2CA12WindowServer6Server11sw_rendererEv";
@@ -845,8 +942,7 @@ pub fn resolve_quartzcore_windowserver_patches(
 
     let sym_path = primary_cache.with_extension("symbols");
     if !sym_path.is_file() {
-        if let Some(dmg) = cryptex_dmg.filter(|p| p.is_file()) {
-            let mut reader = ipsw_fs::ApfsReader::open(dmg)?;
+        if let Some(reader) = cryptex_reader {
             let tmp_sym = primary_cache.with_extension("symbols.tmp");
             let mut extracted = false;
             for vol_idx in 0..reader.volumes().len() {
@@ -1495,7 +1591,7 @@ fn extract_tree_from_readers(
     rel: &str,
     dest: &Path,
 ) -> Result<usize> {
-    const SKIP_DIRS: &[&str] = &["_CodeSignature", "SC_Info", "Watch"];
+    const SKIP_DIRS: &[&str] = &["SC_Info", "Watch"];
     let rel_trimmed = rel.trim_start_matches('/');
     let mut total = 0usize;
     for reader in readers.iter_mut() {
@@ -1553,7 +1649,7 @@ pub fn prepare_ios_simulator_system(
     let summary = ipsw_fs::inspect_ipsw(opts.ipsw_path)?;
     let (_dt_member, dt_im4p_bytes) = find_device_tree_member_in_ipsw(opts.ipsw_path)?;
 
-    // 1. Obtain decrypted SystemOS (Cryptex) DMG and RootFS DMG (reusing local cache when present)
+    // 1. Obtain decrypted SystemOS (Cryptex) DMG and RootFS DMG directly from IPSW (zero intermediate copy)
     let cryptex_dmg_path = if let Some(existing) = opts.existing_cryptex_dmg.filter(|p| p.is_file())
     {
         existing.to_path_buf()
@@ -1564,15 +1660,14 @@ pub fn prepare_ios_simulator_system(
             .unwrap_or("SystemOS.dmg.aea");
         let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
         if !dec_path.is_file() {
-            super::emit_progress(10, "Extracting & decrypting SystemOS Cryptex DMG...");
-            let raw_path = work_dir.join(leaf);
-            ipsw_fs::extract_ipsw_member(opts.ipsw_path, sys_member, &raw_path)?;
-            if leaf.ends_with(".aea") {
-                super::aea_decrypt::decrypt_aea_file(&raw_path, &dec_path, &fcs_cache, |_, _| {})?;
-                let _ = fs::remove_file(&raw_path);
-            } else {
-                fs::rename(&raw_path, &dec_path).map_err(|e| e.to_string())?;
-            }
+            super::emit_progress(10, "Streaming & decrypting SystemOS Cryptex DMG...");
+            super::aea_decrypt::decrypt_aea_from_ipsw_member(
+                opts.ipsw_path,
+                sys_member,
+                &dec_path,
+                &fcs_cache,
+                |_, _| {},
+            )?;
         }
         dec_path
     } else {
@@ -1592,32 +1687,26 @@ pub fn prepare_ios_simulator_system(
             .unwrap_or("RootFS.dmg.aea");
         let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
         if !dec_path.is_file() {
-            super::emit_progress(20, "Extracting & decrypting RootFS DMG...");
-            let raw_path = work_dir.join(leaf);
-            ipsw_fs::extract_ipsw_member(opts.ipsw_path, rf_member, &raw_path)?;
-            if leaf.ends_with(".aea") {
-                super::aea_decrypt::decrypt_aea_file(
-                    &raw_path,
-                    &dec_path,
-                    &fcs_cache,
-                    |w, total| {
-                        if total > 0 {
-                            let pct = 20 + ((w.saturating_mul(25)) / total).min(25) as u32;
-                            super::emit_progress(
-                                pct,
-                                &format!(
-                                    "Decrypting RootFS ({:.1}/{:.1} GB)...",
-                                    w as f64 / 1e9,
-                                    total as f64 / 1e9
-                                ),
-                            );
-                        }
-                    },
-                )?;
-                let _ = fs::remove_file(&raw_path);
-            } else {
-                fs::rename(&raw_path, &dec_path).map_err(|e| e.to_string())?;
-            }
+            super::emit_progress(20, "Streaming & decrypting RootFS DMG...");
+            super::aea_decrypt::decrypt_aea_from_ipsw_member(
+                opts.ipsw_path,
+                rf_member,
+                &dec_path,
+                &fcs_cache,
+                |w, total| {
+                    if total > 0 {
+                        let pct = 20 + ((w.saturating_mul(25)) / total).min(25) as u32;
+                        super::emit_progress(
+                            pct,
+                            &format!(
+                                "Decrypting RootFS ({:.1}/{:.1} GB)...",
+                                w as f64 / 1e9,
+                                total as f64 / 1e9
+                            ),
+                        );
+                    }
+                },
+            )?;
         }
         dec_path
     };
@@ -1754,66 +1843,17 @@ pub fn prepare_ios_simulator_system(
     let so_dir = work_dir.join("so");
     fs::create_dir_all(&so_dir).map_err(|e| e.to_string())?;
 
-    let mut used_sonames = BTreeSet::new();
     let overlay_soname = "libhm_sys_launchd.so".to_string();
-    let mut so_files: Vec<(String, PathBuf)> = Vec::new();
-    let mut targets: Vec<SystemTargetEntry> = Vec::new();
-
-    let total_bins = extracted_execs.len();
-    for (idx, (guest_path, host_path)) in extracted_execs.iter().enumerate() {
-        let soname = if guest_path == "/sbin/launchd" {
-            used_sonames.insert(overlay_soname.clone());
-            overlay_soname.clone()
-        } else {
-            make_system_soname(guest_path, &mut used_sonames)
-        };
-        let ovs: Vec<elf_builder::CacheOverlayData> = if guest_path == "/sbin/launchd" {
-            shared_overlays.clone()
-        } else if guest_path == "/usr/libexec/backboardd" {
-            backboardd_patch_overlays.clone()
-        } else {
-            Vec::new()
-        };
-
-        let pct = 86 + ((idx * 9) / total_bins.max(1)) as u32;
-        super::emit_progress(
-            pct,
-            &format!("Compiling {guest_path} -> {soname} ({}/{total_bins})...", idx + 1),
-        );
-        match macho::build_arm64e_system_target_elf_bytes(host_path, &preload_ctx, &soname, ovs) {
-            Ok((elf_bytes, normalized_macho, _)) => {
-                // Write PAC-stripped, subtype-normalized Mach-O back to `ios-root` for standalone dyld
-                fs::write(host_path, &normalized_macho).map_err(|e| e.to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(host_path, fs::Permissions::from_mode(0o755));
-                }
-                let so_path = so_dir.join(&soname);
-                let elf_len = elf_bytes.len();
-                fs::write(&so_path, &elf_bytes).map_err(|e| e.to_string())?;
-                so_files.push((soname.clone(), so_path));
-                targets.push(SystemTargetEntry {
-                    guest_path: guest_path.clone(),
-                    soname,
-                    elf_bytes: elf_len,
-                });
-            }
-            Err(err) => {
-                // Non-critical helper scripts or non-executable Mach-Os are skipped; critical ones fail fast
-                if matches!(
-                    guest_path.as_str(),
-                    "/sbin/launchd"
-                        | "/usr/libexec/xpcproxy"
-                        | "/usr/libexec/backboardd"
-                        | "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
-                ) {
-                    return Err(format!("critical system target {guest_path} failed: {err}"));
-                }
-                eprintln!("    [skip non-AOT daemon {guest_path}]: {err}");
-            }
-        }
-    }
+    let (so_files, targets) = compile_daemons_parallel(
+        &extracted_execs,
+        &preload_ctx,
+        &overlay_soname,
+        &shared_overlays,
+        &backboardd_patch_overlays,
+        &so_dir,
+        86,
+        95,
+    )?;
 
     let manifest = PreparedIosSystemManifest {
         build_version: summary.build_version,
@@ -1857,6 +1897,7 @@ pub fn prepare_ios_simulator_system(
 pub fn patch_ios_simulator_targets(
     prev_iossystm_hsp: &Path,
     opts: &PrepareIosSystemOptions<'_>,
+    missing_root_trees: &[String],
 ) -> Result<PreparedIosSystemManifest> {
     fs::create_dir_all(opts.out_dir).map_err(|e| e.to_string())?;
     let ios_root = opts.out_dir.join("ios-root");
@@ -1910,39 +1951,9 @@ pub fn patch_ios_simulator_targets(
         .filter(|rel| !existing_guest_paths.contains(&format!("/{rel}")))
         .collect();
 
-    if !missing_rels.is_empty() {
-        super::emit_progress(10, "Inspecting IPSW for incremental system targets...");
+    if !missing_rels.is_empty() || !missing_root_trees.is_empty() {
+        super::emit_progress(10, "Inspecting IPSW for incremental system targets & resources...");
         let summary = ipsw_fs::inspect_ipsw(opts.ipsw_path)?;
-
-        let cryptex_dmg_path =
-            if let Some(existing) = opts.existing_cryptex_dmg.filter(|p| p.is_file()) {
-                existing.to_path_buf()
-            } else if let Some(sys_member) = summary.system_os_member.as_deref() {
-                let leaf = Path::new(sys_member)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("SystemOS.dmg.aea");
-                let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
-                if !dec_path.is_file() {
-                    super::emit_progress(15, "Extracting & decrypting SystemOS Cryptex DMG...");
-                    let raw_path = work_dir.join(leaf);
-                    ipsw_fs::extract_ipsw_member(opts.ipsw_path, sys_member, &raw_path)?;
-                    if leaf.ends_with(".aea") {
-                        super::aea_decrypt::decrypt_aea_file(
-                            &raw_path,
-                            &dec_path,
-                            &fcs_cache,
-                            |_, _| {},
-                        )?;
-                        let _ = fs::remove_file(&raw_path);
-                    } else {
-                        fs::rename(&raw_path, &dec_path).map_err(|e| e.to_string())?;
-                    }
-                }
-                dec_path
-            } else {
-                return Err("IPSW missing Cryptex1,SystemOS entry".into());
-            };
 
         let rootfs_dmg_path =
             if let Some(existing) = opts.existing_rootfs_dmg.filter(|p| p.is_file()) {
@@ -1958,55 +1969,109 @@ pub fn patch_ios_simulator_targets(
                     .unwrap_or("RootFS.dmg.aea");
                 let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
                 if !dec_path.is_file() {
-                    super::emit_progress(28, "Extracting & decrypting RootFS DMG...");
-                    let raw_path = work_dir.join(leaf);
-                    ipsw_fs::extract_ipsw_member(opts.ipsw_path, rf_member, &raw_path)?;
-                    if leaf.ends_with(".aea") {
-                        super::aea_decrypt::decrypt_aea_file(
-                            &raw_path,
-                            &dec_path,
-                            &fcs_cache,
-                            |w, total| {
-                                if total > 0 {
-                                    let pct =
-                                        28 + ((w.saturating_mul(30)) / total).min(30) as u32;
-                                    super::emit_progress(
-                                        pct,
-                                        &format!(
-                                            "Decrypting RootFS ({:.1}/{:.1} GB)...",
-                                            w as f64 / 1e9,
-                                            total as f64 / 1e9
-                                        ),
-                                    );
-                                }
-                            },
-                        )?;
-                        let _ = fs::remove_file(&raw_path);
-                    } else {
-                        fs::rename(&raw_path, &dec_path).map_err(|e| e.to_string())?;
-                    }
+                    super::emit_progress(15, "Streaming & decrypting RootFS DMG...");
+                    super::aea_decrypt::decrypt_aea_from_ipsw_member(
+                        opts.ipsw_path,
+                        rf_member,
+                        &dec_path,
+                        &fcs_cache,
+                        |w, total| {
+                            if total > 0 {
+                                let pct =
+                                    15 + ((w.saturating_mul(35)) / total).min(35) as u32;
+                                super::emit_progress(
+                                    pct,
+                                    &format!(
+                                        "Decrypting RootFS ({:.1}/{:.1} GB)...",
+                                        w as f64 / 1e9,
+                                        total as f64 / 1e9
+                                    ),
+                                );
+                            }
+                        },
+                    )?;
                 }
                 dec_path
             };
 
-        super::emit_progress(62, "Extracting new system daemon Mach-Os...");
-        let mut readers = vec![
-            ipsw_fs::ApfsReader::open(&rootfs_dmg_path)?,
-            ipsw_fs::ApfsReader::open(&cryptex_dmg_path)?,
-        ];
+        let mut root_readers = vec![ipsw_fs::ApfsReader::open(&rootfs_dmg_path)?];
         let mut extracted_new: Vec<(String, PathBuf)> = Vec::new();
-        for rel in missing_rels {
+        let mut unresolved_rels: Vec<&str> = Vec::new();
+        for rel in &missing_rels {
             let dest = ios_root.join(rel);
-            if try_extract_from_readers(&mut readers, rel, &dest)? {
+            if try_extract_from_readers(&mut root_readers, rel, &dest)? {
                 extracted_new.push((format!("/{rel}"), dest));
+            } else {
+                unresolved_rels.push(rel);
             }
         }
-        drop(readers);
+        let mut unresolved_trees: Vec<&str> = Vec::new();
+        if !missing_root_trees.is_empty() {
+            super::emit_progress(55, "Extracting missing iOS 27 framework configs from RootFS...");
+            for tree in missing_root_trees {
+                let dest = ios_root.join(tree);
+                let count = extract_tree_from_readers(&mut root_readers, tree, &dest)?;
+                if count == 0 {
+                    unresolved_trees.push(tree.as_str());
+                }
+            }
+        }
+        drop(root_readers);
         if rootfs_dmg_path.starts_with(&work_dir) {
             let _ = fs::remove_file(&rootfs_dmg_path);
         }
 
+        let need_cryptex = !unresolved_rels.is_empty()
+            || !unresolved_trees.is_empty()
+            || !extracted_new.is_empty();
+        let cryptex_dmg_path = if need_cryptex {
+            if let Some(existing) = opts.existing_cryptex_dmg.filter(|p| p.is_file()) {
+                Some(existing.to_path_buf())
+            } else if let Some(sys_member) = summary.system_os_member.as_deref() {
+                let leaf = Path::new(sys_member)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("SystemOS.dmg.aea");
+                let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
+                if !dec_path.is_file() {
+                    super::emit_progress(60, "Streaming & decrypting SystemOS Cryptex DMG...");
+                    super::aea_decrypt::decrypt_aea_from_ipsw_member(
+                        opts.ipsw_path,
+                        sys_member,
+                        &dec_path,
+                        &fcs_cache,
+                        |_, _| {},
+                    )?;
+                }
+                Some(dec_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref cpath) = cryptex_dmg_path {
+            if !unresolved_rels.is_empty() || !unresolved_trees.is_empty() {
+                let mut cryptex_readers = vec![ipsw_fs::ApfsReader::open(cpath)?];
+                for rel in unresolved_rels {
+                    let dest = ios_root.join(rel);
+                    if try_extract_from_readers(&mut cryptex_readers, rel, &dest)? {
+                        extracted_new.push((format!("/{rel}"), dest));
+                    }
+                }
+                for tree in unresolved_trees {
+                    let dest = ios_root.join(tree);
+                    let _ = extract_tree_from_readers(&mut cryptex_readers, tree, &dest)?;
+                }
+                drop(cryptex_readers);
+            }
+        }
+
         if !extracted_new.is_empty() {
+            let cryptex_ref = cryptex_dmg_path
+                .as_ref()
+                .ok_or("IPSW missing Cryptex1,SystemOS entry")?;
             super::emit_progress(70, "Loading dyld_shared_cache AOT context...");
             let primary_cache =
                 if let Some(existing) = opts.existing_cache_primary.filter(|p| p.is_file()) {
@@ -2014,7 +2079,7 @@ pub fn patch_ios_simulator_targets(
                 } else {
                     let cache_extract_dir = work_dir.join("extracted_cache");
                     let map = ipsw_fs::extract_cache_from_dmg_no_hdiutil(
-                        &cryptex_dmg_path,
+                        cryptex_ref,
                         &cache_extract_dir,
                     )?;
                     map.values()
@@ -2025,10 +2090,6 @@ pub fn patch_ios_simulator_targets(
                         .cloned()
                         .ok_or("dyld_shared_cache_arm64e missing after extraction")?
                 };
-            if cryptex_dmg_path.starts_with(&work_dir) {
-                let _ = fs::remove_file(&cryptex_dmg_path);
-            }
-
             let preload_ctx = macho::PreloadedArm64eCacheContext::load(&primary_cache)?;
             let total_new = extracted_new.len();
             for (idx, (guest_path, host_path)) in extracted_new.iter().enumerate() {
@@ -2080,6 +2141,11 @@ pub fn patch_ios_simulator_targets(
                 }
             }
         }
+        if let Some(cpath) = cryptex_dmg_path {
+            if cpath.starts_with(&work_dir) {
+                let _ = fs::remove_file(&cpath);
+            }
+        }
     }
 
     manifest
@@ -2107,6 +2173,421 @@ pub fn patch_ios_simulator_targets(
     let _ = fs::remove_dir_all(&work_dir);
     super::emit_progress(100, "Incremental iossystm.hsp & delta ios-root ready");
     Ok(manifest)
+}
+
+fn compile_daemons_parallel(
+    extracted_execs: &[(String, PathBuf)],
+    preload_ctx: &macho::PreloadedArm64eCacheContext,
+    overlay_soname: &str,
+    shared_overlays: &[elf_builder::CacheOverlayData],
+    backboardd_patch_overlays: &[elf_builder::CacheOverlayData],
+    so_dir: &Path,
+    pct_start: u32,
+    pct_end: u32,
+) -> Result<(Vec<(String, PathBuf)>, Vec<SystemTargetEntry>)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut used_sonames = BTreeSet::new();
+    let mut plan: Vec<(String, PathBuf, String, Vec<elf_builder::CacheOverlayData>)> =
+        Vec::with_capacity(extracted_execs.len());
+    for (guest_path, host_path) in extracted_execs {
+        let soname = if guest_path == "/sbin/launchd" {
+            used_sonames.insert(overlay_soname.to_string());
+            overlay_soname.to_string()
+        } else {
+            make_system_soname(guest_path, &mut used_sonames)
+        };
+        let ovs: Vec<elf_builder::CacheOverlayData> = if guest_path == "/sbin/launchd" {
+            shared_overlays.to_vec()
+        } else if guest_path == "/usr/libexec/backboardd" {
+            backboardd_patch_overlays.to_vec()
+        } else {
+            Vec::new()
+        };
+        plan.push((guest_path.clone(), host_path.clone(), soname, ovs));
+    }
+
+    let total_bins = plan.len().max(1);
+    let next_idx = AtomicUsize::new(0);
+    let done_count = AtomicUsize::new(0);
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 4)
+        .min(total_bins);
+    let pct_span = pct_end.saturating_sub(pct_start);
+
+    let slot_out: std::sync::Mutex<Vec<Option<Result<Option<(String, PathBuf, SystemTargetEntry)>>>>> =
+        std::sync::Mutex::new((0..plan.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= plan.len() {
+                    break;
+                }
+                let (ref guest_path, ref host_path, ref soname, ref ovs) = plan[idx];
+                let item_res: Result<Option<(String, PathBuf, SystemTargetEntry)>> = (|| {
+                    match macho::build_arm64e_system_target_elf_bytes(
+                        host_path,
+                        preload_ctx,
+                        soname,
+                        ovs.clone(),
+                    ) {
+                        Ok((elf_bytes, normalized_macho, _)) => {
+                            fs::write(host_path, &normalized_macho).map_err(|e| e.to_string())?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = fs::set_permissions(
+                                    host_path,
+                                    fs::Permissions::from_mode(0o755),
+                                );
+                            }
+                            let so_path = so_dir.join(soname);
+                            let elf_len = elf_bytes.len();
+                            fs::write(&so_path, &elf_bytes).map_err(|e| e.to_string())?;
+                            Ok(Some((
+                                soname.clone(),
+                                so_path,
+                                SystemTargetEntry {
+                                    guest_path: guest_path.clone(),
+                                    soname: soname.clone(),
+                                    elf_bytes: elf_len,
+                                },
+                            )))
+                        }
+                        Err(err) => {
+                            if matches!(
+                                guest_path.as_str(),
+                                "/sbin/launchd"
+                                    | "/usr/libexec/xpcproxy"
+                                    | "/usr/libexec/backboardd"
+                                    | "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+                            ) {
+                                Err(format!("critical system target {guest_path} failed: {err}"))
+                            } else {
+                                eprintln!("    [skip non-AOT daemon {guest_path}]: {err}");
+                                Ok(None)
+                            }
+                        }
+                    }
+                })();
+                let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let pct = pct_start + ((finished as u32 * pct_span) / total_bins as u32);
+                super::emit_progress(
+                    pct.min(pct_end),
+                    &format!("并行编译系统组件 ({finished}/{}): {}...", plan.len(), soname),
+                );
+                if let Ok(mut guard) = slot_out.lock() {
+                    guard[idx] = Some(item_res);
+                }
+            });
+        }
+    });
+    let results: Vec<Result<Option<(String, PathBuf, SystemTargetEntry)>>> = slot_out
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let mut so_files = Vec::new();
+    let mut targets = Vec::new();
+    for res in results {
+        if let Some((soname, so_path, entry)) = res? {
+            so_files.push((soname, so_path));
+            targets.push(entry);
+        }
+    }
+    Ok((so_files, targets))
+}
+
+pub struct UnifiedEnvBuildResult {
+    pub manifest: PreparedIosSystemManifest,
+    pub system_apps_extracted: usize,
+}
+
+/// Single-pass pure-Rust IPSW builder for unified one-step environment setup:
+/// streams SystemOS + RootFS directly out of `.ipsw`, extracts & reuses open APFS
+/// readers once per DMG, builds `libhm_ioscache.so` + `cache-data.pack`, extracts
+/// all curated system apps, prepares `ios-root`, parallel-compiles 70+ daemons,
+/// and packages `iossystm-unsigned.hsp`.
+pub fn build_unified_environment_from_ipsw(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    sim_out_dir: &Path,
+    template_ioscache_hsp: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+) -> Result<UnifiedEnvBuildResult> {
+    fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(sim_out_dir).map_err(|e| e.to_string())?;
+    let ios_root = sim_out_dir.join("ios-root");
+    let work_dir = sim_out_dir.join(".unified_work");
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&ios_root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let fcs_cache = sysroot_dir.join(".fcs_keys");
+
+    super::emit_progress(2, "Inspecting IPSW & DeviceTree...");
+    let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+    let (_dt_member, dt_im4p_bytes) = find_device_tree_member_in_ipsw(ipsw_path)?;
+    let sys_member = summary
+        .system_os_member
+        .clone()
+        .or_else(|| summary.rootfs_member.clone())
+        .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
+
+    // ------------------------------------------------------------------------
+    // Pass 1: Stream-decrypt SystemOS DMG ONCE -> open APFS ONCE -> reclaim DMG
+    // ------------------------------------------------------------------------
+    let sys_leaf = Path::new(&sys_member)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("SystemOS.dmg.aea");
+    let sys_dmg = work_dir.join(sys_leaf.trim_end_matches(".aea"));
+    super::emit_progress(4, "正在流式解密 SystemOS 镜像...");
+    super::aea_decrypt::decrypt_aea_from_ipsw_member(
+        ipsw_path,
+        &sys_member,
+        &sys_dmg,
+        &fcs_cache,
+        |w, total| {
+            if total > 0 {
+                let pct = 4 + ((w.saturating_mul(20)) / total).min(20) as u32;
+                super::emit_progress(
+                    pct,
+                    &format!(
+                        "解密 SystemOS ({:.1}/{:.1} GB)...",
+                        w as f64 / 1e9,
+                        total as f64 / 1e9
+                    ),
+                );
+            }
+        },
+    )?;
+
+    let cache_dir = work_dir.join("extracted_cache");
+    let mut sys_reader = ipsw_fs::ApfsReader::open(&sys_dmg)?;
+    super::emit_progress(26, "正在从 SystemOS 提取 dyld 共享缓存与系统文件...");
+    let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
+    let primary_cache = extracted_cache
+        .get("dyld_shared_cache_arm64e")
+        .cloned()
+        .or_else(|| extracted_cache.values().next().cloned())
+        .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
+
+    let _ = ipsw_fs::extract_sysroot_resources_with_reader(
+        &summary.build_version,
+        Some(&mut sys_reader),
+        None,
+        None,
+        false,
+        sysroot_dir,
+    );
+
+    let mut sys_readers = [sys_reader];
+    let mut unresolved_root_files: Vec<&str> = Vec::new();
+    for &rel in SIMULATOR_ROOT_FILES {
+        let dest = ios_root.join(rel);
+        if !try_extract_from_readers(&mut sys_readers, rel, &dest)? {
+            unresolved_root_files.push(rel);
+        }
+    }
+    for &tree in SIMULATOR_ROOT_TREES {
+        let dest = ios_root.join(tree);
+        let _ = extract_tree_from_readers(&mut sys_readers, tree, &dest)?;
+    }
+    super::emit_progress(31, "正在解析 WindowServer 符号补丁...");
+    let qc_patch =
+        resolve_quartzcore_windowserver_patches_with_reader(&primary_cache, Some(&mut sys_readers[0]))?;
+    drop(sys_readers);
+    let _ = fs::remove_file(&sys_dmg);
+
+    // Build sysroot/libhm_ioscache.so + cache-data.pack + cache-info.json before RootFS
+    super::emit_progress(33, "正在构建系统缓存与数据包...");
+    super::build_ioscache_and_data_pack_from_primary(&primary_cache, sysroot_dir)?;
+    let ioscache_so = sysroot_dir.join("libhm_ioscache.so");
+
+    // ------------------------------------------------------------------------
+    // Pass 2: Stream-decrypt RootFS DMG ONCE -> open APFS ONCE -> reclaim DMG
+    // ------------------------------------------------------------------------
+    let mut extracted_execs: Vec<(String, PathBuf)> = Vec::new();
+    let mut system_apps_extracted = 0usize;
+    let mut rf_readers: Vec<ipsw_fs::ApfsReader> = Vec::new();
+    let mut rf_dmg_opt: Option<PathBuf> = None;
+
+    if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
+        let rf_leaf = Path::new(rootfs_member)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("RootFS.dmg.aea");
+        let rf_dmg = work_dir.join(rf_leaf.trim_end_matches(".aea"));
+        super::emit_progress(45, "正在流式解密 RootFS 系统镜像...");
+        super::aea_decrypt::decrypt_aea_from_ipsw_member(
+            ipsw_path,
+            rootfs_member,
+            &rf_dmg,
+            &fcs_cache,
+            |w, total| {
+                if total > 0 {
+                    let pct = 45 + ((w.saturating_mul(22)) / total).min(22) as u32;
+                    super::emit_progress(
+                        pct,
+                        &format!(
+                            "解密 RootFS ({:.1}/{:.1} GB)...",
+                            w as f64 / 1e9,
+                            total as f64 / 1e9
+                        ),
+                    );
+                }
+            },
+        )?;
+        let mut rf_reader = ipsw_fs::ApfsReader::open(&rf_dmg)?;
+        super::emit_progress(68, "正在提取字体、Metal 着色器与全部 iOS 系统应用...");
+        let _ = ipsw_fs::extract_sysroot_resources_with_reader(
+            &summary.build_version,
+            Some(&mut rf_reader),
+            None,
+            None,
+            false,
+            sysroot_dir,
+        );
+        system_apps_extracted =
+            ipsw_fs::extract_system_apps_from_reader(&mut rf_reader, &sysroot_dir.join("system_apps"))?;
+        rf_readers.push(rf_reader);
+        rf_dmg_opt = Some(rf_dmg);
+    }
+
+    for &rel in &unresolved_root_files {
+        let dest = ios_root.join(rel);
+        if !try_extract_from_readers(&mut rf_readers, rel, &dest)? {
+            return Err(format!("required boot file '{rel}' not found in firmware APFS"));
+        }
+    }
+    for &tree in SIMULATOR_ROOT_TREES {
+        let dest = ios_root.join(tree);
+        let _ = extract_tree_from_readers(&mut rf_readers, tree, &dest)?;
+    }
+
+    super::emit_progress(75, "正在构建设备树注册表与配置 launchd...");
+    install_iokit_registry_to_root(&dt_im4p_bytes, &ios_root)?;
+    let core_programs = prepare_ios_data_volume_and_launchd(&ios_root, false)?;
+
+    let mut seen_guest_paths = BTreeSet::new();
+    for guest_path in core_programs {
+        let rel = guest_path.trim_start_matches('/');
+        if rel.is_empty() || !seen_guest_paths.insert(guest_path.clone()) {
+            continue;
+        }
+        let dest = ios_root.join(rel);
+        if try_extract_from_readers(&mut rf_readers, rel, &dest)? {
+            extracted_execs.push((guest_path, dest));
+        }
+    }
+    drop(rf_readers);
+    if let Some(rf_dmg) = rf_dmg_opt {
+        let _ = fs::remove_file(&rf_dmg);
+    }
+
+    // Also PAC-strip standalone PlugInKitDaemon dylib on disk if present
+    let pkd_dylib =
+        ios_root.join("System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon");
+    if pkd_dylib.is_file() {
+        if let Ok(mut bytes) = fs::read(&pkd_dylib) {
+            if let Ok(parsed) = harmonios_runtime::macho::parse(&bytes) {
+                if (parsed.cpu_subtype & 0x00ff_ffff) == 2
+                    && pacstrip::strip_macho_code(&mut bytes)
+                        .map(|r| r.left.is_empty())
+                        .unwrap_or(false)
+                {
+                    let off = parsed.slice_offset + 8;
+                    if off + 4 <= bytes.len() {
+                        bytes[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    }
+                    let _ = fs::write(&pkd_dylib, &bytes);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 3: Overlays + Parallel Daemon Compilation -> iossystm-unsigned.hsp
+    // ------------------------------------------------------------------------
+    super::emit_progress(78, "正在计算共享缓存代码覆盖区...");
+    let exec_host_paths: Vec<PathBuf> = extracted_execs.iter().map(|(_, p)| p.clone()).collect();
+    let shared_overlays = cache_pack::compute_merged_missing_cache_overlays(
+        &exec_host_paths,
+        &primary_cache,
+        &ioscache_so,
+    )?;
+    let overlay_blocks = shared_overlays.len();
+    let overlay_bytes: usize = shared_overlays.iter().map(|o| o.bytes.len()).sum();
+
+    let backboardd_patch_overlays = cache_pack::extract_patched_cache_overlay_pages(
+        &primary_cache,
+        &[
+            (qc_patch.accel_renderer_addr, vec![qc_patch.branch_word]),
+            (
+                qc_patch.metal_context_create_addr,
+                vec![0xD280_0000, 0xD65F_03C0],
+            ),
+        ],
+    )?;
+
+    super::emit_progress(82, "正在加载共享缓存 AOT 上下文...");
+    let preload_ctx = macho::PreloadedArm64eCacheContext::load(&primary_cache)?;
+    let so_dir = work_dir.join("so");
+    fs::create_dir_all(&so_dir).map_err(|e| e.to_string())?;
+
+    let overlay_soname = "libhm_sys_launchd.so".to_string();
+    let (so_files, targets) = compile_daemons_parallel(
+        &extracted_execs,
+        &preload_ctx,
+        &overlay_soname,
+        &shared_overlays,
+        &backboardd_patch_overlays,
+        &so_dir,
+        83,
+        96,
+    )?;
+
+    let manifest = PreparedIosSystemManifest {
+        build_version: summary.build_version,
+        product_version: summary.product_version,
+        cache_uuid: preload_ctx.cache_uuid_hex,
+        overlay_soname,
+        overlay_blocks,
+        overlay_bytes,
+        quartzcore_patch: qc_patch,
+        targets,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    let manifest_dest = ios_root.join("System/Library/Caches/idroid/ios-system-targets.json");
+    if let Some(parent) = manifest_dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&manifest_dest, &manifest_bytes).map_err(|e| e.to_string())?;
+    fs::write(sim_out_dir.join("ios-system-targets.json"), &manifest_bytes)
+        .map_err(|e| e.to_string())?;
+
+    super::emit_progress(97, "正在打包系统守护进程包 iossystm.hsp...");
+    let unsigned_hsp = sim_out_dir.join("iossystm-unsigned.hsp");
+    hap_repack::repack_iossystem_hsp(
+        template_ioscache_hsp,
+        &so_files,
+        Some(&manifest_bytes),
+        host_bundle_name,
+        version_code,
+        &unsigned_hsp,
+    )?;
+    let _ = fs::remove_dir_all(&work_dir);
+    super::emit_progress(100, "统一系统构建完成");
+    Ok(UnifiedEnvBuildResult {
+        manifest,
+        system_apps_extracted,
+    })
 }
 
 // ============================================================================
@@ -2321,8 +2802,8 @@ mod tests {
         lds.insert("wd.plist".into(), plist::Value::Dictionary(wd));
 
         let mut other = plist::Dictionary::new();
-        other.insert("Label".into(), plist::Value::String("com.apple.someondemand".into()));
-        other.insert("Program".into(), plist::Value::String("/usr/libexec/someondemand".into()));
+        other.insert("Label".into(), plist::Value::String("com.apple.dasd".into()));
+        other.insert("Program".into(), plist::Value::String("/usr/libexec/dasd".into()));
         other.insert("RunAtLoad".into(), plist::Value::Boolean(true));
         other.insert("KeepAlive".into(), plist::Value::Boolean(true));
         lds.insert("other.plist".into(), plist::Value::Dictionary(other));

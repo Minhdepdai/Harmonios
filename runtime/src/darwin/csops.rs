@@ -434,6 +434,7 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
     } else {
         pid_i32 as u32
     };
+    let mut token_pid_val = 0u32;
     if pid_i32 == 0 && frame.number == 170 && audit_token_ptr != 0 {
         if let Some(read) = process.copy_in {
             let mut token_pid_bytes = [0u8; 4];
@@ -447,6 +448,7 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
             } == 0
             {
                 let token_pid = u32::from_le_bytes(token_pid_bytes);
+                token_pid_val = token_pid;
                 if token_pid != 0 {
                     target_pid = token_pid;
                 }
@@ -574,6 +576,7 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
         1 | 2 | 3 | 8 | 9 | 12 | 13 | 15 => 0,
         _ => Errno::Einval.code(),
     };
+    let _ = (pid_i32, token_pid_val, target_pid);
     Some(err)
 }
 

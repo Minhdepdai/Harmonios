@@ -112,6 +112,11 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     const auto mirror = CurrentSession().guestConsoleMirrors.fetch_add(1, std::memory_order_relaxed);
     const bool isEarlyVpmTrace = (fd == 2) && (
         memmem(bytes, size, "VPM ", 4) != nullptr ||
+        memmem(bytes, size, "SimFB", 5) != nullptr ||
+        memmem(bytes, size, "SimIOServiceOpen", 16) != nullptr ||
+        memmem(bytes, size, "SimXpcWait", 10) != nullptr ||
+        memmem(bytes, size, "SimSendFail", 11) != nullptr ||
+        memmem(bytes, size, "backboardd[", 11) != nullptr ||
         memmem(bytes, size, "widgetkit", 9) != nullptr ||
         memmem(bytes, size, "WidgetArchive", 13) != nullptr);
     if (!afterAppEntry && !isEarlyVpmTrace) {
@@ -124,6 +129,14 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
         const auto *text = reinterpret_cast<const char *>(bytes);
         const bool isVpmTrace = (fd == 2) && (
             memmem(bytes, size, "VPM ", 4) != nullptr ||
+            memmem(bytes, size, "SimFB", 5) != nullptr ||
+            memmem(bytes, size, "SimIOServiceOpen", 16) != nullptr ||
+            memmem(bytes, size, "SimXpcWait", 10) != nullptr ||
+            memmem(bytes, size, "SimLaunchd", 10) != nullptr ||
+            memmem(bytes, size, "SimBackboard", 12) != nullptr ||
+            memmem(bytes, size, "SimSpringBoard", 14) != nullptr ||
+            memmem(bytes, size, "backboardd[", 11) != nullptr ||
+            memmem(bytes, size, "SpringBoard[", 12) != nullptr ||
             memmem(bytes, size, "widgetkit", 9) != nullptr ||
             memmem(bytes, size, "WidgetArchive", 13) != nullptr ||
             (memmem(bytes, size, "druid", 5) != nullptr && memmem(bytes, size, "CFPreferences", 13) == nullptr) ||

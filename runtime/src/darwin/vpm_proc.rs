@@ -16,7 +16,7 @@ pub const PERSONA_NONE: u32 = u32::MAX;
 pub const PERSONA_MOBILE_ID: u32 = 1000;
 pub const PERSONA_SYSPROXY_ID: u32 = 1001;
 const PERSONA_INFO_SIZE: usize = 348;
-const AUTH_ID_NONE: u32 = 0xffff_ff9c; // KAUTH_UID_NONE (-100)
+const AUTH_ID_NONE: u32 = u32::MAX - 100; // KAUTH_UID_NONE (~(uid_t)0 - 100 = 0xffff_ff9b)
 const DEFAULT_ASID: i32 = 100_000;
 
 pub const NOTE_EXIT: u32 = 0x8000_0000;
@@ -348,6 +348,18 @@ pub fn executable_of(pid: u32) -> String {
         .get(&pid)
         .map(|p| p.executable.clone())
         .unwrap_or_else(|| "?".into())
+}
+
+pub fn find_pid_by_exe_suffix(suffix: &str) -> Option<u32> {
+    let table = kernel()
+        .proc_table
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    table
+        .procs
+        .iter()
+        .find(|(_, p)| !p.exited && p.executable.ends_with(suffix))
+        .map(|(&pid, _)| pid)
 }
 
 pub fn ios_root() -> String {
@@ -1892,9 +1904,33 @@ pub fn dispatch_terminate_with_payload(
     if !is_abort {
         let target_pid = frame.arguments[0] as u32;
         if target_pid != 0 && target_pid != process.pid {
+            notify_c_kill(target_pid, 9);
             mark_process_exited(target_pid, 9); // SIGKILL
             return process.complete_bsd_ok(frame, 0);
         }
+    }
+    if is_abort && is_simulator_mode() {
+        let ns = frame.arguments[0];
+        let code = frame.arguments[1];
+        let str_ptr = frame.arguments[4];
+        let mut reason = String::new();
+        if str_ptr != 0 {
+            if let Some(read) = process.copy_in {
+                let mut buf = [0u8; 256];
+                if unsafe { read(process.host_context, str_ptr, buf.as_mut_ptr(), buf.len()) } == 0
+                {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    reason = String::from_utf8_lossy(&buf[..end]).into_owned();
+                }
+            }
+        }
+        super::xpc::console_line(
+            process,
+            format_args!(
+                "SimAbortWithPayload: pid={} ns=0x{ns:x} code=0x{code:x} reason={reason:?}",
+                process.pid
+            ),
+        );
     }
     mark_process_exited(process.pid, 6); // SIGABRT
     process.stopping.store(true, Ordering::Release);
@@ -1939,7 +1975,7 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         Ok(v) => v,
         Err(e) => return process.complete_bsd_errno(frame, e),
     };
-    for required in ["CA_DISABLE_ASYNCHRONOUS=1", "RB_DISABLE_GPU=1"] {
+    for required in ["CA_DISABLE_ASYNCHRONOUS=1"] {
         let key = required.split('=').next().unwrap_or(required);
         let prefix = format!("{key}=");
         if !envp.iter().any(|e| e.starts_with(&prefix)) {
@@ -2650,6 +2686,175 @@ pub extern "C" fn hm_vpm_is_simulator_mode() -> bool {
     is_simulator_mode()
 }
 
+/// Seed core first-boot preference plists inside `<ios_root>/private/var` so
+/// `SpringBoard` goes straight to the Home Screen (skipping Setup Assistant,
+/// Lock Screen auto-lock, and DataMigrator) and CoreAnimation renders 8-bit BGRA
+/// (`CAEnableDeepFramebuffer=false`) matching our Vulkan zero-copy swapchain.
+fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
+    let var_dir = ios_root.join("private/var");
+    let managed = var_dir.join("Managed Preferences/mobile");
+    let mobile_prefs = var_dir.join("mobile/Library/Preferences");
+    let keybags = var_dir.join("keybags");
+    let _ = std::fs::create_dir_all(&managed);
+    let _ = std::fs::create_dir_all(&mobile_prefs);
+    let _ = std::fs::create_dir_all(&keybags);
+    for rel in [
+        "private/preboot",
+        "private/xarts",
+        "private/var/installd/Library/Caches",
+        "private/var/installd/Library/MobileInstallation",
+        "private/var/mobile/Library/Logs/MobileInstallation",
+        "private/var/mobile/Library/ControlCenter",
+    ] {
+        let _ = std::fs::create_dir_all(ios_root.join(rel));
+    }
+    let xart_gl = ios_root.join("private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl");
+    if !xart_gl.is_file() {
+        let _ = std::fs::write(xart_gl, b"");
+    }
+
+    // 1. Managed SpringBoard preference: SBDontLockEver = true (go straight to Home Screen)
+    let mut sb_dict = plist::Dictionary::new();
+    sb_dict.insert("SBDontLockEver".into(), plist::Value::Boolean(true));
+    let _ = plist::Value::Dictionary(sb_dict)
+        .to_file_binary(managed.join("com.apple.springboard.plist"));
+
+    // 2. Managed GlobalPreferences: CAEnableDeepFramebuffer = false (8-bit BGRA)
+    let mut gp_dict = plist::Dictionary::new();
+    gp_dict.insert(
+        "CAEnableDeepFramebuffer".into(),
+        plist::Value::Boolean(false),
+    );
+    let _ = plist::Value::Dictionary(gp_dict)
+        .to_file_binary(managed.join(".GlobalPreferences.plist"));
+
+    // 3. PurpleBuddy Setup Assistant completion plist
+    let mut buddy = plist::Dictionary::new();
+    buddy.insert("SetupDone".into(), plist::Value::Boolean(true));
+    buddy.insert("SetupFinishedAllSteps".into(), plist::Value::Boolean(true));
+    buddy.insert(
+        "SetupState".into(),
+        plist::Value::String("SetupUsingAssistant".into()),
+    );
+    buddy.insert("SetupVersion".into(), plist::Value::Integer(11.into()));
+    buddy.insert("ForceNoBuddy".into(), plist::Value::Boolean(true));
+    buddy.insert(
+        "setupMigratorVersion".into(),
+        plist::Value::Integer(13.into()),
+    );
+    buddy.insert("HSA2UpgradeMiniBuddy3Ran".into(), plist::Value::Boolean(true));
+    buddy.insert("PaymentMiniBuddy4Ran".into(), plist::Value::Boolean(true));
+    buddy.insert("Language".into(), plist::Value::String("en-US".into()));
+    buddy.insert("Locale".into(), plist::Value::String("en_US".into()));
+    let _ = plist::Value::Dictionary(buddy)
+        .to_file_binary(mobile_prefs.join("com.apple.purplebuddy.plist"));
+
+    // 4. DataMigration completion plist (matching SystemVersion.plist ProductBuildVersion)
+    let root_prefs = ios_root.join("private/var/root/Library/Preferences");
+    let _ = std::fs::create_dir_all(&root_prefs);
+    for migration_path in [
+        mobile_prefs.join("com.apple.migration.plist"),
+        root_prefs.join("com.apple.migration.plist"),
+    ] {
+        if !migration_path.is_file() {
+            let build = plist::Value::from_file(
+                ios_root.join("System/Library/CoreServices/SystemVersion.plist"),
+            )
+            .ok()
+            .and_then(|v| {
+                v.as_dictionary()
+                    .and_then(|d| d.get("ProductBuildVersion"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "24A437".into());
+            let mut last_res = plist::Dictionary::new();
+            last_res.insert("buildVersion".into(), plist::Value::String(build.clone()));
+            last_res.insert("success".into(), plist::Value::Boolean(true));
+            let mut disp = plist::Dictionary::new();
+            disp.insert(
+                "EraseIsRapidReturnToService".into(),
+                plist::Value::Boolean(false),
+            );
+            disp.insert("SyntheticDidUpgrade".into(), plist::Value::Boolean(false));
+            disp.insert("buildVersion".into(), plist::Value::String(build.clone()));
+            let mut mig = plist::Dictionary::new();
+            mig.insert(
+                "DMLastMigrationResults".into(),
+                plist::Value::Dictionary(last_res),
+            );
+            mig.insert(
+                "DMUserDataDisposition".into(),
+                plist::Value::Dictionary(disp),
+            );
+            mig.insert("LastSystemVersion".into(), plist::Value::String(build));
+            let _ = plist::Value::Dictionary(mig).to_file_binary(&migration_path);
+        }
+    }
+
+    // 5. Persona manifest keybag (version 1, empty dict) if absent
+    let persona_kb = keybags.join("persona.kb");
+    if !persona_kb.is_file() {
+        let mut pdict = plist::Dictionary::new();
+        pdict.insert(
+            "UsePersonaManifestVersion".into(),
+            plist::Value::Integer(1.into()),
+        );
+        pdict.insert(
+            "UsePersonaGenerationID".into(),
+            plist::Value::Integer(1.into()),
+        );
+        pdict.insert(
+            "UserPersonaDictionary".into(),
+            plist::Value::Dictionary(plist::Dictionary::new()),
+        );
+        let _ = plist::Value::Dictionary(pdict).to_file_binary(&persona_kb);
+    }
+
+    // 6. Heal stale/empty LaunchServices `.csstore` databases created before
+    // `installd` + `containermanagerd` were ready. If a `com.apple.LaunchServices-*.csstore`
+    // does not contain `com.apple.springboard`, remove the stale `.csstore` files and
+    // `installd`'s `LastBuildInfo.plist` so `lsd` + `installd` perform a clean rebuild.
+    let internal_daemons = var_dir.join("mobile/Containers/Data/InternalDaemon");
+    if let Ok(entries) = std::fs::read_dir(&internal_daemons) {
+        let mut stale_lsdb = false;
+        let mut csstore_paths = Vec::new();
+        for entry in entries.flatten() {
+            let caches = entry.path().join("Library/Caches");
+            let Ok(files) = std::fs::read_dir(&caches) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let p = file.path();
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.ends_with(".csstore") {
+                    csstore_paths.push(p.clone());
+                    if fname.starts_with("com.apple.LaunchServices-") {
+                        let has_sb = std::fs::read(&p).ok().is_some_and(|bytes| {
+                            bytes.windows(b"com.apple.springboard".len()).any(|w| {
+                                w.eq_ignore_ascii_case(b"com.apple.springboard")
+                            })
+                        });
+                        if !has_sb {
+                            stale_lsdb = true;
+                        }
+                    }
+                }
+            }
+        }
+        if stale_lsdb {
+            for p in csstore_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_file(
+                var_dir.join("installd/Library/MobileInstallation/LastBuildInfo.plist"),
+            );
+        }
+    }
+}
+
 /// Prune `LaunchDaemons` entries from `<ios_root>/System/Library/xpc/launchd.plist`
 /// whose executable is not present in `ios-system-targets.json` (preserving a full
 /// backup at `launchd.plist.orig`) so `launchd` immediately answers
@@ -2667,6 +2872,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         return 0;
     };
     let ios_root = std::path::Path::new(ios_root_str);
+    seed_simulator_boot_preferences(ios_root);
     let manifest_path = ios_root.join("System/Library/Caches/idroid/ios-system-targets.json");
     let xpc_dir = ios_root.join("System/Library/xpc");
     let cache_path = xpc_dir.join("launchd.plist");
@@ -2704,10 +2910,18 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             } else if gp.starts_with("/System/") || gp.starts_with("/usr/") {
                 allowed.insert(format!("/System/Cryptexes/OS{gp}"));
             }
+            // On iOS, `/usr/libexec/containermanagerd_system` is a hardlink of
+            // `/usr/libexec/containermanagerd` (`--runmode=privileged`); keep
+            // `com.apple.containermanagerd.system` whenever `containermanagerd` is built.
+            if gp == "/usr/libexec/containermanagerd" {
+                allowed.insert("/usr/libexec/containermanagerd_system".to_string());
+                allowed.insert("/System/Cryptexes/OS/usr/libexec/containermanagerd_system".to_string());
+            }
         }
     }
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v1");
-    let stamp_expected = format!("targets={}\n", targets_arr.len());
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v12");
+    let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+    let stamp_expected = format!("targets={};cache_len={}\n", targets_arr.len(), cur_cache_len);
     if std::fs::read_to_string(&stamp_path)
         .map(|s| s == stamp_expected)
         .unwrap_or(false)
@@ -2715,45 +2929,197 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         return 0;
     }
     let orig_path = xpc_dir.join("launchd.plist.orig");
-    if !orig_path.is_file() {
+    // If `prepareSimulator` refreshed `launchd.plist` with a larger unpruned copy,
+    // refresh `launchd.plist.orig` as well so we prune from the latest firmware cache.
+    let orig_len = std::fs::metadata(&orig_path).map(|m| m.len()).unwrap_or(0);
+    if !orig_path.is_file() || cur_cache_len > orig_len {
         let _ = std::fs::copy(&cache_path, &orig_path);
     }
-    let Ok(val) = plist::Value::from_file(&cache_path) else {
+    // Re-read from `launchd.plist.orig` when available so updated pruning rules
+    // apply cleanly without accumulating stale removals from older stamps.
+    let source_path = if orig_path.is_file() {
+        &orig_path
+    } else {
+        &cache_path
+    };
+    let Ok(val) = plist::Value::from_file(source_path) else {
         return 0;
     };
     let Some(mut doc) = val.into_dictionary() else {
         return 0;
     };
+    // Hardware-absent or telemetry daemons that waste 4.5 GiB VA + thousands of VMAs
+    // each inside single-process VPM on HarmonyOS (no Apple baseband/NFC/AON/BT/FaceID chip).
+    const DISABLED_HARDWARE_OR_TELEMETRY_LABELS: &[&str] = &[
+        "com.apple.ACCHWComponentAuthService",
+        "com.apple.datamigrator",
+        "com.apple.datamigratorhelper",
+        "com.apple.biometrickitd.pearl",
+        "com.apple.biometrickitd",
+        "com.apple.manageddeviced",
+        "com.apple.sleepd",
+        "com.apple.WirelessRadioManager",
+        "com.apple.seld",
+        "com.apple.aonsensed",
+        "com.apple.bluetoothd",
+        "com.apple.PerfPowerServices",
+        "com.apple.powerexceptionsd",
+        "com.apple.wifid",
+        "com.apple.dhcp6d",
+        "com.apple.sntpd",
+        "com.apple.ClarityBoard",
+        "com.apple.checkerboard",
+        "com.apple.devicerecoveryassistant",
+        "com.apple.mobileactivationd",
+        "com.apple.donotdisturbd",
+        "com.apple.timed",
+        "com.apple.mobile.lockdown",
+    ];
+    // Strict allowlist of core boot daemons allowed to keep eager RunAtLoad/KeepAlive
+    // at second 0. Every other compiled daemon stays on-demand via its MachServices,
+    // keeping VMA count and RSS lean for 120 FPS single-process VPM.
+    const EAGER_CORE_BOOT_LABELS: &[&str] = &[
+        "com.apple.SpringBoard",
+        "com.apple.backboardd",
+        "com.apple.runningboardd",
+        "com.apple.logd",
+        "com.apple.notifyd",
+        "com.apple.distnoted.xpc.daemon",
+        "com.apple.cfprefsd.xpc.daemon.system",
+        "com.apple.containermanagerd",
+        "com.apple.containermanagerd.system",
+        "com.apple.mobile.keybagd",
+        "com.apple.mobile.usermanagerd",
+        "com.apple.configd",
+        "com.apple.powerd",
+        "com.apple.lsd",
+    ];
     let mut removed = 0u32;
-    if let Some(lds) = doc
-        .get_mut("LaunchDaemons")
-        .and_then(plist::Value::as_dictionary_mut)
-    {
+    for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
+        let Some(lds) = doc
+            .get_mut(section)
+            .and_then(plist::Value::as_dictionary_mut)
+        else {
+            continue;
+        };
         let keys: Vec<String> = lds.keys().cloned().collect();
         for key in keys {
-            let should_remove = {
+            let (should_remove, should_defer) = {
                 let Some(job) = lds.get(&key).and_then(plist::Value::as_dictionary) else {
                     continue;
                 };
-                let prog = job
-                    .get("Program")
+                let label = job
+                    .get("Label")
                     .and_then(plist::Value::as_string)
-                    .filter(|s| s.starts_with('/'))
-                    .or_else(|| {
-                        job.get("ProgramArguments")
-                            .and_then(plist::Value::as_array)
-                            .and_then(|a| a.first())
-                            .and_then(plist::Value::as_string)
-                            .filter(|s| s.starts_with('/'))
-                    });
-                match prog {
-                    Some(p) => !allowed.contains(p) && !p.starts_with("/Applications/"),
-                    None => false,
+                    .unwrap_or("");
+                let key_disabled = DISABLED_HARDWARE_OR_TELEMETRY_LABELS
+                    .iter()
+                    .any(|&d| label == d || key.contains(d));
+                if key_disabled {
+                    (true, false)
+                } else {
+                    let prog = job
+                        .get("Program")
+                        .and_then(plist::Value::as_string)
+                        .filter(|s| s.starts_with('/'))
+                        .or_else(|| {
+                            job.get("ProgramArguments")
+                                .and_then(plist::Value::as_array)
+                                .and_then(|a| a.first())
+                                .and_then(plist::Value::as_string)
+                                .filter(|s| s.starts_with('/'))
+                        });
+                    let remove = match prog {
+                        Some(p) => !allowed.contains(p) && !p.starts_with("/Applications/"),
+                        None => {
+                            if section == "XPCServices" {
+                                !key.starts_with("/Applications/") && !allowed.contains(&key)
+                            } else {
+                                job.get("BundleProgram").is_some()
+                            }
+                        }
+                    };
+                    let defer = section != "XPCServices"
+                        && !remove
+                        && !EAGER_CORE_BOOT_LABELS.contains(&label);
+                    (remove, defer)
                 }
             };
             if should_remove {
                 lds.remove(&key);
                 removed += 1;
+            } else if should_defer {
+                if let Some(job) = lds.get_mut(&key).and_then(plist::Value::as_dictionary_mut) {
+                    job.remove("RunAtLoad");
+                    job.remove("KeepAlive");
+                    job.remove("LaunchEvents");
+                    job.remove("StartInterval");
+                    job.remove("StartCalendarInterval");
+                }
+            }
+        }
+    }
+    // Prune uncompiled framework XPCServices inside `SystemLibraryTreeState`
+    // (e.g. `com.apple.datamigrator`, `com.apple.MobileInstallationHelperService`,
+    // `com.apple.ACCHWComponentAuthService`) so `launchd` immediately returns
+    // `BOOTSTRAP_UNKNOWN_SERVICE` instead of stalling SpringBoard/installd/lsd
+    // in 10-second ThrottleInterval loops on `posix_spawn -> ENOENT`.
+    if let Some(tree) = doc
+        .get_mut("SystemLibraryTreeState")
+        .and_then(plist::Value::as_dictionary_mut)
+    {
+        for entry in tree.values_mut() {
+            let Some(bundles) = entry
+                .as_dictionary_mut()
+                .and_then(|d| d.get_mut("_serviceBundles"))
+                .and_then(plist::Value::as_array_mut)
+            else {
+                continue;
+            };
+            let before = bundles.len();
+            bundles.retain(|b| {
+                let Some(bd) = b.as_dictionary() else {
+                    return false;
+                };
+                let exec = bd
+                    .get("_executablePath")
+                    .and_then(plist::Value::as_string)
+                    .unwrap_or("");
+                let bid = bd
+                    .get("_infoPlist")
+                    .and_then(plist::Value::as_dictionary)
+                    .and_then(|ip| ip.get("CFBundleIdentifier"))
+                    .and_then(plist::Value::as_string)
+                    .unwrap_or("");
+                if DISABLED_HARDWARE_OR_TELEMETRY_LABELS
+                    .iter()
+                    .any(|&d| bid == d || exec.contains(d))
+                {
+                    return false;
+                }
+                !exec.is_empty() && (allowed.contains(exec) || exec.starts_with("/Applications/"))
+            });
+            removed += (before - bundles.len()) as u32;
+        }
+    }
+    for ext_section in ["AppExtensions", "AppRemovalServices"] {
+        if let Some(exts) = doc
+            .get_mut(ext_section)
+            .and_then(plist::Value::as_dictionary_mut)
+        {
+            let keys: Vec<String> = exts.keys().cloned().collect();
+            for key in keys {
+                let keep = exts
+                    .get(&key)
+                    .and_then(plist::Value::as_dictionary)
+                    .and_then(|d| d.get("_executablePath"))
+                    .and_then(plist::Value::as_string)
+                    .map(|exec| allowed.contains(exec) || exec.starts_with("/Applications/"))
+                    .unwrap_or(false);
+                if !keep {
+                    exts.remove(&key);
+                    removed += 1;
+                }
             }
         }
     }
@@ -2761,7 +3127,9 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         .to_file_binary(&cache_path)
         .is_ok()
     {
-        let _ = std::fs::write(&stamp_path, stamp_expected);
+        let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+        let stamp_final = format!("targets={};cache_len={}\n", targets_arr.len(), new_cache_len);
+        let _ = std::fs::write(&stamp_path, stamp_final);
     }
     removed
 }

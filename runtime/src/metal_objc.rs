@@ -5,6 +5,7 @@
 //! `-dealloc`; clone operations retain the underlying Rust `Arc` rather than
 //! manufacturing a second view of raw Vulkan state.
 
+use ash::vk::{self, Handle as VkHandle};
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
@@ -24,13 +25,17 @@ use metal2vulkan_runtime::{
     CommandQueue, CpuCacheMode, DepthStencilState, Device, DeviceOptions, Function,
     FunctionDescriptor as RuntimeFunctionDescriptor, HazardTrackingMode, Library, LoadAction,
     Origin, PipelineOptions, PrivateCount, Region, RenderCommandEncoder, RenderPassDescriptor,
-    RenderPipelineState, ResourceOptions, SamplerState, SamplerStateOptions, ScissorRect, Size,
-    StorageMode, StoreAction, StoreActionOptions, Texture, TextureDescriptor, Viewport,
+    RenderPipelineState, ResourceOptions, SamplerState, SamplerStateOptions, ScissorRect,
+    ShaderCacheOptions, Size, StorageMode, StoreAction, StoreActionOptions, Texture,
+    TextureDescriptor, Viewport,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
 
 /// C layout shared with ca_renderer_probe.cpp. All fields use Metal's raw
@@ -564,6 +569,458 @@ unsafe fn copy_c_string(text: &str, output: *mut c_char, output_len: usize) -> R
     Ok(())
 }
 
+// ============================================================================
+// Persistent On-Disk `VkPipelineCache` & SPIR-V / MSL->AIR Shader Disk Cache
+// ============================================================================
+
+const VK_PIPELINE_CACHE_MAGIC: [u8; 8] = *b"HMVKPC01";
+const VK_PIPELINE_CACHE_VERSION: u32 = 1;
+const VK_PIPELINE_CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 4 + 4 + 16 + 8 + 8; // 56 bytes
+
+const SHADER_DISK_CACHE_VERSION: u32 = 1;
+const SHADER_DISK_CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8; // 40 bytes
+
+static VULKAN_CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Vulkan physical device identity used to validate persisted `VkPipelineCache` blobs.
+/// Any mismatch (e.g. after a HarmonyOS / Maleoon driver update) causes safe discard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineCacheDeviceIdentity {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+    pub pipeline_cache_uuid: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderArtifactKind {
+    MslAir,
+    Spirv,
+}
+
+impl ShaderArtifactKind {
+    fn magic(self) -> [u8; 8] {
+        match self {
+            Self::MslAir => *b"HMAIRV01",
+            Self::Spirv => *b"HMSPIRV1",
+        }
+    }
+
+    fn subdir(self) -> &'static str {
+        match self {
+            Self::MslAir => "msl-air",
+            Self::Spirv => "spirv",
+        }
+    }
+
+    fn ext(self) -> &'static str {
+        match self {
+            Self::MslAir => "air",
+            Self::Spirv => "spv",
+        }
+    }
+}
+
+fn fnv1a_64_seeded(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = seed;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_seeded(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+/// Configure the persistent on-disk cache root for `VkPipelineCache`, `metal2vulkan`,
+/// and compiled SPIR-V / MSL->AIR shader artifacts.
+pub fn set_vulkan_cache_dir(path: Option<PathBuf>) {
+    let mut slot = VULKAN_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = path.filter(|p| !p.as_os_str().is_empty());
+}
+
+/// Resolve the active Vulkan cache directory: explicit `hm_vulkan_set_cache_dir`,
+/// else `HM_VULKAN_CACHE_DIR`, else `$XDG_CACHE_HOME/harmonios-vk`.
+pub fn resolve_vulkan_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = VULKAN_CACHE_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Some(dir);
+    }
+    if let Some(env_dir) = std::env::var_os("HM_VULKAN_CACHE_DIR") {
+        let p = PathBuf::from(env_dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return Some(p.join("harmonios-vk"));
+        }
+    }
+    None
+}
+
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache.bin");
+    let tmp_path = dest.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create temp cache file failed: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("write temp cache file failed: {e}"))?;
+        let _ = f.sync_all();
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("atomic rename failed: {e}"));
+    }
+    Ok(())
+}
+
+/// Encode raw Vulkan `VkPipelineCache` bytes with device identity header & checksum.
+pub fn encode_pipeline_cache_blob(
+    identity: &PipelineCacheDeviceIdentity,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VK_PIPELINE_CACHE_HEADER_LEN + payload.len());
+    out.extend_from_slice(&VK_PIPELINE_CACHE_MAGIC);
+    out.extend_from_slice(&VK_PIPELINE_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&identity.vendor_id.to_le_bytes());
+    out.extend_from_slice(&identity.device_id.to_le_bytes());
+    out.extend_from_slice(&identity.driver_version.to_le_bytes());
+    out.extend_from_slice(&identity.pipeline_cache_uuid);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&fnv1a_64(payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decode and strictly validate a persisted `VkPipelineCache` blob against the live GPU.
+/// Returns `None` on any corruption, truncation, or driver/device mismatch.
+pub fn decode_pipeline_cache_blob(
+    expected: &PipelineCacheDeviceIdentity,
+    blob: &[u8],
+) -> Option<Vec<u8>> {
+    if blob.len() < VK_PIPELINE_CACHE_HEADER_LEN {
+        return None;
+    }
+    if blob[0..8] != VK_PIPELINE_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(blob[8..12].try_into().ok()?);
+    let vendor_id = u32::from_le_bytes(blob[12..16].try_into().ok()?);
+    let device_id = u32::from_le_bytes(blob[16..20].try_into().ok()?);
+    let driver_version = u32::from_le_bytes(blob[20..24].try_into().ok()?);
+    let uuid = &blob[24..40];
+    let payload_len = u64::from_le_bytes(blob[40..48].try_into().ok()?) as usize;
+    let stored_hash = u64::from_le_bytes(blob[48..56].try_into().ok()?);
+
+    if version != VK_PIPELINE_CACHE_VERSION
+        || vendor_id != expected.vendor_id
+        || device_id != expected.device_id
+        || driver_version != expected.driver_version
+        || uuid != expected.pipeline_cache_uuid
+    {
+        return None;
+    }
+    let payload = blob.get(VK_PIPELINE_CACHE_HEADER_LEN..)?;
+    if payload.len() != payload_len || fnv1a_64(payload) != stored_hash {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+fn pipeline_cache_file_path(cache_dir: &Path, identity: &PipelineCacheDeviceIdentity) -> PathBuf {
+    cache_dir.join(format!(
+        "vk_pipeline_cache_{:04x}_{:04x}.bin",
+        identity.vendor_id, identity.device_id
+    ))
+}
+
+/// Load and validate a persisted `VkPipelineCache` from `cache_dir`, removing stale/corrupt files.
+pub fn load_validated_vk_pipeline_cache(
+    cache_dir: &Path,
+    identity: &PipelineCacheDeviceIdentity,
+) -> Option<Vec<u8>> {
+    let path = pipeline_cache_file_path(cache_dir, identity);
+    let raw = std::fs::read(&path).ok()?;
+    match decode_pipeline_cache_blob(identity, &raw) {
+        Some(payload) => Some(payload),
+        None => {
+            let _ = std::fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+/// Atomically persist `VkPipelineCache` data with header validation metadata.
+pub fn save_validated_vk_pipeline_cache(
+    cache_dir: &Path,
+    identity: &PipelineCacheDeviceIdentity,
+    payload: &[u8],
+) -> Result<PathBuf, String> {
+    let path = pipeline_cache_file_path(cache_dir, identity);
+    let blob = encode_pipeline_cache_blob(identity, payload);
+    atomic_write_file(&path, &blob)?;
+    Ok(path)
+}
+
+/// Compute a collision-resistant 128-bit hex key for an MSL/SPIR-V shader cache entry.
+pub fn shader_cache_key_hex(
+    kind: ShaderArtifactKind,
+    source_bytes: &[u8],
+    options_hash: u64,
+) -> String {
+    let mut hi = fnv1a_64_seeded(0xcbf2_9ce4_8422_2325 ^ options_hash, source_bytes);
+    hi = fnv1a_64_seeded(hi, &kind.magic());
+    hi = fnv1a_64_seeded(hi, &(source_bytes.len() as u64).to_le_bytes());
+    let mut lo = fnv1a_64_seeded(
+        0xaf63_dc4c_8601_ec8c ^ options_hash.rotate_left(17),
+        &source_bytes.len().to_le_bytes(),
+    );
+    lo = fnv1a_64_seeded(lo, source_bytes);
+    format!("{hi:016x}{lo:016x}")
+}
+
+fn shader_disk_cache_path(
+    cache_dir: &Path,
+    kind: ShaderArtifactKind,
+    source_bytes: &[u8],
+    options_hash: u64,
+) -> PathBuf {
+    let key = shader_cache_key_hex(kind, source_bytes, options_hash);
+    cache_dir
+        .join(kind.subdir())
+        .join(&key[0..2])
+        .join(format!("{key}.{}", kind.ext()))
+}
+
+/// Load a validated compiled shader artifact (AIR or SPIR-V) from disk cache.
+pub fn load_shader_disk_cache(
+    cache_dir: &Path,
+    kind: ShaderArtifactKind,
+    source_bytes: &[u8],
+    options_hash: u64,
+) -> Option<Vec<u8>> {
+    let path = shader_disk_cache_path(cache_dir, kind, source_bytes, options_hash);
+    let raw = std::fs::read(&path).ok()?;
+    if raw.len() < SHADER_DISK_CACHE_HEADER_LEN {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    if raw[0..8] != kind.magic() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let version = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+    let stored_src_len = u64::from_le_bytes(raw[16..24].try_into().ok()?) as usize;
+    let payload_len = u64::from_le_bytes(raw[24..32].try_into().ok()?) as usize;
+    let stored_hash = u64::from_le_bytes(raw[32..40].try_into().ok()?);
+    let payload = raw.get(SHADER_DISK_CACHE_HEADER_LEN..)?;
+    if version != SHADER_DISK_CACHE_VERSION
+        || stored_src_len != source_bytes.len()
+        || payload.len() != payload_len
+        || fnv1a_64(payload) != stored_hash
+    {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+/// Atomically persist a compiled shader artifact (AIR or SPIR-V) to disk cache.
+pub fn save_shader_disk_cache(
+    cache_dir: &Path,
+    kind: ShaderArtifactKind,
+    source_bytes: &[u8],
+    options_hash: u64,
+    payload: &[u8],
+) -> Result<PathBuf, String> {
+    let path = shader_disk_cache_path(cache_dir, kind, source_bytes, options_hash);
+    let mut out = Vec::with_capacity(SHADER_DISK_CACHE_HEADER_LEN + payload.len());
+    out.extend_from_slice(&kind.magic());
+    out.extend_from_slice(&SHADER_DISK_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(source_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&fnv1a_64(payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    atomic_write_file(&path, &out)?;
+    Ok(path)
+}
+
+struct SharedPipelineCacheState {
+    cache: vk::PipelineCache,
+    identity: PipelineCacheDeviceIdentity,
+}
+
+static SHARED_DEVICE: Mutex<Option<Device>> = Mutex::new(None);
+static SHARED_QUEUE: Mutex<Option<CommandQueue>> = Mutex::new(None);
+static SHARED_PIPELINE_CACHE: Mutex<Option<SharedPipelineCacheState>> = Mutex::new(None);
+static IOSURFACE_TEXTURES: OnceLock<Mutex<HashMap<u32, Texture>>> = OnceLock::new();
+static IOSURFACE_RELEASE_HOOK_ONCE: Once = Once::new();
+
+fn iosurface_textures() -> &'static Mutex<HashMap<u32, Texture>> {
+    IOSURFACE_TEXTURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn iosurface_gpu_release_cb(
+    surface_id: u32,
+    _backing: *const crate::iosurface::GpuBacking,
+) {
+    let removed = {
+        let mut map = iosurface_textures()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&surface_id)
+    };
+    drop(removed);
+}
+
+fn ensure_iosurface_release_hook() {
+    IOSURFACE_RELEASE_HOOK_ONCE.call_once(|| {
+        crate::iosurface::set_gpu_release_callback(Some(iosurface_gpu_release_cb));
+    });
+}
+
+/// Look up the retained shared `metal2vulkan_runtime::Texture` for `IOSurface` `surface_id`.
+pub(crate) fn lookup_iosurface_texture(surface_id: u32) -> Option<Texture> {
+    let map = iosurface_textures()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(&surface_id).cloned()
+}
+
+fn init_shared_pipeline_cache_for_device(device: &Device) {
+    let mut slot = SHARED_PIPELINE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let handles = unsafe { device.raw() };
+    let props = unsafe {
+        handles
+            .instance
+            .get_physical_device_properties(handles.physical_device)
+    };
+    let identity = PipelineCacheDeviceIdentity {
+        vendor_id: props.vendor_id,
+        device_id: props.device_id,
+        driver_version: props.driver_version,
+        pipeline_cache_uuid: props.pipeline_cache_uuid,
+    };
+    let initial = resolve_vulkan_cache_dir()
+        .and_then(|dir| load_validated_vk_pipeline_cache(&dir, &identity))
+        .unwrap_or_default();
+    let create_info = vk::PipelineCacheCreateInfo::default().initial_data(&initial);
+    if let Ok(cache) = unsafe { handles.device.create_pipeline_cache(&create_info, None) } {
+        *slot = Some(SharedPipelineCacheState { cache, identity });
+    }
+}
+
+/// Raw shared Vulkan device/queue handles exported to C++ graphics layer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmVulkanSharedHandles {
+    pub vk_instance: u64,
+    pub vk_physical_device: u64,
+    pub vk_device: u64,
+    pub vk_queue: u64,
+    pub queue_family_index: u32,
+    pub _pad: u32,
+    pub device_handle: u64,
+    pub queue_handle: u64,
+}
+
+/// Configure the persistent on-disk directory for `VkPipelineCache`, `metal2vulkan`
+/// shader cache, and compiled SPIR-V / MSL->AIR caches.
+///
+/// # Safety
+/// `path` must be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn hm_vulkan_set_cache_dir(path: *const c_char) {
+    if path.is_null() {
+        set_vulkan_cache_dir(None);
+        return;
+    }
+    if let Ok(s) = unsafe { std::ffi::CStr::from_ptr(path) }.to_str() {
+        set_vulkan_cache_dir(Some(PathBuf::from(s)));
+    }
+}
+
+/// Copy the resolved Vulkan disk cache directory into `out`.
+///
+/// # Safety
+/// `out` must address `out_len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hm_vulkan_get_cache_dir(out: *mut c_char, out_len: usize) -> bool {
+    if out.is_null() || out_len == 0 {
+        return false;
+    }
+    let Some(dir) = resolve_vulkan_cache_dir() else {
+        return false;
+    };
+    unsafe { copy_c_string(&dir.to_string_lossy(), out, out_len).is_ok() }
+}
+
+/// Flush the active shared `VkPipelineCache` atomically to disk.
+///
+/// # Safety
+/// `device` must be zero (uses shared device) or a live device handle.
+#[no_mangle]
+pub unsafe extern "C" fn hm_vulkan_flush_pipeline_cache(device: u64) -> bool {
+    protect(false, || {
+        let Some(cache_dir) = resolve_vulkan_cache_dir() else {
+            return Ok(false);
+        };
+        let owned_dev;
+        let dev_ref: &Device = if device != 0 {
+            unsafe { handle_ref::<Device>(device, "device")? }
+        } else {
+            let guard = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(d) = guard.as_ref() else {
+                return Ok(false);
+            };
+            owned_dev = d.clone();
+            drop(guard);
+            &owned_dev
+        };
+        let state = SHARED_PIPELINE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(st) = state.as_ref() else {
+            return Ok(false);
+        };
+        let handles = unsafe { dev_ref.raw() };
+        let data = unsafe { handles.device.get_pipeline_cache_data(st.cache) }
+            .map_err(|e| format!("vkGetPipelineCacheData failed: {e:?}"))?;
+        let identity = st.identity;
+        drop(state);
+        if data.is_empty() {
+            return Ok(false);
+        }
+        save_validated_vk_pipeline_cache(&cache_dir, &identity, &data)?;
+        Ok(true)
+    })
+}
+
 fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     let mut options = DeviceOptions::default();
     let custom_loader = std::env::var_os("HM_VULKAN_LOADER").map(std::path::PathBuf::from);
@@ -592,8 +1049,11 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
                 .push(CString::new("VK_KHR_swapchain").unwrap());
         }
     }
-    // Shader-cache selection intentionally remains DeviceOptions::default():
-    // the Harmony host has already established XDG_CACHE_HOME for this app.
+    if let Some(cache_dir) = resolve_vulkan_cache_dir() {
+        let m2v_dir = cache_dir.join("metal2vulkan");
+        let _ = std::fs::create_dir_all(&m2v_dir);
+        options.shader_cache = ShaderCacheOptions::in_directory(m2v_dir);
+    }
     options
 }
 
@@ -621,17 +1081,231 @@ pub extern "C" fn hm_metal_objc_last_error() -> *const c_char {
     }
 }
 
-/// Create the system default runtime device using the Harmony Vulkan loader
-/// when present. Returns zero on failure.
+/// Create or return the single shared Vulkan-backed runtime device so `backboardd`,
+/// `SpringBoard`, and foreground apps share ONE `VkDevice` and GPU memory space.
+/// Returns zero on failure.
 #[no_mangle]
 pub extern "C" fn hm_metal_objc_device_create() -> u64 {
     protect(0, || {
+        ensure_iosurface_release_hook();
+        if let Some(existing) = SHARED_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(owned_handle(existing));
+        }
         let device = match Device::system_default_with(&device_options(true)) {
             Ok(device) => device,
             Err(_) => Device::system_default_with(&device_options(false))
                 .map_err(|e| e.to_string())?,
         };
-        Ok(owned_handle(device))
+        init_shared_pipeline_cache_for_device(&device);
+        let mut slot = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = slot.get_or_insert_with(|| device.clone()).clone();
+        Ok(owned_handle(shared))
+    })
+}
+
+/// Return a retained handle to the process-wide shared `Device` (creating it if needed).
+#[no_mangle]
+pub extern "C" fn hm_metal_objc_get_shared_device() -> u64 {
+    hm_metal_objc_device_create()
+}
+
+/// Return a retained handle to the process-wide shared `CommandQueue` on the shared `Device`.
+#[no_mangle]
+pub extern "C" fn hm_metal_objc_get_shared_queue() -> u64 {
+    protect(0, || {
+        if let Some(existing) = SHARED_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(owned_handle(existing));
+        }
+        let dev = {
+            let slot = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(d) = slot.clone() {
+                d
+            } else {
+                drop(slot);
+                let created = match Device::system_default_with(&device_options(true)) {
+                    Ok(d) => d,
+                    Err(_) => Device::system_default_with(&device_options(false))
+                        .map_err(|e| e.to_string())?,
+                };
+                init_shared_pipeline_cache_for_device(&created);
+                let mut slot2 = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+                slot2.get_or_insert_with(|| created.clone()).clone()
+            }
+        };
+        let queue = dev.new_command_queue().map_err(|e| e.to_string())?;
+        let mut qslot = SHARED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let shared_q = qslot.get_or_insert_with(|| queue.clone()).clone();
+        Ok(owned_handle(shared_q))
+    })
+}
+
+/// Query raw shared Vulkan handles (`VkInstance`, `VkPhysicalDevice`, `VkDevice`, `VkQueue`).
+///
+/// # Safety
+/// `out` must point to writable `HmVulkanSharedHandles`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_raw_vk_handles(
+    device: u64,
+    queue: u64,
+    out: *mut HmVulkanSharedHandles,
+) -> bool {
+    protect(false, || {
+        if out.is_null() {
+            return Err("null HmVulkanSharedHandles output".into());
+        }
+        let owned_dev;
+        let dev: &Device = if device != 0 {
+            unsafe { handle_ref::<Device>(device, "device")? }
+        } else {
+            let guard = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(d) = guard.as_ref() else {
+                return Err("shared Vulkan device not initialized".into());
+            };
+            owned_dev = d.clone();
+            drop(guard);
+            &owned_dev
+        };
+        let handles = unsafe { dev.raw() };
+        let (vk_queue, qfam) = if queue != 0 {
+            let q = unsafe { handle_ref::<CommandQueue>(queue, "queue")? };
+            unsafe { q.with_vk_queue(|vq, fam| (vq.as_raw(), fam)) }
+        } else if let Some(shared_q) = SHARED_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            unsafe { shared_q.with_vk_queue(|vq, fam| (vq.as_raw(), fam)) }
+        } else {
+            (0, handles.queue_family)
+        };
+        unsafe {
+            *out = HmVulkanSharedHandles {
+                vk_instance: handles.instance.handle().as_raw(),
+                vk_physical_device: handles.physical_device.as_raw(),
+                vk_device: handles.device.handle().as_raw(),
+                vk_queue,
+                queue_family_index: qfam,
+                _pad: 0,
+                device_handle: device,
+                queue_handle: queue,
+            };
+        }
+        Ok(true)
+    })
+}
+
+/// Bind or allocate a `StorageMode::Private` (device-local / AFBC-ready) Vulkan `VkImage`
+/// `Texture` for an `IOSurface` on the single shared `VkDevice`.
+/// Subsequent calls from ANY VPM thread (`backboardd`, `SpringBoard`, apps) with the same
+/// `surface_id` clone the exact same `VkImage` with zero allocation and zero CPU copy.
+///
+/// # Safety
+/// `device` must be a live device handle (or 0 to use the shared device).
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
+    device: u64,
+    surface_id: u32,
+    width: u64,
+    height: u64,
+    pixel_format: u64,
+    usage: u32,
+    storage_mode: u64,
+    owner_pid: u32,
+) -> u64 {
+    protect(0, || {
+        ensure_iosurface_release_hook();
+        if surface_id == 0 || width == 0 || height == 0 {
+            return Err("invalid IOSurface id or texture dimensions".into());
+        }
+        let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
+        let pf = PixelFormat::try_from(raw_fmt).unwrap_or(PixelFormat::BGRA8Unorm);
+
+        // Fast path: reuse the existing shared VkImage-backed Texture if already registered.
+        if let Some(existing) = lookup_iosurface_texture(surface_id) {
+            if existing.width() == width && existing.height() == height {
+                return Ok(owned_handle(existing));
+            }
+        }
+
+        let owned_dev;
+        let dev: &Device = if device != 0 {
+            unsafe { handle_ref::<Device>(device, "device")? }
+        } else {
+            let guard = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(d) = guard.as_ref() else {
+                return Err("shared Vulkan device not initialized".into());
+            };
+            owned_dev = d.clone();
+            drop(guard);
+            &owned_dev
+        };
+
+        let mut descriptor = TextureDescriptor::texture_2d(pf, width, height, false);
+        let parsed_usage = TextureUsage::try_from(usage).unwrap_or(TextureUsage::empty());
+        descriptor.usage = parsed_usage | TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        // Prefer StorageMode::Private (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, AFBC-ready)
+        // for zero-copy GPU IOSurfaces unless caller explicitly demands Shared.
+        let sm = if storage_mode == 0 && std::env::var_os("HM_IOSURFACE_FORCE_SHARED").is_some() {
+            StorageMode::Shared
+        } else {
+            StorageMode::Private
+        };
+        descriptor.resource_options = ResourceOptions::new(
+            sm,
+            CpuCacheMode::DefaultCache,
+            HazardTrackingMode::Default,
+        );
+        let texture = dev.new_texture(&descriptor).map_err(|e| e.to_string())?;
+        let raw_vk_image = unsafe { texture.vk_image() }
+            .map(|img| img.as_raw())
+            .unwrap_or(0);
+
+        let canonical_handle = {
+            let mut map = iosurface_textures()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(surface_id, texture.clone());
+            // Use the raw VkImage as canonical identifier; `IOSURFACE_TEXTURES` owns the Texture lifetime.
+            raw_vk_image
+        };
+
+        let vk_format = match pf {
+            PixelFormat::BGRA8Unorm => vk::Format::B8G8R8A8_UNORM.as_raw() as u32,
+            PixelFormat::RGBA8Unorm => vk::Format::R8G8B8A8_UNORM.as_raw() as u32,
+            PixelFormat::RGBA16Float => vk::Format::R16G16B16A16_SFLOAT.as_raw() as u32,
+            _ => vk::Format::B8G8R8A8_UNORM.as_raw() as u32,
+        };
+        let render_metrics = crate::darwin::iokit_sim::render_display_metrics();
+        let is_fullscreen = width >= u64::from(render_metrics.render_width) / 2
+            && height >= u64::from(render_metrics.render_height) / 2;
+
+        let _ = crate::iosurface::table().register_gpu_image(
+            surface_id,
+            crate::iosurface::GpuBacking {
+                vk_image: raw_vk_image,
+                vk_image_view: 0,
+                vk_device_memory: 0,
+                metal_texture_handle: canonical_handle,
+                width: width as u32,
+                height: height as u32,
+                vk_format,
+                is_private_gpu: sm == StorageMode::Private,
+                owner_pid,
+                last_write_generation: 0,
+                is_fullscreen_candidate: is_fullscreen,
+                ..Default::default()
+            },
+        );
+
+        Ok(owned_handle(texture))
     })
 }
 
@@ -1644,7 +2318,26 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
         let air = match cached_air {
             Some(air) => air,
             None => {
-                let compiled_air = crate::msl_compiler::compile_msl_to_air(src)?;
+                // Tier 2: Persistent on-disk MSL -> AIR cache keyed by source hash + options.
+                let disk_hit = resolve_vulkan_cache_dir().and_then(|dir| {
+                    load_shader_disk_cache(&dir, ShaderArtifactKind::MslAir, bytes, 0)
+                });
+                let compiled_air = match disk_hit {
+                    Some(hit) => hit,
+                    None => {
+                        let fresh = crate::msl_compiler::compile_msl_to_air(src)?;
+                        if let Some(dir) = resolve_vulkan_cache_dir() {
+                            let _ = save_shader_disk_cache(
+                                &dir,
+                                ShaderArtifactKind::MslAir,
+                                bytes,
+                                0,
+                                &fresh,
+                            );
+                        }
+                        fresh
+                    }
+                };
                 if let Ok(mut map) = cache.lock() {
                     if map.len() >= 512 {
                         map.clear();
@@ -3796,5 +4489,98 @@ fragment float4 fragMain(
             hm_metal_objc_library_release(lib);
             hm_metal_objc_device_release(device);
         }
+    }
+
+    #[test]
+    fn vk_pipeline_cache_header_validates_identity_and_discards_stale_or_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "hm_test_vkpc_{}_{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let maleoon = PipelineCacheDeviceIdentity {
+            vendor_id: 0x19e5,
+            device_id: 0x0920,
+            driver_version: 0x0001_0203,
+            pipeline_cache_uuid: [0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        };
+        let payload = b"FAKE_VK_PIPELINE_CACHE_DRIVER_BLOB_PAYLOAD_1234567890";
+
+        let path = save_validated_vk_pipeline_cache(&dir, &maleoon, payload)
+            .expect("atomic pipeline cache write");
+        assert!(path.exists());
+
+        // Matching GPU identity loads exact bytes back
+        let loaded = load_validated_vk_pipeline_cache(&dir, &maleoon)
+            .expect("valid cache should load");
+        assert_eq!(loaded.as_slice(), payload);
+
+        // Driver update (different driver_version / UUID) safely discards stale cache
+        let updated_driver = PipelineCacheDeviceIdentity {
+            driver_version: 0x0002_0000,
+            ..maleoon
+        };
+        assert!(load_validated_vk_pipeline_cache(&dir, &updated_driver).is_none());
+        assert!(!path.exists(), "stale cache file must be discarded");
+
+        // Corrupt checksum is rejected and cleaned up
+        let mut corrupt_blob = encode_pipeline_cache_blob(&maleoon, payload);
+        *corrupt_blob.last_mut().unwrap() ^= 0xff;
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, &corrupt_blob).unwrap();
+        assert!(load_validated_vk_pipeline_cache(&dir, &maleoon).is_none());
+        assert!(!path.exists(), "corrupt cache file must be discarded");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spirv_and_msl_air_disk_cache_roundtrips_atomically_by_source_and_options_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "hm_test_shader_cache_{}_{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let msl = b"fragment float4 main0() { return float4(1.0); }";
+        let spv_bytes = b"\x03\x02\x23\x07SPIRV_BINARY_PAYLOAD";
+        let air_bytes = b"BC\xc0\xdeAIR_PAYLOAD";
+
+        // Keys differ by artifact kind and pipeline options hash
+        let k_spv_0 = shader_cache_key_hex(ShaderArtifactKind::Spirv, msl, 0);
+        let k_spv_1 = shader_cache_key_hex(ShaderArtifactKind::Spirv, msl, 42);
+        let k_air_0 = shader_cache_key_hex(ShaderArtifactKind::MslAir, msl, 0);
+        assert_ne!(k_spv_0, k_spv_1);
+        assert_ne!(k_spv_0, k_air_0);
+
+        let spv_path = save_shader_disk_cache(&dir, ShaderArtifactKind::Spirv, msl, 42, spv_bytes)
+            .expect("save spirv cache");
+        let air_path = save_shader_disk_cache(&dir, ShaderArtifactKind::MslAir, msl, 0, air_bytes)
+            .expect("save air cache");
+        assert!(spv_path.exists());
+        assert!(air_path.exists());
+
+        assert_eq!(
+            load_shader_disk_cache(&dir, ShaderArtifactKind::Spirv, msl, 42).as_deref(),
+            Some(spv_bytes.as_slice())
+        );
+        assert!(load_shader_disk_cache(&dir, ShaderArtifactKind::Spirv, msl, 99).is_none());
+        assert_eq!(
+            load_shader_disk_cache(&dir, ShaderArtifactKind::MslAir, msl, 0).as_deref(),
+            Some(air_bytes.as_slice())
+        );
+
+        // Corrupt SPIR-V cache file is rejected cleanly
+        let mut raw = std::fs::read(&spv_path).unwrap();
+        if let Some(last) = raw.last_mut() {
+            *last ^= 0x5a;
+        }
+        std::fs::write(&spv_path, &raw).unwrap();
+        assert!(load_shader_disk_cache(&dir, ShaderArtifactKind::Spirv, msl, 42).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

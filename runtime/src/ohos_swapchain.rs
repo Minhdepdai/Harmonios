@@ -4,7 +4,10 @@
 //! HarmonyOS `OHNativeWindow` swapchain image on the GPU, eliminating CPU
 //! `Texture::get_bytes` readback and `OHNativeWindow` `mmap`/`memcpy`.
 
-use crate::metal_objc::{copy_c_string_out, handle_mut, handle_ref, owned_handle, protect, take_handle};
+use crate::metal_objc::{
+    copy_c_string_out, handle_mut, handle_ref, lookup_iosurface_texture, owned_handle, protect,
+    take_handle,
+};
 use ash::vk;
 use metal2vulkan::metal::{PixelFormat, TextureUsage};
 use metal2vulkan_runtime::{
@@ -150,12 +153,20 @@ fn choose_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
     }
 }
 
+struct OverlayLayer {
+    src_image: vk::Image,
+    src_width: u32,
+    src_height: u32,
+    _keepalive: Texture,
+}
+
 struct PresentJob {
     slot: usize,
     sync_cmd: CommandBuffer,
     src_image: vk::Image,
     src_width: u32,
     src_height: u32,
+    overlays: Vec<OverlayLayer>,
     _staging_keepalive: Texture,
 }
 
@@ -590,6 +601,17 @@ impl OhosSwapchain {
     /// to the dedicated `hm-vk-present` worker thread so the main thread returns immediately.
     /// Returns 0 on success, 1 on SUBOPTIMAL_KHR (presented), 2 on OUT_OF_DATE_KHR.
     unsafe fn present(&mut self, queue: &CommandQueue, texture: &Texture) -> Result<i32, String> {
+        unsafe { self.present_with_overlays(queue, texture, &[]) }
+    }
+
+    /// Present `texture` (plus optional GPU overlay `Texture` layers composited on GPU)
+    /// directly onto the `VK_OHOS_surface` Swapchain with zero CPU pixel copies.
+    unsafe fn present_with_overlays(
+        &mut self,
+        queue: &CommandQueue,
+        texture: &Texture,
+        overlay_textures: &[Texture],
+    ) -> Result<i32, String> {
         let src_width = u32::try_from(texture.width()).map_err(|_| "texture width overflow")?;
         let src_height = u32::try_from(texture.height()).map_err(|_| "texture height overflow")?;
         if src_width == 0 || src_height == 0 {
@@ -650,6 +672,23 @@ impl OhosSwapchain {
         let src_image = unsafe { staging.vk_image() }
             .ok_or_else(|| "staging texture has no raw VkImage".to_owned())?;
 
+        let mut overlays = Vec::with_capacity(overlay_textures.len());
+        for ov in overlay_textures {
+            let ow = u32::try_from(ov.width()).unwrap_or(0);
+            let oh = u32::try_from(ov.height()).unwrap_or(0);
+            if ow == 0 || oh == 0 {
+                continue;
+            }
+            if let Some(ov_img) = unsafe { ov.vk_image() } {
+                overlays.push(OverlayLayer {
+                    src_image: ov_img,
+                    src_width: ow,
+                    src_height: oh,
+                    _keepalive: ov.clone(),
+                });
+            }
+        }
+
         // Encode GPU-side copy(target -> staging[slot]) + binary semaphore signal on
         // the same FIFO queue right after CARenderer's render command buffer.
         // Because `staging[slot]` is exclusive to `slot` for 4 frames, the main thread
@@ -685,6 +724,7 @@ impl OhosSwapchain {
                 src_image,
                 src_width,
                 src_height,
+                overlays,
                 _staging_keepalive: staging,
             });
             cvar.notify_one();
@@ -725,6 +765,7 @@ impl PresentCore {
             src_image,
             src_width,
             src_height,
+            overlays,
             _staging_keepalive,
         } = job;
 
@@ -880,6 +921,13 @@ impl PresentCore {
                         },
                     ],
                 };
+                // Use VK_FILTER_LINEAR when scaling from render-scaled resolution to native
+                // XComponent swapchain extent; VK_FILTER_NEAREST when dimensions match 1:1.
+                let filter = if same_extent {
+                    vk::Filter::NEAREST
+                } else {
+                    vk::Filter::LINEAR
+                };
                 vk_device.cmd_blit_image(
                     cmd,
                     src_image,
@@ -887,7 +935,96 @@ impl PresentCore {
                     dst_image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[region],
-                    vk::Filter::NEAREST,
+                    filter,
+                );
+            }
+
+            // Multi-layer GPU composition when system overlays or extra SwapEnd layers are active.
+            for ov in &overlays {
+                let ov_pre = [
+                    vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(ov.src_image)
+                        .subresource_range(subresource_range),
+                    vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(dst_image)
+                        .subresource_range(subresource_range),
+                ];
+                vk_device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &ov_pre,
+                );
+
+                // Scale overlay proportionally relative to base source -> native swapchain extent.
+                let dst_w = ((u64::from(ov.src_width) * u64::from(self.extent.width))
+                    / u64::from(src_width.max(1)))
+                .clamp(1, u64::from(self.extent.width)) as i32;
+                let dst_h = ((u64::from(ov.src_height) * u64::from(self.extent.height))
+                    / u64::from(src_height.max(1)))
+                .clamp(1, u64::from(self.extent.height)) as i32;
+                let ov_region = vk::ImageBlit {
+                    src_subresource: subresource_layers,
+                    src_offsets: [
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: ov.src_width as i32,
+                            y: ov.src_height as i32,
+                            z: 1,
+                        },
+                    ],
+                    dst_subresource: subresource_layers,
+                    dst_offsets: [
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: dst_w,
+                            y: dst_h,
+                            z: 1,
+                        },
+                    ],
+                };
+                vk_device.cmd_blit_image(
+                    cmd,
+                    ov.src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[ov_region],
+                    vk::Filter::LINEAR,
+                );
+
+                let ov_post = [vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(ov.src_image)
+                    .subresource_range(subresource_range)];
+                vk_device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &ov_post,
                 );
             }
 
@@ -1079,6 +1216,41 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present(
         let queue = unsafe { handle_ref::<CommandQueue>(queue, "queue")? };
         let texture = unsafe { handle_ref::<Texture>(texture, "texture")? };
         unsafe { swapchain.present(queue, texture) }
+    })
+}
+
+/// Present a shared GPU `IOSurface` (and optional GPU overlay `IOSurface`s) directly
+/// onto `swapchain` on `queue` with zero CPU pixel copies.
+/// Returns 0 on OK, 1 on SUBOPTIMAL, 2 on OUT_OF_DATE, -1 on error / missing GPU backing.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
+    swapchain: u64,
+    queue: u64,
+    base_surface_id: u32,
+    overlay_surface_ids: *const u32,
+    overlay_count: usize,
+    direct_scanout: bool,
+) -> i32 {
+    protect(-1, || {
+        let swapchain = unsafe { handle_mut::<OhosSwapchain>(swapchain, "swapchain")? };
+        let queue = unsafe { handle_ref::<CommandQueue>(queue, "queue")? };
+        let Some(base_tex) = lookup_iosurface_texture(base_surface_id) else {
+            return Err(format!(
+                "IOSurface {base_surface_id} has no shared GPU Texture backing"
+            ));
+        };
+        let mut overlays = Vec::new();
+        if !direct_scanout && !overlay_surface_ids.is_null() && overlay_count > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(overlay_surface_ids, overlay_count.min(4)) };
+            for &ov_id in slice {
+                if ov_id != 0 && ov_id != base_surface_id {
+                    if let Some(ov_tex) = lookup_iosurface_texture(ov_id) {
+                        overlays.push(ov_tex);
+                    }
+                }
+            }
+        }
+        unsafe { swapchain.present_with_overlays(queue, &base_tex, &overlays) }
     })
 }
 

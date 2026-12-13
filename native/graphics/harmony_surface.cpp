@@ -26,12 +26,15 @@
 #endif
 
 #include <algorithm>
-
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <dlfcn.h>
 #include <limits>
 #include <mutex>
+#include <thread>
+#include <time.h>
 #include <vector>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -42,7 +45,18 @@ bool hm_metal_objc_swapchain_supported(uint64_t device);
 uint64_t hm_metal_objc_swapchain_create(uint64_t device, uint64_t queue,
     void *native_window, uint32_t width, uint32_t height, char *info_out, size_t info_len);
 int32_t hm_metal_objc_swapchain_present(uint64_t swapchain, uint64_t queue, uint64_t texture);
+int32_t hm_metal_objc_swapchain_present_iosurface(uint64_t swapchain, uint64_t queue,
+    uint32_t base_surface_id, const uint32_t *overlay_surface_ids, size_t overlay_count,
+    bool direct_scanout);
 void hm_metal_objc_swapchain_destroy(uint64_t swapchain);
+uint64_t hm_metal_objc_get_shared_device();
+uint64_t hm_metal_objc_get_shared_queue();
+bool hm_metal_objc_device_raw_vk_handles(uint64_t device, uint64_t queue,
+    struct HmVulkanSharedHandles *out);
+void hm_sim_set_display_render_scale(float scale_factor);
+float hm_sim_get_display_render_scale();
+void hm_iokit_on_vsync_tick(uint64_t timestamp_ns, uint64_t period_ns, uint64_t seq,
+    bool hardware_backed);
 const char *hm_metal_objc_last_error();
 }
 
@@ -324,6 +338,62 @@ void hm_harmony_surface_destroy_swapchain()
     Surface().clearSwapchain();
 }
 
+void hm_harmony_surface_set_shared_device(uint64_t device, uint64_t queue)
+{
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    if (device) Surface().sharedDeviceHandle = device;
+    if (queue) Surface().sharedQueueHandle = queue;
+}
+
+bool hm_harmony_surface_get_vulkan_handles(struct HmVulkanSharedHandles *out)
+{
+    if (!out) return false;
+    uint64_t dev = 0, q = 0;
+    {
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        dev = Surface().sharedDeviceHandle;
+        q = Surface().sharedQueueHandle;
+    }
+    if (!dev) {
+        dev = hm_metal_objc_get_shared_device();
+        if (dev) hm_harmony_surface_set_shared_device(dev, 0);
+    }
+    if (!q && dev) {
+        q = hm_metal_objc_get_shared_queue();
+        if (q) hm_harmony_surface_set_shared_device(dev, q);
+    }
+    if (!dev) return false;
+    return hm_metal_objc_device_raw_vk_handles(dev, q, out);
+}
+
+void hm_harmony_surface_set_overlay_count(uint32_t count)
+{
+    {
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        Surface().overlayCount = count;
+    }
+    hm_game_mode_set_overlay_count(count);
+}
+
+uint32_t hm_harmony_surface_get_overlay_count()
+{
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    return Surface().overlayCount;
+}
+
+void hm_harmony_surface_set_render_scale(float scale_factor)
+{
+    hm_sim_set_display_render_scale(scale_factor);
+    const float actual = hm_sim_get_display_render_scale();
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    Surface().renderScale = actual;
+}
+
+float hm_harmony_surface_get_render_scale()
+{
+    return hm_sim_get_display_render_scale();
+}
+
 bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
     uint64_t texture, uint32_t width, uint32_t height)
 {
@@ -331,11 +401,16 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
 
     auto &surface = Surface();
     void *retainedWindow = nullptr;
+    uint32_t scWidth = 0, scHeight = 0;
     {
         std::lock_guard<std::mutex> lock(surface.mutex);
-        if (!surface.visible || !Window() || width != surface.width || height != surface.height) {
+        if (!surface.visible || !Window() || !surface.width || !surface.height) {
             return false;
         }
+        // Create the VK_OHOS_surface Swapchain at the native XComponent extent;
+        // OhosSwapchain linearly upscales render-scaled source textures via vkCmdBlitImage.
+        scWidth = surface.width;
+        scHeight = surface.height;
         if (!RetainHostWindow(Window())) return false;
         retainedWindow = Window();
     }
@@ -367,8 +442,8 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
     auto ensureCreated = [&]() -> bool {
         if (surface.swapchainHandle &&
                 surface.swapchainWindow == retainedWindow &&
-                surface.swapchainWidth == width &&
-                surface.swapchainHeight == height) {
+                surface.swapchainWidth == scWidth &&
+                surface.swapchainHeight == scHeight) {
             return true;
         }
         destroyLocked();
@@ -385,7 +460,7 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
         CleanHostWindowCache(retainedWindow);
         char info[256] {};
         const uint64_t sc = hm_metal_objc_swapchain_create(
-            device, queue, retainedWindow, width, height, info, sizeof(info));
+            device, queue, retainedWindow, scWidth, scHeight, info, sizeof(info));
         if (!sc) {
             const char *err = hm_metal_objc_last_error();
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
@@ -399,8 +474,8 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
         }
         surface.swapchainHandle = sc;
         surface.swapchainWindow = retainedWindow;
-        surface.swapchainWidth = width;
-        surface.swapchainHeight = height;
+        surface.swapchainWidth = scWidth;
+        surface.swapchainHeight = scHeight;
         surface.swapchainUsed = true;
         surface.swapchainFailed = false;
         surface.destroySwapchain = &hm_metal_objc_swapchain_destroy;
@@ -443,6 +518,362 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
     hm_frame_diagnostics_record_gpu_present(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,
         width, height, width * 4, kHostPixelFormatBgra);
     return true;
+}
+
+bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t base_surface_id,
+    const uint32_t *overlay_surface_ids, size_t overlay_count, bool direct_scanout)
+{
+    if (!base_surface_id) return false;
+
+    auto &surface = Surface();
+    void *retainedWindow = nullptr;
+    uint32_t scWidth = 0, scHeight = 0;
+    uint64_t device = 0, queue = 0;
+    {
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        if (!surface.visible || !Window() || !surface.width || !surface.height) {
+            return false;
+        }
+        scWidth = surface.width;
+        scHeight = surface.height;
+        device = surface.sharedDeviceHandle;
+        queue = surface.sharedQueueHandle;
+        if (surface.overlayCount > 0) {
+            direct_scanout = false;
+        }
+        if (!RetainHostWindow(Window())) return false;
+        retainedWindow = Window();
+    }
+    struct WindowReleaser {
+        void *window = nullptr;
+        ~WindowReleaser() {
+            if (window) hm_harmony_surface_release_native_window(window);
+        }
+    } guard {retainedWindow};
+
+    if (!device) {
+        device = hm_metal_objc_get_shared_device();
+        if (device) hm_harmony_surface_set_shared_device(device, 0);
+    }
+    if (!queue && device) {
+        queue = hm_metal_objc_get_shared_queue();
+        if (queue) hm_harmony_surface_set_shared_device(device, queue);
+    }
+    if (!device || !queue) return false;
+
+    std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
+    if (surface.swapchainFailed && surface.swapchainWindow == retainedWindow) {
+        return false;
+    }
+
+    auto destroyLocked = [&]() {
+        if (surface.swapchainHandle && surface.destroySwapchain) {
+            surface.destroySwapchain(surface.swapchainHandle);
+        }
+        surface.swapchainHandle = 0;
+        if (surface.swapchainWindow && surface.releaseSwapchainWindow) {
+            surface.releaseSwapchainWindow(surface.swapchainWindow);
+        }
+        surface.swapchainWindow = nullptr;
+        surface.swapchainWidth = 0;
+        surface.swapchainHeight = 0;
+    };
+
+    auto ensureCreated = [&]() -> bool {
+        if (surface.swapchainHandle &&
+                surface.swapchainWindow == retainedWindow &&
+                surface.swapchainWidth == scWidth &&
+                surface.swapchainHeight == scHeight) {
+            return true;
+        }
+        destroyLocked();
+        if (!hm_metal_objc_swapchain_supported(device)) {
+            surface.swapchainFailed = true;
+            surface.swapchainWindow = retainedWindow;
+            surface.releaseSwapchainWindow = &hm_harmony_surface_release_native_window;
+            guard.window = nullptr;
+            return false;
+        }
+        CleanHostWindowCache(retainedWindow);
+        char info[256] {};
+        const uint64_t sc = hm_metal_objc_swapchain_create(
+            device, queue, retainedWindow, scWidth, scHeight, info, sizeof(info));
+        if (!sc) {
+            surface.swapchainFailed = true;
+            surface.swapchainWindow = retainedWindow;
+            surface.releaseSwapchainWindow = &hm_harmony_surface_release_native_window;
+            guard.window = nullptr;
+            return false;
+        }
+        surface.swapchainHandle = sc;
+        surface.swapchainWindow = retainedWindow;
+        surface.swapchainWidth = scWidth;
+        surface.swapchainHeight = scHeight;
+        surface.swapchainUsed = true;
+        surface.swapchainFailed = false;
+        surface.destroySwapchain = &hm_metal_objc_swapchain_destroy;
+        surface.releaseSwapchainWindow = &hm_harmony_surface_release_native_window;
+        guard.window = nullptr;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
+            "Vulkan HWC Direct-Scanout swapchain active: %{public}s", info);
+        return true;
+    };
+
+    if (!ensureCreated()) return false;
+    int32_t res = hm_metal_objc_swapchain_present_iosurface(
+        surface.swapchainHandle, queue, base_surface_id, overlay_surface_ids,
+        overlay_count, direct_scanout);
+    if (res == 2) {
+        if (!guard.window && RetainHostWindow(retainedWindow)) {
+            guard.window = retainedWindow;
+        }
+        if (guard.window) {
+            destroyLocked();
+            if (ensureCreated()) {
+                res = hm_metal_objc_swapchain_present_iosurface(
+                    surface.swapchainHandle, queue, base_surface_id, overlay_surface_ids,
+                    overlay_count, direct_scanout);
+            }
+        }
+    }
+    if (res < 0 || res == 2) {
+        destroyLocked();
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        if (direct_scanout) {
+            ++surface.directScanoutFrames;
+        } else {
+            ++surface.gpuCompositeFrames;
+        }
+    }
+    auto &presented = hm::probe::CurrentSession().appleFramePresented;
+    if (!presented.load(std::memory_order_relaxed)) {
+        presented.store(true, std::memory_order_release);
+    }
+    hm_frame_diagnostics_record_gpu_present(HM_FRAME_SOURCE_APPLE_TRANSACTION,
+        scWidth, scHeight, scWidth * 4, kHostPixelFormatBgra);
+    return true;
+}
+
+// ============================================================================
+// Real 120Hz OH_NativeVSync Pacing Driver (with Portable Monotonic Fallback)
+// ============================================================================
+namespace {
+struct HarmonyVsyncDriver {
+    std::mutex mutex;
+    std::atomic<bool> running {false};
+    std::atomic<uint32_t> targetHz {120};
+    std::atomic<uint64_t> lastTimestampNs {0};
+    std::atomic<uint64_t> periodNs {8333333ULL};
+    std::atomic<uint64_t> tickCount {0};
+    std::atomic<bool> hwBacked {false};
+    HmVsyncTickCallback callback = nullptr;
+    void *userData = nullptr;
+    std::thread fallbackThread;
+
+#if defined(__OHOS__)
+    struct OhosVSyncRange {
+        int32_t min;
+        int32_t max;
+        int32_t expected;
+    };
+    using VSyncCb = void (*)(long long timestamp, void *data);
+    using CreateFn = void *(*)(const char *name, unsigned int length);
+    using DestroyFn = void (*)(void *vsync);
+    using RequestFn = int (*)(void *vsync, VSyncCb cb, void *data);
+    using SetRangeFn = int (*)(void *vsync, OhosVSyncRange *range);
+    using GetPeriodFn = int (*)(void *vsync, long long *period);
+    using DVSyncFn = int (*)(void *vsync, bool enable);
+
+    void *vsyncHandle = nullptr;
+    DestroyFn destroyFn = nullptr;
+    RequestFn requestFn = nullptr;
+    SetRangeFn setRangeFn = nullptr;
+    GetPeriodFn getPeriodFn = nullptr;
+    DVSyncFn dvSyncFn = nullptr;
+#endif
+};
+
+HarmonyVsyncDriver &VsyncDriver()
+{
+    static HarmonyVsyncDriver driver;
+    return driver;
+}
+
+uint64_t MonotonicClockNs()
+{
+    timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+               static_cast<uint64_t>(ts.tv_nsec);
+    }
+    return 0;
+}
+
+#if defined(__OHOS__)
+void OnOhosNativeVsyncFrame(long long timestamp, void *data)
+{
+    auto *drv = static_cast<HarmonyVsyncDriver *>(data);
+    if (!drv || !drv->running.load(std::memory_order_acquire)) return;
+
+    const uint64_t tsNs = timestamp > 0 ? static_cast<uint64_t>(timestamp) : MonotonicClockNs();
+    long long rawPeriod = 0;
+    if (drv->getPeriodFn && drv->vsyncHandle &&
+            drv->getPeriodFn(drv->vsyncHandle, &rawPeriod) == 0 && rawPeriod > 0) {
+        drv->periodNs.store(static_cast<uint64_t>(rawPeriod), std::memory_order_release);
+    }
+    const uint64_t period = drv->periodNs.load(std::memory_order_acquire);
+    const uint64_t seq = drv->tickCount.fetch_add(1, std::memory_order_acq_rel) + 1;
+    drv->lastTimestampNs.store(tsNs, std::memory_order_release);
+
+    hm_iokit_on_vsync_tick(tsNs, period, seq, true);
+    if (drv->callback) {
+        drv->callback(tsNs, period, seq, drv->userData);
+    }
+    if (drv->running.load(std::memory_order_acquire) && drv->requestFn && drv->vsyncHandle) {
+        (void)drv->requestFn(drv->vsyncHandle, &OnOhosNativeVsyncFrame, drv);
+    }
+}
+#endif
+} // namespace
+
+bool hm_harmony_vsync_start(uint32_t target_hz, HmVsyncTickCallback cb, void *user_data)
+{
+    auto &drv = VsyncDriver();
+    std::lock_guard<std::mutex> lock(drv.mutex);
+    const uint32_t clampedHz = std::clamp<uint32_t>(target_hz ? target_hz : 120u, 30u, 240u);
+    drv.targetHz.store(clampedHz, std::memory_order_release);
+    drv.periodNs.store(1000000000ULL / clampedHz, std::memory_order_release);
+    drv.callback = cb;
+    drv.userData = user_data;
+
+    if (drv.running.load(std::memory_order_acquire)) {
+        return true;
+    }
+    drv.running.store(true, std::memory_order_release);
+
+#if defined(__OHOS__)
+    if (void *vsLib = dlopen("libnative_vsync.so", RTLD_NOW | RTLD_LOCAL)) {
+        auto createFn = reinterpret_cast<HarmonyVsyncDriver::CreateFn>(
+            dlsym(vsLib, "OH_NativeVSync_Create"));
+        drv.destroyFn = reinterpret_cast<HarmonyVsyncDriver::DestroyFn>(
+            dlsym(vsLib, "OH_NativeVSync_Destroy"));
+        drv.requestFn = reinterpret_cast<HarmonyVsyncDriver::RequestFn>(
+            dlsym(vsLib, "OH_NativeVSync_RequestFrame"));
+        drv.setRangeFn = reinterpret_cast<HarmonyVsyncDriver::SetRangeFn>(
+            dlsym(vsLib, "OH_NativeVSync_SetExpectedFrameRateRange"));
+        drv.getPeriodFn = reinterpret_cast<HarmonyVsyncDriver::GetPeriodFn>(
+            dlsym(vsLib, "OH_NativeVSync_GetPeriod"));
+        drv.dvSyncFn = reinterpret_cast<HarmonyVsyncDriver::DVSyncFn>(
+            dlsym(vsLib, "OH_NativeVSync_DVSyncSwitch"));
+        if (createFn && drv.requestFn) {
+            constexpr const char kName[] = "HarmoniosIOMFB";
+            if (void *vs = createFn(kName, static_cast<unsigned int>(sizeof(kName) - 1))) {
+                drv.vsyncHandle = vs;
+                if (drv.setRangeFn) {
+                    HarmonyVsyncDriver::OhosVSyncRange range {
+                        static_cast<int32_t>(std::min<uint32_t>(60u, clampedHz)),
+                        static_cast<int32_t>(clampedHz),
+                        static_cast<int32_t>(clampedHz),
+                    };
+                    (void)drv.setRangeFn(vs, &range);
+                }
+                if (drv.dvSyncFn) {
+                    (void)drv.dvSyncFn(vs, true);
+                }
+                if (drv.requestFn(vs, &OnOhosNativeVsyncFrame, &drv) == 0) {
+                    drv.hwBacked.store(true, std::memory_order_release);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
+                        "OH_NativeVSync 120Hz hardware driver started targetHz=%{public}u", clampedHz);
+                    return true;
+                }
+                if (drv.destroyFn) drv.destroyFn(vs);
+                drv.vsyncHandle = nullptr;
+            }
+        }
+    }
+#endif
+
+    // Portable monotonic fallback timer when OH_NativeVSync is unavailable.
+    drv.hwBacked.store(false, std::memory_order_release);
+    drv.fallbackThread = std::thread([&drv]() {
+        while (drv.running.load(std::memory_order_acquire)) {
+            const uint32_t hz = drv.targetHz.load(std::memory_order_acquire);
+            const uint64_t period = 1000000000ULL / std::max<uint32_t>(hz, 30u);
+            std::this_thread::sleep_for(std::chrono::nanoseconds(period));
+            if (!drv.running.load(std::memory_order_acquire)) break;
+            const uint64_t tsNs = MonotonicClockNs();
+            const uint64_t seq = drv.tickCount.fetch_add(1, std::memory_order_acq_rel) + 1;
+            drv.lastTimestampNs.store(tsNs, std::memory_order_release);
+            drv.periodNs.store(period, std::memory_order_release);
+            hm_iokit_on_vsync_tick(tsNs, period, seq, false);
+            if (drv.callback) {
+                drv.callback(tsNs, period, seq, drv.userData);
+            }
+        }
+    });
+    return true;
+}
+
+void hm_harmony_vsync_stop()
+{
+    auto &drv = VsyncDriver();
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lock(drv.mutex);
+        drv.running.store(false, std::memory_order_release);
+#if defined(__OHOS__)
+        if (drv.vsyncHandle && drv.destroyFn) {
+            drv.destroyFn(drv.vsyncHandle);
+            drv.vsyncHandle = nullptr;
+        }
+#endif
+        if (drv.fallbackThread.joinable()) {
+            toJoin = std::move(drv.fallbackThread);
+        }
+        drv.callback = nullptr;
+        drv.userData = nullptr;
+    }
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+}
+
+void hm_harmony_vsync_set_target_hz(uint32_t target_hz)
+{
+    auto &drv = VsyncDriver();
+    const uint32_t clampedHz = std::clamp<uint32_t>(target_hz ? target_hz : 120u, 30u, 240u);
+    drv.targetHz.store(clampedHz, std::memory_order_release);
+    drv.periodNs.store(1000000000ULL / clampedHz, std::memory_order_release);
+#if defined(__OHOS__)
+    std::lock_guard<std::mutex> lock(drv.mutex);
+    if (drv.vsyncHandle && drv.setRangeFn) {
+        HarmonyVsyncDriver::OhosVSyncRange range {
+            static_cast<int32_t>(std::min<uint32_t>(60u, clampedHz)),
+            static_cast<int32_t>(clampedHz),
+            static_cast<int32_t>(clampedHz),
+        };
+        (void)drv.setRangeFn(drv.vsyncHandle, &range);
+    }
+#endif
+}
+
+uint64_t hm_harmony_vsync_get_last_timestamp_ns()
+{
+    return VsyncDriver().lastTimestampNs.load(std::memory_order_acquire);
+}
+
+uint64_t hm_harmony_vsync_get_period_ns()
+{
+    return VsyncDriver().periodNs.load(std::memory_order_acquire);
+}
+
+uint64_t hm_harmony_vsync_get_tick_count()
+{
+    return VsyncDriver().tickCount.load(std::memory_order_acquire);
 }
 
 bool hm_harmony_surface_get_geometry(uint32_t *width, uint32_t *height)

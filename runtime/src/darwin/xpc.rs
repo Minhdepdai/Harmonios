@@ -481,6 +481,18 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
     if super::vpm_proc::is_simulator_mode() {
         // In Full Simulator Mode, `/sbin/launchd`, `backboardd`, and all daemons are real:
         // never intercept sends with standalone mock services.
+        let id = (frame.arguments[4] >> 32) as u32;
+        if id == 0x7730_3074 || id == 0x7749_4e74 {
+            let remote = frame.arguments[3] as u32;
+            let info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, remote);
+            console_line(
+                process,
+                format_args!(
+                    "SimSendFail(xpc-unrouted): pid={} id=0x{id:x} remote=0x{remote:x} ({info})",
+                    process.pid
+                ),
+            );
+        }
         return Some(SEND_INVALID_DEST);
     }
     if size > 4096 {
@@ -2343,17 +2355,51 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     process.pid, exe
                 ),
             );
-            static LOGGED_LAUNCHD_STATE: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
+            if owner_info.contains("holders=[]") {
+                let (p_in, p_kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(process.pid);
+                console_line(process, format_args!("SimXpcWaitEmpty pid={}: {p_in}", process.pid));
+                console_line(process, format_args!("SimXpcWaitEmpty pid={}: {p_kq}", process.pid));
+            }
+            static LAST_LAUNCHD_DIAG_MS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            static LAUNCHD_DIAG_COUNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let prev_ms = LAST_LAUNCHD_DIAG_MS.load(std::sync::atomic::Ordering::Relaxed);
             if owner_info.contains("peer=1(/sbin/launchd)")
-                && !LOGGED_LAUNCHD_STATE.swap(true, std::sync::atomic::Ordering::AcqRel)
+                && LAUNCHD_DIAG_COUNT.load(std::sync::atomic::Ordering::Relaxed) < 4
+                && now_ms.saturating_sub(prev_ms) >= 5000
+                && LAST_LAUNCHD_DIAG_MS
+                    .compare_exchange(
+                        prev_ms,
+                        now_ms,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
             {
+                let seq = LAUNCHD_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                 let (l_in, l_kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(1);
-                let (n_in, n_kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(44);
-                console_line(process, format_args!("SimLaunchdDiag: {l_in}"));
-                console_line(process, format_args!("SimLaunchdDiag: {l_kq}"));
-                console_line(process, format_args!("SimNotifydDiag: {n_in}"));
-                console_line(process, format_args!("SimNotifydDiag: {n_kq}"));
+                console_line(process, format_args!("SimLaunchdDiag#{seq}: {l_in}"));
+                console_line(process, format_args!("SimLaunchdDiag#{seq}: {l_kq}"));
+                for line in crate::mach_hub::MachHub::global().debug_launchd_inbox_lines(8) {
+                    console_line(process, format_args!("SimLaunchdInbox#{seq}: {line}"));
+                }
+                if let Some(bb_pid) = super::vpm_proc::find_pid_by_exe_suffix("/backboardd") {
+                    let (b_in, b_kq) =
+                        crate::mach_hub::MachHub::global().debug_process_ipc_state(bb_pid);
+                    console_line(process, format_args!("SimBackboardDiag#{seq}: {b_in}"));
+                    console_line(process, format_args!("SimBackboardDiag#{seq}: {b_kq}"));
+                }
+                if let Some(sb_pid) = super::vpm_proc::find_pid_by_exe_suffix("/SpringBoard") {
+                    let (s_in, s_kq) =
+                        crate::mach_hub::MachHub::global().debug_process_ipc_state(sb_pid);
+                    console_line(process, format_args!("SimSpringBoardDiag#{seq}: {s_in}"));
+                    console_line(process, format_args!("SimSpringBoardDiag#{seq}: {s_kq}"));
+                }
             }
         }
         if !super::vpm_proc::is_simulator_mode()

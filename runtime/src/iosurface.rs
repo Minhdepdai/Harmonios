@@ -1,16 +1,21 @@
 //! Pure-Rust cross-VPM `IOSurface` kernel backing store (`IOSurfaceRootUserClient`).
 //!
-//! Each `IOSurface` owns an anonymous shared file descriptor (`0x4000` shared state
-//! page + `alloc_size` pixel buffer) mapped `MAP_SHARED` into every Virtual Process
-//! (`SpringBoard`, client apps, `backboardd`) that creates or looks up the surface,
-//! as well as a direct read-only host mapping for `IOMobileFramebuffer` scanout onto
-//! Harmonios's single `XComponent`.
+//! Each `IOSurface` owns:
+//! 1. An anonymous shared file descriptor (`0x4000` shared state page + `alloc_size`
+//!    CPU fallback pixel buffer) mapped `MAP_SHARED` into every Virtual Process
+//!    (`SpringBoard`, client apps, `backboardd`).
+//! 2. An optional zero-copy shared GPU backing (`GpuBacking` — `VkImage` / `VkImageView` /
+//!    `VkDeviceMemory` + retained Metal texture handle on the single shared `VkDevice`)
+//!    allocated with `StorageMode::Private` / AFBC-ready `VK_IMAGE_TILING_OPTIMAL` so
+//!    `backboardd`, `SpringBoard`, and foreground iOS apps/games share GPU images
+//!    directly inside the single HarmonyOS process with zero CPU pixel readback and
+//!    zero cross-process DMA-BUF export.
 
 use crate::darwin::Process;
 use crate::iokit_registry::{parse_os_binary, parse_os_prop, serialize_os_binary, OsValue};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_char;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const K_IORETURN_SUCCESS: i32 = 0;
@@ -437,6 +442,76 @@ unsafe fn host_munmap_and_close(ptr: *mut u8, len: usize, fd: i32) {
 }
 
 // ============================================================================
+// Shared Single-Process Vulkan GPU Backing (`VkImage` / `StorageMode::Private`)
+// ============================================================================
+
+/// Shared GPU backing attached to an `IOSurface` on Harmonios's single `VkDevice`.
+/// Because `backboardd`, `SpringBoard`, and foreground apps share one HarmonyOS
+/// process and one `VkDevice`, every VPM thread accesses the exact same `VkImage`
+/// without cross-process DMA-BUF export or CPU readback.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuBacking {
+    /// Raw Vulkan `VkImage` handle (opaque 64-bit Vulkan non-dispatchable handle).
+    pub vk_image: u64,
+    /// Optional raw Vulkan `VkImageView` handle (0 if created on demand).
+    pub vk_image_view: u64,
+    /// Optional raw Vulkan `VkDeviceMemory` handle (0 if owned by `metal_texture_handle`).
+    pub vk_device_memory: u64,
+    /// Optional canonical `metal2vulkan_runtime::Texture` handle retained by the
+    /// graphics bridge; cloned via `Arc` on cross-VPM `newTextureWithDescriptor:iosurface:plane:`.
+    pub metal_texture_handle: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Raw `VkFormat` value (e.g. `44` = `VK_FORMAT_B8G8R8A8_UNORM`, `37` = `VK_FORMAT_R8G8B8A8_UNORM`).
+    pub vk_format: u32,
+    /// True when backed by `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` (`StorageMode::Private` / AFBC-ready).
+    pub is_private_gpu: bool,
+    pub _pad0: [u8; 3],
+    /// VPM PID of the process that allocated / owns the GPU backing.
+    pub owner_pid: u32,
+    /// Monotonic generation bumped on every GPU write (`mark_gpu_written`).
+    pub last_write_generation: u64,
+    /// True when this surface is eligible for HWC Direct-Scanout bypass.
+    pub is_fullscreen_candidate: bool,
+    pub _pad1: [u8; 7],
+}
+
+/// Cleanup callback invoked outside `IoSurfaceTable`'s lock whenever an `IOSurface`
+/// carrying a `GpuBacking` is destroyed or its GPU backing is released/replaced.
+pub type GpuReleaseCallback = extern "C" fn(surface_id: u32, backing: *const GpuBacking);
+
+static GPU_RELEASE_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+/// Register (or clear) the global GPU resource release callback so `VkImage` /
+/// `VkDeviceMemory` / retained `Texture` handles are deterministically freed when
+/// an `IOSurface` reaches refcount 0.
+pub fn set_gpu_release_callback(cb: Option<GpuReleaseCallback>) {
+    GPU_RELEASE_CALLBACK.store(cb.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+}
+
+fn invoke_gpu_release_callback(surface_id: u32, backing: GpuBacking) {
+    let raw = GPU_RELEASE_CALLBACK.load(Ordering::Acquire);
+    if raw != 0 {
+        let cb: GpuReleaseCallback = unsafe { std::mem::transmute(raw) };
+        cb(surface_id, &backing);
+    }
+}
+
+/// Convert an Apple `IOSurface` FourCC pixel format to the matching `VkFormat` raw integer.
+pub fn iosurface_pixel_format_to_vk(pixel_format: u32) -> u32 {
+    match pixel_format {
+        0x4247_5241 | 0 => 44, // 'BGRA' -> VK_FORMAT_B8G8R8A8_UNORM
+        0x5247_4241 => 37,     // 'RGBA' -> VK_FORMAT_R8G8B8A8_UNORM
+        0x5247_6841 => 97,     // 'RGhA' -> VK_FORMAT_R16G16B16A16_SFLOAT
+        0x5247_6641 => 109,    // 'RGfA' -> VK_FORMAT_R32G32B32A32_SFLOAT
+        0x4c30_3038 | 0x4130_3038 => 9, // 'L008' / 'A008' -> VK_FORMAT_R8_UNORM
+        0x4c30_3068 => 76,     // 'L00h' -> VK_FORMAT_R16_SFLOAT
+        _ => 44,               // Default BGRA8Unorm
+    }
+}
+
+// ============================================================================
 // Global `IoSurfaceTable`
 // ============================================================================
 
@@ -447,6 +522,7 @@ struct SurfaceEntry {
     total_len: usize,
     host_ptr: usize,
     values: BTreeMap<String, OsValue>,
+    gpu: Option<GpuBacking>,
 }
 
 impl Drop for SurfaceEntry {
@@ -567,15 +643,22 @@ impl IoSurfaceTable {
     }
 
     pub fn release_global(&self, id: u32) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let drop_it = if let Some(s) = st.surfaces.get_mut(&id) {
-            s.refs -= 1;
-            s.refs <= 0
-        } else {
-            false
+        let removed_gpu = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let drop_it = if let Some(s) = st.surfaces.get_mut(&id) {
+                s.refs -= 1;
+                s.refs <= 0
+            } else {
+                false
+            };
+            if drop_it {
+                st.surfaces.remove(&id).and_then(|mut entry| entry.gpu.take())
+            } else {
+                None
+            }
         };
-        if drop_it {
-            st.surfaces.remove(&id);
+        if let Some(gpu) = removed_gpu {
+            invoke_gpu_release_callback(id, gpu);
         }
     }
 
@@ -749,6 +832,7 @@ impl IoSurfaceTable {
                             total_len,
                             host_ptr: host_ptr as usize,
                             values: BTreeMap::new(),
+                            gpu: None,
                         },
                     );
                     assigned
@@ -1136,6 +1220,213 @@ impl IoSurfaceTable {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.surfaces.get(&id).map(|s| s.props)
     }
+
+    /// Attach or replace a shared GPU `VkImage` backing on an existing `IOSurface`.
+    /// Returns `true` if `id` exists. If an older distinct GPU backing was present,
+    /// its release callback is invoked outside the table lock.
+    pub fn register_gpu_image(&self, id: u32, mut backing: GpuBacking) -> bool {
+        if backing.vk_image == 0 && backing.metal_texture_handle == 0 {
+            return false;
+        }
+        let replaced = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(surf) = st.surfaces.get_mut(&id) else {
+                return false;
+            };
+            if backing.width == 0 {
+                backing.width = surf.props.width as u32;
+            }
+            if backing.height == 0 {
+                backing.height = surf.props.height as u32;
+            }
+            if backing.vk_format == 0 {
+                backing.vk_format = iosurface_pixel_format_to_vk(surf.props.pixel_format);
+            }
+            let prev = surf.gpu.replace(backing);
+            match prev {
+                Some(old)
+                    if old.vk_image != backing.vk_image
+                        || old.metal_texture_handle != backing.metal_texture_handle =>
+                {
+                    Some(old)
+                }
+                _ => None,
+            }
+        };
+        if let Some(old) = replaced {
+            invoke_gpu_release_callback(id, old);
+        }
+        true
+    }
+
+    /// Look up the shared GPU `VkImage` backing for `IOSurface` `id` across any VPM thread.
+    pub fn lookup_gpu_image(&self, id: u32) -> Option<GpuBacking> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.surfaces.get(&id).and_then(|s| s.gpu)
+    }
+
+    /// Mark an `IOSurface`'s GPU image as newly written by a submitted GPU command buffer.
+    /// Increments both `last_write_generation` and the shared IOSurface seed counter.
+    pub fn mark_gpu_written(&self, id: u32) -> Option<u64> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let surf = st.surfaces.get_mut(&id)?;
+        let gpu = surf.gpu.as_mut()?;
+        gpu.last_write_generation = gpu.last_write_generation.saturating_add(1);
+        let gen = gpu.last_write_generation;
+        if surf.host_ptr != 0 {
+            let seed_atom = unsafe { &*((surf.host_ptr + ST_SEED) as *const AtomicU32) };
+            seed_atom.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(gen)
+    }
+
+    /// Detach and release the GPU backing from `IOSurface` `id`, invoking the GPU release callback.
+    pub fn release_gpu_image(&self, id: u32) -> Option<GpuBacking> {
+        let removed = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.surfaces.get_mut(&id).and_then(|s| s.gpu.take())
+        };
+        if let Some(gpu) = removed {
+            invoke_gpu_release_callback(id, gpu);
+        }
+        removed
+    }
+
+    /// Update whether `IOSurface` `id` is eligible for HWC Direct-Scanout bypass.
+    pub fn set_fullscreen_candidate(&self, id: u32, is_fullscreen: bool) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(surf) = st.surfaces.get_mut(&id) {
+            if let Some(gpu) = surf.gpu.as_mut() {
+                gpu.is_fullscreen_candidate = is_fullscreen;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Create a host-only `IOSurface` entry directly (used by tests or native host producers).
+    #[cfg(test)]
+    pub(crate) fn insert_test_surface(&self, width: u64, height: u64, pixel_format: u32) -> u32 {
+        let mut props = IoSurfaceProps {
+            width,
+            height,
+            pixel_format,
+            ..Default::default()
+        };
+        assert!(layout_surface_props(&mut props));
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1).max(1);
+        st.surfaces.insert(
+            id,
+            SurfaceEntry {
+                refs: 1,
+                props,
+                fd: -1,
+                total_len: 0,
+                host_ptr: 0,
+                values: BTreeMap::new(),
+                gpu: None,
+            },
+        );
+        id
+    }
+}
+
+// ============================================================================
+// C FFI for Shared GPU `IOSurface` Backing Lifecycle
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn hm_iosurface_set_gpu_release_callback(cb: Option<GpuReleaseCallback>) {
+    set_gpu_release_callback(cb);
+}
+
+/// # Safety
+/// `backing` must point to a readable `GpuBacking`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_iosurface_register_gpu_image(
+    surface_id: u32,
+    backing: *const GpuBacking,
+) -> bool {
+    if surface_id == 0 || backing.is_null() {
+        return false;
+    }
+    table().register_gpu_image(surface_id, unsafe { *backing })
+}
+
+/// # Safety
+/// `out` must point to writable `GpuBacking` storage.
+#[no_mangle]
+pub unsafe extern "C" fn hm_iosurface_lookup_gpu_image(
+    surface_id: u32,
+    out: *mut GpuBacking,
+) -> bool {
+    if surface_id == 0 || out.is_null() {
+        return false;
+    }
+    match table().lookup_gpu_image(surface_id) {
+        Some(b) => {
+            unsafe { *out = b };
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iosurface_mark_gpu_written(surface_id: u32) -> u64 {
+    if surface_id == 0 {
+        return 0;
+    }
+    table().mark_gpu_written(surface_id).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iosurface_release_gpu_image(surface_id: u32) -> bool {
+    if surface_id == 0 {
+        return false;
+    }
+    table().release_gpu_image(surface_id).is_some()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iosurface_set_fullscreen_candidate(
+    surface_id: u32,
+    is_fullscreen: bool,
+) -> bool {
+    if surface_id == 0 {
+        return false;
+    }
+    table().set_fullscreen_candidate(surface_id, is_fullscreen)
+}
+
+/// # Safety
+/// Output pointers may be null; non-null pointers must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn hm_iosurface_get_props(
+    surface_id: u32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_pixel_format: *mut u32,
+    out_bytes_per_row: *mut u32,
+) -> bool {
+    let Some(props) = table().surface_props(surface_id) else {
+        return false;
+    };
+    if !out_width.is_null() {
+        unsafe { *out_width = props.width as u32 };
+    }
+    if !out_height.is_null() {
+        unsafe { *out_height = props.height as u32 };
+    }
+    if !out_pixel_format.is_null() {
+        unsafe { *out_pixel_format = props.pixel_format };
+    }
+    if !out_bytes_per_row.is_null() {
+        unsafe { *out_bytes_per_row = props.bytes_per_row as u32 };
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1184,5 +1475,85 @@ mod tests {
             host_munmap_and_close(p1, 0x8000, -1);
             host_munmap_and_close(p2, 0x8000, fd);
         }
+    }
+
+    #[test]
+    fn gpu_backing_registers_tracks_generation_and_invokes_release_on_destroy() {
+        use std::sync::atomic::AtomicU64;
+
+        static RELEASED_SURFACE: AtomicU32 = AtomicU32::new(0);
+        static RELEASED_VK_IMAGE: AtomicU64 = AtomicU64::new(0);
+        static RELEASE_COUNT: AtomicU32 = AtomicU32::new(0);
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        extern "C" fn on_release(surface_id: u32, backing: *const GpuBacking) {
+            RELEASED_SURFACE.store(surface_id, Ordering::SeqCst);
+            if !backing.is_null() {
+                RELEASED_VK_IMAGE.store(unsafe { (*backing).vk_image }, Ordering::SeqCst);
+            }
+            RELEASE_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        RELEASED_SURFACE.store(0, Ordering::SeqCst);
+        RELEASED_VK_IMAGE.store(0, Ordering::SeqCst);
+        RELEASE_COUNT.store(0, Ordering::SeqCst);
+        set_gpu_release_callback(Some(on_release));
+
+        let sid = table().insert_test_surface(1080, 2400, 0x4247_5241);
+        assert!(table().lookup_gpu_image(sid).is_none());
+
+        let backing = GpuBacking {
+            vk_image: 0xDEAD_BEEF_1234_0001,
+            vk_image_view: 0xDEAD_BEEF_1234_0002,
+            vk_device_memory: 0xDEAD_BEEF_1234_0003,
+            metal_texture_handle: 0x4242,
+            width: 0, // auto-filled from surface props
+            height: 0,
+            vk_format: 0, // auto-mapped from 'BGRA'
+            is_private_gpu: true,
+            owner_pid: 42,
+            last_write_generation: 0,
+            is_fullscreen_candidate: true,
+            ..Default::default()
+        };
+        assert!(unsafe { hm_iosurface_register_gpu_image(sid, &backing) });
+
+        // Cross-VPM lookup returns identical VkImage and auto-populated dimensions/format
+        let mut fetched = GpuBacking::default();
+        assert!(unsafe { hm_iosurface_lookup_gpu_image(sid, &mut fetched) });
+        assert_eq!(fetched.vk_image, 0xDEAD_BEEF_1234_0001);
+        assert_eq!(fetched.width, 1080);
+        assert_eq!(fetched.height, 2400);
+        assert_eq!(fetched.vk_format, 44); // VK_FORMAT_B8G8R8A8_UNORM
+        assert!(fetched.is_private_gpu);
+        assert!(fetched.is_fullscreen_candidate);
+        assert_eq!(fetched.owner_pid, 42);
+
+        // GPU write marks bump monotonic generation
+        assert_eq!(hm_iosurface_mark_gpu_written(sid), 1);
+        assert_eq!(hm_iosurface_mark_gpu_written(sid), 2);
+        assert_eq!(table().lookup_gpu_image(sid).unwrap().last_write_generation, 2);
+
+        // Replacing GPU backing releases the old VkImage immediately without leaking
+        let replacement = GpuBacking {
+            vk_image: 0xCAFE_BABE_9999_0001,
+            metal_texture_handle: 0x8484,
+            is_private_gpu: true,
+            owner_pid: 42,
+            ..Default::default()
+        };
+        assert!(table().register_gpu_image(sid, replacement));
+        assert_eq!(RELEASE_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(RELEASED_VK_IMAGE.load(Ordering::SeqCst), 0xDEAD_BEEF_1234_0001);
+
+        // Destroying the IOSurface (refcount -> 0) triggers cleanup of the active VkImage
+        table().release_global(sid);
+        assert_eq!(RELEASE_COUNT.load(Ordering::SeqCst), 2);
+        assert_eq!(RELEASED_SURFACE.load(Ordering::SeqCst), sid);
+        assert_eq!(RELEASED_VK_IMAGE.load(Ordering::SeqCst), 0xCAFE_BABE_9999_0001);
+        assert!(table().lookup_gpu_image(sid).is_none());
+
+        set_gpu_release_callback(None);
     }
 }

@@ -178,6 +178,10 @@ impl MigSubsystem for PortSubsystem {
                         process.ports.destroy_name(name)
                     }
                 };
+                if !process.ports.has_send(name) && !process.ports.has_receive(name) {
+                    crate::darwin::iokit_sim::remove_port(process.pid, name);
+                    process.mach_hub.unbind_deallocated_port(process.pid, name);
+                }
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::Deallocate => {
@@ -196,6 +200,10 @@ impl MigSubsystem for PortSubsystem {
                 } else {
                     process.ports.deallocate(name)
                 };
+                if !process.ports.has_send(name) && !process.ports.has_receive(name) {
+                    crate::darwin::iokit_sim::remove_port(process.pid, name);
+                    process.mach_hub.unbind_deallocated_port(process.pid, name);
+                }
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::GetRefs => {
@@ -251,6 +259,8 @@ impl MigSubsystem for PortSubsystem {
                             };
                             if rescued {
                                 process.ports.destruct_relaxed_with_rescue(name, 0, true)
+                            } else if vpm_proc::is_simulator_mode() {
+                                process.ports.destruct_relaxed_with_rescue(name, 0, false)
                             } else {
                                 process.ports.destroy(name)
                             }

@@ -287,6 +287,11 @@ impl VmSubsystem {
                                     fd: i32,
                                     off: i64,
                                 ) -> *mut std::ffi::c_void;
+                                fn ftruncate(fd: i32, length: i64) -> i32;
+                            }
+                            let required_end = aligned_off.saturating_add(map_len);
+                            if required_end > entry.size {
+                                let _ = ftruncate(entry.fd, required_end as i64);
                             }
                             let host_flags =
                                 (if map_flags == 1 { 0x01 } else { 0x02 }) | 0x10; // MAP_SHARED/PRIVATE | MAP_FIXED

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../../graphics/harmony_surface.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
 #include "target_image.h"
@@ -102,19 +103,23 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
-        guestStopping = &stopping; guestWorker = true; stopUnknownSyscall = true;
+        guestStopping = &stopping; guestWorker = true;
+        guestWorkerSlot = (id >= 0x10000 && id < 0x10010) ? static_cast<uint32_t>(id - 0x10000) : 0xffffffffU;
+        stopUnknownSyscall = true;
+        uint32_t idleSpins = 0;
         while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
-            GuestWaitEnter();
-            if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
             uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
             uint32_t layout[2] {};
-            alignas(8) uint8_t event[72] {};
+            // Check bsdthread registration outside `guestGate` so idle workers
+            // never contend against the root thread during dyld startup/exec.
             if (!hm_process_get_bsdthread_registration(process, &start, &entry, &tsd, &dq) ||
                 !hm_process_pthread_layout(process, layout) || !tsd || layout[0] > Pthread) {
-                GuestWaitLeave();
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
+            GuestWaitEnter();
+            if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
+            alignas(8) uint8_t event[72] {};
             uint32_t priority = 0;
             uint64_t workloop = 0;
             const bool poppedEvent = hm_process_pop_workloop_event(process, event);
@@ -186,8 +191,23 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             const bool eventUpcall = workloopUpcall || anonymousEvent;
             if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                 GuestWaitLeave();
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                ++idleSpins;
+                const uint32_t sleepMs = idleSpins <= 4 ? 1 : (idleSpins <= 16 ? 2 : 5);
+                std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
                 continue;
+            }
+            idleSpins = 0;
+            if (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+                hm_game_mode_is_active()) {
+                const char *exe = CurrentSession().customArgv.empty()
+                    ? "" : CurrentSession().customArgv[0].c_str();
+                const uint32_t delayMs = hm_game_mode_daemon_throttle_delay_ms(
+                    exe, static_cast<uint32_t>(CurrentSession().logicalPid));
+                if (delayMs > 0) {
+                    GuestWaitLeave();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+                    GuestWaitEnter();
+                }
             }
             if (eventUpcall) std::memcpy(&priority, event + 12, 4);
             worker.workloop = workerWorkloop = workloop;
@@ -384,12 +404,55 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     faultFrameCount > 4 ? (unsigned long long)faultFrames[4] : 0ULL,
                     faultFrameCount > 5 ? (unsigned long long)faultFrames[5] : 0ULL);
                 if (isFullSim) {
-                    const std::string diagSnippet = detail.str().substr(0, 700);
+                    const std::string fullDiag = detail.str();
+                    const std::string diagSnippet = fullDiag.substr(0, 700);
                     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
                         "SimWorkqueue fault detail pid=%{public}llu exe=%{public}s worker=%{public}llu: %{public}s",
                         (unsigned long long)CurrentSession().logicalPid,
                         CurrentSession().customArgv.empty() ? "?" : CurrentSession().customArgv[0].c_str(),
                         (unsigned long long)id, diagSnippet.c_str());
+                    const size_t consolePos = fullDiag.find(" console=");
+                    if (consolePos != std::string::npos) {
+                        const size_t consoleEnd = fullDiag.find(" traps ", consolePos);
+                        const size_t len = (consoleEnd == std::string::npos)
+                            ? fullDiag.size() - consolePos
+                            : consoleEnd - consolePos;
+                        for (size_t off = 0; off < len && off < 3200; off += 800) {
+                            const std::string chunk = fullDiag.substr(consolePos + off, std::min<size_t>(800, len - off));
+                            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                                "SimWorkqueue console pid=%{public}llu exe=%{public}s worker=%{public}llu off=%{public}zu: %{public}s",
+                                (unsigned long long)CurrentSession().logicalPid,
+                                CurrentSession().customArgv.empty() ? "?" : CurrentSession().customArgv[0].c_str(),
+                                (unsigned long long)id, off, chunk.c_str());
+                        }
+                    }
+                    const size_t trapsPos = fullDiag.find(" traps ");
+                    if (trapsPos != std::string::npos) {
+                        const std::string trapsSnippet = fullDiag.substr(trapsPos, 900);
+                        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                            "SimWorkqueue traps pid=%{public}llu exe=%{public}s worker=%{public}llu:%{public}s",
+                            (unsigned long long)CurrentSession().logicalPid,
+                            CurrentSession().customArgv.empty() ? "?" : CurrentSession().customArgv[0].c_str(),
+                            (unsigned long long)id, trapsSnippet.c_str());
+                    }
+                    if (worker.syscall == 1 && faultFrameCount > 0 && faultFrames[0] > 0x80) {
+                        uint8_t code[128] {};
+                        const uint64_t codeStart = faultFrames[0] - 0x60;
+                        if (hm_guest_copy_in(cache, codeStart, code, sizeof(code)) == 0) {
+                            char hexBuf[sizeof(code) * 2 + 1] {};
+                            constexpr char hex[] = "0123456789abcdef";
+                            for (size_t bi = 0; bi < sizeof(code); ++bi) {
+                                hexBuf[bi * 2] = hex[code[bi] >> 4];
+                                hexBuf[bi * 2 + 1] = hex[code[bi] & 15];
+                            }
+                            const uint64_t cacheOff = faultFrames[0] - reinterpret_cast<uintptr_t>(cache->base);
+                            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                                "SimWorkqueue exitCode pid=%{public}llu exe=%{public}s f0=cache+0x%{public}llx start=0x%{public}llx bytes=%{public}s",
+                                (unsigned long long)CurrentSession().logicalPid,
+                                CurrentSession().customArgv.empty() ? "?" : CurrentSession().customArgv[0].c_str(),
+                                (unsigned long long)cacheOff, (unsigned long long)codeStart, hexBuf);
+                        }
+                    }
                 }
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) {
@@ -507,6 +570,7 @@ void GuestWorkers::RunDynamic() {
             }
 
             workerParked = false; caughtSignal = 0; trapCount = 0; cancelledByScheduler = false;
+            guestDynamicSlot = slot < 16 ? slot : 0xffffffffU;
             dynamicNormalExit = false;
             dynamicExitStackAddr = 0;
             dynamicExitFreeSize = 0;
@@ -622,8 +686,14 @@ void GuestWorkers::RunDynamic() {
 
 bool GuestWorkers::Start() {
         hm_process_set_wait_hooks(process, DarwinWaitLeave, DarwinWaitEnter);
-        activeWorkerCount = (session && session->headless.load(std::memory_order_acquire))
-            ? 4 : std::size(workers);
+        const uint32_t requestedWorkers = session
+            ? session->workqueueWorkerCount.load(std::memory_order_acquire) : 0;
+        if (requestedWorkers > 0) {
+            activeWorkerCount = std::min<size_t>(requestedWorkers, std::size(workers));
+        } else {
+            activeWorkerCount = (session && session->headless.load(std::memory_order_acquire))
+                ? 8 : std::size(workers);
+        }
         // All mappings are registered before concurrent host threads exist.
         for (size_t i = 0; i < activeWorkerCount; ++i) {
             auto &worker = workers[i];

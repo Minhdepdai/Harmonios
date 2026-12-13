@@ -1,10 +1,10 @@
 use super::{cache, write_json, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
 };
 const PAGE: u64 = 0x4000;
 struct Map {
@@ -144,11 +144,18 @@ pub fn pack(primary: &Path, out: &Path) -> Result<serde_json::Value> {
     std::fs::create_dir_all(out.parent().ok_or("data pack output parent")?)
         .map_err(|e| e.to_string())?;
     let temp = out.with_extension("pack.partial");
-    let mut dest = File::create(&temp).map_err(|e| e.to_string())?;
+    let dest_file = File::create(&temp).map_err(|e| e.to_string())?;
+    let mut dest = BufWriter::with_capacity(8 * 1024 * 1024, dest_file);
     dest.seek(SeekFrom::Start(ms)).map_err(|e| e.to_string())?;
     let mut block = vec![0; 8 * 1024 * 1024];
+    let mut open_sources: HashMap<PathBuf, File> = HashMap::new();
     for (i, m) in maps.iter().enumerate() {
-        let mut source = File::open(&m.path).map_err(|e| e.to_string())?;
+        let source = match open_sources.entry(m.path.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(File::open(&m.path).map_err(|err| err.to_string())?)
+            }
+        };
         source
             .seek(SeekFrom::Start(m.file_offset))
             .map_err(|e| e.to_string())?;
@@ -169,6 +176,8 @@ pub fn pack(primary: &Path, out: &Path) -> Result<serde_json::Value> {
             metadata[i * 80 + j * 8..i * 80 + j * 8 + 8].copy_from_slice(&w.to_le_bytes())
         }
     }
+    drop(open_sources);
+    let mut dest = dest.into_inner().map_err(|e| e.to_string())?;
     dest.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut header = b"HMDATA01".to_vec();
     let uuid = &c.files[0].uuid;

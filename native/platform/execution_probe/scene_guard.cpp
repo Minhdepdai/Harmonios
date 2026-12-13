@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "scene.h"
+#include "ca_layer_renderer.h"
 
 namespace hm::probe {
 
@@ -7,6 +8,28 @@ extern "C" uint64_t hm_scene_probe_from_guest()
 {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
     GuestX18Guard x18Guard;
+    if (simMetalRegisterPending) {
+        simMetalRegisterPending = false;
+        const uint64_t savedResumePc = sceneResumePc;
+        auto *previousProbe = activeProbe;
+        const bool previousInspecting = inspectingUiSnapshot;
+        sigjmp_buf mtlJump;
+        if (sigsetjmp(mtlJump, 1) == 0) {
+            activeProbe = &mtlJump;
+            inspectingUiSnapshot = true;
+            const bool ok = hm_ca_renderer_register_default_metal_device();
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d",
+                static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0);
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                "Shared Vulkan MTLDevice registration faulted for pid=%{public}llu",
+                static_cast<unsigned long long>(CurrentSession().logicalPid));
+        }
+        activeProbe = previousProbe;
+        inspectingUiSnapshot = previousInspecting;
+        return savedResumePc;
+    }
     if (earlyHooksPending) {
         earlyHooksPending = false;
         const uint64_t savedResumePc = sceneResumePc;

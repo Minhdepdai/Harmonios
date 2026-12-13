@@ -663,14 +663,87 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             // long-press history menu).
             auto &session = CurrentSession();
             const uint64_t stubOff = state.pc - gBase;
+            auto isSubCache33 = [gBase](uint64_t addr) -> bool {
+                return addr >= gBase + 0x148000000ULL && addr < gBase + 0x14801c000ULL;
+            };
             uint64_t sel = 0;
+            uint64_t msgSend = session.cachedObjcMsgSend.load(std::memory_order_acquire);
+            if (isSubCache33(msgSend)) msgSend = 0;
+            if (!msgSend) {
+                // `/usr/lib/objc/libobjcMsgSend.dylib` at cache+0x8000800 is an executable
+                // copy of `_objc_msgSend` in LOAD 1 (`0x400000..0x8130000`). Verify its
+                // ARM64e `cmp x0, #0` (0xf100001f) prologue before caching.
+                uint32_t probeInsn = 0;
+                const uint64_t execMsgSend = gBase + 0x8000800ULL;
+                if (hm_guest_copy_in(activeGuest, execMsgSend, reinterpret_cast<uint8_t *>(&probeInsn), 4) == 0 &&
+                        probeInsn == 0xf100001fU) {
+                    msgSend = execMsgSend;
+                    session.cachedObjcMsgSend.store(msgSend, std::memory_order_release);
+                }
+            }
+            if (stubOff == 0x148000800ULL && msgSend) {
+                // Direct branch to subCache33's non-executable copy of `_objc_msgSend`
+                // (`x1` already holds the selector).
+                state.pc = msgSend;
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             switch (stubOff) {
                 case 0x148007780ULL: sel = session.cachedSelValueWithBytesObjCType.load(std::memory_order_acquire); break;
                 case 0x148004e20ULL: sel = session.cachedSelObjCType.load(std::memory_order_acquire); break;
                 case 0x148007770ULL: sel = session.cachedSelGetValueSize.load(std::memory_order_acquire); break;
                 default: break;
             }
-            const uint64_t msgSend = session.cachedObjcMsgSend.load(std::memory_order_acquire);
+            // Generic decoder for non-executable subCache33 `objc_msgSend$` stubs:
+            //   adrp x1, page; add/ldr x1, x1, #off; (b _objc_msgSend | adrp x16 + ldr/add x16 + br x16)
+            uint32_t stubInsns[4] {};
+            if ((!sel || !msgSend) &&
+                    hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(stubInsns), sizeof(stubInsns)) == 0) {
+                auto decodeAdrp = [](uint64_t pc, uint32_t insn) -> uint64_t {
+                    int64_t imm = (static_cast<int64_t>((insn >> 5) & 0x7ffffU) << 2) |
+                                  static_cast<int64_t>((insn >> 29) & 0x3U);
+                    if (imm & (1LL << 20)) imm |= ~((1LL << 21) - 1);
+                    return (pc & ~0xfffULL) + static_cast<uint64_t>(imm << 12);
+                };
+                const uint32_t i0 = stubInsns[0], i1 = stubInsns[1], i2 = stubInsns[2], i3 = stubInsns[3];
+                if (!sel && (i0 & 0x9f00001fU) == 0x90000001U) {
+                    const uint64_t selPage = decodeAdrp(state.pc, i0);
+                    if ((i1 & 0xffc003ffU) == 0x91000021U) {
+                        // ADD X1, X1, #imm12 (direct C-string SEL in dyld_shared_cache)
+                        sel = selPage + static_cast<uint64_t>((i1 >> 10) & 0xfffU);
+                    } else if ((i1 & 0xffc003ffU) == 0xf9400021U) {
+                        // LDR X1, [X1, #imm12*8] (indirect __objc_selrefs load)
+                        const uint64_t selAddr = selPage + (static_cast<uint64_t>((i1 >> 10) & 0xfffU) << 3);
+                        uint64_t loadedSel = 0;
+                        if (hm_guest_copy_in(activeGuest, selAddr, reinterpret_cast<uint8_t *>(&loadedSel), 8) == 0) {
+                            sel = loadedSel;
+                        }
+                    }
+                }
+                if (!msgSend) {
+                    uint64_t candidate = 0;
+                    if ((i2 & 0xfc000000U) == 0x14000000U) {
+                        int64_t imm26 = static_cast<int64_t>(i2 & 0x03ffffffU);
+                        if (imm26 & (1LL << 25)) imm26 |= ~((1LL << 26) - 1);
+                        candidate = (state.pc + 8) + static_cast<uint64_t>(imm26 << 2);
+                    } else if ((i2 & 0x9f00001fU) == 0x90000010U) {
+                        const uint64_t base16 = decodeAdrp(state.pc + 8, i2);
+                        if ((i3 & 0xffc003ffU) == 0xf9400210U) {
+                            const uint64_t ptrAddr = base16 + (static_cast<uint64_t>((i3 >> 10) & 0xfffU) << 3);
+                            uint64_t loadedFn = 0;
+                            if (hm_guest_copy_in(activeGuest, ptrAddr, reinterpret_cast<uint8_t *>(&loadedFn), 8) == 0) {
+                                candidate = hm_pac_strip_instruction(loadedFn);
+                            }
+                        } else if ((i3 & 0xffc003ffU) == 0x91000210U) {
+                            candidate = base16 + static_cast<uint64_t>((i3 >> 10) & 0xfffU);
+                        }
+                    }
+                    if (candidate && !isSubCache33(candidate)) {
+                        msgSend = candidate;
+                        session.cachedObjcMsgSend.store(msgSend, std::memory_order_release);
+                    }
+                }
+            }
             if (sel && msgSend) {
                 state.regs[1] = sel;
                 state.pc = msgSend;
@@ -678,9 +751,10 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 return;
             }
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "Unmapped subCache33 objc_msgSend$ stub offset=0x%{public}llx lrOffset=0x%{public}llx sel=0x%{public}llx msgSend=0x%{public}llx",
+                "Unmapped subCache33 objc_msgSend$ stub offset=0x%{public}llx lrOffset=0x%{public}llx sel=0x%{public}llx msgSend=0x%{public}llx insns=0x%{public}08x/0x%{public}08x/0x%{public}08x/0x%{public}08x",
                 (unsigned long long)stubOff, (unsigned long long)(state.regs[30] - gBase),
-                (unsigned long long)sel, (unsigned long long)msgSend);
+                (unsigned long long)sel, (unsigned long long)msgSend,
+                stubInsns[0], stubInsns[1], stubInsns[2], stubInsns[3]);
         }
         if (gBase && state.pc == gBase + 0x5b4584ULL && state.regs[1] == 0) {
             // libxpc reply handler block called with NULL reply context (x1 == NULL).

@@ -227,9 +227,63 @@ pub fn resolve_aea_symmetric_key(
     hpke_p256_sha256_aes256gcm_open(&pem, &enc_bytes, &wrapped_bytes)
 }
 
-/// Decrypt an Apple Encrypted Archive (`.dmg.aea`) into `out_path` using pure Rust.
-pub fn decrypt_aea_file<F>(
-    aea_path: &Path,
+/// Bounded zero-copy slice view over an open `File`, used to decrypt `.dmg.aea`
+/// directly out of a stored ZIP entry inside `.ipsw` without first copying 4-6 GB
+/// of `.dmg.aea` to flash.
+pub(crate) struct SubFile {
+    file: File,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl SubFile {
+    pub(crate) fn new(mut file: File, start: u64, len: u64) -> Result<Self, String> {
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("Failed to seek SubFile start @{start}: {e}"))?;
+        Ok(Self {
+            file,
+            start,
+            len,
+            pos: 0,
+        })
+    }
+}
+
+impl Read for SubFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let max_read = ((self.len - self.pos) as usize).min(buf.len());
+        let n = self.file.read(&mut buf[..max_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for SubFile {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let next: i64 = match style {
+            SeekFrom::Start(off) => off as i64,
+            SeekFrom::End(delta) => (self.len as i64).saturating_add(delta),
+            SeekFrom::Current(delta) => (self.pos as i64).saturating_add(delta),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "SubFile negative seek",
+            ));
+        }
+        self.pos = next as u64;
+        let abs = self.start.saturating_add(self.pos);
+        self.file.seek(SeekFrom::Start(abs))?;
+        Ok(self.pos)
+    }
+}
+
+fn decrypt_aea_reader<R: Read + Seek + Unpin, F>(
+    mut stream: R,
     out_path: &Path,
     cache_dir: &Path,
     mut on_progress: F,
@@ -237,12 +291,11 @@ pub fn decrypt_aea_file<F>(
 where
     F: FnMut(u64, u64),
 {
-    let mut file = File::open(aea_path).map_err(|e| format!("Failed to open AEA file: {e}"))?;
-    let auth_data = parse_aea_auth_data(&mut file)?;
+    let auth_data = parse_aea_auth_data(&mut stream)?;
     let sym_key = resolve_aea_symmetric_key(&auth_data, cache_dir)?;
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    stream.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
 
-    let mut reader = AeaReader::new(&sym_key, file)
+    let mut reader = AeaReader::new(&sym_key, stream)
         .map_err(|e| format!("Failed to initialize AEA reader: {e}"))?;
     let total_bytes = reader
         .get_decompressed_length()
@@ -256,25 +309,56 @@ where
     }
     let tmp_path = out_path.with_extension("dmg.partial");
     let out_file = File::create(&tmp_path).map_err(|e| format!("Failed to create decrypted DMG: {e}"))?;
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+
+    // Overlap flash disk writes with parallel AES-GCM + LZFSE decompression.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let writer_handle = std::thread::spawn(move || -> std::io::Result<()> {
+        let mut writer = BufWriter::with_capacity(8 * 1024 * 1024, out_file);
+        for chunk in rx {
+            writer.write_all(&chunk)?;
+        }
+        writer.flush()?;
+        Ok(())
+    });
 
     let mut written: u64 = 0;
     let mut last_reported: u64 = 0;
-    for cluster_idx in 0..cluster_count {
-        reader
-            .decrypt_cluster_parallel(cluster_idx, 16, |_seg_idx, seg| {
-                writer.write_all(seg)?;
-                written += seg.len() as u64;
-                if written.saturating_sub(last_reported) >= 32 * 1024 * 1024 || written >= total_bytes {
-                    on_progress(written, total_bytes);
-                    last_reported = written;
-                }
-                Ok(())
-            })
-            .map_err(|e| format!("Failed to decrypt AEA cluster #{cluster_idx}: {e}"))?;
+    let decrypt_res: Result<(), String> = (|| {
+        for cluster_idx in 0..cluster_count {
+            reader
+                .decrypt_cluster_parallel(cluster_idx, 32, |_seg_idx, seg| {
+                    if tx.send(seg.to_vec()).is_err() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "AEA writer thread exited unexpectedly",
+                        )
+                        .into());
+                    }
+                    written += seg.len() as u64;
+                    if written.saturating_sub(last_reported) >= 32 * 1024 * 1024 || written >= total_bytes {
+                        on_progress(written, total_bytes);
+                        last_reported = written;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| format!("Failed to decrypt AEA cluster #{cluster_idx}: {e}"))?;
+        }
+        Ok(())
+    })();
+
+    drop(tx);
+    let write_res = writer_handle
+        .join()
+        .map_err(|_| "AEA writer thread panicked".to_string())?;
+
+    if let Err(e) = decrypt_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    writer.flush().map_err(|e| e.to_string())?;
-    drop(writer);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write decrypted DMG: {e}"));
+    }
     if written != total_bytes {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
@@ -283,4 +367,97 @@ where
     }
     fs::rename(&tmp_path, out_path).map_err(|e| format!("Failed to finalize decrypted DMG: {e}"))?;
     Ok(written)
+}
+
+/// Decrypt an Apple Encrypted Archive (`.dmg.aea`) into `out_path` using pure Rust.
+pub fn decrypt_aea_file<F>(
+    aea_path: &Path,
+    out_path: &Path,
+    cache_dir: &Path,
+    on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64),
+{
+    let file = File::open(aea_path).map_err(|e| format!("Failed to open AEA file: {e}"))?;
+    decrypt_aea_reader(file, out_path, cache_dir, on_progress)
+}
+
+/// Directly stream & decrypt a `.dmg.aea` (or copy Stored/deflated `.dmg`) member
+/// out of a local `.ipsw` ZIP file into `out_path`, eliminating any intermediate
+/// 4–6 GB `.dmg.aea` temporary copy on flash when Stored.
+pub fn decrypt_aea_from_ipsw_member<F>(
+    ipsw_path: &Path,
+    member: &str,
+    out_path: &Path,
+    cache_dir: &Path,
+    on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64),
+{
+    let is_aea = member.ends_with(".aea");
+    let stored_span = {
+        let file = File::open(ipsw_path)
+            .map_err(|e| format!("open IPSW {}: {e}", ipsw_path.display()))?;
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("invalid IPSW zip: {e}"))?;
+        let entry = zip
+            .by_name(member)
+            .map_err(|e| format!("member '{member}' missing in IPSW: {e}"))?;
+        if entry.compression() == zip::CompressionMethod::Stored {
+            Some((entry.data_start(), entry.size()))
+        } else {
+            None
+        }
+    };
+
+    if is_aea {
+        if let Some((data_start, total_size)) = stored_span {
+            let raw = File::open(ipsw_path)
+                .map_err(|e| format!("reopen IPSW {}: {e}", ipsw_path.display()))?;
+            let sub = SubFile::new(raw, data_start, total_size)?;
+            return decrypt_aea_reader(sub, out_path, cache_dir, on_progress);
+        }
+        let leaf = Path::new(member)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("payload.dmg.aea");
+        let tmp_raw = out_path.with_file_name(format!(".tmp.{leaf}"));
+        super::ipsw_fs::extract_ipsw_member(ipsw_path, member, &tmp_raw)?;
+        let res = decrypt_aea_file(&tmp_raw, out_path, cache_dir, on_progress);
+        let _ = fs::remove_file(&tmp_raw);
+        return res;
+    }
+
+    super::ipsw_fs::extract_ipsw_member(ipsw_path, member, out_path)?;
+    fs::metadata(out_path)
+        .map(|m| m.len())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subfile_read_and_seek_respects_window() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("harmonios_subfile_{}.bin", std::process::id()));
+        fs::write(&path, b"0123456789ABCDEF").unwrap();
+        let file = File::open(&path).unwrap();
+        let mut sub = SubFile::new(file, 4, 8).unwrap();
+
+        let mut buf = [0u8; 4];
+        assert_eq!(sub.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"4567");
+        assert_eq!(sub.seek(SeekFrom::End(-3)).unwrap(), 5);
+        let mut tail = [0u8; 8];
+        assert_eq!(sub.read(&mut tail).unwrap(), 3);
+        assert_eq!(&tail[..3], b"9AB");
+        assert_eq!(sub.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(sub.seek(SeekFrom::Current(2)).unwrap(), 2);
+        assert_eq!(sub.read(&mut buf[..2]).unwrap(), 2);
+        assert_eq!(&buf[..2], b"67");
+        let _ = fs::remove_file(&path);
+    }
 }

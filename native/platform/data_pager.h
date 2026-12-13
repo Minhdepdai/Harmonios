@@ -17,6 +17,9 @@ struct HmDataIndex {
     std::vector<HmDataMapping> mappings;
     uint64_t device = 0, inode = 0, fileBytes = 0, modifiedNs = 0;
     uint64_t preferred = 0;
+    const uint8_t *mapped = nullptr;
+    size_t mappedSize = 0;
+    ~HmDataIndex();
 };
 
 // Only non-executable pages inside the signed ELF's cache reservation are
@@ -37,7 +40,7 @@ public:
         uint64_t expectedPreferred = 0);
     void Reset();
     void MarkLoaded(uint64_t offset, uint64_t size, uint8_t protection);
-    bool ReserveUnloaded();
+    bool ReserveUnloaded(bool legacy = true);
     bool Contains(uint64_t address, uint64_t size) const;
     bool Fault(uint64_t address);
     bool Access(uint64_t address, uint64_t size, uint8_t protection);

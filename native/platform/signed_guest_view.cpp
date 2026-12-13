@@ -85,7 +85,7 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     bool complete=false;
     struct Rollback { HmSignedGuestView &view;bool &complete;~Rollback(){if(!complete)view.Clear();} } rollback{alias,complete};
     alias.size = span;
-    void *reservation=mmap(nullptr,span+alignment,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    void *reservation=mmap(nullptr,span+alignment,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
     if (reservation==MAP_FAILED) { alias.base=MAP_FAILED;return error("reserve-alias"); }
     const auto raw=reinterpret_cast<uintptr_t>(reservation);
     const auto aligned=(raw+alignment-1)&~(alignment-1);

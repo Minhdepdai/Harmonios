@@ -1,7 +1,10 @@
 #include "data_pager.h"
+#include "hm_log.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -12,6 +15,73 @@
 
 namespace {
 constexpr uint64_t PAGE = 0x4000;
+constexpr uint64_t kDataPagerClusterPages = 16;
+
+bool VerifyDataPageCrcEnabled() {
+    static const bool enabled = []() {
+        const char *v = std::getenv("HM_VERIFY_DATA_CRC");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+size_t CountSelfVmas() {
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t lines = 0;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == '\n') ++lines;
+        }
+    }
+    close(fd);
+    return lines;
+}
+void LogSelfVmaBreakdown(const char *tag) {
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t total = 0, anonNone = 0, anonRo = 0, anonRw = 0, ioscache = 0, overlay = 0, otherFile = 0;
+    char buf[4096];
+    char line[512];
+    size_t lineLen = 0;
+    auto finishLine = [&]() {
+        if (!lineLen) return;
+        line[lineLen] = '\0';
+        ++total;
+        const bool hasPath = std::strchr(line, '/') != nullptr || std::strchr(line, '[') != nullptr;
+        if (std::strstr(line, "libhm_ioscache")) {
+            ++ioscache;
+        } else if (std::strstr(line, "libhm_sys_")) {
+            ++overlay;
+        } else if (hasPath) {
+            ++otherFile;
+        } else {
+            const char *sp = std::strchr(line, ' ');
+            if (sp && sp[1] == '-' && sp[2] == '-') ++anonNone;
+            else if (sp && sp[1] == 'r' && sp[2] == 'w') ++anonRw;
+            else ++anonRo;
+        }
+        lineLen = 0;
+    };
+    for (;;) {
+        const ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                finishLine();
+            } else if (lineLen + 1 < sizeof(line)) {
+                line[lineLen++] = buf[i];
+            }
+        }
+    }
+    finishLine();
+    close(fd);
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
+        "VmaBreakdown(%{public}s): total=%{public}zu anonNone=%{public}zu anonRo=%{public}zu anonRw=%{public}zu ioscache=%{public}zu sysSo=%{public}zu otherFile=%{public}zu",
+        tag, total, anonNone, anonRo, anonRw, ioscache, overlay, otherFile);
+}
 uint64_t Q(const uint8_t *p) { uint64_t value; std::memcpy(&value, p, 8); return value; }
 uint32_t W(const uint8_t *p) { uint32_t value; std::memcpy(&value, p, 4); return value; }
 bool Read(int fd, uint64_t offset, void *out, size_t size) {
@@ -55,6 +125,14 @@ struct CachedIndex {
     std::shared_ptr<const HmDataIndex> index;
 };
 std::vector<CachedIndex> indexCache;
+}
+
+HmDataIndex::~HmDataIndex() {
+    if (mapped && mappedSize) {
+        munmap(const_cast<uint8_t *>(mapped), mappedSize);
+        mapped = nullptr;
+        mappedSize = 0;
+    }
 }
 
 HmDataPager::~HmDataPager() { if (fd_ >= 0) close(fd_); }
@@ -149,6 +227,16 @@ std::shared_ptr<const HmDataIndex> HmDataPager::OpenIndex(const char *path, uint
         }
         index->mappings.push_back(mapping);
     }
+    if (info.st_size > 0) {
+        void *mapped = mmap(nullptr, static_cast<size_t>(info.st_size), PROT_READ, MAP_SHARED, fd, 0);
+        if (mapped != MAP_FAILED) {
+            index->mapped = static_cast<const uint8_t *>(mapped);
+            index->mappedSize = static_cast<size_t>(info.st_size);
+            // Keep metadata (`starts[]` and `crc[]`) hot in RAM so page faults
+            // never incur secondary major faults or `pread` syscalls.
+            (void)madvise(mapped, static_cast<size_t>(metadataSize), MADV_WILLNEED);
+        }
+    }
     close(fd);
     std::lock_guard<std::mutex> lock(indexMutex);
     for (auto &entry : indexCache) {
@@ -167,17 +255,19 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
     uint64_t span, Signer signer) {
     Reset();
     if (!index || index->mappings.empty() || !base) return false;
-    fd_ = OpenFile(index->path.c_str());
-    if (fd_ < 0) {
-        error_ = errno == ENOENT ? "cache-data-not-staged" : "cache-data-open-failed";
-        return false;
-    }
-    struct stat info {};
-    if (fstat(fd_, &info) || !S_ISREG(info.st_mode) ||
-            uint64_t(info.st_dev) != index->device || info.st_ino != index->inode ||
-            uint64_t(info.st_size) != index->fileBytes || ModifiedNs(info) != index->modifiedNs) {
-        error_ = "cache-data-file-changed";
-        return false;
+    if (!index->mapped) {
+        fd_ = OpenFile(index->path.c_str());
+        if (fd_ < 0) {
+            error_ = errno == ENOENT ? "cache-data-not-staged" : "cache-data-open-failed";
+            return false;
+        }
+        struct stat info {};
+        if (fstat(fd_, &info) || !S_ISREG(info.st_mode) ||
+                uint64_t(info.st_dev) != index->device || info.st_ino != index->inode ||
+                uint64_t(info.st_size) != index->fileBytes || ModifiedNs(info) != index->modifiedNs) {
+            error_ = "cache-data-file-changed";
+            return false;
+        }
     }
     std::vector<Mapping> mappings;
     for (const auto &source : index->mappings) {
@@ -194,9 +284,9 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
     base_ = base; span_ = span; preferred_ = index->preferred; signer_ = signer;
     index_ = std::move(index);
     mappings_ = std::move(mappings);
-    // Pre-allocate a 64 KiB (4-page) staging buffer outside signal context so
+    // Pre-allocate a 256 KiB (16-page) staging buffer outside signal context so
     // `Fault()` never touches the host heap or overflows `sigaltstack`.
-    stagingBuf_ = std::make_unique<uint8_t[]>(4 * PAGE);
+    stagingBuf_ = std::make_unique<uint8_t[]>(kDataPagerClusterPages * PAGE);
     return true;
 }
 
@@ -251,39 +341,62 @@ void HmDataPager::MarkLoaded(uint64_t offset, uint64_t size, uint8_t protection)
     }
 }
 
-bool HmDataPager::ReserveUnloaded() {
+bool HmDataPager::ReserveUnloaded(bool legacy) {
     if (!base_) return false;
-    for (const auto &m : mappings_) {
-        const size_t totalPages = m.loaded.size();
-        size_t i = 0;
-        while (i < totalPages) {
-            while (i < totalPages && m.loaded[i] != 0) ++i;
-            if (i >= totalPages) break;
-            const size_t runStart = i;
-            while (i < totalPages && m.loaded[i] == 0) ++i;
-            const size_t runBytes = (i - runStart) * PAGE;
-            auto *runAddr = base_ + m.start + runStart * PAGE;
-            // Establish one contiguous anonymous PROT_NONE VMA per unloaded run so
-            // subsequent `mprotect()` page-cluster loads merge back together in the
-            // kernel VMA tree instead of exhausting `vm.max_map_count` across 30+ VPMs.
-            if (mmap(runAddr, runBytes, PROT_NONE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-                error_ = "cache-data-reserve-failed";
-                return false;
+    size_t runs = 0;
+    // Private guest views (`!legacy`) already start from a single contiguous
+    // `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE` reservation in
+    // `hm_map_signed_guest_view` with only executable PT_LOADs overlaid. Calling
+    // `mmap(MAP_FIXED, PROT_NONE)` per unloaded run would shatter ~260 gaps into
+    // 1,200+ fragmented VMAs per VPM process and exhaust `vm.max_map_count`.
+    if (legacy) {
+        for (const auto &m : mappings_) {
+            const size_t totalPages = m.loaded.size();
+            size_t i = 0;
+            while (i < totalPages) {
+                while (i < totalPages && m.loaded[i] != 0) ++i;
+                if (i >= totalPages) break;
+                const size_t runStart = i;
+                while (i < totalPages && m.loaded[i] == 0) ++i;
+                const size_t runBytes = (i - runStart) * PAGE;
+                auto *runAddr = base_ + m.start + runStart * PAGE;
+                ++runs;
+                if (mmap(runAddr, runBytes, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+                    const int err = errno;
+                    static std::atomic<uint32_t> sReserveErrLogs {0};
+                    if (sReserveErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        const size_t vmas = CountSelfVmas();
+                        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
+                            "ReserveUnloaded failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}zu runs=%{public}zu mappings=%{public}zu",
+                            err, vmas, static_cast<void *>(runAddr), runBytes, runs, mappings_.size());
+                        LogSelfVmaBreakdown("reserve-fail");
+                    }
+                    error_ = "cache-data-reserve-failed";
+                    return false;
+                }
             }
         }
+    }
+    static std::atomic<uint32_t> sReserveOkLogs {0};
+    const uint32_t okIdx = sReserveOkLogs.fetch_add(1, std::memory_order_relaxed);
+    if (okIdx == 0 || okIdx == 15) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+            "ReserveUnloaded ok #%{public}u legacy=%{public}d mappings=%{public}zu runs=%{public}zu",
+            okIdx, int(legacy), mappings_.size(), runs);
+        LogSelfVmaBreakdown(okIdx == 0 ? "reserve-first" : "reserve-16th");
     }
     return true;
 }
 
 bool HmDataPager::Load(Mapping &m, uint64_t index) {
     if (m.loaded[index]) return true;
-    constexpr uint64_t kClusterPages = 4;
+    constexpr uint64_t kClusterPages = kDataPagerClusterPages;
     const uint64_t totalPages = m.loaded.size();
     const uint8_t targetPerm = m.permissions[index];
 
-    // Group into an aligned 64 KiB (4-page) cluster of contiguous unloaded pages
-    // sharing `targetPerm` to cut both VMA splits and SIGSEGV fault roundtrips ~4x.
+    // Group into an aligned 256 KiB (16-page) cluster of contiguous unloaded pages
+    // sharing `targetPerm` to balance low VMA count with minimal over-faulting.
     const uint64_t alignedStart = index & ~(kClusterPages - 1);
     const uint64_t alignedEnd = std::min<uint64_t>(alignedStart + kClusterPages, totalPages);
     uint64_t clusterStart = index;
@@ -307,12 +420,20 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         return false;
     }
 
+    const uint8_t *mapped = index_ ? index_->mapped : nullptr;
+    const bool verifyCrc = VerifyDataPageCrcEnabled();
     uint8_t crcBuf[4 * kClusterPages];
-    if (!Read(fd_, m.crcOffset + clusterStart * 4, crcBuf, clusterCount * 4)) {
-        error_ = "cache-data-crc-read-failed";
-        return false;
+    if (verifyCrc) {
+        if (mapped) {
+            std::memcpy(crcBuf, mapped + m.crcOffset + clusterStart * 4, clusterCount * 4);
+        } else if (!Read(fd_, m.crcOffset + clusterStart * 4, crcBuf, clusterCount * 4)) {
+            error_ = "cache-data-crc-read-failed";
+            return false;
+        }
     }
-    if (!Read(fd_, m.dataOffset + clusterStart * PAGE, stagingBase, clusterBytes)) {
+    if (mapped) {
+        std::memcpy(stagingBase, mapped + m.dataOffset + clusterStart * PAGE, clusterBytes);
+    } else if (!Read(fd_, m.dataOffset + clusterStart * PAGE, stagingBase, clusterBytes)) {
         error_ = "cache-data-page-read-failed";
         return false;
     }
@@ -321,7 +442,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         const uint64_t pIdx = clusterStart + k;
         auto *staging = stagingBase + k * PAGE;
         auto *page = base_ + m.start + pIdx * PAGE;
-        if (Crc(staging, PAGE) != W(crcBuf + k * 4)) {
+        if (verifyCrc && Crc(staging, PAGE) != W(crcBuf + k * 4)) {
             error_ = "cache-data-page-crc-mismatch";
             return false;
         }
@@ -329,8 +450,10 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             for (uint64_t sub = 0; sub < PAGE; sub += m.slidePage) {
                 const auto slideIndex = (pIdx * PAGE + sub) / m.slidePage;
                 if (slideIndex >= m.startsCount) continue;
-                uint16_t start;
-                if (!Read(fd_, m.startsOffset + slideIndex * 2, &start, 2)) {
+                uint16_t start = 0xffff;
+                if (mapped) {
+                    std::memcpy(&start, mapped + m.startsOffset + slideIndex * 2, 2);
+                } else if (!Read(fd_, m.startsOffset + slideIndex * 2, &start, 2)) {
                     error_ = "cache-data-chain-read-failed";
                     return false;
                 }
@@ -376,6 +499,14 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     // Publish all fully-rebased pages in-place using `mprotect` on the existing
     // anonymous VMA so adjacent clusters merge automatically in the kernel VMA tree.
     if (mprotect(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE)) {
+        const int err = errno;
+        static std::atomic<uint32_t> sMapErrLogs {0};
+        if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            const size_t vmas = CountSelfVmas();
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
+                "Load mprotect(RW) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu",
+                err, vmas, static_cast<void *>(clusterAddr), static_cast<unsigned long long>(clusterBytes));
+        }
         error_ = "cache-data-page-map-failed";
         return false;
     }
@@ -458,11 +589,40 @@ uint32_t HmDataPager::Protect(uint64_t address, uint64_t size, uint32_t protecti
     } unlock {lock_};
     if (!Contains(address, size) || address % PAGE || size % PAGE) return 1;
     for (auto at = address; at < address + size; at += PAGE) if (protection & ~Find(at, 1)->maximum) return 2;
-    for (auto at = address; at < address + size; at += PAGE) {
+    for (auto at = address; at < address + size; ) {
         auto *m = Find(at, 1);
         const auto index = (at - reinterpret_cast<uintptr_t>(base_) - m->start) / PAGE;
-        if (m->loaded[index] && mprotect(reinterpret_cast<void *>(at), PAGE, protection)) return 2;
-        m->permissions[index] = protection;
+        if (!m->loaded[index]) {
+            m->permissions[index] = protection;
+            at += PAGE;
+            continue;
+        }
+        // Batch contiguous loaded pages into one `mprotect()` call to avoid VMA splitting.
+        uint64_t runEnd = at + PAGE;
+        while (runEnd < address + size) {
+            auto *nm = Find(runEnd, 1);
+            const auto nidx = (runEnd - reinterpret_cast<uintptr_t>(base_) - nm->start) / PAGE;
+            if (!nm->loaded[nidx]) break;
+            runEnd += PAGE;
+        }
+        if (mprotect(reinterpret_cast<void *>(at), static_cast<size_t>(runEnd - at), protection)) {
+            const int err = errno;
+            static std::atomic<uint32_t> sProtErrLogs {0};
+            if (sProtErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                const size_t vmas = CountSelfVmas();
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
+                    "Protect mprotect failed errno=%{public}d vmas=%{public}zu addr=0x%{public}llx len=0x%{public}llx prot=%{public}u",
+                    err, vmas, static_cast<unsigned long long>(at),
+                    static_cast<unsigned long long>(runEnd - at), protection);
+            }
+            return 2;
+        }
+        for (auto p = at; p < runEnd; p += PAGE) {
+            auto *pm = Find(p, 1);
+            const auto pidx = (p - reinterpret_cast<uintptr_t>(base_) - pm->start) / PAGE;
+            pm->permissions[pidx] = protection;
+        }
+        at = runEnd;
     }
     return 0;
 }

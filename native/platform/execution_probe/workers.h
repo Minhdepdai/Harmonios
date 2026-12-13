@@ -15,11 +15,11 @@ struct GuestWorkers {
         bool retired = false;
         std::string diagnostics;
         std::thread host;
-    } workers[8];
+    } workers[16];
     static constexpr uint32_t DynamicSlots = 96;
     static constexpr size_t DynamicHostCount = 96;
     std::thread dynamicHosts[DynamicHostCount];
-    size_t activeWorkerCount = 8;
+    size_t activeWorkerCount = 16;
     size_t dynamicHostsLaunched = 0;
     size_t dynamicHostsBusy = 0;
     std::mutex dynamicMutex;

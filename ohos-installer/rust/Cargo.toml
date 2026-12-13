@@ -27,8 +27,38 @@ panic = "abort"
 [profile.release.package.aea-tools]
 opt-level = 3
 
+[profile.release.package.lzfse_rust]
+opt-level = 3
+
 [profile.release.package.aes]
 opt-level = 3
 
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.ctr]
+opt-level = 3
+
 [profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.apfs]
+opt-level = 3
+
+[profile.release.package.harmonios-converter]
 opt-level = 3

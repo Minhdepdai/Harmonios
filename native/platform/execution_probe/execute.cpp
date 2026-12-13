@@ -141,6 +141,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     sceneRetryAfterNs = 0;
     sceneResumePc = 0;
     earlyHooksPending = false;
+    simMetalRegisterPending = false;
     idleMachReceiveCount = 0;
     lastIdleMachReceivePort = 0;
     lastIdleTrapCount = 0;

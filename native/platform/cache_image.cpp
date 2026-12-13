@@ -1,6 +1,7 @@
 #include "cache_image.h"
 #include "guest_files.h"
 #include "harmonios.h"
+#include "hm_log.h"
 #include "data_pager.h"
 #include "objc_aot.h"
 #ifdef HM_HAS_BOOT_DYLD
@@ -17,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
 #include <sys/stat.h>
 #if defined(__ANDROID__)
 #include "android_wx_loader.h"
@@ -203,6 +205,7 @@ void hm_set_shared_cache_overlay_library(const char *path)
 }
 
 struct HmCacheMemory {
+    bool legacy = false;
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
     HmDataPager dataPager;
     // Compact hot metadata (24 B * 2048 = 48 KiB) + on-demand page permission
@@ -345,6 +348,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     if (target && !hm_target_descriptor_valid(target)) { image.error = "invalid-target-descriptor"; return image; }
     if (!base) { image.error = "cache-base-missing"; return image; }
     image.memory = std::make_shared<HmCacheMemory>();
+    image.memory->legacy = legacy;
     auto &ranges = image.memory->ranges;
     auto &targetRanges = image.memory->targetRanges;
     if (target) {
@@ -380,17 +384,20 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         range.pageProtection.assign((range.size + 0x3fff) / 0x4000, range.protection);
     // OHOS musl initially maps an ELF's whole load span as a readable file
     // view. It overlays PT_LOADs but leaves their gaps readable. Revoke those
-    // aliases before any guest access so deferred data really faults into its
-    // original source page, rather than reading unrelated packed code bytes.
-    uint64_t gap = 0;
-    for (const auto &r : ranges) {
-        if (r.start > gap && mprotect(base + gap, r.start - gap, PROT_NONE)) {
+    // aliases in legacy (musl-loaded) mode. Private views (`!legacy`) already
+    // start from a clean `PROT_NONE | MAP_NORESERVE` reservation in
+    // `hm_map_signed_guest_view`, so gaps between PT_LOADs are already PROT_NONE.
+    if (legacy) {
+        uint64_t gap = 0;
+        for (const auto &r : ranges) {
+            if (r.start > gap && mprotect(base + gap, r.start - gap, PROT_NONE)) {
+                image.error = "cache-gap-protection-failed"; return image;
+            }
+            gap = r.start + r.size;
+        }
+        if (gap < span && mprotect(base + gap, span - gap, PROT_NONE)) {
             image.error = "cache-gap-protection-failed"; return image;
         }
-        gap = r.start + r.size;
-    }
-    if (gap < span && mprotect(base + gap, span - gap, PROT_NONE)) {
-        image.error = "cache-gap-protection-failed"; return image;
     }
 #if defined(__ANDROID__)
     hm_android_fault_wx_cache(reinterpret_cast<uint64_t>(base + header));
@@ -398,10 +405,20 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     if (!Contains(ranges, header, 32, 1) || !Contains(ranges, entry, 4, 4) || Quad(base + header) != 0x0100000cfeedfacfULL) {
         image.error = "invalid-cache-dyld-header"; return image;
     }
+    static std::atomic<bool> sLoggedTemplate {false};
+    if (!sLoggedTemplate.exchange(true, std::memory_order_relaxed)) {
+        size_t dataRanges = 0;
+        for (const auto &r : ranges) {
+            if (r.original) ++dataRanges;
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+            "CacheTemplate ranges=%{public}zu dataRanges=%{public}zu legacy=%{public}d span=0x%{public}llx",
+            ranges.size(), dataRanges, int(legacy), static_cast<unsigned long long>(span));
+    }
     for (auto &r : ranges) {
         if (r.original) {
             if (mmap(base + r.start, r.size, PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
                 image.error = "cache-data-reset-protection-failed"; return image;
             }
             std::memcpy(base + r.start, r.original, r.size);
@@ -470,94 +487,122 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         }
     }
 #endif
+    struct OverlayEntry {
+        uint64_t cacheOffset;
+        uint64_t fileOffset;
+        uint64_t size;
+    };
+    struct OverlayHeader {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t count;
+        OverlayEntry entries[1];
+    };
+    struct CachedOverlayTable {
+        std::string filePath;
+        std::vector<OverlayEntry> entries;
+    };
+    static std::mutex sOverlayCacheMutex;
+    static std::unordered_map<std::string, std::shared_ptr<const CachedOverlayTable>> sOverlayCache;
+
     auto applyOverlayLibrary = [&](const char *libPath, bool allowOverwriteExec) {
         if (!libPath || !libPath[0]) return;
-        void *handle = dlopen(libPath, RTLD_LAZY | RTLD_LOCAL);
-        struct OverlayEntry {
-            uint64_t cacheOffset;
-            uint64_t fileOffset;
-            uint64_t size;
-        };
-        struct OverlayHeader {
-            uint32_t magic;
-            uint32_t version;
-            uint64_t count;
-            OverlayEntry entries[1];
-        };
-        const auto *ov = handle
-            ? static_cast<const OverlayHeader *>(dlsym(handle, "hm_target_cache_overlays_v1"))
-            : nullptr;
-        if (ov && ov->magic == 0x484d4f56U && ov->version == 1 && ov->count > 0 && ov->count <= 8192) {
-            Dl_info ovInfo {};
-            const char *openPath = libPath;
-            if (dladdr(ov, &ovInfo) && ovInfo.dli_fname && ovInfo.dli_fname[0]) {
-                openPath = ovInfo.dli_fname;
+        std::shared_ptr<const CachedOverlayTable> table;
+        {
+            std::lock_guard<std::mutex> lock(sOverlayCacheMutex);
+            auto it = sOverlayCache.find(libPath);
+            if (it != sOverlayCache.end()) {
+                table = it->second;
             }
-            int ovFd = open(openPath, O_RDONLY | O_CLOEXEC);
-            if (ovFd < 0 && openPath[0] != '/') {
-                const std::string fullPath = std::string("/data/storage/el1/bundle/libs/arm64/") + openPath;
-                ovFd = open(fullPath.c_str(), O_RDONLY | O_CLOEXEC);
+        }
+        if (!table) {
+            auto parsed = std::make_shared<CachedOverlayTable>();
+            void *handle = dlopen(libPath, RTLD_LAZY | RTLD_LOCAL);
+            const auto *ov = handle
+                ? static_cast<const OverlayHeader *>(dlsym(handle, "hm_target_cache_overlays_v1"))
+                : nullptr;
+            if (ov && ov->magic == 0x484d4f56U && ov->version == 1 && ov->count > 0 && ov->count <= 8192) {
+                Dl_info ovInfo {};
+                const char *openPath = libPath;
+                if (dladdr(ov, &ovInfo) && ovInfo.dli_fname && ovInfo.dli_fname[0]) {
+                    openPath = ovInfo.dli_fname;
+                }
+                parsed->filePath = openPath;
+                parsed->entries.assign(ov->entries, ov->entries + ov->count);
             }
-            if (ovFd >= 0) {
-                for (uint64_t i = 0; i < ov->count; ++i) {
-                    const auto &e = ov->entries[i];
-                    if (e.size == 0 || (e.cacheOffset & 0x3fffU) || (e.size & 0x3fffU) ||
-                        (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
-                        continue;
-                    }
-                    if (!allowOverwriteExec && Contains(ranges, e.cacheOffset, e.size, 5)) continue;
-                    if (mmap(base + e.cacheOffset, e.size, PROT_READ | PROT_EXEC,
-                            MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset)) != MAP_FAILED) {
-                        const uint64_t ovStart = e.cacheOffset;
-                        const uint64_t ovEnd = e.cacheOffset + e.size;
-                        std::vector<Range> updated;
-                        updated.reserve(ranges.size() + 2);
-                        bool inserted = false;
-                        auto makeOvRange = [&]() {
-                            Range r {ovStart, e.size, 5, nullptr, {}};
-                            r.pageProtection.assign((e.size + 0x3fff) / 0x4000, 5);
-                            return r;
-                        };
-                        for (auto &existing : ranges) {
-                            const uint64_t exStart = existing.start;
-                            const uint64_t exEnd = existing.start + existing.size;
-                            if (exEnd <= ovStart) {
-                                updated.push_back(std::move(existing));
-                                continue;
-                            }
-                            if (exStart >= ovEnd) {
-                                if (!inserted) {
-                                    updated.push_back(makeOvRange());
-                                    inserted = true;
-                                }
-                                updated.push_back(std::move(existing));
-                                continue;
-                            }
-                            if (exStart < ovStart) {
-                                Range left {exStart, ovStart - exStart, existing.protection, existing.original, {}};
-                                left.pageProtection.assign((left.size + 0x3fff) / 0x4000, left.protection);
-                                updated.push_back(std::move(left));
-                            }
+            // Keep `handle` resident when an overlay table exists, or close only if
+            // we are outside concurrent `dlopen` (avoid racing musl refcount teardown).
+            if (handle && parsed->entries.empty()) {
+                dlclose(handle);
+            }
+            std::lock_guard<std::mutex> lock(sOverlayCacheMutex);
+            auto [it, inserted] = sOverlayCache.emplace(libPath, std::move(parsed));
+            table = it->second;
+        }
+        if (!table || table->entries.empty()) return;
+        const char *openPath = table->filePath.c_str();
+        int ovFd = open(openPath, O_RDONLY | O_CLOEXEC);
+        if (ovFd < 0 && openPath[0] != '/') {
+            const std::string fullPath = std::string("/data/storage/el1/bundle/libs/arm64/") + openPath;
+            ovFd = open(fullPath.c_str(), O_RDONLY | O_CLOEXEC);
+        }
+        if (ovFd >= 0) {
+            for (const auto &e : table->entries) {
+                if (e.size == 0 || (e.cacheOffset & 0x3fffU) || (e.size & 0x3fffU) ||
+                    (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
+                    continue;
+                }
+                if (!allowOverwriteExec && Contains(ranges, e.cacheOffset, e.size, 5)) continue;
+                if (mmap(base + e.cacheOffset, e.size, PROT_READ | PROT_EXEC,
+                        MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset)) != MAP_FAILED) {
+                    const uint64_t ovStart = e.cacheOffset;
+                    const uint64_t ovEnd = e.cacheOffset + e.size;
+                    std::vector<Range> updated;
+                    updated.reserve(ranges.size() + 2);
+                    bool inserted = false;
+                    auto makeOvRange = [&]() {
+                        Range r {ovStart, e.size, 5, nullptr, {}};
+                        r.pageProtection.assign((e.size + 0x3fff) / 0x4000, 5);
+                        return r;
+                    };
+                    for (auto &existing : ranges) {
+                        const uint64_t exStart = existing.start;
+                        const uint64_t exEnd = existing.start + existing.size;
+                        if (exEnd <= ovStart) {
+                            updated.push_back(std::move(existing));
+                            continue;
+                        }
+                        if (exStart >= ovEnd) {
                             if (!inserted) {
                                 updated.push_back(makeOvRange());
                                 inserted = true;
                             }
-                            if (exEnd > ovEnd) {
-                                const uint8_t *rightOrig = existing.original
-                                    ? (existing.original + (ovEnd - exStart)) : nullptr;
-                                Range right {ovEnd, exEnd - ovEnd, existing.protection, rightOrig, {}};
-                                right.pageProtection.assign((right.size + 0x3fff) / 0x4000, right.protection);
-                                updated.push_back(std::move(right));
-                            }
+                            updated.push_back(std::move(existing));
+                            continue;
                         }
-                        if (!inserted) updated.push_back(makeOvRange());
-                        ranges = std::move(updated);
+                        if (exStart < ovStart) {
+                            Range left {exStart, ovStart - exStart, existing.protection, existing.original, {}};
+                            left.pageProtection.assign((left.size + 0x3fff) / 0x4000, left.protection);
+                            updated.push_back(std::move(left));
+                        }
+                        if (!inserted) {
+                            updated.push_back(makeOvRange());
+                            inserted = true;
+                        }
+                        if (exEnd > ovEnd) {
+                            const uint8_t *rightOrig = existing.original
+                                ? (existing.original + (ovEnd - exStart)) : nullptr;
+                            Range right {ovEnd, exEnd - ovEnd, existing.protection, rightOrig, {}};
+                            right.pageProtection.assign((right.size + 0x3fff) / 0x4000, right.protection);
+                            updated.push_back(std::move(right));
+                        }
                     }
+                    if (!inserted) updated.push_back(makeOvRange());
+                    ranges = std::move(updated);
                 }
-                close(ovFd);
             }
+            close(ovFd);
         }
-        if (handle) dlclose(handle);
     };
     std::string sharedOverlayPath;
     {
@@ -683,7 +728,7 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     }
     for (const auto &range : ranges)
         dataPager.MarkLoaded(range.start, range.size, range.protection);
-    if (!dataPager.ReserveUnloaded()) {
+    if (!dataPager.ReserveUnloaded(image.memory->legacy)) {
         return dataPager.Error()[0] ? dataPager.Error() : "cache-data-reserve-failed";
     }
 #endif
@@ -1161,19 +1206,55 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     const uint64_t suffix = reservation - prefix - rounded;
     if (prefix) munmap(raw, prefix);
     if (suffix) munmap(reinterpret_cast<void *>(aligned + rounded), suffix);
-    void *mapped = mmap(reinterpret_cast<void *>(aligned), rounded, protection,
-        (flags == 1 ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED, descriptor, static_cast<off_t>(offset));
-    if (mapped == MAP_FAILED) {
-        const int error = errno;
-        munmap(reinterpret_cast<void *>(aligned), rounded);
-        switch (error) {
-            case ENOENT: return 2;
-            case EBADF: return 9;
-            case ENOMEM: return 12;
-            case EACCES: return 13;
-            case EINVAL: return 22;
-            case EOVERFLOW: return 84;
-            default: return 5;
+    const uint64_t hostPage = static_cast<uint64_t>(std::max<long>(4096L, sysconf(_SC_PAGESIZE)));
+    uint64_t fileMappedLen = rounded;
+    struct stat fdStat {};
+    if (fstat(descriptor, &fdStat) == 0 && S_ISREG(fdStat.st_mode)) {
+        const uint64_t fileSize = fdStat.st_size > 0 ? static_cast<uint64_t>(fdStat.st_size) : 0ULL;
+        const uint64_t fileEnd = fileSize > offset ? (fileSize - offset) : 0ULL;
+        fileMappedLen = std::min<uint64_t>(rounded, (fileEnd + hostPage - 1) & ~(hostPage - 1));
+        if (flags == 1 && fileMappedLen < rounded) {
+            // Match XNU memory-object rounding: grow writable MAP_SHARED objects
+            // so the full 16 KiB Darwin page is backed instead of raising SIGBUS.
+            if (ftruncate(descriptor, static_cast<off_t>(offset + rounded)) == 0) {
+                fileMappedLen = rounded;
+            }
+        }
+    }
+    void *mapped = reinterpret_cast<void *>(aligned);
+    if (fileMappedLen > 0) {
+        void *fileMap = mmap(reinterpret_cast<void *>(aligned), fileMappedLen, protection,
+            (flags == 1 ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED, descriptor, static_cast<off_t>(offset));
+        if (fileMap == MAP_FAILED) {
+            const int error = errno;
+            munmap(reinterpret_cast<void *>(aligned), rounded);
+            switch (error) {
+                case ENOENT: return 2;
+                case EBADF: return 9;
+                case ENOMEM: return 12;
+                case EACCES: return 13;
+                case EINVAL: return 22;
+                case EOVERFLOW: return 84;
+                default: return 5;
+            }
+        }
+    }
+    if (fileMappedLen < rounded) {
+        // On a 4 KiB host kernel, tail subpages between ceil_4k(EOF) and the
+        // 16 KiB Darwin page boundary would raise SIGBUS(BUS_OBJERR) on reads or
+        // hm_guest_copy_in; back them with zero-filled anonymous pages.
+        void *tailMap = mmap(reinterpret_cast<void *>(aligned + fileMappedLen),
+            rounded - fileMappedLen, protection,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (tailMap == MAP_FAILED) {
+            const int error = errno;
+            munmap(reinterpret_cast<void *>(aligned), rounded);
+            switch (error) {
+                case ENOMEM: return 12;
+                case EACCES: return 13;
+                case EINVAL: return 22;
+                default: return 5;
+            }
         }
     }
     {
