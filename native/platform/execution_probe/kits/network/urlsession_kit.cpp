@@ -21,6 +21,7 @@ namespace {
 struct PendingHttpRequest {
     uint64_t requestId = 0;
     uint64_t handle = 0;
+    bool fromHeadlessVpm = false;
     std::string url;
     std::string method;
     std::vector<std::pair<std::string, std::string>> headers;
@@ -72,6 +73,10 @@ GlobalDispositionBlockDesc gDispositionBlockDesc {0, sizeof(GlobalDispositionBlo
 
 struct UrlSessionGuestState {
     bool installed = false;
+    std::atomic<bool> headlessPumpRunning {false};
+    uint64_t (*dispatchTime)(uint64_t, int64_t) = nullptr;
+    void (*dispatchAfterF)(uint64_t, void *, void *, void (*)(void *)) = nullptr;
+    void *(*dispatchGetGlobalQueue)(long, unsigned long) = nullptr;
     void *origDataTaskReq = nullptr;
     void *origDataTaskReqCb = nullptr;
     void *origDataTaskUrl = nullptr;
@@ -110,6 +115,8 @@ std::unordered_map<uint64_t, LiveUrlTask> gLiveTasks;
 std::unordered_map<uint64_t, WeatherKitRequestMeta> gWeatherKitReqs;
 std::deque<PendingHttpRequest> gPendingReqs;
 std::deque<PendingHttpResponse> gPendingResps;
+
+void ScheduleHeadlessUrlPumpIfNeeded();
 
 void *CopyGuestBlock(void *block)
 {
@@ -596,6 +603,7 @@ void HookTaskResume(void *self, void *cmd)
     PendingHttpRequest pending;
     pending.requestId = reqId;
     pending.handle = handle;
+    pending.fromHeadlessVpm = CurrentSession().isWidgetExtension.load(std::memory_order_acquire);
     void *urlObj = calls.callObject(reqObj, "URL");
     void *absObj = urlObj ? calls.callObject(urlObj, "absoluteString") : nullptr;
     pending.url = GuestStringToUtf8(calls, absObj);
@@ -654,6 +662,7 @@ void HookTaskResume(void *self, void *cmd)
             gPendingResps.push_back(std::move(resp));
         }
         WakeGuestScene();
+        ScheduleHeadlessUrlPumpIfNeeded();
         return;
     }
     WeatherKitRequestMeta wkMeta {};
@@ -681,8 +690,92 @@ void HookTaskResume(void *self, void *cmd)
         pending.body.size(), pending.headers.size());
     EmitReqTraceLog(pending);
 
-    std::lock_guard<std::mutex> lock(gHttpMutex);
-    gPendingReqs.push_back(std::move(pending));
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        gPendingReqs.push_back(std::move(pending));
+    }
+    ScheduleHeadlessUrlPumpIfNeeded();
+}
+
+void HeadlessUrlPumpTick(void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    hm::probe::kits::DispatchUrlSessionEvents(calls);
+    const uint64_t myHandle = CurrentSession().logicalPid;
+    bool hasMore = false;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        for (const auto &kv : gLiveTasks) {
+            if (kv.second.handle == myHandle) {
+                hasMore = true;
+                break;
+            }
+        }
+        if (!hasMore) {
+            for (const auto &r : gPendingResps) {
+                auto it = gLiveTasks.find(r.requestId);
+                if (it != gLiveTasks.end() && it->second.handle == myHandle) {
+                    hasMore = true;
+                    break;
+                }
+            }
+        }
+    }
+    auto &gs = gUrlSessionGuest.current();
+    if (hasMore && gs.dispatchTime && gs.dispatchAfterF && gs.dispatchGetGlobalQueue) {
+        SyncCurrentGuestX18();
+        void *q = gs.dispatchGetGlobalQueue(0, 0);
+        if (q) {
+            SyncCurrentGuestX18();
+            uint64_t when = gs.dispatchTime(0ULL, 40LL * 1000LL * 1000LL);
+            SyncCurrentGuestX18();
+            gs.dispatchAfterF(when, q, nullptr, HeadlessUrlPumpTick);
+            return;
+        }
+    }
+    gs.headlessPumpRunning.store(false, std::memory_order_release);
+}
+
+void ScheduleHeadlessUrlPumpIfNeeded()
+{
+    if (!CurrentSession().isWidgetExtension.load(std::memory_order_acquire)) return;
+    auto &gs = gUrlSessionGuest.current();
+    if (!gs.dispatchAfterF) {
+        using DlsymFn = void *(*)(void *, const char *);
+        const auto dlsymAddr = hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_dlsym"));
+        if (dlsymAddr) {
+            auto dlsymFn = reinterpret_cast<DlsymFn>(hm_pac_sign_pointer(dlsymAddr, 0, 0));
+            void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+            SyncCurrentGuestX18();
+            if (void *s = dlsymFn(rtldDefault, "dispatch_time")) {
+                gs.dispatchTime = reinterpret_cast<decltype(gs.dispatchTime)>(
+                    hm_pac_sign_pointer(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(s)), 0, 0));
+            }
+            SyncCurrentGuestX18();
+            if (void *s = dlsymFn(rtldDefault, "dispatch_after_f")) {
+                gs.dispatchAfterF = reinterpret_cast<decltype(gs.dispatchAfterF)>(
+                    hm_pac_sign_pointer(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(s)), 0, 0));
+            }
+            SyncCurrentGuestX18();
+            if (void *s = dlsymFn(rtldDefault, "dispatch_get_global_queue")) {
+                gs.dispatchGetGlobalQueue = reinterpret_cast<decltype(gs.dispatchGetGlobalQueue)>(
+                    hm_pac_sign_pointer(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(s)), 0, 0));
+            }
+        }
+    }
+    if (!gs.dispatchTime || !gs.dispatchAfterF || !gs.dispatchGetGlobalQueue) return;
+    if (gs.headlessPumpRunning.exchange(true, std::memory_order_acq_rel)) return;
+    SyncCurrentGuestX18();
+    void *q = gs.dispatchGetGlobalQueue(0, 0);
+    if (!q) {
+        gs.headlessPumpRunning.store(false, std::memory_order_release);
+        return;
+    }
+    SyncCurrentGuestX18();
+    uint64_t when = gs.dispatchTime(0ULL, 30LL * 1000LL * 1000LL);
+    SyncCurrentGuestX18();
+    gs.dispatchAfterF(when, q, nullptr, HeadlessUrlPumpTick);
 }
 
 void HookTaskCancel(void *self, void *cmd)
@@ -1273,7 +1366,7 @@ extern "C" size_t hm_urlsession_poll_requests(uint64_t handle, char *outJson, si
         size_t approxSize = 2;
         auto it = hm::probe::kits::gPendingReqs.begin();
         while (it != hm::probe::kits::gPendingReqs.end() && batch.size() < 8) {
-            if (handle != 0 && it->handle != 0 && it->handle != handle) {
+            if (handle != 0 && it->handle != 0 && it->handle != handle && !it->fromHeadlessVpm) {
                 ++it;
                 continue;
             }

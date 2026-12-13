@@ -29,3 +29,10 @@ extern "C" uint32_t hm_guest_file_readlink(const void *, const uint8_t *path, si
     uint8_t *output, size_t capacity, size_t *count);
 extern "C" uint32_t hm_guest_file_sync(const void *, int32_t descriptor);
 extern "C" uint32_t hm_guest_file_truncate(const void *, int32_t descriptor, uint64_t length);
+
+#ifdef __cplusplus
+#include <string>
+struct HmCacheImage;
+int hm_sim_create_symlink(const char *linkPath, const char *target, bool hostBind = false);
+bool hm_sim_resolve_host_path(const char *iosRoot, const char *guestPath, std::string &outHostPath);
+#endif

@@ -12,6 +12,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <deque>
+#include <sys/file.h>
+#include <sys/sysmacros.h>
 #include <memory>
 #include <new>
 #include <cstdio>
@@ -26,6 +29,8 @@ extern "C" ssize_t __getdirentries64(int, char *, size_t, off_t *);
 #endif
 
 extern "C" void hm_guest_console(const void *, uint32_t, const uint8_t *, size_t);
+extern "C" bool hm_iokit_resolve_disk_node(const char *dev_name_ptr, bool *out_raw,
+    uint32_t *out_rdev, uint8_t *out_image_buf, size_t image_buf_cap);
 
 namespace {
 // Preserve the existing file-backend call sites while sharing the complete
@@ -738,6 +743,306 @@ void FillDarwinStat(const struct stat &info, uint8_t *output)
     Store<int64_t>(output, 104, static_cast<int64_t>(info.st_blocks));
     Store<int32_t>(output, 112, static_cast<int32_t>(info.st_blksize));
 }
+
+constexpr char kHmSymlinkMagic[12] = {'\x7f', 'H', 'M', 'S', 'Y', 'M', 'L', 'I', 'N', 'K', '1', '\n'};
+constexpr char kHmHostLinkMagic[12] = {'\x7f', 'H', 'M', 'H', 'O', 'S', 'T', 'L', 'I', 'N', 'K', '\n'};
+
+enum class SimLinkKind {
+    None,
+    GuestSymlink,
+    HostBind,
+};
+
+SimLinkKind InspectSimLinkAtFd(int dirFd, const char *pathOrName, const struct stat &st, std::string &outTarget)
+{
+    if (S_ISLNK(st.st_mode)) {
+        char buf[1024] {};
+        const ssize_t n = dirFd >= 0
+            ? readlinkat(dirFd, pathOrName, buf, sizeof(buf) - 1)
+            : readlink(pathOrName, buf, sizeof(buf) - 1);
+        if (n >= 0) {
+            outTarget.assign(buf, static_cast<size_t>(n));
+            return SimLinkKind::GuestSymlink;
+        }
+        return SimLinkKind::None;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 12 || st.st_size > 2048) {
+        return SimLinkKind::None;
+    }
+    const int fd = dirFd >= 0
+        ? openat(dirFd, pathOrName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        : open(pathOrName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return SimLinkKind::None;
+    char buf[2048];
+    const ssize_t n = read(fd, buf, static_cast<size_t>(st.st_size));
+    close(fd);
+    if (n < 12) return SimLinkKind::None;
+    if (std::memcmp(buf, kHmSymlinkMagic, 12) == 0) {
+        outTarget.assign(buf + 12, static_cast<size_t>(n - 12));
+        return SimLinkKind::GuestSymlink;
+    }
+    if (std::memcmp(buf, kHmHostLinkMagic, 12) == 0) {
+        outTarget.assign(buf + 12, static_cast<size_t>(n - 12));
+        return SimLinkKind::HostBind;
+    }
+    return SimLinkKind::None;
+}
+
+struct SimResolvedPath {
+    enum class Kind {
+        Normal,
+        HostDevice,
+        DiskNode,
+    };
+    Kind kind = Kind::Normal;
+    std::string canonicalGuest;
+    std::string hostPath;
+    bool diskIsRaw = false;
+    uint32_t diskRdev = 0;
+    bool isVirtualSymlink = false;
+    std::string virtualSymlinkTarget;
+};
+
+void PushPathSegments(std::string_view input, std::deque<std::string> &queue, bool front)
+{
+    std::vector<std::string> parsed;
+    size_t i = 0;
+    while (i < input.size()) {
+        while (i < input.size() && input[i] == '/') ++i;
+        if (i >= input.size()) break;
+        const size_t start = i;
+        while (i < input.size() && input[i] != '/') ++i;
+        parsed.emplace_back(input.substr(start, i - start));
+    }
+    if (front) {
+        for (auto it = parsed.rbegin(); it != parsed.rend(); ++it) {
+            queue.push_front(std::move(*it));
+        }
+    } else {
+        for (auto &seg : parsed) {
+            queue.push_back(std::move(seg));
+        }
+    }
+}
+
+std::string JoinCanonicalGuest(const std::vector<std::string> &segs)
+{
+    if (segs.empty()) return "/";
+    std::string out;
+    for (const auto &s : segs) {
+        out.push_back('/');
+        out.append(s);
+    }
+    return out;
+}
+
+bool MatchSimDevNode(const std::vector<std::string> &segs, SimResolvedPath &out)
+{
+    if (segs.size() != 2 || segs[0] != "dev") return false;
+    const std::string &leaf = segs[1];
+    if (leaf == "null" || leaf == "fsevents" || leaf == "dtracehelper" ||
+        leaf == "autofs_nowait" || leaf == "console" || leaf == "tty") {
+        out.kind = SimResolvedPath::Kind::HostDevice;
+        out.hostPath = "/dev/null";
+        return true;
+    }
+    if (leaf == "zero") {
+        out.kind = SimResolvedPath::Kind::HostDevice;
+        out.hostPath = "/dev/zero";
+        return true;
+    }
+    if (leaf == "random" || leaf == "urandom") {
+        out.kind = SimResolvedPath::Kind::HostDevice;
+        out.hostPath = "/dev/urandom";
+        return true;
+    }
+    if (leaf.rfind("disk", 0) == 0 || leaf.rfind("rdisk", 0) == 0) {
+        bool isRaw = false;
+        uint32_t rdev = 0;
+        uint8_t imgBuf[1024] {};
+        if (hm_iokit_resolve_disk_node(leaf.c_str(), &isRaw, &rdev, imgBuf, sizeof(imgBuf))) {
+            out.kind = SimResolvedPath::Kind::DiskNode;
+            out.diskIsRaw = isRaw;
+            out.diskRdev = rdev;
+            out.hostPath = imgBuf[0] ? reinterpret_cast<const char *>(imgBuf) : "/dev/null";
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
+    bool followFinalSymlink, SimResolvedPath &out)
+{
+    if (root.empty()) return 2;
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+
+    out = SimResolvedPath {};
+    std::deque<std::string> pending;
+    PushPathSegments(guestPath, pending, false);
+
+    std::vector<std::string> canonical;
+    size_t activeBindDepth = 0;
+    std::string activeBindHost;
+
+    auto buildHostForCanonical = [&]() -> std::string {
+        if (activeBindDepth > 0 && canonical.size() >= activeBindDepth) {
+            std::string h = activeBindHost;
+            for (size_t idx = activeBindDepth; idx < canonical.size(); ++idx) {
+                h.push_back('/');
+                h.append(canonical[idx]);
+            }
+            return h;
+        }
+        return canonical.empty() ? root : (root + JoinCanonicalGuest(canonical));
+    };
+
+    unsigned symlinkHops = 0;
+    while (!pending.empty()) {
+        std::string seg = std::move(pending.front());
+        pending.pop_front();
+        if (seg.empty() || seg == ".") continue;
+        if (seg == "..") {
+            if (!canonical.empty()) canonical.pop_back();
+            if (canonical.size() < activeBindDepth) {
+                activeBindDepth = 0;
+                activeBindHost.clear();
+            }
+            continue;
+        }
+        canonical.push_back(std::move(seg));
+        const bool isFinal = pending.empty();
+
+        // Short-circuit virtual `/dev/*` nodes before touching the host filesystem.
+        if (isFinal && MatchSimDevNode(canonical, out)) {
+            out.canonicalGuest = JoinCanonicalGuest(canonical);
+            return 0;
+        }
+
+        const std::string candidateHost = buildHostForCanonical();
+        struct stat st {};
+        if (lstat(candidateHost.c_str(), &st) == 0) {
+            std::string linkTarget;
+            const SimLinkKind lk = InspectSimLinkAtFd(-1, candidateHost.c_str(), st, linkTarget);
+            if (lk == SimLinkKind::HostBind) {
+                // Transparent host mount bind (e.g. shared sysroot Fonts/cache-data.pack or installed guest .app)
+                while (linkTarget.size() > 1 && linkTarget.back() == '/') linkTarget.pop_back();
+                activeBindDepth = canonical.size();
+                activeBindHost = std::move(linkTarget);
+            } else if (lk == SimLinkKind::GuestSymlink) {
+                if (!isFinal || followFinalSymlink) {
+                    if (++symlinkHops > 32) return 62; // Darwin ELOOP
+                    canonical.pop_back();
+                    if (canonical.size() < activeBindDepth) {
+                        activeBindDepth = 0;
+                        activeBindHost.clear();
+                    }
+                    if (!linkTarget.empty() && linkTarget[0] == '/') {
+                        canonical.clear();
+                        activeBindDepth = 0;
+                        activeBindHost.clear();
+                    }
+                    PushPathSegments(linkTarget, pending, true);
+                } else {
+                    out.isVirtualSymlink = !S_ISLNK(st.st_mode);
+                    out.virtualSymlinkTarget = std::move(linkTarget);
+                }
+            }
+        } else if (!isFinal && errno == ENOENT) {
+            // Normalize remaining segments lexically so open(O_CREAT)/mkdir on
+            // a missing path returns ENOENT cleanly at the syscall site.
+            while (!pending.empty()) {
+                std::string rem = std::move(pending.front());
+                pending.pop_front();
+                if (rem.empty() || rem == ".") continue;
+                if (rem == "..") {
+                    if (!canonical.empty()) canonical.pop_back();
+                    if (canonical.size() < activeBindDepth) {
+                        activeBindDepth = 0;
+                        activeBindHost.clear();
+                    }
+                } else {
+                    canonical.push_back(std::move(rem));
+                }
+            }
+            break;
+        }
+    }
+
+    out.canonicalGuest = JoinCanonicalGuest(canonical);
+    if (MatchSimDevNode(canonical, out)) {
+        return 0;
+    }
+    out.kind = SimResolvedPath::Kind::Normal;
+    out.hostPath = buildHostForCanonical();
+    return 0;
+}
+
+uint32_t ResolveSimPath(const HmCacheImage *image, std::string_view guestPath,
+    bool followFinalSymlink, SimResolvedPath &out)
+{
+    if (!image || !image->sysroot || !image->sysroot[0]) return 2;
+    return ResolveSimPathRoot(image->sysroot, guestPath, followFinalSymlink, out);
+}
+
+bool HasGuestPrefix(std::string_view path, std::string_view prefix)
+{
+    return path == prefix ||
+        (path.size() > prefix.size() &&
+         path.substr(0, prefix.size()) == prefix &&
+         path[prefix.size()] == '/');
+}
+
+bool IsSimReadOnlyGuestPath(std::string_view canonicalGuest)
+{
+    return HasGuestPrefix(canonicalGuest, "/System") ||
+        HasGuestPrefix(canonicalGuest, "/usr") ||
+        HasGuestPrefix(canonicalGuest, "/bin") ||
+        HasGuestPrefix(canonicalGuest, "/sbin");
+}
+
+bool IsSimMobileOwnedPath(std::string_view canonicalGuest)
+{
+    return HasGuestPrefix(canonicalGuest, "/private/var/mobile") ||
+        HasGuestPrefix(canonicalGuest, "/var/mobile") ||
+        HasGuestPrefix(canonicalGuest, "/private/var/containers") ||
+        HasGuestPrefix(canonicalGuest, "/var/containers") ||
+        HasGuestPrefix(canonicalGuest, "/Users/mobile");
+}
+
+void FillDarwinStatSim(const struct stat &info, std::string_view canonicalGuest, uint8_t *output)
+{
+    std::memset(output, 0, 144);
+    uint16_t mode = static_cast<uint16_t>(info.st_mode);
+    if (mode & 0400) {
+        mode |= 0044;
+        if (S_ISDIR(info.st_mode) && (mode & 0100)) {
+            mode |= 0011;
+        }
+    }
+    const bool mobileOwned = IsSimMobileOwnedPath(canonicalGuest);
+    if (!mobileOwned && !S_ISLNK(info.st_mode)) {
+        // launchd strictly rejects LaunchDaemons/LaunchAgents/etc plists that are
+        // group- or world-writable or not owned by root (uid 0).
+        mode &= static_cast<uint16_t>(~0022U);
+    }
+    const uint32_t darwinUid = mobileOwned ? 501U : 0U;
+    const uint32_t darwinGid = mobileOwned ? 501U : 0U;
+    Store<uint32_t>(output, 0, static_cast<uint32_t>(info.st_dev));
+    Store<uint16_t>(output, 4, mode);
+    Store<uint16_t>(output, 6, static_cast<uint16_t>(info.st_nlink));
+    Store<uint64_t>(output, 8, static_cast<uint64_t>(info.st_ino));
+    Store<uint32_t>(output, 16, darwinUid);
+    Store<uint32_t>(output, 20, darwinGid);
+    Store<uint32_t>(output, 24, static_cast<uint32_t>(info.st_rdev));
+    Store<int64_t>(output, 32, static_cast<int64_t>(info.st_atime));
+    Store<int64_t>(output, 48, static_cast<int64_t>(info.st_mtime));
+    Store<int64_t>(output, 64, static_cast<int64_t>(info.st_ctime));
+    Store<int64_t>(output, 80, static_cast<int64_t>(info.st_ctime));
+    Store<int64_t>(output, 96, static_cast<int64_t>(info.st_size));
+    Store<int64_t>(output, 104, static_cast<int64_t>(info.st_blocks));
+    Store<int32_t>(output, 112, static_cast<int32_t>(info.st_blksize));
+}
 }
 
 extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uint8_t *bytes, size_t length,
@@ -750,6 +1055,67 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
     if (!length) return 2;
     if (length) std::memcpy(path, bytes, length);
     if (!image || !image->executable) return 2;
+    if (image->fullSimulatorRoot) {
+        if ((flags & 3U) == 3U) return 22; // EINVAL
+        const bool wantsWrite = (flags & 3U) != 0 || (flags & (0x0200U | 0x0400U)) != 0;
+        const bool openSymlink = (flags & 0x00200000U) != 0; // Darwin O_SYMLINK
+        const bool noFollow = openSymlink || (flags & (0x0100U | 0x20000000U)) != 0 ||
+            ((flags & (0x0200U | 0x0800U)) == (0x0200U | 0x0800U));
+        SimResolvedPath resolved {};
+        if (const uint32_t rErr = ResolveSimPath(image, std::string_view(path, length), !noFollow, resolved)) {
+            return rErr;
+        }
+        if (resolved.isVirtualSymlink && !openSymlink) {
+            return 62; // Darwin ELOOP for O_NOFOLLOW on virtual symlink
+        }
+        if (resolved.kind == SimResolvedPath::Kind::Normal && wantsWrite &&
+            IsSimReadOnlyGuestPath(resolved.canonicalGuest)) {
+            return 30; // Darwin EROFS
+        }
+        int native = O_CLOEXEC;
+        if (openSymlink) {
+#if defined(O_PATH)
+            native |= O_PATH | O_NOFOLLOW;
+#else
+            native |= O_RDONLY | O_NOFOLLOW;
+#endif
+        } else {
+            if (resolved.kind == SimResolvedPath::Kind::DiskNode && (flags & 3U) != 0 &&
+                resolved.hostPath == "/dev/null") {
+                native |= (flags & 3U) == 1 ? O_WRONLY : O_RDWR;
+            } else {
+                native |= (flags & 3U) == 1 ? O_WRONLY : (flags & 3U) == 2 ? O_RDWR : O_RDONLY;
+            }
+            if (flags & 0x0004U) native |= O_NONBLOCK;
+            if (flags & 0x0008U) native |= O_APPEND;
+            if (noFollow && resolved.kind == SimResolvedPath::Kind::Normal) native |= O_NOFOLLOW;
+            if (resolved.kind == SimResolvedPath::Kind::Normal) {
+                if (flags & 0x0200U) native |= O_CREAT;
+                if (flags & 0x0400U) native |= O_TRUNC;
+                if (flags & 0x0800U) native |= O_EXCL;
+                if (flags & 0x00100000U) native |= O_DIRECTORY;
+            }
+        }
+        mode_t hostMode = static_cast<mode_t>(mode & 07777U);
+        if ((native & O_CREAT) && (hostMode & 0600) == 0) hostMode |= 0600;
+        const int fd = open(resolved.hostPath.c_str(), native, hostMode);
+        if (fd < 0) {
+            const int err = errno;
+            if (err == ELOOP && (flags & 0x0100U)) return 62; // ELOOP for O_NOFOLLOW on symlink
+            return DarwinError(err);
+        }
+        if (!openSymlink && (flags & 0x0030U) != 0) {
+            int lockOp = (flags & 0x0020U) ? LOCK_EX : LOCK_SH;
+            if (flags & 0x0004U) lockOp |= LOCK_NB;
+            if (flock(fd, lockOp) != 0) {
+                const int lerr = errno;
+                close(fd);
+                return DarwinError(lerr);
+            }
+        }
+        *descriptor = fd;
+        return 0;
+    }
     if (parent >= 0) {
         struct stat info {};
         if (fstat(parent, &info)) return DarwinError(errno);
@@ -852,6 +1218,46 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
 {
     const auto *image = static_cast<const HmCacheImage *>(context);
     if (!output || outputSize < 144) return 14;
+    if (image && image->fullSimulatorRoot) {
+        if (flags & ~1U) return 22;
+        struct stat info {};
+        if (!bytes || length == 0) {
+            if (parent < 0) return 9;
+            if (fstat(parent, &info)) return DarwinError(errno);
+            FillDarwinStatSim(info, "/", output);
+            return 0;
+        }
+        if (length >= 1024) return 63;
+        SimResolvedPath resolved {};
+        const bool followFinal = (flags & 1U) == 0;
+        if (const uint32_t rErr = ResolveSimPath(
+                image, std::string_view(reinterpret_cast<const char *>(bytes), length),
+                followFinal, resolved)) {
+            return rErr;
+        }
+        if (resolved.kind == SimResolvedPath::Kind::DiskNode) {
+            std::memset(&info, 0, sizeof(info));
+            if (resolved.hostPath != "/dev/null") {
+                (void)stat(resolved.hostPath.c_str(), &info);
+            }
+            info.st_mode = static_cast<mode_t>((resolved.diskIsRaw ? S_IFCHR : S_IFBLK) | 0660);
+            info.st_nlink = 1;
+            info.st_rdev = resolved.diskRdev;
+            info.st_blksize = 4096;
+            FillDarwinStatSim(info, resolved.canonicalGuest, output);
+            return 0;
+        }
+        const int rc = followFinal
+            ? stat(resolved.hostPath.c_str(), &info)
+            : lstat(resolved.hostPath.c_str(), &info);
+        if (rc != 0) return DarwinError(errno);
+        if (!followFinal && resolved.isVirtualSymlink) {
+            info.st_mode = static_cast<mode_t>(S_IFLNK | 0777);
+            info.st_size = static_cast<off_t>(resolved.virtualSymlinkTarget.size());
+        }
+        FillDarwinStatSim(info, resolved.canonicalGuest, output);
+        return 0;
+    }
     if (flags) return 22;
     struct stat info {};
     if (!bytes || length == 0) {
@@ -967,6 +1373,72 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
         toSize >= 1024 || (toSize && (!to || std::memchr(to, 0, toSize)))) return 22;
     const auto *image = static_cast<const HmCacheImage *>(context);
     const std::string source(reinterpret_cast<const char *>(from), fromSize);
+    if (image && image->fullSimulatorRoot) {
+        SimResolvedPath srcResolved {};
+        if (const uint32_t rErr = ResolveSimPath(image, source, operation == 33, srcResolved)) {
+            return rErr;
+        }
+        if (srcResolved.kind != SimResolvedPath::Kind::Normal) return 13;
+        if (IsSimReadOnlyGuestPath(srcResolved.canonicalGuest)) return 30; // EROFS
+        if (operation == 33) return 0;
+        if (operation == 136) {
+            mode_t m = static_cast<mode_t>(argument & 07777U);
+            if ((m & 0700) == 0) m |= 0700;
+            return mkdir(srcResolved.hostPath.c_str(), m) ? DarwinError(errno) : 0;
+        }
+        if (operation == 57 && toSize) {
+            const std::string target(reinterpret_cast<const char *>(to), toSize);
+            return hm_sim_create_symlink(srcResolved.hostPath.c_str(), target.c_str(), false)
+                ? DarwinError(errno) : 0;
+        }
+        if (operation == 9 && toSize) {
+            const std::string existing(reinterpret_cast<const char *>(to), toSize);
+            SimResolvedPath dstResolved {};
+            if (const uint32_t dErr = ResolveSimPath(image, existing, false, dstResolved)) return dErr;
+            if (dstResolved.kind != SimResolvedPath::Kind::Normal) return 18;
+            return link(dstResolved.hostPath.c_str(), srcResolved.hostPath.c_str())
+                ? DarwinError(errno) : 0;
+        }
+        if (operation == 10 && !(argument & ~0x80U)) {
+            const int rc = argument
+                ? rmdir(srcResolved.hostPath.c_str())
+                : unlink(srcResolved.hostPath.c_str());
+            return rc ? DarwinError(errno) : 0;
+        }
+        if (operation == 128 && toSize) {
+            const std::string destination(reinterpret_cast<const char *>(to), toSize);
+            SimResolvedPath dstResolved {};
+            if (const uint32_t dErr = ResolveSimPath(image, destination, false, dstResolved)) return dErr;
+            if (dstResolved.kind != SimResolvedPath::Kind::Normal) return 13;
+            if (IsSimReadOnlyGuestPath(dstResolved.canonicalGuest)) return 30;
+            if (argument & 0x2U) {
+#ifdef SYS_renameat2
+                if (syscall(SYS_renameat2, AT_FDCWD, srcResolved.hostPath.c_str(),
+                        AT_FDCWD, dstResolved.hostPath.c_str(), 2U) == 0) {
+                    return 0;
+                }
+#endif
+                static std::atomic<uint64_t> simSwapSeq {0};
+                const std::string tmpPath = dstResolved.hostPath + ".hm_swap_" +
+                    std::to_string(simSwapSeq.fetch_add(1, std::memory_order_relaxed));
+                if (rename(dstResolved.hostPath.c_str(), tmpPath.c_str()) != 0) return DarwinError(errno);
+                if (rename(srcResolved.hostPath.c_str(), dstResolved.hostPath.c_str()) != 0) {
+                    const int err = errno;
+                    (void)rename(tmpPath.c_str(), dstResolved.hostPath.c_str());
+                    return DarwinError(err);
+                }
+                if (rename(tmpPath.c_str(), srcResolved.hostPath.c_str()) != 0) return DarwinError(errno);
+                return 0;
+            }
+            if (argument & 0x4U) {
+                struct stat dstSt {};
+                if (lstat(dstResolved.hostPath.c_str(), &dstSt) == 0) return 17; // EEXIST
+            }
+            return rename(srcResolved.hostPath.c_str(), dstResolved.hostPath.c_str())
+                ? DarwinError(errno) : 0;
+        }
+        return 22;
+    }
     const char *sourceRelative = DataRelative(image, source.c_str());
     if (!sourceRelative) return 13;
     if (operation == 33) return 0; // Rust has already verified existence through confined stat.
@@ -1073,6 +1545,23 @@ extern "C" uint32_t hm_guest_file_readlink(const void *context, const uint8_t *p
     }
     const auto *image = static_cast<const HmCacheImage *>(context);
     const std::string guest(reinterpret_cast<const char *>(path), pathSize);
+    if (image && image->fullSimulatorRoot) {
+        SimResolvedPath resolved {};
+        if (const uint32_t rErr = ResolveSimPath(image, guest, false, resolved)) return rErr;
+        if (resolved.kind != SimResolvedPath::Kind::Normal) return 22;
+        if (resolved.isVirtualSymlink) {
+            const size_t copyLen = std::min(capacity, resolved.virtualSymlinkTarget.size());
+            if (copyLen > 0) {
+                std::memcpy(output, resolved.virtualSymlinkTarget.data(), copyLen);
+            }
+            *count = copyLen;
+            return 0;
+        }
+        const ssize_t n = readlink(resolved.hostPath.c_str(), reinterpret_cast<char *>(output), capacity);
+        if (n < 0) return DarwinError(errno);
+        *count = static_cast<size_t>(n);
+        return 0;
+    }
     const char *relative = DataRelative(image, guest.c_str());
     if (!relative) return 22; // EINVAL (not a symlink)
     int parent = -1;
@@ -1132,9 +1621,11 @@ extern "C" uint32_t hm_convert_linux_dirents(const uint8_t *input, size_t inputS
     return 0;
 }
 
-extern "C" uint32_t hm_guest_read_directory(const void *, int32_t descriptor,
+extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descriptor,
     uint8_t *output, size_t size, size_t *count, int64_t *position)
 {
+    const auto *image = static_cast<const HmCacheImage *>(context);
+    const bool isSim = image && image->fullSimulatorRoot;
     if (!count || !position || (!output && size)) return 14;
     if (size < 32) return 22;
     struct stat info {};
@@ -1188,7 +1679,23 @@ extern "C" uint32_t hm_guest_read_directory(const void *, int32_t descriptor,
         Store<int64_t>(entry, 8, next);
         Store<uint16_t>(entry, 16, static_cast<uint16_t>(recordSize));
         Store<uint16_t>(entry, 18, static_cast<uint16_t>(nameSize));
-        entry[20] = input.get()[at + 18];
+        uint8_t dtype = input.get()[at + 18];
+        if (isSim && (dtype == 8 || dtype == 0) && !(nameSize == 10 && std::memcmp(name, ".sim_disks", 10) == 0)) {
+            struct stat entSt {};
+            if (fstatat(descriptor, reinterpret_cast<const char *>(name), &entSt, AT_SYMLINK_NOFOLLOW) == 0) {
+                std::string linkTarget;
+                const SimLinkKind lk = InspectSimLinkAtFd(descriptor, reinterpret_cast<const char *>(name), entSt, linkTarget);
+                if (lk == SimLinkKind::GuestSymlink) {
+                    dtype = 10; // DT_LNK
+                } else if (lk == SimLinkKind::HostBind) {
+                    struct stat bindSt {};
+                    if (stat(linkTarget.c_str(), &bindSt) == 0) {
+                        dtype = S_ISDIR(bindSt.st_mode) ? 4 : 8;
+                    }
+                }
+            }
+        }
+        entry[20] = dtype;
         std::memcpy(entry + 21, name, nameSize);
         cookie = next;
         *count += recordSize;
@@ -1234,4 +1741,53 @@ extern "C" uint32_t hm_guest_code_signature_blob(const void *context, uint32_t t
     }
     if (hm_guest_copy_out(context, output, blob->data(), blob->size()) != 0) return 14;
     return 0;
+}
+
+int hm_sim_create_symlink(const char *linkPath, const char *target, bool hostBind)
+{
+    if (!linkPath || !linkPath[0] || !target) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct stat st {};
+    if (lstat(linkPath, &st) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (!hostBind) {
+        if (symlink(target, linkPath) == 0) {
+            return 0;
+        }
+        if (errno != EPERM && errno != EACCES && errno != ENOSYS && errno != EOPNOTSUPP) {
+            return -1;
+        }
+    }
+    const int fd = open(linkPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return -1;
+    }
+    const char *magic = hostBind ? kHmHostLinkMagic : kHmSymlinkMagic;
+    const size_t tlen = std::strlen(target);
+    std::string payload;
+    payload.reserve(12 + tlen);
+    payload.append(magic, 12);
+    payload.append(target, tlen);
+    const ssize_t written = write(fd, payload.data(), payload.size());
+    const int werr = errno;
+    close(fd);
+    if (written != static_cast<ssize_t>(payload.size())) {
+        (void)unlink(linkPath);
+        errno = werr ? werr : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+bool hm_sim_resolve_host_path(const char *iosRoot, const char *guestPath, std::string &outHostPath)
+{
+    if (!iosRoot || !iosRoot[0] || !guestPath || !guestPath[0]) return false;
+    SimResolvedPath resolved {};
+    if (ResolveSimPathRoot(iosRoot, guestPath, true, resolved) != 0) return false;
+    outHostPath = std::move(resolved.hostPath);
+    return true;
 }

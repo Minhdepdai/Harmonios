@@ -37,6 +37,7 @@
 #include <unistd.h>
 
 extern "C" {
+bool hm_vpm_is_simulator_mode();
 bool hm_metal_objc_swapchain_supported(uint64_t device);
 uint64_t hm_metal_objc_swapchain_create(uint64_t device, uint64_t queue,
     void *native_window, uint32_t width, uint32_t height, char *info_out, size_t info_len);
@@ -106,7 +107,17 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
 
     auto &surface = Surface();
     if (!Window()) return {false, "surface-not-attached"};
-    if (width != surface.width || height != surface.height) return {false, "frame-geometry-mismatch"};
+    if (width != surface.width || height != surface.height) {
+        if (hm_vpm_is_simulator_mode() &&
+            OH_NativeWindow_NativeWindowHandleOpt(Window(), SET_BUFFER_GEOMETRY,
+                static_cast<int32_t>(width), static_cast<int32_t>(height)) == 0) {
+            surface.clearMappedBuffers();
+            surface.width = width;
+            surface.height = height;
+        } else {
+            return {false, "frame-geometry-mismatch"};
+        }
+    }
 
     OHNativeWindowBuffer *buffer = nullptr;
     int fence = -1;

@@ -191,6 +191,10 @@ fn darwin_address(address: &HmNetAddress) -> Result<[u8; 16], u32> {
 }
 
 fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_create(process, frame) {
+        return res;
+    }
     let (domain, kind, protocol) = (
         frame.arguments[0] as u32,
         frame.arguments[1] as u32,
@@ -238,6 +242,10 @@ fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
 }
 
 fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_connect(process, frame) {
+        return res;
+    }
     // A guest that asks for a socket, then for a connect, and produces no
     // delivery counter at all never reaches the callback: the lease or the
     // address conversion refused first. Record which, since EBADF, ENOTSOCK and
@@ -324,6 +332,10 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
 }
 
 fn send(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_send(process, frame, socket_call) {
+        return res;
+    }
     let host = host_socket(process, frame.arguments[0])?;
     let address = if socket_call && frame.arguments[4] != 0 {
         Some(read_address(
@@ -370,6 +382,10 @@ fn send(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, 
 }
 
 fn receive(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_receive(process, frame, socket_call) {
+        return res;
+    }
     let host = host_socket(process, frame.arguments[0])?;
     let source_pointer = if socket_call { frame.arguments[4] } else { 0 };
     let source_length_pointer = if socket_call { frame.arguments[5] } else { 0 };
@@ -443,6 +459,10 @@ fn receive(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u6
 }
 
 fn shutdown(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_shutdown(process, frame) {
+        return res;
+    }
     let host = host_socket(process, frame.arguments[0])?;
     let how = frame.arguments[1] as u32;
     if how > 2 {
@@ -536,6 +556,10 @@ fn host_sockaddr_to_darwin(host_addr: &[u8], out: &mut [u8; 28]) -> usize {
 }
 
 fn bind_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_bind(process, frame) {
+        return res;
+    }
     extern "C" {
         fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
     }
@@ -558,6 +582,10 @@ fn bind_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
 }
 
 fn listen_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_listen(process, frame) {
+        return res;
+    }
     extern "C" {
         fn listen(fd: i32, backlog: i32) -> i32;
     }
@@ -574,6 +602,10 @@ fn listen_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
 }
 
 fn accept_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_accept(process, frame) {
+        return res;
+    }
     extern "C" {
         fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
     }
@@ -617,6 +649,10 @@ fn accept_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
 }
 
 fn setsockopt(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_setsockopt(process, frame) {
+        return res;
+    }
     let host = host_socket(process, frame.arguments[0])?;
     let level = frame.arguments[1] as u32;
     let optname = frame.arguments[2] as u32;
@@ -663,6 +699,10 @@ fn setsockopt(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
 }
 
 fn sock_endpoint_name(process: &Process, frame: &TrapFrame, peer: bool) -> Result<u64, u32> {
+    #[cfg(unix)]
+    if let Some(res) = super::sim_socket::try_endpoint_name(process, frame, peer) {
+        return res;
+    }
     extern "C" {
         fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
         fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
@@ -703,6 +743,10 @@ pub(super) fn dispatch(
     number: i32,
 ) -> Option<Result<u64, u32>> {
     match number {
+        #[cfg(unix)]
+        27 => Some(super::sim_socket::dispatch_socket_msg(process, frame, true)),
+        #[cfg(unix)]
+        28 => Some(super::sim_socket::dispatch_socket_msg(process, frame, false)),
         30 => Some(accept_socket(process, frame)),
         31 => Some(sock_endpoint_name(process, frame, true)),
         32 => Some(sock_endpoint_name(process, frame, false)),
@@ -714,7 +758,16 @@ pub(super) fn dispatch(
         133 => Some(send(process, frame, true)),
         29 => Some(receive(process, frame, true)),
         134 => Some(shutdown(process, frame)),
-        93 | 118 | 230 => readiness::dispatch(process, frame, number),
+        118 => {
+            #[cfg(unix)]
+            if let Some(res) = super::sim_socket::try_getsockopt(process, frame) {
+                return Some(res);
+            }
+            readiness::dispatch(process, frame, number)
+        }
+        93 | 230 => readiness::dispatch(process, frame, number),
+        #[cfg(unix)]
+        447 => Some(super::sim_socket::dispatch_connectx(process, frame)),
         _ => None,
     }
 }
@@ -748,7 +801,12 @@ pub(super) fn fcntl(process: &Process, frame: &TrapFrame) -> Option<Result<u64, 
         return None;
     }
     match process.files.kind(guest) {
-        Some(DescriptorKind::Socket) => {}
+        Some(DescriptorKind::Socket) => {
+            #[cfg(unix)]
+            if let Some(res) = super::sim_socket::try_fcntl(process, frame) {
+                return Some(res);
+            }
+        }
         Some(DescriptorKind::File) => return None,
         None => return Some(Err(EBADF)),
     }

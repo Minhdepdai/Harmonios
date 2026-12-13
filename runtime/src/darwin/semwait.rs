@@ -22,7 +22,7 @@ fn post(pending: &std::sync::atomic::AtomicU32) {
 /// Coalesce timer-originated signals and wake native receive waiters. The
 /// signal-thread and main-event waiters have independent slots so one cannot
 /// consume the other's notification.
-pub(super) fn notify_signal(process: &Process) {
+pub(crate) fn notify_signal(process: &Process) {
     post(&process.signal_pending);
     post(&process.event_pending);
     process.xpc.notify();
@@ -54,11 +54,64 @@ fn consume_event(process: &Process) -> bool {
         .is_ok()
 }
 
-/// sigsuspend_nocancel always reports the interrupted-wait result. The trap
-/// boundary is nonblocking; a real timer publication is consumed when present.
+/// sigsuspend_nocancel always reports the interrupted-wait result (`EINTR`).
+/// In Full Simulator Mode (`libdispatch` `_dispatch_sigsuspend` helper thread),
+/// release the execution gate and block until a signal notification or process
+/// stop arrives instead of busy-spinning at 37k traps/sec.
 pub(super) fn suspend(process: &Process, _frame: &TrapFrame) -> Option<u32> {
+    if super::vpm_proc::is_simulator_mode() {
+        if let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) {
+            loop {
+                if consume_signal(process) || process.stopping.load(Ordering::Acquire) {
+                    return Some(EINTR);
+                }
+                let observed = process.xpc.notification_epoch();
+                if consume_signal(process) || process.stopping.load(Ordering::Acquire) {
+                    return Some(EINTR);
+                }
+                unsafe { leave() };
+                process
+                    .xpc
+                    .wait_for_notification(observed, Some(Duration::from_millis(200)));
+                unsafe { enter() };
+            }
+        }
+    }
     consume_signal(process);
-    Some(4) // EINTR, mapped by libc's cerror path to -1/errno.
+    Some(EINTR) // Mapped by libc's cerror path to -1/errno.
+}
+
+/// Blocking `__sigwait` / `__sigwait_nocancel` for Full Simulator Mode daemons.
+pub(super) fn sigwait_sim(process: &Process, frame: &TrapFrame) -> Result<(), u32> {
+    let Some((leave, enter)) = process.wait_leave.zip(process.wait_enter) else {
+        return Ok(());
+    };
+    loop {
+        if process.stopping.load(Ordering::Acquire) {
+            return Err(EINTR);
+        }
+        if consume_signal(process) {
+            let out_ptr = frame.arguments[1];
+            if out_ptr != 0 {
+                if let Some(write) = process.copy_out {
+                    let sig = 20u32.to_le_bytes(); // Darwin SIGCHLD (20)
+                    if unsafe { write(process.host_context, out_ptr, sig.as_ptr(), 4) } != 0 {
+                        return Err(14); // EFAULT
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let observed = process.xpc.notification_epoch();
+        if process.stopping.load(Ordering::Acquire) {
+            return Err(EINTR);
+        }
+        unsafe { leave() };
+        process
+            .xpc
+            .wait_for_notification(observed, Some(Duration::from_millis(200)));
+        unsafe { enter() };
+    }
 }
 
 pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {

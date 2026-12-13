@@ -11,6 +11,10 @@ struct GuestSceneCalls;
 // frameworks load lazily.
 void EnsureKitBridgesInstalled(GuestSceneCalls &calls);
 
+// Installs headless-safe bridges (Foundation, Location/WeatherDaemon, DNS,
+// NSURLSession, Security, Logging, CloudKit) inside VPM .appex extensions.
+void EnsureHeadlessWidgetKitBridgesInstalled(GuestSceneCalls &calls);
+
 // Releases per-session Kit bridge state (AudioUnit renderers, pending HTTP
 // tasks, document/share pickers, etc.) when a guest session exits.
 void CleanupSessionKitBridges();

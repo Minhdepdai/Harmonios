@@ -165,7 +165,7 @@ int SafeCaRendererProbe(char *json, size_t len, int scene)
                  << "0123456789abcdef"[uiSnapshot.machSendRequest[index] & 15];
         }
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
-            "unhandled Mach request size=%{public}u bytes=%{public}s",
+            "unhandled Mach request size=%{public}zu bytes=%{public}s",
             uiSnapshot.machSendRequestSize, dump.str().c_str());
     }
     OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",

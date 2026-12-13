@@ -1,0 +1,19 @@
+#pragma once
+#include <cstdint>
+#include <string>
+
+struct HmIosSimulatorConfig {
+    std::string iosRoot;
+    std::string hostFilesDir;
+    uint32_t width = 1284;
+    uint32_t height = 2778;
+    uint32_t ppi = 458;
+    uint32_t refreshHz = 120;
+};
+
+bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &error);
+void hm_ios_simulator_stop();
+void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float normY, uint64_t timeNs);
+void hm_ios_simulator_button(uint32_t usagePage, uint32_t usage, bool down, uint64_t timeNs);
+void hm_ios_simulator_set_battery(uint32_t percent, bool charging, bool external);
+std::string hm_ios_simulator_status_json();

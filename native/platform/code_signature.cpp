@@ -1,5 +1,6 @@
 #include "code_signature.h"
 #include "cache_image.h"
+#include "guest_files.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -41,7 +42,24 @@ std::string hm_prepare_code_signature(HmCacheImage &image)
     image.entitlementsXml.clear();
     image.entitlementsDer.clear();
     if (!image.executable || !*image.executable) return "code-signature-executable-missing";
-    const int fd = open(image.executable, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    std::string hostExecutable(image.executable);
+    int openFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+    if (image.fullSimulatorRoot && image.sysroot && image.sysroot[0]) {
+        std::string resolved;
+        if (hm_sim_resolve_host_path(image.sysroot, image.executable, resolved)) {
+            hostExecutable = std::move(resolved);
+        } else {
+            std::string root(image.sysroot);
+            while (root.size() > 1 && root.back() == '/') root.pop_back();
+            if (image.executable[0] == '/') {
+                hostExecutable = root + image.executable;
+            } else {
+                hostExecutable = root + "/" + image.executable;
+            }
+        }
+        openFlags = O_RDONLY | O_CLOEXEC;
+    }
+    const int fd = open(hostExecutable.c_str(), openFlags);
     if (fd < 0) return "code-signature-open-failed";
     struct stat info {};
     uint8_t header[32] {};

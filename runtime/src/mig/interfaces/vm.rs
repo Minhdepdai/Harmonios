@@ -216,53 +216,149 @@ impl VmSubsystem {
         } else {
             let Some(entry) = process
                 .mach_hub
-                .lookup_memory_entry(process.pid, object_port)
+                .lookup_memory_entry_info(process.pid, object_port)
             else {
-                return None;
+                return Some(MigReply::kern_return(KernReturn::InvalidArgument));
             };
             Some(entry)
-        };
-        let Some(map) = process.vm_map else {
-            return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
         };
         let mut address = request.quad(48)?;
         let size = request.quad(56)?;
         let mask = request.quad(64)?;
         let flags = request.word(72)?;
         let entry_offset = request.quad(76)?;
+        let copy_flag = request.word(84)? != 0;
         let current_protection = request.word(88)?;
         let maximum_protection = request.word(92)?;
         if current_protection & !maximum_protection != 0 {
             return None;
         }
-        let error = unsafe {
-            map(
-                process.host_context,
-                &mut address,
-                size,
-                mask,
-                flags,
-                if memory_entry.is_some() {
-                    current_protection | 2
+
+        // Fast & live shared-FD mapping path (`CA::Render::Shmem` / `xpc_shmem_t`!)
+        let error = if let (Some(entry), Some(map_file)) = (memory_entry, process.map_file) {
+            if entry.fd >= 0 {
+                let total_off = entry.base_offset.saturating_add(entry_offset);
+                let aligned_off = total_off & !0x3fff;
+                let sub_off = total_off & 0x3fff;
+                let map_len = (size.saturating_add(sub_off).saturating_add(0x3fff)) & !0x3fff;
+                let map_flags = if copy_flag || entry.immutable { 2 } else { 1 }; // 1 = MAP_SHARED, 2 = MAP_PRIVATE
+                let user_flags = flags & 0x00ff_ffff;
+                let is_fixed = (user_flags & 1) == 0; // VM_FLAGS_ANYWHERE == 1
+                if !is_fixed {
+                    let mut mapped_base = address;
+                    let errno = unsafe {
+                        map_file(
+                            process.host_context,
+                            &mut mapped_base,
+                            map_len,
+                            current_protection & 3,
+                            map_flags,
+                            entry.fd,
+                            aligned_off,
+                        )
+                    };
+                    if errno == 0 {
+                        address = mapped_base + sub_off;
+                        KernReturn::Success.code()
+                    } else {
+                        KernReturn::NoSpace.code()
+                    }
+                } else if let Some(vm_map) = process.vm_map {
+                    let mut base_addr = address & !0x3fff;
+                    let rc = unsafe {
+                        vm_map(
+                            process.host_context,
+                            &mut base_addr,
+                            map_len,
+                            mask,
+                            flags,
+                            (current_protection & 3).max(1),
+                        )
+                    };
+                    if rc == 0 {
+                        #[cfg(unix)]
+                        unsafe {
+                            extern "C" {
+                                fn mmap(
+                                    addr: *mut std::ffi::c_void,
+                                    len: usize,
+                                    prot: i32,
+                                    flags: i32,
+                                    fd: i32,
+                                    off: i64,
+                                ) -> *mut std::ffi::c_void;
+                            }
+                            let host_flags =
+                                (if map_flags == 1 { 0x01 } else { 0x02 }) | 0x10; // MAP_SHARED/PRIVATE | MAP_FIXED
+                            let ptr = mmap(
+                                base_addr as *mut std::ffi::c_void,
+                                map_len as usize,
+                                (current_protection & 3) as i32,
+                                host_flags,
+                                entry.fd,
+                                aligned_off as i64,
+                            );
+                            if !ptr.is_null() && (ptr as isize) != -1 {
+                                address = base_addr + sub_off;
+                                KernReturn::Success.code()
+                            } else {
+                                KernReturn::InvalidAddress.code()
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            KernReturn::NotSupported.code()
+                        }
+                    } else {
+                        rc
+                    }
                 } else {
-                    current_protection
-                },
-            )
+                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                }
+            } else {
+                u32::MAX
+            }
+        } else {
+            u32::MAX
         };
-        if error == KernReturn::Success.code() {
-            if let Some((src_addr, entry_size)) = memory_entry {
-                if src_addr != 0 && entry_offset < entry_size {
-                    let copy_len = size.min(entry_size - entry_offset) as usize;
-                    if copy_len > 0 && copy_len <= 64 * 1024 * 1024 {
-                        if let Some(write) = process.copy_out {
-                            let src_ptr = (src_addr + entry_offset) as *const u8;
-                            let _ =
-                                unsafe { write(process.host_context, address, src_ptr, copy_len) };
+
+        let error = if error != u32::MAX {
+            error
+        } else {
+            let Some(map) = process.vm_map else {
+                return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+            };
+            let rc = unsafe {
+                map(
+                    process.host_context,
+                    &mut address,
+                    size,
+                    mask,
+                    flags,
+                    if memory_entry.is_some() {
+                        current_protection | 2
+                    } else {
+                        current_protection
+                    },
+                )
+            };
+            if rc == KernReturn::Success.code() {
+                if let Some(entry) = memory_entry {
+                    if entry.src_addr != 0 && entry_offset < entry.size {
+                        let copy_len = size.min(entry.size - entry_offset) as usize;
+                        if copy_len > 0 && copy_len <= 64 * 1024 * 1024 {
+                            if let Some(write) = process.copy_out {
+                                let src_ptr = (entry.src_addr + entry_offset) as *const u8;
+                                let _ = unsafe {
+                                    write(process.host_context, address, src_ptr, copy_len)
+                                };
+                            }
                         }
                     }
                 }
             }
-        }
+            rc
+        };
         let mut reply = [0u8; 72];
         MigEncoder::write_ndr(&mut reply, 24);
         MigEncoder::write_word(&mut reply, 32, error);
@@ -287,19 +383,24 @@ impl VmSubsystem {
         {
             return None;
         }
+        let parent_port = request.word(28)?;
         let req_size = request.quad(48)?;
         let req_offset = request.quad(56)?;
-        let Some(entry_port) = process
-            .mach_hub
-            .register_memory_entry(process, req_offset, req_size)
-        else {
+        let permission = request.word(64)?;
+        let Some((entry_port, actual_size)) = process.mach_hub.create_memory_entry_full(
+            process,
+            req_size,
+            req_offset,
+            permission,
+            parent_port,
+        ) else {
             return Some(MigReply::kern_return(KernReturn::NoSpace));
         };
         let mut reply = [0u8; 72];
         MigEncoder::write_word(&mut reply, 24, 1);
         MigEncoder::write_port_descriptor(&mut reply, 28, entry_port, PortDisposition::MoveSend);
         MigEncoder::write_ndr(&mut reply, 40);
-        MigEncoder::write_quad(&mut reply, 48, req_size);
+        MigEncoder::write_quad(&mut reply, 48, actual_size);
         Some(MigReply::Buffer {
             bytes: reply,
             size: 56,
@@ -457,7 +558,10 @@ impl MigSubsystem for VmSubsystem {
                 MachVmRoutine::Allocate => Self::handle_allocate(process, rcv_cap, request),
                 MachVmRoutine::Deallocate => Self::handle_deallocate(process, rcv_cap, request),
                 MachVmRoutine::Protect => Self::handle_protect(process, rcv_cap, request),
-                MachVmRoutine::Inherit | MachVmRoutine::Msync | MachVmRoutine::BehaviorSet => {
+                MachVmRoutine::Inherit
+                | MachVmRoutine::Msync
+                | MachVmRoutine::BehaviorSet
+                | MachVmRoutine::RangeCreate => {
                     if rcv_cap < 36 {
                         return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                     }
@@ -484,7 +588,6 @@ impl MigSubsystem for VmSubsystem {
                 | MachVmRoutine::RemapNew
                 | MachVmRoutine::DeferredReclamationBufferAllocate
                 | MachVmRoutine::DeferredReclamationBufferFlush
-                | MachVmRoutine::RangeCreate
                 | MachVmRoutine::DeferredReclamationBufferResize
                 | MachVmRoutine::UpdatePointersWithRemoteTags
                 | MachVmRoutine::DeferredReclamationBufferQuery => {

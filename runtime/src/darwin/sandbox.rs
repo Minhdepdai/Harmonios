@@ -5,18 +5,33 @@
 //! path are emulated here. All other operations retain the previous ENOSYS
 //! failure, so this does not claim MAC policy enforcement or sandbox access.
 
+use super::vpm_proc;
 use super::{Process, TrapFrame};
 
+const ENOMEM: u32 = 12;
 const EFAULT: u32 = 14;
+const EINVAL: u32 = 22;
 const ERANGE: u32 = 34;
-const SANDBOX_CHECK_PID: u64 = 0;
+const ENOTSUP: u32 = 45;
+const ENOATTR: u32 = 93;
+const SANDBOX_APPLY_BYTECODE: u64 = 0;
+const SANDBOX_INIT_WITH_PARAMS: u64 = 1;
+const SANDBOX_CHECK: u64 = 2;
 const SANDBOX_RELEASE_EXTENSION: u64 = 3;
 const GET_CONTAINER_PATH: u64 = 4;
+const SANDBOX_EXTENSION_ISSUE: u64 = 5;
+const SANDBOX_EXTENSION_CONSUME: u64 = 6;
 const SANDBOX_CHECK_AUDIT_TOKEN: u64 = 7;
+const SANDBOX_INIT_FROM_PID: u64 = 0x1e;
+const SET_CONTAINER_FOR_AUDIT_TOKEN: u64 = 0x42;
 const GET_CONTAINER_EXPECTED: u64 = 67;
+const QTN_PROC_APPLY_TO_SELF: u64 = 87;
 const AMFI_CHECK_DYLD_POLICY_SELF: u64 = 90;
+const AMFI_LAUNCH_CONSTRAINT_MATCHES: u64 = 102;
+const ROOTLESS_SET_STORAGE_CLASS: u64 = 0x105;
 // AMFI_DYLD_OUTPUT_ALLOW_AT_PATH (0x1) | AMFI_DYLD_OUTPUT_ALLOW_FALLBACK_PATHS (0x8)
 const AMFI_DYLD_ALLOW_AT_AND_FALLBACK: u64 = 0x9;
+const AMFI_DYLD_ALLOW_ALL_SIMULATOR: u64 = 0x3ff;
 const GUEST_ROOT: &[u8] = b"/\0";
 
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
@@ -56,10 +71,15 @@ fn get_container_expected(process: &Process, arguments: u64) -> u32 {
     if first == 0 || second == 0 {
         return EFAULT;
     }
-    if let Some(error) = write_u64(process, copy_out, first, 1) {
+    let expected = if vpm_proc::is_simulator_mode() {
+        u64::from(vpm_proc::container_of(process.pid).is_some())
+    } else {
+        1
+    };
+    if let Some(error) = write_u64(process, copy_out, first, expected) {
         return error;
     }
-    if let Some(error) = write_u64(process, copy_out, second, 1) {
+    if let Some(error) = write_u64(process, copy_out, second, expected) {
         return error;
     }
     0
@@ -129,10 +149,213 @@ fn amfi_check_dyld_policy(process: &Process, policy_ptr: u64, arguments: u64) ->
     if output_ptr == 0 {
         return Some(EFAULT);
     }
-    if let Some(error) = write_u64(process, copy_out, output_ptr, AMFI_DYLD_ALLOW_AT_AND_FALLBACK) {
+    let policy_flags = if vpm_proc::is_simulator_mode() {
+        AMFI_DYLD_ALLOW_ALL_SIMULATOR
+    } else {
+        AMFI_DYLD_ALLOW_AT_AND_FALLBACK
+    };
+    if let Some(error) = write_u64(process, copy_out, output_ptr, policy_flags) {
         return Some(error);
     }
     Some(0)
+}
+
+fn amfi_launch_constraint_matches(process: &Process, policy_ptr: u64, arguments: u64) -> Option<u32> {
+    let (Some(copy_in), Some(copy_out)) = (process.copy_in, process.copy_out) else {
+        return Some(super::DARWIN_ENOSYS as u32);
+    };
+    let mut policy = [0u8; 5];
+    if policy_ptr == 0
+        || unsafe { copy_in(process.host_context, policy_ptr, policy.as_mut_ptr(), policy.len()) }
+            != 0
+        || &policy != b"AMFI\0"
+    {
+        return None;
+    }
+    let mut res_ptr_buf = [0u8; 8];
+    if arguments == 0
+        || unsafe {
+            copy_in(
+                process.host_context,
+                arguments.wrapping_add(0x30),
+                res_ptr_buf.as_mut_ptr(),
+                8,
+            )
+        } != 0
+    {
+        return Some(EFAULT);
+    }
+    let res_ptr = u64::from_le_bytes(res_ptr_buf);
+    let zero = 0u32.to_le_bytes();
+    if res_ptr == 0
+        || unsafe { copy_out(process.host_context, res_ptr, zero.as_ptr(), 4) } != 0
+    {
+        return Some(EFAULT);
+    }
+    Some(0)
+}
+
+fn simulator_get_container_path(process: &Process, arguments: u64) -> u32 {
+    let (Some(copy_in), Some(copy_out)) = (process.copy_in, process.copy_out) else {
+        return super::DARWIN_ENOSYS as u32;
+    };
+    let mut values = [0u8; 32];
+    if arguments == 0
+        || unsafe {
+            copy_in(
+                process.host_context,
+                arguments,
+                values.as_mut_ptr(),
+                values.len(),
+            )
+        } != 0
+    {
+        return EFAULT;
+    }
+    let req_pid = read_i64(&values, 0);
+    let target_pid = if req_pid == 0 {
+        process.pid
+    } else {
+        req_pid as u32
+    };
+    let buf_ptr = read_u64(&values, 16);
+    let buf_size = read_u64(&values, 24);
+    let Some(container) = vpm_proc::container_of(target_pid) else {
+        return ENOTSUP;
+    };
+    let need = (container.len() + 1) as u64;
+    if buf_size < need {
+        return ENOMEM;
+    }
+    if buf_ptr == 0 {
+        return EFAULT;
+    }
+    let mut cbytes = Vec::with_capacity(container.len() + 1);
+    cbytes.extend_from_slice(container.as_bytes());
+    cbytes.push(0);
+    if unsafe { copy_out(process.host_context, buf_ptr, cbytes.as_ptr(), cbytes.len()) } != 0 {
+        return EFAULT;
+    }
+    0
+}
+
+fn sandbox_set_container(process: &Process, arguments: u64) -> u32 {
+    let Some(copy_in) = process.copy_in else {
+        return EFAULT;
+    };
+    let mut values = [0u8; 24];
+    if arguments == 0
+        || unsafe { copy_in(process.host_context, arguments, values.as_mut_ptr(), 24) } != 0
+    {
+        return EFAULT;
+    }
+    let req_pid = read_i64(&values, 0);
+    let target_pid = if req_pid == 0 {
+        process.pid
+    } else {
+        req_pid as u32
+    };
+    let path_ptr = read_u64(&values, 16);
+    if path_ptr != 0 {
+        if let Ok(path) = vpm_proc::copy_in_cstring(process, path_ptr, 1024) {
+            vpm_proc::set_container(target_pid, &path);
+        }
+    }
+    0
+}
+
+fn sandbox_check(process: &Process, arguments: u64) -> u32 {
+    let (Some(copy_in), Some(copy_out)) = (process.copy_in, process.copy_out) else {
+        return EFAULT;
+    };
+    let mut values = [0u8; 24];
+    if arguments == 0
+        || unsafe { copy_in(process.host_context, arguments, values.as_mut_ptr(), 24) } != 0
+    {
+        return EFAULT;
+    }
+    let res_ptr = read_u64(&values, 0);
+    let target_pid = {
+        let p = read_i64(&values, 8);
+        if p == 0 { process.pid } else { p as u32 }
+    };
+    let op_ptr = read_u64(&values, 16);
+    if res_ptr == 0 {
+        return EFAULT;
+    }
+    let answer = u64::from(op_ptr == 0 && vpm_proc::is_sandboxed(target_pid));
+    write_u64(process, copy_out, res_ptr, answer).unwrap_or(0)
+}
+
+fn sandbox_extension_issue(process: &Process, arguments: u64) -> u32 {
+    let (Some(copy_in), Some(copy_out)) = (process.copy_in, process.copy_out) else {
+        return EFAULT;
+    };
+    let mut values = [0u8; 56];
+    if arguments == 0
+        || unsafe { copy_in(process.host_context, arguments, values.as_mut_ptr(), 56) } != 0
+    {
+        return EFAULT;
+    }
+    let cls_ptr = read_u64(&values, 0);
+    let subj_ptr = read_u64(&values, 16);
+    let out_ptr = read_u64(&values, 32);
+    if out_ptr == 0 {
+        return EFAULT;
+    }
+    let cls = if cls_ptr != 0 {
+        vpm_proc::copy_in_cstring(process, cls_ptr, 256)
+            .unwrap_or_else(|_| "com.apple.app-sandbox.read-write".into())
+    } else {
+        "com.apple.app-sandbox.read-write".into()
+    };
+    let subj = if subj_ptr != 0 {
+        vpm_proc::copy_in_cstring(process, subj_ptr, 1024).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut token = format!(
+        "0000000000000000000000000000000000000000000000000000000000000000;00;00000000;00000000;00000000;000000000000001a;{cls};01;0;{subj}"
+    );
+    if token.len() >= 2047 {
+        token.truncate(2047);
+    }
+    token.push('\0');
+    if unsafe { copy_out(process.host_context, out_ptr, token.as_ptr(), token.len()) } != 0 {
+        return EFAULT;
+    }
+    0
+}
+
+fn sandbox_extension_consume(process: &Process, arguments: u64) -> u32 {
+    let (Some(copy_in), Some(copy_out)) = (process.copy_in, process.copy_out) else {
+        return EFAULT;
+    };
+    let mut values = [0u8; 24];
+    if arguments == 0
+        || unsafe { copy_in(process.host_context, arguments, values.as_mut_ptr(), 24) } != 0
+    {
+        return EFAULT;
+    }
+    let handle_out = read_u64(&values, 16);
+    if handle_out != 0 {
+        let h = vpm_proc::alloc_sandbox_extension_handle() as u64;
+        if let Some(err) = write_u64(process, copy_out, handle_out, h) {
+            return err;
+        }
+    }
+    0
+}
+
+fn is_quarantine_policy(process: &Process, policy_ptr: u64) -> bool {
+    let Some(copy_in) = process.copy_in else {
+        return false;
+    };
+    let mut policy = [0u8; 11];
+    policy_ptr != 0
+        && unsafe { copy_in(process.host_context, policy_ptr, policy.as_mut_ptr(), policy.len()) }
+            == 0
+        && &policy == b"Quarantine\0"
 }
 
 fn is_sandbox_policy(process: &Process, policy_ptr: u64) -> bool {
@@ -149,16 +372,65 @@ fn is_sandbox_policy(process: &Process, policy_ptr: u64) -> bool {
 /// Dispatch the audited `sandbox_ms` operations. `None` identifies an
 /// unsupported operation; the caller maps that to Darwin ENOSYS.
 pub(super) fn sandbox_ms(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    match frame.arguments[1] {
-        SANDBOX_CHECK_PID | SANDBOX_CHECK_AUDIT_TOKEN | SANDBOX_RELEASE_EXTENSION
-            if is_sandbox_policy(process, frame.arguments[0]) =>
-        {
-            Some(0)
-        }
-        GET_CONTAINER_PATH => Some(get_container_path(process, frame.arguments[2])),
-        GET_CONTAINER_EXPECTED => Some(get_container_expected(process, frame.arguments[2])),
-        AMFI_CHECK_DYLD_POLICY_SELF => {
-            amfi_check_dyld_policy(process, frame.arguments[0], frame.arguments[2])
+    let policy_ptr = frame.arguments[0];
+    let op = frame.arguments[1];
+    let args_ptr = frame.arguments[2];
+
+    if is_quarantine_policy(process, policy_ptr) {
+        return Some(if op == QTN_PROC_APPLY_TO_SELF {
+            0
+        } else {
+            ENOATTR
+        });
+    }
+
+    if is_sandbox_policy(process, policy_ptr) {
+        return Some(match op {
+            SANDBOX_APPLY_BYTECODE | SANDBOX_INIT_WITH_PARAMS | SANDBOX_INIT_FROM_PID => {
+                if vpm_proc::is_simulator_mode() {
+                    vpm_proc::set_sandboxed(process.pid);
+                }
+                0
+            }
+            SANDBOX_CHECK => sandbox_check(process, args_ptr),
+            SANDBOX_CHECK_AUDIT_TOKEN | SANDBOX_RELEASE_EXTENSION => 0,
+            GET_CONTAINER_PATH => {
+                if vpm_proc::is_simulator_mode() {
+                    simulator_get_container_path(process, args_ptr)
+                } else {
+                    get_container_path(process, args_ptr)
+                }
+            }
+            SANDBOX_EXTENSION_ISSUE => sandbox_extension_issue(process, args_ptr),
+            SANDBOX_EXTENSION_CONSUME => sandbox_extension_consume(process, args_ptr),
+            SET_CONTAINER_FOR_AUDIT_TOKEN => sandbox_set_container(process, args_ptr),
+            GET_CONTAINER_EXPECTED => get_container_expected(process, args_ptr),
+            ROOTLESS_SET_STORAGE_CLASS => {
+                let Some(copy_in) = process.copy_in else {
+                    return Some(EFAULT);
+                };
+                let mut vals = [0u8; 16];
+                if args_ptr == 0
+                    || unsafe { copy_in(process.host_context, args_ptr, vals.as_mut_ptr(), 16) }
+                        != 0
+                {
+                    EFAULT
+                } else if read_u64(&vals, 8) == 0 {
+                    EINVAL
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        });
+    }
+
+    match op {
+        GET_CONTAINER_PATH => Some(get_container_path(process, args_ptr)),
+        GET_CONTAINER_EXPECTED => Some(get_container_expected(process, args_ptr)),
+        AMFI_CHECK_DYLD_POLICY_SELF => amfi_check_dyld_policy(process, policy_ptr, args_ptr),
+        AMFI_LAUNCH_CONSTRAINT_MATCHES => {
+            amfi_launch_constraint_matches(process, policy_ptr, args_ptr)
         }
         _ => None,
     }

@@ -236,7 +236,22 @@ fn empty_reply(id: u32, local: u32) -> [u8; 44] {
     status_reply(id, local, IOReturn::NoDevice.code())
 }
 
+pub(super) fn user_client_trap(
+    process: &Process,
+    connect_port: u32,
+    index: u32,
+    args: &[u64; 6],
+) -> u64 {
+    if super::vpm_proc::is_simulator_mode() {
+        return super::iokit_sim::user_client_trap(process, connect_port, index, args);
+    }
+    IOReturn::Unsupported.code() as u64
+}
+
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    if super::vpm_proc::is_simulator_mode() {
+        return super::iokit_sim::message2(process, frame);
+    }
     let a = frame.arguments;
     let id = (a[4] >> 32) as u32;
     if !matches!(

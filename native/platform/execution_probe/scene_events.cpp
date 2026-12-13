@@ -149,6 +149,16 @@ void SyncGuestFirstResponderFocus(GuestSessionState &session, GuestSceneCalls &c
         responder = FindTextFirstResponder(calls, window, 0, remaining);
     }
 
+    if (session.dismissedTextTarget) {
+        if (!responder) {
+            session.dismissedTextTarget = nullptr;
+        } else if (responder != session.dismissedTextTarget) {
+            session.dismissedTextTarget = nullptr;
+        } else {
+            responder = nullptr;
+        }
+    }
+
     if (session.guestTextTarget) {
         const bool wrongWindow = calls.callObject(session.guestTextTarget, "window") != window;
         const bool resigned = session.guestTextTargetFromFirstResponder &&
@@ -201,6 +211,7 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
         std::chrono::duration_cast<std::chrono::nanoseconds>(until.time_since_epoch()).count()),
         std::memory_order_release);
     calls.DispatchPendingTouches(window, application, session.g_activeGuest, session.g_guestBegin);
+    session.dismissedTextTarget = nullptr;
     // Avoid walking the entire UIKit/SwiftUI view hierarchy on touch Down/Move:
     // text fields focus on touch completion (when persistentTouch clears).
     const bool checkFocus = session.guestTextTarget != nullptr || session.persistentTouch == nullptr;
@@ -285,6 +296,10 @@ bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
             if (calls.callCount(target, "isFirstResponder")) {
                 calls.callObject(target, "resignFirstResponder");
             }
+            if (calls.callCount(target, "isFirstResponder") && calls.lookup(window, "endEditing:")) {
+                calls.callObjects(window, "endEditing:", reinterpret_cast<void *>(1));
+            }
+            session.dismissedTextTarget = calls.callCount(target, "isFirstResponder") ? target : nullptr;
             ClearTextEditingVisuals(session, calls);
             calls.callObject(target, "release");
             session.guestTextTarget = nullptr;

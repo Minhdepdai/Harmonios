@@ -1,11 +1,13 @@
 //! Darwin `sysctl` (202) and `sysctlbyname` (274) implementation.
-use super::{Process, TrapFrame};
+use super::{vpm_proc, Process, TrapFrame};
+use std::sync::{Mutex, OnceLock};
 
 // Private sysctls use kernel-assigned OIDs. This namespace owns its number;
 // callers discover it through NAME2OID rather than relying on an Apple number.
 const CTL_SYSCTL: u32 = 0;
 const CTL_SYSCTL_NAME2OID: u32 = 3;
 const CTL_KERN: u32 = 1;
+const CTL_NET: u32 = 4;
 const CTL_HW: u32 = 6;
 
 const KERN_OSTYPE: u32 = 1;
@@ -18,8 +20,10 @@ const KERN_MAXFILES: u32 = 7;
 const KERN_ARGMAX: u32 = 8;
 const KERN_SECURELEVEL: u32 = 9;
 const KERN_HOSTNAME: u32 = 10;
+const KERN_HOSTID: u32 = 11;
 const KERN_BOOTTIME: u32 = 21;
 const KERN_PROC: u32 = 14;
+const KERN_PROC_ALL: u32 = 0;
 const KERN_PROC_PID: u32 = 1;
 const KINFO_PROC_SIZE: usize = 648;
 const KINFO_PROC_PID_OFFSET: usize = 40;
@@ -75,11 +79,85 @@ const PRIV_CPUSUBFAMILY: [u32; 2] = [PRIV_DOMAIN, 21];
 const PRIV_TARGETTYPE: [u32; 2] = [PRIV_DOMAIN, 22];
 const PRIV_PAGE_FREE_COUNT: [u32; 2] = [PRIV_DOMAIN, 23];
 const PRIV_PAGE_FREE_TARGET: [u32; 2] = [PRIV_DOMAIN, 24];
+const PRIV_WQ_MAX_THREADS: [u32; 2] = [PRIV_DOMAIN, 25];
+const PRIV_SANDBOX_SENTINEL: [u32; 2] = [PRIV_DOMAIN, 26];
+const DYN_DOMAIN: u32 = 0x484d_0002;
+const MAX_DYN_SYSCTLS: usize = 64;
+
+#[derive(Clone)]
+struct DynSysctlEntry {
+    name: String,
+    value: Option<Vec<u8>>,
+}
+
+static DYN_SYSCTLS: OnceLock<Mutex<Vec<DynSysctlEntry>>> = OnceLock::new();
+
+fn dyn_table() -> &'static Mutex<Vec<DynSysctlEntry>> {
+    DYN_SYSCTLS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(super) fn reset_for_boot() {
+    if let Some(tbl) = DYN_SYSCTLS.get() {
+        tbl.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn dyn_find_or_alloc(name: &[u8], create: bool) -> Option<u32> {
+    if name.is_empty() || name.len() > 96 {
+        return None;
+    }
+    let key = std::str::from_utf8(name).ok()?;
+    let mut tbl = dyn_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = tbl.iter().position(|e| e.name == key) {
+        return Some(idx as u32);
+    }
+    if create && tbl.len() < MAX_DYN_SYSCTLS {
+        let idx = tbl.len() as u32;
+        tbl.push(DynSysctlEntry {
+            name: key.to_string(),
+            value: None,
+        });
+        return Some(idx);
+    }
+    None
+}
+
+fn dyn_write(process: &Process, idx: u32, newp: u64, newlen: u64) -> Option<u32> {
+    let read = process.copy_in?;
+    let capped = (newlen as usize).min(256);
+    let mut buf = vec![0u8; capped];
+    if capped > 0
+        && unsafe { read(process.host_context, newp, buf.as_mut_ptr(), capped) } != 0
+    {
+        return Some(14);
+    }
+    let mut tbl = dyn_table().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(slot) = tbl.get_mut(idx as usize) else {
+        return Some(2);
+    };
+    slot.value = Some(buf);
+    Some(0)
+}
+
+fn dyn_read(process: &Process, frame: &TrapFrame, idx: u32) -> Option<u32> {
+    let val = {
+        let tbl = dyn_table().lock().unwrap_or_else(|e| e.into_inner());
+        tbl.get(idx as usize).and_then(|s| s.value.clone())
+    };
+    match val {
+        Some(bytes) => emit(process, frame, &bytes),
+        None => Some(2), // ENOENT until guest writes a value
+    }
+}
 
 const GUEST_PAGE_SIZE: i32 = 16384; // iOS ARM64 16 KiB software page size
 const GUEST_MEMSIZE: u64 = 6 * 1024 * 1024 * 1024; // 6 GiB
 const GUEST_PHYSMEM32: u32 = 0x8000_0000; // 2 GiB (standard 32-bit XNU cap)
-const GUEST_TBFREQ: u64 = 24_000_000; // 24 MHz Apple ARM64 timebase
+// Match the 1:1 nanosecond guest Mach timebase (`mach_timebase_info = 1/1`,
+// `mach_absolute_time()` in nanoseconds). Advertising 24 MHz while ticks are
+// nanoseconds compresses `hw.tbfrequency`-derived idle timeouts by ~41.7x
+// (turning 30s daemon idle timeouts into ~0.72s).
+const GUEST_TBFREQ: u64 = 1_000_000_000;
 
 fn realtime_usecs() -> u64 {
     std::time::SystemTime::now()
@@ -157,6 +235,9 @@ fn emit(process: &Process, frame: &TrapFrame, data: &[u8]) -> Option<u32> {
 
 fn reject_write(frame: &TrapFrame) -> Option<u32> {
     if frame.arguments[4] != 0 || frame.arguments[5] != 0 {
+        if vpm_proc::is_simulator_mode() {
+            return Some(0);
+        }
         return Some(1); // EPERM
     }
     None
@@ -172,7 +253,37 @@ enum SysctlValue {
 
 fn emit_value(process: &Process, frame: &TrapFrame, value: SysctlValue) -> Option<u32> {
     if let Some(err) = reject_write(frame) {
-        return Some(err);
+        if err != 0 {
+            return Some(err);
+        }
+        if frame.arguments[2] == 0 && frame.arguments[3] == 0 {
+            return Some(0);
+        }
+    }
+    // XNU `sysctl_io_number`: allow reading a 64-bit integer sysctl into a 4-byte `int`
+    // buffer when its value fits in `i32` (e.g. `hw.pagesize` / `hw.cachelinesize`).
+    if let SysctlValue::Uint64(v) = value {
+        if frame.arguments[2] != 0
+            && frame.arguments[3] != 0
+            && i32::try_from(v).is_ok()
+        {
+            if let Some(read) = process.copy_in {
+                let mut cap = [0u8; 8];
+                if unsafe {
+                    read(
+                        process.host_context,
+                        frame.arguments[3],
+                        cap.as_mut_ptr(),
+                        8,
+                    )
+                } == 0
+                    && u64::from_le_bytes(cap) == 4
+                {
+                    let narrowed = (v as i32).to_le_bytes();
+                    return emit(process, frame, &narrowed);
+                }
+            }
+        }
     }
     match value {
         SysctlValue::Int(v) => emit(process, frame, &v.to_le_bytes()),
@@ -197,6 +308,7 @@ fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
         [CTL_KERN, KERN_ARGMAX] => Some(SysctlValue::Int(1024 * 1024)),
         [CTL_KERN, KERN_SECURELEVEL] => Some(SysctlValue::Int(0)),
         [CTL_KERN, KERN_HOSTNAME] => Some(SysctlValue::Bytes(b"iPhone\0")),
+        [CTL_KERN, KERN_HOSTID] => Some(SysctlValue::Int(0)),
         [CTL_KERN, KERN_BOOTTIME] => Some(SysctlValue::Timeval(boottime_bytes())),
         [CTL_KERN, KERN_MAXFILESPERPROC] => Some(SysctlValue::Int(10240)),
         [CTL_KERN, KERN_MAXPROCPERUID] => Some(SysctlValue::Int(2048)),
@@ -245,6 +357,8 @@ fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
         x if x == PRIV_TARGETTYPE => Some(SysctlValue::Bytes(b"D93\0")),
         x if x == PRIV_PAGE_FREE_COUNT => Some(SysctlValue::Int(100_000)),
         x if x == PRIV_PAGE_FREE_TARGET => Some(SysctlValue::Int(4000)),
+        x if x == PRIV_WQ_MAX_THREADS => Some(SysctlValue::Int(512)),
+        x if x == PRIV_SANDBOX_SENTINEL => Some(SysctlValue::Bytes(b".sb-00000000\0")),
         _ => None,
     }
 }
@@ -257,6 +371,15 @@ enum NameLookup {
 
 fn lookup_name(name: &[u8]) -> Option<NameLookup> {
     if name.starts_with(b"security.mac.") {
+        if vpm_proc::is_simulator_mode() {
+            return match name {
+                b"security.mac.lockdown_mode_state"
+                | b"security.mac.lockdown_mode_state_public" => Some(NameLookup::Oid(PRIV_OPT_ZERO)),
+                b"security.mac.amfi.developer_mode_status" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
+                b"security.mac.sandbox.sentinel" => Some(NameLookup::Oid(PRIV_SANDBOX_SENTINEL)),
+                _ => Some(NameLookup::Errno(2)),
+            };
+        }
         return Some(NameLookup::Errno(2)); // ENOENT
     }
     match name {
@@ -279,6 +402,7 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
         b"kern.argmax" => Some(NameLookup::Oid([CTL_KERN, KERN_ARGMAX])),
         b"kern.securelevel" => Some(NameLookup::Oid([CTL_KERN, KERN_SECURELEVEL])),
         b"kern.hostname" => Some(NameLookup::Oid([CTL_KERN, KERN_HOSTNAME])),
+        b"kern.hostid" => Some(NameLookup::Oid([CTL_KERN, KERN_HOSTID])),
         b"kern.boottime" => Some(NameLookup::Oid([CTL_KERN, KERN_BOOTTIME])),
         b"kern.waketime" => Some(NameLookup::Oid(PRIV_WAKETIME)),
         b"kern.maxfilesperproc" => Some(NameLookup::Oid([CTL_KERN, KERN_MAXFILESPERPROC])),
@@ -298,6 +422,7 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
         b"kern.exclaves_status" => Some(NameLookup::Oid(PRIV_EXCLAVES_STATUS)),
         b"kern.num_tasks" => Some(NameLookup::Oid(PRIV_NUM_TASKS)),
         b"kern.num_threads" => Some(NameLookup::Oid(PRIV_NUM_THREADS)),
+        b"kern.wq_max_threads" => Some(NameLookup::Oid(PRIV_WQ_MAX_THREADS)),
         b"kern.memorystatus_level" => Some(NameLookup::Oid(PRIV_MEMORYSTATUS_LEVEL)),
         b"kern.uuid" => Some(NameLookup::Oid(PRIV_UUID)),
         b"kern.bootsessionuuid" => Some(NameLookup::Oid(PRIV_BOOTSESSIONUUID)),
@@ -354,7 +479,10 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
         | b"hw.optional.floatingpoint"
         | b"hw.optional.neon"
         | b"hw.optional.neon_fp16"
-        | b"hw.optional.armv8_crc32" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
+        | b"hw.optional.armv8_crc32"
+        | b"hw.optional.arm.FEAT_LSE"
+        | b"hw.optional.arm.FEAT_PAuth"
+        | b"net.link.generic.system.ifcount" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
         _ if name.starts_with(b"hw.optional.") => Some(NameLookup::Oid(PRIV_OPT_ZERO)),
         b"vm.ecc.enabled" | b"vm.memory_pressure" | b"vm.shared_region_pager_reclaimed" => {
             Some(NameLookup::Oid(PRIV_OPT_ZERO))
@@ -368,72 +496,133 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
     }
 }
 
+fn fill_kinfo_proc_from_vpm(entry: &vpm_proc::VpmProcEntry, out: &mut [u8; KINFO_PROC_SIZE]) {
+    out.fill(0);
+    out[32..36].copy_from_slice(&0x4u32.to_le_bytes()); // p_flag: P_LP64
+    out[36] = if entry.exited { 5 } else { 2 }; // SZOMB / SRUN
+    out[KINFO_PROC_PID_OFFSET..KINFO_PROC_PID_OFFSET + 4]
+        .copy_from_slice(&(entry.pid as i32).to_le_bytes());
+    out[243..243 + entry.comm.len()].copy_from_slice(&entry.comm);
+    out[392..396].copy_from_slice(&entry.cred.ruid.to_le_bytes());
+    out[396..400].copy_from_slice(&entry.cred.svuid.to_le_bytes());
+    out[400..404].copy_from_slice(&entry.cred.rgid.to_le_bytes());
+    out[404..408].copy_from_slice(&entry.cred.svgid.to_le_bytes());
+    out[420..424].copy_from_slice(&entry.cred.euid.to_le_bytes());
+    out[424..426].copy_from_slice(&1u16.to_le_bytes()); // cr_ngroups
+    out[428..432].copy_from_slice(&entry.cred.egid.to_le_bytes());
+    out[KINFO_PROC_PPID_OFFSET..KINFO_PROC_PPID_OFFSET + 4]
+        .copy_from_slice(&(entry.ppid as i32).to_le_bytes());
+    out[564..568].copy_from_slice(&entry.pgid.max(1).to_le_bytes());
+}
+
 pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let read = process.copy_in?;
     let namelen = frame.arguments[1];
-    if namelen == 4 {
-        let mut mib_bytes = [0u8; 16];
-        if unsafe {
-            read(
-                process.host_context,
-                frame.arguments[0],
-                mib_bytes.as_mut_ptr(),
-                mib_bytes.len(),
-            )
-        } != 0
-        {
-            return Some(14);
-        }
-        let m0 = u32::from_le_bytes(mib_bytes[0..4].try_into().unwrap());
-        let m1 = u32::from_le_bytes(mib_bytes[4..8].try_into().unwrap());
-        let m2 = u32::from_le_bytes(mib_bytes[8..12].try_into().unwrap());
-        let m3 = u32::from_le_bytes(mib_bytes[12..16].try_into().unwrap());
-        if m0 == CTL_KERN && m1 == KERN_PROC && m2 == KERN_PROC_PID {
-            if let Some(err) = reject_write(frame) {
-                return Some(err);
-            }
-            let mut kinfo = [0u8; KINFO_PROC_SIZE];
-            let pid = if m3 != 0 { m3 as i32 } else { process.pid as i32 };
-            kinfo[KINFO_PROC_PID_OFFSET..KINFO_PROC_PID_OFFSET + 4]
-                .copy_from_slice(&pid.to_le_bytes());
-            kinfo[KINFO_PROC_PPID_OFFSET..KINFO_PROC_PPID_OFFSET + 4]
-                .copy_from_slice(&1i32.to_le_bytes());
-            return emit(process, frame, &kinfo);
-        }
-        return None;
+    if namelen == 0 || namelen > 12 {
+        return Some(22); // EINVAL
     }
-    if namelen != 2 {
-        return None;
-    }
-    let mut mib_bytes = [0u8; 8];
+    let mut raw_mib = [0u8; 48];
+    let mib_byte_len = (namelen as usize) * 4;
     if unsafe {
         read(
             process.host_context,
             frame.arguments[0],
-            mib_bytes.as_mut_ptr(),
-            mib_bytes.len(),
+            raw_mib.as_mut_ptr(),
+            mib_byte_len,
         )
     } != 0
     {
         return Some(14);
     }
+    let mut oids = [0u32; 12];
+    for i in 0..(namelen as usize) {
+        oids[i] = u32::from_le_bytes(raw_mib[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+
+    if namelen >= 3 && oids[0] == CTL_KERN && oids[1] == KERN_PROC {
+        if namelen == 4 && oids[2] == KERN_PROC_PID {
+            if let Some(err) = reject_write(frame) {
+                if err != 0 {
+                    return Some(err);
+                }
+            }
+            let pid = if oids[3] != 0 {
+                oids[3]
+            } else {
+                process.pid
+            };
+            if vpm_proc::is_simulator_mode() {
+                let Some(entry) = vpm_proc::snapshot_pid(pid) else {
+                    return emit(process, frame, &[]);
+                };
+                let mut kinfo = [0u8; KINFO_PROC_SIZE];
+                fill_kinfo_proc_from_vpm(&entry, &mut kinfo);
+                return emit(process, frame, &kinfo);
+            }
+            let mut kinfo = [0u8; KINFO_PROC_SIZE];
+            kinfo[KINFO_PROC_PID_OFFSET..KINFO_PROC_PID_OFFSET + 4]
+                .copy_from_slice(&(pid as i32).to_le_bytes());
+            kinfo[KINFO_PROC_PPID_OFFSET..KINFO_PROC_PPID_OFFSET + 4]
+                .copy_from_slice(&1i32.to_le_bytes());
+            return emit(process, frame, &kinfo);
+        }
+        if oids[2] == KERN_PROC_ALL && vpm_proc::is_simulator_mode() {
+            let pids = vpm_proc::list_live_pids();
+            let mut buf = Vec::with_capacity(pids.len() * KINFO_PROC_SIZE);
+            let mut kinfo = [0u8; KINFO_PROC_SIZE];
+            for pid in pids {
+                if let Some(entry) = vpm_proc::snapshot_pid(pid) {
+                    fill_kinfo_proc_from_vpm(&entry, &mut kinfo);
+                    buf.extend_from_slice(&kinfo);
+                }
+            }
+            return emit(process, frame, &buf);
+        }
+        return emit(process, frame, &[]);
+    }
+
+    // CTL_NET (`net.link.generic.system.ifcount` or empty route/iflist fallback)
+    if namelen >= 2 && oids[0] == CTL_NET {
+        if namelen == 5 && oids[..5] == [4, 18, 0, 1, 1] {
+            return emit_value(process, frame, SysctlValue::Int(1));
+        }
+        if oids[1] == 17 || oids[1] == 18 {
+            return emit(process, frame, &[]);
+        }
+        return Some(2);
+    }
+
+    if namelen != 2 {
+        return Some(2); // ENOENT (never ENOSYS)
+    }
+
+    let mib_bytes: [u8; 8] = raw_mib[..8].try_into().unwrap();
     if mib_bytes == BOOTARGS {
         if let Some(err) = reject_write(frame) {
-            return Some(err);
+            if err != 0 {
+                return Some(err);
+            }
         }
-        // This userspace guest has no XNU boot loader arguments or overrides.
-        return emit(process, frame, b"\0");
+        let bootargs: &[u8] = if vpm_proc::is_simulator_mode() {
+            b"launchd_unsecure_cache=1\0"
+        } else {
+            b"\0"
+        };
+        return emit(process, frame, bootargs);
     }
-    let mib = [
-        u32::from_le_bytes(mib_bytes[0..4].try_into().unwrap()),
-        u32::from_le_bytes(mib_bytes[4..8].try_into().unwrap()),
-    ];
+    let mib = [oids[0], oids[1]];
+    if mib[0] == DYN_DOMAIN {
+        if frame.arguments[4] != 0 {
+            return dyn_write(process, mib[1], frame.arguments[4], frame.arguments[5]);
+        }
+        return dyn_read(process, frame, mib[1]);
+    }
     if let Some(value) = lookup_mib(process, mib) {
         return emit_value(process, frame, value);
     }
     // CTL_SYSCTL / CTL_SYSCTL_NAME2OID resolves the name in newp to an integer MIB.
     if mib != [CTL_SYSCTL, CTL_SYSCTL_NAME2OID] {
-        return None;
+        return Some(2);
     }
     let length = frame.arguments[5];
     if length == 0 || length > 1024 {
@@ -453,16 +642,27 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
     let name = &name[..length as usize];
     let name = name.strip_suffix(&[0]).unwrap_or(name);
-    match lookup_name(name)? {
-        NameLookup::Bootargs => emit(process, frame, &BOOTARGS),
-        NameLookup::Errno(err) => Some(err),
-        NameLookup::Oid(oid) => {
+    if let Some(found) = lookup_name(name) {
+        return match found {
+            NameLookup::Bootargs => emit(process, frame, &BOOTARGS),
+            NameLookup::Errno(err) => Some(err),
+            NameLookup::Oid(oid) => {
+                let mut bytes = [0u8; 8];
+                bytes[0..4].copy_from_slice(&oid[0].to_le_bytes());
+                bytes[4..8].copy_from_slice(&oid[1].to_le_bytes());
+                emit(process, frame, &bytes)
+            }
+        };
+    }
+    if vpm_proc::is_simulator_mode() {
+        if let Some(idx) = dyn_find_or_alloc(name, true) {
             let mut bytes = [0u8; 8];
-            bytes[0..4].copy_from_slice(&oid[0].to_le_bytes());
-            bytes[4..8].copy_from_slice(&oid[1].to_le_bytes());
-            emit(process, frame, &bytes)
+            bytes[0..4].copy_from_slice(&DYN_DOMAIN.to_le_bytes());
+            bytes[4..8].copy_from_slice(&idx.to_le_bytes());
+            return emit(process, frame, &bytes);
         }
     }
+    Some(2) // ENOENT
 }
 
 /// BSD syscall 274: `sys_sysctlbyname(name, namelen, old, oldlenp, new, newlen)`.
@@ -486,19 +686,42 @@ pub(super) fn query_by_name(process: &Process, frame: &TrapFrame) -> Option<u32>
     }
     let name = &name[..length as usize];
     let name = name.strip_suffix(&[0]).unwrap_or(name);
-    match lookup_name(name)? {
-        NameLookup::Bootargs => {
-            if let Some(err) = reject_write(frame) {
-                return Some(err);
+    if let Some(found) = lookup_name(name) {
+        return match found {
+            NameLookup::Bootargs => {
+                if let Some(err) = reject_write(frame) {
+                    if err != 0 {
+                        return Some(err);
+                    }
+                }
+                let bootargs: &[u8] = if vpm_proc::is_simulator_mode() {
+                    b"launchd_unsecure_cache=1\0"
+                } else {
+                    b"\0"
+                };
+                emit(process, frame, bootargs)
             }
-            emit(process, frame, b"\0")
+            NameLookup::Errno(err) => Some(err),
+            NameLookup::Oid(oid) => {
+                let Some(value) = lookup_mib(process, oid) else {
+                    return Some(2);
+                };
+                emit_value(process, frame, value)
+            }
+        };
+    }
+    if vpm_proc::is_simulator_mode() {
+        if frame.arguments[4] != 0 {
+            if let Some(idx) = dyn_find_or_alloc(name, true) {
+                return dyn_write(process, idx, frame.arguments[4], frame.arguments[5]);
+            }
+            return Some(0);
         }
-        NameLookup::Errno(err) => Some(err),
-        NameLookup::Oid(oid) => {
-            let value = lookup_mib(process, oid)?;
-            emit_value(process, frame, value)
+        if let Some(idx) = dyn_find_or_alloc(name, false) {
+            return dyn_read(process, frame, idx);
         }
     }
+    Some(2) // ENOENT
 }
 
 #[cfg(test)]

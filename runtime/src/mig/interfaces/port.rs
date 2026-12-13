@@ -1,7 +1,8 @@
 use crate::darwin::abi::{
     IdentityPort, KernReturn, MachMsgReturn, MachPortRight, MigReturn, MPO_CONTEXT_AS_GUARD,
-    MPO_INSERT_SEND_RIGHT, MPO_QLIMIT, MPO_REPLY_PORT,
+    MPO_INSERT_SEND_RIGHT, MPO_QLIMIT, MPO_REPLY_PORT, MPO_STRICT,
 };
+use crate::darwin::vpm_proc;
 use crate::darwin::{Process, TrapFrame};
 use crate::mig::decoder::{MigDecoder, PortDisposition};
 use crate::mig::encoder::MigEncoder;
@@ -15,11 +16,14 @@ impl PortSubsystem {
     fn write_port_status_words(process: &Process, name: u32, buf: &mut [u8], base: usize, qlimit: u32) {
         let pset_count = process.ports.member_pset_count(name);
         let srights = u32::from(process.ports.has_send(name));
-        let (pdrequest, nsrequest) = match process.ports.notification_info(name) {
+        let (mut pdrequest, nsrequest) = match process.ports.notification_info(name) {
             Some((id, _)) if id == NotifyRoutine::PortDestroyed.raw() => (1, 0),
             Some((id, _)) if id == NotifyRoutine::NoSenders.raw() => (0, 1),
             _ => (0, 0),
         };
+        if pdrequest == 0 && process.mach_hub.has_port_destroyed_notify(process.pid, name) {
+            pdrequest = 1;
+        }
         MigEncoder::write_word(buf, base, pset_count); // mps_pset
         MigEncoder::write_word(buf, base + 12, qlimit); // mps_qlimit
         MigEncoder::write_word(buf, base + 24, srights); // mps_srights
@@ -165,7 +169,14 @@ impl MigSubsystem for PortSubsystem {
                 let ret = if let Some(res) = crate::darwin::xpc::drop_send_once(process, name) {
                     res
                 } else {
-                    process.ports.destroy_name(name)
+                    if vpm_proc::is_simulator_mode() && process.ports.has_receive(name) {
+                        let _ = process
+                            .mach_hub
+                            .notify_receive_port_destroyed(process.pid, name, false);
+                        process.ports.destruct_relaxed(name, -i32::MAX)
+                    } else {
+                        process.ports.destroy_name(name)
+                    }
                 };
                 Some(MigReply::success_scalar(ret))
             }
@@ -229,7 +240,21 @@ impl MigSubsystem for PortSubsystem {
                     MachPortRight::Send => process.ports.modify_send_refs(name, delta),
                     MachPortRight::Receive => match delta {
                         0 if process.ports.has_receive(name) => KernReturn::Success.code(),
-                        -1 => process.ports.destroy(name),
+                        -1 => {
+                            let rescued = if vpm_proc::is_simulator_mode() {
+                                let keep_send = process.ports.has_send(name);
+                                process
+                                    .mach_hub
+                                    .notify_receive_port_destroyed(process.pid, name, keep_send)
+                            } else {
+                                false
+                            };
+                            if rescued {
+                                process.ports.destruct_relaxed_with_rescue(name, 0, true)
+                            } else {
+                                process.ports.destroy(name)
+                            }
+                        }
                         d if d < -1 => KernReturn::InvalidValue.code(),
                         _ => KernReturn::UrefsOverflow.code(),
                     },
@@ -295,7 +320,17 @@ impl MigSubsystem for PortSubsystem {
                     notify_desc.name,
                     notify_desc.disposition,
                 ) {
-                    Ok(previous) => {
+                    Ok(mut previous) => {
+                        if msgid == NotifyRoutine::PortDestroyed.raw() {
+                            if let Some(hub_prev) = process.mach_hub.set_port_destroyed_notify(
+                                process,
+                                name,
+                                notify_desc.name,
+                                previous == 0,
+                            ) {
+                                previous = hub_prev;
+                            }
+                        }
                         let mut reply = [0u8; 72];
                         MigEncoder::write_word(&mut reply, 24, 1);
                         MigEncoder::write_port_descriptor(
@@ -847,13 +882,18 @@ impl MigSubsystem for PortSubsystem {
                     Err(err) => return Some(MigReply::failure(err)),
                 };
                 if flags & MPO_QLIMIT != 0 {
-                    if let Err(err) = process.ports.set_queue_limit(name, qlimit) {
+                    let effective_qlimit = if vpm_proc::is_simulator_mode() {
+                        qlimit.min(1024)
+                    } else {
+                        qlimit
+                    };
+                    if let Err(err) = process.ports.set_queue_limit(name, effective_qlimit) {
                         process.ports.discard_unpublished(name);
                         return Some(MigReply::failure(err));
                     }
                 }
                 if flags & MPO_CONTEXT_AS_GUARD != 0 {
-                    let strict = (flags & 0x04) != 0;
+                    let strict = (flags & MPO_STRICT) != 0;
                     let err = process.ports.apply_guard(name, context, strict);
                     if err != KernReturn::Success.code() {
                         process.ports.discard_unpublished(name);
@@ -882,7 +922,21 @@ impl MigSubsystem for PortSubsystem {
                 let port_name = request.word(32)?;
                 let delta = request.word(36)? as i32;
                 let guard = request.quad(40)?;
-                let ret_code = process.ports.destruct(port_name, delta, guard);
+                let ret_code = if vpm_proc::is_simulator_mode() {
+                    let mut rescued = false;
+                    if process.ports.has_receive(port_name) && delta <= 0 {
+                        let keep_send =
+                            process.ports.remaining_send_after_delta(port_name, delta) > 0;
+                        rescued = process
+                            .mach_hub
+                            .notify_receive_port_destroyed(process.pid, port_name, keep_send);
+                    }
+                    process
+                        .ports
+                        .destruct_relaxed_with_rescue(port_name, delta, rescued)
+                } else {
+                    process.ports.destruct(port_name, delta, guard)
+                };
                 Some(MigReply::success_scalar(ret_code))
             }
             MachPortRoutine::Guard => {

@@ -29,7 +29,16 @@ const EV_ERROR: u16 = 0x4000;
 const EV_EOF: u16 = 0x8000;
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
+const EVFILT_VNODE: i16 = -4;
+const EVFILT_PROC: i16 = -5;
+const EVFILT_SIGNAL: i16 = -6;
 const EVFILT_TIMER: i16 = -7;
+const EVFILT_MACHPORT: i16 = -8;
+const EVFILT_FS: i16 = -9;
+const EVFILT_USER: i16 = -10;
+const EVFILT_MEMORYSTATUS: i16 = -14;
+const NOTE_TRIGGER: u32 = 0x0100_0000;
+const KEVENT_FLAG_IMMEDIATE: u32 = 0x0001;
 
 const NOTE_SECONDS: u32 = 0x1;
 const NOTE_USECONDS: u32 = 0x2;
@@ -42,6 +51,7 @@ const EVENT_FLAGS: u16 =
     EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_ONESHOT | EV_CLEAR | EV_RECEIPT;
 
 const KEVENT_SIZE: u64 = 32;
+const KEVENT64_SIZE: u64 = 48;
 const MAX_CHANGES: i32 = 256;
 const MAX_EVENTS: i32 = 256;
 const QUEUES: usize = 8;
@@ -191,10 +201,36 @@ struct SocketSnapshot {
 }
 
 #[derive(Default)]
+struct ProcNote {
+    used: bool,
+    enabled: bool,
+    ident: u32,
+    flags: u16,
+    fflags: u32,
+    udata: u64,
+    seen_execs: u32,
+    seen_forks: u32,
+    delivered_exit: bool,
+}
+
+#[derive(Default)]
+struct UserTriggerNote {
+    used: bool,
+    enabled: bool,
+    triggered: bool,
+    ident: u64,
+    flags: u16,
+    fflags: u32,
+    udata: u64,
+}
+
+#[derive(Default)]
 struct Queue {
     open: AtomicBool,
     timers: [Timer; TIMERS],
     sockets: [SocketNote; TIMERS],
+    procs: std::sync::Mutex<Vec<ProcNote>>,
+    users: std::sync::Mutex<Vec<UserTriggerNote>>,
 }
 
 /// Fixed-capacity ordinary kqueue/timer namespace.
@@ -222,6 +258,12 @@ impl State {
                 for note in &queue.sockets {
                     note.reset();
                 }
+                if let Ok(mut p) = queue.procs.lock() {
+                    p.clear();
+                }
+                if let Ok(mut u) = queue.users.lock() {
+                    u.clear();
+                }
                 return FD_BASE + index as u32;
             }
         }
@@ -246,6 +288,12 @@ impl State {
             note.begin_update();
             note.clear();
             note.end_update();
+        }
+        if let Ok(mut p) = queue.procs.lock() {
+            p.clear();
+        }
+        if let Ok(mut u) = queue.users.lock() {
+            u.clear();
         }
         true
     }
@@ -278,12 +326,14 @@ impl State {
         queue.open.load(Ordering::Acquire).then_some(queue)
     }
 
-    /// Handle ordinary syscall 363 (`kevent`). `None` leaves unrelated or
-    /// unimplemented calls on the normal unsupported-syscall path.
+    /// Handle ordinary syscalls 363 (`kevent`) and 369 (`kevent64`). `None` leaves
+    /// unrelated or unimplemented calls on the normal unsupported-syscall path.
     pub fn kevent(&self, process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
-        if frame.number != 363 {
+        if frame.number != 363 && frame.number != 369 {
             return None;
         }
+        let is_64 = frame.number == 369;
+        let stride = if is_64 { KEVENT64_SIZE } else { KEVENT_SIZE };
         let queue = match self.queue(frame.arguments[0] as u32) {
             Some(queue) => queue,
             None => return Some(Err(EBADF)),
@@ -302,16 +352,26 @@ impl State {
         if nevents > 0 && frame.arguments[3] == 0 {
             return Some(Err(EFAULT));
         }
-        let timeout = match read_timeout(process, read, frame.arguments[5]) {
-            Ok(timeout) => timeout,
-            Err(error) => return Some(Err(error)),
+        let immediate = is_64 && (frame.arguments[5] as u32 & KEVENT_FLAG_IMMEDIATE) != 0;
+        let timeout_arg = if is_64 {
+            frame.arguments[6]
+        } else {
+            frame.arguments[5]
+        };
+        let timeout = if immediate {
+            Some(0)
+        } else {
+            match read_timeout(process, read, timeout_arg) {
+                Ok(timeout) => timeout,
+                Err(error) => return Some(Err(error)),
+            }
         };
 
         let mut output_address = frame.arguments[3];
         let mut output_count = 0u32;
         let mut stored_error = 0;
         for index in 0..nchanges {
-            let address = frame.arguments[1].wrapping_add(index as u64 * KEVENT_SIZE);
+            let address = frame.arguments[1].wrapping_add(index as u64 * stride);
             let event = match copy_in_event(process, read, address) {
                 Ok(event) => event,
                 Err(error) => return Some(Err(error)),
@@ -320,10 +380,10 @@ impl State {
             let wants_receipt = event_flags(&event) & EV_RECEIPT != 0 || result.is_err();
             if wants_receipt && output_count < nevents as u32 {
                 let receipt = receipt(event, result.err().unwrap_or(0));
-                if let Err(error) = copy_out_event(process, write, output_address, &receipt) {
+                if let Err(error) = copy_out_event_sized(process, write, output_address, &receipt, is_64) {
                     return Some(Err(error));
                 }
-                output_address += KEVENT_SIZE;
+                output_address += stride;
                 output_count += 1;
             } else if let Err(error) = result {
                 stored_error = error;
@@ -386,6 +446,7 @@ impl State {
                 now,
                 output_address,
                 nevents as u32 - output_count,
+                is_64,
             ) {
                 Ok((next_address, count)) => {
                     output_address = next_address;
@@ -435,7 +496,90 @@ impl State {
     ) -> Result<(), u32> {
         let filter = i16::from_le_bytes(event[8..10].try_into().unwrap());
         if matches!(filter, EVFILT_READ | EVFILT_WRITE) {
-            return self.apply_socket_change(process, queue, event, filter);
+            let res = self.apply_socket_change(process, queue, event, filter);
+            if res.is_err() && super::vpm_proc::is_simulator_mode() {
+                return Ok(());
+            }
+            return res;
+        }
+        if super::vpm_proc::is_simulator_mode() {
+            if filter == EVFILT_PROC {
+                let flags = event_flags(event);
+                let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
+                let target_pid = u64::from_le_bytes(event[..8].try_into().unwrap()) as u32;
+                let udata = u64::from_le_bytes(event[24..32].try_into().unwrap());
+                let mut procs = queue.procs.lock().unwrap();
+                if flags & EV_DELETE != 0 {
+                    procs.retain(|p| !(p.used && p.ident == target_pid));
+                    return Ok(());
+                }
+                if let Some(existing) = procs.iter_mut().find(|p| p.used && p.ident == target_pid) {
+                    if fflags != 0 {
+                        existing.fflags = fflags;
+                    }
+                    existing.flags = flags;
+                    existing.udata = udata;
+                    if flags & EV_DISABLE != 0 {
+                        existing.enabled = false;
+                    } else if flags & (EV_ADD | EV_ENABLE) != 0 {
+                        existing.enabled = true;
+                    }
+                } else if flags & EV_ADD != 0 {
+                    let (seen_execs, seen_forks) =
+                        super::vpm_proc::current_proc_counters(target_pid);
+                    procs.push(ProcNote {
+                        used: true,
+                        enabled: (flags & EV_DISABLE) == 0,
+                        ident: target_pid,
+                        flags,
+                        fflags,
+                        udata,
+                        seen_execs,
+                        seen_forks,
+                        delivered_exit: false,
+                    });
+                }
+                return Ok(());
+            }
+            if filter == EVFILT_USER {
+                let flags = event_flags(event);
+                let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
+                let ident = u64::from_le_bytes(event[..8].try_into().unwrap());
+                let udata = u64::from_le_bytes(event[24..32].try_into().unwrap());
+                let mut users = queue.users.lock().unwrap();
+                if flags & EV_DELETE != 0 {
+                    users.retain(|u| !(u.used && u.ident == ident));
+                    return Ok(());
+                }
+                if let Some(existing) = users.iter_mut().find(|u| u.used && u.ident == ident) {
+                    existing.udata = udata;
+                    if (fflags & NOTE_TRIGGER) != 0 {
+                        existing.triggered = true;
+                    }
+                    if flags & EV_DISABLE != 0 {
+                        existing.enabled = false;
+                    } else if flags & (EV_ADD | EV_ENABLE) != 0 {
+                        existing.enabled = true;
+                    }
+                } else if flags & EV_ADD != 0 {
+                    users.push(UserTriggerNote {
+                        used: true,
+                        enabled: (flags & EV_DISABLE) == 0,
+                        triggered: (fflags & NOTE_TRIGGER) != 0,
+                        ident,
+                        flags,
+                        fflags: fflags & 0x00ff_ffff,
+                        udata,
+                    });
+                }
+                return Ok(());
+            }
+            if matches!(
+                filter,
+                EVFILT_VNODE | EVFILT_SIGNAL | EVFILT_MACHPORT | EVFILT_FS | EVFILT_MEMORYSTATUS
+            ) {
+                return Ok(());
+            }
         }
         if filter != EVFILT_TIMER {
             return Err(ENOTSUP);
@@ -619,6 +763,7 @@ impl State {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn drain_ready(
         &self,
         process: &Process,
@@ -627,7 +772,9 @@ impl State {
         now: u64,
         mut output_address: u64,
         capacity: u32,
+        is_64: bool,
     ) -> Result<(u64, u32), u32> {
+        let stride = if is_64 { KEVENT64_SIZE } else { KEVENT_SIZE };
         let mut count = 0u32;
         if capacity == 0 {
             return Ok((output_address, 0));
@@ -650,8 +797,8 @@ impl State {
             }
             let ready = timer.snapshot();
             let event = timer_event(ready);
-            copy_out_event(process, write, output_address, &event)?;
-            output_address += KEVENT_SIZE;
+            copy_out_event_sized(process, write, output_address, &event, is_64)?;
+            output_address += stride;
             count += 1;
             timer.begin_update();
             if ready.flags & EV_ONESHOT != 0 {
@@ -692,8 +839,8 @@ impl State {
                 continue;
             }
             let event = socket_event(snapshot, revents, data);
-            copy_out_event(process, write, output_address, &event)?;
-            output_address += KEVENT_SIZE;
+            copy_out_event_sized(process, write, output_address, &event, is_64)?;
+            output_address += stride;
             count += 1;
             note.begin_update();
             if snapshot.flags & EV_ONESHOT != 0 {
@@ -702,6 +849,71 @@ impl State {
                 note.state.fetch_or(PENDING, Ordering::Release);
             }
             note.end_update();
+        }
+        if super::vpm_proc::is_simulator_mode() {
+            if let Ok(mut procs) = queue.procs.try_lock() {
+                for p in procs.iter_mut() {
+                    if count == capacity {
+                        break;
+                    }
+                    if !p.used || !p.enabled {
+                        continue;
+                    }
+                    let Some((fired, data)) = super::vpm_proc::poll_proc_watch(
+                        p.ident,
+                        p.fflags,
+                        &mut p.seen_execs,
+                        &mut p.seen_forks,
+                        &mut p.delivered_exit,
+                    ) else {
+                        continue;
+                    };
+                    let mut event = [0u8; KEVENT_SIZE as usize];
+                    event[..8].copy_from_slice(&(p.ident as u64).to_le_bytes());
+                    event[8..10].copy_from_slice(&EVFILT_PROC.to_le_bytes());
+                    let mut out_flags = p.flags & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
+                    if (fired & 0x8000_0000) != 0 {
+                        out_flags |= EV_EOF | EV_ONESHOT;
+                    }
+                    event[10..12].copy_from_slice(&out_flags.to_le_bytes());
+                    event[12..16].copy_from_slice(&fired.to_le_bytes());
+                    event[16..24].copy_from_slice(&data.to_le_bytes());
+                    event[24..32].copy_from_slice(&p.udata.to_le_bytes());
+                    copy_out_event_sized(process, write, output_address, &event, is_64)?;
+                    output_address += stride;
+                    count += 1;
+                    if (out_flags & EV_ONESHOT != 0) || p.delivered_exit {
+                        p.used = false;
+                        p.enabled = false;
+                    }
+                }
+            }
+            if let Ok(mut users) = queue.users.try_lock() {
+                for u in users.iter_mut() {
+                    if count == capacity {
+                        break;
+                    }
+                    if !u.used || !u.enabled || !u.triggered {
+                        continue;
+                    }
+                    let mut event = [0u8; KEVENT_SIZE as usize];
+                    event[..8].copy_from_slice(&u.ident.to_le_bytes());
+                    event[8..10].copy_from_slice(&EVFILT_USER.to_le_bytes());
+                    let out_flags = u.flags & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
+                    event[10..12].copy_from_slice(&out_flags.to_le_bytes());
+                    event[12..16].copy_from_slice(&u.fflags.to_le_bytes());
+                    event[24..32].copy_from_slice(&u.udata.to_le_bytes());
+                    copy_out_event_sized(process, write, output_address, &event, is_64)?;
+                    output_address += stride;
+                    count += 1;
+                    if u.flags & EV_ONESHOT != 0 {
+                        u.used = false;
+                        u.enabled = false;
+                    } else if u.flags & EV_CLEAR != 0 {
+                        u.triggered = false;
+                    }
+                }
+            }
         }
         Ok((output_address, count))
     }
@@ -822,16 +1034,23 @@ fn copy_in_event(
     Ok(event)
 }
 
-fn copy_out_event(
+fn copy_out_event_sized(
     process: &Process,
     write: super::CopyOut,
     address: u64,
     event: &[u8; KEVENT_SIZE as usize],
+    is_64: bool,
 ) -> Result<(), u32> {
     if address == 0 {
         return Err(EFAULT);
     }
-    if unsafe { write(process.host_context, address, event.as_ptr(), event.len()) } != 0 {
+    if is_64 {
+        let mut ev64 = [0u8; KEVENT64_SIZE as usize];
+        ev64[..KEVENT_SIZE as usize].copy_from_slice(event);
+        if unsafe { write(process.host_context, address, ev64.as_ptr(), ev64.len()) } != 0 {
+            return Err(EFAULT);
+        }
+    } else if unsafe { write(process.host_context, address, event.as_ptr(), event.len()) } != 0 {
         return Err(EFAULT);
     }
     Ok(())

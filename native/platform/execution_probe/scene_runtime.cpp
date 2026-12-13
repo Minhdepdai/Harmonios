@@ -692,11 +692,117 @@ bool GuestWidgetExtListenerShouldAccept(void *self, void *sel, void *listener, v
     return accepted;
 }
 
+static void *gOrigCHSIntentRefIntent = nullptr;
+static void *gOrigCHSIntentRefTypedIntent = nullptr;
+static void *gOrigCHSWidgetIntent = nullptr;
+
+static void *ResolveSiriKitIntentInAppex(GuestSceneCalls &calls, void *rawIntent)
+{
+    if (!rawIntent) return nullptr;
+    void *inAppIntentCls = calls.getClass("INAppIntent");
+    void *inIntentCls = calls.getClass("INIntent");
+    if (!inAppIntentCls || !inIntentCls) return rawIntent;
+    using IsKindFn = bool (*)(void *, void *, void *);
+    void *impIsKind = calls.lookup(rawIntent, "isKindOfClass:");
+    if (!impIsKind) return rawIntent;
+    SyncCurrentGuestX18();
+    if (!reinterpret_cast<IsKindFn>(impIsKind)(rawIntent, calls.selector("isKindOfClass:"), inAppIntentCls)) {
+        return rawIntent;
+    }
+    void *idObj = CallGuestObject(rawIntent, "appIntentIdentifier");
+    const char *idCStr = idObj
+        ? reinterpret_cast<const char *>(CallGuestObject(idObj, "UTF8String"))
+        : nullptr;
+    if (!idCStr || !idCStr[0]) return rawIntent;
+    void *targetCls = calls.getClass(idCStr);
+    if (!targetCls || targetCls == inIntentCls || targetCls == inAppIntentCls) return rawIntent;
+    using IsSubFn = bool (*)(void *, void *, void *);
+    void *impSub = calls.lookup(targetCls, "isSubclassOfClass:");
+    if (!impSub) return rawIntent;
+    SyncCurrentGuestX18();
+    if (!reinterpret_cast<IsSubFn>(impSub)(targetCls, calls.selector("isSubclassOfClass:"), inIntentCls)) {
+        return rawIntent;
+    }
+    void *allocObj = CallGuestObject(targetCls, "alloc");
+    void *inst = allocObj ? CallGuestObject(allocObj, "init") : nullptr;
+    if (inst) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWidgetExt",
+            "Materialized real SiriKit INIntent subclass '%{public}s' -> %{public}p", idCStr, inst);
+        return inst;
+    }
+    return rawIntent;
+}
+
+static void *HookCHSIntentRefIntent(void *self, void *sel)
+{
+    GuestX18Guard guard;
+    using Fn = void *(*)(void *, void *);
+    void *raw = gOrigCHSIntentRefIntent ? reinterpret_cast<Fn>(gOrigCHSIntentRefIntent)(self, sel) : nullptr;
+    GuestSceneCalls calls;
+    return ResolveSiriKitIntentInAppex(calls, raw);
+}
+
+static void *HookCHSIntentRefTypedIntent(void *self, void *sel)
+{
+    GuestX18Guard guard;
+    using Fn = void *(*)(void *, void *);
+    void *raw = gOrigCHSIntentRefTypedIntent ? reinterpret_cast<Fn>(gOrigCHSIntentRefTypedIntent)(self, sel) : nullptr;
+    GuestSceneCalls calls;
+    return ResolveSiriKitIntentInAppex(calls, raw);
+}
+
+static void *HookCHSWidgetIntent(void *self, void *sel)
+{
+    GuestX18Guard guard;
+    using Fn = void *(*)(void *, void *);
+    void *raw = gOrigCHSWidgetIntent ? reinterpret_cast<Fn>(gOrigCHSWidgetIntent)(self, sel) : nullptr;
+    GuestSceneCalls calls;
+    return ResolveSiriKitIntentInAppex(calls, raw);
+}
+
+static void InstallWidgetExtSiriKitIntentBridge(GuestSceneCalls &calls)
+{
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return;
+
+    if (void *refCls = calls.getClass("CHSIntentReference")) {
+        if (void *m = getMethod(refCls, calls.selector("intent"))) {
+            SyncCurrentGuestX18();
+            void *prev = setImplementation(m, reinterpret_cast<void *>(HookCHSIntentRefIntent));
+            if (prev && prev != reinterpret_cast<void *>(HookCHSIntentRefIntent)) gOrigCHSIntentRefIntent = prev;
+        }
+        if (void *m = getMethod(refCls, calls.selector("_typedIntent"))) {
+            SyncCurrentGuestX18();
+            void *prev = setImplementation(m, reinterpret_cast<void *>(HookCHSIntentRefTypedIntent));
+            if (prev && prev != reinterpret_cast<void *>(HookCHSIntentRefTypedIntent)) gOrigCHSIntentRefTypedIntent = prev;
+        }
+    }
+    if (void *wCls = calls.getClass("CHSWidget")) {
+        if (void *m = getMethod(wCls, calls.selector("intent"))) {
+            SyncCurrentGuestX18();
+            void *prev = setImplementation(m, reinterpret_cast<void *>(HookCHSWidgetIntent));
+            if (prev && prev != reinterpret_cast<void *>(HookCHSWidgetIntent)) gOrigCHSWidgetIntent = prev;
+        }
+    }
+}
+
 void GuestWidgetExtensionStartMachListener(void *selfObj, void *sel)
 {
     (void)sel;
     GuestX18Guard x18Guard;
     auto &session = CurrentSession();
+    // Install App Group container fallback + headless Kit bridges (CoreLocation /
+    // WeatherDaemon TeaSettings, DNS, NSURLSession -> Open-Meteo WeatherKit bridge,
+    // Security) BEFORE @main so WeatherWidget.appex and other extensions get
+    // valid group containers and live data.
+    {
+        GuestSceneCalls preCalls;
+        InstallGuestAppGroupContainerFallback(preCalls);
+        EnsureHeadlessWidgetKitBridgesInstalled(preCalls);
+    }
     // Apple WidgetKit .appex binaries have LC_MAIN pointing to _NSExtensionMain
     // while their Swift `@main WidgetBundle.main()` lives at exported `_main`.
     // Invoke `_main` once BEFORE starting NSXPCListener so the extension's real
@@ -756,6 +862,8 @@ void GuestWidgetExtensionStartMachListener(void *selfObj, void *sel)
         return;
     }
     GuestSceneCalls calls;
+    EnsureHeadlessWidgetKitBridgesInstalled(calls);
+    InstallWidgetExtSiriKitIntentBridge(calls);
     void *nsBundleCls = calls.getClass("NSBundle");
     void *mainBundle = nsBundleCls ? CallGuestObject(nsBundleCls, "mainBundle") : nullptr;
     void *bundleIdObj = mainBundle ? CallGuestObject(mainBundle, "bundleIdentifier") : nullptr;

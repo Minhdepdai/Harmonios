@@ -75,7 +75,7 @@ pub struct Files {
 impl Default for Files {
     fn default() -> Self {
         Self {
-            entries: (0..256)
+            entries: (0..1024)
                 .map(|_| Entry {
                     descriptor: AtomicI32::new(FREE),
                     operations: AtomicU32::new(0),
@@ -99,13 +99,23 @@ impl Files {
         self.insert_typed(host, path, DescriptorKind::File)
     }
     pub fn insert_typed(&self, host: i32, path: &[u8], kind: DescriptorKind) -> Option<u32> {
+        self.insert_from(3, host, path, kind)
+    }
+    pub fn insert_from(
+        &self,
+        min_guest: u32,
+        host: i32,
+        path: &[u8],
+        kind: DescriptorKind,
+    ) -> Option<u32> {
         if host < 0 || path.len() >= 1024 || path.contains(&0) {
             return None;
         }
+        let skip = (min_guest as usize).max(3);
         self.entries
             .iter()
             .enumerate()
-            .skip(3)
+            .skip(skip)
             .find_map(|(index, entry)| {
                 entry
                     .descriptor
@@ -120,6 +130,40 @@ impl Files {
                 entry.descriptor.store(host, Ordering::Release);
                 Some(index as u32)
             })
+    }
+    pub fn insert_at(
+        &self,
+        guest: u32,
+        host: i32,
+        path: &[u8],
+        kind: DescriptorKind,
+        context: *const c_void,
+        close_cb: Option<CloseDescriptor>,
+    ) -> bool {
+        if host < 0 || path.len() >= 1024 || path.contains(&0) {
+            return false;
+        }
+        let Some(entry) = self.entries.get(guest as usize) else {
+            return false;
+        };
+        if let Some(cb) = close_cb {
+            let _ = self.close(guest, context, cb);
+        }
+        if entry
+            .descriptor
+            .compare_exchange(FREE, INSERTING, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        for (slot, value) in entry.path.iter().zip(path) {
+            slot.store(*value, Ordering::Relaxed);
+        }
+        entry.path[path.len()].store(0, Ordering::Relaxed);
+        entry.kind.store(kind as u8, Ordering::Relaxed);
+        entry.synthetic_dir_emitted.store(0, Ordering::Relaxed);
+        entry.descriptor.store(host, Ordering::Release);
+        true
     }
     pub fn host(&self, guest: u32) -> Option<i32> {
         self.entries.get(guest as usize).and_then(|slot| {
@@ -237,7 +281,7 @@ impl Files {
         None
     }
     pub fn drain(&self, mut close: impl FnMut(i32)) {
-        for index in 3..self.entries.len() {
+        for index in 0..self.entries.len() {
             if let Some(host) = self.take(index as u32) {
                 close(host);
             }

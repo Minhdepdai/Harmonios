@@ -64,6 +64,20 @@ fn fstatat_path(
         return Ok((rooted, path.len()));
     }
     if descriptor == AT_FDCWD {
+        if super::vpm_proc::is_simulator_mode() {
+            let cwd = super::vpm_proc::cwd_of(process.pid);
+            let base = cwd.trim_end_matches('/');
+            let size = base
+                .len()
+                .checked_add(1 + path.len())
+                .filter(|size| *size < MAX_PATH)
+                .ok_or(ENAMETOOLONG)?;
+            let mut rooted = [0u8; MAX_PATH];
+            rooted[..base.len()].copy_from_slice(base.as_bytes());
+            rooted[base.len()] = b'/';
+            rooted[base.len() + 1..size].copy_from_slice(path);
+            return Ok((rooted, size));
+        }
         let size = path
             .len()
             .checked_add(1)
@@ -84,15 +98,31 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     let callback = process.file_stat?;
     let copy_out = process.copy_out?;
     let (parent, path, flags, output) = match number {
-        // Confined native lookup rejects symlinks; regular bundle metadata
-        // has identical stat64/lstat64 layout without following host links.
+        // Confined native lookup rejects symlinks; in full simulator mode,
+        // lstat* variants pass flags=1 (AT_SYMLINK_NOFOLLOW) to the chroot VFS.
         188 | 190 | 279 | 280 | 338 | 340 | 341 | 342 => {
             let mut path = [0u8; MAX_PATH];
-            let size = match read_path(process, frame.arguments[0], &mut path) {
+            let mut size = match read_path(process, frame.arguments[0], &mut path) {
                 Ok(size) => size,
                 Err(error) => return Some(error),
             };
-            (-1, Some((path, size)), 0, frame.arguments[1])
+            if super::vpm_proc::is_simulator_mode() && path[0] != b'/' {
+                match fstatat_path(process, AT_FDCWD, &path[..size]) {
+                    Ok((resolved, rsize)) => {
+                        path = resolved;
+                        size = rsize;
+                    }
+                    Err(error) => return Some(error),
+                }
+            }
+            let stat_flags = if super::vpm_proc::is_simulator_mode()
+                && matches!(number, 190 | 280 | 340 | 342)
+            {
+                1
+            } else {
+                0
+            };
+            (-1, Some((path, size)), stat_flags, frame.arguments[1])
         }
         189 | 281 | 339 | 343 => {
             let guest = match u32::try_from(frame.arguments[0]) {
@@ -110,7 +140,8 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
             // The data backend already opens every path component with
             // O_NOFOLLOW. Both Darwin no-follow variants are satisfied for
             // the regular files and directories exposed by that mount.
-            let supported = if process.file_mutate.is_some() {
+            let sim_mode = super::vpm_proc::is_simulator_mode();
+            let supported = if process.file_mutate.is_some() || sim_mode {
                 0x820
             } else {
                 0
@@ -123,8 +154,9 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
                 Ok(size) => size,
                 Err(error) => return Some(error),
             };
+            let stat_flags = if sim_mode && (flags & 0x820) != 0 { 1 } else { 0 };
             match fstatat_path(process, frame.arguments[0] as i32, &path[..size]) {
-                Ok((path, size)) => (-1, Some((path, size)), 0, frame.arguments[2]),
+                Ok((path, size)) => (-1, Some((path, size)), stat_flags, frame.arguments[2]),
                 Err(error) => return Some(error),
             }
         }
@@ -214,13 +246,21 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
         return Some(0);
     }
     let mut metadata = [0u8; STAT64_SIZE];
+    let access_stat_flags = if number == 466
+        && super::vpm_proc::is_simulator_mode()
+        && (frame.arguments[3] & 0x20) != 0
+    {
+        1
+    } else {
+        0
+    };
     let error = unsafe {
         callback(
             process.host_context,
             -1,
             path.as_ptr(),
             size,
-            0,
+            access_stat_flags,
             metadata.as_mut_ptr(),
             metadata.len(),
         )
@@ -293,13 +333,18 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(EINVAL);
     }
     let mut metadata = [0; STAT64_SIZE];
+    let getattr_stat_flags = if super::vpm_proc::is_simulator_mode() && (flags & 1) != 0 {
+        1
+    } else {
+        0
+    };
     let error = unsafe {
         stat(
             process.host_context,
             -1,
             path.as_ptr(),
             size,
-            0,
+            getattr_stat_flags,
             metadata.as_mut_ptr(),
             metadata.len(),
         )
@@ -314,6 +359,7 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     const OBJECT_TYPE: u32 = 0x0000_0008;
     const OBJTAG: u32 = 0x0000_0010;
     const OBJID: u32 = 0x0000_0020;
+    const PAROBJID: u32 = 0x0000_0080;
     const CRTIME: u32 = 0x0000_0200;
     const MODTIME: u32 = 0x0000_0400;
     const CHGTIME: u32 = 0x0000_0800;
@@ -323,7 +369,10 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     const ACCESS_MASK: u32 = 0x0002_0000;
     const FILE_FLAGS: u32 = 0x0004_0000;
     const FILE_ID: u32 = 0x0200_0000;
+    const PARENT_ID: u32 = 0x0400_0000;
     const FULL_PATH: u32 = 0x0800_0000;
+    const ADDEDTIME: u32 = 0x1000_0000;
+    const DATA_PROTECT_FLAGS: u32 = 0x4000_0000;
     const LINK_COUNT: u32 = 0x0000_0001;
     const FILE_TOTALSIZE: u32 = 0x0000_0002;
     const FILE_ALLOCSIZE: u32 = 0x0000_0004;
@@ -342,7 +391,9 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         | ACCESS_MASK
         | FILE_FLAGS
         | FILE_ID
-        | FULL_PATH;
+        | FULL_PATH
+        | ADDEDTIME
+        | DATA_PROTECT_FLAGS;
     const SUPPORTED_FILES: u32 =
         LINK_COUNT | FILE_TOTALSIZE | FILE_ALLOCSIZE | FILE_DATALENGTH | FILE_DATAALLOCSIZE;
     let requested = u32::from_le_bytes(list[4..8].try_into().unwrap());
@@ -369,19 +420,85 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let cfurl_resource_query = (flags & !0x827 == 0)
         && vol_req == 0
         && (returned & RETURNED_ATTRS != 0);
+    // Simulator Mode volume UUID / volume attributes queries (e.g. `fseventsd` querying
+    // `ATTR_VOL_UUID = 0x40000`, `securityd`/`bluetoothd` querying `ATTR_VOL_INFO|ATTR_VOL_ATTRIBUTES = 0xc0000000`).
+    if super::vpm_proc::is_simulator_mode()
+        && vol_req != 0
+        && (vol_req & !(0x8000_0000 | 0x4000_0000 | 0x0004_0000)) == 0
+        && (vol_req & (0x4000_0000 | 0x0004_0000)) != 0
+        && (requested & !RETURNED_ATTRS) == 0
+        && dir_req == 0
+        && files == 0
+        && fork_req == 0
+    {
+        const VOL_UUID: [u8; 16] = [
+            0x2e, 0x2a, 0xb4, 0x7b, 0x9c, 0x29, 0x3d, 0x5b,
+            0x9f, 0x11, 0x2f, 0x6e, 0x6c, 0x2c, 0x1a, 0x27,
+        ];
+        let mut vbuf = [0u8; 96];
+        let mut vused = 4usize;
+        if requested & RETURNED_ATTRS != 0 {
+            vbuf[4..8].copy_from_slice(&RETURNED_ATTRS.to_le_bytes());
+            vbuf[8..12].copy_from_slice(&(vol_req & (0x4000_0000 | 0x0004_0000)).to_le_bytes());
+            vused += 20;
+        }
+        if vol_req & 0x0004_0000 != 0 {
+            vbuf[vused..vused + 16].copy_from_slice(&VOL_UUID);
+            vused += 16;
+        }
+        if vol_req & 0x4000_0000 != 0 {
+            // `vol_attributes_attr_t`: two `attribute_set_t` (validattr[20] + nativeattr[20]).
+            for off in [0usize, 20usize] {
+                vbuf[vused + off..vused + off + 4].copy_from_slice(&SUPPORTED.to_le_bytes());
+                vbuf[vused + off + 4..vused + off + 8]
+                    .copy_from_slice(&(0x8000_0000u32 | 0x4000_0000 | 0x0004_0000).to_le_bytes());
+                vbuf[vused + off + 8..vused + off + 12].copy_from_slice(&1u32.to_le_bytes());
+                vbuf[vused + off + 12..vused + off + 16]
+                    .copy_from_slice(&SUPPORTED_FILES.to_le_bytes());
+            }
+            vused += 40;
+        }
+        if capacity < vused as u64 && flags & 4 == 0 {
+            return Some(34);
+        }
+        vbuf[..4].copy_from_slice(&(vused as u32).to_le_bytes());
+        return Some(
+            if unsafe {
+                copy_out(
+                    process.host_context,
+                    output,
+                    vbuf.as_ptr(),
+                    vused.min(capacity as usize),
+                )
+            } == 0
+            {
+                0
+            } else {
+                EFAULT
+            },
+        );
+    }
+    const DIR_LINKCOUNT: u32 = 0x0000_0001;
+    let returned_dir = if file_type == 2 {
+        dir_req & DIR_LINKCOUNT
+    } else {
+        0
+    };
     // When returned attributes are requested, unsupported attributes can be
     // omitted provided the caller did not ask for their packed placeholders
     // (FSOPT_PACK_INVAL_ATTRS = 0x8). Volume queries keep ENOTSUP.
-    if ((flags & !0x807 != 0) && !foundation_path_query && !cfurl_resource_query)
+    if ((flags & !0x827 != 0) && !foundation_path_query && !cfurl_resource_query)
         || (vol_req != 0)
         || (returned & RETURNED_ATTRS == 0
             && (requested != returned
                 || files != returned_files
-                || dir_req != 0
+                || dir_req != returned_dir
                 || fork_req != 0))
     {
         static LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        if LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        // 0x2b (NAME | DEVID | OBJTYPE | OBJID) is Darwin libc realpath()'s fast-path
+        // probe, which intentionally receives ENOTSUP (45) to fall back to lstat/readlink.
+        if requested != 0x2b && LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
             super::xpc::console_line(
                 process,
                 format_args!(
@@ -396,6 +513,7 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let mut used = 4;
     if returned & RETURNED_ATTRS != 0 {
         bytes[used..used + 4].copy_from_slice(&returned.to_le_bytes());
+        bytes[used + 8..used + 12].copy_from_slice(&returned_dir.to_le_bytes());
         bytes[used + 12..used + 16].copy_from_slice(&returned_files.to_le_bytes());
         used += 20;
     }
@@ -421,8 +539,16 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         used += 4;
     }
     if returned & OBJID != 0 {
-        bytes[used..used + 4].copy_from_slice(&metadata[8..12]);
-        bytes[used + 4..used + 8].copy_from_slice(&0u32.to_le_bytes());
+        bytes[used..used + 8].copy_from_slice(&metadata[8..16]);
+        used += 8;
+    }
+    if returned & PAROBJID != 0 {
+        let parent_ino: u64 = if &path[..size] == b"/" || &path[..size] == b"/private/var" {
+            1
+        } else {
+            2
+        };
+        bytes[used..used + 8].copy_from_slice(&parent_ino.to_le_bytes());
         used += 8;
     }
     if returned & CRTIME != 0 {
@@ -457,9 +583,33 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         bytes[used..used + 8].copy_from_slice(&metadata[8..16]);
         used += 8;
     }
+    if returned & PARENT_ID != 0 {
+        let parent_ino: u64 = if &path[..size] == b"/" || &path[..size] == b"/private/var" {
+            1
+        } else {
+            2
+        };
+        bytes[used..used + 8].copy_from_slice(&parent_ino.to_le_bytes());
+        used += 8;
+    }
     let path_reference = used;
     if returned & FULL_PATH != 0 {
         used += 8;
+    }
+    if returned & ADDEDTIME != 0 {
+        bytes[used..used + 16].copy_from_slice(&metadata[64..80]);
+        used += 16;
+    }
+    if returned & DATA_PROTECT_FLAGS != 0 {
+        // Class D (PROTECTION_CLASS_D = 4, readable while locked / no per-file encryption),
+        // required by keybagd, timed, Foundation, and PosterBoard.
+        bytes[used..used + 4].copy_from_slice(&4u32.to_le_bytes());
+        used += 4;
+    }
+    if returned_dir & DIR_LINKCOUNT != 0 {
+        let links = (u16::from_le_bytes(metadata[6..8].try_into().unwrap()) as u32).max(2);
+        bytes[used..used + 4].copy_from_slice(&links.to_le_bytes());
+        used += 4;
     }
     if returned_files & LINK_COUNT != 0 {
         let links = u16::from_le_bytes(metadata[6..8].try_into().unwrap()) as u32;
@@ -575,51 +725,54 @@ pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u
     if count > size {
         return Some(Err(5));
     }
-    // Inject synthetic mount-point directory entries so file managers browsing
-    // `/` or `/var` can navigate into `/var` and `/var/mobile`.
+    // Inject synthetic mount-point directory entries in standalone per-app mode
+    // so file managers browsing `/` or `/var` can navigate into `/var` and `/var/mobile`.
+    // In full simulator mode, `ios-root/` already contains real `/var` and `/private/var/mobile`.
     let mut vpath_buf = [0u8; 1024];
-    if let Some(vlen) = process.files.path(guest, &mut vpath_buf) {
-        let mut vpath = &vpath_buf[..vlen];
-        while vpath.last() == Some(&0) {
-            vpath = &vpath[..vpath.len() - 1];
-        }
-        while vpath.len() > 1 && vpath.ends_with(b"/") {
-            vpath = &vpath[..vpath.len() - 1];
-        }
-        let synthetic: Option<(&[u8], u64)> = match vpath {
-            b"/" | b"/." => Some((b"var", 0x7661_7200)),
-            b"/var" | b"/private/var" => Some((b"mobile", 0x6d6f_6200)),
-            _ => None,
-        };
-        if let Some((name, ino)) = synthetic {
-            let mut present = false;
-            let mut at = 0usize;
-            while at + 21 <= count {
-                let reclen = u16::from_le_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
-                let namlen = u16::from_le_bytes([bytes[at + 18], bytes[at + 19]]) as usize;
-                if reclen < 21 || at + reclen > count {
-                    break;
-                }
-                if at + 21 + namlen <= count && &bytes[at + 21..at + 21 + namlen] == name {
-                    present = true;
-                    break;
-                }
-                at += reclen;
+    if !super::vpm_proc::is_simulator_mode() {
+        if let Some(vlen) = process.files.path(guest, &mut vpath_buf) {
+            let mut vpath = &vpath_buf[..vlen];
+            while vpath.last() == Some(&0) {
+                vpath = &vpath[..vpath.len() - 1];
             }
-            let rec_len = (25 + name.len() + 7) & !7;
-            if !present
-                && count + rec_len <= size
-                && process.files.mark_synthetic_dir_emitted(guest)
-            {
-                let entry = &mut bytes[count..count + rec_len];
-                entry.fill(0);
-                entry[0..8].copy_from_slice(&ino.to_le_bytes());
-                entry[8..16].copy_from_slice(&0x7fff_fff0i64.to_le_bytes());
-                entry[16..18].copy_from_slice(&(rec_len as u16).to_le_bytes());
-                entry[18..20].copy_from_slice(&(name.len() as u16).to_le_bytes());
-                entry[20] = 4; // DT_DIR
-                entry[21..21 + name.len()].copy_from_slice(name);
-                count += rec_len;
+            while vpath.len() > 1 && vpath.ends_with(b"/") {
+                vpath = &vpath[..vpath.len() - 1];
+            }
+            let synthetic: Option<(&[u8], u64)> = match vpath {
+                b"/" | b"/." => Some((b"var", 0x7661_7200)),
+                b"/var" | b"/private/var" => Some((b"mobile", 0x6d6f_6200)),
+                _ => None,
+            };
+            if let Some((name, ino)) = synthetic {
+                let mut present = false;
+                let mut at = 0usize;
+                while at + 21 <= count {
+                    let reclen = u16::from_le_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
+                    let namlen = u16::from_le_bytes([bytes[at + 18], bytes[at + 19]]) as usize;
+                    if reclen < 21 || at + reclen > count {
+                        break;
+                    }
+                    if at + 21 + namlen <= count && &bytes[at + 21..at + 21 + namlen] == name {
+                        present = true;
+                        break;
+                    }
+                    at += reclen;
+                }
+                let rec_len = (25 + name.len() + 7) & !7;
+                if !present
+                    && count + rec_len <= size
+                    && process.files.mark_synthetic_dir_emitted(guest)
+                {
+                    let entry = &mut bytes[count..count + rec_len];
+                    entry.fill(0);
+                    entry[0..8].copy_from_slice(&ino.to_le_bytes());
+                    entry[8..16].copy_from_slice(&0x7fff_fff0i64.to_le_bytes());
+                    entry[16..18].copy_from_slice(&(rec_len as u16).to_le_bytes());
+                    entry[18..20].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                    entry[20] = 4; // DT_DIR
+                    entry[21..21 + name.len()].copy_from_slice(name);
+                    count += rec_len;
+                }
             }
         }
     }
@@ -778,38 +931,85 @@ pub(super) fn write(
         } else {
             -1
         };
-        let mut bytes = [0u8; 4096];
-        let size = (length as u64).min(bytes.len() as u64) as usize;
-        if size != 0
-            && unsafe {
+        if length < 0 {
+            return Err(EINVAL);
+        }
+        let total = length as usize;
+        if total == 0 {
+            let empty = [0u8; 0];
+            let mut count = 0usize;
+            let error = unsafe {
+                callback(
+                    process.host_context,
+                    file.host(),
+                    empty.as_ptr(),
+                    0,
+                    offset,
+                    &mut count,
+                )
+            };
+            if error != 0 {
+                return Err(error);
+            }
+            return Ok(0);
+        }
+        let chunk_cap = total.min(16384);
+        let mut bytes = vec![0u8; chunk_cap];
+        let mut total_written = 0usize;
+        while total_written < total {
+            let chunk_len = (total - total_written).min(chunk_cap);
+            let src_addr = frame.arguments[1]
+                .checked_add(total_written as u64)
+                .ok_or(EFAULT)?;
+            if unsafe {
                 copy_in(
                     process.host_context,
-                    frame.arguments[1],
+                    src_addr,
                     bytes.as_mut_ptr(),
-                    size,
+                    chunk_len,
                 )
             } != 0
-        {
-            return Err(EFAULT);
+            {
+                return if total_written > 0 {
+                    Ok(total_written as u64)
+                } else {
+                    Err(EFAULT)
+                };
+            }
+            let chunk_offset = if positioned {
+                offset
+                    .checked_add(total_written as i64)
+                    .ok_or(EINVAL)?
+            } else {
+                -1
+            };
+            let mut count = 0usize;
+            let error = unsafe {
+                callback(
+                    process.host_context,
+                    file.host(),
+                    bytes.as_ptr(),
+                    chunk_len,
+                    chunk_offset,
+                    &mut count,
+                )
+            };
+            if error != 0 {
+                return if total_written > 0 {
+                    Ok(total_written as u64)
+                } else {
+                    Err(error)
+                };
+            }
+            if count > chunk_len {
+                return Err(5);
+            }
+            total_written += count;
+            if count < chunk_len {
+                break;
+            }
         }
-        let mut count = 0;
-        let error = unsafe {
-            callback(
-                process.host_context,
-                file.host(),
-                bytes.as_ptr(),
-                size,
-                offset,
-                &mut count,
-            )
-        };
-        if error != 0 {
-            return Err(error);
-        }
-        if count > size {
-            return Err(5);
-        }
-        Ok(count as u64)
+        Ok(total_written as u64)
     })())
 }
 
@@ -855,21 +1055,21 @@ pub(super) fn mutate(process: &Process, frame: &TrapFrame, number: i32) -> Optio
             0,
         ),
         475 => (136, args[0] as i32, args[1], None, false, args[2] as u32),
-        487 if (args[2] & !0x7) == 0 => (
+        487 if (args[2] & !0x1f) == 0 => (
             128,
             AT_FDCWD,
             args[0],
             Some((AT_FDCWD, args[1])),
             false,
-            args[2] as u32,
+            (args[2] as u32) & 0x7,
         ),
-        488 if (args[4] & !0x7) == 0 => (
+        488 if (args[4] & !0x1f) == 0 => (
             128,
             args[0] as i32,
             args[1],
             Some((args[2] as i32, args[3])),
             false,
-            args[4] as u32,
+            (args[4] as u32) & 0x7,
         ),
         _ => return None,
     };

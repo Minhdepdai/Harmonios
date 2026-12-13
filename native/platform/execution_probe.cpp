@@ -19,6 +19,10 @@
 #include <window_manager/oh_display_manager.h>
 #endif
 
+extern "C" void hm_vpm_apply_spawn_ports(HmProcess *process);
+extern "C" void hm_vpm_wait_if_suspended(const HmProcess *process);
+extern "C" bool hm_vpm_stash_exec_state(HmProcess *process);
+
 using namespace hm::probe;
 
 namespace hm::probe {
@@ -114,33 +118,58 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
     cache.stackSize = stackSize;
     cache.executable = executable.c_str();
     cache.sysroot = sysroot.c_str();
+    const bool isFullSim = session.fullSimulatorProcess.load(std::memory_order_acquire);
+    if (isFullSim) {
+        cache.fullSimulatorRoot = true;
+    }
+    session.execReplaced = false;
     const auto signature = hm_prepare_code_signature(cache);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared");
     if (!signature.empty()) { munmap(allocation, stackSize + 2 * guardSize); result.status = signature; return result; }
     uint64_t sp = 0;
-    std::vector<const char *> extraArgv;
-    if (executable.size() >= 18 &&
-        executable.compare(executable.size() - 18, 18, "/containermanagerd") == 0) {
-        // Match /System/Library/LaunchDaemons/com.apple.containermanagerd.plist
-        // with global bundle/system container mode and kernel-upcall disabled for
-        // single-host-PID VPM execution.
-        extraArgv = {
-            "--runmode=agent",
-            "--user-container-mode=fixed",
-            "--bundle-container-mode=global",
-            "--system-container-mode=global",
-            "--kernel-upcall=no",
-        };
+    int32_t stackBuildErr = 0;
+    if (isFullSim) {
+        std::vector<const char *> argvPtrs;
+        argvPtrs.reserve(session.customArgv.size());
+        for (const auto &a : session.customArgv) argvPtrs.push_back(a.c_str());
+        std::vector<const char *> envpPtrs;
+        envpPtrs.reserve(session.customEnvp.size());
+        for (const auto &e : session.customEnvp) envpPtrs.push_back(e.c_str());
+        stackBuildErr = (mprotect(stack, stackSize, PROT_READ | PROT_WRITE) != 0) ? -10 :
+            hm_build_boot_stack_full(stack, stackSize, reinterpret_cast<uintptr_t>(appHeader),
+                executable.c_str(),
+                argvPtrs.empty() ? nullptr : argvPtrs.data(), argvPtrs.size(),
+                envpPtrs.empty() ? nullptr : envpPtrs.data(), envpPtrs.size(),
+                &sp);
+    } else {
+        std::vector<const char *> extraArgv;
+        if (executable.size() >= 18 &&
+            executable.compare(executable.size() - 18, 18, "/containermanagerd") == 0) {
+            extraArgv = {
+                "--runmode=agent",
+                "--user-container-mode=fixed",
+                "--bundle-container-mode=global",
+                "--system-container-mode=global",
+                "--kernel-upcall=no",
+            };
+        }
+        stackBuildErr = (mprotect(stack, stackSize, PROT_READ | PROT_WRITE) != 0) ? -10 :
+            hm_build_boot_stack_with_args(stack, stackSize, reinterpret_cast<uintptr_t>(appHeader),
+                executable.c_str(),
+                extraArgv.empty() ? nullptr : extraArgv.data(), extraArgv.size(),
+                &sp, !cache.dataRoot.empty());
     }
-    if (mprotect(stack, stackSize, PROT_READ | PROT_WRITE) ||
-        hm_build_boot_stack_with_args(stack, stackSize, reinterpret_cast<uintptr_t>(appHeader),
-            executable.c_str(),
-            extraArgv.empty() ? nullptr : extraArgv.data(), extraArgv.size(),
-            &sp, !cache.dataRoot.empty())) {
+    if (stackBuildErr != 0) {
         result.status = "dyld-stack-setup-failed";
         result.error = errno;
     } else {
-        auto *process = hm_process_create(session.logicalPid ? session.logicalPid : getpid(), getppid(), gettid());
+        const uint32_t createPid = session.logicalPid
+            ? static_cast<uint32_t>(session.logicalPid)
+            : static_cast<uint32_t>(getpid());
+        const uint32_t createPpid = isFullSim
+            ? session.parentLogicalPid
+            : static_cast<uint32_t>(getppid());
+        auto *process = hm_process_create(createPid, createPpid, gettid());
         if (!process) result.status = "process-create-failed";
         else {
             hm_process_set_executable(process, executable.c_str(), executable.size());
@@ -167,7 +196,7 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
             hm_process_set_file_stat(process, hm_guest_file_stat);
             hm_process_set_file_io(process, hm_guest_file_read, hm_guest_file_seek);
             hm_process_set_file_read_into(process, hm_guest_file_read_into);
-            if (!cache.dataRoot.empty()) {
+            if (isFullSim || !cache.dataRoot.empty()) {
                 hm_process_set_file_mutation(process, hm_guest_file_write, hm_guest_file_mutate, hm_guest_file_sync);
                 hm_process_set_file_readlink(process, hm_guest_file_readlink);
                 hm_process_set_file_truncate(process, hm_guest_file_truncate);
@@ -175,20 +204,28 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
             hm_process_set_directory_reader(process, hm_guest_read_directory);
             hm_process_set_code_signature(process, hm_guest_code_signature_blob);
             hm_process_set_resolve_file_id(process, hm_guest_resolve_file_id);
-            // Native evidence: control actually reached Apple dyld's entry.
-            // App handoff remains a separate fact and must set appExecuted
-            // at the real App entry call.
+            if (isFullSim) {
+                hm_vpm_apply_spawn_ports(process);
+                hm_vpm_wait_if_suspended(process);
+            }
             result.dyldEntered = true;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Entering Apple dyld entry=0x%{public}llx", (unsigned long long)cache.entry);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "Entering Apple dyld entry=0x%{public}llx pid=%{public}u exe=%{public}s",
+                (unsigned long long)cache.entry, createPid, executable.c_str());
             uint64_t dyldEntryNs = 0;
             hm_guest_clock(nullptr, 0, &dyldEntryNs);
             session.dyldEntryNs.store(dyldEntryNs, std::memory_order_release);
             Execute(cache.entry, result, 0, process, 0, reinterpret_cast<void *>(sp), appHeader, &cache, &session);
             result.selfRebaseWitness = hm_bootstrap_rebase_witness(cache);
+            if (isFullSim) {
+                session.execReplaced = hm_vpm_stash_exec_state(process);
+            }
             hm_process_destroy(process);
-            CleanupSessionKitBridges();
-            hm_harmony_surface_destroy_swapchain();
-            hm_ca_renderer_cleanup_session();
+            if (!isFullSim) {
+                CleanupSessionKitBridges();
+                hm_harmony_surface_destroy_swapchain();
+                hm_ca_renderer_cleanup_session();
+            }
             result.status = result.status == "diagnostic-timeout" ? "dyld-diagnostic-timeout" :
                 result.status == "execution-cancelled" ? "dyld-execution-cancelled" :
                 result.signal == SIGTRAP && static_cast<int32_t>(result.syscall) == 521 ? "dyld-aborted" :

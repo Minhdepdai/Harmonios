@@ -30,7 +30,7 @@ extern "C" void hm_set_guest_interface_style(int32_t style)
 extern "C" void hm_set_guest_safe_area(double top, double left, double bottom, double right)
 {
     auto &session = CurrentSession();
-    const bool changed = session.g_safeTop.exchange(top, std::memory_order_acq_rel) != top |
+    const bool changed = (session.g_safeTop.exchange(top, std::memory_order_acq_rel) != top) |
         (session.g_safeLeft.exchange(left, std::memory_order_acq_rel) != left) |
         (session.g_safeBottom.exchange(bottom, std::memory_order_acq_rel) != bottom) |
         (session.g_safeRight.exchange(right, std::memory_order_acq_rel) != right);

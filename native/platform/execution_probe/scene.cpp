@@ -52,7 +52,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     static constexpr bool kRunOffscreenProbeDuringWindowBringup = false;
     if (kRunOffscreenProbeDuringWindowBringup && !CurrentSession().caRendererProbeAttempted.exchange(true, std::memory_order_acq_rel)) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
-            "probe thread isMain=%{public}llu", callCount(getClass("NSThread"), "isMainThread"));
+            "probe thread isMain=%{public}lu", callCount(getClass("NSThread"), "isMainThread"));
         std::vector<char> caProbeJson(16384, 0);
         hm_safe_ca_renderer_probe_scene3(caProbeJson.data(), caProbeJson.size());
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",

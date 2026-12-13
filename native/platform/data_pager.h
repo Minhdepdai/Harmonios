@@ -37,6 +37,7 @@ public:
         uint64_t expectedPreferred = 0);
     void Reset();
     void MarkLoaded(uint64_t offset, uint64_t size, uint8_t protection);
+    bool ReserveUnloaded();
     bool Contains(uint64_t address, uint64_t size) const;
     bool Fault(uint64_t address);
     bool Access(uint64_t address, uint64_t size, uint8_t protection);
@@ -57,5 +58,6 @@ private:
     std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";
     std::vector<Mapping> mappings_;
+    std::unique_ptr<uint8_t[]> stagingBuf_;
     std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
 };

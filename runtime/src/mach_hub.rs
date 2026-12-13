@@ -27,6 +27,27 @@ const MACH_MSG_TYPE_MOVE_SEND_ONCE: u32 = 18;
 const MACH_MSG_TYPE_COPY_SEND: u32 = 19;
 const MACH_MSG_TYPE_MAKE_SEND: u32 = 20;
 const MACH_MSG_TYPE_MAKE_SEND_ONCE: u32 = 21;
+const MACH_MSG_TYPE_DISPOSE_RECEIVE: u32 = 24;
+const MACH_MSG_TYPE_DISPOSE_SEND: u32 = 25;
+const MACH_MSG_TYPE_DISPOSE_SEND_ONCE: u32 = 26;
+const MACH_PORT_TYPE_DEAD_NAME: u32 = 1 << 20;
+
+fn copyin_result_disposition(disp: u32) -> Option<u32> {
+    match disp {
+        0 => Some(0),
+        MACH_MSG_TYPE_MOVE_RECEIVE => Some(MACH_MSG_TYPE_MOVE_RECEIVE),
+        MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MAKE_SEND => {
+            Some(MACH_MSG_TYPE_MOVE_SEND)
+        }
+        MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+            Some(MACH_MSG_TYPE_MOVE_SEND_ONCE)
+        }
+        MACH_MSG_TYPE_DISPOSE_RECEIVE
+        | MACH_MSG_TYPE_DISPOSE_SEND
+        | MACH_MSG_TYPE_DISPOSE_SEND_ONCE => Some(0),
+        _ => None,
+    }
+}
 
 const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
 const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
@@ -39,7 +60,7 @@ const MACH_SEND_INVALID_DATA: u32 = 0x1000_0002;
 const MACH_SEND_INVALID_RIGHT: u32 = 0x1000_000a;
 const MAX_VPM_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_VPM_OOL_BYTES: usize = 4 * 1024 * 1024;
-const MAX_INBOX_CAPACITY: usize = 256;
+const MAX_INBOX_CAPACITY: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GlobalPortId(pub u64);
@@ -138,6 +159,20 @@ impl ProcessInbox {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    pub fn debug_summary(&self) -> String {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items = Vec::new();
+        for m in q.iter().take(6) {
+            let id = if m.bytes.len() >= 24 {
+                read_u32(&m.bytes, 20)
+            } else {
+                0
+            };
+            items.push(format!("0x{:x}(id=0x{:x},from={})", m.dest_port, id, m.sender_pid));
+        }
+        format!("len={} [{}]", q.len(), items.join(", "))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +185,12 @@ struct PortObject {
     owner_pid: u32,
     owner_port: u32,
     send_holders: Vec<(u32, u32)>,
+    /// Global port ID armed via `mach_port_request_notification(..., MACH_NOTIFY_PORT_DESTROYED = 69)`.
+    /// When the receive right would be destroyed (by task exit or `mach_port_destruct` /
+    /// `mach_port_destroy` / `mach_port_mod_refs`), the receive right is transferred back to
+    /// the notifier in a 40-byte complex `MACH_NOTIFY_PORT_DESTROYED` (69) Mach message instead
+    /// of killing the port and invalidating client send rights (XNU `ipc_port_destroy`).
+    port_destroyed_notify: Option<GlobalPortId>,
 }
 
 /// Callback invoked when a virtual process looks up an on-demand Mach service
@@ -182,13 +223,52 @@ struct HubState {
     /// return `None` immediately during cooldown instead of stalling the
     /// caller's main thread for 3.5 seconds per retry.
     failed_services: HashMap<String, Instant>,
-    /// Shared VM memory entries (`mach_make_memory_entry_64` -> `(addr, size)`)
-    /// keyed by `GlobalPortId` so `xpc_shmem_t` transfers across virtual processes.
-    memory_entries: HashMap<GlobalPortId, (u64, u64)>,
+    /// Shared VM memory entries (`mach_make_memory_entry_64`) keyed by `GlobalPortId`
+    /// so `CA::Render::Shmem` and `xpc_shmem_t` share live physical pages across VPM.
+    memory_entries: HashMap<GlobalPortId, MemoryEntry>,
     /// Kernel-owned Darwin fileports (`fileport_makeport` / `fileport_makefd`)
     /// keyed by `GlobalPortId` so `NSFileHandle` / `xpc_fd_t` transfers cleanly
     /// across virtual processes via `MACH_MSG_PORT_DESCRIPTOR`.
     fileports: HashMap<GlobalPortId, FileportEntry>,
+    /// Cross-process `IOSurface` Mach ports (`IOSurfaceCreateMachPort` /
+    /// `IOSurfaceLookupFromMachPort`) keyed by `GlobalPortId -> surface_id`.
+    iosurface_ports: HashMap<GlobalPortId, u32>,
+    /// Remote task ports (`task_for_pid` / `task_name_for_pid` / `pid_for_task`)
+    /// keyed by `target_pid -> GlobalPortId` and `GlobalPortId -> target_pid`.
+    task_ports_by_pid: HashMap<u32, GlobalPortId>,
+    task_pids_by_port: HashMap<GlobalPortId, u32>,
+    /// Host special ports (`host_set_special_port` / `host_get_special_port`).
+    host_special_ports: HashMap<u32, GlobalPortId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryEntryInfo {
+    pub fd: i32,
+    pub src_addr: u64,
+    pub size: u64,
+    pub base_offset: u64,
+    pub immutable: bool,
+}
+
+struct MemoryEntry {
+    fd: i32,
+    owns_fd: bool,
+    src_addr: u64,
+    size: u64,
+    base_offset: u64,
+    immutable: bool,
+}
+
+impl Drop for MemoryEntry {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.owns_fd && self.fd >= 0 {
+            unsafe {
+                host_close_fd(self.fd);
+            }
+        }
+        self.fd = -1;
+    }
 }
 
 struct FileportEntry {
@@ -228,6 +308,10 @@ impl Default for HubState {
             failed_services: HashMap::new(),
             memory_entries: HashMap::new(),
             fileports: HashMap::new(),
+            iosurface_ports: HashMap::new(),
+            task_ports_by_pid: HashMap::new(),
+            task_pids_by_port: HashMap::new(),
+            host_special_ports: HashMap::new(),
         }
     }
 }
@@ -273,39 +357,689 @@ impl MachHub {
         state.processes.insert(pid, process as usize);
     }
 
-    /// Unregister a virtual `Process` on exit/drop, removing its services and
-    /// releasing any cross-process bindings it held.
-    pub fn unregister_process(&self, pid: u32) {
+    /// Detach a virtual `Process` pointer prior to `Process::drop` during an in-place
+    /// `POSIX_SPAWN_SETEXEC` / `execve` replacement, preserving all Mach ports and
+    /// service registrations while ensuring no peer dereferences the old `Process`.
+    pub fn detach_process_for_exec(&self, pid: u32) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.processes.remove(&pid);
+        if let Some(slot) = state.processes.get_mut(&pid) {
+            *slot = 0;
+        }
+    }
+
+    /// Describe who owns or holds send/send-once rights to `(pid, local_port)` for
+    /// non-intrusive Simulator IPC wait diagnostics.
+    pub fn describe_port_target(&self, pid: u32, local_port: u32) -> String {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(binding) = state.bindings.get(&(pid, local_port)) else {
+            return "local-only".into();
+        };
+        let gid = binding.global_id;
+        let Some(obj) = state.ports.get(&gid) else {
+            return format!("gid={} unmapped", gid.0);
+        };
+        let mut peers = Vec::new();
+        for &(hpid, hport) in &obj.send_holders {
+            if hpid != pid {
+                let exe = crate::darwin::vpm_proc::executable_of(hpid);
+                peers.push(format!("peer={hpid}({exe})@0x{hport:x}"));
+            }
+        }
+        format!(
+            "gid={} owner={}@0x{:x} holders=[{}]",
+            gid.0,
+            obj.owner_pid,
+            obj.owner_port,
+            peers.join(",")
+        )
+    }
+
+    /// Compact diagnostic snapshot of a peer process's VPM inbox and kevent state.
+    pub fn debug_process_ipc_state(&self, target_pid: u32) -> (String, String) {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&proc_addr) = state.processes.get(&target_pid) else {
+            return (format!("pid={target_pid} not-registered"), String::new());
+        };
+        if proc_addr == 0 {
+            return (format!("pid={target_pid} detached-for-exec"), String::new());
+        }
+        let proc_ref = unsafe { &*(proc_addr as *const Process) };
+        let inbox = proc_ref.vpm_inbox.debug_summary();
+        let kq = proc_ref.workqueue.debug_summary(proc_ref);
+        (format!("pid={target_pid} inbox=({inbox})"), format!("pid={target_pid} kq=({kq})"))
+    }
+
+    /// Arm or clear a hub-level `MACH_NOTIFY_PORT_DESTROYED` (69) notification on
+    /// `target_port` (owned by `process`). Survives `MACH_MSG_TYPE_MOVE_RECEIVE` so
+    /// when a daemon that checked in a `MachServices` port exits, `launchd` receives
+    /// the receive right back intact instead of destroying the service port.
+    ///
+    /// Returns `Some(previous_notify_port)` if a previous hub-level notification was
+    /// replaced (expressed as a fresh external `SEND_ONCE` right in `process`), or
+    /// `None` if no hub-level notification was previously armed.
+    pub fn set_port_destroyed_notify(
+        &self,
+        process: &Process,
+        target_port: u32,
+        notify_port: u32,
+        want_previous: bool,
+    ) -> Option<u32> {
+        if target_port == 0 || target_port == u32::MAX || !process.ports.has_receive(target_port) {
+            return None;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .processes
+            .entry(process.pid)
+            .or_insert(process as *const Process as usize);
+        let Ok(target_gid) = self.ensure_global_port_locked(&mut state, process, target_port) else {
+            return None;
+        };
+        let new_notify_gid = if notify_port == 0 || notify_port == u32::MAX {
+            None
+        } else {
+            self.ensure_global_port_locked(&mut state, process, notify_port)
+                .ok()
+        };
+        let prev_gid = state
+            .ports
+            .get_mut(&target_gid)
+            .and_then(|obj| std::mem::replace(&mut obj.port_destroyed_notify, new_notify_gid));
+        if !want_previous {
+            return None;
+        }
+        let prev_gid = prev_gid?;
+        if !state.ports.contains_key(&prev_gid) {
+            return None;
+        }
+        let prev_so = process.ports.allocate_external_send_once()?;
+        if let Some(prev_obj) = state.ports.get_mut(&prev_gid) {
+            prev_obj.send_holders.push((process.pid, prev_so));
+        }
+        state.bindings.insert(
+            (process.pid, prev_so),
+            PortBinding {
+                global_id: prev_gid,
+                is_send_once: true,
+            },
+        );
+        Some(prev_so)
+    }
+
+    /// Return whether `(pid, port)` has a live hub-level `MACH_NOTIFY_PORT_DESTROYED` (69)
+    /// notification armed (even if armed by a prior owner before `MOVE_RECEIVE`).
+    pub fn has_port_destroyed_notify(&self, pid: u32, port: u32) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(binding) = state.bindings.get(&(pid, port)) else {
+            return false;
+        };
+        let Some(obj) = state.ports.get(&binding.global_id) else {
+            return false;
+        };
+        obj.port_destroyed_notify
+            .is_some_and(|ngid| state.ports.contains_key(&ngid))
+    }
+
+    /// Allocate a receive right in `receiver` for `global_id`, or upgrade an
+    /// existing non-send-once `SEND` right that `receiver` already holds for
+    /// `global_id` in-place to `RECEIVE | SEND` (matching XNU `ipc_right_copyout`
+    /// so `launchd` gets back the exact original port name on `PORT_DESTROYED`).
+    fn allocate_or_upgrade_receive_locked(
+        state: &mut HubState,
+        global_id: GlobalPortId,
+        receiver: &Process,
+    ) -> Option<u32> {
+        let existing_send = state.ports.get(&global_id).and_then(|obj| {
+            obj.send_holders
+                .iter()
+                .find(|&&(p, n)| {
+                    p == receiver.pid
+                        && state
+                            .bindings
+                            .get(&(p, n))
+                            .is_some_and(|b| b.global_id == global_id && !b.is_send_once)
+                        && receiver.ports.has_send(n)
+                        && !receiver.ports.has_receive(n)
+                })
+                .map(|&(_, n)| n)
+        });
+        if let Some(existing) = existing_send {
+            if receiver.ports.grant_receive_on_existing_send(existing) {
+                if let Some(obj) = state.ports.get_mut(&global_id) {
+                    obj.send_holders
+                        .retain(|&(p, n)| !(p == receiver.pid && n == existing));
+                }
+                state.bindings.insert(
+                    (receiver.pid, existing),
+                    PortBinding {
+                        global_id,
+                        is_send_once: false,
+                    },
+                );
+                return Some(existing);
+            }
+        }
+        let new_recv = receiver.ports.allocate_receive()?;
+        state.bindings.insert(
+            (receiver.pid, new_recv),
+            PortBinding {
+                global_id,
+                is_send_once: false,
+            },
+        );
+        Some(new_recv)
+    }
+
+    fn enqueue_port_destroyed_notification(
+        notifier_addr: usize,
+        notify_port: u32,
+        moved_recv_port: u32,
+    ) {
+        if notifier_addr == 0 || notify_port == 0 || moved_recv_port == 0 {
+            return;
+        }
+        let notifier = unsafe { &*(notifier_addr as *const Process) };
+        if !notifier.ports.has_receive(notify_port) {
+            return;
+        }
+        // XNU mach_port_destroyed_notification_t (LP64, 40 bytes):
+        //   0..24:  mach_msg_header_t (bits=COMPLEX | (MOVE_SEND_ONCE<<8), size=40, local=notify_port, id=69)
+        //   24..28: mach_msg_body_t (msgh_descriptor_count=1)
+        //   28..40: mach_msg_port_descriptor_t (name=moved_recv_port, disposition=MOVE_RECEIVE(16), type=0)
+        let mut msg = vec![0u8; 40];
+        write_u32(
+            &mut msg,
+            0,
+            MACH_MSGH_BITS_COMPLEX | (MACH_MSG_TYPE_MOVE_SEND_ONCE << 8),
+        );
+        write_u32(&mut msg, 4, 40);
+        write_u32(&mut msg, 8, 0);
+        write_u32(&mut msg, 12, notify_port);
+        write_u32(&mut msg, 16, 0);
+        write_u32(&mut msg, 20, 69);
+        write_u32(&mut msg, 24, 1);
+        write_u32(&mut msg, 28, moved_recv_port);
+        msg[38] = MACH_MSG_TYPE_MOVE_RECEIVE as u8;
+        msg[39] = MACH_MSG_PORT_DESCRIPTOR;
+        if notifier.vpm_inbox.push(DeliveredMessage {
+            dest_port: notify_port,
+            bytes: msg,
+            ool_segments: Vec::new(),
+            auxiliary: Vec::new(),
+            sender_pid: 0,
+            sender_uid: 0,
+            sender_tid: 0,
+        }) {
+            notifier.workqueue.machport_message_arrived(notify_port);
+            notifier.workqueue.dispatch_manager_message_arrived();
+            notifier.xpc.notify();
+        }
+    }
+
+    /// Unregister a virtual `Process` on exit/drop, returning any ports armed
+    /// with `MACH_NOTIFY_PORT_DESTROYED` (69) back to their notifier (e.g.
+    /// `launchd`), removing remaining services, firing `MACH_NOTIFY_DEAD_NAME`
+    /// (72) on peer send rights, and releasing cross-process bindings.
+    pub fn unregister_process(&self, pid: u32) {
+        crate::iosurface::table().cleanup_process(pid, None);
+        crate::darwin::iokit_sim::cleanup_process(pid);
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let dying_proc_ptr = state.processes.remove(&pid).unwrap_or(0);
+        if let Some(tport_gid) = state.task_ports_by_pid.remove(&pid) {
+            state.task_pids_by_port.remove(&tport_gid);
+        }
         let owned_ids: Vec<GlobalPortId> = state
             .ports
             .iter()
             .filter_map(|(id, obj)| (obj.owner_pid == pid).then_some(*id))
             .collect();
-        state.services.retain(|_, id| !owned_ids.contains(id));
-        for id in &owned_ids {
-            state.ports.remove(id);
-            state.memory_entries.remove(id);
+
+        let mut destroyed_ids: Vec<GlobalPortId> = Vec::new();
+        let mut pd_notifications: Vec<(usize, u32, u32)> = Vec::new();
+        let mut rescued_wakes: Vec<(usize, u32)> = Vec::new();
+
+        for id in owned_ids {
+            let rescue_target = state.ports.get(&id).and_then(|obj| {
+                let notify_gid = obj.port_destroyed_notify?;
+                if notify_gid == id {
+                    return None;
+                }
+                let notify_obj = state.ports.get(&notify_gid)?;
+                if notify_obj.owner_pid == 0
+                    || notify_obj.owner_pid == pid
+                    || notify_obj.owner_port == 0
+                {
+                    return None;
+                }
+                let &notifier_addr = state.processes.get(&notify_obj.owner_pid)?;
+                (notifier_addr != 0).then_some((
+                    notify_obj.owner_pid,
+                    notify_obj.owner_port,
+                    notifier_addr,
+                    obj.owner_port,
+                ))
+            });
+
+            if let Some((notifier_pid, notify_port, notifier_addr, old_port)) = rescue_target {
+                let notifier = unsafe { &*(notifier_addr as *const Process) };
+                if let Some(obj) = state.ports.get_mut(&id) {
+                    obj.port_destroyed_notify = None;
+                }
+                if let Some(new_recv) =
+                    Self::allocate_or_upgrade_receive_locked(&mut state, id, notifier)
+                {
+                    state.bindings.remove(&(pid, old_port));
+                    if let Some(obj) = state.ports.get_mut(&id) {
+                        obj.owner_pid = notifier_pid;
+                        obj.owner_port = new_recv;
+                        obj.send_holders.retain(|&(p, _)| p != pid);
+                    }
+                    if dying_proc_ptr != 0 {
+                        let dying_proc = unsafe { &*(dying_proc_ptr as *const Process) };
+                        let drained = dying_proc.vpm_inbox.drain_for_port(old_port);
+                        let had_queued = !drained.is_empty();
+                        for mut queued in drained {
+                            self.retranslate_queued_message_locked(
+                                &mut state,
+                                dying_proc,
+                                notifier,
+                                &mut queued,
+                                new_recv,
+                            );
+                            let _ = notifier.vpm_inbox.push(queued);
+                        }
+                        if had_queued {
+                            rescued_wakes.push((notifier_addr, new_recv));
+                        }
+                    }
+                    pd_notifications.push((notifier_addr, notify_port, new_recv));
+                    if crate::darwin::vpm_proc::is_simulator_mode() {
+                        crate::darwin::xpc::console_line(
+                            notifier,
+                            format_args!(
+                                "SimPdRescue(exit): gid={} from={}@0x{old_port:x} -> notifier={}@0x{new_recv:x} notify=0x{notify_port:x}",
+                                id.0, pid, notifier_pid
+                            ),
+                        );
+                    }
+                    continue;
+                }
+            }
+            destroyed_ids.push(id);
         }
+
+        state.services.retain(|_, id| !destroyed_ids.contains(id));
+        state
+            .host_special_ports
+            .retain(|_, id| !destroyed_ids.contains(id));
+
+        // Also collect any unused cross-process SEND_ONCE rights held by `pid` so
+        // waiting callers receive `MACH_NOTIFY_SEND_ONCE` (71) instead of hanging.
+        let mut send_once_notifications: Vec<(usize, u32)> = Vec::new();
+        for (&(holder_pid, _), binding) in &state.bindings {
+            if holder_pid == pid
+                && binding.is_send_once
+                && !destroyed_ids.contains(&binding.global_id)
+            {
+                if let Some(obj) = state.ports.get(&binding.global_id) {
+                    if obj.owner_pid != 0 && obj.owner_pid != pid && obj.owner_port != 0 {
+                        if let Some(&owner_addr) = state.processes.get(&obj.owner_pid) {
+                            if owner_addr != 0 {
+                                send_once_notifications.push((owner_addr, obj.owner_port));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Notify live peers holding send rights to any truly destroyed port owned by `pid`
+        // (`MACH_NOTIFY_DEAD_NAME = 72` for `launchd` / `runningboardd` / `libxpc` / `backboardd`!).
+        let mut dead_notifications: Vec<(usize, u32, u32)> = Vec::new();
+        for id in &destroyed_ids {
+            if let Some(obj) = state.ports.remove(id) {
+                for (holder_pid, holder_port) in obj.send_holders {
+                    if holder_pid != pid {
+                        if let Some(&proc_addr) = state.processes.get(&holder_pid) {
+                            if proc_addr != 0 {
+                                dead_notifications.push((proc_addr, holder_port, pid));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (notifier_addr, notify_port, new_recv) in pd_notifications {
+            Self::enqueue_port_destroyed_notification(notifier_addr, notify_port, new_recv);
+        }
+        for (notifier_addr, new_recv) in rescued_wakes {
+            let notifier = unsafe { &*(notifier_addr as *const Process) };
+            notifier.workqueue.machport_message_arrived(new_recv);
+            notifier.workqueue.dispatch_manager_message_arrived();
+            notifier.xpc.notify();
+        }
+        for (proc_addr, dead_port, dead_pid) in dead_notifications {
+            let holder = unsafe { &*(proc_addr as *const Process) };
+            if let Some(notify_port) = holder.ports.mark_remote_dead(dead_port) {
+                let mut msg = vec![0u8; 36];
+                // mach_dead_name_notification_t: local bits=0x1200 (SEND_ONCE<<8), size=36, local=notify_port, id=72
+                write_u32(&mut msg, 0, 0x1200);
+                write_u32(&mut msg, 4, 36);
+                write_u32(&mut msg, 8, 0);
+                write_u32(&mut msg, 12, notify_port);
+                write_u32(&mut msg, 16, 0);
+                write_u32(&mut msg, 20, 72);
+                msg[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]); // NDR
+                write_u32(&mut msg, 32, dead_port);
+                let _ = holder.vpm_inbox.push(DeliveredMessage {
+                    dest_port: notify_port,
+                    bytes: msg,
+                    ool_segments: Vec::new(),
+                    auxiliary: Vec::new(),
+                    sender_pid: dead_pid,
+                    sender_uid: 0,
+                    sender_tid: 0,
+                });
+                holder.workqueue.machport_message_arrived(notify_port);
+                holder.workqueue.dispatch_manager_message_arrived();
+                holder.xpc.notify();
+            }
+        }
+        for (owner_addr, owner_port) in send_once_notifications {
+            Self::enqueue_send_once_notification(owner_addr, owner_port);
+        }
+
         state.bindings.retain(|(p, _), binding| {
-            *p != pid && !owned_ids.contains(&binding.global_id)
+            *p != pid && !destroyed_ids.contains(&binding.global_id)
         });
         for obj in state.ports.values_mut() {
             obj.send_holders.retain(|(p, _)| *p != pid);
         }
-        let orphan_fileports: Vec<GlobalPortId> = state
+        let orphan_kobjects: Vec<GlobalPortId> = state
             .ports
             .iter()
             .filter_map(|(id, obj)| {
                 (obj.owner_pid == 0 && obj.send_holders.is_empty()).then_some(*id)
             })
             .collect();
-        for id in orphan_fileports {
+        let mut released_surfaces: Vec<u32> = Vec::new();
+        for id in orphan_kobjects {
             state.ports.remove(&id);
             state.fileports.remove(&id);
+            state.memory_entries.remove(&id);
+            if let Some(surf_id) = state.iosurface_ports.remove(&id) {
+                released_surfaces.push(surf_id);
+            }
+        }
+        drop(state);
+        for surf_id in released_surfaces {
+            crate::iosurface::table().release_global(surf_id);
         }
         self.service_ready.notify_all();
+    }
+
+    fn enqueue_send_once_notification(owner_addr: usize, owner_port: u32) {
+        if owner_addr == 0 || owner_port == 0 {
+            return;
+        }
+        let owner = unsafe { &*(owner_addr as *const Process) };
+        if !owner.ports.has_receive(owner_port) {
+            return;
+        }
+        let mut msg = vec![0u8; 32];
+        // mach_send_once_notification_t: local bits=0x1200 (MOVE_SEND_ONCE<<8), size=32, local=owner_port, id=71
+        write_u32(&mut msg, 0, 0x1200);
+        write_u32(&mut msg, 4, 32);
+        write_u32(&mut msg, 8, 0);
+        write_u32(&mut msg, 12, owner_port);
+        write_u32(&mut msg, 16, 0);
+        write_u32(&mut msg, 20, 71);
+        msg[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]); // NDR
+        if owner.vpm_inbox.push(DeliveredMessage {
+            dest_port: owner_port,
+            bytes: msg,
+            ool_segments: Vec::new(),
+            auxiliary: Vec::new(),
+            sender_pid: 0,
+            sender_uid: 0,
+            sender_tid: 0,
+        }) {
+            owner.workqueue.machport_message_arrived(owner_port);
+            owner.xpc.notify();
+        }
+    }
+
+    /// Release an unused cross-process `SEND_ONCE` right `(process.pid, name)` and
+    /// deliver `MACH_NOTIFY_SEND_ONCE` (71) to the peer receive owner.
+    pub fn drop_external_send_once(&self, process: &Process, name: u32) -> Option<u32> {
+        if name == 0 || name == u32::MAX {
+            return None;
+        }
+        let target_notify = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(binding) = state.bindings.get(&(process.pid, name)).copied() else {
+                return None;
+            };
+            if !binding.is_send_once {
+                return None;
+            }
+            state.bindings.remove(&(process.pid, name));
+            let mut owner_target = None;
+            if let Some(obj) = state.ports.get_mut(&binding.global_id) {
+                obj.send_holders
+                    .retain(|&(p, n)| !(p == process.pid && n == name));
+                if obj.owner_pid != 0 && obj.owner_port != 0 {
+                    owner_target = Some((obj.owner_pid, obj.owner_port));
+                }
+            }
+            let mut target = None;
+            if let Some((owner_pid, owner_port)) = owner_target {
+                if let Some(&owner_addr) = state.processes.get(&owner_pid) {
+                    if owner_addr != 0 {
+                        target = Some((owner_addr, owner_port));
+                    }
+                }
+            }
+            target
+        };
+        let _ = process.ports.deallocate(name);
+        if let Some((owner_addr, owner_port)) = target_notify {
+            Self::enqueue_send_once_notification(owner_addr, owner_port);
+        }
+        Some(0)
+    }
+
+    /// Handle teardown of a single receive port `(pid, port)` (`mach_port_destruct` /
+    /// `mach_port_destroy` / `mach_port_mod_refs(MACH_PORT_RIGHT_RECEIVE, -1)`).
+    ///
+    /// If `MACH_NOTIFY_PORT_DESTROYED` (69) is armed on this port pointing to a live
+    /// notifier, rescues the port by transferring its receive right to the notifier
+    /// (preserving `GlobalPortId`, service bindings, queued messages, and all client
+    /// send rights) and returns `true`. Otherwise destroys the port, fires
+    /// `MACH_NOTIFY_DEAD_NAME` (72) and `MACH_NOTIFY_SEND_ONCE` (71), and returns
+    /// `false`.
+    pub fn notify_receive_port_destroyed(
+        &self,
+        pid: u32,
+        port: u32,
+        keep_caller_send: bool,
+    ) -> bool {
+        if port == 0 || port == u32::MAX {
+            return false;
+        }
+        let mut dead_notifications: Vec<(usize, u32, u32)> = Vec::new();
+        let mut send_once_notifications: Vec<(usize, u32)> = Vec::new();
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(binding) = state.bindings.get(&(pid, port)).copied() else {
+                return false;
+            };
+            let is_owner = state
+                .ports
+                .get(&binding.global_id)
+                .is_some_and(|obj| obj.owner_pid == pid && obj.owner_port == port);
+            if !is_owner {
+                return false;
+            }
+            let owner_proc_ptr = state.processes.get(&pid).copied().unwrap_or(0);
+            let gid = binding.global_id;
+
+            let rescue_target = state.ports.get(&gid).and_then(|obj| {
+                let notify_gid = obj.port_destroyed_notify?;
+                if notify_gid == gid {
+                    return None;
+                }
+                let notify_obj = state.ports.get(&notify_gid)?;
+                if notify_obj.owner_pid == 0 || notify_obj.owner_port == 0 {
+                    return None;
+                }
+                let &notifier_addr = state.processes.get(&notify_obj.owner_pid)?;
+                (notifier_addr != 0).then_some((
+                    notify_obj.owner_pid,
+                    notify_obj.owner_port,
+                    notifier_addr,
+                ))
+            });
+
+            if let Some((notifier_pid, notify_port, notifier_addr)) = rescue_target {
+                let notifier = unsafe { &*(notifier_addr as *const Process) };
+                if let Some(obj) = state.ports.get_mut(&gid) {
+                    obj.port_destroyed_notify = None;
+                }
+                if let Some(new_recv) =
+                    Self::allocate_or_upgrade_receive_locked(&mut state, gid, notifier)
+                {
+                    if !keep_caller_send {
+                        state.bindings.remove(&(pid, port));
+                    }
+                    if let Some(obj) = state.ports.get_mut(&gid) {
+                        obj.owner_pid = notifier_pid;
+                        obj.owner_port = new_recv;
+                        if keep_caller_send
+                            && notifier_pid != pid
+                            && !obj.send_holders.contains(&(pid, port))
+                        {
+                            obj.send_holders.push((pid, port));
+                        }
+                    }
+                    let mut had_queued = false;
+                    if owner_proc_ptr != 0 {
+                        let owner_proc = unsafe { &*(owner_proc_ptr as *const Process) };
+                        let drained = owner_proc.vpm_inbox.drain_for_port(port);
+                        had_queued = !drained.is_empty();
+                        for mut queued in drained {
+                            if notifier_pid == pid {
+                                queued.dest_port = new_recv;
+                            } else {
+                                self.retranslate_queued_message_locked(
+                                    &mut state,
+                                    owner_proc,
+                                    notifier,
+                                    &mut queued,
+                                    new_recv,
+                                );
+                            }
+                            let _ = notifier.vpm_inbox.push(queued);
+                        }
+                    }
+                    Self::enqueue_port_destroyed_notification(
+                        notifier_addr,
+                        notify_port,
+                        new_recv,
+                    );
+                    if crate::darwin::vpm_proc::is_simulator_mode() {
+                        crate::darwin::xpc::console_line(
+                            notifier,
+                            format_args!(
+                                "SimPdRescue(teardown): gid={} from={}@0x{port:x} -> notifier={}@0x{new_recv:x} notify=0x{notify_port:x} keepSend={}",
+                                gid.0, pid, notifier_pid, u8::from(keep_caller_send)
+                            ),
+                        );
+                    }
+                    if had_queued {
+                        notifier.workqueue.machport_message_arrived(new_recv);
+                        notifier.workqueue.dispatch_manager_message_arrived();
+                        notifier.xpc.notify();
+                    }
+                    return true;
+                }
+            }
+
+            state.bindings.remove(&(pid, port));
+            state.services.retain(|_, id| *id != gid);
+            state.host_special_ports.retain(|_, id| *id != gid);
+            if let Some(obj) = state.ports.remove(&gid) {
+                for (holder_pid, holder_port) in obj.send_holders {
+                    if holder_pid != pid {
+                        if let Some(&proc_addr) = state.processes.get(&holder_pid) {
+                            if proc_addr != 0 {
+                                dead_notifications.push((proc_addr, holder_port, pid));
+                            }
+                        }
+                    }
+                    state.bindings.remove(&(holder_pid, holder_port));
+                }
+            }
+            if owner_proc_ptr != 0 {
+                let owner_proc = unsafe { &*(owner_proc_ptr as *const Process) };
+                for queued in owner_proc.vpm_inbox.drain_for_port(port) {
+                    if queued.bytes.len() >= 24 {
+                        let qbits = read_u32(&queued.bytes, 0);
+                        let rdisp = qbits & 0x1f;
+                        let rport = read_u32(&queued.bytes, 8);
+                        if rdisp == MACH_MSG_TYPE_MOVE_SEND_ONCE && rport != 0 {
+                            if let Some(rb) = state.bindings.remove(&(pid, rport)) {
+                                let mut notify_owner = None;
+                                if let Some(ro) = state.ports.get_mut(&rb.global_id) {
+                                    ro.send_holders.retain(|&(p, n)| !(p == pid && n == rport));
+                                    if ro.owner_pid != 0 && ro.owner_port != 0 {
+                                        notify_owner = Some((ro.owner_pid, ro.owner_port));
+                                    }
+                                }
+                                if let Some((opid, oport)) = notify_owner {
+                                    if let Some(&oaddr) = state.processes.get(&opid) {
+                                        if oaddr != 0 {
+                                            send_once_notifications.push((oaddr, oport));
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = owner_proc.ports.deallocate(rport);
+                        }
+                    }
+                }
+            }
+        }
+        for (proc_addr, dead_port, dead_pid) in dead_notifications {
+            let holder = unsafe { &*(proc_addr as *const Process) };
+            if let Some(notify_port) = holder.ports.mark_remote_dead(dead_port) {
+                let mut msg = vec![0u8; 36];
+                write_u32(&mut msg, 0, 0x1200);
+                write_u32(&mut msg, 4, 36);
+                write_u32(&mut msg, 8, 0);
+                write_u32(&mut msg, 12, notify_port);
+                write_u32(&mut msg, 16, 0);
+                write_u32(&mut msg, 20, 72);
+                msg[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+                write_u32(&mut msg, 32, dead_port);
+                let _ = holder.vpm_inbox.push(DeliveredMessage {
+                    dest_port: notify_port,
+                    bytes: msg,
+                    ool_segments: Vec::new(),
+                    auxiliary: Vec::new(),
+                    sender_pid: dead_pid,
+                    sender_uid: 0,
+                    sender_tid: 0,
+                });
+                holder.workqueue.machport_message_arrived(notify_port);
+                holder.workqueue.dispatch_manager_message_arrived();
+                holder.xpc.notify();
+            }
+        }
+        for (owner_addr, owner_port) in send_once_notifications {
+            Self::enqueue_send_once_notification(owner_addr, owner_port);
+        }
+        false
     }
 
     pub fn set_on_demand_spawner(&self, spawner: Option<OnDemandSpawner>) {
@@ -332,9 +1066,299 @@ impl MachHub {
         state.processes.contains_key(&pid)
     }
 
-    /// Register a `mach_make_memory_entry_64` shared memory object in `MachHub`
-    /// and return a send-right port name in `process`'s Mach port space.
+    /// Export a Mach send or receive right from `owner` (`PSPA_SPECIAL` /
+    /// `PSPA_REGISTERED_PORTS` / inherited `bootstrap_port`) as a `GlobalPortId`
+    /// that can be imported into the spawned/execed child `Process`.
+    pub fn export_port_for_spawn(&self, owner: &Process, local_port: u32) -> Option<GlobalPortId> {
+        if local_port == 0 {
+            return None;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .processes
+            .entry(owner.pid)
+            .or_insert(owner as *const Process as usize);
+        self.ensure_global_port_locked(&mut state, owner, local_port).ok()
+    }
+
+    /// Import a `GlobalPortId` exported during `posix_spawn` into `child` as a
+    /// local Mach send right.
+    pub fn import_port_from_spawn(&self, child: &Process, global_id: GlobalPortId) -> Option<u32> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .processes
+            .insert(child.pid, child as *const Process as usize);
+        let HubState {
+            ref mut ports,
+            ref mut bindings,
+            ..
+        } = *state;
+        let obj = ports.get_mut(&global_id)?;
+        if obj.owner_pid == child.pid && child.ports.has_receive(obj.owner_port) {
+            let p = obj.owner_port;
+            child.ports.acquire_send(p);
+            return Some(p);
+        }
+        if let Some(&(_, existing)) = obj.send_holders.iter().find(|&&(p, n)| {
+            p == child.pid
+                && bindings
+                    .get(&(p, n))
+                    .is_some_and(|b| b.global_id == global_id && !b.is_send_once)
+                && child.ports.has_send(n)
+        }) {
+            child.ports.acquire_send(existing);
+            return Some(existing);
+        }
+        let new_send = child.ports.construct_send()?;
+        obj.send_holders.push((child.pid, new_send));
+        bindings.insert(
+            (child.pid, new_send),
+            PortBinding {
+                global_id,
+                is_send_once: false,
+            },
+        );
+        Some(new_send)
+    }
+
+    /// Rebind `pid` to a freshly constructed `Process` across `POSIX_SPAWN_SETEXEC`
+    /// (`xpcproxy` -> target daemon/app), clearing stale pre-exec port-name bindings
+    /// from `xpcproxy` while preserving `pid` in `MachHub`.
+    pub fn rebind_process_after_exec(&self, new_process: *const Process) {
+        if new_process.is_null() {
+            return;
+        }
+        let pid = unsafe { (*new_process).pid };
+        crate::iosurface::table().cleanup_process(pid, None);
+        crate::darwin::iokit_sim::cleanup_process(pid);
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.bindings.retain(|(p, _), _| *p != pid);
+        for obj in state.ports.values_mut() {
+            obj.send_holders.retain(|(p, _)| *p != pid);
+        }
+        state.processes.insert(pid, new_process as usize);
+    }
+
+    /// Register or create a `mach_make_memory_entry_64` shared memory object in `MachHub`
+    /// backed by an anonymous shared FD (when `process.map_file.is_some()` or `MAP_MEM_NAMED_CREATE`),
+    /// returning `(entry_port, rounded_size)`.
+    pub fn create_memory_entry_full(
+        &self,
+        process: &Process,
+        req_size: u64,
+        req_offset: u64,
+        permission: u32,
+        parent_port: u32,
+    ) -> Option<(u32, u64)> {
+        if req_size == 0 || req_size > (1u64 << 31) {
+            return None;
+        }
+        let rounded_size = (req_size.checked_add(0x3fff)?) & !0x3fff;
+
+        // Sub-range of an existing parent memory entry
+        if parent_port != 0 {
+            let parent_info = self.lookup_memory_entry_info(process.pid, parent_port)?;
+            let dup_fd = if parent_info.fd >= 0 {
+                #[cfg(unix)]
+                unsafe {
+                    extern "C" {
+                        fn dup(fd: i32) -> i32;
+                    }
+                    dup(parent_info.fd)
+                }
+                #[cfg(not(unix))]
+                {
+                    -1
+                }
+            } else {
+                -1
+            };
+            let port = process.ports.construct_send()?;
+            let global_id = self.alloc_global_id();
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .processes
+                .entry(process.pid)
+                .or_insert(process as *const Process as usize);
+            state.ports.insert(
+                global_id,
+                PortObject {
+                    owner_pid: 0,
+                    owner_port: 0,
+                    send_holders: vec![(process.pid, port)],
+                    port_destroyed_notify: None,
+                },
+            );
+            state.bindings.insert(
+                (process.pid, port),
+                PortBinding {
+                    global_id,
+                    is_send_once: false,
+                },
+            );
+            state.memory_entries.insert(
+                global_id,
+                MemoryEntry {
+                    fd: dup_fd,
+                    owns_fd: dup_fd >= 0,
+                    src_addr: if parent_info.src_addr != 0 {
+                        parent_info.src_addr.saturating_add(req_offset)
+                    } else {
+                        0
+                    },
+                    size: rounded_size,
+                    base_offset: parent_info.base_offset.saturating_add(req_offset),
+                    immutable: parent_info.immutable,
+                },
+            );
+            return Some((port, rounded_size));
+        }
+
+        let named_create = (permission & 0x02_0000) != 0; // MAP_MEM_NAMED_CREATE
+        let want_copy = (permission & 0x20_0000) != 0; // MAP_MEM_VM_COPY
+        let page_offset = if named_create { 0 } else { req_offset & 0x3fff };
+        let aligned_addr = if named_create { 0 } else { req_offset & !0x3fff };
+        let alloc_len = (req_size + page_offset + 0x3fff) & !0x3fff;
+
+        // Allocate shared backing FD whenever either `MAP_MEM_NAMED_CREATE` is requested
+        // or `process` uses real host VM mappings (`process.map_file.is_some()`).
+        let use_shared_fd = named_create || process.map_file.is_some();
+        let mut backing_fd = -1i32;
+        if use_shared_fd {
+            if let Some(fd) = crate::iosurface::create_shared_fd(alloc_len) {
+                if !named_create && aligned_addr != 0 {
+                    #[cfg(unix)]
+                    unsafe {
+                        if let Some(tmp) =
+                            crate::iosurface::host_mmap_shared_rw(fd, alloc_len as usize)
+                        {
+                            if let Some(read_cb) = process.copy_in {
+                                // Copy page-by-page so untouched pages simply stay zeroed.
+                                let mut off = 0u64;
+                                while off < alloc_len {
+                                    let _ = read_cb(
+                                        process.host_context,
+                                        aligned_addr + off,
+                                        tmp.add(off as usize),
+                                        0x4000,
+                                    );
+                                    off += 0x4000;
+                                }
+                            }
+                            extern "C" {
+                                fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+                                fn mmap(
+                                    addr: *mut std::ffi::c_void,
+                                    len: usize,
+                                    prot: i32,
+                                    flags: i32,
+                                    fd: i32,
+                                    off: i64,
+                                ) -> *mut std::ffi::c_void;
+                            }
+                            let _ = munmap(tmp.cast(), alloc_len as usize);
+
+                            // For live shared entries (`CA::Render::Shmem` / `VM_SHARE`),
+                            // remap the creator's own pages `MAP_SHARED | MAP_FIXED` onto `fd`
+                            // so future writes by the creator are immediately visible to `backboardd`!
+                            if !want_copy && process.map_file.is_some() {
+                                const PROT_RW: i32 = 0x1 | 0x2;
+                                #[cfg(target_os = "macos")]
+                                const MAP_SHARED_FIXED: i32 = 0x01 | 0x10;
+                                #[cfg(not(target_os = "macos"))]
+                                const MAP_SHARED_FIXED: i32 = 0x01 | 0x10;
+                                let _ = mmap(
+                                    aligned_addr as *mut std::ffi::c_void,
+                                    alloc_len as usize,
+                                    PROT_RW,
+                                    MAP_SHARED_FIXED,
+                                    fd,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
+                backing_fd = fd;
+            }
+        }
+
+        let port = match process.ports.construct_send() {
+            Some(p) => p,
+            None => {
+                #[cfg(unix)]
+                if backing_fd >= 0 {
+                    unsafe {
+                        host_close_fd(backing_fd);
+                    }
+                }
+                return None;
+            }
+        };
+        let global_id = self.alloc_global_id();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .processes
+            .entry(process.pid)
+            .or_insert(process as *const Process as usize);
+        state.ports.insert(
+            global_id,
+            PortObject {
+                owner_pid: 0,
+                owner_port: 0,
+                send_holders: vec![(process.pid, port)],
+                port_destroyed_notify: None,
+            },
+        );
+        state.bindings.insert(
+            (process.pid, port),
+            PortBinding {
+                global_id,
+                is_send_once: false,
+            },
+        );
+        state.memory_entries.insert(
+            global_id,
+            MemoryEntry {
+                fd: backing_fd,
+                owns_fd: backing_fd >= 0,
+                src_addr: if named_create { 0 } else { req_offset },
+                size: rounded_size,
+                base_offset: page_offset,
+                immutable: !named_create && want_copy,
+            },
+        );
+        Some((port, rounded_size))
+    }
+
+    /// Backwards-compatible helper used by unit tests.
     pub fn register_memory_entry(&self, process: &Process, addr: u64, size: u64) -> Option<u32> {
+        let perm = if addr == 0 { 0x02_0003 } else { 0x3 };
+        self.create_memory_entry_full(process, size, addr, perm, 0)
+            .map(|(port, _)| port)
+    }
+
+    /// Look up `(source_addr, size)` for a Mach memory entry port in `pid`.
+    pub fn lookup_memory_entry(&self, pid: u32, port: u32) -> Option<(u64, u64)> {
+        let info = self.lookup_memory_entry_info(pid, port)?;
+        Some((info.src_addr, info.size))
+    }
+
+    pub fn lookup_memory_entry_info(&self, pid: u32, port: u32) -> Option<MemoryEntryInfo> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let binding = state.bindings.get(&(pid, port))?;
+        let e = state.memory_entries.get(&binding.global_id)?;
+        Some(MemoryEntryInfo {
+            fd: e.fd,
+            src_addr: e.src_addr,
+            size: e.size,
+            base_offset: e.base_offset,
+            immutable: e.immutable,
+        })
+    }
+
+    /// Register a cross-process `IOSurface` Mach port (`IOSurfaceCreateMachPort`).
+    pub fn register_iosurface_port(&self, process: &Process, surface_id: u32) -> Option<u32> {
         let port = process.ports.construct_send()?;
         let global_id = self.alloc_global_id();
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -345,9 +1369,10 @@ impl MachHub {
         state.ports.insert(
             global_id,
             PortObject {
-                owner_pid: process.pid,
-                owner_port: port,
+                owner_pid: 0,
+                owner_port: 0,
                 send_holders: vec![(process.pid, port)],
+                port_destroyed_notify: None,
             },
         );
         state.bindings.insert(
@@ -357,15 +1382,104 @@ impl MachHub {
                 is_send_once: false,
             },
         );
-        state.memory_entries.insert(global_id, (addr, size));
+        state.iosurface_ports.insert(global_id, surface_id);
         Some(port)
     }
 
-    /// Look up `(source_addr, size)` for a Mach memory entry port in `pid`.
-    pub fn lookup_memory_entry(&self, pid: u32, port: u32) -> Option<(u64, u64)> {
+    /// Look up `surface_id` from a Mach port in `pid` (`IOSurfaceLookupFromMachPort`).
+    pub fn lookup_iosurface_port(&self, pid: u32, port: u32) -> Option<u32> {
         let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let binding = state.bindings.get(&(pid, port))?;
-        state.memory_entries.get(&binding.global_id).copied()
+        state.iosurface_ports.get(&binding.global_id).copied()
+    }
+
+    /// Obtain a send right in `caller` naming `target_pid`'s task (`task_for_pid` / `task_name_for_pid`).
+    /// When `target_pid` exits, `unregister_process(target_pid)` fires `MACH_NOTIFY_DEAD_NAME` on it!
+    pub fn task_port_for_pid(&self, caller: &Process, target_pid: u32) -> Option<u32> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let target_alive = state.processes.contains_key(&target_pid)
+            || crate::darwin::vpm_proc::snapshot_pid(target_pid).is_some_and(|e| !e.exited);
+        if !target_alive {
+            return None;
+        }
+        state
+            .processes
+            .entry(caller.pid)
+            .or_insert(caller as *const Process as usize);
+        let global_id = if let Some(&gid) = state.task_ports_by_pid.get(&target_pid) {
+            gid
+        } else {
+            let gid = self.alloc_global_id();
+            state.ports.insert(
+                gid,
+                PortObject {
+                    owner_pid: target_pid,
+                    owner_port: 0x103, // IdentityPort::Task
+                    send_holders: Vec::new(),
+                    port_destroyed_notify: None,
+                },
+            );
+            state.task_ports_by_pid.insert(target_pid, gid);
+            state.task_pids_by_port.insert(gid, target_pid);
+            gid
+        };
+        let HubState {
+            ref mut ports,
+            ref mut bindings,
+            ..
+        } = *state;
+        let obj = ports.get_mut(&global_id)?;
+        if let Some(&(_, existing)) = obj.send_holders.iter().find(|&&(p, n)| {
+            p == caller.pid
+                && bindings
+                    .get(&(p, n))
+                    .is_some_and(|b| b.global_id == global_id && !b.is_send_once)
+                && caller.ports.has_send(n)
+        }) {
+            caller.ports.acquire_send(existing);
+            return Some(existing);
+        }
+        let send_name = caller.ports.construct_send()?;
+        obj.send_holders.push((caller.pid, send_name));
+        bindings.insert(
+            (caller.pid, send_name),
+            PortBinding {
+                global_id,
+                is_send_once: false,
+            },
+        );
+        Some(send_name)
+    }
+
+    /// Resolve `target_pid` from a remote task port in `caller_pid` (`pid_for_task` / `task_info`).
+    pub fn pid_for_task_port(&self, caller_pid: u32, port: u32) -> Option<u32> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let binding = state.bindings.get(&(caller_pid, port))?;
+        state.task_pids_by_port.get(&binding.global_id).copied()
+    }
+
+    /// Store a global host special port (`host_set_special_port`).
+    pub fn set_host_special_port(&self, caller: &Process, which: u32, local_port: u32) -> bool {
+        if local_port == 0 {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.host_special_ports.remove(&which);
+            return true;
+        }
+        let Some(gid) = self.export_port_for_spawn(caller, local_port) else {
+            return false;
+        };
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.host_special_ports.insert(which, gid);
+        true
+    }
+
+    /// Look up a global host special port (`host_get_special_port`) into `caller`.
+    pub fn get_host_special_port(&self, caller: &Process, which: u32) -> Option<u32> {
+        let gid = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            *state.host_special_ports.get(&which)?
+        };
+        self.import_port_from_spawn(caller, gid)
     }
 
     /// Register a Darwin fileport (`fileport_makeport`) backed by a duplicated
@@ -391,6 +1505,7 @@ impl MachHub {
                 owner_pid: 0,
                 owner_port: 0,
                 send_holders: vec![(process.pid, port)],
+                port_destroyed_notify: None,
             },
         );
         state.bindings.insert(
@@ -455,6 +1570,7 @@ impl MachHub {
                 owner_pid: process.pid,
                 owner_port: recv_port,
                 send_holders: Vec::new(),
+                port_destroyed_notify: None,
             },
         );
         state.bindings.insert(
@@ -650,6 +1766,42 @@ impl MachHub {
         Some(send_port)
     }
 
+    /// Enqueue a kernel-originated notification (e.g. `IOSharedDataQueue` HID wakeup)
+    /// directly into `target_pid`'s `dest_local_port` and wake its `EVFILT_MACHPORT` workloop.
+    pub fn send_kernel_notification(
+        &self,
+        target_pid: u32,
+        dest_local_port: u32,
+        msg_bytes: Vec<u8>,
+    ) -> bool {
+        if dest_local_port == 0 || msg_bytes.len() < 24 {
+            return false;
+        }
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&receiver_addr) = state.processes.get(&target_pid) else {
+            return false;
+        };
+        let receiver: &Process = unsafe { &*(receiver_addr as *const Process) };
+        if !receiver.ports.has_receive(dest_local_port) {
+            return false;
+        }
+        let ok = receiver.vpm_inbox.push(DeliveredMessage {
+            dest_port: dest_local_port,
+            bytes: msg_bytes,
+            ool_segments: Vec::new(),
+            auxiliary: Vec::new(),
+            sender_pid: 0,
+            sender_uid: 0,
+            sender_tid: 0,
+        });
+        if ok {
+            receiver.workqueue.machport_message_arrived(dest_local_port);
+            receiver.workqueue.dispatch_manager_message_arrived();
+            receiver.xpc.notify();
+        }
+        ok
+    }
+
     /// Quick check whether `(pid, local_port)` is a cross-virtual-process port
     /// whose receive owner is another live virtual process.
     pub fn is_remote_port(&self, pid: u32, local_port: u32) -> bool {
@@ -660,6 +1812,13 @@ impl MachHub {
         let Some(binding) = state.bindings.get(&(pid, local_port)) else {
             return false;
         };
+        if state.task_pids_by_port.contains_key(&binding.global_id)
+            || state.memory_entries.contains_key(&binding.global_id)
+            || state.iosurface_ports.contains_key(&binding.global_id)
+            || state.fileports.contains_key(&binding.global_id)
+        {
+            return false;
+        }
         state
             .ports
             .get(&binding.global_id)
@@ -703,9 +1862,48 @@ impl MachHub {
             return None;
         }
 
-        // Fast check without copying full body if not a cross-process port.
-        if !self.is_remote_port(sender.pid, remote_port) {
-            return None;
+        let sim_mode = crate::darwin::vpm_proc::is_simulator_mode();
+        if !sim_mode {
+            // Fast check without copying full body if not a cross-process port.
+            if !self.is_remote_port(sender.pid, remote_port) {
+                return None;
+            }
+        } else {
+            // Exclude kernel identity / MIG / IOKit service ports so synchronous kernel RPCs
+            // never get routed into user message queues.
+            if matches!(remote_port, 0x103 | 0x203 | 0x303)
+                || remote_port == sender.clock_port.load(Ordering::Acquire)
+                || remote_port == sender.io_main_port.load(Ordering::Acquire)
+                || remote_port == sender.io_registry_port.load(Ordering::Acquire)
+                || remote_port == sender.io_display_service_port.load(Ordering::Acquire)
+                || sender.thread_objects.contains(remote_port)
+                || sender.is_known_thread_port(remote_port)
+                || crate::darwin::iokit_sim::is_iokit_port(sender, remote_port)
+            {
+                return None;
+            }
+            let is_bound_or_local = {
+                let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(b) = state.bindings.get(&(sender.pid, remote_port)) {
+                    if state.task_pids_by_port.contains_key(&b.global_id)
+                        || state.memory_entries.contains_key(&b.global_id)
+                        || state.iosurface_ports.contains_key(&b.global_id)
+                        || state.fileports.contains_key(&b.global_id)
+                    {
+                        return None;
+                    }
+                    state
+                        .ports
+                        .get(&b.global_id)
+                        .is_some_and(|o| o.owner_pid != 0)
+                } else {
+                    sender.ports.has_receive(remote_port)
+                        || sender.ports.send_once_target(remote_port).is_some()
+                }
+            };
+            if !is_bound_or_local {
+                return None;
+            }
         }
 
         // Copy full inline message bytes from sender memory.
@@ -730,7 +1928,35 @@ impl MachHub {
             .entry(sender.pid)
             .or_insert(sender as *const Process as usize);
 
-        let Some(&remote_binding) = state.bindings.get(&(sender.pid, remote_port)) else {
+        let remote_binding = if let Some(&b) = state.bindings.get(&(sender.pid, remote_port)) {
+            b
+        } else if sim_mode {
+            if let Some(target) = sender.ports.send_once_target(remote_port) {
+                let Ok(gid) = self.ensure_global_port_locked(&mut state, sender, target) else {
+                    return Some(MACH_SEND_INVALID_DEST);
+                };
+                if let Some(obj) = state.ports.get_mut(&gid) {
+                    obj.send_holders.push((sender.pid, remote_port));
+                }
+                let b = PortBinding {
+                    global_id: gid,
+                    is_send_once: true,
+                };
+                state.bindings.insert((sender.pid, remote_port), b);
+                b
+            } else if sender.ports.has_receive(remote_port) {
+                let Ok(gid) = self.ensure_global_port_locked(&mut state, sender, remote_port)
+                else {
+                    return Some(MACH_SEND_INVALID_DEST);
+                };
+                PortBinding {
+                    global_id: gid,
+                    is_send_once: false,
+                }
+            } else {
+                return Some(MACH_SEND_INVALID_DEST);
+            }
+        } else {
             return Some(MACH_SEND_INVALID_DEST);
         };
         let Some((dest_pid, dest_local_port)) = state
@@ -740,14 +1966,18 @@ impl MachHub {
         else {
             return Some(MACH_SEND_INVALID_DEST);
         };
-        if dest_pid == sender.pid {
+        if !sim_mode && dest_pid == sender.pid {
             return None;
         }
-        let Some(&receiver_addr) = state.processes.get(&dest_pid) else {
-            return Some(MACH_SEND_INVALID_DEST);
+        let receiver: &Process = if dest_pid == sender.pid {
+            sender
+        } else {
+            let Some(&receiver_addr) = state.processes.get(&dest_pid) else {
+                return Some(MACH_SEND_INVALID_DEST);
+            };
+            // SAFETY: `receiver_addr` is live for the entire duration we hold `state`.
+            unsafe { &*(receiver_addr as *const Process) }
         };
-        // SAFETY: `receiver_addr` is live for the entire duration we hold `state`.
-        let receiver: &Process = unsafe { &*(receiver_addr as *const Process) };
 
         let orig_bits = read_u32(&bytes, 0);
         let remote_disp = orig_bits & 0x1f;
@@ -959,8 +2189,9 @@ impl MachHub {
 
         // 4. Deliver into receiver's VPM inbox and wake receiver's mach_msg +
         //    kevent(EVFILT_MACHPORT) workloop!
+        const LOG_VPM_IPC: bool = false;
         static ROUTE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
-        if ROUTE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 60 {
+        if LOG_VPM_IPC && ROUTE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 60 {
             let msg_id = read_u32(&bytes, 20);
             let msg_bits = read_u32(&bytes, 0);
             crate::darwin::xpc::console_line(
@@ -983,7 +2214,7 @@ impl MachHub {
             ool_segments,
             auxiliary: auxiliary.to_vec(),
             sender_pid: sender.pid,
-            sender_uid: 501,
+            sender_uid: crate::darwin::vpm_proc::effective_uid(sender),
             sender_tid: sender.thread_id as u32,
         };
         if !receiver.vpm_inbox.push(delivered) {
@@ -995,6 +2226,24 @@ impl MachHub {
         Some(0)
     }
 
+    /// Wake `EVFILT_PROC` / signal waiters across live virtual processes when a
+    /// virtual process forks, execs, or exits (`parent_pid` receives `SIGCHLD` on exit).
+    pub fn notify_process_state_change(&self, parent_pid: u32, is_exit: bool) {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (&pid, &ptr) in &state.processes {
+            if ptr == 0 {
+                continue;
+            }
+            let proc_ref = unsafe { &*(ptr as *const Process) };
+            proc_ref.workqueue.dispatch_manager_message_arrived();
+            if is_exit && parent_pid != 0 && pid == parent_pid {
+                crate::darwin::semwait::notify_signal(proc_ref);
+            } else {
+                proc_ref.xpc.notify();
+            }
+        }
+    }
+
     fn ensure_global_port_locked(
         &self,
         state: &mut HubState,
@@ -1004,26 +2253,51 @@ impl MachHub {
         if let Some(binding) = state.bindings.get(&(owner.pid, local_port)) {
             return Ok(binding.global_id);
         }
-        if !owner.ports.has_receive(local_port) {
-            return Err(MACH_SEND_INVALID_RIGHT);
+        if owner.ports.has_receive(local_port) {
+            let id = self.alloc_global_id();
+            state.ports.insert(
+                id,
+                PortObject {
+                    owner_pid: owner.pid,
+                    owner_port: local_port,
+                    send_holders: Vec::new(),
+                    port_destroyed_notify: None,
+                },
+            );
+            state.bindings.insert(
+                (owner.pid, local_port),
+                PortBinding {
+                    global_id: id,
+                    is_send_once: false,
+                },
+            );
+            return Ok(id);
         }
-        let id = self.alloc_global_id();
-        state.ports.insert(
-            id,
-            PortObject {
-                owner_pid: owner.pid,
-                owner_port: local_port,
-                send_holders: Vec::new(),
-            },
-        );
-        state.bindings.insert(
-            (owner.pid, local_port),
-            PortBinding {
-                global_id: id,
-                is_send_once: false,
-            },
-        );
-        Ok(id)
+        // Kernel/service send rights (e.g. Host, Task, IOKit object ports) have
+        // `has_send` without a local receive right; promote them into a kernel-owned
+        // global port object so passing them across XPC/MIG never fails with
+        // `MACH_SEND_INVALID_RIGHT` (0x1000000a).
+        if owner.ports.has_send(local_port) {
+            let id = self.alloc_global_id();
+            state.ports.insert(
+                id,
+                PortObject {
+                    owner_pid: 0,
+                    owner_port: 0,
+                    send_holders: vec![(owner.pid, local_port)],
+                    port_destroyed_notify: None,
+                },
+            );
+            state.bindings.insert(
+                (owner.pid, local_port),
+                PortBinding {
+                    global_id: id,
+                    is_send_once: false,
+                },
+            );
+            return Ok(id);
+        }
+        Err(MACH_SEND_INVALID_RIGHT)
     }
 
     fn translate_port_right_locked(
@@ -1034,15 +2308,66 @@ impl MachHub {
         sender_port: u32,
         disposition: u32,
     ) -> Result<(u32, u32), u32> {
-        match disposition {
+        // XNU `ipc_kmsg_copyin_port_descriptor`: `!MACH_PORT_VALID(name)`
+        // (`MACH_PORT_NULL = 0` and `MACH_PORT_DEAD = 0xffff_ffff`) bypasses
+        // `ipc_object_copyin` and passes straight through with `copyin_type(disp)`.
+        if sender_port == 0 {
+            return Ok((0, copyin_result_disposition(disposition).unwrap_or(0)));
+        }
+        if sender_port == u32::MAX {
+            let out_disp =
+                copyin_result_disposition(disposition).ok_or(MACH_SEND_INVALID_RIGHT)?;
+            return Ok((if out_disp == 0 { 0 } else { u32::MAX }, out_disp));
+        }
+        // XNU `MACH_MSG_TYPE_DISPOSE_*`: consume sender's right and deliver NULL.
+        if matches!(
+            disposition,
+            MACH_MSG_TYPE_DISPOSE_RECEIVE
+                | MACH_MSG_TYPE_DISPOSE_SEND
+                | MACH_MSG_TYPE_DISPOSE_SEND_ONCE
+        ) {
+            match disposition {
+                MACH_MSG_TYPE_DISPOSE_RECEIVE => {
+                    let _ = sender.ports.destroy(sender_port);
+                }
+                MACH_MSG_TYPE_DISPOSE_SEND => {
+                    let _ = sender.ports.deallocate(sender_port);
+                }
+                MACH_MSG_TYPE_DISPOSE_SEND_ONCE => {
+                    let _ = sender.ports.deallocate(sender_port);
+                }
+                _ => {}
+            }
+            return Ok((0, 0));
+        }
+        // XNU `ipc_object_copyin` (`IPC_OBJECT_COPYIN_FLAGS_DEADOK`): sending a
+        // `DEAD_NAME` entry with `COPY_SEND`, `MOVE_SEND`, or `MOVE_SEND_ONCE`
+        // succeeds and copies out to the receiver as `MACH_PORT_DEAD` (`u32::MAX`).
+        if matches!(
+            disposition,
+            MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_SEND_ONCE
+        ) && sender.ports.port_type(sender_port) == Ok(MACH_PORT_TYPE_DEAD_NAME)
+        {
+            if matches!(
+                disposition,
+                MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_SEND_ONCE
+            ) {
+                let _ = sender.ports.modify_dead_name_refs(sender_port, -1);
+            }
+            let out_disp = copyin_result_disposition(disposition).unwrap_or(MACH_MSG_TYPE_MOVE_SEND);
+            return Ok((u32::MAX, out_disp));
+        }
+        let res = match disposition {
             MACH_MSG_TYPE_MOVE_RECEIVE => {
                 if !sender.ports.has_receive(sender_port) {
                     return Err(MACH_SEND_INVALID_RIGHT);
                 }
+                if sender.pid == receiver.pid {
+                    let _ = self.ensure_global_port_locked(state, sender, sender_port)?;
+                    return Ok((sender_port, MACH_MSG_TYPE_MOVE_RECEIVE));
+                }
                 let global_id = self.ensure_global_port_locked(state, sender, sender_port)?;
-                let new_recv = receiver
-                    .ports
-                    .allocate_receive()
+                let new_recv = Self::allocate_or_upgrade_receive_locked(state, global_id, receiver)
                     .ok_or(MACH_SEND_INVALID_DEST)?;
                 // Transfer receive ownership to receiver. If sender still holds
                 // send refs to this port, keep its binding pointing to `global_id`
@@ -1061,18 +2386,35 @@ impl MachHub {
                         obj.send_holders.push((sender.pid, sender_port));
                     }
                 }
-                state.bindings.insert(
-                    (receiver.pid, new_recv),
-                    PortBinding {
-                        global_id,
-                        is_send_once: false,
-                    },
-                );
-                // Move any already-queued VPM messages along with the receive right.
-                for mut queued in sender.vpm_inbox.drain_for_port(sender_port) {
-                    queued.dest_port = new_recv;
-                    write_u32(&mut queued.bytes, 12, new_recv);
+                // Drain already-queued VPM messages before modifying bindings, re-translate
+                // every embedded reply/descriptor port right from `sender` (e.g. `launchd`)
+                // into `receiver` (e.g. checked-in daemon), and wake `receiver`!
+                let drained = sender.vpm_inbox.drain_for_port(sender_port);
+                let had_queued = !drained.is_empty();
+                for mut queued in drained {
+                    self.retranslate_queued_message_locked(
+                        state,
+                        sender,
+                        receiver,
+                        &mut queued,
+                        new_recv,
+                    );
                     let _ = receiver.vpm_inbox.push(queued);
+                }
+                if had_queued {
+                    receiver.workqueue.machport_message_arrived(new_recv);
+                    receiver.xpc.notify();
+                }
+                if crate::darwin::vpm_proc::is_simulator_mode()
+                    && (receiver.pid == 44 || receiver.pid == 34 || receiver.pid == 38)
+                {
+                    crate::darwin::xpc::console_line(
+                        receiver,
+                        format_args!(
+                            "SimMoveRecv: gid={} from={}@0x{sender_port:x} -> to={}@0x{new_recv:x} queued={}",
+                            global_id.0, sender.pid, receiver.pid, u8::from(had_queued)
+                        ),
+                    );
                 }
                 Ok((new_recv, MACH_MSG_TYPE_MOVE_RECEIVE))
             }
@@ -1150,6 +2492,146 @@ impl MachHub {
                 Ok((new_so, MACH_MSG_TYPE_MOVE_SEND_ONCE))
             }
             _ => Err(MACH_SEND_INVALID_RIGHT),
+        };
+        if let Err(err) = res {
+            if crate::darwin::vpm_proc::is_simulator_mode() {
+                crate::darwin::xpc::console_line(
+                    sender,
+                    format_args!(
+                        "SimMachRightErr: pid={} -> pid={} port=0x{:x} disp={} ptype={:?} err=0x{:x}",
+                        sender.pid,
+                        receiver.pid,
+                        sender_port,
+                        disposition,
+                        sender.ports.port_type(sender_port),
+                        err
+                    ),
+                );
+            }
+        }
+        res
+    }
+
+    fn retranslate_queued_message_locked(
+        &self,
+        state: &mut HubState,
+        old_owner: &Process,
+        new_owner: &Process,
+        queued: &mut DeliveredMessage,
+        new_recv: u32,
+    ) {
+        queued.dest_port = new_recv;
+        if queued.bytes.len() < 24 {
+            return;
+        }
+        write_u32(&mut queued.bytes, 12, new_recv);
+        let bits = read_u32(&queued.bytes, 0);
+        let remote_disp = bits & 0x1f;
+        let complex = bits & MACH_MSGH_BITS_COMPLEX != 0;
+        let remote_port = read_u32(&queued.bytes, 8);
+        if remote_port != 0 && remote_disp != 0 {
+            match self.translate_port_right_locked(
+                state,
+                old_owner,
+                new_owner,
+                remote_port,
+                remote_disp,
+            ) {
+                Ok((new_remote, new_disp)) => {
+                    let updated_bits = (bits & !0x1f) | (new_disp & 0x1f);
+                    write_u32(&mut queued.bytes, 0, updated_bits);
+                    write_u32(&mut queued.bytes, 8, new_remote);
+                }
+                Err(_) => {
+                    write_u32(&mut queued.bytes, 0, bits & !0x1f);
+                    write_u32(&mut queued.bytes, 8, 0);
+                }
+            }
+        }
+        if !complex || queued.bytes.len() < 28 {
+            return;
+        }
+        let desc_count = read_u32(&queued.bytes, 24) as usize;
+        let mut offset = 28usize;
+        for _ in 0..desc_count {
+            if offset + 12 > queued.bytes.len() {
+                break;
+            }
+            let desc_type = queued.bytes[offset + 11];
+            match desc_type {
+                MACH_MSG_PORT_DESCRIPTOR => {
+                    let p_name = read_u32(&queued.bytes, offset);
+                    let p_disp = u32::from(queued.bytes[offset + 10]);
+                    if p_name != 0 && p_disp != 0 {
+                        if let Ok((new_name, new_disp)) = self.translate_port_right_locked(
+                            state, old_owner, new_owner, p_name, p_disp,
+                        ) {
+                            write_u32(&mut queued.bytes, offset, new_name);
+                            queued.bytes[offset + 10] = new_disp as u8;
+                        } else {
+                            write_u32(&mut queued.bytes, offset, 0);
+                        }
+                    }
+                    offset += 12;
+                }
+                MACH_MSG_GUARDED_PORT_DESCRIPTOR => {
+                    if offset + 16 > queued.bytes.len() {
+                        break;
+                    }
+                    let p_name = read_u32(&queued.bytes, offset + 12);
+                    let p_disp = u32::from(queued.bytes[offset + 10]);
+                    if p_name != 0 && p_disp != 0 {
+                        if let Ok((new_name, new_disp)) = self.translate_port_right_locked(
+                            state, old_owner, new_owner, p_name, p_disp,
+                        ) {
+                            write_u32(&mut queued.bytes, offset + 12, new_name);
+                            queued.bytes[offset + 10] = new_disp as u8;
+                        } else {
+                            write_u32(&mut queued.bytes, offset + 12, 0);
+                        }
+                    }
+                    offset += 16;
+                }
+                MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
+                    if offset + 16 > queued.bytes.len() {
+                        break;
+                    }
+                    offset += 16;
+                }
+                MACH_MSG_OOL_PORTS_DESCRIPTOR => {
+                    if offset + 16 > queued.bytes.len() {
+                        break;
+                    }
+                    let p_disp = u32::from(queued.bytes[offset + 10]);
+                    let count = read_u32(&queued.bytes, offset + 12) as usize;
+                    if let Some(seg_idx) = queued
+                        .ool_segments
+                        .iter()
+                        .position(|s| s.descriptor_address_offset == offset)
+                    {
+                        let mut out_disp = p_disp;
+                        for i in 0..count {
+                            if (i + 1) * 4 > queued.ool_segments[seg_idx].data.len() {
+                                break;
+                            }
+                            let p_name = read_u32(&queued.ool_segments[seg_idx].data, i * 4);
+                            if p_name != 0 && p_disp != 0 {
+                                if let Ok((new_name, new_disp)) = self.translate_port_right_locked(
+                                    state, old_owner, new_owner, p_name, p_disp,
+                                ) {
+                                    write_u32(&mut queued.ool_segments[seg_idx].data, i * 4, new_name);
+                                    out_disp = new_disp;
+                                } else {
+                                    write_u32(&mut queued.ool_segments[seg_idx].data, i * 4, 0);
+                                }
+                            }
+                        }
+                        queued.bytes[offset + 10] = out_disp as u8;
+                    }
+                    offset += 16;
+                }
+                _ => break,
+            }
         }
     }
 }
@@ -1486,5 +2968,275 @@ mod tests {
         assert_eq!(hub.lookup_service(&client, "com.apple.lsd.open"), None);
         assert!(t1.elapsed() < Duration::from_millis(50));
         assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn move_receive_retranslates_queued_reply_and_drop_external_send_once_notifies_caller() {
+        let hub = Arc::new(MachHub::new());
+        let mut launchd_vm = FakeVm::new();
+        let mut client_vm = FakeVm::new();
+        let mut daemon_vm = FakeVm::new();
+        let launchd = make_virtual_process(1, hub.clone(), &mut launchd_vm);
+        let client = make_virtual_process(27, hub.clone(), &mut client_vm);
+        let daemon = make_virtual_process(42, hub.clone(), &mut daemon_vm);
+
+        // 1. launchd creates an on-demand MachServices receive port and registers it.
+        let svc_port_in_launchd = hub.check_in_service(&launchd, "com.apple.logd").unwrap();
+        let daemon_ctrl_in_daemon = hub.check_in_service(&daemon, "com.test.daemon_checkin").unwrap();
+
+        // 2. Client looks up com.apple.logd while launchd still owns its receive right,
+        //    and sends a request carrying a MAKE_SEND_ONCE reply port!
+        let client_svc_send = hub.lookup_service(&client, "com.apple.logd").unwrap();
+        let client_reply_recv = client.ports.construct(0).unwrap();
+        let req_addr = 0x1000usize;
+        write_u32(
+            &mut client_vm.mem,
+            req_addr,
+            (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8) | MACH_MSG_TYPE_COPY_SEND,
+        );
+        write_u32(&mut client_vm.mem, req_addr + 4, 28);
+        write_u32(&mut client_vm.mem, req_addr + 8, client_svc_send);
+        write_u32(&mut client_vm.mem, req_addr + 12, client_reply_recv);
+        write_u32(&mut client_vm.mem, req_addr + 20, 0x1234);
+        write_u32(&mut client_vm.mem, req_addr + 24, 0xcafe_babe);
+        assert_eq!(
+            hub.try_route_send(&client, req_addr as u64, 28, &[]),
+            Some(0)
+        );
+        assert_eq!(launchd.vpm_inbox.len(), 1);
+
+        // 3. launchd transfers `svc_port_in_launchd` to `daemon` via MACH_MSG_TYPE_MOVE_RECEIVE
+        //    (bootstrap_check_in). The queued client message must move into `daemon`'s inbox AND
+        //    have its `msgh_remote_port` re-bound into `daemon`'s port table!
+        let launchd_to_daemon = hub.lookup_service(&launchd, "com.test.daemon_checkin").unwrap();
+        let xfer_addr = 0x2000usize;
+        write_u32(
+            &mut launchd_vm.mem,
+            xfer_addr,
+            MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND,
+        );
+        write_u32(&mut launchd_vm.mem, xfer_addr + 4, 40);
+        write_u32(&mut launchd_vm.mem, xfer_addr + 8, launchd_to_daemon);
+        write_u32(&mut launchd_vm.mem, xfer_addr + 12, 0);
+        write_u32(&mut launchd_vm.mem, xfer_addr + 20, 0x4000_02ce);
+        write_u32(&mut launchd_vm.mem, xfer_addr + 24, 1); // 1 descriptor
+        write_u32(&mut launchd_vm.mem, xfer_addr + 28, svc_port_in_launchd);
+        launchd_vm.mem[xfer_addr + 38] = MACH_MSG_TYPE_MOVE_RECEIVE as u8;
+        launchd_vm.mem[xfer_addr + 39] = MACH_MSG_PORT_DESCRIPTOR;
+        assert_eq!(
+            hub.try_route_send(&launchd, xfer_addr as u64, 40, &[]),
+            Some(0)
+        );
+
+        let checkin_msg = daemon
+            .vpm_inbox
+            .pop_matching(&daemon.ports, daemon_ctrl_in_daemon)
+            .unwrap();
+        let moved_svc_recv = read_u32(&checkin_msg.bytes, 28);
+        assert!(daemon.ports.has_receive(moved_svc_recv));
+
+        // Pop the pre-queued client message from `moved_svc_recv` in `daemon`!
+        let queued_client_msg = daemon
+            .vpm_inbox
+            .pop_matching(&daemon.ports, moved_svc_recv)
+            .unwrap();
+        let daemon_reply_so = read_u32(&queued_client_msg.bytes, 8);
+        assert_ne!(daemon_reply_so, 0);
+        assert!(daemon.ports.has_send(daemon_reply_so));
+        assert!(hub.is_remote_port(daemon.pid, daemon_reply_so));
+
+        // 4. Daemon replies using `daemon_reply_so` -> must arrive at `client_reply_recv`!
+        let rep_addr = 0x3000usize;
+        write_u32(&mut daemon_vm.mem, rep_addr, MACH_MSG_TYPE_MOVE_SEND_ONCE);
+        write_u32(&mut daemon_vm.mem, rep_addr + 4, 28);
+        write_u32(&mut daemon_vm.mem, rep_addr + 8, daemon_reply_so);
+        write_u32(&mut daemon_vm.mem, rep_addr + 20, 0x1234 + 100);
+        write_u32(&mut daemon_vm.mem, rep_addr + 24, 0xfeed_face);
+        assert_eq!(
+            hub.try_route_send(&daemon, rep_addr as u64, 28, &[]),
+            Some(0)
+        );
+        let got_reply = client
+            .vpm_inbox
+            .pop_matching(&client.ports, client_reply_recv)
+            .unwrap();
+        assert_eq!(read_u32(&got_reply.bytes, 24), 0xfeed_face);
+
+        // 5. Also verify dropping an unused cross-process SEND_ONCE delivers MACH_NOTIFY_SEND_ONCE (71).
+        write_u32(
+            &mut client_vm.mem,
+            req_addr,
+            (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8) | MACH_MSG_TYPE_COPY_SEND,
+        );
+        assert_eq!(
+            hub.try_route_send(&client, req_addr as u64, 28, &[]),
+            Some(0)
+        );
+        let msg2 = daemon
+            .vpm_inbox
+            .pop_matching(&daemon.ports, moved_svc_recv)
+            .unwrap();
+        let daemon_reply_so2 = read_u32(&msg2.bytes, 8);
+        assert_eq!(hub.drop_external_send_once(&daemon, daemon_reply_so2), Some(0));
+        let notify71 = client
+            .vpm_inbox
+            .pop_matching(&client.ports, client_reply_recv)
+            .unwrap();
+        assert_eq!(read_u32(&notify71.bytes, 0), 0x1200);
+        assert_eq!(read_u32(&notify71.bytes, 20), 71);
+    }
+
+    #[test]
+    fn mach_port_dead_and_dead_name_descriptors_copyin_without_invalid_right() {
+        let hub = Arc::new(MachHub::new());
+        let mut sender_vm = FakeVm::new();
+        let mut receiver_vm = FakeVm::new();
+        let sender = make_virtual_process(1, hub.clone(), &mut sender_vm);
+        let receiver = make_virtual_process(30, hub.clone(), &mut receiver_vm);
+
+        let rx_port = hub.check_in_service(&receiver, "com.test.rx").unwrap();
+        let tx_dest = hub.lookup_service(&sender, "com.test.rx").unwrap();
+        let dead_name_port = sender.ports.allocate_dead_name().unwrap();
+
+        let msg_addr = 0x1000usize;
+        write_u32(
+            &mut sender_vm.mem,
+            msg_addr,
+            MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND,
+        );
+        write_u32(&mut sender_vm.mem, msg_addr + 4, 52);
+        write_u32(&mut sender_vm.mem, msg_addr + 8, tx_dest);
+        write_u32(&mut sender_vm.mem, msg_addr + 20, 0x4000_02ce);
+        write_u32(&mut sender_vm.mem, msg_addr + 24, 2);
+        // Descriptor 0: explicit MACH_PORT_DEAD (u32::MAX) with MOVE_SEND (17)
+        write_u32(&mut sender_vm.mem, msg_addr + 28, u32::MAX);
+        sender_vm.mem[msg_addr + 38] = MACH_MSG_TYPE_MOVE_SEND as u8;
+        sender_vm.mem[msg_addr + 39] = MACH_MSG_PORT_DESCRIPTOR;
+        // Descriptor 1: DEAD_NAME slot in sender's port table with COPY_SEND (19)
+        write_u32(&mut sender_vm.mem, msg_addr + 40, dead_name_port);
+        sender_vm.mem[msg_addr + 50] = MACH_MSG_TYPE_COPY_SEND as u8;
+        sender_vm.mem[msg_addr + 51] = MACH_MSG_PORT_DESCRIPTOR;
+
+        assert_eq!(
+            hub.try_route_send(&sender, msg_addr as u64, 52, &[]),
+            Some(0)
+        );
+        let got = receiver
+            .vpm_inbox
+            .pop_matching(&receiver.ports, rx_port)
+            .unwrap();
+        assert_eq!(read_u32(&got.bytes, 28), u32::MAX);
+        assert_eq!(got.bytes[38], MACH_MSG_TYPE_MOVE_SEND as u8);
+        assert_eq!(read_u32(&got.bytes, 40), u32::MAX);
+        assert_eq!(got.bytes[50], MACH_MSG_TYPE_MOVE_SEND as u8);
+    }
+
+    #[test]
+    fn port_destroyed_notification_returns_receive_right_to_launchd_and_preserves_client_send_rights()
+    {
+        let hub = Arc::new(MachHub::new());
+        let mut launchd_vm = FakeVm::new();
+        let mut daemon_vm = FakeVm::new();
+        let mut client_vm = FakeVm::new();
+        let launchd = make_virtual_process(1, hub.clone(), &mut launchd_vm);
+        let daemon = make_virtual_process(38, hub.clone(), &mut daemon_vm);
+        let client = make_virtual_process(34, hub.clone(), &mut client_vm);
+
+        // 1. launchd creates a MachServices port (RECEIVE | SEND) and arms
+        //    MACH_NOTIFY_PORT_DESTROYED (69) pointing to `launchd_notify`.
+        let svc_port_in_launchd = hub.check_in_service(&launchd, "com.apple.cm.test").unwrap();
+        assert!(launchd.ports.acquire_send(svc_port_in_launchd));
+        let launchd_notify = launchd.ports.construct(0x10).unwrap();
+        assert_eq!(
+            hub.set_port_destroyed_notify(&launchd, svc_port_in_launchd, launchd_notify, true),
+            None
+        );
+
+        // 2. Client looks up the service and gets a SEND right.
+        let client_svc_send = hub.lookup_service(&client, "com.apple.cm.test").unwrap();
+        let daemon_ctrl = hub.check_in_service(&daemon, "com.test.cm.ctrl").unwrap();
+        let launchd_to_daemon = hub.lookup_service(&launchd, "com.test.cm.ctrl").unwrap();
+
+        // 3. launchd hands RECEIVE of svc_port_in_launchd to daemon via MOVE_RECEIVE
+        //    (keeping its own SEND right on `svc_port_in_launchd`).
+        let xfer_addr = 0x1000usize;
+        write_u32(
+            &mut launchd_vm.mem,
+            xfer_addr,
+            MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND,
+        );
+        write_u32(&mut launchd_vm.mem, xfer_addr + 4, 40);
+        write_u32(&mut launchd_vm.mem, xfer_addr + 8, launchd_to_daemon);
+        write_u32(&mut launchd_vm.mem, xfer_addr + 20, 0x4000_02ce);
+        write_u32(&mut launchd_vm.mem, xfer_addr + 24, 1);
+        write_u32(&mut launchd_vm.mem, xfer_addr + 28, svc_port_in_launchd);
+        launchd_vm.mem[xfer_addr + 38] = MACH_MSG_TYPE_MOVE_RECEIVE as u8;
+        launchd_vm.mem[xfer_addr + 39] = MACH_MSG_PORT_DESCRIPTOR;
+        assert_eq!(
+            hub.try_route_send(&launchd, xfer_addr as u64, 40, &[]),
+            Some(0)
+        );
+        assert!(!launchd.ports.has_receive(svc_port_in_launchd));
+        assert!(launchd.ports.has_send(svc_port_in_launchd));
+
+        let checkin = daemon
+            .vpm_inbox
+            .pop_matching(&daemon.ports, daemon_ctrl)
+            .unwrap();
+        let daemon_svc_recv = read_u32(&checkin.bytes, 28);
+        assert!(daemon.ports.has_receive(daemon_svc_recv));
+        assert!(hub.has_port_destroyed_notify(daemon.pid, daemon_svc_recv));
+
+        // 4. Client queues a request onto daemon's service port right before daemon exits.
+        let req_addr = 0x2000usize;
+        write_u32(&mut client_vm.mem, req_addr, MACH_MSG_TYPE_COPY_SEND);
+        write_u32(&mut client_vm.mem, req_addr + 4, 28);
+        write_u32(&mut client_vm.mem, req_addr + 8, client_svc_send);
+        write_u32(&mut client_vm.mem, req_addr + 20, 0x7777);
+        write_u32(&mut client_vm.mem, req_addr + 24, 0xdead_beef);
+        assert_eq!(
+            hub.try_route_send(&client, req_addr as u64, 28, &[]),
+            Some(0)
+        );
+
+        // 5. Daemon exits cleanly (Process::drop -> unregister_process).
+        drop(daemon);
+
+        // 6. launchd receives MACH_NOTIFY_PORT_DESTROYED (69) carrying its ORIGINAL
+        //    port name `svc_port_in_launchd`, upgraded back to RECEIVE | SEND!
+        let pd_msg = launchd
+            .vpm_inbox
+            .pop_matching(&launchd.ports, launchd_notify)
+            .unwrap();
+        assert_eq!(read_u32(&pd_msg.bytes, 0), MACH_MSGH_BITS_COMPLEX | 0x1200);
+        assert_eq!(read_u32(&pd_msg.bytes, 4), 40);
+        assert_eq!(read_u32(&pd_msg.bytes, 12), launchd_notify);
+        assert_eq!(read_u32(&pd_msg.bytes, 20), 69);
+        assert_eq!(read_u32(&pd_msg.bytes, 24), 1);
+        assert_eq!(read_u32(&pd_msg.bytes, 28), svc_port_in_launchd);
+        assert_eq!(pd_msg.bytes[38], MACH_MSG_TYPE_MOVE_RECEIVE as u8);
+        assert_eq!(pd_msg.bytes[39], MACH_MSG_PORT_DESCRIPTOR);
+        assert!(launchd.ports.has_receive(svc_port_in_launchd));
+        assert!(launchd.ports.has_send(svc_port_in_launchd));
+
+        // 7. The queued client request was preserved and moved back to launchd!
+        let queued = launchd
+            .vpm_inbox
+            .pop_matching(&launchd.ports, svc_port_in_launchd)
+            .unwrap();
+        assert_eq!(read_u32(&queued.bytes, 20), 0x7777);
+        assert_eq!(read_u32(&queued.bytes, 24), 0xdead_beef);
+
+        // 8. Client's send right is STILL live (NOT DEAD_NAME) and routes future messages!
+        assert!(client.ports.has_send(client_svc_send));
+        assert_eq!(
+            hub.try_route_send(&client, req_addr as u64, 28, &[]),
+            Some(0)
+        );
+        let second = launchd
+            .vpm_inbox
+            .pop_matching(&launchd.ports, svc_port_in_launchd)
+            .unwrap();
+        assert_eq!(read_u32(&second.bytes, 20), 0x7777);
     }
 }

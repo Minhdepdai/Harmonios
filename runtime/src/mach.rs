@@ -14,8 +14,10 @@ const TIMER: u64 = 1 << 13;
 const DEAD_NAME: u64 = 1 << 14;
 const KERNEL: u64 = 1 << 15;
 const SEND_ONE: u64 = 1 << 16;
-const CAPACITY: usize = 1024;
+pub(crate) const CAPACITY: usize = 4096;
 const MEMBER_WORDS: usize = CAPACITY / 64;
+const VOUCHER_PERSONA_TAG: u64 = 0x5643_4852_0000_0000;
+const VOUCHER_PERSONA_MASK: u64 = 0xffff_ffff_0000_0000;
 
 pub struct SpaceTables {
     slots: [AtomicU64; CAPACITY],
@@ -198,6 +200,23 @@ impl Space {
         }
         let index = (name >> 8) as usize - 1;
         Ok(self.contexts[index].load(Ordering::Acquire))
+    }
+
+    pub fn set_voucher_persona(&self, name: u32, persona: u32) {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        if let Some(ctx) = self.contexts.get(index) {
+            ctx.store(VOUCHER_PERSONA_TAG | u64::from(persona), Ordering::Release);
+        }
+    }
+
+    pub fn voucher_persona(&self, name: u32) -> Option<u32> {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let slot = self.slots.get(index)?.load(Ordering::Acquire);
+        if slot == 0 || slot & 255 != u64::from(name & 255) || slot & DEAD_NAME != 0 {
+            return None;
+        }
+        let raw = self.contexts[index].load(Ordering::Acquire);
+        ((raw & VOUCHER_PERSONA_MASK) == VOUCHER_PERSONA_TAG).then_some(raw as u32)
     }
 
     pub fn set_guard(&self, name: u32, context: u64) -> bool {
@@ -532,6 +551,58 @@ impl Space {
     /// via `MACH_MSG_TYPE_MOVE_RECEIVE` to another virtual process. Any
     /// existing send refs remain valid (now backed by the remote owner in
     /// `MachHub`); if no send refs remain, the slot is freed cleanly.
+    /// Upgrade an existing live `SEND`-only right `name` in-place to
+    /// `RECEIVE | SEND` when the receive right for the same global port
+    /// arrives (e.g. `MOVE_RECEIVE` or `MACH_NOTIFY_PORT_DESTROYED` returning
+    /// a `MachServices` port back to `launchd` under its original port name).
+    pub fn grant_receive_on_existing_send(&self, name: u32) -> bool {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return false;
+        };
+        if self.send_once_targets[index].load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let mut current = slot.load(Ordering::Acquire);
+        loop {
+            if current == 0
+                || (current & 255) != u64::from(name & 255)
+                || (current & (RECEIVE | PORT_SET | DEAD_NAME | KERNEL)) != 0
+                || (current >> 16) == 0
+            {
+                return false;
+            }
+            let next = current | RECEIVE;
+            match slot.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Return how many send-right user references would remain on `name` after
+    /// applying `srdelta` (`<= 0`).
+    pub fn remaining_send_after_delta(&self, name: u32, delta: i32) -> u32 {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return 0;
+        };
+        let value = slot.load(Ordering::Acquire);
+        if value == 0
+            || (value & 255) != u64::from(name & 255)
+            || (value & (PORT_SET | DEAD_NAME)) != 0
+        {
+            return 0;
+        }
+        let refs = (value >> 16) as u32;
+        let drop_refs = if delta < 0 {
+            (-(i64::from(delta)) as u64).min(u64::from(refs)) as u32
+        } else {
+            0
+        };
+        refs.saturating_sub(drop_refs)
+    }
+
     pub fn revoke_receive_keep_send(&self, name: u32) -> bool {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let Some(slot) = self.slots.get(index) else {
@@ -550,8 +621,19 @@ impl Space {
             };
             match slot.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    // Guard, context, timer, and port-set membership belong to the
+                    // receive right and must be cleared even if send refs remain,
+                    // so subsequent `deallocate()` to `slot == 0` never leaves a
+                    // stale guard behind for the next `mach_port_construct`.
+                    self.guards[index].store(0, Ordering::Release);
+                    self.contexts[index].store(0, Ordering::Release);
+                    self.timers[index].store(0, Ordering::Release);
+                    let bit = 1u64 << (index % 64);
+                    let word = index / 64;
+                    for port_set in &self.members {
+                        port_set[word].fetch_and(!bit, Ordering::AcqRel);
+                    }
                     if next == 0 {
-                        self.guards[index].store(0, Ordering::Release);
                         self.notifications[index].store(0, Ordering::Release);
                     }
                     return true;
@@ -601,9 +683,16 @@ impl Space {
                 )
                 .ok()
                 .map(|_| {
+                    self.guards[index].store(0, Ordering::Release);
+                    self.contexts[index].store(0, Ordering::Release);
+                    self.notifications[index].store(0, Ordering::Release);
+                    self.timers[index].store(0, Ordering::Release);
                     self.queue_limits[index].store(5, Ordering::Release);
                     self.receive_cursors[index].store(0, Ordering::Release);
                     self.send_once_targets[index].store(0, Ordering::Release);
+                    self.members[index]
+                        .iter()
+                        .for_each(|word| word.store(0, Ordering::Release));
                     (((index + 1) as u32) << 8) | generation
                 })
             })
@@ -789,6 +878,63 @@ impl Space {
                 0
             } else {
                 old & 255 | DEAD_NAME | remaining << 16
+            };
+            match slot.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.guards[index].store(0, Ordering::Release);
+                    self.contexts[index].store(0, Ordering::Release);
+                    self.notifications[index].store(0, Ordering::Release);
+                    self.timers[index].store(0, Ordering::Release);
+                    self.members[index]
+                        .iter()
+                        .for_each(|word| word.store(0, Ordering::Release));
+                    let bit = 1u64 << (index % 64);
+                    for set in &self.members {
+                        set[index / 64].fetch_and(!bit, Ordering::AcqRel);
+                    }
+                    return KernReturn::Success.code();
+                }
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
+    /// Relaxed Simulator Mode `mach_port_destruct` matching `iDroid` `port_destruct`:
+    /// ignores guard mismatches and clamps negative `srdelta` to owned send refs so
+    /// system daemons (`launchd`, `libxpc`, `backboardd`) never fault on teardown.
+    pub fn destruct_relaxed(&self, name: u32, delta: i32) -> u32 {
+        self.destruct_relaxed_with_rescue(name, delta, false)
+    }
+
+    /// Variant of `destruct_relaxed` used when `MACH_NOTIFY_PORT_DESTROYED` (69)
+    /// rescued the port's receive right to another task (`rescued == true`):
+    /// any remaining send references stay live `SEND` rights instead of becoming
+    /// `DEAD_NAME`.
+    pub fn destruct_relaxed_with_rescue(&self, name: u32, delta: i32, rescued: bool) -> u32 {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return KernReturn::InvalidName.code();
+        };
+        let mut old = slot.load(Ordering::Acquire);
+        loop {
+            if old == 0 || old & 255 != u64::from(name & 255) {
+                return KernReturn::InvalidName.code();
+            }
+            if old & RECEIVE == 0 {
+                return KernReturn::InvalidRight.code();
+            }
+            if delta > 0 {
+                return KernReturn::InvalidValue.code();
+            }
+            let refs = old >> 16;
+            let drop_refs = (-(i64::from(delta)) as u64).min(refs);
+            let remaining = refs - drop_refs;
+            let new = if remaining == 0 {
+                0
+            } else if rescued {
+                (old & 255) | (remaining << 16)
+            } else {
+                (old & 255) | DEAD_NAME | (remaining << 16)
             };
             match slot.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
@@ -1030,6 +1176,43 @@ impl Space {
         Ok(previous as u32)
     }
 
+    /// Transition an external send right (`name`) into `DEAD_NAME` when its remote
+    /// owner exits, incrementing user refs by +1 when a `MACH_NOTIFY_DEAD_NAME` (72)
+    /// notification was armed (per XNU `ipc_right_dncancel_macro` / `mach_notify_dead_name`)
+    /// and returning `Some(notify_port)` so the hub can enqueue the 36-byte notification.
+    pub fn mark_remote_dead(&self, name: u32) -> Option<u32> {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let slot = self.slots.get(index)?;
+        let mut old = slot.load(Ordering::Acquire);
+        loop {
+            if old == 0
+                || old & 255 != u64::from(name & 255)
+                || old & (RECEIVE | PORT_SET | KERNEL | DEAD_NAME) != 0
+                || old >> 16 == 0
+            {
+                return None;
+            }
+            let notif = self.notifications[index].load(Ordering::Acquire);
+            let armed_dead_notify =
+                (notif != 0 && (notif >> 32) == 72).then_some(notif as u32);
+            let extra_ref = if armed_dead_notify.is_some() {
+                SEND_ONE
+            } else {
+                0
+            };
+            let next = (old | DEAD_NAME).saturating_add(extra_ref);
+            match slot.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    if armed_dead_notify.is_some() {
+                        self.notifications[index].store(0, Ordering::Release);
+                    }
+                    return armed_dead_notify;
+                }
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
     pub fn deallocate(&self, name: u32) -> u32 {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let Some(slot) = self.slots.get(index) else {
@@ -1051,7 +1234,15 @@ impl Space {
                 (old & 65535) | (remaining << 16)
             };
             match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return KernReturn::Success.code(),
+                Ok(_) => {
+                    if value == 0 {
+                        self.guards[index].store(0, Ordering::Release);
+                        self.contexts[index].store(0, Ordering::Release);
+                        self.notifications[index].store(0, Ordering::Release);
+                        self.timers[index].store(0, Ordering::Release);
+                    }
+                    return KernReturn::Success.code();
+                }
                 Err(actual) => old = actual,
             }
         }
@@ -1121,7 +1312,15 @@ impl Space {
                 (old & 65535) | ((next as u64) << 16)
             };
             match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return KernReturn::Success.code(),
+                Ok(_) => {
+                    if value == 0 {
+                        self.guards[index].store(0, Ordering::Release);
+                        self.contexts[index].store(0, Ordering::Release);
+                        self.notifications[index].store(0, Ordering::Release);
+                        self.timers[index].store(0, Ordering::Release);
+                    }
+                    return KernReturn::Success.code();
+                }
                 Err(actual) => old = actual,
             }
         }
@@ -1131,6 +1330,18 @@ impl Space {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recycled_guarded_receive_port_slot_constructs_new_guarded_port_cleanly() {
+        let space = Space::default();
+        let first = space.construct(0x10).unwrap();
+        assert_eq!(space.apply_guard(first, 0x5b2c_9900_00, true), 0);
+        assert!(space.revoke_receive_keep_send(first));
+        assert_eq!(space.deallocate(first), 0);
+        let second = space.construct(0x10).unwrap();
+        assert_eq!(second >> 8, first >> 8);
+        assert_eq!(space.apply_guard(second, 0x61b3_1f40_00, true), 0);
+    }
     #[test]
     fn recycled_port_names_preserve_the_unfair_lock_owner_flag_bits() {
         let space = Space::default();

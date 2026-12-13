@@ -93,10 +93,31 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     }
 }
 
+void EnsureHeadlessWidgetKitBridgesInstalled(GuestSceneCalls &calls)
+{
+    if (!hm_guest_pac_is_stripped()) return;
+    std::lock_guard<std::mutex> lock(gKitCoordinatorMutex);
+
+    int installedNow = 0;
+    installedNow += kits::InstallFoundationKit(calls);
+    installedNow += kits::InstallLocationKit(calls) ? 1 : 0;
+    installedNow += kits::InstallCloudKitAndCoreData(calls);
+    installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
+    installedNow += kits::InstallDnsKit(calls) ? 1 : 0;
+    installedNow += kits::InstallUrlSessionKit(calls) ? 1 : 0;
+    installedNow += kits::InstallSecurityKit(calls) ? 1 : 0;
+
+    if (installedNow > 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "Installed %{public}d headless WidgetKit .appex bridges", installedNow);
+    }
+}
+
 } // namespace hm::probe
 #else
 namespace hm::probe {
 void EnsureKitBridgesInstalled(GuestSceneCalls &) {}
+void EnsureHeadlessWidgetKitBridgesInstalled(GuestSceneCalls &) {}
 void CleanupSessionKitBridges() {}
 } // namespace hm::probe
 #endif

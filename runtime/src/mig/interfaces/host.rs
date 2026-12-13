@@ -412,10 +412,15 @@ impl MigSubsystem for HostSubsystem {
                 Some(Self::encode_u32_reply(rcv_cap, 0))
             }
             HostRoutine::GetSpecialPort => {
-                if request.size != 40 || !request.has_ndr_at(24) || request.word(32)? != u32::MAX {
+                if request.size != 40 || !request.has_ndr_at(24) {
                     return None;
                 }
-                let Some(which) = HostSpecialPort::from_raw(request.word(36)?) else {
+                let node = request.word(32)?;
+                if node != u32::MAX && node != 0 {
+                    return None;
+                }
+                let raw_which = request.word(36)?;
+                let Some(which) = HostSpecialPort::from_raw(raw_which) else {
                     return None;
                 };
                 if rcv_cap < 40 {
@@ -431,37 +436,15 @@ impl MigSubsystem for HostSubsystem {
                         };
                         (svc, PortDisposition::MoveSend)
                     }
-                    HostSpecialPort::Security
-                    | HostSpecialPort::DynamicPager
-                    | HostSpecialPort::AuditControl
-                    | HostSpecialPort::UserNotification
-                    | HostSpecialPort::Automountd
-                    | HostSpecialPort::Lockd
-                    | HostSpecialPort::KtraceBackground
-                    | HostSpecialPort::Seatbelt
-                    | HostSpecialPort::Kextd
-                    | HostSpecialPort::Launchctl
-                    | HostSpecialPort::Unfreed
-                    | HostSpecialPort::Amfid
-                    | HostSpecialPort::Gssd
-                    | HostSpecialPort::Telemetry
-                    | HostSpecialPort::AtmNotification
-                    | HostSpecialPort::Coalition
-                    | HostSpecialPort::Sysdiagnose
-                    | HostSpecialPort::XpcException
-                    | HostSpecialPort::Containerd
-                    | HostSpecialPort::Node
-                    | HostSpecialPort::ResourceNotify
-                    | HostSpecialPort::Closured
-                    | HostSpecialPort::Syspolicyd
-                    | HostSpecialPort::Filecoordinationd
-                    | HostSpecialPort::Fairplayd
-                    | HostSpecialPort::Iocompressionstats
-                    | HostSpecialPort::MemoryError
-                    | HostSpecialPort::Managedappdistd
-                    | HostSpecialPort::Doubleagentd
-                    | HostSpecialPort::Diskimagesiod => {
-                        return Some(MigReply::kern_return(KernReturn::Failure));
+                    _ => {
+                        if let Some(p) = process.mach_hub.get_host_special_port(process, raw_which)
+                        {
+                            (p, PortDisposition::MoveSend)
+                        } else if crate::darwin::vpm_proc::is_simulator_mode() {
+                            (0, PortDisposition::MoveSend)
+                        } else {
+                            return Some(MigReply::kern_return(KernReturn::Failure));
+                        }
                     }
                 };
                 let mut reply = [0u8; 72];
@@ -472,6 +455,76 @@ impl MigSubsystem for HostSubsystem {
                     size: 40,
                     complex: true,
                 })
+            }
+            HostRoutine::SetSpecialPort => {
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                if request.is_complex() && request.size >= 52 && request.word(24) == Some(1) {
+                    let port = request.word(28).unwrap_or(0) & 0x0fff_ffff;
+                    let which = request.word(48).unwrap_or(0);
+                    let _ = process.mach_hub.set_host_special_port(process, which, port);
+                }
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            HostRoutine::MemoryObjectMemoryEntry | HostRoutine::MemoryObjectMemoryEntry64 => {
+                // `mach_make_memory_entry[_64]` on `mach_host_self()` (routines 203 / 215):
+                // complex request with 1 parent port descriptor at 28..40, NDR at 40..48,
+                // internal(48), size(52..60 or 56..64), permission, pager...
+                if !request.is_complex() || request.size < 64 || !request.has_ndr_at(40) {
+                    return None;
+                }
+                if rcv_cap < 56 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let parent_port = request.word(28).unwrap_or(0);
+                let (req_size, perm) = if request.id == HostRoutine::MemoryObjectMemoryEntry64.raw()
+                    && request.size >= 64
+                {
+                    (request.quad(52)?, request.word(60)?)
+                } else {
+                    (u64::from(request.word(52)?), request.word(56)?)
+                };
+                let Some((entry_port, actual_size)) = process.mach_hub.create_memory_entry_full(
+                    process,
+                    req_size,
+                    0,
+                    perm | 0x02_0000, // host memory_object_memory_entry always creates anonymous backing
+                    parent_port,
+                ) else {
+                    return Some(MigReply::kern_return(KernReturn::NoSpace));
+                };
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_port_descriptor(
+                    &mut reply,
+                    28,
+                    entry_port,
+                    PortDisposition::MoveSend,
+                );
+                MigEncoder::write_ndr(&mut reply, 40);
+                if request.id == HostRoutine::MemoryObjectMemoryEntry64.raw() {
+                    MigEncoder::write_quad(&mut reply, 48, actual_size);
+                    Some(MigReply::Buffer {
+                        bytes: reply,
+                        size: 56,
+                        complex: true,
+                    })
+                } else {
+                    MigEncoder::write_word(&mut reply, 48, KernReturn::Success.code());
+                    MigEncoder::write_word(&mut reply, 52, actual_size as u32);
+                    Some(MigReply::Buffer {
+                        bytes: reply,
+                        size: 56,
+                        complex: true,
+                    })
+                }
+            }
+            HostRoutine::SetAtmDiagnosticFlag | HostRoutine::SetMultiuserConfigFlags => {
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                Some(MigReply::kern_return(KernReturn::Success))
             }
             HostRoutine::GetExceptionPorts => {
                 if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
@@ -511,20 +564,16 @@ impl MigSubsystem for HostSubsystem {
                 })
             }
             HostRoutine::CreateMachVoucher
-            | HostRoutine::MemoryObjectMemoryEntry
             | HostRoutine::ProcessorInfo
             | HostRoutine::KmodGetInfo
             | HostRoutine::VirtualPhysicalTableInfo
             | HostRoutine::ProcessorSetDefault
             | HostRoutine::ProcessorSetCreate
-            | HostRoutine::MemoryObjectMemoryEntry64
             | HostRoutine::LockgroupInfo
             | HostRoutine::MachZoneInfo
             | HostRoutine::RegisterMachVoucherAttrManager
             | HostRoutine::RegisterWellKnownMachVoucherAttrManager
-            | HostRoutine::SetAtmDiagnosticFlag
             | HostRoutine::MachMemoryInfo
-            | HostRoutine::SetMultiuserConfigFlags
             | HostRoutine::MachZoneInfoForZone
             | HostRoutine::MachMemoryInfoRedacted
             | HostRoutine::GetBootInfo
@@ -537,7 +586,6 @@ impl MigSubsystem for HostSubsystem {
             | HostRoutine::KmodCreate
             | HostRoutine::KmodDestroy
             | HostRoutine::KmodControl
-            | HostRoutine::SetSpecialPort
             | HostRoutine::MachVmWire
             | HostRoutine::ProcessorSets
             | HostRoutine::ProcessorSetPriv

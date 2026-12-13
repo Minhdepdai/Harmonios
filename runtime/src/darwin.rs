@@ -12,6 +12,7 @@ mod csops;
 mod display;
 mod files;
 mod iokit;
+pub mod iokit_sim;
 pub(crate) mod ipc;
 mod kevent;
 mod memory;
@@ -19,14 +20,17 @@ mod necp;
 mod network;
 mod ordinary_kqueue;
 mod ports;
+mod posix_shm;
 mod proc_info;
 mod psynch;
 mod pty;
 mod restartable;
 mod sandbox;
 pub(crate) mod semaphore;
-mod semwait;
+pub(crate) mod semwait;
 mod signals;
+#[cfg(unix)]
+mod sim_socket;
 mod sysctl;
 mod threads;
 mod time;
@@ -34,6 +38,7 @@ pub use threads::{
     hm_process_attach_thread, hm_process_detach_thread, DynamicThreadStart, DynamicThreadState,
 };
 mod ulock;
+pub mod vpm_proc;
 mod workloop_sync;
 mod workqueue;
 pub(crate) mod xpc;
@@ -100,9 +105,10 @@ use abi::{
     CARRY, FIRST_REGULAR_FD, FLOCK_L_TYPE_OFFSET, F_UNLCK, MAX_PTHREAD_REG_LEN, MAX_PTHREAD_SIZE,
     MAX_SIGNAL_NUMBER, MAX_VOUCHER_RECIPE_SIZE, MIN_PTHREAD_REG_LEN, MIN_PTHREAD_SIZE, MNT_LOCAL,
     MPO_CONNECTION_PORT, MPO_CONTEXT_AS_GUARD, MPO_INSERT_SEND_RIGHT, MPO_OPTIONS_MASK,
-    MPO_PORT_TYPE_MASK, MPO_QLIMIT, MPO_REPLY_PORT, O_NONBLOCK, O_RDWR, PROTECTION_CLASS_D,
+    MPO_PORT_TYPE_MASK, MPO_QLIMIT, MPO_REPLY_PORT, MPO_SERVICE_PORT, MPO_STRICT, O_NONBLOCK,
+    O_RDWR, PROTECTION_CLASS_D,
     PTHREAD_FEATURE_BASE, PTHREAD_FEATURE_WORKLOOP, PTHREAD_REG_COPYIN_SIZE, QOS_CLASS_MAX,
-    QOS_MAX_PARALLELISM_FLAGS_MASK, QOS_PARALLELISM_REALTIME, SANDBOX_GID, SANDBOX_UID,
+    QOS_MAX_PARALLELISM_FLAGS_MASK, QOS_PARALLELISM_REALTIME,
     STATFS64_SIZE, STDERR_FD, STDOUT_FD, VM_PROT_READ_WRITE, WORK_INTERVAL_FLAG_JOINABLE,
 };
 
@@ -242,9 +248,12 @@ pub struct Process {
     pub(crate) mach_hub: std::sync::Arc<crate::mach_hub::MachHub>,
     pub(crate) vpm_inbox: std::sync::Arc<crate::mach_hub::ProcessInbox>,
     pub(crate) bootstrap_port: AtomicU32,
+    pub(crate) registered_ports: [AtomicU32; 3],
+    pub(crate) exec_handoff: std::sync::atomic::AtomicBool,
     pub(crate) notification_center_port: AtomicU32,
     pub(crate) backboard_hid_services_port: AtomicU32,
     pub(crate) debug_control_port: AtomicU32,
+    pub(crate) render_server_port: AtomicU32,
     pub(crate) task_special_port_requests: AtomicU64,
     pub(crate) io_main_port: AtomicU32,
     pub(crate) io_registry_port: AtomicU32,
@@ -441,9 +450,12 @@ impl Process {
             mach_hub,
             vpm_inbox: std::sync::Arc::new(crate::mach_hub::ProcessInbox::new()),
             bootstrap_port: AtomicU32::new(0),
+            registered_ports: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            exec_handoff: std::sync::atomic::AtomicBool::new(false),
             notification_center_port: AtomicU32::new(0),
             backboard_hid_services_port: AtomicU32::new(0),
             debug_control_port: AtomicU32::new(0),
+            render_server_port: AtomicU32::new(0),
             task_special_port_requests: AtomicU64::new(0),
             io_main_port: AtomicU32::new(0),
             io_registry_port: AtomicU32::new(0),
@@ -645,8 +657,17 @@ impl Process {
         let Some(copy_out) = self.copy_out else {
             return self.complete_bsd_errno(frame, Errno::Efault);
         };
-        let uid = (SANDBOX_UID as u32).to_le_bytes();
-        let gid = (SANDBOX_GID as u32).to_le_bytes();
+        let (uid_val, gid_val) = if let Some((u, g)) = vpm_proc::assumed_thread_ids(self) {
+            (u, g)
+        } else if vpm_proc::is_simulator_mode() {
+            // In XNU, gettid() returns ESRCH when the calling thread has NOT assumed a per-thread identity via settid().
+            return self.complete_bsd_errno(frame, Errno::Esrch);
+        } else {
+            let c = vpm_proc::cred_of(self);
+            (c.ruid, c.rgid)
+        };
+        let uid = uid_val.to_le_bytes();
+        let gid = gid_val.to_le_bytes();
         let error = if frame.arguments[0] == 0 || frame.arguments[1] == 0 {
             Errno::Efault.code()
         } else {
@@ -763,11 +784,29 @@ impl Process {
     fn dispatch_statfs(&self, frame: &mut TrapFrame, is_fd: bool) -> bool {
         // statfs64(path, buf) / fstatfs64(fd, buf): report a local APFS
         // filesystem so SQLite WAL / CoreData / Foundation volume queries succeed.
-        if is_fd && self.files.host(frame.arguments[0] as u32).is_none() {
-            return self.complete_bsd_errno(frame, Errno::Ebadf);
-        }
+        let mut guest_path_buf = [0u8; 1024];
+        let guest_path_opt: Option<String> = if is_fd {
+            let fd = frame.arguments[0] as u32;
+            if self.files.host(fd).is_none() {
+                return self.complete_bsd_errno(frame, Errno::Ebadf);
+            }
+            self.files
+                .path(fd, &mut guest_path_buf)
+                .filter(|&n| n > 0)
+                .map(|n| String::from_utf8_lossy(&guest_path_buf[..n - 1]).into_owned())
+        } else if vpm_proc::is_simulator_mode() {
+            vpm_proc::copy_in_cstring(self, frame.arguments[0], 1024).ok()
+        } else {
+            None
+        };
         let out_addr = frame.arguments[1];
-        let buf = Self::build_root_statfs64();
+        let mut buf = [0u8; STATFS64_SIZE];
+        if vpm_proc::is_simulator_mode() {
+            let m = vpm_proc::mount_for_guest_path(guest_path_opt.as_deref().unwrap_or("/"));
+            vpm_proc::fill_statfs64_record(m, &mut buf);
+        } else {
+            buf = Self::build_root_statfs64();
+        }
         let err = self.copy_out.map_or(Errno::Efault.code(), |write| unsafe {
             if write(self.host_context, out_addr, buf.as_ptr(), buf.len()) == 0 {
                 0
@@ -782,6 +821,36 @@ impl Process {
         // getfsstat64(struct statfs64 *buf, int bufsize, int flags)
         let out_addr = frame.arguments[0];
         let bufsize = frame.arguments[1] as i32;
+        if vpm_proc::is_simulator_mode() {
+            let total = vpm_proc::IOS_MOUNTS.len();
+            if out_addr == 0 {
+                return self.complete_bsd_ok(frame, total as u64);
+            }
+            if bufsize < 0 {
+                return self.complete_bsd_errno(frame, Errno::Einval);
+            }
+            let cap = (bufsize as usize) / STATFS64_SIZE;
+            let count = cap.min(total);
+            let Some(write) = self.copy_out else {
+                return self.complete_bsd_errno(frame, Errno::Efault);
+            };
+            let mut rec = [0u8; STATFS64_SIZE];
+            for (i, m) in vpm_proc::IOS_MOUNTS.iter().take(count).enumerate() {
+                vpm_proc::fill_statfs64_record(m, &mut rec);
+                if unsafe {
+                    write(
+                        self.host_context,
+                        out_addr + (i * STATFS64_SIZE) as u64,
+                        rec.as_ptr(),
+                        STATFS64_SIZE,
+                    )
+                } != 0
+                {
+                    return self.complete_bsd_errno(frame, Errno::Efault);
+                }
+            }
+            return self.complete_bsd_ok(frame, count as u64);
+        }
         if out_addr == 0 {
             return self.complete_bsd_ok(frame, 1);
         }
@@ -869,6 +938,112 @@ impl Process {
             {
                 return Some(self.complete_mach_return(frame, KernReturn::InvalidAddress));
             }
+            if vpm_proc::is_simulator_mode() {
+                // Match XNU & iDroid bank persona voucher semantics (`mach.cpp:283-327`):
+                // ordinary QoS vouchers carry no bank attribute and return `MACH_PORT_NULL`
+                // (avoiding Mach port exhaustion under heavy `libdispatch` traffic), while
+                // bank persona recipes (`key == 3`) allocate a send-right voucher tagged
+                // with its persona for `mach_voucher_attr_command(BANK_PERSONA_ID)`.
+                const KEY_ALL: u32 = u32::MAX;
+                const KEY_BANK: u32 = 3;
+                const CMD_COPY: u32 = 1;
+                const CMD_REMOVE: u32 = 2;
+                const CMD_SEND_PREPROCESS: u32 = 5;
+                const CMD_REDEEM: u32 = 10;
+                const CMD_BANK_CREATE: u32 = 610;
+                const CMD_MODIFY_PERSONA: u32 = 611;
+                let total = size as usize;
+                let mut off = 0usize;
+                let mut persona = 0u32;
+                let mut have_bank = false;
+                while off + 16 <= total {
+                    let key = u32::from_le_bytes(recipes[off..off + 4].try_into().unwrap());
+                    let cmd = u32::from_le_bytes(recipes[off + 4..off + 8].try_into().unwrap());
+                    let prev = u32::from_le_bytes(recipes[off + 8..off + 12].try_into().unwrap());
+                    let csize =
+                        u32::from_le_bytes(recipes[off + 12..off + 16].try_into().unwrap())
+                            as usize;
+                    if csize > total - off - 16 {
+                        return Some(
+                            self.complete_mach_return(frame, KernReturn::InvalidArgument),
+                        );
+                    }
+                    let is_bank = key == KEY_BANK;
+                    if (key == KEY_ALL && cmd == CMD_COPY)
+                        || (is_bank && (cmd == CMD_COPY || cmd == CMD_REDEEM))
+                    {
+                        if prev != 0 {
+                            if let Some(p) = self.ports.voucher_persona(prev) {
+                                persona = p;
+                                have_bank = true;
+                            } else if is_bank && cmd == CMD_REDEEM {
+                                return Some(
+                                    self.complete_mach_return(frame, KernReturn::InvalidCapability),
+                                );
+                            }
+                        } else if is_bank && cmd == CMD_REDEEM {
+                            return Some(
+                                self.complete_mach_return(frame, KernReturn::InvalidCapability),
+                            );
+                        }
+                    } else if is_bank && cmd == CMD_BANK_CREATE {
+                        let p = vpm_proc::persona_of_pid(self.pid);
+                        persona = if p == vpm_proc::PERSONA_NONE {
+                            vpm_proc::PERSONA_MOBILE_ID
+                        } else {
+                            p
+                        };
+                        have_bank = true;
+                    } else if is_bank && cmd == CMD_SEND_PREPROCESS {
+                        // no-op
+                    } else if is_bank && cmd == CMD_MODIFY_PERSONA && csize >= 4 {
+                        persona =
+                            u32::from_le_bytes(recipes[off + 16..off + 20].try_into().unwrap());
+                        have_bank = true;
+                    } else if (is_bank || key == KEY_ALL) && cmd == CMD_REMOVE {
+                        have_bank = false;
+                    }
+                    off += 16 + csize;
+                }
+                let Some(write) = self.copy_out else {
+                    return Some(self.complete_mach_return(frame, KernReturn::InvalidAddress));
+                };
+                if !have_bank {
+                    let err = unsafe {
+                        write(
+                            self.host_context,
+                            frame.arguments[3],
+                            0u32.to_le_bytes().as_ptr(),
+                            size_of::<u32>(),
+                        )
+                    };
+                    let st = if err == 0 {
+                        KernReturn::Success
+                    } else {
+                        KernReturn::InvalidAddress
+                    };
+                    return Some(self.complete_mach_return(frame, st));
+                }
+                let Some(vname) = self.ports.construct_send() else {
+                    return Some(self.complete_mach_return(frame, KernReturn::ResourceShortage));
+                };
+                self.ports.set_voucher_persona(vname, persona);
+                let err = unsafe {
+                    write(
+                        self.host_context,
+                        frame.arguments[3],
+                        vname.to_le_bytes().as_ptr(),
+                        size_of::<u32>(),
+                    )
+                };
+                let st = if err == 0 {
+                    KernReturn::Success
+                } else {
+                    let _ = self.ports.deallocate(vname);
+                    KernReturn::InvalidAddress
+                };
+                return Some(self.complete_mach_return(frame, st));
+            }
         }
         let name = self.ports.construct(MPO_INSERT_SEND_RIGHT).unwrap_or(0);
         // Keep an extra kernel-owned send ref on the voucher port so shared
@@ -902,12 +1077,44 @@ impl Process {
     }
 
     fn dispatch_task_name_for_pid(&self, frame: &mut TrapFrame) -> bool {
-        // task_name_for_pid(task, pid, &name). A guest can name its own
-        // task. The virtual port namespace is private to the process.
+        // task_name_for_pid(task, pid, &name) / task_for_pid(task, pid, &name).
         let task_port = self.identity_ports[0].1.raw();
-        let status = if frame.arguments[0] != u64::from(task_port)
-            || frame.arguments[1] != u64::from(self.pid)
-        {
+        let req_pid = frame.arguments[1] as u32;
+        if frame.arguments[0] != u64::from(task_port) {
+            return self.complete_mach_return(frame, KernReturn::Failure);
+        }
+        if req_pid != self.pid && vpm_proc::is_simulator_mode() {
+            let Some(write) = self.copy_out else {
+                return self.complete_mach_return(frame, KernReturn::MemoryError);
+            };
+            let Some(remote_port) = self.mach_hub.task_port_for_pid(self, req_pid) else {
+                let _ = unsafe {
+                    write(
+                        self.host_context,
+                        frame.arguments[2],
+                        0u32.to_le_bytes().as_ptr(),
+                        size_of::<u32>(),
+                    )
+                };
+                return self.complete_mach_return(frame, KernReturn::Failure);
+            };
+            let err = unsafe {
+                write(
+                    self.host_context,
+                    frame.arguments[2],
+                    remote_port.to_le_bytes().as_ptr(),
+                    size_of::<u32>(),
+                )
+            };
+            let status = if err == 0 {
+                KernReturn::Success
+            } else {
+                self.ports.deallocate(remote_port);
+                KernReturn::MemoryError
+            };
+            return self.complete_mach_return(frame, status);
+        }
+        let status = if req_pid != self.pid {
             KernReturn::Failure
         } else if let Some(write) = self.copy_out {
             if !self.ports.acquire_send(task_port) {
@@ -976,28 +1183,38 @@ impl Process {
         let (Some(read), Some(write)) = (self.copy_in, self.copy_out) else {
             return None;
         };
+        let sim = vpm_proc::is_simulator_mode();
         let mut options = [0u8; 24];
-        let error = unsafe {
-            read(
-                self.host_context,
-                frame.arguments[1],
-                options.as_mut_ptr(),
-                options.len(),
-            )
-        };
-        if error != 0 {
-            return Some(self.complete_mach_return(frame, KernReturn::InvalidAddress));
+        if !(sim && frame.arguments[1] == 0) {
+            let error = unsafe {
+                read(
+                    self.host_context,
+                    frame.arguments[1],
+                    options.as_mut_ptr(),
+                    options.len(),
+                )
+            };
+            if error != 0 {
+                // In Simulator Mode, if options sits near the end of a page and only
+                // the 8-byte {flags, mpl} header is mapped, retry reading 8 bytes.
+                if !sim
+                    || unsafe {
+                        read(
+                            self.host_context,
+                            frame.arguments[1],
+                            options.as_mut_ptr(),
+                            8,
+                        )
+                    } != 0
+                {
+                    return Some(self.complete_mach_return(frame, KernReturn::InvalidAddress));
+                }
+            }
         }
         let flags = u32::from_le_bytes(options[..4].try_into().unwrap());
-        // libxpc requests receive + send with context-guard and strict
-        // name requirements (0x31). Port names already carry a
-        // generation and are never silently replaced; retain the
-        // context guard for future guarded-exception semantics.
         let port_type = flags & MPO_PORT_TYPE_MASK;
-        let valid = flags & !(MPO_OPTIONS_MASK | MPO_PORT_TYPE_MASK) == 0
-            && matches!(port_type, 0 | MPO_CONNECTION_PORT | MPO_REPLY_PORT);
         let guard = flags & MPO_CONTEXT_AS_GUARD != 0;
-        let connection = port_type == MPO_CONNECTION_PORT;
+        let strict = flags & MPO_STRICT != 0;
         let base_flags = if port_type == MPO_REPLY_PORT {
             MPO_REPLY_PORT
         } else if flags & MPO_INSERT_SEND_RIGHT != 0 {
@@ -1005,14 +1222,27 @@ impl Process {
         } else {
             0
         };
-        if !valid
-            || (guard && frame.arguments[2] == 0)
-            || (!connection && !options[8..].iter().all(|b| *b == 0))
-        {
-            return None;
+        if !sim {
+            // Preserve strict validation for standalone compatibility tests.
+            let valid = flags & !(MPO_OPTIONS_MASK | MPO_PORT_TYPE_MASK) == 0
+                && matches!(
+                    port_type,
+                    0 | MPO_SERVICE_PORT | MPO_CONNECTION_PORT | MPO_REPLY_PORT
+                );
+            let has_union_payload = matches!(port_type, MPO_SERVICE_PORT | MPO_CONNECTION_PORT);
+            if !valid
+                || (guard && frame.arguments[2] == 0)
+                || (!has_union_payload && !options[8..].iter().all(|b| *b == 0))
+            {
+                return None;
+            }
         }
         let error = match self.ports.construct(base_flags) {
-            Ok(name) if guard && !self.ports.set_guard(name, frame.arguments[2]) => {
+            Ok(name)
+                if guard
+                    && self.ports.apply_guard(name, frame.arguments[2], strict)
+                        != KernReturn::Success.code() =>
+            {
                 self.ports.discard_unpublished(name);
                 KernReturn::InvalidArgument.code()
             }
@@ -1021,7 +1251,8 @@ impl Process {
                     let _ = self.ports.set_context(name, frame.arguments[2]);
                 }
                 if flags & MPO_QLIMIT != 0 {
-                    let limit = u32::from_le_bytes(options[4..8].try_into().unwrap());
+                    let raw_limit = u32::from_le_bytes(options[4..8].try_into().unwrap());
+                    let limit = if sim { raw_limit.min(1024) } else { raw_limit };
                     if let Err(error) = self.ports.set_queue_limit(name, limit) {
                         self.ports.discard_unpublished(name);
                         return Some(self.complete_mach(frame, u64::from(error)));
@@ -1309,6 +1540,42 @@ impl Process {
         }
         let command = FcntlCommand::from_raw(frame.arguments[1])?;
         match command {
+            FcntlCommand::DupFd | FcntlCommand::DupFdCloexec => {
+                let (Some(duplicate), Some(close)) = (self.duplicate, self.close) else {
+                    return None;
+                };
+                let src_fd = frame.arguments[0] as u32;
+                let min_fd = frame.arguments[2] as u32;
+                let Some(lease) = self.files.lease(src_fd, self.host_context, Some(close)) else {
+                    return Some(self.complete_bsd_errno(frame, Errno::Ebadf));
+                };
+                let mut path = [0u8; 1024];
+                let path_slice = match self.files.path(src_fd, &mut path) {
+                    Some(sz) if sz > 0 => &path[..sz - 1],
+                    _ => b"",
+                };
+                let mut cloned = -1;
+                let err = unsafe { duplicate(self.host_context, lease.host(), &mut cloned) };
+                if err != 0 || cloned < 0 {
+                    return Some(
+                        self.complete_bsd_err(
+                            frame,
+                            if err != 0 { err } else { Errno::Ebadf.code() },
+                        ),
+                    );
+                }
+                if let Some(gfd) =
+                    self.files
+                        .insert_from(min_fd, cloned, path_slice, lease.kind())
+                {
+                    Some(self.complete_bsd_ok(frame, u64::from(gfd)))
+                } else {
+                    unsafe {
+                        close(self.host_context, cloned);
+                    }
+                    Some(self.complete_bsd_errno(frame, Errno::Emfile))
+                }
+            }
             FcntlCommand::GetPath => {
                 let write = self.copy_out?;
                 let mut path = [0u8; 1024];
@@ -1427,7 +1694,9 @@ impl Process {
                                 Ok(0)
                             }
                         }
-                        FcntlCommand::GetPath
+                        FcntlCommand::DupFd
+                        | FcntlCommand::DupFdCloexec
+                        | FcntlCommand::GetPath
                         | FcntlCommand::AddFileSigsReturn
                         | FcntlCommand::CheckLv => unreachable!("handled above"),
                     },
@@ -1435,6 +1704,65 @@ impl Process {
                 Some(self.complete_bsd_result(frame, res))
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn dispatch_socketpair(&self, frame: &mut TrapFrame) -> bool {
+        // socketpair(domain, type, protocol, int sv[2])
+        extern "C" {
+            fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+        let domain = frame.arguments[0] as i32;
+        let ty = (frame.arguments[1] as i32) & 0x0f; // strip flags, support SOCK_STREAM/SOCK_DGRAM
+        let protocol = frame.arguments[2] as i32;
+        let out_ptr = frame.arguments[3];
+        if domain != 1 {
+            // AF_UNIX == 1 on Darwin, Linux, and HarmonyOS
+            return self.complete_bsd_errno(frame, Errno::Enotsup);
+        }
+        let Some(copy_out) = self.copy_out else {
+            return self.complete_bsd_errno(frame, Errno::Efault);
+        };
+        if out_ptr == 0 {
+            return self.complete_bsd_errno(frame, Errno::Efault);
+        }
+        let mut host_sv = [-1i32; 2];
+        if unsafe { socketpair(1, ty, protocol, host_sv.as_mut_ptr()) } != 0 {
+            return self.complete_bsd_errno(frame, Errno::Emfile);
+        }
+        if let Some(g0) = self.files.insert_socket(host_sv[0]) {
+            if let Some(g1) = self.files.insert_socket(host_sv[1]) {
+                let mut out_bytes = [0u8; 8];
+                out_bytes[0..4].copy_from_slice(&g0.to_le_bytes());
+                out_bytes[4..8].copy_from_slice(&g1.to_le_bytes());
+                if unsafe { copy_out(self.host_context, out_ptr, out_bytes.as_ptr(), 8) } == 0 {
+                    return self.complete_bsd_ok(frame, 0);
+                }
+                if let Some(close_cb) = self.close {
+                    let _ = self.files.close(g1, self.host_context, close_cb);
+                }
+                host_sv[1] = -1;
+            }
+            if let Some(close_cb) = self.close {
+                let _ = self.files.close(g0, self.host_context, close_cb);
+            }
+            host_sv[0] = -1;
+        }
+        unsafe {
+            if host_sv[0] >= 0 {
+                close(host_sv[0]);
+            }
+            if host_sv[1] >= 0 {
+                close(host_sv[1]);
+            }
+        }
+        self.complete_bsd_errno(frame, Errno::Efault)
+    }
+
+    #[cfg(not(unix))]
+    fn dispatch_socketpair(&self, frame: &mut TrapFrame) -> bool {
+        self.complete_bsd_errno(frame, Errno::Enosys)
     }
 
     #[cfg(unix)]
@@ -1504,7 +1832,24 @@ impl Process {
         let mut parent = -1;
         if let Some(count) = length {
             let cwd_relative = !is_at || (frame.arguments[0] as u32 as i32) == AT_FDCWD;
-            if cwd_relative && ((count == 1 && path[0] == b'.') || (count >= 2 && &path[..2] == b"./")) {
+            if vpm_proc::is_simulator_mode() {
+                if cwd_relative && count > 0 && path[0] != b'/' {
+                    let cwd = vpm_proc::cwd_of(self.pid);
+                    let base = cwd.trim_end_matches('/');
+                    let new_len = base.len() + 1 + count;
+                    if new_len >= path.len() {
+                        return Some(self.complete_bsd_errno(frame, Errno::Enametoolong));
+                    }
+                    let mut combined = [0u8; 1024];
+                    combined[..base.len()].copy_from_slice(base.as_bytes());
+                    combined[base.len()] = b'/';
+                    combined[base.len() + 1..new_len].copy_from_slice(&path[..count]);
+                    path = combined;
+                    length = Some(new_len);
+                }
+            } else if cwd_relative
+                && ((count == 1 && path[0] == b'.') || (count >= 2 && &path[..2] == b"./"))
+            {
                 let home = crate::bootstrap::GUEST_DATA_HOME.as_bytes();
                 let tail: &[u8] = if count == 1 { b"" } else { &path[1..count] };
                 let tail_trimmed: &[u8] = if tail == b"/" { b"" } else { tail };
@@ -1817,7 +2162,17 @@ impl Process {
     }
 
     pub fn dispatch(&self, frame: &mut TrapFrame) -> bool {
-        let raw_number = frame.number as i32;
+        let mut raw_number = frame.number as i32;
+        if raw_number == 0 && frame.arguments[0] != 0 {
+            // Indirect BSD `SYS_syscall (0)`: real syscall number is in `x0`
+            // and `x1..x7` shift into `arguments[0..7]`.
+            raw_number = frame.arguments[0] as i32;
+            frame.number = i64::from(raw_number);
+            for i in 0..7 {
+                frame.arguments[i] = frame.arguments[i + 1];
+            }
+            frame.arguments[7] = 0;
+        }
         let Some(raw_syscall) = Syscall::from_raw(raw_number) else {
             return self.complete_unsupported(frame, raw_number);
         };
@@ -1825,12 +2180,22 @@ impl Process {
 
         match syscall {
             // Identity and workqueue queries used by Foundation and libdispatch.
-            // HarmonyOS reports the application sandbox as uid/gid 2000.
-            Syscall::Getuid | Syscall::Geteuid => self.complete_bsd_ok(frame, SANDBOX_UID),
-            Syscall::Getegid | Syscall::Getgid => self.complete_bsd_ok(frame, SANDBOX_GID),
+            Syscall::Getuid => self.complete_bsd_ok(frame, u64::from(vpm_proc::cred_of(self).ruid)),
+            Syscall::Geteuid => {
+                self.complete_bsd_ok(frame, u64::from(vpm_proc::cred_of(self).euid))
+            }
+            Syscall::Getgid => self.complete_bsd_ok(frame, u64::from(vpm_proc::cred_of(self).rgid)),
+            Syscall::Getegid => {
+                self.complete_bsd_ok(frame, u64::from(vpm_proc::cred_of(self).egid))
+            }
             Syscall::Issetugid | Syscall::WorkqOpen => self.complete_bsd_ok(frame, 0),
             Syscall::Getpid => self.complete_bsd_ok(frame, u64::from(self.pid)),
-            Syscall::Getppid => self.complete_bsd_ok(frame, u64::from(self.parent_pid)),
+            Syscall::Getppid => {
+                let ppid = vpm_proc::snapshot_pid(self.pid)
+                    .map(|e| e.ppid)
+                    .unwrap_or(self.parent_pid);
+                self.complete_bsd_ok(frame, u64::from(ppid))
+            }
             Syscall::Getrlimit => {
                 // Darwin getrlimit(resource | _RLIMIT_POSIX_FLAG, struct rlimit *rlp).
                 // libsystem_c fopen() queries RLIMIT_NOFILE (8 | 0x1000) before open().
@@ -1911,6 +2276,10 @@ impl Process {
                 if let (Some(_open), Some(close)) = (self.open, self.close) {
                     let close_fd = frame.arguments[0] as u32;
                     pty::on_close(self, close_fd);
+                    #[cfg(unix)]
+                    if let Some(hfd) = self.files.host(close_fd) {
+                        sim_socket::on_close_host_fd(hfd);
+                    }
                     self.ordinary_kqueue.close_fd(close_fd);
                     let error = self
                         .files
@@ -1922,10 +2291,29 @@ impl Process {
                 }
             }
 
-            Syscall::Ioctl => pty::ioctl(self, frame),
-            Syscall::PosixSpawn => pty::posix_spawn(self, frame),
-            Syscall::Wait4 => pty::wait4(self, frame),
-            Syscall::Kill => pty::kill(self, frame),
+            Syscall::Ioctl => {
+                #[cfg(unix)]
+                if let Some(done) = sim_socket::try_ioctl(self, frame) {
+                    return done;
+                }
+                pty::ioctl(self, frame)
+            }
+            Syscall::Chdir => vpm_proc::dispatch_chdir(self, frame),
+            Syscall::Fchdir => vpm_proc::dispatch_fchdir(self, frame),
+            Syscall::PosixSpawn => vpm_proc::dispatch_posix_spawn(self, frame),
+            Syscall::Execve => vpm_proc::dispatch_execve(self, frame),
+            Syscall::Fork => self.complete_bsd_errno(frame, Errno::Eperm),
+            Syscall::Exit => vpm_proc::dispatch_exit(self, frame),
+            Syscall::Wait4 => vpm_proc::dispatch_wait4(self, frame),
+            Syscall::Waitid => self.complete_bsd_errno(frame, Errno::Echild),
+            Syscall::Kill => vpm_proc::dispatch_kill(self, frame),
+            Syscall::Ptrace => {
+                if frame.arguments[0] == 31 {
+                    self.complete_bsd_ok(frame, 0)
+                } else {
+                    self.complete_bsd_errno(frame, Errno::Eperm)
+                }
+            }
 
             Syscall::Link
             | Syscall::Unlink
@@ -2005,6 +2393,37 @@ impl Process {
                 self.complete_bsd_status(frame, error)
             }
 
+            Syscall::Getlogin => {
+                let buf_ptr = frame.arguments[0];
+                let cap = frame.arguments[1] as usize;
+                if buf_ptr != 0 && cap > 0 {
+                    let Some(write) = self.copy_out else {
+                        return self.complete_bsd_errno(frame, Errno::Efault);
+                    };
+                    let login = if vpm_proc::effective_uid(self) == 0 {
+                        &b"root\0"[..]
+                    } else {
+                        &b"mobile\0"[..]
+                    };
+                    let n = cap.min(login.len());
+                    let mut tmp = [0u8; 8];
+                    tmp[..n].copy_from_slice(&login[..n]);
+                    tmp[n - 1] = 0;
+                    if unsafe { write(self.host_context, buf_ptr, tmp.as_ptr(), n) } != 0 {
+                        return self.complete_bsd_errno(frame, Errno::Efault);
+                    }
+                }
+                self.complete_bsd_ok(frame, 0)
+            }
+            Syscall::Setlogin
+            | Syscall::Acct
+            | Syscall::Revoke
+            | Syscall::Chroot
+            | Syscall::Mount
+            | Syscall::Unmount
+            | Syscall::Fmount => self.complete_bsd_ok(frame, 0),
+            Syscall::Reboot => self.complete_bsd_errno(frame, Errno::Eperm),
+
             Syscall::Chmod
             | Syscall::Chown
             | Syscall::Lchown
@@ -2074,13 +2493,49 @@ impl Process {
             Syscall::Dup2 => {
                 let old_fd = frame.arguments[0] as u32;
                 let new_fd = frame.arguments[1] as u32;
-                if old_fd == new_fd
-                    && self
+                if old_fd == new_fd {
+                    if self
                         .files
                         .lease(old_fd, self.host_context, self.close)
                         .is_some()
-                {
-                    self.complete_bsd_ok(frame, u64::from(new_fd))
+                    {
+                        self.complete_bsd_ok(frame, u64::from(new_fd))
+                    } else {
+                        self.complete_bsd_errno(frame, Errno::Ebadf)
+                    }
+                } else if let (Some(duplicate), Some(close)) = (self.duplicate, self.close) {
+                    let Some(lease) = self.files.lease(old_fd, self.host_context, Some(close))
+                    else {
+                        return self.complete_bsd_errno(frame, Errno::Ebadf);
+                    };
+                    let mut path = [0u8; 1024];
+                    let path_slice = match self.files.path(old_fd, &mut path) {
+                        Some(sz) if sz > 0 => &path[..sz - 1],
+                        _ => b"",
+                    };
+                    let mut cloned = -1;
+                    let err = unsafe { duplicate(self.host_context, lease.host(), &mut cloned) };
+                    if err != 0 || cloned < 0 {
+                        return self.complete_bsd_err(
+                            frame,
+                            if err != 0 { err } else { Errno::Ebadf.code() },
+                        );
+                    }
+                    if self.files.insert_at(
+                        new_fd,
+                        cloned,
+                        path_slice,
+                        lease.kind(),
+                        self.host_context,
+                        Some(close),
+                    ) {
+                        self.complete_bsd_ok(frame, u64::from(new_fd))
+                    } else {
+                        unsafe {
+                            close(self.host_context, cloned);
+                        }
+                        self.complete_bsd_errno(frame, Errno::Ebadf)
+                    }
                 } else {
                     self.complete_unsupported(frame, syscall.raw())
                 }
@@ -2130,13 +2585,16 @@ impl Process {
             }
 
             // Networking.
-            Syscall::Recvfrom
+            Syscall::Recvmsg
+            | Syscall::Sendmsg
+            | Syscall::Recvfrom
             | Syscall::Accept
             | Syscall::Getpeername
             | Syscall::Getsockname
             | Syscall::Select
             | Syscall::Socket
             | Syscall::Connect
+            | Syscall::Connectx
             | Syscall::Bind
             | Syscall::Setsockopt
             | Syscall::Listen
@@ -2181,6 +2639,20 @@ impl Process {
                 Some((error, _)) => self.complete_bsd_err(frame, error),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
+            Syscall::ShmOpen
+            | Syscall::ShmUnlink
+            | Syscall::SemOpen
+            | Syscall::SemClose
+            | Syscall::SemUnlink
+            | Syscall::SemWait
+            | Syscall::SemTrywait
+            | Syscall::SemPost => posix_shm::dispatch(self, frame, syscall),
+            Syscall::SemWaitNocancel => unreachable!("normalized"),
+            Syscall::MapWithLinkingNp => {
+                // Standalone Apple dyld probes `map_with_linking_np(550)` as an optional
+                // kernel fast-path and cleanly falls back to `mmap` + userland fixups on ENOSYS.
+                self.complete_bsd_errno(frame, Errno::Enosys)
+            }
             Syscall::Sysctl => match sysctl::query(self, frame) {
                 Some(error) => self.complete_bsd_status(frame, error),
                 None => self.complete_unsupported(frame, syscall.raw()),
@@ -2230,6 +2702,9 @@ impl Process {
                 }
             }
             Syscall::SharedRegionCheckNp => {
+                if frame.arguments[0] == u64::MAX {
+                    return self.complete_bsd_ok(frame, 0);
+                }
                 if self.shared_region_base == 0 {
                     return self.complete_unsupported(frame, syscall.raw());
                 }
@@ -2281,8 +2756,23 @@ impl Process {
                 Some(result) => self.complete_bsd_result(frame, result),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
-            Syscall::Kevent64 | Syscall::KqueueWorkloopCtl => {
-                self.complete_unsupported(frame, syscall.raw())
+            Syscall::Kevent | Syscall::Kevent64 => match self.ordinary_kqueue.kevent(self, frame) {
+                Some(result) => self.complete_bsd_result(frame, result),
+                None => self.complete_unsupported(frame, syscall.raw()),
+            },
+            Syscall::KqueueWorkloopCtl => {
+                if vpm_proc::is_simulator_mode() {
+                    let cmd = frame.arguments[0];
+                    let params = frame.arguments[2];
+                    let size = frame.arguments[3];
+                    if params == 0 || size < 16 || !matches!(cmd, 1 | 2) {
+                        self.complete_bsd_errno(frame, Errno::Einval)
+                    } else {
+                        self.complete_bsd_ok(frame, 0)
+                    }
+                } else {
+                    self.complete_unsupported(frame, syscall.raw())
+                }
             }
             Syscall::KeventId => match kevent::id(self, frame) {
                 Some(result) => self.complete_bsd_result(frame, result),
@@ -2296,10 +2786,6 @@ impl Process {
                     self.complete_bsd_ok(frame, u64::from(fd))
                 }
             }
-            Syscall::Kevent => match self.ordinary_kqueue.kevent(self, frame) {
-                Some(result) => self.complete_bsd_result(frame, result),
-                None => self.complete_unsupported(frame, syscall.raw()),
-            },
             Syscall::BsdthreadCreate => match threads::bsd_create(self, frame) {
                 Ok(port) => self.complete_bsd_ok(frame, port),
                 Err(error) => self.complete_bsd_err(frame, error),
@@ -2457,11 +2943,16 @@ impl Process {
             Syscall::PidForTask => {
                 let target_port = frame.arguments[0] as u32;
                 let out_ptr = frame.arguments[1];
-                if target_port != IdentityPort::Task.raw() {
+                let resolved_pid = if target_port == IdentityPort::Task.raw() {
+                    Some(self.pid)
+                } else {
+                    self.mach_hub.pid_for_task_port(self.pid, target_port)
+                };
+                let Some(found_pid) = resolved_pid else {
                     return self.complete_mach(frame, KernReturn::Failure.as_u64());
-                }
+                };
                 if let Some(copy_out) = self.copy_out {
-                    let pid_bytes = self.pid.to_le_bytes();
+                    let pid_bytes = found_pid.to_le_bytes();
                     let err = unsafe {
                         copy_out(self.host_context, out_ptr, pid_bytes.as_ptr(), pid_bytes.len())
                     };
@@ -2469,6 +2960,36 @@ impl Process {
                 } else {
                     self.complete_mach(frame, KernReturn::Failure.as_u64())
                 }
+            }
+            Syscall::MacxTriggers
+            | Syscall::MacxBackingStoreSuspend
+            | Syscall::MacxBackingStoreRecovery
+            | Syscall::PfzExit
+            | Syscall::MachVmReclaimUpdateKernelAccounting => self.complete_mach(frame, 0),
+            Syscall::DebugControlPortForPid => {
+                self.complete_mach_return(frame, KernReturn::Failure)
+            }
+            Syscall::ExclavesCtl
+            | Syscall::MachVoucherExtractAttrRecipe
+            | Syscall::ClockSleep
+            | Syscall::MacxSwapon
+            | Syscall::MacxSwapoff
+            | Syscall::SemaphoreSignalThread => {
+                self.complete_mach_return(frame, KernReturn::NotSupported)
+            }
+            Syscall::IokitUserClientTrap => {
+                let connect_port = frame.arguments[0] as u32;
+                let index = frame.arguments[1] as u32;
+                let trap_args = [
+                    frame.arguments[2],
+                    frame.arguments[3],
+                    frame.arguments[4],
+                    frame.arguments[5],
+                    frame.arguments[6],
+                    frame.arguments[7],
+                ];
+                let res = iokit::user_client_trap(self, connect_port, index, &trap_args);
+                self.complete_mach(frame, res)
             }
             Syscall::TaskDyldProcessInfoNotifyGet => {
                 self.dispatch_dyld_process_info_notify_get(frame)
@@ -2594,21 +3115,37 @@ impl Process {
             Syscall::MachPortRequestNotification
                 if frame.arguments[0] == IdentityPort::Task.as_u64() =>
             {
+                let target_name = frame.arguments[1] as u32;
+                let msgid = frame.arguments[2] as u32;
+                let notify_name = frame.arguments[4] as u32;
+                let notify_poly = frame.arguments[5] as u32;
                 let result = self.ports.request_notification(
-                    frame.arguments[1] as u32,
-                    frame.arguments[2] as u32,
-                    frame.arguments[4] as u32,
-                    frame.arguments[5] as u32,
+                    target_name,
+                    msgid,
+                    notify_name,
+                    notify_poly,
                 );
                 let out = match result {
-                    Ok(previous) => self.copy_out.map(|write| unsafe {
-                        u64::from(write(
-                            self.host_context,
-                            frame.arguments[6],
-                            previous.to_le_bytes().as_ptr(),
-                            size_of::<u32>(),
-                        ))
-                    }),
+                    Ok(mut previous) => {
+                        if msgid == 69 {
+                            if let Some(hub_prev) = self.mach_hub.set_port_destroyed_notify(
+                                self,
+                                target_name,
+                                notify_name,
+                                previous == 0,
+                            ) {
+                                previous = hub_prev;
+                            }
+                        }
+                        self.copy_out.map(|write| unsafe {
+                            u64::from(write(
+                                self.host_context,
+                                frame.arguments[6],
+                                previous.to_le_bytes().as_ptr(),
+                                size_of::<u32>(),
+                            ))
+                        })
+                    }
                     Err(error) => Some(u64::from(error)),
                 };
                 match out {
@@ -2624,8 +3161,36 @@ impl Process {
                 if frame.arguments[0] == IdentityPort::Task.as_u64() =>
             {
                 let name = frame.arguments[1] as u32;
-                let result = xpc::drop_send_once(self, name)
-                    .unwrap_or_else(|| self.ports.deallocate(name));
+                if vpm_proc::is_simulator_mode() {
+                    if name == 0 || name == u32::MAX {
+                        return self.complete_mach(frame, 0);
+                    }
+                    if name == IdentityPort::Task.raw()
+                        || name == IdentityPort::Thread.raw()
+                        || name == IdentityPort::Host.raw()
+                    {
+                        let _ = self.ports.deallocate(name);
+                        if !self.ports.has_send(name) {
+                            let _ = self.ports.acquire_send(name);
+                        }
+                        return self.complete_mach(frame, 0);
+                    }
+                }
+                let result = if let Some(res) = xpc::drop_send_once(self, name) {
+                    res
+                } else {
+                    let r = self.ports.deallocate(name);
+                    if vpm_proc::is_simulator_mode() && r == KernReturn::InvalidRight.code() {
+                        let dr = self.ports.modify_dead_name_refs(name, -1);
+                        if dr == KernReturn::Success.code() {
+                            dr
+                        } else {
+                            r
+                        }
+                    } else {
+                        r
+                    }
+                };
                 self.iokit.reap(self);
                 self.complete_mach(frame, u64::from(result))
             }
@@ -2673,20 +3238,147 @@ impl Process {
                 }
             }
             Syscall::KdebugTypefilter => self.complete_bsd_errno(frame, Errno::Einval),
+            Syscall::Setuid
+            | Syscall::Setgid
+            | Syscall::Seteuid
+            | Syscall::Setegid
+            | Syscall::Setreuid
+            | Syscall::Setregid => vpm_proc::dispatch_setcred(self, frame, syscall.raw()),
+            Syscall::Settid => vpm_proc::dispatch_settid(self, frame, false),
+            Syscall::SettidWithPid => vpm_proc::dispatch_settid(self, frame, true),
+            Syscall::Setsid
+            | Syscall::Getsid
+            | Syscall::Getpgrp
+            | Syscall::Getpgid
+            | Syscall::Setpgid => vpm_proc::dispatch_session_pgrp(self, frame, syscall.raw()),
+            Syscall::Persona => vpm_proc::dispatch_persona(self, frame),
+            Syscall::Auditon
+            | Syscall::GetauditAddr
+            | Syscall::SetauditAddr
+            | Syscall::AuditSessionSelf
+            | Syscall::AuditSessionJoin
+            | Syscall::AuditSessionPort => vpm_proc::dispatch_audit(self, frame, syscall.raw()),
+            Syscall::PidSuspend => vpm_proc::dispatch_pid_suspend_resume(self, frame, true),
+            Syscall::PidResume => vpm_proc::dispatch_pid_suspend_resume(self, frame, false),
+            Syscall::Coalition => vpm_proc::dispatch_coalition(self, frame),
+            Syscall::CoalitionInfo
+            | Syscall::KasInfo
+            | Syscall::StackSnapshotWithConfig
+            | Syscall::Microstackshot
+            | Syscall::GrabPgoData => self.complete_bsd_errno(frame, Errno::Enotsup),
+            Syscall::Gethostuuid => vpm_proc::dispatch_gethostuuid(self, frame),
+            Syscall::MemorystatusGetLevel => vpm_proc::dispatch_memorystatus_get_level(self, frame),
+            Syscall::Csrctl => vpm_proc::dispatch_csrctl(self, frame),
+            Syscall::Fsctl | Syscall::Ffsctl => vpm_proc::dispatch_fsctl(self, frame),
+            Syscall::TerminateWithPayload => {
+                vpm_proc::dispatch_terminate_with_payload(self, frame, false)
+            }
+            Syscall::AbortWithPayload => {
+                vpm_proc::dispatch_terminate_with_payload(self, frame, true)
+            }
+            Syscall::TaskInspectForPid | Syscall::TaskReadForPid => {
+                self.complete_bsd_errno(frame, Errno::Eperm)
+            }
+            Syscall::Umask => self.complete_bsd_ok(frame, 0o022),
+            Syscall::Getgroups => {
+                let ngroups = frame.arguments[0] as i32;
+                let out_ptr = frame.arguments[1];
+                if ngroups == 0 {
+                    return self.complete_bsd_ok(frame, 1);
+                }
+                if ngroups < 0 {
+                    return self.complete_bsd_errno(frame, Errno::Einval);
+                }
+                let gid = vpm_proc::cred_of(self).egid;
+                if let Some(write) = self.copy_out {
+                    if out_ptr == 0
+                        || unsafe { write(self.host_context, out_ptr, gid.to_le_bytes().as_ptr(), 4) }
+                            != 0
+                    {
+                        return self.complete_bsd_errno(frame, Errno::Efault);
+                    }
+                }
+                self.complete_bsd_ok(frame, 1)
+            }
+            Syscall::Sigpending => {
+                let ptr = frame.arguments[0];
+                if ptr != 0 {
+                    if let Some(write) = self.copy_out {
+                        if unsafe { write(self.host_context, ptr, 0u32.to_le_bytes().as_ptr(), 4) }
+                            != 0
+                        {
+                            return self.complete_bsd_errno(frame, Errno::Efault);
+                        }
+                    }
+                }
+                self.complete_bsd_ok(frame, 0)
+            }
+            Syscall::Getrusage => {
+                let ptr = frame.arguments[1];
+                if ptr != 0 {
+                    if let Some(write) = self.copy_out {
+                        let zeros = [0u8; 144];
+                        if unsafe { write(self.host_context, ptr, zeros.as_ptr(), zeros.len()) }
+                            != 0
+                        {
+                            return self.complete_bsd_errno(frame, Errno::Efault);
+                        }
+                    }
+                }
+                self.complete_bsd_ok(frame, 0)
+            }
+            Syscall::Mincore => {
+                let len = frame.arguments[1];
+                let vec_ptr = frame.arguments[2];
+                if len > 0 && vec_ptr != 0 {
+                    let pages = len.div_ceil(16384).min(65536) as usize;
+                    if let Some(write) = self.copy_out {
+                        let ones = vec![1u8; pages];
+                        if unsafe { write(self.host_context, vec_ptr, ones.as_ptr(), ones.len()) }
+                            != 0
+                        {
+                            return self.complete_bsd_errno(frame, Errno::Efault);
+                        }
+                    }
+                }
+                self.complete_bsd_ok(frame, 0)
+            }
+            Syscall::Identitysvc => {
+                if frame.arguments[0] == 2 {
+                    // KAUTH_EXTLOOKUP_WORKER: park until process stops
+                    while !self.stopping.load(Ordering::Acquire) {
+                        let hooks = self.wait_leave.zip(self.wait_enter);
+                        if let Some((leave, _)) = hooks {
+                            unsafe { leave() };
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        if let Some((_, enter)) = hooks {
+                            unsafe { enter() };
+                        }
+                    }
+                    self.complete_bsd_errno(frame, Errno::Eintr)
+                } else {
+                    self.complete_bsd_ok(frame, 0)
+                }
+            }
+            Syscall::Sigwait => {
+                if vpm_proc::is_simulator_mode() {
+                    match semwait::sigwait_sim(self, frame) {
+                        Ok(()) => self.complete_bsd_ok(frame, 0),
+                        Err(err) => self.complete_bsd_err(frame, err),
+                    }
+                } else {
+                    self.complete_bsd_ok(frame, 0)
+                }
+            }
+            Syscall::SigwaitNocancel => unreachable!("normalized"),
             Syscall::Msync
             | Syscall::Mlock
             | Syscall::Munlock
             | Syscall::Minherit
             | Syscall::Sync
-            | Syscall::Setuid
-            | Syscall::Setgid
-            | Syscall::Seteuid
-            | Syscall::Setegid
-            | Syscall::Setreuid
-            | Syscall::Setregid
             | Syscall::Setgroups
             | Syscall::Initgroups
-            | Syscall::Setpgid
             | Syscall::Setpriority
             | Syscall::Getpriority
             | Syscall::ProcessPolicy
@@ -2694,33 +3386,25 @@ impl Process {
             | Syscall::Telemetry
             | Syscall::ProcUuidPolicy
             | Syscall::SystemOverride
-            | Syscall::Coalition
-            | Syscall::CoalitionInfo
-            | Syscall::Csrctl
-            | Syscall::Persona
             | Syscall::ObjcBpAssistCfgNp
-            | Syscall::MemorystatusGetLevel
-            | Syscall::Umask
-            | Syscall::Getpgrp
-            | Syscall::Setsid
-            | Syscall::Getpgid
-            | Syscall::Getsid
-            | Syscall::Getgroups
-            | Syscall::Sigpending
-            | Syscall::Getrusage
-            | Syscall::Gethostuuid
-            | Syscall::Mincore
             | Syscall::ThreadSelfusage
-            | Syscall::Fsctl
-            | Syscall::Ffsctl
-            | Syscall::Chdir
-            | Syscall::Fchdir
-            | Syscall::Truncate
-            | Syscall::Socketpair
-            | Syscall::TaskInspectForPid
-            | Syscall::TaskReadForPid
-            | Syscall::TerminateWithPayload
-            | Syscall::AbortWithPayload => self.complete_unsupported(frame, syscall.raw()),
+            | Syscall::Ledger
+            | Syscall::PidHibernate
+            | Syscall::PidShutdownSockets
+            | Syscall::ProcRlimitControl
+            | Syscall::Usrctl
+            | Syscall::VfsPurge
+            | Syscall::SfiCtl
+            | Syscall::SfiPidctl
+            | Syscall::CoalitionLedger
+            | Syscall::CoalitionPolicySet
+            | Syscall::CoalitionPolicyGet
+            | Syscall::LogData
+            | Syscall::RecordSystemEvent
+            | Syscall::DebugSyscallReject
+            | Syscall::DebugSyscallRejectConfig => self.complete_bsd_ok(frame, 0),
+            Syscall::Socketpair => self.dispatch_socketpair(frame),
+            Syscall::Truncate => self.complete_unsupported(frame, syscall.raw()),
 
             // Aliases collapsed by `Syscall::normalize` above.
             Syscall::WriteNocancel
@@ -2739,6 +3423,9 @@ impl Process {
             | Syscall::PwriteNocancel
             | Syscall::PollNocancel
             | Syscall::OpenatNocancel
+            | Syscall::Sigsuspend
+            | Syscall::RecvmsgNocancel
+            | Syscall::SendmsgNocancel
             | Syscall::Wait4Nocancel => unreachable!("normalized in Syscall::normalize"),
         }
     }
@@ -2746,7 +3433,11 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.mach_hub.unregister_process(self.pid);
+        if self.exec_handoff.load(Ordering::Acquire) {
+            self.mach_hub.detach_process_for_exec(self.pid);
+        } else {
+            self.mach_hub.unregister_process(self.pid);
+        }
         if let Some(close) = self.close {
             self.files.drain(|fd| unsafe {
                 close(self.host_context, fd);
@@ -4808,6 +5499,15 @@ pub unsafe extern "C" fn hm_darwin_debug_timer_deadline(
     } else {
         0
     }
+}
+
+/// Return whether this process has been requested to stop (`exit` / `POSIX_SPAWN_SETEXEC`).
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_is_stopping(process: *const Process) -> bool {
+    let Some(process) = (unsafe { process.as_ref() }) else {
+        return false;
+    };
+    process.stopping.load(Ordering::Acquire)
 }
 
 /// Read-only count of IOServiceOpen requests reaching the IOKit dispatcher.

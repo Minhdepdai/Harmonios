@@ -241,8 +241,9 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     if (reg != 31) state.regs[reg] = expectedTsd;
     if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
         MarkAppCodeExecuted(pc);
+    const bool isFullSim = tlsSession.fullSimulatorProcess.load(std::memory_order_relaxed);
 #if defined(HM_HAS_AOT_TARGET)
-    if (!guestWorker && isHeadless &&
+    if (!isFullSim && !guestWorker && isHeadless &&
             CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
             CurrentSession().appCodeExecuted.load(std::memory_order_acquire) &&
             !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
@@ -257,8 +258,9 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     state.pc = pc + 4;
     trapCount.fetch_add(1, std::memory_order_relaxed);
     const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, std::memory_order_relaxed) + 1;
+    (void)fastTraps;
 #if defined(HM_HAS_AOT_TARGET)
-    if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
+    if (!isFullSim && !guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
             CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
             HasPendingGuestTouch()) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
@@ -268,11 +270,8 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
     }
 #endif
-    // CARenderServerGetServerPort gate experiment (v2): write -1 to
-    // [0x1e7024000+4016] early (dyld stage, long before CA init) so CA's
-    // display query takes the bootstrap path (per virtual process).
     static thread_local uint64_t gate4016GuestBegin = 0;
-    const bool gate4016Done = (gate4016GuestBegin == gBegin && gBegin != 0);
+    const bool gate4016Done = isFullSim || (gate4016GuestBegin == gBegin && gBegin != 0);
     if (!gate4016Done && activeGuest && gBegin) {
         gate4016GuestBegin = gBegin;
         const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
@@ -283,7 +282,13 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
             "TSDGate4016 early-write err=%{public}d", werr);
     }
 #if defined(HM_HAS_AOT_TARGET)
-    if (gate4016GuestBegin == gBegin && activeProcess && guestTsdCache.valid &&
+    if (isFullSim && activeProcess && guestTsdCache.valid &&
+            guestTsdCache.process == activeProcess) {
+        guestTsdCache.tlsCounter = &tlsSession.tlsFastTraps;
+        guestTsdCache.x18Matches = &tlsSession.tlsX18Matches;
+        guestTsdCache.session = &tlsSession;
+        guestTsdCache.fastReady = true;
+    } else if (gate4016GuestBegin == gBegin && activeProcess && guestTsdCache.valid &&
             guestTsdCache.process == activeProcess &&
             tlsSession.appCodeExecuted.load(std::memory_order_relaxed) &&
             tlsSession.sceneEventSourceReady.load(std::memory_order_acquire)) {
@@ -308,12 +313,14 @@ bool DispatchDarwinTrap(int number, void *context)
     if (number != SIGTRAP || !context) return false;
     auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
     const auto pc = static_cast<uintptr_t>(state.pc);
+    const bool isFullSim = CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed);
     const bool isHeadless = CurrentSession().headless.load(std::memory_order_relaxed);
     const bool uiKitHeadlessAllowed = !isHeadless ||
         CurrentSession().enteredUIApplicationMain.load(std::memory_order_acquire);
     // Event delivery and frame callbacks already own the guest main RunLoop.
     // A nested Apple wait must not become another bootstrap/touch trampoline.
-    const bool sceneInjectionAllowed = uiKitHeadlessAllowed && !inspectingUiSnapshot &&
+    // In Full Simulator Mode, real backboardd + SpringBoard own all UIKit scenes.
+    const bool sceneInjectionAllowed = !isFullSim && uiKitHeadlessAllowed && !inspectingUiSnapshot &&
         !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
     const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
     if (!activeProbe || !proc) {
@@ -383,7 +390,7 @@ bool DispatchDarwinTrap(int number, void *context)
     if (instruction == 0xd43fffc0U) {
     if (pc == guestBegin + 0x491407cULL) {
         CurrentSession().enteredUIApplicationMain.store(true, std::memory_order_release);
-        const bool allowUiKitEarly = !inspectingUiSnapshot &&
+        const bool allowUiKitEarly = !isFullSim && !inspectingUiSnapshot &&
             !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
         // UIApplicationMain is exclusively entered from the guest app's main().
         // Apps compiled without an entry-witness-compatible first instruction
@@ -457,7 +464,7 @@ bool DispatchDarwinTrap(int number, void *context)
                 state.sp, state.regs, std::size(state.regs), HM_TARGET_ENTRY_ORIGINAL_WORD)) return false;
         CurrentSession().entryWitnessTrapCount.fetch_add(1, std::memory_order_relaxed);
         MarkAppCodeExecuted(pc);
-        const bool allowWidgetEarly = isHeadless &&
+        const bool allowWidgetEarly = !isFullSim && isHeadless &&
             CurrentSession().isWidgetExtension.load(std::memory_order_acquire);
         if (!guestWorker && (sceneInjectionAllowed || allowWidgetEarly) &&
             !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
@@ -495,9 +502,9 @@ bool DispatchDarwinTrap(int number, void *context)
     // TPIDRRO_EL0 trap path above.
     // Ensure TSDGate4016 is written on first Darwin syscall even if TLS traps
     // are eliminated in libhm_ioscache.so.
-    static bool gate4016Syscall = false;
-    if (!gate4016Syscall && activeGuest && gBegin) {
-        gate4016Syscall = true;
+    static thread_local uint64_t gate4016SyscallBegin = 0;
+    if (!isFullSim && gate4016SyscallBegin != gBegin && activeGuest && gBegin) {
+        gate4016SyscallBegin = gBegin;
         const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
         (void)hm_guest_copy_out(activeGuest,
             gBegin + 0x67024000ULL + 4016,
@@ -571,7 +578,7 @@ bool DispatchDarwinTrap(int number, void *context)
     };
     const auto *fastGuest = CurrentSession().g_activeGuest;
     if (instruction == 0xd42909a0 && proc && fastGuest && !inspectingUiSnapshot &&
-        CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire)) {
+        (isFullSim || CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire))) {
         // Lock-free fast paths BEFORE acquiring the global guestGate mutex.
         // Eliminates cross-thread serialization across 10-16 Minecraft worker
         // threads during map/asset loading (madvise, swtch_pri, gettimeofday,
@@ -629,13 +636,13 @@ bool DispatchDarwinTrap(int number, void *context)
             fastNum == 92 || fastNum == 95 || fastNum == 116 ||
             fastNum == 153 || fastNum == 154 ||
             fastNum == 194 || fastNum == 195 || fastNum == 199 ||
-            fastNum == 286 ||
+            (fastNum >= 266 && fastNum <= 273) || fastNum == 286 ||
             (fastNum >= 301 && fastNum <= 308) || fastNum == 312 ||
             fastNum == 327 || fastNum == 334 ||
             fastNum == 338 || fastNum == 339 || fastNum == 340 || fastNum == 344 ||
             fastNum == 396 || fastNum == 397 || fastNum == 398 || fastNum == 399 ||
             fastNum == 406 || fastNum == 408 || fastNum == 414 || fastNum == 415 ||
-            fastNum == 463 || fastNum == 466 || fastNum == 469 ||
+            fastNum == 420 || fastNum == 463 || fastNum == 466 || fastNum == 469 ||
             fastNum == 515 || fastNum == 516 || fastNum == 544 ||
             fastNum == -36 || fastNum == -35 || fastNum == -34 || fastNum == -33;
         if (isParallelSyscall) {
@@ -670,7 +677,7 @@ bool DispatchDarwinTrap(int number, void *context)
         }
     }
     DynamicGuestGateGuard dynamicGate;
-    if (activeGuest) EnsureRenderServerPort(activeGuest, proc);
+    if (activeGuest && !isFullSim) EnsureRenderServerPort(activeGuest, proc);
     MarkAppCodeExecuted(pc);
     if (instruction == 0xd4360020) {
         // brk #0xb001: __os_unfair_lock_recursive_abort / corruption abort in libsystem_platform.
@@ -716,9 +723,11 @@ bool DispatchDarwinTrap(int number, void *context)
             const int deferredResult = hm_darwin_dispatch(proc, &changes);
             if (deferredResult != 0 || changes.result[0]) {
                 // Benign changelist errors (ENOENT=2 on EV_DELETE of an already-removed
-                // kevent, ESTALE=70 on workloop debounce) must still park the worker
-                // rather than falling back to SIGTRAP after libpthread tore down state.
-                if (deferredResult != 0 || (changes.result[0] != 2 && changes.result[0] != 70)) {
+                // kevent, EINPROGRESS=36 on KN_DEFERDELETE, ESTALE=70 on workloop debounce)
+                // must still park the worker rather than falling back to SIGTRAP after
+                // libpthread tore down state.
+                if (deferredResult != 0 ||
+                    (changes.result[0] != 2 && changes.result[0] != 36 && changes.result[0] != 70)) {
                     OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                         "Deferred kevent failed: syscall=%{public}lld ident=0x%{public}llx dispatch=%{public}d result=0x%{public}llx flags=0x%{public}llx",
                         (long long)changes.number, (unsigned long long)changes.arguments[0], deferredResult,
@@ -830,15 +839,17 @@ bool DispatchDarwinTrap(int number, void *context)
     if (frame.number == 1 /* SYS_exit */ || frame.number == 520 /* SYS_terminate_with_payload */) {
         const int exitCode = static_cast<int>(frame.arguments[0]);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Guest requested process exit via syscall %{public}lld (status=%{public}d)",
-            static_cast<long long>(frame.number), exitCode);
+            "Guest requested process exit via syscall %{public}lld (status=%{public}d fullSim=%{public}d)",
+            static_cast<long long>(frame.number), exitCode, isFullSim ? 1 : 0);
         CurrentSession().stopRequested.store(true, std::memory_order_release);
-        kits::ResetAudioKit();
+        if (!isFullSim) {
+            kits::ResetAudioKit();
+        }
         hm_process_stop_threads(proc);
-        if (hm_guest_registry_running_count() <= 1) {
+        if (!isFullSim && hm_guest_registry_running_count() <= 1) {
             ::_exit(exitCode & 0xff);
         }
-        if (activeProbe) siglongjmp(*activeProbe, 1);
+        cancelledByScheduler = true;
         return false;
     }
     if (dynamicGuest && frame.number == 361) {
@@ -852,6 +863,24 @@ bool DispatchDarwinTrap(int number, void *context)
         dynamicExitSem = static_cast<uint32_t>(frame.arguments[3]);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Dynamic normal bsdthread exit");
         if (activeProbe) siglongjmp(*activeProbe, 1);
+        return false;
+    }
+    if (!guestWorker && !dynamicGuest && frame.number == 361) {
+        // Apple daemons (`launchd`, `logd`, `notifyd`, `backboardd`, etc.) call
+        // `dispatch_main()` -> `pthread_exit(NULL)` -> `__bsdthread_terminate(361)`
+        // on the root thread while their libdispatch workqueue and dynamic threads
+        // continue serving Mach/XPC events. Park the root host thread outside
+        // `guestGate` until process shutdown so `GuestWorkers` stays alive.
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Root thread parked in dispatch_main (__bsdthread_terminate)");
+        GuestWaitLeave();
+        while (!(guestStopping && guestStopping->load(std::memory_order_acquire)) &&
+               !CurrentSession().stopRequested.load(std::memory_order_acquire) &&
+               !hm_process_is_stopping(proc)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        GuestWaitEnter();
+        cancelledByScheduler = true;
         return false;
     }
 #ifdef HM_CA_HOLD_EVENT_PROBE
@@ -1064,7 +1093,8 @@ bool DispatchDarwinTrap(int number, void *context)
     }
     RecordTrap(pc, state.regs[30], frame, dispatched == 0, indirect);
     if ((guestStopping && guestStopping->load(std::memory_order_acquire)) ||
-            CurrentSession().stopRequested.load(std::memory_order_acquire)) {
+            CurrentSession().stopRequested.load(std::memory_order_acquire) ||
+            hm_process_is_stopping(proc)) {
         cancelledByScheduler = true;
         return false;
     }
@@ -1115,15 +1145,17 @@ bool DispatchDarwinTrap(int number, void *context)
             }
             const auto gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "Unhandled Mach trap number=%{public}lld id=%{public}u remote=0x%{public}x a0=0x%{public}llx a1=0x%{public}llx a2=0x%{public}llx pcOff=0x%{public}llx lrOff=0x%{public}llx worker=%{public}d",
+                "Unhandled Mach trap number=%{public}lld id=%{public}u remote=0x%{public}x a0=0x%{public}llx a1=0x%{public}llx a2=0x%{public}llx pcOff=0x%{public}llx lrOff=0x%{public}llx worker=%{public}d fullSim=%{public}d",
                 (long long)frame.number, msghId, remotePort,
                 (unsigned long long)frame.arguments[0], (unsigned long long)frame.arguments[1],
                 (unsigned long long)frame.arguments[2],
                 (unsigned long long)(gBase && pc >= gBase ? pc - gBase : pc),
                 (unsigned long long)(gBase && state.regs[30] >= gBase ? hm_pac_strip_instruction(state.regs[30]) - gBase : state.regs[30]),
-                int(guestWorker));
-            if (!inspectingUiSnapshot) unsupportedDarwinCall = true;
-            return false;
+                int(guestWorker), isFullSim ? 1 : 0);
+            if (!isFullSim || static_cast<int32_t>(frame.number) == 521) {
+                if (!inspectingUiSnapshot) unsupportedDarwinCall = true;
+                return false;
+            }
         }
     }
     const bool dispatchingSceneEvent = !guestWorker && CurrentSession().sceneEventDispatching;
@@ -1214,7 +1246,7 @@ bool DispatchDarwinTrap(int number, void *context)
         uiSnapshot.stage = 90;
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-    } else if (!guestWorker && !inspectingUiSnapshot &&
+    } else if (!isFullSim && !guestWorker && !inspectingUiSnapshot &&
             CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
             frame.number == -47) {
         // Apple .appex extensions have LC_MAIN inside Foundation (_NSExtensionMain)

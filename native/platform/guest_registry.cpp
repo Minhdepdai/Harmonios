@@ -218,6 +218,31 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
                     staleRecord=record;
                     break;
                 }
+                if(!headless && surface) {
+                    if(surface->hostedInSimulator) {
+                        record->owner->session.hostedInSimulator.store(true, std::memory_order_relaxed);
+                    }
+                    hm::probe::GuestSessionScope scope(record->owner->session);
+                    record->owner->session.hostSurfacePixelRatio = surface->pixelRatio;
+                    hm_set_guest_safe_area(surface->top, surface->left, surface->bottom, surface->right);
+                    record->owner->session.interfaceStyle.store(surface->interfaceStyle, std::memory_order_relaxed);
+                    auto attached = surface->nativeWindow
+                        ? hm_harmony_surface_attach_native_window(surface->nativeWindow, surface->width, surface->height)
+                        : hm_harmony_surface_attach(surface->id.c_str(), surface->width, surface->height);
+                    if(attached.success) {
+                        hm_harmony_surface_set_visible(surface->visible);
+                        record->owner->session.guestSurfaceNeedsPresent.store(true, std::memory_order_release);
+                        record->owner->session.sceneNeedsFrame.store(true, std::memory_order_release);
+                        if(record->owner->session.frameSchedule) {
+                            hm_frame_schedule_arm_settle(record->owner->session.frameSchedule);
+                        }
+                        std::lock_guard<std::mutex> evLock(record->owner->session.sceneEventMutex);
+                        if(record->owner->session.sceneEventSourceReady.load(std::memory_order_acquire) &&
+                           record->owner->session.g_activeProcess) {
+                            hm_process_post_scene_event(record->owner->session.g_activeProcess);
+                        }
+                    }
+                }
                 return id; // Reopening a live App/Daemon selects its existing address space.
             }
         }
@@ -266,6 +291,7 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
         owner.session.publishedContextId.store(hm::graphics::hm_ca_context_alloc_id(), std::memory_order_relaxed);
     } else if(surface) {
         owner.cache.dataRoot = surface->dataRoot;
+        owner.session.hostedInSimulator.store(surface->hostedInSimulator, std::memory_order_relaxed);
         hm::probe::GuestSessionScope scope(owner.session);
         owner.session.hostSurfacePixelRatio=surface->pixelRatio;
         hm_set_guest_safe_area(surface->top,surface->left,surface->bottom,surface->right);
@@ -475,6 +501,35 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
         }
     }
     return StartGuestSessionImpl(target, executable, sysroot, error, surface, false, {});
+}
+
+uint64_t hm_guest_registry_start_by_target_so(const std::string &targetSoName,
+    const std::string &executable,const std::string &sysroot,std::string &error,
+    const HmGuestSurfaceOptions *surface) {
+    error.clear();
+    if (targetSoName.empty() || executable.empty() || sysroot.empty()) {
+        error = "guest-session-input";
+        return 0;
+    }
+    dlerror();
+    void *soHandle = dlopen(targetSoName.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!soHandle) {
+        const char *dlErr = dlerror();
+        error = std::string("target-dlopen-failed:") + (dlErr ? dlErr : "unknown");
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSim",
+            "Failed to dlopen %{public}s: %{public}s", targetSoName.c_str(), error.c_str());
+        return 0;
+    }
+    using DescribeFn = const HmTargetDescriptor *(*)();
+    auto describe = reinterpret_cast<DescribeFn>(dlsym(soHandle, "hm_target_descriptor_v1"));
+    const HmTargetDescriptor *desc = describe ? describe() : nullptr;
+    if (!desc) {
+        error = "target-descriptor-missing";
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSim",
+            "Missing hm_target_descriptor_v1 in %{public}s", targetSoName.c_str());
+        return 0;
+    }
+    return hm_guest_registry_start(desc, executable, sysroot, error, surface);
 }
 
 uint64_t hm_guest_registry_start_headless(const HmTargetDescriptor *target,const std::string &executable,
@@ -784,17 +839,21 @@ size_t hm_guest_registry_running_count() {
     }
     return count;
 }
-bool hm_guest_registry_detach_surface(uint64_t id) {
+bool hm_guest_registry_detach_surface(uint64_t id, bool preserveSession) {
     auto record=Find(id);if(!record)return false;
     {
         hm::probe::GuestSessionScope scope(record->owner->session);
+        hm_harmony_surface_set_visible(false);
         hm_harmony_surface_detach();
     }
-    // XComponent.onDestroy() fires when a GuestAbility WindowStage is destroyed
-    // (e.g. swiped away in Recents), whereas backgrounding only toggles
-    // visibility. Stop and reclaim the guest session asynchronously so memory,
-    // threads, and Vulkan/Audio resources are freed without blocking ArkUI.
-    if(!record->owner->session.headless.load(std::memory_order_acquire)) {
+    const bool keepAlive = preserveSession ||
+        record->owner->session.headless.load(std::memory_order_acquire) ||
+        record->owner->session.hostedInSimulator.load(std::memory_order_acquire);
+    // XComponent.onDestroy() fires when a standalone GuestAbility WindowStage is
+    // destroyed (e.g. swiped away in Recents), whereas Simulator Mode switches
+    // the shared XComponent across live virtual processes while keeping them
+    // resident in background threads.
+    if(!keepAlive) {
         const bool firstStop = !record->owner->session.stopRequested.exchange(true, std::memory_order_acq_rel);
         if(firstStop) {
             hm::probe::CancelGuestSession(record->owner->session);

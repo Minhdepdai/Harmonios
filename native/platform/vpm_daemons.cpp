@@ -120,12 +120,13 @@ std::vector<std::string> KnownMachServicesForBundleId(const std::string &bundleI
             "com.apple.chronod.replicator",
         };
     }
-    if (bundleId == "com.apple.containermanagerd") {
-        return {
-            "com.apple.containermanagerd",
-            "com.apple.containermanagerd.system",
-        };
-    }
+    // Note: Do NOT register com.apple.containermanagerd as a VPM daemon.
+    // runtime/src/services/containermanager.rs already provides an instant,
+    // full-featured local XPC service for both com.apple.containermanagerd and
+    // com.apple.containermanagerd.system (App, App Group, System, and System
+    // Group containers). Routing it to the guest containermanagerd binary
+    // causes 6.5s XPC timeouts per widget .appex and breaks WeatherDaemon's
+    // system/app group container lookups (Foundation+0xa29d0 SIGTRAP).
     return {};
 }
 

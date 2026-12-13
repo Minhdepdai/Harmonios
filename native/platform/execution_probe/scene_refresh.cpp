@@ -5221,31 +5221,32 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         bool havePresentation = haveFrame;
         const bool queryPresentation = presentationAlways || hasAnimation || hasModifier || wereMoving;
         bool frameDiffersFromModel = false;
-        if (queryPresentation)
-        if (const auto presentation = callObjectFast(current, layerCls, selPresentationLayer)) {
-            void *const presCls = getObjectClass(presentation);
-            if (const auto pFrameMethod = reinterpret_cast<GetRect>(lookupClassSelector(presCls, selFrame))) {
-                const auto pf = pFrameMethod(presentation, selFrame);
-                const float cx = pox + pf.origin.x, cy = poy + pf.origin.y;
-                if (std::isfinite(cx) && std::isfinite(cy) && pf.size.width > 0 && pf.size.height > 0) {
-                    frameDiffersFromModel = std::abs(cx - wx) > 0.5f || std::abs(cy - wy) > 0.5f ||
-                        std::abs(pf.size.width - ww) > 0.5f || std::abs(pf.size.height - wh) > 0.5f;
-                    px = cx; py = cy; pw = pf.size.width; ph = pf.size.height;
-                }
-            }
-            if (count) {
-                if (const auto pBoundsMethod = reinterpret_cast<GetRect>(lookupClassSelector(presCls, selBounds))) {
-                    const auto pb = pBoundsMethod(presentation, selBounds);
-                    if (std::isfinite(pb.origin.x) && std::isfinite(pb.origin.y)) {
-                        presBx = pb.origin.x;
-                        presBy = pb.origin.y;
-                        frameDiffersFromModel |= std::abs(presBx - modelBx) > 0.5f ||
-                            std::abs(presBy - modelBy) > 0.5f;
+        if (queryPresentation) {
+            if (const auto presentation = callObjectFast(current, layerCls, selPresentationLayer)) {
+                void *const presCls = getObjectClass(presentation);
+                if (const auto pFrameMethod = reinterpret_cast<GetRect>(lookupClassSelector(presCls, selFrame))) {
+                    const auto pf = pFrameMethod(presentation, selFrame);
+                    const float cx = pox + pf.origin.x, cy = poy + pf.origin.y;
+                    if (std::isfinite(cx) && std::isfinite(cy) && pf.size.width > 0 && pf.size.height > 0) {
+                        frameDiffersFromModel = std::abs(cx - wx) > 0.5f || std::abs(cy - wy) > 0.5f ||
+                            std::abs(pf.size.width - ww) > 0.5f || std::abs(pf.size.height - wh) > 0.5f;
+                        px = cx; py = cy; pw = pf.size.width; ph = pf.size.height;
                     }
                 }
+                if (count) {
+                    if (const auto pBoundsMethod = reinterpret_cast<GetRect>(lookupClassSelector(presCls, selBounds))) {
+                        const auto pb = pBoundsMethod(presentation, selBounds);
+                        if (std::isfinite(pb.origin.x) && std::isfinite(pb.origin.y)) {
+                            presBx = pb.origin.x;
+                            presBy = pb.origin.y;
+                            frameDiffersFromModel |= std::abs(presBx - modelBx) > 0.5f ||
+                                std::abs(presBy - modelBy) > 0.5f;
+                        }
+                    }
+                }
+            } else {
+                havePresentation = false;
             }
-        } else {
-            havePresentation = false;
         }
         bool moved = false, appeared = false;
         void *curBgColor = callObject(current, "backgroundColor");

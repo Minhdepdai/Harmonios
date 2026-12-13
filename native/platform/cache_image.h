@@ -27,10 +27,12 @@ struct HmCacheImage {
     uint64_t cacheFileDevice = 0, cacheFileInode = 0;
     bool dataPackRequired = false;
     bool liquidGlassEnabled = false;
+    bool fullSimulatorRoot = false;
     std::vector<uint8_t> entitlementsXml;
     std::vector<uint8_t> entitlementsDer;
     std::string error;
 };
+void hm_set_shared_cache_overlay_library(const char *path);
 // Caller serializes preparation and execution. Each launch restores data before
 // signing cache pointers with this host process's PAC keys.
 HmCacheImage hm_prepare_cache_image();

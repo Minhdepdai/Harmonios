@@ -1,4 +1,5 @@
 #include "cache_image.h"
+#include "guest_files.h"
 #include "harmonios.h"
 #include "data_pager.h"
 #include "objc_aot.h"
@@ -22,9 +23,9 @@
 #endif
 #if defined(__aarch64__)
 #include <dlfcn.h>
+#include <fcntl.h>
 #if defined(HM_HAS_SWIFTDATA_OVERLAY)
 #include <elf.h>
-#include <fcntl.h>
 extern "C" const uint8_t hm_swiftdata_overlay_begin[];
 extern "C" const uint8_t hm_swiftdata_overlay_end[];
 #endif
@@ -190,16 +191,51 @@ struct Anonymous {
     bool purgeable = false;
 };
 } // namespace
+namespace {
+std::mutex gSharedOverlayMutex;
+std::string gSharedCacheOverlayLibrary;
+} // namespace
+
+void hm_set_shared_cache_overlay_library(const char *path)
+{
+    std::lock_guard<std::mutex> lock(gSharedOverlayMutex);
+    gSharedCacheOverlayLibrary = path ? path : "";
+}
+
 struct HmCacheMemory {
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
     HmDataPager dataPager;
-    // Compact hot metadata (24 B * 2048 = 48 KiB) kept separate from the
-    // 134 MiB page-permission table so FindMapping / mmap / munmap scans stay
-    // in L1/L2 instead of striding 64 KiB per slot across L3.
+    // Compact hot metadata (24 B * 2048 = 48 KiB) + on-demand page permission
+    // buffers (~32 KiB per process instead of 134 MiB eager 2048*64 KiB array,
+    // saving 4+ GiB RAM across 30+ VPM processes). Retired buffers are retained
+    // until ~HmCacheMemory() so lock-free FindMapping raw pointers never dangle.
+    mutable std::mutex anonMutex;
     std::array<Anonymous, 2048> anonymousRegions;
     std::atomic<size_t> anonymousHighWater {0};
-    std::array<std::array<uint8_t, 65536>, 2048> anonymousPermissions {};
-    std::shared_ptr<HmObjcAotState> objc;
+    struct PermBuf {
+        std::atomic<uint8_t *> ptr {nullptr};
+        size_t capacity = 0;
+        std::unique_ptr<uint8_t[]> owned;
+    };
+    std::array<PermBuf, 2048> anonymousPermissions {};
+    std::vector<std::unique_ptr<uint8_t[]>> retiredPermBuffers;
+
+    uint8_t *EnsureSlotPermsLocked(size_t slot, size_t pages) {
+        auto &pb = anonymousPermissions[slot];
+        if (pages > pb.capacity) {
+            const size_t allocCap = std::max<size_t>(pages, 64);
+            auto next = std::make_unique<uint8_t[]>(allocCap);
+            std::memset(next.get(), 0, allocCap);
+            uint8_t *raw = next.get();
+            if (pb.owned) retiredPermBuffers.push_back(std::move(pb.owned));
+            pb.owned = std::move(next);
+            pb.capacity = allocCap;
+            pb.ptr.store(raw, std::memory_order_release);
+            return raw;
+        }
+        return pb.ptr.load(std::memory_order_relaxed);
+    }
+
     ~HmCacheMemory() {
         for (auto &region : anonymousRegions) {
             if (auto *p = region.base.load(std::memory_order_relaxed)) munmap(p, region.size);
@@ -249,7 +285,7 @@ MappingView FindMapping(const HmCacheImage *cache, uint64_t address, uint64_t si
             auto &r = anonymousRegions[m.slot];
             auto *curBase = r.base.load(std::memory_order_acquire);
             if (reinterpret_cast<uintptr_t>(curBase) == m.base && r.size == m.size) {
-                return {cache->memory->anonymousPermissions[m.slot].data(), 3, address - m.base};
+                return {cache->memory->anonymousPermissions[m.slot].ptr.load(std::memory_order_acquire), 3, address - m.base};
             }
         }
     }
@@ -265,7 +301,7 @@ MappingView FindMapping(const HmCacheImage *cache, uint64_t address, uint64_t si
         if (address >= base && size <= rSize && address - base <= rSize - size) {
             tMru[tMruCursor & 3] = {memPtr, i, base, rSize};
             ++tMruCursor;
-            return {cache->memory->anonymousPermissions[i].data(), 3, address - base};
+            return {cache->memory->anonymousPermissions[i].ptr.load(std::memory_order_acquire), 3, address - base};
         }
     }
     return {};
@@ -322,7 +358,6 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
 #endif
     const auto objcError=hm_prepare_objc_aot(image,objc,legacy);
     if (!objcError.empty()) { image.error=objcError;return image; }
-    image.memory->objc=image.objc;
     if (target) {
         const auto *segments=static_cast<const HmTargetSegment *>(target->segments);
         for (size_t index=0;index<target->segmentCount;++index) {
@@ -435,97 +470,109 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         }
     }
 #endif
-    if (target && target->segments) {
-        Dl_info targetInfo {};
-        if (dladdr(target->segments, &targetInfo) && targetInfo.dli_fname && targetInfo.dli_fbase) {
-            void *handle = dlopen(targetInfo.dli_fname, RTLD_LAZY);
-            struct OverlayEntry {
-                uint64_t cacheOffset;
-                uint64_t fileOffset;
-                uint64_t size;
-            };
-            struct OverlayHeader {
-                uint32_t magic;
-                uint32_t version;
-                uint64_t count;
-                OverlayEntry entries[1];
-            };
-            const auto *ov = handle
-                ? static_cast<const OverlayHeader *>(dlsym(handle, "hm_target_cache_overlays_v1"))
-                : nullptr;
-            if (ov && ov->magic == 0x484d4f56U && ov->version == 1 && ov->count > 0 && ov->count <= 8192) {
-                int ovFd = open(targetInfo.dli_fname, O_RDONLY | O_CLOEXEC);
-                if (ovFd < 0 && targetInfo.dli_fname[0] != '/') {
-                    std::string fullPath = std::string("/data/storage/el1/bundle/libs/arm64/") + targetInfo.dli_fname;
-                    ovFd = open(fullPath.c_str(), O_RDONLY | O_CLOEXEC);
-                }
-                if (ovFd >= 0) {
-                    uint64_t mappedCount = 0;
-                    uint64_t mappedBytes = 0;
-                    for (uint64_t i = 0; i < ov->count; ++i) {
-                        const auto &e = ov->entries[i];
-                        if (e.size == 0 || (e.cacheOffset & 0x3fffU) || (e.size & 0x3fffU) ||
-                            (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
-                            continue;
-                        }
-                        if (Contains(ranges, e.cacheOffset, e.size, 5)) continue;
-                        if (mmap(base + e.cacheOffset, e.size, PROT_READ | PROT_EXEC,
-                                MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset)) != MAP_FAILED) {
-                            const uint64_t ovStart = e.cacheOffset;
-                            const uint64_t ovEnd = e.cacheOffset + e.size;
-                            // Trim/split any existing non-executable ranges overlapping [ovStart, ovEnd).
-                            std::vector<Range> updated;
-                            updated.reserve(ranges.size() + 2);
-                            bool inserted = false;
-                            auto makeOvRange = [&]() {
-                                Range r {ovStart, e.size, 5, nullptr, {}};
-                                r.pageProtection.assign((e.size + 0x3fff) / 0x4000, 5);
-                                return r;
-                            };
-                            for (auto &existing : ranges) {
-                                const uint64_t exStart = existing.start;
-                                const uint64_t exEnd = existing.start + existing.size;
-                                if (exEnd <= ovStart) {
-                                    updated.push_back(std::move(existing));
-                                    continue;
-                                }
-                                if (exStart >= ovEnd) {
-                                    if (!inserted) {
-                                        updated.push_back(makeOvRange());
-                                        inserted = true;
-                                    }
-                                    updated.push_back(std::move(existing));
-                                    continue;
-                                }
-                                if (exStart < ovStart) {
-                                    Range left {exStart, ovStart - exStart, existing.protection, existing.original, {}};
-                                    left.pageProtection.assign((left.size + 0x3fff) / 0x4000, left.protection);
-                                    updated.push_back(std::move(left));
-                                }
+    auto applyOverlayLibrary = [&](const char *libPath, bool allowOverwriteExec) {
+        if (!libPath || !libPath[0]) return;
+        void *handle = dlopen(libPath, RTLD_LAZY | RTLD_LOCAL);
+        struct OverlayEntry {
+            uint64_t cacheOffset;
+            uint64_t fileOffset;
+            uint64_t size;
+        };
+        struct OverlayHeader {
+            uint32_t magic;
+            uint32_t version;
+            uint64_t count;
+            OverlayEntry entries[1];
+        };
+        const auto *ov = handle
+            ? static_cast<const OverlayHeader *>(dlsym(handle, "hm_target_cache_overlays_v1"))
+            : nullptr;
+        if (ov && ov->magic == 0x484d4f56U && ov->version == 1 && ov->count > 0 && ov->count <= 8192) {
+            Dl_info ovInfo {};
+            const char *openPath = libPath;
+            if (dladdr(ov, &ovInfo) && ovInfo.dli_fname && ovInfo.dli_fname[0]) {
+                openPath = ovInfo.dli_fname;
+            }
+            int ovFd = open(openPath, O_RDONLY | O_CLOEXEC);
+            if (ovFd < 0 && openPath[0] != '/') {
+                const std::string fullPath = std::string("/data/storage/el1/bundle/libs/arm64/") + openPath;
+                ovFd = open(fullPath.c_str(), O_RDONLY | O_CLOEXEC);
+            }
+            if (ovFd >= 0) {
+                for (uint64_t i = 0; i < ov->count; ++i) {
+                    const auto &e = ov->entries[i];
+                    if (e.size == 0 || (e.cacheOffset & 0x3fffU) || (e.size & 0x3fffU) ||
+                        (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
+                        continue;
+                    }
+                    if (!allowOverwriteExec && Contains(ranges, e.cacheOffset, e.size, 5)) continue;
+                    if (mmap(base + e.cacheOffset, e.size, PROT_READ | PROT_EXEC,
+                            MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset)) != MAP_FAILED) {
+                        const uint64_t ovStart = e.cacheOffset;
+                        const uint64_t ovEnd = e.cacheOffset + e.size;
+                        std::vector<Range> updated;
+                        updated.reserve(ranges.size() + 2);
+                        bool inserted = false;
+                        auto makeOvRange = [&]() {
+                            Range r {ovStart, e.size, 5, nullptr, {}};
+                            r.pageProtection.assign((e.size + 0x3fff) / 0x4000, 5);
+                            return r;
+                        };
+                        for (auto &existing : ranges) {
+                            const uint64_t exStart = existing.start;
+                            const uint64_t exEnd = existing.start + existing.size;
+                            if (exEnd <= ovStart) {
+                                updated.push_back(std::move(existing));
+                                continue;
+                            }
+                            if (exStart >= ovEnd) {
                                 if (!inserted) {
                                     updated.push_back(makeOvRange());
                                     inserted = true;
                                 }
-                                if (exEnd > ovEnd) {
-                                    const uint8_t *rightOrig = existing.original
-                                        ? (existing.original + (ovEnd - exStart)) : nullptr;
-                                    Range right {ovEnd, exEnd - ovEnd, existing.protection, rightOrig, {}};
-                                    right.pageProtection.assign((right.size + 0x3fff) / 0x4000, right.protection);
-                                    updated.push_back(std::move(right));
-                                }
+                                updated.push_back(std::move(existing));
+                                continue;
                             }
-                            if (!inserted) updated.push_back(makeOvRange());
-                            ranges = std::move(updated);
-                            ++mappedCount;
-                            mappedBytes += e.size;
+                            if (exStart < ovStart) {
+                                Range left {exStart, ovStart - exStart, existing.protection, existing.original, {}};
+                                left.pageProtection.assign((left.size + 0x3fff) / 0x4000, left.protection);
+                                updated.push_back(std::move(left));
+                            }
+                            if (!inserted) {
+                                updated.push_back(makeOvRange());
+                                inserted = true;
+                            }
+                            if (exEnd > ovEnd) {
+                                const uint8_t *rightOrig = existing.original
+                                    ? (existing.original + (ovEnd - exStart)) : nullptr;
+                                Range right {ovEnd, exEnd - ovEnd, existing.protection, rightOrig, {}};
+                                right.pageProtection.assign((right.size + 0x3fff) / 0x4000, right.protection);
+                                updated.push_back(std::move(right));
+                            }
                         }
+                        if (!inserted) updated.push_back(makeOvRange());
+                        ranges = std::move(updated);
                     }
-                    close(ovFd);
-                    (void)mappedCount;
-                    (void)mappedBytes;
                 }
+                close(ovFd);
             }
-            if (handle) dlclose(handle);
+        }
+        if (handle) dlclose(handle);
+    };
+    std::string sharedOverlayPath;
+    {
+        std::lock_guard<std::mutex> lock(gSharedOverlayMutex);
+        sharedOverlayPath = gSharedCacheOverlayLibrary;
+    }
+    if (!sharedOverlayPath.empty()) {
+        applyOverlayLibrary(sharedOverlayPath.c_str(), false);
+    }
+    if (target && target->segments) {
+        Dl_info targetInfo {};
+        if (dladdr(target->segments, &targetInfo) && targetInfo.dli_fname && targetInfo.dli_fbase) {
+            if (sharedOverlayPath.empty() || sharedOverlayPath != targetInfo.dli_fname) {
+                applyOverlayLibrary(targetInfo.dli_fname, !sharedOverlayPath.empty());
+            }
         }
     }
     for (const auto &relocation : cacheTemplate->relocations) {
@@ -612,7 +659,20 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     if (!image.memory || !image.base || !image.sysroot) return "cache-data-context-missing";
     auto &dataPager = image.memory->dataPager;
     auto &ranges = image.memory->ranges;
-    const std::string path = std::string(image.sysroot) + "/cache-data.pack";
+    std::string path = std::string(image.sysroot) + "/cache-data.pack";
+    if (image.fullSimulatorRoot) {
+        std::string resolved;
+        if (hm_sim_resolve_host_path(image.sysroot, "/cache-data.pack", resolved)) {
+            path = std::move(resolved);
+        }
+        struct stat st {};
+        if (stat(path.c_str(), &st) != 0) {
+            const std::string fallback = "/data/storage/el2/base/files/sysroot/cache-data.pack";
+            if (stat(fallback.c_str(), &st) == 0) {
+                path = fallback;
+            }
+        }
+    }
     const char *error = "";
     auto index = HmDataPager::OpenIndex(path.c_str(), image.base, image.span,
         image.base + 88, Quad(image.base + 224), error);
@@ -623,6 +683,9 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     }
     for (const auto &range : ranges)
         dataPager.MarkLoaded(range.start, range.size, range.protection);
+    if (!dataPager.ReserveUnloaded()) {
+        return dataPager.Error()[0] ? dataPager.Error() : "cache-data-reserve-failed";
+    }
 #endif
     return {};
 }
@@ -756,6 +819,7 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
     if (!view.pages) {
         const uint32_t targetProt = protection & 7;
         if (!setMaximum && (targetProt & 4) == 0 && address <= UINT64_MAX - size) {
+            std::lock_guard<std::mutex> anonLock(cache->memory->anonMutex);
             auto &anonymousRegions = cache->memory->anonymousRegions;
             auto &anonymousPerms = cache->memory->anonymousPermissions;
             const size_t hi = std::min<size_t>(
@@ -791,9 +855,10 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
                     if (ovStart < ovEnd) {
                         const size_t first = (ovStart - base) / 0x4000;
                         const size_t count = (ovEnd - ovStart) / 0x4000;
-                        auto &perms = anonymousPerms[idx];
-                        if (first + count <= perms.size()) {
-                            std::fill_n(perms.begin() + first, count, targetProt);
+                        auto &pb = anonymousPerms[idx];
+                        uint8_t *perms = pb.ptr.load(std::memory_order_acquire);
+                        if (perms && first + count <= pb.capacity) {
+                            std::fill_n(perms + first, count, targetProt);
                         }
                     }
                 }
@@ -972,15 +1037,13 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     if (aotReservation >= 0) return static_cast<uint32_t>(aotReservation);
     const auto userFlags = flags & 0x00ffffffU;
     if ((userFlags & ~0x80U) == 0x4000) {
+        std::lock_guard<std::mutex> anonLock(cache->memory->anonMutex);
         const uint64_t address = *addressPointer;
         if (!address || address % 0x4000 || address > UINT64_MAX - rounded) return 4;
         const uint64_t end = address + rounded;
         const size_t hi = std::min<size_t>(
             cache->memory->anonymousHighWater.load(std::memory_order_acquire),
             anonymousRegions.size());
-        // Check if [address, end) is covered by one or more contiguous
-        // anonymousRegions (Boehm GC coalesces adjacent heap allocations and
-        // unmaps/remaps across region boundaries via mmap(MAP_FIXED|MAP_ANON)).
         uint64_t cursor = address;
         while (cursor < end) {
             bool advanced = false;
@@ -1009,8 +1072,6 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
             }
             return 1;
         }
-        // Atomically overwrite [address, end) in-place with fresh anonymous
-        // pages without splitting anonymousRegions slots.
         auto *mapped = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(address), rounded,
             protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
         if (mapped == MAP_FAILED || reinterpret_cast<uintptr_t>(mapped) != address) return 3;
@@ -1025,9 +1086,10 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
             if (ovStart < ovEnd) {
                 const auto startPage = (ovStart - base) / 0x4000;
                 const auto pageCount = (ovEnd - ovStart) / 0x4000;
-                auto &perms = anonymousPerms[idx];
-                if (startPage + pageCount <= perms.size()) {
-                    std::fill_n(perms.begin() + startPage, pageCount, protection);
+                auto &pb = anonymousPerms[idx];
+                uint8_t *perms = pb.ptr.load(std::memory_order_acquire);
+                if (perms && startPage + pageCount <= pb.capacity) {
+                    std::fill_n(perms + startPage, pageCount, protection);
                 }
                 if (ovStart == base && ovEnd == rEnd) {
                     r.purgeable = false;
@@ -1036,16 +1098,10 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
         }
         return 0;
     }
-    const auto allocFlags = userFlags & ~0x88U; // Allow optional RANDOM_ADDR (0x08) / PERMANENT (0x80).
-    if (allocFlags != 1 && allocFlags != 3) return 46; // ANYWHERE [| PURGABLE], plus alias tag.
-    size_t slotIndex = anonymousRegions.size();
-    for (size_t i = 0; i < anonymousRegions.size(); ++i) {
-        if (!anonymousRegions[i].base.load(std::memory_order_relaxed)) { slotIndex = i; break; }
-    }
-    if (slotIndex == anonymousRegions.size()) return 3;
+    const auto allocFlags = userFlags & ~0x88U;
+    if (allocFlags != 1 && allocFlags != 3) return 46;
     const uint64_t alignment = std::max<uint64_t>(0x4000, mask + 1);
-    uint64_t hint = 0;
-    hint = *addressPointer;
+    const uint64_t hint = *addressPointer;
     const uint64_t allocationSize = rounded + alignment;
     auto *raw = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(hint), allocationSize,
         protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -1056,12 +1112,25 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     const uint64_t suffix = allocationSize - prefix - rounded;
     if (prefix) munmap(raw, prefix);
     if (suffix) munmap(reinterpret_cast<void *>(aligned + rounded), suffix);
-    auto &slot = anonymousRegions[slotIndex];
-    slot.size = rounded;
-    std::fill_n(anonymousPerms[slotIndex].begin(), rounded / 0x4000, protection);
-    slot.purgeable = (userFlags & 2) != 0;
-    slot.base.store(reinterpret_cast<uint8_t *>(aligned), std::memory_order_release);
-    bumpHighWater(slotIndex);
+    {
+        std::lock_guard<std::mutex> anonLock(cache->memory->anonMutex);
+        size_t slotIndex = anonymousRegions.size();
+        for (size_t i = 0; i < anonymousRegions.size(); ++i) {
+            if (!anonymousRegions[i].base.load(std::memory_order_relaxed)) { slotIndex = i; break; }
+        }
+        if (slotIndex == anonymousRegions.size()) {
+            munmap(reinterpret_cast<void *>(aligned), rounded);
+            return 3;
+        }
+        const size_t pages = rounded / 0x4000;
+        uint8_t *perms = cache->memory->EnsureSlotPermsLocked(slotIndex, pages);
+        std::fill_n(perms, pages, protection);
+        auto &slot = anonymousRegions[slotIndex];
+        slot.size = rounded;
+        slot.purgeable = (userFlags & 2) != 0;
+        slot.base.store(reinterpret_cast<uint8_t *>(aligned), std::memory_order_release);
+        bumpHighWater(slotIndex);
+    }
     *addressPointer = aligned;
     return 0;
 #else
@@ -1076,16 +1145,10 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     const auto *cache = static_cast<const HmCacheImage *>(context);
     if (!cache || !cache->memory || !address || descriptor < 0) return 22;
     auto &anonymousRegions = cache->memory->anonymousRegions;
-    auto &anonymousPerms = cache->memory->anonymousPermissions;
     if (!size || size > (1ULL << 30) || offset > UINT64_MAX - size || offset % 0x4000) return 22;
     if (protection & ~3U) return 45; // Signed AOT images own executable mappings.
     if (flags != 1 && flags != 2) return 22;
     const uint64_t rounded = (size + 0x3fff) & ~0x3fffULL;
-    size_t slotIndex = anonymousRegions.size();
-    for (size_t i = 0; i < anonymousRegions.size(); ++i) {
-        if (!anonymousRegions[i].base.load(std::memory_order_relaxed)) { slotIndex = i; break; }
-    }
-    if (slotIndex == anonymousRegions.size()) return 12;
     const uint64_t hint = *address & ~0x3fffULL;
     constexpr uint64_t alignment = 0x4000;
     const uint64_t reservation = rounded + alignment;
@@ -1113,14 +1176,27 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
             default: return 5;
         }
     }
-    auto &slot = anonymousRegions[slotIndex];
-    slot.size = rounded;
-    std::fill_n(anonymousPerms[slotIndex].begin(), rounded / 0x4000, protection);
-    slot.base.store(static_cast<uint8_t *>(mapped), std::memory_order_release);
-    size_t curHi = cache->memory->anonymousHighWater.load(std::memory_order_relaxed);
-    while (slotIndex + 1 > curHi &&
-           !cache->memory->anonymousHighWater.compare_exchange_weak(
-               curHi, slotIndex + 1, std::memory_order_release, std::memory_order_relaxed)) {}
+    {
+        std::lock_guard<std::mutex> anonLock(cache->memory->anonMutex);
+        size_t slotIndex = anonymousRegions.size();
+        for (size_t i = 0; i < anonymousRegions.size(); ++i) {
+            if (!anonymousRegions[i].base.load(std::memory_order_relaxed)) { slotIndex = i; break; }
+        }
+        if (slotIndex == anonymousRegions.size()) {
+            munmap(mapped, rounded);
+            return 12;
+        }
+        const size_t pages = rounded / 0x4000;
+        uint8_t *perms = cache->memory->EnsureSlotPermsLocked(slotIndex, pages);
+        std::fill_n(perms, pages, protection);
+        auto &slot = anonymousRegions[slotIndex];
+        slot.size = rounded;
+        slot.base.store(static_cast<uint8_t *>(mapped), std::memory_order_release);
+        size_t curHi = cache->memory->anonymousHighWater.load(std::memory_order_relaxed);
+        while (slotIndex + 1 > curHi &&
+               !cache->memory->anonymousHighWater.compare_exchange_weak(
+                   curHi, slotIndex + 1, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
     *address = reinterpret_cast<uintptr_t>(mapped);
     if (offset == 0 && protection == 1) {
         hm_objc_aot_note_mapped_fd(context, descriptor);
@@ -1144,6 +1220,7 @@ extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address
     const auto end = address + rounded;
     const auto aot = hm_objc_aot_deallocate(cache,address, rounded);
     if (aot >= 0) return static_cast<uint32_t>(aot);
+    std::lock_guard<std::mutex> anonLock(cache->memory->anonMutex);
     const size_t hi = std::min<size_t>(
         cache->memory->anonymousHighWater.load(std::memory_order_acquire),
         anonymousRegions.size());
@@ -1170,30 +1247,30 @@ extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address
             if (suffixIndex == anonymousRegions.size()) return 3;
         }
         if (munmap(reinterpret_cast<void *>(address), rounded)) return 1;
-        auto &perms = anonymousPerms[index];
+        uint8_t *perms = anonymousPerms[index].ptr.load(std::memory_order_acquire);
         if (!prefix && !suffix) {
             region.base.store(nullptr, std::memory_order_release);
             region.purgeable = false;
             region.size = 0;
-            std::fill_n(perms.begin(), totalPages, 0);
+            if (perms) std::fill_n(perms, totalPages, 0);
         } else if (!prefix) {
             const auto suffixPages = suffix / 0x4000;
-            std::move(perms.begin() + pageCount, perms.begin() + pageCount + suffixPages, perms.begin());
-            std::fill_n(perms.begin() + suffixPages, totalPages - suffixPages, 0);
+            if (perms) {
+                std::memmove(perms, perms + pageCount, suffixPages);
+                std::fill_n(perms + suffixPages, totalPages - suffixPages, 0);
+            }
             region.size = suffix;
             region.base.store(reinterpret_cast<uint8_t *>(end), std::memory_order_release);
         } else if (!suffix) {
             const auto prefixPages = prefix / 0x4000;
             region.size = prefix;
-            std::fill_n(perms.begin() + prefixPages, totalPages - prefixPages, 0);
+            if (perms) std::fill_n(perms + prefixPages, totalPages - prefixPages, 0);
         } else {
             const auto suffixPages = suffix / 0x4000;
             const auto prefixPages = prefix / 0x4000;
-            auto &suffixPerms = anonymousPerms[suffixIndex];
+            uint8_t *suffixPerms = cache->memory->EnsureSlotPermsLocked(suffixIndex, suffixPages);
             auto &suffixRegion = anonymousRegions[suffixIndex];
-            std::copy(perms.begin() + startPage + pageCount,
-                perms.begin() + startPage + pageCount + suffixPages,
-                suffixPerms.begin());
+            if (perms) std::memcpy(suffixPerms, perms + startPage + pageCount, suffixPages);
             suffixRegion.purgeable = region.purgeable;
             suffixRegion.size = suffix;
             suffixRegion.base.store(reinterpret_cast<uint8_t *>(end), std::memory_order_release);
@@ -1202,7 +1279,7 @@ extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address
                    !cache->memory->anonymousHighWater.compare_exchange_weak(
                        curHi, suffixIndex + 1, std::memory_order_release, std::memory_order_relaxed)) {}
             region.size = prefix;
-            std::fill_n(perms.begin() + prefixPages, totalPages - prefixPages, 0);
+            if (perms) std::fill_n(perms + prefixPages, totalPages - prefixPages, 0);
         }
         return 0;
     }

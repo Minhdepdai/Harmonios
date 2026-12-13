@@ -474,9 +474,14 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
     if !(24..=1_048_576).contains(&size) {
         return None;
     }
-    // Cross-virtual-process Mach routing takes priority over local/mock dispatch.
+    // Cross-virtual-process (and Simulator Mode intra-process) Mach routing takes priority over local/mock dispatch.
     if let Some(routed) = process.mach_hub.try_route_send(process, address, size, &[]) {
         return Some(routed);
+    }
+    if super::vpm_proc::is_simulator_mode() {
+        // In Full Simulator Mode, `/sbin/launchd`, `backboardd`, and all daemons are real:
+        // never intercept sends with standalone mock services.
+        return Some(SEND_INVALID_DEST);
     }
     if size > 4096 {
         let read = process.copy_in?;
@@ -1282,7 +1287,14 @@ pub(super) fn complete_machport_event_with_data(
             };
             let message = &mut buffers.local_messages[index];
             if options & 2 == 0 {
+                // XNU ipc_pset.c:filt_machportprocess: readiness-only EVFILT_MACHPORT
+                // (e.g. launchd's MACH_RCV_SYNC_PEEK = 0x8000 without MACH_RCV_MSG = 0x2)
+                // reports the ready member port in `data` and MUST clear `fflags` to 0
+                // (leaving registration kn_sfflags=0x8000 in fflags trips libdispatch
+                // `_dispatch_kev_mach_msg_recv` brk #1).
+                event[24..28].fill(0);
                 event[32..40].copy_from_slice(&u64::from(message.port).to_le_bytes());
+                event[64..72].fill(0);
                 return true;
             }
             let length = message.length;
@@ -1406,7 +1418,9 @@ fn complete_vpm_machport_event_with_data(
         let Some((dest_port, _, _)) = process.vpm_inbox.peek_matching(&process.ports, ident) else {
             return false;
         };
+        event[24..28].fill(0);
         event[32..40].copy_from_slice(&u64::from(dest_port).to_le_bytes());
+        event[64..72].fill(0);
         return true;
     }
 
@@ -1487,9 +1501,10 @@ fn complete_vpm_machport_event_with_data(
         // Peek failed due to insufficient buffer: leave message at front for retry.
         process.vpm_inbox.push_front(msg);
     }
+    const LOG_VPM_IPC: bool = false;
     static VPM_RX_KEVENT_LOGS: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
-    if VPM_RX_KEVENT_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+    if LOG_VPM_IPC && VPM_RX_KEVENT_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
         console_line(
             process,
             format_args!(
@@ -1647,6 +1662,9 @@ pub(super) fn send_local_with_auxiliary(
 /// Dropping a live send-once right delivers MACH_NOTIFY_SEND_ONCE. Merely
 /// clearing its name would lose a real notification on which clients can wait.
 pub(crate) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
+    if let Some(res) = process.mach_hub.drop_external_send_once(process, name) {
+        return Some(res);
+    }
     let target = process.ports.send_once_object(name)?;
     if !process.ports.has_receive(target) {
         return Some(if process.ports.discard_send_once(name) { 0 } else { 15 });
@@ -1700,25 +1718,41 @@ fn encode_trailer(
     }
     if trailer >= 20 {
         let (uid, pid) = match sender {
-            ReplySender::LocalProcess => (501, process.pid),
+            ReplySender::LocalProcess => {
+                let u = if super::vpm_proc::is_simulator_mode() {
+                    super::vpm_proc::effective_uid(process)
+                } else {
+                    501
+                };
+                (u, process.pid)
+            }
             ReplySender::Bootstrap => (0, 1),
             ReplySender::Kernel => (0, 0), // returned above
         };
         put(bytes, length + 12, uid);
         put(bytes, length + 16, uid);
         if trailer >= 52 {
-            for (field, value) in [
-                u32::MAX,
-                uid,
-                uid,
-                uid,
-                uid,
-                pid,
-                100,
-                process.thread_id as u32,
-            ]
-            .into_iter()
-            .enumerate()
+            let (euid, egid, ruid, rgid, asid, pidver) = if super::vpm_proc::is_simulator_mode() {
+                if let Some(snap) = super::vpm_proc::snapshot_pid(pid) {
+                    (
+                        snap.cred.euid,
+                        snap.cred.egid,
+                        snap.cred.ruid,
+                        snap.cred.rgid,
+                        snap.asid as u32,
+                        1u32,
+                    )
+                } else {
+                    (uid, uid, uid, uid, 100_000, 1)
+                }
+            } else {
+                (uid, uid, uid, uid, 100, process.thread_id as u32)
+            };
+            put(bytes, length + 12, euid);
+            put(bytes, length + 16, egid);
+            for (field, value) in [u32::MAX, euid, egid, ruid, rgid, pid, asid, pidver]
+                .into_iter()
+                .enumerate()
             {
                 put(bytes, length + 20 + field * 4, value);
             }
@@ -2047,7 +2081,25 @@ fn encode_trailer_explicit(
         put(bytes, length + 12, uid);
         put(bytes, length + 16, uid);
         if trailer >= 52 {
-            for (field, value) in [u32::MAX, uid, uid, uid, uid, pid, 100, tid]
+            let (euid, egid, ruid, rgid, asid, pidver) = if super::vpm_proc::is_simulator_mode() {
+                if let Some(snap) = super::vpm_proc::snapshot_pid(pid) {
+                    (
+                        snap.cred.euid,
+                        snap.cred.egid,
+                        snap.cred.ruid,
+                        snap.cred.rgid,
+                        snap.asid as u32,
+                        1u32,
+                    )
+                } else {
+                    (uid, uid, uid, uid, 100_000, 1)
+                }
+            } else {
+                (uid, uid, uid, uid, 100, tid)
+            };
+            put(bytes, length + 12, euid);
+            put(bytes, length + 16, egid);
+            for (field, value) in [u32::MAX, euid, egid, ruid, rgid, pid, asid, pidver]
                 .into_iter()
                 .enumerate()
             {
@@ -2173,13 +2225,16 @@ fn receive_vpm_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if let Err(err) = deliver_vpm_message_bytes(process, write, layout.address, &mut msg, trailer) {
         return Some(err);
     }
-    console_line(
-        process,
-        format_args!(
-            "VPM rx mach_msg: pid={} port=0x{:x} dest=0x{:x} id=0x{:x} len={}",
-            process.pid, port, msg_dest, msg_id, length
-        ),
-    );
+    const LOG_VPM_IPC: bool = false;
+    if LOG_VPM_IPC {
+        console_line(
+            process,
+            format_args!(
+                "VPM rx mach_msg: pid={} port=0x{:x} dest=0x{:x} id=0x{:x} len={}",
+                process.pid, port, msg_dest, msg_id, length
+            ),
+        );
+    }
     let empty_aux = [0u8; 8];
     let aux = if msg.auxiliary.is_empty() {
         &empty_aux[..]
@@ -2250,6 +2305,7 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let started = std::time::Instant::now();
     let is_port_set = process.ports.has_port_set(port);
     let is_scene_port = port != 0 && port == process.xpc.scene_port.load(Ordering::Acquire);
+    let mut logged_sim_wait = false;
     loop {
         let observed = *process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(result) = receive_ready(process, frame, vector) {
@@ -2272,7 +2328,39 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // (XPC_ERROR_CONNECTION_INTERRUPTED), whereas delivering a synthetic
         // MACH_NOTIFY_SEND_ONCE with kr == 0 traps at cache+0x2eb2a924 ("Reply received on
         // unexpected port") whenever dmr->dmr_reply_port == 0.
-        if !is_port_set && !is_scene_port && started.elapsed() >= Duration::from_millis(500) {
+        if super::vpm_proc::is_simulator_mode()
+            && !is_port_set
+            && !logged_sim_wait
+            && started.elapsed() >= Duration::from_secs(3)
+        {
+            logged_sim_wait = true;
+            let exe = super::vpm_proc::executable_of(process.pid);
+            let owner_info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, port);
+            console_line(
+                process,
+                format_args!(
+                    "SimXpcWait >=3s: pid={} exe={} port=0x{port:x} ({owner_info})",
+                    process.pid, exe
+                ),
+            );
+            static LOGGED_LAUNCHD_STATE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if owner_info.contains("peer=1(/sbin/launchd)")
+                && !LOGGED_LAUNCHD_STATE.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let (l_in, l_kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(1);
+                let (n_in, n_kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(44);
+                console_line(process, format_args!("SimLaunchdDiag: {l_in}"));
+                console_line(process, format_args!("SimLaunchdDiag: {l_kq}"));
+                console_line(process, format_args!("SimNotifydDiag: {n_in}"));
+                console_line(process, format_args!("SimNotifydDiag: {n_kq}"));
+            }
+        }
+        if !super::vpm_proc::is_simulator_mode()
+            && !is_port_set
+            && !is_scene_port
+            && started.elapsed() >= Duration::from_millis(500)
+        {
             console_line(
                 process,
                 format_args!(

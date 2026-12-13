@@ -204,6 +204,7 @@ struct GuestSessionState {
     void *guestTextTarget = nullptr;
     bool guestTextTargetFromFirstResponder = false;
     // Guest-root-owned text editing state (cursor, selection, overlays, actions menu).
+    void *dismissedTextTarget = nullptr;
     uint64_t textCursorOffset = 0;
     uint64_t textSelectStart = 0;
     uint64_t textSelectEnd = 0;
@@ -407,6 +408,17 @@ struct GuestSessionState {
     std::atomic<bool> enteredUIApplicationMain {false};
     std::atomic<bool> syntheticDidFinishLaunchingDone {false};
     std::atomic<uint32_t> publishedContextId {0};
+    // Single-surface Simulator Mode: when true, detaching the shared XComponent
+    // surface during foreground virtual-process switching suspends rendering
+    // without terminating/reclaiming the virtual process.
+    std::atomic<bool> hostedInSimulator {false};
+    // Full iOS Simulator Mode (iDroid-style unmodified launchd + backboardd +
+    // SpringBoard user space running as VPM threads on a single XComponent):
+    std::atomic<bool> fullSimulatorProcess {false};
+    uint32_t parentLogicalPid = 1;
+    std::vector<std::string> customArgv;
+    std::vector<std::string> customEnvp;
+    bool execReplaced = false;
 
 };
 GuestSessionState &CurrentSession() noexcept;

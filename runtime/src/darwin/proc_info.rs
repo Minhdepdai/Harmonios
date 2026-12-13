@@ -2,11 +2,16 @@
 //! process model. XNU returns fixed ABI structures; unsupported flavors remain
 //! explicit errors instead of returning partial success.
 use super::abi::{SANDBOX_GID, SANDBOX_UID};
+use super::vpm_proc;
 use super::{Process, TrapFrame};
 
 const PROC_INFO_CALL_LISTPIDS: u64 = 1;
 const PROC_INFO_CALL_PIDINFO: u64 = 2;
 const PROC_INFO_CALL_SETCONTROL: u64 = 5;
+const PROC_INFO_CALL_DIRTYCONTROL: u64 = 8;
+const PROC_INFO_CALL_PIDRUSAGE: u64 = 9;
+const PROC_INFO_CALL_UDATA_INFO: u64 = 14;
+const PROC_INFO_CALL_SET_DYLD_IMAGES: u64 = 15;
 const PROC_SELFSET_PCONTROL: u64 = 1;
 const PROC_SELFSET_THREADNAME: u64 = 2;
 const PROC_SELFSET_VMRSRCOWNER: u64 = 3;
@@ -18,6 +23,9 @@ const PROC_PIDPATHINFO: u64 = 11;
 const PROC_PIDT_SHORTBSDINFO: u64 = 13;
 const PROC_PIDUNIQIDENTIFIERINFO: u64 = 17;
 const PROC_PIDT_BSDINFOWITHUNIQID: u64 = 18;
+const PROC_PIDCOALITIONINFO: u64 = 20;
+const PROC_PIDEXITREASONINFO: u64 = 24;
+const PROC_PIDEXITREASONBASICINFO: u64 = 25;
 const PROC_PIDPLATFORMINFO: u64 = 30;
 const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 const MAXPATHLEN: usize = 1024;
@@ -50,63 +58,116 @@ fn exe_basename(process: &Process) -> &[u8] {
     }
 }
 
-fn write_bsdinfo(process: &Process) -> [u8; PROC_PIDTBSDINFO_SIZE] {
+fn write_bsdinfo_raw(
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    cred: vpm_proc::VpmCred,
+    name: &[u8],
+) -> [u8; PROC_PIDTBSDINFO_SIZE] {
     let mut b = [0u8; PROC_PIDTBSDINFO_SIZE];
-    let uid = SANDBOX_UID as u32;
-    let gid = SANDBOX_GID as u32;
     let header: [u32; 11] = [
         0x10, // P_LP64
         2,    // SRUN
         0,
-        process.pid,
-        process.parent_pid,
-        uid,
-        gid,
-        uid,
-        gid,
-        uid,
-        gid,
+        pid,
+        ppid,
+        cred.euid,
+        cred.egid,
+        cred.ruid,
+        cred.rgid,
+        cred.svuid,
+        cred.svgid,
     ];
     for (i, v) in header.iter().enumerate() {
         b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    let name = exe_basename(process);
-    let comm_len = name.len().min(15);
-    b[48..48 + comm_len].copy_from_slice(&name[..comm_len]);
-    let name_len = name.len().min(31);
-    b[64..64 + name_len].copy_from_slice(&name[..name_len]);
-    b[100..104].copy_from_slice(&process.pid.to_le_bytes()); // pgid
+    let trimmed = name.split(|&c| c == 0).next().unwrap_or(name);
+    let comm_len = trimmed.len().min(15);
+    b[48..48 + comm_len].copy_from_slice(&trimmed[..comm_len]);
+    let name_len = trimmed.len().min(31);
+    b[64..64 + name_len].copy_from_slice(&trimmed[..name_len]);
+    b[100..104].copy_from_slice(&pgid.to_le_bytes());
     b
 }
 
-fn write_short_bsdinfo(process: &Process) -> [u8; PROC_PIDT_SHORTBSDINFO_SIZE] {
+fn write_bsdinfo(process: &Process) -> [u8; PROC_PIDTBSDINFO_SIZE] {
+    let cred = vpm_proc::VpmCred {
+        ruid: SANDBOX_UID as u32,
+        euid: SANDBOX_UID as u32,
+        svuid: SANDBOX_UID as u32,
+        rgid: SANDBOX_GID as u32,
+        egid: SANDBOX_GID as u32,
+        svgid: SANDBOX_GID as u32,
+    };
+    write_bsdinfo_raw(
+        process.pid,
+        process.parent_pid,
+        process.pid,
+        cred,
+        exe_basename(process),
+    )
+}
+
+fn write_short_bsdinfo_raw(
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    cred: vpm_proc::VpmCred,
+    name: &[u8],
+) -> [u8; PROC_PIDT_SHORTBSDINFO_SIZE] {
     let mut b = [0u8; PROC_PIDT_SHORTBSDINFO_SIZE];
-    let uid = SANDBOX_UID as u32;
-    let gid = SANDBOX_GID as u32;
-    let head: [u32; 4] = [process.pid, process.parent_pid, process.pid, 2];
+    let head: [u32; 4] = [pid, ppid, pgid, 2];
     for (i, v) in head.iter().enumerate() {
         b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    let name = exe_basename(process);
-    let comm_len = name.len().min(15);
-    b[16..16 + comm_len].copy_from_slice(&name[..comm_len]);
-    let tail: [u32; 7] = [0x10, uid, gid, uid, gid, uid, gid];
+    let trimmed = name.split(|&c| c == 0).next().unwrap_or(name);
+    let comm_len = trimmed.len().min(15);
+    b[16..16 + comm_len].copy_from_slice(&trimmed[..comm_len]);
+    let tail: [u32; 7] = [
+        0x10,
+        cred.euid,
+        cred.egid,
+        cred.ruid,
+        cred.rgid,
+        cred.svuid,
+        cred.svgid,
+    ];
     for (i, v) in tail.iter().enumerate() {
         b[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_le_bytes());
     }
     b
 }
 
-fn write_struct(process: &Process) -> [u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE] {
+fn write_short_bsdinfo(process: &Process) -> [u8; PROC_PIDT_SHORTBSDINFO_SIZE] {
+    let cred = vpm_proc::VpmCred {
+        ruid: SANDBOX_UID as u32,
+        euid: SANDBOX_UID as u32,
+        svuid: SANDBOX_UID as u32,
+        rgid: SANDBOX_GID as u32,
+        egid: SANDBOX_GID as u32,
+        svgid: SANDBOX_GID as u32,
+    };
+    write_short_bsdinfo_raw(
+        process.pid,
+        process.parent_pid,
+        process.pid,
+        cred,
+        exe_basename(process),
+    )
+}
+
+fn write_struct_raw(pid: u32, ppid: u32, generation: u32) -> [u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE] {
     let mut bytes = [0u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE];
-    // p_uuid remains zero until the native App header supplies LC_UUID. It is
-    // deliberately not replaced with a random or path-derived fake UUID.
-    bytes[16..24]
-        .copy_from_slice(&unique_identity(process.pid, process.thread_id as u32).to_le_bytes());
-    bytes[24..32].copy_from_slice(&unique_identity(process.parent_pid, 1).to_le_bytes());
+    bytes[16..24].copy_from_slice(&unique_identity(pid, generation).to_le_bytes());
+    bytes[24..32].copy_from_slice(&unique_identity(ppid, 1).to_le_bytes());
     bytes[32..36].copy_from_slice(&1u32.to_le_bytes()); // p_idversion
     bytes[36..40].copy_from_slice(&1u32.to_le_bytes()); // p_orig_ppidversion
     bytes
+}
+
+fn write_struct(process: &Process) -> [u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE] {
+    write_struct_raw(process.pid, process.parent_pid, process.thread_id as u32)
 }
 
 pub(super) fn query_extended_id(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> {
@@ -129,6 +190,30 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
     let buffer = frame.arguments[4];
     let size = frame.arguments[5];
     if call == PROC_INFO_CALL_LISTPIDS {
+        if vpm_proc::is_simulator_mode() {
+            let mut pids = vpm_proc::list_live_pids();
+            if !pids.contains(&process.pid) {
+                pids.push(process.pid);
+            }
+            if buffer == 0 {
+                return Some((0, (pids.len() * 4) as u64));
+            }
+            let Some(copy_out) = process.copy_out else {
+                return Some((EFAULT, 0));
+            };
+            let max_entries = (size as usize) / 4;
+            let write_count = pids.len().min(max_entries);
+            let mut out = Vec::with_capacity(write_count * 4);
+            for p in pids.iter().take(write_count) {
+                out.extend_from_slice(&p.to_le_bytes());
+            }
+            if !out.is_empty()
+                && unsafe { copy_out(process.host_context, buffer, out.as_ptr(), out.len()) } != 0
+            {
+                return Some((EFAULT, 0));
+            }
+            return Some((0, (write_count * 4) as u64));
+        }
         if buffer == 0 {
             return Some((0, 4));
         }
@@ -147,6 +232,9 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
         if pid != process.pid && pid != 0 {
             return Some((ESRCH, 0));
         }
+        if vpm_proc::is_simulator_mode() {
+            return Some((0, 0));
+        }
         return match flavor {
             PROC_SELFSET_PCONTROL
             | PROC_SELFSET_THREADNAME
@@ -155,10 +243,54 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
             _ => Some((EINVAL, 0)),
         };
     }
+    if matches!(
+        call,
+        PROC_INFO_CALL_DIRTYCONTROL | PROC_INFO_CALL_UDATA_INFO | PROC_INFO_CALL_SET_DYLD_IMAGES
+    ) {
+        if call == PROC_INFO_CALL_DIRTYCONTROL && flavor == 2 && buffer != 0 && size >= 4 {
+            if let Some(copy_out) = process.copy_out {
+                let zero = 0u32.to_le_bytes();
+                if unsafe { copy_out(process.host_context, buffer, zero.as_ptr(), 4) } != 0 {
+                    return Some((EFAULT, 0));
+                }
+            }
+        }
+        return Some((0, 0));
+    }
+    if call == PROC_INFO_CALL_PIDRUSAGE {
+        const RUSAGE_SIZES: [usize; 7] = [96, 144, 160, 248, 296, 304, 464];
+        let Ok(idx) = usize::try_from(flavor) else {
+            return Some((EINVAL, 0));
+        };
+        let Some(&need) = RUSAGE_SIZES.get(idx) else {
+            return Some((EINVAL, 0));
+        };
+        let target_pid = if pid == 0 { process.pid } else { pid };
+        if target_pid != process.pid
+            && (!vpm_proc::is_simulator_mode() || vpm_proc::snapshot_pid(target_pid).is_none())
+        {
+            return Some((ESRCH, 0));
+        }
+        let Some(copy_out) = process.copy_out else {
+            return Some((EFAULT, 0));
+        };
+        if buffer == 0 {
+            return Some((EFAULT, 0));
+        }
+        let zeros = [0u8; 464];
+        let err = unsafe { copy_out(process.host_context, buffer, zeros.as_ptr(), need) };
+        return Some(if err == 0 { (0, 0) } else { (EFAULT, 0) });
+    }
     if call != PROC_INFO_CALL_PIDINFO {
         return Some((EINVAL, 0));
     }
-    if pid != process.pid && pid != 0 {
+    let target_pid = if pid == 0 { process.pid } else { pid };
+    let vpm_entry = if target_pid != process.pid || vpm_proc::is_simulator_mode() {
+        vpm_proc::snapshot_pid(target_pid)
+    } else {
+        None
+    };
+    if target_pid != process.pid && vpm_entry.is_none() {
         return Some((ESRCH, 0));
     }
     let Some(copy_out) = process.copy_out else {
@@ -175,6 +307,75 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
             (0, bytes.len() as u64)
         })
     };
+    if let Some(entry) = vpm_entry {
+        let gen = if entry.pid == process.pid {
+            process.thread_id as u32
+        } else {
+            entry.exec_count.saturating_add(1)
+        };
+        return match flavor {
+            PROC_PIDPATHINFO | PROC_PIDPATHINFO_LEGACY => {
+                if !(MAXPATHLEN as u64..=PROC_PIDPATHINFO_MAXSIZE as u64).contains(&size)
+                    || buffer == 0
+                    || entry.executable.len() >= MAXPATHLEN
+                {
+                    return Some((ENOMEM, 0));
+                }
+                let mut path = [0u8; MAXPATHLEN];
+                path[..entry.executable.len()].copy_from_slice(entry.executable.as_bytes());
+                let error =
+                    unsafe { copy_out(process.host_context, buffer, path.as_ptr(), path.len()) };
+                Some(if error == 0 { (0, 0) } else { (EFAULT, 0) })
+            }
+            PROC_PIDTBSDINFO => copy_fixed(&write_bsdinfo_raw(
+                entry.pid,
+                entry.ppid,
+                entry.pgid,
+                entry.cred,
+                &entry.comm,
+            )),
+            PROC_PIDT_SHORTBSDINFO => copy_fixed(&write_short_bsdinfo_raw(
+                entry.pid,
+                entry.ppid,
+                entry.pgid,
+                entry.cred,
+                &entry.comm,
+            )),
+            PROC_PIDTASKINFO => {
+                let mut b = [0u8; PROC_PIDTASKINFO_SIZE];
+                let vsz: u64 = 1u64 << 32;
+                let rsz: u64 = 64u64 << 20;
+                b[0..8].copy_from_slice(&vsz.to_le_bytes());
+                b[8..16].copy_from_slice(&rsz.to_le_bytes());
+                copy_fixed(&b)
+            }
+            PROC_PIDUNIQIDENTIFIERINFO => {
+                copy_fixed(&write_struct_raw(entry.pid, entry.ppid, gen))
+            }
+            PROC_PIDT_BSDINFOWITHUNIQID => {
+                let mut b = [0u8; PROC_PIDT_BSDINFOWITHUNIQID_SIZE];
+                b[0..PROC_PIDTBSDINFO_SIZE].copy_from_slice(&write_bsdinfo_raw(
+                    entry.pid,
+                    entry.ppid,
+                    entry.pgid,
+                    entry.cred,
+                    &entry.comm,
+                ));
+                b[PROC_PIDTBSDINFO_SIZE..]
+                    .copy_from_slice(&write_struct_raw(entry.pid, entry.ppid, gen));
+                copy_fixed(&b)
+            }
+            PROC_PIDCOALITIONINFO => {
+                let mut b = [0u8; 40];
+                b[0..8].copy_from_slice(&1u64.to_le_bytes());
+                b[8..16].copy_from_slice(&2u64.to_le_bytes());
+                copy_fixed(&b)
+            }
+            PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO => Some((ESRCH, 0)),
+            PROC_PIDPLATFORMINFO => copy_fixed(&PLATFORM_IOS.to_le_bytes()),
+            _ => Some((EINVAL, 0)),
+        };
+    }
     match flavor {
         PROC_PIDPATHINFO | PROC_PIDPATHINFO_LEGACY => {
             if !(MAXPATHLEN as u64..=PROC_PIDPATHINFO_MAXSIZE as u64).contains(&size) {
@@ -208,6 +409,13 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
             b[PROC_PIDTBSDINFO_SIZE..].copy_from_slice(&write_struct(process));
             copy_fixed(&b)
         }
+        PROC_PIDCOALITIONINFO => {
+            let mut b = [0u8; 40];
+            b[0..8].copy_from_slice(&1u64.to_le_bytes());
+            b[8..16].copy_from_slice(&2u64.to_le_bytes());
+            copy_fixed(&b)
+        }
+        PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO => Some((ESRCH, 0)),
         PROC_PIDPLATFORMINFO => copy_fixed(&PLATFORM_IOS.to_le_bytes()),
         _ => Some((EINVAL, 0)),
     }
@@ -332,5 +540,36 @@ mod tests {
         f.arguments[1] = 1234;
         f.arguments[2] = 99;
         assert_eq!(query(&process, &f), Some((EINVAL, 0)));
+    }
+
+    #[test]
+    fn dirtycontrol_rusage_and_coalition_info_succeed() {
+        let mut process = Process::new(45, 1, 2);
+        let mut output = [0xAAu8; MAXPATHLEN];
+        process.host_context = output.as_mut_ptr().cast();
+        process.copy_out = Some(write);
+
+        // proc_track_dirty(pid=45, flags=7) called by _libxpc_initializer
+        let dirty = TrapFrame {
+            number: 336,
+            arguments: [PROC_INFO_CALL_DIRTYCONTROL, 45, 1, 7, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(query(&process, &dirty), Some((0, 0)));
+
+        // proc_pid_rusage(pid=45, RUSAGE_INFO_V4)
+        let rusage = TrapFrame {
+            number: 336,
+            arguments: [PROC_INFO_CALL_PIDRUSAGE, 45, 4, 0, 0x100, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(query(&process, &rusage), Some((0, 0)));
+        assert!(output[..296].iter().all(|&b| b == 0));
+
+        // PROC_PIDCOALITIONINFO (flavor 20, 40 bytes)
+        let coal = frame(45, PROC_PIDCOALITIONINFO, 40);
+        assert_eq!(query(&process, &coal), Some((0, 40)));
+        assert_eq!(u64::from_le_bytes(output[0..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(output[8..16].try_into().unwrap()), 2);
     }
 }

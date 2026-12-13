@@ -1,6 +1,8 @@
 //! Synchronous messages to compatibility-kernel objects. This is not a daemon
 //! registry: unknown RPCs remain unsupported until their object semantics exist.
-use super::abi::{IdentityPort, KernReturn, MachMsgReturn, Syscall, MPO_INSERT_SEND_RIGHT};
+use super::abi::{
+    IdentityPort, KernReturn, MachMsgReturn, MigReturn, Syscall, MPO_INSERT_SEND_RIGHT,
+};
 use super::{Process, TrapFrame};
 use crate::mig::ids::{
     BootstrapStatus, ClockRoutine, HostRoutine, IOKitRoutine, MachPortRoutine, MachVmRoutine,
@@ -49,6 +51,16 @@ fn service_port(process: &Process, port: &std::sync::atomic::AtomicU32) -> Optio
 }
 
 pub(crate) fn bootstrap_service(process: &Process) -> Option<u32> {
+    let existing = process
+        .bootstrap_port
+        .load(std::sync::atomic::Ordering::Acquire);
+    if existing != 0
+        && !process.ports.has_receive(existing)
+        && process.ports.has_send(existing)
+        && process.ports.acquire_send(existing)
+    {
+        return Some(existing);
+    }
     service_port(process, &process.bootstrap_port)
 }
 
@@ -73,6 +85,7 @@ fn write_value(reply: &mut [u8], at: usize, value: u32) {
 }
 
 const MACH64_MSG_VECTOR: u64 = 0x1_0000_0000;
+const MACH64_SEND_KOBJECT_CALL: u64 = 0x2_0000_0000;
 const MACH64_SEND_MQ_CALL: u64 = 0x4_0000_0000;
 const MACH_SEND_MSG: u64 = 0x1;
 const MACH_RCV_MSG: u64 = 0x2;
@@ -167,6 +180,7 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || voucher != a[4] as u32
         || id != (a[4] >> 32) as u32
         || (!process.ports.has_send(remote)
+            && !process.ports.has_receive(remote)
             && !(is_move_send_once
                 && (process.ports.send_once_target(remote).is_some()
                     || process.mach_hub.is_remote_port(process.pid, remote))))
@@ -367,14 +381,21 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
 
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
+    let sim_mode = super::vpm_proc::is_simulator_mode();
     if let Some(result) = super::xpc::receive(process, frame) {
         return Some(result);
     }
-    if let Some(result) = super::display::message2(process, frame) {
-        return Some(result);
-    }
-    if let Some(result) = super::iokit::message2(process, frame) {
-        return Some(result);
+    if sim_mode {
+        if let Some(result) = super::iokit_sim::message2(process, frame) {
+            return Some(result);
+        }
+    } else {
+        if let Some(result) = super::display::message2(process, frame) {
+            return Some(result);
+        }
+        if let Some(result) = super::iokit::message2(process, frame) {
+            return Some(result);
+        }
     }
     if let Some(result) = send_vector(process, frame) {
         return Some(result);
@@ -384,8 +405,16 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     // first plausible value so both ABIs reach the local FIFO.
     let hi = (a[2] >> 32) as usize;
     let lo = (a[2] & 0xffff_ffff) as usize;
-    let request_size = if (24..=65536).contains(&hi) { hi } else { lo };
-    if a[1] & MACH_SEND_MSG != 0 && (24..=65536).contains(&request_size) {
+    let max_inline = if sim_mode { 1_048_576 } else { 65536 };
+    let request_size = if (24..=max_inline).contains(&hi) {
+        hi
+    } else {
+        lo
+    };
+    if a[1] & MACH_SEND_MSG != 0
+        && (a[1] & MACH64_SEND_KOBJECT_CALL == 0)
+        && (24..=max_inline).contains(&request_size)
+    {
         if let Some(routed) = process
             .mach_hub
             .try_route_send(process, a[0], request_size, &[])
@@ -557,25 +586,44 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let bootstrap = process
         .bootstrap_port
         .load(std::sync::atomic::Ordering::Acquire);
-    if bootstrap != 0 && a[3] as u32 == bootstrap && id & 0x4000_0000 != 0 {
+    if !sim_mode && bootstrap != 0 && a[3] as u32 == bootstrap && id & 0x4000_0000 != 0 {
         return None;
     }
-    let bootstrap_lookup = (a[3] as u32 == host_port || (bootstrap != 0 && a[3] as u32 == bootstrap))
+    let bootstrap_lookup = !sim_mode
+        && (a[3] as u32 == host_port || (bootstrap != 0 && a[3] as u32 == bootstrap))
         && id == MiscMachRoutine::BootstrapLookUp.raw()
         && (28..=256).contains(&request_size)
         && request_size.is_multiple_of(4);
-    if !(24..=1064).contains(&request_size)
-        || !request_size.is_multiple_of(4)
-        || a[1] != 0x2_0000_0003
-        || (a[2] as u32 & 0x7fff_ffff != 0x1513
-            && !(ThreadActRoutine::from_raw(id) == Some(ThreadActRoutine::Terminate)
-                && a[2] as u32 & 0x7fff_ffff == 0x1511))
-        || a[4] as u32 != 0
-        || a[5] as u32 > 1
-        || a[6] >> 32 != 0
-        || a[7] != 0
-    {
+    let max_mig_size = if sim_mode { 4096 } else { 1064 };
+    if !(24..=max_mig_size).contains(&request_size) || !request_size.is_multiple_of(4) {
         return None;
+    }
+    if !sim_mode {
+        if a[1] != 0x2_0000_0003
+            || (a[2] as u32 & 0x7fff_ffff != 0x1513
+                && !(ThreadActRoutine::from_raw(id) == Some(ThreadActRoutine::Terminate)
+                    && a[2] as u32 & 0x7fff_ffff == 0x1511))
+            || a[4] as u32 != 0
+            || a[5] as u32 > 1
+            || a[6] >> 32 != 0
+            || a[7] != 0
+        {
+            return None;
+        }
+    } else {
+        let bits_low = a[2] as u32 & 0xffff;
+        let remote_disp = bits_low & 0x1f;
+        let local_disp = (bits_low >> 8) & 0x1f;
+        let has_rcv = (a[1] & MACH_RCV_MSG) != 0;
+        if (a[1] & MACH_SEND_MSG) == 0
+            || (a[1] & (MACH64_MSG_VECTOR | MACH64_SEND_MQ_CALL)) != 0
+            || !matches!(remote_disp, 0x11 | 0x13 | 0x14)
+            || (has_rcv && local_disp != 0x15)
+            || (!has_rcv && !matches!(local_disp, 0 | 0x15))
+            || a[5] as u32 > 64
+        {
+            return None;
+        }
     }
     let remote = a[3] as u32;
     let local = (a[3] >> 32) as u32;
@@ -599,6 +647,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 || TaskRoutine::from_raw(id).is_some()
                 || MachVmRoutine::from_raw(id).is_some()
                 || VmMapRoutine::from_raw(id).is_some()))
+        || (TaskRoutine::from_raw(id).is_some()
+            && process.mach_hub.pid_for_task_port(process.pid, remote).is_some())
         || (MemoryEntryRoutine::from_raw(id).is_some()
             && process.mach_hub.lookup_memory_entry(process.pid, remote).is_some())
         || (MachVoucherRoutine::from_raw(id).is_some() && process.ports.has_send(remote))
@@ -616,8 +666,25 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 || (known_io_display != 0 && remote == known_io_display)))
         || deferred_reclamation
         || bootstrap_lookup;
-    if !valid_destination {
-        return None;
+    let sim_kobject_fallback = sim_mode
+        && ((a[1] & MACH64_SEND_KOBJECT_CALL) != 0
+            || matches!(
+                remote,
+                x if x == host_port
+                    || x == task_port
+                    || x == IdentityPort::Thread.raw()
+                    || (known_clock != 0 && x == known_clock)
+                    || process.thread_objects.contains(x)
+                    || process.is_known_thread_port(x)
+                    || process.mach_hub.pid_for_task_port(process.pid, x).is_some()
+                    || process.mach_hub.lookup_memory_entry(process.pid, x).is_some()
+            ));
+    if !valid_destination && !sim_kobject_fallback {
+        return if sim_mode && (a[1] & MACH_SEND_MSG) != 0 {
+            Some(MachMsgReturn::SendInvalidDest.code())
+        } else {
+            None
+        };
     }
     let (read, write) = (process.copy_in?, process.copy_out?);
     if matches!(
@@ -642,10 +709,20 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if !process.ports.has_send(remote) {
         return Some(MachMsgReturn::SendInvalidDest.code());
     }
-    if local != (a[5] >> 32) as u32 || !process.ports.is_reply(local) {
-        return Some(MachMsgReturn::RcvInvalidName.code());
+    let has_rcv = (a[1] & MACH_RCV_MSG) != 0;
+    if has_rcv {
+        let valid_local = if sim_mode {
+            local != 0
+                && local == (a[5] >> 32) as u32
+                && (process.ports.has_receive(local) || process.ports.is_reply(local))
+        } else {
+            local == (a[5] >> 32) as u32 && process.ports.is_reply(local)
+        };
+        if !valid_local {
+            return Some(MachMsgReturn::RcvInvalidName.code());
+        }
     }
-    let mut request = [0u8; 1064];
+    let mut request = [0u8; 4096];
     if unsafe {
         read(
             process.host_context,
@@ -661,7 +738,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || word(&request, 4) != request_size as u32
         || word(&request, 8) != remote
         || word(&request, 12) != local
-        || word(&request, 16) != 0
+        || (!sim_mode && word(&request, 16) != 0)
         || word(&request, 20) != id
     {
         return Some(MachMsgReturn::SendMsgTooSmall.code());
@@ -711,19 +788,60 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
 
     let msg = crate::mig::MachMessage::parse(&request[..request_size])?;
-    let (mut reply, reply_size, is_complex) = match process.mig.dispatch(process, frame, &msg) {
-        Some(crate::mig::MigReply::Status(err)) => return Some(err),
-        Some(crate::mig::MigReply::Buffer {
-            bytes,
-            size,
-            complex,
-        }) => (bytes[..size].to_vec(), size as u32, complex),
-        Some(crate::mig::MigReply::LargeBuffer { bytes, complex }) => {
-            let size = bytes.len() as u32;
-            (bytes, size, complex)
+    let mut one_way_frame;
+    let dispatch_frame = if !has_rcv {
+        one_way_frame = *frame;
+        if (one_way_frame.arguments[6] as u32) < 512 {
+            one_way_frame.arguments[6] = 512;
         }
-        None => return None,
+        &one_way_frame
+    } else {
+        frame
     };
+    let (mut reply, reply_size, is_complex) =
+        match process.mig.dispatch(process, dispatch_frame, &msg) {
+            Some(crate::mig::MigReply::Status(err)) => {
+                return Some(if !has_rcv && err == KernReturn::Success.code() {
+                    MachMsgReturn::Success.code()
+                } else {
+                    err
+                });
+            }
+            Some(crate::mig::MigReply::Buffer {
+                bytes,
+                size,
+                complex,
+            }) => (bytes[..size].to_vec(), size as u32, complex),
+            Some(crate::mig::MigReply::LargeBuffer { bytes, complex }) => {
+                let size = bytes.len() as u32;
+                (bytes, size, complex)
+            }
+            None => {
+                if !sim_mode {
+                    return None;
+                }
+                super::xpc::console_line(
+                    process,
+                    format_args!(
+                        "[sim-mig-miss] pid={} remote=0x{:x} id={}",
+                        process.pid, remote, id
+                    ),
+                );
+                if !has_rcv {
+                    return Some(MachMsgReturn::Success.code());
+                }
+                if (frame.arguments[6] as u32) < 36 {
+                    return Some(MachMsgReturn::RcvTooLarge.code());
+                }
+                let mut err_reply = vec![0u8; 36];
+                err_reply[24..32].copy_from_slice(&NDR);
+                write_value(&mut err_reply, 32, MigReturn::BadId.code());
+                (err_reply, 36, false)
+            }
+        };
+    if !has_rcv {
+        return Some(MachMsgReturn::Success.code());
+    }
     let reply_bits = if is_complex { 0x8000_1200 } else { 0x1200 };
     for (i, value) in [reply_bits, reply_size, 0, local, 0, id + 100]
         .into_iter()
@@ -1182,7 +1300,7 @@ mod tests {
         while process.ports.allocate_receive().is_some() {
             available += 1;
         }
-        assert_eq!(available, 1019); // 1024 minus three reserved and two owned.
+        assert_eq!(available, crate::mach::CAPACITY - 5); // CAPACITY minus three reserved and two owned.
     }
 
     #[test]

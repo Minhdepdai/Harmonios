@@ -152,6 +152,7 @@ void hm_process_set_resolve_file_id(HmProcess *process, HmResolveFileId callback
 void hm_process_set_wait_hooks(HmProcess *process, void (*leave)(void), void (*enter)(void));
 void hm_process_save_current_thread_state(const HmProcess *process, const HmDynamicThreadState *state);
 void hm_process_stop_threads(const HmProcess *process);
+bool hm_process_is_stopping(const HmProcess *process);
 // Eight coherent counts: live/queued/granted/tokens/waits/signals/last wait/last signal.
 size_t hm_process_semaphore_snapshot(const HmProcess *, uint64_t *, size_t);
 bool hm_process_scene_event_generations(const HmProcess *, uint64_t *, size_t);
@@ -169,6 +170,9 @@ int32_t hm_build_boot_stack_with_data(uint8_t *stack, size_t len, uint64_t heade
 int32_t hm_build_boot_stack_with_args(uint8_t *stack, size_t len, uint64_t header,
     const char *executable, const char *const *extra_argv, size_t extra_argc,
     uint64_t *stack_pointer, bool data_mount);
+int32_t hm_build_boot_stack_full(uint8_t *stack, size_t len, uint64_t header,
+    const char *executable, const char *const *argv, size_t argc,
+    const char *const *envp, size_t envc, uint64_t *stack_pointer);
 typedef uint64_t (*HmSignPointer)(uint64_t pointer, uint64_t storage,
     uint16_t diversity, uint8_t key, uint8_t address_diversity);
 int32_t hm_apply_bootstrap_rebases(const uint8_t *original, size_t len,

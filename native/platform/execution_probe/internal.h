@@ -46,6 +46,8 @@ extern "C" bool hm_process_pop_machport_event_with_data(
     const HmProcess *, uint64_t, uint8_t *, uint64_t, uint64_t, uint64_t *);
 extern "C" bool hm_process_next_manager_event(const HmProcess *);
 extern "C" bool hm_process_pop_manager_event(const HmProcess *, uint8_t *);
+extern "C" bool hm_process_pop_manager_event_with_data(
+    const HmProcess *, uint8_t *, uint64_t, uint64_t, uint64_t *);
 extern "C" void hm_process_finish_manager(const HmProcess *);
 extern "C" void hm_process_finish_timer(const HmProcess *);
 extern "C" void hm_process_finish_bsdthread(

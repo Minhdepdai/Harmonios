@@ -12,11 +12,18 @@ struct HmGuestSurfaceOptions {
     double pixelRatio=1,top=0,left=0,bottom=0,right=0;
     bool visible=true;
     int32_t interfaceStyle=0;
+    bool hostedInSimulator=false;
 };
 // Closed owners remain resident until teardown of guest callbacks/resources is
 // audited. Reopening a closed owner is rejected rather than reusing its state.
 uint64_t hm_guest_registry_start(const HmTargetDescriptor *,const std::string &executable,
     const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface=nullptr);
+/// Dynamically dlopen an installed guest's AOT target library (`libhm_target_<moduleName>.so`),
+/// resolve `hm_target_descriptor_v1`, and start or reuse its virtual process session
+/// inside the unified Simulator Mode single-XComponent display.
+uint64_t hm_guest_registry_start_by_target_so(const std::string &targetSoName,
+    const std::string &executable,const std::string &sysroot,std::string &error,
+    const HmGuestSurfaceOptions *surface=nullptr);
 /// Start a headless virtual Darwin process (e.g. druid, chronod, pkd, lsd,
 /// runningboardd, or a WidgetKit .appex) on its own isolated thread without
 /// attaching an OHNativeWindow.
@@ -36,7 +43,7 @@ std::string hm_guest_registry_frames(uint64_t handle);
 HmRenderSurfaceResult hm_guest_registry_attach_surface(uint64_t,const HmGuestSurfaceOptions &);
 HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t,bool);
 size_t hm_guest_registry_running_count();
-bool hm_guest_registry_detach_surface(uint64_t);
+bool hm_guest_registry_detach_surface(uint64_t, bool preserveSession=false);
 bool hm_guest_registry_surface_attached(uint64_t);
 bool hm_guest_registry_set_interface_style(uint64_t, int32_t);
 void hm_guest_registry_safe_area(uint64_t,double,double,double,double);

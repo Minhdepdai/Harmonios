@@ -32,7 +32,9 @@ struct LocationState {
     void *origTicketFwdGeo = nullptr;
     void *origXpcInitMach = nullptr;
     void *origXpcInitMach1 = nullptr;
+    void *origXpcInitSvc = nullptr;
     void *origPerformRequests = nullptr;
+    void *origFetchAvail = nullptr;
     void *origGenerateToken = nullptr;
     void *origDefaultCities = nullptr;
     const char *(*selGetName)(void *) = nullptr;
@@ -618,6 +620,24 @@ void *HookXpcInitMachService1(void *self, void *sel, void *name)
     return self;
 }
 
+void *HookXpcInitService(void *self, void *sel, void *name)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    std::string svc = GuestStringToUtf8(st.calls, name);
+    if (svc.find("weather") != std::string::npos || svc.find("Weather") != std::string::npos ||
+        svc.find("geo") != std::string::npos || svc.find("Geo") != std::string::npos ||
+        svc.find("location") != std::string::npos) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "NSXPCConnection initWithServiceName:'%{public}s'", svc.c_str());
+    }
+    if (st.origXpcInitSvc) {
+        using Fn = void *(*)(void *, void *, void *);
+        return reinterpret_cast<Fn>(st.origXpcInitSvc)(self, sel, name);
+    }
+    return self;
+}
+
 void HookPerformWeatherRequests(void *self, void *sel, void *req, void *completion)
 {
     GuestX18Guard guard;
@@ -627,6 +647,18 @@ void HookPerformWeatherRequests(void *self, void *sel, void *req, void *completi
     if (st.origPerformRequests) {
         using Fn = void (*)(void *, void *, void *, void *);
         reinterpret_cast<Fn>(st.origPerformRequests)(self, sel, req, completion);
+    }
+}
+
+void HookFetchWeatherAvail(void *self, void *sel, void *req, void *completion)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+        "WeatherDaemon: fetchAvailableDataSetsWith:%{public}p completion:%{public}p", req, completion);
+    if (st.origFetchAvail) {
+        using Fn = void (*)(void *, void *, void *, void *);
+        reinterpret_cast<Fn>(st.origFetchAvail)(self, sel, req, completion);
     }
 }
 
@@ -762,14 +794,21 @@ bool InstallLocationKit(GuestSceneCalls &calls)
         st.origXpcInitMach1 = SwizzleInstanceMethod(
             calls, clsXpc, "initWithMachServiceName:",
             reinterpret_cast<void *>(HookXpcInitMachService1));
+        st.origXpcInitSvc = SwizzleInstanceMethod(
+            calls, clsXpc, "initWithServiceName:",
+            reinterpret_cast<void *>(HookXpcInitService));
     }
 
     if (void *clsProxy = calls.getClass("_TtC13WeatherDaemon23WeatherDataServiceProxy")) {
         st.origPerformRequests = SwizzleInstanceMethod(
             calls, clsProxy, "performRequestsWith:completion:",
             reinterpret_cast<void *>(HookPerformWeatherRequests));
+        st.origFetchAvail = SwizzleInstanceMethod(
+            calls, clsProxy, "fetchAvailableDataSetsWith:completion:",
+            reinterpret_cast<void *>(HookFetchWeatherAvail));
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-            "WeatherDaemon: swizzled WeatherDataServiceProxy orig=%{public}p", st.origPerformRequests);
+            "WeatherDaemon: swizzled WeatherDataServiceProxy orig=%{public}p avail=%{public}p",
+            st.origPerformRequests, st.origFetchAvail);
     }
     if (void *clsJwt = calls.getClass("_TtC13WeatherDaemon26WDSJWTAuthenticatorService")) {
         st.origGenerateToken = SwizzleInstanceMethod(
@@ -796,7 +835,7 @@ bool InstallLocationKit(GuestSceneCalls &calls)
         void *mainBundle = calls.callObject(clsBundle, "mainBundle");
         void *bidObj = mainBundle ? calls.callObject(mainBundle, "bundleIdentifier") : nullptr;
         const std::string bid = GuestStringToUtf8(calls, bidObj);
-        if (bid == "com.apple.weather") {
+        if (bid == "com.apple.weather" || bid == "com.apple.weather.widget") {
             void *clsUd = calls.getClass("NSUserDefaults");
             void *clsNum = calls.getClass("NSNumber");
             if (clsUd && clsNum) {

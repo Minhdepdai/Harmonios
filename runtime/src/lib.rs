@@ -5,6 +5,8 @@ pub mod darwin;
 pub mod frame_diagnostics;
 mod frame_schedule;
 pub mod guest_session;
+pub mod iokit_registry;
+pub mod iosurface;
 pub mod mach;
 pub mod mach_hub;
 pub mod macho;

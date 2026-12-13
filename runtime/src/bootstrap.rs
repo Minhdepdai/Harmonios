@@ -318,6 +318,243 @@ pub unsafe extern "C" fn hm_build_boot_stack_with_args(
     }
 }
 
+pub fn build_stack_full(
+    bytes: &mut [u8],
+    base: u64,
+    header: u64,
+    executable: &str,
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<StackLayout, String> {
+    if bytes.len() < 4096
+        || header == 0
+        || executable.is_empty()
+        || executable.as_bytes().contains(&0)
+        || argv.iter().any(|arg| arg.as_bytes().contains(&0))
+        || envp.iter().any(|kv| kv.as_bytes().contains(&0))
+    {
+        return Err("invalid full bootstrap stack configuration".into());
+    }
+    let end = base
+        .checked_add(bytes.len() as u64)
+        .ok_or("stack address overflow")?;
+    let mut token = 0xcbf29ce484222325u64;
+    for byte in base
+        .to_le_bytes()
+        .into_iter()
+        .chain(header.to_le_bytes())
+        .chain(executable.bytes())
+    {
+        token ^= u64::from(byte);
+        token = token.wrapping_mul(0x100000001b3);
+    }
+    if token == 0 {
+        token = 1;
+    }
+
+    let has_key = |entries: &[String], key: &str| -> bool {
+        let prefix = format!("{key}=");
+        entries.iter().any(|kv| kv.starts_with(&prefix))
+    };
+    let mut env_entries: Vec<String> = envp.iter().map(|s| (*s).to_string()).collect();
+    for (k, v) in [
+        ("CA_DISABLE_ASYNCHRONOUS", "1"),
+        ("RB_DISABLE_GPU", "1"),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+    ] {
+        if !has_key(&env_entries, k) {
+            env_entries.push(format!("{k}={v}"));
+        }
+    }
+    if !has_key(&env_entries, "TZ") {
+        if let Some(tz) = host_gmt_offset_tz() {
+            env_entries.push(tz);
+        }
+    }
+
+    let stack_len = bytes.len() as u64;
+    let stack_guard = (token.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15) & !(0xffu64 << 8);
+    let ent0 = (token.rotate_left(29) ^ 0x517c_c1b7_2722_0a95).max(1);
+    let ent1 = (token.rotate_left(43) ^ 0xbf58_476d_1ce4_e5b9).max(1);
+    let cdhash = format!("{token:016x}{ent0:016x}{:08x}", ent1 as u32);
+    let boothash = format!("{ent1:016x}{token:016x}{:08x}", ent0 as u32);
+    let apple_entries = [
+        format!("executable_path={executable}"),
+        format!("stack_guard=0x{stack_guard:016x}"),
+        format!("malloc_entropy=0x{ent0:016x},0x{ent1:016x}"),
+        format!("ptr_munge=0x{token:016x}"),
+        format!("main_stack=0x{end:x},0x{stack_len:x},0x{base:x},0x{stack_len:x}"),
+        format!("executable_cdhash={cdhash}"),
+        format!("executable_boothash={boothash}"),
+        "ptrauth_disabled=1".to_string(),
+        "arm64e_abi=os".to_string(),
+        "th_port=0x203".to_string(),
+    ];
+    let apple_size = apple_entries
+        .iter()
+        .map(|entry| entry.len())
+        .sum::<usize>()
+        .checked_add(apple_entries.len())
+        .ok_or("stack string overflow")?;
+    let env_size = env_entries
+        .iter()
+        .map(|entry| entry.len())
+        .sum::<usize>()
+        .checked_add(env_entries.len())
+        .ok_or("stack string overflow")?;
+    let argv_entries: Vec<&str> = if argv.is_empty() {
+        vec![executable]
+    } else {
+        argv.to_vec()
+    };
+    let argv_size = argv_entries
+        .iter()
+        .map(|entry| entry.len())
+        .sum::<usize>()
+        .checked_add(argv_entries.len())
+        .ok_or("stack string overflow")?;
+    let strings = argv_size
+        .checked_add(apple_size)
+        .and_then(|v| v.checked_add(env_size))
+        .ok_or("stack string overflow")?;
+    if strings + 128 > bytes.len() {
+        return Err("bootstrap strings exceed stack space".into());
+    }
+    let argv_offset = bytes.len() - argv_size;
+    let env_offset = argv_offset - env_size;
+    let apple_offset = env_offset - apple_size;
+    let sp_slots = 2
+        + argv_entries.len() as u64
+        + 1
+        + env_entries.len() as u64
+        + 1
+        + apple_entries.len() as u64
+        + 1;
+    let sp = (base + apple_offset as u64 - sp_slots * 8) & !15;
+    if sp < base + 1024 || sp >= end {
+        return Err("insufficient guest stack space".into());
+    }
+    bytes.fill(0);
+    let mut argv_at = argv_offset;
+    for entry in &argv_entries {
+        bytes[argv_at..argv_at + entry.len()].copy_from_slice(entry.as_bytes());
+        argv_at += entry.len() + 1;
+    }
+    let mut apple_at = apple_offset;
+    for entry in &apple_entries {
+        bytes[apple_at..apple_at + entry.len()].copy_from_slice(entry.as_bytes());
+        apple_at += entry.len() + 1;
+    }
+    let mut env_at = env_offset;
+    for entry in &env_entries {
+        bytes[env_at..env_at + entry.len()].copy_from_slice(entry.as_bytes());
+        env_at += entry.len() + 1;
+    }
+    let argv_ptr = |index: usize| -> u64 {
+        base + argv_offset as u64
+            + argv_entries[..index]
+                .iter()
+                .map(|entry| entry.len() as u64 + 1)
+                .sum::<u64>()
+    };
+    let apple_ptr = |index: usize| -> u64 {
+        base + apple_offset as u64
+            + apple_entries[..index]
+                .iter()
+                .map(|entry| entry.len() as u64 + 1)
+                .sum::<u64>()
+    };
+    let env_ptr = |index: usize| -> u64 {
+        base + env_offset as u64
+            + env_entries[..index]
+                .iter()
+                .map(|entry| entry.len() as u64 + 1)
+                .sum::<u64>()
+    };
+    let mut words = Vec::with_capacity(sp_slots as usize);
+    words.push(header);
+    words.push(argv_entries.len() as u64);
+    words.extend((0..argv_entries.len()).map(argv_ptr));
+    words.push(0);
+    words.extend((0..env_entries.len()).map(env_ptr));
+    words.push(0);
+    words.extend((0..apple_entries.len()).map(apple_ptr));
+    words.push(0);
+    if (sp - base) < (words.len() * 8) as u64 {
+        return Err("insufficient guest stack space".into());
+    }
+    let offset = (sp - base) as usize;
+    for (i, word) in words.iter().enumerate() {
+        bytes[offset + i * 8..offset + i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(StackLayout {
+        stack_pointer: sp,
+        argument_pointer: base + argv_offset as u64,
+        apple_pointer: base + apple_offset as u64,
+    })
+}
+
+/// # Safety
+/// `stack` points to `len` writable bytes, `executable`, `argv[0..argc]`, and
+/// `envp[0..envc]` are valid NUL-terminated UTF-8 strings, and `out` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn hm_build_boot_stack_full(
+    stack: *mut u8,
+    len: usize,
+    header: u64,
+    executable: *const c_char,
+    argv: *const *const c_char,
+    argc: usize,
+    envp: *const *const c_char,
+    envc: usize,
+    out: *mut u64,
+) -> i32 {
+    if stack.is_null()
+        || executable.is_null()
+        || out.is_null()
+        || len > 64 * 1024 * 1024
+        || argc > 512
+        || envc > 512
+        || (argc > 0 && argv.is_null())
+        || (envc > 0 && envp.is_null())
+    {
+        return -1;
+    }
+    let Ok(path) = CStr::from_ptr(executable).to_str() else {
+        return -2;
+    };
+    let mut args = Vec::with_capacity(argc);
+    for i in 0..argc {
+        let ptr = *argv.add(i);
+        if ptr.is_null() {
+            return -2;
+        }
+        let Ok(s) = CStr::from_ptr(ptr).to_str() else {
+            return -2;
+        };
+        args.push(s);
+    }
+    let mut envs = Vec::with_capacity(envc);
+    for i in 0..envc {
+        let ptr = *envp.add(i);
+        if ptr.is_null() {
+            return -2;
+        }
+        let Ok(s) = CStr::from_ptr(ptr).to_str() else {
+            return -2;
+        };
+        envs.push(s);
+    }
+    let bytes = std::slice::from_raw_parts_mut(stack, len);
+    match build_stack_full(bytes, stack as u64, header, path, &args, &envs) {
+        Ok(layout) => {
+            *out = layout.stack_pointer;
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

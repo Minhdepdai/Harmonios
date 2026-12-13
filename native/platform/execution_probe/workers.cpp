@@ -150,21 +150,37 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             // workloop/Machport delivery fails, service the real registered
             // manager event before root queues; complete its lease after park.
             const bool managerEvent = !managerPoisoned.load(std::memory_order_acquire) &&
-                (CurrentSession().applicationEstablished.load(std::memory_order_acquire) ||
+                (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) ||
+                 CurrentSession().applicationEstablished.load(std::memory_order_acquire) ||
                  CurrentSession().widgetExtListenerStarted.load(std::memory_order_acquire)
 #ifdef HM_HAS_AOT_TARGET
                 || HM_TARGET_ENTRY_OFFSET == 16384
 #endif
                 ) &&
                 !workloopUpcall && !timerEvent && hm_process_next_manager_event(process) &&
-                hm_process_pop_manager_event(process, event);
+                hm_process_pop_manager_event_with_data(
+                    process, event, dataBottom, KeventDataSize, &dataLeft);
             const bool anonymousEvent = timerEvent || managerEvent;
             if (managerEvent) {
                 const uint64_t call = worker.calls + 1;
                 if (call <= 8 || (call & (call - 1)) == 0) {
+                    uint64_t evIdent = 0;
+                    int16_t evFilter = 0;
+                    uint16_t evFlags = 0;
+                    uint32_t evFflags = 0;
+                    uint64_t evData = 0;
+                    std::memcpy(&evIdent, event + 0, 8);
+                    std::memcpy(&evFilter, event + 8, 2);
+                    std::memcpy(&evFlags, event + 10, 2);
+                    std::memcpy(&evFflags, event + 24, 4);
+                    std::memcpy(&evData, event + 32, 8);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                        "Dispatch manager delivery: worker=%{public}llu call=%{public}llu",
-                        (unsigned long long)id, (unsigned long long)call);
+                        "Dispatch manager delivery: pid=%{public}llu worker=%{public}llu call=%{public}llu filter=%{public}d ident=0x%{public}llx flags=0x%{public}x fflags=0x%{public}x data=0x%{public}llx",
+                        (unsigned long long)CurrentSession().logicalPid,
+                        (unsigned long long)id, (unsigned long long)call,
+                        (int)evFilter, (unsigned long long)evIdent,
+                        (unsigned)evFlags, (unsigned)evFflags,
+                        (unsigned long long)evData);
                 }
             }
             const bool eventUpcall = workloopUpcall || anonymousEvent;
@@ -201,9 +217,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 record.delivery = true;
                 std::memcpy(record.words, event, sizeof(event));
             }
-            const uint32_t qosBits = (priority >> 8) & 0x3f;
-            const auto qos = anonymousEvent ? 0 : qosBits ? __builtin_ffs(qosBits) : 0;
-            if (!anonymousEvent && !qos) { worker.diagnostics = "invalid-workloop-priority"; Stop(); GuestWaitLeave(); break; }
+            const uint32_t qosBits = (priority >> 8) & 0x3fff;
+            const bool isEventManager = anonymousEvent && ((priority & 0x02000000U) != 0 || qosBits == 0);
+            const uint32_t qos = isEventManager ? 0U : (qosBits ? static_cast<uint32_t>(__builtin_ffs(qosBits)) : 4U);
             uint32_t port = 0;
             if (!attached) {
                 port = hm_process_attach_thread(process, id, self + tsd);
@@ -220,7 +236,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             // Machport message data carved from `[dataBottom, dataTop)`.
             std::memcpy(eventList - 8, &workloop, 8);
             std::memcpy(eventList, event, sizeof(event));
-            const uint64_t workerSp = (machportEvent && dataLeft < KeventDataSize)
+            const uint64_t workerSp = ((machportEvent || managerEvent) && dataLeft < KeventDataSize)
                 ? (((dataBottom + dataLeft) - 0x100) & ~15ULL)
                 : (reinterpret_cast<uintptr_t>(eventList) - 0x100);
             sigjmp_buf jump;
@@ -228,11 +244,16 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             faultPc = faultLr = 0; lastSyscall = 0; unsupportedDarwinCall = false;
             trapTraceCount = trapTraceNext = 0; guestConsoleSize = 0;
             machSendRequestSize = machRequestSize = 0; capturedSendVectors = false;
-            const uint64_t flags = (workloopUpcall ? (0x00400000 | 0x00080000) :
-                anonymousEvent ? (0x00100000 | 0x00080000) : 0) | 0x00200000 | 0x00040000 |
-                0x00004000 | qos | (initialized ? 0x00020000 : 0) |
-                ((priority & 0x80000000U) ? 0x00010000 : 0) |
-                ((priority & 0x08000000U) ? 0x01000000 : 0);
+            const uint64_t upcallKindFlags = workloopUpcall
+                ? (0x00400000ULL | 0x00080000ULL)
+                : (anonymousEvent
+                    ? (isEventManager ? (0x00100000ULL | 0x00080000ULL) : 0x00080000ULL)
+                    : 0ULL);
+            const uint64_t prioFlags = isEventManager ? 0ULL : (0x00004000ULL | qos);
+            const uint64_t flags = upcallKindFlags | 0x00200000ULL | 0x00040000ULL |
+                prioFlags | (initialized ? 0x00020000ULL : 0ULL) |
+                ((priority & 0x80000000U) ? 0x00010000ULL : 0ULL) |
+                ((priority & 0x08000000U) ? 0x01000000ULL : 0ULL);
             ++worker.calls;
             if (!eventUpcall) ++worker.rootCalls;
             // libdispatch's anonymous kevent/timer/manager path (_dispatch_mgr_invoke,
@@ -274,7 +295,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             if (!workerParked) {
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
                 worker.signal = caughtSignal; worker.syscall = lastSyscall;
-                const bool startupFault =
+                const bool isFullSim =
+                    CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed);
+                const bool startupFault = !isFullSim &&
                     !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed);
                 if (startupFault) {
                     ++worker.startupFaults;
@@ -360,13 +383,23 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     faultFrameCount > 3 ? (unsigned long long)faultFrames[3] : 0ULL,
                     faultFrameCount > 4 ? (unsigned long long)faultFrames[4] : 0ULL,
                     faultFrameCount > 5 ? (unsigned long long)faultFrames[5] : 0ULL);
+                if (isFullSim) {
+                    const std::string diagSnippet = detail.str().substr(0, 700);
+                    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                        "SimWorkqueue fault detail pid=%{public}llu exe=%{public}s worker=%{public}llu: %{public}s",
+                        (unsigned long long)CurrentSession().logicalPid,
+                        CurrentSession().customArgv.empty() ? "?" : CurrentSession().customArgv[0].c_str(),
+                        (unsigned long long)id, diagSnippet.c_str());
+                }
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) {
-                    managerPoisoned.store(true, std::memory_order_release);
+                    if (!isFullSim) {
+                        managerPoisoned.store(true, std::memory_order_release);
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
+                            "Disabled further dispatch manager deliveries after worker=%{public}llu fault signal=%{public}d",
+                            (unsigned long long)id, worker.signal);
+                    }
                     hm_process_finish_manager(process);
-                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
-                        "Disabled further dispatch manager deliveries after worker=%{public}llu fault signal=%{public}d",
-                        (unsigned long long)id, worker.signal);
                 }
                 if (timerEvent) hm_process_finish_timer(process);
                 // Clear per-upcall libdispatch TSD pointers (queue, basepri,
@@ -439,6 +472,13 @@ void GuestWorkers::RunDynamic() {
             {
                 std::lock_guard<std::mutex> dynLock(dynamicMutex);
                 ++dynamicCalls;
+                ++dynamicHostsBusy;
+                if (!stopping.load(std::memory_order_acquire) &&
+                    dynamicHostsBusy >= dynamicHostsLaunched &&
+                    dynamicHostsLaunched < DynamicHostCount) {
+                    const size_t nextIdx = dynamicHostsLaunched++;
+                    dynamicHosts[nextIdx] = std::thread([this] { RunDynamic(); });
+                }
             }
             uint64_t ignoredStart = 0, ignoredEntry = 0, tsdOffset = 224, ignoredDispatchQueue = 0;
             hm_process_get_bsdthread_registration(process, &ignoredStart, &ignoredEntry, &tsdOffset, &ignoredDispatchQueue);
@@ -457,6 +497,10 @@ void GuestWorkers::RunDynamic() {
                 }
                 // Finish owns object-aware detach/TLS cleanup even when attach
                 // failed, and consumes the runner's reference exactly once.
+                {
+                    std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                    if (dynamicHostsBusy > 0) --dynamicHostsBusy;
+                }
                 hm_process_finish_dynamic_thread(process, slot);
                 GuestWaitLeave();
                 continue;
@@ -504,8 +548,10 @@ void GuestWorkers::RunDynamic() {
             dynamicExitFreeSize = 0;
             dynamicExitKport = 0;
             dynamicExitSem = 0;
-            if (!normalExit && !stopping.load(std::memory_order_acquire) &&
-                    !session->stopRequested.load(std::memory_order_acquire)) {
+            if (!normalExit && !cancelledByScheduler &&
+                    !stopping.load(std::memory_order_acquire) &&
+                    !session->stopRequested.load(std::memory_order_acquire) &&
+                    !hm_process_is_stopping(process)) {
                 const bool startupFault =
                     !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed);
                 bool localPrimary = false, localRetired = false;
@@ -563,6 +609,10 @@ void GuestWorkers::RunDynamic() {
             } else {
                 hm_process_finish_dynamic_thread(process, slot);
             }
+            {
+                std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                if (dynamicHostsBusy > 0) --dynamicHostsBusy;
+            }
             GuestWaitLeave();
         }
         activeProbe = nullptr;
@@ -572,8 +622,11 @@ void GuestWorkers::RunDynamic() {
 
 bool GuestWorkers::Start() {
         hm_process_set_wait_hooks(process, DarwinWaitLeave, DarwinWaitEnter);
+        activeWorkerCount = (session && session->headless.load(std::memory_order_acquire))
+            ? 4 : std::size(workers);
         // All mappings are registered before concurrent host threads exist.
-        for (auto &worker : workers) {
+        for (size_t i = 0; i < activeWorkerCount; ++i) {
+            auto &worker = workers[i];
             if (hm_guest_vm_map(cache, &worker.allocation, Allocation, Guard - 1, 1, 3) ||
                 hm_cache_vm_protect(cache, worker.allocation, Guard, 0, 0) ||
                 hm_cache_vm_protect(cache, worker.allocation + Allocation - Guard, Guard, 0, 0)) {
@@ -585,20 +638,25 @@ bool GuestWorkers::Start() {
         // Main guest enters userspace with guestGate released (matching Run and
         // RunDynamic) and reacquires it on Darwin traps via DynamicGuestGateGuard.
         guestStopping = &stopping;
-        for (size_t i = 0; i < std::size(workers); ++i)
+        for (size_t i = 0; i < activeWorkerCount; ++i)
             workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
-        for (size_t i = 0; i < std::size(dynamicHosts); ++i)
-            dynamicHosts[i] = std::thread([this] { RunDynamic(); });
-        timer = std::thread([this] {
-            GuestSessionScope sessionScope(*session);
-            std::unique_lock<std::mutex> lock(timerMutex);
-            const auto limit=session->diagnosticTimeoutSeconds;
-            if (!limit) {timerCondition.wait(lock,[this] {return timerDone;});return;}
-            if (!timerCondition.wait_for(lock, std::chrono::seconds(limit), [this] { return timerDone; })) {
-                timedOut.store(true, std::memory_order_release);
-                Stop();
-            }
-        });
+        {
+            std::lock_guard<std::mutex> dynLock(dynamicMutex);
+            dynamicHostsLaunched = 1;
+            dynamicHostsBusy = 0;
+            dynamicHosts[0] = std::thread([this] { RunDynamic(); });
+        }
+        if (session && session->diagnosticTimeoutSeconds > 0) {
+            timer = std::thread([this] {
+                GuestSessionScope sessionScope(*session);
+                std::unique_lock<std::mutex> lock(timerMutex);
+                const auto limit = session->diagnosticTimeoutSeconds;
+                if (!timerCondition.wait_for(lock, std::chrono::seconds(limit), [this] { return timerDone; })) {
+                    timedOut.store(true, std::memory_order_release);
+                    Stop();
+                }
+            });
+        }
         return true;
     }
 
@@ -608,7 +666,15 @@ std::string GuestWorkers::Finish() {
         timerCondition.notify_all();
         GuestWaitLeave();
         for (auto &worker : workers) if (worker.host.joinable()) worker.host.join();
-        for (auto &host : dynamicHosts) if (host.joinable()) host.join();
+        for (size_t idx = 0; ; ++idx) {
+            std::thread toJoin;
+            {
+                std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                if (idx >= dynamicHostsLaunched) break;
+                toJoin = std::move(dynamicHosts[idx]);
+            }
+            if (toJoin.joinable()) toJoin.join();
+        }
         hm_process_set_dynamic_thread_validator(process, nullptr);
         if (timer.joinable()) timer.join();
         guestStopping = nullptr;
