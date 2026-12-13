@@ -82,6 +82,7 @@ export interface NetworkProbeResult {
 
 export interface GuestSurfaceOptions {
   dataRoot?: string;
+  hostedInSimulator?: boolean;
   id: string; width: number; height: number; pixelRatio: number;
   top: number; left: number; bottom: number; right: number; visible: boolean;
   interfaceStyle?: number;
@@ -92,8 +93,9 @@ export const loadRuntimeSession: (cacheLibraryName: string) => LoadedGuestRuntim
 
 export interface RuntimeExports {
   startGuestSession: (target: GuestTargetDescriptor, executable: string, sysroot: string, surface?: GuestSurfaceOptions) => Promise<number>;
+  startGuestSessionByTargetSo?: (targetSoName: string, executable: string, sysroot: string, surface?: GuestSurfaceOptions) => Promise<number>;
   attachGuestSessionSurface: (handle: number, id: string, width: number, height: number, pixelRatio: number) => RenderSurfaceResult;
-  detachGuestSessionSurface: (handle: number) => RenderSurfaceResult;
+  detachGuestSessionSurface: (handle: number, preserveSession?: boolean) => RenderSurfaceResult;
   setGuestSessionVisible: (handle: number, visible: boolean) => RenderSurfaceResult;
   setGuestSessionInterfaceStyle: (handle: number, style: number) => boolean;
   setGuestInterfaceStyle: (style: number) => boolean;
@@ -109,6 +111,7 @@ export interface RuntimeExports {
   pollGuestSessionDocumentPicker: (handle: number) => string;
   postGuestSessionDocumentPickerResult: (handle: number, requestId: number, cancelled: boolean, pathsJson: string) => boolean;
   pollGuestSessionShare: (handle: number) => string;
+  pollGuestSessionOutboundRoute?: (handle: number) => string;
   postGuestSessionShareResult: (handle: number, requestId: number, completed: boolean) => boolean;
   postGuestSessionOpenUrl: (handle: number, url: string) => boolean;
   pollGuestSessionHttpRequests?: (handle: number) => string;

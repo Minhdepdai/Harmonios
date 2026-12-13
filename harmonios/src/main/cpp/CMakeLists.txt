@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(HarmoniosLauncher LANGUAGES CXX)
+add_compile_options(-Wno-unused-command-line-argument)
 
 # The launcher contains only the small N-API loader. Execution, rendering,
 # dyld and the Rust compatibility layer live in the hmruntime shared HSP.

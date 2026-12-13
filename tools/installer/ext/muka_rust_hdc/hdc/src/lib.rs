@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports, unused_mut, unused_variables, unused_assignments, unused_unsafe)]
 //! Muka Rust HDC library interface.
 //!
 //! Provides both full-featured (USB + TCP) and TCP-only (`--no-default-features`)

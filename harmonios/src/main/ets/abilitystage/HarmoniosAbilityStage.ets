@@ -1,4 +1,4 @@
-import { AbilityStage, Want } from '@kit.AbilityKit';
+import { AbilityStage, application, Want } from '@kit.AbilityKit';
 import { bundleManager } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -20,7 +20,7 @@ interface StageTargetManifest {
 
 export default class HarmoniosAbilityStage extends AbilityStage {
   onCreate(): void {
-    this.stageInstalledBackgroundDaemons();
+    this.stageInstalledBackgroundDaemons().catch(() => {});
   }
 
   private isBackgroundSystemDaemon(bundleId: string): boolean {
@@ -37,7 +37,7 @@ export default class HarmoniosAbilityStage extends AbilityStage {
       lower.endsWith('widgetextension');
   }
 
-  private stageInstalledBackgroundDaemons(): void {
+  private async stageInstalledBackgroundDaemons(): Promise<void> {
     try {
       const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
         bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_METADATA;
@@ -52,7 +52,7 @@ export default class HarmoniosAbilityStage extends AbilityStage {
             const bid = guest.bundleId || '';
             const modName = guest.moduleName || moduleInfo.name || '';
             if (!bid || !modName || !this.isBackgroundSystemDaemon(bid)) continue;
-            this.stageOneDaemonModule(modName, bid);
+            await this.stageOneDaemonModule(modName, bid);
           } catch (_) {}
         }
       }
@@ -61,10 +61,10 @@ export default class HarmoniosAbilityStage extends AbilityStage {
     }
   }
 
-  private stageOneDaemonModule(moduleName: string, bundleId: string): void {
+  private async stageOneDaemonModule(moduleName: string, bundleId: string): Promise<void> {
     try {
-      const moduleContext = this.context.createModuleContext(moduleName);
-      const manifestRaw = moduleContext.resourceManager.getRawFileContentSync('target/manifest.json');
+      const moduleContext = await application.createModuleContext(this.context, moduleName);
+      const manifestRaw = await moduleContext.resourceManager.getRawFileContent('target/manifest.json');
       const manifestText = util.TextDecoder.create('utf-8').decodeToString(
         new Uint8Array(manifestRaw.buffer.slice(manifestRaw.byteOffset, manifestRaw.byteOffset + manifestRaw.byteLength))
       );
@@ -96,7 +96,7 @@ export default class HarmoniosAbilityStage extends AbilityStage {
           part.startsWith('.') ? `__hm_dot__${part.substring(1)}` : part
         ).join('/');
         try {
-          const bytes = moduleContext.resourceManager.getRawFileContentSync(`target/bundle/${encodedRaw}`);
+          const bytes = await moduleContext.resourceManager.getRawFileContent(`target/bundle/${encodedRaw}`);
           const file = fs.openSync(outPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
           try {
             fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
@@ -109,7 +109,7 @@ export default class HarmoniosAbilityStage extends AbilityStage {
       }
       if (execPath && !fs.accessSync(execPath)) {
         try {
-          const execBytes = moduleContext.resourceManager.getRawFileContentSync('target/executable');
+          const execBytes = await moduleContext.resourceManager.getRawFileContent('target/executable');
           const ef = fs.openSync(execPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
           try {
             fs.writeSync(ef.fd, execBytes.buffer.slice(execBytes.byteOffset, execBytes.byteOffset + execBytes.byteLength));

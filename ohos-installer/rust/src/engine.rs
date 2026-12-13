@@ -18,6 +18,10 @@ use harmonios_converter::toolkit::hap_repack::{
     SigningMaterial,
 };
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
+use harmonios_converter::toolkit::ios_system_prep::{
+    pack_directory_with_symlinks_tar, patch_ios_simulator_targets, prepare_ios_simulator_system,
+    PrepareIosSystemOptions,
+};
 use harmonios_converter::toolkit::{
     extract_system_apps_from_ipsw, import_ipsw_to_sysroot, set_progress_hook,
 };
@@ -76,6 +80,8 @@ pub struct DeviceStatus {
     pub has_launcher: bool,
     pub has_runtime: bool,
     pub has_ioscache: bool,
+    #[serde(default)]
+    pub has_iossystm: bool,
     pub installed_apps: Vec<InstalledGuestItem>,
     pub last_error: String,
 }
@@ -534,8 +540,14 @@ impl OhosInstallerEngine {
         let dump = self
             .run_hdc(Some(addr), &["shell", "bm", "dump", "-n", &bundle])
             .unwrap_or_default();
-        let (version_code, has_launcher, has_runtime, has_ioscache, mut installed_apps) =
-            parse_bm_dump(&dump);
+        let (
+            version_code,
+            has_launcher,
+            has_runtime,
+            has_ioscache,
+            has_iossystm,
+            mut installed_apps,
+        ) = parse_bm_dump(&dump);
         self.sync_installed_app_icons(addr, &bundle, &mut installed_apps);
 
         let status = DeviceStatus {
@@ -548,6 +560,7 @@ impl OhosInstallerEngine {
             has_launcher,
             has_runtime,
             has_ioscache,
+            has_iossystm,
             installed_apps,
             last_error: String::new(),
         };
@@ -729,17 +742,7 @@ impl OhosInstallerEngine {
             .iter()
             .map(|a| a.bundle_id.to_ascii_lowercase())
             .collect();
-        let mut system_apps = Vec::with_capacity(SYSTEM_APP_CATALOG.len() + 1);
-        system_apps.push(SystemAppEntry {
-            id: "ios_home".into(),
-            name: "iOS Home 桌面".into(),
-            bundle_id: "fun.oboard.harmonios.home".into(),
-            category: "核心".into(),
-            recommended: true,
-            available: cached.home_app_bundled,
-            installed: installed_bids.contains("fun.oboard.harmonios.home"),
-            source_kind: "bundled".into(),
-        });
+        let mut system_apps = Vec::with_capacity(SYSTEM_APP_CATALOG.len());
         for spec in SYSTEM_APP_CATALOG {
             let avail = cached
                 .available_system_app_ids
@@ -1414,6 +1417,343 @@ impl OhosInstallerEngine {
         Ok(())
     }
 
+    pub fn start_prepare_simulator(
+        self: &Arc<Self>,
+        ipsw_path: String,
+        launch: bool,
+    ) -> Result<(), String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("请先连接本机无线调试".into());
+        }
+        let _ = self.signing_material()?;
+        let cache_so = self.sysroot_dir().join("libhm_ioscache.so");
+        if !cache_so.is_file() {
+            return Err("本地缺少 libhm_ioscache.so，请先完成步骤 3（导入 IPSW）".into());
+        }
+        self.begin_job("prepare-simulator", "正在准备完整 iOS 27 模拟器系统 (SpringBoard + backboardd)...")?;
+
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = engine.run_prepare_simulator_inner(&dev, &ipsw_path, launch);
+            engine.refresh_disk_status();
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    fn resolve_simulator_ipsw_path(
+        &self,
+        addr: &str,
+        raw_ipsw_path: &str,
+        work_dir: &Path,
+    ) -> Result<(PathBuf, bool), String> {
+        let trimmed = raw_ipsw_path.trim();
+        if !trimmed.is_empty() {
+            let direct = PathBuf::from(trimmed);
+            if fs::File::open(&direct).is_ok() {
+                return Ok((direct, false));
+            }
+        }
+
+        // Auto-discover IPSW on device media storage via hdcd if path wasn't directly readable
+        let candidate = if !trimmed.is_empty() && !trimmed.starts_with("/proc/") {
+            trimmed.to_string()
+        } else {
+            let found = self
+                .run_hdc(
+                    Some(addr),
+                    &[
+                        "shell",
+                        "find /storage/media/100/local/files/Docs/Download -maxdepth 3 -name '*.ipsw' 2>/dev/null | head -n 1",
+                    ],
+                )
+                .unwrap_or_default();
+            found
+                .lines()
+                .map(str::trim)
+                .find(|l| l.ends_with(".ipsw"))
+                .unwrap_or("")
+                .to_string()
+        };
+        if candidate.is_empty() {
+            return Err("未找到 iOS 固件 (.ipsw)，请选择已下载的 iPhone14,8_27.0_24A437_Restore.ipsw".into());
+        }
+
+        let _ = self.run_hdc(
+            Some(addr),
+            &["shell", &format!("chmod o+r '{candidate}' 2>/dev/null || true")],
+        );
+        let cand_path = PathBuf::from(&candidate);
+        if fs::File::open(&cand_path).is_ok() {
+            return Ok((cand_path, false));
+        }
+
+        // Fallback: stage via local hdcd debugtmp mount (zero TCP overhead) or `file recv`
+        fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+        let staged = work_dir.join("cli-sim.ipsw");
+        let _ = fs::remove_file(&staged);
+        self.set_progress(3, "正在从本机下载目录读取 iOS 27 固件...");
+        let debugtmp_dst = "/mnt/debugtmp/100/debug_hap/fun.oboard.harmonios.installer/data/storage/el2/base/files/work/sim/cli-sim.ipsw";
+        let _ = self.run_hdc(
+            Some(addr),
+            &[
+                "shell",
+                &format!(
+                    "(ln '{candidate}' '{debugtmp_dst}' 2>/dev/null || cp '{candidate}' '{debugtmp_dst}') && chmod 0644 '{debugtmp_dst}'"
+                ),
+            ],
+        );
+        if staged.is_file() && fs::File::open(&staged).is_ok() {
+            return Ok((staged, true));
+        }
+        let staged_str = staged.to_string_lossy().to_string();
+        let out = self.run_hdc(Some(addr), &["file", "recv", &candidate, &staged_str])?;
+        if out.contains("[Fail]") || !staged.is_file() {
+            return Err(format!("读取本机固件失败: {}", out.trim()));
+        }
+        Ok((staged, true))
+    }
+
+    fn run_prepare_simulator_inner(
+        self: &Arc<Self>,
+        dev: &DeviceStatus,
+        raw_ipsw_path: &str,
+        launch: bool,
+    ) -> Result<String, String> {
+        struct ProgressHookGuard;
+        impl Drop for ProgressHookGuard {
+            fn drop(&mut self) {
+                set_progress_hook(None);
+            }
+        }
+
+        let signing = self.signing_material()?;
+        let bundle = self.target_bundle();
+        let sysroot = self.sysroot_dir();
+        let cache_so = sysroot.join("libhm_ioscache.so");
+        let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
+        let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
+        let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
+        for p in [&cache_so, &tmpl_ioscache, &tmpl_runtime, &tmpl_entry] {
+            if !p.is_file() {
+                return Err(format!("缺少必需构建文件: {}", p.display()));
+            }
+        }
+
+        let sim_work = self.work_dir().join("sim");
+        let _ = fs::remove_dir_all(&sim_work);
+        fs::create_dir_all(&sim_work).map_err(|e| e.to_string())?;
+
+        let (bundled_vc, bundled_fp) = self.bundled_runtime_info();
+        let target_bms_vc = if dev.version_code > 0 && dev.has_ioscache {
+            dev.version_code
+        } else {
+            bundled_vc
+        };
+
+        let force_full = raw_ipsw_path.trim() == "force-full";
+        let effective_raw_ipsw = if force_full { "" } else { raw_ipsw_path };
+        let prev_iossystm_hsp = sim_work.join("prev-iossystm.hsp");
+        let mut can_patch_delta = false;
+        if dev.has_iossystm && !force_full {
+            let root_probe = self
+                .run_hdc(
+                    Some(&dev.addr),
+                    &[
+                        "shell",
+                        "-b",
+                        &bundle,
+                        "test -f data/storage/el2/base/files/ios-root/System/Library/Caches/idroid/ios-system-targets.json && echo READY",
+                    ],
+                )
+                .unwrap_or_default();
+            if root_probe.contains("READY") {
+                let remote_hsp = format!("/data/app/el1/bundle/public/{bundle}/iossystm.hsp");
+                let prev_str = prev_iossystm_hsp.to_string_lossy().to_string();
+                if let Ok(recv_out) =
+                    self.run_hdc(Some(&dev.addr), &["file", "recv", &remote_hsp, &prev_str])
+                {
+                    if !recv_out.contains("[Fail]") && prev_iossystm_hsp.is_file() {
+                        can_patch_delta = true;
+                        self.push_log(
+                            "detected existing ios-root & iossystm.hsp -> using fast incremental delta mode"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let (ipsw_file, remove_ipsw_after) =
+            self.resolve_simulator_ipsw_path(&dev.addr, effective_raw_ipsw, &sim_work)?;
+
+        let eng_cb = Arc::clone(self);
+        set_progress_hook(Some(Arc::new(move |pct, msg| {
+            let mapped = 5u8.saturating_add(((pct.min(100) * 65) / 100) as u8);
+            eng_cb.set_progress(mapped, msg);
+        })));
+        let hook_guard = ProgressHookGuard;
+        let prep_opts = PrepareIosSystemOptions {
+            ipsw_path: &ipsw_file,
+            out_dir: &sim_work,
+            existing_cryptex_dmg: None,
+            existing_rootfs_dmg: None,
+            existing_cache_primary: None,
+            ioscache_so: &cache_so,
+            template_ioscache_hsp: &tmpl_ioscache,
+            host_bundle_name: &bundle,
+            version_code: target_bms_vc,
+        };
+        let prep_res = if can_patch_delta {
+            patch_ios_simulator_targets(&prev_iossystm_hsp, &prep_opts)
+        } else {
+            prepare_ios_simulator_system(&prep_opts)
+        };
+        let _ = fs::remove_file(&prev_iossystm_hsp);
+        drop(hook_guard);
+        if remove_ipsw_after {
+            let _ = fs::remove_file(&ipsw_file);
+        }
+        let manifest = match prep_res {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(format!("构建 iOS 模拟器系统失败: {e}"));
+            }
+        };
+        self.push_log(format!(
+            "prepared iOS {} ({}) simulator: {} system AOT targets, {} overlay blocks",
+            manifest.product_version,
+            manifest.build_version,
+            manifest.targets.len(),
+            manifest.overlay_blocks
+        ));
+
+        // 1. Sign iossystm.hsp, hmruntime.hsp, harmonios.hap
+        let iossystm_unsigned = sim_work.join("iossystm-unsigned.hsp");
+        let iossystm_signed = sim_work.join("iossystm-signed.hsp");
+        let runtime_unsigned = sim_work.join("hmruntime-unsigned.hsp");
+        let runtime_signed = sim_work.join("hmruntime-signed.hsp");
+        let entry_unsigned = sim_work.join("harmonios-unsigned.hap");
+        let entry_signed = sim_work.join("harmonios-signed.hap");
+
+        self.set_progress(73, "正在签名系统守护进程包 (iossystm.hsp)...");
+        sign_hap_native(&signing, &iossystm_unsigned, &iossystm_signed)?;
+        let _ = fs::remove_file(&iossystm_unsigned);
+
+        self.set_progress(77, "正在签名运行环境 (hmruntime.hsp)...");
+        let runtime_src = if target_bms_vc != bundled_vc {
+            repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_bms_vc, &runtime_unsigned)?;
+            runtime_unsigned.as_path()
+        } else {
+            tmpl_runtime.as_path()
+        };
+        sign_hap_native(&signing, runtime_src, &runtime_signed)?;
+        let _ = fs::remove_file(&runtime_unsigned);
+
+        self.set_progress(80, "正在签名果易通主程序 (harmonios.hap)...");
+        let entry_src = if target_bms_vc != bundled_vc {
+            repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_bms_vc, &entry_unsigned)?;
+            entry_unsigned.as_path()
+        } else {
+            tmpl_entry.as_path()
+        };
+        sign_hap_native(&signing, entry_src, &entry_signed)?;
+        let _ = fs::remove_file(&entry_unsigned);
+
+        // 2. Install iossystm.hsp -> hmruntime.hsp -> harmonios.hap
+        for (pct, label, path) in [
+            (83u8, "iossystm.hsp", &iossystm_signed),
+            (86u8, "hmruntime.hsp", &runtime_signed),
+            (89u8, "harmonios.hap", &entry_signed),
+        ] {
+            self.set_progress(pct, format!("正在安装 {label}..."));
+            let pstr = path.to_string_lossy().to_string();
+            let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
+            let _ = fs::remove_file(path);
+            self.push_log(format!("install {label}: {}", out.trim()));
+            if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(format!("安装 {label} 失败: {}", out.trim()));
+            }
+        }
+
+        // 3. Pack ios-root (preserving POSIX symlinks & 0755 modes) into ios-root.tar
+        self.set_progress(92, "正在打包完整 iOS 27 根文件系统 (ios-root.tar)...");
+        let ios_root_dir = sim_work.join("ios-root");
+        let ios_root_tar = sim_work.join("ios-root.tar");
+        let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)?;
+        let _ = fs::remove_dir_all(&ios_root_dir);
+        let tar_bytes = fs::metadata(&ios_root_tar).map(|m| m.len()).unwrap_or(0);
+        self.push_log(format!(
+            "packed ios-root.tar ({entry_count} entries, {tar_bytes} bytes)"
+        ));
+
+        // 4. Wake sandbox and push ios-root.tar into fun.oboard.harmonios
+        self.set_progress(95, "正在同步 iOS 27 根文件系统至果易通沙箱...");
+        let _ = self.run_hdc(
+            Some(&dev.addr),
+            &["shell", "aa", "start", "-a", "HarmoniosAbility", "-b", &bundle],
+        );
+        std::thread::sleep(Duration::from_millis(800));
+        let clean_cmd = if can_patch_delta {
+            "mkdir -p data/storage/el2/base/files && rm -f data/storage/el2/base/files/ios-root.tar"
+        } else {
+            "mkdir -p data/storage/el2/base/files && rm -rf data/storage/el2/base/files/ios-root data/storage/el2/base/files/ios-root.tar"
+        };
+        let _ = self.run_hdc(Some(&dev.addr), &["shell", "-b", &bundle, clean_cmd]);
+        let remote_tar = "data/storage/el2/base/files/ios-root.tar";
+        let tar_str = ios_root_tar.to_string_lossy().to_string();
+        let send_out = self.run_hdc(
+            Some(&dev.addr),
+            &["file", "send", "-b", &bundle, &tar_str, remote_tar],
+        )?;
+        let _ = fs::remove_dir_all(&sim_work);
+        if send_out.contains("[Fail]") {
+            return Err(format!("推送 ios-root.tar 失败: {}", send_out.trim()));
+        }
+        let remote_sz = self
+            .remote_file_size(&dev.addr, &bundle, remote_tar)
+            .unwrap_or(0);
+        if tar_bytes == 0 || remote_sz != tar_bytes {
+            return Err(format!(
+                "推送 ios-root.tar 大小不匹配（预期 {tar_bytes}，实际 {remote_sz}）"
+            ));
+        }
+
+        if let Ok(mut p) = self.persisted.lock() {
+            p.installed_runtime_fingerprint = bundled_fp;
+            p.installed_runtime_version_code = bundled_vc;
+        }
+        self.save_persisted();
+        let _ = self.refresh_device(&dev.addr);
+
+        if launch {
+            self.set_progress(99, "正在启动完整 iOS 27 模拟器 (SpringBoard)...");
+            let _ = self.run_hdc(
+                Some(&dev.addr),
+                &[
+                    "shell",
+                    "aa",
+                    "start",
+                    "-b",
+                    &bundle,
+                    "-m",
+                    "harmonios",
+                    "-a",
+                    "HarmoniosSimulatorAbility",
+                ],
+            );
+        }
+        Ok(format!(
+            "完整 iOS {} ({}) 模拟器已部署（{} 个守护进程）",
+            manifest.product_version,
+            manifest.build_version,
+            manifest.targets.len()
+        ))
+    }
+
     pub fn start_install_system_apps(
         self: &Arc<Self>,
         ids_csv: String,
@@ -1493,7 +1833,6 @@ impl OhosInstallerEngine {
 
         struct InstallTarget {
             name: String,
-            bundle_id: String,
             source_path: PathBuf,
         }
 
@@ -1511,7 +1850,6 @@ impl OhosInstallerEngine {
                 if !already || force_reinstall || home_only {
                     targets.push(InstallTarget {
                         name: "iOS Home 桌面".into(),
-                        bundle_id: "fun.oboard.harmonios.home".into(),
                         source_path: home_ipa,
                     });
                 } else {
@@ -1542,7 +1880,6 @@ impl OhosInstallerEngine {
             }
             targets.push(InstallTarget {
                 name: spec.display_name.into(),
-                bundle_id: spec.bundle_id.into(),
                 source_path: app_path,
             });
         }
@@ -2157,13 +2494,13 @@ fn parse_all_guest_bundle_modules(dump: &str) -> Vec<(String, String)> {
     out
 }
 
-fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>) {
+fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool, Vec<InstalledGuestItem>) {
     let start = match dump.find('{') {
         Some(idx) => idx,
-        None => return (0, false, false, false, Vec::new()),
+        None => return (0, false, false, false, false, Vec::new()),
     };
     let Ok(root) = serde_json::from_str::<Value>(&dump[start..]) else {
-        return (0, false, false, false, Vec::new());
+        return (0, false, false, false, false, Vec::new());
     };
     let version_code = root
         .get("versionCode")
@@ -2177,6 +2514,7 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>)
     let mut has_launcher = false;
     let mut has_runtime = false;
     let mut has_ioscache = false;
+    let mut has_iossystm = false;
     let mut apps = Vec::new();
 
     if let Some(modules) = root.get("hapModuleInfos").and_then(|v| v.as_array()) {
@@ -2186,6 +2524,7 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>)
                 "harmonios" => has_launcher = true,
                 "hmruntime" => has_runtime = true,
                 "ioscache" => has_ioscache = true,
+                "iossystm" => has_iossystm = true,
                 _ => {}
             }
             if let Some(metas) = m.get("metadata").and_then(|v| v.as_array()) {
@@ -2223,5 +2562,12 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>)
             }
         }
     }
-    (version_code, has_launcher, has_runtime, has_ioscache, apps)
+    (
+        version_code,
+        has_launcher,
+        has_runtime,
+        has_ioscache,
+        has_iossystm,
+        apps,
+    )
 }

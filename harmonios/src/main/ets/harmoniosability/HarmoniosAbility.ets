@@ -61,9 +61,7 @@ export default class HarmoniosAbility extends UIAbility {
       const foreground = dark ? '#EDF5F7' : '#162C35';
       await mainWindow.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
-        navigationBarColor: '#00000000',
-        statusBarContentColor: foreground,
-        navigationBarContentColor: foreground
+        statusBarContentColor: foreground
       });
     } catch (error) {
       hilog.error(DOMAIN, 'HarmoniosWindow', 'System bar update failed: %{public}s', String(error));

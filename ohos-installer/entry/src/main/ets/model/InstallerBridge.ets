@@ -24,6 +24,7 @@ export interface DeviceStatus {
   hasLauncher: boolean;
   hasRuntime: boolean;
   hasIoscache: boolean;
+  hasIossystm?: boolean;
   installedApps: InstalledGuestItem[];
   lastError: string;
 }
@@ -93,8 +94,7 @@ const TEMPLATE_FILES: string[] = [
   'harmonios-unsigned.hap',
   'hmruntime-unsigned.hsp',
   'guest-shell-unsigned.hap',
-  'ioscache-shell-unsigned.hsp',
-  'HarmoniosHome.ipa'
+  'ioscache-shell-unsigned.hsp'
 ];
 
 function parseEnvelope<T>(raw: string): T {
@@ -108,9 +108,11 @@ function parseEnvelope<T>(raw: string): T {
 export async function ensureTemplatesExtracted(context: common.UIAbilityContext): Promise<string> {
   const baseDir = context.getApplicationContext().filesDir;
   const dir = `${baseDir}/templates`;
-  if (!fs.accessSync(dir)) {
-    fs.mkdirSync(dir, true);
-  }
+  try {
+    if (!fs.accessSync(dir)) {
+      fs.mkdirSync(dir, true);
+    }
+  } catch (_) {}
   for (const name of TEMPLATE_FILES) {
     const dest = `${dir}/${name}`;
     try {
@@ -211,6 +213,10 @@ export function startExtractSystemApps(ipswPath: string): void {
 
 export function startInstallSystemApps(idsCsv: string, forceReinstall: boolean, launchHome: boolean): void {
   parseEnvelope<Object>(native.startInstallSystemApps(idsCsv, forceReinstall, launchHome));
+}
+
+export function startPrepareSimulator(ipswPath: string, launch: boolean): void {
+  parseEnvelope<Object>(native.startPrepareSimulator(ipswPath, launch));
 }
 
 export async function launchApp(moduleName: string, abilityName: string): Promise<void> {

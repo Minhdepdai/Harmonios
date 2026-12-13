@@ -3,6 +3,7 @@
 #include "execution_probe.h"
 #include "guest_registry.h"
 #include "vpm_daemons.h"
+#include "vpm_simulator.h"
 #include "entry_prologue.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
@@ -786,15 +787,18 @@ struct GuestRegistryWork {
     napi_deferred deferred=nullptr;
     napi_async_work work=nullptr;
     const HmTargetDescriptor *target=nullptr;
+    std::string targetSoName;
     std::string executable,sysroot,error;
     uint64_t handle=0;
-    bool stop=false,stopped=false,hasSurface=false;
+    bool stop=false,stopped=false,hasSurface=false,byTargetSo=false;
     HmGuestSurfaceOptions surface;
 };
 void ExecuteGuestRegistry(napi_env,void *raw) {
     auto &work=*static_cast<GuestRegistryWork *>(raw);
     try {
         if(work.stop)work.stopped=hm_guest_registry_stop(work.handle);
+        else if(work.byTargetSo)work.handle=hm_guest_registry_start_by_target_so(
+            work.targetSoName,work.executable,work.sysroot,work.error,work.hasSurface?&work.surface:nullptr);
         else work.handle=hm_guest_registry_start(work.target,work.executable,work.sysroot,work.error,work.hasSurface?&work.surface:nullptr);
     } catch(...) {work.error="guest-registry-host-exception";}
 }
@@ -862,15 +866,28 @@ static void SyncHostBatteryEnvFromHmruntime(napi_env env) {
 napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
     size_t argc=4;napi_value args[4] {};void *mode=nullptr;
     napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
-    auto work=std::make_unique<GuestRegistryWork>();work->stop=mode!=nullptr;
+    const uintptr_t workMode = reinterpret_cast<uintptr_t>(mode);
+    auto work=std::make_unique<GuestRegistryWork>();
+    work->stop = (workMode == 1);
+    work->byTargetSo = (workMode == 2);
     if (!work->stop) {
         SyncHostBatteryEnvFromHmruntime(env);
     }
     void *target=nullptr;
-    if(work->stop ? (argc!=1||!ReadGuestHandle(env,args[0],work->handle)) :
-            ((argc!=3&&argc!=4)||napi_get_value_external(env,args[0],&target)!=napi_ok||!target||
-             !ReadString(env,args[1],work->executable)||!ReadString(env,args[2],work->sysroot))) {
-        napi_throw_type_error(env,nullptr,"Expected native target/executable/sysroot, or guest handle for stop");return nullptr;
+    if(work->stop) {
+        if(argc!=1||!ReadGuestHandle(env,args[0],work->handle)) {
+            napi_throw_type_error(env,nullptr,"Expected guest handle for stop");return nullptr;
+        }
+    } else if(work->byTargetSo) {
+        if((argc!=3&&argc!=4)||!ReadString(env,args[0],work->targetSoName)||
+           !ReadString(env,args[1],work->executable)||!ReadString(env,args[2],work->sysroot)) {
+            napi_throw_type_error(env,nullptr,"Expected targetSoName/executable/sysroot[/surface]");return nullptr;
+        }
+    } else {
+        if((argc!=3&&argc!=4)||napi_get_value_external(env,args[0],&target)!=napi_ok||!target||
+           !ReadString(env,args[1],work->executable)||!ReadString(env,args[2],work->sysroot)) {
+            napi_throw_type_error(env,nullptr,"Expected native target/executable/sysroot");return nullptr;
+        }
     }
     if(!work->stop&&argc==4) {
         auto getNumber=[&](const char *name,double &out) {napi_value value;return napi_get_named_property(env,args[3],name,&value)==napi_ok&&napi_get_value_double(env,value,&out)==napi_ok&&std::isfinite(out);};
@@ -884,6 +901,18 @@ napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
             napi_throw_type_error(env,nullptr,"Invalid guest surface options");return nullptr;
         }
         surface.width=static_cast<uint32_t>(width);surface.height=static_cast<uint32_t>(height);work->hasSurface=true;
+        if (work->byTargetSo) {
+            surface.hostedInSimulator = true;
+        }
+        bool hasHosted = false;
+        napi_value hostedVal;
+        if (napi_has_named_property(env, args[3], "hostedInSimulator", &hasHosted) == napi_ok && hasHosted &&
+            napi_get_named_property(env, args[3], "hostedInSimulator", &hostedVal) == napi_ok) {
+            bool hostedBool = false;
+            if (napi_get_value_bool(env, hostedVal, &hostedBool) == napi_ok) {
+                surface.hostedInSimulator = hostedBool;
+            }
+        }
         bool hasStyle = false;
         napi_value style;
         if (napi_has_named_property(env, args[3], "interfaceStyle", &hasStyle) != napi_ok ||
@@ -957,7 +986,11 @@ napi_value GuestRegistrySurface(napi_env env,napi_callback_info info) {
     if(operation==1&&argc==2) {
         bool visible=false;if(napi_get_value_bool(env,args[1],&visible)!=napi_ok) {napi_throw_type_error(env,nullptr,"Expected visibility");return nullptr;}
         result=hm_guest_registry_set_visible(handle,visible);
-    } else if(operation==2&&argc==1)result={hm_guest_registry_detach_surface(handle),"guest-surface-detached"};
+    } else if(operation==2&&(argc==1||argc==2)) {
+        bool preserve=false;
+        if(argc==2)napi_get_value_bool(env,args[1],&preserve);
+        result={hm_guest_registry_detach_surface(handle,preserve),"guest-surface-detached"};
+    }
     else if(operation==3&&argc==5) {
         double values[4] {};
         for(size_t i=0;i<4;++i)if(napi_get_value_double(env,args[i+1],values+i)!=napi_ok||!std::isfinite(values[i])) {napi_throw_type_error(env,nullptr,"Expected guest safe area");return nullptr;}
@@ -1148,6 +1181,33 @@ void DispatchOutboundUrlOnArkThread(napi_env env, const char *url, const char *b
     }
 }
 
+napi_value GuestPollOutboundRoute(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 1 && !ReadGuestHandle(env, args[0], handle)) {
+        handle = 0;
+    }
+    char outUrl[2048] {};
+    char outBid[256] {};
+    if (!hm_share_poll_outbound_url(handle, outUrl, sizeof(outUrl), outBid, sizeof(outBid))) {
+        return Text(env, "");
+    }
+    auto esc = [](const char *s) {
+        std::string r;
+        if (!s) return r;
+        for (const char *p = s; *p; ++p) {
+            if (*p == '\\') r += "\\\\";
+            else if (*p == '"') r += "\\\"";
+            else if (*p == '\n') r += "\\n";
+            else if (*p == '\r') r += "\\r";
+            else if (static_cast<unsigned char>(*p) >= 0x20) r += *p;
+        }
+        return r;
+    };
+    std::string json = "{\"url\":\"" + esc(outUrl) + "\",\"bundleId\":\"" + esc(outBid) + "\"}";
+    return Text(env, json);
+}
+
 napi_value GuestSharePoll(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
@@ -1329,6 +1389,104 @@ napi_value ListVpmDaemons(napi_env env, napi_callback_info)
     return Text(env, hm::vpm::hm_vpm_list_daemons_json());
 }
 
+napi_value StartIosSimulator(napi_env env, napi_callback_info info)
+{
+    size_t argc = 6;
+    napi_value args[6] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    HmIosSimulatorConfig cfg;
+    if (argc < 2 || !ReadString(env, args[0], cfg.iosRoot) || !ReadString(env, args[1], cfg.hostFilesDir)) {
+        napi_throw_type_error(env, nullptr, "Expected iosRoot and hostFilesDir");
+        return nullptr;
+    }
+    if (argc >= 3) (void)napi_get_value_uint32(env, args[2], &cfg.width);
+    if (argc >= 4) (void)napi_get_value_uint32(env, args[3], &cfg.height);
+    if (argc >= 5) (void)napi_get_value_uint32(env, args[4], &cfg.ppi);
+    if (argc >= 6) (void)napi_get_value_uint32(env, args[5], &cfg.refreshHz);
+
+    SyncHostBatteryEnvFromHmruntime(env);
+    if (const char *bat = getenv("HM_BATTERY_LEVEL")) {
+        const int pct = std::atoi(bat);
+        const char *chg = getenv("HM_BATTERY_CHARGING");
+        const bool isChg = chg && (chg[0] == '1' || chg[0] == 't');
+        if (pct > 0) hm_ios_simulator_set_battery(static_cast<uint32_t>(pct), isChg, isChg);
+    }
+
+    std::string error;
+    const bool ok = hm_ios_simulator_start(cfg, error);
+    napi_value out;
+    napi_create_object(env, &out);
+    SetBool(env, out, "success", ok);
+    SetText(env, out, "error", error);
+    return out;
+}
+
+napi_value StopIosSimulator(napi_env env, napi_callback_info)
+{
+    hm_ios_simulator_stop();
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value DispatchIosSimulatorTouch(napi_env env, napi_callback_info info)
+{
+    size_t argc = 5;
+    napi_value args[5] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t finger = 0, phase = 0;
+    double normX = 0.0, normY = 0.0, timeNsD = 0.0;
+    if (argc < 4 ||
+        napi_get_value_uint32(env, args[0], &finger) != napi_ok ||
+        napi_get_value_uint32(env, args[1], &phase) != napi_ok ||
+        napi_get_value_double(env, args[2], &normX) != napi_ok ||
+        napi_get_value_double(env, args[3], &normY) != napi_ok ||
+        !std::isfinite(normX) || !std::isfinite(normY)) {
+        napi_throw_type_error(env, nullptr, "Expected (finger, phase, normX, normY[, timeNs])");
+        return nullptr;
+    }
+    uint64_t timeNs = 0;
+    if (argc >= 5 && napi_get_value_double(env, args[4], &timeNsD) == napi_ok &&
+        std::isfinite(timeNsD) && timeNsD > 0) {
+        timeNs = static_cast<uint64_t>(timeNsD);
+    }
+    hm_ios_simulator_touch(finger, phase, static_cast<float>(normX), static_cast<float>(normY), timeNs);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value DispatchIosSimulatorButton(napi_env env, napi_callback_info info)
+{
+    size_t argc = 4;
+    napi_value args[4] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t usagePage = 0, usage = 0;
+    bool down = false;
+    double timeNsD = 0.0;
+    if (argc < 3 ||
+        napi_get_value_uint32(env, args[0], &usagePage) != napi_ok ||
+        napi_get_value_uint32(env, args[1], &usage) != napi_ok ||
+        napi_get_value_bool(env, args[2], &down) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected (usagePage, usage, down[, timeNs])");
+        return nullptr;
+    }
+    uint64_t timeNs = 0;
+    if (argc >= 4 && napi_get_value_double(env, args[3], &timeNsD) == napi_ok &&
+        std::isfinite(timeNsD) && timeNsD > 0) {
+        timeNs = static_cast<uint64_t>(timeNsD);
+    }
+    hm_ios_simulator_button(usagePage, usage, down, timeNs);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value GetIosSimulatorStatus(napi_env env, napi_callback_info)
+{
+    return Text(env, hm_ios_simulator_status_json());
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
@@ -1339,6 +1497,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"setGuestInterfaceStyle",nullptr,SetGuestInterfaceStyle,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setGuestSessionSafeArea",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(3)},
         {"startGuestSession",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"startGuestSessionByTargetSo",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(2)},
         {"stopGuestSession",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
         {"getGuestSessionState",nullptr,GuestRegistryState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getGuestSessionFrames",nullptr,GuestRegistryState,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
@@ -1350,6 +1509,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"pollGuestSessionDocumentPicker",nullptr,GuestDocPickerPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionDocumentPickerResult",nullptr,GuestDocPickerResult,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"pollGuestSessionShare",nullptr,GuestSharePoll,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"pollGuestSessionOutboundRoute",nullptr,GuestPollOutboundRoute,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionShareResult",nullptr,GuestShareResult,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionOpenUrl",nullptr,GuestOpenUrl,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"pollGuestSessionHttpRequests",nullptr,GuestHttpPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
@@ -1363,6 +1523,11 @@ napi_value Init(napi_env env, napi_value exports)
         {"registerVpmDaemon",nullptr,RegisterVpmDaemon,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"startVpmDaemon",nullptr,StartVpmDaemon,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"listVpmDaemons",nullptr,ListVpmDaemons,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"startIosSimulator",nullptr,StartIosSimulator,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"stopIosSimulator",nullptr,StopIosSimulator,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"dispatchIosSimulatorTouch",nullptr,DispatchIosSimulatorTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"dispatchIosSimulatorButton",nullptr,DispatchIosSimulatorButton,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},

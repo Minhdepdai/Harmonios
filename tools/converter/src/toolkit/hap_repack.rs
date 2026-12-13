@@ -739,19 +739,56 @@ fn inspect_ipa_or_app_inner(path: &Path, extract_icon: bool) -> Result<Inspected
     })
 }
 
+pub fn is_background_vpm_bundle_id(bundle_id: &str) -> bool {
+    let lower = bundle_id.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "fun.oboard.harmonios.home"
+            | "com.apple.dragui.druid"
+            | "com.apple.runningboardd"
+            | "com.apple.lsd"
+            | "com.apple.pluginkit.pkd"
+            | "com.apple.chronod"
+            | "com.apple.containermanagerd"
+    ) || lower.ends_with(".appex")
+        || lower.ends_with(".widget")
+        || lower.ends_with("widget")
+        || lower.ends_with("widgetextension")
+}
+
 /// Build HarmonyOS `abilities[0].skills` from an iOS `Info.plist` so installed
 /// guest apps can receive incoming shares (`ohos.want.action.sendData` /
 /// `viewData`) and custom URL schemes (`CFBundleURLTypes`).
+/// Background VPM daemons, `.appex` extensions, and the internal simulator
+/// shell (`fun.oboard.harmonios.home`) omit `entity.system.home` so they never
+/// clutter the HarmonyOS home screen as standalone app icons.
 pub fn build_guest_skills_from_info_plist(info_plist: &Path) -> Vec<Value> {
-    let mut skills = vec![json!({
-        "entities": ["entity.system.home"],
-        "actions": ["ohos.want.action.home"]
-    })];
     let Ok(val) = plist::Value::from_file(info_plist) else {
-        return skills;
+        return vec![json!({
+            "entities": ["entity.system.home"],
+            "actions": ["ohos.want.action.home"]
+        })];
     };
     let Some(dict) = val.as_dictionary() else {
-        return skills;
+        return vec![json!({
+            "entities": ["entity.system.home"],
+            "actions": ["ohos.want.action.home"]
+        })];
+    };
+    let bundle_id = dict
+        .get("CFBundleIdentifier")
+        .and_then(plist::Value::as_string)
+        .unwrap_or("");
+    let is_bg = is_background_vpm_bundle_id(bundle_id)
+        || dict.get("NSExtension").is_some()
+        || dict.get("EXAppExtensionAttributes").is_some();
+    let mut skills = if is_bg {
+        Vec::new()
+    } else {
+        vec![json!({
+            "entities": ["entity.system.home"],
+            "actions": ["ohos.want.action.home"]
+        })]
     };
 
     // 1. CFBundleURLTypes -> custom URL scheme deep links
@@ -1624,6 +1661,209 @@ pub fn repack_base_hap_or_hsp(
             out_zip.write_all(&raw).map_err(|e| e.to_string())?;
         }
     }
+    out_zip.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Repack a prebuilt `ioscache-shell-unsigned.hsp` template into the `iossystm`
+/// shared HSP (`moduleName: "iossystm"`, 8-byte exact parity with `"ioscache"`
+/// so `ets/modules.abc` + `resources.index` patch cleanly with zero `hvigorw`),
+/// bundling all signed-ready `libhm_sys_*.so` binaries for VPM Simulator Mode.
+pub fn repack_iossystem_hsp(
+    template_hsp: &Path,
+    so_files: &[(String, PathBuf)],
+    manifest_json: Option<&[u8]>,
+    host_bundle_name: &str,
+    version_code: u32,
+    output_unsigned_hsp: &Path,
+) -> Result<()> {
+    const OLD_MOD: &str = "ioscache";
+    const NEW_MOD: &str = "iossystm";
+    let mut h = Sha256::new();
+    for (soname, p) in so_files {
+        h.update(soname.as_bytes());
+        h.update(fast_file_fingerprint(p)?.as_bytes());
+    }
+    let payload_fp = format!("{:x}", h.finalize())[..16].to_string();
+
+    let tmpl_file = File::open(template_hsp)
+        .map_err(|e| format!("open template HSP {}: {e}", template_hsp.display()))?;
+    let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| e.to_string())?;
+    if let Some(parent) = output_unsigned_hsp.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out_file = File::create(output_unsigned_hsp).map_err(|e| e.to_string())?;
+    let mut out_zip = ZipWriter::new(out_file);
+
+    let mut old_bundle = String::from("fun.oboard.harmonios");
+    if let Ok(mut mf) = tmpl_zip.by_name("module.json") {
+        let mut s = String::new();
+        if mf.read_to_string(&mut s).is_ok() {
+            if let Ok(mj) = serde_json::from_str::<Value>(&s) {
+                if let Some(b) = mj["app"]["bundleName"].as_str() {
+                    old_bundle = b.to_string();
+                }
+            }
+        }
+    }
+
+    for i in 0..tmpl_zip.len() {
+        let mut entry = tmpl_zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if entry.is_dir() || name.starts_with("libs/") {
+            continue;
+        }
+        let orig_compression = entry.compression();
+        let mut raw = Vec::new();
+        entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        if name == "module.json" {
+            let mut mj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let version_name = mj["app"]["versionName"]
+                .as_str()
+                .unwrap_or("1.0.0")
+                .to_string();
+            mj["app"]["bundleName"] = json!(host_bundle_name);
+            mj["app"]["versionCode"] = json!(version_code);
+            mj["module"]["name"] = json!(NEW_MOD);
+            mj["module"]["packageName"] = json!(NEW_MOD);
+            if let Some(devs) = mj["module"]["deviceTypes"].as_array_mut() {
+                devs.retain(|d| d.as_str() != Some("2in1"));
+            }
+            upsert_build_metadata(
+                &mut mj,
+                &ModuleBuildInfo {
+                    module: NEW_MOD.into(),
+                    version_code,
+                    version_name,
+                    payload_sha256: payload_fp.clone(),
+                },
+            );
+            let bytes = serde_json::to_vec(&mj).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "pack.info" {
+            let mut pi: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            pi["summary"]["app"]["bundleName"] = json!(host_bundle_name);
+            pi["summary"]["app"]["version"]["code"] = json!(version_code);
+            if let Some(mods) = pi["summary"]["modules"].as_array_mut() {
+                for m in mods {
+                    m["distro"]["moduleName"] = json!(NEW_MOD);
+                    if let Some(devs) = m["deviceType"].as_array_mut() {
+                        devs.retain(|d| d.as_str() != Some("2in1"));
+                    }
+                }
+            }
+            if let Some(pkgs) = pi["packages"].as_array_mut() {
+                for p in pkgs {
+                    p["name"] = json!(format!("{NEW_MOD}-default"));
+                    if let Some(devs) = p["deviceType"].as_array_mut() {
+                        devs.retain(|d| d.as_str() != Some("2in1"));
+                    }
+                }
+            }
+            let bytes = serde_json::to_vec(&pi).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(orig_compression))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "pkgContextInfo.json" {
+            let mut ctx_obj: serde_json::Map<String, Value> =
+                serde_json::from_slice(&raw).unwrap_or_default();
+            ctx_obj.remove(OLD_MOD);
+            ctx_obj.remove("libhm_ioscache.so");
+            ctx_obj.insert(
+                NEW_MOD.into(),
+                json!({
+                    "isSO": false,
+                    "moduleName": "",
+                    "bundleName": "",
+                    "dependencyAlias": "",
+                    "packageName": NEW_MOD,
+                    "entryPath": "",
+                    "version": ""
+                }),
+            );
+            for (soname, _) in so_files {
+                ctx_obj.insert(
+                    soname.clone(),
+                    json!({
+                        "isSO": true,
+                        "moduleName": "",
+                        "bundleName": "",
+                        "dependencyAlias": "",
+                        "packageName": soname,
+                        "entryPath": "",
+                        "version": ""
+                    }),
+                );
+            }
+            let bytes = serde_json::to_vec(&Value::Object(ctx_obj)).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(orig_compression))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "ets/modules.abc" {
+            let bundle_pair = if old_bundle.len() == host_bundle_name.len() && old_bundle != host_bundle_name {
+                (Some(old_bundle.as_str()), Some(host_bundle_name))
+            } else {
+                (None, None)
+            };
+            let patched = patch_abc_bytes(&raw, OLD_MOD, NEW_MOD, bundle_pair.0, bundle_pair.1)
+                .unwrap_or(raw);
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&patched).map_err(|e| e.to_string())?;
+        } else if name == "resources.index" {
+            let _ = replace_exact_bytes(&mut raw, OLD_MOD.as_bytes(), NEW_MOD.as_bytes());
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&raw).map_err(|e| e.to_string())?;
+        } else {
+            let method = if name.starts_with("resources/base/media/") || name.ends_with(".png") {
+                CompressionMethod::Stored
+            } else {
+                orig_compression
+            };
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(method))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&raw).map_err(|e| e.to_string())?;
+        }
+    }
+
+    if let Some(mj_bytes) = manifest_json {
+        out_zip
+            .start_file(
+                "resources/rawfile/ios-system-targets.json",
+                FileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .map_err(|e| e.to_string())?;
+        out_zip.write_all(mj_bytes).map_err(|e| e.to_string())?;
+    }
+
+    let mut buf = vec![0u8; 2 * 1024 * 1024];
+    for (soname, so_path) in so_files {
+        let so_len = fs::metadata(so_path).map_err(|e| e.to_string())?.len();
+        let opts = FileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .large_file(so_len > 0xffff_ffff);
+        out_zip
+            .start_file(format!("libs/arm64-v8a/{soname}"), opts)
+            .map_err(|e| e.to_string())?;
+        let mut src = File::open(so_path).map_err(|e| e.to_string())?;
+        loop {
+            let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            out_zip.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        }
+    }
+
     out_zip.finish().map_err(|e| e.to_string())?;
     Ok(())
 }

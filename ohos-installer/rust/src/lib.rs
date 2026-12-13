@@ -171,6 +171,18 @@ pub extern "C" fn hm_ohos_inst_start_install_system_apps(
 }
 
 #[no_mangle]
+pub extern "C" fn hm_ohos_inst_start_prepare_simulator(
+    ipsw_path: *const c_char,
+    launch: bool,
+) -> *mut c_char {
+    let path = cstr(ipsw_path);
+    match OhosInstallerEngine::get().and_then(|eng| eng.start_prepare_simulator(path, launch)) {
+        Ok(()) => ok_json(json!({ "started": true })),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn hm_ohos_inst_launch_app(
     module_name: *const c_char,
     ability_name: *const c_char,

@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 project(HarmoniosRuntime LANGUAGES CXX ASM)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_compile_options(-Wno-unused-command-line-argument)
 
 if(DEFINED PACKAGE_FIND_FILE)
     include(${PACKAGE_FIND_FILE})
@@ -104,6 +105,7 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/guest_session_owner.cpp"
     "${HM_ROOT}/native/platform/guest_registry.cpp"
     "${HM_ROOT}/native/platform/vpm_daemons.cpp"
+    "${HM_ROOT}/native/platform/vpm_simulator.cpp"
     "${HM_ROOT}/native/platform/guest_network.cpp"
     "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp"

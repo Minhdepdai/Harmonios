@@ -24,6 +24,7 @@ import {
   startInstallIpa,
   startExtractSystemApps,
   startInstallSystemApps,
+  startPrepareSimulator,
   startUpdateRuntime,
   SystemAppEntry,
   uninstallApp
@@ -264,7 +265,7 @@ struct Index {
     const cliAction = AppStorage.get<string>('incomingCliAction') ?? 'install';
     const autoLaunch = AppStorage.get<boolean>('incomingPkgLaunch') ?? false;
     const uninstallAppName = AppStorage.get<string>('incomingUninstallAppName') ?? '';
-    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'installEnv')) {
+    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'installEnv' && cliAction !== 'prepareSimulator')) {
       return;
     }
     this.handledIncomingSeq = seq;
@@ -362,6 +363,21 @@ struct Index {
       } catch (err) {
         const msg = `安装运行环境失败: ${String(err)}`;
         this.writeCliPreconditionError(cliJobId, 'install-env', msg);
+        this.showToast(msg);
+      }
+      return;
+    }
+
+    if (cliAction === 'prepareSimulator') {
+      this.step = 3;
+      try {
+        this.stageCliJobId(cliJobId);
+        startPrepareSimulator(pkgPath, autoLaunch);
+        await this.refreshSnapshotNow();
+        this.showToast('正在准备完整 iOS 27 模拟器系统 (SpringBoard)...');
+      } catch (err) {
+        const msg = `准备完整模拟器失败: ${String(err)}`;
+        this.writeCliPreconditionError(cliJobId, 'prepare-simulator', msg);
         this.showToast(msg);
       }
       return;
@@ -597,16 +613,6 @@ struct Index {
     }
   }
 
-  private findInstalledHomeApp(): InstalledGuestItem | undefined {
-    const apps = this.snapshot?.device.installedApps ?? [];
-    for (let i = 0; i < apps.length; i++) {
-      if ((apps[i].bundleId || '').toLowerCase() === 'fun.oboard.harmonios.home') {
-        return apps[i];
-      }
-    }
-    return undefined;
-  }
-
   private openSystemAppsSheet(): void {
     const list = this.snapshot?.systemApps ?? [];
     const preselected: string[] = [];
@@ -659,15 +665,6 @@ struct Index {
     this.selectedSysAppIds = next;
   }
 
-  private async onInstallHomeOnly(): Promise<void> {
-    try {
-      startInstallSystemApps('ios_home', true, true);
-      await this.refreshSnapshotNow();
-    } catch (err) {
-      this.showToast(String(err));
-    }
-  }
-
   private async onInstallSelectedSystemApps(): Promise<void> {
     if (this.selectedSysAppIds.length === 0) {
       this.showToast('请至少选择一个要安装的应用');
@@ -705,6 +702,29 @@ struct Index {
     } catch (err) {
       this.closeActiveIpswFd();
       this.showToast(`提取系统应用失败: ${String(err)}`);
+    }
+  }
+
+  private async onPickIpswForSimulator(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker = new picker.DocumentViewPicker(context);
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = ['iOS Firmware|.ipsw'];
+      const uris = await docPicker.select(opts);
+      if (uris.length === 0) {
+        return;
+      }
+      this.closeActiveIpswFd();
+      const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+      this.activeIpswFile = opened;
+      const fdPath = `/proc/self/fd/${opened.fd}`;
+      startPrepareSimulator(fdPath, true);
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.closeActiveIpswFd();
+      this.showToast(`准备完整 iOS 模拟器失败: ${String(err)}`);
     }
   }
 
@@ -924,6 +944,14 @@ struct Index {
       await launchApp('harmonios', 'HarmoniosAbility');
     } catch (err) {
       this.showToast(`启动果易通失败: ${String(err)}`);
+    }
+  }
+
+  private async onOpenSimulator(): Promise<void> {
+    try {
+      await launchApp('harmonios', 'HarmoniosSimulatorAbility');
+    } catch (err) {
+      this.showToast(`启动 iOS 模拟器失败: ${String(err)}`);
     }
   }
 
@@ -1728,13 +1756,13 @@ struct Index {
               .onClick(() => this.onOpenHarmonios())
           }
 
-          if (this.findInstalledHomeApp()) {
+          if (this.snapshot && this.snapshot.device.hasIossystm) {
             Button() {
               Row({ space: 6 }) {
-                SymbolGlyph($r('sys.symbol.house_fill'))
+                SymbolGlyph($r('sys.symbol.square_grid_2x2'))
                   .fontSize(15)
                   .fontColor([$r('app.color.text_primary')])
-                Text('打开 iOS Home')
+                Text('进入 iOS 模拟器')
                   .fontSize(13.5)
                   .fontColor($r('app.color.text_primary'))
               }
@@ -1743,19 +1771,14 @@ struct Index {
               .height(38)
               .borderRadius(10)
               .backgroundColor($r('app.color.inset_background'))
-              .onClick(() => {
-                const home = this.findInstalledHomeApp();
-                if (home) {
-                  this.onLaunchGuest(home);
-                }
-              })
+              .onClick(() => this.onOpenSimulator())
           } else {
             Button() {
               Row({ space: 6 }) {
-                SymbolGlyph($r('sys.symbol.house_fill'))
+                SymbolGlyph($r('sys.symbol.square_grid_2x2'))
                   .fontSize(15)
                   .fontColor([$r('sys.color.ohos_id_color_emphasize')])
-                Text('安装 iOS Home')
+                Text('部署完整模拟器')
                   .fontSize(13.5)
                   .fontColor($r('sys.color.ohos_id_color_emphasize'))
               }
@@ -1765,9 +1788,8 @@ struct Index {
               .borderRadius(10)
               .backgroundColor($r('app.color.inset_background'))
               .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
-                this.snapshot.signingReady && this.snapshot.ioscacheSoReady &&
-                this.snapshot.homeAppBundled && !this.snapshot.job.running)
-              .onClick(() => this.onInstallHomeOnly())
+                this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running)
+              .onClick(() => this.onPickIpswForSimulator())
           }
         }
         .width('100%')
@@ -1815,7 +1837,7 @@ struct Index {
           this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running ? 1 : 0.45)
         .onClick(() => this.openSystemAppsSheet())
 
-        if (this.findInstalledHomeApp()) {
+        if (this.snapshot && this.snapshot.device.hasIossystm) {
           Divider().color($r('app.color.border_subtle'))
           Row({ space: 12 }) {
             Column() {
@@ -1831,11 +1853,11 @@ struct Index {
             .backgroundColor($r('app.color.inset_background'))
 
             Column({ space: 1 }) {
-              Text('iOS Home 桌面')
+              Text('iOS 27 完整模拟器系统 (SpringBoard)')
                 .fontSize(14.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.text_primary'))
-              Text('已安装')
+              Text('已安装（launchd + backboardd + SpringBoard）')
                 .fontSize(11.5)
                 .fontColor($r('app.color.status_success'))
             }
@@ -1847,7 +1869,7 @@ struct Index {
                 SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
                   .fontSize(13)
                   .fontColor([$r('app.color.text_primary')])
-                Text('更新')
+                Text('重建')
                   .fontSize(12)
                   .fontColor($r('app.color.text_primary'))
               }
@@ -1857,9 +1879,8 @@ struct Index {
               .borderRadius(14)
               .backgroundColor($r('app.color.inset_background'))
               .enabled(this.snapshot !== undefined && this.snapshot.device.connected &&
-                this.snapshot.signingReady && this.snapshot.ioscacheSoReady &&
-                this.snapshot.homeAppBundled && !this.snapshot.job.running)
-              .onClick(() => this.onInstallHomeOnly())
+                this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.snapshot.job.running)
+              .onClick(() => this.onPickIpswForSimulator())
           }
           .width('100%')
           .padding({ top: 10, bottom: 10 })

@@ -1,4 +1,4 @@
-import { common, Want } from '@kit.AbilityKit';
+import { application, common, Want } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
@@ -520,7 +520,7 @@ struct AppRunner {
     this.watchFrames();
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const moduleContext = context.createModuleContext('harmonios');
+      const moduleContext = await application.createModuleContext(context, 'harmonios');
       const readRawFile = async (relative: string): Promise<Uint8Array> => {
         try {
           const bytes = await moduleContext.resourceManager.getRawFileContent(relative);

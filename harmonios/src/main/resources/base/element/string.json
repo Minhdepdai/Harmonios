@@ -19,6 +19,14 @@
     {
       "name": "SpecifiedAbility_label",
       "value": "果易通"
+    },
+    {
+      "name": "SimulatorAbility_desc",
+      "value": "果易通完整 iOS 模拟器环境"
+    },
+    {
+      "name": "SimulatorAbility_label",
+      "value": "iOS 模拟器"
     }
   ]
 }

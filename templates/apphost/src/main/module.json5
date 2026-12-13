@@ -5,7 +5,7 @@
     "srcEntry": "./ets/abilitystage/GuestAbilityStage.ets",
     "description": "$string:module_desc",
     "mainElement": "__HM_ABILITY_NAME__",
-    "deviceTypes": ["phone", "tablet", "2in1"],
+    "deviceTypes": ["phone", "tablet"],
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",

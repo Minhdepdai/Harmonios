@@ -1,0 +1,2358 @@
+//! Pure-Rust iOS Full-Simulator Firmware & System Packager (`iossystm` HSP + `ios-root`)
+//! plus pure-Rust installer template slimmer/versioner (zero Python, zero Go).
+
+use super::{cache, cache_pack, elf_builder, hap_repack, ipsw_fs, macho, pacstrip, write_json, Result};
+use harmonios_runtime::iokit_registry::{
+    build_registry, identity_for_device_tree, parse_device_tree, parse_im4p_payload,
+    serialize_os_binary,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use zip::write::FileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v11\n";
+const REGISTRY_VERSION_PHONE: &str = "6\n";
+
+/// Core system daemons whose `launchd.plist` definitions keep eager `RunAtLoad`/`KeepAlive`/`LaunchEvents`.
+pub const LAUNCHD_CORE_KEEP_LABELS: &[&str] = &[
+    "com.apple.SpringBoard",
+    "com.apple.backboardd",
+    "com.apple.runningboardd",
+    "com.apple.logd",
+    "com.apple.UserEventAgent-System",
+    "com.apple.containermanagerd",
+    "com.apple.configd",
+    "com.apple.distnoted.xpc.daemon",
+    "com.apple.fseventsd",
+    "com.apple.mobile.keybagd",
+    "com.apple.mobile.usermanagerd",
+    "com.apple.MobileFileIntegrity",
+    "com.apple.powerd",
+    "com.apple.powerexceptionsd",
+    "com.apple.timed",
+    "com.apple.syslogd",
+    "com.apple.securityd",
+    "com.apple.tccd",
+    "com.apple.trustd",
+    "com.apple.notifyd",
+    "com.apple.cfprefsd.xpc.daemon.system",
+    "com.apple.lsd",
+    "com.apple.mDNSResponder.reloaded",
+    "com.apple.audiomxd",
+    "com.apple.iconservices.iconservicesagent",
+    "com.apple.pluginkit.pkd",
+    "com.apple.fonts.fontservicesd",
+    "com.apple.filesystems.apfs_iosd",
+    "com.apple.ClarityBoard",
+    "com.apple.checkerboard",
+    "com.apple.devicerecoveryassistant",
+    "com.apple.dhcp6d",
+    "com.apple.sntpd",
+    "com.apple.bluetoothd",
+    "com.apple.wifid",
+    "com.apple.WirelessRadioManager",
+    "com.apple.PerfPowerServices",
+    "com.apple.seld",
+    "com.apple.aonsensed",
+];
+
+pub const LAUNCHD_EAGER_LABELS: &[&str] = &["com.apple.chronod"];
+
+pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
+    "com.apple.videocodecd",
+    "com.apple.nanoregistryd",
+    "com.apple.nanoregistrylaunchd",
+    "com.apple.dasd",
+    "com.apple.assistantd",
+    "com.apple.chronod",
+    "com.apple.locationd",
+    "com.apple.mobile.lockdown",
+    "com.apple.sharingd",
+    "com.apple.donotdisturbd",
+    "com.apple.liveactivitiesd",
+    "com.apple.photoanalysisd",
+];
+
+pub const LAUNCHD_DISABLED_LABELS: &[&str] = &[
+    "com.apple.fairplayd.H2",
+    "com.apple.watchdogd",
+    "com.apple.DumpPanic",
+    "com.apple.dt.remotepairingdeviced",
+    "com.apple.nanoprefsyncd.2",
+    "com.apple.wcd",
+    "com.apple.pairedsyncd",
+    "com.apple.bulletindistributord",
+    "com.apple.brook.brookcompaniond",
+    "com.apple.nanophone",
+    "com.apple.magicswitchd.companion",
+    "com.apple.companioninferenceserviced",
+    "com.apple.replicatord",
+    "com.apple.nanotimekitcompaniond",
+    "com.apple.watchpresenced",
+    "com.apple.visioncompaniond",
+    "com.apple.accessibility.heard",
+    "com.apple.iomfb_bics_daemon",
+    "com.apple.iomfb_fdr_loader",
+    "com.apple.mtmergeprops",
+    "com.apple.batterytrapd",
+    "com.apple.peakpowermanagerd",
+    "com.apple.accessoryupdaterd",
+    "com.apple.driverkitd",
+    "com.apple.appleh13camerad",
+    "com.apple.dietappleh13camerad",
+    "com.apple.uarpassetmanagerd",
+    "com.apple.uarpd",
+    "com.apple.uarphidd",
+    "com.apple.uarppersonalizationd",
+    "com.apple.usbsmartcardreaderd",
+    "com.apple.retimerd",
+    "com.apple.ioupsd",
+    "com.apple.wifiFirmwareLoader",
+    "com.apple.corerepaird",
+    "com.apple.sensorkitd",
+    "com.apple.SensorKitALSHelper",
+    "com.apple.facemetricsd",
+    "com.apple.nearbyd",
+    "com.apple.wirelessinsightsd",
+    "com.apple.accessoryd",
+    "com.apple.caraccessoryd",
+    "com.apple.dockaccessoryd",
+    "com.apple.nfcd",
+    "com.apple.OTACrashCopier",
+    "com.apple.mobile.softwareupdated",
+    "com.apple.DumpBasebandCrash",
+    "com.apple.terminusd",
+    "com.apple.osanalytics.osanalyticshelper",
+    "com.apple.osanalytics.osanalyticshelper.agent",
+    "com.apple.analyticsagent",
+    "com.apple.audioanalyticsd",
+    "com.apple.ecosystemanalyticsd",
+    "com.apple.geoanalyticsd",
+    "com.apple.inputanalyticsd",
+    "com.apple.wifianalyticsd",
+    "com.apple.cloudtelemetryd",
+    "com.apple.hangtelemetryd",
+    "com.apple.libsqlite3.dbtelemetryd",
+    "com.apple.usbctelemetryd",
+    "com.apple.rtcreportingd",
+    "com.apple.diagnosticspushd",
+    "com.apple.logd_reporter",
+    "com.apple.signpost.signpost_reporter",
+    "com.apple.systemstats.microstackshot_periodic",
+    "com.apple.nand.aspcarry",
+    "com.apple.proactiveeventtrackerd",
+    "com.apple.Maps.geocorrectiond",
+    "com.apple.ap.adprivacyd",
+    "com.apple.biomed",
+    "com.apple.contextstored",
+    "com.apple.coreduetd",
+    "com.apple.duetexpertd",
+    "com.apple.suggestd",
+    "com.apple.siriknowledged",
+    "com.apple.modelcatalogd",
+    "com.apple.modelmanagerd",
+    "com.apple.visualintelligenced",
+    "com.apple.spotlightknowledged",
+    "com.apple.spotlightknowledged.updater",
+    "com.apple.parsecd",
+    "com.apple.triald",
+    "com.apple.fitcore",
+    "com.apple.fitcore.session",
+    "com.apple.activityawardsd",
+    "com.apple.activitysharingd",
+    "com.apple.homed",
+    "com.apple.ThreadCommissionerService",
+    "com.apple.sirittsd",
+    "com.apple.corespeechd",
+    "com.apple.generativeexperiencesd",
+    "com.apple.siriactionsd",
+    "com.apple.ospredictiond",
+    "com.apple.intelligentroutingd",
+    "com.apple.milod",
+    "com.apple.linkd",
+    "com.apple.CommCenter",
+    "com.apple.CommCenterMobileHelper",
+    "com.apple.telephonyutilities.callservicesd",
+    "com.apple.callverificationd",
+    "com.apple.voicemail.vmd",
+    "com.apple.identityservicesd",
+    "com.apple.imagent",
+    "com.apple.transparencyd",
+    "com.apple.StatusKitAgent",
+    "com.apple.sociallayerd",
+    "com.apple.cmfsyncagent",
+    "com.apple.cloudd",
+    "com.apple.apsd",
+    "com.apple.syncdefaultsd",
+    "com.apple.backupd",
+    "com.apple.appleaccountd",
+    "com.apple.appleidsetupd",
+    "com.apple.akd",
+    "com.apple.cdpd",
+    "com.apple.ind",
+    "com.apple.followupd",
+    "com.apple.ndoagent",
+    "com.apple.devicecheckd",
+    "com.apple.adid",
+    "com.apple.amsengagementd",
+    "com.apple.amsaccountsd",
+    "com.apple.appstored",
+    "com.apple.itunesstored",
+    "com.apple.bookassetd",
+    "com.apple.jetpackassetd",
+    "com.apple.watchlistd",
+    "com.apple.videosubscriptionsd",
+    "com.apple.gamed",
+    "com.apple.gamepolicyd",
+    "com.apple.passd",
+    "com.apple.financed",
+    "com.apple.seserviced",
+    "com.apple.frauddefensed",
+    "com.apple.routined",
+    "com.apple.Maps.mapspushd",
+    "com.apple.findmy.findmylocated",
+    "com.apple.icloud.findmydeviced",
+    "com.apple.icloud.searchpartyd",
+    "com.apple.healthd",
+    "com.apple.ScreenTimeAgent",
+    "com.apple.ScreenTimeSettingsAgent",
+    "com.apple.UsageTrackingAgent",
+    "com.apple.FamilyControlsAgent",
+    "com.apple.ManagedSettingsAgent",
+    "com.apple.familycircled",
+    "com.apple.askpermissiond",
+    "com.apple.dmd",
+    "com.apple.deviceconfigurationd",
+    "com.apple.DeviceConfigurationAgent",
+    "com.apple.appmanagedfeaturesd",
+    "com.apple.rapportd",
+    "com.apple.cloudpaird",
+    "com.apple.coreservices.useractivityd",
+    "com.apple.carkitd",
+    "com.apple.deviceaccessd",
+    "com.apple.bluetoothuserd",
+    "com.apple.wifip2pd",
+    "com.apple.MobileInternetSharing",
+    "com.apple.mobileassetd",
+    "com.apple.analyticsd",
+    "com.apple.privacyaccountingd",
+    "com.apple.batteryintelligenced",
+    "com.apple.powerexperienced",
+    "com.apple.ctkd",
+    "com.apple.remoted",
+    "com.apple.centaurid",
+    "com.apple.networkserviceproxy",
+    "com.apple.symptomsd",
+    "com.apple.pfd",
+    "com.apple.mediaanalysisd",
+    "com.apple.searchd",
+    "com.apple.AccessibilityUIServer",
+    "com.apple.accessibility.axassetsd",
+    "com.apple.corespotlightservice",
+    "com.apple.spotlight.IndexAgent",
+    "com.apple.siriappintentsd",
+    "com.apple.remoteappintentsd",
+    "com.apple.contacts.postersyncd",
+    "com.apple.contacts.donation-agent",
+    "com.apple.assetsd.nebulad",
+];
+
+const PRUNED_POSTER_APPS: &[&str] = &[
+    "AegirProxyApp.app",
+    "EmojiPoster.app",
+    "GradientPoster.app",
+    "KaleidoscopePosterApp.app",
+    "PridePosterApp.app",
+    "UnityPosterApp.app",
+    "WeatherPosterApp.app",
+];
+
+/// Essential on-demand daemons beyond `LAUNCHD_CORE_KEEP_LABELS` that SpringBoard /
+/// PosterBoard / tccd / backboardd / lockdownd / apps wake during boot & interaction.
+const EXTRA_BOOT_DAEMON_PATHS: &[&str] = &[
+    "sbin/launchd",
+    "usr/libexec/launchd_cache_loader",
+    "usr/libexec/xpcproxy",
+    "usr/libexec/backboardd",
+    "System/Library/CoreServices/SpringBoard.app/SpringBoard",
+    "usr/libexec/mobileactivationd",
+    "usr/libexec/nanoregistryd",
+    "usr/libexec/nanoregistrylaunchd",
+    "usr/libexec/dasd",
+    "usr/libexec/locationd",
+    "usr/libexec/lockdownd",
+    "usr/libexec/sharingd",
+    "usr/libexec/donotdisturbd",
+    "usr/libexec/installd",
+    "usr/libexec/profiled",
+    "usr/libexec/manageddeviced",
+    "usr/libexec/sleepd",
+    "usr/libexec/assertiond",
+    "usr/libexec/hangtracerd",
+    "usr/libexec/biometrickitd",
+    "usr/libexec/pasted",
+    "System/Library/PrivateFrameworks/Pasteboard.framework/Support/pasted",
+    "System/Library/PrivateFrameworks/FontServices.framework/Support/fontservicesd",
+    "usr/sbin/sntpd",
+    "usr/sbin/filecoordinationd",
+    "usr/libexec/mediaremoted",
+    "usr/sbin/mediaserverd",
+    "Applications/InputUI.app/InputUI",
+    "usr/libexec/druid",
+    "System/Library/PrivateFrameworks/DragUI.framework/Support/druid",
+    "System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
+    "System/Library/PrivateFrameworks/LiveActivities.framework/Support/liveactivitiesd",
+    "Applications/PosterBoard.app/PosterBoard",
+];
+
+/// Core files and directory trees required in `ios-root/` for real `launchd` ->
+/// `backboardd` -> `SpringBoard.app` boot.
+const SIMULATOR_ROOT_FILES: &[&str] = &[
+    "sbin/launchd",
+    "usr/lib/dyld",
+    "usr/lib/libobjc-trampolines.dylib",
+    "usr/libexec/xpcproxy",
+    "usr/libexec/backboardd",
+    "System/Library/xpc/launchd.plist",
+    "System/Library/CoreServices/SystemVersion.plist",
+];
+
+const SIMULATOR_ROOT_TREES: &[&str] = &[
+    "private/etc",
+    "System/Library/LaunchDaemons",
+    "System/Library/CoreServices/SpringBoard.app",
+    "System/Library/CoreServices/powerd.bundle",
+    "System/Library/HIDPlugins",
+    "System/Library/BackBoardPlugins",
+    "System/Library/SpringBoardPlugins",
+    "System/Library/UserEventPlugins",
+    "System/Library/PrivateFrameworks/SpringBoard.framework",
+    "System/Library/PrivateFrameworks/SpringBoardHome.framework",
+    "System/Library/PrivateFrameworks/SpringBoardFoundation.framework",
+    "System/Library/PrivateFrameworks/SpringBoardUIServices.framework",
+    "System/Library/PrivateFrameworks/SpringBoardServices.framework",
+    "System/Library/PrivateFrameworks/FrontBoard.framework",
+    "System/Library/PrivateFrameworks/FrontBoardServices.framework",
+    "System/Library/PrivateFrameworks/BackBoardServices.framework",
+    "System/Library/PrivateFrameworks/BackBoardHIDEventFoundation.framework",
+    "System/Library/PrivateFrameworks/BaseBoard.framework",
+    "System/Library/PrivateFrameworks/BaseBoardUI.framework",
+    "System/Library/PrivateFrameworks/CoverSheet.framework",
+    "System/Library/PrivateFrameworks/ControlCenterUI.framework",
+    "System/Library/PrivateFrameworks/ControlCenterUIKit.framework",
+    "System/Library/PrivateFrameworks/PaperBoardUI.framework",
+    "System/Library/PrivateFrameworks/PosterBoard.framework",
+    "System/Library/PrivateFrameworks/PosterBoardServices.framework",
+    "System/Library/PrivateFrameworks/PosterBoardUIServices.framework",
+    "System/Library/PrivateFrameworks/RunningBoard.framework",
+    "System/Library/PrivateFrameworks/RunningBoardServices.framework",
+    "System/Library/PrivateFrameworks/MobileIcons.framework",
+    "System/Library/PrivateFrameworks/IconServices.framework",
+    "System/Library/PrivateFrameworks/CoreUI.framework",
+    "System/Library/PrivateFrameworks/UIKitCore.framework",
+    "System/Library/PrivateFrameworks/SFSymbols.framework",
+    "System/Library/PrivateFrameworks/MaterialKit.framework",
+    "System/Library/PrivateFrameworks/PlatterKit.framework",
+    "System/Library/PrivateFrameworks/CoreMaterial.framework",
+    "System/Library/PrivateFrameworks/CoreBrightness.framework",
+    "System/Library/PrivateFrameworks/ChronoCore.framework",
+    "System/Library/PrivateFrameworks/DragUI.framework",
+    "System/Library/PrivateFrameworks/PlugInKitDaemon.framework",
+    "System/Library/Frameworks/UIKit.framework",
+    "System/Library/Frameworks/QuartzCore.framework",
+    "System/Library/Frameworks/CoreFoundation.framework",
+    "System/Library/Frameworks/Foundation.framework",
+    "System/Library/FeatureFlags",
+    "Applications/PosterBoard.app",
+];
+
+// ============================================================================
+// 1. Pure-Rust Installer Template Slimmer, Version Stamper, & HAP Optimizer
+//    (Replaces 100% of inline Python in `ohos-installer/scripts/package_installer.sh`)
+// ============================================================================
+
+pub fn slim_and_version_installer_templates(
+    app_json5_path: &Path,
+    state_path: &Path,
+    tmpl_dir: &Path,
+) -> Result<()> {
+    let harmonios_hap = tmpl_dir.join("harmonios-unsigned.hap");
+    let hmruntime_hsp = tmpl_dir.join("hmruntime-unsigned.hsp");
+    let guest_hap = tmpl_dir.join("guest-shell-unsigned.hap");
+    let ioscache_hsp = tmpl_dir.join("ioscache-shell-unsigned.hsp");
+
+    // 1. Slim harmonios-unsigned.hap
+    let before = fs::metadata(&harmonios_hap).map_err(|e| e.to_string())?.len();
+    let tmp_slim = tmpl_dir.join("harmonios-unsigned.hap.slim");
+    {
+        let mut zin = ZipArchive::new(File::open(&harmonios_hap).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut zout = ZipWriter::new(File::create(&tmp_slim).map_err(|e| e.to_string())?);
+        let drop_prefixes = [
+            "resources/rawfile/target/",
+            "resources/rawfile/sysroot/",
+            "resources/rawfile/probes/",
+            "libs/x86_64/",
+        ];
+        for i in 0..zin.len() {
+            let mut entry = zin.by_index(i).map_err(|e| e.to_string())?;
+            let name = entry.name().to_string();
+            if entry.is_dir()
+                || name == "ets/sourceMaps.map"
+                || drop_prefixes.iter().any(|p| name.starts_with(p))
+            {
+                continue;
+            }
+            let mut raw = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+            let method = if name.ends_with(".so")
+                || name.ends_with(".abc")
+                || name == "resources.index"
+            {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            zout.start_file(&name, FileOptions::default().compression_method(method))
+                .map_err(|e| e.to_string())?;
+            zout.write_all(&raw).map_err(|e| e.to_string())?;
+        }
+        zout.finish().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp_slim, &harmonios_hap).map_err(|e| e.to_string())?;
+    let after = fs::metadata(&harmonios_hap).map_err(|e| e.to_string())?.len();
+    println!(
+        "    slimmed harmonios-unsigned.hap: {:.2} MB -> {:.2} MB",
+        before as f64 / 1048576.0,
+        after as f64 / 1048576.0
+    );
+
+    // 2. Deterministic content hash of harmonios + hmruntime ignoring versionCode
+    let mut h = Sha256::new();
+    normalized_zip_hash(&mut h, "harmonios", &harmonios_hap)?;
+    normalized_zip_hash(&mut h, "hmruntime", &hmruntime_hsp)?;
+    let runtime_hash = format!("{:x}", h.finalize());
+
+    // 3. Parse & bump versionCode in AppScope/app.json5 when runtimeHash changes
+    let app_text = fs::read_to_string(app_json5_path).map_err(|e| e.to_string())?;
+    let (mut vcode, num_start, num_end) = find_version_code_in_json5(&app_text)
+        .ok_or_else(|| format!("versionCode not found in {}", app_json5_path.display()))?;
+
+    let prev_hash = fs::read_to_string(state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["runtimeHash"].as_str().map(ToOwned::to_owned))
+        .unwrap_or_default();
+
+    if !prev_hash.is_empty() && prev_hash != runtime_hash {
+        vcode += 1;
+        let mut updated = String::with_capacity(app_text.len() + 8);
+        updated.push_str(&app_text[..num_start]);
+        updated.push_str(&vcode.to_string());
+        updated.push_str(&app_text[num_end..]);
+        fs::write(app_json5_path, updated).map_err(|e| e.to_string())?;
+        println!(
+            "    runtime hash changed ({} -> {}), bumped vCode -> {vcode}",
+            &prev_hash[..prev_hash.len().min(12)],
+            &runtime_hash[..12]
+        );
+    } else if prev_hash.is_empty() {
+        println!(
+            "    recorded initial runtime hash {} at vCode {vcode}",
+            &runtime_hash[..12]
+        );
+    } else {
+        println!(
+            "    runtime hash unchanged ({}), keeping vCode {vcode}",
+            &runtime_hash[..12]
+        );
+    }
+
+    write_json(
+        state_path,
+        &json!({
+            "runtimeHash": runtime_hash,
+            "versionCode": vcode,
+        }),
+    )?;
+
+    // 4. Stamp authoritative versionCode into all 4 templates
+    for zp in [&harmonios_hap, &hmruntime_hsp, &guest_hap, &ioscache_hsp] {
+        stamp_template_vcode(zp, vcode)?;
+    }
+    Ok(())
+}
+
+fn find_version_code_in_json5(text: &str) -> Option<(u32, usize, usize)> {
+    let key = "\"versionCode\"";
+    let kpos = text.find(key)? + key.len();
+    let rest = &text[kpos..];
+    let colon = rest.find(':')? + 1;
+    let after_colon = &rest[colon..];
+    let digits_rel = after_colon.find(|c: char| c.is_ascii_digit())?;
+    let start = kpos + colon + digits_rel;
+    let end = text[start..]
+        .find(|c: char| !c.is_ascii_digit())
+        .map(|off| start + off)
+        .unwrap_or(text.len());
+    let vc = text[start..end].parse::<u32>().ok()?;
+    Some((vc, start, end))
+}
+
+fn normalized_zip_hash(h: &mut Sha256, label: &str, zpath: &Path) -> Result<()> {
+    h.update(label.as_bytes());
+    let mut z =
+        ZipArchive::new(File::open(zpath).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let mut names: Vec<String> = (0..z.len())
+        .filter_map(|i| z.by_index(i).ok().map(|e| e.name().to_string()))
+        .filter(|n| !n.ends_with('/'))
+        .collect();
+    names.sort();
+    for name in names {
+        let mut entry = z.by_name(&name).map_err(|e| e.to_string())?;
+        let mut raw = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        if name == "module.json" {
+            if let Ok(mut obj) = serde_json::from_slice::<Value>(&raw) {
+                if obj["app"].is_object() {
+                    obj["app"]["versionCode"] = json!(0);
+                }
+                // serde_json::Value with default Map (BTreeMap) serializes deterministically sorted keys
+                if let Ok(canon) = serde_json::to_vec(&obj) {
+                    raw = canon;
+                }
+            }
+        } else if name == "pack.info" {
+            if let Ok(mut obj) = serde_json::from_slice::<Value>(&raw) {
+                if obj["summary"]["app"]["version"].is_object() {
+                    obj["summary"]["app"]["version"]["code"] = json!(0);
+                }
+                if let Ok(canon) = serde_json::to_vec(&obj) {
+                    raw = canon;
+                }
+            }
+        }
+        h.update(name.as_bytes());
+        h.update(Sha256::digest(&raw));
+    }
+    Ok(())
+}
+
+fn stamp_template_vcode(zpath: &Path, vc: u32) -> Result<()> {
+    if !zpath.is_file() {
+        return Ok(());
+    }
+    let need_patch = {
+        let mut zin = ZipArchive::new(File::open(zpath).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut patch = false;
+        if let Ok(mut mf) = zin.by_name("module.json") {
+            let mut s = String::new();
+            let _ = mf.read_to_string(&mut s);
+            if let Ok(mj) = serde_json::from_str::<Value>(&s) {
+                if mj["app"]["versionCode"].as_u64() != Some(vc as u64) {
+                    patch = true;
+                }
+            }
+        }
+        patch
+    };
+    if !need_patch {
+        return Ok(());
+    }
+    let tmp = zpath.with_extension("vc_tmp");
+    {
+        let mut zin = ZipArchive::new(File::open(zpath).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut zout = ZipWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
+        for i in 0..zin.len() {
+            let mut entry = zin.by_index(i).map_err(|e| e.to_string())?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            let method = entry.compression();
+            let mut raw = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+            if name == "module.json" {
+                let mut obj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                if obj["app"].is_object() {
+                    obj["app"]["versionCode"] = json!(vc);
+                }
+                raw = serde_json::to_vec(&obj).map_err(|e| e.to_string())?;
+            } else if name == "pack.info" {
+                let mut obj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                if obj["summary"]["app"]["version"].is_object() {
+                    obj["summary"]["app"]["version"]["code"] = json!(vc);
+                }
+                raw = serde_json::to_vec(&obj).map_err(|e| e.to_string())?;
+            }
+            zout.start_file(&name, FileOptions::default().compression_method(method))
+                .map_err(|e| e.to_string())?;
+            zout.write_all(&raw).map_err(|e| e.to_string())?;
+        }
+        zout.finish().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, zpath).map_err(|e| e.to_string())?;
+    if let Some(fname) = zpath.file_name().and_then(|n| n.to_str()) {
+        println!("    stamped vCode {vc} -> {fname}");
+    }
+    Ok(())
+}
+
+pub fn optimize_installer_hap(hap_path: &Path) -> Result<()> {
+    let before = fs::metadata(hap_path).map_err(|e| e.to_string())?.len();
+    let tmp = hap_path.with_extension("opt_tmp");
+    {
+        let mut zin = ZipArchive::new(File::open(hap_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut zout = ZipWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
+        for i in 0..zin.len() {
+            let mut entry = zin.by_index(i).map_err(|e| e.to_string())?;
+            let name = entry.name().to_string();
+            if entry.is_dir() || name == "ets/sourceMaps.map" {
+                continue;
+            }
+            let mut raw = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+            let opts = if name == "resources.index"
+                || name.ends_with(".abc")
+                || name.ends_with(".png")
+            {
+                FileOptions::default().compression_method(CompressionMethod::Stored)
+            } else {
+                FileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .compression_level(Some(6))
+            };
+            zout.start_file(&name, opts).map_err(|e| e.to_string())?;
+            zout.write_all(&raw).map_err(|e| e.to_string())?;
+        }
+        zout.finish().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, hap_path).map_err(|e| e.to_string())?;
+    let after = fs::metadata(hap_path).map_err(|e| e.to_string())?.len();
+    println!(
+        "    compressed installer HAP: {:.2} MB -> {:.2} MB",
+        before as f64 / 1048576.0,
+        after as f64 / 1048576.0
+    );
+    Ok(())
+}
+
+// ============================================================================
+// 2. Pure-Rust `dyld_shared_cache_arm64e.symbols` Resolver for `QuartzCore`
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuartzCorePatchSpec {
+    pub cache_uuid: String,
+    pub accel_renderer_addr: u64,
+    pub sw_renderer_addr: u64,
+    pub metal_context_create_addr: u64,
+    pub branch_word: u32,
+}
+
+fn arm64_unconditional_branch(from: u64, to: u64) -> Result<u32> {
+    let diff = (to as i64) - (from as i64);
+    if (diff & 3) != 0 {
+        return Err(format!("unaligned branch target {from:#x} -> {to:#x}"));
+    }
+    let imm26 = diff >> 2;
+    if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
+        return Err(format!(
+            "branch distance out of 128 MiB range ({from:#x} -> {to:#x})"
+        ));
+    }
+    Ok(0x1400_0000 | ((imm26 as u32) & 0x03ff_ffff))
+}
+
+/// Read local symbols for a specific cached dylib (`dylib_vm_offset` from `preferred_base`
+/// or `dylib_file_offset` in primary cache) from a `dyld_shared_cache_arm64e.symbols` stream.
+fn lookup_local_symbols_in_stream<R: Read + Seek>(
+    sym_stream: &mut R,
+    stream_len: u64,
+    dylib_vm_offset: u64,
+    dylib_file_offset: u64,
+    wanted: &[&str],
+) -> Result<BTreeMap<String, u64>> {
+    let mut hdr = [0u8; 0x80];
+    sym_stream.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    sym_stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    if !hdr.starts_with(b"dyld_v1") {
+        return Err("invalid .symbols dyld_v1 header".into());
+    }
+    let local_off = u64::from_le_bytes(hdr[0x48..0x50].try_into().unwrap());
+    let local_size = u64::from_le_bytes(hdr[0x50..0x58].try_into().unwrap());
+    if local_off == 0 || local_size < 24 || local_off + 24 > stream_len {
+        return Err("missing localSymbolsInfo in .symbols file".into());
+    }
+
+    let mut lhdr = [0u8; 24];
+    sym_stream
+        .seek(SeekFrom::Start(local_off))
+        .map_err(|e| e.to_string())?;
+    sym_stream.read_exact(&mut lhdr).map_err(|e| e.to_string())?;
+    let nlist_off = u32::from_le_bytes(lhdr[0..4].try_into().unwrap()) as u64;
+    let nlist_count = u32::from_le_bytes(lhdr[4..8].try_into().unwrap()) as u64;
+    let strings_off = u32::from_le_bytes(lhdr[8..12].try_into().unwrap()) as u64;
+    let strings_size = u32::from_le_bytes(lhdr[12..16].try_into().unwrap()) as u64;
+    let entries_off = u32::from_le_bytes(lhdr[16..20].try_into().unwrap()) as u64;
+    let entries_count = u32::from_le_bytes(lhdr[20..24].try_into().unwrap()) as usize;
+
+    if entries_count == 0 || entries_count > 100_000 {
+        return Err(format!("unexpected local symbol entriesCount={entries_count}"));
+    }
+
+    // Modern dyld uses 16-byte `dyld_cache_local_symbols_entry_64` { u64 dylibOffset; u32 nlistStartIndex; u32 nlistCount }.
+    let entries_abs = local_off + entries_off;
+    let entries_bytes_64 = entries_count * 16;
+    sym_stream
+        .seek(SeekFrom::Start(entries_abs))
+        .map_err(|e| e.to_string())?;
+    let mut entries_buf = vec![0u8; entries_bytes_64];
+    sym_stream
+        .read_exact(&mut entries_buf)
+        .map_err(|e| e.to_string())?;
+
+    let mut target_range: Option<(u64, u64)> = None;
+    for chunk in entries_buf.chunks_exact(16) {
+        let doff = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let start_idx = u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as u64;
+        let count = u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as u64;
+        if (doff == dylib_vm_offset || doff == dylib_file_offset)
+            && start_idx + count <= nlist_count
+        {
+            target_range = Some((start_idx, count));
+            break;
+        }
+    }
+
+    let (start_idx, count) =
+        target_range.ok_or("QuartzCore dylib entry not found in .symbols table")?;
+    let nlist_abs = local_off + nlist_off + start_idx * 16;
+    let mut nlists = vec![0u8; (count as usize) * 16];
+    sym_stream
+        .seek(SeekFrom::Start(nlist_abs))
+        .map_err(|e| e.to_string())?;
+    sym_stream
+        .read_exact(&mut nlists)
+        .map_err(|e| e.to_string())?;
+
+    let strings_abs = local_off + strings_off;
+    let mut found = BTreeMap::new();
+    let wanted_set: BTreeSet<&str> = wanted.iter().copied().collect();
+
+    // Group string offsets for only the `count` nlists of QuartzCore so we avoid reading
+    // the entire ~200 MB strings pool when streaming from disk.
+    let mut min_strx = u64::MAX;
+    let mut max_strx = 0u64;
+    for nl in nlists.chunks_exact(16) {
+        let strx = u32::from_le_bytes(nl[0..4].try_into().unwrap()) as u64;
+        if strx < strings_size {
+            min_strx = min_strx.min(strx);
+            max_strx = max_strx.max(strx);
+        }
+    }
+    if min_strx <= max_strx {
+        let span_end = (max_strx + 512).min(strings_size);
+        let span_len = (span_end - min_strx) as usize;
+        if span_len <= 64 * 1024 * 1024 {
+            let mut sbuf = vec![0u8; span_len];
+            sym_stream
+                .seek(SeekFrom::Start(strings_abs + min_strx))
+                .map_err(|e| e.to_string())?;
+            sym_stream.read_exact(&mut sbuf).map_err(|e| e.to_string())?;
+            for nl in nlists.chunks_exact(16) {
+                let strx = u32::from_le_bytes(nl[0..4].try_into().unwrap()) as u64;
+                let n_value = u64::from_le_bytes(nl[8..16].try_into().unwrap());
+                if n_value == 0 || strx < min_strx || strx >= span_end {
+                    continue;
+                }
+                let rel = (strx - min_strx) as usize;
+                let slice = &sbuf[rel..];
+                let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                if let Ok(name) = std::str::from_utf8(&slice[..nul]) {
+                    if wanted_set.contains(name) {
+                        found.insert(name.to_string(), n_value);
+                        if found.len() == wanted_set.len() {
+                            return Ok(found);
+                        }
+                    }
+                }
+            }
+            return Ok(found);
+        }
+    }
+
+    // Fallback per-entry read if strings are non-contiguous across >64 MiB
+    let mut name_buf = [0u8; 256];
+    for nl in nlists.chunks_exact(16) {
+        let strx = u32::from_le_bytes(nl[0..4].try_into().unwrap()) as u64;
+        let n_value = u64::from_le_bytes(nl[8..16].try_into().unwrap());
+        if n_value == 0 || strx >= strings_size {
+            continue;
+        }
+        let avail = ((strings_size - strx) as usize).min(name_buf.len());
+        sym_stream
+            .seek(SeekFrom::Start(strings_abs + strx))
+            .map_err(|e| e.to_string())?;
+        sym_stream
+            .read_exact(&mut name_buf[..avail])
+            .map_err(|e| e.to_string())?;
+        let nul = name_buf[..avail]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(avail);
+        if let Ok(name) = std::str::from_utf8(&name_buf[..nul]) {
+            if wanted_set.contains(name) {
+                found.insert(name.to_string(), n_value);
+                if found.len() == wanted_set.len() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Dynamically resolve `QuartzCore`'s `CA::WindowServer::AccelServer::renderer()`,
+/// `CA::WindowServer::Server::sw_renderer()`, and `CAMetalContextCreate()` for any
+/// iOS `dyld_shared_cache_arm64e`, reading `.symbols` either beside `primary_cache`
+/// or directly inside a Cryptex APFS `.dmg`.
+pub fn resolve_quartzcore_windowserver_patches(
+    primary_cache: &Path,
+    cryptex_dmg: Option<&Path>,
+) -> Result<QuartzCorePatchSpec> {
+    const QC_PATH: &str = "/System/Library/Frameworks/QuartzCore.framework/QuartzCore";
+    const SYM_ACCEL: &str = "__ZN2CA12WindowServer11AccelServer8rendererEv";
+    const SYM_SW: &str = "__ZN2CA12WindowServer6Server11sw_rendererEv";
+    const SYM_METAL_CTX: &str = "_CAMetalContextCreate";
+
+    let c = cache::load(primary_cache)?;
+    let cache_uuid = c.files[0].uuid.clone();
+    let qc_img =
+        cache::find_image(&c, QC_PATH).ok_or("QuartzCore not found in dyld_shared_cache")?;
+    let dylib_vm_off = qc_img.address - c.preferred_base;
+    let (_, _, dylib_file_off) = cache::location(&c, qc_img.address, 32)?;
+
+    let sym_path = primary_cache.with_extension("symbols");
+    if !sym_path.is_file() {
+        if let Some(dmg) = cryptex_dmg.filter(|p| p.is_file()) {
+            let mut reader = ipsw_fs::ApfsReader::open(dmg)?;
+            let tmp_sym = primary_cache.with_extension("symbols.tmp");
+            let mut extracted = false;
+            for vol_idx in 0..reader.volumes().len() {
+                for rel in [
+                    "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.symbols",
+                    "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.symbols",
+                ] {
+                    if reader.extract_file_to_path(vol_idx, rel, &tmp_sym)? {
+                        extracted = true;
+                        break;
+                    }
+                }
+                if extracted {
+                    break;
+                }
+            }
+            if !extracted {
+                return Err("dyld_shared_cache_arm64e.symbols not found in Cryptex DMG".into());
+            }
+            fs::rename(&tmp_sym, &sym_path).map_err(|e| e.to_string())?;
+        } else if cache_uuid == "55c72a0a0bfa3cd1b18ca83ff3411ac3" {
+            return Ok(QuartzCorePatchSpec {
+                cache_uuid,
+                accel_renderer_addr: 0x18440_FA38,
+                sw_renderer_addr: 0x18477_654C,
+                metal_context_create_addr: 0x1847B_D61C,
+                branch_word: 0x140D_9AC5,
+            });
+        } else {
+            return Err(
+                "missing dyld_shared_cache_arm64e.symbols (pass Cryptex DMG or keep .symbols)"
+                    .into(),
+            );
+        }
+    }
+
+    let mut f = File::open(&sym_path).map_err(|e| e.to_string())?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let local_syms = lookup_local_symbols_in_stream(
+        &mut f,
+        len,
+        dylib_vm_off,
+        dylib_file_off,
+        &[SYM_ACCEL, SYM_SW, SYM_METAL_CTX],
+    )?;
+
+    let accel_renderer_addr = *local_syms
+        .get(SYM_ACCEL)
+        .ok_or("failed to resolve CA::WindowServer::AccelServer::renderer()")?;
+    let sw_renderer_addr = *local_syms
+        .get(SYM_SW)
+        .ok_or("failed to resolve CA::WindowServer::Server::sw_renderer()")?;
+    let metal_context_create_addr = match local_syms.get(SYM_METAL_CTX).copied() {
+        Some(addr) => addr,
+        None => c.preferred_base + cache::code_export(&c, QC_PATH, SYM_METAL_CTX)?,
+    };
+    let branch_word = arm64_unconditional_branch(accel_renderer_addr, sw_renderer_addr)?;
+
+    Ok(QuartzCorePatchSpec {
+        cache_uuid,
+        accel_renderer_addr,
+        sw_renderer_addr,
+        metal_context_create_addr,
+        branch_word,
+    })
+}
+
+// ============================================================================
+// 3. Pure-Rust IOKit Registry (`DeviceTree.*.im4p` -> `registry.bin` + `identity`),
+//    Data Volume (`/private/var`), Synthetic APFS Disk, & `launchd.plist` Pruner
+// ============================================================================
+
+pub fn decode_device_tree_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+    if !raw.is_empty() && raw[0] == 0x30 {
+        let (payload, is_lzfse) = parse_im4p_payload(raw)?;
+        if is_lzfse {
+            let mut decoded = Vec::new();
+            lzfse_rust::decode_bytes(payload, &mut decoded)
+                .map_err(|e| format!("LZFSE decode DeviceTree IM4P failed: {e:?}"))?;
+            if decoded.is_empty() {
+                return Err("LZFSE decode of DeviceTree IM4P produced empty output".into());
+            }
+            return Ok(decoded);
+        }
+        return Ok(payload.to_vec());
+    }
+    Ok(raw.to_vec())
+}
+
+pub fn install_iokit_registry_to_root(raw_im4p_or_dt: &[u8], ios_root: &Path) -> Result<PathBuf> {
+    let dt_bytes = decode_device_tree_bytes(raw_im4p_or_dt)?;
+    let dt = parse_device_tree(&dt_bytes)?;
+    let reg = build_registry(&dt, false);
+    let bin = serialize_os_binary(&reg.to_os_value());
+
+    let reg_dir = ios_root.join("System/Library/Caches/idroid");
+    fs::create_dir_all(&reg_dir).map_err(|e| e.to_string())?;
+    fs::write(reg_dir.join("DeviceTree"), raw_im4p_or_dt).map_err(|e| e.to_string())?;
+
+    let sys_ver_path = ios_root.join("System/Library/CoreServices/SystemVersion.plist");
+    let sys_ver_pair = plist::Value::from_file(&sys_ver_path)
+        .ok()
+        .and_then(|v| {
+            let d = v.into_dictionary()?;
+            let ver = d.get("ProductVersion")?.as_string()?.to_string();
+            let bld = d.get("ProductBuildVersion")?.as_string()?.to_string();
+            Some((ver, bld))
+        });
+    let id_ref = sys_ver_pair
+        .as_ref()
+        .map(|(v, b)| (v.as_str(), b.as_str()));
+    let id_path = reg_dir.join("identity");
+    if let Some(id_text) = identity_for_device_tree(&dt, id_ref) {
+        fs::write(&id_path, id_text).map_err(|e| e.to_string())?;
+    } else {
+        let _ = fs::remove_file(&id_path);
+    }
+
+    let reg_path = reg_dir.join("registry.bin");
+    fs::write(&reg_path, &bin).map_err(|e| e.to_string())?;
+    fs::write(reg_dir.join("registry.version"), REGISTRY_VERSION_PHONE)
+        .map_err(|e| e.to_string())?;
+    Ok(reg_path)
+}
+
+/// Synthesize a valid minimal `NXSB` + `APSB` APFS container header at `disks/disk0s1`
+/// beside `ios_root` so boot-time raw superblock checks (`fsck_apfs` / `apfs_iosd`) pass
+/// without invoking any external guest tool.
+fn write_synthetic_apfs_disk(ios_root: &Path) -> Result<()> {
+    let parent = ios_root.parent().unwrap_or(ios_root);
+    let disks_dir = parent.join("disks");
+    fs::create_dir_all(&disks_dir).map_err(|e| e.to_string())?;
+    let disk_path = disks_dir.join("disk0s1");
+    if fs::metadata(&disk_path).map(|m| m.len() >= 32768).unwrap_or(false) {
+        return Ok(());
+    }
+
+    const BS: usize = 4096;
+    const BTNODE_ROOT: u16 = 0x0001;
+    const BTNODE_LEAF: u16 = 0x0002;
+    const BTNODE_FIXED_KV_SIZE: u16 = 0x0004;
+
+    let mut img = vec![0u8; BS * 8];
+    let stamp_cksum = |img: &mut [u8], paddr: usize| {
+        let b = &mut img[paddr * BS..(paddr + 1) * BS];
+        let cksum = ipsw_fs::apfs::fletcher::fletcher64(&b[8..]);
+        b[0..8].copy_from_slice(&cksum.to_le_bytes());
+    };
+    let write_omap_leaf = |img: &mut [u8], paddr: usize, entries: &[(u64, u64)]| {
+        let b = &mut img[paddr * BS..(paddr + 1) * BS];
+        b[32..34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE).to_le_bytes());
+        b[36..40].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        let toc_len = entries.len() * 4;
+        b[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
+        let key_base = 56 + toc_len;
+        let val_end = BS - 40;
+        b[val_end + 4..val_end + 8].copy_from_slice(&4096u32.to_le_bytes());
+        b[val_end + 8..val_end + 12].copy_from_slice(&16u32.to_le_bytes());
+        b[val_end + 12..val_end + 16].copy_from_slice(&16u32.to_le_bytes());
+        for (i, &(oid, phys)) in entries.iter().enumerate() {
+            let k_off = i * 16;
+            let v_off = (i + 1) * 16;
+            b[56 + i * 4..56 + i * 4 + 2].copy_from_slice(&(k_off as u16).to_le_bytes());
+            b[56 + i * 4 + 2..56 + i * 4 + 4].copy_from_slice(&(v_off as u16).to_le_bytes());
+            b[key_base + k_off..key_base + k_off + 8].copy_from_slice(&oid.to_le_bytes());
+            b[key_base + k_off + 8..key_base + k_off + 16].copy_from_slice(&1u64.to_le_bytes());
+            let vs = val_end - v_off;
+            b[vs + 4..vs + 8].copy_from_slice(&4096u32.to_le_bytes());
+            b[vs + 8..vs + 16].copy_from_slice(&phys.to_le_bytes());
+        }
+    };
+
+    // Block 0: NXSB superblock
+    img[8..16].copy_from_slice(&1u64.to_le_bytes()); // o_oid = 1
+    img[16..24].copy_from_slice(&1u64.to_le_bytes()); // o_xid = 1
+    img[24..28].copy_from_slice(&0x8000_0001u32.to_le_bytes()); // OBJECT_TYPE_NX_SUPERBLOCK | EPHEMERAL
+    img[32..36].copy_from_slice(b"NXSB");
+    img[36..40].copy_from_slice(&4096u32.to_le_bytes());
+    img[40..48].copy_from_slice(&33_554_432u64.to_le_bytes()); // 128 GiB in 4 KiB blocks
+    img[160..168].copy_from_slice(&1u64.to_le_bytes()); // nx_omap_oid = block 1
+    img[180..184].copy_from_slice(&1u32.to_le_bytes()); // nx_max_file_systems = 1
+    img[184..192].copy_from_slice(&100u64.to_le_bytes()); // nx_fs_oid[0] = 100
+    stamp_cksum(&mut img, 0);
+
+    // Block 1: Container omap -> block 2
+    img[BS + 24..BS + 28].copy_from_slice(&0x4000_000bu32.to_le_bytes());
+    img[BS + 48..BS + 56].copy_from_slice(&2u64.to_le_bytes());
+    stamp_cksum(&mut img, 1);
+
+    // Block 2: Container omap B-tree: oid 100 -> block 3
+    img[2 * BS + 24..2 * BS + 28].copy_from_slice(&0x4000_0002u32.to_le_bytes());
+    write_omap_leaf(&mut img, 2, &[(100, 3)]);
+    stamp_cksum(&mut img, 2);
+
+    // Block 3: APSB System volume superblock
+    let voff = 3 * BS;
+    img[voff + 8..voff + 16].copy_from_slice(&100u64.to_le_bytes());
+    img[voff + 16..voff + 24].copy_from_slice(&1u64.to_le_bytes());
+    img[voff + 24..voff + 28].copy_from_slice(&0x0du32.to_le_bytes());
+    img[voff + 32..voff + 36].copy_from_slice(b"APSB");
+    img[voff + 128..voff + 136].copy_from_slice(&4u64.to_le_bytes());
+    img[voff + 136..voff + 144].copy_from_slice(&200u64.to_le_bytes());
+    img[voff + 704..voff + 710].copy_from_slice(b"System");
+    stamp_cksum(&mut img, 3);
+
+    // Block 4 & 5: Volume omap -> empty catalog root leaf at block 6
+    img[4 * BS + 24..4 * BS + 28].copy_from_slice(&0x4000_000bu32.to_le_bytes());
+    img[4 * BS + 48..4 * BS + 56].copy_from_slice(&5u64.to_le_bytes());
+    stamp_cksum(&mut img, 4);
+
+    img[5 * BS + 24..5 * BS + 28].copy_from_slice(&0x4000_0002u32.to_le_bytes());
+    write_omap_leaf(&mut img, 5, &[(200, 6)]);
+    stamp_cksum(&mut img, 5);
+
+    img[6 * BS + 24..6 * BS + 28].copy_from_slice(&0x02u32.to_le_bytes());
+    img[6 * BS + 32..6 * BS + 34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF).to_le_bytes());
+    img[6 * BS + BS - 36..6 * BS + BS - 32].copy_from_slice(&4096u32.to_le_bytes());
+    stamp_cksum(&mut img, 6);
+
+    fs::write(&disk_path, &img).map_err(|e| e.to_string())?;
+    let embedded_disk_dir = ios_root.join(".sim_disks");
+    fs::create_dir_all(&embedded_disk_dir).map_err(|e| e.to_string())?;
+    fs::write(embedded_disk_dir.join("disk0s1"), &img).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_xml_plist(path: &Path, dict: plist::Dictionary) -> Result<()> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    plist::Value::Dictionary(dict)
+        .to_file_xml(path)
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Prepare `/private/var`, `persona.kb`, `com.apple.purplebuddy.plist`, managed
+/// SpringBoard/CoreAnimation preferences, `com.apple.migration.plist`, `disabled.plist`,
+/// and prune `System/Library/xpc/launchd.plist`.
+///
+/// Returns the sorted list of core executable paths referenced by the kept `LaunchDaemons`.
+pub fn prepare_ios_data_volume_and_launchd(
+    ios_root: &Path,
+    lockscreen: bool,
+) -> Result<Vec<String>> {
+    let var_dir = ios_root.join("private/var");
+    let xarts_dir = ios_root.join("private/xarts");
+    fs::create_dir_all(&xarts_dir).map_err(|e| e.to_string())?;
+    let gl_file = xarts_dir.join("6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl");
+    if !gl_file.exists() {
+        fs::write(&gl_file, b"").map_err(|e| e.to_string())?;
+    }
+
+    for sub in [
+        "tmp",
+        "vm",
+        "boot",
+        "containers/Shared/SystemGroup",
+        "containers/Data/System",
+        "containers/Bundle/Application",
+        "mobile/Library/Preferences",
+        "mobile/Library/Caches",
+        "mobile/Library/SpringBoard",
+        "mobile/Media",
+        "root/Library/Preferences",
+        "root/Library/Caches",
+        "db/timezone",
+        "db/com.apple.xpc.launchd",
+        "run/lockdown",
+        "logs/CrashReporter",
+        "installd/Library/Caches",
+        "keybags",
+    ] {
+        fs::create_dir_all(var_dir.join(sub)).map_err(|e| e.to_string())?;
+    }
+
+    // Ensure `/var`, `/tmp`, and `/etc` symlinks or directories resolve cleanly inside `ios_root`
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(var_dir.join("tmp"), fs::Permissions::from_mode(0o1777));
+        let _ = fs::set_permissions(var_dir.join("keybags"), fs::Permissions::from_mode(0o700));
+        let localtime = var_dir.join("db/timezone/localtime");
+        let _ = fs::remove_file(&localtime);
+        let _ = std::os::unix::fs::symlink("/usr/share/zoneinfo.default/UTC", &localtime);
+        for (link_name, target) in [
+            ("var", "private/var"),
+            ("etc", "private/etc"),
+            ("tmp", "private/var/tmp"),
+        ] {
+            let lp = ios_root.join(link_name);
+            if !lp.exists() && fs::symlink_metadata(&lp).is_err() {
+                let _ = std::os::unix::fs::symlink(target, &lp);
+            }
+        }
+    }
+
+    write_synthetic_apfs_disk(ios_root)?;
+
+    // 1. persona.kb
+    let persona_path = var_dir.join("keybags/persona.kb");
+    if !persona_path.exists() {
+        let mut d = plist::Dictionary::new();
+        d.insert("UsePersonaManifestVersion".into(), plist::Value::Integer(1.into()));
+        d.insert("UsePersonaGenerationID".into(), plist::Value::Integer(1.into()));
+        d.insert(
+            "UserPersonaDictionary".into(),
+            plist::Value::Dictionary(plist::Dictionary::new()),
+        );
+        write_xml_plist(&persona_path, d)?;
+    }
+
+    // 2. com.apple.purplebuddy.plist (skip Setup Assistant -> land directly on Home Screen)
+    {
+        let mut d = plist::Dictionary::new();
+        d.insert("SetupDone".into(), plist::Value::Boolean(true));
+        d.insert("SetupFinishedAllSteps".into(), plist::Value::Boolean(true));
+        d.insert(
+            "SetupState".into(),
+            plist::Value::String("SetupUsingAssistant".into()),
+        );
+        d.insert("SetupVersion".into(), plist::Value::Integer(11.into()));
+        d.insert("ForceNoBuddy".into(), plist::Value::Boolean(true));
+        d.insert("setupMigratorVersion".into(), plist::Value::Integer(13.into()));
+        d.insert("HSA2UpgradeMiniBuddy3Ran".into(), plist::Value::Boolean(true));
+        d.insert("PaymentMiniBuddy4Ran".into(), plist::Value::Boolean(true));
+        d.insert("Language".into(), plist::Value::String("zh-Hans-CN".into()));
+        d.insert("Locale".into(), plist::Value::String("zh_CN".into()));
+        write_xml_plist(
+            &var_dir.join("mobile/Library/Preferences/com.apple.purplebuddy.plist"),
+            d,
+        )?;
+    }
+
+    // 3. Managed Preferences: SBDontLockEver=true & CAEnableDeepFramebuffer=false (8-bit BGRA8)
+    let managed = var_dir.join("Managed Preferences/mobile");
+    fs::create_dir_all(&managed).map_err(|e| e.to_string())?;
+    let sb_managed = managed.join("com.apple.springboard.plist");
+    if lockscreen {
+        let _ = fs::remove_file(&sb_managed);
+    } else {
+        let mut d = plist::Dictionary::new();
+        d.insert("SBDontLockEver".into(), plist::Value::Boolean(true));
+        write_xml_plist(&sb_managed, d)?;
+    }
+    {
+        let mut d = plist::Dictionary::new();
+        d.insert("CAEnableDeepFramebuffer".into(), plist::Value::Boolean(false));
+        write_xml_plist(&managed.join(".GlobalPreferences.plist"), d)?;
+    }
+
+    // 4. Stage removable system apps & prune auto-removable poster proxy apps
+    stage_system_apps(ios_root)?;
+
+    // 5. Mark DataMigrator complete for current ProductBuildVersion
+    mark_migrated(ios_root, &var_dir)?;
+
+    // 6. Write disabled.plist & prune System/Library/xpc/launchd.plist
+    write_disabled_daemons(&var_dir.join("db/com.apple.xpc.launchd"))?;
+    prune_launchd_cache_and_collect_programs(ios_root)
+}
+
+fn stage_system_apps(ios_root: &Path) -> Result<()> {
+    let staged = ios_root.join("private/var/staged_system_apps");
+    let pruned = staged.join(".pruned");
+    let apps = ios_root.join("Applications");
+    fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
+
+    if staged.is_dir() {
+        for ent in fs::read_dir(&staged).map_err(|e| e.to_string())? {
+            let ent = ent.map_err(|e| e.to_string())?;
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".app") {
+                continue;
+            }
+            let dst_parent = if PRUNED_POSTER_APPS.contains(&name.as_str()) {
+                &pruned
+            } else {
+                &apps
+            };
+            fs::create_dir_all(dst_parent).map_err(|e| e.to_string())?;
+            let dst = dst_parent.join(&name);
+            if dst.exists() {
+                let _ = fs::remove_dir_all(&dst);
+            }
+            fs::rename(ent.path(), dst).map_err(|e| e.to_string())?;
+        }
+    }
+    for &poster in PRUNED_POSTER_APPS {
+        let src = apps.join(poster);
+        if src.exists() {
+            fs::create_dir_all(&pruned).map_err(|e| e.to_string())?;
+            let dst = pruned.join(poster);
+            if dst.exists() {
+                let _ = fs::remove_dir_all(&dst);
+            }
+            fs::rename(src, dst).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn mark_migrated(ios_root: &Path, var_dir: &Path) -> Result<()> {
+    let mig_path = var_dir.join("mobile/Library/Preferences/com.apple.migration.plist");
+    if mig_path.exists() {
+        return Ok(());
+    }
+    let sv_path = ios_root.join("System/Library/CoreServices/SystemVersion.plist");
+    let build = plist::Value::from_file(&sv_path)
+        .ok()
+        .and_then(|v| {
+            v.into_dictionary()?
+                .get("ProductBuildVersion")?
+                .as_string()
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "24A437".into());
+
+    let mut last_res = plist::Dictionary::new();
+    last_res.insert("buildVersion".into(), plist::Value::String(build.clone()));
+    last_res.insert("success".into(), plist::Value::Boolean(true));
+
+    let mut disp = plist::Dictionary::new();
+    disp.insert("EraseIsRapidReturnToService".into(), plist::Value::Boolean(false));
+    disp.insert("SyntheticDidUpgrade".into(), plist::Value::Boolean(false));
+    disp.insert("buildVersion".into(), plist::Value::String(build.clone()));
+
+    let mut root = plist::Dictionary::new();
+    root.insert("DMLastMigrationResults".into(), plist::Value::Dictionary(last_res));
+    root.insert("DMUserDataDisposition".into(), plist::Value::Dictionary(disp));
+    root.insert("LastSystemVersion".into(), plist::Value::String(build));
+    write_xml_plist(&mig_path, root)
+}
+
+fn write_disabled_daemons(launchd_db_dir: &Path) -> Result<()> {
+    fs::create_dir_all(launchd_db_dir).map_err(|e| e.to_string())?;
+    let path = launchd_db_dir.join("disabled.plist");
+    let mut disabled = plist::Value::from_file(&path)
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .unwrap_or_default();
+    for &label in LAUNCHD_REENABLED_LABELS {
+        disabled.remove(label);
+    }
+    for &label in LAUNCHD_DISABLED_LABELS {
+        disabled.insert(label.into(), plist::Value::Boolean(true));
+    }
+    write_xml_plist(&path, disabled)?;
+    let migrated = launchd_db_dir.join("disabled.migrated");
+    if !migrated.exists() {
+        fs::write(&migrated, b"").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn job_program_path(job: &plist::Dictionary) -> Option<String> {
+    if let Some(p) = job.get("Program").and_then(plist::Value::as_string) {
+        if p.starts_with('/') {
+            return Some(p.to_string());
+        }
+    }
+    if let Some(arr) = job.get("ProgramArguments").and_then(plist::Value::as_array) {
+        if let Some(first) = arr.first().and_then(plist::Value::as_string) {
+            if first.starts_with('/') {
+                return Some(first.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<String>> {
+    let xpc_dir = ios_root.join("System/Library/xpc");
+    let cache_path = xpc_dir.join("launchd.plist");
+    if !cache_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let orig_path = xpc_dir.join("launchd.plist.orig");
+    let stamp_path = xpc_dir.join(".launchd.pruned");
+    if !orig_path.is_file() {
+        fs::copy(&cache_path, &orig_path).map_err(|e| format!("backup launchd.plist: {e}"))?;
+    }
+
+    let already_stamped = fs::read_to_string(&stamp_path)
+        .map(|s| s == LAUNCHD_PRUNE_VERSION)
+        .unwrap_or(false);
+
+    let src_to_read = if already_stamped {
+        &cache_path
+    } else {
+        &orig_path
+    };
+    let mut doc = plist::Value::from_file(src_to_read)
+        .map_err(|e| format!("parse {}: {e}", src_to_read.display()))?
+        .into_dictionary()
+        .ok_or("launchd.plist root is not a dictionary")?;
+
+    let keep_set: BTreeSet<&str> = LAUNCHD_CORE_KEEP_LABELS.iter().copied().collect();
+    let eager_set: BTreeSet<&str> = LAUNCHD_EAGER_LABELS.iter().copied().collect();
+    let disabled_set: BTreeSet<&str> = LAUNCHD_DISABLED_LABELS.iter().copied().collect();
+    let reenabled_set: BTreeSet<&str> = LAUNCHD_REENABLED_LABELS.iter().copied().collect();
+
+    let mut core_programs = BTreeSet::new();
+    for &extra in EXTRA_BOOT_DAEMON_PATHS {
+        core_programs.insert(format!("/{}", extra.trim_start_matches('/')));
+    }
+
+    if let Some(lds) = doc
+        .get_mut("LaunchDaemons")
+        .and_then(plist::Value::as_dictionary_mut)
+    {
+        let keys: Vec<String> = lds.keys().cloned().collect();
+        for key in keys {
+            let remove_job = {
+                let Some(job) = lds.get_mut(&key).and_then(plist::Value::as_dictionary_mut) else {
+                    continue;
+                };
+                let label = job
+                    .get("Label")
+                    .and_then(plist::Value::as_string)
+                    .unwrap_or("")
+                    .to_string();
+                if keep_set.contains(label.as_str()) || eager_set.contains(label.as_str()) {
+                    if let Some(prog) = job_program_path(job) {
+                        core_programs.insert(prog);
+                    }
+                    false
+                } else if disabled_set.contains(label.as_str()) {
+                    true
+                } else if reenabled_set.contains(label.as_str()) {
+                    if let Some(prog) = job_program_path(job) {
+                        core_programs.insert(prog);
+                    }
+                    if !already_stamped {
+                        job.remove("RunAtLoad");
+                        job.remove("KeepAlive");
+                        job.remove("LaunchEvents");
+                    }
+                    false
+                } else {
+                    // Remove uncompiled non-core LaunchDaemons so `launchd` answers
+                    // BOOTSTRAP_UNKNOWN_SERVICE immediately instead of handing out
+                    // dead-end MachServices ports whose binaries are absent from `iossystm`.
+                    true
+                }
+            };
+            if remove_job && !already_stamped {
+                lds.remove(&key);
+            }
+        }
+    }
+
+    if !already_stamped {
+        plist::Value::Dictionary(doc)
+            .to_file_binary(&cache_path)
+            .map_err(|e| format!("write pruned launchd.plist: {e}"))?;
+        fs::write(&stamp_path, LAUNCHD_PRUNE_VERSION).map_err(|e| e.to_string())?;
+    }
+
+    Ok(core_programs.into_iter().collect())
+}
+
+// ============================================================================
+// 4. End-to-End Pure-Rust `prepare-ios-system` Packager (`ios-root` + `iossystm.hsp`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemTargetEntry {
+    pub guest_path: String,
+    pub soname: String,
+    pub elf_bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedIosSystemManifest {
+    pub build_version: String,
+    pub product_version: String,
+    pub cache_uuid: String,
+    pub overlay_soname: String,
+    pub overlay_blocks: usize,
+    pub overlay_bytes: usize,
+    pub quartzcore_patch: QuartzCorePatchSpec,
+    pub targets: Vec<SystemTargetEntry>,
+}
+
+fn make_system_soname(guest_path: &str, used: &mut BTreeSet<String>) -> String {
+    let leaf = Path::new(guest_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("daemon");
+    let mut slug = String::with_capacity(leaf.len());
+    for ch in leaf.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            slug.push('_');
+        }
+    }
+    if slug.is_empty() {
+        slug.push_str("bin");
+    }
+    let base = format!("libhm_sys_{slug}.so");
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut h = Sha256::new();
+    h.update(guest_path.as_bytes());
+    let short = &format!("{:x}", h.finalize())[..6];
+    let dedup = format!("libhm_sys_{slug}_{short}.so");
+    used.insert(dedup.clone());
+    dedup
+}
+
+fn try_extract_from_readers(
+    readers: &mut [ipsw_fs::ApfsReader],
+    rel: &str,
+    dest: &Path,
+) -> Result<bool> {
+    if dest.is_file() {
+        return Ok(true);
+    }
+    let rel_trimmed = rel.trim_start_matches('/');
+    for reader in readers.iter_mut() {
+        for vol_idx in 0..reader.volumes().len() {
+            if reader.extract_file_to_path(vol_idx, rel_trimmed, dest)? {
+                return Ok(true);
+            }
+            if let Some(stripped) = rel_trimmed.strip_prefix("System/Cryptexes/OS/") {
+                if reader.extract_file_to_path(vol_idx, stripped, dest)? {
+                    return Ok(true);
+                }
+            } else {
+                let cryptex_rel = format!("System/Cryptexes/OS/{rel_trimmed}");
+                if reader.extract_file_to_path(vol_idx, &cryptex_rel, dest)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn extract_tree_from_readers(
+    readers: &mut [ipsw_fs::ApfsReader],
+    rel: &str,
+    dest: &Path,
+) -> Result<usize> {
+    const SKIP_DIRS: &[&str] = &["_CodeSignature", "SC_Info", "Watch"];
+    let rel_trimmed = rel.trim_start_matches('/');
+    let mut total = 0usize;
+    for reader in readers.iter_mut() {
+        for vol_idx in 0..reader.volumes().len() {
+            total += reader.extract_tree_filtered(vol_idx, rel_trimmed, dest, SKIP_DIRS)?;
+            let cryptex_rel = format!("System/Cryptexes/OS/{rel_trimmed}");
+            total += reader.extract_tree_filtered(vol_idx, &cryptex_rel, dest, SKIP_DIRS)?;
+        }
+    }
+    Ok(total)
+}
+
+fn find_device_tree_member_in_ipsw(ipsw_path: &Path) -> Result<(String, Vec<u8>)> {
+    let f = File::open(ipsw_path).map_err(|e| e.to_string())?;
+    let mut z = ZipArchive::new(f).map_err(|e| e.to_string())?;
+    let mut candidate: Option<String> = None;
+    for i in 0..z.len() {
+        let entry = z.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name();
+        if name.starts_with("Firmware/all_flash/DeviceTree.") && name.ends_with(".im4p") {
+            candidate = Some(name.to_string());
+            break;
+        }
+    }
+    let member = candidate.ok_or("no Firmware/all_flash/DeviceTree.*.im4p found in IPSW")?;
+    let mut entry = z.by_name(&member).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok((member, bytes))
+}
+
+pub struct PrepareIosSystemOptions<'a> {
+    pub ipsw_path: &'a Path,
+    pub out_dir: &'a Path,
+    pub existing_cryptex_dmg: Option<&'a Path>,
+    pub existing_rootfs_dmg: Option<&'a Path>,
+    pub existing_cache_primary: Option<&'a Path>,
+    pub ioscache_so: &'a Path,
+    pub template_ioscache_hsp: &'a Path,
+    pub host_bundle_name: &'a str,
+    pub version_code: u32,
+}
+
+pub fn prepare_ios_simulator_system(
+    opts: &PrepareIosSystemOptions<'_>,
+) -> Result<PreparedIosSystemManifest> {
+    fs::create_dir_all(opts.out_dir).map_err(|e| e.to_string())?;
+    let ios_root = opts.out_dir.join("ios-root");
+    let work_dir = opts.out_dir.join(".prep_work");
+    fs::create_dir_all(&ios_root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let fcs_cache = opts.out_dir.join(".fcs_keys");
+
+    super::emit_progress(5, "Inspecting IPSW & DeviceTree...");
+    let summary = ipsw_fs::inspect_ipsw(opts.ipsw_path)?;
+    let (_dt_member, dt_im4p_bytes) = find_device_tree_member_in_ipsw(opts.ipsw_path)?;
+
+    // 1. Obtain decrypted SystemOS (Cryptex) DMG and RootFS DMG (reusing local cache when present)
+    let cryptex_dmg_path = if let Some(existing) = opts.existing_cryptex_dmg.filter(|p| p.is_file())
+    {
+        existing.to_path_buf()
+    } else if let Some(sys_member) = summary.system_os_member.as_deref() {
+        let leaf = Path::new(sys_member)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("SystemOS.dmg.aea");
+        let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
+        if !dec_path.is_file() {
+            super::emit_progress(10, "Extracting & decrypting SystemOS Cryptex DMG...");
+            let raw_path = work_dir.join(leaf);
+            ipsw_fs::extract_ipsw_member(opts.ipsw_path, sys_member, &raw_path)?;
+            if leaf.ends_with(".aea") {
+                super::aea_decrypt::decrypt_aea_file(&raw_path, &dec_path, &fcs_cache, |_, _| {})?;
+                let _ = fs::remove_file(&raw_path);
+            } else {
+                fs::rename(&raw_path, &dec_path).map_err(|e| e.to_string())?;
+            }
+        }
+        dec_path
+    } else {
+        return Err("IPSW missing Cryptex1,SystemOS entry".into());
+    };
+
+    let rootfs_dmg_path = if let Some(existing) = opts.existing_rootfs_dmg.filter(|p| p.is_file()) {
+        existing.to_path_buf()
+    } else {
+        let rf_member = summary
+            .rootfs_member
+            .as_deref()
+            .ok_or("IPSW missing RootFS OS entry")?;
+        let leaf = Path::new(rf_member)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("RootFS.dmg.aea");
+        let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
+        if !dec_path.is_file() {
+            super::emit_progress(20, "Extracting & decrypting RootFS DMG...");
+            let raw_path = work_dir.join(leaf);
+            ipsw_fs::extract_ipsw_member(opts.ipsw_path, rf_member, &raw_path)?;
+            if leaf.ends_with(".aea") {
+                super::aea_decrypt::decrypt_aea_file(
+                    &raw_path,
+                    &dec_path,
+                    &fcs_cache,
+                    |w, total| {
+                        if total > 0 {
+                            let pct = 20 + ((w.saturating_mul(25)) / total).min(25) as u32;
+                            super::emit_progress(
+                                pct,
+                                &format!(
+                                    "Decrypting RootFS ({:.1}/{:.1} GB)...",
+                                    w as f64 / 1e9,
+                                    total as f64 / 1e9
+                                ),
+                            );
+                        }
+                    },
+                )?;
+                let _ = fs::remove_file(&raw_path);
+            } else {
+                fs::rename(&raw_path, &dec_path).map_err(|e| e.to_string())?;
+            }
+        }
+        dec_path
+    };
+
+    // 2. Open APFS readers for both RootFS and Cryptex SystemOS
+    super::emit_progress(48, "Opening RootFS & SystemOS APFS volumes...");
+    let mut readers = vec![
+        ipsw_fs::ApfsReader::open(&rootfs_dmg_path)?,
+        ipsw_fs::ApfsReader::open(&cryptex_dmg_path)?,
+    ];
+
+    // 3. Extract core boot files, launchd.plist, SpringBoard.app, and system frameworks into ios-root
+    super::emit_progress(52, "Extracting launchd, backboardd, SpringBoard & frameworks...");
+    for &rel in SIMULATOR_ROOT_FILES {
+        let dest = ios_root.join(rel);
+        if !try_extract_from_readers(&mut readers, rel, &dest)? {
+            return Err(format!("required boot file '{rel}' not found in firmware APFS"));
+        }
+    }
+    for (idx, &tree) in SIMULATOR_ROOT_TREES.iter().enumerate() {
+        let dest = ios_root.join(tree);
+        if !dest.is_dir() {
+            let pct = 54 + ((idx * 14) / SIMULATOR_ROOT_TREES.len().max(1)) as u32;
+            super::emit_progress(pct, &format!("Extracting {tree}..."));
+            let _ = extract_tree_from_readers(&mut readers, tree, &dest)?;
+        }
+    }
+
+    // 4. Build registry.bin + identity, prepare /private/var, and prune launchd.plist
+    super::emit_progress(70, "Building IOKit registry.bin & preparing /private/var...");
+    install_iokit_registry_to_root(&dt_im4p_bytes, &ios_root)?;
+    let core_programs = prepare_ios_data_volume_and_launchd(&ios_root, false)?;
+
+    // 5. Extract every kept core daemon binary referenced by launchd.plist
+    super::emit_progress(73, "Extracting core LaunchDaemon executables...");
+    let mut extracted_execs: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_guest_paths = BTreeSet::new();
+    for guest_path in core_programs {
+        let rel = guest_path.trim_start_matches('/');
+        if rel.is_empty() || !seen_guest_paths.insert(guest_path.clone()) {
+            continue;
+        }
+        let dest = ios_root.join(rel);
+        if try_extract_from_readers(&mut readers, rel, &dest)? {
+            extracted_execs.push((guest_path, dest));
+        }
+    }
+
+    // Release APFS readers and reclaim temporary 9.5 GB RootFS DMG immediately
+    drop(readers);
+    if rootfs_dmg_path.starts_with(&work_dir) {
+        let _ = fs::remove_file(&rootfs_dmg_path);
+    }
+
+    // Also PAC-strip standalone PlugInKitDaemon dylib on disk if present
+    let pkd_dylib =
+        ios_root.join("System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon");
+    if pkd_dylib.is_file() {
+        if let Ok(mut bytes) = fs::read(&pkd_dylib) {
+            if let Ok(parsed) = harmonios_runtime::macho::parse(&bytes) {
+                if (parsed.cpu_subtype & 0x00ff_ffff) == 2
+                    && pacstrip::strip_macho_code(&mut bytes)
+                        .map(|r| r.left.is_empty())
+                        .unwrap_or(false)
+                {
+                    let off = parsed.slice_offset + 8;
+                    if off + 4 <= bytes.len() {
+                        bytes[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    }
+                    let _ = fs::write(&pkd_dylib, &bytes);
+                }
+            }
+        }
+    }
+
+    // 6. Obtain primary dyld_shared_cache_arm64e and resolve QuartzCore sw_renderer patch
+    let primary_cache = if let Some(existing) = opts.existing_cache_primary.filter(|p| p.is_file())
+    {
+        existing.to_path_buf()
+    } else {
+        let cache_extract_dir = work_dir.join("extracted_cache");
+        let map = ipsw_fs::extract_cache_from_dmg_no_hdiutil(&cryptex_dmg_path, &cache_extract_dir)?;
+        map.values()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("dyld_shared_cache_arm64e"))
+            .cloned()
+            .ok_or("dyld_shared_cache_arm64e missing after extraction")?
+    };
+
+    super::emit_progress(77, "Resolving QuartzCore WindowServer sw_renderer symbols...");
+    let qc_patch =
+        resolve_quartzcore_windowserver_patches(&primary_cache, Some(&cryptex_dmg_path))?;
+    if cryptex_dmg_path.starts_with(&work_dir) {
+        let _ = fs::remove_file(&cryptex_dmg_path);
+    }
+    println!(
+        "    QuartzCore patches ({}): AccelServer::renderer={:#x} -> B sw_renderer={:#x} ({:#010x}), CAMetalContextCreate={:#x}",
+        qc_patch.cache_uuid,
+        qc_patch.accel_renderer_addr,
+        qc_patch.sw_renderer_addr,
+        qc_patch.branch_word,
+        qc_patch.metal_context_create_addr
+    );
+
+    // 7. Compute deduplicated missing shared-cache __TEXT overlays across ALL system binaries
+    super::emit_progress(80, "Computing deduplicated shared-cache __TEXT overlays...");
+    let exec_host_paths: Vec<PathBuf> = extracted_execs.iter().map(|(_, p)| p.clone()).collect();
+    let shared_overlays = cache_pack::compute_merged_missing_cache_overlays(
+        &exec_host_paths,
+        &primary_cache,
+        opts.ioscache_so,
+    )?;
+    let overlay_blocks = shared_overlays.len();
+    let overlay_bytes: usize = shared_overlays.iter().map(|o| o.bytes.len()).sum();
+    println!(
+        "    shared system cache overlays: {} blocks ({:.2} MiB)",
+        overlay_blocks,
+        overlay_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    let backboardd_patch_overlays = cache_pack::extract_patched_cache_overlay_pages(
+        &primary_cache,
+        &[
+            (qc_patch.accel_renderer_addr, vec![qc_patch.branch_word]),
+            (
+                qc_patch.metal_context_create_addr,
+                vec![0xD280_0000, 0xD65F_03C0],
+            ),
+        ],
+    )?;
+
+    // 8. Batch-compile all system executables into `libhm_sys_*.so` in pure Rust
+    super::emit_progress(85, "Preloading shared-cache AOT context...");
+    let preload_ctx = macho::PreloadedArm64eCacheContext::load(&primary_cache)?;
+    let so_dir = work_dir.join("so");
+    fs::create_dir_all(&so_dir).map_err(|e| e.to_string())?;
+
+    let mut used_sonames = BTreeSet::new();
+    let overlay_soname = "libhm_sys_launchd.so".to_string();
+    let mut so_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut targets: Vec<SystemTargetEntry> = Vec::new();
+
+    let total_bins = extracted_execs.len();
+    for (idx, (guest_path, host_path)) in extracted_execs.iter().enumerate() {
+        let soname = if guest_path == "/sbin/launchd" {
+            used_sonames.insert(overlay_soname.clone());
+            overlay_soname.clone()
+        } else {
+            make_system_soname(guest_path, &mut used_sonames)
+        };
+        let ovs: Vec<elf_builder::CacheOverlayData> = if guest_path == "/sbin/launchd" {
+            shared_overlays.clone()
+        } else if guest_path == "/usr/libexec/backboardd" {
+            backboardd_patch_overlays.clone()
+        } else {
+            Vec::new()
+        };
+
+        let pct = 86 + ((idx * 9) / total_bins.max(1)) as u32;
+        super::emit_progress(
+            pct,
+            &format!("Compiling {guest_path} -> {soname} ({}/{total_bins})...", idx + 1),
+        );
+        match macho::build_arm64e_system_target_elf_bytes(host_path, &preload_ctx, &soname, ovs) {
+            Ok((elf_bytes, normalized_macho, _)) => {
+                // Write PAC-stripped, subtype-normalized Mach-O back to `ios-root` for standalone dyld
+                fs::write(host_path, &normalized_macho).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(host_path, fs::Permissions::from_mode(0o755));
+                }
+                let so_path = so_dir.join(&soname);
+                let elf_len = elf_bytes.len();
+                fs::write(&so_path, &elf_bytes).map_err(|e| e.to_string())?;
+                so_files.push((soname.clone(), so_path));
+                targets.push(SystemTargetEntry {
+                    guest_path: guest_path.clone(),
+                    soname,
+                    elf_bytes: elf_len,
+                });
+            }
+            Err(err) => {
+                // Non-critical helper scripts or non-executable Mach-Os are skipped; critical ones fail fast
+                if matches!(
+                    guest_path.as_str(),
+                    "/sbin/launchd"
+                        | "/usr/libexec/xpcproxy"
+                        | "/usr/libexec/backboardd"
+                        | "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+                ) {
+                    return Err(format!("critical system target {guest_path} failed: {err}"));
+                }
+                eprintln!("    [skip non-AOT daemon {guest_path}]: {err}");
+            }
+        }
+    }
+
+    let manifest = PreparedIosSystemManifest {
+        build_version: summary.build_version,
+        product_version: summary.product_version,
+        cache_uuid: preload_ctx.cache_uuid_hex,
+        overlay_soname,
+        overlay_blocks,
+        overlay_bytes,
+        quartzcore_patch: qc_patch,
+        targets,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    fs::write(ios_root.join("System/Library/Caches/idroid/ios-system-targets.json"), &manifest_bytes)
+        .map_err(|e| e.to_string())?;
+    fs::write(opts.out_dir.join("ios-system-targets.json"), &manifest_bytes)
+        .map_err(|e| e.to_string())?;
+
+    // 9. Package `iossystm-unsigned.hsp`
+    super::emit_progress(96, "Packaging iossystm-unsigned.hsp...");
+    let unsigned_hsp = opts.out_dir.join("iossystm-unsigned.hsp");
+    hap_repack::repack_iossystem_hsp(
+        opts.template_ioscache_hsp,
+        &so_files,
+        Some(&manifest_bytes),
+        opts.host_bundle_name,
+        opts.version_code,
+        &unsigned_hsp,
+    )?;
+
+    // Clean up temporary cache / ELF staging directory to reclaim disk space
+    let _ = fs::remove_dir_all(&work_dir);
+
+    super::emit_progress(100, "iOS simulator system root & iossystm.hsp ready");
+    Ok(manifest)
+}
+
+/// Incrementally append any missing `EXTRA_BOOT_DAEMON_PATHS` AOT targets (such as
+/// `/usr/libexec/launchd_cache_loader`) onto an already-built `iossystm.hsp` without
+/// re-extracting or re-compiling the 58+ existing daemons, writing only a small delta
+/// `ios-root/` tree containing the newly added PAC-stripped Mach-Os and updated manifest.
+pub fn patch_ios_simulator_targets(
+    prev_iossystm_hsp: &Path,
+    opts: &PrepareIosSystemOptions<'_>,
+) -> Result<PreparedIosSystemManifest> {
+    fs::create_dir_all(opts.out_dir).map_err(|e| e.to_string())?;
+    let ios_root = opts.out_dir.join("ios-root");
+    let work_dir = opts.out_dir.join(".prep_work");
+    let so_dir = work_dir.join("so");
+    fs::create_dir_all(&ios_root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&so_dir).map_err(|e| e.to_string())?;
+    let fcs_cache = opts.out_dir.join(".fcs_keys");
+
+    super::emit_progress(5, "Reading existing iossystm.hsp targets...");
+    let mut zin = ZipArchive::new(File::open(prev_iossystm_hsp).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+
+    let mut manifest_raw = Vec::new();
+    {
+        let mut mf = zin
+            .by_name("resources/rawfile/ios-system-targets.json")
+            .map_err(|e| format!("prev iossystm.hsp missing ios-system-targets.json: {e}"))?;
+        mf.read_to_end(&mut manifest_raw)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut manifest: PreparedIosSystemManifest =
+        serde_json::from_slice(&manifest_raw).map_err(|e| e.to_string())?;
+
+    let mut so_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut used_sonames = BTreeSet::new();
+    let mut existing_guest_paths = BTreeSet::new();
+    for t in &manifest.targets {
+        existing_guest_paths.insert(t.guest_path.clone());
+        used_sonames.insert(t.soname.clone());
+    }
+
+    for i in 0..zin.len() {
+        let mut entry = zin.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if let Some(soname) = name.strip_prefix("libs/arm64/") {
+            if soname.ends_with(".so") && !soname.contains('/') {
+                let dst = so_dir.join(soname);
+                let mut out = File::create(&dst).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                used_sonames.insert(soname.to_string());
+                so_files.push((soname.to_string(), dst));
+            }
+        }
+    }
+    drop(zin);
+
+    let missing_rels: Vec<&str> = EXTRA_BOOT_DAEMON_PATHS
+        .iter()
+        .copied()
+        .filter(|rel| !existing_guest_paths.contains(&format!("/{rel}")))
+        .collect();
+
+    if !missing_rels.is_empty() {
+        super::emit_progress(10, "Inspecting IPSW for incremental system targets...");
+        let summary = ipsw_fs::inspect_ipsw(opts.ipsw_path)?;
+
+        let cryptex_dmg_path =
+            if let Some(existing) = opts.existing_cryptex_dmg.filter(|p| p.is_file()) {
+                existing.to_path_buf()
+            } else if let Some(sys_member) = summary.system_os_member.as_deref() {
+                let leaf = Path::new(sys_member)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("SystemOS.dmg.aea");
+                let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
+                if !dec_path.is_file() {
+                    super::emit_progress(15, "Extracting & decrypting SystemOS Cryptex DMG...");
+                    let raw_path = work_dir.join(leaf);
+                    ipsw_fs::extract_ipsw_member(opts.ipsw_path, sys_member, &raw_path)?;
+                    if leaf.ends_with(".aea") {
+                        super::aea_decrypt::decrypt_aea_file(
+                            &raw_path,
+                            &dec_path,
+                            &fcs_cache,
+                            |_, _| {},
+                        )?;
+                        let _ = fs::remove_file(&raw_path);
+                    } else {
+                        fs::rename(&raw_path, &dec_path).map_err(|e| e.to_string())?;
+                    }
+                }
+                dec_path
+            } else {
+                return Err("IPSW missing Cryptex1,SystemOS entry".into());
+            };
+
+        let rootfs_dmg_path =
+            if let Some(existing) = opts.existing_rootfs_dmg.filter(|p| p.is_file()) {
+                existing.to_path_buf()
+            } else {
+                let rf_member = summary
+                    .rootfs_member
+                    .as_deref()
+                    .ok_or("IPSW missing RootFS OS entry")?;
+                let leaf = Path::new(rf_member)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("RootFS.dmg.aea");
+                let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
+                if !dec_path.is_file() {
+                    super::emit_progress(28, "Extracting & decrypting RootFS DMG...");
+                    let raw_path = work_dir.join(leaf);
+                    ipsw_fs::extract_ipsw_member(opts.ipsw_path, rf_member, &raw_path)?;
+                    if leaf.ends_with(".aea") {
+                        super::aea_decrypt::decrypt_aea_file(
+                            &raw_path,
+                            &dec_path,
+                            &fcs_cache,
+                            |w, total| {
+                                if total > 0 {
+                                    let pct =
+                                        28 + ((w.saturating_mul(30)) / total).min(30) as u32;
+                                    super::emit_progress(
+                                        pct,
+                                        &format!(
+                                            "Decrypting RootFS ({:.1}/{:.1} GB)...",
+                                            w as f64 / 1e9,
+                                            total as f64 / 1e9
+                                        ),
+                                    );
+                                }
+                            },
+                        )?;
+                        let _ = fs::remove_file(&raw_path);
+                    } else {
+                        fs::rename(&raw_path, &dec_path).map_err(|e| e.to_string())?;
+                    }
+                }
+                dec_path
+            };
+
+        super::emit_progress(62, "Extracting new system daemon Mach-Os...");
+        let mut readers = vec![
+            ipsw_fs::ApfsReader::open(&rootfs_dmg_path)?,
+            ipsw_fs::ApfsReader::open(&cryptex_dmg_path)?,
+        ];
+        let mut extracted_new: Vec<(String, PathBuf)> = Vec::new();
+        for rel in missing_rels {
+            let dest = ios_root.join(rel);
+            if try_extract_from_readers(&mut readers, rel, &dest)? {
+                extracted_new.push((format!("/{rel}"), dest));
+            }
+        }
+        drop(readers);
+        if rootfs_dmg_path.starts_with(&work_dir) {
+            let _ = fs::remove_file(&rootfs_dmg_path);
+        }
+
+        if !extracted_new.is_empty() {
+            super::emit_progress(70, "Loading dyld_shared_cache AOT context...");
+            let primary_cache =
+                if let Some(existing) = opts.existing_cache_primary.filter(|p| p.is_file()) {
+                    existing.to_path_buf()
+                } else {
+                    let cache_extract_dir = work_dir.join("extracted_cache");
+                    let map = ipsw_fs::extract_cache_from_dmg_no_hdiutil(
+                        &cryptex_dmg_path,
+                        &cache_extract_dir,
+                    )?;
+                    map.values()
+                        .find(|p| {
+                            p.file_name().and_then(|n| n.to_str())
+                                == Some("dyld_shared_cache_arm64e")
+                        })
+                        .cloned()
+                        .ok_or("dyld_shared_cache_arm64e missing after extraction")?
+                };
+            if cryptex_dmg_path.starts_with(&work_dir) {
+                let _ = fs::remove_file(&cryptex_dmg_path);
+            }
+
+            let preload_ctx = macho::PreloadedArm64eCacheContext::load(&primary_cache)?;
+            let total_new = extracted_new.len();
+            for (idx, (guest_path, host_path)) in extracted_new.iter().enumerate() {
+                let soname = make_system_soname(guest_path, &mut used_sonames);
+                let pct = 80 + ((idx * 14) / total_new.max(1)) as u32;
+                super::emit_progress(
+                    pct,
+                    &format!("Compiling {guest_path} -> {soname} ({}/{total_new})...", idx + 1),
+                );
+                let ovs = cache_pack::compute_merged_missing_cache_overlays(
+                    std::slice::from_ref(host_path),
+                    &primary_cache,
+                    opts.ioscache_so,
+                )
+                .unwrap_or_default();
+                match macho::build_arm64e_system_target_elf_bytes(
+                    host_path,
+                    &preload_ctx,
+                    &soname,
+                    ovs,
+                ) {
+                    Ok((elf_bytes, normalized_macho, _)) => {
+                        fs::write(host_path, &normalized_macho).map_err(|e| e.to_string())?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ =
+                                fs::set_permissions(host_path, fs::Permissions::from_mode(0o755));
+                        }
+                        let so_path = so_dir.join(&soname);
+                        let elf_len = elf_bytes.len();
+                        fs::write(&so_path, &elf_bytes).map_err(|e| e.to_string())?;
+                        so_files.push((soname.clone(), so_path));
+                        manifest.targets.push(SystemTargetEntry {
+                            guest_path: guest_path.clone(),
+                            soname,
+                            elf_bytes: elf_len,
+                        });
+                    }
+                    Err(err) => {
+                        if guest_path == "/usr/libexec/launchd_cache_loader" {
+                            return Err(format!(
+                                "critical target {guest_path} failed AOT compilation: {err}"
+                            ));
+                        }
+                        eprintln!("    [skip non-AOT delta daemon {guest_path}]: {err}");
+                        let _ = fs::remove_file(host_path);
+                    }
+                }
+            }
+        }
+    }
+
+    manifest
+        .targets
+        .sort_by(|a, b| a.guest_path.cmp(&b.guest_path));
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    let manifest_dest = ios_root.join("System/Library/Caches/idroid/ios-system-targets.json");
+    if let Some(parent) = manifest_dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&manifest_dest, &manifest_bytes).map_err(|e| e.to_string())?;
+    fs::write(opts.out_dir.join("ios-system-targets.json"), &manifest_bytes)
+        .map_err(|e| e.to_string())?;
+
+    super::emit_progress(96, "Repacking incremental iossystm-unsigned.hsp...");
+    let unsigned_hsp = opts.out_dir.join("iossystm-unsigned.hsp");
+    hap_repack::repack_iossystem_hsp(
+        opts.template_ioscache_hsp,
+        &so_files,
+        Some(&manifest_bytes),
+        opts.host_bundle_name,
+        opts.version_code,
+        &unsigned_hsp,
+    )?;
+    let _ = fs::remove_dir_all(&work_dir);
+    super::emit_progress(100, "Incremental iossystm.hsp & delta ios-root ready");
+    Ok(manifest)
+}
+
+// ============================================================================
+// 5. Pure-Rust POSIX/GNU Tar Packager Preserving Symlinks & Modes (`ios-root.tar`)
+// ============================================================================
+
+fn write_tar_octal(field: &mut [u8], mut val: u64) {
+    let n = field.len();
+    if n == 0 {
+        return;
+    }
+    field[n - 1] = 0;
+    for i in (0..n - 1).rev() {
+        field[i] = b'0' + ((val & 7) as u8);
+        val >>= 3;
+    }
+}
+
+fn write_tar_header<W: Write>(
+    out: &mut W,
+    name: &[u8],
+    mode: u32,
+    size: u64,
+    typeflag: u8,
+    linkname: &[u8],
+) -> Result<()> {
+    let mut hdr = [0u8; 512];
+    let nlen = name.len().min(100);
+    hdr[..nlen].copy_from_slice(&name[..nlen]);
+    write_tar_octal(&mut hdr[100..108], mode as u64);
+    write_tar_octal(&mut hdr[108..116], 0);
+    write_tar_octal(&mut hdr[116..124], 0);
+    write_tar_octal(&mut hdr[124..136], size);
+    write_tar_octal(&mut hdr[136..148], 0);
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    let llen = linkname.len().min(100);
+    hdr[157..157 + llen].copy_from_slice(&linkname[..llen]);
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+
+    let cksum: u64 = hdr.iter().map(|&b| b as u64).sum();
+    write_tar_octal(&mut hdr[148..155], cksum);
+    hdr[155] = b' ';
+    out.write_all(&hdr).map_err(|e| e.to_string())
+}
+
+fn write_gnu_long_record<W: Write>(out: &mut W, typeflag: u8, text: &[u8]) -> Result<()> {
+    let payload_len = text.len() + 1;
+    write_tar_header(
+        out,
+        b"././@LongLink",
+        0o644,
+        payload_len as u64,
+        typeflag,
+        b"",
+    )?;
+    out.write_all(text).map_err(|e| e.to_string())?;
+    out.write_all(&[0u8]).map_err(|e| e.to_string())?;
+    let pad = (512 - (payload_len % 512)) % 512;
+    if pad > 0 {
+        out.write_all(&[0u8; 512][..pad])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn pack_tar_entry_recursive<W: Write>(
+    out: &mut W,
+    base: &Path,
+    cur: &Path,
+    buf: &mut [u8],
+    count: &mut u64,
+) -> Result<()> {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(cur)
+        .map_err(|e| format!("read_dir {}: {e}", cur.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for ent in entries {
+        let path = ent.path();
+        let rel = path
+            .strip_prefix(base)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        let ft = meta.file_type();
+        let rel_bytes = rel.as_bytes();
+
+        if ft.is_symlink() {
+            let target = fs::read_link(&path).map_err(|e| e.to_string())?;
+            let target_str = target.to_string_lossy();
+            let target_bytes = target_str.as_bytes();
+            if rel_bytes.len() > 100 {
+                write_gnu_long_record(out, b'L', rel_bytes)?;
+            }
+            if target_bytes.len() > 100 {
+                write_gnu_long_record(out, b'K', target_bytes)?;
+            }
+            write_tar_header(out, rel_bytes, 0o777, 0, b'2', target_bytes)?;
+            *count += 1;
+        } else if ft.is_dir() {
+            if rel_bytes.len() > 100 {
+                write_gnu_long_record(out, b'L', rel_bytes)?;
+            }
+            write_tar_header(out, rel_bytes, 0o755, 0, b'5', b"")?;
+            *count += 1;
+            pack_tar_entry_recursive(out, base, &path, buf, count)?;
+        } else if ft.is_file() {
+            let size = meta.len();
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o111) != 0 {
+                    0o755
+                } else {
+                    0o644
+                }
+            };
+            #[cfg(not(unix))]
+            let mode = 0o755;
+
+            if rel_bytes.len() > 100 {
+                write_gnu_long_record(out, b'L', rel_bytes)?;
+            }
+            write_tar_header(out, rel_bytes, mode, size, b'0', b"")?;
+            let mut f = File::open(&path).map_err(|e| e.to_string())?;
+            let mut written = 0u64;
+            while written < size {
+                let want = ((size - written) as usize).min(buf.len());
+                let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err(format!("unexpected EOF packing {}", path.display()));
+                }
+                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                written += n as u64;
+            }
+            let pad = ((512 - (size % 512)) % 512) as usize;
+            if pad > 0 {
+                out.write_all(&[0u8; 512][..pad])
+                    .map_err(|e| e.to_string())?;
+            }
+            *count += 1;
+        }
+    }
+    Ok(())
+}
+
+pub fn pack_directory_with_symlinks_tar(src_dir: &Path, out_tar: &Path) -> Result<u64> {
+    if let Some(p) = out_tar.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let f = File::create(out_tar).map_err(|e| e.to_string())?;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, f);
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut count = 0u64;
+    pack_tar_entry_recursive(&mut writer, src_dir, src_dir, &mut buf, &mut count)?;
+    // Two 512-byte zero EOF blocks
+    writer
+        .write_all(&[0u8; 1024])
+        .map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arm64_branch_encodes_forward_and_backward_jumps() {
+        // Forward +0x36F824 (0x184301BB4 -> 0x1846713D8 from iDroid reference)
+        let b = arm64_unconditional_branch(0x18430_1BB4, 0x18467_13D8).unwrap();
+        assert_eq!(b, 0x140d_be09);
+        // Backward -4
+        assert_eq!(arm64_unconditional_branch(0x1004, 0x1000).unwrap(), 0x17ff_ffff);
+    }
+
+    #[test]
+    fn prepares_data_volume_apfs_disk_and_prunes_launchd_plist() {
+        let dir = std::env::temp_dir().join(format!("hm-ios-prep-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("ios-root");
+        fs::create_dir_all(root.join("System/Library/CoreServices")).unwrap();
+        fs::create_dir_all(root.join("System/Library/xpc")).unwrap();
+
+        let mut sv = plist::Dictionary::new();
+        sv.insert("ProductVersion".into(), plist::Value::String("27.0".into()));
+        sv.insert("ProductBuildVersion".into(), plist::Value::String("24A437".into()));
+        write_xml_plist(&root.join("System/Library/CoreServices/SystemVersion.plist"), sv).unwrap();
+
+        // Synthetic launchd.plist with 1 core job, 1 disabled job, and 1 on-demand job
+        let mut lds = plist::Dictionary::new();
+        let mut sb = plist::Dictionary::new();
+        sb.insert("Label".into(), plist::Value::String("com.apple.SpringBoard".into()));
+        sb.insert(
+            "Program".into(),
+            plist::Value::String("/System/Library/CoreServices/SpringBoard.app/SpringBoard".into()),
+        );
+        sb.insert("RunAtLoad".into(), plist::Value::Boolean(true));
+        lds.insert("sb.plist".into(), plist::Value::Dictionary(sb));
+
+        let mut wd = plist::Dictionary::new();
+        wd.insert("Label".into(), plist::Value::String("com.apple.watchdogd".into()));
+        wd.insert("Program".into(), plist::Value::String("/usr/libexec/watchdogd".into()));
+        wd.insert("RunAtLoad".into(), plist::Value::Boolean(true));
+        lds.insert("wd.plist".into(), plist::Value::Dictionary(wd));
+
+        let mut other = plist::Dictionary::new();
+        other.insert("Label".into(), plist::Value::String("com.apple.someondemand".into()));
+        other.insert("Program".into(), plist::Value::String("/usr/libexec/someondemand".into()));
+        other.insert("RunAtLoad".into(), plist::Value::Boolean(true));
+        other.insert("KeepAlive".into(), plist::Value::Boolean(true));
+        lds.insert("other.plist".into(), plist::Value::Dictionary(other));
+
+        let mut doc = plist::Dictionary::new();
+        doc.insert("LaunchDaemons".into(), plist::Value::Dictionary(lds));
+        plist::Value::Dictionary(doc)
+            .to_file_binary(root.join("System/Library/xpc/launchd.plist"))
+            .unwrap();
+
+        let progs = prepare_ios_data_volume_and_launchd(&root, false).unwrap();
+        assert!(progs.contains(&"/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string()));
+        assert!(!progs.contains(&"/usr/libexec/watchdogd".to_string()));
+
+        // Verify NXSB disk superblock was synthesized cleanly
+        let disk_bytes = fs::read(dir.join("disks/disk0s1")).unwrap();
+        assert_eq!(&disk_bytes[32..36], b"NXSB");
+
+        // Verify pruned launchd.plist
+        let pruned = plist::Value::from_file(root.join("System/Library/xpc/launchd.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let p_lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
+        assert!(p_lds.contains_key("sb.plist"));
+        assert!(!p_lds.contains_key("wd.plist"));
+        let p_other = p_lds.get("other.plist").unwrap().as_dictionary().unwrap();
+        assert!(!p_other.contains_key("RunAtLoad"));
+        assert!(!p_other.contains_key("KeepAlive"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

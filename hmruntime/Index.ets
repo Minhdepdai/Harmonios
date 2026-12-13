@@ -153,6 +153,32 @@ function launchGuest(uiContext: common.UIAbilityContext, target: RuntimeGuestTar
   });
 }
 
+export function resolveOutboundGuestTarget(
+  reqUrlRaw: string,
+  explicitBundleIdRaw: string
+): RuntimeGuestTarget | undefined {
+  const reqUrl = reqUrlRaw.trim();
+  const bid = explicitBundleIdRaw.trim();
+  if (bid.length > 0) {
+    if (bid === 'fun.oboard.harmonios.installer') return undefined;
+    const guests = collectRuntimeGuests();
+    return guests.find((g: RuntimeGuestTarget) => g.bundleId.toLowerCase() === bid.toLowerCase());
+  }
+  const colonIdx = reqUrl.indexOf(':');
+  const scheme = colonIdx > 0 ? reqUrl.substring(0, colonIdx).toLowerCase() : '';
+  if (scheme.length === 0 || scheme === 'http' || scheme === 'https') {
+    return undefined;
+  }
+  const guests = collectRuntimeGuests();
+  const bySkill = guests.find((g: RuntimeGuestTarget) => g.schemes.indexOf(scheme) >= 0);
+  if (bySkill) return bySkill;
+  const aliasBid = resolveAppleAlias(scheme);
+  if (aliasBid.length > 0) {
+    return guests.find((g: RuntimeGuestTarget) => g.bundleId.toLowerCase() === aliasBid.toLowerCase());
+  }
+  return undefined;
+}
+
 export function dispatchOutboundUrl(
   uiContext: common.UIAbilityContext | undefined,
   reqUrlRaw: string,

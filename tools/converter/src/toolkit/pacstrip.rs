@@ -10,9 +10,10 @@
 //! folded into that manifest.
 
 pub use harmonios_runtime::macho::pacstrip::{
-    ldra_whitelisted, may_contain_pac, rewrite_word, PacMode, PacReport, NOP, RET,
-    TRANSFORM_VERSION,
+    ldra_whitelisted, may_contain_pac, rewrite_word, PacMode, PacReport, TRANSFORM_VERSION,
 };
+#[cfg(test)]
+pub use harmonios_runtime::macho::pacstrip::RET;
 
 /// The mode the packaged cache was built with. Missing manifest means the
 /// pipeline default (strip), which is what `keysOff` devices need.
@@ -30,13 +31,5 @@ pub fn configured_mode() -> super::Result<PacMode> {
 /// per-image `LDRAA`/`LDRAB` whitelist the cache builder needs.
 pub fn strip_macho_code(bytes: &mut [u8]) -> super::Result<PacReport> {
     harmonios_runtime::macho::pacstrip::strip_macho_code(bytes)
-        .map_err(|error| error.into())
-}
-
-pub fn strip_macho_code_for_image(
-    bytes: &mut [u8],
-    image_path: &str,
-) -> super::Result<PacReport> {
-    harmonios_runtime::macho::pacstrip::strip_macho_code_for_image(bytes, image_path)
         .map_err(|error| error.into())
 }

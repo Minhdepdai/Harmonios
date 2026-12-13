@@ -1433,6 +1433,17 @@ pub fn compute_missing_cache_overlays(
     full_cache_path: &Path,
     ioscache_so: &Path,
 ) -> Result<Vec<super::elf_builder::CacheOverlayData>> {
+    compute_merged_missing_cache_overlays(&[exec_path.to_path_buf()], full_cache_path, ioscache_so)
+}
+
+/// Compute the deduplicated union of PAC-stripped + TLS/syscall-rewritten
+/// executable cache overlay blocks across multiple iOS executables (`launchd`,
+/// `backboardd`, `SpringBoard`, daemons) not already mapped RX in `ioscache_so`.
+pub fn compute_merged_missing_cache_overlays(
+    exec_paths: &[PathBuf],
+    full_cache_path: &Path,
+    ioscache_so: &Path,
+) -> Result<Vec<super::elf_builder::CacheOverlayData>> {
     let existing_rx = read_ioscache_rx_ranges(ioscache_so)?;
     let c = cache::load(full_cache_path)?;
     let mut by_path: std::collections::HashMap<&str, u64> =
@@ -1440,13 +1451,19 @@ pub fn compute_missing_cache_overlays(
     for img in &c.images {
         by_path.insert(img.path.as_str(), img.address);
     }
-    let exec_bytes = super::read(exec_path)?;
-    let app_image = harmonios_runtime::macho::parse(&exec_bytes)?;
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
-    for dep in &app_image.dependencies {
-        if let Some(&addr) = by_path.get(dep.path.as_str()) {
-            queue.push_back(addr);
+    for exec_path in exec_paths {
+        let Ok(exec_bytes) = super::read(exec_path) else {
+            continue;
+        };
+        let Ok(app_image) = harmonios_runtime::macho::parse(&exec_bytes) else {
+            continue;
+        };
+        for dep in &app_image.dependencies {
+            if let Some(&addr) = by_path.get(dep.path.as_str()) {
+                queue.push_back(addr);
+            }
         }
     }
     let mut missing_spans: Vec<(u64, u64)> = Vec::new();
@@ -1573,6 +1590,98 @@ pub fn compute_missing_cache_overlays(
         });
     }
     Ok(overlays)
+}
+
+/// Extract 16 KiB-aligned, PAC-stripped + TLS/syscall-rewritten RX cache pages
+/// containing the specified `(unslid_vm_addr, replacement_words)` patches so a
+/// target `.so` (such as `libhm_sys_backboardd.so`) can override just those pages
+/// via `MAP_PRIVATE | MAP_FIXED` without altering `libhm_ioscache.so` for apps.
+pub fn extract_patched_cache_overlay_pages(
+    full_cache_path: &Path,
+    patches: &[(u64, Vec<u32>)],
+) -> Result<Vec<super::elf_builder::CacheOverlayData>> {
+    if patches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = cache::load(full_cache_path)?;
+    let mut code_sections: Vec<(u64, u64, String)> = Vec::new();
+    for img in &c.images {
+        let Ok(meta) = cache::image(&c, img.address) else {
+            continue;
+        };
+        for s in &meta.sections {
+            if (s.flags & 0x8000_0400) != 0 && s.size > 0 && s.address >= c.preferred_base {
+                code_sections.push((s.address - c.preferred_base, s.size, img.path.clone()));
+            }
+        }
+    }
+
+    let mut page_offsets = BTreeSet::new();
+    for (addr, words) in patches {
+        if *addr < c.preferred_base || words.is_empty() {
+            return Err(format!("invalid cache patch address {addr:#x}"));
+        }
+        let rel = *addr - c.preferred_base;
+        let end = rel + (words.len() as u64) * 4;
+        let mut p = rel & !(PAGE - 1);
+        while p < end {
+            page_offsets.insert(p);
+            p += PAGE;
+        }
+    }
+
+    let mut out = Vec::with_capacity(page_offsets.len());
+    for page_off in page_offsets {
+        let mut bytes = cache::vm(&c, c.preferred_base + page_off, PAGE as usize)?;
+        let end = page_off + PAGE;
+        for &(sec_off, sec_size, ref img_path) in &code_sections {
+            let cs = sec_off.max(page_off);
+            let ce = (sec_off + sec_size).min(end);
+            if cs >= ce {
+                continue;
+            }
+            let ldra_allowed = pacstrip::ldra_whitelisted(img_path);
+            let mut p = ((cs - page_off) as usize) & !3;
+            let p_end = ((ce - page_off) as usize) & !3;
+            while p + 4 <= p_end {
+                let w = u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
+                let mut handled = false;
+                if w == 0xd400_1001 {
+                    bytes[p..p + 4].copy_from_slice(&0xd429_09a0u32.to_le_bytes());
+                    handled = true;
+                } else if (w & !31) == 0xd53b_d060 {
+                    let reg = w & 31;
+                    bytes[p..p + 4].copy_from_slice(&(0xaa12_03e0u32 | reg).to_le_bytes());
+                    handled = true;
+                }
+                if !handled && pacstrip::may_contain_pac(w) {
+                    if let (Some(rep), Some(class)) = pacstrip::rewrite_word(w) {
+                        let is_ldra = matches!(class, "LDRAA" | "LDRAB");
+                        if !is_ldra || ldra_allowed {
+                            bytes[p..p + 4].copy_from_slice(&rep.to_le_bytes());
+                        }
+                    }
+                }
+                p += 4;
+            }
+        }
+        // Apply caller patches onto this 16 KiB page
+        for (addr, words) in patches {
+            let rel = *addr - c.preferred_base;
+            for (wi, &word) in words.iter().enumerate() {
+                let woff = rel + (wi as u64) * 4;
+                if woff >= page_off && woff + 4 <= page_off + PAGE {
+                    let idx = (woff - page_off) as usize;
+                    bytes[idx..idx + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        out.push(super::elf_builder::CacheOverlayData {
+            cache_offset: page_off,
+            bytes,
+        });
+    }
+    Ok(out)
 }
 
 /// Collect unique `/System/Library/PrivateFrameworks/<Fw>.framework` directory

@@ -37,9 +37,7 @@ export default class InstallerAbility extends UIAbility {
       const foreground = dark ? '#F1F5F9' : '#111827';
       await mainWindow.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
-        navigationBarColor: '#00000000',
-        statusBarContentColor: foreground,
-        navigationBarContentColor: foreground
+        statusBarContentColor: foreground
       });
     } catch (err) {
       hilog.warn(DOMAIN, 'HmInstaller', 'System bar update warning: %{public}s', String(err));

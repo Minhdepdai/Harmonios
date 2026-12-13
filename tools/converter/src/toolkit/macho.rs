@@ -885,9 +885,11 @@ fn emit_embedded_dylibs(
         let Ok(canon) = raw_path.canonicalize() else {
             continue;
         };
+        #[allow(unused_mut)]
         let Ok(mut bytes) = read(&canon) else {
             continue;
         };
+        #[allow(unused_mut)]
         let Ok(mut m) = macho::parse(&bytes) else {
             continue;
         };
@@ -895,6 +897,7 @@ fn emit_embedded_dylibs(
             continue;
         }
         let slice_size = bytes.len().saturating_sub(m.slice_offset);
+        #[allow(unused_mut)]
         let (mut sig_off, mut sig_sz, mut code_end) =
             parse_dylib_signature(&bytes, m.slice_offset, slice_size);
         if sig_off == 0 && sig_sz == 0 {
@@ -1180,9 +1183,11 @@ fn collect_embedded_dylibs_for_elf(
         let Ok(canon) = raw_path.canonicalize() else {
             continue;
         };
+        #[allow(unused_mut)]
         let Ok(mut bytes) = read(&canon) else {
             continue;
         };
+        #[allow(unused_mut)]
         let Ok(mut m) = macho::parse(&bytes) else {
             continue;
         };
@@ -1190,6 +1195,7 @@ fn collect_embedded_dylibs_for_elf(
             continue;
         }
         let slice_size = bytes.len().saturating_sub(m.slice_offset);
+        #[allow(unused_mut)]
         let (mut sig_off, mut sig_sz, mut code_end) =
             parse_dylib_signature(&bytes, m.slice_offset, slice_size);
         if sig_off == 0 && sig_sz == 0 {
@@ -2205,6 +2211,326 @@ pub fn build_target_elf_bytes(
         "pureRustElf": true,
     });
     Ok((elf_bytes, info))
+}
+
+/// Preloaded shared-cache metadata for fast batch compilation of multiple
+/// `arm64e` iOS system binaries (`launchd`, `backboardd`, `SpringBoard`, daemons)
+/// without reloading `dyld_shared_cache` or re-scanning Swift auth sites per binary.
+pub struct PreloadedArm64eCacheContext {
+    pub cache_uuid_hex: String,
+    pub objc_cache_uuid: [u8; 16],
+    pub objc_runtime_symbols: Vec<(String, u64)>,
+    pub scene_idle_ranges: Vec<(u64, u64)>,
+    pub swift_abi_auth_sites: Vec<(u64, u64, u64)>,
+}
+
+impl PreloadedArm64eCacheContext {
+    pub fn load(cache_path: &Path) -> Result<Self> {
+        let c = cache::load(cache_path)?;
+        let mut libraries = BTreeSet::new();
+        libraries.insert("/usr/lib/swift/libswiftCore.dylib".to_string());
+        let selected_path = root().join("artifacts/ios27-aot/package.json");
+        if selected_path.is_file() {
+            if let Ok(selected) = super::json(&selected_path) {
+                if selected["primaryUUID"] == c.files[0].uuid {
+                    for image in selected["demandImages"].as_array().into_iter().flatten() {
+                        if let Some(p) = image["path"].as_str() {
+                            libraries.insert(p.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let mut auth_sites = Vec::new();
+        for library in libraries {
+            let Some(image) = cache::find_image(&c, &library) else {
+                continue;
+            };
+            let Ok(meta) = cache::image(&c, image.address) else {
+                continue;
+            };
+            for sec in meta.sections {
+                if sec.flags & 0x8000_0400 == 0 {
+                    continue;
+                }
+                for offset in (0..sec.size).step_by(16 * 1024 * 1024) {
+                    let start = offset.saturating_sub(12);
+                    let end_s = (offset + 16 * 1024 * 1024 + 16).min(sec.size);
+                    let Ok(code) = cache::vm(&c, sec.address + start, (end_s - start) as usize) else {
+                        continue;
+                    };
+                    for at in (12..code.len().saturating_sub(15)).step_by(4) {
+                        let checked = u32le(&code, at + 4)? == 0xaa10_03f1
+                            && u32le(&code, at + 8)? == 0xdac1_47f1
+                            && u32le(&code, at + 12)? == 0xeb11_021f;
+                        let witness = u32le(&code, at - 4)? == 0xf2e5_c7f1;
+                        if u32le(&code, at)? == 0xdac1_1a30 && (checked || witness) {
+                            auth_sites.push((
+                                sec.address + start + at as u64 - c.preferred_base,
+                                u64le(&code, at - 12)?,
+                                u64le(&code, at - 4)?,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        auth_sites.sort();
+        auth_sites.dedup();
+
+        let mut objc_runtime_symbols = Vec::new();
+        for name in [
+            "_objc_getClass",
+            "_objc_allocateClassPair",
+            "_objc_registerClassPair",
+            "_class_addMethod",
+            "_object_getClass",
+            "_class_getName",
+            "_class_copyIvarList",
+            "_ivar_getName",
+            "_ivar_getOffset",
+            "_ivar_getTypeEncoding",
+            "_sel_registerName",
+            "_sel_getName",
+            "_class_addProtocol",
+            "_class_conformsToProtocol",
+            "_objc_getProtocol",
+            "_protocol_getName",
+            "_class_getMethodImplementation",
+            "_class_respondsToSelector",
+            "_class_copyMethodList",
+            "_method_getName",
+            "_method_getImplementation",
+            "_method_getTypeEncoding",
+            "_class_getSuperclass",
+            "_class_getInstanceMethod",
+            "_objc_copyProtocolList",
+            "_protocol_getMethodDescription",
+            "_objc_setExceptionPreprocessor",
+        ] {
+            let offset = cache::code_export(&c, "/usr/lib/libobjc.A.dylib", name)?;
+            objc_runtime_symbols.push((name.to_string(), offset));
+        }
+        objc_runtime_symbols.push((
+            "_free".to_string(),
+            cache::code_export(&c, "/usr/lib/system/libsystem_malloc.dylib", "_free")?,
+        ));
+        objc_runtime_symbols.push((
+            "_dlopen".to_string(),
+            cache::code_export(&c, "/usr/lib/system/libdyld.dylib", "_dlopen")?,
+        ));
+        objc_runtime_symbols.push((
+            "_dlsym".to_string(),
+            cache::code_export(&c, "/usr/lib/system/libdyld.dylib", "_dlsym")?,
+        ));
+
+        let scene_idle_ranges = collect_runloop_extents(&c)?;
+        let uuid_hex = c.files[0].uuid.clone();
+        let mut objc_cache_uuid = [0u8; 16];
+        if uuid_hex.len() == 32 {
+            for i in 0..16 {
+                objc_cache_uuid[i] =
+                    u8::from_str_radix(&uuid_hex[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(Self {
+            cache_uuid_hex: uuid_hex,
+            objc_cache_uuid,
+            objc_runtime_symbols,
+            scene_idle_ranges,
+            swift_abi_auth_sites: auth_sites,
+        })
+    }
+}
+
+/// Fast batch builder for `arm64e` iOS system executables using a preloaded cache
+/// context and caller-supplied `cache_overlays` (also returns the PAC-stripped,
+/// `arm64`-normalized Mach-O bytes to write back to `ios-root/`).
+pub fn build_arm64e_system_target_elf_bytes(
+    input: &Path,
+    ctx: &PreloadedArm64eCacheContext,
+    soname: &str,
+    cache_overlays: Vec<super::elf_builder::CacheOverlayData>,
+) -> Result<(Vec<u8>, Vec<u8>, serde_json::Value)> {
+    let path = input.canonicalize().map_err(|e| e.to_string())?;
+    let mut b = read(&path)?;
+    let mut m = macho::parse(&b)?;
+    let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    if m.architecture != "arm64"
+        || m.encrypted
+        || m.file_type != 2
+        || (!is_arm64e && (m.cpu_subtype & 0x00ff_ffff) != 0)
+    {
+        return Err(format!(
+            "{}: expected unencrypted ARM64/ARM64e Mach-O executable (type={})",
+            input.display(),
+            m.file_type
+        ));
+    }
+    if is_arm64e {
+        let pac = super::pacstrip::strip_macho_code(&mut b)?;
+        if !pac.left.is_empty() {
+            return Err(format!(
+                "{}: unrewritable PAC instructions remain ({} sites)",
+                input.display(),
+                pac.left.len()
+            ));
+        }
+        let subtype_off = m.slice_offset + 8;
+        if subtype_off + 4 <= b.len() {
+            b[subtype_off..subtype_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        m = macho::parse(&b)?;
+    }
+    let f = macho::fixups::parse(&b, &m)?;
+    let s = audit(&b, &m, &f)?;
+    let mut segs = m
+        .segments
+        .iter()
+        .filter(|seg| seg.protection != 0 && seg.vm_size != 0)
+        .collect::<Vec<_>>();
+    segs.sort_by_key(|seg| seg.vm_address);
+    let text = segs.first().ok_or("missing segments")?;
+    if text.name != "__TEXT" || text.file_offset != 0 {
+        return Err("expected __TEXT first at file zero".into());
+    }
+    let base = text.vm_address;
+    let end = segs.iter().map(|seg| seg.vm_address + seg.vm_size).max().unwrap();
+    if end - base > 512 * 1024 * 1024 || m.entry_vm_address.is_none() {
+        return Err("unsupported span or entry".into());
+    }
+    let entry_offset = m.entry_vm_address.unwrap() - base;
+    let entry_original_word = if (entry_offset as usize) <= b.len().saturating_sub(4) {
+        cache::u32le(&b, entry_offset as usize)?
+    } else {
+        0
+    };
+    let replay_kind = entry_replay_kind(entry_original_word);
+    let entry_witness_installed = replay_kind != 0
+        && entry_offset >= m.slice_offset as u64 + text.file_offset
+        && entry_offset + 4 <= m.slice_offset as u64 + text.file_offset + text.file_size
+        && !s.addresses.iter().any(|(_, file, _, _)| *file == entry_offset);
+
+    let mut elf_segments = Vec::with_capacity(segs.len());
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.protection & 6 == 6 {
+            return Err("writable executable segment".into());
+        }
+        let mut seg_bytes = vec![0u8; seg.vm_size as usize];
+        if seg.file_size > 0 {
+            let src_start = m.slice_offset + seg.file_offset as usize;
+            let src_end = src_start + seg.file_size as usize;
+            let src = b
+                .get(src_start..src_end)
+                .ok_or("truncated Mach-O segment bytes")?;
+            seg_bytes[..src.len()].copy_from_slice(src);
+
+            if (seg.protection & 4) != 0 {
+                let code_ranges: Vec<(usize, usize)> = m
+                    .sections
+                    .iter()
+                    .filter(|sec| {
+                        let off = u64::from(sec.file_offset);
+                        (sec.flags & 0x8000_0400) != 0
+                            && off >= seg.file_offset
+                            && off + sec.size <= seg.file_offset + seg.file_size
+                    })
+                    .map(|sec| {
+                        let rel_start = (u64::from(sec.file_offset) - seg.file_offset) as usize;
+                        let rel_end = rel_start.saturating_add(sec.size as usize).min(src.len());
+                        (rel_start, rel_end)
+                    })
+                    .collect();
+                for (r_start, r_end) in code_ranges {
+                    let mut scan = r_start;
+                    while scan + 4 <= r_end {
+                        let w = u32::from_le_bytes(seg_bytes[scan..scan + 4].try_into().unwrap());
+                        let replacement = if w == DARWIN_SVC_80 {
+                            Some(HARMONIOS_SVC_BRK)
+                        } else if (w & !31) == 0xd53b_d060 {
+                            Some(0xd429_4000 | ((w & 31) << 5))
+                        } else {
+                            None
+                        };
+                        if let Some(v) = replacement {
+                            seg_bytes[scan..scan + 4].copy_from_slice(&v.to_le_bytes());
+                            let b_at = src_start + scan;
+                            if b_at + 4 <= b.len() {
+                                b[b_at..b_at + 4].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                        scan += 4;
+                    }
+                }
+            }
+
+            let seg_file_start = m.slice_offset as u64 + seg.file_offset;
+            let seg_file_end = seg_file_start + seg.file_size;
+            for &(_, file, _, _) in &s.addresses {
+                if file >= seg_file_start && file + 4 <= seg_file_end {
+                    let rel = (file - seg_file_start) as usize;
+                    seg_bytes[rel..rel + 4].copy_from_slice(&VWT_ADDRESS_BRK.to_le_bytes());
+                }
+            }
+            if i == 0 && entry_witness_installed {
+                if entry_offset < seg_file_start || entry_offset + 4 > seg_file_end {
+                    return Err("entry witness site outside __TEXT".into());
+                }
+                let rel = (entry_offset - seg_file_start) as usize;
+                seg_bytes[rel..rel + 4].copy_from_slice(&0xd43f_ffc0u32.to_le_bytes());
+            }
+        }
+        elf_segments.push(super::elf_builder::TargetSegmentData {
+            offset: seg.vm_address - base,
+            vm_size: seg.vm_size,
+            protection: u64::from(seg.protection),
+            bytes: seg_bytes,
+        });
+    }
+
+    let embedded_dylibs = collect_embedded_dylibs_for_elf(&path);
+    let embedded_dylib_count = embedded_dylibs.len();
+    let cache_overlay_count = cache_overlays.len();
+
+    let elf_input = super::elf_builder::TargetElfInput {
+        span: end - base,
+        entry_offset,
+        entry_original_word,
+        entry_replay_kind: replay_kind,
+        entry_witness_installed: u32::from(entry_witness_installed),
+        entry_witness_instruction: 0xd43f_ffc0,
+        swift_vwt_address_brk: VWT_ADDRESS_BRK,
+        segments: elf_segments,
+        swift_vwt_address_sites: s.addresses,
+        swift_local_types: s.nominal,
+        swift_local_conformances: s.local,
+        swift_value_witness_loads: s.vwt,
+        swift_opaques: s.opaque,
+        swift_witnesses: Vec::new(),
+        swift_abi_references: Vec::new(),
+        objc_runtime_symbols: ctx.objc_runtime_symbols.clone(),
+        scene_idle_ranges: ctx.scene_idle_ranges.clone(),
+        swift_abi_auth_sites: ctx.swift_abi_auth_sites.clone(),
+        objc_cache_uuid: ctx.objc_cache_uuid,
+        objc_pointers: Vec::new(),
+        embedded_dylibs,
+        cache_overlays,
+    };
+
+    let elf_bytes = super::elf_builder::build_target_elf(soname, &elf_input)?;
+    let info = serde_json::json!({
+        "soname": soname,
+        "elfBytes": elf_bytes.len(),
+        "imageSHA256": hash(&b),
+        "cacheUUID": ctx.cache_uuid_hex,
+        "span": end - base,
+        "entryOffset": entry_offset,
+        "entryWitnessInstalled": entry_witness_installed,
+        "embeddedDylibCount": embedded_dylib_count,
+        "cacheOverlayCount": cache_overlay_count,
+        "pureRustElf": true,
+    });
+    Ok((elf_bytes, b, info))
 }
 
 /// Directly compile a Mach-O ARM64 executable into a HarmonyOS AArch64 ELF64

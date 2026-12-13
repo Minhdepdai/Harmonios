@@ -645,8 +645,15 @@ impl HdcDeserialize for TransferPayload {
         let mut result = TransferPayload::default();
         let mut offset = 0;
         while offset < bytes.len() {
+            if bytes[offset] == 0 {
+                // Zero-padded 64-byte `TransferPayload` header ends at the first 0x00 tag byte.
+                break;
+            }
             let tag_key = read_varint_u32(bytes, &mut offset)?;
             let (field_number, wire_type) = read_tag_wire_type(tag_key);
+            if field_number == 0 {
+                break;
+            }
             match field_number {
                 1 => result.index = read_u64_field(wire_type, bytes, &mut offset)?,
                 2 => {

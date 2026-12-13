@@ -24,6 +24,7 @@ char *hm_ohos_inst_start_update_runtime();
 char *hm_ohos_inst_start_install_ipa(const char *ipa_path, bool launch);
 char *hm_ohos_inst_start_extract_system_apps(const char *ipsw_path);
 char *hm_ohos_inst_start_install_system_apps(const char *ids_csv, bool force_reinstall, bool launch_home);
+char *hm_ohos_inst_start_prepare_simulator(const char *ipsw_path, bool launch);
 char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name);
 char *hm_ohos_inst_uninstall_app(const char *module_name);
 }
@@ -198,6 +199,18 @@ napi_value NapiStartInstallSystemApps(napi_env env, napi_callback_info info) {
     return TakeRustString(env, hm_ohos_inst_start_install_system_apps(csv.c_str(), forceReinstall, launchHome));
 }
 
+napi_value NapiStartPrepareSimulator(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string path = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    bool launch = true;
+    if (argc >= 2) {
+        napi_get_value_bool(env, argv[1], &launch);
+    }
+    return TakeRustString(env, hm_ohos_inst_start_prepare_simulator(path.c_str(), launch));
+}
+
 napi_value NapiLaunchApp(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2] = {nullptr, nullptr};
@@ -233,6 +246,7 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"startInstallIpa", nullptr, NapiStartInstallIpa, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startExtractSystemApps", nullptr, NapiStartExtractSystemApps, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startInstallSystemApps", nullptr, NapiStartInstallSystemApps, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startPrepareSimulator", nullptr, NapiStartPrepareSimulator, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"launchApp", nullptr, NapiLaunchApp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"uninstallApp", nullptr, NapiUninstallApp, nullptr, nullptr, nullptr, napi_default, nullptr},
     };

@@ -3,7 +3,7 @@
     "name": "hmruntime",
     "type": "shared",
     "description": "$string:module_desc",
-    "deviceTypes": ["phone", "tablet", "2in1"],
+    "deviceTypes": ["phone", "tablet"],
     "deliveryWithInstall": true,
     "installationFree": false
   }

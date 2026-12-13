@@ -1,15 +1,4 @@
-mod analyzer;
-mod aot;
-mod deb;
-mod device;
-mod ir;
-mod manifest;
-mod sha256;
-mod splash;
-mod toolkit;
-mod unpacker;
-
-use device::DeviceManager;
+use harmonios_converter::{analyzer, aot, device::DeviceManager, toolkit, unpacker};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -262,6 +251,10 @@ fn main() {
         | "pack-macho"
         | "build-target-elf"
         | "import-ipsw"
+        | "slim-installer-templates"
+        | "optimize-installer-hap"
+        | "resolve-quartzcore-patches"
+        | "prepare-ios-system"
         | "pack-probe"
         | "pack-darwin-probe"
         | "make-bootstrap-fixture"

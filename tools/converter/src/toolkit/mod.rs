@@ -9,6 +9,7 @@ pub mod download;
 pub mod elf_builder;
 pub mod extract;
 pub mod hap_repack;
+pub mod ios_system_prep;
 pub mod ipsw_fs;
 mod fixtures;
 mod headers;
@@ -443,6 +444,62 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             let sysroot_dir = Path::new(arg(&a, 2)?);
             import_ipsw_to_sysroot(ipsw_path, sysroot_dir)
         }
+        "slim-installer-templates" => ios_system_prep::slim_and_version_installer_templates(
+            Path::new(arg(&a, 1)?),
+            Path::new(arg(&a, 2)?),
+            Path::new(arg(&a, 3)?),
+        ),
+        "optimize-installer-hap" => ios_system_prep::optimize_installer_hap(Path::new(arg(&a, 1)?)),
+        "resolve-quartzcore-patches" => {
+            let primary = Path::new(arg(&a, 1)?);
+            let dmg = option(&a, "--cryptex-dmg").map(Path::new);
+            let spec = ios_system_prep::resolve_quartzcore_windowserver_patches(primary, dmg)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&spec).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "prepare-ios-system" => {
+            let ipsw_path = Path::new(arg(&a, 1)?);
+            let out_dir = Path::new(arg(&a, 2)?);
+            let cryptex_dmg = option(&a, "--cryptex-dmg").map(Path::new);
+            let rootfs_dmg = option(&a, "--rootfs-dmg").map(Path::new);
+            let cache_primary = option(&a, "--cache").map(Path::new);
+            let default_ioscache_so = root().join("ioscache/libs/arm64-v8a/libhm_ioscache.so");
+            let ioscache_so = option(&a, "--ioscache-so")
+                .map(Path::new)
+                .unwrap_or(default_ioscache_so.as_path());
+            let default_tmpl_hsp =
+                root().join("tools/installer/.cache/templates/ioscache-shell-unsigned.hsp");
+            let template_hsp = option(&a, "--template-hsp")
+                .map(Path::new)
+                .unwrap_or(default_tmpl_hsp.as_path());
+            let bundle = option(&a, "--bundle").unwrap_or("fun.oboard.harmonios");
+            let vcode = option(&a, "--version-code")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1_000_165);
+            let manifest = ios_system_prep::prepare_ios_simulator_system(
+                &ios_system_prep::PrepareIosSystemOptions {
+                    ipsw_path,
+                    out_dir,
+                    existing_cryptex_dmg: cryptex_dmg,
+                    existing_rootfs_dmg: rootfs_dmg,
+                    existing_cache_primary: cache_primary,
+                    ioscache_so,
+                    template_ioscache_hsp: template_hsp,
+                    host_bundle_name: bundle,
+                    version_code: vcode,
+                },
+            )?;
+            println!(
+                "Prepared {} system AOT targets (build {}, cache {})",
+                manifest.targets.len(),
+                manifest.build_version,
+                manifest.cache_uuid
+            );
+            Ok(())
+        }
         "cache-info" => {
             let c = harmonios_runtime::cache::read(Path::new(arg(&a, 1)?))?;
             println!(
@@ -463,7 +520,7 @@ pub(crate) fn pack_target(input: &Path, out: &Path) -> Result<()> {
     macho::pack(input, out, "target")
 }
 
-pub(crate) fn app_command(args: &[String]) -> Result<()> {
+pub fn app_command(args: &[String]) -> Result<()> {
     apps::execute(args)
 }
 

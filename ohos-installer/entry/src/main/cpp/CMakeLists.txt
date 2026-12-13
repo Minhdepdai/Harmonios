@@ -14,6 +14,7 @@ add_library(harmonios_ohos_installer STATIC IMPORTED)
 set_target_properties(harmonios_ohos_installer PROPERTIES IMPORTED_LOCATION "${RUST_LIB}")
 
 add_library(hm_installer SHARED napi_init.cpp)
+target_compile_options(hm_installer PRIVATE -Wno-unused-command-line-argument)
 target_link_options(hm_installer PRIVATE -Wl,--gc-sections -Wl,--strip-all)
 target_link_libraries(hm_installer PRIVATE
     harmonios_ohos_installer

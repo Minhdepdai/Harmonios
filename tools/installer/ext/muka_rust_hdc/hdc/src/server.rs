@@ -9,7 +9,7 @@ use std::io::{self, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use zip::ZipArchive;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, trace, warn};
@@ -2967,8 +2967,14 @@ async fn handle_server_file_recv(
                             }
                         };
                         let data_bytes = &task.payload[64..];
-                        file.write_all(data_bytes).await?;
-                        total_received += data_bytes.len() as u64;
+                        let write_len = if tp.uncompress_size > 0 {
+                            (tp.uncompress_size as usize).min(data_bytes.len())
+                        } else {
+                            data_bytes.len()
+                        };
+                        file.seek(std::io::SeekFrom::Start(tp.index)).await?;
+                        file.write_all(&data_bytes[..write_len]).await?;
+                        total_received += write_len as u64;
                         debug!("FileData: index={}, compress_size={}, uncompress_size={}, total_received={}/{}",
                             tp.index, tp.compress_size, tp.uncompress_size, total_received, file_size);
 

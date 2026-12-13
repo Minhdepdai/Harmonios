@@ -114,6 +114,8 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/signed_guest_view.cpp"
     "${HM_ROOT}/native/platform/guest_session_owner.cpp"
     "${HM_ROOT}/native/platform/guest_registry.cpp"
+    "${HM_ROOT}/native/platform/vpm_daemons.cpp"
+    "${HM_ROOT}/native/platform/vpm_simulator.cpp"
     "${HM_ROOT}/native/platform/guest_network.cpp"
     "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp"
