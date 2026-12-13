@@ -94,6 +94,13 @@ static void WriteLaunchRequest(NSString *bundleId) {
         @"bundleId": bundleId,
         @"ts": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0))
     });
+    Class lsCls = NSClassFromString(@"LSApplicationWorkspace");
+    if (lsCls && [lsCls respondsToSelector:@selector(defaultWorkspace)]) {
+        id ws = [lsCls performSelector:@selector(defaultWorkspace)];
+        if (ws && [ws respondsToSelector:@selector(openApplicationWithBundleID:)]) {
+            ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, @selector(openApplicationWithBundleID:), bundleId);
+        }
+    }
 }
 
 static void WriteUninstallRequest(NSString *bundleId, NSString *name) {
@@ -1208,7 +1215,7 @@ static void InstallBatteryCenterBridge(void) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _xpcQueue = dispatch_queue_create("fun.oboard.harmonios.widgetkit.xpc", DISPATCH_QUEUE_SERIAL);
+        _xpcQueue = dispatch_queue_create("fun.oboard.harmonios.widgetkit.xpc", DISPATCH_QUEUE_CONCURRENT);
         _connections = [NSMutableDictionary dictionary];
         _descriptorsByExt = [NSMutableDictionary dictionary];
         _pendingDescriptorCallbacks = [NSMutableDictionary dictionary];
@@ -1304,26 +1311,78 @@ typedef struct {
     double trailing;
 } HMCHSEdgeInsets;
 
-- (id)buildCHSWidgetMetricsForSize:(CGSize)size scale:(double)scale {
+void HMExtractWidgetMetricsInfo(id chsWidget, id chsMetrics, long long *outFamily, double *outMargins4, double *outCornerRadius) {
+    if (outFamily) {
+        long long fam = 1;
+        if (chsWidget && [chsWidget respondsToSelector:@selector(family)]) {
+            fam = ((long long (*)(id, SEL))objc_msgSend)(chsWidget, @selector(family));
+        }
+        *outFamily = fam;
+    }
+    if (outMargins4) {
+        HMCHSEdgeInsets ins = {16.0, 16.0, 16.0, 16.0};
+        if (chsMetrics && [chsMetrics respondsToSelector:@selector(contentMargins)]) {
+            ins = ((HMCHSEdgeInsets (*)(id, SEL))objc_msgSend)(chsMetrics, @selector(contentMargins));
+        }
+        outMargins4[0] = ins.top;
+        outMargins4[1] = ins.leading;
+        outMargins4[2] = ins.bottom;
+        outMargins4[3] = ins.trailing;
+    }
+    if (outCornerRadius) {
+        double cr = 22.0;
+        if (chsMetrics && [chsMetrics respondsToSelector:@selector(cornerRadius)]) {
+            double v = ((double (*)(id, SEL))objc_msgSend)(chsMetrics, @selector(cornerRadius));
+            if (v > 1.0 && v < 60.0) cr = v;
+        }
+        *outCornerRadius = cr;
+    }
+}
+
+- (id)buildCHSWidgetMetricsForSize:(CGSize)size family:(long long)family scale:(double)scale {
     (void)scale;
+    // Prefer Apple's own SBHWidgetMetricsProvider when available so margins,
+    // cornerRadius, and layoutInsets match SpringBoardHome's exact layout.
+    id provider = (gHomeVC.iconManager && [gHomeVC.iconManager respondsToSelector:@selector(widgetMetricsProvider)])
+        ? [gHomeVC.iconManager performSelector:@selector(widgetMetricsProvider)] : nil;
+    id sysMetrics = nil;
+    SEL sysSel = NSSelectorFromString(@"systemMetricsForFamily:");
+    if (provider && [provider respondsToSelector:sysSel]) {
+        sysMetrics = ((id (*)(id, SEL, long long))objc_msgSend)(provider, sysSel, family);
+        static NSMutableSet *loggedFams = nil;
+        if (!loggedFams) loggedFams = [NSMutableSet set];
+        if (sysMetrics && ![loggedFams containsObject:@(family)]) {
+            [loggedFams addObject:@(family)];
+            fprintf(stderr, "VPM [WidgetMetrics] family=%lld card=%.1fx%.1f systemMetrics=%s\n",
+                    family, size.width, size.height, [[sysMetrics description] UTF8String]);
+            fflush(stderr);
+        }
+    }
     Class metricsCls = NSClassFromString(@"CHSWidgetMetrics");
-    if (!metricsCls) return nil;
-    // IMPORTANT: CHSWidgetMetrics.scaleFactor is the widget content zoom factor
-    // (1.0 = unit scale, NOT UIScreen.scale!). Passing displayScale (3.5) here
-    // zooms the archived SwiftUI widget 3.5x inside its frame!
+    if (!metricsCls) return sysMetrics;
+    // Use systemMetrics directly if its size fits our card; otherwise build with
+    // exact card size + systemMetrics.margins (or 14pt fallback) and unit scaleFactor=1.0.
+    if (sysMetrics && [sysMetrics respondsToSelector:@selector(size)]) {
+        CGSize smSz = ((CGSize (*)(id, SEL))objc_msgSend)(sysMetrics, @selector(size));
+        if (smSz.width > 20.0 && smSz.height > 20.0 &&
+            fabs(smSz.width - size.width) <= 4.0 && fabs(smSz.height - size.height) <= 4.0) {
+            return sysMetrics;
+        }
+    }
+    id margins = (sysMetrics && [sysMetrics respondsToSelector:@selector(margins)])
+        ? [sysMetrics performSelector:@selector(margins)] : nil;
     Class marginsCls = NSClassFromString(@"CHSWidgetMargins");
     SEL marginsInitSel = NSSelectorFromString(@"initWithSafeAreaInsets:layoutInsets:contentMargins:backgroundRemovedContentMargins:");
     SEL metricsMarginsSel = NSSelectorFromString(@"initWithSize:cornerRadius:scaleFactor:fontStyle:margins:supportsDynamicText:");
-    if (marginsCls && [marginsCls instancesRespondToSelector:marginsInitSel] &&
-        [metricsCls instancesRespondToSelector:metricsMarginsSel]) {
+    if (!margins && marginsCls && [marginsCls instancesRespondToSelector:marginsInitSel]) {
         HMCHSEdgeInsets contentPad = { 14.0, 14.0, 14.0, 14.0 };
         HMCHSEdgeInsets zeroPad = { 0.0, 0.0, 0.0, 0.0 };
-        id margins = ((id (*)(id, SEL, HMCHSEdgeInsets, HMCHSEdgeInsets, HMCHSEdgeInsets, HMCHSEdgeInsets))objc_msgSend)(
+        margins = ((id (*)(id, SEL, HMCHSEdgeInsets, HMCHSEdgeInsets, HMCHSEdgeInsets, HMCHSEdgeInsets))objc_msgSend)(
             [marginsCls alloc], marginsInitSel, contentPad, zeroPad, contentPad, contentPad);
-        if (margins) {
-            return ((id (*)(id, SEL, CGSize, double, double, long long, id, unsigned long long))objc_msgSend)(
-                [metricsCls alloc], metricsMarginsSel, size, 22.0, 1.0, 0LL, margins, 1ULL);
-        }
+    }
+    if (margins && [metricsCls instancesRespondToSelector:metricsMarginsSel]) {
+        return ((id (*)(id, SEL, CGSize, double, double, long long, id, unsigned long long))objc_msgSend)(
+            [metricsCls alloc], metricsMarginsSel, size, 22.0, 1.0, 0LL, margins, 1ULL);
     }
     if ([metricsCls instancesRespondToSelector:@selector(initWithSize:cornerRadius:scaleFactor:fontStyle:)]) {
         return [[metricsCls alloc] initWithSize:size cornerRadius:22.0 scaleFactor:1.0 fontStyle:0LL];
@@ -1331,7 +1390,7 @@ typedef struct {
     if ([metricsCls instancesRespondToSelector:@selector(initWithSize:cornerRadius:)]) {
         return [[metricsCls alloc] initWithSize:size cornerRadius:22.0];
     }
-    return nil;
+    return sysMetrics;
 }
 
 - (id)buildCHSWidgetForExt:(NSString *)extBid container:(NSString *)containerBid kind:(NSString *)kind family:(long long)family descriptor:(id)descriptor {
@@ -1516,7 +1575,7 @@ typedef struct {
             }
 
             id chsWidget = [self buildCHSWidgetForExt:extBid container:resolvedContainer kind:resolvedKind family:family descriptor:matchedDescriptor];
-            id chsMetrics = [self buildCHSWidgetMetricsForSize:size scale:scale];
+            id chsMetrics = [self buildCHSWidgetMetricsForSize:size family:family scale:scale];
             if (!chsWidget || !chsMetrics) {
                 fprintf(stderr, "VPM [WidgetKitXPC] Failed to build CHSWidget/CHSWidgetMetrics for %s\n", extBid.UTF8String);
                 fflush(stderr);
@@ -1938,6 +1997,10 @@ static BOOL HMDisplaysCloseBox(id self, SEL _cmd, id iv) {
     (void)_cmd; (void)iv;
     return [self respondsToSelector:@selector(isEditing)] && ((BOOL (*)(id, SEL))objc_msgSend)(self, @selector(isEditing));
 }
+static long long HMCloseBoxType(id self, SEL _cmd, id iv) {
+    (void)self; (void)_cmd; (void)iv;
+    return 1LL; // SBMinusCloseBoxView (−)
+}
 static void HMCloseBoxTapped(id self, SEL _cmd, id iv) {
     (void)self; (void)_cmd;
     [gHomeVC handleCloseBoxTappedForIconView:iv];
@@ -2234,6 +2297,8 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
             method_setImplementation(m, (IMP)HMReturnYES);
         if ((m = class_getInstanceMethod(mgrCls, @selector(iconViewDisplaysCloseBox:))))
             method_setImplementation(m, (IMP)HMDisplaysCloseBox);
+        if ((m = class_getInstanceMethod(mgrCls, NSSelectorFromString(@"closeBoxTypeForIconView:"))))
+            method_setImplementation(m, (IMP)HMCloseBoxType);
         if ((m = class_getInstanceMethod(mgrCls, @selector(iconShouldAllowCloseBoxTap:))))
             method_setImplementation(m, (IMP)HMReturnYES1);
         if ((m = class_getInstanceMethod(mgrCls, @selector(iconCloseBoxTapped:))))
@@ -2432,19 +2497,10 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
 
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [self ensureAllPagesVisible];
-                id dragMgr = [self.iconManager respondsToSelector:@selector(iconDragManager)]
-                    ? [self.iconManager performSelector:@selector(iconDragManager)] : nil;
-                UIView *curLV = [self currentIconListView];
-                UIView *sampleIV = nil;
-                for (UIView *sub in curLV.subviews) {
-                    if ([NSStringFromClass([sub class]) isEqualToString:@"SBIconView"]) { sampleIV = sub; break; }
-                }
-                HMLog(@"Native SpringBoardHome dragMgr=%@ sampleIconView=%@ interactions=%@",
-                      dragMgr, sampleIV, sampleIV.interactions);
             });
-            [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull t) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [self ensureAllPagesVisible];
-            }];
+            });
         }
     } @catch (NSException *ex) {
         fprintf(stderr, "VPM [BootExc] %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
@@ -2495,15 +2551,23 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
             }
             id folder = [icon respondsToSelector:@selector(folder)] ? [icon performSelector:@selector(folder)] : nil;
             NSArray *folderIcons = nil;
-            if (folder && [folder respondsToSelector:@selector(icons)]) {
+            if (folder && [folder respondsToSelector:@selector(lists)]) {
+                NSArray *lists = [folder performSelector:@selector(lists)];
+                id firstList = ([lists isKindOfClass:[NSArray class]] && lists.count > 0) ? lists.firstObject : nil;
+                if (firstList && [firstList respondsToSelector:@selector(icons)]) {
+                    id listIcons = [firstList performSelector:@selector(icons)];
+                    if ([listIcons isKindOfClass:[NSArray class]]) folderIcons = (NSArray *)listIcons;
+                }
+            }
+            if ((!folderIcons || folderIcons.count == 0) && folder && [folder respondsToSelector:@selector(icons)]) {
                 id rawIcons = [folder performSelector:@selector(icons)];
-                if ([rawIcons isKindOfClass:[NSSet class]]) folderIcons = [(NSSet *)rawIcons allObjects];
-                else if ([rawIcons isKindOfClass:[NSArray class]]) folderIcons = (NSArray *)rawIcons;
+                if ([rawIcons isKindOfClass:[NSArray class]]) folderIcons = (NSArray *)rawIcons;
+                else if ([rawIcons isKindOfClass:[NSSet class]]) folderIcons = [(NSSet *)rawIcons allObjects];
             }
             if ((!folderIcons || folderIcons.count == 0) && folder && [folder respondsToSelector:@selector(allIcons)]) {
                 id rawIcons = [folder performSelector:@selector(allIcons)];
-                if ([rawIcons isKindOfClass:[NSSet class]]) folderIcons = [(NSSet *)rawIcons allObjects];
-                else if ([rawIcons isKindOfClass:[NSArray class]]) folderIcons = (NSArray *)rawIcons;
+                if ([rawIcons isKindOfClass:[NSArray class]]) folderIcons = (NSArray *)rawIcons;
+                else if ([rawIcons isKindOfClass:[NSSet class]]) folderIcons = [(NSSet *)rawIcons allObjects];
             }
             CGSize sz = iv.bounds.size;
             if (sz.width > 12.0 && sz.height > 12.0 && folderIcons.count > 0) {
@@ -2578,8 +2642,11 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
                 }
             }
         } else if (iv) {
-            if (iv.layer.contents == NULL || isLib) {
-                NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
+            NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
+            static const void *kAppliedBidKey = &kAppliedBidKey;
+            NSString *prevBid = objc_getAssociatedObject(iv, kAppliedBidKey);
+            BOOL bidChanged = (bid.length > 0 && (!prevBid || ![prevBid isEqualToString:bid]));
+            if (iv.layer.contents == NULL || isLib || bidChanged) {
                 HMHomeAppEntry *entry = bid ? self.appDataSource.appsByBundleId[bid] : nil;
                 if (entry && iv.bounds.size.width > 8.0 && iv.bounds.size.height > 8.0) {
                     SBIconImageInfo info = { .size = iv.bounds.size, .scale = [UIScreen mainScreen].scale, .continuousCornerRadius = iv.bounds.size.width * 0.225 };
@@ -2589,6 +2656,7 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
                         iv.layer.contentsScale = img.scale;
                         iv.layer.contentsRect = CGRectMake(0, 0, 1, 1);
                         iv.layer.contentsGravity = kCAGravityResizeAspectFill;
+                        objc_setAssociatedObject(iv, kAppliedBidKey, bid, OBJC_ASSOCIATION_COPY_NONATOMIC);
                     }
                 }
             }
@@ -2844,9 +2912,10 @@ static id MakeRealWidgetIcon(NSString *uniqueId, NSString *extBid, NSString *con
     }
     NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon performSelector:@selector(applicationBundleID)] : nil;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Remove “%@”?", name]
-                                                                   message:@"Deleting this app removes it from your Home Screen."
+                                                                   message:@"Removing from Home Screen keeps the app in your App Library."
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Delete App" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
         id rootFolder = self.iconModel.rootFolder;
         if (rootFolder && [rootFolder respondsToSelector:@selector(removeIcon:options:)]) {
             ((void (*)(id, SEL, id, unsigned long long))objc_msgSend)(rootFolder, @selector(removeIcon:options:), icon, 0ULL);
@@ -2857,8 +2926,27 @@ static id MakeRealWidgetIcon(NSString *uniqueId, NSString *extBid, NSString *con
             ((void (*)(id, SEL, double))objc_msgSend)(curLV, @selector(layoutIconsIfNeeded:), 0.25);
         }
     }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Remove from Home Screen" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        id rootFolder = self.iconModel.rootFolder;
+        if (rootFolder && [rootFolder respondsToSelector:@selector(removeIcon:options:)]) {
+            ((void (*)(id, SEL, id, unsigned long long))objc_msgSend)(rootFolder, @selector(removeIcon:options:), icon, 0ULL);
+        }
+        if ([self.iconModel respondsToSelector:@selector(saveIconStateIfNeeded)]) {
+            [self.iconModel performSelector:@selector(saveIconStateIfNeeded)];
+        }
+        UIView *curLV = [self currentIconListView];
+        if (curLV && [curLV respondsToSelector:@selector(layoutIconsIfNeeded:)]) {
+            ((void (*)(id, SEL, double))objc_msgSend)(curLV, @selector(layoutIconsIfNeeded:), 0.25);
+        }
+    }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (long long)iconManager:(id)manager closeBoxTypeForIconView:(id)iconView proposedType:(long long)proposedType {
+    (void)manager; (void)iconView; (void)proposedType;
+    return 1LL; // SBMinusCloseBoxView (−)
 }
 
 // SBHIconManagerDelegate (exact iOS 27 SpringBoardHome.framework protocol selectors)

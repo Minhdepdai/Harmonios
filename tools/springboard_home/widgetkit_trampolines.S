@@ -73,6 +73,98 @@ _hm_wk_env_set_shows_background:
     ldp x20, x19, [sp], #32
     ret
 
+// void hm_wk_env_set_internal_shows_background(void *swiftUIEnvPtr, uint8_t shows)
+.globl _hm_wk_env_set_internal_shows_background
+_hm_wk_env_set_internal_shows_background:
+    stp x20, x19, [sp, #-32]!
+    stp x29, x30, [sp, #16]
+    add x29, sp, #16
+    mov x20, x0
+    and w0, w1, #1
+    bl _$s7SwiftUI17EnvironmentValuesV9WidgetKitE06_showsE10BackgroundSbvs
+    ldp x29, x30, [sp, #16]
+    ldp x20, x19, [sp], #32
+    ret
+
+// void hm_wk_env_set_widget_family(void *swiftUIEnvPtr, int64_t chsFamily)
+// Constructs resilient WidgetKit.InternalWidgetFamily via its exported enum case
+// tag + ValueWitnessTable.destructiveInjectEnumTag (+104), matching swiftc ABI.
+.globl _hm_wk_env_set_widget_family
+_hm_wk_env_set_widget_family:
+    sub sp, sp, #64
+    stp x22, x21, [sp, #16]
+    stp x20, x19, [sp, #32]
+    stp x29, x30, [sp, #48]
+    add x29, sp, #48
+    mov x19, x0
+    cmp x1, #2
+    b.eq 2f
+    cmp x1, #3
+    b.eq 3f
+    cmp x1, #4
+    b.eq 4f
+    adrp x0, _$s9WidgetKit08InternalA6FamilyO11systemSmallyA2CmFWC@GOTPAGE
+    ldr x0, [x0, _$s9WidgetKit08InternalA6FamilyO11systemSmallyA2CmFWC@GOTPAGEOFF]
+    b 5f
+2:
+    adrp x0, _$s9WidgetKit08InternalA6FamilyO12systemMediumyA2CmFWC@GOTPAGE
+    ldr x0, [x0, _$s9WidgetKit08InternalA6FamilyO12systemMediumyA2CmFWC@GOTPAGEOFF]
+    b 5f
+3:
+    adrp x0, _$s9WidgetKit08InternalA6FamilyO11systemLargeyA2CmFWC@GOTPAGE
+    ldr x0, [x0, _$s9WidgetKit08InternalA6FamilyO11systemLargeyA2CmFWC@GOTPAGEOFF]
+    b 5f
+4:
+    adrp x0, _$s9WidgetKit08InternalA6FamilyO16systemExtraLargeyA2CmFWC@GOTPAGE
+    ldr x0, [x0, _$s9WidgetKit08InternalA6FamilyO16systemExtraLargeyA2CmFWC@GOTPAGEOFF]
+5:
+    ldr w21, [x0]
+    stp xzr, xzr, [sp]
+    mov x0, #0
+    bl _$s9WidgetKit08InternalA6FamilyOMa
+    mov x2, x0
+    ldur x8, [x0, #-8]
+    ldr x3, [x8, #104]
+    mov x0, sp
+    mov w1, w21
+    blr x3
+    mov x20, x19
+    mov x0, sp
+    bl _$s7SwiftUI17EnvironmentValuesV9WidgetKitE13_widgetFamilyAD08InternaleH0Ovs
+    ldp x29, x30, [sp, #48]
+    ldp x20, x19, [sp, #32]
+    ldp x22, x21, [sp, #16]
+    add sp, sp, #64
+    ret
+
+// void hm_wk_env_set_widget_content_margins(void *swiftUIEnvPtr, const void *edgeInsets32)
+.globl _hm_wk_env_set_widget_content_margins
+_hm_wk_env_set_widget_content_margins:
+    stp x22, x21, [sp, #-48]!
+    stp x20, x19, [sp, #16]
+    stp x29, x30, [sp, #32]
+    add x29, sp, #32
+    mov x21, x0
+    mov x22, x1
+    mov x0, #0
+    bl _$s7SwiftUI17EnvironmentValuesV9WidgetKitE0E17ContentMarginsKeyVMa
+    mov x19, x0
+    adrp x0, _$s7SwiftUI17EnvironmentValuesV9WidgetKitE0E17ContentMarginsKeyVAA0cI0ADMc@GOTPAGE
+    ldr x0, [x0, _$s7SwiftUI17EnvironmentValuesV9WidgetKitE0E17ContentMarginsKeyVAA0cI0ADMc@GOTPAGEOFF]
+    mov x1, x19
+    mov x2, #0
+    bl _swift_getWitnessTable
+    mov x3, x0
+    mov x20, x21
+    mov x0, x22
+    mov x1, x19
+    mov x2, x19
+    bl _$s7SwiftUI17EnvironmentValuesVy5ValueQzxmcAA0C3KeyRzluis
+    ldp x29, x30, [sp, #32]
+    ldp x20, x19, [sp, #16]
+    ldp x22, x21, [sp], #48
+    ret
+
 // void hm_wk_collection_get_environment(void *outWidgetEnv, void *collection)
 .globl _hm_wk_collection_get_environment
 _hm_wk_collection_get_environment:

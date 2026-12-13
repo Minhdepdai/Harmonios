@@ -26,6 +26,24 @@ private func hm_wk_env_set_widget(_ swiftUIEnvPtr: UnsafeMutableRawPointer, _ ch
 @_silgen_name("hm_wk_env_set_shows_background")
 private func hm_wk_env_set_shows_background(_ swiftUIEnvPtr: UnsafeMutableRawPointer, _ shows: UInt8)
 
+@_silgen_name("hm_wk_env_set_internal_shows_background")
+private func hm_wk_env_set_internal_shows_background(_ swiftUIEnvPtr: UnsafeMutableRawPointer, _ shows: UInt8)
+
+@_silgen_name("hm_wk_env_set_widget_family")
+private func hm_wk_env_set_widget_family(_ swiftUIEnvPtr: UnsafeMutableRawPointer, _ chsFamily: Int64)
+
+@_silgen_name("hm_wk_env_set_widget_content_margins")
+private func hm_wk_env_set_widget_content_margins(_ swiftUIEnvPtr: UnsafeMutableRawPointer, _ edgeInsetsPtr: UnsafeRawPointer)
+
+@_silgen_name("HMExtractWidgetMetricsInfo")
+private func HMExtractWidgetMetricsInfo(
+    _ chsWidget: UnsafeMutableRawPointer?,
+    _ chsMetrics: UnsafeMutableRawPointer?,
+    _ outFamily: UnsafeMutablePointer<Int64>,
+    _ outMargins4: UnsafeMutablePointer<Double>,
+    _ outCornerRadius: UnsafeMutablePointer<Double>
+)
+
 @_silgen_name("hm_wk_collection_get_environment")
 private func hm_wk_collection_get_environment(_ outWidgetEnv: UnsafeMutableRawPointer, _ collection: UnsafeMutableRawPointer)
 
@@ -147,17 +165,36 @@ private struct SwiftValueWitnessLayout {
     }
 }
 
-private func makeSwiftUIEnvironment(
+private func applyWidgetEnvironment(
+    _ env: inout EnvironmentValues,
     chsWidget: AnyObject?,
     chsMetrics: AnyObject?,
     isDark: Bool,
     scale: Double
-) -> EnvironmentValues {
-    var env = EnvironmentValues()
+) {
     env.colorScheme = isDark ? .dark : .light
     env.displayScale = CGFloat(scale > 0 ? scale : 3.0)
+    var fam: Int64 = 1
+    var m4: [Double] = [16.0, 16.0, 16.0, 16.0]
+    var cr: Double = 22.0
+    let wPtr = chsWidget.map { Unmanaged.passUnretained($0).toOpaque() }
+    let mPtr = chsMetrics.map { Unmanaged.passUnretained($0).toOpaque() }
+    m4.withUnsafeMutableBufferPointer { buf in
+        HMExtractWidgetMetricsInfo(wPtr, mPtr, &fam, buf.baseAddress!, &cr)
+    }
+    var insets = EdgeInsets(
+        top: CGFloat(m4[0]),
+        leading: CGFloat(m4[1]),
+        bottom: CGFloat(m4[2]),
+        trailing: CGFloat(m4[3])
+    )
     withUnsafeMutablePointer(to: &env) { envPtr in
         hm_wk_env_set_shows_background(envPtr, 1)
+        hm_wk_env_set_internal_shows_background(envPtr, 1)
+        hm_wk_env_set_widget_family(envPtr, fam)
+        withUnsafePointer(to: &insets) { insPtr in
+            hm_wk_env_set_widget_content_margins(envPtr, insPtr)
+        }
         if let m = chsMetrics {
             let retained = Unmanaged.passRetained(m).toOpaque()
             hm_wk_env_set_widget_metrics(envPtr, retained)
@@ -167,6 +204,16 @@ private func makeSwiftUIEnvironment(
             hm_wk_env_set_widget(envPtr, retained)
         }
     }
+}
+
+private func makeSwiftUIEnvironment(
+    chsWidget: AnyObject?,
+    chsMetrics: AnyObject?,
+    isDark: Bool,
+    scale: Double
+) -> EnvironmentValues {
+    var env = EnvironmentValues()
+    applyWidgetEnvironment(&env, chsWidget: chsWidget, chsMetrics: chsMetrics, isDark: isDark, scale: scale)
     return env
 }
 
@@ -385,15 +432,40 @@ public func HMWidgetCreateHostingControllerFromArchive(
     }
     let anyView: AnyView = unsafeBitCast(anyViewStorage, to: AnyView.self)
 
-    // 5. Wrap in real SwiftUI UIHostingController with dark translucent card backdrop
-    //    and continuous 22pt rounded-rect clip inside SwiftUI so SpringBoardHome's
-    //    wrapper never produces square corners around translucent widgets (e.g. Batteries).
+    // 5. Wrap in real SwiftUI UIHostingController with dark translucent card backdrop,
+    //    exact CHSWidgetMetrics + widgetFamily + widgetContentMargins + showsWidgetBackground
+    //    injected into the live SwiftUI environment, and continuous cornerRadius from CHSWidgetMetrics.
+    var famOut: Int64 = 1
+    var m4Out: [Double] = [16.0, 16.0, 16.0, 16.0]
+    var crOut: Double = 22.0
+    let wRaw = chsWidget.map { Unmanaged.passUnretained($0).toOpaque() }
+    let mRaw = chsMetrics.map { Unmanaged.passUnretained($0).toOpaque() }
+    m4Out.withUnsafeMutableBufferPointer { buf in
+        HMExtractWidgetMetricsInfo(wRaw, mRaw, &famOut, buf.baseAddress!, &crOut)
+    }
+    let cornerRadius = CGFloat(crOut)
+    let margins = swiftUIEnv.widgetContentMargins
+    let showsBg = swiftUIEnv.showsWidgetContainerBackground
+    let fam = swiftUIEnv.widgetFamily
+    fputs("VPM [WidgetArchiveRenderer] env for \(url.lastPathComponent): fam=\(fam) showsBg=\(showsBg) margins=(t:\(margins.top),l:\(margins.leading),b:\(margins.bottom),r:\(margins.trailing)) extracted=(\(m4Out[0]),\(m4Out[1])) cr=\(cornerRadius)\n", stderr)
+    let contentInsets = EdgeInsets(
+        top: CGFloat(m4Out[0]),
+        leading: CGFloat(m4Out[1]),
+        bottom: CGFloat(m4Out[2]),
+        trailing: CGFloat(m4Out[3])
+    )
+    let retainedMetrics = chsMetrics.map { Unmanaged.passRetained($0) }
     let root = ZStack {
         Color(white: 0.08, opacity: 0.62)
+            .ignoresSafeArea()
         anyView
+            .safeAreaPadding(contentInsets)
     }
-    .environment(\.colorScheme, isDark ? .dark : .light)
-    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+    .transformEnvironment(\.self) { env in
+        applyWidgetEnvironment(&env, chsWidget: chsWidget, chsMetrics: chsMetrics, isDark: isDark, scale: scale)
+    }
+    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    _ = retainedMetrics
     let hc = UIHostingController(rootView: root)
     if #available(iOS 16.4, *) {
         hc.safeAreaRegions = []
