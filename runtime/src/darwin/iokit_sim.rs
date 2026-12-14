@@ -984,6 +984,67 @@ fn ensure_chosen_demoted_fuses(props: &mut Vec<(String, OsValue)>) {
     }
 }
 
+fn make_hid_event_service_node(
+    id: u64,
+    parent: usize,
+    name: &str,
+    product: &str,
+    usage_page: u32,
+    usage: u32,
+    display_integrated: bool,
+) -> RegNode {
+    let mut props = vec![
+        ("IOClass", OsValue::str("IOHIDEventDriver")),
+        ("IOProviderClass", OsValue::str("IOHIDInterface")),
+        ("IOUserClientClass", OsValue::str("IOHIDEventServiceUserClient")),
+        ("HIDServiceSupport", OsValue::Bool(true)),
+        ("Built-In", OsValue::Bool(true)),
+        ("Transport", OsValue::str("SPI")),
+        ("Product", OsValue::str(product)),
+        ("Manufacturer", OsValue::str("Apple Inc.")),
+        ("VendorID", OsValue::num32(0x05AC)),
+        ("ProductID", OsValue::num32(0)),
+        ("LocationID", OsValue::num32(0)),
+        ("PrimaryUsagePage", OsValue::num32(usage_page)),
+        ("PrimaryUsage", OsValue::num32(usage)),
+        (
+            "DeviceUsagePairs",
+            OsValue::Array(vec![OsValue::dict(vec![
+                ("DeviceUsagePage", OsValue::num32(usage_page)),
+                ("DeviceUsage", OsValue::num32(usage)),
+            ])]),
+        ),
+        ("ReportInterval", OsValue::num32(8333)),
+    ];
+    if display_integrated {
+        props.push(("DisplayIntegrated", OsValue::Bool(true)));
+    }
+    RegNode {
+        name: name.to_string(),
+        cls: "IOHIDEventDriver".to_string(),
+        chain: vec![
+            "IOHIDEventDriver".to_string(),
+            "IOHIDEventService".to_string(),
+            "IOService".to_string(),
+            "IORegistryEntry".to_string(),
+            "OSObject".to_string(),
+        ],
+        id,
+        planes: PLANE_IO_SERVICE,
+        props: OsValue::dict(props),
+        parent: Some(parent),
+        children: Vec::new(),
+    }
+}
+
+fn has_hid_usage(reg: &SimRegistry, usage_page: u32, usage: u32) -> bool {
+    reg.nodes.iter().any(|n| {
+        node_conforms(n, "IOHIDEventService")
+            && n.props.get("PrimaryUsagePage").and_then(|v| v.integer()) == Some(u64::from(usage_page))
+            && n.props.get("PrimaryUsage").and_then(|v| v.integer()) == Some(u64::from(usage))
+    })
+}
+
 fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
     let w = PANEL_WIDTH.load(Ordering::Acquire).max(1170);
     let h = PANEL_HEIGHT.load(Ordering::Acquire).max(2532);
@@ -1136,48 +1197,24 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         parent: Some(1),
         children: Vec::new(),
     };
-    let touch = RegNode {
-        name: "AppleMultitouchDevice".to_string(),
-        cls: "IOHIDEventDriver".to_string(),
-        chain: vec![
-            "IOHIDEventDriver".to_string(),
-            "IOHIDEventService".to_string(),
-            "IOService".to_string(),
-            "IORegistryEntry".to_string(),
-            "OSObject".to_string(),
-        ],
-        id: 0x1_0000_0108,
-        planes: PLANE_IO_SERVICE,
-        props: OsValue::dict(vec![
-            ("PrimaryUsagePage", OsValue::num32(USAGE_PAGE_DIGITIZER)),
-            ("PrimaryUsage", OsValue::num32(USAGE_TOUCH_SCREEN)),
-            ("DisplayIntegrated", OsValue::Bool(true)),
-            ("Built-In", OsValue::Bool(true)),
-        ]),
-        parent: Some(1),
-        children: Vec::new(),
-    };
-    let buttons = RegNode {
-        name: "AppleHIDKeyboardEventDriverV2".to_string(),
-        cls: "AppleHIDKeyboardEventDriverV2".to_string(),
-        chain: vec![
-            "AppleHIDKeyboardEventDriverV2".to_string(),
-            "IOHIDEventDriver".to_string(),
-            "IOHIDEventService".to_string(),
-            "IOService".to_string(),
-            "IORegistryEntry".to_string(),
-            "OSObject".to_string(),
-        ],
-        id: 0x1_0000_0109,
-        planes: PLANE_IO_SERVICE,
-        props: OsValue::dict(vec![
-            ("PrimaryUsagePage", OsValue::num32(USAGE_PAGE_CONSUMER)),
-            ("PrimaryUsage", OsValue::num32(USAGE_CONSUMER_CONTROL)),
-            ("Built-In", OsValue::Bool(true)),
-        ]),
-        parent: Some(1),
-        children: Vec::new(),
-    };
+    let touch = make_hid_event_service_node(
+        0x1_0000_0108,
+        1,
+        "touchscreen",
+        "Touchscreen",
+        USAGE_PAGE_DIGITIZER,
+        USAGE_TOUCH_SCREEN,
+        true,
+    );
+    let buttons = make_hid_event_service_node(
+        0x1_0000_0109,
+        1,
+        "buttons",
+        "Buttons",
+        USAGE_PAGE_CONSUMER,
+        USAGE_CONSUMER_CONTROL,
+        false,
+    );
     let mut chosen_props = vec![(
         "display-scale".to_string(),
         OsValue::data(3u32.to_le_bytes().to_vec()),
@@ -1457,30 +1494,58 @@ fn max_entry_id(reg: &SimRegistry) -> u64 {
 }
 
 fn add_virtual_services(reg: &mut SimRegistry) {
-    if reg.nodes.iter().any(|n| n.cls == "IOHIDResource") {
-        return;
-    }
     let Some(platform) = reg.nodes.iter().position(|n| n.cls == "AppleARMPE") else {
         return;
     };
-    let id = max_entry_id(reg) + 1;
-    let idx = reg.nodes.len();
-    reg.nodes.push(RegNode {
-        name: "IOHIDResource".to_string(),
-        cls: "IOHIDResource".to_string(),
-        chain: vec![
-            "IOHIDResource".to_string(),
-            "IOService".to_string(),
-            "IORegistryEntry".to_string(),
-            "OSObject".to_string(),
-        ],
-        id,
-        planes: PLANE_IO_SERVICE,
-        props: OsValue::Dict(Vec::new()),
-        parent: Some(platform),
-        children: Vec::new(),
-    });
-    reg.nodes[platform].children.push(idx);
+    let mut top = max_entry_id(reg);
+    if !reg.nodes.iter().any(|n| n.cls == "IOHIDResource") {
+        top += 1;
+        let idx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "IOHIDResource".to_string(),
+            cls: "IOHIDResource".to_string(),
+            chain: vec![
+                "IOHIDResource".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id: top,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::Dict(Vec::new()),
+            parent: Some(platform),
+            children: Vec::new(),
+        });
+        reg.nodes[platform].children.push(idx);
+    }
+    if !has_hid_usage(reg, USAGE_PAGE_DIGITIZER, USAGE_TOUCH_SCREEN) {
+        top += 1;
+        let idx = reg.nodes.len();
+        reg.nodes.push(make_hid_event_service_node(
+            top,
+            platform,
+            "touchscreen",
+            "Touchscreen",
+            USAGE_PAGE_DIGITIZER,
+            USAGE_TOUCH_SCREEN,
+            true,
+        ));
+        reg.nodes[platform].children.push(idx);
+    }
+    if !has_hid_usage(reg, USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL) {
+        top += 1;
+        let idx = reg.nodes.len();
+        reg.nodes.push(make_hid_event_service_node(
+            top,
+            platform,
+            "buttons",
+            "Buttons",
+            USAGE_PAGE_CONSUMER,
+            USAGE_CONSUMER_CONTROL,
+            false,
+        ));
+        reg.nodes[platform].children.push(idx);
+    }
 }
 
 fn add_network_stack(reg: &mut SimRegistry) {
@@ -2475,6 +2540,19 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         let byte_len = count * std::mem::size_of::<HidDigitizerElement>();
         let raw_bytes =
             unsafe { std::slice::from_raw_parts(elements.as_ptr().cast::<u8>(), byte_len) };
+        static HID_TOUCH_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !HID_TOUCH_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "SimHidTouchDeliver: owner_pid={} notify_port=0x{:x} queue_ready={} phase={} x={:.3} y={:.3}",
+                hid.services[svc_idx].owner_pid,
+                hid.services[svc_idx].notify_port,
+                !hid.services[svc_idx].host_queue.is_null(),
+                phase,
+                cx,
+                cy
+            );
+        }
         hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes);
         node_id
     };
@@ -5393,5 +5471,66 @@ mod tests {
         assert!(lookup_app_window(pid).is_some());
         cleanup_process(pid);
         assert!(lookup_app_window(pid).is_none());
+    }
+
+    #[test]
+    fn post_process_registry_injects_hid_touch_and_button_services() {
+        let mut reg = SimRegistry::default();
+        reg.nodes.push(RegNode {
+            name: "Root".to_string(),
+            cls: "IORegistryEntry".to_string(),
+            chain: vec!["IORegistryEntry".to_string(), "OSObject".to_string()],
+            id: 0x1_0000_0001,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::Dict(Vec::new()),
+            parent: None,
+            children: vec![1],
+        });
+        reg.nodes.push(RegNode {
+            name: "arm-io".to_string(),
+            cls: "AppleARMPE".to_string(),
+            chain: vec![
+                "AppleARMPE".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id: 0x1_0000_0100,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::Dict(Vec::new()),
+            parent: Some(0),
+            children: Vec::new(),
+        });
+
+        post_process_registry(&mut reg);
+
+        for (page, usage, expected_name) in [
+            (USAGE_PAGE_DIGITIZER, USAGE_TOUCH_SCREEN, "touchscreen"),
+            (USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL, "buttons"),
+        ] {
+            let node = reg
+                .nodes
+                .iter()
+                .find(|n| {
+                    node_conforms(n, "IOHIDEventService")
+                        && n.props.get("PrimaryUsagePage").and_then(|v| v.integer())
+                            == Some(u64::from(page))
+                        && n.props.get("PrimaryUsage").and_then(|v| v.integer())
+                            == Some(u64::from(usage))
+                })
+                .expect("missing synthesized IOHIDEventService");
+            assert_eq!(node.name, expected_name);
+            assert_eq!(
+                node.props.get("HIDServiceSupport"),
+                Some(&OsValue::Bool(true))
+            );
+            assert_eq!(
+                node.props.get("IOUserClientClass").and_then(|v| match v {
+                    OsValue::String(s) => Some(s.as_str()),
+                    _ => None,
+                }),
+                Some("IOHIDEventServiceUserClient")
+            );
+        }
     }
 }

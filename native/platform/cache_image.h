@@ -8,6 +8,7 @@ struct HmCacheMemory;
 struct HmTargetDescriptor;
 struct HmObjcAotState;
 struct HmObjcAotMapping;
+struct HmLazyExecSegment;
 struct HmCacheImage {
     std::shared_ptr<HmCacheMemory> memory;
     std::shared_ptr<HmObjcAotState> objc;
@@ -42,12 +43,14 @@ HmCacheImage hm_prepare_cache_image();
 // An ObjC AOT build also requires its own signed image/pools mapping.
 // Target metadata arrays are borrowed; their library must remain loaded.
 HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase = nullptr,
-    const HmTargetDescriptor *target = nullptr, const HmObjcAotMapping *objc = nullptr);
+    const HmTargetDescriptor *target = nullptr, const HmObjcAotMapping *objc = nullptr,
+    const HmLazyExecSegment *lazyExec = nullptr, size_t lazyExecCount = 0);
 bool hm_guest_pac_is_stripped();
 uint64_t hm_guest_sign_pointer(uint64_t value, uint64_t modifier, uint32_t key);
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages);
 std::string hm_prepare_cache_dynamic_data(HmCacheImage &image);
 std::string hm_prepare_cache_data(HmCacheImage &image);
+bool hm_cache_exec_fault(const HmCacheImage *image, uint64_t address);
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address);
 uint64_t hm_cache_data_pages(const HmCacheImage *image = nullptr);
 const char *hm_cache_data_error(const HmCacheImage *image = nullptr);

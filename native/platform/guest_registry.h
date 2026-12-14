@@ -46,6 +46,8 @@ size_t hm_guest_registry_running_count();
 bool hm_guest_registry_detach_surface(uint64_t, bool preserveSession=false);
 bool hm_guest_registry_surface_attached(uint64_t);
 bool hm_guest_registry_present_iosurface_gpu(uint64_t handle, uint32_t swapId, uint32_t surfaceId, bool directScanout);
+uint64_t hm_guest_registry_create_projected_window(const HmGuestSurfaceOptions &surface);
+bool hm_guest_registry_destroy_projected_window(uint64_t handle);
 bool hm_guest_registry_set_interface_style(uint64_t, int32_t);
 void hm_guest_registry_safe_area(uint64_t,double,double,double,double);
 

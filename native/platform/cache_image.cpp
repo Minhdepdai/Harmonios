@@ -4,6 +4,7 @@
 #include "hm_log.h"
 #include "data_pager.h"
 #include "objc_aot.h"
+#include "signed_guest_view.h"
 #include "target_image.h"
 #include "ios_boot_loader.h"
 #include <cstring>
@@ -198,6 +199,110 @@ struct HmCacheMemory {
     bool legacy = false;
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
     HmDataPager dataPager;
+    struct LazyExecEntry {
+        uint64_t start = 0;
+        uint64_t size = 0;
+        uint64_t fileOffset = 0;
+        int fd = -1;
+        std::atomic<uint8_t> mapped {0};
+        LazyExecEntry() = default;
+        LazyExecEntry(uint64_t s, uint64_t sz, uint64_t fo, int f)
+            : start(s), size(sz), fileOffset(fo), fd(f), mapped(0) {}
+        LazyExecEntry(const LazyExecEntry &o)
+            : start(o.start), size(o.size), fileOffset(o.fileOffset), fd(o.fd),
+              mapped(o.mapped.load(std::memory_order_relaxed)) {}
+        LazyExecEntry &operator=(const LazyExecEntry &o) {
+            start = o.start;
+            size = o.size;
+            fileOffset = o.fileOffset;
+            fd = o.fd;
+            mapped.store(o.mapped.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
+        }
+    };
+    mutable std::atomic_flag lazyExecLock = ATOMIC_FLAG_INIT;
+    std::vector<LazyExecEntry> lazyExec;
+    std::atomic<uint64_t> lazyExecFaults {0};
+
+    bool FaultLazyExec(uint8_t *base, uint64_t span, uint64_t address) {
+        if (!base || lazyExec.empty() || address < reinterpret_cast<uintptr_t>(base)) return false;
+        const uint64_t offset = address - reinterpret_cast<uintptr_t>(base);
+        if (offset >= span) return false;
+        auto it = std::upper_bound(lazyExec.begin(), lazyExec.end(), offset,
+            [](uint64_t value, const LazyExecEntry &entry) { return value < entry.start; });
+        if (it == lazyExec.begin()) return false;
+        auto &entry = *--it;
+        if (offset < entry.start || offset - entry.start >= entry.size || entry.fd < 0) return false;
+        static thread_local uint64_t tLastConcurrentRetryAddr = 0;
+        const uint64_t entryAddr = reinterpret_cast<uintptr_t>(base) + entry.start;
+        if (entry.mapped.load(std::memory_order_acquire) != 0) {
+            if (tLastConcurrentRetryAddr != entryAddr) {
+                tLastConcurrentRetryAddr = entryAddr;
+                return true;
+            }
+            return false;
+        }
+        while (lazyExecLock.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#endif
+        }
+        struct Unlock {
+            std::atomic_flag &flag;
+            ~Unlock() { flag.clear(std::memory_order_release); }
+        } unlock {lazyExecLock};
+        if (entry.mapped.load(std::memory_order_acquire) != 0) {
+            if (tLastConcurrentRetryAddr != entryAddr) {
+                tLastConcurrentRetryAddr = entryAddr;
+                return true;
+            }
+            return false;
+        }
+        void *res = mmap(base + entry.start, static_cast<size_t>(entry.size),
+            PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, entry.fd,
+            static_cast<off_t>(entry.fileOffset));
+        if (res == MAP_FAILED) {
+            return false;
+        }
+        entry.mapped.store(1, std::memory_order_release);
+        tLastConcurrentRetryAddr = 0;
+        lazyExecFaults.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool EnsureLazyExecRange(uint8_t *base, uint64_t span, uint64_t address, uint64_t size) {
+        if (!base || !size || lazyExec.empty()) return true;
+        const uint64_t baseAddr = reinterpret_cast<uintptr_t>(base);
+        if (address >= baseAddr + span || address + size <= baseAddr) return true;
+        const uint64_t startOff = address > baseAddr ? (address - baseAddr) : 0;
+        const uint64_t endOff = std::min<uint64_t>(span, (address + size) - baseAddr);
+        auto it = std::upper_bound(lazyExec.begin(), lazyExec.end(), startOff,
+            [](uint64_t value, const LazyExecEntry &entry) { return value < entry.start; });
+        if (it != lazyExec.begin()) --it;
+        for (; it != lazyExec.end() && it->start < endOff; ++it) {
+            if (it->start + it->size <= startOff) continue;
+            if (it->mapped.load(std::memory_order_acquire) != 0) continue;
+            while (lazyExecLock.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+            }
+            struct Unlock {
+                std::atomic_flag &flag;
+                ~Unlock() { flag.clear(std::memory_order_release); }
+            } unlock {lazyExecLock};
+            if (it->mapped.load(std::memory_order_acquire) == 0) {
+                if (it->fd < 0) return false;
+                void *res = mmap(base + it->start, static_cast<size_t>(it->size),
+                    PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, it->fd,
+                    static_cast<off_t>(it->fileOffset));
+                if (res == MAP_FAILED) return false;
+                it->mapped.store(1, std::memory_order_release);
+                lazyExecFaults.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    }
     // Compact hot metadata (24 B * 2048 = 48 KiB) + on-demand page permission
     // buffers (~32 KiB per process instead of 134 MiB eager 2048*64 KiB array,
     // saving 4+ GiB RAM across 30+ VPM processes). Retired buffers are retained
@@ -319,13 +424,18 @@ bool CanAccess(const HmCacheImage *cache, uint64_t address, uint64_t size, uint8
     if (!size) return true;
     const size_t first = view.offset / 0x4000, last = (view.offset + size - 1) / 0x4000;
     for (size_t i = first; i <= last; ++i) if ((view.pages[i] & protection) != protection) return false;
+    if ((protection & 2) == 0 && !cache->memory->EnsureLazyExecRange(cache->base, cache->span, address, size)) {
+        return false;
+    }
     return true;
 }
 }
 #endif
 static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     [[maybe_unused]] uint8_t *bootstrap, [[maybe_unused]] const HmTargetDescriptor *target,
-    [[maybe_unused]] const HmObjcAotMapping *objc, [[maybe_unused]] bool legacy)
+    [[maybe_unused]] const HmObjcAotMapping *objc, [[maybe_unused]] bool legacy,
+    [[maybe_unused]] const HmLazyExecSegment *lazyExec = nullptr,
+    [[maybe_unused]] size_t lazyExecCount = 0)
 {
     HmCacheImage image;
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
@@ -392,6 +502,19 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
 #if defined(__ANDROID__)
     hm_android_fault_wx_cache(reinterpret_cast<uint64_t>(base + header));
 #endif
+    if (!legacy && lazyExec && lazyExecCount) {
+        image.memory->lazyExec.reserve(lazyExecCount);
+        for (size_t i = 0; i < lazyExecCount; ++i) {
+            const auto &seg = lazyExec[i];
+            if (seg.size == 0 || seg.fd < 0 || seg.offset >= span || seg.size > span - seg.offset) continue;
+            image.memory->lazyExec.emplace_back(seg.offset, seg.size, seg.fileOffset, seg.fd);
+        }
+        std::sort(image.memory->lazyExec.begin(), image.memory->lazyExec.end(),
+            [](const HmCacheMemory::LazyExecEntry &a, const HmCacheMemory::LazyExecEntry &b) {
+                return a.start < b.start;
+            });
+    }
+    image.memory->EnsureLazyExecRange(base, span, reinterpret_cast<uintptr_t>(base + header), 32);
     if (!Contains(ranges, header, 32, 1) || !Contains(ranges, entry, 4, 4) || Quad(base + header) != 0x0100000cfeedfacfULL) {
         image.error = "invalid-cache-dyld-header"; return image;
     }
@@ -424,7 +547,8 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
             image.error = "cache-data-final-protection-failed"; return image;
         }
 #else
-        if (mprotect(base + r.start, r.size, r.protection)) {
+        const bool skipLazyExecProtect = !legacy && !r.original && ((r.protection & 4) != 0);
+        if (!skipLazyExecProtect && mprotect(base + r.start, r.size, r.protection)) {
             image.error = "cache-data-final-protection-failed"; return image;
         }
 #endif
@@ -490,6 +614,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     };
     struct CachedOverlayTable {
         std::string filePath;
+        int fd = -1;
         std::vector<OverlayEntry> entries;
     };
     static std::mutex sOverlayCacheMutex;
@@ -519,6 +644,12 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
                 }
                 parsed->filePath = openPath;
                 parsed->entries.assign(ov->entries, ov->entries + ov->count);
+                int ovFd = open(openPath, O_RDONLY | O_CLOEXEC);
+                if (ovFd < 0 && openPath[0] != '/') {
+                    const std::string fullPath = std::string("/data/storage/el1/bundle/libs/arm64/") + openPath;
+                    ovFd = open(fullPath.c_str(), O_RDONLY | O_CLOEXEC);
+                }
+                parsed->fd = ovFd;
             }
             // Keep `handle` resident when an overlay table exists, or close only if
             // we are outside concurrent `dlopen` (avoid racing musl refcount teardown).
@@ -529,69 +660,167 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
             auto [it, inserted] = sOverlayCache.emplace(libPath, std::move(parsed));
             table = it->second;
         }
-        if (!table || table->entries.empty()) return;
-        const char *openPath = table->filePath.c_str();
-        int ovFd = open(openPath, O_RDONLY | O_CLOEXEC);
-        if (ovFd < 0 && openPath[0] != '/') {
-            const std::string fullPath = std::string("/data/storage/el1/bundle/libs/arm64/") + openPath;
-            ovFd = open(fullPath.c_str(), O_RDONLY | O_CLOEXEC);
-        }
-        if (ovFd >= 0) {
+        if (!table || table->entries.empty() || table->fd < 0) return;
+        const int ovFd = table->fd;
+        if (!legacy) {
+            std::vector<OverlayEntry> accepted;
+            accepted.reserve(table->entries.size());
+            auto &lazyVec = image.memory->lazyExec;
             for (const auto &e : table->entries) {
                 if (e.size == 0 || (e.cacheOffset & 0x3fffU) || (e.size & 0x3fffU) ||
                     (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
                     continue;
                 }
                 if (!allowOverwriteExec && Contains(ranges, e.cacheOffset, e.size, 5)) continue;
-                if (mmap(base + e.cacheOffset, e.size, PROT_READ | PROT_EXEC,
-                        MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset)) != MAP_FAILED) {
-                    const uint64_t ovStart = e.cacheOffset;
-                    const uint64_t ovEnd = e.cacheOffset + e.size;
-                    std::vector<Range> updated;
-                    updated.reserve(ranges.size() + 2);
-                    bool inserted = false;
-                    auto makeOvRange = [&]() {
-                        Range r {ovStart, e.size, 5, nullptr, {}};
-                        r.pageProtection.assign((e.size + 0x3fff) / 0x4000, 5);
-                        return r;
-                    };
-                    for (auto &existing : ranges) {
-                        const uint64_t exStart = existing.start;
-                        const uint64_t exEnd = existing.start + existing.size;
-                        if (exEnd <= ovStart) {
-                            updated.push_back(std::move(existing));
+                accepted.push_back(e);
+            }
+            if (accepted.empty()) return;
+            for (const auto &e : accepted) {
+                const uint64_t ovStart = e.cacheOffset;
+                const uint64_t ovEnd = e.cacheOffset + e.size;
+                if (allowOverwriteExec) {
+                    // Trim/split any existing lazy entries overlapped by this override,
+                    // and if the range was already eagerly mapped, remap it immediately.
+                    bool hadEagerOverlap = Contains(ranges, ovStart, e.size, 5);
+                    bool coveredByLazy = false;
+                    std::vector<HmCacheMemory::LazyExecEntry> nextLazy;
+                    nextLazy.reserve(lazyVec.size() + 2);
+                    for (const auto &ex : lazyVec) {
+                        const uint64_t exStart = ex.start;
+                        const uint64_t exEnd = ex.start + ex.size;
+                        if (exEnd <= ovStart || exStart >= ovEnd) {
+                            nextLazy.push_back(ex);
                             continue;
                         }
-                        if (exStart >= ovEnd) {
-                            if (!inserted) {
-                                updated.push_back(makeOvRange());
-                                inserted = true;
-                            }
-                            updated.push_back(std::move(existing));
-                            continue;
+                        if (exStart <= ovStart && exEnd >= ovEnd && ex.mapped.load(std::memory_order_relaxed) == 0) {
+                            coveredByLazy = true;
                         }
                         if (exStart < ovStart) {
-                            Range left {exStart, ovStart - exStart, existing.protection, existing.original, {}};
-                            left.pageProtection.assign((left.size + 0x3fff) / 0x4000, left.protection);
-                            updated.push_back(std::move(left));
+                            nextLazy.emplace_back(exStart, ovStart - exStart, ex.fileOffset, ex.fd);
                         }
+                        if (exEnd > ovEnd) {
+                            nextLazy.emplace_back(ovEnd, exEnd - ovEnd, ex.fileOffset + (ovEnd - exStart), ex.fd);
+                        }
+                    }
+                    lazyVec = std::move(nextLazy);
+                    if (hadEagerOverlap && !coveredByLazy) {
+                        (void)mmap(base + ovStart, static_cast<size_t>(e.size), PROT_READ | PROT_EXEC,
+                            MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset));
+                    } else {
+                        lazyVec.emplace_back(ovStart, e.size, e.fileOffset, ovFd);
+                    }
+                } else {
+                    lazyVec.emplace_back(ovStart, e.size, e.fileOffset, ovFd);
+                }
+            }
+            std::sort(lazyVec.begin(), lazyVec.end(),
+                [](const HmCacheMemory::LazyExecEntry &a, const HmCacheMemory::LazyExecEntry &b) {
+                    return a.start < b.start;
+                });
+            // Merge all accepted overlay ranges into `ranges` in one sorted pass.
+            std::sort(accepted.begin(), accepted.end(),
+                [](const OverlayEntry &a, const OverlayEntry &b) { return a.cacheOffset < b.cacheOffset; });
+            std::vector<Range> updated;
+            updated.reserve(ranges.size() + accepted.size() * 2);
+            size_t ai = 0;
+            auto makeOvRange = [](const OverlayEntry &e) {
+                Range r {e.cacheOffset, e.size, 5, nullptr, {}};
+                r.pageProtection.assign((e.size + 0x3fff) / 0x4000, 5);
+                return r;
+            };
+            for (auto &existing : ranges) {
+                uint64_t curStart = existing.start;
+                const uint64_t exEnd = existing.start + existing.size;
+                while (ai < accepted.size() && accepted[ai].cacheOffset + accepted[ai].size <= curStart) {
+                    updated.push_back(makeOvRange(accepted[ai++]));
+                }
+                while (ai < accepted.size() && accepted[ai].cacheOffset < exEnd) {
+                    const auto &ov = accepted[ai];
+                    const uint64_t ovStart = ov.cacheOffset;
+                    const uint64_t ovEnd = ov.cacheOffset + ov.size;
+                    if (curStart < ovStart) {
+                        const uint8_t *leftOrig = existing.original
+                            ? (existing.original + (curStart - existing.start)) : nullptr;
+                        Range left {curStart, ovStart - curStart, existing.protection, leftOrig, {}};
+                        left.pageProtection.assign((left.size + 0x3fff) / 0x4000, left.protection);
+                        updated.push_back(std::move(left));
+                    }
+                    updated.push_back(makeOvRange(ov));
+                    ++ai;
+                    curStart = std::max(curStart, ovEnd);
+                    if (curStart >= exEnd) break;
+                }
+                if (curStart < exEnd) {
+                    if (curStart == existing.start) {
+                        updated.push_back(std::move(existing));
+                    } else {
+                        const uint8_t *rightOrig = existing.original
+                            ? (existing.original + (curStart - existing.start)) : nullptr;
+                        Range right {curStart, exEnd - curStart, existing.protection, rightOrig, {}};
+                        right.pageProtection.assign((right.size + 0x3fff) / 0x4000, right.protection);
+                        updated.push_back(std::move(right));
+                    }
+                }
+            }
+            while (ai < accepted.size()) {
+                updated.push_back(makeOvRange(accepted[ai++]));
+            }
+            ranges = std::move(updated);
+            return;
+        }
+        for (const auto &e : table->entries) {
+            if (e.size == 0 || (e.cacheOffset & 0x3fffU) || (e.size & 0x3fffU) ||
+                (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
+                continue;
+            }
+            if (!allowOverwriteExec && Contains(ranges, e.cacheOffset, e.size, 5)) continue;
+            if (mmap(base + e.cacheOffset, e.size, PROT_READ | PROT_EXEC,
+                    MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset)) != MAP_FAILED) {
+                const uint64_t ovStart = e.cacheOffset;
+                const uint64_t ovEnd = e.cacheOffset + e.size;
+                std::vector<Range> updated;
+                updated.reserve(ranges.size() + 2);
+                bool inserted = false;
+                auto makeOvRange = [&]() {
+                    Range r {ovStart, e.size, 5, nullptr, {}};
+                    r.pageProtection.assign((e.size + 0x3fff) / 0x4000, 5);
+                    return r;
+                };
+                for (auto &existing : ranges) {
+                    const uint64_t exStart = existing.start;
+                    const uint64_t exEnd = existing.start + existing.size;
+                    if (exEnd <= ovStart) {
+                        updated.push_back(std::move(existing));
+                        continue;
+                    }
+                    if (exStart >= ovEnd) {
                         if (!inserted) {
                             updated.push_back(makeOvRange());
                             inserted = true;
                         }
-                        if (exEnd > ovEnd) {
-                            const uint8_t *rightOrig = existing.original
-                                ? (existing.original + (ovEnd - exStart)) : nullptr;
-                            Range right {ovEnd, exEnd - ovEnd, existing.protection, rightOrig, {}};
-                            right.pageProtection.assign((right.size + 0x3fff) / 0x4000, right.protection);
-                            updated.push_back(std::move(right));
-                        }
+                        updated.push_back(std::move(existing));
+                        continue;
                     }
-                    if (!inserted) updated.push_back(makeOvRange());
-                    ranges = std::move(updated);
+                    if (exStart < ovStart) {
+                        Range left {exStart, ovStart - exStart, existing.protection, existing.original, {}};
+                        left.pageProtection.assign((left.size + 0x3fff) / 0x4000, left.protection);
+                        updated.push_back(std::move(left));
+                    }
+                    if (!inserted) {
+                        updated.push_back(makeOvRange());
+                        inserted = true;
+                    }
+                    if (exEnd > ovEnd) {
+                        const uint8_t *rightOrig = existing.original
+                            ? (existing.original + (ovEnd - exStart)) : nullptr;
+                        Range right {ovEnd, exEnd - ovEnd, existing.protection, rightOrig, {}};
+                        right.pageProtection.assign((right.size + 0x3fff) / 0x4000, right.protection);
+                        updated.push_back(std::move(right));
+                    }
                 }
+                if (!inserted) updated.push_back(makeOvRange());
+                ranges = std::move(updated);
             }
-            close(ovFd);
         }
     };
     std::string sharedOverlayPath;
@@ -700,9 +929,10 @@ HmCacheImage hm_prepare_cache_image()
     return PrepareCacheView(nullptr, nullptr, nullptr, nullptr, true);
 #endif
 }
-HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase, const HmTargetDescriptor *target, const HmObjcAotMapping *objc)
+HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase, const HmTargetDescriptor *target,
+    const HmObjcAotMapping *objc, const HmLazyExecSegment *lazyExec, size_t lazyExecCount)
 {
-    return PrepareCacheView(cacheBase, bootstrapBase, target, objc, false);
+    return PrepareCacheView(cacheBase, bootstrapBase, target, objc, false, lazyExec, lazyExecCount);
 }
 
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages)
@@ -747,6 +977,18 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     }
 #endif
     return {};
+}
+
+bool hm_cache_exec_fault(const HmCacheImage *image, uint64_t address)
+{
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    return image && image->memory && image->base &&
+        image->memory->FaultLazyExec(image->base, image->span, address);
+#else
+    (void)image;
+    (void)address;
+    return false;
+#endif
 }
 
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address)
@@ -817,7 +1059,11 @@ std::string hm_prepare_cache_dynamic_data(HmCacheImage &image)
     for (const auto &r : ranges) if (offset < r.start + r.size && r.start < offset + size && r.start != offset)
         return "cache-dynamic-overlaps-file-pages";
     struct stat info {};
-    const std::string physicalPath = std::string(image.sysroot) + cachePath;
+    std::string physicalPath = std::string(image.sysroot) + cachePath;
+    std::string resolvedHostPath;
+    if (hm_sim_resolve_host_path(image.sysroot, cachePath, resolvedHostPath)) {
+        physicalPath = std::move(resolvedHostPath);
+    }
     if (lstat(physicalPath.c_str(), &info) || !S_ISREG(info.st_mode)) return "cache-backing-file-missing";
     image.cacheFileDevice = static_cast<uint32_t>(info.st_dev);
     image.cacheFileInode = info.st_ino;
@@ -930,6 +1176,7 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
         return 1; // KERN_INVALID_ADDRESS
     }
     if ((view.protection & (protection & 7)) != (protection & 7)) return 2;
+    if (!cache->memory->EnsureLazyExecRange(cache->base, cache->span, address, size)) return 2;
     // VM_PROT_COPY asks for a private copy; ELF data mappings already use COW.
     const uint32_t targetProt = protection & 7;
     if (setMaximum) {

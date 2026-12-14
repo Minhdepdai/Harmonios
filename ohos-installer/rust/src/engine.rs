@@ -19,9 +19,9 @@ use harmonios_converter::toolkit::hap_repack::{
 };
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
 use harmonios_converter::toolkit::ios_system_prep::{
-    build_unified_environment_from_ipsw, pack_directory_with_symlinks_tar,
-    patch_ios_simulator_targets, prepare_ios_simulator_system, PrepareIosSystemOptions,
-    SIMULATOR_ROOT_TREES,
+    build_unified_environment_from_ipsw, extract_incremental_rootfs_from_ipsw,
+    pack_directory_with_symlinks_tar, patch_ios_simulator_targets, prepare_ios_simulator_system,
+    PrepareIosSystemOptions, ROOTFS_EXTRACT_STAMP_REL, ROOTFS_EXTRACT_VERSION,
 };
 use harmonios_converter::toolkit::macho::build_iosboot_so;
 use harmonios_converter::toolkit::{
@@ -966,6 +966,45 @@ impl OhosInstallerEngine {
         }
     }
 
+    /// Ensures `<bundle>/data/storage/el2/base/files` exists without leaving `InstallerAbility`
+    /// in the background where HarmonyOS `SUSPEND_MANAGER` freezes long transfers after 30s.
+    fn ensure_target_sandbox_dir(&self, addr: &str, bundle: &str) {
+        let probe = self
+            .run_hdc(
+                Some(addr),
+                &[
+                    "shell",
+                    "-b",
+                    bundle,
+                    "test -d data/storage/el2/base/files && echo EXISTS",
+                ],
+            )
+            .unwrap_or_default();
+        if probe.contains("EXISTS") {
+            return;
+        }
+        let _ = self.run_hdc(
+            Some(addr),
+            &["shell", "aa", "start", "-a", "HarmoniosAbility", "-b", bundle],
+        );
+        std::thread::sleep(Duration::from_millis(800));
+        // Bring InstallerAbility right back to foreground so the installer isn't frozen mid-transfer.
+        let _ = self.run_hdc(
+            Some(addr),
+            &[
+                "shell",
+                "aa",
+                "start",
+                "-b",
+                "fun.oboard.harmonios.installer",
+                "-m",
+                "entry",
+                "-a",
+                "InstallerAbility",
+            ],
+        );
+    }
+
     fn update_runtime_inner(&self, dev: &DeviceStatus) -> Result<String, String> {
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
@@ -1112,6 +1151,114 @@ impl OhosInstallerEngine {
         let _ = fs::remove_dir_all(&sim_work);
         fs::create_dir_all(&sim_work).map_err(|e| e.to_string())?;
 
+        // Fast incremental RootFS update path: if the target device already has
+        // Harmonios + ios-root installed and local sysroot cache artifacts exist,
+        // extract ONLY newly added/unblocked files from the IPSW and overlay them
+        // onto the device's existing ios-root (preserving .csstore and user data).
+        if dev_version_code > 0
+            && sysroot.join("libhm_ioscache.so").is_file()
+            && sysroot.join("cache-data.pack").is_file()
+        {
+            let device_stamp = self
+                .run_hdc(
+                    Some(addr),
+                    &[
+                        "shell",
+                        "-b",
+                        &bundle,
+                        &format!(
+                            "cat 'data/storage/el2/base/files/ios-root/{ROOTFS_EXTRACT_STAMP_REL}' 2>/dev/null || echo 'MISS'"
+                        ),
+                    ],
+                )
+                .unwrap_or_default();
+            let stamp_trimmed = device_stamp.trim();
+            if !stamp_trimmed.is_empty() && stamp_trimmed != "MISS" && !stamp_trimmed.contains("[Fail]")
+            {
+                self.push_log(format!(
+                    "incremental rootfs update: detected existing ios-root ({stamp_trimmed}) -> delta sync to {}",
+                    ROOTFS_EXTRACT_VERSION.trim()
+                ));
+                self.set_progress(2, "检测到已有环境，正在增量更新 iOS RootFS...");
+                let engine_for_cb = Arc::clone(self);
+                set_progress_hook(Some(Arc::new(move |pct, msg| {
+                    let mapped = 2u8.saturating_add(((pct.min(100) * 80) / 100) as u8);
+                    engine_for_cb.set_progress(mapped, msg);
+                })));
+                let _guard = ProgressHookGuard;
+                let inc_res = extract_incremental_rootfs_from_ipsw(
+                    ipsw_path,
+                    &sysroot,
+                    &sim_work,
+                    Some(stamp_trimmed),
+                );
+                drop(_guard);
+                if ipsw_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("cli-"))
+                {
+                    let _ = fs::remove_file(ipsw_path);
+                }
+                let inc = match inc_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&sim_work);
+                        return Err(e);
+                    }
+                };
+                self.set_progress(85, "正在打包增量 RootFS 补丁...");
+                let ios_root_dir = sim_work.join("ios-root");
+                let ios_root_tar = sim_work.join("ios-root.tar");
+                let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)?;
+                let _ = fs::remove_dir_all(&ios_root_dir);
+                let tar_bytes = fs::metadata(&ios_root_tar).map(|m| m.len()).unwrap_or(0);
+                self.push_log(format!(
+                    "packed incremental ios-root.tar ({entry_count} entries, {tar_bytes} bytes; {} files, {} symlinks, manifest={})",
+                    inc.files, inc.symlinks, inc.manifest_entries
+                ));
+
+                self.force_stop_target_bundle(addr);
+                self.set_progress(90, "正在推送增量 RootFS 至果易通沙箱（保留既有数据与 .csstore）...");
+                let _ = self.run_hdc(
+                    Some(addr),
+                    &[
+                        "shell",
+                        "-b",
+                        &bundle,
+                        "mkdir -p data/storage/el2/base/files && rm -f data/storage/el2/base/files/ios-root.tar",
+                    ],
+                );
+                let remote_tar = "data/storage/el2/base/files/ios-root.tar";
+                let tar_str = ios_root_tar.to_string_lossy().to_string();
+                let send_out = self.run_hdc(
+                    Some(addr),
+                    &["file", "send", "-b", &bundle, &tar_str, remote_tar],
+                )?;
+                let _ = fs::remove_dir_all(&sim_work);
+                if send_out.contains("[Fail]") {
+                    return Err(format!("推送增量 ios-root.tar 失败: {}", send_out.trim()));
+                }
+                let remote_sz = self
+                    .remote_file_size(addr, &bundle, remote_tar)
+                    .unwrap_or(0);
+                if tar_bytes == 0 || remote_sz != tar_bytes {
+                    return Err(format!(
+                        "推送增量 ios-root.tar 大小不匹配（预期 {tar_bytes}，实际 {remote_sz}）"
+                    ));
+                }
+                self.refresh_disk_status();
+                let mb = inc.bytes as f64 / (1024.0 * 1024.0);
+                let msg = format!(
+                    "RootFS 增量更新完成：新增/更新 {} 个文件（{:.1} MB），已保留既有系统数据与 .csstore，可直接启动模拟器。",
+                    inc.files + inc.symlinks,
+                    mb
+                );
+                self.set_progress(100, msg.clone());
+                return Ok(msg);
+            }
+        }
+
         self.set_progress(2, "正在单遍解析 IPSW 并一键构建完整环境...");
         let engine_for_cb = Arc::clone(self);
         set_progress_hook(Some(Arc::new(move |pct, msg| {
@@ -1240,11 +1387,7 @@ impl OhosInstallerEngine {
         ));
 
         self.set_progress(82, "正在初始化运行环境沙箱...");
-        let _ = self.run_hdc(
-            Some(addr),
-            &["shell", "aa", "start", "-a", "HarmoniosAbility", "-b", &bundle],
-        );
-        std::thread::sleep(Duration::from_millis(800));
+        self.ensure_target_sandbox_dir(addr, &bundle);
 
         self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot)?;
 
@@ -1869,6 +2012,7 @@ impl OhosInstallerEngine {
             }
         }
 
+        let preserve_existing_ios_root = can_patch_delta;
         let (ipsw_file, remove_ipsw_after) =
             self.resolve_simulator_ipsw_path(&dev.addr, effective_raw_ipsw, &sim_work)?;
 
@@ -1889,33 +2033,28 @@ impl OhosInstallerEngine {
             host_bundle_name: &bundle,
             version_code: target_bms_vc,
         };
-        let mut missing_root_trees: Vec<String> = Vec::new();
+        let missing_root_trees: Vec<String> = Vec::new();
         if can_patch_delta {
-            let check_list = SIMULATOR_ROOT_TREES
-                .iter()
-                .map(|t| {
-                    if t.ends_with(".app") {
-                        format!("test -f 'data/storage/el2/base/files/ios-root/{t}/Info.plist' || echo 'MISS:{t}'")
-                    } else {
-                        format!("test -d 'data/storage/el2/base/files/ios-root/{t}' || echo 'MISS:{t}'")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
             let probe = self
-                .run_hdc(Some(&dev.addr), &["shell", "-b", &bundle, &check_list])
+                .run_hdc(
+                    Some(&dev.addr),
+                    &[
+                        "shell",
+                        "-b",
+                        &bundle,
+                        &format!("cat 'data/storage/el2/base/files/ios-root/{ROOTFS_EXTRACT_STAMP_REL}' 2>/dev/null || echo 'MISS'"),
+                    ],
+                )
                 .unwrap_or_default();
-            for line in probe.lines() {
-                if let Some(rel) = line.trim().strip_prefix("MISS:") {
-                    if !rel.is_empty() {
-                        missing_root_trees.push(rel.to_string());
-                    }
-                }
+            if probe.trim() != ROOTFS_EXTRACT_VERSION.trim() {
+                can_patch_delta = false;
+                self.push_log(
+                    "delta probe: ios-root needs full+blacklist sync -> using parallel full prepare while preserving existing ios-root"
+                        .to_string(),
+                );
+            } else {
+                self.push_log("delta probe: ios-root full+blacklist stamp up to date");
             }
-            self.push_log(format!(
-                "delta probe: {} missing framework/config trees in ios-root",
-                missing_root_trees.len()
-            ));
         }
 
         let prep_res = if can_patch_delta {
@@ -2018,14 +2157,10 @@ impl OhosInstallerEngine {
             "packed ios-root.tar ({entry_count} entries, {tar_bytes} bytes)"
         ));
 
-        // 4. Wake sandbox and push ios-root.tar into fun.oboard.harmonios
+        // 4. Ensure target sandbox dir exists (without leaving installer backgrounded) and push ios-root.tar
         self.set_progress(95, "正在同步 iOS 27 根文件系统至果易通沙箱...");
-        let _ = self.run_hdc(
-            Some(&dev.addr),
-            &["shell", "aa", "start", "-a", "HarmoniosAbility", "-b", &bundle],
-        );
-        std::thread::sleep(Duration::from_millis(800));
-        let clean_cmd = if can_patch_delta {
+        self.ensure_target_sandbox_dir(&dev.addr, &bundle);
+        let clean_cmd = if preserve_existing_ios_root {
             "mkdir -p data/storage/el2/base/files && rm -f data/storage/el2/base/files/ios-root.tar"
         } else {
             "mkdir -p data/storage/el2/base/files && rm -rf data/storage/el2/base/files/ios-root data/storage/el2/base/files/ios-root.tar"

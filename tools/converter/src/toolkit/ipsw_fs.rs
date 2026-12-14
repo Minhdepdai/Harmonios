@@ -551,6 +551,128 @@ impl Seek for ContainerSlice {
     }
 }
 
+pub(crate) const HM_VIRTUAL_SYMLINK_MAGIC: &[u8; 12] = b"\x7fHMSYMLINK1\n";
+
+/// Reads a HarmonyOS virtual symlink file (`\x7fHMSYMLINK1\n<target>`) if `path` is one.
+pub(crate) fn read_virtual_symlink(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() <= HM_VIRTUAL_SYMLINK_MAGIC.len() as u64 || meta.len() > 4096 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let rest = bytes.strip_prefix(HM_VIRTUAL_SYMLINK_MAGIC)?;
+    let target = std::str::from_utf8(rest).ok()?.trim_end_matches('\0');
+    if target.is_empty() {
+        return None;
+    }
+    Some(target.to_string())
+}
+
+/// Resolves `candidate` through up to 8 virtual symlink hops anchored at `ios_root`,
+/// returning `Some(path)` only if the final target is a regular (non-virtual-symlink) file.
+pub(crate) fn resolve_virtual_file(ios_root: &Path, candidate: &Path) -> Option<std::path::PathBuf> {
+    let mut cur = candidate.to_path_buf();
+    for _ in 0..8 {
+        if let Some(target) = read_virtual_symlink(&cur) {
+            cur = if let Some(abs_rel) = target.strip_prefix('/') {
+                ios_root.join(abs_rel)
+            } else {
+                cur.parent()?.join(target)
+            };
+            continue;
+        }
+        return cur.is_file().then_some(cur);
+    }
+    None
+}
+
+/// Resolves parent directory components of `rel` inside `ios_root` across any POSIX
+/// or `\x7fHMSYMLINK1\n` virtual symlinks so `create_dir_all(parent)` never hits `ENOTDIR`.
+/// Returns `None` if an intermediate parent is a non-symlink regular file.
+pub(crate) fn resolve_virtual_dest(ios_root: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let parts: Vec<&str> = rel
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut cur = ios_root.to_path_buf();
+    for (idx, comp) in parts.iter().enumerate() {
+        if *comp == ".." {
+            return None;
+        }
+        cur.push(comp);
+        if idx + 1 == parts.len() {
+            break;
+        }
+        for _ in 0..8 {
+            if let Some(target) = read_virtual_symlink(&cur) {
+                cur = if let Some(abs_rel) = target.strip_prefix('/') {
+                    ios_root.join(abs_rel.trim_start_matches('/'))
+                } else {
+                    cur.parent()?.join(target)
+                };
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = std::fs::read_link(&cur) {
+                        let tstr = target.to_string_lossy();
+                        cur = if let Some(abs_rel) = tstr.strip_prefix('/') {
+                            ios_root.join(abs_rel.trim_start_matches('/'))
+                        } else {
+                            cur.parent()?.join(target)
+                        };
+                        continue;
+                    }
+                }
+                if !meta.is_dir() {
+                    return None;
+                }
+            }
+            break;
+        }
+    }
+    Some(cur)
+}
+
+/// Creates a POSIX symlink at `dest`, or falls back to Harmonios's virtual symlink file
+/// (`\x7fHMSYMLINK1\n<target>`) when the HarmonyOS app sandbox rejects `symlink()` (`EPERM`/`EACCES`).
+pub(crate) fn write_symlink_or_virtual(
+    target: &str,
+    dest: &Path,
+    symlinks_supported: &mut bool,
+) -> Result<()> {
+    #[cfg(unix)]
+    if *symlinks_supported {
+        match std::os::unix::fs::symlink(target, dest) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(1 | 13)) =>
+            {
+                *symlinks_supported = false;
+            }
+            Err(_) => {}
+        }
+    }
+    let mut payload = Vec::with_capacity(HM_VIRTUAL_SYMLINK_MAGIC.len() + target.len());
+    payload.extend_from_slice(HM_VIRTUAL_SYMLINK_MAGIC);
+    payload.extend_from_slice(target.as_bytes());
+    std::fs::write(dest, payload)
+        .map_err(|e| format!("virtual symlink {} -> {target}: {e}", dest.display()))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FullExtractStats {
+    pub files: usize,
+    pub symlinks: usize,
+    pub skipped_entries: usize,
+    pub bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct ApfsVolumeInfo {
     pub index: usize,
@@ -674,8 +796,31 @@ impl ApfsReader {
             .get_mut(vol_idx)
             .ok_or("APFS volume index out of range")?;
         let abs = to_abs_apfs_path(rel_path);
+        // Check APFS existence/kind BEFORE creating host parent directories so missing
+        // paths under virtual symlink ancestors never trigger ENOTDIR.
+        let stat = match vol.stat(&abs) {
+            Ok(s) => s,
+            Err(apfs::ApfsError::FileNotFound(_)) | Err(apfs::ApfsError::NotADirectory(_)) => {
+                return Ok(false);
+            }
+            Err(e) => return Err(format!("APFS stat '{rel_path}': {e}")),
+        };
+        if stat.kind == apfs::EntryKind::Directory {
+            return Ok(false);
+        }
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        if stat.kind == apfs::EntryKind::Symlink {
+            if let Ok(Some(target)) = vol.read_symlink_by_inode(stat.oid) {
+                if !target.is_empty() {
+                    let mut symlinks_supported = true;
+                    write_symlink_or_virtual(&target, dest, &mut symlinks_supported)?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         let mut out = std::io::BufWriter::new(
             File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?,
@@ -735,6 +880,440 @@ impl ApfsReader {
             }
         }
         Ok(count)
+    }
+
+    /// Extract an entire APFS volume into `dest_root` using fast inode-based DFS,
+    /// skipping any entry for which `should_skip(guest_rel, entry_name, is_dir)` returns `true`.
+    /// Entries inside `System/Cryptexes/OS/...` are automatically flattened into `dest_root/...`.
+    pub fn extract_volume_filtered<F, P>(
+        &mut self,
+        vol_idx: usize,
+        dest_root: &Path,
+        overwrite: bool,
+        should_skip: F,
+        on_progress: P,
+    ) -> Result<FullExtractStats>
+    where
+        F: FnMut(&str, &str, bool) -> bool,
+        P: FnMut(&FullExtractStats),
+    {
+        self.extract_volume_filtered_with_limits(
+            vol_idx,
+            dest_root,
+            overwrite,
+            should_skip,
+            |_, _| None,
+            on_progress,
+        )
+    }
+
+    /// Variant of [`Self::extract_volume_filtered`] that enforces per-file logical size limits
+    /// before reading APFS extents or decompressing payload data.
+    pub fn extract_volume_filtered_with_limits<F, L, P>(
+        &mut self,
+        vol_idx: usize,
+        dest_root: &Path,
+        overwrite: bool,
+        mut should_skip: F,
+        mut max_bytes_for: L,
+        mut on_progress: P,
+    ) -> Result<FullExtractStats>
+    where
+        F: FnMut(&str, &str, bool) -> bool,
+        L: FnMut(&str, &str) -> Option<u64>,
+        P: FnMut(&FullExtractStats),
+    {
+        let mut stats = FullExtractStats::default();
+        let root_oid = {
+            let vol = self
+                .volumes
+                .get_mut(vol_idx)
+                .ok_or("APFS volume index out of range")?;
+            vol.root_inode()
+        };
+        let mut stack = vec![(root_oid, String::new())];
+        let mut symlinks_supported = true;
+        while let Some((dir_oid, cur_rel)) = stack.pop() {
+            let entries = {
+                let vol = self
+                    .volumes
+                    .get_mut(vol_idx)
+                    .ok_or("APFS volume index out of range")?;
+                match vol.list_directory_raw_by_inode(dir_oid) {
+                    Ok(v) => v,
+                    Err(apfs::ApfsError::FileNotFound(_))
+                    | Err(apfs::ApfsError::NotADirectory(_)) => continue,
+                    Err(e) => return Err(format!("APFS list_dir oid={dir_oid}: {e}")),
+                }
+            };
+            for entry in entries {
+                if entry.name == "."
+                    || entry.name == ".."
+                    || entry.name.is_empty()
+                    || entry.name.contains('/')
+                    || entry.name.contains("..")
+                {
+                    continue;
+                }
+                let raw_rel = if cur_rel.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{cur_rel}/{}", entry.name)
+                };
+                if entry.kind == apfs::EntryKind::Directory && raw_rel == "System/Cryptexes/OS" {
+                    stack.push((entry.oid, String::new()));
+                    continue;
+                }
+                let guest_rel = raw_rel
+                    .strip_prefix("System/Cryptexes/OS/")
+                    .unwrap_or(&raw_rel);
+                let is_dir = entry.kind == apfs::EntryKind::Directory;
+                if should_skip(guest_rel, &entry.name, is_dir) {
+                    stats.skipped_entries += 1;
+                    continue;
+                }
+                let dest = dest_root.join(guest_rel);
+                match entry.kind {
+                    apfs::EntryKind::Directory => {
+                        if std::fs::symlink_metadata(&dest).is_ok_and(|m| !m.is_dir()) {
+                            if !overwrite {
+                                continue;
+                            }
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        std::fs::create_dir_all(&dest)
+                            .map_err(|e| format!("mkdir {}: {e}", dest.display()))?;
+                        stack.push((entry.oid, raw_rel));
+                    }
+                    apfs::EntryKind::Symlink => {
+                        let target_opt = {
+                            let vol = self
+                                .volumes
+                                .get_mut(vol_idx)
+                                .ok_or("APFS volume index out of range")?;
+                            match vol.read_symlink_by_inode(entry.oid) {
+                                Ok(t) => t,
+                                Err(apfs::ApfsError::FileNotFound(_))
+                                | Err(apfs::ApfsError::NotADirectory(_)) => None,
+                                Err(e) => {
+                                    return Err(format!("APFS symlink '{guest_rel}': {e}"))
+                                }
+                            }
+                        };
+                        if let Some(target) = target_opt.filter(|t| !t.is_empty()) {
+                            let existing_meta = std::fs::symlink_metadata(&dest);
+                            let existing = existing_meta.is_ok();
+                            if overwrite || !existing {
+                                if existing {
+                                    if existing_meta.is_ok_and(|m| m.is_dir()) {
+                                        continue;
+                                    }
+                                    let _ = std::fs::remove_file(&dest);
+                                }
+                                if let Some(parent) = dest.parent() {
+                                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                                }
+                                write_symlink_or_virtual(&target, &dest, &mut symlinks_supported)?;
+                                stats.symlinks += 1;
+                                if (stats.files + stats.symlinks).is_multiple_of(256) {
+                                    on_progress(&stats);
+                                }
+                            }
+                        }
+                    }
+                    apfs::EntryKind::File => {
+                        let existing_meta = std::fs::symlink_metadata(&dest);
+                        if !overwrite && existing_meta.is_ok() {
+                            continue;
+                        }
+                        if existing_meta.as_ref().is_ok_and(|m| m.is_dir()) {
+                            continue;
+                        }
+                        if overwrite
+                            && existing_meta
+                                .as_ref()
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        let max_bytes = max_bytes_for(guest_rel, &entry.name);
+                        struct LazyFileWriter<'a> {
+                            dest: &'a Path,
+                            writer: Option<std::io::BufWriter<File>>,
+                        }
+                        impl std::io::Write for LazyFileWriter<'_> {
+                            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                                if self.writer.is_none() {
+                                    if let Some(parent) = self.dest.parent() {
+                                        std::fs::create_dir_all(parent)?;
+                                    }
+                                    self.writer = Some(std::io::BufWriter::new(File::create(self.dest)?));
+                                }
+                                self.writer.as_mut().unwrap().write(buf)
+                            }
+                            fn flush(&mut self) -> std::io::Result<()> {
+                                if let Some(w) = self.writer.as_mut() {
+                                    w.flush()
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        }
+                        let mut out = LazyFileWriter {
+                            dest: &dest,
+                            writer: None,
+                        };
+                        let res = {
+                            let vol = self
+                                .volumes
+                                .get_mut(vol_idx)
+                                .ok_or("APFS volume index out of range")?;
+                            vol.read_file_to_by_inode_limited(entry.oid, &mut out, max_bytes)
+                        };
+                        let wrote_empty = out.writer.is_none();
+                        let created_path = !wrote_empty;
+                        drop(out);
+                        match res {
+                            Ok(written) => {
+                                if wrote_empty {
+                                    if let Some(parent) = dest.parent() {
+                                        std::fs::create_dir_all(parent)
+                                            .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                                    }
+                                    File::create(&dest)
+                                        .map_err(|e| format!("create {}: {e}", dest.display()))?;
+                                }
+                                stats.files += 1;
+                                stats.bytes += written;
+                                if (stats.files + stats.symlinks).is_multiple_of(256) {
+                                    on_progress(&stats);
+                                }
+                            }
+                            Err(apfs::ApfsError::OutputTooLarge { .. }) => {
+                                if created_path {
+                                    let _ = std::fs::remove_file(&dest);
+                                }
+                                stats.skipped_entries += 1;
+                            }
+                            Err(apfs::ApfsError::FileNotFound(_))
+                            | Err(apfs::ApfsError::NotADirectory(_)) => {
+                                if created_path {
+                                    let _ = std::fs::remove_file(&dest);
+                                }
+                            }
+                            Err(e) => {
+                                if created_path {
+                                    let _ = std::fs::remove_file(&dest);
+                                }
+                                return Err(format!("APFS extract '{guest_rel}': {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        on_progress(&stats);
+        Ok(stats)
+    }
+
+    /// Incrementally extract only entries that pass `should_skip` AND `should_emit`
+    /// into `dest_root` without creating empty directories for skipped subtrees.
+    /// Calls `on_eligible(guest_rel)` for every non-skipped file/symlink so callers
+    /// can maintain an up-to-date rootfs manifest in the same single catalog walk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_volume_incremental<F, L, D, E, P>(
+        &mut self,
+        vol_idx: usize,
+        dest_root: &Path,
+        mut should_skip: F,
+        mut max_bytes_for: L,
+        mut should_emit: D,
+        mut on_eligible: E,
+        mut on_progress: P,
+    ) -> Result<FullExtractStats>
+    where
+        F: FnMut(&str, &str, bool) -> bool,
+        L: FnMut(&str, &str) -> Option<u64>,
+        D: FnMut(&str, &str, bool) -> bool,
+        E: FnMut(&str),
+        P: FnMut(&FullExtractStats),
+    {
+        let mut stats = FullExtractStats::default();
+        let root_oid = {
+            let vol = self
+                .volumes
+                .get_mut(vol_idx)
+                .ok_or("APFS volume index out of range")?;
+            vol.root_inode()
+        };
+        let mut stack = vec![(root_oid, String::new())];
+        let mut symlinks_supported = true;
+        let mut scanned = 0usize;
+        while let Some((dir_oid, cur_rel)) = stack.pop() {
+            let entries = {
+                let vol = self
+                    .volumes
+                    .get_mut(vol_idx)
+                    .ok_or("APFS volume index out of range")?;
+                match vol.list_directory_raw_by_inode(dir_oid) {
+                    Ok(v) => v,
+                    Err(apfs::ApfsError::FileNotFound(_))
+                    | Err(apfs::ApfsError::NotADirectory(_)) => continue,
+                    Err(e) => return Err(format!("APFS list_dir oid={dir_oid}: {e}")),
+                }
+            };
+            for entry in entries {
+                if entry.name == "."
+                    || entry.name == ".."
+                    || entry.name.is_empty()
+                    || entry.name.contains('/')
+                {
+                    continue;
+                }
+                let raw_rel = if cur_rel.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{cur_rel}/{}", entry.name)
+                };
+                if entry.kind == apfs::EntryKind::Directory && raw_rel == "System/Cryptexes/OS" {
+                    stack.push((entry.oid, String::new()));
+                    continue;
+                }
+                let guest_rel = raw_rel
+                    .strip_prefix("System/Cryptexes/OS/")
+                    .unwrap_or(&raw_rel);
+                let is_dir = entry.kind == apfs::EntryKind::Directory;
+                if should_skip(guest_rel, &entry.name, is_dir) {
+                    stats.skipped_entries += 1;
+                    continue;
+                }
+                scanned += 1;
+                if scanned.is_multiple_of(4096) {
+                    on_progress(&stats);
+                }
+                match entry.kind {
+                    apfs::EntryKind::Directory => {
+                        stack.push((entry.oid, raw_rel));
+                    }
+                    apfs::EntryKind::Symlink => {
+                        on_eligible(guest_rel);
+                        if !should_emit(guest_rel, &entry.name, true) {
+                            continue;
+                        }
+                        let target_opt = {
+                            let vol = self
+                                .volumes
+                                .get_mut(vol_idx)
+                                .ok_or("APFS volume index out of range")?;
+                            match vol.read_symlink_by_inode(entry.oid) {
+                                Ok(t) => t,
+                                Err(apfs::ApfsError::FileNotFound(_))
+                                | Err(apfs::ApfsError::NotADirectory(_)) => None,
+                                Err(e) => {
+                                    return Err(format!("APFS symlink '{guest_rel}': {e}"))
+                                }
+                            }
+                        };
+                        if let Some(target) = target_opt.filter(|t| !t.is_empty()) {
+                            let dest = dest_root.join(guest_rel);
+                            if let Some(parent) = dest.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            if std::fs::symlink_metadata(&dest).is_ok() {
+                                let _ = std::fs::remove_file(&dest);
+                            }
+                            write_symlink_or_virtual(&target, &dest, &mut symlinks_supported)?;
+                            stats.symlinks += 1;
+                            if (stats.files + stats.symlinks).is_multiple_of(64) {
+                                on_progress(&stats);
+                            }
+                        }
+                    }
+                    apfs::EntryKind::File => {
+                        if !should_emit(guest_rel, &entry.name, false) {
+                            on_eligible(guest_rel);
+                            continue;
+                        }
+                        let dest = dest_root.join(guest_rel);
+                        let max_bytes = max_bytes_for(guest_rel, &entry.name);
+                        struct LazyFileWriter<'a> {
+                            dest: &'a Path,
+                            writer: Option<std::io::BufWriter<File>>,
+                        }
+                        impl std::io::Write for LazyFileWriter<'_> {
+                            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                                if self.writer.is_none() {
+                                    if let Some(parent) = self.dest.parent() {
+                                        std::fs::create_dir_all(parent)?;
+                                    }
+                                    self.writer = Some(std::io::BufWriter::new(File::create(self.dest)?));
+                                }
+                                self.writer.as_mut().unwrap().write(buf)
+                            }
+                            fn flush(&mut self) -> std::io::Result<()> {
+                                if let Some(w) = self.writer.as_mut() {
+                                    w.flush()
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        }
+                        let mut out = LazyFileWriter {
+                            dest: &dest,
+                            writer: None,
+                        };
+                        let res = {
+                            let vol = self
+                                .volumes
+                                .get_mut(vol_idx)
+                                .ok_or("APFS volume index out of range")?;
+                            vol.read_file_to_by_inode_limited(entry.oid, &mut out, max_bytes)
+                        };
+                        let wrote_empty = out.writer.is_none();
+                        let created_path = !wrote_empty;
+                        drop(out);
+                        match res {
+                            Ok(written) => {
+                                if wrote_empty {
+                                    if let Some(parent) = dest.parent() {
+                                        std::fs::create_dir_all(parent)
+                                            .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                                    }
+                                    File::create(&dest)
+                                        .map_err(|e| format!("create {}: {e}", dest.display()))?;
+                                }
+                                on_eligible(guest_rel);
+                                stats.files += 1;
+                                stats.bytes += written;
+                                if (stats.files + stats.symlinks).is_multiple_of(32) {
+                                    on_progress(&stats);
+                                }
+                            }
+                            Err(apfs::ApfsError::OutputTooLarge { .. }) => {
+                                if created_path {
+                                    let _ = std::fs::remove_file(&dest);
+                                }
+                                stats.skipped_entries += 1;
+                            }
+                            Err(apfs::ApfsError::FileNotFound(_))
+                            | Err(apfs::ApfsError::NotADirectory(_)) => {
+                                if created_path {
+                                    let _ = std::fs::remove_file(&dest);
+                                }
+                            }
+                            Err(e) => {
+                                if created_path {
+                                    let _ = std::fs::remove_file(&dest);
+                                }
+                                return Err(format!("APFS extract '{guest_rel}': {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        on_progress(&stats);
+        Ok(stats)
     }
 }
 
@@ -1924,6 +2503,24 @@ mod tests {
         assert_eq!(reader.volumes()[0].name, "SystemOS");
         let bytes = reader.read_file(0, "hello.txt").unwrap().unwrap();
         assert_eq!(bytes, b"SYNTHETIC_APFS_OK");
+
+        let out_kept = dir.join("out_kept");
+        let kept_stats = reader
+            .extract_volume_filtered(0, &out_kept, true, |_, _, _| false, |_| {})
+            .unwrap();
+        assert_eq!(kept_stats.files, 1);
+        assert_eq!(
+            std::fs::read(out_kept.join("hello.txt")).unwrap(),
+            b"SYNTHETIC_APFS_OK"
+        );
+
+        let out_skipped = dir.join("out_skipped");
+        let skip_stats = reader
+            .extract_volume_filtered(0, &out_skipped, true, |rel, _, _| rel == "hello.txt", |_| {})
+            .unwrap();
+        assert_eq!(skip_stats.files, 0);
+        assert_eq!(skip_stats.skipped_entries, 1);
+        assert!(!out_skipped.join("hello.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

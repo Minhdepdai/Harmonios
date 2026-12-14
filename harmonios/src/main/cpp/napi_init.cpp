@@ -1528,6 +1528,44 @@ napi_value DetachIosSimulatorAppWindow(napi_env env, napi_callback_info info)
     return result;
 }
 
+napi_value CreateProjectedWindow(napi_env env, napi_callback_info info)
+{
+    size_t argc = 4;
+    napi_value args[4] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    HmGuestSurfaceOptions surface {};
+    if (argc != 4 ||
+        !ReadString(env, args[0], surface.id) ||
+        napi_get_value_uint32(env, args[1], &surface.width) != napi_ok ||
+        napi_get_value_uint32(env, args[2], &surface.height) != napi_ok ||
+        napi_get_value_double(env, args[3], &surface.pixelRatio) != napi_ok ||
+        !std::isfinite(surface.pixelRatio) ||
+        surface.pixelRatio <= 0.0) {
+        napi_throw_type_error(env, nullptr, "Expected (surfaceId, width, height, pixelRatio)");
+        return nullptr;
+    }
+    const uint64_t handle = hm_guest_registry_create_projected_window(surface);
+    napi_value result;
+    napi_create_int64(env, static_cast<int64_t>(handle), &result);
+    return result;
+}
+
+napi_value DestroyProjectedWindow(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint64_t handle = 0;
+    if (argc != 1 || !ReadGuestHandle(env, args[0], handle)) {
+        napi_throw_type_error(env, nullptr, "Expected projected window handle");
+        return nullptr;
+    }
+    const bool ok = hm_guest_registry_destroy_projected_window(handle);
+    napi_value result;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
@@ -1571,6 +1609,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"attachIosSimulatorAppWindow",nullptr,AttachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"detachIosSimulatorAppWindow",nullptr,DetachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"createProjectedWindow",nullptr,CreateProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"destroyProjectedWindow",nullptr,DestroyProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -382,6 +382,7 @@ pub(crate) enum FcntlCommand {
     SetLkW = 9,
     SetLkWTimeout = 10,
     Preallocate = 42,
+    RdAdvise = 44,
     RdAhead = 45,
     NoCache = 48,
     Log2Phys = 49,
@@ -415,6 +416,7 @@ impl FcntlCommand {
             9 => Self::SetLkW,
             10 => Self::SetLkWTimeout,
             42 => Self::Preallocate,
+            44 => Self::RdAdvise,
             45 => Self::RdAhead,
             48 => Self::NoCache,
             49 => Self::Log2Phys,
@@ -789,6 +791,7 @@ pub(crate) enum Syscall {
     FstatExtended = 281,
     ChmodExtended = 282,
     FchmodExtended = 283,
+    AccessExtended = 284,
     Settid = 285,
     Gettid = 286,
     Identitysvc = 293,
@@ -1177,6 +1180,7 @@ impl Syscall {
             281 => Self::FstatExtended,
             282 => Self::ChmodExtended,
             283 => Self::FchmodExtended,
+            284 => Self::AccessExtended,
             285 => Self::Settid,
             286 => Self::Gettid,
             293 => Self::Identitysvc,
@@ -1449,7 +1453,9 @@ mod tests {
 
     #[test]
     fn sub_operation_enums_decode_known_and_reject_unknown_values() {
+        assert_eq!(FcntlCommand::from_raw(44), Some(FcntlCommand::RdAdvise));
         assert_eq!(FcntlCommand::from_raw(50), Some(FcntlCommand::GetPath));
+        assert_eq!(Syscall::from_raw(284), Some(Syscall::AccessExtended));
         assert_eq!(FcntlCommand::from_raw(95), Some(FcntlCommand::SetConfined));
         assert_eq!(FcntlCommand::from_raw(999), None);
 

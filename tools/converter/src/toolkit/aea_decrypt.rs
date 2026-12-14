@@ -163,18 +163,32 @@ fn fetch_fcs_key_pem(url: &str, cache_dir: &Path) -> Result<String, String> {
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .into();
 
-    let mut resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("Failed to fetch Apple public FCS key ({url}): {e}"))?;
-    let pem = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Failed to read Apple FCS key response: {e}"))?;
+    let mut last_err = String::new();
+    let mut pem = String::new();
+    for attempt in 1..=3 {
+        match agent.get(url).call() {
+            Ok(mut resp) => match resp.body_mut().read_to_string() {
+                Ok(body) => {
+                    pem = body;
+                    break;
+                }
+                Err(e) => last_err = format!("Failed to read Apple FCS key response: {e}"),
+            },
+            Err(e) => {
+                last_err = format!("Failed to fetch Apple public FCS key ({url}) [try {attempt}/3]: {e}");
+            }
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(500 * attempt as u64));
+        }
+    }
+    if pem.is_empty() {
+        return Err(last_err);
+    }
     if !pem.contains("PRIVATE KEY") {
         return Err(format!("Invalid Apple FCS key response ({url})"));
     }
@@ -321,12 +335,23 @@ where
         Ok(())
     });
 
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 16);
     let mut written: u64 = 0;
     let mut last_reported: u64 = 0;
     let decrypt_res: Result<(), String> = (|| {
         for cluster_idx in 0..cluster_count {
+            super::check_cancelled()?;
             reader
-                .decrypt_cluster_parallel(cluster_idx, 32, |_seg_idx, seg| {
+                .decrypt_cluster_parallel(cluster_idx, workers, |_seg_idx, seg| {
+                    if super::is_cancelled() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            super::CANCELLED_ERR,
+                        ));
+                    }
                     if tx.send(seg.to_vec()).is_err() {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::BrokenPipe,

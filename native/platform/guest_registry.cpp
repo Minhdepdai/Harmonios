@@ -894,6 +894,57 @@ bool hm_guest_registry_present_iosurface_gpu(
     return hm_harmony_surface_present_iosurface_gpu(
         swapId, surfaceId, nullptr, 0, directScanout);
 }
+uint64_t hm_guest_registry_create_projected_window(const HmGuestSurfaceOptions &surface) {
+    if (surface.id.empty() || surface.width == 0 || surface.height == 0 ||
+        !(surface.pixelRatio > 0.0)) {
+        return 0;
+    }
+    auto record = std::make_shared<GuestRecord>();
+    record->owner = std::make_shared<HmGuestSessionOwner>();
+    record->owner->session.hostedInSimulator.store(true, std::memory_order_release);
+    auto &registry = Sessions();
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        record->id = registry.nextId++;
+        registry.records[record->id] = record;
+    }
+    HmRenderSurfaceResult attachResult {false, "projected-attach-failed"};
+    {
+        hm::probe::GuestSessionScope scope(record->owner->session);
+        attachResult = surface.nativeWindow
+            ? hm_harmony_surface_attach_native_window(surface.nativeWindow, surface.width, surface.height)
+            : hm_harmony_surface_attach(surface.id.c_str(), surface.width, surface.height);
+        if (attachResult.success) {
+            hm_guest_surface_geometry_changed(surface.pixelRatio);
+            hm_harmony_surface_set_visible(true);
+        }
+    }
+    if (!attachResult.success) {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto it = registry.records.find(record->id);
+        if (it != registry.records.end() && it->second == record) {
+            registry.records.erase(it);
+        }
+        return 0;
+    }
+    return record->id;
+}
+bool hm_guest_registry_destroy_projected_window(uint64_t id) {
+    auto record = Find(id);
+    if (!record) return false;
+    {
+        hm::probe::GuestSessionScope scope(record->owner->session);
+        hm_harmony_surface_set_visible(false);
+        hm_harmony_surface_detach();
+    }
+    auto &registry = Sessions();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto it = registry.records.find(id);
+    if (it != registry.records.end() && it->second == record) {
+        registry.records.erase(it);
+    }
+    return true;
+}
 bool hm_guest_registry_set_interface_style(uint64_t id, int32_t style) {
     auto record = Find(id);
     if (!record) return false;

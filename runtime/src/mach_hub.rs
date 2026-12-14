@@ -346,6 +346,11 @@ struct HubState {
     bindings: HashMap<(u32, u32), PortBinding>,
     /// Shared `launchd` bootstrap service table `service_name -> GlobalPortId`.
     services: HashMap<String, GlobalPortId>,
+    /// Virtual kernel-parked services for optional daemons whose binary is
+    /// absent on disk (e.g. `com.apple.sleepd.sleepserver`).
+    parked_services: HashMap<String, GlobalPortId>,
+    /// Global port IDs backed by the kernel parked stub rather than a live daemon.
+    parked_ports: HashSet<GlobalPortId>,
     /// Optional on-demand daemon spawner hook (registered by native host).
     spawner: Option<OnDemandSpawner>,
     /// Optional executable spawner hook for Darwin `posix_spawn`.
@@ -377,6 +382,10 @@ struct HubState {
     port_lookup_names: HashMap<GlobalPortId, String>,
     /// Diagnostic last routed send summary keyed by `(sender_pid, reply_port)`.
     last_reply_context: HashMap<(u32, u32), ReplyContext>,
+    /// Bounded 2s hot-pair sampler for diagnosing simulator daemon loops.
+    hot_pair_window_start: Option<std::time::Instant>,
+    hot_pair_counts: HashMap<(u32, u32), u32>,
+    hot_pair_logged: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2021,18 +2030,18 @@ impl MachHub {
         }
     }
 
-    fn grant_service_send_locked(
+    fn grant_global_send_locked(
         state: &mut HubState,
         process: &Process,
-        name: &str,
+        global_id: GlobalPortId,
     ) -> Option<u32> {
-        let global_id = *state.services.get(name)?;
+        let is_parked = state.parked_ports.contains(&global_id);
         let obj = state.ports.get_mut(&global_id)?;
-        if !state.processes.contains_key(&obj.owner_pid) {
+        if !is_parked && !state.processes.contains_key(&obj.owner_pid) {
             return None;
         }
         // If caller owns the receive right itself, acquire a send ref on its own port.
-        if obj.owner_pid == process.pid {
+        if !is_parked && obj.owner_pid == process.pid {
             let local_port = obj.owner_port;
             process.ports.acquire_send(local_port);
             return Some(local_port);
@@ -2059,6 +2068,124 @@ impl MachHub {
             },
         );
         Some(send_port)
+    }
+
+    fn grant_service_send_locked(
+        state: &mut HubState,
+        process: &Process,
+        name: &str,
+    ) -> Option<u32> {
+        let global_id = *state.services.get(name)?;
+        Self::grant_global_send_locked(state, process, global_id)
+    }
+
+    fn sleepd_binary_exists_on_disk() -> bool {
+        let root = crate::darwin::vpm_proc::ios_root();
+        let root = root.trim();
+        if root.is_empty() {
+            return false;
+        }
+        let base = std::path::Path::new(root);
+        base.join("System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd")
+            .is_file()
+            || base.join("usr/libexec/sleepd").is_file()
+    }
+
+    fn is_sleepd_bootstrap_lookup(bytes: &[u8], complex: bool) -> bool {
+        let payload = if !complex {
+            bytes.get(24..)
+        } else {
+            let mut off = 28usize;
+            let limit = bytes.len().min(28 + 16 * 16 + 16);
+            let mut found = None;
+            while off + 4 <= limit {
+                if read_u32(bytes, off) == crate::xpc::XPC_MAGIC {
+                    found = bytes.get(off..);
+                    break;
+                }
+                off += 4;
+            }
+            found
+        };
+        let Some(payload) = payload else {
+            return false;
+        };
+        let Some(root) = crate::xpc::XpcDecoder::parse_root(payload) else {
+            return false;
+        };
+        let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
+            .and_then(crate::xpc::XpcDecoder::integer);
+        if matches!(routine, Some(206 | 805)) {
+            return false;
+        }
+        crate::xpc::XpcDecoder::dictionary_get(root, b"name")
+            .and_then(crate::xpc::XpcDecoder::string)
+            .is_some_and(|s| s.trim_end_matches('\0') == "com.apple.sleepd.sleepserver")
+    }
+
+    fn consume_sender_send_once_locked(
+        state: &mut HubState,
+        sender: &Process,
+        remote_port: u32,
+        remote_binding: PortBinding,
+        remote_disp: u32,
+    ) {
+        if !(remote_binding.is_send_once || remote_disp == MACH_MSG_TYPE_MOVE_SEND_ONCE) {
+            return;
+        }
+        if sender.ports.send_once_target(remote_port).is_some() {
+            state.bindings.remove(&(sender.pid, remote_port));
+            if let Some(obj) = state.ports.get_mut(&remote_binding.global_id) {
+                obj.send_holders
+                    .retain(|&(p, n)| !(p == sender.pid && n == remote_port));
+            }
+            let _ = sender.ports.discard_send_once(remote_port);
+        } else if sender.ports.has_receive(remote_port) && !remote_binding.is_send_once {
+            let _ = sender.ports.consume_self_send_once(remote_port);
+        } else {
+            state.bindings.remove(&(sender.pid, remote_port));
+            if let Some(obj) = state.ports.get_mut(&remote_binding.global_id) {
+                obj.send_holders
+                    .retain(|&(p, n)| !(p == sender.pid && n == remote_port));
+            }
+            let _ = sender.ports.deallocate(remote_port);
+        }
+    }
+
+    fn dealloc_sender_ool(sender: &Process, sender_deallocs: &[(u64, u64)]) {
+        if sender_deallocs.is_empty() {
+            return;
+        }
+        if let Some(dealloc) = sender.vm_deallocate {
+            for &(addr, sz) in sender_deallocs {
+                unsafe {
+                    dealloc(sender.host_context, addr, sz);
+                }
+            }
+        }
+    }
+
+    fn queue_parked_xpc_reply(
+        sender: &Process,
+        reply_port: u32,
+        reply_bytes: Vec<u8>,
+    ) -> bool {
+        let delivered = DeliveredMessage {
+            dest_port: reply_port,
+            bytes: reply_bytes,
+            ool_segments: Vec::new(),
+            auxiliary: Vec::new(),
+            sender_pid: 0,
+            sender_uid: 0,
+            sender_tid: 0,
+        };
+        if !sender.vpm_inbox.push(delivered) {
+            return false;
+        }
+        sender.workqueue.machport_message_arrived(reply_port);
+        sender.workqueue.dispatch_manager_message_arrived();
+        sender.xpc.notify();
+        true
     }
 
     /// Enqueue a kernel-originated notification (e.g. `IOSharedDataQueue` HID wakeup)
@@ -2150,6 +2277,25 @@ impl MachHub {
         auxiliary: &[u8],
         header_override: Option<[u32; 6]>,
     ) -> Option<u32> {
+        self.try_route_send_with_mode(
+            sender,
+            msg_address,
+            msg_size,
+            auxiliary,
+            header_override,
+            crate::darwin::vpm_proc::is_simulator_mode(),
+        )
+    }
+
+    fn try_route_send_with_mode(
+        &self,
+        sender: &Process,
+        msg_address: u64,
+        msg_size: usize,
+        auxiliary: &[u8],
+        header_override: Option<[u32; 6]>,
+        sim_mode: bool,
+    ) -> Option<u32> {
         if msg_address == 0 || !(24..=MAX_VPM_MESSAGE_BYTES).contains(&msg_size) {
             return None;
         }
@@ -2175,8 +2321,6 @@ impl MachHub {
         if remote_port == 0 {
             return None;
         }
-
-        let sim_mode = crate::darwin::vpm_proc::is_simulator_mode();
         if !sim_mode {
             // Fast check without copying full body if not a cross-process port.
             if !self.is_remote_port(sender.pid, remote_port) {
@@ -2207,10 +2351,11 @@ impl MachHub {
                     {
                         return None;
                     }
-                    let ok = state
-                        .ports
-                        .get(&b.global_id)
-                        .is_some_and(|o| o.owner_pid != 0);
+                    let ok = state.parked_ports.contains(&b.global_id)
+                        || state
+                            .ports
+                            .get(&b.global_id)
+                            .is_some_and(|o| o.owner_pid != 0);
                     if !ok && sim_mode {
                         let msg_id = match apply_override {
                             Some(hdr) if hdr[0] != 0 => hdr[5],
@@ -2410,6 +2555,75 @@ impl MachHub {
         } else {
             return Some(MACH_SEND_INVALID_DEST);
         };
+        if state.parked_ports.contains(&remote_binding.global_id) {
+            let remote_disp = orig_bits & 0x1f;
+            let local_disp = (orig_bits >> 8) & 0x1f;
+            let orig_local_port = read_u32(&bytes, 12);
+            let msg_id = read_u32(&bytes, 20);
+            Self::consume_sender_send_once_locked(
+                &mut state,
+                sender,
+                remote_port,
+                remote_binding,
+                remote_disp,
+            );
+            if (msg_id == 0x7730_3074 || msg_id == 0x7749_4e74) && complex && bytes.len() >= 40 {
+                let desc_type = bytes[39];
+                let desc_disp = bytes[38] as u32;
+                let conn_port = read_u32(&bytes, 28);
+                if desc_type == MACH_MSG_PORT_DESCRIPTOR
+                    && desc_disp == MACH_MSG_TYPE_MOVE_RECEIVE
+                    && conn_port != 0
+                {
+                    if sender.ports.has_send(conn_port) {
+                        let _ = sender.ports.revoke_receive_keep_send(conn_port);
+                    }
+                    let conn_gid = self.alloc_global_id();
+                    let kept_send = sender.ports.has_send(conn_port);
+                    state.ports.insert(
+                        conn_gid,
+                        PortObject {
+                            owner_pid: 0,
+                            owner_port: 0,
+                            send_holders: if kept_send {
+                                vec![(sender.pid, conn_port)]
+                            } else {
+                                Vec::new()
+                            },
+                            port_destroyed_notify: None,
+                        },
+                    );
+                    state.parked_ports.insert(conn_gid);
+                    if kept_send {
+                        state.bindings.insert(
+                            (sender.pid, conn_port),
+                            PortBinding {
+                                global_id: conn_gid,
+                                is_send_once: false,
+                            },
+                        );
+                    }
+                }
+            } else if orig_local_port != 0 && local_disp != 0 {
+                let mut reply_buf = [0u8; 128];
+                if let Some(mut builder) =
+                    crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, orig_local_port)
+                {
+                    builder.set_message_id(0x2000_0000);
+                    if let Some(len) = builder.finish() {
+                        Self::queue_parked_xpc_reply(
+                            sender,
+                            orig_local_port,
+                            reply_buf[..len].to_vec(),
+                        );
+                    }
+                }
+            }
+            drop(state);
+            Self::dealloc_sender_ool(sender, &sender_deallocs);
+            return Some(0);
+        }
+
         let Some((dest_pid, dest_local_port)) = state
             .ports
             .get(&remote_binding.global_id)
@@ -2420,6 +2634,71 @@ impl MachHub {
         if !sim_mode && dest_pid == sender.pid {
             return None;
         }
+        let remote_disp = orig_bits & 0x1f;
+        let local_disp = (orig_bits >> 8) & 0x1f;
+        let orig_local_port = read_u32(&bytes, 12);
+        let msg_id = read_u32(&bytes, 20);
+
+        if sim_mode
+            && dest_pid == 1
+            && msg_id == 0x4000_0324
+            && orig_local_port != 0
+            && local_disp != 0
+            && !state.services.contains_key("com.apple.sleepd.sleepserver")
+            && !Self::sleepd_binary_exists_on_disk()
+            && Self::is_sleepd_bootstrap_lookup(&bytes, complex)
+        {
+            let parked_gid = if let Some(&gid) =
+                state.parked_services.get("com.apple.sleepd.sleepserver")
+            {
+                gid
+            } else {
+                let gid = self.alloc_global_id();
+                state.ports.insert(
+                    gid,
+                    PortObject {
+                        owner_pid: 0,
+                        owner_port: 0,
+                        send_holders: Vec::new(),
+                        port_destroyed_notify: None,
+                    },
+                );
+                state.parked_ports.insert(gid);
+                state
+                    .parked_services
+                    .insert("com.apple.sleepd.sleepserver".to_string(), gid);
+                gid
+            };
+            if let Some(send_port) = Self::grant_global_send_locked(&mut state, sender, parked_gid)
+            {
+                Self::consume_sender_send_once_locked(
+                    &mut state,
+                    sender,
+                    remote_port,
+                    remote_binding,
+                    remote_disp,
+                );
+                let mut reply_buf = [0u8; 512];
+                let len = crate::xpc::XpcEncoder::build_bootstrap_service_reply(
+                    &mut reply_buf,
+                    orig_local_port,
+                    send_port,
+                    sender.pid,
+                    sender.thread_id as u32,
+                );
+                write_u32(&mut reply_buf, 20, 0x2000_0000);
+                if Self::queue_parked_xpc_reply(
+                    sender,
+                    orig_local_port,
+                    reply_buf[..len].to_vec(),
+                ) {
+                    drop(state);
+                    Self::dealloc_sender_ool(sender, &sender_deallocs);
+                    return Some(0);
+                }
+            }
+        }
+
         let receiver: &Process = if dest_pid == sender.pid {
             sender
         } else {
@@ -2432,11 +2711,6 @@ impl MachHub {
             // SAFETY: `receiver_addr` is live and non-null for the entire duration we hold `state`.
             unsafe { &*(receiver_addr as *const Process) }
         };
-
-        let remote_disp = orig_bits & 0x1f;
-        let local_disp = (orig_bits >> 8) & 0x1f;
-        let orig_local_port = read_u32(&bytes, 12);
-        let msg_id = read_u32(&bytes, 20);
 
         // 1. Translate sender's reply port (`msgh_local_port`) into receiver's
         //    `msgh_remote_port` per XNU `ipc_kmsg_copyout_header`.
@@ -2614,25 +2888,13 @@ impl MachHub {
         }
 
         // 3. Consume sender's send-once right if this was a one-shot reply.
-        if remote_binding.is_send_once || remote_disp == MACH_MSG_TYPE_MOVE_SEND_ONCE {
-            if sender.ports.send_once_target(remote_port).is_some() {
-                state.bindings.remove(&(sender.pid, remote_port));
-                if let Some(obj) = state.ports.get_mut(&remote_binding.global_id) {
-                    obj.send_holders
-                        .retain(|&(p, n)| !(p == sender.pid && n == remote_port));
-                }
-                let _ = sender.ports.discard_send_once(remote_port);
-            } else if sender.ports.has_receive(remote_port) && !remote_binding.is_send_once {
-                let _ = sender.ports.consume_self_send_once(remote_port);
-            } else {
-                state.bindings.remove(&(sender.pid, remote_port));
-                if let Some(obj) = state.ports.get_mut(&remote_binding.global_id) {
-                    obj.send_holders
-                        .retain(|&(p, n)| !(p == sender.pid && n == remote_port));
-                }
-                let _ = sender.ports.deallocate(remote_port);
-            }
-        }
+        Self::consume_sender_send_once_locked(
+            &mut state,
+            sender,
+            remote_port,
+            remote_binding,
+            remote_disp,
+        );
 
         // 4. Deliver into receiver's VPM inbox and wake receiver's mach_msg +
         //    kevent(EVFILT_MACHPORT) workloop!
@@ -2700,6 +2962,56 @@ impl MachHub {
                             state.port_lookup_names.insert(gid, svc);
                         }
                     }
+                }
+            }
+            if state.hot_pair_logged < 8 {
+                let now = std::time::Instant::now();
+                let expired = state
+                    .hot_pair_window_start
+                    .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(2));
+                if expired {
+                    state.hot_pair_window_start = Some(now);
+                    state.hot_pair_counts.clear();
+                }
+                let cnt = state
+                    .hot_pair_counts
+                    .entry((sender.pid, dest_pid))
+                    .or_insert(0);
+                *cnt = cnt.saturating_add(1);
+                if *cnt == 300 {
+                    state.hot_pair_logged = state.hot_pair_logged.saturating_add(1);
+                    let src_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
+                    let dst_exe = crate::darwin::vpm_proc::executable_of(dest_pid);
+                    let svc = state
+                        .port_lookup_names
+                        .get(&remote_binding.global_id)
+                        .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
+                        .map(String::as_str)
+                        .unwrap_or("?");
+                    let end = bytes.len().min(192);
+                    let mut ascii = String::with_capacity(end.saturating_sub(24));
+                    for &b in bytes.get(24..end).unwrap_or(&[]) {
+                        ascii.push(if (0x20..=0x7e).contains(&b) {
+                            b as char
+                        } else {
+                            '.'
+                        });
+                    }
+                    crate::darwin::xpc::console_line(
+                        sender,
+                        format_args!(
+                            "SimMachHotPair: pid={}({}) -> pid={}({}) id=0x{:x} port=0x{:x} svc={} len={} ascii={}",
+                            sender.pid,
+                            src_exe.rsplit('/').next().unwrap_or(&src_exe),
+                            dest_pid,
+                            dst_exe.rsplit('/').next().unwrap_or(&dst_exe),
+                            msg_id,
+                            dest_local_port,
+                            svc,
+                            bytes.len(),
+                            ascii
+                        ),
+                    );
                 }
             }
             if (msg_id == 0x7730_3074 || msg_id == 0x7749_4e74) && first_translated_rx_port != 0 {
@@ -2786,15 +3098,7 @@ impl MachHub {
         receiver.workqueue.dispatch_manager_message_arrived();
         receiver.xpc.notify();
         drop(state);
-        if !sender_deallocs.is_empty() {
-            if let Some(dealloc) = sender.vm_deallocate {
-                for (addr, sz) in sender_deallocs {
-                    unsafe {
-                        dealloc(sender.host_context, addr, sz);
-                    }
-                }
-            }
-        }
+        Self::dealloc_sender_ool(sender, &sender_deallocs);
         Some(0)
     }
 
@@ -4220,5 +4524,102 @@ mod tests {
         }
         assert!(!inbox.push(make_msg(0x1003, 0xff)));
         assert!(inbox.push(make_msg(0x11db3, 0x42)));
+    }
+
+    #[test]
+    fn missing_sleepd_lookup_parks_and_handles_w00t_and_sync_rpc() {
+        let hub = Arc::new(MachHub::new());
+        let mut launchd_vm = FakeVm::new();
+        let mut sb_vm = FakeVm::new();
+        let launchd = make_virtual_process(1, hub.clone(), &mut launchd_vm);
+        let sb = make_virtual_process(26, hub.clone(), &mut sb_vm);
+
+        let launchd_recv = hub
+            .check_in_service(&launchd, "com.apple.xpc.launchd.test")
+            .expect("launchd check_in");
+        let sb_to_launchd = hub
+            .lookup_service(&sb, "com.apple.xpc.launchd.test")
+            .expect("sb->launchd lookup");
+
+        // 1. Build XPC pipe bootstrap_look_up for `com.apple.sleepd.sleepserver`.
+        let lookup_reply_port = sb.ports.construct(0).expect("lookup reply");
+        let lookup_addr = 0x400usize;
+        let mut req_buf = [0u8; 512];
+        let mut b =
+            crate::xpc::XpcReplyBuilder::new_simple(&mut req_buf, lookup_reply_port).unwrap();
+        b.put_string(b"name", b"com.apple.sleepd.sleepserver").unwrap();
+        b.put_uint64(b"routine", 207).unwrap();
+        let req_len = b.finish().unwrap();
+        write_u32(&mut req_buf, 0, 0x1513); // remote=COPY_SEND(19), local=MAKE_SEND_ONCE(21)
+        write_u32(&mut req_buf, 8, sb_to_launchd);
+        write_u32(&mut req_buf, 12, lookup_reply_port);
+        write_u32(&mut req_buf, 20, 0x4000_0324);
+        sb_vm.mem[lookup_addr..lookup_addr + req_len].copy_from_slice(&req_buf[..req_len]);
+
+        assert_eq!(
+            hub.try_route_send_with_mode(&sb, lookup_addr as u64, req_len, &[], None, true),
+            Some(0)
+        );
+        // Must NOT wake launchd with an impossible sleepd lookup!
+        assert!(launchd
+            .vpm_inbox
+            .pop_matching(&launchd.ports, launchd_recv)
+            .is_none());
+
+        // SpringBoard receives parked send port in XPC_PIPE_REPLY (id=0x20000000).
+        let reply = sb
+            .vpm_inbox
+            .pop_matching(&sb.ports, lookup_reply_port)
+            .unwrap();
+        assert_eq!(read_u32(&reply.bytes, 20), 0x2000_0000);
+        let parked_service_port = read_u32(&reply.bytes, 28);
+        assert_ne!(parked_service_port, 0);
+        assert!(sb.ports.has_send(parked_service_port));
+
+        // 2. Client performs XPC w00t handshake moving `conn_port` receive right to server.
+        let conn_port = sb.ports.construct(0x10).expect("conn_port"); // MPO_INSERT_SEND_RIGHT
+        let client_event_recv = sb.ports.construct(0).expect("client_event");
+        let w00t_addr = 0x800usize;
+        write_u32(&mut sb_vm.mem, w00t_addr, 0x8000_0013);
+        write_u32(&mut sb_vm.mem, w00t_addr + 4, 52);
+        write_u32(&mut sb_vm.mem, w00t_addr + 8, parked_service_port);
+        write_u32(&mut sb_vm.mem, w00t_addr + 20, 0x7730_3074);
+        write_u32(&mut sb_vm.mem, w00t_addr + 24, 2);
+        write_u32(&mut sb_vm.mem, w00t_addr + 28, conn_port);
+        sb_vm.mem[w00t_addr + 38] = MACH_MSG_TYPE_MOVE_RECEIVE as u8;
+        sb_vm.mem[w00t_addr + 39] = MACH_MSG_PORT_DESCRIPTOR;
+        write_u32(&mut sb_vm.mem, w00t_addr + 40, client_event_recv);
+        sb_vm.mem[w00t_addr + 50] = MACH_MSG_TYPE_MAKE_SEND as u8;
+        sb_vm.mem[w00t_addr + 51] = MACH_MSG_PORT_DESCRIPTOR;
+
+        assert_eq!(
+            hub.try_route_send_with_mode(&sb, w00t_addr as u64, 52, &[], None, true),
+            Some(0)
+        );
+        assert!(!sb.ports.has_receive(conn_port));
+        assert!(sb.ports.has_send(conn_port));
+
+        // 3. Subsequent sync XPC request on `conn_port` yields an empty XPC dict reply.
+        let rpc_reply_port = sb.ports.construct(0).expect("rpc reply");
+        let rpc_addr = 0xc00usize;
+        let mut rpc_buf = [0u8; 64];
+        let rpc_b = crate::xpc::XpcReplyBuilder::new_simple(&mut rpc_buf, rpc_reply_port).unwrap();
+        let rpc_len = rpc_b.finish().unwrap();
+        write_u32(&mut rpc_buf, 0, 0x1513);
+        write_u32(&mut rpc_buf, 8, conn_port);
+        write_u32(&mut rpc_buf, 12, rpc_reply_port);
+        write_u32(&mut rpc_buf, 20, 0x1000_0000);
+        sb_vm.mem[rpc_addr..rpc_addr + rpc_len].copy_from_slice(&rpc_buf[..rpc_len]);
+
+        assert_eq!(
+            hub.try_route_send_with_mode(&sb, rpc_addr as u64, rpc_len, &[], None, true),
+            Some(0)
+        );
+        let rpc_reply = sb
+            .vpm_inbox
+            .pop_matching(&sb.ports, rpc_reply_port)
+            .unwrap();
+        assert_eq!(read_u32(&rpc_reply.bytes, 20), 0x2000_0000);
+        assert!(launchd.ports.has_receive(launchd_recv));
     }
 }

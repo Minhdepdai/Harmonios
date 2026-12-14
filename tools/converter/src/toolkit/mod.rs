@@ -529,6 +529,41 @@ type ProgressHook = std::sync::Arc<dyn Fn(u32, &str) + Send + Sync>;
 static PROGRESS_HOOK: std::sync::OnceLock<std::sync::RwLock<Option<ProgressHook>>> =
     std::sync::OnceLock::new();
 
+static CANCEL_FLAG: std::sync::OnceLock<
+    std::sync::RwLock<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+> = std::sync::OnceLock::new();
+
+pub const CANCELLED_ERR: &str = "已取消";
+
+/// Register an optional in-process cancellation flag checked during long-running
+/// IPSW / APFS / AOT operations.
+pub fn set_cancel_flag(flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+    let lock = CANCEL_FLAG.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = flag;
+    }
+}
+
+pub fn is_cancelled() -> bool {
+    CANCEL_FLAG
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn check_cancelled() -> Result<()> {
+    if is_cancelled() {
+        Err(CANCELLED_ERR.to_string())
+    } else {
+        Ok(())
+    }
+}
+
 /// Register an optional in-process progress callback for `import_ipsw_to_sysroot`
 /// and `extract_sysroot_resources` (used by on-device installers that link the
 /// converter directly instead of spawning a CLI subprocess).

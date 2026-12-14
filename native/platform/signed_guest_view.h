@@ -3,6 +3,12 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+struct HmLazyExecSegment {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint64_t fileOffset = 0;
+    int fd = -1;
+};
 struct HmSignedGuestView {
     void *base = reinterpret_cast<void *>(-1);
     size_t size = 0;
@@ -10,6 +16,7 @@ struct HmSignedGuestView {
     void *originalEntry = nullptr;
     struct Range { uintptr_t start, end; uint32_t flags; };
     std::vector<Range> ranges;
+    std::vector<HmLazyExecSegment> lazyExecSegments;
     void Clear() noexcept;
     uint8_t *Alias(const void *original,size_t count=1,uint32_t flags=4) const noexcept;
     void *originalBase=nullptr;
@@ -23,6 +30,10 @@ struct HmSignedGuestView {
 // Only offline-packed Apple code may execute in a view: native ELF relocations,
 // constructors and TLS are not replayed. The caller pins the original library
 // while borrowing its immutable descriptors. This does not validate user ELF.
-struct HmSignedGuestLimits { uint64_t maxSpan=64ULL*1024*1024; uint16_t maxSegments=64; };
+struct HmSignedGuestLimits {
+    uint64_t maxSpan = 64ULL * 1024 * 1024;
+    uint16_t maxSegments = 64;
+    bool lazyExec = false;
+};
 std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &,
     uint64_t anchorAddend=0,HmSignedGuestLimits limits={});

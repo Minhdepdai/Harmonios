@@ -7,14 +7,30 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "signed_guest_view.h"
 
 namespace {
 constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
+
+int AcquireSharedReadOnlyFd(const char *path) noexcept {
+    if (!path || !path[0]) return -1;
+    static std::mutex sFdMutex;
+    static std::unordered_map<std::string, int> sSharedFds;
+    std::lock_guard<std::mutex> lock(sFdMutex);
+    auto it = sSharedFds.find(path);
+    if (it != sSharedFds.end()) return it->second;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        sSharedFds.emplace(path, fd);
+    }
+    return fd;
+}
 
 void *ReserveAbovePageZero(size_t length) noexcept {
     void *reservation = mmap(nullptr, length, PROT_NONE,
@@ -54,7 +70,7 @@ void *ReserveAbovePageZero(size_t length) noexcept {
 
 void HmSignedGuestView::Clear() noexcept {
     if(base!=MAP_FAILED) munmap(base,size);
-    base=MAP_FAILED;size=0;entry=originalEntry=originalBase=nullptr;ranges.clear();
+    base=MAP_FAILED;size=0;entry=originalEntry=originalBase=nullptr;ranges.clear();lazyExecSegments.clear();
 }
 HmSignedGuestView::~HmSignedGuestView() { Clear(); }
 uint8_t *HmSignedGuestView::Alias(const void *original,size_t count,uint32_t flags) const noexcept {
@@ -133,6 +149,7 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     if (prefix) munmap(reservation,prefix);
     if (suffix) munmap(reinterpret_cast<void *>(aligned+span),suffix);
     alias.base=reinterpret_cast<void *>(aligned);
+    const int sharedFd = limits.lazyExec ? AcquireSharedReadOnlyFd(info.dli_fname) : -1;
     for (const auto &segment : segments) {
         if (segment.p_type != PT_LOAD || !segment.p_memsz) continue;
         const int protection = ((segment.p_flags & PF_R) ? PROT_READ : 0) |
@@ -141,10 +158,26 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
             reinterpret_cast<uintptr_t>(alias.base) + segment.p_vaddr + segment.p_memsz, segment.p_flags});
         const auto start = down(segment.p_vaddr);
         const auto fileEnd = up(segment.p_vaddr + segment.p_filesz);
+        const auto memoryEnd = up(segment.p_vaddr + segment.p_memsz);
+        const bool pureFileExec =
+            (segment.p_flags & PF_X) != 0 &&
+            (segment.p_flags & PF_W) == 0 &&
+            segment.p_filesz > 0 &&
+            memoryEnd == fileEnd;
+        const bool containsHeaderOrAnchor =
+            start < offset || (offset >= start && offset < fileEnd);
+        if (limits.lazyExec && sharedFd >= 0 && pureFileExec && !containsHeaderOrAnchor) {
+            alias.lazyExecSegments.push_back({
+                start - offset,
+                fileEnd - start,
+                down(segment.p_offset),
+                sharedFd,
+            });
+            continue;
+        }
         if (segment.p_filesz && mmap(static_cast<char *>(alias.base) + start, fileEnd - start,
             protection, MAP_PRIVATE | MAP_FIXED, fd, down(segment.p_offset)) == MAP_FAILED)
             return error("map-signed-file-segment");
-        const auto memoryEnd = up(segment.p_vaddr + segment.p_memsz);
         if (memoryEnd > fileEnd && mmap(static_cast<char *>(alias.base) + fileEnd, memoryEnd - fileEnd,
             protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
             return error("map-private-bss");

@@ -118,6 +118,10 @@ struct AppRunner {
   private managedTarget?: GuestTargetDescriptor;
   private managedHandle: number = 0;
   private managedStateTimer: number = -1;
+  private projectedPid: number = 0;
+  private projectedHandle: number = 0;
+  private projectedBundleId: string = '';
+  private projectedFingerSlots: Array<number | undefined> = [undefined, undefined, undefined, undefined, undefined];
   private lastStatusBarHidden: number = -1;
   private lastStatusBarStyle: number = -1;
   private lastOrientationMask: number = 0;
@@ -291,7 +295,51 @@ struct AppRunner {
     this.stopLaunchTimer();
     if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
     this.managedStateTimer = -1;
+    this.releaseProjectedWindow();
     this.releaseSplashImages();
+  }
+
+  private syncProjectedModeFromWant(): boolean {
+    const parameters = this.currentWant?.parameters;
+    const rawPid = parameters?.simulatorProjectedPid;
+    if (typeof rawPid === 'number' && Number.isFinite(rawPid) && rawPid > 0) {
+      this.projectedPid = Math.trunc(rawPid);
+      this.projectedBundleId = parameters?.bundleId ? String(parameters.bundleId) : this.bundleId;
+      this.bundleId = this.projectedBundleId;
+      this.frameVisible = true;
+      this.splashSpec = null;
+      return true;
+    }
+    return false;
+  }
+
+  private releaseProjectedWindow(): void {
+    if (this.projectedPid <= 0 && this.projectedHandle <= 0) return;
+    try {
+      const runtime = this.runtime;
+      if (this.projectedPid > 0) {
+        runtime?.detachIosSimulatorAppWindow?.(this.projectedPid);
+      }
+      if (this.projectedHandle > 0) {
+        runtime?.destroyProjectedWindow?.(this.projectedHandle);
+      }
+    } catch (_) {}
+    this.projectedHandle = 0;
+  }
+
+  private allocateProjectedFinger(pointerId: number, create: boolean): number {
+    for (let i = 0; i < this.projectedFingerSlots.length; i++) {
+      if (this.projectedFingerSlots[i] === pointerId) return i;
+    }
+    if (!create) return -1;
+    for (let i = 0; i < this.projectedFingerSlots.length; i++) {
+      if (this.projectedFingerSlots[i] === undefined) {
+        this.projectedFingerSlots[i] = pointerId;
+        return i;
+      }
+    }
+    this.projectedFingerSlots[0] = pointerId;
+    return 0;
   }
 
   private loadSplash(): void {
@@ -398,6 +446,13 @@ struct AppRunner {
     const parameters = this.currentWant?.parameters;
     const nextName = parameters?.appName ? String(parameters.appName) : this.appName;
     const nextBundle = parameters?.bundleId ? String(parameters.bundleId) : this.bundleId;
+    if (this.syncProjectedModeFromWant()) {
+      this.appName = nextName;
+      if (this.surfaceReady) {
+        this.attachRenderSurface(true);
+      }
+      return;
+    }
     if (this.launchStarted && nextBundle === this.bundleId) {
       this.appName = nextName;
       // Explicit CLI diagnostic request; sample this existing guest once.
@@ -467,14 +522,17 @@ struct AppRunner {
   }
 
   aboutToAppear(): void {
-    this.loadSplash();
     if (this.currentWant?.parameters?.appName) {
       this.appName = String(this.currentWant.parameters.appName);
     }
     if (this.currentWant?.parameters?.bundleId) {
       this.bundleId = String(this.currentWant.parameters.bundleId);
     }
-    hilog.info(0x484d, 'AppRunner', 'Launching %{public}s (%{public}s)', this.appName, this.bundleId);
+    if (!this.syncProjectedModeFromWant()) {
+      this.loadSplash();
+    }
+    hilog.info(0x484d, 'AppRunner', 'Launching %{public}s (%{public}s) projectedPid=%{public}d',
+      this.appName, this.bundleId, this.projectedPid);
     try {
       hilog.info(0x484d, 'AppRunner', 'Vulkan preflight: %{public}s', this.ensureRuntime().vulkanPreflight());
       hilog.info(0x484d, 'AppRunner', 'Metal render probe: %{public}s', this.ensureRuntime().metalRenderProbe());
@@ -759,14 +817,35 @@ struct AppRunner {
       if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
       if (!force && surfaceId === this.surfaceId && width === this.surfaceWidth && height === this.surfaceHeight) return;
       const runtime = this.ensureRuntime();
+      const pixelRatio = this.getUIContext().vp2px(1);
+      if (this.projectedPid > 0) {
+        if (this.projectedHandle === 0) {
+          const handle = runtime.createProjectedWindow?.(surfaceId, width, height, pixelRatio) ?? 0;
+          if (handle <= 0) {
+            this.rendererStatus = '投影窗口初始化失败';
+            return;
+          }
+          this.projectedHandle = handle;
+          const attached = runtime.attachIosSimulatorAppWindow?.(this.projectedPid, handle, this.projectedBundleId) ?? false;
+          hilog.info(0x484d, 'AppRunner', 'Projected window pid=%{public}d handle=%{public}d attached=%{public}s',
+            this.projectedPid, handle, String(attached));
+        } else {
+          runtime.attachGuestSessionSurface(this.projectedHandle, surfaceId, width, height, pixelRatio);
+        }
+        this.surfaceId = surfaceId;
+        this.surfaceWidth = width;
+        this.surfaceHeight = height;
+        this.frameVisible = true;
+        return;
+      }
       if (this.managedTarget && this.managedHandle === 0) {
         this.surfaceId = surfaceId; this.surfaceWidth = width; this.surfaceHeight = height;
         if (!this.launchStarted) { this.launchStarted = true; this.runApp(); }
         return;
       }
       const result = this.managedHandle > 0 ?
-        runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, width, height, this.getUIContext().vp2px(1)) :
-        runtime.attachRenderSurface(surfaceId, width, height, this.getUIContext().vp2px(1));
+        runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, width, height, pixelRatio) :
+        runtime.attachRenderSurface(surfaceId, width, height, pixelRatio);
       if (!result.success) {
         this.rendererStatus = `表面初始化失败: ${result.status}`;
       } else if (!this.launchStarted) {
@@ -832,8 +911,13 @@ struct AppRunner {
     this.surfaceWidth = 0;
     this.surfaceHeight = 0;
     try {
-      if (this.managedHandle > 0) this.ensureRuntime().detachGuestSessionSurface(this.managedHandle);
-      else if (!this.managedTarget) this.ensureRuntime().detachRenderSurface();
+      if (this.projectedPid > 0) {
+        this.releaseProjectedWindow();
+      } else if (this.managedHandle > 0) {
+        this.ensureRuntime().detachGuestSessionSurface(this.managedHandle);
+      } else if (!this.managedTarget) {
+        this.ensureRuntime().detachRenderSurface();
+      }
     } catch (_) {}
   }
 
@@ -858,9 +942,24 @@ struct AppRunner {
               const touch = list[i];
               const tType = touch.type !== undefined ? touch.type : event.type;
               const pointerId = touch.id !== undefined ? touch.id : 0;
-              const handled = this.managedHandle > 0 ?
-                this.ensureRuntime().dispatchGuestSessionTouch(this.managedHandle, tType, touch.x, touch.y, pointerId) :
-                this.ensureRuntime().dispatchTouchEvent(tType, touch.x, touch.y, pointerId);
+              let handled = false;
+              if (this.projectedPid > 0) {
+                const phase = tType === TouchType.Down ? 0 :
+                  (tType === TouchType.Move ? 1 : (tType === TouchType.Up ? 2 : 3));
+                const slot = this.allocateProjectedFinger(pointerId, phase === 0 || phase === 1);
+                if (slot >= 0 && this.surfaceWidth > 0 && this.surfaceHeight > 0) {
+                  const normX = Math.max(0.0, Math.min(1.0, this.getUIContext().vp2px(touch.x) / this.surfaceWidth));
+                  const normY = Math.max(0.0, Math.min(1.0, this.getUIContext().vp2px(touch.y) / this.surfaceHeight));
+                  handled = this.ensureRuntime().dispatchIosSimulatorTouch?.(slot, phase, normX, normY, 0) ?? false;
+                  if (phase === 2 || phase === 3) {
+                    this.projectedFingerSlots[slot] = undefined;
+                  }
+                }
+              } else {
+                handled = this.managedHandle > 0 ?
+                  this.ensureRuntime().dispatchGuestSessionTouch(this.managedHandle, tType, touch.x, touch.y, pointerId) :
+                  this.ensureRuntime().dispatchTouchEvent(tType, touch.x, touch.y, pointerId);
+              }
               if (tType !== TouchType.Move) {
                 hilog.info(0x484d, 'AppRunner', 'onTouch: type=%{public}d id=%{public}d x=%{public}s y=%{public}s handled=%{public}d',
                   tType, pointerId, `${touch.x}`, `${touch.y}`, handled ? 1 : 0);

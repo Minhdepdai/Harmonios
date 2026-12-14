@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use zip::write::FileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v11\n";
+const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v12\n";
 const REGISTRY_VERSION_PHONE: &str = "6\n";
 
 /// Core system daemons whose `launchd.plist` definitions keep eager `RunAtLoad`/`KeepAlive`/`LaunchEvents`.
@@ -80,6 +80,7 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     "com.apple.photoanalysisd",
     "com.apple.systemstatusd",
     "com.apple.mobilegestalt.xpc",
+    "com.apple.sleepd",
 ];
 
 pub const LAUNCHD_DISABLED_LABELS: &[&str] = &[
@@ -298,7 +299,7 @@ const EXTRA_BOOT_DAEMON_PATHS: &[&str] = &[
     "usr/libexec/installd",
     "usr/libexec/profiled",
     "usr/libexec/manageddeviced",
-    "usr/libexec/sleepd",
+    "System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd",
     "usr/libexec/assertiond",
     "usr/libexec/hangtracerd",
     "usr/libexec/biometrickitd",
@@ -335,147 +336,283 @@ const SIMULATOR_ROOT_FILES: &[&str] = &[
     "System/Library/CoreServices/SystemVersion.plist",
 ];
 
-pub const SIMULATOR_ROOT_TREES: &[&str] = &[
-    "private/etc",
-    "System/Library/LaunchDaemons",
-    "System/Library/CoreServices/SpringBoard.app",
-    "System/Library/CoreServices/SpringBoard.app/_CodeSignature",
-    "System/Library/CoreServices/MobileCoreTypes.bundle",
-    "System/Library/ExtensionKit",
-    "System/Library/PrivateFrameworks/MobileInstallation.framework",
-    "System/Library/CoreServices/powerd.bundle",
-    "System/Library/CoreServices/CoreTypes.bundle",
-    "System/Library/HIDPlugins",
-    "System/Library/BackBoard",
-    "System/Library/BackBoardPlugins",
-    "System/Library/RunningBoard",
-    "System/Library/LifecyclePolicy",
-    "System/Library/LaunchAngels",
-    "System/Library/Extensions/IOHIDFamily.kext",
-    "System/Library/Display",
-    "System/Library/Displays",
-    "System/Library/DisplayOverrides",
-    "System/Library/ColorSync",
-    "System/Library/Colors",
-    "System/Library/ControlCenter",
-    "System/Library/CoreAccessories",
-    "System/Library/Keychains",
-    "System/Library/TextInput",
-    "System/Library/Wallpapers",
-    "System/Library/Audio",
-    "System/Library/LaunchAgents",
-    "System/Library/SpringBoardPlugins",
-    "System/Library/UserEventPlugins",
-    "System/Library/Preferences/Logging",
-    "System/Library/Sandbox/Profiles",
-    "System/Library/Security",
-    "System/Library/PrivateFrameworks/ProgressUI.framework",
-    "System/Library/PrivateFrameworks/BoardServices.framework",
-    "System/Library/PrivateFrameworks/AttentionAwareness.framework",
-    "System/Library/PrivateFrameworks/MobileInstallation.framework",
-    "System/Library/PrivateFrameworks/AppSupport.framework",
-    "System/Library/PrivateFrameworks/CoreGlyphs.framework",
-    "System/Library/PrivateFrameworks/CoreSVG.framework",
-    "System/Library/PrivateFrameworks/RenderBox.framework",
-    "System/Library/PrivateFrameworks/ContainerManagerCommon.framework",
-    "System/Library/PrivateFrameworks/MobileContainerManager.framework",
-    "System/Library/PrivateFrameworks/UserManagement.framework",
-    "System/Library/PrivateFrameworks/UserManagementLayout.framework",
-    "System/Library/PrivateFrameworks/MobileKeyBag.framework",
-    "System/Library/PrivateFrameworks/LoggingSupport.framework",
-    "System/Library/PrivateFrameworks/SpringBoard.framework",
-    "System/Library/PrivateFrameworks/SpringBoardHome.framework",
-    "System/Library/PrivateFrameworks/SpringBoardFoundation.framework",
-    "System/Library/PrivateFrameworks/SpringBoardUI.framework",
-    "System/Library/PrivateFrameworks/SpringBoardUIServices.framework",
-    "System/Library/PrivateFrameworks/SpringBoardServices.framework",
-    "System/Library/PrivateFrameworks/FrontBoard.framework",
-    "System/Library/PrivateFrameworks/FrontBoardServices.framework",
-    "System/Library/PrivateFrameworks/BackBoardServices.framework",
-    "System/Library/PrivateFrameworks/BackBoardHIDEventFoundation.framework",
-    "System/Library/PrivateFrameworks/BackBoardHIDEventProcessors.framework",
-    "System/Library/PrivateFrameworks/HIDDisplay.framework",
-    "System/Library/PrivateFrameworks/HID.framework",
-    "System/Library/PrivateFrameworks/CoreDisplay.framework",
-    "System/Library/PrivateFrameworks/IOMobileFramebuffer.framework",
-    "System/Library/PrivateFrameworks/BaseBoard.framework",
-    "System/Library/PrivateFrameworks/BaseBoardUI.framework",
-    "System/Library/PrivateFrameworks/CoverSheet.framework",
-    "System/Library/PrivateFrameworks/ControlCenterUI.framework",
-    "System/Library/PrivateFrameworks/ControlCenterUIKit.framework",
-    "System/Library/PrivateFrameworks/PaperBoardUI.framework",
-    "System/Library/PrivateFrameworks/PosterBoard.framework",
-    "System/Library/PrivateFrameworks/PosterBoardServices.framework",
-    "System/Library/PrivateFrameworks/PosterBoardUIServices.framework",
-    "System/Library/PrivateFrameworks/PosterKit.framework",
-    "System/Library/PrivateFrameworks/PosterFoundation.framework",
-    "System/Library/PrivateFrameworks/WallpaperKit.framework",
-    "System/Library/PrivateFrameworks/SystemStatus.framework",
-    "System/Library/PrivateFrameworks/SystemStatusServer.framework",
-    "System/Library/PrivateFrameworks/SystemStatusUI.framework",
-    "System/Library/PrivateFrameworks/TraitsArbiter.framework",
-    "System/Library/PrivateFrameworks/UIKitServices.framework",
-    "System/Library/PrivateFrameworks/UIFoundation.framework",
-    "System/Library/PrivateFrameworks/GraphicsServices.framework",
-    "System/Library/PrivateFrameworks/RunningBoard.framework",
-    "System/Library/PrivateFrameworks/RunningBoardServices.framework",
-    "System/Library/PrivateFrameworks/AssertionServices.framework",
-    "System/Library/PrivateFrameworks/MobileIcons.framework",
-    "System/Library/PrivateFrameworks/IconServices.framework",
-    "System/Library/PrivateFrameworks/CoreUI.framework",
-    "System/Library/PrivateFrameworks/CoreEmoji.framework",
-    "System/Library/PrivateFrameworks/UIKitCore.framework",
-    "System/Library/PrivateFrameworks/SFSymbols.framework",
-    "System/Library/PrivateFrameworks/MaterialKit.framework",
-    "System/Library/PrivateFrameworks/PlatterKit.framework",
-    "System/Library/PrivateFrameworks/CoreMaterial.framework",
-    "System/Library/PrivateFrameworks/CoreBrightness.framework",
-    "System/Library/PrivateFrameworks/ChronoCore.framework",
-    "System/Library/PrivateFrameworks/ChronoServices.framework",
-    "System/Library/PrivateFrameworks/ChronoKit.framework",
-    "System/Library/PrivateFrameworks/DragUI.framework",
-    "System/Library/PrivateFrameworks/PlugInKitDaemon.framework",
-    "System/Library/PrivateFrameworks/PowerLog.framework",
-    "System/Library/PrivateFrameworks/PowerlogCore.framework",
-    "System/Library/PrivateFrameworks/AudioSession.framework",
-    "System/Library/PrivateFrameworks/MobileSystemServices.framework",
-    "System/Library/PrivateFrameworks/ManagedConfiguration.framework",
-    "System/Library/Frameworks/CoreServices.framework",
-    "System/Library/Frameworks/Security.framework",
-    "System/Library/Frameworks/AudioToolbox.framework",
-    "System/Library/Frameworks/WidgetKit.framework",
-    "System/Library/Frameworks/SwiftUI.framework",
-    "System/Library/Frameworks/UIKit.framework",
-    "System/Library/Frameworks/QuartzCore.framework",
-    "System/Library/Frameworks/CoreGraphics.framework",
-    "System/Library/Frameworks/CoreText.framework",
-    "System/Library/Frameworks/Metal.framework",
-    "System/Library/Frameworks/MetalPerformanceShaders.framework",
-    "System/Library/Frameworks/CoreImage.framework",
-    "System/Library/Frameworks/CoreMotion.framework",
-    "System/Library/Frameworks/UserNotifications.framework",
-    "System/Library/Frameworks/IOKit.framework",
-    "System/Library/Frameworks/IOSurface.framework",
-    "System/Library/Frameworks/CoreFoundation.framework",
-    "System/Library/Frameworks/Foundation.framework",
-    "System/Library/PrivateFrameworks/SiriUICore.framework",
-    "System/Library/PrivateFrameworks/SiriUIActivation.framework",
-    "System/Library/PrivateFrameworks/SiriUIFoundation.framework",
-    "System/Library/PrivateFrameworks/SpringBoardIntents.framework",
-    "System/Library/PrivateFrameworks/AssistantServices.framework",
-    "System/Library/PrivateFrameworks/UserNotificationsServer.framework",
-    "System/Library/PrivateFrameworks/UserNotificationsUIKit.framework",
-    "System/Library/PrivateFrameworks/SpotlightUI.framework",
-    "System/Library/PrivateFrameworks/SpotlightUIInternal.framework",
-    "System/Library/PrivateFrameworks/WidgetRenderer.framework",
-    "System/Library/PrivateFrameworks/RemoteTextInput.framework",
-    "System/Library/PrivateFrameworks/TextInputUI.framework",
-    "System/Library/PrivateFrameworks/TextInputCore.framework",
-    "System/Library/PrivateFrameworks/KeyboardArbiter.framework",
-    "System/Library/FeatureFlags",
-    "Applications/InputUI.app",
-    "Applications/PosterBoard.app",
-];
+pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v4\n";
+pub const ROOTFS_MANIFEST_FILE: &str = ".rootfs_manifest.tsv";
+pub const ROOTFS_EXTRACT_STAMP_REL: &str = "System/Library/Caches/idroid/.rootfs_extract_version";
+pub const ROOTFS_FULL_UPGRADE_TOKEN: &str = "__FULL_ROOTFS__";
+
+#[inline]
+fn rel_matches_prefix(rel: &str, prefix: &str) -> bool {
+    rel == prefix
+        || (rel.len() > prefix.len()
+            && rel.starts_with(prefix)
+            && rel.as_bytes()[prefix.len()] == b'/')
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(name: &str, suffix: &str) -> bool {
+    name.len() >= suffix.len()
+        && name.is_char_boundary(name.len() - suffix.len())
+        && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+pub fn is_kept_lproj_dir(name: &str) -> bool {
+    if !ends_with_ignore_ascii_case(name, ".lproj") {
+        return true;
+    }
+    let stem = &name[..name.len() - ".lproj".len()];
+    stem.eq_ignore_ascii_case("base")
+        || stem.eq_ignore_ascii_case("en")
+        || stem.eq_ignore_ascii_case("english")
+        || stem.eq_ignore_ascii_case("zh")
+        || (stem.len() >= 3
+            && stem[..2].eq_ignore_ascii_case("en")
+            && matches!(stem.as_bytes()[2], b'_' | b'-'))
+        || (stem.len() >= 3
+            && stem[..2].eq_ignore_ascii_case("zh")
+            && matches!(stem.as_bytes()[2], b'_' | b'-'))
+}
+
+/// Default-full APFS extraction filter: extract all RootFS/SystemOS configs,
+/// frameworks, bundles, HIDPlugins, ExtensionKit, Keychains, and system apps,
+/// excluding only large caches/firmware/ML models/voice/non-en-zh localizations.
+pub fn should_skip_rootfs_entry(guest_rel: &str, name: &str, is_dir: bool) -> bool {
+    let trimmed = guest_rel.trim_start_matches('/');
+    let rel = trimmed
+        .strip_prefix("System/Cryptexes/OS/")
+        .unwrap_or(trimmed);
+    const EXCLUDED_PATH_PREFIXES: &[&str] = &[
+        "System/Library/Caches/com.apple.dyld",
+        "System/DriverKit",
+        "usr/standalone/firmware",
+        "usr/share/firmware",
+        "System/Library/AssetsV2",
+        "System/Library/PreinstalledAssetsV2",
+        "System/Library/Fonts",
+        "System/Library/NanoTimeKit",
+        "System/Library/NanoPreferenceBundles",
+        "System/Library/OnBoardingBundles",
+        "System/Library/ProductDocuments",
+        "System/Library/Carrier Bundles",
+        "System/Library/ImagingNetworks",
+        "System/Library/Audio",
+        "System/Library/AppPlaceholders",
+        "System/Library/Speech",
+        "System/Library/VoiceServices",
+        "System/Library/LinguisticData",
+        "System/Library/Assistant/SiriVocabulary",
+        "System/Library/PrivateFrameworks/SiriTTSService.framework",
+        "System/Library/PrivateFrameworks/CoreSpeech.framework",
+        "System/Library/PrivateFrameworks/VoiceTrigger.framework",
+        "Library/Dictionaries",
+        "Library/Audio",
+        "Library/Ringtones",
+        "Library/Wallpaper",
+        "private/var/vm",
+        "Developer",
+    ];
+    if EXCLUDED_PATH_PREFIXES
+        .iter()
+        .any(|p| rel_matches_prefix(rel, p))
+    {
+        return true;
+    }
+
+    const EXCLUDED_SUFFIXES: &[&str] = &[
+        ".mlmodelc",
+        ".mlmodel",
+        ".mlpackage",
+        ".mlweights",
+        ".espresso.weights",
+        ".espresso.net",
+        ".espresso.shape",
+        ".dictionary",
+        ".mil",
+        ".weights",
+        ".ane",
+        ".caffemodel",
+        ".mov",
+        ".mp4",
+        ".m4v",
+        ".caf",
+        ".aiff",
+        ".m4a",
+        ".ktx",
+        ".astc",
+        ".heic",
+        ".heif",
+        ".tbd",
+    ];
+    if EXCLUDED_SUFFIXES
+        .iter()
+        .any(|suf| ends_with_ignore_ascii_case(name, suf))
+        && !(rel_matches_prefix(rel, "usr/libexec")
+            || rel_matches_prefix(rel, "System/Library/DuetActivityScheduler")
+            || name.eq_ignore_ascii_case("freezer_app_ranking_model.mlmodelc"))
+    {
+        return true;
+    }
+
+    if is_dir {
+        if matches!(
+            name,
+            "SC_Info"
+                | "Watch"
+                | "_CodeSignature"
+                | "Dictionaries"
+                | "LinguisticData"
+                | "VoiceServices"
+                | "Speech"
+        ) || PRUNED_POSTER_APPS.contains(&name)
+        {
+            return true;
+        }
+        if ends_with_ignore_ascii_case(name, ".lproj") && !is_kept_lproj_dir(name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
+    let trimmed = guest_rel.trim_start_matches('/');
+    let rel = trimmed
+        .strip_prefix("System/Cryptexes/OS/")
+        .unwrap_or(trimmed);
+    const UNLIMITED_PREFIXES: &[&str] = &[
+        "sbin",
+        "usr",
+        "bin",
+        "Applications",
+        "System/Library/CoreServices",
+        "System/Library/HIDPlugins",
+        "System/Library/DuetActivityScheduler",
+        "private/etc",
+    ];
+    if UNLIMITED_PREFIXES
+        .iter()
+        .any(|p| rel_matches_prefix(rel, p))
+        || rel.contains("/Support/")
+    {
+        return None;
+    }
+    const CONFIG_SUFFIXES: &[&str] = &[
+        ".plist",
+        ".loctable",
+        ".strings",
+        ".json",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".txt",
+        ".conf",
+        ".cfg",
+        ".sb",
+        ".policy",
+        ".entitlements",
+        ".der",
+        ".pem",
+        ".cer",
+        ".crt",
+        ".p12",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".sql",
+        ".nib",
+        ".storyboardc",
+        ".mom",
+        ".momd",
+        ".omo",
+        ".csstore",
+    ];
+    if CONFIG_SUFFIXES
+        .iter()
+        .any(|suf| ends_with_ignore_ascii_case(name, suf))
+    {
+        return Some(8 * 1024 * 1024);
+    }
+    if ends_with_ignore_ascii_case(name, ".metallib") {
+        return Some(32 * 1024 * 1024);
+    }
+    if ends_with_ignore_ascii_case(name, ".car")
+        && [
+            "System/Library/PrivateFrameworks/CoreUI.framework",
+            "System/Library/PrivateFrameworks/UIKitCore.framework",
+            "System/Library/PrivateFrameworks/SpringBoardServices.framework",
+            "System/Library/PrivateFrameworks/SpringBoardUI.framework",
+            "System/Library/PrivateFrameworks/SpringBoardHome.framework",
+            "System/Library/PrivateFrameworks/PaperBoardUI.framework",
+            "System/Library/PrivateFrameworks/IconServices.framework",
+            "System/Library/PrivateFrameworks/ChronoServices.framework",
+            "System/Library/PrivateFrameworks/ChronoUIServices.framework",
+            "System/Library/PrivateFrameworks/CoreMaterial.framework",
+            "System/Library/PrivateFrameworks/MaterialKit.framework",
+            "System/Library/PrivateFrameworks/CoverSheet.framework",
+            "System/Library/Frameworks/WidgetKit.framework",
+            "System/Library/Frameworks/SwiftUI.framework",
+        ]
+        .iter()
+        .any(|p| rel_matches_prefix(rel, p))
+    {
+        return Some(32 * 1024 * 1024);
+    }
+    Some(256 * 1024)
+}
+
+fn write_rootfs_extract_stamp(ios_root: &Path) -> Result<()> {
+    let p = ios_root.join(ROOTFS_EXTRACT_STAMP_REL);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&p, ROOTFS_EXTRACT_VERSION).map_err(|e| format!("write rootfs stamp: {e}"))
+}
+
+fn extract_full_rootfs_from_readers(
+    readers: &mut [ipsw_fs::ApfsReader],
+    ios_root: &Path,
+    overwrite: bool,
+    pct_start: u32,
+    pct_end: u32,
+    label: &str,
+) -> Result<ipsw_fs::FullExtractStats> {
+    let mut total = ipsw_fs::FullExtractStats::default();
+    let total_vols: usize = readers.iter().map(|r| r.volumes().len()).sum::<usize>().max(1);
+    let mut vol_done = 0usize;
+    let span = pct_end.saturating_sub(pct_start);
+
+    for reader in readers.iter_mut() {
+        let nvols = reader.volumes().len();
+        for vol_idx in 0..nvols {
+            let cur_base = pct_start + ((vol_done as u32 * span) / total_vols as u32);
+            let cur_cap = pct_start + (((vol_done + 1) as u32 * span) / total_vols as u32);
+            let st = reader.extract_volume_filtered_with_limits(
+                vol_idx,
+                ios_root,
+                overwrite,
+                should_skip_rootfs_entry,
+                max_bytes_for_rootfs_entry,
+                |s| {
+                    let pct = (cur_base + (((s.files + s.symlinks) as u32) / 512).min(cur_cap.saturating_sub(cur_base))).min(pct_end);
+                    super::emit_progress(
+                        pct,
+                        &format!(
+                            "{label} ({} 文件 / {:.1} MB)...",
+                            total.files + s.files,
+                            (total.bytes + s.bytes) as f64 / (1024.0 * 1024.0)
+                        ),
+                    );
+                },
+            )?;
+            total.files += st.files;
+            total.symlinks += st.symlinks;
+            total.skipped_entries += st.skipped_entries;
+            total.bytes += st.bytes;
+            vol_done += 1;
+        }
+    }
+    Ok(total)
+}
 
 // ============================================================================
 // 1. Pure-Rust Installer Template Slimmer, Version Stamper, & HAP Optimizer
@@ -1254,14 +1391,20 @@ pub fn prepare_ios_data_volume_and_launchd(
     }
 
     // Ensure `/var`, `/tmp`, `/etc`, and `/Library/*` symlinks or directories resolve cleanly inside `ios_root`
+    let _ = fs::create_dir_all(ios_root.join("Library"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(var_dir.join("tmp"), fs::Permissions::from_mode(0o1777));
         let _ = fs::set_permissions(var_dir.join("keybags"), fs::Permissions::from_mode(0o700));
+        let mut symlinks_supported = true;
         let localtime = var_dir.join("db/timezone/localtime");
         let _ = fs::remove_file(&localtime);
-        let _ = std::os::unix::fs::symlink("/usr/share/zoneinfo.default/UTC", &localtime);
+        let _ = ipsw_fs::write_symlink_or_virtual(
+            "/usr/share/zoneinfo.default/UTC",
+            &localtime,
+            &mut symlinks_supported,
+        );
         for (link_name, target) in [
             ("var", "private/var"),
             ("etc", "private/etc"),
@@ -1269,7 +1412,7 @@ pub fn prepare_ios_data_volume_and_launchd(
         ] {
             let lp = ios_root.join(link_name);
             if !lp.exists() && fs::symlink_metadata(&lp).is_err() {
-                let _ = std::os::unix::fs::symlink(target, &lp);
+                let _ = ipsw_fs::write_symlink_or_virtual(target, &lp, &mut symlinks_supported);
             }
         }
         for (link_rel, target) in [
@@ -1282,7 +1425,7 @@ pub fn prepare_ios_data_volume_and_launchd(
         ] {
             let lp = ios_root.join(link_rel);
             if fs::symlink_metadata(&lp).is_err()
-                && std::os::unix::fs::symlink(target, &lp).is_err()
+                && ipsw_fs::write_symlink_or_virtual(target, &lp, &mut symlinks_supported).is_err()
             {
                 let _ = fs::create_dir_all(&lp);
             }
@@ -1463,6 +1606,146 @@ fn job_program_path(job: &plist::Dictionary) -> Option<String> {
     None
 }
 
+fn pac_strip_macho_in_place(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let Ok(mut bytes) = fs::read(path) else {
+        return;
+    };
+    let Ok(parsed) = harmonios_format::macho::parse(&bytes) else {
+        return;
+    };
+    if (parsed.cpu_subtype & 0x00ff_ffff) == 2
+        && pacstrip::strip_macho_code(&mut bytes)
+            .map(|r| r.left.is_empty())
+            .unwrap_or(false)
+    {
+        let off = parsed.slice_offset + 8;
+        if off + 4 <= bytes.len() {
+            bytes[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        let _ = fs::write(path, &bytes);
+    }
+}
+
+fn pac_strip_simulator_standalone_plugins(ios_root: &Path) {
+    const REL_PATHS: &[&str] = &[
+        "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
+        "System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin/IOHIDEventServicePlugin",
+        "System/Library/HIDPlugins/ServiceFilters/IOHIDKeyboardFilter.plugin/IOHIDKeyboardFilter",
+        "System/Library/HIDPlugins/ServiceFilters/IOHIDEventProcessorFilter.plugin/IOHIDEventProcessorFilter",
+        "System/Library/HIDPlugins/ServiceFilters/IOHIDPointerScrollFilter.plugin/IOHIDPointerScrollFilter",
+    ];
+    for rel in REL_PATHS {
+        if let Some(resolved) = ipsw_fs::resolve_virtual_file(ios_root, &ios_root.join(rel)) {
+            pac_strip_macho_in_place(&resolved);
+        }
+    }
+}
+
+fn copy_dir_recursive_if_absent(src: &Path, dst: &Path) -> Result<()> {
+    if dst.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    let mut symlinks_supported = true;
+    for ent in fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))? {
+        let ent = ent.map_err(|e| e.to_string())?;
+        let src_path = ent.path();
+        let dst_path = dst.join(ent.file_name());
+        let meta = fs::symlink_metadata(&src_path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            if let Ok(target) = fs::read_link(&src_path) {
+                let _ = ipsw_fs::write_symlink_or_virtual(
+                    &target.to_string_lossy(),
+                    &dst_path,
+                    &mut symlinks_supported,
+                );
+            }
+        } else if let Some(target) = ipsw_fs::read_virtual_symlink(&src_path) {
+            let _ = ipsw_fs::write_symlink_or_virtual(&target, &dst_path, &mut symlinks_supported);
+        } else if meta.is_dir() {
+            copy_dir_recursive_if_absent(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!(
+                    "copy {} -> {}: {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_and_collect_system_app_execs(
+    ios_root: &Path,
+    sysroot_apps_dir: &Path,
+    seen_guest_paths: &mut BTreeSet<String>,
+    extracted_execs: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    let apps_dir = ios_root.join("Applications");
+    fs::create_dir_all(&apps_dir).map_err(|e| e.to_string())?;
+
+    if sysroot_apps_dir.is_dir() {
+        for ent in fs::read_dir(sysroot_apps_dir).map_err(|e| e.to_string())? {
+            let ent = ent.map_err(|e| e.to_string())?;
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".app")
+                || PRUNED_POSTER_APPS.contains(&name.as_str())
+                || !ent.path().is_dir()
+            {
+                continue;
+            }
+            copy_dir_recursive_if_absent(&ent.path(), &apps_dir.join(&name))?;
+        }
+    }
+
+    for ent in fs::read_dir(&apps_dir).map_err(|e| e.to_string())? {
+        let ent = ent.map_err(|e| e.to_string())?;
+        let app_name = ent.file_name().to_string_lossy().into_owned();
+        if !app_name.ends_with(".app") || PRUNED_POSTER_APPS.contains(&app_name.as_str()) {
+            continue;
+        }
+        let app_dir = ent.path();
+        if !app_dir.is_dir() {
+            continue;
+        }
+        let info_path = app_dir.join("Info.plist");
+        let exe_name = plist::Value::from_file(&info_path)
+            .ok()
+            .and_then(|v| {
+                v.into_dictionary()?
+                    .get("CFBundleExecutable")?
+                    .as_string()
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| app_name.trim_end_matches(".app").to_string());
+        if exe_name.is_empty() || exe_name.contains('/') || exe_name.contains("..") {
+            continue;
+        }
+        let host_exe = app_dir.join(&exe_name);
+        let Some(host_exe) = ipsw_fs::resolve_virtual_file(ios_root, &host_exe) else {
+            continue;
+        };
+        if let Ok(bytes) = fs::read(&host_exe) {
+            if harmonios_format::macho::parse(&bytes).is_err() {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        let guest_path = format!("/Applications/{app_name}/{exe_name}");
+        if seen_guest_paths.insert(guest_path.clone()) {
+            extracted_execs.push((guest_path, host_exe));
+        }
+    }
+    Ok(())
+}
+
 pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<String>> {
     let xpc_dir = ios_root.join("System/Library/xpc");
     let cache_path = xpc_dir.join("launchd.plist");
@@ -1492,7 +1775,6 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
     let keep_set: BTreeSet<&str> = LAUNCHD_CORE_KEEP_LABELS.iter().copied().collect();
     let eager_set: BTreeSet<&str> = LAUNCHD_EAGER_LABELS.iter().copied().collect();
     let disabled_set: BTreeSet<&str> = LAUNCHD_DISABLED_LABELS.iter().copied().collect();
-    let reenabled_set: BTreeSet<&str> = LAUNCHD_REENABLED_LABELS.iter().copied().collect();
 
     let mut core_programs = BTreeSet::new();
     for &extra in EXTRA_BOOT_DAEMON_PATHS {
@@ -1521,7 +1803,10 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
                     false
                 } else if disabled_set.contains(label.as_str()) {
                     true
-                } else if reenabled_set.contains(label.as_str()) {
+                } else {
+                    // Align with iDroid `pruneLaunchdDocFor`: keep all non-disabled
+                    // daemons in `launchd.plist` on-demand with `MachServices` intact
+                    // and compile their executables into `iossystm.hsp`.
                     if let Some(prog) = job_program_path(job) {
                         core_programs.insert(prog);
                     }
@@ -1531,11 +1816,6 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
                         job.remove("LaunchEvents");
                     }
                     false
-                } else {
-                    // Remove uncompiled non-core LaunchDaemons so `launchd` answers
-                    // BOOTSTRAP_UNKNOWN_SERVICE immediately instead of handing out
-                    // dead-end MachServices ports whose binaries are absent from `iossystm`.
-                    true
                 }
             };
             if remove_job && !already_stamped {
@@ -1608,32 +1888,35 @@ fn make_system_soname(guest_path: &str, used: &mut BTreeSet<String>) -> String {
 }
 
 fn try_extract_from_readers(
+    ios_root: &Path,
     readers: &mut [ipsw_fs::ApfsReader],
     rel: &str,
-    dest: &Path,
-) -> Result<bool> {
-    if dest.is_file() {
-        return Ok(true);
+) -> Result<Option<PathBuf>> {
+    let Some(dest) = ipsw_fs::resolve_virtual_dest(ios_root, rel) else {
+        return Ok(None);
+    };
+    if let Some(resolved) = ipsw_fs::resolve_virtual_file(ios_root, &dest) {
+        return Ok(Some(resolved));
     }
     let rel_trimmed = rel.trim_start_matches('/');
     for reader in readers.iter_mut() {
         for vol_idx in 0..reader.volumes().len() {
-            if reader.extract_file_to_path(vol_idx, rel_trimmed, dest)? {
-                return Ok(true);
+            if reader.extract_file_to_path(vol_idx, rel_trimmed, &dest)? {
+                return Ok(ipsw_fs::resolve_virtual_file(ios_root, &dest).or(Some(dest)));
             }
             if let Some(stripped) = rel_trimmed.strip_prefix("System/Cryptexes/OS/") {
-                if reader.extract_file_to_path(vol_idx, stripped, dest)? {
-                    return Ok(true);
+                if reader.extract_file_to_path(vol_idx, stripped, &dest)? {
+                    return Ok(ipsw_fs::resolve_virtual_file(ios_root, &dest).or(Some(dest)));
                 }
             } else {
                 let cryptex_rel = format!("System/Cryptexes/OS/{rel_trimmed}");
-                if reader.extract_file_to_path(vol_idx, &cryptex_rel, dest)? {
-                    return Ok(true);
+                if reader.extract_file_to_path(vol_idx, &cryptex_rel, &dest)? {
+                    return Ok(ipsw_fs::resolve_virtual_file(ios_root, &dest).or(Some(dest)));
                 }
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn extract_tree_from_readers(
@@ -1693,13 +1976,17 @@ pub fn prepare_ios_simulator_system(
     let work_dir = opts.out_dir.join(".prep_work");
     fs::create_dir_all(&ios_root).map_err(|e| e.to_string())?;
     fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
-    let fcs_cache = opts.out_dir.join(".fcs_keys");
+    let fcs_cache = opts
+        .ioscache_so
+        .parent()
+        .map(|p| p.join(".fcs_keys"))
+        .unwrap_or_else(|| opts.out_dir.join(".fcs_keys"));
 
     super::emit_progress(5, "Inspecting IPSW & DeviceTree...");
     let summary = ipsw_fs::inspect_ipsw(opts.ipsw_path)?;
     let (_dt_member, dt_im4p_bytes) = find_device_tree_member_in_ipsw(opts.ipsw_path)?;
 
-    // 1. Obtain decrypted SystemOS (Cryptex) DMG and RootFS DMG directly from IPSW (zero intermediate copy)
+    // 1. Single-pass Cryptex SystemOS DMG: decrypt -> open APFS ONCE -> extract cache + SystemOS + QC patches -> reclaim DMG
     let cryptex_dmg_path = if let Some(existing) = opts.existing_cryptex_dmg.filter(|p| p.is_file())
     {
         existing.to_path_buf()
@@ -1716,7 +2003,19 @@ pub fn prepare_ios_simulator_system(
                 sys_member,
                 &dec_path,
                 &fcs_cache,
-                |_, _| {},
+                |w, total| {
+                    if let Some(scaled) = w.saturating_mul(12).checked_div(total) {
+                        let pct = 10 + scaled.min(12) as u32;
+                        super::emit_progress(
+                            pct,
+                            &format!(
+                                "Decrypting SystemOS ({:.1}/{:.1} GB)...",
+                                w as f64 / 1e9,
+                                total as f64 / 1e9
+                            ),
+                        );
+                    }
+                },
             )?;
         }
         dec_path
@@ -1724,6 +2023,47 @@ pub fn prepare_ios_simulator_system(
         return Err("IPSW missing Cryptex1,SystemOS entry".into());
     };
 
+    super::emit_progress(23, "Opening SystemOS APFS volume (single-pass)...");
+    let mut sys_readers = [ipsw_fs::ApfsReader::open(&cryptex_dmg_path)?];
+    let primary_cache = if let Some(existing) = opts.existing_cache_primary.filter(|p| p.is_file())
+    {
+        existing.to_path_buf()
+    } else {
+        super::emit_progress(24, "Extracting dyld_shared_cache_arm64e from SystemOS...");
+        let cache_extract_dir = work_dir.join("extracted_cache");
+        let map = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_readers[0], &cache_extract_dir)?;
+        map.values()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("dyld_shared_cache_arm64e"))
+            .cloned()
+            .ok_or("dyld_shared_cache_arm64e missing after extraction")?
+    };
+
+    let _ = extract_full_rootfs_from_readers(
+        &mut sys_readers,
+        &ios_root,
+        true,
+        28,
+        33,
+        "全量解压 SystemOS",
+    )?;
+    let mut unresolved_root_files: Vec<&str> = Vec::new();
+    for &rel in SIMULATOR_ROOT_FILES {
+        if try_extract_from_readers(&ios_root, &mut sys_readers, rel)?.is_none() {
+            unresolved_root_files.push(rel);
+        }
+    }
+
+    super::emit_progress(34, "Resolving QuartzCore WindowServer sw_renderer symbols...");
+    let qc_patch = resolve_quartzcore_windowserver_patches_with_reader(
+        &primary_cache,
+        Some(&mut sys_readers[0]),
+    )?;
+    drop(sys_readers);
+    if cryptex_dmg_path.starts_with(&work_dir) {
+        let _ = fs::remove_file(&cryptex_dmg_path);
+    }
+
+    // 2. Single-pass RootFS DMG: decrypt -> open APFS ONCE -> extract filtered RootFS + daemons -> reclaim DMG
     let rootfs_dmg_path = if let Some(existing) = opts.existing_rootfs_dmg.filter(|p| p.is_file()) {
         existing.to_path_buf()
     } else {
@@ -1737,15 +2077,15 @@ pub fn prepare_ios_simulator_system(
             .unwrap_or("RootFS.dmg.aea");
         let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
         if !dec_path.is_file() {
-            super::emit_progress(20, "Streaming & decrypting RootFS DMG...");
+            super::emit_progress(36, "Streaming & decrypting RootFS DMG...");
             super::aea_decrypt::decrypt_aea_from_ipsw_member(
                 opts.ipsw_path,
                 rf_member,
                 &dec_path,
                 &fcs_cache,
                 |w, total| {
-                    if let Some(scaled) = w.saturating_mul(25).checked_div(total) {
-                        let pct = 20 + scaled.min(25) as u32;
+                    if let Some(scaled) = w.saturating_mul(18).checked_div(total) {
+                        let pct = 36 + scaled.min(18) as u32;
                         super::emit_progress(
                             pct,
                             &format!(
@@ -1761,37 +2101,32 @@ pub fn prepare_ios_simulator_system(
         dec_path
     };
 
-    // 2. Open APFS readers for both RootFS and Cryptex SystemOS
-    super::emit_progress(48, "Opening RootFS & SystemOS APFS volumes...");
-    let mut readers = vec![
-        ipsw_fs::ApfsReader::open(&rootfs_dmg_path)?,
-        ipsw_fs::ApfsReader::open(&cryptex_dmg_path)?,
-    ];
+    super::emit_progress(54, "Opening RootFS APFS volume...");
+    let mut readers = [ipsw_fs::ApfsReader::open(&rootfs_dmg_path)?];
 
-    // 3. Extract core boot files, launchd.plist, SpringBoard.app, and system frameworks into ios-root
-    super::emit_progress(52, "Extracting launchd, backboardd, SpringBoard & frameworks...");
-    for &rel in SIMULATOR_ROOT_FILES {
-        let dest = ios_root.join(rel);
-        if !try_extract_from_readers(&mut readers, rel, &dest)? {
+    // 3. Default-full extraction with size blacklist across RootFS
+    let _ = extract_full_rootfs_from_readers(
+        &mut readers,
+        &ios_root,
+        true,
+        55,
+        69,
+        "全量解压 iOS 系统根目录",
+    )?;
+    for &rel in &unresolved_root_files {
+        if try_extract_from_readers(&ios_root, &mut readers, rel)?.is_none() {
             return Err(format!("required boot file '{rel}' not found in firmware APFS"));
         }
     }
-    for (idx, &tree) in SIMULATOR_ROOT_TREES.iter().enumerate() {
-        let dest = ios_root.join(tree);
-        if !dest.is_dir() {
-            let pct = 54 + ((idx * 14) / SIMULATOR_ROOT_TREES.len().max(1)) as u32;
-            super::emit_progress(pct, &format!("Extracting {tree}..."));
-            let _ = extract_tree_from_readers(&mut readers, tree, &dest)?;
-        }
-    }
+    write_rootfs_extract_stamp(&ios_root)?;
 
     // 4. Build registry.bin + identity, prepare /private/var, and prune launchd.plist
     super::emit_progress(70, "Building IOKit registry.bin & preparing /private/var...");
     install_iokit_registry_to_root(&dt_im4p_bytes, &ios_root)?;
     let core_programs = prepare_ios_data_volume_and_launchd(&ios_root, false)?;
 
-    // 5. Extract every kept core daemon binary referenced by launchd.plist
-    super::emit_progress(73, "Extracting core LaunchDaemon executables...");
+    // 5. Collect every kept LaunchDaemon executable referenced by launchd.plist
+    super::emit_progress(73, "Collecting kept LaunchDaemon executables...");
     let mut extracted_execs: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_guest_paths = BTreeSet::new();
     for guest_path in core_programs {
@@ -1799,58 +2134,28 @@ pub fn prepare_ios_simulator_system(
         if rel.is_empty() || !seen_guest_paths.insert(guest_path.clone()) {
             continue;
         }
-        let dest = ios_root.join(rel);
-        if try_extract_from_readers(&mut readers, rel, &dest)? {
-            extracted_execs.push((guest_path, dest));
+        if let Some(host_bin) = try_extract_from_readers(&ios_root, &mut readers, rel)? {
+            extracted_execs.push((guest_path, host_bin));
         }
     }
 
-    // Release APFS readers and reclaim temporary 9.5 GB RootFS DMG immediately
+    // Release APFS reader and reclaim temporary 9.5 GB RootFS DMG immediately
     drop(readers);
     if rootfs_dmg_path.starts_with(&work_dir) {
         let _ = fs::remove_file(&rootfs_dmg_path);
     }
 
-    // Also PAC-strip standalone PlugInKitDaemon dylib on disk if present
-    let pkd_dylib =
-        ios_root.join("System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon");
-    if pkd_dylib.is_file() {
-        if let Ok(mut bytes) = fs::read(&pkd_dylib) {
-            if let Ok(parsed) = harmonios_format::macho::parse(&bytes) {
-                if (parsed.cpu_subtype & 0x00ff_ffff) == 2
-                    && pacstrip::strip_macho_code(&mut bytes)
-                        .map(|r| r.left.is_empty())
-                        .unwrap_or(false)
-                {
-                    let off = parsed.slice_offset + 8;
-                    if off + 4 <= bytes.len() {
-                        bytes[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
-                    }
-                    let _ = fs::write(&pkd_dylib, &bytes);
-                }
-            }
-        }
+    if let Some(sysroot_dir) = opts.ioscache_so.parent() {
+        stage_and_collect_system_app_execs(
+            &ios_root,
+            &sysroot_dir.join("system_apps"),
+            &mut seen_guest_paths,
+            &mut extracted_execs,
+        )?;
     }
 
-    // 6. Obtain primary dyld_shared_cache_arm64e and resolve QuartzCore sw_renderer patch
-    let primary_cache = if let Some(existing) = opts.existing_cache_primary.filter(|p| p.is_file())
-    {
-        existing.to_path_buf()
-    } else {
-        let cache_extract_dir = work_dir.join("extracted_cache");
-        let map = ipsw_fs::extract_cache_from_dmg_no_hdiutil(&cryptex_dmg_path, &cache_extract_dir)?;
-        map.values()
-            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("dyld_shared_cache_arm64e"))
-            .cloned()
-            .ok_or("dyld_shared_cache_arm64e missing after extraction")?
-    };
-
-    super::emit_progress(77, "Resolving QuartzCore WindowServer sw_renderer symbols...");
-    let qc_patch =
-        resolve_quartzcore_windowserver_patches(&primary_cache, Some(&cryptex_dmg_path))?;
-    if cryptex_dmg_path.starts_with(&work_dir) {
-        let _ = fs::remove_file(&cryptex_dmg_path);
-    }
+    // Also PAC-strip standalone PlugInKitDaemon & HID plugin dylibs on disk if present
+    pac_strip_simulator_standalone_plugins(&ios_root);
     println!(
         "    QuartzCore patches ({}): AccelServer::renderer={:#x} -> B sw_renderer={:#x} ({:#010x}), CAMetalContextCreate={:#x}",
         qc_patch.cache_uuid,
@@ -1955,7 +2260,11 @@ pub fn patch_ios_simulator_targets(
     let so_dir = work_dir.join("so");
     fs::create_dir_all(&ios_root).map_err(|e| e.to_string())?;
     fs::create_dir_all(&so_dir).map_err(|e| e.to_string())?;
-    let fcs_cache = opts.out_dir.join(".fcs_keys");
+    let fcs_cache = opts
+        .ioscache_so
+        .parent()
+        .map(|p| p.join(".fcs_keys"))
+        .unwrap_or_else(|| opts.out_dir.join(".fcs_keys"));
 
     super::emit_progress(5, "Reading existing iossystm.hsp targets...");
     let mut zin = ZipArchive::new(File::open(prev_iossystm_hsp).map_err(|e| e.to_string())?)
@@ -2043,25 +2352,47 @@ pub fn patch_ios_simulator_targets(
                 dec_path
             };
 
+        let wants_full_rootfs = missing_root_trees
+            .iter()
+            .any(|t| t == ROOTFS_FULL_UPGRADE_TOKEN);
         let mut root_readers = vec![ipsw_fs::ApfsReader::open(&rootfs_dmg_path)?];
         let mut extracted_new: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen_new_paths: BTreeSet<String> = existing_guest_paths.clone();
+        if wants_full_rootfs {
+            super::emit_progress(45, "全量补齐 RootFS 系统目录（跳过重复/体积黑名单）...");
+            let _ = extract_full_rootfs_from_readers(
+                &mut root_readers,
+                &ios_root,
+                false,
+                45,
+                56,
+                "全量补齐 RootFS",
+            )?;
+        }
         let mut unresolved_rels: Vec<&str> = Vec::new();
         for rel in &missing_rels {
-            let dest = ios_root.join(rel);
-            if try_extract_from_readers(&mut root_readers, rel, &dest)? {
-                extracted_new.push((format!("/{rel}"), dest));
+            let guest_path = format!("/{rel}");
+            if let Some(host_bin) = try_extract_from_readers(&ios_root, &mut root_readers, rel)? {
+                if seen_new_paths.insert(guest_path.clone()) {
+                    extracted_new.push((guest_path, host_bin));
+                }
             } else {
                 unresolved_rels.push(rel);
             }
         }
         let mut unresolved_trees: Vec<&str> = Vec::new();
-        if !missing_root_trees.is_empty() {
-            super::emit_progress(55, "Extracting missing iOS 27 framework configs from RootFS...");
-            for tree in missing_root_trees {
+        let explicit_trees: Vec<&str> = missing_root_trees
+            .iter()
+            .map(String::as_str)
+            .filter(|t| *t != ROOTFS_FULL_UPGRADE_TOKEN)
+            .collect();
+        if !explicit_trees.is_empty() {
+            super::emit_progress(57, "Extracting missing iOS 27 framework configs from RootFS...");
+            for tree in explicit_trees {
                 let dest = ios_root.join(tree);
                 let count = extract_tree_from_readers(&mut root_readers, tree, &dest)?;
                 if count == 0 {
-                    unresolved_trees.push(tree.as_str());
+                    unresolved_trees.push(tree);
                 }
             }
         }
@@ -2070,7 +2401,8 @@ pub fn patch_ios_simulator_targets(
             let _ = fs::remove_file(&rootfs_dmg_path);
         }
 
-        let need_cryptex = !unresolved_rels.is_empty()
+        let need_cryptex = wants_full_rootfs
+            || !unresolved_rels.is_empty()
             || !unresolved_trees.is_empty()
             || !extracted_new.is_empty();
         let cryptex_dmg_path = if need_cryptex {
@@ -2101,12 +2433,26 @@ pub fn patch_ios_simulator_targets(
         };
 
         if let Some(ref cpath) = cryptex_dmg_path {
-            if !unresolved_rels.is_empty() || !unresolved_trees.is_empty() {
+            if wants_full_rootfs || !unresolved_rels.is_empty() || !unresolved_trees.is_empty() {
                 let mut cryptex_readers = vec![ipsw_fs::ApfsReader::open(cpath)?];
+                if wants_full_rootfs {
+                    let _ = extract_full_rootfs_from_readers(
+                        &mut cryptex_readers,
+                        &ios_root,
+                        false,
+                        62,
+                        68,
+                        "全量补齐 SystemOS",
+                    )?;
+                }
                 for rel in unresolved_rels {
-                    let dest = ios_root.join(rel);
-                    if try_extract_from_readers(&mut cryptex_readers, rel, &dest)? {
-                        extracted_new.push((format!("/{rel}"), dest));
+                    let guest_path = format!("/{rel}");
+                    if let Some(host_bin) =
+                        try_extract_from_readers(&ios_root, &mut cryptex_readers, rel)?
+                    {
+                        if seen_new_paths.insert(guest_path.clone()) {
+                            extracted_new.push((guest_path, host_bin));
+                        }
                     }
                 }
                 for tree in unresolved_trees {
@@ -2115,6 +2461,23 @@ pub fn patch_ios_simulator_targets(
                 }
                 drop(cryptex_readers);
             }
+        }
+
+        if wants_full_rootfs {
+            if let Ok(all_progs) = prepare_ios_data_volume_and_launchd(&ios_root, false) {
+                for guest_path in all_progs {
+                    let rel = guest_path.trim_start_matches('/');
+                    let dest = ios_root.join(rel);
+                    if !rel.is_empty()
+                        && dest.is_file()
+                        && seen_new_paths.insert(guest_path.clone())
+                    {
+                        extracted_new.push((guest_path, dest));
+                    }
+                }
+            }
+            pac_strip_simulator_standalone_plugins(&ios_root);
+            let _ = write_rootfs_extract_stamp(&ios_root);
         }
 
         if !extracted_new.is_empty() {
@@ -2268,7 +2631,7 @@ fn compile_daemons_parallel(
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(2, 4)
+        .clamp(2, 8)
         .min(total_bins);
     let pct_span = pct_end.saturating_sub(pct_start);
 
@@ -2356,6 +2719,234 @@ fn compile_daemons_parallel(
         }
     }
     Ok((so_files, targets))
+}
+
+/// Result of an incremental rootfs delta extraction from an IPSW.
+#[derive(Clone, Debug, Default)]
+pub struct IncrementalRootfsResult {
+    pub files: usize,
+    pub symlinks: usize,
+    pub bytes: u64,
+    pub manifest_entries: usize,
+}
+
+fn load_rootfs_manifest(sysroot_dir: &Path) -> Option<std::collections::HashSet<String>> {
+    let path = sysroot_dir.join(ROOTFS_MANIFEST_FILE);
+    let raw = fs::read_to_string(&path).ok()?;
+    let mut set = std::collections::HashSet::with_capacity(raw.lines().count());
+    for line in raw.lines() {
+        let rel = line.trim();
+        if !rel.is_empty() {
+            set.insert(rel.to_string());
+        }
+    }
+    if set.is_empty() {
+        None
+    } else {
+        Some(set)
+    }
+}
+
+fn save_rootfs_manifest(
+    sysroot_dir: &Path,
+    entries: &std::collections::HashSet<String>,
+) -> Result<()> {
+    use std::io::Write as _;
+    fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
+    let path = sysroot_dir.join(ROOTFS_MANIFEST_FILE);
+    let mut sorted: Vec<&str> = entries.iter().map(|s| s.as_str()).collect();
+    sorted.sort_unstable();
+    let mut out = std::io::BufWriter::new(
+        File::create(&path).map_err(|e| format!("create rootfs manifest: {e}"))?,
+    );
+    for rel in sorted {
+        out.write_all(rel.as_bytes())
+            .and_then(|_| out.write_all(b"\n"))
+            .map_err(|e| format!("write rootfs manifest: {e}"))?;
+    }
+    out.flush().map_err(|e| format!("flush rootfs manifest: {e}"))
+}
+
+fn save_rootfs_manifest_from_dir(sysroot_dir: &Path, ios_root: &Path) {
+    let mut entries = std::collections::HashSet::new();
+    let mut stack = vec![(ios_root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let name = item.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let rel = if prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            let Ok(meta) = fs::symlink_metadata(item.path()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push((item.path(), rel));
+            } else {
+                entries.insert(rel);
+            }
+        }
+    }
+    if !entries.is_empty() {
+        let _ = save_rootfs_manifest(sysroot_dir, &entries);
+    }
+}
+
+fn is_newly_allowed_since_v3(guest_rel: &str, name: &str) -> bool {
+    let trimmed = guest_rel.trim_start_matches('/');
+    let rel = trimmed
+        .strip_prefix("System/Cryptexes/OS/")
+        .unwrap_or(trimmed);
+    if ends_with_ignore_ascii_case(name, ".metallib") {
+        return true;
+    }
+    ends_with_ignore_ascii_case(name, ".car")
+        && [
+            "System/Library/PrivateFrameworks/CoreMaterial.framework",
+            "System/Library/PrivateFrameworks/MaterialKit.framework",
+            "System/Library/PrivateFrameworks/CoverSheet.framework",
+        ]
+        .iter()
+        .any(|p| rel_matches_prefix(rel, p))
+}
+
+/// Incrementally extract only newly added or newly unblocked RootFS/SystemOS
+/// entries from an IPSW into `delta_out_dir/ios-root`, without rebuilding
+/// `libhm_ioscache.so`, `cache-data.pack`, or `iossystm.hsp`.
+pub fn extract_incremental_rootfs_from_ipsw(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    delta_out_dir: &Path,
+    device_rootfs_version: Option<&str>,
+) -> Result<IncrementalRootfsResult> {
+    fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(delta_out_dir).map_err(|e| e.to_string())?;
+    let ios_root = delta_out_dir.join("ios-root");
+    let work_dir = delta_out_dir.join(".inc_rootfs_work");
+    let _ = fs::remove_dir_all(&work_dir);
+    let _ = fs::remove_dir_all(&ios_root);
+    fs::create_dir_all(&ios_root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let fcs_cache = sysroot_dir.join(".fcs_keys");
+
+    let existing_manifest = load_rootfs_manifest(sysroot_dir);
+    let is_v3_fallback = existing_manifest.is_none()
+        && device_rootfs_version.map(|v| v.trim()) == Some("full-blacklist-v3");
+    let mut updated_manifest = existing_manifest.clone().unwrap_or_default();
+
+    super::emit_progress(3, "正在解析 IPSW 增量更新清单...");
+    let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+    let mut members: Vec<(&str, String)> = Vec::new();
+    if let Some(sys_m) = summary.system_os_member.clone() {
+        members.push(("SystemOS", sys_m));
+    }
+    if let Some(rf_m) = summary.rootfs_member.clone() {
+        if !members.iter().any(|(_, m)| m == &rf_m) {
+            members.push(("RootFS", rf_m));
+        }
+    }
+    if members.is_empty() {
+        return Err("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries".to_string());
+    }
+
+    let mut result = IncrementalRootfsResult::default();
+    let member_count = members.len() as u32;
+    for (idx, (label, member)) in members.into_iter().enumerate() {
+        let base_pct = 5 + (idx as u32 * 85) / member_count;
+        let dec_end_pct = base_pct + 55 / member_count;
+        let ext_end_pct = base_pct + 85 / member_count;
+        let leaf = Path::new(&member)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.dmg.aea");
+        let dmg_path = work_dir.join(leaf.trim_end_matches(".aea"));
+        super::emit_progress(base_pct, &format!("正在流式解密 {label} 镜像（增量比对）..."));
+        super::aea_decrypt::decrypt_aea_from_ipsw_member(
+            ipsw_path,
+            &member,
+            &dmg_path,
+            &fcs_cache,
+            |w, total| {
+                if let Some(scaled) = w
+                    .saturating_mul(u64::from(dec_end_pct.saturating_sub(base_pct)))
+                    .checked_div(total)
+                {
+                    let pct = base_pct + (scaled as u32).min(dec_end_pct - base_pct);
+                    super::emit_progress(
+                        pct,
+                        &format!(
+                            "解密 {label} ({:.1}/{:.1} GB)...",
+                            w as f64 / 1e9,
+                            total as f64 / 1e9
+                        ),
+                    );
+                }
+            },
+        )?;
+
+        let mut reader = ipsw_fs::ApfsReader::open(&dmg_path)?;
+        let nvols = reader.volumes().len();
+        super::emit_progress(dec_end_pct, &format!("正在扫描并增量提取 {label} 新增文件..."));
+        for vol_idx in 0..nvols {
+            let st = reader.extract_volume_incremental(
+                vol_idx,
+                &ios_root,
+                should_skip_rootfs_entry,
+                max_bytes_for_rootfs_entry,
+                |guest_rel, name, _is_symlink| {
+                    if let Some(ref existing) = existing_manifest {
+                        !existing.contains(guest_rel)
+                    } else if is_v3_fallback {
+                        is_newly_allowed_since_v3(guest_rel, name)
+                    } else {
+                        true
+                    }
+                },
+                |guest_rel| {
+                    if !updated_manifest.contains(guest_rel) {
+                        updated_manifest.insert(guest_rel.to_string());
+                    }
+                },
+                |s| {
+                    super::emit_progress(
+                        ext_end_pct.saturating_sub(2),
+                        &format!(
+                            "增量提取 {label}（已提取 {} 文件 / {:.1} MB）...",
+                            result.files + s.files,
+                            (result.bytes + s.bytes) as f64 / (1024.0 * 1024.0)
+                        ),
+                    );
+                },
+            )?;
+            result.files += st.files;
+            result.symlinks += st.symlinks;
+            result.bytes += st.bytes;
+        }
+        drop(reader);
+        let _ = fs::remove_file(&dmg_path);
+    }
+
+    write_rootfs_extract_stamp(&ios_root)?;
+    let _ = save_rootfs_manifest(sysroot_dir, &updated_manifest);
+    result.manifest_entries = updated_manifest.len();
+    let _ = fs::remove_dir_all(&work_dir);
+    super::emit_progress(
+        100,
+        &format!(
+            "增量 RootFS 提取完成（{} 文件 / {} 符号链接 / {:.1} MB）",
+            result.files,
+            result.symlinks,
+            result.bytes as f64 / (1024.0 * 1024.0)
+        ),
+    );
+    Ok(result)
 }
 
 pub struct UnifiedEnvBuildResult {
@@ -2453,16 +3044,19 @@ pub fn build_unified_environment_from_ipsw(
     }
 
     let mut sys_readers = [sys_reader];
+    let _ = extract_full_rootfs_from_readers(
+        &mut sys_readers,
+        &ios_root,
+        true,
+        27,
+        30,
+        "全量解压 SystemOS",
+    )?;
     let mut unresolved_root_files: Vec<&str> = Vec::new();
     for &rel in SIMULATOR_ROOT_FILES {
-        let dest = ios_root.join(rel);
-        if !try_extract_from_readers(&mut sys_readers, rel, &dest)? {
+        if try_extract_from_readers(&ios_root, &mut sys_readers, rel)?.is_none() {
             unresolved_root_files.push(rel);
         }
-    }
-    for &tree in SIMULATOR_ROOT_TREES {
-        let dest = ios_root.join(tree);
-        let _ = extract_tree_from_readers(&mut sys_readers, tree, &dest)?;
     }
     super::emit_progress(31, "正在解析 WindowServer 符号补丁...");
     let qc_patch =
@@ -2538,16 +3132,21 @@ pub fn build_unified_environment_from_ipsw(
         rf_dmg_opt = Some(rf_dmg);
     }
 
+    let _ = extract_full_rootfs_from_readers(
+        &mut rf_readers,
+        &ios_root,
+        true,
+        68,
+        74,
+        "全量解压 RootFS",
+    )?;
     for &rel in &unresolved_root_files {
-        let dest = ios_root.join(rel);
-        if !try_extract_from_readers(&mut rf_readers, rel, &dest)? {
+        if try_extract_from_readers(&ios_root, &mut rf_readers, rel)?.is_none() {
             return Err(format!("required boot file '{rel}' not found in firmware APFS"));
         }
     }
-    for &tree in SIMULATOR_ROOT_TREES {
-        let dest = ios_root.join(tree);
-        let _ = extract_tree_from_readers(&mut rf_readers, tree, &dest)?;
-    }
+    write_rootfs_extract_stamp(&ios_root)?;
+    save_rootfs_manifest_from_dir(sysroot_dir, &ios_root);
 
     super::emit_progress(75, "正在构建设备树注册表与配置 launchd...");
     install_iokit_registry_to_root(&dt_im4p_bytes, &ios_root)?;
@@ -2559,9 +3158,8 @@ pub fn build_unified_environment_from_ipsw(
         if rel.is_empty() || !seen_guest_paths.insert(guest_path.clone()) {
             continue;
         }
-        let dest = ios_root.join(rel);
-        if try_extract_from_readers(&mut rf_readers, rel, &dest)? {
-            extracted_execs.push((guest_path, dest));
+        if let Some(host_bin) = try_extract_from_readers(&ios_root, &mut rf_readers, rel)? {
+            extracted_execs.push((guest_path, host_bin));
         }
     }
     drop(rf_readers);
@@ -2569,26 +3167,15 @@ pub fn build_unified_environment_from_ipsw(
         let _ = fs::remove_file(&rf_dmg);
     }
 
-    // Also PAC-strip standalone PlugInKitDaemon dylib on disk if present
-    let pkd_dylib =
-        ios_root.join("System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon");
-    if pkd_dylib.is_file() {
-        if let Ok(mut bytes) = fs::read(&pkd_dylib) {
-            if let Ok(parsed) = harmonios_format::macho::parse(&bytes) {
-                if (parsed.cpu_subtype & 0x00ff_ffff) == 2
-                    && pacstrip::strip_macho_code(&mut bytes)
-                        .map(|r| r.left.is_empty())
-                        .unwrap_or(false)
-                {
-                    let off = parsed.slice_offset + 8;
-                    if off + 4 <= bytes.len() {
-                        bytes[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
-                    }
-                    let _ = fs::write(&pkd_dylib, &bytes);
-                }
-            }
-        }
-    }
+    stage_and_collect_system_app_execs(
+        &ios_root,
+        &sysroot_dir.join("system_apps"),
+        &mut seen_guest_paths,
+        &mut extracted_execs,
+    )?;
+
+    // Also PAC-strip standalone PlugInKitDaemon & HID plugin dylibs on disk if present
+    pac_strip_simulator_standalone_plugins(&ios_root);
 
     // ------------------------------------------------------------------------
     // Pass 3: Overlays + Parallel Daemon Compilation -> iossystm-unsigned.hsp
@@ -2780,6 +3367,18 @@ fn pack_tar_entry_recursive<W: Write>(
             *count += 1;
             pack_tar_entry_recursive(out, base, &path, buf, count)?;
         } else if ft.is_file() {
+            if let Some(target) = ipsw_fs::read_virtual_symlink(&path) {
+                let target_bytes = target.as_bytes();
+                if rel_bytes.len() > 100 {
+                    write_gnu_long_record(out, b'L', rel_bytes)?;
+                }
+                if target_bytes.len() > 100 {
+                    write_gnu_long_record(out, b'K', target_bytes)?;
+                }
+                write_tar_header(out, rel_bytes, 0o777, 0, b'2', target_bytes)?;
+                *count += 1;
+                continue;
+            }
             let size = meta.len();
             #[cfg(unix)]
             let mode = {
@@ -2824,8 +3423,8 @@ pub fn pack_directory_with_symlinks_tar(src_dir: &Path, out_tar: &Path) -> Resul
         fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
     let f = File::create(out_tar).map_err(|e| e.to_string())?;
-    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, f);
-    let mut buf = vec![0u8; 128 * 1024];
+    let mut writer = std::io::BufWriter::with_capacity(1024 * 1024, f);
+    let mut buf = vec![0u8; 512 * 1024];
     let mut count = 0u64;
     pack_tar_entry_recursive(&mut writer, src_dir, src_dir, &mut buf, &mut count)?;
     // Two 512-byte zero EOF blocks
@@ -2886,6 +3485,13 @@ mod tests {
         other.insert("KeepAlive".into(), plist::Value::Boolean(true));
         lds.insert("other.plist".into(), plist::Value::Dictionary(other));
 
+        let mut act = plist::Dictionary::new();
+        act.insert("Label".into(), plist::Value::String("com.apple.mobileactivationd".into()));
+        act.insert("Program".into(), plist::Value::String("/usr/libexec/mobileactivationd".into()));
+        act.insert("RunAtLoad".into(), plist::Value::Boolean(true));
+        act.insert("KeepAlive".into(), plist::Value::Boolean(true));
+        lds.insert("act.plist".into(), plist::Value::Dictionary(act));
+
         let mut doc = plist::Dictionary::new();
         doc.insert("LaunchDaemons".into(), plist::Value::Dictionary(lds));
         plist::Value::Dictionary(doc)
@@ -2895,6 +3501,7 @@ mod tests {
         let progs = prepare_ios_data_volume_and_launchd(&root, false).unwrap();
         assert!(progs.contains(&"/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string()));
         assert!(!progs.contains(&"/usr/libexec/watchdogd".to_string()));
+        assert!(progs.contains(&"/usr/libexec/mobileactivationd".to_string()));
 
         // Verify NXSB disk superblock was synthesized cleanly
         let disk_bytes = fs::read(dir.join("disks/disk0s1")).unwrap();
@@ -2911,7 +3518,259 @@ mod tests {
         let p_other = p_lds.get("other.plist").unwrap().as_dictionary().unwrap();
         assert!(!p_other.contains_key("RunAtLoad"));
         assert!(!p_other.contains_key("KeepAlive"));
+        assert!(p_lds.contains_key("act.plist"));
+        let p_act = p_lds.get("act.plist").unwrap().as_dictionary().unwrap();
+        assert!(!p_act.contains_key("RunAtLoad"));
+        assert!(!p_act.contains_key("KeepAlive"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rootfs_blacklist_excludes_bloat_and_keeps_system_configs() {
+        // Must skip heavy caches, firmware, ML models, Siri/speech/dictionaries,
+        // non-Base/en/zh localizations, poster proxy apps, SC_Info, Watch, _CodeSignature.
+        assert!(should_skip_rootfs_entry(
+            "System/Library/Caches/com.apple.dyld",
+            "com.apple.dyld",
+            true
+        ));
+        assert!(should_skip_rootfs_entry(
+            "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+            "dyld_shared_cache_arm64e",
+            false
+        ));
+        assert!(should_skip_rootfs_entry(
+            "usr/standalone/firmware/sep-firmware.img4",
+            "sep-firmware.img4",
+            false
+        ));
+        assert!(should_skip_rootfs_entry(
+            "System/Library/PrivateFrameworks/Foo.framework/Model.mlmodelc",
+            "Model.mlmodelc",
+            true
+        ));
+        assert!(should_skip_rootfs_entry(
+            "System/Library/Speech/Voices",
+            "Voices",
+            true
+        ));
+        assert!(should_skip_rootfs_entry(
+            "System/Library/PrivateFrameworks/CoreUI.framework/fr.lproj",
+            "fr.lproj",
+            true
+        ));
+        assert!(should_skip_rootfs_entry(
+            "private/var/staged_system_apps/EmojiPoster.app",
+            "EmojiPoster.app",
+            true
+        ));
+        assert!(should_skip_rootfs_entry(
+            "Applications/Calculator.app/SC_Info",
+            "SC_Info",
+            true
+        ));
+        assert!(should_skip_rootfs_entry(
+            "Applications/Health.app/Watch",
+            "Watch",
+            true
+        ));
+        assert!(should_skip_rootfs_entry(
+            "Applications/Preferences.app/_CodeSignature",
+            "_CodeSignature",
+            true
+        ));
+
+        // Must keep Base/en/zh localizations, configs, plists, HIDPlugins, Keychains, apps, daemons.
+        assert!(is_kept_lproj_dir("Base.lproj"));
+        assert!(is_kept_lproj_dir("en.lproj"));
+        assert!(is_kept_lproj_dir("en_US.lproj"));
+        assert!(is_kept_lproj_dir("zh-Hans.lproj"));
+        assert!(is_kept_lproj_dir("zh_CN.lproj"));
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/PrivateFrameworks/CoreUI.framework/zh-Hans.lproj",
+            "zh-Hans.lproj",
+            true
+        ));
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/DuetActivityScheduler/Info.plist",
+            "Info.plist",
+            false
+        ));
+        assert!(!should_skip_rootfs_entry(
+            "usr/libexec/freezer_app_ranking_model.mlmodelc",
+            "freezer_app_ranking_model.mlmodelc",
+            true
+        ));
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/DuetActivityScheduler/freezer_app_ranking_model.mlmodelc",
+            "freezer_app_ranking_model.mlmodelc",
+            true
+        ));
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd",
+            "sleepd",
+            false
+        ));
+        assert!(
+            max_bytes_for_rootfs_entry(
+                "System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSImage.framework/default.metallib",
+                "default.metallib",
+            )
+            .is_none_or(|limit| limit >= 24 * 1024 * 1024)
+        );
+        assert!(
+            max_bytes_for_rootfs_entry(
+                "System/Library/Frameworks/QuartzCore.framework/default.metallib",
+                "default.metallib",
+            )
+            .is_none_or(|limit| limit >= 24 * 1024 * 1024)
+        );
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin",
+            "IOHIDEventServicePlugin.plugin",
+            true
+        ));
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/ExtensionKit",
+            "ExtensionKit",
+            true
+        ));
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/Keychains/cert.der",
+            "cert.der",
+            false
+        ));
+        assert!(!should_skip_rootfs_entry(
+            "Applications/Preferences.app/Info.plist",
+            "Info.plist",
+            false
+        ));
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/Caches/idroid/.rootfs_extract_version",
+            ".rootfs_extract_version",
+            false
+        ));
+        assert!(should_skip_rootfs_entry(
+            "System/DriverKit/System/Library/dyld/dyld_shared_cache_arm64e",
+            "dyld_shared_cache_arm64e",
+            false
+        ));
+        assert!(should_skip_rootfs_entry(
+            "System/Library/PrivateFrameworks/Foo.framework/model.mil",
+            "model.mil",
+            false
+        ));
+        assert_eq!(max_bytes_for_rootfs_entry("sbin/launchd", "launchd"), None);
+        assert_eq!(
+            max_bytes_for_rootfs_entry(
+                "System/Library/PrivateFrameworks/DragUI.framework/Support/druid",
+                "druid"
+            ),
+            None
+        );
+        assert_eq!(
+            max_bytes_for_rootfs_entry(
+                "System/Library/PrivateFrameworks/CoreUI.framework/Assets.car",
+                "Assets.car"
+            ),
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(
+            max_bytes_for_rootfs_entry(
+                "System/Library/PrivateFrameworks/VisionCore.framework/weights.bin",
+                "weights.bin"
+            ),
+            Some(256 * 1024)
+        );
+        assert_eq!(
+            max_bytes_for_rootfs_entry(
+                "System/Library/PrivateFrameworks/VisionCore.framework/Info.plist",
+                "Info.plist"
+            ),
+            Some(8 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn resolve_virtual_dest_traverses_virtual_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "harmonios_virtual_dest_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("private/var/db")).unwrap();
+        let mut symlinks_supported = false;
+        ipsw_fs::write_symlink_or_virtual(
+            "private/var",
+            &dir.join("var"),
+            &mut symlinks_supported,
+        )
+        .unwrap();
+        let resolved = ipsw_fs::resolve_virtual_dest(&dir, "var/db/daemon").unwrap();
+        assert_eq!(resolved, dir.join("private/var/db/daemon"));
+
+        fs::write(dir.join("regular_file"), b"x").unwrap();
+        assert!(ipsw_fs::resolve_virtual_dest(&dir, "regular_file/sub/bin").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_tar_converts_virtual_symlinks_to_tar_symlink_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "harmonios_virtual_symlink_tar_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("usr/lib")).unwrap();
+        let real_path = dir.join("usr/lib/real.dylib");
+        fs::write(&real_path, b"dylib-bytes").unwrap();
+
+        let link_path = dir.join("usr/lib/alias.dylib");
+        let mut symlinks_supported = false;
+        ipsw_fs::write_symlink_or_virtual("real.dylib", &link_path, &mut symlinks_supported).unwrap();
+        assert_eq!(
+            fs::read(&link_path).unwrap(),
+            b"\x7fHMSYMLINK1\nreal.dylib"
+        );
+        assert_eq!(
+            ipsw_fs::resolve_virtual_file(&dir, &link_path).as_deref(),
+            Some(real_path.as_path())
+        );
+
+        let tar_path = dir.join("out.tar");
+        let count = pack_directory_with_symlinks_tar(&dir, &tar_path).unwrap();
+        assert!(count >= 2);
+
+        let tar_bytes = fs::read(&tar_path).unwrap();
+        let mut off = 0usize;
+        let mut found_alias = false;
+        while off + 512 <= tar_bytes.len() {
+            let hdr = &tar_bytes[off..off + 512];
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+            let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let name = std::str::from_utf8(&hdr[..name_end]).unwrap();
+            let typeflag = hdr[156];
+            let link_end = hdr[157..257].iter().position(|&b| b == 0).unwrap_or(100);
+            let linkname = std::str::from_utf8(&hdr[157..157 + link_end]).unwrap();
+            let size_end = hdr[124..136]
+                .iter()
+                .position(|&b| b == 0 || b == b' ')
+                .unwrap_or(12);
+            let size_str = std::str::from_utf8(&hdr[124..124 + size_end]).unwrap();
+            let size = u64::from_str_radix(size_str, 8).unwrap_or(0) as usize;
+            if name == "usr/lib/alias.dylib" {
+                assert_eq!(typeflag, b'2');
+                assert_eq!(linkname, "real.dylib");
+                assert_eq!(size, 0);
+                found_alias = true;
+            }
+            let padded = size.div_ceil(512) * 512;
+            off += 512 + padded;
+        }
+        assert!(found_alias, "missing tar symlink entry for usr/lib/alias.dylib");
         let _ = fs::remove_dir_all(&dir);
     }
 }

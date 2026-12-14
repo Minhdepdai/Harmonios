@@ -1063,17 +1063,29 @@ fn emit_embedded_dylibs(
     Ok(())
 }
 
-fn find_standalone_system_dylib(abs_dep_path: &str) -> Option<std::path::PathBuf> {
+fn find_standalone_system_dylib(
+    abs_dep_path: &str,
+    target_exe: Option<&Path>,
+) -> Option<std::path::PathBuf> {
     let rel = abs_dep_path.strip_prefix('/')?;
     if rel.is_empty() || rel.contains("..") {
         return None;
     }
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(exe) = target_exe {
+        for ancestor in exe.ancestors().skip(1) {
+            let candidate = ancestor.join(rel);
+            if let Some(resolved) = super::ipsw_fs::resolve_virtual_file(ancestor, &candidate) {
+                return Some(resolved);
+            }
+        }
+    }
     if let Ok(env_root) = std::env::var("HARMONIOS_IOS_ROOTFS") {
         if !env_root.is_empty() {
             roots.push(std::path::PathBuf::from(env_root));
         }
     }
+    roots.push(std::path::PathBuf::from("/data/storage/el2/base/files/ios-root"));
     roots.push(std::path::PathBuf::from("/Volumes/Rave24A437.D28OS"));
     roots.push(std::path::PathBuf::from("/Volumes/Rave24A437.D28SystemCryptex"));
     roots.push(std::path::PathBuf::from("/data/storage/el2/base/files/sysroot"));
@@ -1091,8 +1103,8 @@ fn find_standalone_system_dylib(abs_dep_path: &str) -> Option<std::path::PathBuf
     }
     for root in roots {
         let candidate = root.join(rel);
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(resolved) = super::ipsw_fs::resolve_virtual_file(&root, &candidate) {
+            return Some(resolved);
         }
     }
     None
@@ -1128,6 +1140,28 @@ fn collect_embedded_dylibs_for_elf(
         let mut queue: std::collections::VecDeque<std::path::PathBuf> =
             std::collections::VecDeque::new();
         queue.push_back(target_exe.to_path_buf());
+        if target_exe.file_name().and_then(|n| n.to_str()) == Some("backboardd") {
+            const BACKBOARDD_HID_PLUGINS: &[&str] = &[
+                "/System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin/IOHIDEventServicePlugin",
+                "/System/Library/HIDPlugins/ServiceFilters/IOHIDKeyboardFilter.plugin/IOHIDKeyboardFilter",
+                "/System/Library/HIDPlugins/ServiceFilters/IOHIDEventProcessorFilter.plugin/IOHIDEventProcessorFilter",
+                "/System/Library/HIDPlugins/ServiceFilters/IOHIDPointerScrollFilter.plugin/IOHIDPointerScrollFilter",
+            ];
+            for &plugin_abs in BACKBOARDD_HID_PLUGINS {
+                let rel = plugin_abs.trim_start_matches('/').to_string();
+                if !by_rel.contains_key(&rel) {
+                    if let Some(sys_path) =
+                        find_standalone_system_dylib(plugin_abs, Some(target_exe))
+                    {
+                        by_rel.insert(rel.clone(), sys_path.clone());
+                        candidates.push((rel.clone(), sys_path.clone()));
+                        if linked_rels.insert(rel) {
+                            queue.push_back(sys_path);
+                        }
+                    }
+                }
+            }
+        }
         let mut seen_paths: BTreeSet<std::path::PathBuf> = BTreeSet::new();
         while let Some(cur_path) = queue.pop_front() {
             if !seen_paths.insert(cur_path.clone()) {
@@ -1150,7 +1184,9 @@ fn collect_embedded_dylibs_for_elf(
                 } else if dep.path.starts_with('/') {
                     let rel = dep.path.trim_start_matches('/').to_string();
                     if !by_rel.contains_key(&rel) {
-                        if let Some(sys_path) = find_standalone_system_dylib(&dep.path) {
+                        if let Some(sys_path) =
+                            find_standalone_system_dylib(&dep.path, Some(target_exe))
+                        {
                             by_rel.insert(rel.clone(), sys_path.clone());
                             candidates.push((rel.clone(), sys_path.clone()));
                             if linked_rels.insert(rel) {

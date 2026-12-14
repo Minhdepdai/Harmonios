@@ -766,6 +766,44 @@ impl<R: Read + Seek> ApfsVolume<R> {
         })
     }
 
+    /// Root directory catalog record OID (`ROOT_DIR_RECORD`).
+    pub fn root_inode(&self) -> u64 {
+        catalog::ROOT_DIR_RECORD
+    }
+
+    /// List raw directory entries under `parent_oid` without path lookup or
+    /// per-entry xattr size resolution.
+    pub fn list_directory_raw_by_inode(&mut self, parent_oid: u64) -> Result<Vec<DirEntry>> {
+        catalog::list_directory_in(&mut self.reader, self.catalog_tree, self.block_size, parent_oid)
+    }
+
+    /// Stream a regular file identified by catalog OID directly to `writer`.
+    pub fn read_file_to_by_inode<W: Write>(&mut self, oid: u64, writer: &mut W) -> Result<u64> {
+        self.read_file_to_by_inode_limited(oid, writer, None)
+    }
+
+    /// Stream a regular file identified by catalog OID directly to `writer`,
+    /// failing with [`ApfsError::OutputTooLarge`] before reading extents if its
+    /// logical size exceeds `max_bytes`.
+    pub fn read_file_to_by_inode_limited<W: Write>(
+        &mut self,
+        oid: u64,
+        writer: &mut W,
+        max_bytes: Option<u64>,
+    ) -> Result<u64> {
+        let inode =
+            catalog::lookup_inode_in(&mut self.reader, self.catalog_tree, self.block_size, oid)?;
+        self.read_inode(oid, &inode, writer, max_bytes)
+    }
+
+    /// Read UTF-8 symlink target for catalog `oid`, if present.
+    pub fn read_symlink_by_inode(&mut self, oid: u64) -> Result<Option<String>> {
+        let Some(bytes) = self.symlink_target(oid)? else {
+            return Ok(None);
+        };
+        Ok(String::from_utf8(bytes).ok())
+    }
+
     /// Check if a path exists
     pub fn exists(&mut self, path: &str) -> Result<bool> {
         match catalog::resolve_path_in(

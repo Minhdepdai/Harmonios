@@ -127,7 +127,7 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     }
     std::string error;
     if (!wxCacheLoaded) {
-        error=hm_map_signed_guest_view(cacheAnchor,cacheView,0,{8ULL<<30,1024});
+        error=hm_map_signed_guest_view(cacheAnchor,cacheView,0,{8ULL<<30,1024,true});
         if(!error.empty())return "private-cache-"+error;
     }
     error=hm_map_signed_guest_view(boot->dyldImage,runtimeView,0,{256ULL<<20,1024});
@@ -194,7 +194,8 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
         objc.pools.push_back(pool);
     }
 #endif
-    cache=hm_prepare_cache_view(static_cast<uint8_t *>(cacheView.entry),bootstrap,&descriptor,&objc);
+    cache=hm_prepare_cache_view(static_cast<uint8_t *>(cacheView.entry),bootstrap,&descriptor,&objc,
+        cacheView.lazyExecSegments.data(),cacheView.lazyExecSegments.size());
     if(!cache.error.empty())return cache.error;
     auto &host=hm::probe::LegacySession();
     session.g_safeTop=host.g_safeTop.load();session.g_safeLeft=host.g_safeLeft.load();

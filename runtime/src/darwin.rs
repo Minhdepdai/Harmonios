@@ -1708,6 +1708,7 @@ impl Process {
                         | FcntlCommand::SetLkW
                         | FcntlCommand::SetLkWTimeout
                         | FcntlCommand::Preallocate
+                        | FcntlCommand::RdAdvise
                         | FcntlCommand::RdAhead
                         | FcntlCommand::NoCache
                         | FcntlCommand::Log2Phys
@@ -2637,6 +2638,10 @@ impl Process {
                     None => self.complete_unsupported(frame, syscall.raw()),
                 }
             }
+            Syscall::AccessExtended => match files::access_extended(self, frame) {
+                Some(error) => self.complete_bsd_status(frame, error),
+                None => self.complete_unsupported(frame, syscall.raw()),
+            },
 
             Syscall::Getdirentries64 => match files::directory(self, frame) {
                 Some(result) => self.complete_bsd_result(frame, result),
@@ -5870,6 +5875,113 @@ mod tests {
         assert_eq!(
             Process::copy_in_cstr(&process, 4088, &mut buf),
             Err(Errno::Efault.code())
+        );
+    }
+
+    #[test]
+    fn fcntl_f_rdadvise_and_access_extended_succeed() {
+        use std::cell::UnsafeCell;
+        use std::ffi::c_void;
+
+        unsafe extern "C" fn stub_stat(
+            _ctx: *const c_void,
+            _fd: i32,
+            path: *const u8,
+            len: usize,
+            _flags: u32,
+            out: *mut u8,
+            out_len: usize,
+        ) -> u32 {
+            assert!(out_len >= 144);
+            let slice = std::slice::from_raw_parts(path, len);
+            if slice == b"/var/ok" {
+                let meta = std::slice::from_raw_parts_mut(out, out_len);
+                meta.fill(0);
+                meta[4..6].copy_from_slice(&0o755u16.to_le_bytes());
+                0
+            } else {
+                Errno::Enoent.code()
+            }
+        }
+
+        unsafe extern "C" fn stub_copy_in(
+            ctx: *const c_void,
+            addr: u64,
+            out: *mut u8,
+            len: usize,
+        ) -> u32 {
+            let buf = &*(*(ctx as *const UnsafeCell<Vec<u8>>)).get();
+            let start = addr as usize;
+            if start.checked_add(len).is_some_and(|e| e <= buf.len()) {
+                std::ptr::copy_nonoverlapping(buf[start..start + len].as_ptr(), out, len);
+                0
+            } else {
+                Errno::Efault.code()
+            }
+        }
+
+        unsafe extern "C" fn stub_copy_out(
+            ctx: *const c_void,
+            addr: u64,
+            src: *const u8,
+            len: usize,
+        ) -> u32 {
+            let buf = &mut *(*(ctx as *const UnsafeCell<Vec<u8>>)).get();
+            let start = addr as usize;
+            if start.checked_add(len).is_some_and(|e| e <= buf.len()) {
+                std::ptr::copy_nonoverlapping(src, buf[start..start + len].as_mut_ptr(), len);
+                0
+            } else {
+                Errno::Efault.code()
+            }
+        }
+
+        let mut process = Process::new(1000, 1, 1);
+        let fd = process
+            .files
+            .insert_from(3, 42, b"/var/ok", crate::vfs::DescriptorKind::File)
+            .expect("insert regular fd");
+        let mut rdadvise = TrapFrame {
+            number: Syscall::Fcntl as i64,
+            arguments: [u64::from(fd), 44, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut rdadvise));
+        assert_eq!(rdadvise.nzcv & CARRY, 0);
+        assert_eq!(rdadvise.result[0], 0);
+
+        let mut arena = vec![0u8; 512];
+        // Build 3 descriptors at offset 16 (total 48 bytes), reusing path on descriptor 1.
+        arena[16..20].copy_from_slice(&48u32.to_le_bytes()); // off 0 -> "/var/ok"
+        arena[20..24].copy_from_slice(&4i32.to_le_bytes()); // R_OK
+        arena[32..36].copy_from_slice(&0u32.to_le_bytes()); // reuse "/var/ok"
+        arena[36..40].copy_from_slice(&1i32.to_le_bytes()); // X_OK
+        arena[48..52].copy_from_slice(&72u32.to_le_bytes()); // off 2 -> "/var/missing"
+        arena[52..56].copy_from_slice(&4i32.to_le_bytes()); // R_OK
+        arena[64..72].copy_from_slice(b"/var/ok\0");
+        arena[88..101].copy_from_slice(b"/var/missing\0");
+
+        let mem = UnsafeCell::new(arena);
+        process.host_context = (&mem as *const UnsafeCell<Vec<u8>>).cast();
+        process.file_stat = Some(stub_stat);
+        process.copy_in = Some(stub_copy_in);
+        process.copy_out = Some(stub_copy_out);
+
+        let mut frame = TrapFrame {
+            number: Syscall::AccessExtended as i64,
+            arguments: [16, 100, 256, 501, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.nzcv & CARRY, 0);
+        assert_eq!(frame.result[0], 0);
+
+        let out = unsafe { &*mem.get() };
+        assert_eq!(i32::from_le_bytes(out[256..260].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(out[260..264].try_into().unwrap()), 0);
+        assert_eq!(
+            i32::from_le_bytes(out[264..268].try_into().unwrap()),
+            Errno::Enoent.code() as i32
         );
     }
 }

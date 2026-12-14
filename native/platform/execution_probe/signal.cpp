@@ -404,12 +404,17 @@ bool TryFastGuestCacheDataFault(const siginfo_t *info, const void *context) noex
 {
 #if defined(__OHOS__) && defined(__aarch64__)
     if (!info || info->si_code != SEGV_ACCERR || !activeProbe || !activeGuest) return false;
-    if (context && reinterpret_cast<uintptr_t>(info->si_addr) ==
-            static_cast<const ucontext_t *>(context)->uc_mcontext.pc) {
+    const auto faultAddr = reinterpret_cast<uintptr_t>(info->si_addr);
+    const auto savedErrno = errno;
+    if (hm_cache_exec_fault(activeGuest, faultAddr)) {
+        errno = savedErrno;
+        return true;
+    }
+    if (context && faultAddr == static_cast<const ucontext_t *>(context)->uc_mcontext.pc) {
+        errno = savedErrno;
         return false;
     }
-    const auto savedErrno = errno;
-    const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
+    const bool loaded = hm_cache_data_fault(activeGuest, faultAddr);
     errno = savedErrno;
     if (!loaded) return false;
     auto &faultSession = CurrentSession();
@@ -418,6 +423,7 @@ bool TryFastGuestCacheDataFault(const siginfo_t *info, const void *context) noex
     return true;
 #else
     (void)info;
+    (void)context;
     return false;
 #endif
 }
@@ -537,6 +543,14 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         isInstrFetchFault = true;
     }
 #endif
+    if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info) {
+        const auto savedErrno = errno;
+        if (hm_cache_exec_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr))) {
+            errno = savedErrno;
+            return;
+        }
+        errno = savedErrno;
+    }
     if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info && !isInstrFetchFault) {
         const auto savedErrno = errno;
         const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));

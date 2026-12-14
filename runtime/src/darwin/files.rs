@@ -206,8 +206,62 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     Some(0)
 }
 
-pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Option<u32> {
+fn check_path_access(
+    process: &Process,
+    path: &[u8],
+    path_len: usize,
+    mode: u64,
+    access_stat_flags: u32,
+) -> Option<u32> {
     let callback = process.file_stat?;
+    if super::pty::is_ptmx_path(&path[..path_len])
+        || super::pty::is_slave_tty_path(&path[..path_len])
+    {
+        return Some(0);
+    }
+    let mut metadata = [0u8; STAT64_SIZE];
+    let error = unsafe {
+        callback(
+            process.host_context,
+            -1,
+            path.as_ptr(),
+            path_len,
+            access_stat_flags,
+            metadata.as_mut_ptr(),
+            metadata.len(),
+        )
+    };
+    if error != 0 {
+        return Some(error);
+    }
+    if mode & 2 != 0 {
+        let Some(mutate) = process.file_mutate else {
+            return Some(13);
+        };
+        let error = unsafe {
+            mutate(
+                process.host_context,
+                33,
+                path.as_ptr(),
+                path_len,
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        if error != 0 {
+            return Some(error);
+        }
+    }
+    let permissions = u16::from_le_bytes(metadata[4..6].try_into().unwrap());
+    if mode & 1 != 0 && permissions & 0o111 == 0 {
+        return Some(13);
+    }
+    Some(0)
+}
+
+pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Option<u32> {
+    let _ = process.file_stat?;
     let (address, mode) = match number {
         33 => (frame.arguments[0], frame.arguments[1]),
         466 => {
@@ -236,10 +290,6 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     } else {
         (path, size)
     };
-    if super::pty::is_ptmx_path(&path[..size]) || super::pty::is_slave_tty_path(&path[..size]) {
-        return Some(0);
-    }
-    let mut metadata = [0u8; STAT64_SIZE];
     let access_stat_flags = if number == 466
         && super::vpm_proc::is_simulator_mode()
         && (frame.arguments[3] & 0x20) != 0
@@ -248,42 +298,84 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     } else {
         0
     };
-    let error = unsafe {
-        callback(
-            process.host_context,
-            -1,
-            path.as_ptr(),
-            size,
-            access_stat_flags,
-            metadata.as_mut_ptr(),
-            metadata.len(),
-        )
-    };
-    if error != 0 {
-        return Some(error);
+    check_path_access(process, &path, size, mode, access_stat_flags)
+}
+
+pub(super) fn access_extended(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let copy_in = process.copy_in?;
+    let _ = process.file_stat?;
+    let entries_ptr = frame.arguments[0];
+    let size = usize::try_from(frame.arguments[1]).ok()?;
+    let results_ptr = frame.arguments[2];
+    if entries_ptr == 0 || !(16..=64 * 1024).contains(&size) {
+        return Some(EINVAL);
     }
-    if mode & 2 != 0 {
-        let Some(mutate) = process.file_mutate else {
-            return Some(13);
+    let mut buf = vec![0u8; size];
+    let copy_err = unsafe { copy_in(process.host_context, entries_ptr, buf.as_mut_ptr(), size) };
+    if copy_err != 0 {
+        return Some(EFAULT);
+    }
+    let first = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
+    if first < 16 || !first.is_multiple_of(16) || first > size {
+        return Some(EINVAL);
+    }
+    let count = first / 16;
+    let mut results = vec![0u8; count * 4];
+    let mut last_off: Option<usize> = None;
+    let mut path_buf = [0u8; MAX_PATH];
+
+    for i in 0..count {
+        let base = i * 16;
+        let off = u32::from_le_bytes(buf[base..base + 4].try_into().ok()?) as usize;
+        let flags = i32::from_le_bytes(buf[base + 4..base + 8].try_into().ok()?);
+        if off != 0 {
+            last_off = Some(off);
+        }
+        let err = match last_off {
+            Some(str_off) if str_off >= first && str_off < buf.len() => {
+                let tail = &buf[str_off..];
+                if let Some(nul) = tail.iter().position(|&b| b == 0) {
+                    if nul == 0 {
+                        ENOENT
+                    } else if nul >= MAX_PATH {
+                        ENAMETOOLONG
+                    } else {
+                        path_buf[..nul].copy_from_slice(&tail[..nul]);
+                        path_buf[nul] = 0;
+                        let mut mode = 0u64;
+                        if (flags & ((1 << 9) | 4)) != 0 {
+                            mode |= 4;
+                        }
+                        if (flags & ((1 << 11) | 1)) != 0 {
+                            mode |= 1;
+                        }
+                        if (flags & ((0x1ff400 | 2) & !(1 << 11))) != 0 {
+                            mode |= 2;
+                        }
+                        check_path_access(process, &path_buf, nul, mode, 0).unwrap_or(EINVAL)
+                    }
+                } else {
+                    EINVAL
+                }
+            }
+            _ => EINVAL,
         };
-        let error = unsafe {
-            mutate(
+        results[i * 4..i * 4 + 4].copy_from_slice(&(err as i32).to_le_bytes());
+    }
+
+    if results_ptr != 0 {
+        let copy_out = process.copy_out?;
+        let out_err = unsafe {
+            copy_out(
                 process.host_context,
-                33,
-                path.as_ptr(),
-                size,
-                std::ptr::null(),
-                0,
-                0,
+                results_ptr,
+                results.as_ptr(),
+                results.len(),
             )
         };
-        if error != 0 {
-            return Some(error);
+        if out_err != 0 {
+            return Some(EFAULT);
         }
-    }
-    let permissions = u16::from_le_bytes(metadata[4..6].try_into().unwrap());
-    if mode & 1 != 0 && permissions & 0o111 == 0 {
-        return Some(13);
     }
     Some(0)
 }

@@ -24,6 +24,11 @@ interface SimulatorExitInfo {
 
 interface SimulatorStatusPayload {
   running?: boolean;
+  booting?: boolean;
+  unpackingRoot?: boolean;
+  unpackBytesDone?: number;
+  unpackBytesTotal?: number;
+  unpackEntries?: number;
   presentedFrames?: number;
   frontSurfaceId?: number;
   frameWidth?: number;
@@ -72,6 +77,7 @@ struct SimulatorRunner {
   private bootStartedMs: number = 0;
   private statusTimer: number = -1;
   private simulatorStarted: boolean = false;
+  private iosRootDir: string = '';
 
   // Map HarmonyOS touch pointer IDs onto 0..4 IOHID multi-touch finger slots.
   private fingerSlots: Array<number | undefined> = [undefined, undefined, undefined, undefined, undefined];
@@ -106,6 +112,23 @@ struct SimulatorRunner {
       return true;
     }
     return false;
+  }
+
+  private openAppInStandaloneWindow(pid: number, bundleId: string): void {
+    if (pid <= 0) return;
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!ctx) return;
+    ctx.startAbility({
+      bundleName: ctx.abilityInfo.bundleName,
+      abilityName: 'HarmoniosSpecifiedAbility',
+      parameters: {
+        simulatorProjectedPid: pid,
+        bundleId: bundleId
+      }
+    }).catch((err: Error) => {
+      hilog.error(DOMAIN, TAG, 'openAppInStandaloneWindow failed pid=%{public}d: %{public}s',
+        pid, err?.message ?? String(err));
+    });
   }
 
   private onSimulatorActiveChange(): void {
@@ -185,6 +208,7 @@ struct SimulatorRunner {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
     const iosRoot = this.resolveIosRootDir(filesDir);
+    this.iosRootDir = iosRoot;
     const res = startFn(
       iosRoot,
       filesDir,
@@ -252,7 +276,19 @@ struct SimulatorRunner {
           return;
         }
         if (snap.bootError && snap.bootError.length > 0) {
-          this.bootErrorText = snap.bootError;
+          this.bootErrorText = this.describeBootError(snap.bootError, this.iosRootDir);
+          return;
+        }
+        if (snap.unpackingRoot) {
+          const total = snap.unpackBytesTotal ?? 0;
+          const done = snap.unpackBytesDone ?? 0;
+          const pct = total > 0 ? Math.min(100, Math.round((done * 100) / total)) : 0;
+          this.bootPhaseText = `正在首次部署 iOS 27 系统根目录（${pct}%）…`;
+          const doneMb = Math.round(done / (1024 * 1024));
+          const totalMb = Math.round(total / (1024 * 1024));
+          this.bootDetailText = totalMb > 0
+            ? `${doneMb} / ${totalMb} MB · ${snap.unpackEntries ?? 0} 个系统文件`
+            : `已解压 ${snap.unpackEntries ?? 0} 个系统文件`;
           return;
         }
         const live = snap.liveProcesses ?? [];
