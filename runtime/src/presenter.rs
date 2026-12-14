@@ -105,7 +105,11 @@ pub enum RenderError {
 /// Takes `&GuestThread` so that calling this without a published recovery point
 /// does not compile: that is the failure the device kept producing when the
 /// worker rendered without one.
-pub fn render(
+///
+/// # Safety
+/// `root` and `thread.context` must be valid pointers for `thread.api` callbacks,
+/// and `pixels` must remain valid for the duration of readback and present.
+pub unsafe fn render(
     thread: &GuestThread<'_>,
     root: *mut u8,
     pixels: &mut [u8],
@@ -130,6 +134,78 @@ pub fn render(
     }
 }
 
+// ---- C ABI for the C++ presenter worker -------------------------------
+//
+// The worker cannot name a Rust type, so it passes an opaque context pointer
+// that carries the render job. Everything the C++ side supplies is a plain
+// function pointer, which keeps the guest access where it has to live.
+
+/// Host callbacks as supplied by the C++ side.
+#[repr(C)]
+pub struct HostApiTable {
+    pub publish: unsafe extern "C" fn(context: *mut u8) -> *mut u8,
+    pub release: unsafe extern "C" fn(context: *mut u8, token: *mut u8),
+    pub render: unsafe extern "C" fn(context: *mut u8, root: *mut u8) -> *mut u8,
+    pub readback: unsafe extern "C" fn(texture: *mut u8, out: *mut u8, size: usize) -> bool,
+    pub release_texture: unsafe extern "C" fn(texture: *mut u8),
+    pub present: unsafe extern "C" fn(
+        context: *mut u8,
+        pixels: *const u8,
+        size: usize,
+        width: u32,
+        height: u32,
+    ) -> bool,
+}
+
+impl HostApiTable {
+    fn as_api(&self) -> HostApi {
+        HostApi {
+            publish: self.publish,
+            release: self.release,
+            render: self.render,
+            readback: self.readback,
+            release_texture: self.release_texture,
+            present: self.present,
+        }
+    }
+}
+
+/// Render one frame through the host callbacks.
+///
+/// Returns 0 on success, and 1 guest-fault, 2 no-texture, 3 readback, 4 present.
+/// The caller passes a context, the host table, the pixels to fill and the
+/// frame size; the recovery point is published for the duration of the call and
+/// is guaranteed to be released on both the success and the failure path.
+///
+/// # Safety
+/// `context`, `root`, `pixels` and `api` must be valid for the call, and the
+/// caller must be on the presenter thread.
+#[no_mangle]
+pub unsafe extern "C" fn hm_presenter_render_frame(
+    context: *mut u8,
+    api: *const HostApiTable,
+    root: *mut u8,
+    pixels: *mut u8,
+    size: usize,
+    width: u32,
+    height: u32,
+) -> i32 {
+    let Some(api) = api.as_ref() else { return 2 };
+    if pixels.is_null() || size == 0 {
+        return 2;
+    }
+    let host = api.as_api();
+    let buffer = unsafe { std::slice::from_raw_parts_mut(pixels, size) };
+    let thread = unsafe { GuestThread::enter(context, &host) };
+    match render(&thread, root, buffer, width, height) {
+        Ok(()) => 0,
+        Err(RenderError::GuestFault) => 1,
+        Err(RenderError::NoTexture) => 2,
+        Err(RenderError::Readback) => 3,
+        Err(RenderError::Present) => 4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,7 +226,7 @@ mod tests {
         PUBLISHED.with(|p| p.set(false));
     }
     unsafe extern "C" fn render_ok(_: *mut u8, _: *mut u8) -> *mut u8 {
-        1 as *mut u8
+        std::ptr::dangling_mut::<u8>()
     }
     unsafe extern "C" fn render_none(_: *mut u8, _: *mut u8) -> *mut u8 {
         std::ptr::null_mut()
@@ -255,77 +331,5 @@ mod tests {
             1,
             "texture must be released once"
         );
-    }
-}
-
-// ---- C ABI for the C++ presenter worker -------------------------------
-//
-// The worker cannot name a Rust type, so it passes an opaque context pointer
-// that carries the render job. Everything the C++ side supplies is a plain
-// function pointer, which keeps the guest access where it has to live.
-
-/// Host callbacks as supplied by the C++ side.
-#[repr(C)]
-pub struct HostApiTable {
-    pub publish: unsafe extern "C" fn(context: *mut u8) -> *mut u8,
-    pub release: unsafe extern "C" fn(context: *mut u8, token: *mut u8),
-    pub render: unsafe extern "C" fn(context: *mut u8, root: *mut u8) -> *mut u8,
-    pub readback: unsafe extern "C" fn(texture: *mut u8, out: *mut u8, size: usize) -> bool,
-    pub release_texture: unsafe extern "C" fn(texture: *mut u8),
-    pub present: unsafe extern "C" fn(
-        context: *mut u8,
-        pixels: *const u8,
-        size: usize,
-        width: u32,
-        height: u32,
-    ) -> bool,
-}
-
-impl HostApiTable {
-    fn as_api(&self) -> HostApi {
-        HostApi {
-            publish: self.publish,
-            release: self.release,
-            render: self.render,
-            readback: self.readback,
-            release_texture: self.release_texture,
-            present: self.present,
-        }
-    }
-}
-
-/// Render one frame through the host callbacks.
-///
-/// Returns 0 on success, and 1 guest-fault, 2 no-texture, 3 readback, 4 present.
-/// The caller passes a context, the host table, the pixels to fill and the
-/// frame size; the recovery point is published for the duration of the call and
-/// is guaranteed to be released on both the success and the failure path.
-///
-/// # Safety
-/// `context`, `root`, `pixels` and `api` must be valid for the call, and the
-/// caller must be on the presenter thread.
-#[no_mangle]
-pub unsafe extern "C" fn hm_presenter_render_frame(
-    context: *mut u8,
-    api: *const HostApiTable,
-    root: *mut u8,
-    pixels: *mut u8,
-    size: usize,
-    width: u32,
-    height: u32,
-) -> i32 {
-    let Some(api) = api.as_ref() else { return 2 };
-    if pixels.is_null() || size == 0 {
-        return 2;
-    }
-    let host = api.as_api();
-    let buffer = unsafe { std::slice::from_raw_parts_mut(pixels, size) };
-    let thread = unsafe { GuestThread::enter(context, &host) };
-    match render(&thread, root, buffer, width, height) {
-        Ok(()) => 0,
-        Err(RenderError::GuestFault) => 1,
-        Err(RenderError::NoTexture) => 2,
-        Err(RenderError::Readback) => 3,
-        Err(RenderError::Present) => 4,
     }
 }

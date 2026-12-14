@@ -12,10 +12,9 @@
 //!    afterwards 100% razor-sharp.
 
 use std::collections::HashMap;
-use std::ffi::CStr;
 use std::sync::Mutex;
 
-use ash::vk;
+use ash::vk::{self, Handle};
 use metal2vulkan_runtime::{CommandBuffer, CommandQueue, Device, Texture};
 
 /// C-ABI descriptor passed from `ca_renderer_probe.cpp` for each glass draw.
@@ -460,6 +459,16 @@ fn build_kawase_frag_spv() -> Vec<u32> {
 /// - `kind == 1`: iOS 26 Liquid Glass (SDF lens rim refraction + chromatic dispersion +
 ///   blurred interior + directional Fresnel specular rim + top sheen + translucent tint).
 fn build_glass_frag_spv() -> Vec<u32> {
+    build_glass_frag_spv_with_mode(false)
+}
+
+/// Lightweight Frosted-only fragment shader sharing `glass_dsl`/`glass_pl` while
+/// skipping Liquid Glass chromatic dispersion, 3x sharp refraction sampling, and Fresnel ALU.
+fn build_frosted_frag_spv() -> Vec<u32> {
+    build_glass_frag_spv_with_mode(true)
+}
+
+fn build_glass_frag_spv_with_mode(frosted_only: bool) -> Vec<u32> {
     let mut b = SpvBuilder::new();
     b.cap_shader();
     let glsl = b.import_glsl450();
@@ -535,8 +544,8 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let c_lg_tint_clear = b.const_f32(t_f32, 0.28);
     let c_lg_tint_solid = b.const_f32(t_f32, 0.80);
     let c_bezel_w = b.const_f32(t_f32, 3.6);
-    let c_diag = b.const_f32(t_f32, 0.70710678);
-    let c_ndiag = b.const_f32(t_f32, -0.70710678);
+    let c_diag = b.const_f32(t_f32, std::f32::consts::FRAC_1_SQRT_2);
+    let c_ndiag = b.const_f32(t_f32, -std::f32::consts::FRAC_1_SQRT_2);
     let c_light_tl = b.const_composite(t_v2, &[c_ndiag, c_ndiag]);
     let c_light_br = b.const_composite(t_v2, &[c_diag, c_diag]);
     let c_spec_l1_lt = b.const_f32(t_f32, 0.54);
@@ -676,100 +685,106 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let frost_rim = b.fmul(t_f32, edge, frost_rim_amp);
     let frost_rim_v3 = b.construct(t_v3, &[frost_rim, frost_rim, frost_rim]);
     let frost_rgb = b.fadd(t_v3, f_tinted, frost_rim_v3);
-
-    // --- Path B: Liquid Glass (kind == 1) ---
-    let d_over_rim = b.fdiv(t_f32, d, rim_w);
-    let rim_raw = b.fadd(t_f32, c_1, d_over_rim);
-    let rim_t = b.glsl(t_f32, glsl, 43, &[rim_raw, c_0, c_1]);
-    let rim_sq = b.fmul(t_f32, rim_t, rim_t);
-    let ref_px = b.fmul(t_f32, rim_sq, c_refract);
-    let n_uv = b.fmul(t_v2, n, inv_scr);
-
-    let ref_px_r = b.fmul(t_f32, ref_px, c_disp_r);
-    let ref_px_b = b.fmul(t_f32, ref_px, c_disp_b);
-    let off_r = b.vscale(t_v2, n_uv, ref_px_r);
-    let off_g = b.vscale(t_v2, n_uv, ref_px);
-    let off_b = b.vscale(t_v2, n_uv, ref_px_b);
-
-    let uv_r_raw = b.fsub(t_v2, uv, off_r);
-    let uv_g_raw = b.fsub(t_v2, uv, off_g);
-    let uv_b_raw = b.fsub(t_v2, uv, off_b);
-    let uv_r = b.glsl(t_v2, glsl, 43, &[uv_r_raw, c_002v2, c_998v2]);
-    let uv_g = b.glsl(t_v2, glsl, 43, &[uv_g_raw, c_002v2, c_998v2]);
-    let uv_b = b.glsl(t_v2, glsl, 43, &[uv_b_raw, c_002v2, c_998v2]);
-
-    let samp_r = b.sample(t_v4, sharp_tex, uv_r);
-    let samp_g = b.sample(t_v4, sharp_tex, uv_g);
-    let samp_b = b.sample(t_v4, sharp_tex, uv_b);
-    let sr = b.extract(t_f32, samp_r, 0);
-    let sg = b.extract(t_f32, samp_g, 1);
-    let sb = b.extract(t_f32, samp_b, 2);
-    let sharp_rgb = b.construct(t_v3, &[sr, sg, sb]);
-
-    // Blend interior blur with refracted rim sharp sample
-    let rim_span = b.fmul(t_f32, rim_sq, c_blur_span);
-    let sharp_w = b.fadd(t_f32, c_blur_min, rim_span);
-    let sharp_w_v3 = b.construct(t_v3, &[sharp_w, sharp_w, sharp_w]);
-    let lg_base = b.glsl(t_v3, glsl, 46, &[blur_rgb, sharp_rgb, sharp_w_v3]);
-
-    // Vibrancy + translucent tint
-    let lg_luma = b.dot(t_f32, lg_base, c_luma);
-    let lg_luma_v3 = b.construct(t_v3, &[lg_luma, lg_luma, lg_luma]);
-    let lg_vib_raw = b.glsl(t_v3, glsl, 46, &[lg_luma_v3, lg_base, f_sat_v3]);
-    let lg_vib = b.glsl(t_v3, glsl, 43, &[lg_vib_raw, c_0v3, c_1v3]);
-    // Preserve vivid color for tinted Liquid Glass controls (ta > 0.5, e.g.
-    // Calculator orange/gray buttons) while keeping clear glass (ta <= 0.5)
-    // transparent over the live refracted backdrop.
-    let is_tinted = b.fgt(t_bool, ta, c_half);
-    let lg_tint_k = b.select(t_f32, is_tinted, c_lg_tint_solid, c_lg_tint_clear);
-    let lg_ta = b.fmul(t_f32, ta, lg_tint_k);
-    let lg_ta_v3 = b.construct(t_v3, &[lg_ta, lg_ta, lg_ta]);
-    let lg_tinted = b.glsl(t_v3, glsl, 46, &[lg_vib, tint_rgb, lg_ta_v3]);
-
-    // Directional Fresnel specular rim highlight
-    let l1_dot = b.dot(t_f32, n, c_light_tl);
-    let l1 = b.glsl(t_f32, glsl, 40, &[l1_dot, c_0]);
-    let l2_dot = b.dot(t_f32, n, c_light_br);
-    let l2 = b.glsl(t_f32, glsl, 40, &[l2_dot, c_0]);
-
-    let d_over_bez = b.fdiv(t_f32, d, c_bezel_w);
-    let bez_raw = b.fadd(t_f32, c_1, d_over_bez);
-    let bez_t = b.glsl(t_f32, glsl, 43, &[bez_raw, c_0, c_1]);
-    let bez_sq = b.fmul(t_f32, bez_t, bez_t);
-
-    let k1 = b.select(t_f32, is_dark, c_spec_l1_dk, c_spec_l1_lt);
-    let k2 = b.select(t_f32, is_dark, c_spec_l2_dk, c_spec_l2_lt);
-    let ka = b.select(t_f32, is_dark, c_spec_amb_dk, c_spec_amb_lt);
-    let l1k1 = b.fmul(t_f32, l1, k1);
-    let l2k2 = b.fmul(t_f32, l2, k2);
-    let l12 = b.fadd(t_f32, l1k1, l2k2);
-    let spec_dir = b.fadd(t_f32, l12, ka);
-    let spec = b.fmul(t_f32, bez_sq, spec_dir);
-
-    // Subtle top-edge luminance sheen
-    let py = b.extract(t_f32, p, 1);
-    let safe_h = b.glsl(t_f32, glsl, 40, &[rh, c_1]);
-    let py_norm = b.fdiv(t_f32, py, safe_h);
-    let sheen_raw = b.fsub(t_f32, c_half, py_norm);
-    let sheen_t = b.glsl(t_f32, glsl, 43, &[sheen_raw, c_0, c_1]);
-    let sheen = b.fmul(t_f32, sheen_t, c_sheen_k);
-    let hi_raw = b.fadd(t_f32, spec, sheen);
-    let hi = b.fmul(t_f32, hi_raw, rim_scale_abs);
-    let hi_v3 = b.construct(t_v3, &[hi, hi, hi]);
-    let liquid_rgb = b.fadd(t_v3, lg_tinted, hi_v3);
-
-    // Select Frosted vs Liquid Glass
-    let is_liquid = b.fgt(t_bool, kind_f, c_half);
-    let lr = b.extract(t_f32, liquid_rgb, 0);
-    let lg = b.extract(t_f32, liquid_rgb, 1);
-    let lb = b.extract(t_f32, liquid_rgb, 2);
     let fr = b.extract(t_f32, frost_rgb, 0);
     let fg = b.extract(t_f32, frost_rgb, 1);
     let fb = b.extract(t_f32, frost_rgb, 2);
 
-    let sel_r = b.select(t_f32, is_liquid, lr, fr);
-    let sel_g = b.select(t_f32, is_liquid, lg, fg);
-    let sel_b = b.select(t_f32, is_liquid, lb, fb);
+    let (sel_r, sel_g, sel_b) = if frosted_only {
+        (fr, fg, fb)
+    } else {
+        // --- Path B: Liquid Glass (kind == 1) ---
+        let d_over_rim = b.fdiv(t_f32, d, rim_w);
+        let rim_raw = b.fadd(t_f32, c_1, d_over_rim);
+        let rim_t = b.glsl(t_f32, glsl, 43, &[rim_raw, c_0, c_1]);
+        let rim_sq = b.fmul(t_f32, rim_t, rim_t);
+        let ref_px = b.fmul(t_f32, rim_sq, c_refract);
+        let n_uv = b.fmul(t_v2, n, inv_scr);
+
+        let ref_px_r = b.fmul(t_f32, ref_px, c_disp_r);
+        let ref_px_b = b.fmul(t_f32, ref_px, c_disp_b);
+        let off_r = b.vscale(t_v2, n_uv, ref_px_r);
+        let off_g = b.vscale(t_v2, n_uv, ref_px);
+        let off_b = b.vscale(t_v2, n_uv, ref_px_b);
+
+        let uv_r_raw = b.fsub(t_v2, uv, off_r);
+        let uv_g_raw = b.fsub(t_v2, uv, off_g);
+        let uv_b_raw = b.fsub(t_v2, uv, off_b);
+        let uv_r = b.glsl(t_v2, glsl, 43, &[uv_r_raw, c_002v2, c_998v2]);
+        let uv_g = b.glsl(t_v2, glsl, 43, &[uv_g_raw, c_002v2, c_998v2]);
+        let uv_b = b.glsl(t_v2, glsl, 43, &[uv_b_raw, c_002v2, c_998v2]);
+
+        let samp_r = b.sample(t_v4, sharp_tex, uv_r);
+        let samp_g = b.sample(t_v4, sharp_tex, uv_g);
+        let samp_b = b.sample(t_v4, sharp_tex, uv_b);
+        let sr = b.extract(t_f32, samp_r, 0);
+        let sg = b.extract(t_f32, samp_g, 1);
+        let sb = b.extract(t_f32, samp_b, 2);
+        let sharp_rgb = b.construct(t_v3, &[sr, sg, sb]);
+
+        // Blend interior blur with refracted rim sharp sample
+        let rim_span = b.fmul(t_f32, rim_sq, c_blur_span);
+        let sharp_w = b.fadd(t_f32, c_blur_min, rim_span);
+        let sharp_w_v3 = b.construct(t_v3, &[sharp_w, sharp_w, sharp_w]);
+        let lg_base = b.glsl(t_v3, glsl, 46, &[blur_rgb, sharp_rgb, sharp_w_v3]);
+
+        // Vibrancy + translucent tint
+        let lg_luma = b.dot(t_f32, lg_base, c_luma);
+        let lg_luma_v3 = b.construct(t_v3, &[lg_luma, lg_luma, lg_luma]);
+        let lg_vib_raw = b.glsl(t_v3, glsl, 46, &[lg_luma_v3, lg_base, f_sat_v3]);
+        let lg_vib = b.glsl(t_v3, glsl, 43, &[lg_vib_raw, c_0v3, c_1v3]);
+        // Preserve vivid color for tinted Liquid Glass controls (ta > 0.5, e.g.
+        // Calculator orange/gray buttons) while keeping clear glass (ta <= 0.5)
+        // transparent over the live refracted backdrop.
+        let is_tinted = b.fgt(t_bool, ta, c_half);
+        let lg_tint_k = b.select(t_f32, is_tinted, c_lg_tint_solid, c_lg_tint_clear);
+        let lg_ta = b.fmul(t_f32, ta, lg_tint_k);
+        let lg_ta_v3 = b.construct(t_v3, &[lg_ta, lg_ta, lg_ta]);
+        let lg_tinted = b.glsl(t_v3, glsl, 46, &[lg_vib, tint_rgb, lg_ta_v3]);
+
+        // Directional Fresnel specular rim highlight
+        let l1_dot = b.dot(t_f32, n, c_light_tl);
+        let l1 = b.glsl(t_f32, glsl, 40, &[l1_dot, c_0]);
+        let l2_dot = b.dot(t_f32, n, c_light_br);
+        let l2 = b.glsl(t_f32, glsl, 40, &[l2_dot, c_0]);
+
+        let d_over_bez = b.fdiv(t_f32, d, c_bezel_w);
+        let bez_raw = b.fadd(t_f32, c_1, d_over_bez);
+        let bez_t = b.glsl(t_f32, glsl, 43, &[bez_raw, c_0, c_1]);
+        let bez_sq = b.fmul(t_f32, bez_t, bez_t);
+
+        let k1 = b.select(t_f32, is_dark, c_spec_l1_dk, c_spec_l1_lt);
+        let k2 = b.select(t_f32, is_dark, c_spec_l2_dk, c_spec_l2_lt);
+        let ka = b.select(t_f32, is_dark, c_spec_amb_dk, c_spec_amb_lt);
+        let l1k1 = b.fmul(t_f32, l1, k1);
+        let l2k2 = b.fmul(t_f32, l2, k2);
+        let l12 = b.fadd(t_f32, l1k1, l2k2);
+        let spec_dir = b.fadd(t_f32, l12, ka);
+        let spec = b.fmul(t_f32, bez_sq, spec_dir);
+
+        // Subtle top-edge luminance sheen
+        let py = b.extract(t_f32, p, 1);
+        let safe_h = b.glsl(t_f32, glsl, 40, &[rh, c_1]);
+        let py_norm = b.fdiv(t_f32, py, safe_h);
+        let sheen_raw = b.fsub(t_f32, c_half, py_norm);
+        let sheen_t = b.glsl(t_f32, glsl, 43, &[sheen_raw, c_0, c_1]);
+        let sheen = b.fmul(t_f32, sheen_t, c_sheen_k);
+        let hi_raw = b.fadd(t_f32, spec, sheen);
+        let hi = b.fmul(t_f32, hi_raw, rim_scale_abs);
+        let hi_v3 = b.construct(t_v3, &[hi, hi, hi]);
+        let liquid_rgb = b.fadd(t_v3, lg_tinted, hi_v3);
+
+        // Select Frosted vs Liquid Glass
+        let is_liquid = b.fgt(t_bool, kind_f, c_half);
+        let lr = b.extract(t_f32, liquid_rgb, 0);
+        let lg = b.extract(t_f32, liquid_rgb, 1);
+        let lb = b.extract(t_f32, liquid_rgb, 2);
+
+        (
+            b.select(t_f32, is_liquid, lr, fr),
+            b.select(t_f32, is_liquid, lg, fg),
+            b.select(t_f32, is_liquid, lb, fb),
+        )
+    };
     let clamped_r = b.glsl(t_f32, glsl, 43, &[sel_r, c_0, c_1]);
     let clamped_g = b.glsl(t_f32, glsl, 43, &[sel_g, c_0, c_1]);
     let clamped_b = b.glsl(t_f32, glsl, 43, &[sel_b, c_0, c_1]);
@@ -832,12 +847,10 @@ struct RingSlot {
 
 const RING_SIZE: usize = 32;
 
-#[allow(dead_code)]
 struct GlassVkState {
     vk_device: ash::Device,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
-    queue_family: u32,
     cmd_pool: vk::CommandPool,
     sampler: vk::Sampler,
     ds_pool: vk::DescriptorPool,
@@ -849,6 +862,7 @@ struct GlassVkState {
     glass_rp_bgra: vk::RenderPass,
     kawase_pipe: vk::Pipeline,
     glass_pipe: vk::Pipeline,
+    frosted_pipe: vk::Pipeline,
     // Offscreen textures resized on target extent change:
     src_w: u32,
     src_h: u32,
@@ -859,10 +873,8 @@ struct GlassVkState {
     ds_q1: vk::DescriptorSet,
     ds_q2: vk::DescriptorSet,
     ds_glass: vk::DescriptorSet,
-    // Cached framebuffer for target VkImage:
-    target_image: vk::Image,
-    target_view: vk::ImageView,
-    target_fb: vk::Framebuffer,
+    // Cached framebuffers for multi-buffered target VkImages (avoid per-frame waitIdle/rebuild):
+    target_fbs: HashMap<vk::Image, (vk::ImageView, vk::Framebuffer, u32, u32)>,
     // Cached blur epoch:
     cached_blur_epoch: u64,
     // Ring of command buffers + semaphore pairs:
@@ -1120,6 +1132,7 @@ impl GlassVkState {
         let vert_spv = build_fullscreen_vert_spv();
         let kawase_spv = build_kawase_frag_spv();
         let glass_spv = build_glass_frag_spv();
+        let frosted_spv = build_frosted_frag_spv();
 
         let vert_mod = unsafe {
             vk_device.create_shader_module(
@@ -1142,8 +1155,16 @@ impl GlassVkState {
             )
         }
         .map_err(|e| format!("glass composite shader: {e:?}"))?;
+        let frosted_mod = unsafe {
+            vk_device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&frosted_spv),
+                None,
+            )
+        }
+        .map_err(|e| format!("glass frosted shader: {e:?}"))?;
+        let pipeline_cache = crate::metal_objc::shared_vk_pipeline_cache();
 
-        let entry = CStr::from_bytes_with_nul(b"main\0").unwrap();
+        let entry = c"main";
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -1187,7 +1208,7 @@ impl GlassVkState {
             .render_pass(kawase_rp)
             .subpass(0)];
         let kawase_pipe = unsafe {
-            vk_device.create_graphics_pipelines(vk::PipelineCache::null(), &k_pipe_info, None)
+            vk_device.create_graphics_pipelines(pipeline_cache, &k_pipe_info, None)
         }
         .map_err(|(_, e)| format!("glass kawase pipeline: {e:?}"))?[0];
 
@@ -1211,27 +1232,54 @@ impl GlassVkState {
             .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .alpha_blend_op(vk::BlendOp::ADD)];
         let g_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&g_blend_att);
-        let g_pipe_info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&g_stages)
-            .vertex_input_state(&vi)
-            .input_assembly_state(&ia)
-            .viewport_state(&vp)
-            .rasterization_state(&rs)
-            .multisample_state(&ms)
-            .color_blend_state(&g_blend)
-            .dynamic_state(&ds_state)
-            .layout(glass_pl)
-            .render_pass(glass_rp_bgra)
-            .subpass(0)];
-        let glass_pipe = unsafe {
-            vk_device.create_graphics_pipelines(vk::PipelineCache::null(), &g_pipe_info, None)
+        let f_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vert_mod)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frosted_mod)
+                .name(entry),
+        ];
+        let g_pipe_infos = [
+            vk::GraphicsPipelineCreateInfo::default()
+                .stages(&g_stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .color_blend_state(&g_blend)
+                .dynamic_state(&ds_state)
+                .layout(glass_pl)
+                .render_pass(glass_rp_bgra)
+                .subpass(0),
+            vk::GraphicsPipelineCreateInfo::default()
+                .stages(&f_stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .color_blend_state(&g_blend)
+                .dynamic_state(&ds_state)
+                .layout(glass_pl)
+                .render_pass(glass_rp_bgra)
+                .subpass(0),
+        ];
+        let created_pipes = unsafe {
+            vk_device.create_graphics_pipelines(pipeline_cache, &g_pipe_infos, None)
         }
-        .map_err(|(_, e)| format!("glass composite pipeline: {e:?}"))?[0];
+        .map_err(|(_, e)| format!("glass composite pipeline: {e:?}"))?;
+        let glass_pipe = created_pipes[0];
+        let frosted_pipe = created_pipes[1];
 
         unsafe {
             vk_device.destroy_shader_module(vert_mod, None);
             vk_device.destroy_shader_module(kawase_mod, None);
             vk_device.destroy_shader_module(glass_mod, None);
+            vk_device.destroy_shader_module(frosted_mod, None);
         }
 
         // Allocate ring of command buffers + semaphore pairs + fences
@@ -1269,7 +1317,6 @@ impl GlassVkState {
             vk_device,
             physical,
             instance,
-            queue_family,
             cmd_pool,
             sampler,
             ds_pool,
@@ -1281,6 +1328,7 @@ impl GlassVkState {
             glass_rp_bgra,
             kawase_pipe,
             glass_pipe,
+            frosted_pipe,
             src_w: 0,
             src_h: 0,
             half_tex: None,
@@ -1289,18 +1337,31 @@ impl GlassVkState {
             ds_q1: alloc_sets[0],
             ds_q2: alloc_sets[1],
             ds_glass: alloc_sets[2],
-            target_image: vk::Image::null(),
-            target_view: vk::ImageView::null(),
-            target_fb: vk::Framebuffer::null(),
+            target_fbs: HashMap::new(),
             cached_blur_epoch: u64::MAX,
             ring,
             ring_idx: 0,
         })
     }
 
-    fn ensure_targets(&mut self, src_image: vk::Image, w: u32, h: u32) -> Result<(), String> {
+    fn wait_active_ring_fences(&mut self) {
+        let active: Vec<vk::Fence> = self
+            .ring
+            .iter()
+            .filter(|slot| slot.in_use)
+            .map(|slot| slot.fence)
+            .collect();
+        if !active.is_empty() {
+            let _ = unsafe { self.vk_device.wait_for_fences(&active, true, 2_000_000_000) };
+        }
+        for slot in &mut self.ring {
+            slot.in_use = false;
+        }
+    }
+
+    fn ensure_targets(&mut self, src_image: vk::Image, w: u32, h: u32) -> Result<vk::Framebuffer, String> {
         if self.src_w != w || self.src_h != h || self.q1_tex.is_none() {
-            let _ = unsafe { self.vk_device.device_wait_idle() };
+            self.wait_active_ring_fences();
             for old in [self.half_tex.take(), self.q1_tex.take(), self.q2_tex.take()]
                 .into_iter()
                 .flatten()
@@ -1375,49 +1436,57 @@ impl GlassVkState {
             self.cached_blur_epoch = u64::MAX;
         }
 
-        if self.target_image != src_image || self.target_fb == vk::Framebuffer::null() {
-            if self.target_fb != vk::Framebuffer::null() {
-                let _ = unsafe { self.vk_device.device_wait_idle() };
+        if let Some(&(_, fb, cw, ch)) = self.target_fbs.get(&src_image) {
+            if cw == w && ch == h && fb != vk::Framebuffer::null() {
+                return Ok(fb);
+            }
+        }
+        self.wait_active_ring_fences();
+        if self.target_fbs.len() >= 16 {
+            for (_, (old_view, old_fb, _, _)) in self.target_fbs.drain() {
                 unsafe {
-                    self.vk_device.destroy_framebuffer(self.target_fb, None);
-                    self.vk_device.destroy_image_view(self.target_view, None);
+                    self.vk_device.destroy_framebuffer(old_fb, None);
+                    self.vk_device.destroy_image_view(old_view, None);
                 }
             }
-            let view = unsafe {
-                self.vk_device.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(src_image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::B8G8R8A8_UNORM)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        }),
-                    None,
-                )
+        } else if let Some((old_view, old_fb, _, _)) = self.target_fbs.remove(&src_image) {
+            unsafe {
+                self.vk_device.destroy_framebuffer(old_fb, None);
+                self.vk_device.destroy_image_view(old_view, None);
             }
-            .map_err(|e| format!("glass target view: {e:?}"))?;
-            let views = [view];
-            let fb = unsafe {
-                self.vk_device.create_framebuffer(
-                    &vk::FramebufferCreateInfo::default()
-                        .render_pass(self.glass_rp_bgra)
-                        .attachments(&views)
-                        .width(w)
-                        .height(h)
-                        .layers(1),
-                    None,
-                )
-            }
-            .map_err(|e| format!("glass target fb: {e:?}"))?;
-            self.target_image = src_image;
-            self.target_view = view;
-            self.target_fb = fb;
         }
-        Ok(())
+        let view = unsafe {
+            self.vk_device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(src_image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::B8G8R8A8_UNORM)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )
+        }
+        .map_err(|e| format!("glass target view: {e:?}"))?;
+        let views = [view];
+        let fb = unsafe {
+            self.vk_device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(self.glass_rp_bgra)
+                    .attachments(&views)
+                    .width(w)
+                    .height(h)
+                    .layers(1),
+                None,
+            )
+        }
+        .map_err(|e| format!("glass target fb: {e:?}"))?;
+        self.target_fbs.insert(src_image, (view, fb, w, h));
+        Ok(fb)
     }
 
     fn render_batch(
@@ -1439,7 +1508,7 @@ impl GlassVkState {
         if w == 0 || h == 0 {
             return Ok(());
         }
-        self.ensure_targets(src_image, w, h)?;
+        let target_fb = self.ensure_targets(src_image, w, h)?;
 
         let slot_idx = self.ring_idx;
         self.ring_idx = (self.ring_idx + 1) % self.ring.len();
@@ -1728,12 +1797,11 @@ impl GlassVkState {
                     cmd,
                     &vk::RenderPassBeginInfo::default()
                         .render_pass(self.glass_rp_bgra)
-                        .framebuffer(self.target_fb)
+                        .framebuffer(target_fb)
                         .render_area(union_area),
                     vk::SubpassContents::INLINE,
                 );
-                self.vk_device
-                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.glass_pipe);
+                let mut bound_pipe = vk::Pipeline::null();
                 self.vk_device.cmd_set_viewport(
                     cmd,
                     0,
@@ -1763,6 +1831,16 @@ impl GlassVkState {
                     let sh = (y1 - y0) as u32;
                     if sw == 0 || sh == 0 {
                         continue;
+                    }
+                    let want_pipe = if desc.kind == 0 {
+                        self.frosted_pipe
+                    } else {
+                        self.glass_pipe
+                    };
+                    if want_pipe != bound_pipe {
+                        self.vk_device
+                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, want_pipe);
+                        bound_pipe = want_pipe;
                     }
                     let area = vk::Rect2D {
                         offset: vk::Offset2D { x: x0, y: y0 },
@@ -1866,9 +1944,63 @@ impl GlassVkState {
     }
 }
 
+impl Drop for GlassVkState {
+    fn drop(&mut self) {
+        self.wait_active_ring_fences();
+        unsafe {
+            for (_, (view, fb, _, _)) in self.target_fbs.drain() {
+                self.vk_device.destroy_framebuffer(fb, None);
+                self.vk_device.destroy_image_view(view, None);
+            }
+            for old in [self.half_tex.take(), self.q1_tex.take(), self.q2_tex.take()]
+                .into_iter()
+                .flatten()
+            {
+                self.vk_device.destroy_framebuffer(old.fb, None);
+                self.vk_device.destroy_image_view(old.view, None);
+                self.vk_device.destroy_image(old.image, None);
+                self.vk_device.free_memory(old.memory, None);
+            }
+            for slot in self.ring.drain(..) {
+                self.vk_device.destroy_semaphore(slot.pre_sem, None);
+                self.vk_device.destroy_semaphore(slot.post_sem, None);
+                self.vk_device.destroy_fence(slot.fence, None);
+            }
+            self.vk_device.destroy_descriptor_pool(self.ds_pool, None);
+            self.vk_device.destroy_pipeline(self.kawase_pipe, None);
+            self.vk_device.destroy_pipeline(self.glass_pipe, None);
+            self.vk_device.destroy_pipeline(self.frosted_pipe, None);
+            self.vk_device.destroy_render_pass(self.kawase_rp, None);
+            self.vk_device.destroy_render_pass(self.glass_rp_bgra, None);
+            self.vk_device.destroy_pipeline_layout(self.kawase_pl, None);
+            self.vk_device.destroy_pipeline_layout(self.glass_pl, None);
+            self.vk_device.destroy_descriptor_set_layout(self.kawase_dsl, None);
+            self.vk_device.destroy_descriptor_set_layout(self.glass_dsl, None);
+            self.vk_device.destroy_sampler(self.sampler, None);
+            self.vk_device.destroy_command_pool(self.cmd_pool, None);
+        }
+    }
+}
+
+pub(crate) fn destroy_glass_state_for_device(vk_device_raw: u64) {
+    if vk_device_raw == 0 {
+        return;
+    }
+    let removed = if let Ok(mut guard) = GLASS_STATES.lock() {
+        guard.as_mut().and_then(|map| map.remove(&vk_device_raw))
+    } else {
+        None
+    };
+    drop(removed);
+}
+
 /// Entry point called from `metal_objc.rs` FFI for a batch of consecutive glass pills.
+///
+/// # Safety
+/// All Vulkan/Metal references must remain valid for the duration of the command recording.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn render_glass_batch(
-    device_key: u64,
+    _device_key: u64,
     device: &Device,
     queue: &CommandQueue,
     target: &Texture,
@@ -1877,17 +2009,23 @@ pub unsafe fn render_glass_batch(
     descs: &[HmGlassDescriptor],
     blur_epoch: u64,
 ) -> Result<(), String> {
+    let vk_key = unsafe { device.raw().device.handle().as_raw() };
     let mut guard = GLASS_STATES.lock().map_err(|_| "glass state mutex poisoned")?;
     let map = guard.get_or_insert_with(HashMap::new);
-    if !map.contains_key(&device_key) {
-        let state = GlassVkState::new(device, queue)?;
-        map.insert(device_key, state);
-    }
-    let state = map.get_mut(&device_key).unwrap();
+    let state = match map.entry(vk_key) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(GlassVkState::new(device, queue)?)
+        }
+    };
     state.render_batch(queue, target, prev_cmd, next_cmd, descs, blur_epoch)
 }
 
 /// Entry point called from `metal_objc.rs` FFI.
+///
+/// # Safety
+/// All Vulkan/Metal references must remain valid for the duration of the command recording.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn render_glass_pass(
     device_key: u64,
     device: &Device,
@@ -1934,5 +2072,6 @@ mod tests {
         assert_valid_spv_structure(&build_fullscreen_vert_spv());
         assert_valid_spv_structure(&build_kawase_frag_spv());
         assert_valid_spv_structure(&build_glass_frag_spv());
+        assert_valid_spv_structure(&build_frosted_frag_spv());
     }
 }

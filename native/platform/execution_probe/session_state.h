@@ -323,6 +323,7 @@ struct GuestSessionState {
     std::atomic<bool> stopRequested {false};
     std::mutex executionMutex;
     pthread_mutex_t guestGate = PTHREAD_MUTEX_INITIALIZER;
+    std::atomic<uint64_t> guestGateOwnerTid {0};
     // Serializes process wakeup with scene source registration. The FIFO and
     // pending flag live in the Rust-owned per-session queue.
     std::mutex sceneEventMutex;
@@ -382,7 +383,7 @@ struct GuestSessionState {
         std::atomic<uint64_t> pc {0};
         std::atomic<uint64_t> lr {0};
         std::atomic<uint64_t> fp {0};
-    } activeWorkers[16], activeDynamic[16];
+    } activeWorkers[64], activeDynamic[16];
     std::atomic<uint64_t> cachedSelValueWithBytesObjCType {0};
     std::atomic<uint64_t> cachedSelObjCType {0};
     std::atomic<uint64_t> cachedSelGetValueSize {0};
@@ -397,6 +398,7 @@ struct GuestSessionState {
     std::atomic<bool> earlyRuntimeHooksInstalled {false};
     std::atomic<bool> simNeedsMetalDevice {false};
     std::atomic<bool> simMetalDeviceRegistered {false};
+    std::atomic<bool> simExceptionObserverAttempted {false};
     std::atomic<uint64_t> appleHidDeliveryManager {0};
     std::atomic<uint64_t> appleHidObserverServer {0};
     std::atomic<uint64_t> appleHidManagerServer {0};

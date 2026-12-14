@@ -1,15 +1,13 @@
 mod bgra_frame;
 pub mod bootstrap;
-pub mod cache;
+pub use harmonios_format::{cache, iokit_registry, macho};
 pub mod darwin;
 pub mod frame_diagnostics;
 mod frame_schedule;
 pub mod guest_session;
-pub mod iokit_registry;
 pub mod iosurface;
 pub mod mach;
 pub mod mach_hub;
-pub mod macho;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 mod air_v1_to_v2;
 pub mod msl_compiler;
@@ -99,7 +97,6 @@ pub unsafe extern "C" fn hm_validate_aot_image(
     span: usize,
     entry_offset: *mut u64,
 ) -> i32 {
-    eprintln!("hm_validate_aot_image begin len={len} span={span}");
     if original.is_null() || mapped.is_null() || entry_offset.is_null() || len > 512 * 1024 * 1024 {
         return -1;
     }
@@ -107,10 +104,6 @@ pub unsafe extern "C" fn hm_validate_aot_image(
     let Ok(image) = macho::parse(bytes) else {
         return -2;
     };
-    eprintln!(
-        "hm_validate_aot_image parsed segments={}",
-        image.segments.len()
-    );
     let Some(text) = image.segments.iter().find(|s| s.name == "__TEXT") else {
         return -3;
     };
@@ -129,21 +122,30 @@ pub unsafe extern "C" fn hm_validate_aot_image(
         {
             return -4;
         }
-        let contents =
-            std::slice::from_raw_parts(mapped.add(offset as usize), segment.file_size as usize);
-        let file = image.slice_offset + segment.file_offset as usize;
-        if contents != &bytes[file..file + segment.file_size as usize] {
-            eprintln!(
-                "hm_validate_aot_image mismatch segment={} offset={offset:#x} file_size={}",
-                segment.name, segment.file_size
-            );
+        let Ok(file_size) = usize::try_from(segment.file_size) else {
+            return -4;
+        };
+        let Some(file) = image.slice_offset.checked_add(segment.file_offset as usize) else {
+            return -4;
+        };
+        let Some(file_end) = file.checked_add(file_size) else {
+            return -4;
+        };
+        if file_end > bytes.len() {
+            return -4;
+        }
+        let contents = std::slice::from_raw_parts(mapped.add(offset as usize), file_size);
+        if contents != &bytes[file..file_end] {
             return -5;
         }
     }
-    let Some(entry) = image.entry_vm_address else {
+    let Some(entry) = image
+        .entry_vm_address
+        .and_then(|addr| addr.checked_sub(text.vm_address))
+    else {
         return -6;
     };
-    *entry_offset = entry - text.vm_address;
+    *entry_offset = entry;
     0
 }
 

@@ -735,4 +735,11 @@ impl XpcEncoder {
             .expect("put XPCErrorDescription");
         b.finish().expect("finish")
     }
+
+    pub fn build_service_unavailable_reply(bytes: &mut [u8], port: u32) -> usize {
+        let mut b = XpcReplyBuilder::new_simple(bytes, port).expect("buffer space");
+        b.put_string(b"XPCErrorDescription", b"Service unavailable")
+            .expect("put XPCErrorDescription");
+        b.finish().expect("finish")
+    }
 }

@@ -55,25 +55,31 @@ pub enum Token {
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    use std::collections::HashMap;
     // Pass 1: strip comments and preprocessor directives (#include, #pragma, etc.)
     // while preserving simple `#define NAME VALUE` object-like macros.
-    let mut macros: Vec<(String, String)> = Vec::new();
+    // Slice clean source spans directly so multi-byte UTF-8 characters remain intact.
+    let mut macros: HashMap<&str, &str> = HashMap::new();
     let mut cleaned = String::with_capacity(src.len());
     let bytes = src.as_bytes();
     let mut i = 0;
+    let mut chunk_start = 0;
     let mut at_line_start = true;
     while i < bytes.len() {
         let b = bytes[i];
         // Line comment
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            cleaned.push_str(&src[chunk_start..i]);
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            chunk_start = i;
             continue;
         }
         // Block comment
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            cleaned.push_str(&src[chunk_start..i]);
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 if bytes[i] == b'\n' {
@@ -82,9 +88,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
+            chunk_start = i;
             continue;
         }
         if at_line_start && b == b'#' {
+            cleaned.push_str(&src[chunk_start..i]);
             let line_start = i;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
@@ -103,13 +111,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     let name = rest[..sp].trim();
                     let val = rest[sp..].trim();
                     if !name.contains('(') && !name.is_empty() && !val.is_empty() {
-                        macros.push((name.to_owned(), val.to_owned()));
+                        macros.insert(name, val);
                     }
                 }
             }
+            chunk_start = i;
             continue;
         }
-        cleaned.push(b as char);
         if b == b'\n' {
             at_line_start = true;
         } else if !b.is_ascii_whitespace() {
@@ -117,16 +125,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
         }
         i += 1;
     }
+    cleaned.push_str(&src[chunk_start..]);
 
-    // Apply simple object-like macros if any exist
+    // Apply simple object-like macros in a single O(N) pass if any exist.
     let text = if macros.is_empty() {
         cleaned
     } else {
-        let mut s = cleaned;
-        for (k, v) in &macros {
-            s = replace_ident(&s, k, v);
-        }
-        s
+        expand_macros(&cleaned, &macros)
     };
 
     // Pass 2: lex tokens
@@ -276,7 +281,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             b'=' => Token::Eq,
             b'<' => Token::Lt,
             b'>' => Token::Gt,
-            _ => return Err(format!("unexpected character '{}' at offset {p}", c as char)),
+            _ => {
+                let ch = text[p..].chars().next().unwrap_or(c as char);
+                return Err(format!("unexpected character '{ch}' at offset {p}"));
+            }
         };
         tokens.push(one);
         p += 1;
@@ -285,10 +293,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
-fn replace_ident(src: &str, name: &str, replacement: &str) -> String {
+fn expand_macros(src: &str, macros: &std::collections::HashMap<&str, &str>) -> String {
     let mut out = String::with_capacity(src.len());
     let b = src.as_bytes();
     let mut i = 0;
+    let mut copy_from = 0;
     while i < b.len() {
         if b[i].is_ascii_alphabetic() || b[i] == b'_' {
             let start = i;
@@ -296,15 +305,15 @@ fn replace_ident(src: &str, name: &str, replacement: &str) -> String {
                 i += 1;
             }
             let word = &src[start..i];
-            if word == name {
+            if let Some(&replacement) = macros.get(word) {
+                out.push_str(&src[copy_from..start]);
                 out.push_str(replacement);
-            } else {
-                out.push_str(word);
+                copy_from = i;
             }
         } else {
-            out.push(b[i] as char);
             i += 1;
         }
     }
+    out.push_str(&src[copy_from..]);
     out
 }

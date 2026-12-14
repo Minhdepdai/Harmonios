@@ -1,7 +1,7 @@
 use super::cache::{self, u32le, u64le};
 use super::{hash, read, root, write, write_json, Result};
 const VWT_ADDRESS_BRK: u32 = 0xd42a0020;
-use harmonios_runtime::{
+use harmonios_format::{
     cache::CacheSet,
     macho::{
         self,
@@ -36,7 +36,9 @@ fn bytes<'a>(b: &'a [u8], m: &Image, a: u64, n: usize, name: &str) -> Result<&'a
 }
 fn words(b: &[u8], m: &Image, a: u64, n: usize, name: &str) -> Result<Vec<u32>> {
     bytes(b, m, a, n * 4, name)?
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|x| u32le(x, 0))
         .collect()
 }
@@ -630,8 +632,8 @@ fn collect_runloop_extents(c: &CacheSet) -> Result<Vec<(u64, u64)>> {
             }
             if depth < 2 {
                 if let Ok(code) = cache::vm(c, c.preferred_base + begin, (end - begin) as usize) {
-                    for (i, w) in code.chunks_exact(4).enumerate() {
-                        let word = u32::from_le_bytes(w.try_into().unwrap());
+                    for (i, w) in code.as_chunks::<4>().0.iter().enumerate() {
+                        let word = u32::from_le_bytes(*w);
                         let pc = c.preferred_base + begin + i as u64 * 4;
                         if (word & 0x7c000000) == 0x14000000 {
                             let imm26 = (word & 0x03ffffff) as i32;
@@ -671,16 +673,18 @@ pub fn audit_arm64e_target(input: &Path) -> Result<serde_json::Value> {
     let mut transformed = original.clone();
     let pac = super::pacstrip::strip_macho_code(&mut transformed)?;
     let changes: Vec<_> = original
-        .chunks_exact(4)
-        .zip(transformed.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(transformed.as_chunks::<4>().0.iter())
         .enumerate()
         .filter_map(|(index, (before, after))| {
             if before == after {
                 None
             } else {
                 Some(serde_json::json!({"fileOffset":index * 4,
-                    "before":format!("{:#010x}",u32::from_le_bytes(before.try_into().unwrap())),
-                    "after":format!("{:#010x}",u32::from_le_bytes(after.try_into().unwrap()))}))
+                    "before":format!("{:#010x}",u32::from_le_bytes(*before)),
+                    "after":format!("{:#010x}",u32::from_le_bytes(*after))}))
             }
         })
         .collect();
@@ -1319,7 +1323,7 @@ fn collect_embedded_dylibs_for_elf(
                 vm_size: s.vm_size,
                 file_offset: s.file_offset,
                 file_size: s.file_size,
-                protection: s.protection as u32,
+                protection: s.protection,
                 bytes: seg_bytes,
             });
         }
@@ -2648,6 +2652,156 @@ pub fn bootstrap(input: &Path, primary: &Path, out: &Path) -> Result<()> {
         &out.join("bridge.json"),
         &serde_json::json!({"uuid":id,"source":input.canonicalize().map_err(|e|e.to_string())?,"originalSha256":hash(&b),"bridgedSha256":hash(&patched),"patches":changes,"pacMode":if pac_mode == super::pacstrip::PacMode::Strip { "strip" } else { "none" },"pacRewritten":pac.rewritten,"rebaseWitness":witness,"selfRebase":"Apple dyld performs its own chained fixups at startup"}),
     )
+}
+
+/// Pure-Rust, clang-free builder for `libhm_iosboot.so` directly on device (or host)
+/// from `/usr/lib/dyld` and `/usr/lib/libobjc-trampolines.dylib`.
+pub fn build_iosboot_so(
+    dyld_path: &Path,
+    objc_path: &Path,
+    out_so: &Path,
+    pac_strip: bool,
+    pools: usize,
+) -> Result<()> {
+    const PAGE16K: u64 = 0x4000;
+    let b = read(dyld_path)?;
+    let m = macho::parse(&b)?;
+    if m.file_type != 7 || m.platform != Some(2) || !m.dependencies.is_empty() || !m.chained_fixups {
+        return Err("invalid standalone dyld for libhm_iosboot.so".into());
+    }
+    let entry_vm = m
+        .entry_vm_address
+        .ok_or("dyld missing LC_MAIN / LC_UNIXTHREAD entry")?;
+
+    let mut patched_dyld = b.clone();
+    for s in &m.sections {
+        if s.flags & 0x8000_0400 == 0 {
+            continue;
+        }
+        if s.size % 4 != 0 {
+            return Err("invalid dyld code section".into());
+        }
+        let start = (m.slice_offset as u64 + s.file_offset as u64) as usize;
+        let end = start + s.size as usize;
+        for p in (start..end).step_by(4) {
+            let w = u32le(&b, p)?;
+            let v = if w == 0xd400_1001 {
+                Some(0xd429_09a0)
+            } else if w & !31 == 0xd53b_d060 {
+                Some(0xd429_4000 | ((w & 31) << 5))
+            } else {
+                None
+            };
+            if let Some(v) = v {
+                patched_dyld[p..p + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    if pac_strip {
+        let _ = super::pacstrip::strip_macho_code(&mut patched_dyld)?;
+    }
+
+    let f = macho::fixups::parse(&b, &m)?;
+    let con = m
+        .segments
+        .iter()
+        .find(|s| s.name == "__DATA_CONST")
+        .ok_or("no dyld __DATA_CONST segment")?;
+    let witness = f
+        .fixups
+        .iter()
+        .find(|fx| {
+            fx.authentication.is_none()
+                && matches!(fx.target, Target::Rebase { high8: 0, .. })
+                && span(
+                    f.preferred_base + fx.vm_offset,
+                    8,
+                    con.vm_address,
+                    con.vm_size,
+                )
+        })
+        .ok_or("no dyld rebase witness")?;
+    let Target::Rebase { offset: witness_target, .. } = witness.target else {
+        unreachable!()
+    };
+
+    let mut segs = m
+        .segments
+        .iter()
+        .filter(|s| s.protection != 0 && s.vm_size != 0)
+        .collect::<Vec<_>>();
+    segs.sort_by_key(|s| s.vm_address);
+    let text = segs.first().ok_or("missing dyld segments")?;
+    if text.name != "__TEXT" || text.file_offset != 0 {
+        return Err("expected dyld __TEXT first at file zero".into());
+    }
+    let base = text.vm_address;
+    let max_end = segs.iter().map(|s| s.vm_address + s.vm_size).max().unwrap();
+    let dyld_span = ((max_end - base) + (PAGE16K - 1)) & !(PAGE16K - 1);
+    let dyld_entry_offset = entry_vm - base;
+
+    let mut dyld_segments = Vec::with_capacity(segs.len());
+    for s in segs {
+        let off = s.vm_address - base;
+        let vm_size = (s.vm_size + (PAGE16K - 1)) & !(PAGE16K - 1);
+        let mut seg_bytes = vec![0u8; vm_size as usize];
+        if s.file_size > 0 {
+            let fstart = (m.slice_offset as u64 + s.file_offset) as usize;
+            let fend = fstart + s.file_size as usize;
+            let copy_len = s.file_size.min(vm_size) as usize;
+            if fend > patched_dyld.len() {
+                return Err("dyld segment extends past file end".into());
+            }
+            seg_bytes[..copy_len].copy_from_slice(&patched_dyld[fstart..fstart + copy_len]);
+        }
+        dyld_segments.push(super::elf_builder::IosBootSegmentData {
+            offset: off,
+            vm_size,
+            protection: s.protection as u64,
+            bytes: seg_bytes,
+        });
+    }
+
+    let objc_source = read(objc_path)?;
+    let objc_meta = super::objc::inspect(&objc_source)?;
+    let mut patched_objc = objc_source.clone();
+    if pac_strip {
+        let _ = super::pacstrip::strip_macho_code(&mut patched_objc)?;
+    }
+    let objc_file_size = objc_meta["fileSize"].as_u64().ok_or("objc fileSize")?;
+    let objc_text_size = objc_meta["textSize"].as_u64().ok_or("objc textSize")?;
+    let objc_span = objc_meta["span"].as_u64().ok_or("objc span")?;
+    let objc_signature_offset = objc_meta["signatureOffset"].as_u64().ok_or("objc signatureOffset")?;
+    let objc_signature_size = objc_meta["signatureSize"].as_u64().ok_or("objc signatureSize")?;
+    let objc_code_end = objc_meta["codeEnd"].as_u64().ok_or("objc codeEnd")?;
+
+    let objc_text = patched_objc[..objc_text_size as usize].to_vec();
+    let linkedit_size = (objc_span - objc_text_size) as usize;
+    let mut objc_linkedit = vec![0u8; linkedit_size];
+    let tail_slice = &patched_objc[objc_text_size as usize..];
+    let copy_tail = tail_slice.len().min(linkedit_size);
+    objc_linkedit[..copy_tail].copy_from_slice(&tail_slice[..copy_tail]);
+
+    let input = super::elf_builder::IosBootElfInput {
+        dyld_span,
+        dyld_entry_offset,
+        dyld_witness_location: witness.vm_offset,
+        dyld_witness_target: witness_target,
+        dyld_original: patched_dyld,
+        dyld_segments,
+        objc_source,
+        objc_text,
+        objc_linkedit,
+        objc_file_size,
+        objc_text_size,
+        objc_span,
+        objc_signature_offset,
+        objc_signature_size,
+        objc_code_end,
+        objc_pool_count: pools,
+    };
+    let elf = super::elf_builder::build_iosboot_elf("libhm_iosboot.so", &input)?;
+    write(out_so, &elf)
 }
 
 #[cfg(test)]

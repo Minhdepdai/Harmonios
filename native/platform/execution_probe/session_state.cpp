@@ -1,8 +1,22 @@
 #include "session_state.h"
 #include "../../graphics/ca_renderer_state.h"
 #include "../../graphics/harmony_surface_state.h"
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 namespace hm::probe {
 namespace {
+uint64_t CurrentHostTid()
+{
+#if defined(__APPLE__)
+    uint64_t tid = 0;
+    pthread_threadid_np(nullptr, &tid);
+    return tid;
+#else
+    return static_cast<uint64_t>(gettid());
+#endif
+}
 GuestSessionState legacySession;
 thread_local GuestSessionState *selectedSession=nullptr;
 thread_local pthread_mutex_t *heldGate=nullptr;
@@ -29,6 +43,7 @@ void SetSessionProcess(HmProcess *process) {
 }
 extern "C" void GuestWaitLeave() {
     if (guestGateHeld) {
+        CurrentSession().guestGateOwnerTid.store(0, std::memory_order_release);
         guestGateHeld=false;
         auto *gate=heldGate;heldGate=nullptr;
         pthread_mutex_unlock(gate);
@@ -36,8 +51,12 @@ extern "C" void GuestWaitLeave() {
 }
 extern "C" void GuestWaitEnter() {
     if (!guestGateHeld) {
-        auto *gate=&CurrentSession().guestGate;
-        pthread_mutex_lock(gate);heldGate=gate;guestGateHeld=true;
+        auto &sess = CurrentSession();
+        auto *gate=&sess.guestGate;
+        pthread_mutex_lock(gate);
+        heldGate=gate;
+        guestGateHeld=true;
+        sess.guestGateOwnerTid.store(CurrentHostTid(), std::memory_order_release);
     }
 }
 extern "C" void DarwinWaitLeave() {

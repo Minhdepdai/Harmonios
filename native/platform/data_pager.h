@@ -36,6 +36,8 @@ public:
     HmDataPager() = default;
     HmDataPager(const HmDataPager &) = delete;
     HmDataPager &operator=(const HmDataPager &) = delete;
+    static constexpr uint64_t kMaxClusterPages = 64;
+    void SetClusterPages(uint64_t pages);
     bool Open(const char *path, uint8_t *base, uint64_t span, const uint8_t *uuid, Signer signer,
         uint64_t expectedPreferred = 0);
     void Reset();
@@ -55,8 +57,11 @@ private:
     Mapping *Find(uint64_t address, uint64_t size);
     bool Load(Mapping &mapping, uint64_t index);
     int fd_ = -1;
+    int memfd_ = -1;
+    bool memfdSparse_ = false;
+    uint64_t memfdSize_ = 0;
     uint8_t *base_ = nullptr;
-    uint64_t span_ = 0, preferred_ = 0, pages_ = 0;
+    uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 16;
     Signer signer_ = nullptr;
     std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";

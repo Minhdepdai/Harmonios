@@ -680,6 +680,20 @@ bool DispatchDarwinTrap(int number, void *context)
                     gRootActiveDarwinArg2.store(fastFrame.arguments[2], std::memory_order_relaxed);
                     gRootActiveDarwinSyscall.store(fastNum, std::memory_order_release);
                 }
+            } else if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+                auto &w = CurrentSession().activeWorkers[guestWorkerSlot];
+                w.workloop.store(workerWorkloop, std::memory_order_relaxed);
+                w.pc.store(pc, std::memory_order_relaxed);
+                w.lr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                w.fp.store(state.regs[29], std::memory_order_relaxed);
+                w.syscall.store(fastNum, std::memory_order_release);
+            } else if (guestDynamicSlot < 16) {
+                auto &d = CurrentSession().activeDynamic[guestDynamicSlot];
+                d.workloop.store(fastFrame.arguments[5] >> 32, std::memory_order_relaxed);
+                d.pc.store(pc, std::memory_order_relaxed);
+                d.lr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                d.fp.store(state.regs[29], std::memory_order_relaxed);
+                d.syscall.store(fastNum, std::memory_order_release);
             }
             const bool wasHeld = guestGateHeld;
             const int fastDispatched = hm_darwin_dispatch(proc, &fastFrame);
@@ -688,6 +702,10 @@ bool DispatchDarwinTrap(int number, void *context)
                 if (!isHeadless) {
                     gRootActiveDarwinSyscall.store(0, std::memory_order_release);
                 }
+            } else if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+                CurrentSession().activeWorkers[guestWorkerSlot].syscall.store(0, std::memory_order_release);
+            } else if (guestDynamicSlot < 16) {
+                CurrentSession().activeDynamic[guestDynamicSlot].syscall.store(0, std::memory_order_release);
             }
             if (!wasHeld && guestGateHeld) GuestWaitLeave();
             if (fastDispatched == 0) {
@@ -939,7 +957,7 @@ bool DispatchDarwinTrap(int number, void *context)
             gRootActiveDarwinArg2.store(frame.arguments[2], std::memory_order_relaxed);
             gRootActiveDarwinSyscall.store(frame.number, std::memory_order_release);
         }
-    } else if (guestWorkerSlot < 16) {
+    } else if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
         auto &w = CurrentSession().activeWorkers[guestWorkerSlot];
         w.workloop.store(workerWorkloop, std::memory_order_relaxed);
         w.pc.store(pc, std::memory_order_relaxed);
@@ -975,7 +993,7 @@ bool DispatchDarwinTrap(int number, void *context)
         if (!isHeadless) {
             gRootActiveDarwinSyscall.store(0, std::memory_order_release);
         }
-    } else if (guestWorkerSlot < 16) {
+    } else if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
         CurrentSession().activeWorkers[guestWorkerSlot].syscall.store(0, std::memory_order_release);
     } else if (guestDynamicSlot < 16) {
         CurrentSession().activeDynamic[guestDynamicSlot].syscall.store(0, std::memory_order_release);
@@ -1315,6 +1333,18 @@ bool DispatchDarwinTrap(int number, void *context)
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
         simMetalRegisterPending = true;
+        sceneResumePc = resumePc;
+        state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+    } else if (isFullSim && !guestWorker && !inspectingUiSnapshot &&
+            frame.number == -47 &&
+            (InAppCode(pc) || trapCount.load(std::memory_order_relaxed) >= 2000) &&
+            !CurrentSession().exceptionObserverInstalled &&
+            !CurrentSession().customArgv.empty() &&
+            CurrentSession().customArgv[0].size() >= 5 &&
+            CurrentSession().customArgv[0].compare(
+                CurrentSession().customArgv[0].size() - 5, 5, "/dasd") == 0 &&
+            !CurrentSession().simExceptionObserverAttempted.exchange(true, std::memory_order_acq_rel)) {
+        simExceptionObserverPending = true;
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
     } else if (!isFullSim && !guestWorker && !inspectingUiSnapshot &&

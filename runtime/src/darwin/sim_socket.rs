@@ -252,6 +252,8 @@ enum SimSockKind {
 struct SimSocketRegistry {
     /// Active simulator local/system host FDs -> socket kind.
     kinds: HashMap<i32, SimSockKind>,
+    /// Probed non-simulator host FDs (e.g. AF_INET) so later socket ops skip getsockopt/getsockname.
+    non_sim_fds: HashSet<i32>,
     /// Held peer ends for `PF_SYSTEM` sockets so unread writes/polls never see EOF/EPIPE.
     held_peers: Vec<i32>,
     /// Guest paths bound by `AF_UNIX` `bind()` during this boot (`host_fd -> guest_path`).
@@ -293,7 +295,7 @@ impl<'a> WaitGuard<'a> {
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
         if self.released {
-            if let Some((_, enter)) = self.process.wait_enter.zip(self.process.wait_leave) {
+            if let Some(enter) = self.process.wait_enter {
                 unsafe { enter() };
             }
         }
@@ -313,6 +315,7 @@ pub fn reset_for_boot(ios_root: &str) {
             }
         }
         guard.kinds.clear();
+        guard.non_sim_fds.clear();
         guard.bound_paths.clear();
         guard.fresh_binds.clear();
     }
@@ -338,6 +341,7 @@ pub fn on_close_host_fd(host_fd: i32) {
     if let Some(reg) = REGISTRY.get() {
         let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
         guard.kinds.remove(&host_fd);
+        guard.non_sim_fds.remove(&host_fd);
         guard.bound_paths.remove(&host_fd);
     }
 }
@@ -349,6 +353,9 @@ fn kind_of(host_fd: i32) -> Option<SimSockKind> {
     let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&k) = guard.kinds.get(&host_fd) {
         return Some(k);
+    }
+    if guard.non_sim_fds.contains(&host_fd) {
+        return None;
     }
     drop(guard);
     // A descriptor received via `fileport_makefd` (dup'd by `launchd` -> `logd`!) or `dup`
@@ -366,11 +373,21 @@ fn kind_of(host_fd: i32) -> Option<SimSockKind> {
         )
     } != 0
     {
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .non_sim_fds
+            .insert(host_fd);
         return None;
     }
     let mut sa = [0u8; 128];
     let mut sa_len: u32 = sa.len() as u32;
     if unsafe { getsockname(host_fd, sa.as_mut_ptr(), &mut sa_len) } != 0 || sa_len < 2 {
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .non_sim_fds
+            .insert(host_fd);
         return None;
     }
     #[cfg(target_os = "macos")]
@@ -378,6 +395,11 @@ fn kind_of(host_fd: i32) -> Option<SimSockKind> {
     #[cfg(not(target_os = "macos"))]
     let family = u32::from(u16::from_le_bytes([sa[0], sa[1]]));
     if family != DARWIN_AF_UNIX {
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .non_sim_fds
+            .insert(host_fd);
         return None;
     }
     let inferred = if sock_type == SOCK_DGRAM_KIND {
@@ -386,12 +408,14 @@ fn kind_of(host_fd: i32) -> Option<SimSockKind> {
         SimSockKind::UnixStream
     };
     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    guard.non_sim_fds.remove(&host_fd);
     guard.kinds.insert(host_fd, inferred);
     Some(inferred)
 }
 
 fn register_kind(host_fd: i32, kind: SimSockKind) {
     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    guard.non_sim_fds.remove(&host_fd);
     guard.kinds.insert(host_fd, kind);
 }
 
@@ -883,12 +907,9 @@ fn lease_sim_socket(
     let Ok(guest_fd) = u32::try_from(raw_guest_fd) else {
         return Some(Err(Errno::Ebadf.code()));
     };
-    let Some(leased) = process
+    let leased = process
         .files
-        .lease(guest_fd, process.host_context, process.close)
-    else {
-        return None;
-    };
+        .lease(guest_fd, process.host_context, process.close)?;
     if leased.kind() != DescriptorKind::Socket {
         return None;
     }
@@ -1081,9 +1102,20 @@ pub fn try_send(
         if matches!(kind, SimSockKind::SysControl | SimSockKind::SysEvent) {
             return Ok(len as u64);
         }
-        let mut buf = vec![0u8; len.min(256 * 1024)];
+        let cap = len.min(256 * 1024);
+        let mut stack_buf = [0u8; 4096];
+        let mut heap_buf = if cap > stack_buf.len() {
+            vec![0u8; cap]
+        } else {
+            Vec::new()
+        };
+        let buf: &mut [u8] = if cap <= stack_buf.len() {
+            &mut stack_buf[..cap]
+        } else {
+            &mut heap_buf[..cap]
+        };
         if !buf.is_empty() {
-            copy_in_bytes(process, frame.arguments[1], &mut buf)?;
+            copy_in_bytes(process, frame.arguments[1], buf)?;
         }
         if kind == SimSockKind::Route {
             if buf.len() >= 28 && buf[2] == 5 {
@@ -1168,7 +1200,18 @@ pub fn try_receive(
     };
     Some((|| {
         let len = usize::try_from(frame.arguments[2]).map_err(|_| Errno::Einval.code())?;
-        let mut buf = vec![0u8; len.min(256 * 1024)];
+        let cap = len.min(256 * 1024);
+        let mut stack_buf = [0u8; 4096];
+        let mut heap_buf = if cap > stack_buf.len() {
+            vec![0u8; cap]
+        } else {
+            Vec::new()
+        };
+        let buf: &mut [u8] = if cap <= stack_buf.len() {
+            &mut stack_buf[..cap]
+        } else {
+            &mut heap_buf[..cap]
+        };
         let rflags = if with_addr {
             translate_msg_flags(frame.arguments[3] as u32)
         } else {

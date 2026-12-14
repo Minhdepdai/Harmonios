@@ -453,6 +453,86 @@ fragment FragOut fragGameface(
     }
 
     #[test]
+    fn lexer_utf8_comments_and_parser_depth_limit() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+// 中文注释不会破坏 UTF-8 切片
+#define GAIN 2.5
+fragment float4 fragUtf8() {
+    /* 多行注释 🌟 */
+    return float4(GAIN, 1.0, 0.0, 1.0);
+}
+"#;
+        let air = compile_msl_to_air(msl).expect("UTF-8 comments and macros must compile");
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("metal2vulkan must load UTF-8/macro shader");
+        assert!(lib.function("fragUtf8").is_ok());
+
+        // Deeply nested expressions must fail cleanly instead of overflowing the stack.
+        let mut deep = String::from("#include <metal_stdlib>\nusing namespace metal;\nfragment float4 f() { return float4(");
+        for _ in 0..160 {
+            deep.push('(');
+        }
+        deep.push_str("1.0");
+        for _ in 0..160 {
+            deep.push(')');
+        }
+        deep.push_str("); }");
+        let err = compile_msl_to_air(&deep).unwrap_err();
+        assert!(err.contains("recursion limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn f32_to_f16_bits_rounds_nearest_even_correctly() {
+        // Exact 1.0 -> 0x3C00
+        assert_eq!(codegen::f32_to_f16_bits(1.0), 0x3C00);
+        // Tie to even upward: 1.0 + 1.5 * 2^-10 -> rounds to 1.0 + 2 * 2^-10 (0x3C02)
+        let odd_tie = f32::from_bits(0x3F80_0000 | (1 << 13) | 0x1000);
+        assert_eq!(codegen::f32_to_f16_bits(odd_tie), 0x3C02);
+        // Tie to even downward: 1.0 + 0.5 * 2^-10 -> rounds to 1.0 (0x3C00)
+        let even_tie = f32::from_bits(0x3F80_0000 | 0x1000);
+        assert_eq!(codegen::f32_to_f16_bits(even_tie), 0x3C00);
+        // Mantissa carry into exponent: 1.9999999 -> 2.0 (0x4000)
+        let carry_exp = f32::from_bits(0x3FFF_FFFF);
+        assert_eq!(codegen::f32_to_f16_bits(carry_exp), 0x4000);
+        // Max finite f16 overflow via rounding: 65520.0 -> +Inf (0x7C00)
+        assert_eq!(codegen::f32_to_f16_bits(65520.0), 0x7C00);
+        // Max subnormal rounding to min normal: 0x0400
+        let sub_to_norm = f32::from_bits(((127 - 15) << 23) | 0x007F_F000);
+        assert_eq!(codegen::f32_to_f16_bits(sub_to_norm), 0x0400);
+        // Halfway below smallest subnormal rounds to zero (even), strictly above rounds to 0x0001
+        let half_sub = f32::from_bits((127 - 25) << 23);
+        assert_eq!(codegen::f32_to_f16_bits(half_sub), 0x0000);
+        let above_half_sub = f32::from_bits(((127 - 25) << 23) | 1);
+        assert_eq!(codegen::f32_to_f16_bits(above_half_sub), 0x0001);
+    }
+
+    #[test]
+    fn codegen_short_circuit_unsigned_clamp_ternary_and_single_eval() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Box { float4 v; };
+fragment float4 fragControlFlow(constant uint *buf [[buffer(0)]]) {
+    int i = 0;
+    Box boxes[2];
+    boxes[0].v = float4(1.0);
+    boxes[1].v = float4(2.0);
+    float side = boxes[i++].v.x;
+    uint c = clamp(buf[0], 0x80000000u, 0xffffffffu);
+    bool b = (buf[0] != 0u) && ((i++) > 0);
+    float q = (c > 0u) ? (float)(i++) : side;
+    return float4(side, (float)i, b ? q : 0.0, 1.0);
+}
+"#;
+        let air = compile_msl_to_air(msl).expect("short-circuit/unsigned clamp/ternary must compile");
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("metal2vulkan must load control-flow AIR");
+        assert!(lib.function("fragControlFlow").is_ok());
+    }
+
+    #[test]
     #[ignore]
     fn sweep_external_msl_corpus() {
         let path = std::env::var("HM_MSL_SWEEP_FILE").expect("set HM_MSL_SWEEP_FILE");
@@ -498,13 +578,13 @@ fragment FragOut fragGameface(
         eprintln!("SWEEP total={count} ok_air={ok_air} ok_lib={ok_lib}");
         eprintln!("--- AIR COMPILE ERRORS ({}) ---", air_errs.len());
         let mut sorted: Vec<_> = air_errs.into_iter().collect();
-        sorted.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
         for (k, (c, sample)) in sorted {
             eprintln!("  [{c:4}] {k}  | sample: {sample}");
         }
         eprintln!("--- LIB LOAD ERRORS ({}) ---", lib_errs.len());
         let mut sorted2: Vec<_> = lib_errs.into_iter().collect();
-        sorted2.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        sorted2.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
         for (k, (c, sample)) in sorted2 {
             eprintln!("  [{c:4}] {k}  | sample: {sample}");
         }

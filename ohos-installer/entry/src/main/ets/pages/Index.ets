@@ -20,7 +20,6 @@ import {
   RECOMMENDED_IPSW_URL,
   startHuaweiSign,
   startImportIpsw,
-  startInstallEnv,
   startInstallIpa,
   startPrepareSimulator,
   startUpdateRuntime,
@@ -79,7 +78,7 @@ struct Index {
   @StorageLink('safeBottom') safeBottom: number = 0;
   @StorageLink('incomingPkgSeq') @Watch('onIncomingPkgChanged') incomingPkgSeq: number = 0;
 
-  @State tab: number = 0; // 0 = 安装环境（一步完成），1 = 应用
+  @State step: number = 0; // 0 = 连接, 1 = 签名, 2 = 固件, 3 = 应用
   @State snapshot?: InstallerSnapshot = undefined;
   @State hdcAddrInput: string = '127.0.0.1:';
   @State connecting: boolean = false;
@@ -92,7 +91,7 @@ struct Index {
   @State installerVersionName: string = '1.0.0';
   @State installerVersionCode: number = 0;
   @State installQueue: QueuedInstallItem[] = [];
-  private wasEnvJobRunning: boolean = false;
+  private wasIpswJobRunning: boolean = false;
 
   private pollTimer: number = -1;
   private pollInFlight: boolean = false;
@@ -150,8 +149,17 @@ struct Index {
       && snap.ioscacheSoReady;
   }
 
-  private recommendedTab(snap: InstallerSnapshot): number {
-    return this.isEnvironmentReady(snap) ? 1 : 0;
+  private recommendedStep(snap: InstallerSnapshot): number {
+    if (!snap.device.connected) {
+      return 0;
+    }
+    if (!snap.signingReady) {
+      return 1;
+    }
+    if (!this.isEnvironmentReady(snap)) {
+      return 2;
+    }
+    return 3;
   }
 
   private async bootstrap(): Promise<void> {
@@ -174,10 +182,12 @@ struct Index {
         this.hdcAddrInput = snap.device.addr;
       }
       this.statusMessage = '已就绪';
-      // Returning user with signing + sysroot already prepared: land on 应用 tab immediately
+      // Returning user with signing + sysroot already prepared: land on step 4 immediately
       // while auto-reconnecting wireless debugging in the background.
       if (snap.signingReady && snap.ioscacheSoReady && snap.device.addr && snap.device.addr.length > 0) {
-        this.tab = 1;
+        this.step = 3;
+      } else if (snap.device.connected) {
+        this.step = this.recommendedStep(snap);
       }
       this.scheduleNextPoll();
 
@@ -187,12 +197,12 @@ struct Index {
           await connectHdc(snap.device.addr);
           const updated = await this.refreshSnapshotNow();
           if (updated) {
-            this.tab = this.recommendedTab(updated);
+            this.step = this.recommendedStep(updated);
           }
         } catch (_) {
-          // Port may have changed after reboot; guide user to 安装环境 to update port.
+          // Port may have changed after reboot; guide user to step 1 to update port.
           await this.refreshSnapshotNow();
-          this.tab = 0;
+          this.step = 0;
         } finally {
           this.connecting = false;
         }
@@ -261,7 +271,7 @@ struct Index {
     const cliAction = AppStorage.get<string>('incomingCliAction') ?? 'install';
     const autoLaunch = AppStorage.get<boolean>('incomingPkgLaunch') ?? false;
     const uninstallAppName = AppStorage.get<string>('incomingUninstallAppName') ?? '';
-    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'installEnv' && cliAction !== 'prepareSimulator')) {
+    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'prepareSimulator')) {
       return;
     }
     this.handledIncomingSeq = seq;
@@ -284,14 +294,14 @@ struct Index {
     }
 
     if (!snap.device.connected) {
-      this.tab = 0;
+      this.step = 0;
       const msg = '已收到任务，请先连接本机无线调试';
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
       return;
     }
     if (cliAction === 'uninstall') {
-      this.tab = 1;
+      this.step = 3;
       const label = uninstallAppName.length > 0 ? uninstallAppName : pkgPath;
       try {
         await uninstallApp(pkgPath);
@@ -305,14 +315,14 @@ struct Index {
       return;
     }
     if (!snap.signingReady) {
-      this.tab = 0;
+      this.step = 1;
       const msg = '已收到任务，请先登录华为开发者账号';
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
       return;
     }
     if (snap.job.running) {
-      this.tab = 1;
+      this.step = 3;
       const msg = '当前有任务正在执行，请稍后再试';
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
@@ -320,7 +330,7 @@ struct Index {
     }
 
     if (cliAction === 'updateRuntime') {
-      this.tab = 1;
+      this.step = 3;
       try {
         this.stageCliJobId(cliJobId);
         startUpdateRuntime();
@@ -334,13 +344,28 @@ struct Index {
       return;
     }
 
+    if (cliAction === 'prepareSimulator') {
+      this.step = 2;
+      try {
+        this.stageCliJobId(cliJobId);
+        startPrepareSimulator(pkgPath, autoLaunch);
+        await this.refreshSnapshotNow();
+        this.showToast('正在增量同步模拟器系统资源...');
+      } catch (err) {
+        const msg = `准备模拟器系统失败: ${String(err)}`;
+        this.writeCliPreconditionError(cliJobId, 'prepare-simulator', msg);
+        this.showToast(msg);
+      }
+      return;
+    }
+
     if (cliAction === 'importIpsw') {
-      this.tab = 0;
+      this.step = 2;
       try {
         this.stageCliJobId(cliJobId);
         startImportIpsw(pkgPath);
         await this.refreshSnapshotNow();
-        this.showToast('正在一键构建并安装运行环境、模拟器与全部系统应用...');
+        this.showToast('正在一次性构建并安装运行环境、模拟器与全部系统应用...');
       } catch (err) {
         const msg = `导入 IPSW 失败: ${String(err)}`;
         this.writeCliPreconditionError(cliJobId, 'ipsw-env', msg);
@@ -349,45 +374,15 @@ struct Index {
       return;
     }
 
-    if (cliAction === 'installEnv') {
-      this.tab = 0;
-      try {
-        this.stageCliJobId(cliJobId);
-        startInstallEnv();
-        await this.refreshSnapshotNow();
-        this.showToast('正在重新安装运行环境与系统资源...');
-      } catch (err) {
-        const msg = `安装运行环境失败: ${String(err)}`;
-        this.writeCliPreconditionError(cliJobId, 'install-env', msg);
-        this.showToast(msg);
-      }
-      return;
-    }
-
-    if (cliAction === 'prepareSimulator') {
-      this.tab = 1;
-      try {
-        this.stageCliJobId(cliJobId);
-        startPrepareSimulator(pkgPath, autoLaunch);
-        await this.refreshSnapshotNow();
-        this.showToast('正在准备完整 iOS 27 模拟器系统 (SpringBoard)...');
-      } catch (err) {
-        const msg = `准备完整模拟器失败: ${String(err)}`;
-        this.writeCliPreconditionError(cliJobId, 'prepare-simulator', msg);
-        this.showToast(msg);
-      }
-      return;
-    }
-
     if (!snap.ioscacheSoReady) {
-      this.tab = 0;
-      const msg = '已收到安装包，请先在「安装环境」一键安装 iOS 运行环境';
+      this.step = 2;
+      const msg = '已收到安装包，请先在第 3 步选择 iOS 固件安装完整运行环境';
       this.writeCliPreconditionError(cliJobId, 'install-ipa', msg);
       this.showToast(msg);
       return;
     }
 
-    this.tab = 1;
+    this.step = 3;
     try {
       this.stageCliJobId(cliJobId);
       startInstallIpa(pkgPath, autoLaunch);
@@ -430,13 +425,12 @@ struct Index {
       this.authSheetVisible = false;
       this.authUrl = '';
     }
-    const envKind = snap.job.kind === 'ipsw-env' || snap.job.kind === 'install-env';
-    if (envKind && snap.job.running) {
-      this.wasEnvJobRunning = true;
-    } else if (this.wasEnvJobRunning && envKind && !snap.job.running) {
-      this.wasEnvJobRunning = false;
+    if (snap.job.kind === 'ipsw-env' && snap.job.running) {
+      this.wasIpswJobRunning = true;
+    } else if (this.wasIpswJobRunning && snap.job.kind === 'ipsw-env' && !snap.job.running) {
+      this.wasIpswJobRunning = false;
       if (snap.job.done && snap.job.ok) {
-        this.tab = 1;
+        this.step = 3;
       }
     }
     if (!snap.job.running && this.activeIpswFile) {
@@ -524,8 +518,11 @@ struct Index {
       const updated = await this.refreshSnapshotNow();
       this.statusMessage = `已连接 ${dev.model} (${dev.addr})`;
       this.showToast(`连接成功: ${dev.model}`);
-      if (updated && this.isEnvironmentReady(updated)) {
-        this.tab = 1;
+      if (updated) {
+        const next = this.recommendedStep(updated);
+        if (next > this.step) {
+          this.step = next;
+        }
       }
     } catch (err) {
       this.statusMessage = String(err);
@@ -594,15 +591,6 @@ struct Index {
     } catch (err) {
       this.closeActiveIpswFd();
       this.showToast(`导入 IPSW 失败: ${String(err)}`);
-    }
-  }
-
-  private async onInstallEnvOnly(): Promise<void> {
-    try {
-      startInstallEnv();
-      await this.refreshSnapshotNow();
-    } catch (err) {
-      this.showToast(String(err));
     }
   }
 
@@ -965,7 +953,7 @@ struct Index {
     .height('100%')
   }
 
-  private jobMatchesCurrentTab(): boolean {
+  private jobMatchesCurrentStep(): boolean {
     if (!this.snapshot) {
       return false;
     }
@@ -976,10 +964,16 @@ struct Index {
     if (!this.snapshot.job.done) {
       return false;
     }
-    if (this.tab === 0) {
-      return kind === 'huawei-sign' || kind === 'ipsw-env' || kind === 'install-env';
+    if (this.step === 1) {
+      return kind === 'huawei-sign';
     }
-    return kind === 'install-ipa' || kind === 'update-runtime' || kind === 'prepare-simulator';
+    if (this.step === 2) {
+      return kind === 'ipsw-env';
+    }
+    if (this.step === 3) {
+      return kind === 'install-ipa' || kind === 'update-runtime' || kind === 'ipsw-env';
+    }
+    return false;
   }
 
   private queueStatusLabel(item: QueuedInstallItem): string {
@@ -1091,7 +1085,7 @@ struct Index {
 
   @Builder
   private jobProgressCard() {
-    if (this.snapshot && this.jobMatchesCurrentTab()) {
+    if (this.snapshot && this.jobMatchesCurrentStep()) {
       Column({ space: 10 }) {
         Row({ space: 8 }) {
           Text(this.snapshot.job.running ? '正在处理' : (this.snapshot.job.ok ? '已完成' : '执行失败'))
@@ -1157,191 +1151,222 @@ struct Index {
   }
 
   @Builder
-  private envSetupPage() {
-    Column({ space: 12 }) {
-      // 1. Wireless HDC debug card
-      Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          Text('1. 本机无线调试')
-            .fontSize(15.5)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-          Blank()
-          Text(this.snapshot?.device.connected ? `${this.snapshot.device.model}` : '未连接')
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.snapshot?.device.connected ? $r('app.color.status_success') : $r('app.color.status_warning'))
-        }
-        .width('100%')
+  private step1WirelessHdc() {
+    Column({ space: 14 }) {
+      Column({ space: 6 }) {
+        Text('连接无线调试')
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        Text('在「设置 → 系统 → 开发者选项 → 无线调试」打开开关，填入端口后点击连接。首次连接请在弹窗选择「始终信任」。')
+          .fontSize(13)
+          .lineHeight(20)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+      }
+      .width('100%')
 
-        Text('前往「设置 → 系统 → 开发者选项 → 无线调试」开启并填入端口（首次弹窗选始终信任）。')
-          .fontSize(12)
-          .lineHeight(17)
+      Column({ space: 10 }) {
+        Text('调试地址')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
 
-        Row({ space: 8 }) {
-          TextInput({ placeholder: '127.0.0.1:端口', text: this.hdcAddrInput })
-            .layoutWeight(1)
-            .height(40)
-            .fontSize(14)
-            .fontColor($r('app.color.text_primary'))
-            .placeholderColor($r('app.color.text_secondary'))
-            .backgroundColor($r('app.color.inset_background'))
-            .borderRadius(10)
-            .onChange((val: string) => {
-              this.hdcAddrInput = val;
-            })
+        TextInput({ placeholder: '例如 127.0.0.1:37269', text: this.hdcAddrInput })
+          .width('100%')
+          .height(44)
+          .fontColor($r('app.color.text_primary'))
+          .placeholderColor($r('app.color.text_secondary'))
+          .backgroundColor($r('app.color.inset_background'))
+          .borderRadius(12)
+          .onChange((val: string) => {
+            this.hdcAddrInput = val;
+          })
 
-          Button(this.connecting ? '连接中...' : (this.snapshot?.device.connected ? '重连' : '连接'))
-            .height(40)
-            .padding({ left: 16, right: 16 })
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .borderRadius(10)
-            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-            .fontColor('#FFFFFF')
-            .enabled(!this.connecting)
-            .onClick(() => this.onConnectHdc())
+        Button() {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.wifi'))
+              .fontSize(16)
+              .fontColor(['#FFFFFF'])
+            Text(this.connecting ? '正在连接...' : (this.snapshot?.device.connected ? '重新连接' : '连接无线调试'))
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
         }
-        .width('100%')
-
-        if (this.snapshot && this.snapshot.device.connected) {
-          Text(`UDID ${this.snapshot.device.udid} · 可用空间 ${formatBytes(this.snapshot.device.freeBytes)}`)
-            .fontSize(11.5)
-            .fontFamily('monospace')
-            .fontColor($r('app.color.text_secondary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-        } else if (this.snapshot && this.snapshot.device.lastError.length > 0) {
-          Text(this.snapshot.device.lastError)
-            .fontSize(11.5)
-            .fontColor($r('app.color.status_warning'))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-        }
+          .width('100%')
+          .height(44)
+          .borderRadius(12)
+          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+          .enabled(!this.connecting)
+          .onClick(() => this.onConnectHdc())
       }
       .width('100%')
-      .padding(14)
+      .padding(16)
       .backgroundColor($r('app.color.card_background'))
       .borderRadius(16)
       .border({ width: 0.5, color: $r('app.color.border_subtle') })
 
-      // 2. Huawei developer signing card
       if (this.snapshot) {
-        Column({ space: 10 }) {
-          Row({ space: 8 }) {
-            Text('2. 开发者签名证书')
-              .fontSize(15.5)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_primary'))
-            Blank()
-            Text(this.snapshot.signingReady ? '已就绪' : '未就绪')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.snapshot.signingReady ? $r('app.color.status_success') : $r('app.color.status_warning'))
-          }
-          .width('100%')
-
-          Text(this.snapshot.huaweiAuth.authenticated
-            ? `账号 ${this.snapshot.huaweiAuth.userName} · ${this.snapshot.signingSummary}`
-            : (this.snapshot.signingSummary || '登录华为开发者账号以自动生成本机调试签名证书'))
-            .fontSize(12)
-            .lineHeight(17)
-            .fontColor($r('app.color.text_secondary'))
-            .width('100%')
-
-          Button() {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.person'))
-                .fontSize(15)
-                .fontColor([this.snapshot.signingReady ? $r('app.color.text_primary') : '#FFFFFF'])
-              Text(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
-                .fontSize(14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.snapshot.signingReady ? $r('app.color.text_primary') : '#FFFFFF')
-            }
-          }
-            .width('100%')
-            .height(40)
-            .borderRadius(10)
-            .backgroundColor(this.snapshot.signingReady
-              ? $r('app.color.inset_background')
-              : $r('sys.color.ohos_id_color_emphasize'))
-            .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
-            .onClick(() => this.onStartHuaweiSign())
+        Column({ space: 6 }) {
+          CheckItemRow({
+            title: '无线调试',
+            detail: this.snapshot.device.connected
+              ? `${this.snapshot.device.model} · ${this.snapshot.device.addr}`
+              : (this.snapshot.device.lastError || '尚未连接'),
+            ok: this.snapshot.device.connected
+          })
+          Divider().color($r('app.color.border_subtle'))
+          CheckItemRow({
+            title: '设备标识 (UDID)',
+            detail: this.snapshot.device.udid || '连接后自动获取',
+            ok: this.snapshot.device.udid.length > 0
+          })
+          Divider().color($r('app.color.border_subtle'))
+          CheckItemRow({
+            title: '可用空间',
+            detail: `${formatBytes(this.snapshot.device.freeBytes)}（建议 ≥ 8 GB）`,
+            ok: this.snapshot.device.freeBytes >= 8 * 1024 * 1024 * 1024
+          })
+          Divider().color($r('app.color.border_subtle'))
+          CheckItemRow({
+            title: '运行环境组件',
+            detail: this.snapshot.templatesReady ? '已就绪' : '缺少部分组件',
+            ok: this.snapshot.templatesReady
+          })
         }
         .width('100%')
-        .padding(14)
+        .padding(16)
         .backgroundColor($r('app.color.card_background'))
         .borderRadius(16)
         .border({ width: 0.5, color: $r('app.color.border_subtle') })
       }
+    }
+    .width('100%')
+  }
 
-      // 3. One-step unified IPSW -> Runtime + Full iOS 27 Simulator + All System Apps
-      Column({ space: 10 }) {
-        Column({ space: 4 }) {
-          Text('3. 一键安装运行环境')
-            .fontSize(15.5)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
+  @Builder
+  private step2Signing() {
+    Column({ space: 14 }) {
+      Column({ space: 6 }) {
+        Text('登录开发者账号')
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        Text('登录华为开发者账号以自动生成本机签名证书，用于统一签名运行环境与 iOS 应用。')
+          .fontSize(13)
+          .lineHeight(20)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+      }
+      .width('100%')
+
+      if (this.snapshot) {
+        Column({ space: 12 }) {
+          CheckItemRow({
+            title: '签名证书',
+            detail: this.snapshot.signingSummary,
+            ok: this.snapshot.signingReady
+          })
+          if (this.snapshot.huaweiAuth.authenticated) {
+            Divider().color($r('app.color.border_subtle'))
+            CheckItemRow({
+              title: '华为账号',
+              detail: `${this.snapshot.huaweiAuth.userName}（${this.snapshot.huaweiAuth.realName ? '已实名 · 180 天' : '未实名 · 14 天'}）`,
+              ok: true
+            })
+          }
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.person'))
+                .fontSize(16)
+                .fontColor(['#FFFFFF'])
+              Text(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+            }
+          }
             .width('100%')
-          Text('选择 iOS 27 固件 (.ipsw)，一步自动完成系统缓存、完整 iOS 27 模拟器与全部 iOS 系统应用构建安装。')
-            .fontSize(12)
-            .lineHeight(18)
-            .fontColor($r('app.color.text_secondary'))
-            .width('100%')
+            .height(44)
+            .borderRadius(12)
+            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
+            .onClick(() => this.onStartHuaweiSign())
         }
         .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(16)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      }
+    }
+    .width('100%')
+  }
 
-        Column({ space: 2 }) {
+  @Builder
+  private step3ImportIpsw() {
+    Column({ space: 14 }) {
+      Column({ space: 6 }) {
+        Text('安装完整运行环境')
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        Text('选择 iOS 27 固件 (.ipsw)，一次性自动完成系统缓存、完整 iOS 模拟器及全部系统应用安装，完成后即可直接使用。')
+          .fontSize(13)
+          .lineHeight(20)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+      }
+      .width('100%')
+
+      Column({ space: 12 }) {
+        Column({ space: 3 }) {
           Text(RECOMMENDED_IPSW_TITLE)
-            .fontSize(13.5)
+            .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
             .width('100%')
           Text(`${RECOMMENDED_IPSW_FILENAME} · 约 11.2 GB`)
-            .fontSize(11.5)
+            .fontSize(12)
             .fontColor($r('app.color.text_secondary'))
             .width('100%')
         }
         .width('100%')
-        .padding(10)
-        .backgroundColor($r('app.color.inset_background'))
-        .borderRadius(10)
 
         Row({ space: 10 }) {
           Button() {
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               SymbolGlyph($r('sys.symbol.arrow_down_circle'))
-                .fontSize(14)
+                .fontSize(15)
                 .fontColor([$r('app.color.text_primary')])
               Text('下载固件')
-                .fontSize(13.5)
+                .fontSize(14)
                 .fontColor($r('app.color.text_primary'))
             }
           }
             .layoutWeight(1)
-            .height(38)
-            .borderRadius(10)
+            .height(40)
+            .borderRadius(12)
             .backgroundColor($r('app.color.inset_background'))
             .onClick(() => this.onOpenIpswDownload())
-
           Button() {
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               SymbolGlyph($r('sys.symbol.link'))
-                .fontSize(14)
+                .fontSize(15)
                 .fontColor([$r('app.color.text_primary')])
               Text('复制链接')
-                .fontSize(13.5)
+                .fontSize(14)
                 .fontColor($r('app.color.text_primary'))
             }
           }
             .layoutWeight(1)
-            .height(38)
-            .borderRadius(10)
+            .height(40)
+            .borderRadius(12)
             .backgroundColor($r('app.color.inset_background'))
             .onClick(() => this.onCopyIpswUrl())
         }
@@ -1352,7 +1377,7 @@ struct Index {
             SymbolGlyph($r('sys.symbol.folder_fill'))
               .fontSize(16)
               .fontColor(['#FFFFFF'])
-            Text('选择 .ipsw 一键安装运行环境')
+            Text('选择 .ipsw 安装完整运行环境')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
@@ -1364,49 +1389,62 @@ struct Index {
           .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
           .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
           .onClick(() => this.onPickAndImportIpsw())
-
-        if (this.snapshot && this.snapshot.ioscacheSoReady) {
-          Button('仅重装基础运行环境')
-            .width('100%')
-            .height(38)
-            .fontSize(13.5)
-            .borderRadius(10)
-            .backgroundColor($r('app.color.inset_background'))
-            .fontColor($r('app.color.text_primary'))
-            .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-            .onClick(() => this.onInstallEnvOnly())
-        }
       }
       .width('100%')
-      .padding(14)
+      .padding(16)
       .backgroundColor($r('app.color.card_background'))
       .borderRadius(16)
       .border({ width: 0.5, color: $r('app.color.border_subtle') })
 
       if (this.snapshot) {
-        Column({ space: 4 }) {
+        Column({ space: 8 }) {
           CheckItemRow({
-            title: '果易通主程序',
-            detail: this.snapshot.device.hasLauncher ? `已安装 · vCode ${this.snapshot.device.versionCode}` : '未安装',
+            title: '果易通',
+            detail: this.snapshot.device.hasLauncher
+              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
+              : '未安装',
             ok: this.snapshot.device.hasLauncher
           })
           Divider().color($r('app.color.border_subtle'))
           CheckItemRow({
-            title: '运行环境与系统缓存',
-            detail: (this.snapshot.device.hasRuntime && this.snapshot.device.hasIoscache)
-              ? '已安装 (hmruntime + ioscache)'
-              : '尚未安装',
-            ok: this.snapshot.device.hasRuntime && this.snapshot.device.hasIoscache
+            title: '运行库',
+            detail: this.snapshot.device.hasRuntime
+              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
+              : '未安装',
+            ok: this.snapshot.device.hasRuntime
           })
           Divider().color($r('app.color.border_subtle'))
           CheckItemRow({
-            title: '完整 iOS 27 模拟器与系统应用',
-            detail: this.snapshot.device.hasIossystm ? '已就绪 (iossystm + 系统应用)' : '未安装',
+            title: 'iOS 共享缓存',
+            detail: (this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
+              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
+              : (this.snapshot.device.hasIoscache ? '本地缓存待同步' : '未安装'),
+            ok: this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady
+          })
+          Divider().color($r('app.color.border_subtle'))
+          CheckItemRow({
+            title: '完整 iOS 模拟器',
+            detail: this.snapshot.device.hasIossystm ? '已安装 (含系统应用)' : '未安装',
             ok: this.snapshot.device.hasIossystm === true
           })
+          if (this.snapshot.bundledVersionCode > 0) {
+            Divider().color($r('app.color.border_subtle'))
+            Row() {
+              Text('内置模板 versionCode')
+                .fontSize(12.5)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Text(`${this.snapshot.bundledVersionCode}`)
+                .fontSize(12.5)
+                .fontFamily('monospace')
+                .fontColor($r('app.color.text_primary'))
+            }
+            .width('100%')
+            .padding({ top: 4, bottom: 2 })
+          }
         }
         .width('100%')
-        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+        .padding(16)
         .backgroundColor($r('app.color.card_background'))
         .borderRadius(16)
         .border({ width: 0.5, color: $r('app.color.border_subtle') })
@@ -1505,7 +1543,7 @@ struct Index {
   }
 
   @Builder
-  private appsPage() {
+  private step4InstallIpa() {
     Column({ space: 12 }) {
       if (this.snapshot && this.snapshot.runtimeUpdateAvailable) {
         Column({ space: 10 }) {
@@ -1554,7 +1592,7 @@ struct Index {
             SymbolGlyph(this.hasActiveInstallQueue() ? $r('sys.symbol.plus') : $r('sys.symbol.folder_fill'))
               .fontSize(17)
               .fontColor(['#FFFFFF'])
-            Text(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
+            Text(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包 (.ipa / .tipa / .deb)')
               .fontSize(15.5)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
@@ -1741,7 +1779,7 @@ struct Index {
 
   build() {
     Column() {
-      // Top header + clean 2-tab switcher (安装环境 / 应用)
+      // Top header + tappable 4-step navigator
       Column({ space: 12 }) {
         Row({ space: 8 }) {
           Text('果易通安装器')
@@ -1761,7 +1799,7 @@ struct Index {
           .backgroundColor($r('app.color.inset_background'))
           .borderRadius(10)
           .onClick(() => {
-            this.tab = 0;
+            this.step = 0;
           })
 
           Text('关于')
@@ -1777,23 +1815,23 @@ struct Index {
         }
         .width('100%')
 
-        Row({ space: 8 }) {
-          ForEach(['安装环境', '应用'], (label: string, idx: number) => {
+        Row({ space: 6 }) {
+          ForEach(['1 连接', '2 签名', '3 固件', '4 应用'], (label: string, idx: number) => {
             Text(label)
-              .fontSize(13.5)
-              .fontWeight(this.tab === idx ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.tab === idx
+              .fontSize(12.5)
+              .fontWeight(this.step === idx ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.step === idx
                 ? $r('sys.color.ohos_id_color_text_primary_contrary')
                 : $r('app.color.text_secondary'))
               .textAlign(TextAlign.Center)
               .layoutWeight(1)
-              .height(34)
-              .backgroundColor(this.tab === idx
+              .height(32)
+              .backgroundColor(this.step === idx
                 ? $r('sys.color.ohos_id_color_emphasize')
                 : $r('app.color.inset_background'))
-              .borderRadius(17)
+              .borderRadius(16)
               .onClick(() => {
-                this.tab = idx;
+                this.step = idx;
               })
           }, (label: string) => label)
         }
@@ -1811,21 +1849,56 @@ struct Index {
       })
 
       Scroll() {
-        Column({ space: 14 }) {
-          if (this.tab === 0) {
-            this.envSetupPage()
-            this.jobProgressCard()
+        Column({ space: 16 }) {
+          if (this.step === 0) {
+            this.step1WirelessHdc()
+          } else if (this.step === 1) {
+            this.step2Signing()
+          } else if (this.step === 2) {
+            this.step3ImportIpsw()
           } else {
-            this.appsPage()
+            this.step4InstallIpa()
+          }
+
+          if (this.step !== 3) {
+            this.jobProgressCard()
           }
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: 6, bottom: Math.max(24, this.safeBottom + 16) })
+        .padding({ left: 20, right: 20, top: 8, bottom: this.step < 3 ? 20 : Math.max(24, this.safeBottom + 16) })
       }
       .width('100%')
       .layoutWeight(1)
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
+
+      // Bottom wizard navigation bar (hidden on Step 4 where top tabs suffice)
+      if (this.step < 3) {
+        Row({ space: 12 }) {
+          if (this.step > 0) {
+            Button('上一步')
+              .layoutWeight(1)
+              .height(44)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.inset_background'))
+              .fontColor($r('app.color.text_primary'))
+              .onClick(() => {
+                this.step = Math.max(0, this.step - 1);
+              })
+          }
+          Button('下一步')
+            .layoutWeight(1)
+            .height(44)
+            .borderRadius(12)
+            .onClick(() => {
+              this.step = Math.min(3, this.step + 1);
+            })
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 10, bottom: Math.max(16, this.safeBottom + 10) })
+        .backgroundColor($r('app.color.card_background'))
+        .border({ width: { top: 0.5 }, color: $r('app.color.border_subtle') })
+      }
     }
     .width('100%')
     .height('100%')

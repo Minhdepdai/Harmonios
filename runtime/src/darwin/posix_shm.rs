@@ -332,7 +332,7 @@ fn dispatch_sem_wait(process: &Process, frame: &mut TrapFrame, try_only: bool) -
         {
             let guard = sem.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
             if sem.value.load(Ordering::Acquire) == 0 && !process.stopping.load(Ordering::Acquire) {
-                let _ = sem.cv.wait_timeout(guard, Duration::from_millis(50));
+                let _ = sem.cv.wait_timeout(guard, Duration::from_millis(200));
             }
         }
         if let Some((_, enter)) = hooks {
@@ -440,8 +440,8 @@ mod tests {
         let fd2 = open_ro.result[0] as u32;
         assert!(fd2 >= 3);
 
-        let _ = p1.files.close(fd1, p1.host_context, close_fd);
-        let _ = p2.files.close(fd2, p2.host_context, close_fd);
+        let _ = unsafe { p1.files.close(fd1, p1.host_context, close_fd) };
+        let _ = unsafe { p2.files.close(fd2, p2.host_context, close_fd) };
 
         let mut unlink_f = TrapFrame {
             arguments: [16, 0, 0, 0, 0, 0, 0, 0],

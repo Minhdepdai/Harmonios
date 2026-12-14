@@ -131,9 +131,9 @@ impl CoreAnimationRenderService {
         };
         let mut storage = [0u8; 160];
         let mut output = std::io::Cursor::new(&mut storage[..]);
-        if write!(
+        if writeln!(
             output,
-            "CoreAnimation async Mach: id=0x{id:x} size={size}\n"
+            "CoreAnimation async Mach: id=0x{id:x} size={size}"
         )
         .is_err()
         {
@@ -194,7 +194,9 @@ impl SystemService for CoreAnimationRenderService {
         process: &Process,
         reply_buf: &mut [u8],
     ) -> Option<MachServiceResult> {
-        if self.port.load(Ordering::Acquire) != remote_dest
+        let port = self.port.load(Ordering::Acquire);
+        if port == 0
+            || port != remote_dest
             || request.len() < 24
             || reply_buf.len() < CAS_DISPLAY_REPLY_SIZE
         {
@@ -325,9 +327,9 @@ impl SystemService for CoreAnimationRenderService {
         if let Some(console) = process.console {
             let mut storage = [0u8; 112];
             let mut output = std::io::Cursor::new(&mut storage[..]);
-            if write!(
+            if writeln!(
                 output,
-                "CoreAnimation sync Mach: id=0x{id:x} size={} status={status}\n",
+                "CoreAnimation sync Mach: id=0x{id:x} size={} status={status}",
                 request.len()
             )
             .is_ok()

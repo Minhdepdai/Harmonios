@@ -61,6 +61,12 @@ impl Reader {
         Ok(Self { file, size })
     }
     fn bytes(&mut self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0u8; size];
+        self.read_into(offset, &mut bytes)?;
+        Ok(bytes)
+    }
+    fn read_into(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        let size = buf.len();
         if size > 32 * 1024 * 1024
             || offset
                 .checked_add(size as u64)
@@ -72,11 +78,9 @@ impl Reader {
         self.file
             .seek(SeekFrom::Start(offset))
             .map_err(|e| e.to_string())?;
-        let mut bytes = vec![0u8; size];
         self.file
-            .read_exact(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        Ok(bytes)
+            .read_exact(buf)
+            .map_err(|e| e.to_string())
     }
     fn cstring(&mut self, offset: u64) -> Result<String, String> {
         let size = self
@@ -130,7 +134,7 @@ pub fn image_paths(path: &Path) -> Result<Vec<String>, String> {
     }
     let entries = reader.bytes(offset, table_size)?;
     let mut paths = Vec::with_capacity(count);
-    for entry in entries.chunks_exact(32) {
+    for entry in entries.as_chunks::<32>().0 {
         let path = reader.cstring(word(entry, 24) as u64)?;
         if !path.starts_with('/') || path.split('/').any(|part| part == "..") {
             return Err("invalid shared-cache image path".into());
@@ -153,7 +157,7 @@ fn read_file(path: &Path) -> Result<(CacheFile, Vec<u8>), String> {
     }
     let entries = reader.bytes(mapping_offset, count * 32)?;
     let mut mappings = vec![];
-    for entry in entries.chunks_exact(32) {
+    for entry in entries.as_chunks::<32>().0 {
         let mapping = Mapping {
             address: quad(entry, 0),
             size: quad(entry, 8),
@@ -186,7 +190,7 @@ fn read_file(path: &Path) -> Result<(CacheFile, Vec<u8>), String> {
             return Err("cache mapping and slide tables disagree".into());
         }
         let entries = reader.bytes(slide_offset, slide_count * 56)?;
-        for (entry, mapping) in entries.chunks_exact(56).zip(&mut mappings) {
+        for (entry, mapping) in entries.as_chunks::<56>().0.iter().zip(&mut mappings) {
             if quad(entry, 0) != mapping.address
                 || quad(entry, 8) != mapping.size
                 || quad(entry, 16) != mapping.file_offset
@@ -254,7 +258,7 @@ pub fn read(path: &Path) -> Result<CacheSet, String> {
     }
     // Modern (iOS 16+) headers use UUID / cacheVMOffset / fileSuffix entries.
     let entries = reader.bytes(word(&header, 392) as u64, count * 56)?;
-    for entry in entries.chunks_exact(56) {
+    for entry in entries.as_chunks::<56>().0 {
         let suffix = &entry[24..56];
         let len = suffix
             .iter()
@@ -296,18 +300,30 @@ pub fn read(path: &Path) -> Result<CacheSet, String> {
         return Err("too many cached images".into());
     }
     let entries = reader.bytes(images_offset, image_count * 32)?;
-    for entry in entries.chunks_exact(32) {
+    let ranges_contain = |address: u64, size: u64, protection: u32| -> bool {
+        let idx = ranges.partition_point(|m| m.address <= address);
+        if idx == 0 {
+            return false;
+        }
+        let mapping = ranges[idx - 1];
+        address
+            .checked_add(size)
+            .filter(|end| *end <= mapping.address + mapping.size)
+            .is_some()
+            && mapping.protection & protection == protection
+    };
+    for entry in entries.as_chunks::<32>().0 {
         let address = quad(entry, 0);
         let path = reader.cstring(word(entry, 24) as u64)?;
-        if !path.starts_with('/') || !set.contains(address, 4, 1) {
+        if !path.starts_with('/') || !ranges_contain(address, 4, 1) {
             return Err("invalid cached image path or address".into());
         }
         set.images.push(CachedImage { address, path });
     }
-    if set.dyld_header_address != 0 && !set.contains(set.dyld_header_address, 32, 1) {
+    if set.dyld_header_address != 0 && !ranges_contain(set.dyld_header_address, 32, 1) {
         return Err("dyld header is outside cache mappings".into());
     }
-    if set.dyld_entry_address != 0 && !set.contains(set.dyld_entry_address, 4, 4) {
+    if set.dyld_entry_address != 0 && !ranges_contain(set.dyld_entry_address, 4, 4) {
         return Err("dyld entry is outside executable cache mappings".into());
     }
     Ok(set)

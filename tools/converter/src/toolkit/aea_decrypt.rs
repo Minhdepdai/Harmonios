@@ -189,7 +189,7 @@ pub fn resolve_aea_symmetric_key(
 ) -> Result<Vec<u8>, String> {
     if let Some(hex_key) = auth_data.get("encryption_key") {
         let s = String::from_utf8_lossy(hex_key).trim().to_string();
-        if s.len() % 2 == 0 && !s.is_empty() {
+        if s.len().is_multiple_of(2) && !s.is_empty() {
             let bytes: Result<Vec<u8>, _> = (0..s.len())
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
@@ -331,8 +331,7 @@ where
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::BrokenPipe,
                             "AEA writer thread exited unexpectedly",
-                        )
-                        .into());
+                        ));
                     }
                     written += seg.len() as u64;
                     if written.saturating_sub(last_reported) >= 32 * 1024 * 1024 || written >= total_bytes {

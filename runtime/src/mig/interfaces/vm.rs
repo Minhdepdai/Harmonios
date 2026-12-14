@@ -119,10 +119,34 @@ impl VmSubsystem {
         } else if len > 64 * 1024 * 1024 {
             KernReturn::InvalidAddress
         } else if let (Some(read), Some(write)) = (process.copy_in, process.copy_out) {
-            let mut buf = vec![0u8; len];
-            if unsafe { read(process.host_context, ool.address, buf.as_mut_ptr(), len) } == 0
-                && unsafe { write(process.host_context, dst, buf.as_ptr(), len) } == 0
-            {
+            let mut buf = vec![0u8; len.min(65536)];
+            let mut copied = 0usize;
+            let mut ok = true;
+            while copied < len {
+                let chunk = (len - copied).min(buf.len());
+                if unsafe {
+                    read(
+                        process.host_context,
+                        ool.address.wrapping_add(copied as u64),
+                        buf.as_mut_ptr(),
+                        chunk,
+                    )
+                } != 0
+                    || unsafe {
+                        write(
+                            process.host_context,
+                            dst.wrapping_add(copied as u64),
+                            buf.as_ptr(),
+                            chunk,
+                        )
+                    } != 0
+                {
+                    ok = false;
+                    break;
+                }
+                copied += chunk;
+            }
+            if ok {
                 KernReturn::Success
             } else {
                 KernReturn::InvalidAddress
@@ -192,23 +216,45 @@ impl VmSubsystem {
         let (Some(read), Some(write)) = (process.copy_in, process.copy_out) else {
             return KernReturn::InvalidAddress;
         };
-        let mut buf = vec![0u8; size as usize];
-        let r1 = unsafe { read(process.host_context, src, buf.as_mut_ptr(), size as usize) };
-        let r2 = if r1 == 0 {
-            unsafe { write(process.host_context, dst, buf.as_ptr(), size as usize) }
-        } else {
-            KernReturn::InvalidAddress.code()
-        };
-        if r1 == 0 && r2 == 0 {
-            KernReturn::Success
-        } else {
-            KernReturn::InvalidAddress
+        let total = size as usize;
+        let mut buf = vec![0u8; total.min(65536)];
+        let mut copied = 0usize;
+        while copied < total {
+            let chunk = (total - copied).min(buf.len());
+            if unsafe {
+                read(
+                    process.host_context,
+                    src.wrapping_add(copied as u64),
+                    buf.as_mut_ptr(),
+                    chunk,
+                )
+            } != 0
+                || unsafe {
+                    write(
+                        process.host_context,
+                        dst.wrapping_add(copied as u64),
+                        buf.as_ptr(),
+                        chunk,
+                    )
+                } != 0
+            {
+                return KernReturn::InvalidAddress;
+            }
+            copied += chunk;
         }
+        KernReturn::Success
     }
 
-    fn handle_map(process: &Process, request: &MachMessage<'_>) -> Option<MigReply> {
+    fn handle_map(
+        process: &Process,
+        rcv_cap: u32,
+        request: &MachMessage<'_>,
+    ) -> Option<MigReply> {
         if request.size != 100 || !request.is_complex() || request.word(24)? != 1 {
             return None;
+        }
+        if rcv_cap < 44 {
+            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
         }
         let object_port = request.word(28)?;
         let memory_entry = if object_port == 0 {
@@ -289,9 +335,15 @@ impl VmSubsystem {
                                 ) -> *mut std::ffi::c_void;
                                 fn ftruncate(fd: i32, length: i64) -> i32;
                             }
-                            let required_end = aligned_off.saturating_add(map_len);
-                            if required_end > entry.size {
-                                let _ = ftruncate(entry.fd, required_end as i64);
+                            const MAX_ENTRY_BACKING: u64 = 256 * 1024 * 1024;
+                            let Some(required_end) = aligned_off.checked_add(map_len) else {
+                                return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                            };
+                            if required_end > MAX_ENTRY_BACKING {
+                                return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                            }
+                            if required_end > entry.size && ftruncate(entry.fd, required_end as i64) != 0 {
+                                return Some(MigReply::kern_return(KernReturn::InvalidArgument));
                             }
                             let host_flags =
                                 (if map_flags == 1 { 0x01 } else { 0x02 }) | 0x10; // MAP_SHARED/PRIVATE | MAP_FIXED
@@ -352,11 +404,35 @@ impl VmSubsystem {
                     if entry.src_addr != 0 && entry_offset < entry.size {
                         let copy_len = size.min(entry.size - entry_offset) as usize;
                         if copy_len > 0 && copy_len <= 64 * 1024 * 1024 {
-                            if let Some(write) = process.copy_out {
-                                let src_ptr = (entry.src_addr + entry_offset) as *const u8;
-                                let _ = unsafe {
-                                    write(process.host_context, address, src_ptr, copy_len)
-                                };
+                            if let (Some(read), Some(write)) = (process.copy_in, process.copy_out) {
+                                let mut buf = vec![0u8; copy_len.min(65536)];
+                                let mut copied = 0usize;
+                                while copied < copy_len {
+                                    let chunk = (copy_len - copied).min(buf.len());
+                                    if unsafe {
+                                        read(
+                                            process.host_context,
+                                            entry.src_addr + entry_offset + copied as u64,
+                                            buf.as_mut_ptr(),
+                                            chunk,
+                                        )
+                                    } != 0
+                                    {
+                                        break;
+                                    }
+                                    if unsafe {
+                                        write(
+                                            process.host_context,
+                                            address + copied as u64,
+                                            buf.as_ptr(),
+                                            chunk,
+                                        )
+                                    } != 0
+                                    {
+                                        break;
+                                    }
+                                    copied += chunk;
+                                }
                             }
                         }
                     }
@@ -380,13 +456,20 @@ impl VmSubsystem {
         })
     }
 
-    fn handle_make_memory_entry(process: &Process, request: &MachMessage<'_>) -> Option<MigReply> {
+    fn handle_make_memory_entry(
+        process: &Process,
+        rcv_cap: u32,
+        request: &MachMessage<'_>,
+    ) -> Option<MigReply> {
         if request.size != 68
             || !request.is_complex()
             || request.word(24)? != 1
             || !request.has_ndr_at(40)
         {
             return None;
+        }
+        if rcv_cap < 56 {
+            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
         }
         let parent_port = request.word(28)?;
         let req_size = request.quad(48)?;
@@ -413,7 +496,11 @@ impl VmSubsystem {
         })
     }
 
-    fn handle_remap(process: &Process, request: &MachMessage<'_>) -> Option<MigReply> {
+    fn handle_remap(
+        process: &Process,
+        rcv_cap: u32,
+        request: &MachMessage<'_>,
+    ) -> Option<MigReply> {
         if request.size != 92
             || !request.is_complex()
             || request.word(24)? != 1
@@ -423,6 +510,9 @@ impl VmSubsystem {
             || !request.has_ndr_at(40)
         {
             return None;
+        }
+        if rcv_cap < 52 {
+            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
         }
         let Some(remap) = process.vm_remap else {
             return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
@@ -500,9 +590,16 @@ impl VmSubsystem {
         })
     }
 
-    fn handle_reallocate(process: &Process, request: &MachMessage<'_>) -> Option<MigReply> {
+    fn handle_reallocate(
+        process: &Process,
+        rcv_cap: u32,
+        request: &MachMessage<'_>,
+    ) -> Option<MigReply> {
         if request.size != 80 || request.is_complex() || !request.has_ndr_at(24) {
             return None;
+        }
+        if rcv_cap < 44 {
+            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
         }
         let Some(reallocate) = process.vm_reallocate else {
             return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
@@ -577,12 +674,14 @@ impl MigSubsystem for VmSubsystem {
                 MachVmRoutine::ReadOverwrite => {
                     Self::handle_read_overwrite(process, rcv_cap, request)
                 }
-                MachVmRoutine::Map => Self::handle_map(process, request),
+                MachVmRoutine::Map => Self::handle_map(process, rcv_cap, request),
                 MachVmRoutine::PageQuery => Self::handle_page_query(rcv_cap, request),
-                MachVmRoutine::MakeMemoryEntry => Self::handle_make_memory_entry(process, request),
-                MachVmRoutine::Remap => Self::handle_remap(process, request),
+                MachVmRoutine::MakeMemoryEntry => {
+                    Self::handle_make_memory_entry(process, rcv_cap, request)
+                }
+                MachVmRoutine::Remap => Self::handle_remap(process, rcv_cap, request),
                 MachVmRoutine::PurgableControl => Self::handle_purgable_control(rcv_cap, request),
-                MachVmRoutine::Reallocate => Self::handle_reallocate(process, request),
+                MachVmRoutine::Reallocate => Self::handle_reallocate(process, rcv_cap, request),
                 MachVmRoutine::Read
                 | MachVmRoutine::ReadList
                 | MachVmRoutine::MachineAttribute
@@ -619,14 +718,16 @@ impl MigSubsystem for VmSubsystem {
                 VmMapRoutine::ReadOverwrite => {
                     Self::handle_read_overwrite(process, rcv_cap, request)
                 }
-                VmMapRoutine::Map | VmMapRoutine::Map64 => Self::handle_map(process, request),
+                VmMapRoutine::Map | VmMapRoutine::Map64 => {
+                    Self::handle_map(process, rcv_cap, request)
+                }
                 VmMapRoutine::PageQuery => Self::handle_page_query(rcv_cap, request),
                 VmMapRoutine::MakeMemoryEntry | VmMapRoutine::MakeMemoryEntry64 => {
-                    Self::handle_make_memory_entry(process, request)
+                    Self::handle_make_memory_entry(process, rcv_cap, request)
                 }
-                VmMapRoutine::Remap => Self::handle_remap(process, request),
+                VmMapRoutine::Remap => Self::handle_remap(process, rcv_cap, request),
                 VmMapRoutine::PurgableControl => Self::handle_purgable_control(rcv_cap, request),
-                VmMapRoutine::Reallocate => Self::handle_reallocate(process, request),
+                VmMapRoutine::Reallocate => Self::handle_reallocate(process, rcv_cap, request),
                 VmMapRoutine::Region
                 | VmMapRoutine::Read
                 | VmMapRoutine::ReadList

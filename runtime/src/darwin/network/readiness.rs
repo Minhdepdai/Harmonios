@@ -272,14 +272,9 @@ fn select_frames(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
             continue;
         }
         record.events = if read { POLLIN } else { 0 } | if write { POLLOUT } else { 0 };
-        match lease_descriptor(process, index as u32) {
-            Ok(lease) => {
-                record.descriptor = lease.host();
-                leases[index] = Some(lease);
-            }
-            // Unlike poll(2), select(2) fails the whole call on an invalid FD.
-            Err(error) => return Err(error),
-        }
+        let lease = lease_descriptor(process, index as u32)?;
+        record.descriptor = lease.host();
+        leases[index] = Some(lease);
     }
     let ready = poll_wait(process, &mut records[..count], timeout, false)?;
     if ready as usize > count {

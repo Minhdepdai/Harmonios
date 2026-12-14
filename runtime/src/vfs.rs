@@ -1,8 +1,10 @@
 //! Guest descriptors own their host handles; arbitrary host descriptor numbers
 //! are never accepted from a Darwin caller. Fixed slots support the trap path.
 //! Operation leases prevent close/reuse from changing a live host operation.
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 const FREE: i32 = -1;
 const INSERTING: i32 = -2;
@@ -22,7 +24,6 @@ struct Entry {
     operations: AtomicU32,
     kind: AtomicU8,
     synthetic_dir_emitted: AtomicU8,
-    path: [AtomicU8; 1024],
 }
 
 impl Entry {
@@ -71,6 +72,7 @@ impl Drop for DescriptorLease<'_> {
 
 pub struct Files {
     entries: Box<[Entry]>,
+    paths: Mutex<HashMap<usize, Box<[u8]>>>,
 }
 impl Default for Files {
     fn default() -> Self {
@@ -81,10 +83,10 @@ impl Default for Files {
                     operations: AtomicU32::new(0),
                     kind: AtomicU8::new(DescriptorKind::File as u8),
                     synthetic_dir_emitted: AtomicU8::new(0),
-                    path: std::array::from_fn(|_| AtomicU8::new(0)),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            paths: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -121,17 +123,19 @@ impl Files {
                     .descriptor
                     .compare_exchange(FREE, INSERTING, Ordering::AcqRel, Ordering::Relaxed)
                     .ok()?;
-                for (slot, value) in entry.path.iter().zip(path) {
-                    slot.store(*value, Ordering::Relaxed);
-                }
-                entry.path[path.len()].store(0, Ordering::Relaxed);
+                self.paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(index, path.to_vec().into_boxed_slice());
                 entry.kind.store(kind as u8, Ordering::Relaxed);
                 entry.synthetic_dir_emitted.store(0, Ordering::Relaxed);
                 entry.descriptor.store(host, Ordering::Release);
                 Some(index as u32)
             })
     }
-    pub fn insert_at(
+    /// # Safety
+    /// If `close_cb` is `Some`, `context` must be valid to pass to `close_cb`.
+    pub unsafe fn insert_at(
         &self,
         guest: u32,
         host: i32,
@@ -156,10 +160,10 @@ impl Files {
         {
             return false;
         }
-        for (slot, value) in entry.path.iter().zip(path) {
-            slot.store(*value, Ordering::Relaxed);
-        }
-        entry.path[path.len()].store(0, Ordering::Relaxed);
+        self.paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(guest as usize, path.to_vec().into_boxed_slice());
         entry.kind.store(kind as u8, Ordering::Relaxed);
         entry.synthetic_dir_emitted.store(0, Ordering::Relaxed);
         entry.descriptor.store(host, Ordering::Release);
@@ -224,10 +228,16 @@ impl Files {
     }
     /// Marks a guest descriptor closed immediately. The host close is deferred
     /// while leases exist and is executed by the final lease instead.
-    /// TODO: close does not interrupt an already blocked host recv; cancellation
-    /// requires a separate host wakeup path and is not claimed by NET-1. A final
-    /// deferred host close error cannot be reported to the earlier close caller.
-    pub fn close(&self, guest: u32, context: *const c_void, close: CloseDescriptor) -> Option<u32> {
+    ///
+    /// # Safety
+    /// `context` must remain valid for `close` both now and until the final
+    /// `DescriptorLease` on `guest` is dropped.
+    pub unsafe fn close(
+        &self,
+        guest: u32,
+        context: *const c_void,
+        close: CloseDescriptor,
+    ) -> Option<u32> {
         let entry = self.entries.get(guest as usize)?;
         let host = entry.descriptor.load(Ordering::Acquire);
         if host < 0 {
@@ -243,7 +253,11 @@ impl Files {
                 .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            return Some(unsafe { close(context, host) });
+            self.paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(guest as usize));
+            return Some(close(context, host));
         }
         Some(0)
     }
@@ -260,25 +274,42 @@ impl Files {
                 .compare_exchange(host, CLOSING, Ordering::AcqRel, Ordering::Acquire)
                 .ok()?;
             if entry.operations.load(Ordering::Acquire) != 0 {
+                let _ = entry.descriptor.compare_exchange(
+                    CLOSING,
+                    host,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
                 return None;
             }
             entry
                 .descriptor
                 .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Acquire)
                 .ok()?;
+            self.paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(guest as usize));
             Some(host)
         })
     }
     pub fn path(&self, guest: u32, output: &mut [u8; 1024]) -> Option<usize> {
-        self.host(guest)?;
-        let entry = &self.entries[guest as usize];
-        for (i, (source, dest)) in entry.path.iter().zip(output.iter_mut()).enumerate() {
-            *dest = source.load(Ordering::Acquire);
-            if *dest == 0 {
-                return Some(i + 1);
-            }
+        let entry = self.entries.get(guest as usize)?;
+        let host = entry.descriptor.load(Ordering::Acquire);
+        if host < 0 {
+            return None;
         }
-        None
+        let len = {
+            let paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = paths.get(&(guest as usize))?;
+            if bytes.len() >= output.len() {
+                return None;
+            }
+            output[..bytes.len()].copy_from_slice(bytes);
+            output[bytes.len()] = 0;
+            bytes.len() + 1
+        };
+        (entry.descriptor.load(Ordering::Acquire) == host).then_some(len)
     }
     pub fn drain(&self, mut close: impl FnMut(i32)) {
         for index in 0..self.entries.len() {
@@ -342,12 +373,12 @@ mod tests {
         let lease = files.lease(3, context, Some(close)).unwrap();
         assert_eq!(lease.host(), 91);
         assert_eq!(lease.kind(), DescriptorKind::Socket);
-        assert_eq!(files.close(3, context, close), Some(0));
+        assert_eq!(unsafe { files.close(3, context, close) }, Some(0));
         assert!(closed.is_empty());
         assert_eq!(files.insert(105), Some(4));
         assert_eq!(files.take(4), Some(105));
         assert!(files.lease(3, context, Some(close)).is_none());
-        assert_eq!(files.close(3, context, close), None);
+        assert_eq!(unsafe { files.close(3, context, close) }, None);
         drop(lease);
         assert_eq!(closed, [91]);
         assert_eq!(files.insert_socket(105), Some(3));
@@ -365,7 +396,7 @@ mod tests {
         // Controlled interleaving: the acquirer incremented operations, then
         // close wins before the second descriptor load rejects publication.
         entry.operations.fetch_add(1, Ordering::AcqRel);
-        assert_eq!(files.close(3, context, close), Some(0));
+        assert_eq!(unsafe { files.close(3, context, close) }, Some(0));
         assert!(closed.is_empty());
         entry.release(91, context, Some(close));
         assert_eq!(closed, [91]);
@@ -373,5 +404,19 @@ mod tests {
         assert_eq!(entry.operations.load(Ordering::Acquire), 0);
         assert_eq!(files.insert_socket(105), Some(3));
         assert_eq!(files.take(3), Some(105));
+    }
+
+    #[test]
+    fn take_restores_descriptor_when_operation_lease_is_active() {
+        let files = Files::default();
+        let mut closed = vec![];
+        let context = (&mut closed as *mut Vec<i32>).cast();
+        assert_eq!(files.insert_socket(91), Some(3));
+        let lease = files.lease(3, context, Some(close)).unwrap();
+        assert_eq!(files.take(3), None);
+        assert_eq!(files.host(3), Some(91));
+        drop(lease);
+        assert_eq!(files.take(3), Some(91));
+        assert!(closed.is_empty());
     }
 }

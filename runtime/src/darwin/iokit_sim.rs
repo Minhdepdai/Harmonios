@@ -73,6 +73,98 @@ pub type PresentGpuSurfaceCallback = extern "C" fn(
     direct_scanout: bool,
 ) -> bool;
 
+/// Callback invoked when a virtual iOS app's GPU `IOSurface` is projected onto its
+/// own standalone HarmonyOS `UIAbility` `XComponent` / Vulkan swapchain instead of
+/// compositing exclusively into the primary simulator display.
+pub type PresentProjectedSurfaceCallback = extern "C" fn(
+    window_id: u64,
+    swapchain_handle: u64,
+    swap_id: u32,
+    surface_id: u32,
+    direct_scanout: bool,
+) -> bool;
+
+/// Standalone HarmonyOS `UIAbility` window binding for a virtual iOS PID running
+/// inside the shared VPM simulator.
+#[derive(Clone, Debug)]
+pub struct ProjectedWindow {
+    pub pid: u32,
+    pub window_id: u64,
+    pub swapchain_handle: u64,
+    pub bundle_id: String,
+    pub present_cb: Option<PresentProjectedSurfaceCallback>,
+}
+
+fn projected_windows_lock() -> &'static Mutex<HashMap<u32, ProjectedWindow>> {
+    static PROJECTED_WINDOWS: OnceLock<Mutex<HashMap<u32, ProjectedWindow>>> = OnceLock::new();
+    PROJECTED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Bind a virtual iOS process (`pid`) to an independent HarmonyOS `UIAbility`
+/// window (`window_id` + `swapchain_handle`) inside the shared VPM session.
+pub fn attach_app_window(window: ProjectedWindow) -> bool {
+    if window.pid == 0 {
+        return false;
+    }
+    projected_windows_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(window.pid, window);
+    true
+}
+
+/// Detach any standalone HarmonyOS window projection bound to `pid`.
+pub fn detach_app_window(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    projected_windows_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&pid)
+        .is_some()
+}
+
+/// Look up the projected HarmonyOS window binding for `pid`, if attached.
+pub fn lookup_app_window(pid: u32) -> Option<ProjectedWindow> {
+    projected_windows_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pid)
+        .cloned()
+}
+
+/// Route `surface_id` to a standalone HarmonyOS `UIAbility` swapchain when its
+/// GPU `IOSurface` owner PID has an attached [`ProjectedWindow`].
+pub fn try_present_projected_surface(
+    swap_id: u32,
+    surface_id: u32,
+    direct_scanout: bool,
+) -> bool {
+    if surface_id == 0 {
+        return false;
+    }
+    let Some(backing) = crate::iosurface::table().lookup_gpu_image(surface_id) else {
+        return false;
+    };
+    if backing.owner_pid == 0 {
+        return false;
+    }
+    let Some(win) = lookup_app_window(backing.owner_pid) else {
+        return false;
+    };
+    let Some(cb) = win.present_cb else {
+        return false;
+    };
+    cb(
+        win.window_id,
+        win.swapchain_handle,
+        swap_id,
+        surface_id,
+        direct_scanout,
+    )
+}
+
 static PANEL_WIDTH: AtomicU32 = AtomicU32::new(1284);
 static PANEL_HEIGHT: AtomicU32 = AtomicU32::new(2778);
 static PANEL_PPI: AtomicU32 = AtomicU32::new(458);
@@ -488,7 +580,7 @@ pub fn decide_scanout_mode(
         return None;
     }
 
-    let surf_table = crate::iosurface::table();
+    let snapshots = crate::iosurface::table().snapshot_layers(&nonzero, nonzero_count);
     let is_fullscreen_dims = |w: u64, h: u64| -> bool {
         w >= u64::from(panel_w) / 2 && h >= u64::from(panel_h) / 2
     };
@@ -496,8 +588,8 @@ pub fn decide_scanout_mode(
     // Pick the primary base layer: prefer an explicit fullscreen GPU candidate,
     // else the first fullscreen-sized layer, else layer 0.
     let mut base_idx = None;
-    for (i, &sid) in nonzero[..nonzero_count].iter().enumerate() {
-        if let Some(gpu) = surf_table.lookup_gpu_image(sid) {
+    for (i, _) in nonzero[..nonzero_count].iter().enumerate() {
+        if let Some(gpu) = snapshots[i].0 {
             if gpu.is_fullscreen_candidate
                 && is_fullscreen_dims(u64::from(gpu.width), u64::from(gpu.height))
             {
@@ -507,13 +599,13 @@ pub fn decide_scanout_mode(
         }
     }
     if base_idx.is_none() {
-        for (i, &sid) in nonzero[..nonzero_count].iter().enumerate() {
-            let full = surf_table
-                .lookup_gpu_image(sid)
+        for (i, _) in nonzero[..nonzero_count].iter().enumerate() {
+            let full = snapshots[i]
+                .0
                 .map(|g| is_fullscreen_dims(u64::from(g.width), u64::from(g.height)))
                 .or_else(|| {
-                    surf_table
-                        .surface_props(sid)
+                    snapshots[i]
+                        .1
                         .map(|p| is_fullscreen_dims(p.width, p.height))
                 })
                 .unwrap_or(i == 0);
@@ -526,9 +618,9 @@ pub fn decide_scanout_mode(
     let base_idx = base_idx.unwrap_or(0);
     let base_id = nonzero[base_idx];
 
-    let Some(_base_gpu) = surf_table.lookup_gpu_image(base_id) else {
+    if snapshots[base_idx].0.is_none() {
         return Some(ScanoutMode::LegacyCpuFallback { surface_id: base_id });
-    };
+    }
 
     let mut overlays = [0u32; 4];
     let mut overlay_count = 0usize;
@@ -536,7 +628,7 @@ pub fn decide_scanout_mode(
         if i == base_idx {
             continue;
         }
-        if surf_table.lookup_gpu_image(sid).is_some() {
+        if snapshots[i].0.is_some() {
             overlays[overlay_count] = sid;
             overlay_count += 1;
         }
@@ -565,24 +657,13 @@ pub struct RegNode {
     pub children: Vec<usize>,
 }
 
+#[derive(Default)]
 pub struct SimRegistry {
     pub loaded: bool,
     pub ios_root: Option<PathBuf>,
     pub nodes: Vec<RegNode>,
     pub dt_root: Option<usize>,
     pub battery_node: Option<usize>,
-}
-
-impl Default for SimRegistry {
-    fn default() -> Self {
-        Self {
-            loaded: false,
-            ios_root: None,
-            nodes: Vec::new(),
-            dt_root: None,
-            battery_node: None,
-        }
-    }
 }
 
 static REGISTRY: OnceLock<RwLock<SimRegistry>> = OnceLock::new();
@@ -826,6 +907,7 @@ pub fn cleanup_process(pid: u32) {
             }
         }
     }
+    detach_app_window(pid);
 }
 
 fn ensure_registry_loaded() {
@@ -885,6 +967,21 @@ fn ensure_registry_loaded() {
 
     post_process_registry(&mut reg);
     reg.loaded = true;
+}
+
+const CHOSEN_DEMOTED_FUSE_PROPS: &[(&str, u32)] = &[
+    ("certificate-production-status", 1),
+    ("certificate-security-mode", 1),
+    ("effective-production-status-ap", 0),
+    ("effective-production-status-sep", 1),
+    ("effective-security-mode-ap", 1),
+    ("effective-security-mode-sep", 1),
+];
+
+fn ensure_chosen_demoted_fuses(props: &mut Vec<(String, OsValue)>) {
+    for &(key, val) in CHOSEN_DEMOTED_FUSE_PROPS {
+        dict_set(props, key, OsValue::data(val.to_le_bytes().to_vec()));
+    }
 }
 
 fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
@@ -1081,16 +1178,18 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         parent: Some(1),
         children: Vec::new(),
     };
+    let mut chosen_props = vec![(
+        "display-scale".to_string(),
+        OsValue::data(3u32.to_le_bytes().to_vec()),
+    )];
+    ensure_chosen_demoted_fuses(&mut chosen_props);
     let chosen = RegNode {
         name: "chosen".to_string(),
         cls: "IORegistryEntry".to_string(),
         chain: vec!["IORegistryEntry".to_string(), "OSObject".to_string()],
         id: 0x1_0000_010a,
         planes: PLANE_IO_DEVICE_TREE,
-        props: OsValue::dict(vec![(
-            "display-scale",
-            OsValue::data(3u32.to_le_bytes().to_vec()),
-        )]),
+        props: OsValue::Dict(chosen_props),
         parent: Some(2),
         children: Vec::new(),
     };
@@ -1159,10 +1258,10 @@ fn node_conforms(node: &RegNode, cls: &str) -> bool {
 fn post_process_registry(reg: &mut SimRegistry) {
     let ppi = PANEL_PPI.load(Ordering::Acquire);
     let scale: u8 = if ppi > 0 && ppi < 260 { 2 } else { 3 };
-    if scale != 3 {
-        for n in &mut reg.nodes {
-            if n.name == "chosen" {
-                if let Some(d) = n.props.as_dict_mut() {
+    for n in &mut reg.nodes {
+        if n.name == "chosen" {
+            if let Some(d) = n.props.as_dict_mut() {
+                if scale != 3 {
                     for (k, val) in d.iter_mut() {
                         if k == "display-scale" {
                             if let OsValue::Data(bytes) = val {
@@ -1173,6 +1272,7 @@ fn post_process_registry(reg: &mut SimRegistry) {
                         }
                     }
                 }
+                ensure_chosen_demoted_fuses(d);
             }
         }
     }
@@ -1186,6 +1286,7 @@ fn post_process_registry(reg: &mut SimRegistry) {
         }
     }
     add_network_stack(reg);
+    add_backlight_service(reg);
     add_smc(reg);
     add_haptics(reg);
 }
@@ -1497,6 +1598,86 @@ fn add_network_stack(reg: &mut SimRegistry) {
             reg.nodes[ctl_idx].children.push(if_idx);
         }
     }
+}
+
+fn add_backlight_service(reg: &mut SimRegistry) {
+    if reg.nodes.iter().any(|n| n.cls == "AppleARMBacklight") {
+        return;
+    }
+    let backlight_idx = reg.nodes.iter().position(|n| n.name == "backlight");
+    let Some(parent_idx) = backlight_idx.or_else(|| reg.nodes.iter().position(|n| n.cls == "AppleARMPE")) else {
+        return;
+    };
+    let fixed_prop = |name: &str| -> Option<u64> {
+        let idx = backlight_idx?;
+        match reg.nodes[idx].props.get(name)? {
+            OsValue::Data(d) if d.len() == 4 => {
+                Some(u64::from(u32::from_le_bytes(d[..4].try_into().ok()?)))
+            }
+            _ => None,
+        }
+    };
+    let most = fixed_prop("LmaxProduct").unwrap_or(800u64 << 16);
+    let mid = fixed_prop("LmidProduct").unwrap_or(400u64 << 16);
+    let least = fixed_prop("LminProduct").unwrap_or(2u64 << 16);
+    let max_cur = fixed_prop("calibratedMaxCurrent").unwrap_or(25u64 << 16);
+    let mid_cur = fixed_prop("calibratedMidCurrent").unwrap_or(12u64 << 16);
+    let milli = |f: u64| -> u64 { f.saturating_mul(1000) >> 16 };
+    let level = |min: u64, max: u64, val: u64| -> OsValue {
+        OsValue::dict(vec![
+            ("min", OsValue::num64(min)),
+            ("max", OsValue::num64(max)),
+            ("value", OsValue::num64(val)),
+        ])
+    };
+    let id = max_entry_id(reg) + 1;
+    let idx = reg.nodes.len();
+    reg.nodes.push(RegNode {
+        name: "AppleARMBacklight".to_string(),
+        cls: "AppleARMBacklight".to_string(),
+        chain: vec![
+            "AppleARMBacklight".to_string(),
+            "IOService".to_string(),
+            "IORegistryEntry".to_string(),
+            "OSObject".to_string(),
+        ],
+        id,
+        planes: PLANE_IO_SERVICE,
+        props: OsValue::dict(vec![
+            ("IOClass", OsValue::str("AppleARMBacklight")),
+            ("IOProviderClass", OsValue::str("AppleARMIODevice")),
+            ("backlight-control", OsValue::Bool(true)),
+            (
+                "IODisplayParameters",
+                OsValue::dict(vec![
+                    ("brightness", level(0, 0x10000, 0x8000)),
+                    (
+                        "BrightnessMilliNits",
+                        level(milli(least), milli(most), milli(mid)),
+                    ),
+                    (
+                        "BrightnessMicroAmps",
+                        level(0, milli(max_cur), milli(mid_cur)),
+                    ),
+                ]),
+            ),
+            (
+                "backlight-calibration-parameters",
+                OsValue::dict(vec![
+                    ("lMaxProduct", OsValue::num64(most)),
+                    ("lMidProduct", OsValue::num64(mid)),
+                    ("lMinProduct", OsValue::num64(least)),
+                    ("lMaxPanel", OsValue::num64(most)),
+                    ("lMidPanel", OsValue::num64(mid)),
+                    ("lMinPanel", OsValue::num64(least)),
+                    ("milliAmps2NitsScaleFactor", OsValue::num64(1 << 16)),
+                ]),
+            ),
+        ]),
+        parent: Some(parent_idx),
+        children: Vec::new(),
+    });
+    reg.nodes[parent_idx].children.push(idx);
 }
 
 fn add_smc(reg: &mut SimRegistry) {
@@ -2075,17 +2256,27 @@ fn hid_enqueue_bytes(svc: &mut HidServiceBinding, data: &[u8]) {
     if svc.host_queue.is_null() || svc.notify_port == 0 || svc.owner_pid == 0 {
         return;
     }
-    let size = data.len() as u32;
-    let entry = size.saturating_add(4);
+    let Some(size) = u32::try_from(data.len()).ok() else {
+        return;
+    };
+    let Some(entry) = size.checked_add(4) else {
+        return;
+    };
+    if entry == 0 || entry >= HID_QUEUE_SIZE {
+        return;
+    }
     unsafe {
         let head_atom = &*(svc.host_queue.add(1) as *const AtomicU32);
         let tail_atom = &*(svc.host_queue.add(2) as *const AtomicU32);
         let head = head_atom.load(Ordering::Acquire);
         let tail = tail_atom.load(Ordering::Acquire);
+        if head > HID_QUEUE_SIZE || tail > HID_QUEUE_SIZE {
+            return;
+        }
         let entries_base = svc.host_queue.add(3) as *mut u8;
 
         let new_tail = if tail >= head {
-            if tail + entry <= HID_QUEUE_SIZE {
+            if tail.checked_add(entry).is_some_and(|end| end <= HID_QUEUE_SIZE) {
                 std::ptr::copy_nonoverlapping(
                     size.to_le_bytes().as_ptr(),
                     entries_base.add(tail as usize),
@@ -2725,6 +2916,7 @@ fn accepting_user_client(cls: &str) -> bool {
             | "IOMobileFramebufferShim"
             | "IOHIDSystem"
             | "IONetworkStack"
+            | "AppleARMBacklight"
     )
 }
 
@@ -2832,6 +3024,11 @@ fn present_iosurface_layers(swap_id: u32, layers: &[u32], panel_w: u32, panel_h:
     };
     FRONT_SURFACE_ID.store(base_surface_id, Ordering::Release);
 
+    let direct_scanout = matches!(mode, ScanoutMode::DirectScanout { .. });
+    if try_present_projected_surface(swap_id, base_surface_id, direct_scanout) {
+        return;
+    }
+
     // Zero-copy Vulkan GPU path first (Direct-Scanout bypass or GPU multi-layer composite).
     let raw_gpu_cb = PRESENT_GPU_CALLBACK.load(Ordering::Acquire);
     if raw_gpu_cb != 0 {
@@ -2874,14 +3071,6 @@ fn present_iosurface_swap(swap_id: u32, surface_id: u32) {
     }
     let cb: PresentSurfaceCallback = unsafe { std::mem::transmute(raw_cb) };
     let _ = crate::iosurface::table().with_surface_pixels(surface_id, |props, pixels| {
-        static LOGGED_SWAPS: AtomicU32 = AtomicU32::new(0);
-        let n = LOGGED_SWAPS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 5 {
-            eprintln!(
-                "[iokit-sim] IOMobileFramebuffer SwapEnd #{n}: swap_id={swap_id} surface_id={surface_id} {}x{} bpr={} fmt=0x{:x}",
-                props.width, props.height, props.bytes_per_row, props.pixel_format
-            );
-        }
         cb(
             swap_id,
             surface_id,
@@ -3674,10 +3863,10 @@ fn serve_iokit_request(
                                 process.host_context,
                                 &mut a,
                                 HID_QUEUE_BYTES,
-                                hid.hid_sys_fd as u32,
-                                0,
-                                3, // PROT_RW
+                                3, // PROT_READ | PROT_WRITE
                                 1, // MAP_SHARED
+                                hid.hid_sys_fd,
+                                0,
                             )
                         };
                         if kr == 0 {
@@ -3819,10 +4008,10 @@ fn serve_iokit_request(
                         process.host_context,
                         &mut guest_addr,
                         HID_QUEUE_BYTES,
-                        svc.shared_fd as u32,
-                        0,
                         3, // PROT_READ | PROT_WRITE
                         1, // MAP_SHARED
+                        svc.shared_fd,
+                        0,
                     )
                 };
                 if kr != 0 || guest_addr == 0 {
@@ -4046,8 +4235,97 @@ fn serve_iokit_request(
             if !is_var_output && inband_out > 4096 {
                 inband_out = 4096;
             }
-            let mut obytes = vec![0u8; inband_out.min(4096)];
-            let mut oscal = vec![0u64; scalar_out];
+            struct InbandReply {
+                stack: [u8; 512],
+                stack_len: usize,
+                heap: Option<Vec<u8>>,
+            }
+            impl InbandReply {
+                fn with_len(len: usize) -> Self {
+                    if len <= 512 {
+                        Self {
+                            stack: [0u8; 512],
+                            stack_len: len,
+                            heap: None,
+                        }
+                    } else {
+                        Self {
+                            stack: [0u8; 512],
+                            stack_len: 0,
+                            heap: Some(vec![0u8; len]),
+                        }
+                    }
+                }
+                fn clear(&mut self) {
+                    self.stack_len = 0;
+                    if let Some(v) = &mut self.heap {
+                        v.clear();
+                    }
+                }
+                fn resize(&mut self, len: usize, val: u8) {
+                    if let Some(v) = &mut self.heap {
+                        v.resize(len, val);
+                    } else if len <= 512 {
+                        if len > self.stack_len {
+                            self.stack[self.stack_len..len].fill(val);
+                        }
+                        self.stack_len = len;
+                    } else {
+                        let mut v = Vec::with_capacity(len);
+                        v.extend_from_slice(&self.stack[..self.stack_len]);
+                        v.resize(len, val);
+                        self.stack_len = 0;
+                        self.heap = Some(v);
+                    }
+                }
+                fn truncate(&mut self, len: usize) {
+                    if let Some(v) = &mut self.heap {
+                        v.truncate(len);
+                    } else {
+                        self.stack_len = self.stack_len.min(len);
+                    }
+                }
+                fn set_from_vec(&mut self, data: Vec<u8>) {
+                    if data.len() <= 512 {
+                        self.stack[..data.len()].copy_from_slice(&data);
+                        self.stack_len = data.len();
+                        self.heap = None;
+                    } else {
+                        self.stack_len = 0;
+                        self.heap = Some(data);
+                    }
+                }
+                fn set_from_slice(&mut self, data: &[u8]) {
+                    if data.len() <= 512 {
+                        self.stack[..data.len()].copy_from_slice(data);
+                        self.stack_len = data.len();
+                        self.heap = None;
+                    } else {
+                        self.stack_len = 0;
+                        self.heap = Some(data.to_vec());
+                    }
+                }
+            }
+            impl std::ops::Deref for InbandReply {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] {
+                    match &self.heap {
+                        Some(v) => v,
+                        None => &self.stack[..self.stack_len],
+                    }
+                }
+            }
+            impl std::ops::DerefMut for InbandReply {
+                fn deref_mut(&mut self) -> &mut [u8] {
+                    match &mut self.heap {
+                        Some(v) => v,
+                        None => &mut self.stack[..self.stack_len],
+                    }
+                }
+            }
+            let mut obytes = InbandReply::with_len(inband_out.min(4096));
+            let mut oscal_buf = [0u64; 16];
+            let oscal = &mut oscal_buf[..scalar_out];
             let mut ool_written = 0u64;
             let mut var_ool_reply: Option<Vec<u8>> = None;
 
@@ -4127,26 +4405,28 @@ fn serve_iokit_request(
                     }
                     if !so.is_empty() || matches!(selector, 0 | 4 | 13 | 34) {
                         inband_out = so.len();
-                        obytes = so;
+                        obytes.set_from_vec(so);
                     }
                 }
             } else if cls == "IOMobileFramebufferShim" {
                 static FB_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
-                if selector != 4 && selector != 5 && selector != 6 {
-                    if FB_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 32 {
-                        super::xpc::console_line(
-                            process,
-                            format_args!(
-                                "SimFB method: pid={} sel={} in_s={} in_b={} out_s={} out_b={}",
-                                process.pid,
-                                selector,
-                                scalars.len(),
-                                inband.len(),
-                                scalar_out,
-                                inband_out
-                            ),
-                        );
-                    }
+                if selector != 4
+                    && selector != 5
+                    && selector != 6
+                    && FB_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 32
+                {
+                    super::xpc::console_line(
+                        process,
+                        format_args!(
+                            "SimFB method: pid={} sel={} in_s={} in_b={} out_s={} out_b={}",
+                            process.pid,
+                            selector,
+                            scalars.len(),
+                            inband.len(),
+                            scalar_out,
+                            inband_out
+                        ),
+                    );
                 }
                 let metrics = render_display_metrics();
                 let pw = metrics.render_width;
@@ -4283,7 +4563,7 @@ fn serve_iokit_request(
                     return Some(out);
                 }
                 inband_out = inband.len() - 8;
-                obytes = inband[8..].to_vec();
+                obytes.set_from_slice(&inband[8..]);
             } else if cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
                 // `kPMRequestIdleSleepRevert` -> 1 (system awake)
                 oscal[0] = 1;
@@ -4358,7 +4638,7 @@ fn serve_iokit_request(
                             return Some(out);
                         }
                         inband_out = elem_size;
-                        obytes = raw.to_vec();
+                        obytes.set_from_slice(raw);
                     }
                 } else if selector > 1 {
                     out.ret = K_IO_RETURN_UNSUPPORTED;
@@ -4375,7 +4655,7 @@ fn serve_iokit_request(
                 out.push_inband(&[]);
                 out.push_u32(var_len); // var_outputCnt
                 out.push_u32(oscal.len() as u32);
-                for &s in &oscal {
+                for &s in oscal.iter() {
                     out.push_u64(s);
                 }
             } else {
@@ -4386,7 +4666,7 @@ fn serve_iokit_request(
                     out.push_u32(0); // var_outputCnt
                 }
                 out.push_u32(oscal.len() as u32);
-                for &s in &oscal {
+                for &s in oscal.iter() {
                     out.push_u64(s);
                 }
                 if !is_var_output {
@@ -4503,6 +4783,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
 
 // ---- C-ABI Exports for Native VPM Simulator & ArkTS XComponent Bridge ----
 
+/// # Safety
+/// When non-null, `root_ptr` must point to `root_len` valid readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn hm_iokit_set_root_and_panel(
     root_ptr: *const c_char,
@@ -4666,6 +4948,8 @@ pub extern "C" fn hm_iokit_set_battery(percent: u32, charging: bool, external: b
     BATTERY_EXTERNAL.store(external, Ordering::Release);
 }
 
+/// # Safety
+/// `dev_name_ptr` must be null or a valid NUL-terminated C string; non-null output pointers must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn hm_iokit_resolve_disk_node(
     dev_name_ptr: *const c_char,
@@ -4694,11 +4978,69 @@ pub unsafe extern "C" fn hm_iokit_resolve_disk_node(
         if let Some(img) = img_opt {
             let s = img.to_string_lossy();
             let b = s.as_bytes();
-            if b.len() + 1 <= image_buf_cap {
+            if b.len() < image_buf_cap {
                 std::ptr::copy_nonoverlapping(b.as_ptr(), out_image_buf, b.len());
                 *out_image_buf.add(b.len()) = 0;
             }
         }
+    }
+    true
+}
+
+/// Bind a standalone HarmonyOS `UIAbility` window (`window_id` + `swapchain_handle`) to a
+/// virtual iOS PID inside the shared VPM session so its GPU `IOSurface` frames project directly
+/// to that window.
+///
+/// # Safety
+/// `bundle_id` must be null or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn hm_vpm_attach_app_window(
+    pid: u32,
+    window_id: u64,
+    swapchain_handle: u64,
+    bundle_id: *const c_char,
+    cb: Option<PresentProjectedSurfaceCallback>,
+) -> bool {
+    let bid = if bundle_id.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(bundle_id) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    attach_app_window(ProjectedWindow {
+        pid,
+        window_id,
+        swapchain_handle,
+        bundle_id: bid,
+        present_cb: cb,
+    })
+}
+
+/// Detach any standalone HarmonyOS window projection previously registered for `pid`.
+#[no_mangle]
+pub extern "C" fn hm_vpm_detach_app_window(pid: u32) -> bool {
+    detach_app_window(pid)
+}
+
+/// Look up the projected HarmonyOS window binding for `pid`.
+///
+/// # Safety
+/// Non-null output pointers must be aligned and writable.
+#[no_mangle]
+pub unsafe extern "C" fn hm_vpm_lookup_app_window(
+    pid: u32,
+    out_window_id: *mut u64,
+    out_swapchain: *mut u64,
+) -> bool {
+    let Some(win) = lookup_app_window(pid) else {
+        return false;
+    };
+    if !out_window_id.is_null() {
+        unsafe { *out_window_id = win.window_id };
+    }
+    if !out_swapchain.is_null() {
+        unsafe { *out_swapchain = win.swapchain_handle };
     }
     true
 }
@@ -4922,10 +5264,134 @@ mod tests {
         });
         let (seq, ts) = wait_next_vsync(100);
         handle.join().unwrap();
-        assert!(seq >= before + 1);
+        assert!(seq > before);
         assert_eq!(ts, 123_456_789_000);
         let (_, period, _, hw) = vsync_stats();
         assert_eq!(period, 8_333_333);
         assert!(hw);
+    }
+
+    #[test]
+    fn add_backlight_service_creates_apple_arm_backlight_once() {
+        let mut reg = SimRegistry::default();
+        build_fallback_minimal_registry(&mut reg);
+        let count_before = reg
+            .nodes
+            .iter()
+            .filter(|n| n.cls == "AppleARMBacklight")
+            .count();
+        add_backlight_service(&mut reg);
+        add_backlight_service(&mut reg);
+        let nodes: Vec<_> = reg
+            .nodes
+            .iter()
+            .filter(|n| n.cls == "AppleARMBacklight")
+            .collect();
+        assert!(count_before <= 1);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].props.get("backlight-control"), Some(&OsValue::Bool(true)));
+        assert!(nodes[0].props.get("IODisplayParameters").is_some());
+        assert!(nodes[0]
+            .props
+            .get("backlight-calibration-parameters")
+            .is_some());
+        assert!(accepting_user_client("AppleARMBacklight"));
+    }
+
+    #[test]
+    fn projected_app_window_routes_owner_pid_gpu_surface_independently() {
+        use crate::iosurface::{table as surf_table, GpuBacking};
+        use std::sync::atomic::AtomicU64;
+
+        static CAPTURED_WIN: AtomicU64 = AtomicU64::new(0);
+        static CAPTURED_SC: AtomicU64 = AtomicU64::new(0);
+        static CAPTURED_SURF: AtomicU32 = AtomicU32::new(0);
+        static CAPTURED_DIRECT: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn test_present(
+            window_id: u64,
+            swapchain_handle: u64,
+            _swap_id: u32,
+            surface_id: u32,
+            direct_scanout: bool,
+        ) -> bool {
+            CAPTURED_WIN.store(window_id, Ordering::Release);
+            CAPTURED_SC.store(swapchain_handle, Ordering::Release);
+            CAPTURED_SURF.store(surface_id, Ordering::Release);
+            CAPTURED_DIRECT.store(direct_scanout, Ordering::Release);
+            true
+        }
+
+        let app_pid = 4101u32;
+        let other_pid = 4102u32;
+        let app_sid = surf_table().insert_test_surface(1080, 2400, 0x4247_5241);
+        let other_sid = surf_table().insert_test_surface(1080, 2400, 0x4247_5241);
+
+        assert!(surf_table().register_gpu_image(
+            app_sid,
+            GpuBacking {
+                vk_image: 0x3001,
+                width: 1080,
+                height: 2400,
+                vk_format: 44,
+                is_private_gpu: true,
+                owner_pid: app_pid,
+                is_fullscreen_candidate: true,
+                ..Default::default()
+            }
+        ));
+        assert!(surf_table().register_gpu_image(
+            other_sid,
+            GpuBacking {
+                vk_image: 0x3002,
+                width: 1080,
+                height: 2400,
+                vk_format: 44,
+                is_private_gpu: true,
+                owner_pid: other_pid,
+                is_fullscreen_candidate: true,
+                ..Default::default()
+            }
+        ));
+
+        let bid = c"com.example.App";
+        assert!(unsafe {
+            hm_vpm_attach_app_window(app_pid, 0xAA01, 0xBB02, bid.as_ptr(), Some(test_present))
+        });
+
+        let mut out_win = 0u64;
+        let mut out_sc = 0u64;
+        assert!(unsafe { hm_vpm_lookup_app_window(app_pid, &mut out_win, &mut out_sc) });
+        assert_eq!((out_win, out_sc), (0xAA01, 0xBB02));
+
+        assert!(try_present_projected_surface(7, app_sid, true));
+        assert_eq!(CAPTURED_WIN.load(Ordering::Acquire), 0xAA01);
+        assert_eq!(CAPTURED_SC.load(Ordering::Acquire), 0xBB02);
+        assert_eq!(CAPTURED_SURF.load(Ordering::Acquire), app_sid);
+        assert!(CAPTURED_DIRECT.load(Ordering::Acquire));
+
+        // Unprojected PID falls through to primary display path.
+        assert!(!try_present_projected_surface(8, other_sid, true));
+
+        assert!(hm_vpm_detach_app_window(app_pid));
+        assert!(!try_present_projected_surface(9, app_sid, true));
+
+        surf_table().release_global(app_sid);
+        surf_table().release_global(other_sid);
+    }
+
+    #[test]
+    fn cleanup_process_detaches_projected_app_window() {
+        let pid = 4201u32;
+        assert!(attach_app_window(ProjectedWindow {
+            pid,
+            window_id: 0xCC01,
+            swapchain_handle: 0xDD02,
+            bundle_id: "com.example.Cleanup".to_string(),
+            present_cb: None,
+        }));
+        assert!(lookup_app_window(pid).is_some());
+        cleanup_process(pid);
+        assert!(lookup_app_window(pid).is_none());
     }
 }

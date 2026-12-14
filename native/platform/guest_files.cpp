@@ -14,13 +14,13 @@
 #include <dirent.h>
 #include <deque>
 #include <sys/file.h>
-#include <sys/sysmacros.h>
 #include <memory>
 #include <new>
 #include <cstdio>
 #include <string_view>
 #if !defined(__APPLE__)
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #else
 extern "C" ssize_t __getdirentries64(int, char *, size_t, off_t *);
 #endif
@@ -91,6 +91,7 @@ struct ParentDirCache {
             return -2;
         }
         const uint64_t h = hits.fetch_add(1, std::memory_order_relaxed) + 1;
+        (void)h;
 #if defined(__OHOS__)
         if ((h & 16383ULL) == 0) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosFiles",
@@ -1024,6 +1025,13 @@ bool IsSimInstalldOwnedPath(std::string_view canonicalGuest)
         HasGuestPrefix(canonicalGuest, "/var/installd");
 }
 
+bool IsSimSecuritydOwnedPath(std::string_view canonicalGuest)
+{
+    return HasGuestPrefix(canonicalGuest, "/private/var/Keychains") ||
+        HasGuestPrefix(canonicalGuest, "/var/Keychains") ||
+        HasGuestPrefix(canonicalGuest, "/Library/Keychains");
+}
+
 std::string CanonicalGuestPathFromFd(const HmCacheImage *image, int fd)
 {
     if (!image || !image->sysroot || !image->sysroot[0] || fd < 0) return "/";
@@ -1051,6 +1059,8 @@ void FillDarwinStatSim(const struct stat &info, std::string_view canonicalGuest,
     uint16_t mode = static_cast<uint16_t>(info.st_mode);
     const bool logdOwned = IsSimLogdOwnedPath(canonicalGuest);
     const bool installdOwned = !logdOwned && IsSimInstalldOwnedPath(canonicalGuest);
+    const bool securitydOwned =
+        !logdOwned && !installdOwned && IsSimSecuritydOwnedPath(canonicalGuest);
     const bool exactDiagnosticsRoot =
         canonicalGuest == "/private/var/db/diagnostics" ||
         canonicalGuest == "/var/db/diagnostics";
@@ -1058,7 +1068,7 @@ void FillDarwinStatSim(const struct stat &info, std::string_view canonicalGuest,
         // logd validates `/private/var/db/diagnostics` is owned by _logd (272:272)
         // with exact mode 0751; otherwise it calls uncompiled logd_helper and traps.
         mode = static_cast<uint16_t>((info.st_mode & S_IFMT) | 0751U);
-    } else if ((logdOwned || installdOwned) && S_ISDIR(info.st_mode)) {
+    } else if ((logdOwned || installdOwned || securitydOwned) && S_ISDIR(info.st_mode)) {
         mode = static_cast<uint16_t>((info.st_mode & S_IFMT) | 0755U);
     } else if (mode & 0400) {
         mode |= 0044;
@@ -1066,14 +1076,19 @@ void FillDarwinStatSim(const struct stat &info, std::string_view canonicalGuest,
             mode |= 0011;
         }
     }
-    const bool mobileOwned = !logdOwned && !installdOwned && IsSimMobileOwnedPath(canonicalGuest);
-    if (!mobileOwned && !logdOwned && !installdOwned && !S_ISLNK(info.st_mode)) {
+    const bool mobileOwned =
+        !logdOwned && !installdOwned && !securitydOwned && IsSimMobileOwnedPath(canonicalGuest);
+    if (!mobileOwned && !logdOwned && !installdOwned && !securitydOwned && !S_ISLNK(info.st_mode)) {
         // launchd strictly rejects LaunchDaemons/LaunchAgents/etc plists that are
         // group- or world-writable or not owned by root (uid 0).
         mode &= static_cast<uint16_t>(~0022U);
     }
-    const uint32_t darwinUid = logdOwned ? 272U : (installdOwned ? 33U : (mobileOwned ? 501U : 0U));
-    const uint32_t darwinGid = logdOwned ? 272U : (installdOwned ? 33U : (mobileOwned ? 501U : 0U));
+    const uint32_t darwinUid = logdOwned
+        ? 272U
+        : (installdOwned ? 33U : (securitydOwned ? 64U : (mobileOwned ? 501U : 0U)));
+    const uint32_t darwinGid = logdOwned
+        ? 272U
+        : (installdOwned ? 33U : (securitydOwned ? 64U : (mobileOwned ? 501U : 0U)));
     Store<uint32_t>(output, 0, static_cast<uint32_t>(info.st_dev));
     Store<uint16_t>(output, 4, mode);
     Store<uint16_t>(output, 6, static_cast<uint16_t>(info.st_nlink));
@@ -1103,19 +1118,39 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
     if (!image || !image->executable) return 2;
     if (image->fullSimulatorRoot) {
         if ((flags & 3U) == 3U) return 22; // EINVAL
+        const bool isKeychain =
+            std::string_view(path, length).find("Keychains") != std::string_view::npos;
+        static std::atomic<int> kKeychainLogCount {0};
+        auto logKeychain = [&](uint32_t rErr, const char *canon, const char *hostP, uint32_t outErr) {
+            if (!isKeychain || outErr == 0 || outErr == 21) return;
+            if (kKeychainLogCount.load(std::memory_order_relaxed) >= 8) return;
+            if (kKeychainLogCount.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+#if defined(__OHOS__)
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
+                "SimKeychainOpen: guest=%{public}s flags=0x%{public}x rErr=%{public}u canon=%{public}s host=%{public}s err=%{public}u",
+                path, flags, rErr, canon, hostP, outErr);
+#else
+            std::fprintf(stderr,
+                "SimKeychainOpen: guest=%s flags=0x%x rErr=%u canon=%s host=%s err=%u\n",
+                path, flags, rErr, canon, hostP, outErr);
+#endif
+        };
         const bool wantsWrite = (flags & 3U) != 0 || (flags & (0x0200U | 0x0400U)) != 0;
         const bool openSymlink = (flags & 0x00200000U) != 0; // Darwin O_SYMLINK
         const bool noFollow = openSymlink || (flags & (0x0100U | 0x20000000U)) != 0 ||
             ((flags & (0x0200U | 0x0800U)) == (0x0200U | 0x0800U));
         SimResolvedPath resolved {};
         if (const uint32_t rErr = ResolveSimPath(image, std::string_view(path, length), !noFollow, resolved)) {
+            logKeychain(rErr, "", "", rErr);
             return rErr;
         }
         if (resolved.isVirtualSymlink && !openSymlink) {
+            logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), 62);
             return 62; // Darwin ELOOP for O_NOFOLLOW on virtual symlink
         }
         if (resolved.kind == SimResolvedPath::Kind::Normal && wantsWrite &&
             IsSimReadOnlyGuestPath(resolved.canonicalGuest)) {
+            logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), 30);
             return 30; // Darwin EROFS
         }
         int native = O_CLOEXEC;
@@ -1147,18 +1182,22 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         const int fd = open(resolved.hostPath.c_str(), native, hostMode);
         if (fd < 0) {
             const int err = errno;
-            if (err == ELOOP && (flags & 0x0100U)) return 62; // ELOOP for O_NOFOLLOW on symlink
-            return DarwinError(err);
+            const uint32_t dErr = (err == ELOOP && (flags & 0x0100U)) ? 62U : DarwinError(err);
+            logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), dErr);
+            return dErr;
         }
         if (!openSymlink && (flags & 0x0030U) != 0) {
             int lockOp = (flags & 0x0020U) ? LOCK_EX : LOCK_SH;
             if (flags & 0x0004U) lockOp |= LOCK_NB;
             if (flock(fd, lockOp) != 0) {
                 const int lerr = errno;
+                const uint32_t dErr = DarwinError(lerr);
                 close(fd);
-                return DarwinError(lerr);
+                logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), dErr);
+                return dErr;
             }
         }
+        logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), 0);
         *descriptor = fd;
         return 0;
     }
@@ -1673,6 +1712,7 @@ extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descrip
 {
     const auto *image = static_cast<const HmCacheImage *>(context);
     const bool isSim = image && image->fullSimulatorRoot;
+    (void)isSim;
     if (!count || !position || (!output && size)) return 14;
     if (size < 32) return 22;
     struct stat info {};

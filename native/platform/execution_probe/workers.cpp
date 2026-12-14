@@ -104,7 +104,8 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
         guestStopping = &stopping; guestWorker = true;
-        guestWorkerSlot = (id >= 0x10000 && id < 0x10010) ? static_cast<uint32_t>(id - 0x10000) : 0xffffffffU;
+        guestWorkerSlot = (id >= 0x10000 && id < 0x10000 + std::size(workers))
+            ? static_cast<uint32_t>(id - 0x10000) : 0xffffffffU;
         stopUnknownSyscall = true;
         uint32_t idleSpins = 0;
         while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
@@ -211,6 +212,10 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             }
             if (eventUpcall) std::memcpy(&priority, event + 12, 4);
             worker.workloop = workerWorkloop = workloop;
+            if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+                CurrentSession().activeWorkers[guestWorkerSlot].workloop.store(
+                    workloop, std::memory_order_release);
+            }
             if (dq) {
                 // bsdthread_register's dispatchqueue_offset identifies the TSD
                 // slot used by libdispatch for current-queue identity.
@@ -280,15 +285,25 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             // WQ_FLAG_THREAD_KEVENT) is single-threaded and asserts exclusive ownership
             // of the manager lock (brk #1 at cache+0x2eb033cc if two workers enter
             // concurrently). Serialize anonymousEvent deliveries across the worker pool.
+            // Release `guestGate` BEFORE acquiring `anonymousEventMutex` so we never
+            // nest `anonymousEventMutex` inside `guestGate` (AB-BA deadlock if the
+            // holder of `anonymousEventMutex` traps into a syscall and waits for `guestGate`).
+            GuestWaitLeave();
             std::unique_lock<std::mutex> anonymousLock;
-            if (anonymousEvent) anonymousLock = std::unique_lock<std::mutex>(anonymousEventMutex);
+            if (anonymousEvent) {
+                anonymousLock = std::unique_lock<std::mutex>(anonymousEventMutex);
+                if (stopping.load(std::memory_order_acquire) ||
+                    session->stopRequested.load(std::memory_order_acquire)) {
+                    anonymousLock.unlock();
+                    GuestWaitEnter();
+                    if (managerEvent) hm_process_finish_manager(process);
+                    if (timerEvent) hm_process_finish_timer(process);
+                    GuestWaitLeave();
+                    break;
+                }
+            }
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
-                // Release the global guest gate while executing guest userspace
-                // so a workqueue thread spinning in userspace (e.g. ios_waitpid)
-                // never starves dynamic pthreads or the main thread. Trap entry
-                // reacquires the gate via DynamicGuestGateGuard.
-                GuestWaitLeave();
                 // Registered ARM64e C function pointers use IA/zero. Failed
                 // authentication stays invalid and is caught by this guard.
                 const auto authenticated = hm_pac_auth_function(entry);
@@ -308,6 +323,10 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 ++worker.parks;
                 if (!eventUpcall) ++worker.rootParks;
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
+                if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+                    CurrentSession().activeWorkers[guestWorkerSlot].workloop.store(
+                        0, std::memory_order_release);
+                }
                 if (managerEvent) hm_process_finish_manager(process);
                 if (timerEvent) hm_process_finish_timer(process);
             }
@@ -455,6 +474,10 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     }
                 }
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
+                if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+                    CurrentSession().activeWorkers[guestWorkerSlot].workloop.store(
+                        0, std::memory_order_release);
+                }
                 if (managerEvent) {
                     if (!isFullSim) {
                         managerPoisoned.store(true, std::memory_order_release);
@@ -692,7 +715,7 @@ bool GuestWorkers::Start() {
             activeWorkerCount = std::min<size_t>(requestedWorkers, std::size(workers));
         } else {
             activeWorkerCount = (session && session->headless.load(std::memory_order_acquire))
-                ? 8 : std::size(workers);
+                ? 8 : 24;
         }
         // All mappings are registered before concurrent host threads exist.
         for (size_t i = 0; i < activeWorkerCount; ++i) {

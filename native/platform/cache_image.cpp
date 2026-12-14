@@ -4,10 +4,8 @@
 #include "hm_log.h"
 #include "data_pager.h"
 #include "objc_aot.h"
-#ifdef HM_HAS_BOOT_DYLD
-#include "packed_dyld.h"
-#endif
 #include "target_image.h"
+#include "ios_boot_loader.h"
 #include <cstring>
 #include <algorithm>
 #include <vector>
@@ -32,9 +30,6 @@ extern "C" const uint8_t hm_swiftdata_overlay_begin[];
 extern "C" const uint8_t hm_swiftdata_overlay_end[];
 #endif
 extern "C" uint64_t hm_pac_sign_pointer(uint64_t, uint64_t, uint32_t);
-#if !defined(__ANDROID__)
-extern "C" const uint64_t hm_ios_cache_pac_mode __attribute__((weak));
-#endif
 #endif
 bool hm_guest_pac_is_stripped()
 {
@@ -47,13 +42,9 @@ bool hm_guest_pac_is_stripped()
         std::string err;
         value = (hm_android_resolve_ios_cache(syms, err) && syms.pacMode == 1) ? 1 : 0;
 #else
-        const uint64_t *mode = &hm_ios_cache_pac_mode ? &hm_ios_cache_pac_mode : nullptr;
-        if (!mode) {
-            if (void *cache = dlopen("libhm_ioscache.so", RTLD_NOW | RTLD_NOLOAD)) {
-                mode = reinterpret_cast<const uint64_t *>(dlsym(cache, "hm_ios_cache_pac_mode"));
-            }
-        }
-        value = mode && *mode == 1 ? 1 : 0;
+        HmResolvedIosCache iosCache {};
+        std::string err;
+        value = (hm_resolve_ios_cache(iosCache, err) && iosCache.pacMode == 1) ? 1 : 0;
 #endif
         latched.store(value, std::memory_order_release);
     }
@@ -71,13 +62,6 @@ uint64_t hm_guest_sign_pointer(uint64_t value, uint64_t modifier, uint32_t key)
 #endif
 }
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-#if !defined(__ANDROID__)
-extern "C" const uint8_t hm_ios_cache_base[];
-extern "C" const uint8_t hm_ios_cache_descriptor[];
-extern "C" const uint8_t hm_ios_cache_descriptor_end[];
-extern "C" const uint8_t hm_ios_cache_data[];
-extern "C" const uint8_t hm_ios_cache_data_end[];
-#endif
 extern "C" uint64_t hm_pac_sign_pointer(uint64_t, uint64_t, uint32_t);
 namespace {
 uint64_t Quad(const uint8_t *p) { uint64_t n; std::memcpy(&n, p, 8); return n; }
@@ -114,10 +98,16 @@ std::shared_ptr<const CacheTemplate> ReadCacheTemplate(std::string &error)
         const auto *cacheData = syms.data;
         const auto dataSize = uintptr_t(syms.dataEnd) - uintptr_t(cacheData);
 #else
-        const auto *meta = hm_ios_cache_descriptor;
-        const size_t bytes = uintptr_t(hm_ios_cache_descriptor_end) - uintptr_t(meta);
-        const auto *cacheData = hm_ios_cache_data;
-        const auto dataSize = uintptr_t(hm_ios_cache_data_end) - uintptr_t(cacheData);
+        HmResolvedIosCache iosCache {};
+        std::string resolveErr;
+        if (!hm_resolve_ios_cache(iosCache, resolveErr)) {
+            failure = resolveErr.empty() ? "ios-cache-not-found" : resolveErr;
+            return;
+        }
+        const auto *meta = iosCache.descriptor;
+        const size_t bytes = uintptr_t(iosCache.descriptorEnd) - uintptr_t(meta);
+        const auto *cacheData = iosCache.data;
+        const auto dataSize = uintptr_t(iosCache.dataEnd) - uintptr_t(cacheData);
 #endif
         if (bytes < 64 || std::memcmp(meta, "HMCACHE1", 8) ||
                 (Quad(meta + 8) != 2 && Quad(meta + 8) != 3)) {
@@ -339,7 +329,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
 {
     HmCacheImage image;
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-#ifdef HM_HAS_BOOT_DYLD
+#if defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     if (!bootstrap) { image.error = "private-bootstrap-mapping-required"; return image; }
 #endif
 #ifdef HM_HAS_AOT_TARGET
@@ -357,7 +347,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         image.target = copied;
         image.targetBase = const_cast<uint8_t *>(target->image);
     }
-#ifdef HM_HAS_BOOT_DYLD
+#if defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto &bootstrapRanges = image.memory->bootstrapRanges;
 #endif
     const auto objcError=hm_prepare_objc_aot(image,objc,legacy);
@@ -632,33 +622,41 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         std::memcpy(reinterpret_cast<void *>(storage), &value, 8);
     }
     image.base = base; image.span = span; image.entry = base + entry; image.rebases = rebases;
-#ifdef HM_HAS_BOOT_DYLD
-    image.bootstrapBase = bootstrap;
-    image.bootstrapSpan = HM_DYLD_SPAN;
-    if (bootstrapRanges.empty()) {
-        for (const auto &s : HM_DYLD_SEGMENTS) {
-            Range r {s.offset, s.size, s.protection, {}, {}};
-            r.pageProtection.assign((r.size + 0x3fff) / 0x4000, r.protection);
-            bootstrapRanges.push_back(std::move(r));
+#if defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
+    {
+        std::string bootErr;
+        const HmResolvedIosBoot *boot = hm_resolve_ios_boot(bootErr);
+        if (!boot) {
+            image.error = bootErr.empty() ? "bootstrap-unavailable" : bootErr;
+            return image;
         }
-    }
-    for (auto &r : bootstrapRanges) if (r.protection & 2) {
-        if (mprotect(image.bootstrapBase + r.start, r.size, r.protection)) {
-            image.error = "bootstrap-data-reset-protection-failed"; return image;
+        image.bootstrapBase = bootstrap;
+        image.bootstrapSpan = boot->dyldSpan;
+        if (bootstrapRanges.empty()) {
+            for (const auto &s : boot->dyldSegments) {
+                Range r {s.offset, s.size, s.protection, {}, {}};
+                r.pageProtection.assign((r.size + 0x3fff) / 0x4000, r.protection);
+                bootstrapRanges.push_back(std::move(r));
+            }
         }
-        std::fill(r.pageProtection.begin(), r.pageProtection.end(), r.protection);
+        for (auto &r : bootstrapRanges) if (r.protection & 2) {
+            if (mprotect(image.bootstrapBase + r.start, r.size, r.protection)) {
+                image.error = "bootstrap-data-reset-protection-failed"; return image;
+            }
+            std::fill(r.pageProtection.begin(), r.pageProtection.end(), r.protection);
+        }
+        if (hm_reset_bootstrap_data(boot->dyldOriginal, boot->dyldOriginalSize, image.bootstrapBase, image.bootstrapSpan)) {
+            image.error = "bootstrap-data-reset-failed"; return image;
+        }
+        uint64_t bootEntry = 0;
+        if (hm_validate_aot_image(boot->dyldOriginal, boot->dyldOriginalSize, image.bootstrapBase,
+            image.bootstrapSpan, &bootEntry) || bootEntry != boot->dyldEntryOffset) {
+            image.error = "bootstrap-aot-byte-validation-failed"; return image;
+        }
+        // The standalone Apple dyld, rather than our cache relocator, performs
+        // its own bootstrap chained fixups before initializing libc/process info.
+        image.entry = image.bootstrapBase + boot->dyldEntryOffset;
     }
-    if (hm_reset_bootstrap_data(hm_dyld_original, HM_DYLD_ORIGINAL_SIZE, image.bootstrapBase, image.bootstrapSpan)) {
-        image.error = "bootstrap-data-reset-failed"; return image;
-    }
-    uint64_t bootEntry = 0;
-    if (hm_validate_aot_image(hm_dyld_original, HM_DYLD_ORIGINAL_SIZE, image.bootstrapBase,
-        image.bootstrapSpan, &bootEntry) || bootEntry != HM_DYLD_ENTRY_OFFSET) {
-        image.error = "bootstrap-aot-byte-validation-failed"; return image;
-    }
-    // The standalone Apple dyld, rather than our cache relocator, performs
-    // its own bootstrap chained fixups before initializing libc/process info.
-    image.entry = image.bootstrapBase + HM_DYLD_ENTRY_OFFSET;
 #endif
 #else
     image.error = "ios-cache-not-packaged";
@@ -671,8 +669,13 @@ HmCacheImage hm_prepare_cache_image()
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     legacyMemory.reset();
     uint8_t *bootstrap = nullptr;
-#ifdef HM_HAS_BOOT_DYLD
-    bootstrap = const_cast<uint8_t *>(hm_dyld_image);
+#if defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
+    {
+        std::string bootErr;
+        if (const HmResolvedIosBoot *boot = hm_resolve_ios_boot(bootErr)) {
+            bootstrap = const_cast<uint8_t *>(boot->dyldImage);
+        }
+    }
 #endif
     const HmTargetDescriptor *target=nullptr;
 #ifdef HM_HAS_AOT_TARGET
@@ -685,7 +688,11 @@ HmCacheImage hm_prepare_cache_image()
         ? const_cast<uint8_t *>(syms.base) : nullptr;
     auto image = PrepareCacheView(cacheBase, bootstrap, target, nullptr, true);
 #else
-    auto image = PrepareCacheView(const_cast<uint8_t *>(hm_ios_cache_base), bootstrap, target, nullptr, true);
+    HmResolvedIosCache iosCache {};
+    std::string resolveErr;
+    uint8_t *cacheBase = hm_resolve_ios_cache(iosCache, resolveErr)
+        ? const_cast<uint8_t *>(iosCache.base) : nullptr;
+    auto image = PrepareCacheView(cacheBase, bootstrap, target, nullptr, true);
 #endif
     legacyMemory = image.memory;
     return image;
@@ -696,6 +703,13 @@ HmCacheImage hm_prepare_cache_image()
 HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase, const HmTargetDescriptor *target, const HmObjcAotMapping *objc)
 {
     return PrepareCacheView(cacheBase, bootstrapBase, target, objc, false);
+}
+
+void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages)
+{
+    if (image.memory) {
+        image.memory->dataPager.SetClusterPages(pages);
+    }
 }
 
 std::string hm_prepare_cache_data(HmCacheImage &image)
@@ -774,12 +788,15 @@ const char *hm_cache_data_error(const HmCacheImage *image)
 
 bool hm_bootstrap_rebase_witness(const HmCacheImage &image)
 {
-#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD)
-    const auto address = reinterpret_cast<uintptr_t>(image.bootstrapBase) + HM_DYLD_WITNESS_LOCATION;
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && (defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT))
+    std::string bootErr;
+    const HmResolvedIosBoot *boot = hm_resolve_ios_boot(bootErr);
+    if (!boot || !image.bootstrapBase) return false;
+    const auto address = reinterpret_cast<uintptr_t>(image.bootstrapBase) + boot->dyldWitnessLocation;
     const auto view = FindMapping(&image, address, 8);
     if (!view.pages || !(view.pages[view.offset / 0x4000] & 1)) return false;
     return Quad(reinterpret_cast<const uint8_t *>(address)) ==
-        reinterpret_cast<uintptr_t>(image.bootstrapBase) + HM_DYLD_WITNESS_TARGET;
+        reinterpret_cast<uintptr_t>(image.bootstrapBase) + boot->dyldWitnessTarget;
 #else
     return false;
 #endif
@@ -1061,6 +1078,50 @@ extern "C" uint32_t hm_guest_clock(const void *, uint32_t mode, uint64_t *value)
     return 0;
 }
 
+namespace {
+constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
+
+void *MmapAbovePageZero(uint64_t preferredHint, size_t length, int prot, int flags) noexcept {
+    if (preferredHint != 0 && preferredHint < kDarwinPageZeroEnd) {
+        preferredHint = 0;
+    }
+    void *raw = mmap(reinterpret_cast<void *>(preferredHint), length, prot, flags, -1, 0);
+    if (raw == MAP_FAILED || reinterpret_cast<uintptr_t>(raw) >= kDarwinPageZeroEnd) {
+        return raw;
+    }
+    static constexpr uintptr_t kHints[] = {
+        0x6000000000ULL, 0x5000000000ULL, 0x4000000000ULL, 0x3000000000ULL,
+        0x2000000000ULL, 0x1000000000ULL, 0x0400000000ULL, 0x0200000000ULL,
+        0,
+    };
+    void *lowHolds[16] {};
+    size_t holdCount = 0;
+    lowHolds[holdCount++] = raw;
+    void *result = MAP_FAILED;
+    for (size_t attempt = 0; attempt < 16; ++attempt) {
+        const uintptr_t hint = kHints[attempt % std::size(kHints)];
+        void *candidate = mmap(reinterpret_cast<void *>(hint), length, prot, flags, -1, 0);
+        if (candidate == MAP_FAILED) {
+            break;
+        }
+        if (reinterpret_cast<uintptr_t>(candidate) >= kDarwinPageZeroEnd) {
+            result = candidate;
+            break;
+        }
+        if (holdCount < std::size(lowHolds)) {
+            lowHolds[holdCount++] = candidate;
+        } else {
+            munmap(candidate, length);
+            break;
+        }
+    }
+    for (size_t i = 0; i < holdCount; ++i) {
+        munmap(lowHolds[i], length);
+    }
+    return result;
+}
+} // namespace
+
 extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointer,
     uint64_t size, uint64_t mask, uint32_t flags, uint32_t protection)
 {
@@ -1148,8 +1209,8 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     const uint64_t alignment = std::max<uint64_t>(0x4000, mask + 1);
     const uint64_t hint = *addressPointer;
     const uint64_t allocationSize = rounded + alignment;
-    auto *raw = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(hint), allocationSize,
-        protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto *raw = static_cast<uint8_t *>(MmapAbovePageZero(hint, allocationSize,
+        protection, MAP_PRIVATE | MAP_ANONYMOUS));
     if (raw == MAP_FAILED) return 3;
     const auto rawAddress = reinterpret_cast<uintptr_t>(raw);
     const uint64_t aligned = (rawAddress + alignment - 1) & ~(alignment - 1);
@@ -1197,8 +1258,8 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     const uint64_t hint = *address & ~0x3fffULL;
     constexpr uint64_t alignment = 0x4000;
     const uint64_t reservation = rounded + alignment;
-    auto *raw = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(hint), reservation,
-        PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto *raw = static_cast<uint8_t *>(MmapAbovePageZero(hint, reservation,
+        PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS));
     if (raw == MAP_FAILED) return 12;
     const auto rawAddress = reinterpret_cast<uintptr_t>(raw);
     const uint64_t aligned = (rawAddress + alignment - 1) & ~(alignment - 1);

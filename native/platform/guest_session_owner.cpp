@@ -80,14 +80,8 @@ extern "C" uint64_t hm_pac_strip_instruction(uint64_t);
 #if defined(__ANDROID__)
 #include "android_wx_loader.h"
 #endif
-#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD) && defined(HM_HAS_AOT_TARGET)
-#include "packed_dyld.h"
-#ifdef HM_HAS_OBJC_AOT
-#include "objc_trampolines.h"
-#endif
-#if !defined(__ANDROID__)
-extern "C" const uint8_t hm_ios_cache_base[];
-#endif
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && (defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)) && defined(HM_HAS_AOT_TARGET)
+#include "ios_boot_loader.h"
 #endif
 std::string HmGuestSessionOwner::Pin(const void *anchor) {
     Dl_info info {};
@@ -97,7 +91,7 @@ std::string HmGuestSessionOwner::Pin(const void *anchor) {
     libraries.emplace_back(handle,[](void *p){dlclose(p);});return {};
 }
 std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const uint8_t *expected,size_t expectedSize) {
-#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD) && defined(HM_HAS_AOT_TARGET)
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && (defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)) && defined(HM_HAS_AOT_TARGET)
     if(!hm_target_descriptor_valid(target)||!expected||!expectedSize||expectedSize>(512ULL<<20))return "private-target-input";
     bool wxTargetLoaded = false;
     bool wxCacheLoaded = false;
@@ -114,9 +108,19 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
         wxCacheLoaded = hm_android_populate_wx_cache_view(cacheView);
     }
 #else
-    cacheAnchor = hm_ios_cache_base;
+    HmResolvedIosCache cacheSyms {};
+    std::string cacheErr;
+    if (!hm_resolve_ios_cache(cacheSyms, cacheErr)) {
+        return "private-cache-" + (cacheErr.empty() ? std::string("missing") : cacheErr);
+    }
+    cacheAnchor = cacheSyms.base;
 #endif
-    for(auto *anchor:{cacheAnchor,hm_dyld_image,target->image}) {
+    std::string bootErr;
+    const HmResolvedIosBoot *boot = hm_resolve_ios_boot(bootErr);
+    if (!boot) {
+        return "private-bootstrap-" + (bootErr.empty() ? std::string("missing") : bootErr);
+    }
+    for(auto *anchor:{cacheAnchor,boot->dyldImage,target->image}) {
         if (wxTargetLoaded && anchor == target->image) continue;
         if (wxCacheLoaded && anchor == cacheAnchor) continue;
         auto error=Pin(anchor);if(!error.empty())return error;
@@ -126,7 +130,7 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
         error=hm_map_signed_guest_view(cacheAnchor,cacheView,0,{8ULL<<30,1024});
         if(!error.empty())return "private-cache-"+error;
     }
-    error=hm_map_signed_guest_view(hm_dyld_image,runtimeView,0,{256ULL<<20,1024});
+    error=hm_map_signed_guest_view(boot->dyldImage,runtimeView,0,{256ULL<<20,1024});
     if(!error.empty())return "private-runtime-"+error;
     if (!wxTargetLoaded) {
         error=hm_map_signed_guest_view(target->image,targetView,0,{3072ULL<<20,1024});
@@ -145,7 +149,7 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     uint64_t entry=0;
     if(hm_validate_aot_image(expected,expectedSize,descriptor.image,descriptor.span,&entry)||entry!=descriptor.entryOffset)return "private-target-byte-validation";
     auto *bootstrap=static_cast<uint8_t *>(runtimeView.entry);
-    for(auto &s:HM_DYLD_SEGMENTS) {
+    for(const auto &s:boot->dyldSegments) {
         uint32_t flags=(s.protection&1?PF_R:0)|(s.protection&2?PF_W:0)|(s.protection&4?PF_X:0);
         if(!runtimeView.Contains(reinterpret_cast<uintptr_t>(bootstrap)+s.offset,s.size,flags))return "private-bootstrap-envelope";
     }
@@ -178,15 +182,15 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
             objc.embedded.push_back(std::move(ev));
         }
     }
-#ifdef HM_HAS_OBJC_AOT
-    objc.image=runtimeView.Alias(hm_objc_image);
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
+    objc.image=runtimeView.Alias(boot->objcImage);
     if(!objc.image)return "private-objc-anchor";
-    for(size_t page=0;page<HM_OBJC_SPAN;page+=0x4000)
+    for(size_t page=0;page<boot->objcSpan;page+=0x4000)
         if(!runtimeView.Contains(reinterpret_cast<uintptr_t>(objc.image)+page,0x4000,PF_R))return "private-objc-image-envelope";
-    for(auto *original:HM_OBJC_POOLS) {
+    for(auto *original:boot->objcPools) {
         auto *pool=runtimeView.Alias(original);
         if(!pool || !runtimeView.Contains(reinterpret_cast<uintptr_t>(pool),0x4000,PF_R|PF_W) ||
-            !runtimeView.Contains(reinterpret_cast<uintptr_t>(pool)+0x4000,HM_OBJC_TEXTSIZE,PF_R|PF_X))return "private-objc-pool-envelope";
+            !runtimeView.Contains(reinterpret_cast<uintptr_t>(pool)+0x4000,static_cast<size_t>(boot->objcTextSize),PF_R|PF_X))return "private-objc-pool-envelope";
         objc.pools.push_back(pool);
     }
 #endif
@@ -205,7 +209,7 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     }
     OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"Harmonios",
         "Private guest prepared graphicsAbi=elf-raw-v1 cache=%{public}p originalCache=%{public}p bootstrap=%{public}p originalBootstrap=%{public}p target=%{public}p originalTarget=%{public}p",
-        cache.base,cacheAnchor,cache.bootstrapBase,hm_dyld_image,cache.targetBase,target->image);
+        cache.base,cacheAnchor,cache.bootstrapBase,boot->dyldImage,cache.targetBase,target->image);
     return {};
 #else
     return "private-guest-not-packaged";

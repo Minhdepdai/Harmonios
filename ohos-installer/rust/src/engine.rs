@@ -14,8 +14,8 @@ use harmonios_installer_core::native_sign::{
 };
 use harmonios_converter::toolkit::hap_repack::{
     fast_file_fingerprint, inspect_p7b_profile, read_guest_hap_identity,
-    read_package_version_code, repack_base_hap_or_hsp, repack_guest_hap, repack_ioscache_hsp,
-    SigningMaterial,
+    read_package_version_code, repack_base_hap_or_hsp, repack_guest_hap,
+    repack_ioscache_hsp_with_boot, SigningMaterial,
 };
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
 use harmonios_converter::toolkit::ios_system_prep::{
@@ -23,6 +23,7 @@ use harmonios_converter::toolkit::ios_system_prep::{
     patch_ios_simulator_targets, prepare_ios_simulator_system, PrepareIosSystemOptions,
     SIMULATOR_ROOT_TREES,
 };
+use harmonios_converter::toolkit::macho::build_iosboot_so;
 use harmonios_converter::toolkit::{
     extract_system_apps_from_ipsw, set_progress_hook,
 };
@@ -134,6 +135,7 @@ pub struct InstallerSnapshot {
     pub job: JobStatus,
 }
 
+#[derive(Default)]
 struct JobInner {
     running: bool,
     kind: String,
@@ -148,26 +150,6 @@ struct JobInner {
     app_name: String,
     module_name: String,
     ability_name: String,
-}
-
-impl Default for JobInner {
-    fn default() -> Self {
-        Self {
-            running: false,
-            kind: String::new(),
-            stage: String::new(),
-            progress: 0,
-            done: false,
-            ok: false,
-            error: String::new(),
-            logs: VecDeque::new(),
-            cli_job_id: String::new(),
-            bundle_id: String::new(),
-            app_name: String::new(),
-            module_name: String::new(),
-            ability_name: String::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -974,9 +956,20 @@ impl OhosInstallerEngine {
         Ok(())
     }
 
+    fn force_stop_target_bundle(&self, addr: &str) {
+        let bundle = self.target_bundle();
+        if let Ok(out) = self.run_hdc(Some(addr), &["shell", "aa", "force-stop", &bundle]) {
+            let trimmed = out.trim();
+            if !trimmed.is_empty() {
+                self.push_log(format!("force-stop {bundle}: {trimmed}"));
+            }
+        }
+    }
+
     fn update_runtime_inner(&self, dev: &DeviceStatus) -> Result<String, String> {
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
+        let sysroot = self.sysroot_dir();
         let work = self.work_dir().join("env");
         fs::create_dir_all(&work).map_err(|e| e.to_string())?;
 
@@ -996,15 +989,24 @@ impl OhosInstallerEngine {
             bundled_vc
         };
 
+        let need_boot_ioscache = !sysroot.join(".ioscache_has_boot_v2").is_file();
         let mut install_queue: Vec<(u8, &str, PathBuf)> = Vec::new();
-        if !dev.has_ioscache {
-            let cache_so = self.sysroot_dir().join("libhm_ioscache.so");
+        if !dev.has_ioscache || need_boot_ioscache {
+            let cache_so = sysroot.join("libhm_ioscache.so");
             if !cache_so.is_file() || !tmpl_ioscache.is_file() {
                 return Err("缺少系统缓存 (ioscache)，请前往「安装环境」选择 .ipsw 一键安装".into());
             }
-            self.set_progress(15, "正在打包系统缓存 (ioscache.hsp)...");
+            let boot_so = self.ensure_iosboot_so(Some(&dev.addr))?;
+            self.set_progress(15, "正在打包系统缓存与引导库 (ioscache.hsp)...");
             let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
-            repack_ioscache_hsp(&tmpl_ioscache, &cache_so, &bundle, target_bms_vc, &ioscache_unsigned)?;
+            repack_ioscache_hsp_with_boot(
+                &tmpl_ioscache,
+                &cache_so,
+                Some(&boot_so),
+                &bundle,
+                target_bms_vc,
+                &ioscache_unsigned,
+            )?;
             self.set_progress(35, "正在签名 ioscache.hsp...");
             let ioscache_signed = work.join("ioscache-signed.hsp");
             sign_hap_native(&signing, &ioscache_unsigned, &ioscache_signed)?;
@@ -1044,6 +1046,7 @@ impl OhosInstallerEngine {
         install_queue.push((75, "hmruntime.hsp", runtime_signed));
         install_queue.push((90, "harmonios.hap", entry_signed));
 
+        self.force_stop_target_bundle(&dev.addr);
         for (pct, label, path) in install_queue {
             self.set_progress(pct, format!("正在更新 {label}..."));
             let pstr = path.to_string_lossy().to_string();
@@ -1052,6 +1055,9 @@ impl OhosInstallerEngine {
             self.push_log(format!("install {label}: {}", out.trim()));
             if !out.to_ascii_lowercase().contains("install bundle successfully") {
                 return Err(format!("更新 {label} 失败: {}", out.trim()));
+            }
+            if label == "ioscache.hsp" {
+                let _ = fs::write(sysroot.join(".ioscache_has_boot_v2"), b"1");
             }
         }
         let _ = fs::remove_file(work.join("ioscache-signed.hsp"));
@@ -1143,15 +1149,17 @@ impl OhosInstallerEngine {
         let work = self.work_dir().join("env");
         fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         let cache_so = sysroot.join("libhm_ioscache.so");
+        let boot_so = self.ensure_iosboot_so(Some(addr))?;
         let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
         let iossystm_unsigned = sim_work.join("iossystm-unsigned.hsp");
         let runtime_unsigned = work.join("hmruntime-unsigned.hsp");
         let entry_unsigned = work.join("harmonios-unsigned.hap");
 
         self.set_progress(67, "正在打包并并行签名运行环境与系统守护进程...");
-        repack_ioscache_hsp(
+        repack_ioscache_hsp_with_boot(
             &tmpl_ioscache,
             &cache_so,
+            Some(&boot_so),
             &bundle,
             target_version_code,
             &ioscache_unsigned,
@@ -1199,6 +1207,7 @@ impl OhosInstallerEngine {
         let _ = fs::remove_file(&entry_unsigned);
 
         // Install ioscache -> iossystm -> hmruntime -> harmonios in dependency order
+        self.force_stop_target_bundle(addr);
         for (pct, label, path) in [
             (72u8, "ioscache.hsp", &ioscache_signed),
             (74u8, "iossystm.hsp", &iossystm_signed),
@@ -1213,6 +1222,9 @@ impl OhosInstallerEngine {
             if !out.to_ascii_lowercase().contains("install bundle successfully") {
                 let _ = fs::remove_dir_all(&sim_work);
                 return Err(format!("安装 {label} 失败: {}", out.trim()));
+            }
+            if label == "ioscache.hsp" {
+                let _ = fs::write(sysroot.join(".ioscache_has_boot_v2"), b"1");
             }
         }
 
@@ -1345,11 +1357,13 @@ impl OhosInstallerEngine {
         };
 
         // 1. Repack ioscache HSP
+        let boot_so = self.ensure_iosboot_so(Some(addr))?;
         self.set_progress(72, "正在打包 ioscache.hsp...");
         let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
-        repack_ioscache_hsp(
+        repack_ioscache_hsp_with_boot(
             &tmpl_ioscache,
             &cache_so,
+            Some(&boot_so),
             &bundle,
             target_version_code,
             &ioscache_unsigned,
@@ -1387,6 +1401,7 @@ impl OhosInstallerEngine {
         let _ = fs::remove_file(&entry_unsigned);
 
         // 3. Install via embedded muka_hdc in dependency order: ioscache -> hmruntime -> harmonios
+        self.force_stop_target_bundle(addr);
         for (pct, label, path) in [
             (88u8, "ioscache.hsp", &ioscache_signed),
             (92u8, "hmruntime.hsp", &runtime_signed),
@@ -1398,6 +1413,9 @@ impl OhosInstallerEngine {
             self.push_log(format!("install {label}: {}", out.trim()));
             if !out.to_ascii_lowercase().contains("install bundle successfully") {
                 return Err(format!("安装 {label} 失败: {}", out.trim()));
+            }
+            if label == "ioscache.hsp" {
+                let _ = fs::write(sysroot.join(".ioscache_has_boot_v2"), b"1");
             }
         }
 
@@ -1421,6 +1439,62 @@ impl OhosInstallerEngine {
         self.save_persisted();
         let _ = self.refresh_device(addr);
         Ok("果易通运行环境安装完成".into())
+    }
+
+    fn ensure_iosboot_so(&self, addr: Option<&str>) -> Result<PathBuf, String> {
+        let sysroot = self.sysroot_dir();
+        let boot_so = sysroot.join("libhm_iosboot.so");
+        let boot_marker = sysroot.join(".iosboot_v2");
+        if boot_so.is_file() && boot_marker.is_file() {
+            return Ok(boot_so);
+        }
+        let find_local = |rel: &str| -> Option<PathBuf> {
+            [sysroot.join(rel), sysroot.join("ios-root").join(rel), sysroot.join("sim_ios_root").join(rel)]
+                .into_iter()
+                .find(|p| p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false))
+        };
+        let mut dyld = find_local("usr/lib/dyld");
+        let mut objc = find_local("usr/lib/libobjc-trampolines.dylib");
+        if dyld.is_none() || objc.is_none() {
+            if let Some(a) = addr {
+                let bundle = self.target_bundle();
+                for (rel, slot) in [
+                    ("usr/lib/dyld", &mut dyld),
+                    ("usr/lib/libobjc-trampolines.dylib", &mut objc),
+                ] {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    let local_dst = sysroot.join(rel);
+                    if let Some(parent) = local_dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let local_str = local_dst.to_string_lossy().to_string();
+                    for remote_prefix in [
+                        "data/storage/el2/base/files/ios-root",
+                        "data/storage/el2/base/files/sysroot",
+                    ] {
+                        let remote = format!("{remote_prefix}/{rel}");
+                        let _ = self.run_hdc(Some(a), &["file", "recv", "-b", &bundle, &remote, &local_str]);
+                        if local_dst.is_file() && local_dst.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                            *slot = Some(local_dst);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let dyld_path = dyld.ok_or_else(|| {
+            "缺少 usr/lib/dyld（无法端侧构建 libhm_iosboot.so），请重新导入 .ipsw".to_string()
+        })?;
+        let objc_path = objc.ok_or_else(|| {
+            "缺少 usr/lib/libobjc-trampolines.dylib（无法端侧构建 libhm_iosboot.so），请重新导入 .ipsw".to_string()
+        })?;
+        self.set_progress(10, "正在端侧纯 Rust 构建 libhm_iosboot.so...");
+        build_iosboot_so(&dyld_path, &objc_path, &boot_so, true, 8)?;
+        let _ = fs::write(&boot_marker, b"1");
+        self.push_log(format!("built on-device libhm_iosboot.so -> {}", boot_so.display()));
+        Ok(boot_so)
     }
 
     fn remote_file_size(&self, addr: &str, bundle: &str, remote_path: &str) -> Option<u64> {
@@ -1819,7 +1893,13 @@ impl OhosInstallerEngine {
         if can_patch_delta {
             let check_list = SIMULATOR_ROOT_TREES
                 .iter()
-                .map(|t| format!("test -d 'data/storage/el2/base/files/ios-root/{t}' || echo 'MISS:{t}'"))
+                .map(|t| {
+                    if t.ends_with(".app") {
+                        format!("test -f 'data/storage/el2/base/files/ios-root/{t}/Info.plist' || echo 'MISS:{t}'")
+                    } else {
+                        format!("test -d 'data/storage/el2/base/files/ios-root/{t}' || echo 'MISS:{t}'")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
             let probe = self
@@ -1907,6 +1987,7 @@ impl OhosInstallerEngine {
         let _ = fs::remove_file(&entry_unsigned);
 
         // 2. Install iossystm.hsp -> hmruntime.hsp -> harmonios.hap
+        self.force_stop_target_bundle(&dev.addr);
         for (pct, label, path) in [
             (83u8, "iossystm.hsp", &iossystm_signed),
             (86u8, "hmruntime.hsp", &runtime_signed),
@@ -1920,6 +2001,9 @@ impl OhosInstallerEngine {
             if !out.to_ascii_lowercase().contains("install bundle successfully") {
                 let _ = fs::remove_dir_all(&sim_work);
                 return Err(format!("安装 {label} 失败: {}", out.trim()));
+            }
+            if label == "ioscache.hsp" {
+                let _ = fs::write(sysroot.join(".ioscache_has_boot_v2"), b"1");
             }
         }
 
@@ -2231,6 +2315,7 @@ impl OhosInstallerEngine {
         let mut installed_home_mod: Option<(String, String)> = None;
 
         let pct_span = pct_end.saturating_sub(pct_start).max(1) as usize;
+        self.force_stop_target_bundle(&dev.addr);
         for item in rx {
             match item {
                 Ok(prep) => {
@@ -2458,6 +2543,7 @@ impl OhosInstallerEngine {
             let signed_pkg = work.join(format!("prebuilt-{ts}-signed.{ext}"));
             self.set_progress(65, "正在签名预打包模块...");
             sign_hap_native(&signing, ipa_path, &signed_pkg)?;
+            self.force_stop_target_bundle(addr);
             self.set_progress(82, "正在安装到设备...");
             let pstr = signed_pkg.to_string_lossy().to_string();
             let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
@@ -2517,6 +2603,7 @@ impl OhosInstallerEngine {
         ));
 
         let t_inst = std::time::Instant::now();
+        self.force_stop_target_bundle(addr);
         self.set_progress(82, "正在安装到设备...");
         let pstr = signed_hap.to_string_lossy().to_string();
         let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;

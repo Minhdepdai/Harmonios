@@ -30,8 +30,13 @@ fn err_json(msg: impl Into<String>) -> *mut c_char {
     into_cstr(json!({ "ok": false, "error": msg.into() }).to_string())
 }
 
+/// Free a C string allocated by `hm_ohos_inst_*`.
+///
+/// # Safety
+/// `ptr` must be null or a pointer previously returned by an `hm_ohos_inst_*`
+/// function in this library and freed at most once.
 #[no_mangle]
-pub extern "C" fn hm_ohos_inst_free_str(ptr: *mut c_char) {
+pub unsafe extern "C" fn hm_ohos_inst_free_str(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
             let _ = CString::from_raw(ptr);

@@ -37,13 +37,17 @@ const NECP_CLIENT_ACTION_COPY_LIST: u32 = 5;
 const NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE: u32 = 6;
 const NECP_CLIENT_ACTION_AGENT: u32 = 7;
 const NECP_CLIENT_ACTION_COPY_INTERFACE: u32 = 9;
-const NECP_CLIENT_ACTION_CLAIM: u32 = 11;
-const NECP_CLIENT_ACTION_SIGN: u32 = 12;
-const NECP_CLIENT_ACTION_UPDATE_CACHE: u32 = 13;
-const NECP_CLIENT_ACTION_COPY_CLIENT_UPDATE: u32 = 14;
-const NECP_CLIENT_ACTION_COPY_ROUTE_STATISTICS: u32 = 15;
+const NECP_CLIENT_ACTION_COPY_ROUTE_STATISTICS: u32 = 11;
+const NECP_CLIENT_ACTION_AGENT_USE: u32 = 12;
+const NECP_CLIENT_ACTION_MAP_SYSCTLS: u32 = 13;
+const NECP_CLIENT_ACTION_UPDATE_CACHE: u32 = 14;
+const NECP_CLIENT_ACTION_COPY_CLIENT_UPDATE: u32 = 15;
 const NECP_CLIENT_ACTION_COPY_UPDATED_RESULT: u32 = 16;
-const NECP_CLIENT_ACTION_GET_INTERFACE_ADDRESS: u32 = 17;
+const NECP_CLIENT_ACTION_ADD_FLOW: u32 = 17;
+const NECP_CLIENT_ACTION_REMOVE_FLOW: u32 = 18;
+const NECP_CLIENT_ACTION_CLAIM: u32 = 19;
+const NECP_CLIENT_ACTION_SIGN: u32 = 20;
+const NECP_CLIENT_ACTION_GET_INTERFACE_ADDRESS: u32 = 21;
 
 // XNU bsd/net/necp.h result TLV types
 const NECP_CLIENT_RESULT_POLICY_RESULT: u8 = 2;
@@ -86,8 +90,8 @@ impl State {
             let slot = inner.next_slot % NECP_MAX_FDS;
             inner.next_slot = inner.next_slot.wrapping_add(1);
             let fd = NECP_FD_BASE + slot;
-            if !inner.fds.contains_key(&fd) {
-                inner.fds.insert(fd, NecpFdState::default());
+            if let std::collections::hash_map::Entry::Vacant(slot) = inner.fds.entry(fd) {
+                slot.insert(NecpFdState::default());
                 return Some(fd);
             }
         }
@@ -95,7 +99,7 @@ impl State {
     }
 
     pub(crate) fn contains(&self, fd: u32) -> bool {
-        if fd < NECP_FD_BASE || fd >= NECP_FD_BASE + NECP_MAX_FDS {
+        if !(NECP_FD_BASE..NECP_FD_BASE + NECP_MAX_FDS).contains(&fd) {
             return false;
         }
         self.inner
@@ -105,7 +109,7 @@ impl State {
     }
 
     pub(crate) fn close(&self, fd: u32) -> bool {
-        if fd < NECP_FD_BASE || fd >= NECP_FD_BASE + NECP_MAX_FDS {
+        if !(NECP_FD_BASE..NECP_FD_BASE + NECP_MAX_FDS).contains(&fd) {
             return false;
         }
         self.inner
@@ -238,29 +242,46 @@ pub(crate) fn client_action(process: &Process, frame: &mut TrapFrame) -> bool {
             process.complete_bsd_ok(frame, 0)
         }
         NECP_CLIENT_ACTION_COPY_RESULT | NECP_CLIENT_ACTION_COPY_UPDATED_RESULT => {
+            if client_id_addr == 0 || client_id_len != 16 {
+                return process.complete_bsd_errno(frame, Errno::Einval);
+            }
             let mut uuid = [0u8; 16];
-            let has_uuid = client_id_addr != 0
-                && client_id_len == 16
-                && copy_in_guest(process, client_id_addr, &mut uuid);
-            if action == NECP_CLIENT_ACTION_COPY_UPDATED_RESULT && has_uuid {
-                if let Ok(mut inner) = process.necp.inner.lock() {
-                    if let Some(state) = inner.fds.get_mut(&fd) {
-                        if let Some(unread) = state.clients.get_mut(&uuid) {
-                            if !*unread {
-                                return process.complete_bsd_ok(frame, 0);
-                            }
-                            *unread = false;
-                        }
-                    }
+            if !copy_in_guest(process, client_id_addr, &mut uuid) {
+                return process.complete_bsd_errno(frame, Errno::Efault);
+            }
+            if uuid == [0u8; 16] {
+                let matched_uuid = process
+                    .necp
+                    .inner
+                    .lock()
+                    .ok()
+                    .and_then(|mut inner| {
+                        let state = inner.fds.get_mut(&fd)?;
+                        let (&client_uuid, unread) =
+                            state.clients.iter_mut().find(|(_, u)| **u)?;
+                        *unread = false;
+                        Some(client_uuid)
+                    });
+                let Some(matched_uuid) = matched_uuid else {
+                    return process.complete_bsd_errno(frame, Errno::Enoent);
+                };
+                if !copy_out_guest(process, client_id_addr, &matched_uuid) {
+                    return process.complete_bsd_errno(frame, Errno::Efault);
                 }
-            } else if has_uuid {
-                if let Ok(mut inner) = process.necp.inner.lock() {
-                    if let Some(state) = inner.fds.get_mut(&fd) {
-                        if let Some(unread) = state.clients.get_mut(&uuid) {
-                            *unread = false;
-                        }
-                    }
+            } else {
+                let Ok(mut inner) = process.necp.inner.lock() else {
+                    return process.complete_bsd_errno(frame, Errno::Eagain);
+                };
+                let Some(state) = inner.fds.get_mut(&fd) else {
+                    return process.complete_bsd_errno(frame, Errno::Ebadf);
+                };
+                let Some(unread) = state.clients.get_mut(&uuid) else {
+                    return process.complete_bsd_errno(frame, Errno::Enoent);
+                };
+                if action == NECP_CLIENT_ACTION_COPY_UPDATED_RESULT && !*unread {
+                    return process.complete_bsd_ok(frame, 0);
                 }
+                *unread = false;
             }
             let result = build_satisfied_wifi_result();
             if buffer_addr == 0 || buffer_size < result.len() {
@@ -320,10 +341,13 @@ pub(crate) fn client_action(process: &Process, frame: &mut TrapFrame) -> bool {
         | NECP_CLIENT_ACTION_SIGN
         | NECP_CLIENT_ACTION_UPDATE_CACHE
         | NECP_CLIENT_ACTION_COPY_ROUTE_STATISTICS
+        | NECP_CLIENT_ACTION_REMOVE_FLOW
         | NECP_CLIENT_ACTION_GET_INTERFACE_ADDRESS => process.complete_bsd_ok(frame, 0),
-        NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE | NECP_CLIENT_ACTION_AGENT => {
-            process.complete_bsd_errno(frame, Errno::Enoent)
-        }
+        NECP_CLIENT_ACTION_MAP_SYSCTLS => process.complete_bsd_errno(frame, Errno::Enotsup),
+        NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE
+        | NECP_CLIENT_ACTION_AGENT
+        | NECP_CLIENT_ACTION_AGENT_USE
+        | NECP_CLIENT_ACTION_ADD_FLOW => process.complete_bsd_errno(frame, Errno::Enoent),
         _ => process.complete_bsd_errno(frame, Errno::Enotsup),
     }
 }
@@ -398,5 +422,96 @@ mod tests {
         assert!(client_action(&process, &mut frame));
         assert_eq!(frame.result[0], Errno::Enoent as u64);
         assert_eq!(process.necp.poll_readable(fd), None);
+    }
+
+    unsafe extern "C" fn test_copy_in(
+        _ctx: *const core::ffi::c_void,
+        src: u64,
+        dst: *mut u8,
+        len: usize,
+    ) -> u32 {
+        std::ptr::copy_nonoverlapping(src as *const u8, dst, len);
+        0
+    }
+
+    unsafe extern "C" fn test_copy_out(
+        _ctx: *const core::ffi::c_void,
+        dst: u64,
+        src: *const u8,
+        len: usize,
+    ) -> u32 {
+        std::ptr::copy_nonoverlapping(src, dst as *mut u8, len);
+        0
+    }
+
+    #[test]
+    fn copy_updated_result_wildcard_and_unknown_uuid_return_enoent_when_drained() {
+        let mut process = Process::new(1, 0, 2);
+        process.copy_in = Some(test_copy_in);
+        process.copy_out = Some(test_copy_out);
+        let fd = process.necp.open().expect("open necp fd");
+        let added_uuid = [0x42u8; 16];
+        {
+            let mut inner = process.necp.inner.lock().unwrap();
+            inner.fds.get_mut(&fd).unwrap().clients.insert(added_uuid, true);
+        }
+
+        let mut wildcard = [0u8; 16];
+        let mut out_buf = [0u8; 64];
+        let mut frame = TrapFrame {
+            number: 502,
+            arguments: [
+                fd as u64,
+                NECP_CLIENT_ACTION_COPY_UPDATED_RESULT as u64,
+                wildcard.as_mut_ptr() as u64,
+                16,
+                out_buf.as_mut_ptr() as u64,
+                out_buf.len() as u64,
+                0,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert!(client_action(&process, &mut frame));
+        assert_eq!(frame.result[0], 40);
+        assert_eq!(wildcard, added_uuid);
+
+        // Second wildcard drain finds no unread client and must return ENOENT.
+        wildcard = [0u8; 16];
+        let mut drain_frame = TrapFrame {
+            number: 502,
+            arguments: [
+                fd as u64,
+                NECP_CLIENT_ACTION_COPY_UPDATED_RESULT as u64,
+                wildcard.as_mut_ptr() as u64,
+                16,
+                out_buf.as_mut_ptr() as u64,
+                out_buf.len() as u64,
+                0,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert!(client_action(&process, &mut drain_frame));
+        assert_eq!(drain_frame.result[0], Errno::Enoent as u64);
+
+        // Unknown non-zero client_id also returns ENOENT instead of spinning.
+        let mut unknown = [0x99u8; 16];
+        let mut unknown_frame = TrapFrame {
+            number: 502,
+            arguments: [
+                fd as u64,
+                NECP_CLIENT_ACTION_COPY_UPDATED_RESULT as u64,
+                unknown.as_mut_ptr() as u64,
+                16,
+                out_buf.as_mut_ptr() as u64,
+                out_buf.len() as u64,
+                0,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert!(client_action(&process, &mut unknown_frame));
+        assert_eq!(unknown_frame.result[0], Errno::Enoent as u64);
     }
 }

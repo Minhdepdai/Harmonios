@@ -47,8 +47,11 @@ struct Slot {
 
 type Key = (usize, u64);
 
+type WaiterVec = Vec<Weak<Slot>>;
+type WaiterShardMap = HashMap<Key, WaiterVec>;
+
 const SHARDS: usize = 64;
-static WAITERS: std::sync::OnceLock<[Mutex<HashMap<Key, Vec<Weak<Slot>>>>; SHARDS]> =
+static WAITERS: std::sync::OnceLock<[Mutex<WaiterShardMap>; SHARDS]> =
     std::sync::OnceLock::new();
 
 #[inline]
@@ -56,7 +59,7 @@ fn shard_index(key: Key) -> usize {
     (((key.1 >> 4) ^ (key.0 as u64 >> 4)) as usize) & (SHARDS - 1)
 }
 
-fn with_bucket<R>(key: Key, f: impl FnOnce(&mut HashMap<Key, Vec<Weak<Slot>>>) -> R) -> R {
+fn with_bucket<R>(key: Key, f: impl FnOnce(&mut WaiterShardMap) -> R) -> R {
     let shards = WAITERS.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
     let mut guard = shards[shard_index(key)]
         .lock()
@@ -258,7 +261,7 @@ pub(super) fn wait_controlled(
                 if control.0.is_some() {
                     woken = slot
                         .cond
-                        .wait_timeout(woken, Duration::from_millis(100))
+                        .wait_timeout(woken, Duration::from_millis(250))
                         .unwrap_or_else(|error| error.into_inner())
                         .0;
                 } else {
@@ -279,7 +282,7 @@ pub(super) fn wait_controlled(
                     .wait_timeout(
                         woken,
                         if control.0.is_some() {
-                            (deadline - now).min(Duration::from_millis(100))
+                            (deadline - now).min(Duration::from_millis(250))
                         } else {
                             deadline - now
                         },

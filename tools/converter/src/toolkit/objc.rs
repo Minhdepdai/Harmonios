@@ -14,7 +14,7 @@ fn be(b: &[u8], p: usize) -> Result<u32> {
     ))
 }
 pub fn inspect(b: &[u8]) -> Result<Value> {
-    let m = harmonios_runtime::macho::parse(b)?;
+    let m = harmonios_format::macho::parse(b)?;
     if m.file_type != 6
         || m.cpu_subtype & 0xffffff != 2
         || m.platform != Some(2)

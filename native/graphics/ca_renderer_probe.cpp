@@ -253,6 +253,11 @@ size_t hm_metal_objc_render_pipeline_reflection(uint64_t vertex, uint64_t fragme
     size_t *out_member_count);
 uint64_t hm_metal_objc_pipeline_clone(uint64_t pipeline);
 void hm_metal_objc_pipeline_release(uint64_t pipeline);
+uint64_t hm_metal_objc_device_new_compute_pipeline(uint64_t device, uint64_t compute_function);
+void hm_metal_objc_compute_pipeline_release(uint64_t pipeline);
+uint64_t hm_metal_objc_compute_pipeline_max_total_threads(uint64_t pipeline);
+uint64_t hm_metal_objc_compute_pipeline_thread_execution_width(uint64_t pipeline);
+uint64_t hm_metal_objc_compute_pipeline_static_threadgroup_memory(uint64_t pipeline);
 uint64_t hm_metal_objc_texture_protection_options(uint64_t texture);
 int32_t hm_metal_objc_command_buffer_set_protection_options(uint64_t command_buffer, uint64_t options);
 uint64_t hm_metal_objc_device_new_buffer(uint64_t device, const uint8_t *bytes,
@@ -1035,6 +1040,7 @@ constexpr const char *kFacadeProtocols[kFacadeCount][3] = {
     {"MTLSamplerState", "MTLAllocation", nullptr},
     {"MTLBlitCommandEncoder", "MTLCommandEncoder", nullptr},
     {"MTLDepthStencilState", nullptr, nullptr},
+    {"MTLComputePipelineState", nullptr, nullptr},
 };
 
 void *MethodSignatureForSelector(void *self, void *, void *selector)
@@ -1090,7 +1096,7 @@ const std::array<const char *, kFacadeCount> g_facadeNames {{
     "HarmoniosMetalLibrary", "HarmoniosMetalFunction", "HarmoniosMetalRenderPipelineState",
     "HarmoniosMetalBuffer", "HarmoniosMetalRenderCommandEncoder",
     "HarmoniosMetalSamplerState", "HarmoniosMetalBlitCommandEncoder",
-    "HarmoniosMetalDepthStencilState"
+    "HarmoniosMetalDepthStencilState", "HarmoniosMetalComputePipelineState"
 }};
 
 
@@ -1229,6 +1235,7 @@ void ReleaseRustHandle(FacadeKind kind, uint64_t handle)
     case FacadeKind::Sampler: hm_metal_objc_sampler_release(handle); break;
     case FacadeKind::BlitEncoder: hm_metal_objc_blit_release(handle); break;
     case FacadeKind::DepthStencil: hm_metal_objc_depth_stencil_release(handle); break;
+    case FacadeKind::ComputePipeline: hm_metal_objc_compute_pipeline_release(handle); break;
     case FacadeKind::Count: break;
     }
 }
@@ -1356,24 +1363,41 @@ bool DeviceSupportsFeatureSet(void *, void *, uint64_t featureSet)
 }
 void *DeviceNewDepthStencil(void *self, void *, void *descriptor);
 void *DeviceNewLibraryURL(void *self, void *, void *url, void **error);
+void *DeviceNewLibraryURLOptions(void *self, void *, void *url, void *options, void **error);
 void *DeviceNewLibraryData(void *self, void *, void *data, void **error);
 void *DeviceNewLibrarySource(void *self, void *, void *source, void *options, void **error);
 void DeviceNewLibrarySourceAsync(void *self, void *, void *source, void *options, void *completionHandler);
 void *DeviceNewDefaultLibrary(void *self, void *);
+void *DeviceNewDefaultLibraryWithBundle(void *self, void *, void *bundle, void **error);
+void *MakeMetalNSError(const char *domain, int64_t code);
 void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **error);
 void DeviceNewRenderPipelineAsync(void *self, void *, void *descriptor, void *completionHandler);
 void *DeviceNewRenderPipelineOptionsReflection(void *self, void *, void *descriptor,
     uint64_t options, void **reflection, void **error);
 void DeviceNewRenderPipelineOptionsAsync(void *self, void *, void *descriptor,
     uint64_t options, void *completionHandler);
+void *DeviceNewComputePipelineFunction(void *self, void *, void *function, void **error);
+void DeviceNewComputePipelineFunctionAsync(void *self, void *, void *function, void *completionHandler);
+void *DeviceNewComputePipelineFunctionOptionsReflection(void *self, void *, void *function,
+    uint64_t options, void **reflection, void **error);
+void DeviceNewComputePipelineFunctionOptionsAsync(void *self, void *, void *function,
+    uint64_t options, void *completionHandler);
+void *DeviceNewComputePipelineDescriptor(void *self, void *, void *descriptor, void **error);
+void *DeviceNewComputePipelineDescriptorOptionsReflection(void *self, void *, void *descriptor,
+    uint64_t options, void **reflection, void **error);
 void DeviceNewComputePipelineOptionsAsync(void *self, void *, void *descriptor,
     uint64_t options, void *completionHandler);
+void *ComputePipelineLabel(void *, void *);
+uint64_t ComputePipelineMaxTotalThreads(void *self, void *);
+uint64_t ComputePipelineThreadExecutionWidth(void *self, void *);
+uint64_t ComputePipelineStaticThreadgroupMemory(void *self, void *);
 void *DeviceNewSampler(void *self, void *, void *descriptor);
 void *SamplerDevice(void *, void *);
 void *SamplerLabel(void *, void *);
 void *LibraryNewFunction(void *self, void *, void *name);
 void *LibraryNewFunctionConstants(void *self, void *, void *name, void *constantValues, void **error);
 void LibraryNewFunctionConstantsAsync(void *self, void *, void *name, void *constantValues, void *completionHandler);
+void *LibraryNewFunctionDescriptorNoArchive(void *self, void *, void *descriptor, void **error);
 void *LibraryNewFunctionDescriptor(void *self, void *, void *descriptor, void *archive, void **error);
 void LibraryNewFunctionDescriptorAsync(void *self, void *, void *descriptor, void *completionHandler);
 void *FunctionName(void *self, void *);
@@ -1578,13 +1602,15 @@ bool EnsureFacades()
         {"supportsFamily:", reinterpret_cast<void *>(&DeviceSupportsFamily), "B24@0:8q16"},
         {"supportsFeatureSet:", reinterpret_cast<void *>(&DeviceSupportsFeatureSet), "B24@0:8Q16"},
         {"newLibraryWithURL:error:", reinterpret_cast<void *>(&DeviceNewLibraryURL), "@32@0:8@16^@24"},
+        {"newLibraryWithURL:options:error:", reinterpret_cast<void *>(&DeviceNewLibraryURLOptions), "@40@0:8@16@24^@32"},
         {"newLibraryWithFile:error:", reinterpret_cast<void *>(&DeviceNewLibraryURL), "@32@0:8@16^@24"},
+        {"newLibraryWithFile:options:error:", reinterpret_cast<void *>(&DeviceNewLibraryURLOptions), "@40@0:8@16@24^@32"},
         {"newLibraryWithData:error:", reinterpret_cast<void *>(&DeviceNewLibraryData), "@32@0:8@16^@24"},
         {"newLibraryWithSource:options:error:", reinterpret_cast<void *>(&DeviceNewLibrarySource), "@40@0:8@16@24^@32"},
         {"newLibraryWithSource:options:completionHandler:",
             reinterpret_cast<void *>(&DeviceNewLibrarySourceAsync), "v40@0:8@16@24@?32"},
         {"newDefaultLibrary", reinterpret_cast<void *>(&DeviceNewDefaultLibrary), "@16@0:8"},
-        {"newDefaultLibraryWithBundle:error:", reinterpret_cast<void *>(&DeviceNewDefaultLibrary), "@32@0:8@16^@24"},
+        {"newDefaultLibraryWithBundle:error:", reinterpret_cast<void *>(&DeviceNewDefaultLibraryWithBundle), "@32@0:8@16^@24"},
         {"newBufferWithLength:options:", reinterpret_cast<void *>(&DeviceNewBufferLength), "@32@0:8Q16Q24"},
         {"newBufferWithBytes:length:options:", reinterpret_cast<void *>(&DeviceNewBufferBytes), "@40@0:8r^v16Q24Q32"},
         {"newRenderPipelineStateWithDescriptor:error:", reinterpret_cast<void *>(&DeviceNewRenderPipeline), "@32@0:8@16^@24"},
@@ -1594,6 +1620,18 @@ bool EnsureFacades()
             reinterpret_cast<void *>(&DeviceNewRenderPipelineOptionsReflection), "@48@0:8@16Q24^@32^@40"},
         {"newRenderPipelineStateWithDescriptor:options:completionHandler:",
             reinterpret_cast<void *>(&DeviceNewRenderPipelineOptionsAsync), "v40@0:8@16Q24@?32"},
+        {"newComputePipelineStateWithFunction:error:",
+            reinterpret_cast<void *>(&DeviceNewComputePipelineFunction), "@32@0:8@16^@24"},
+        {"newComputePipelineStateWithFunction:completionHandler:",
+            reinterpret_cast<void *>(&DeviceNewComputePipelineFunctionAsync), "v32@0:8@16@?24"},
+        {"newComputePipelineStateWithFunction:options:reflection:error:",
+            reinterpret_cast<void *>(&DeviceNewComputePipelineFunctionOptionsReflection), "@48@0:8@16Q24^@32^@40"},
+        {"newComputePipelineStateWithFunction:options:completionHandler:",
+            reinterpret_cast<void *>(&DeviceNewComputePipelineFunctionOptionsAsync), "v40@0:8@16Q24@?32"},
+        {"newComputePipelineStateWithDescriptor:error:",
+            reinterpret_cast<void *>(&DeviceNewComputePipelineDescriptor), "@32@0:8@16^@24"},
+        {"newComputePipelineStateWithDescriptor:options:reflection:error:",
+            reinterpret_cast<void *>(&DeviceNewComputePipelineDescriptorOptionsReflection), "@48@0:8@16Q24^@32^@40"},
         {"newComputePipelineStateWithDescriptor:options:completionHandler:",
             reinterpret_cast<void *>(&DeviceNewComputePipelineOptionsAsync), "v40@0:8@16Q24@?32"},
         {"newSamplerStateWithDescriptor:", reinterpret_cast<void *>(&DeviceNewSampler), "@24@0:8@16"},
@@ -1668,11 +1706,14 @@ bool EnsureFacades()
         {"blitCommandEncoderWithDescriptor:", reinterpret_cast<void *>(&CommandBufferBlitEncoderDescriptor), "@24@0:8@16"},
     };
     const MethodSpec libraryMethods[] = {
+        {"device", reinterpret_cast<void *>(&PipelineDevice), "@16@0:8"},
         {"newFunctionWithName:", reinterpret_cast<void *>(&LibraryNewFunction), "@24@0:8@16"},
         {"newFunctionWithName:constantValues:error:",
             reinterpret_cast<void *>(&LibraryNewFunctionConstants), "@40@0:8@16@24^@32"},
         {"newFunctionWithName:constantValues:completionHandler:",
             reinterpret_cast<void *>(&LibraryNewFunctionConstantsAsync), "v40@0:8@16@24@?32"},
+        {"newFunctionWithDescriptor:error:",
+            reinterpret_cast<void *>(&LibraryNewFunctionDescriptorNoArchive), "@32@0:8@16^@24"},
         {"newFunctionWithDescriptor:destinationArchive:error:",
             reinterpret_cast<void *>(&LibraryNewFunctionDescriptor), "@40@0:8@16@24^@32"},
         {"newFunctionWithDescriptor:completionHandler:",
@@ -1769,6 +1810,13 @@ bool EnsureFacades()
         {"hash", reinterpret_cast<void *>(&DepthHash), "Q16@0:8"},
         {"gpuResourceID", reinterpret_cast<void *>(&DepthGpuResourceID), "{MTLResourceID=Q}16@0:8"},
     };
+    const MethodSpec computePipelineMethods[] = {
+        {"device", reinterpret_cast<void *>(&PipelineDevice), "@16@0:8"},
+        {"label", reinterpret_cast<void *>(&ComputePipelineLabel), "@16@0:8"},
+        {"maxTotalThreadsPerThreadgroup", reinterpret_cast<void *>(&ComputePipelineMaxTotalThreads), "Q16@0:8"},
+        {"threadExecutionWidth", reinterpret_cast<void *>(&ComputePipelineThreadExecutionWidth), "Q16@0:8"},
+        {"staticThreadgroupMemoryLength", reinterpret_cast<void *>(&ComputePipelineStaticThreadgroupMemory), "Q16@0:8"},
+    };
     const MethodSpec fallbackMethods[] = {
         {"dealloc", reinterpret_cast<void *>(&Dealloc), "v16@0:8"},
         {"methodSignatureForSelector:", reinterpret_cast<void *>(&MethodSignatureForSelector), "@24@0:8:16"},
@@ -1776,16 +1824,16 @@ bool EnsureFacades()
     };
     const MethodSpec *methods[kFacadeCount] = {deviceMethods, textureMethods, queueMethods, bufferMethods,
         libraryMethods, functionMethods, pipelineMethods, realBufferMethods, encoderMethods, samplerMethods,
-        blitMethods, depthStencilMethods};
+        blitMethods, depthStencilMethods, computePipelineMethods};
     const size_t counts[kFacadeCount] = {
         std::size(deviceMethods), std::size(textureMethods), std::size(queueMethods), std::size(bufferMethods),
         std::size(libraryMethods), std::size(functionMethods), std::size(pipelineMethods),
         std::size(realBufferMethods), std::size(encoderMethods), std::size(samplerMethods),
-        std::size(blitMethods), std::size(depthStencilMethods)
+        std::size(blitMethods), std::size(depthStencilMethods), std::size(computePipelineMethods)
     };
     const char *superclasses[kFacadeCount] = {"_MTLDevice", "_MTLResource", "_MTLCommandQueue", "_MTLCommandBuffer",
         "_MTLLibrary", "_MTLFunction", "_MTLRenderPipelineState", "_MTLBuffer", "_MTLRenderCommandEncoder",
-        "_MTLSamplerState", "_MTLBlitCommandEncoder", "_MTLDepthStencilState"};
+        "_MTLSamplerState", "_MTLBlitCommandEncoder", "_MTLDepthStencilState", "_MTLComputePipelineState"};
     const char *protocols[kFacadeCount][3] = {
         {"MTLDeviceSPI", "MTLDevice", nullptr},
         {"MTLTexture", "MTLTextureImplementation", nullptr},
@@ -1799,6 +1847,7 @@ bool EnsureFacades()
         {"MTLSamplerState", nullptr, nullptr},
         {"MTLBlitCommandEncoder", nullptr, nullptr},
         {"MTLDepthStencilState", nullptr, nullptr},
+        {"MTLComputePipelineState", nullptr, nullptr},
     };
     void *nsobject = GetClass("NSObject");
     if (!nsobject) {
@@ -2654,37 +2703,41 @@ std::vector<uint8_t> ReadFileBytes(const char *path)
 {
     std::string actual = path ? path : "";
 #if !defined(__APPLE__)
-    // Guest frameworks resolve against the shared application sysroot that
-    // every module's AppRunner stages into (and the installer populates).
-    // The legacy launcher-module staging stays as a fallback for hosts that
-    // have not restaged since the move to the application files directory.
-    if (actual.rfind("/System/Library", 0) == 0) {
-        if (const char *envRoot = std::getenv("HM_SYSROOT"); envRoot && envRoot[0]) {
-            const std::string candidate = std::string(envRoot) + actual;
-            std::ifstream probe(candidate, std::ios::binary);
-            if (probe) {
+    // Guest frameworks resolve against the simulator ios-root first, then the shared
+    // application sysroot that every module's AppRunner stages into.
+    const bool isGuestAbsolute =
+        actual.rfind("/System/", 0) == 0 ||
+        actual.rfind("/Applications/", 0) == 0 ||
+        actual.rfind("/usr/", 0) == 0 ||
+        actual.rfind("/Library/", 0) == 0;
+    if (isGuestAbsolute) {
+        const char *const envRoots[] = {
+            std::getenv("HM_SIM_IOS_ROOT"),
+            "/data/storage/el2/base/files/ios-root",
+            std::getenv("HM_SYSROOT"),
+            "/data/storage/el2/base/files/sysroot",
+            "/data/storage/el2/base/haps/harmonios/files/sysroot",
+        };
+        for (const char *root : envRoots) {
+            if (!root || !root[0]) continue;
+            const std::string candidate = std::string(root) + actual;
+            if (access(candidate.c_str(), R_OK) == 0) {
                 actual = candidate;
-            }
-        }
-        if (actual.rfind("/System/Library", 0) == 0) {
-            static const char *const roots[] = {
-                "/data/storage/el2/base/files/sysroot",
-                "/data/storage/el2/base/haps/harmonios/files/sysroot",
-            };
-            for (const char *root : roots) {
-                const std::string candidate = std::string(root) + actual;
-                std::ifstream probe(candidate, std::ios::binary);
-                if (probe) {
-                    actual = candidate;
-                    break;
-                }
+                break;
             }
         }
     }
 #endif
-    std::ifstream file(actual, std::ios::binary);
+    std::ifstream file(actual, std::ios::binary | std::ios::ate);
     if (!file) return {};
-    auto bytes = std::vector<uint8_t>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    const auto endPos = file.tellg();
+    if (endPos <= 0) return {};
+    const size_t fileSize = static_cast<size_t>(endPos);
+    file.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes(fileSize);
+    if (!file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(fileSize))) {
+        return {};
+    }
     if (bytes.size() >= 8 && std::memcmp(bytes.data(), "\xca\xfe\xba\xbe", 4) == 0) {
         auto bigEndian32 = [&](size_t offset) {
             return (uint32_t(bytes[offset]) << 24) | (uint32_t(bytes[offset + 1]) << 16) |
@@ -2714,23 +2767,70 @@ std::vector<uint8_t> ReadFileBytes(const char *path)
     return bytes;
 }
 
-void *DeviceNewLibraryURL(void *self, void *, void *url, void **)
+static const char *ExtractPathFromUrlOrString(void *urlOrStr)
 {
-    const char *path = url ? reinterpret_cast<const char *>(CallObject(url, "fileSystemRepresentation")) : nullptr;
-    if (!path && url) path = reinterpret_cast<const char *>(CallObject(url, "path"));
-    if (!path) return nullptr;
+    if (!urlOrStr) return nullptr;
+    if (Lookup(urlOrStr, "fileSystemRepresentation")) {
+        if (const char *fs = reinterpret_cast<const char *>(CallObject(urlOrStr, "fileSystemRepresentation"))) {
+            return fs;
+        }
+    }
+    if (Lookup(urlOrStr, "UTF8String")) {
+        if (const char *utf8 = reinterpret_cast<const char *>(CallObject(urlOrStr, "UTF8String"))) {
+            return utf8;
+        }
+    }
+    if (Lookup(urlOrStr, "path")) {
+        void *pathObj = CallObject(urlOrStr, "path");
+        if (pathObj && Lookup(pathObj, "UTF8String")) {
+            return reinterpret_cast<const char *>(CallObject(pathObj, "UTF8String"));
+        }
+    }
+    return nullptr;
+}
+
+void *DeviceNewLibraryURL(void *self, void *, void *url, void **outError)
+{
+    if (outError) *outError = nullptr;
+    const char *path = ExtractPathFromUrlOrString(url);
+    if (!path || !path[0]) {
+        if (outError) *outError = MakeMetalNSError("MTLLibraryErrorDomain", 1);
+        return nullptr;
+    }
     const auto bytes = ReadFileBytes(path);
     if (bytes.empty()) {
         Log("ERROR", std::string("library file is empty or missing: ") + path);
+#if HM_CA_HAS_HILOG
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "DeviceNewLibraryURL missing/empty: %{public}s", path);
+#endif
+        if (outError) *outError = MakeMetalNSError("MTLLibraryErrorDomain", 1);
         return nullptr;
     }
     uint64_t library = hm_metal_objc_device_new_library_with_data(Handle(self), bytes.data(), bytes.size());
     if (!library) {
-        Log("ERROR", std::string("newLibraryWithData failed: ") + path + ": " + BridgeError());
+        const std::string err = BridgeError();
+        Log("ERROR", std::string("newLibraryWithData failed: ") + path + ": " + err);
+#if HM_CA_HAS_HILOG
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosCARenderer",
+            "DeviceNewLibraryURL failed path=%{public}s bytes=%{public}zu err=%{public}s",
+            path, bytes.size(), err.c_str());
+#endif
+        if (outError) *outError = MakeMetalNSError("MTLLibraryErrorDomain", 1);
         return nullptr;
     }
     Log("INFO", std::string("library loaded: ") + path + " bytes=" + std::to_string(bytes.size()));
+#if HM_CA_HAS_HILOG
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+        "DeviceNewLibraryURL loaded path=%{public}s bytes=%{public}zu handle=%{public}llu",
+        path, bytes.size(), static_cast<unsigned long long>(library));
+#endif
     return MakeFacade(FacadeKind::Library, library);
+}
+
+void *DeviceNewLibraryURLOptions(void *self, void *sel, void *url, void *, void **outError)
+{
+    return DeviceNewLibraryURL(self, sel, url, outError);
 }
 
 void *DeviceNewLibraryData(void *self, void *, void *data, void **outError)
@@ -2805,6 +2905,70 @@ void *DeviceNewDefaultLibrary(void *self, void *)
 #endif
     void *url = CallObjects(GetClass("NSString"), "stringWithUTF8String:", const_cast<char *>(path));
     return DeviceNewLibraryURL(self, nullptr, url, nullptr);
+}
+
+void *DeviceNewDefaultLibraryWithBundle(void *self, void *, void *bundle, void **outError)
+{
+    if (outError) *outError = nullptr;
+    if (!bundle) {
+        return DeviceNewDefaultLibrary(self, nullptr);
+    }
+    void *nsStringCls = GetClass("NSString");
+    void *resName = nsStringCls
+        ? CallObjects(nsStringCls, "stringWithUTF8String:", const_cast<char *>("default"))
+        : nullptr;
+    void *resExt = nsStringCls
+        ? CallObjects(nsStringCls, "stringWithUTF8String:", const_cast<char *>("metallib"))
+        : nullptr;
+    if (resName && resExt) {
+        void *resUrl = Lookup(bundle, "URLForResource:withExtension:")
+            ? CallObjects(bundle, "URLForResource:withExtension:", resName, resExt)
+            : nullptr;
+        if (resUrl) {
+            if (void *lib = DeviceNewLibraryURL(self, nullptr, resUrl, outError)) {
+                return lib;
+            }
+        }
+        void *resPath = Lookup(bundle, "pathForResource:ofType:")
+            ? CallObjects(bundle, "pathForResource:ofType:", resName, resExt)
+            : nullptr;
+        if (resPath) {
+            if (void *lib = DeviceNewLibraryURL(self, nullptr, resPath, outError)) {
+                return lib;
+            }
+        }
+    }
+    std::string bundleDesc = "(unknown)";
+    if (Lookup(bundle, "bundlePath")) {
+        void *bpObj = CallObject(bundle, "bundlePath");
+        const char *bp = bpObj && Lookup(bpObj, "UTF8String")
+            ? reinterpret_cast<const char *>(CallObject(bpObj, "UTF8String"))
+            : nullptr;
+        if (bp && bp[0]) {
+            bundleDesc = bp;
+            const std::string candidates[2] = {
+                bundleDesc + "/default.metallib",
+                bundleDesc + "/Resources/default.metallib",
+            };
+            for (const std::string &cand : candidates) {
+                if (!nsStringCls) break;
+                void *candStr = CallObjects(nsStringCls, "stringWithUTF8String:",
+                    const_cast<char *>(cand.c_str()));
+                if (candStr) {
+                    if (void *lib = DeviceNewLibraryURL(self, nullptr, candStr, outError)) {
+                        return lib;
+                    }
+                }
+            }
+        }
+    }
+    Log("WARN", "DeviceNewDefaultLibraryWithBundle failed for bundle: " + bundleDesc);
+#if HM_CA_HAS_HILOG
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+        "DeviceNewDefaultLibraryWithBundle failed bundle=%{public}s", bundleDesc.c_str());
+#endif
+    if (outError && !*outError) *outError = MakeMetalNSError("MTLLibraryErrorDomain", 1);
+    return nullptr;
 }
 
 void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
@@ -3019,24 +3183,35 @@ void *LibraryNewFunction(void *self, void *, void *name)
 
 void *LibraryNewFunctionDescriptor(void *self, void *, void *descriptor, void *archive, void **error)
 {
+    if (error) *error = nullptr;
     void *nameObject = descriptor ? CallObject(descriptor, "name") : nullptr;
     const char *name = nameObject ? reinterpret_cast<const char *>(CallObject(nameObject, "UTF8String")) : nullptr;
     if (!name) {
         t_facadeError = "function descriptor has no name";
         Log("ERROR", t_facadeError);
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
         return nullptr;
     }
     uint64_t reflection = hm_metal_objc_library_new_function(Handle(self), name);
     if (!reflection) {
         t_facadeError = BridgeError();
         Log("ERROR", "function descriptor reflection base: " + t_facadeError);
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
         return nullptr;
     }
     void *base = MakeFacade(FacadeKind::Function, reflection, self);
-    if (!base) return nullptr;
+    if (!base) {
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
+        return nullptr;
+    }
     void *specialized = FunctionNewSpecialized(base, nullptr, descriptor, archive, nullptr, error);
     CallVoid(base, "release");
     return specialized;
+}
+
+void *LibraryNewFunctionDescriptorNoArchive(void *self, void *, void *descriptor, void **error)
+{
+    return LibraryNewFunctionDescriptor(self, nullptr, descriptor, nullptr, error);
 }
 
 uint64_t FunctionType(void *self, void *)
@@ -3125,16 +3300,20 @@ size_t FunctionConstantSize(uint64_t type)
 }
 
 void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive,
-    void *cache, void **)
+    void *cache, void **error)
 {
+    if (error) *error = nullptr;
+    (void)archive;
+    (void)cache;
 #if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
     extern void *(*g_probeFunctionProvider)(void *);
     if (g_probeFunctionProvider && descriptor && !archive && !cache)
         return g_probeFunctionProvider(descriptor);
 #endif
-    if (!descriptor || archive || cache) {
-        t_facadeError = "specialized function archives/caches are not implemented by this scene-0 bridge";
+    if (!descriptor) {
+        t_facadeError = "specialized function requires a descriptor";
         Log("ERROR", t_facadeError);
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
         return nullptr;
     }
     void *library = Parent(self);
@@ -3143,6 +3322,7 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     if (!library || Kind(library) != FacadeKind::Library || !name) {
         t_facadeError = "specialized function has no real library or descriptor name";
         Log("ERROR", t_facadeError);
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
         return nullptr;
     }
     void *constantValues = CallObject(descriptor, "constantValues");
@@ -3175,6 +3355,7 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
             if (indexedArray) CallVoid(indexedArray, "release");
             t_facadeError = "could not read the real function constant arrays";
             Log("ERROR", t_facadeError);
+            if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
             return nullptr;
         }
         static const uint8_t zeroes[64] {};
@@ -3201,6 +3382,7 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
             CallVoid(indexedArray, "release");
             t_facadeError = reflectionError;
             Log("ERROR", "function constant reflection: " + t_facadeError);
+            if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
             return nullptr;
         }
         constantNames.reserve(declared);
@@ -3233,6 +3415,7 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
                 CallVoid(indexedArray, "release");
                 t_facadeError = BridgeError();
                 Log("ERROR", "function constant reflection: " + t_facadeError);
+                if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
                 return nullptr;
             }
             const bool hasIndex = info.index != std::numeric_limits<uint64_t>::max();
@@ -3252,6 +3435,7 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
                 t_facadeError = "invalid or unsupported function constant MTLDataType " +
                     std::to_string(type);
                 Log("ERROR", t_facadeError);
+                if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
                 return nullptr;
             }
             const void *data = selected ? CallObject(selected, "data") : zeroes;
@@ -3288,6 +3472,7 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
                 CallVoid(indexedArray, "release");
                 t_facadeError = "function constant has no data bytes";
                 Log("ERROR", t_facadeError);
+                if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
                 return nullptr;
             }
             if (useIndex) {
@@ -3385,6 +3570,7 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     if (!function) {
         t_facadeError = BridgeError();
         Log("ERROR", "newSpecializedFunctionWithDescriptor: " + t_facadeError);
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 1);
         return nullptr;
     }
     Log("INFO", "real specialized function created with " + std::to_string(constants.size()) + " constant values");
@@ -3562,10 +3748,115 @@ void DeviceNewLibrarySourceAsync(void *self, void *, void *source, void *options
     if (lib) CallVoid(lib, "release");
 }
 
-void DeviceNewComputePipelineOptionsAsync(void *, void *, void *, uint64_t, void *completionHandler)
+static void *CreateComputePipelineFromFunction(void *deviceObj, void *functionObj, void **error)
 {
-    void *err = MakeMetalNSError("MTLLibraryErrorDomain", 3);
-    InvokeMetalBlock3(completionHandler, nullptr, nullptr, err);
+    if (error) *error = nullptr;
+    const uint64_t devHandle = Handle(deviceObj);
+    const uint64_t fnHandle = Handle(functionObj);
+    if (!devHandle || !fnHandle) {
+        t_facadeError = "compute pipeline requires valid device and function handles";
+        Log("ERROR", t_facadeError);
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+        return nullptr;
+    }
+    const uint64_t pipeline = hm_metal_objc_device_new_compute_pipeline(devHandle, fnHandle);
+    if (!pipeline) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "newComputePipelineState failed: " + t_facadeError);
+#if HM_CA_HAS_HILOG
+        static std::atomic<unsigned> failLogs {0};
+        if (failLogs.fetch_add(1, std::memory_order_relaxed) < 24) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "MTLDevice newComputePipelineState failed fn=%{public}llu err=%{public}s",
+                static_cast<unsigned long long>(fnHandle), t_facadeError.c_str());
+        }
+#endif
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+        return nullptr;
+    }
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> okLogs {0};
+    if (okLogs.fetch_add(1, std::memory_order_relaxed) < 24) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLDevice newComputePipelineState created fn=%{public}llu pso=%{public}llu",
+            static_cast<unsigned long long>(fnHandle), static_cast<unsigned long long>(pipeline));
+    }
+#endif
+    return MakeFacade(FacadeKind::ComputePipeline, pipeline);
+}
+
+void *DeviceNewComputePipelineFunction(void *self, void *, void *function, void **error)
+{
+    return CreateComputePipelineFromFunction(self, function, error);
+}
+
+void DeviceNewComputePipelineFunctionAsync(void *self, void *, void *function, void *completionHandler)
+{
+    void *err = nullptr;
+    void *pso = DeviceNewComputePipelineFunction(self, nullptr, function, &err);
+    if (!pso && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+    InvokeMetalBlock2(completionHandler, pso, err);
+    if (pso) CallVoid(pso, "release");
+}
+
+void *DeviceNewComputePipelineFunctionOptionsReflection(void *self, void *, void *function,
+    uint64_t, void **reflection, void **error)
+{
+    if (reflection) *reflection = nullptr;
+    return CreateComputePipelineFromFunction(self, function, error);
+}
+
+void DeviceNewComputePipelineFunctionOptionsAsync(void *self, void *, void *function,
+    uint64_t, void *completionHandler)
+{
+    void *err = nullptr;
+    void *pso = DeviceNewComputePipelineFunction(self, nullptr, function, &err);
+    if (!pso && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+    InvokeMetalBlock3(completionHandler, pso, nullptr, err);
+    if (pso) CallVoid(pso, "release");
+}
+
+void *DeviceNewComputePipelineDescriptorOptionsReflection(void *self, void *, void *descriptor,
+    uint64_t, void **reflection, void **error)
+{
+    if (reflection) *reflection = nullptr;
+    void *function = descriptor ? CallObject(descriptor, "computeFunction") : nullptr;
+    return CreateComputePipelineFromFunction(self, function, error);
+}
+
+void *DeviceNewComputePipelineDescriptor(void *self, void *, void *descriptor, void **error)
+{
+    return DeviceNewComputePipelineDescriptorOptionsReflection(self, nullptr, descriptor, 0, nullptr, error);
+}
+
+void DeviceNewComputePipelineOptionsAsync(void *self, void *, void *descriptor, uint64_t, void *completionHandler)
+{
+    void *err = nullptr;
+    void *pso = DeviceNewComputePipelineDescriptor(self, nullptr, descriptor, &err);
+    if (!pso && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+    InvokeMetalBlock3(completionHandler, pso, nullptr, err);
+    if (pso) CallVoid(pso, "release");
+}
+
+void *ComputePipelineLabel(void *, void *)
+{
+    const char label[] = "Harmonios compute pipeline";
+    return CallObjects(GetClass("NSString"), "stringWithUTF8String:", const_cast<char *>(label));
+}
+
+uint64_t ComputePipelineMaxTotalThreads(void *self, void *)
+{
+    return hm_metal_objc_compute_pipeline_max_total_threads(Handle(self));
+}
+
+uint64_t ComputePipelineThreadExecutionWidth(void *self, void *)
+{
+    return hm_metal_objc_compute_pipeline_thread_execution_width(Handle(self));
+}
+
+uint64_t ComputePipelineStaticThreadgroupMemory(void *self, void *)
+{
+    return hm_metal_objc_compute_pipeline_static_threadgroup_memory(Handle(self));
 }
 
 #if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)

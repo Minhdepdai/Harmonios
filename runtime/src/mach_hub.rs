@@ -14,7 +14,7 @@
 
 use crate::darwin::Process;
 use crate::mach::Space;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -60,7 +60,8 @@ const MACH_SEND_INVALID_DATA: u32 = 0x1000_0002;
 const MACH_SEND_INVALID_RIGHT: u32 = 0x1000_000a;
 const MAX_VPM_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_VPM_OOL_BYTES: usize = 4 * 1024 * 1024;
-const MAX_INBOX_CAPACITY: usize = 4096;
+const MAX_INBOX_CAPACITY: usize = 16_384;
+const MAX_PORT_INBOX_CAPACITY: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GlobalPortId(pub u64);
@@ -84,10 +85,28 @@ pub struct DeliveredMessage {
     pub sender_tid: u32,
 }
 
-/// Per-virtual-process incoming queue of cross-process Mach messages.
+struct InboxInner {
+    buckets: HashMap<u32, VecDeque<(u64, DeliveredMessage)>>,
+    total_len: usize,
+    head_seq: u64,
+    tail_seq: u64,
+}
+
+impl Default for InboxInner {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            total_len: 0,
+            head_seq: u64::MAX / 2,
+            tail_seq: (u64::MAX / 2) + 1,
+        }
+    }
+}
+
+/// Per-virtual-process incoming queue of cross-process Mach messages bucketed by destination port.
 #[derive(Default)]
 pub struct ProcessInbox {
-    queue: Mutex<VecDeque<DeliveredMessage>>,
+    inner: Mutex<InboxInner>,
 }
 
 impl ProcessInbox {
@@ -96,64 +115,133 @@ impl ProcessInbox {
     }
 
     pub fn push(&self, msg: DeliveredMessage) -> bool {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= MAX_INBOX_CAPACITY {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.total_len >= MAX_INBOX_CAPACITY
+            || inner
+                .buckets
+                .get(&msg.dest_port)
+                .is_some_and(|b| b.len() >= MAX_PORT_INBOX_CAPACITY)
+        {
             return false;
         }
-        q.push_back(msg);
+        let seq = inner.tail_seq;
+        inner.tail_seq = inner.tail_seq.wrapping_add(1);
+        inner.total_len += 1;
+        inner
+            .buckets
+            .entry(msg.dest_port)
+            .or_default()
+            .push_back((seq, msg));
         true
     }
 
     pub fn has_pending_for(&self, ports: &Space, receiver: u32) -> bool {
-        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter().any(|m| {
-            m.dest_port == receiver || ports.port_set_contains(receiver, m.dest_port)
-        })
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .buckets
+            .get(&receiver)
+            .is_some_and(|q| !q.is_empty())
+        {
+            return true;
+        }
+        if !ports.has_port_set(receiver) {
+            return false;
+        }
+        inner
+            .buckets
+            .iter()
+            .any(|(&port, q)| !q.is_empty() && ports.port_set_contains(receiver, port))
     }
 
     /// Peek at the first matching message's `(dest_port, body_len, aux_len)`
     /// without removing it (used for `MACH_RCV_TOO_LARGE` probes).
     pub fn peek_matching(&self, ports: &Space, receiver: u32) -> Option<(u32, usize, usize)> {
-        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter()
-            .find(|m| m.dest_port == receiver || ports.port_set_contains(receiver, m.dest_port))
-            .map(|m| (m.dest_port, m.bytes.len(), m.auxiliary.len()))
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, m)) = inner.buckets.get(&receiver).and_then(|q| q.front()) {
+            return Some((m.dest_port, m.bytes.len(), m.auxiliary.len()));
+        }
+        if !ports.has_port_set(receiver) {
+            return None;
+        }
+        inner
+            .buckets
+            .iter()
+            .filter_map(|(&port, q)| {
+                let (seq, m) = q.front()?;
+                ports
+                    .port_set_contains(receiver, port)
+                    .then_some((*seq, m))
+            })
+            .min_by_key(|(seq, _)| *seq)
+            .map(|(_, m)| (m.dest_port, m.bytes.len(), m.auxiliary.len()))
     }
 
     pub fn pop_matching(&self, ports: &Space, receiver: u32) -> Option<DeliveredMessage> {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = q.iter().position(|m| {
-            m.dest_port == receiver || ports.port_set_contains(receiver, m.dest_port)
-        })?;
-        q.remove(idx)
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let target_port = if inner
+            .buckets
+            .get(&receiver)
+            .is_some_and(|q| !q.is_empty())
+        {
+            receiver
+        } else if ports.has_port_set(receiver) {
+            inner
+                .buckets
+                .iter()
+                .filter_map(|(&port, q)| {
+                    let (seq, _) = q.front()?;
+                    ports
+                        .port_set_contains(receiver, port)
+                        .then_some((*seq, port))
+                })
+                .min_by_key(|(seq, _)| *seq)
+                .map(|(_, port)| port)?
+        } else {
+            return None;
+        };
+        let (popped, empty) = {
+            let q = inner.buckets.get_mut(&target_port)?;
+            (q.pop_front(), q.is_empty())
+        };
+        if empty {
+            inner.buckets.remove(&target_port);
+        }
+        if popped.is_some() {
+            inner.total_len = inner.total_len.saturating_sub(1);
+        }
+        popped.map(|(_, m)| m)
     }
 
     /// Re-insert a message at the front if copyout failed due to a too-small
     /// receiver buffer.
     pub fn push_front(&self, msg: DeliveredMessage) {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_front(msg);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = inner.head_seq;
+        inner.head_seq = inner.head_seq.wrapping_sub(1);
+        inner.total_len += 1;
+        inner
+            .buckets
+            .entry(msg.dest_port)
+            .or_default()
+            .push_front((seq, msg));
     }
 
     /// Drain all queued messages destined for a receive port being transferred
     /// via `MACH_MSG_TYPE_MOVE_RECEIVE`.
     pub fn drain_for_port(&self, port: u32) -> Vec<DeliveredMessage> {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let mut moved = Vec::new();
-        let mut remaining = VecDeque::with_capacity(q.len());
-        while let Some(m) = q.pop_front() {
-            if m.dest_port == port {
-                moved.push(m);
-            } else {
-                remaining.push_back(m);
-            }
-        }
-        *q = remaining;
-        moved
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(q) = inner.buckets.remove(&port) else {
+            return Vec::new();
+        };
+        inner.total_len = inner.total_len.saturating_sub(q.len());
+        q.into_iter().map(|(_, m)| m).collect()
     }
 
     pub fn len(&self) -> usize {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_len
     }
 
     pub fn is_empty(&self) -> bool {
@@ -161,9 +249,15 @@ impl ProcessInbox {
     }
 
     pub fn debug_summary(&self) -> String {
-        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ordered: Vec<(u64, &DeliveredMessage)> = inner
+            .buckets
+            .values()
+            .flat_map(|q| q.iter().map(|(seq, m)| (*seq, m)))
+            .collect();
+        ordered.sort_by_key(|(seq, _)| *seq);
         let mut items = Vec::new();
-        for m in q.iter().take(6) {
+        for (_, m) in ordered.into_iter().take(6) {
             let id = if m.bytes.len() >= 24 {
                 read_u32(&m.bytes, 20)
             } else {
@@ -194,12 +288,22 @@ impl ProcessInbox {
                 ));
             }
         }
-        format!("len={} [{}]", q.len(), items.join(", "))
+        format!("len={} [{}]", inner.total_len, items.join(", "))
     }
 
     pub fn peek_ports_and_senders(&self, limit: usize) -> Vec<(u32, u32)> {
-        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter().take(limit).map(|m| (m.dest_port, m.sender_pid)).collect()
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ordered: Vec<(u64, u32, u32)> = inner
+            .buckets
+            .values()
+            .flat_map(|q| q.iter().map(|(seq, m)| (*seq, m.dest_port, m.sender_pid)))
+            .collect();
+        ordered.sort_by_key(|(seq, _, _)| *seq);
+        ordered
+            .into_iter()
+            .take(limit)
+            .map(|(_, dest_port, sender_pid)| (dest_port, sender_pid))
+            .collect()
     }
 }
 
@@ -230,6 +334,7 @@ pub type OnDemandSpawner = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Returns the virtual PID (`> 0`) or `0` if not registered.
 pub type OnDemandExecSpawner = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
 
+#[derive(Default)]
 struct HubState {
     /// Registered live virtual processes (`pid -> *const Process`).
     /// Every access to a peer `*const Process` occurs while holding `inner`
@@ -271,7 +376,15 @@ struct HubState {
     pending_lookups: HashMap<GlobalPortId, String>,
     port_lookup_names: HashMap<GlobalPortId, String>,
     /// Diagnostic last routed send summary keyed by `(sender_pid, reply_port)`.
-    last_reply_context: HashMap<(u32, u32), String>,
+    last_reply_context: HashMap<(u32, u32), ReplyContext>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReplyContext {
+    dest_pid: u32,
+    dest_local_port: u32,
+    dest_global_id: GlobalPortId,
+    msg_id: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -328,30 +441,6 @@ impl Drop for FileportEntry {
     }
 }
 
-impl Default for HubState {
-    fn default() -> Self {
-        Self {
-            processes: HashMap::new(),
-            ports: HashMap::new(),
-            bindings: HashMap::new(),
-            services: HashMap::new(),
-            spawner: None,
-            exec_spawner: None,
-            activating: HashMap::new(),
-            failed_services: HashMap::new(),
-            memory_entries: HashMap::new(),
-            fileports: HashMap::new(),
-            iosurface_ports: HashMap::new(),
-            task_ports_by_pid: HashMap::new(),
-            task_pids_by_port: HashMap::new(),
-            host_special_ports: HashMap::new(),
-            pending_lookups: HashMap::new(),
-            port_lookup_names: HashMap::new(),
-            last_reply_context: HashMap::new(),
-        }
-    }
-}
-
 pub struct MachHub {
     next_port_id: AtomicU64,
     inner: Mutex<HubState>,
@@ -362,6 +451,12 @@ unsafe impl Send for MachHub {}
 unsafe impl Sync for MachHub {}
 
 static GLOBAL_HUB: OnceLock<Arc<MachHub>> = OnceLock::new();
+
+impl Default for MachHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl MachHub {
     pub fn global() -> Arc<Self> {
@@ -384,11 +479,15 @@ impl MachHub {
 
     /// Register a live virtual `Process` by its Darwin PID so other virtual
     /// processes can route Mach messages directly to it.
-    pub fn register_process(&self, process: *const Process) {
+    ///
+    /// # Safety
+    /// `process` must be null or point to a valid, pinned `Process` whose lifetime
+    /// exceeds its registration until `unregister_process` or `detach_process_for_exec`.
+    pub unsafe fn register_process(&self, process: *const Process) {
         if process.is_null() {
             return;
         }
-        let pid = unsafe { (*process).pid };
+        let pid = (*process).pid;
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.processes.insert(pid, process as usize);
     }
@@ -432,8 +531,19 @@ impl MachHub {
             svc_suffix = format!(" svc={svc}");
         }
         let mut ctx_suffix = String::new();
-        if let Some(ctx) = state.last_reply_context.get(&(pid, local_port)) {
-            ctx_suffix = format!(" last={ctx}");
+        if let Some(&ctx) = state.last_reply_context.get(&(pid, local_port)) {
+            let dst_exe = crate::darwin::vpm_proc::executable_of(ctx.dest_pid);
+            let short_dst = dst_exe.rsplit('/').next().unwrap_or(&dst_exe);
+            let svc = state
+                .port_lookup_names
+                .get(&ctx.dest_global_id)
+                .or_else(|| state.pending_lookups.get(&ctx.dest_global_id))
+                .map(String::as_str)
+                .unwrap_or("?");
+            ctx_suffix = format!(
+                " last=to={}({short_dst})@0x{:x}/svc={svc}/id=0x{:x}",
+                ctx.dest_pid, ctx.dest_local_port, ctx.msg_id
+            );
         }
         format!(
             "gid={} owner={}@0x{:x} holders=[{}]{svc_suffix}{ctx_suffix}",
@@ -455,17 +565,31 @@ impl MachHub {
             return Vec::new();
         }
         let proc_ref = unsafe { &*(proc_addr as *const Process) };
-        let q = proc_ref.vpm_inbox.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let ordered = {
+            let inner = proc_ref.vpm_inbox.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut items: Vec<(u64, u32, u32, u32)> = inner
+                .buckets
+                .values()
+                .flat_map(|q| {
+                    q.iter().map(|(seq, m)| {
+                        let id = if m.bytes.len() >= 24 {
+                            read_u32(&m.bytes, 20)
+                        } else {
+                            0
+                        };
+                        (*seq, m.dest_port, m.sender_pid, id)
+                    })
+                })
+                .collect();
+            items.sort_by_key(|(seq, _, _, _)| *seq);
+            items.truncate(limit);
+            items
+        };
         let mut lines = Vec::new();
-        for m in q.iter().take(limit) {
-            let id = if m.bytes.len() >= 24 {
-                read_u32(&m.bytes, 20)
-            } else {
-                0
-            };
+        for (_, dest_port, sender_pid, id) in ordered {
             let gid = state
                 .bindings
-                .get(&(1, m.dest_port))
+                .get(&(1, dest_port))
                 .map(|b| b.global_id)
                 .unwrap_or(GlobalPortId(0));
             let svc = state
@@ -480,11 +604,11 @@ impl MachHub {
                         .map(|(k, _)| k.as_str())
                 })
                 .unwrap_or("?");
-            let exe = crate::darwin::vpm_proc::executable_of(m.sender_pid);
+            let exe = crate::darwin::vpm_proc::executable_of(sender_pid);
             let short_exe = exe.rsplit('/').next().unwrap_or(&exe);
             lines.push(format!(
                 "port=0x{:x} gid={} svc={svc} id=0x{id:x} from={}({short_exe})",
-                m.dest_port, gid.0, m.sender_pid
+                dest_port, gid.0, sender_pid
             ));
         }
         lines
@@ -785,10 +909,18 @@ impl MachHub {
             destroyed_ids.push(id);
         }
 
-        state.services.retain(|_, id| !destroyed_ids.contains(id));
+        let destroyed_set: HashSet<GlobalPortId> = destroyed_ids.iter().copied().collect();
+        state.services.retain(|_, id| !destroyed_set.contains(id));
         state
             .host_special_ports
-            .retain(|_, id| !destroyed_ids.contains(id));
+            .retain(|_, id| !destroyed_set.contains(id));
+        for id in &destroyed_ids {
+            state.pending_lookups.remove(id);
+            state.port_lookup_names.remove(id);
+        }
+        state.last_reply_context.retain(|&(p, _), ctx| {
+            p != pid && !destroyed_set.contains(&ctx.dest_global_id)
+        });
 
         // Also collect any unused cross-process SEND_ONCE rights held by `pid` so
         // waiting callers receive `MACH_NOTIFY_SEND_ONCE` (71) instead of hanging.
@@ -796,7 +928,7 @@ impl MachHub {
         for (&(holder_pid, _), binding) in &state.bindings {
             if holder_pid == pid
                 && binding.is_send_once
-                && !destroyed_ids.contains(&binding.global_id)
+                && !destroyed_set.contains(&binding.global_id)
             {
                 if let Some(obj) = state.ports.get(&binding.global_id) {
                     if obj.owner_pid != 0 && obj.owner_pid != pid && obj.owner_port != 0 {
@@ -827,6 +959,18 @@ impl MachHub {
             }
         }
         for (notifier_addr, notify_port, new_recv) in pd_notifications {
+            static PORT_DESTROYED_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if notifier_addr != 0 && PORT_DESTROYED_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
+                let notifier = unsafe { &*(notifier_addr as *const Process) };
+                crate::darwin::xpc::console_line(
+                    notifier,
+                    format_args!(
+                        "SimPortDestroyed: dead_pid={pid} -> notifier={} notify_port=0x{notify_port:x} recv_port=0x{new_recv:x}",
+                        notifier.pid
+                    ),
+                );
+            }
             Self::enqueue_port_destroyed_notification(notifier_addr, notify_port, new_recv);
         }
         for (notifier_addr, new_recv) in rescued_wakes {
@@ -867,7 +1011,7 @@ impl MachHub {
         }
 
         state.bindings.retain(|(p, _), binding| {
-            *p != pid && !destroyed_ids.contains(&binding.global_id)
+            *p != pid && !destroyed_set.contains(&binding.global_id)
         });
         for obj in state.ports.values_mut() {
             obj.send_holders.retain(|(p, _)| *p != pid);
@@ -936,13 +1080,24 @@ impl MachHub {
         let Some(binding) = state.bindings.get(&(pid, port)).copied() else {
             return;
         };
+        let mut notify_target = None;
         if let Some(obj) = state.ports.get_mut(&binding.global_id) {
             if obj.owner_pid == pid && obj.owner_port == port {
                 return;
             }
             obj.send_holders.retain(|&(p, n)| !(p == pid && n == port));
+            if binding.is_send_once && obj.owner_pid != 0 && obj.owner_port != 0 {
+                notify_target = Some((obj.owner_pid, obj.owner_port));
+            }
         }
         state.bindings.remove(&(pid, port));
+        if let Some((owner_pid, owner_port)) = notify_target {
+            if let Some(&owner_addr) = state.processes.get(&owner_pid) {
+                if owner_addr != 0 {
+                    Self::enqueue_send_once_notification(owner_addr, owner_port);
+                }
+            }
+        }
     }
 
     /// Release an unused cross-process `SEND_ONCE` right `(process.pid, name)` and
@@ -951,11 +1106,9 @@ impl MachHub {
         if name == 0 || name == u32::MAX {
             return None;
         }
-        let target_notify = {
+        {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(binding) = state.bindings.get(&(process.pid, name)).copied() else {
-                return None;
-            };
+            let binding = state.bindings.get(&(process.pid, name)).copied()?;
             if !binding.is_send_once {
                 return None;
             }
@@ -968,20 +1121,15 @@ impl MachHub {
                     owner_target = Some((obj.owner_pid, obj.owner_port));
                 }
             }
-            let mut target = None;
             if let Some((owner_pid, owner_port)) = owner_target {
                 if let Some(&owner_addr) = state.processes.get(&owner_pid) {
                     if owner_addr != 0 {
-                        target = Some((owner_addr, owner_port));
+                        Self::enqueue_send_once_notification(owner_addr, owner_port);
                     }
                 }
             }
-            target
-        };
-        let _ = process.ports.deallocate(name);
-        if let Some((owner_addr, owner_port)) = target_notify {
-            Self::enqueue_send_once_notification(owner_addr, owner_port);
         }
+        let _ = process.ports.deallocate(name);
         Some(0)
     }
 
@@ -1136,35 +1284,35 @@ impl MachHub {
                     }
                 }
             }
-        }
-        for (proc_addr, dead_port, dead_pid) in dead_notifications {
-            let holder = unsafe { &*(proc_addr as *const Process) };
-            if let Some(notify_port) = holder.ports.mark_remote_dead(dead_port) {
-                let mut msg = vec![0u8; 36];
-                write_u32(&mut msg, 0, 0x1200);
-                write_u32(&mut msg, 4, 36);
-                write_u32(&mut msg, 8, 0);
-                write_u32(&mut msg, 12, notify_port);
-                write_u32(&mut msg, 16, 0);
-                write_u32(&mut msg, 20, 72);
-                msg[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
-                write_u32(&mut msg, 32, dead_port);
-                let _ = holder.vpm_inbox.push(DeliveredMessage {
-                    dest_port: notify_port,
-                    bytes: msg,
-                    ool_segments: Vec::new(),
-                    auxiliary: Vec::new(),
-                    sender_pid: dead_pid,
-                    sender_uid: 0,
-                    sender_tid: 0,
-                });
-                holder.workqueue.machport_message_arrived(notify_port);
-                holder.workqueue.dispatch_manager_message_arrived();
-                holder.xpc.notify();
+            for (proc_addr, dead_port, dead_pid) in dead_notifications {
+                let holder = unsafe { &*(proc_addr as *const Process) };
+                if let Some(notify_port) = holder.ports.mark_remote_dead(dead_port) {
+                    let mut msg = vec![0u8; 36];
+                    write_u32(&mut msg, 0, 0x1200);
+                    write_u32(&mut msg, 4, 36);
+                    write_u32(&mut msg, 8, 0);
+                    write_u32(&mut msg, 12, notify_port);
+                    write_u32(&mut msg, 16, 0);
+                    write_u32(&mut msg, 20, 72);
+                    msg[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+                    write_u32(&mut msg, 32, dead_port);
+                    let _ = holder.vpm_inbox.push(DeliveredMessage {
+                        dest_port: notify_port,
+                        bytes: msg,
+                        ool_segments: Vec::new(),
+                        auxiliary: Vec::new(),
+                        sender_pid: dead_pid,
+                        sender_uid: 0,
+                        sender_tid: 0,
+                    });
+                    holder.workqueue.machport_message_arrived(notify_port);
+                    holder.workqueue.dispatch_manager_message_arrived();
+                    holder.xpc.notify();
+                }
             }
-        }
-        for (owner_addr, owner_port) in send_once_notifications {
-            Self::enqueue_send_once_notification(owner_addr, owner_port);
+            for (owner_addr, owner_port) in send_once_notifications {
+                Self::enqueue_send_once_notification(owner_addr, owner_port);
+            }
         }
         false
     }
@@ -1251,11 +1399,15 @@ impl MachHub {
     /// Rebind `pid` to a freshly constructed `Process` across `POSIX_SPAWN_SETEXEC`
     /// (`xpcproxy` -> target daemon/app), clearing stale pre-exec port-name bindings
     /// from `xpcproxy` while preserving `pid` in `MachHub`.
-    pub fn rebind_process_after_exec(&self, new_process: *const Process) {
+    ///
+    /// # Safety
+    /// `new_process` must be null or point to a valid, pinned `Process` whose lifetime
+    /// exceeds its registration until `unregister_process` or `detach_process_for_exec`.
+    pub unsafe fn rebind_process_after_exec(&self, new_process: *const Process) {
         if new_process.is_null() {
             return;
         }
-        let pid = unsafe { (*new_process).pid };
+        let pid = (*new_process).pid;
         crate::iosurface::table().cleanup_process(pid, None);
         crate::darwin::iokit_sim::cleanup_process(pid);
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1353,9 +1505,13 @@ impl MachHub {
         let mut backing_fd = -1i32;
         if use_shared_fd {
             if let Some(fd) = crate::iosurface::create_shared_fd(alloc_len) {
-                if !named_create && aligned_addr != 0 {
+                if !named_create
+                    && aligned_addr >= 0x4000
+                    && aligned_addr.checked_add(alloc_len).is_some()
+                {
                     #[cfg(unix)]
                     unsafe {
+                        let mut copied_first_page = false;
                         if let Some(tmp) =
                             crate::iosurface::host_mmap_shared_rw(fd, alloc_len as usize)
                         {
@@ -1363,12 +1519,15 @@ impl MachHub {
                                 // Copy page-by-page so untouched pages simply stay zeroed.
                                 let mut off = 0u64;
                                 while off < alloc_len {
-                                    let _ = read_cb(
+                                    let rc = read_cb(
                                         process.host_context,
                                         aligned_addr + off,
                                         tmp.add(off as usize),
                                         0x4000,
                                     );
+                                    if off == 0 && rc == 0 {
+                                        copied_first_page = true;
+                                    }
                                     off += 0x4000;
                                 }
                             }
@@ -1388,13 +1547,10 @@ impl MachHub {
                             // For live shared entries (`CA::Render::Shmem` / `VM_SHARE`),
                             // remap the creator's own pages `MAP_SHARED | MAP_FIXED` onto `fd`
                             // so future writes by the creator are immediately visible to `backboardd`!
-                            if !want_copy && process.map_file.is_some() {
+                            if !want_copy && copied_first_page && process.map_file.is_some() {
                                 const PROT_RW: i32 = 0x1 | 0x2;
-                                #[cfg(target_os = "macos")]
                                 const MAP_SHARED_FIXED: i32 = 0x01 | 0x10;
-                                #[cfg(not(target_os = "macos"))]
-                                const MAP_SHARED_FIXED: i32 = 0x01 | 0x10;
-                                let _ = mmap(
+                                let mapped = mmap(
                                     aligned_addr as *mut std::ffi::c_void,
                                     alloc_len as usize,
                                     PROT_RW,
@@ -1402,6 +1558,14 @@ impl MachHub {
                                     fd,
                                     0,
                                 );
+                                if mapped.is_null() || (mapped as isize) == -1 {
+                                    crate::darwin::xpc::console_line(
+                                        process,
+                                        format_args!(
+                                            "MachHub: MAP_FIXED failed at {aligned_addr:#x} len={alloc_len:#x}"
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1912,6 +2076,9 @@ impl MachHub {
         let Some(&receiver_addr) = state.processes.get(&target_pid) else {
             return false;
         };
+        if receiver_addr == 0 {
+            return false;
+        }
         let receiver: &Process = unsafe { &*(receiver_addr as *const Process) };
         if !receiver.ports.has_receive(dest_local_port) {
             return false;
@@ -1972,6 +2139,17 @@ impl MachHub {
         msg_size: usize,
         auxiliary: &[u8],
     ) -> Option<u32> {
+        self.try_route_send_with_header(sender, msg_address, msg_size, auxiliary, None)
+    }
+
+    pub fn try_route_send_with_header(
+        &self,
+        sender: &Process,
+        msg_address: u64,
+        msg_size: usize,
+        auxiliary: &[u8],
+        header_override: Option<[u32; 6]>,
+    ) -> Option<u32> {
         if msg_address == 0 || !(24..=MAX_VPM_MESSAGE_BYTES).contains(&msg_size) {
             return None;
         }
@@ -1988,7 +2166,12 @@ impl MachHub {
         {
             return None;
         }
-        let remote_port = read_u32(&header, 8);
+        let mem_remote = read_u32(&header, 8);
+        let apply_override = header_override.filter(|hdr| mem_remote == 0 && hdr[2] != 0);
+        let remote_port = match apply_override {
+            Some(hdr) => hdr[2],
+            None => mem_remote,
+        };
         if remote_port == 0 {
             return None;
         }
@@ -2029,7 +2212,10 @@ impl MachHub {
                         .get(&b.global_id)
                         .is_some_and(|o| o.owner_pid != 0);
                     if !ok && sim_mode {
-                        let msg_id = read_u32(&header, 20);
+                        let msg_id = match apply_override {
+                            Some(hdr) if hdr[0] != 0 => hdr[5],
+                            _ => read_u32(&header, 20),
+                        };
                         if msg_id == 0x7730_3074 || msg_id == 0x7749_4e74 {
                             let svc = state
                                 .port_lookup_names
@@ -2071,8 +2257,121 @@ impl MachHub {
         {
             return Some(MACH_SEND_INVALID_DATA);
         }
-        // Normalize msgh_size (mach_msg2 scalar callers may leave header size 0).
+        // Normalize msgh_size (and apply scalar mach_msg2 register header overrides
+        // matching XNU / iDroid mach_msg2_trap ONLY when the user buffer header has
+        // zero msgh_remote_port, keeping populated in-memory headers authoritative).
+        if let Some(hdr) = apply_override {
+            if hdr[0] != 0 {
+                write_u32(&mut bytes, 0, hdr[0]);
+                write_u32(
+                    &mut bytes,
+                    4,
+                    if hdr[1] != 0 { hdr[1] } else { msg_size as u32 },
+                );
+                write_u32(&mut bytes, 8, hdr[2]);
+                write_u32(&mut bytes, 12, hdr[3]);
+                write_u32(&mut bytes, 16, hdr[4]);
+                write_u32(&mut bytes, 20, hdr[5]);
+            }
+        }
         write_u32(&mut bytes, 4, msg_size as u32);
+
+        // Pre-copy OOL buffers from sender address space BEFORE acquiring `self.inner`
+        // so copying up to 4 MiB OOL payloads never blocks other virtual processes.
+        let orig_bits = read_u32(&bytes, 0);
+        let complex = orig_bits & MACH_MSGH_BITS_COMPLEX != 0;
+        let mut pre_ool_payloads: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut sender_deallocs: Vec<(u64, u64)> = Vec::new();
+        if complex {
+            if bytes.len() < 28 {
+                return Some(MACH_SEND_INVALID_DATA);
+            }
+            let desc_count = read_u32(&bytes, 24) as usize;
+            let mut offset = 28usize;
+            for _ in 0..desc_count {
+                if offset + 12 > bytes.len() {
+                    return Some(MACH_SEND_INVALID_DATA);
+                }
+                let desc_type = bytes[offset + 11];
+                match desc_type {
+                    MACH_MSG_PORT_DESCRIPTOR => {
+                        offset += 12;
+                    }
+                    MACH_MSG_GUARDED_PORT_DESCRIPTOR => {
+                        if offset + 16 > bytes.len() {
+                            return Some(MACH_SEND_INVALID_DATA);
+                        }
+                        offset += 16;
+                    }
+                    MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
+                        if offset + 16 > bytes.len() {
+                            return Some(MACH_SEND_INVALID_DATA);
+                        }
+                        let ool_addr = read_u64(&bytes, offset);
+                        let ool_dealloc = bytes[offset + 8] != 0;
+                        let ool_size = read_u32(&bytes, offset + 12) as usize;
+                        if ool_size > MAX_VPM_OOL_BYTES {
+                            return Some(MACH_SEND_INVALID_DATA);
+                        }
+                        let mut ool_data = vec![0u8; ool_size];
+                        if ool_size > 0 {
+                            if ool_addr == 0
+                                || unsafe {
+                                    read(
+                                        sender.host_context,
+                                        ool_addr,
+                                        ool_data.as_mut_ptr(),
+                                        ool_size,
+                                    )
+                                } != 0
+                            {
+                                return Some(MACH_SEND_INVALID_DATA);
+                            }
+                            if ool_dealloc {
+                                sender_deallocs.push((ool_addr, ool_size as u64));
+                            }
+                        }
+                        pre_ool_payloads.push_back(ool_data);
+                        offset += 16;
+                    }
+                    MACH_MSG_OOL_PORTS_DESCRIPTOR => {
+                        if offset + 16 > bytes.len() {
+                            return Some(MACH_SEND_INVALID_DATA);
+                        }
+                        let ool_addr = read_u64(&bytes, offset);
+                        let ool_dealloc = bytes[offset + 8] != 0;
+                        let count = read_u32(&bytes, offset + 12) as usize;
+                        let byte_len = count.saturating_mul(4);
+                        if byte_len > MAX_VPM_OOL_BYTES {
+                            return Some(MACH_SEND_INVALID_DATA);
+                        }
+                        let mut raw_ports = vec![0u8; byte_len];
+                        if byte_len > 0 {
+                            if ool_addr == 0
+                                || unsafe {
+                                    read(
+                                        sender.host_context,
+                                        ool_addr,
+                                        raw_ports.as_mut_ptr(),
+                                        byte_len,
+                                    )
+                                } != 0
+                            {
+                                return Some(MACH_SEND_INVALID_DATA);
+                            }
+                            if ool_dealloc {
+                                sender_deallocs.push((ool_addr, byte_len as u64));
+                            }
+                        }
+                        pre_ool_payloads.push_back(raw_ports);
+                        offset += 16;
+                    }
+                    _ => {
+                        return Some(MACH_SEND_INVALID_DATA);
+                    }
+                }
+            }
+        }
 
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -2127,70 +2426,46 @@ impl MachHub {
             let Some(&receiver_addr) = state.processes.get(&dest_pid) else {
                 return Some(MACH_SEND_INVALID_DEST);
             };
-            // SAFETY: `receiver_addr` is live for the entire duration we hold `state`.
+            if receiver_addr == 0 {
+                return Some(MACH_SEND_INVALID_DEST);
+            }
+            // SAFETY: `receiver_addr` is live and non-null for the entire duration we hold `state`.
             unsafe { &*(receiver_addr as *const Process) }
         };
 
-        let orig_bits = read_u32(&bytes, 0);
         let remote_disp = orig_bits & 0x1f;
         let local_disp = (orig_bits >> 8) & 0x1f;
-        let complex = orig_bits & MACH_MSGH_BITS_COMPLEX != 0;
         let orig_local_port = read_u32(&bytes, 12);
+        let msg_id = read_u32(&bytes, 20);
 
         // 1. Translate sender's reply port (`msgh_local_port`) into receiver's
         //    `msgh_remote_port` per XNU `ipc_kmsg_copyout_header`.
         if orig_local_port != 0 && local_disp != 0 && sim_mode {
-            let msg_id = read_u32(&bytes, 20);
-            let dst_exe = crate::darwin::vpm_proc::executable_of(dest_pid);
-            let short_dst = dst_exe.rsplit('/').next().unwrap_or(&dst_exe);
-            let summary = {
-                let mut svc = state
-                    .port_lookup_names
-                    .get(&remote_binding.global_id)
-                    .cloned()
-                    .unwrap_or_else(|| "?".into());
-                if dest_pid == 1 && svc == "?" {
-                    if let Some(hint) = bytes
-                        .windows(5)
-                        .position(|w| w == b"name\0")
-                        .and_then(|p| {
-                            let tail = &bytes[p + 5..];
-                            tail.windows(10).position(|w| w == b"com.apple.").map(|q| &tail[q..])
-                        })
-                        .or_else(|| {
-                            bytes
-                                .windows(10)
-                                .position(|w| w == b"com.apple.")
-                                .map(|q| &bytes[q..])
-                        })
-                        .map(|slice| {
-                            let end = slice
-                                .iter()
-                                .position(|&b| !(0x21..=0x7e).contains(&b))
-                                .unwrap_or(slice.len())
-                                .min(64);
-                            String::from_utf8_lossy(&slice[..end]).into_owned()
-                        })
-                    {
-                        svc = hint;
-                    }
-                }
-                format!("to={dest_pid}({short_dst})@0x{dest_local_port:x}/svc={svc}/id=0x{msg_id:x}")
-            };
-            state
-                .last_reply_context
-                .insert((sender.pid, orig_local_port), summary);
+            state.last_reply_context.insert(
+                (sender.pid, orig_local_port),
+                ReplyContext {
+                    dest_pid,
+                    dest_local_port,
+                    dest_global_id: remote_binding.global_id,
+                    msg_id,
+                },
+            );
         }
+        let mut rollback_ports: Vec<(GlobalPortId, u32)> = Vec::new();
         let (rx_remote_port, rx_remote_disp) = if orig_local_port != 0 && local_disp != 0 {
-            match self.translate_port_right_locked(
+            match self.translate_port_right_locked_tracked(
                 &mut state,
                 sender,
                 receiver,
                 orig_local_port,
                 local_disp,
+                &mut rollback_ports,
             ) {
                 Ok(pair) => pair,
-                Err(err) => return Some(err),
+                Err(err) => {
+                    Self::rollback_translated_ports_locked(&mut state, receiver, &rollback_ports);
+                    return Some(err);
+                }
             }
         } else {
             (0, 0)
@@ -2211,45 +2486,25 @@ impl MachHub {
         write_u32(&mut bytes, 8, rx_remote_port);
         write_u32(&mut bytes, 12, dest_local_port);
 
-        // 2. Translate complex descriptors (ports, OOL buffers, OOL port arrays).
+        // 2. Translate complex descriptors (ports, pre-copied OOL buffers, OOL port arrays).
         let mut ool_segments = Vec::new();
-        let mut sender_deallocs: Vec<(u64, u64)> = Vec::new();
         let mut first_translated_rx_port = 0u32;
         if complex {
-            if bytes.len() < 28 {
-                return Some(MACH_SEND_INVALID_DATA);
-            }
             let desc_count = read_u32(&bytes, 24) as usize;
             let mut offset = 28usize;
             for _ in 0..desc_count {
-                if offset + 12 > bytes.len() {
-                    return Some(MACH_SEND_INVALID_DATA);
-                }
-                // LP64 descriptor type byte lives at +11 for 12-byte port desc
-                // and +15 for 16-byte OOL / OOL-ports desc. Peek +11 first:
-                // in LP64 XNU `mach_msg_type_descriptor_t`, `type` is ALWAYS
-                // byte +11 for `mach_msg_port_descriptor_t` (0), and for OOL (1)
-                // / OOL_PORTS (2) byte +11 is part of `deallocate/copy/pad1`
-                // while `type` is at byte +15? Let's verify LP64 layout:
-                //   mach_msg_port_descriptor_t (12 bytes):
-                //     u32 name (+0), u32 pad1 (+4), u16 pad2 (+8), u8 disp (+10), u8 type (+11)
-                //   mach_msg_ool_descriptor_t (16 bytes on LP64):
-                //     u64 address (+0), u8 deallocate (+8), u8 copy (+9), u8 pad1 (+10),
-                //     u8 type (+11), u32 size (+12)
-                //   mach_msg_ool_ports_descriptor_t (16 bytes on LP64):
-                //     u64 address (+0), u8 deallocate (+8), u8 copy (+9), u8 disp (+10),
-                //     u8 type (+11), u32 count (+12)
-                // Notice: in XNU LP64 `type` is ALWAYS at byte offset +11!!
                 let desc_type = bytes[offset + 11];
                 match desc_type {
                     MACH_MSG_PORT_DESCRIPTOR => {
                         let p_name = read_u32(&bytes, offset);
                         let p_disp = u32::from(bytes[offset + 10]);
-                        // Always translate even when `p_name == MACH_PORT_NULL (0)` so
-                        // `COPY_SEND (19)` becomes `MOVE_SEND (17)` per XNU
-                        // `ipc_kmsg_copyin_port_descriptor` (MIG stubs reject 19 with -300).
-                        match self.translate_port_right_locked(
-                            &mut state, sender, receiver, p_name, p_disp,
+                        match self.translate_port_right_locked_tracked(
+                            &mut state,
+                            sender,
+                            receiver,
+                            p_name,
+                            p_disp,
+                            &mut rollback_ports,
                         ) {
                             Ok((new_name, new_disp)) => {
                                 if first_translated_rx_port == 0 && new_name != 0 {
@@ -2258,58 +2513,46 @@ impl MachHub {
                                 write_u32(&mut bytes, offset, new_name);
                                 bytes[offset + 10] = new_disp as u8;
                             }
-                            Err(err) => return Some(err),
+                            Err(err) => {
+                                Self::rollback_translated_ports_locked(
+                                    &mut state,
+                                    receiver,
+                                    &rollback_ports,
+                                );
+                                return Some(err);
+                            }
                         }
                         offset += 12;
                     }
                     MACH_MSG_GUARDED_PORT_DESCRIPTOR => {
-                        // XNU LP64 mach_msg_guarded_port_descriptor_t (16 bytes):
-                        // guard_ctx (+0..8), flags (+8..10), disp (+10), type=4 (+11), name (+12..16).
-                        if offset + 16 > bytes.len() {
-                            return Some(MACH_SEND_INVALID_DATA);
-                        }
                         let p_name = read_u32(&bytes, offset + 12);
                         let p_disp = u32::from(bytes[offset + 10]);
-                        match self.translate_port_right_locked(
-                            &mut state, sender, receiver, p_name, p_disp,
+                        match self.translate_port_right_locked_tracked(
+                            &mut state,
+                            sender,
+                            receiver,
+                            p_name,
+                            p_disp,
+                            &mut rollback_ports,
                         ) {
                             Ok((new_name, new_disp)) => {
                                 write_u32(&mut bytes, offset + 12, new_name);
                                 bytes[offset + 10] = new_disp as u8;
                             }
-                            Err(err) => return Some(err),
+                            Err(err) => {
+                                Self::rollback_translated_ports_locked(
+                                    &mut state,
+                                    receiver,
+                                    &rollback_ports,
+                                );
+                                return Some(err);
+                            }
                         }
                         offset += 16;
                     }
                     MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
-                        if offset + 16 > bytes.len() {
-                            return Some(MACH_SEND_INVALID_DATA);
-                        }
-                        let ool_addr = read_u64(&bytes, offset);
-                        let ool_dealloc = bytes[offset + 8] != 0;
                         let ool_copy = bytes[offset + 9];
-                        let ool_size = read_u32(&bytes, offset + 12) as usize;
-                        if ool_size > MAX_VPM_OOL_BYTES {
-                            return Some(MACH_SEND_INVALID_DATA);
-                        }
-                        let mut ool_data = vec![0u8; ool_size];
-                        if ool_size > 0 {
-                            if ool_addr == 0
-                                || unsafe {
-                                    read(
-                                        sender.host_context,
-                                        ool_addr,
-                                        ool_data.as_mut_ptr(),
-                                        ool_size,
-                                    )
-                                } != 0
-                            {
-                                return Some(MACH_SEND_INVALID_DATA);
-                            }
-                            if ool_dealloc {
-                                sender_deallocs.push((ool_addr, ool_size as u64));
-                            }
-                        }
+                        let ool_data = pre_ool_payloads.pop_front().unwrap_or_default();
                         // Receiver owns virtual-copy OOL pages mapped at copyout.
                         bytes[offset + 8] = u8::from(ool_copy == 1);
                         write_u64(&mut bytes, offset, 0);
@@ -2320,40 +2563,19 @@ impl MachHub {
                         offset += 16;
                     }
                     MACH_MSG_OOL_PORTS_DESCRIPTOR => {
-                        if offset + 16 > bytes.len() {
-                            return Some(MACH_SEND_INVALID_DATA);
-                        }
-                        let ool_addr = read_u64(&bytes, offset);
-                        let ool_dealloc = bytes[offset + 8] != 0;
                         let p_disp = u32::from(bytes[offset + 10]);
                         let count = read_u32(&bytes, offset + 12) as usize;
-                        let byte_len = count.saturating_mul(4);
-                        if byte_len > MAX_VPM_OOL_BYTES {
-                            return Some(MACH_SEND_INVALID_DATA);
-                        }
-                        let mut raw_ports = vec![0u8; byte_len];
-                        if byte_len > 0 {
-                            if ool_addr == 0
-                                || unsafe {
-                                    read(
-                                        sender.host_context,
-                                        ool_addr,
-                                        raw_ports.as_mut_ptr(),
-                                        byte_len,
-                                    )
-                                } != 0
-                            {
-                                return Some(MACH_SEND_INVALID_DATA);
-                            }
-                            if ool_dealloc {
-                                sender_deallocs.push((ool_addr, byte_len as u64));
-                            }
-                        }
+                        let mut raw_ports = pre_ool_payloads.pop_front().unwrap_or_default();
                         let mut out_disp = copyin_result_disposition(p_disp).unwrap_or(p_disp);
                         for i in 0..count {
                             let p_name = read_u32(&raw_ports, i * 4);
-                            match self.translate_port_right_locked(
-                                &mut state, sender, receiver, p_name, p_disp,
+                            match self.translate_port_right_locked_tracked(
+                                &mut state,
+                                sender,
+                                receiver,
+                                p_name,
+                                p_disp,
+                                &mut rollback_ports,
                             ) {
                                 Ok((new_name, new_disp)) => {
                                     write_u32(&mut raw_ports, i * 4, new_name);
@@ -2361,7 +2583,14 @@ impl MachHub {
                                         out_disp = new_disp;
                                     }
                                 }
-                                Err(err) => return Some(err),
+                                Err(err) => {
+                                    Self::rollback_translated_ports_locked(
+                                        &mut state,
+                                        receiver,
+                                        &rollback_ports,
+                                    );
+                                    return Some(err);
+                                }
                             }
                         }
                         bytes[offset + 10] = out_disp as u8;
@@ -2373,12 +2602,10 @@ impl MachHub {
                         offset += 16;
                     }
                     _ => {
-                        crate::darwin::xpc::console_line(
-                            sender,
-                            format_args!(
-                                "VPM route unsupported desc: pid={} -> pid={} type={} off={} size={}",
-                                sender.pid, dest_pid, desc_type, offset, bytes.len()
-                            ),
+                        Self::rollback_translated_ports_locked(
+                            &mut state,
+                            receiver,
+                            &rollback_ports,
                         );
                         return Some(MACH_SEND_INVALID_DATA);
                     }
@@ -2388,12 +2615,23 @@ impl MachHub {
 
         // 3. Consume sender's send-once right if this was a one-shot reply.
         if remote_binding.is_send_once || remote_disp == MACH_MSG_TYPE_MOVE_SEND_ONCE {
-            state.bindings.remove(&(sender.pid, remote_port));
-            if let Some(obj) = state.ports.get_mut(&remote_binding.global_id) {
-                obj.send_holders
-                    .retain(|&(p, n)| !(p == sender.pid && n == remote_port));
+            if sender.ports.send_once_target(remote_port).is_some() {
+                state.bindings.remove(&(sender.pid, remote_port));
+                if let Some(obj) = state.ports.get_mut(&remote_binding.global_id) {
+                    obj.send_holders
+                        .retain(|&(p, n)| !(p == sender.pid && n == remote_port));
+                }
+                let _ = sender.ports.discard_send_once(remote_port);
+            } else if sender.ports.has_receive(remote_port) && !remote_binding.is_send_once {
+                let _ = sender.ports.consume_self_send_once(remote_port);
+            } else {
+                state.bindings.remove(&(sender.pid, remote_port));
+                if let Some(obj) = state.ports.get_mut(&remote_binding.global_id) {
+                    obj.send_holders
+                        .retain(|&(p, n)| !(p == sender.pid && n == remote_port));
+                }
+                let _ = sender.ports.deallocate(remote_port);
             }
-            let _ = sender.ports.deallocate(remote_port);
         }
 
         // 4. Deliver into receiver's VPM inbox and wake receiver's mach_msg +
@@ -2419,8 +2657,12 @@ impl MachHub {
         }
         if crate::darwin::vpm_proc::is_simulator_mode() {
             let msg_id = read_u32(&bytes, 20);
-            // Track launchd XPC lookup/checkin service names for IPC stall diagnostics.
-            if dest_pid == 1 && rx_remote_port != 0 {
+            // Track launchd XPC lookup/checkin service names only on bootstrap lookup/checkin requests.
+            if dest_pid == 1
+                && rx_remote_port != 0
+                && (msg_id == 0x4000_0324 || msg_id == 0x4000_0327)
+                && state.pending_lookups.len() < 512
+            {
                 let name_hint = bytes
                     .windows(5)
                     .position(|w| w == b"name\0")
@@ -2449,7 +2691,7 @@ impl MachHub {
                 }
             } else if sender.pid == 1 {
                 if let Some(svc) = state.pending_lookups.remove(&remote_binding.global_id) {
-                    if first_translated_rx_port != 0 {
+                    if first_translated_rx_port != 0 && state.port_lookup_names.len() < 4096 {
                         if let Some(gid) = state
                             .bindings
                             .get(&(dest_pid, first_translated_rx_port))
@@ -2460,6 +2702,14 @@ impl MachHub {
                     }
                 }
             }
+            if (msg_id == 0x7730_3074 || msg_id == 0x7749_4e74) && first_translated_rx_port != 0 {
+                Self::propagate_conn_service_name_locked(
+                    &mut state,
+                    remote_binding.global_id,
+                    dest_pid,
+                    first_translated_rx_port,
+                );
+            }
             if (0x9d64..=0x9dff).contains(&msg_id) && bytes.len() >= 36 {
                 let retcode = read_u32(&bytes, 32) as i32;
                 if retcode != 0 {
@@ -2468,6 +2718,52 @@ impl MachHub {
                         format_args!(
                             "SimCARenderReply err: pid={} -> pid={} id=0x{:x} ret={} len={}",
                             sender.pid, dest_pid, msg_id, retcode, bytes.len()
+                        ),
+                    );
+                }
+            }
+        } else if first_translated_rx_port != 0 && !state.port_lookup_names.is_empty() {
+            let msg_id = read_u32(&bytes, 20);
+            if msg_id == 0x7730_3074 || msg_id == 0x7749_4e74 {
+                Self::propagate_conn_service_name_locked(
+                    &mut state,
+                    remote_binding.global_id,
+                    dest_pid,
+                    first_translated_rx_port,
+                );
+            }
+        }
+        if !bytes.is_empty() {
+            static SECD_REPLY_LOG_COUNT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if SECD_REPLY_LOG_COUNT.load(Ordering::Relaxed) < 8
+                && bytes.windows(b"error".len()).any(|w| w == b"error")
+            {
+                let sender_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
+                let dest_exe = crate::darwin::vpm_proc::executable_of(dest_pid);
+                if sender_exe.ends_with("/securityd")
+                    && dest_exe.ends_with("/mobileactivationd")
+                    && SECD_REPLY_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8
+                {
+                    let msg_id = read_u32(&bytes, 20);
+                    let start = bytes
+                        .windows(b"NSDescription".len())
+                        .position(|w| w == b"NSDescription")
+                        .unwrap_or_else(|| bytes.len().min(24));
+                    let end = bytes.len().min(start + 180);
+                    let mut ascii = String::with_capacity(end.saturating_sub(start));
+                    for &b in &bytes[start..end] {
+                        ascii.push(if (0x20..=0x7e).contains(&b) {
+                            b as char
+                        } else {
+                            '.'
+                        });
+                    }
+                    crate::darwin::xpc::console_line(
+                        sender,
+                        format_args!(
+                            "SimSecdReply: pid={} -> pid={} id=0x{:x} len={} tail={}",
+                            sender.pid, dest_pid, msg_id, bytes.len(), ascii
                         ),
                     );
                 }
@@ -2483,6 +2779,7 @@ impl MachHub {
             sender_tid: sender.thread_id as u32,
         };
         if !receiver.vpm_inbox.push(delivered) {
+            Self::rollback_translated_ports_locked(&mut state, receiver, &rollback_ports);
             return Some(0x1000_0004); // MACH_SEND_TIMED_OUT (queue full)
         }
         receiver.workqueue.machport_message_arrived(dest_local_port);
@@ -2607,7 +2904,46 @@ impl MachHub {
             );
             return Ok(id);
         }
+        if let Some(target) = owner.ports.send_once_target(local_port) {
+            return self.ensure_global_port_locked(state, owner, target);
+        }
         Err(MACH_SEND_INVALID_RIGHT)
+    }
+
+    fn rollback_translated_ports_locked(
+        state: &mut HubState,
+        receiver: &Process,
+        created: &[(GlobalPortId, u32)],
+    ) {
+        for &(gid, port) in created.iter().rev() {
+            state.bindings.remove(&(receiver.pid, port));
+            if let Some(obj) = state.ports.get_mut(&gid) {
+                obj.send_holders
+                    .retain(|&(p, n)| !(p == receiver.pid && n == port));
+            }
+            if !receiver.ports.discard_send_once(port) {
+                let _ = receiver.ports.deallocate(port);
+            }
+        }
+    }
+
+    fn translate_port_right_locked_tracked(
+        &self,
+        state: &mut HubState,
+        sender: &Process,
+        receiver: &Process,
+        sender_port: u32,
+        disposition: u32,
+        rollback: &mut Vec<(GlobalPortId, u32)>,
+    ) -> Result<(u32, u32), u32> {
+        self.translate_port_right_locked_impl(
+            state,
+            sender,
+            receiver,
+            sender_port,
+            disposition,
+            Some(rollback),
+        )
     }
 
     fn translate_port_right_locked(
@@ -2617,6 +2953,18 @@ impl MachHub {
         receiver: &Process,
         sender_port: u32,
         disposition: u32,
+    ) -> Result<(u32, u32), u32> {
+        self.translate_port_right_locked_impl(state, sender, receiver, sender_port, disposition, None)
+    }
+
+    fn translate_port_right_locked_impl(
+        &self,
+        state: &mut HubState,
+        sender: &Process,
+        receiver: &Process,
+        sender_port: u32,
+        disposition: u32,
+        mut created_rx: Option<&mut Vec<(GlobalPortId, u32)>>,
     ) -> Result<(u32, u32), u32> {
         // XNU `ipc_kmsg_copyin_port_descriptor`: `!MACH_PORT_VALID(name)`
         // (`MACH_PORT_NULL = 0` and `MACH_PORT_DEAD = 0xffff_ffff`) bypasses
@@ -2750,6 +3098,9 @@ impl MachHub {
                             is_send_once: false,
                         },
                     );
+                    if let Some(ref mut list) = created_rx {
+                        list.push((global_id, new_send));
+                    }
                     new_send
                 };
                 if disposition == MACH_MSG_TYPE_MOVE_SEND {
@@ -2782,13 +3133,32 @@ impl MachHub {
                         is_send_once: true,
                     },
                 );
+                if let Some(ref mut list) = created_rx {
+                    list.push((global_id, new_so));
+                }
                 if disposition == MACH_MSG_TYPE_MOVE_SEND_ONCE {
-                    state.bindings.remove(&(sender.pid, sender_port));
-                    if let Some(o) = state.ports.get_mut(&global_id) {
-                        o.send_holders
-                            .retain(|&(p, n)| !(p == sender.pid && n == sender_port));
+                    if sender.ports.send_once_target(sender_port).is_some() {
+                        state.bindings.remove(&(sender.pid, sender_port));
+                        if let Some(o) = state.ports.get_mut(&global_id) {
+                            o.send_holders
+                                .retain(|&(p, n)| !(p == sender.pid && n == sender_port));
+                        }
+                        let _ = sender.ports.discard_send_once(sender_port);
+                    } else if sender.ports.has_receive(sender_port)
+                        && state
+                            .bindings
+                            .get(&(sender.pid, sender_port))
+                            .is_none_or(|b| !b.is_send_once)
+                    {
+                        let _ = sender.ports.consume_self_send_once(sender_port);
+                    } else {
+                        state.bindings.remove(&(sender.pid, sender_port));
+                        if let Some(o) = state.ports.get_mut(&global_id) {
+                            o.send_holders
+                                .retain(|&(p, n)| !(p == sender.pid && n == sender_port));
+                        }
+                        let _ = sender.ports.deallocate(sender_port);
                     }
-                    let _ = sender.ports.deallocate(sender_port);
                 }
                 Ok((new_so, MACH_MSG_TYPE_MOVE_SEND_ONCE))
             }
@@ -2811,6 +3181,32 @@ impl MachHub {
             }
         }
         res
+    }
+
+    fn propagate_conn_service_name_locked(
+        state: &mut HubState,
+        parent_gid: GlobalPortId,
+        dest_pid: u32,
+        child_rx_port: u32,
+    ) {
+        if let Some(parent_svc) = state.port_lookup_names.get(&parent_gid).cloned() {
+            let child_gid = state
+                .bindings
+                .get(&(dest_pid, child_rx_port))
+                .map(|b| b.global_id)
+                .or_else(|| {
+                    state.ports.iter().find_map(|(&gid, obj)| {
+                        (obj.owner_pid == dest_pid && obj.owner_port == child_rx_port)
+                            .then_some(gid)
+                    })
+                });
+            if let Some(child_gid) = child_gid {
+                state
+                    .port_lookup_names
+                    .entry(child_gid)
+                    .or_insert_with(|| format!("conn:{parent_svc}"));
+            }
+        }
     }
 
     fn retranslate_queued_message_locked(
@@ -3034,7 +3430,7 @@ mod tests {
         p.copy_out = Some(copy_out);
         p.vm_map = Some(vm_map);
         p.vm_deallocate = Some(vm_dealloc);
-        hub.register_process(&*p as *const Process);
+        unsafe { hub.register_process(&*p as *const Process) };
         p
     }
 
@@ -3385,6 +3781,30 @@ mod tests {
             .unwrap();
         assert_eq!(read_u32(&notify71.bytes, 0), 0x1200);
         assert_eq!(read_u32(&notify71.bytes, 20), 71);
+
+        // 6. Verify unbind_deallocated_port on an external SEND_ONCE also delivers MACH_NOTIFY_SEND_ONCE (71).
+        write_u32(
+            &mut client_vm.mem,
+            req_addr,
+            (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8) | MACH_MSG_TYPE_COPY_SEND,
+        );
+        assert_eq!(
+            hub.try_route_send(&client, req_addr as u64, 28, &[]),
+            Some(0)
+        );
+        let msg3 = daemon
+            .vpm_inbox
+            .pop_matching(&daemon.ports, moved_svc_recv)
+            .unwrap();
+        let daemon_reply_so3 = read_u32(&msg3.bytes, 8);
+        let _ = daemon.ports.deallocate(daemon_reply_so3);
+        hub.unbind_deallocated_port(daemon.pid, daemon_reply_so3);
+        let notify71_unbind = client
+            .vpm_inbox
+            .pop_matching(&client.ports, client_reply_recv)
+            .unwrap();
+        assert_eq!(read_u32(&notify71_unbind.bytes, 0), 0x1200);
+        assert_eq!(read_u32(&notify71_unbind.bytes, 20), 71);
     }
 
     #[test]
@@ -3587,5 +4007,218 @@ mod tests {
         // so MIG `_XRegisterClient` does not reject it with MIG_TYPE_ERROR (-300).
         assert_eq!(read_u32(&rx.bytes, 40), 0);
         assert_eq!(rx.bytes[40 + 10], MACH_MSG_TYPE_MOVE_SEND as u8);
+    }
+
+    #[test]
+    fn scalar_mach_msg2_register_header_override_routes_zeroed_user_header() {
+        let hub = Arc::new(MachHub::new());
+        let mut client_vm = FakeVm::new();
+        let mut server_vm = FakeVm::new();
+        let client = make_virtual_process(26, hub.clone(), &mut client_vm);
+        let server = make_virtual_process(1, hub.clone(), &mut server_vm);
+
+        let srv_port = hub
+            .check_in_service(&server, "com.apple.scalar.test")
+            .unwrap();
+        let client_send = hub
+            .lookup_service(&client, "com.apple.scalar.test")
+            .unwrap();
+        let client_reply = client.ports.construct(0).unwrap();
+
+        let addr = 0x200usize;
+        let msg_size = 32usize;
+        // Leave user buffer header bytes 0..24 zeroed like scalar mach_msg2 callers can,
+        // passing only body bytes and register header override.
+        client_vm.mem[addr + 24..addr + msg_size].copy_from_slice(b"SCALAR!!");
+        let override_hdr = [
+            0x1513u32, // remote=COPY_SEND(19), local=MAKE_SEND_ONCE(21)
+            msg_size as u32,
+            client_send,
+            client_reply,
+            0,
+            0x4000_0324,
+        ];
+        assert_eq!(
+            hub.try_route_send_with_header(&client, addr as u64, msg_size, &[], Some(override_hdr)),
+            Some(0)
+        );
+        let rx = server.vpm_inbox.pop_matching(&server.ports, srv_port).unwrap();
+        assert_eq!(read_u32(&rx.bytes, 20), 0x4000_0324);
+        assert_eq!(read_u32(&rx.bytes, 12), srv_port);
+        assert_ne!(read_u32(&rx.bytes, 8), 0);
+        assert_eq!(&rx.bytes[24..msg_size], b"SCALAR!!");
+    }
+
+    #[test]
+    fn local_send_once_alias_descriptor_routes_cross_process_and_replies() {
+        let hub = Arc::new(MachHub::new());
+        let mut client_vm = FakeVm::new();
+        let mut server_vm = FakeVm::new();
+        let client = make_virtual_process(38, hub.clone(), &mut client_vm);
+        let server = make_virtual_process(26, hub.clone(), &mut server_vm);
+
+        let srv_recv = hub.check_in_service(&server, "com.apple.chrono.test").unwrap();
+        let client_to_srv = hub.lookup_service(&client, "com.apple.chrono.test").unwrap();
+        let client_cb_recv = client.ports.construct(0).unwrap();
+        let local_so_alias = client.ports.make_send_once(client_cb_recv).unwrap();
+
+        let addr = 0x400usize;
+        let msg_size = 40usize;
+        write_u32(
+            &mut client_vm.mem,
+            addr,
+            MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND,
+        );
+        write_u32(&mut client_vm.mem, addr + 4, msg_size as u32);
+        write_u32(&mut client_vm.mem, addr + 8, client_to_srv);
+        write_u32(&mut client_vm.mem, addr + 20, 0x2000_0000);
+        write_u32(&mut client_vm.mem, addr + 24, 1);
+        write_u32(&mut client_vm.mem, addr + 28, local_so_alias);
+        client_vm.mem[addr + 28 + 10] = MACH_MSG_TYPE_MOVE_SEND_ONCE as u8;
+        client_vm.mem[addr + 28 + 11] = MACH_MSG_PORT_DESCRIPTOR;
+
+        assert_eq!(hub.try_route_send(&client, addr as u64, msg_size, &[]), Some(0));
+        // Moved alias must be consumed cleanly WITHOUT generating a spurious drop notify (71).
+        assert_eq!(client.ports.send_once_target(local_so_alias), None);
+        assert!(client.vpm_inbox.pop_matching(&client.ports, client_cb_recv).is_none());
+
+        let rx = server.vpm_inbox.pop_matching(&server.ports, srv_recv).unwrap();
+        let server_so = read_u32(&rx.bytes, 28);
+        assert_ne!(server_so, 0);
+        assert_eq!(rx.bytes[28 + 10], MACH_MSG_TYPE_MOVE_SEND_ONCE as u8);
+
+        // Server uses the translated SEND_ONCE descriptor to reply back to `client_cb_recv`.
+        let rep_addr = 0x800usize;
+        write_u32(&mut server_vm.mem, rep_addr, MACH_MSG_TYPE_MOVE_SEND_ONCE);
+        write_u32(&mut server_vm.mem, rep_addr + 4, 28);
+        write_u32(&mut server_vm.mem, rep_addr + 8, server_so);
+        write_u32(&mut server_vm.mem, rep_addr + 20, 0x2000_0001);
+        write_u32(&mut server_vm.mem, rep_addr + 24, 0xcafe_babe);
+        assert_eq!(hub.try_route_send(&server, rep_addr as u64, 28, &[]), Some(0));
+
+        let cb_msg = client
+            .vpm_inbox
+            .pop_matching(&client.ports, client_cb_recv)
+            .unwrap();
+        assert_eq!(read_u32(&cb_msg.bytes, 20), 0x2000_0001);
+        assert_eq!(read_u32(&cb_msg.bytes, 24), 0xcafe_babe);
+    }
+
+    #[test]
+    fn woot_propagates_conn_service_name_when_parent_lookup_is_known() {
+        let hub = Arc::new(MachHub::new());
+        let mut client_vm = FakeVm::new();
+        let mut server_vm = FakeVm::new();
+        let client = make_virtual_process(38, hub.clone(), &mut client_vm);
+        let server = make_virtual_process(26, hub.clone(), &mut server_vm);
+
+        let srv_recv = hub.check_in_service(&server, "com.apple.SystemConfiguration.configd").unwrap();
+        let client_to_srv = hub
+            .lookup_service(&client, "com.apple.SystemConfiguration.configd")
+            .unwrap();
+        let client_conn_recv = client.ports.construct(0).unwrap();
+
+        {
+            let mut state = hub.inner.lock().unwrap();
+            let srv_gid = state.bindings.get(&(server.pid, srv_recv)).unwrap().global_id;
+            state
+                .port_lookup_names
+                .insert(srv_gid, "com.apple.SystemConfiguration.configd".to_string());
+        }
+
+        let addr = 0x500usize;
+        let msg_size = 40usize;
+        write_u32(
+            &mut client_vm.mem,
+            addr,
+            MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND,
+        );
+        write_u32(&mut client_vm.mem, addr + 4, msg_size as u32);
+        write_u32(&mut client_vm.mem, addr + 8, client_to_srv);
+        write_u32(&mut client_vm.mem, addr + 20, 0x7730_3074);
+        write_u32(&mut client_vm.mem, addr + 24, 1);
+        write_u32(&mut client_vm.mem, addr + 28, client_conn_recv);
+        client_vm.mem[addr + 28 + 10] = MACH_MSG_TYPE_MOVE_RECEIVE as u8;
+        client_vm.mem[addr + 28 + 11] = MACH_MSG_PORT_DESCRIPTOR;
+
+        let routed = hub.try_route_send(&client, addr as u64, msg_size, &[]);
+        assert_eq!(routed, Some(0));
+
+        let rx = server.vpm_inbox.pop_matching(&server.ports, srv_recv).unwrap();
+        let server_conn_recv = read_u32(&rx.bytes, 28);
+        assert_ne!(server_conn_recv, 0);
+
+        let state = hub.inner.lock().unwrap();
+        let conn_gid = state
+            .bindings
+            .get(&(server.pid, server_conn_recv))
+            .unwrap()
+            .global_id;
+        assert_eq!(
+            state.port_lookup_names.get(&conn_gid).map(String::as_str),
+            Some("conn:com.apple.SystemConfiguration.configd")
+        );
+    }
+
+    #[test]
+    fn header_override_applies_only_when_in_memory_remote_port_is_zero() {
+        let hub = Arc::new(MachHub::new());
+        let mut client_vm = FakeVm::new();
+        let mut server_vm = FakeVm::new();
+        let client = make_virtual_process(38, hub.clone(), &mut client_vm);
+        let server = make_virtual_process(26, hub.clone(), &mut server_vm);
+
+        let srv_recv = hub.check_in_service(&server, "com.apple.test.hdr").unwrap();
+        let client_to_srv = hub.lookup_service(&client, "com.apple.test.hdr").unwrap();
+
+        // Case 1: in-memory header is zeroed; override supplies remote port and message id.
+        let addr1 = 0x400usize;
+        let hdr = [
+            MACH_MSG_TYPE_COPY_SEND,
+            24,
+            client_to_srv,
+            0,
+            0,
+            0x1234_5678,
+        ];
+        assert_eq!(
+            hub.try_route_send_with_header(&client, addr1 as u64, 24, &[], Some(hdr)),
+            Some(0)
+        );
+        let rx1 = server.vpm_inbox.pop_matching(&server.ports, srv_recv).unwrap();
+        assert_eq!(read_u32(&rx1.bytes, 20), 0x1234_5678);
+
+        // Case 2: in-memory header already has remote port; in-memory bits/id remain authoritative.
+        let addr2 = 0x440usize;
+        write_u32(&mut client_vm.mem, addr2, MACH_MSG_TYPE_COPY_SEND);
+        write_u32(&mut client_vm.mem, addr2 + 4, 24);
+        write_u32(&mut client_vm.mem, addr2 + 8, client_to_srv);
+        write_u32(&mut client_vm.mem, addr2 + 20, 0xaaaa_bbbb);
+        let bogus_override = [MACH_MSG_TYPE_COPY_SEND, 24, 0xdead_beef, 0, 0, 0x9999_0000];
+        assert_eq!(
+            hub.try_route_send_with_header(&client, addr2 as u64, 24, &[], Some(bogus_override)),
+            Some(0)
+        );
+        let rx2 = server.vpm_inbox.pop_matching(&server.ports, srv_recv).unwrap();
+        assert_eq!(read_u32(&rx2.bytes, 20), 0xaaaa_bbbb);
+    }
+
+    #[test]
+    fn process_inbox_per_port_cap_isolates_flooded_port() {
+        let inbox = ProcessInbox::new();
+        let make_msg = |dest_port: u32, tag: u8| DeliveredMessage {
+            dest_port,
+            bytes: vec![tag; 24],
+            ool_segments: Vec::new(),
+            auxiliary: Vec::new(),
+            sender_pid: 26,
+            sender_uid: 501,
+            sender_tid: 1,
+        };
+        for i in 0..MAX_PORT_INBOX_CAPACITY {
+            assert!(inbox.push(make_msg(0x1003, (i & 0xff) as u8)));
+        }
+        assert!(!inbox.push(make_msg(0x1003, 0xff)));
+        assert!(inbox.push(make_msg(0x11db3, 0x42)));
     }
 }

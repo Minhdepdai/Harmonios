@@ -180,9 +180,12 @@ fn boottime_bytes() -> [u8; 16] {
 }
 
 fn host_ncpu() -> i32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 32) as i32)
-        .unwrap_or(8)
+    static NCPU: OnceLock<i32> = OnceLock::new();
+    *NCPU.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 32) as i32)
+            .unwrap_or(8)
+    })
 }
 
 fn emit(process: &Process, frame: &TrapFrame, data: &[u8]) -> Option<u32> {

@@ -58,7 +58,7 @@ fn host_gmt_offset_tz() -> Option<String> {
         let abs = secs.unsigned_abs();
         let hours = abs / 3600;
         let mins = (abs % 3600) / 60;
-        return Some(format!("TZ=GMT{sign}{hours:02}{mins:02}"));
+        Some(format!("TZ=GMT{sign}{hours:02}{mins:02}"))
     }
     #[cfg(not(all(unix, target_pointer_width = "64")))]
     {
@@ -107,10 +107,6 @@ fn build_stack_inner(
         "LOGNAME=mobile",
         "SHELL=/bin/sh",
         "LANG=en_US.UTF-8",
-        // Diagnostic: make Apple dyld narrate every initializer so the log
-        // pinpoints the framework whose static init does not complete.
-        "DYLD_PRINT_INITIALIZERS=1",
-        "DYLD_PRINT_STATISTICS=1",
     ];
     let home = format!("HOME={GUEST_DATA_HOME}");
     let fixed_home = format!("CFFIXED_USER_HOME={GUEST_DATA_HOME}");
@@ -177,7 +173,8 @@ fn build_stack_inner(
     if sp < base + 1024 || sp >= end {
         return Err("insufficient guest stack space".into());
     }
-    bytes.fill(0);
+    let stack_zero_start = ((sp - base) as usize).saturating_sub(64);
+    bytes[stack_zero_start..].fill(0);
     let mut argv_at = argv_offset;
     for entry in &argv_entries {
         bytes[argv_at..argv_at + entry.len()].copy_from_slice(entry.as_bytes());
@@ -253,6 +250,9 @@ pub unsafe extern "C" fn hm_build_boot_stack(
 
 /// Same buffer contract as hm_build_boot_stack. A configured data mount adds
 /// virtual Darwin home paths to the environment.
+///
+/// # Safety
+/// `stack`, `executable`, and `out` must follow `hm_build_boot_stack` safety requirements.
 #[no_mangle]
 pub unsafe extern "C" fn hm_build_boot_stack_with_data(
     stack: *mut u8,
@@ -274,6 +274,9 @@ pub unsafe extern "C" fn hm_build_boot_stack_with_data(
     )
 }
 
+/// # Safety
+/// `stack`, `executable`, and `out` must follow `hm_build_boot_stack`; when `extra_argc > 0`,
+/// `extra_argv` must point to `extra_argc` valid NUL-terminated UTF-8 C string pointers.
 #[no_mangle]
 pub unsafe extern "C" fn hm_build_boot_stack_with_args(
     stack: *mut u8,
@@ -434,7 +437,8 @@ pub fn build_stack_full(
     if sp < base + 1024 || sp >= end {
         return Err("insufficient guest stack space".into());
     }
-    bytes.fill(0);
+    let stack_zero_start = ((sp - base) as usize).saturating_sub(64);
+    bytes[stack_zero_start..].fill(0);
     let mut argv_at = argv_offset;
     for entry in &argv_entries {
         bytes[argv_at..argv_at + entry.len()].copy_from_slice(entry.as_bytes());
@@ -585,7 +589,7 @@ mod tests {
             );
             env_count += 1;
         }
-        assert!(env_count >= 10, "expected at least 10 env entries, got {env_count}");
+        assert!(env_count >= 8, "expected at least 8 env entries, got {env_count}");
         assert_eq!(word(4 + env_count), 0);
         let apple_index = 4 + env_count + 1;
         assert_eq!(word(apple_index), layout.apple_pointer);

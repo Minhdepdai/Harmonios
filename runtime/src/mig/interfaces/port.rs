@@ -166,17 +166,21 @@ impl MigSubsystem for PortSubsystem {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 let name = request.word(32)?;
-                let ret = if let Some(res) = crate::darwin::xpc::drop_send_once(process, name) {
+                let ret = if let Some(res) =
+                    crate::darwin::xpc::drop_alias_or_external_send_once(process, name)
+                {
                     res
                 } else {
-                    if vpm_proc::is_simulator_mode() && process.ports.has_receive(name) {
+                    let r = if vpm_proc::is_simulator_mode() && process.ports.has_receive(name) {
                         let _ = process
                             .mach_hub
                             .notify_receive_port_destroyed(process.pid, name, false);
                         process.ports.destruct_relaxed(name, -i32::MAX)
                     } else {
                         process.ports.destroy_name(name)
-                    }
+                    };
+                    process.xpc.notify();
+                    r
                 };
                 if !process.ports.has_send(name) && !process.ports.has_receive(name) {
                     crate::darwin::iokit_sim::remove_port(process.pid, name);
@@ -195,10 +199,17 @@ impl MigSubsystem for PortSubsystem {
                 if name == 0 || name == u32::MAX {
                     return Some(MigReply::kern_return(KernReturn::Success));
                 }
-                let ret = if let Some(res) = crate::darwin::xpc::drop_send_once(process, name) {
+                let ret = if let Some(res) =
+                    crate::darwin::xpc::drop_alias_or_external_send_once(process, name)
+                {
                     res
                 } else {
-                    process.ports.deallocate(name)
+                    let r = process.ports.deallocate(name);
+                    if r == KernReturn::InvalidRight.code() {
+                        crate::darwin::xpc::drop_self_send_once(process, name).unwrap_or(r)
+                    } else {
+                        r
+                    }
                 };
                 if !process.ports.has_send(name) && !process.ports.has_receive(name) {
                     crate::darwin::iokit_sim::remove_port(process.pid, name);
@@ -245,7 +256,14 @@ impl MigSubsystem for PortSubsystem {
                 };
                 let delta = request.word(40)? as i32;
                 let ret = match right {
-                    MachPortRight::Send => process.ports.modify_send_refs(name, delta),
+                    MachPortRight::Send => {
+                        let res = process.ports.modify_send_refs(name, delta);
+                        if !process.ports.has_send(name) && !process.ports.has_receive(name) {
+                            crate::darwin::iokit_sim::remove_port(process.pid, name);
+                            process.mach_hub.unbind_deallocated_port(process.pid, name);
+                        }
+                        res
+                    }
                     MachPortRight::Receive => match delta {
                         0 if process.ports.has_receive(name) => KernReturn::Success.code(),
                         -1 => {
@@ -257,24 +275,37 @@ impl MigSubsystem for PortSubsystem {
                             } else {
                                 false
                             };
-                            if rescued {
+                            let r = if rescued {
                                 process.ports.destruct_relaxed_with_rescue(name, 0, true)
                             } else if vpm_proc::is_simulator_mode() {
                                 process.ports.destruct_relaxed_with_rescue(name, 0, false)
                             } else {
                                 process.ports.destroy(name)
-                            }
+                            };
+                            process.xpc.notify();
+                            r
                         }
                         d if d < -1 => KernReturn::InvalidValue.code(),
                         _ => KernReturn::UrefsOverflow.code(),
                     },
                     MachPortRight::SendOnce => match delta {
-                        0 if process.ports.send_once_target(name).is_some() => {
+                        0 if process.ports.send_once_target(name).is_some()
+                            || process.ports.self_send_once_refs(name) > 0 =>
+                        {
                             KernReturn::Success.code()
                         }
-                        -1 => crate::darwin::xpc::drop_send_once(process, name)
-                            .unwrap_or(KernReturn::InvalidRight.code()),
-                        d if d < -1 => KernReturn::InvalidValue.code(),
+                        d if d < 0 => {
+                            if let Some(res) = crate::darwin::xpc::drop_send_once(process, name) {
+                                for _ in 1..d.saturating_neg() {
+                                    let _ = crate::darwin::xpc::drop_send_once(process, name);
+                                }
+                                res
+                            } else if vpm_proc::is_simulator_mode() {
+                                KernReturn::Success.code()
+                            } else {
+                                KernReturn::InvalidRight.code()
+                            }
+                        }
                         _ => KernReturn::UrefsOverflow.code(),
                     },
                     MachPortRight::PortSet => process.ports.modify_port_set_refs(name, delta),
@@ -324,14 +355,29 @@ impl MigSubsystem for PortSubsystem {
                 let notify_desc = MigDecoder::parse_port_descriptor(request, 28)?;
                 let name = request.word(48)?;
                 let msgid = request.word(52)?;
-                match process.ports.request_notification(
-                    name,
-                    msgid,
-                    notify_desc.name,
-                    notify_desc.disposition,
-                ) {
+                let sync = request.word(56)?;
+                let res = if vpm_proc::is_simulator_mode() {
+                    crate::darwin::xpc::request_notification_sim(
+                        process,
+                        name,
+                        msgid,
+                        sync,
+                        notify_desc.name,
+                        notify_desc.disposition,
+                    )
+                } else {
+                    process.ports.request_notification(
+                        name,
+                        msgid,
+                        notify_desc.name,
+                        notify_desc.disposition,
+                    )
+                };
+                match res {
                     Ok(mut previous) => {
-                        if msgid == NotifyRoutine::PortDestroyed.raw() {
+                        if msgid == NotifyRoutine::PortDestroyed.raw()
+                            && !vpm_proc::is_simulator_mode()
+                        {
                             if let Some(hub_prev) = process.mach_hub.set_port_destroyed_notify(
                                 process,
                                 name,
@@ -382,9 +428,9 @@ impl MigSubsystem for PortSubsystem {
                     PortDisposition::CopySend | PortDisposition::MoveSend => {
                         process.ports.insert_send(name, false)
                     }
+                    PortDisposition::MakeSendOnce => process.ports.insert_send_once(name),
                     PortDisposition::MoveReceive
                     | PortDisposition::MoveSendOnce
-                    | PortDisposition::MakeSendOnce
                     | PortDisposition::CopyReceive
                     | PortDisposition::DisposeReceive
                     | PortDisposition::DisposeSend
@@ -407,25 +453,33 @@ impl MigSubsystem for PortSubsystem {
                     return Some(MigReply::kern_return(KernReturn::InvalidValue));
                 };
                 match disp {
-                    PortDisposition::MakeSendOnce => match process.ports.make_send_once(name) {
-                        Ok(alias) => {
-                            let mut bytes = [0u8; 72];
-                            MigEncoder::write_word(&mut bytes, 24, 1);
-                            MigEncoder::write_port_descriptor(
-                                &mut bytes,
-                                28,
-                                alias,
-                                PortDisposition::MoveSendOnce,
-                            );
-                            Some(MigReply::Buffer {
-                                bytes,
-                                size: 40,
-                                complex: true,
-                            })
+                    PortDisposition::MakeSendOnce => {
+                        if rcv_cap < 40 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
-                        Err(error) => Some(MigReply::failure(error)),
-                    },
+                        match process.ports.make_send_once(name) {
+                            Ok(alias) => {
+                                let mut bytes = [0u8; 72];
+                                MigEncoder::write_word(&mut bytes, 24, 1);
+                                MigEncoder::write_port_descriptor(
+                                    &mut bytes,
+                                    28,
+                                    alias,
+                                    PortDisposition::MoveSendOnce,
+                                );
+                                Some(MigReply::Buffer {
+                                    bytes,
+                                    size: 40,
+                                    complex: true,
+                                })
+                            }
+                            Err(error) => Some(MigReply::failure(error)),
+                        }
+                    }
                     PortDisposition::MakeSend => {
+                        if rcv_cap < 40 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
                         if let Err(err) = process.ports.port_type(name) {
                             return Some(MigReply::failure(err));
                         }
@@ -450,6 +504,9 @@ impl MigSubsystem for PortSubsystem {
                         })
                     }
                     PortDisposition::CopySend => {
+                        if rcv_cap < 40 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
                         if let Err(err) = process.ports.port_type(name) {
                             return Some(MigReply::failure(err));
                         }

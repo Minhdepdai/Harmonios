@@ -294,15 +294,15 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if matches!(id, 2806 | 2880 | 2881)
         && !process.ports.has_send(remote)
         && process.ports.has_receive(remote)
+        && !process.ports.acquire_send(remote)
     {
-        if !process.ports.acquire_send(remote) {
-            return Some(INVALID_DEST);
-        }
+        return Some(INVALID_DEST);
     }
-    if matches!(id, 2862 | 2865 | 2866) && !process.ports.has_send(remote) {
-        if !process.ports.acquire_send(remote) {
-            return Some(INVALID_DEST);
-        }
+    if matches!(id, 2862 | 2865 | 2866)
+        && !process.ports.has_send(remote)
+        && !process.ports.acquire_send(remote)
+    {
+        return Some(INVALID_DEST);
     }
     if !process.ports.has_send(remote) {
         return Some(INVALID_DEST);

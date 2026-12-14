@@ -110,59 +110,111 @@ pub struct FrameScheduleStats {
 // The guest main thread runs scheduling decisions. Host diagnostics may read
 // the counters concurrently, as independent relaxed snapshots.
 
+fn ffi_catch<T>(default: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
+}
+
 #[no_mangle]
 pub extern "C" fn hm_frame_schedule_create() -> *mut FrameSchedule {
-    Box::into_raw(Box::new(FrameSchedule::default()))
+    ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(FrameSchedule::default()))
+    })
 }
 
+/// # Safety
+/// `schedule` must be null or a pointer returned by `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_destroy(schedule: *mut FrameSchedule) {
-    unsafe { drop(Box::from_raw(schedule)) };
+    if schedule.is_null() {
+        return;
+    }
+    ffi_catch((), || unsafe { drop(Box::from_raw(schedule)) });
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_arm_touch(schedule: *const FrameSchedule) {
-    let schedule = unsafe { &*schedule };
-    schedule.remaining.store(TOUCH_REPAINTS, Relaxed);
-    schedule.idle_dirty_streak.store(0, Relaxed);
-    schedule.last_walk_had_dirty.store(true, Relaxed);
-    schedule.frame_requested.store(true, Relaxed);
+    ffi_catch((), || {
+        let Some(schedule) = (unsafe { schedule.as_ref() }) else {
+            return;
+        };
+        schedule.remaining.store(TOUCH_REPAINTS, Relaxed);
+        schedule.idle_dirty_streak.store(0, Relaxed);
+        schedule.last_walk_had_dirty.store(true, Relaxed);
+        schedule.frame_requested.store(true, Relaxed);
+    });
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_arm_settle(schedule: *const FrameSchedule) {
-    let schedule = unsafe { &*schedule };
-    schedule.remaining.fetch_max(SETTLE_REPAINTS, Relaxed);
-    schedule.idle_dirty_streak.store(0, Relaxed);
-    schedule.last_walk_had_dirty.store(true, Relaxed);
-    schedule.frame_requested.store(true, Relaxed);
+    ffi_catch((), || {
+        let Some(schedule) = (unsafe { schedule.as_ref() }) else {
+            return;
+        };
+        schedule.remaining.fetch_max(SETTLE_REPAINTS, Relaxed);
+        schedule.idle_dirty_streak.store(0, Relaxed);
+        schedule.last_walk_had_dirty.store(true, Relaxed);
+        schedule.frame_requested.store(true, Relaxed);
+    });
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_remaining(schedule: *const FrameSchedule) -> u32 {
-    unsafe { &*schedule }.remaining.load(Relaxed)
+    ffi_catch(0, || {
+        let Some(schedule) = (unsafe { schedule.as_ref() }) else {
+            return 0;
+        };
+        schedule.remaining.load(Relaxed)
+    })
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_advance_update(schedule: *const FrameSchedule) -> i32 {
-    unsafe { &*schedule }
-        .advance_update()
-        .map_or(-1, |remaining| remaining as i32)
+    ffi_catch(-1, || {
+        let Some(schedule) = (unsafe { schedule.as_ref() }) else {
+            return -1;
+        };
+        schedule
+            .advance_update()
+            .map_or(-1, |remaining| remaining as i32)
+    })
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hm_frame_schedule_request(schedule: *const FrameSchedule) {
-    unsafe { &*schedule }.request_invalidation();
+    ffi_catch((), || {
+        if let Some(schedule) = unsafe { schedule.as_ref() } {
+            schedule.request_invalidation();
+        }
+    });
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_presentation_bootstrap(
     schedule: *const FrameSchedule,
     bootstrap_frames: u32,
 ) -> bool {
-    unsafe { &*schedule }.presentation_bootstrap(bootstrap_frames)
+    ffi_catch(false, || {
+        let Some(schedule) = (unsafe { schedule.as_ref() }) else {
+            return false;
+        };
+        schedule.presentation_bootstrap(bootstrap_frames)
+    })
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_skip_walk(
     schedule: *const FrameSchedule,
@@ -170,9 +222,16 @@ pub unsafe extern "C" fn hm_frame_schedule_skip_walk(
     geometry_pending: bool,
     has_painted: bool,
 ) -> bool {
-    unsafe { &*schedule }.skip_walk(post_input, geometry_pending, has_painted)
+    ffi_catch(false, || {
+        let Some(schedule) = (unsafe { schedule.as_ref() }) else {
+            return false;
+        };
+        schedule.skip_walk(post_input, geometry_pending, has_painted)
+    })
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_after_walk(
     schedule: *const FrameSchedule,
@@ -182,34 +241,58 @@ pub unsafe extern "C" fn hm_frame_schedule_after_walk(
     cut_streak: u32,
     idle_skip_allowed: bool,
 ) -> bool {
-    unsafe { &*schedule }.after_walk(
-        post_input,
-        had_dirty,
-        timer_deliveries,
-        cut_streak,
-        idle_skip_allowed,
-    )
+    ffi_catch(false, || {
+        let Some(schedule) = (unsafe { schedule.as_ref() }) else {
+            return false;
+        };
+        schedule.after_walk(
+            post_input,
+            had_dirty,
+            timer_deliveries,
+            cut_streak,
+            idle_skip_allowed,
+        )
+    })
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_record_walk(
     schedule: *const FrameSchedule,
     had_dirty: bool,
 ) {
-    unsafe { &*schedule }
-        .last_walk_had_dirty
-        .store(had_dirty, Relaxed);
+    ffi_catch((), || {
+        if let Some(schedule) = unsafe { schedule.as_ref() } {
+            schedule.last_walk_had_dirty.store(had_dirty, Relaxed);
+        }
+    });
 }
 
+/// # Safety
+/// `schedule` must be null or a valid pointer from `hm_frame_schedule_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_stats(
     schedule: *const FrameSchedule,
 ) -> FrameScheduleStats {
-    let schedule = unsafe { &*schedule };
-    FrameScheduleStats {
-        countdown_cuts: schedule.countdown_cuts.load(Relaxed),
-        idle_dirty_streak: schedule.idle_dirty_streak.load(Relaxed),
-    }
+    ffi_catch(
+        FrameScheduleStats {
+            countdown_cuts: 0,
+            idle_dirty_streak: 0,
+        },
+        || {
+            let Some(schedule) = (unsafe { schedule.as_ref() }) else {
+                return FrameScheduleStats {
+                    countdown_cuts: 0,
+                    idle_dirty_streak: 0,
+                };
+            };
+            FrameScheduleStats {
+                countdown_cuts: schedule.countdown_cuts.load(Relaxed),
+                idle_dirty_streak: schedule.idle_dirty_streak.load(Relaxed),
+            }
+        },
+    )
 }
 
 #[cfg(test)]

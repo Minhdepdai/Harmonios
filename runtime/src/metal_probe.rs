@@ -155,7 +155,7 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
     let mut correct = true;
     let mut non_zero_pixels = 0;
     let mut hash = 0xcbf29ce484222325u64;
-    for (index, texel) in texels.chunks_exact(4).enumerate() {
+    for (index, texel) in texels.as_chunks::<4>().0.iter().enumerate() {
         let x = index % SIDE as usize;
         let y = index / SIDE as usize;
         let expected = if x < SIDE as usize / 2 && y < SIDE as usize / 2 {
@@ -163,7 +163,7 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
         } else {
             CLEARED_TEXEL
         };
-        correct &= texel == expected;
+        correct &= *texel == expected;
         if texel.iter().any(|byte| *byte != 0) {
             non_zero_pixels += 1;
         }
@@ -230,7 +230,7 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
         };
         let mut ok = true;
         let mut msl_hash = 0xcbf29ce484222325u64;
-        for (index, texel) in msl_texels.chunks_exact(4).enumerate() {
+        for (index, texel) in msl_texels.as_chunks::<4>().0.iter().enumerate() {
             let x = index % SIDE as usize;
             let y = index / SIDE as usize;
             let expected = if x < SIDE as usize / 2 && y < SIDE as usize / 2 {
@@ -238,7 +238,7 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
             } else {
                 CLEARED_TEXEL
             };
-            ok &= texel == expected;
+            ok &= *texel == expected;
             for byte in texel {
                 msl_hash = (msl_hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
             }
@@ -272,7 +272,9 @@ pub unsafe extern "C" fn hm_metal_probe_render_json(output: *mut c_char, output_
     if output.is_null() || output_len < 2 {
         return 1;
     }
-    let json = match render_probe() {
+    let res = render_probe();
+    let ok = res.as_ref().is_ok_and(|report| report.correct);
+    let json = match res {
         Ok(report) => serde_json::to_string(&report),
         Err(error) => serde_json::to_string(&serde_json::json!({"error": error.to_string()})),
     };
@@ -281,5 +283,9 @@ pub unsafe extern "C" fn hm_metal_probe_render_json(output: *mut c_char, output_
     let count = bytes.len().min(output_len - 1);
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast::<u8>(), count);
     *output.add(count) = 0;
-    0
+    if ok {
+        0
+    } else {
+        1
+    }
 }

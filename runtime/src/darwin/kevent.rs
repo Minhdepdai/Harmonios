@@ -9,7 +9,7 @@ use super::ordinary_kqueue::{
     clock_now, next_repeating_deadline, scale_interval, NOTE_ABSOLUTE, NOTE_MACHTIME,
 };
 use super::{threads, workloop_sync, CopyIn, CopyOut, Process, TrapFrame};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const EFAULT: u32 = 14;
 const EINVAL: u32 = 22;
@@ -139,26 +139,6 @@ impl Default for MachportRegistration {
     }
 }
 
-struct WorkloopGuard<'a>(&'a AtomicBool);
-
-impl<'a> WorkloopGuard<'a> {
-    fn lock(flag: &'a AtomicBool) -> Self {
-        while flag
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            std::hint::spin_loop();
-        }
-        Self(flag)
-    }
-}
-
-impl Drop for WorkloopGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 struct PtyReadReg {
     workloop: u64,
     ident: u64,
@@ -179,9 +159,14 @@ struct ProcWatchReg {
     defer_delete: bool,
 }
 
+#[repr(C)]
 pub struct StateTables {
     sync: workloop_sync::State,
-    workloop_lock: AtomicBool,
+    workloop_lock: std::sync::Mutex<()>,
+    workloop_hwm: AtomicUsize,
+    machport_hwm: AtomicUsize,
+    machport_lease_hwm: AtomicUsize,
+    timer_hwm: AtomicUsize,
     pub(super) workloop_requests: [AtomicU64; WORKLOOP_CAPACITY],
     workloop_events: [[AtomicU64; 9]; WORKLOOP_CAPACITY],
     machports: [MachportRegistration; MACHPORT_CAPACITY],
@@ -226,6 +211,7 @@ impl Default for State {
                 std::alloc::handle_alloc_error(layout);
             }
             std::ptr::addr_of_mut!((*ptr).sync).write(workloop_sync::State::default());
+            std::ptr::addr_of_mut!((*ptr).workloop_lock).write(std::sync::Mutex::new(()));
             std::ptr::addr_of_mut!((*ptr).pty_reads).write(std::sync::Mutex::new(Vec::new()));
             std::ptr::addr_of_mut!((*ptr).proc_watches).write(std::sync::Mutex::new(Vec::new()));
             Box::from_raw(ptr)
@@ -344,21 +330,27 @@ impl State {
         let mgr_pending = self.pending.load(Ordering::Acquire);
         let mgr_leased = self.manager_leased.load(Ordering::Acquire);
         let mut wl_leased = Vec::new();
-        for slot in &self.workloop_requests {
+        let wl_hwm = self.workloop_hwm.load(Ordering::Acquire).min(WORKLOOP_CAPACITY);
+        for slot in &self.workloop_requests[..wl_hwm] {
             let v = slot.load(Ordering::Acquire);
             if v != 0 && (v & LEASED) != 0 {
                 wl_leased.push(format!("0x{:x}", v & IDENT_MASK));
             }
         }
         let mut mp_leased = Vec::new();
-        for slot in &self.machport_leases {
+        let lease_hwm = self
+            .machport_lease_hwm
+            .load(Ordering::Acquire)
+            .min(MACHPORT_CAPACITY);
+        for slot in &self.machport_leases[..lease_hwm] {
             let v = slot.load(Ordering::Acquire);
             if v != 0 {
                 mp_leased.push(format!("0x{v:x}"));
             }
         }
         let mut mp_pending = Vec::new();
-        for reg in &self.machports {
+        let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
+        for reg in &self.machports[..mp_hwm] {
             let wl = reg.workloop.load(Ordering::Acquire);
             if wl == 0 {
                 continue;
@@ -381,7 +373,8 @@ impl State {
         }
         let now = clock_now(process).unwrap_or(0);
         let mut timers = Vec::new();
-        for t in &self.timers {
+        let t_hwm = self.timer_hwm.load(Ordering::Acquire).min(TIMER_CAPACITY);
+        for t in &self.timers[..t_hwm] {
             let st = t.state.load(Ordering::Acquire);
             if st & TIMER_USED != 0 {
                 let dl = t.deadline_ns.load(Ordering::Acquire);
@@ -392,8 +385,24 @@ impl State {
                 }
             }
         }
+        let mut proc_watches = Vec::new();
+        if let Ok(regs) = self.proc_watches.try_lock() {
+            for reg in regs.iter() {
+                proc_watches.push(format!(
+                    "pid={}/wl=0x{:x}/ff=0x{:x}/en={}/dx={}",
+                    reg.ident,
+                    reg.workloop,
+                    reg.fflags,
+                    u8::from(reg.enabled),
+                    u8::from(reg.delivered_exit),
+                ));
+                if proc_watches.len() >= 6 {
+                    break;
+                }
+            }
+        }
         format!(
-            "mgr[p={},e={},pend={},L={}] wlL=[{}] mpL=[{}] mpPend=[{}] timers=[{}]",
+            "mgr[p={},e={},pend={},L={}] wlL=[{}] mpL=[{}] mpPend=[{}] timers=[{}] procW=[{}] syncW={}",
             u8::from(mgr_present),
             u8::from(mgr_enabled),
             u8::from(mgr_pending),
@@ -402,6 +411,8 @@ impl State {
             mp_leased.join(","),
             mp_pending.join(";"),
             timers.join(","),
+            proc_watches.join(","),
+            self.sync.len(),
         )
     }
 
@@ -425,7 +436,8 @@ impl State {
     fn apply_timer(&self, process: &Process, event: &[u8; KEVENT_QOS_SIZE]) -> Result<(), u32> {
         let note = UserNote::from_bytes(event).ok_or(ENOTSUP)?;
         let wall_absolute = note.fflags & NOTE_ABSOLUTE != 0 && note.fflags & NOTE_MACHTIME == 0;
-        let existing = self.timers.iter().position(|timer| {
+        let timer_hwm = self.timer_hwm.load(Ordering::Acquire).min(TIMER_CAPACITY);
+        let existing = self.timers[..timer_hwm].iter().position(|timer| {
             timer.state.load(Ordering::Acquire) & TIMER_USED != 0
                 && timer.ident.load(Ordering::Acquire) == note.ident
         });
@@ -483,6 +495,7 @@ impl State {
             state |= TIMER_ONESHOT;
         }
         timer.state.store(state, Ordering::Release);
+        self.timer_hwm.fetch_max(index + 1, Ordering::Release);
         Ok(())
     }
 
@@ -494,10 +507,14 @@ impl State {
         if self.manager_leased.load(Ordering::Acquire) {
             return false;
         }
+        let timer_hwm = self.timer_hwm.load(Ordering::Acquire).min(TIMER_CAPACITY);
+        if timer_hwm == 0 {
+            return false;
+        }
         let Ok(now) = clock_now(process) else {
             return false;
         };
-        for timer in &self.timers {
+        for timer in &self.timers[..timer_hwm] {
             let state = timer.state.load(Ordering::Acquire);
             if state & (TIMER_USED | TIMER_ENABLED) != TIMER_USED | TIMER_ENABLED {
                 continue;
@@ -514,11 +531,7 @@ impl State {
                 return false;
             }
             let interval = timer.interval_ns.load(Ordering::Acquire);
-            let expirations = if interval == 0 {
-                1
-            } else {
-                (now - deadline) / interval + 1
-            };
+            let expirations = (now - deadline).checked_div(interval).map_or(1, |q| q + 1);
             let mut bytes = [0u8; KEVENT_QOS_SIZE];
             for (index, word) in timer.raw.iter().enumerate() {
                 write_u64(&mut bytes, index * 8, word.load(Ordering::Relaxed));
@@ -628,8 +641,8 @@ impl State {
             return Err(EINVAL);
         }
         let port = note.ident as u32;
-        let existing = self
-            .machports
+        let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
+        let existing = self.machports[..mp_hwm]
             .iter()
             .position(|registration| {
                 registration.workloop.load(Ordering::Acquire) == workloop
@@ -639,7 +652,7 @@ impl State {
                         || registration.event[2].load(Ordering::Relaxed) == note.udata)
             })
             .or_else(|| {
-                self.machports.iter().position(|registration| {
+                self.machports[..mp_hwm].iter().position(|registration| {
                     registration.workloop.load(Ordering::Acquire) == workloop
                         && registration.ident.load(Ordering::Acquire) == note.ident
                 })
@@ -718,6 +731,7 @@ impl State {
             .ready
             .store(enabled && has_waiting, Ordering::Release);
         registration.workloop.store(workloop, Ordering::Release);
+        self.machport_hwm.fetch_max(index + 1, Ordering::Release);
         const LOG_VPM_IPC: bool = false;
         if LOG_VPM_IPC && process.pid != 1000 && note.flags & EV_ADD != 0 {
             super::xpc::console_line(
@@ -732,7 +746,8 @@ impl State {
     }
 
     pub(crate) fn machport_message_arrived(&self, port: u32) {
-        for registration in &self.machports {
+        let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
+        for registration in &self.machports[..mp_hwm] {
             if registration.workloop.load(Ordering::Acquire) != 0
                 && registration.ident.load(Ordering::Acquire) == port as u64
                 && registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0
@@ -743,26 +758,31 @@ impl State {
     }
 
     fn machport_leased(&self, workloop: u64) -> bool {
-        self.workloop_requests.iter().any(|slot| {
+        let wl_hwm = self.workloop_hwm.load(Ordering::Acquire).min(WORKLOOP_CAPACITY);
+        let lease_hwm = self
+            .machport_lease_hwm
+            .load(Ordering::Acquire)
+            .min(MACHPORT_CAPACITY);
+        self.workloop_requests[..wl_hwm].iter().any(|slot| {
             let value = slot.load(Ordering::Acquire);
             value & IDENT_MASK == workloop && value & LEASED != 0
-        }) || self
-            .machport_leases
+        }) || self.machport_leases[..lease_hwm]
             .iter()
             .any(|slot| slot.load(Ordering::Acquire) == workloop)
     }
 
     fn next_machport_workloop(&self, process: &Process) -> u64 {
-        for registration in &self.machports {
+        let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
+        for registration in &self.machports[..mp_hwm] {
             let workloop = registration.workloop.load(Ordering::Acquire);
             if workloop != 0
                 && workloop != Self::ANON_MACHPORT_WORKLOOP
                 && registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0
-                && !self.machport_leased(workloop)
                 && (registration.ready.load(Ordering::Acquire)
                     || process
                         .vpm_inbox
                         .has_pending_for(&process.ports, registration.ident.load(Ordering::Acquire) as u32))
+                && !self.machport_leased(workloop)
             {
                 return workloop;
             }
@@ -809,7 +829,7 @@ impl State {
         // two workers (one via machport_leases and one via workloop_requests),
         // which causes libdispatch "Invalid wlh state" refcount underflows.
         let lease = {
-            let _guard = WorkloopGuard::lock(&self.workloop_lock);
+            let _guard = self.workloop_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.machport_leased(workloop) {
                 return false;
             }
@@ -821,10 +841,13 @@ impl State {
                 return false;
             };
             self.machport_leases[slot].store(workloop, Ordering::Release);
+            self.machport_lease_hwm
+                .fetch_max(slot + 1, Ordering::Release);
             slot
         };
         let mut data_left = data_left;
-        for registration in &self.machports {
+        let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
+        for registration in &self.machports[..mp_hwm] {
             let reg_flags = registration.flags.load(Ordering::Acquire);
             if registration.workloop.load(Ordering::Acquire) != workloop
                 || reg_flags & u32::from(EV_DISABLE) != 0
@@ -920,7 +943,7 @@ impl State {
                 return true;
             }
         }
-        let _guard = WorkloopGuard::lock(&self.workloop_lock);
+        let _guard = self.workloop_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.machport_leases[lease].store(0, Ordering::Release);
         false
     }
@@ -971,9 +994,10 @@ impl State {
                     || (note.flags & EV_ENABLE == 0
                         && note.fflags & NOTE_WL_UPDATE_QOS != 0
                         && ((qos_word >> 8) & 0x3fff) == 0));
-            let _guard = WorkloopGuard::lock(&self.workloop_lock);
+            let mut _guard = self.workloop_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let wl_hwm = self.workloop_hwm.load(Ordering::Acquire).min(WORKLOOP_CAPACITY);
             if note.flags & EV_DELETE != 0 || parked_zero_qos {
-                for slot in &self.workloop_requests {
+                for slot in &self.workloop_requests[..wl_hwm] {
                     let value = slot.load(Ordering::Acquire);
                     if value & IDENT_MASK == note.ident {
                         let replacement = if value & LEASED != 0 {
@@ -986,10 +1010,9 @@ impl State {
                 }
                 return Ok(());
             }
-            // Serialize slot updates with pop/finish via the signal-safe spinlock
+            // Serialize slot updates with pop/finish via mutex
             // so concurrent pokes never race into spurious EAGAIN or leaked LEASED slots.
-            let slot = self
-                .workloop_requests
+            let slot = self.workloop_requests[..wl_hwm]
                 .iter()
                 .position(|slot| slot.load(Ordering::Acquire) & IDENT_MASK == note.ident)
                 .or_else(|| {
@@ -1008,6 +1031,7 @@ impl State {
                 note.ident | (previous & LEASED) | if previous & LEASED != 0 { REDRIVE } else { 0 },
                 Ordering::Release,
             );
+            self.workloop_hwm.fetch_max(index + 1, Ordering::Release);
             return Ok(());
         }
         if matches!(
@@ -1048,7 +1072,7 @@ impl State {
                 return Err(EINVAL);
             }
             if note.filter == EVFILT_READ {
-                let mut regs = self.pty_reads.lock().unwrap();
+                let mut regs = self.pty_reads.lock().unwrap_or_else(|e| e.into_inner());
                 if note.flags & EV_DELETE != 0 {
                     if let Some(idx) = regs
                         .iter()
@@ -1086,7 +1110,7 @@ impl State {
                 }
             } else if note.filter == EVFILT_PROC && super::vpm_proc::is_simulator_mode() {
                 let target_pid = note.ident as u32;
-                let mut regs = self.proc_watches.lock().unwrap();
+                let mut regs = self.proc_watches.lock().unwrap_or_else(|e| e.into_inner());
                 if note.flags & EV_DELETE != 0 {
                     if let Some(idx) = regs
                         .iter()
@@ -1119,6 +1143,7 @@ impl State {
                 } else if note.flags & EV_ADD != 0 {
                     let (seen_execs, seen_forks) =
                         super::vpm_proc::current_proc_counters(target_pid);
+                    let enabled = (note.flags & EV_DISABLE) == 0;
                     regs.push(ProcWatchReg {
                         workloop,
                         ident: target_pid,
@@ -1127,9 +1152,25 @@ impl State {
                         seen_forks,
                         delivered_exit: false,
                         raw_event: *event,
-                        enabled: (note.flags & EV_DISABLE) == 0,
+                        enabled,
                         defer_delete: false,
                     });
+                    if workloop == 0 && enabled {
+                        let mut ex = seen_execs;
+                        let mut fk = seen_forks;
+                        let mut dx = false;
+                        if super::vpm_proc::poll_proc_watch(
+                            target_pid,
+                            note.fflags,
+                            &mut ex,
+                            &mut fk,
+                            &mut dx,
+                        )
+                        .is_some()
+                        {
+                            self.dispatch_manager_message_arrived();
+                        }
+                    }
                 }
             }
             // Control knotes for dispatch sources (read/write/vnode/proc/signal/
@@ -1504,14 +1545,27 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
     if process.workqueue.pop_timer(process, output) {
         return true;
     }
-    let _guard = WorkloopGuard::lock(&process.workqueue.workloop_lock);
-    for (index, slot) in process.workqueue.workloop_requests.iter().enumerate() {
+    let mut guard = process
+        .workqueue
+        .workloop_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let wl_hwm = process
+        .workqueue
+        .workloop_hwm
+        .load(Ordering::Acquire)
+        .min(WORKLOOP_CAPACITY);
+    for index in 0..wl_hwm {
+        let slot = &process.workqueue.workloop_requests[index];
+        let lease_hwm = process
+            .workqueue
+            .machport_lease_hwm
+            .load(Ordering::Acquire)
+            .min(MACHPORT_CAPACITY);
         let ident = slot.load(Ordering::Acquire);
         if ident == 0
             || ident & LEASED != 0
-            || process
-                .workqueue
-                .machport_leases
+            || process.workqueue.machport_leases[..lease_hwm]
                 .iter()
                 .any(|lease| lease.load(Ordering::Acquire) == (ident & IDENT_MASK))
         {
@@ -1523,21 +1577,44 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
         }
         // Re-validate libdispatch's userspace workloop state (`EV_EXTIDX_WL_ADDR`
         // at offset 48, `WL_MASK` at 56, `WL_VALUE` at 64) before delivering a
-        // queued or redriven `EVFILT_WORKLOOP` upcall. If an in-flight worker
-        // already drained the queue and cleared `DRAIN_PENDED` (bit 0) or
-        // `ENQUEUED` (bit 37) without emitting `EV_DELETE`, delivering the
-        // stale request trips `BUG IN LIBDISPATCH: Invalid wlh state`.
+        // queued or redriven `EVFILT_WORKLOOP` upcall. Drop `workloop_lock` before
+        // invoking guest `copy_in` FFI and re-verify slot identity on re-acquire.
         let wl_addr = read_u64(&bytes, 48);
         let wl_mask = read_u64(&bytes, 56);
         let wl_value = read_u64(&bytes, 64);
         if wl_addr != 0 && wl_addr.is_multiple_of(8) && wl_mask & 1 != 0 {
             if let Some(read) = process.copy_in {
+                drop(guard);
                 let mut state_bytes = [0u8; 8];
-                if unsafe { read(process.host_context, wl_addr, state_bytes.as_mut_ptr(), 8) } == 0
+                let read_rc =
+                    unsafe { read(process.host_context, wl_addr, state_bytes.as_mut_ptr(), 8) };
+                guard = process
+                    .workqueue
+                    .workloop_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cur_lease_hwm = process
+                    .workqueue
+                    .machport_lease_hwm
+                    .load(Ordering::Acquire)
+                    .min(MACHPORT_CAPACITY);
+                if slot.load(Ordering::Acquire) != ident
+                    || process.workqueue.machport_leases[..cur_lease_hwm]
+                        .iter()
+                        .any(|lease| lease.load(Ordering::Acquire) == (ident & IDENT_MASK))
                 {
+                    continue;
+                }
+                if read_rc == 0 {
                     const WL_STATE_MASK: u64 = 0x0000_0060_0000_0001;
                     const WL_STATE_EXPECTED: u64 = 0x0000_0020_0000_0001;
                     let cur = u64::from_le_bytes(state_bytes);
+                    // While a sync owner drains the workloop in userspace (low 30 lock-owner bits),
+                    // keep the pending NOTE_WL_THREAD_REQUEST intact until ownership ends (iDroid/XNU).
+                    let lock_owner = (cur as u32) & !3u32;
+                    if lock_owner != 0 {
+                        continue;
+                    }
                     let stale = ((wl_value & WL_STATE_MASK) == WL_STATE_EXPECTED
                         && (cur & WL_STATE_MASK) != WL_STATE_EXPECTED)
                         || ((wl_value & 1) == 1 && (cur & 1) == 0);
@@ -1560,6 +1637,7 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
         slot.store(ident | LEASED, Ordering::Release);
         return true;
     }
+    drop(guard);
     false
 }
 
@@ -1570,13 +1648,27 @@ pub unsafe extern "C" fn hm_process_finish_workloop(process: *const Process, ide
     let Some(process) = process.as_ref() else {
         return;
     };
-    let _guard = WorkloopGuard::lock(&process.workqueue.workloop_lock);
-    for slot in &process.workqueue.machport_leases {
+    let _guard = process
+        .workqueue
+        .workloop_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let lease_hwm = process
+        .workqueue
+        .machport_lease_hwm
+        .load(Ordering::Acquire)
+        .min(MACHPORT_CAPACITY);
+    for slot in &process.workqueue.machport_leases[..lease_hwm] {
         if slot.load(Ordering::Acquire) == ident {
             slot.store(0, Ordering::Release);
         }
     }
-    for slot in &process.workqueue.workloop_requests {
+    let wl_hwm = process
+        .workqueue
+        .workloop_hwm
+        .load(Ordering::Acquire)
+        .min(WORKLOOP_CAPACITY);
+    for slot in &process.workqueue.workloop_requests[..wl_hwm] {
         let value = slot.load(Ordering::Acquire);
         if value & IDENT_MASK == ident && value & LEASED != 0 {
             let next = if value & REDRIVE != 0 { ident } else { 0 };
@@ -1605,7 +1697,8 @@ impl State {
         if self.manager_leased.load(Ordering::Acquire) {
             return false;
         }
-        for registration in &self.machports {
+        let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
+        for registration in &self.machports[..mp_hwm] {
             if registration.workloop.load(Ordering::Acquire) == Self::ANON_MACHPORT_WORKLOOP
                 && registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0
             {
@@ -1654,7 +1747,8 @@ impl State {
         if self.manager_leased.swap(true, Ordering::AcqRel) {
             return false;
         }
-        for registration in &self.machports {
+        let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
+        for registration in &self.machports[..mp_hwm] {
             let reg_flags = registration.flags.load(Ordering::Acquire);
             if registration.workloop.load(Ordering::Acquire) != Self::ANON_MACHPORT_WORKLOOP
                 || reg_flags & u32::from(EV_DISABLE) != 0
@@ -2635,7 +2729,8 @@ mod tests {
         let workloop = 0x4000;
         register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_ENABLE);
         let mut event = [0u8; KEVENT_QOS_SIZE];
-        for id in 0..8 {
+        let cap = crate::darwin::xpc::LOCAL_MESSAGE_CAPACITY as u32;
+        for id in 0..cap {
             assert_eq!(send_local_message(&process, &mut memory, port, id), 0);
             unsafe {
                 assert!(hm_process_pop_machport_event(
@@ -2647,7 +2742,7 @@ mod tests {
             }
         }
         assert_eq!(
-            send_local_message(&process, &mut memory, port, 8),
+            send_local_message(&process, &mut memory, port, cap),
             0x1000_0004
         );
         unsafe {
@@ -3367,6 +3462,45 @@ mod tests {
         // Delivered event MUST clear fflags to 0 (not leave kn_sfflags=0x8000) and report port in data.
         assert_eq!(u32::from_le_bytes(event[24..28].try_into().unwrap()), 0);
         assert_eq!(read_u64(&event, 32), port as u64);
+        unsafe { hm_process_finish_workloop(&process, workloop) };
+    }
+
+    #[test]
+    fn thread_request_survives_while_sync_owner_holds_workloop() {
+        let mut memory = Memory(vec![0u8; 0x600]);
+        let process = process(&mut memory);
+        let workloop = 0xbeef_0000u64;
+        let state_addr = BASE + 0x200;
+        let mask = 0x0000_0060_0000_0001u64;
+        let expected = 0x0000_0020_0000_0001u64;
+        // Sync owner holds the queue (`lock_owner = 0x1200`), so bit 0 / ENQUEUED differ from `expected`.
+        let held_state = 0x1203u64;
+        memory.0[0x200..0x208].copy_from_slice(&held_state.to_le_bytes());
+
+        let mut req = manager_note(EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST | NOTE_WL_IGNORE_ESTALE);
+        req.filter = EVFILT_WORKLOOP;
+        req.ident = workloop;
+        write_event(&mut memory, 0, req);
+        memory.0[12..16].copy_from_slice(&0x0000_0800u32.to_le_bytes());
+        memory.0[48..56].copy_from_slice(&state_addr.to_le_bytes());
+        memory.0[56..64].copy_from_slice(&mask.to_le_bytes());
+        memory.0[64..72].copy_from_slice(&expected.to_le_bytes());
+        // Register without ext[1] debounce (ext[1]=0 on registration, or match expected temporarily).
+        memory.0[0x200..0x208].copy_from_slice(&expected.to_le_bytes());
+        let mut trap = frame(BASE, 1, 0, 0, 0x403);
+        trap.number = 375;
+        trap.arguments[0] = workloop;
+        assert!(process.dispatch(&mut trap));
+
+        // Now a sync owner acquires the workloop (`lock_owner != 0`) before a worker pops it.
+        memory.0[0x200..0x208].copy_from_slice(&held_state.to_le_bytes());
+        let mut out = [0u8; KEVENT_QOS_SIZE];
+        assert!(!unsafe { hm_process_pop_workloop_event(&process, out.as_mut_ptr()) });
+
+        // Once the sync owner releases the workloop back to `expected`, the pending request must still fire!
+        memory.0[0x200..0x208].copy_from_slice(&expected.to_le_bytes());
+        assert!(unsafe { hm_process_pop_workloop_event(&process, out.as_mut_ptr()) });
+        assert_eq!(read_u64(&out, 0), workloop);
         unsafe { hm_process_finish_workloop(&process, workloop) };
     }
 }

@@ -1005,15 +1005,15 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
                 ]))?;
                 write(&output.join("clean.log"), logs)?;
             }
-            if contains("--repack-cache") || pac_stale || !library.is_file() {
-                if original_cache_available {
-                    println!("==> audit Darwin syscall boundary (Rust)");
-                    audit(
-                        &r.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"),
-                        &r.join("artifacts/ios27-aot/package.json"),
-                        &r.join("artifacts/ios27-aot"),
-                    )?;
-                }
+            if (contains("--repack-cache") || pac_stale || !library.is_file())
+                && original_cache_available
+            {
+                println!("==> audit Darwin syscall boundary (Rust)");
+                audit(
+                    &r.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"),
+                    &r.join("artifacts/ios27-aot/package.json"),
+                    &r.join("artifacts/ios27-aot"),
+                )?;
             }
             let source = r.join("artifacts/ios27-aot/libhm_ioscache.so");
             let target = r.join("ioscache/libs/arm64-v8a/libhm_ioscache.so");

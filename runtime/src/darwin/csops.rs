@@ -134,11 +134,10 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         h[7] = h[7].wrapping_add(hh);
     };
 
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        compress(&mut h, chunk.try_into().unwrap());
+    for chunk in data.as_chunks::<64>().0 {
+        compress(&mut h, chunk);
     }
-    let rem = chunks.remainder();
+    let rem = data.as_chunks::<64>().1;
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
@@ -351,6 +350,9 @@ fn copy_out_blob_token(
     let len = bytes.len();
     if usize_cap < len as u64 {
         let mut hdr = [0u8; 8];
+        if bytes.len() >= 4 {
+            hdr[0..4].copy_from_slice(&bytes[0..4]);
+        }
         hdr[4..8].copy_from_slice(&(len as u32).to_be_bytes());
         return if unsafe { write(process.host_context, uaddr, hdr.as_ptr(), 8) } == 0 {
             Errno::Erange.code()

@@ -5,7 +5,7 @@
 use super::{macho, Result};
 use crate::sha256::sha256_hex;
 use crate::unpacker::{extract_bundle_to_dir, unpack_ipa};
-use harmonios_runtime::macho as rt_macho;
+use harmonios_format::macho as rt_macho;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -34,7 +34,7 @@ pub fn make_fixed_module_name(
     _sha256: &str,
     target_len: usize,
 ) -> Result<String> {
-    if target_len < 16 || target_len > 31 {
+    if !(16..=31).contains(&target_len) {
         return Err(format!(
             "target module name length must be 16..=31, got {target_len}"
         ));
@@ -237,7 +237,7 @@ pub fn rewrite_resources_index(
         // Match GuestAbility_label (*000005) and GuestAbility_desc (*000004)
         // regardless of the module's RestoolV2 package-ID high byte (e.g. 0x13, 0x1b).
         let low_id = rid & 0x00ff_ffff;
-        if low_id == 0x0000_05 || low_id == 0x0000_04 {
+        if low_id == 0x0000_0005 || low_id == 0x0000_0004 {
             val = app_label.to_string();
         } else if val.starts_with(&old_prefix) {
             val = format!("{new_prefix}{}", &val[old_prefix.len()..]);
@@ -1009,7 +1009,7 @@ pub fn repack_guest_hap(
     let (target_so_bytes, _) = macho::build_target_elf_bytes(&exec_path, cache_path, &target_soname)?;
     let mut exec_bytes = exec_bytes;
     let mut exec_overridden = false;
-    if let Ok(parsed) = harmonios_runtime::macho::parse(&exec_bytes) {
+    if let Ok(parsed) = harmonios_format::macho::parse(&exec_bytes) {
         if (parsed.cpu_subtype & 0x00ff_ffff) == 2 {
             let pac = super::pacstrip::strip_macho_code(&mut exec_bytes)?;
             if !pac.left.is_empty() {
@@ -1152,16 +1152,15 @@ pub fn repack_guest_hap(
             let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
             out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
             out_zip.write_all(&patched).map_err(|e| e.to_string())?;
-        } else if (name == "resources/base/media/foreground.png"
-            || name == "resources/base/media/background.png"
-            || name == "resources/base/media/startIcon.png")
-            && icon_png.is_some()
-        {
+        } else if let (true, Some(icon_bytes)) = (
+            name == "resources/base/media/foreground.png"
+                || name == "resources/base/media/background.png"
+                || name == "resources/base/media/startIcon.png",
+            icon_png.as_ref(),
+        ) {
             let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
             out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
-            out_zip
-                .write_all(icon_png.as_ref().unwrap())
-                .map_err(|e| e.to_string())?;
+            out_zip.write_all(icon_bytes).map_err(|e| e.to_string())?;
         } else {
             let method = if name.ends_with(".so")
                 || name.ends_with(".png")
@@ -1877,7 +1876,31 @@ pub fn repack_ioscache_hsp(
     version_code: u32,
     output_unsigned_hsp: &Path,
 ) -> Result<()> {
-    let cache_fp = fast_file_fingerprint(cache_so)?;
+    repack_ioscache_hsp_with_boot(
+        template_hsp,
+        cache_so,
+        None,
+        host_bundle_name,
+        version_code,
+        output_unsigned_hsp,
+    )
+}
+
+/// Repack a prebuilt `ioscache` HSP template with `libhm_ioscache.so` and an optional
+/// on-device-built `libhm_iosboot.so` (Apple `dyld` + `libobjc-trampolines.dylib`).
+pub fn repack_ioscache_hsp_with_boot(
+    template_hsp: &Path,
+    cache_so: &Path,
+    boot_so: Option<&Path>,
+    host_bundle_name: &str,
+    version_code: u32,
+    output_unsigned_hsp: &Path,
+) -> Result<()> {
+    let mut cache_fp = fast_file_fingerprint(cache_so)?;
+    if let Some(b) = boot_so {
+        let boot_fp = fast_file_fingerprint(b)?;
+        cache_fp = format!("{cache_fp}+{boot_fp}");
+    }
     let tmpl_file =
         File::open(template_hsp).map_err(|e| format!("open template HSP {}: {e}", template_hsp.display()))?;
     let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| e.to_string())?;
@@ -1890,7 +1913,10 @@ pub fn repack_ioscache_hsp(
     for i in 0..tmpl_zip.len() {
         let mut entry = tmpl_zip.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().to_string();
-        if entry.is_dir() || name == "libs/arm64-v8a/libhm_ioscache.so" {
+        if entry.is_dir()
+            || name == "libs/arm64-v8a/libhm_ioscache.so"
+            || name == "libs/arm64-v8a/libhm_iosboot.so"
+        {
             continue;
         }
         let orig_compression = entry.compression();
@@ -1960,6 +1986,20 @@ pub fn repack_ioscache_hsp(
             break;
         }
         out_zip.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+    }
+    if let Some(b_so) = boot_so {
+        let b_opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+        out_zip
+            .start_file("libs/arm64-v8a/libhm_iosboot.so", b_opts)
+            .map_err(|e| e.to_string())?;
+        let mut b_src = File::open(b_so).map_err(|e| format!("open {}: {e}", b_so.display()))?;
+        loop {
+            let n = b_src.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            out_zip.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        }
     }
     out_zip.finish().map_err(|e| e.to_string())?;
     Ok(())

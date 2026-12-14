@@ -14,9 +14,10 @@ fn run() -> Result<(), String> {
         return Err("Usage: hm-cache-plan <cache> <ranges.json> <records.bin>".into());
     }
     let cache = cache::read(Path::new(&args[1]))?;
-    let selection: Vec<[u64; 2]> =
-        serde_json::from_reader(File::open(&args[2]).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let selection: Vec<[u64; 2]> = serde_json::from_reader(std::io::BufReader::new(
+        File::open(&args[2]).map_err(|e| e.to_string())?,
+    ))
+    .map_err(|e| e.to_string())?;
     let ranges: Vec<Range<u64>> = selection.into_iter().map(|r| r[0]..r[1]).collect();
     if ranges
         .iter()

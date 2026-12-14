@@ -281,6 +281,17 @@ fn strip_macho_code_with(bytes: &mut [u8], allow_ldra: bool) -> Result<PacReport
         }
         command += size;
     }
+    data.sort_unstable();
+    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(data.len());
+    for (a, b) in data {
+        if let Some(last) = coalesced.last_mut() {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        coalesced.push((a, b));
+    }
     let mut report = PacReport::default();
     for section in image.sections.iter().filter(|s| s.flags & 0x80000400 != 0) {
         let low = base + section.file_offset as usize;
@@ -292,8 +303,12 @@ fn strip_macho_code_with(bytes: &mut [u8], allow_ldra: bool) -> Result<PacReport
             return Err("unaligned instruction section".into());
         }
         report.scanned += (high - low) as u64;
+        let mut data_idx = coalesced.partition_point(|&(_, b)| b <= low);
         for at in (low..high).step_by(4) {
-            if data.iter().any(|&(a, b)| a < at + 4 && at < b) {
+            while data_idx < coalesced.len() && coalesced[data_idx].1 <= at {
+                data_idx += 1;
+            }
+            if data_idx < coalesced.len() && coalesced[data_idx].0 < at + 4 {
                 continue;
             }
             let word = u32le(bytes, at)?;
@@ -324,6 +339,31 @@ fn u32le(bytes: &[u8], at: usize) -> Result<u32, String> {
         .get(at..at + 4)
         .map(|slice| u32::from_le_bytes(slice.try_into().unwrap()))
         .ok_or_else(|| format!("truncated Mach-O at {at:#x}"))
+}
+
+impl PacReport {
+    /// Bytes that still decode as a strippable PAC encoding. The device packer
+    /// uses this to prove a pass actually landed; the emulator uses the same
+    /// question because an arm64 host executes PAC as a no-op, so "the guest ran"
+    /// proves nothing about the bytes.
+    pub fn remaining(bytes: &[u8], code: &[(usize, usize)]) -> Vec<(&'static str, u64)> {
+        let mut left = Vec::new();
+        for &(low, high) in code {
+            let end = high.min(bytes.len());
+            let mut at = low;
+            while at + 4 <= end {
+                if let Ok(word) = u32le(bytes, at) {
+                    if may_contain_pac(word) {
+                        if let (Some(_), Some(class)) = rewrite_word(word) {
+                            left.push((class, at as u64));
+                        }
+                    }
+                }
+                at += 4;
+            }
+        }
+        left
+    }
 }
 
 #[cfg(test)]
@@ -508,31 +548,5 @@ mod tests {
         }
         bytes.resize(text_size as usize, 0);
         bytes
-    }
-}
-
-
-impl PacReport {
-    /// Bytes that still decode as a strippable PAC encoding. The device packer
-    /// uses this to prove a pass actually landed; the emulator uses the same
-    /// question because an arm64 host executes PAC as a no-op, so "the guest ran"
-    /// proves nothing about the bytes.
-    pub fn remaining(bytes: &[u8], code: &[(usize, usize)]) -> Vec<(&'static str, u64)> {
-        let mut left = Vec::new();
-        for &(low, high) in code {
-            let end = high.min(bytes.len());
-            let mut at = low;
-            while at + 4 <= end {
-                if let Ok(word) = u32le(bytes, at) {
-                    if may_contain_pac(word) {
-                        if let (Some(_), Some(class)) = rewrite_word(word) {
-                            left.push((class, at as u64));
-                        }
-                    }
-                }
-                at += 4;
-            }
-        }
-        left
     }
 }

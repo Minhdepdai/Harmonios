@@ -391,7 +391,7 @@ pub fn normalize_png_bytes_if_cgbi(bytes: &[u8]) -> Option<Vec<u8>> {
         prev.copy_from_slice(&curr);
         rebuilt.push(0); // Filter None
         if bpp == 4 {
-            for px in curr.chunks_exact(4) {
+            for px in curr.as_chunks::<4>().0 {
                 let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
                 if a == 0 {
                     rebuilt.extend_from_slice(&[0, 0, 0, 0]);
@@ -406,7 +406,7 @@ pub fn normalize_png_bytes_if_cgbi(bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
         } else {
-            for px in curr.chunks_exact(3) {
+            for px in curr.as_chunks::<3>().0 {
                 rebuilt.extend_from_slice(&[px[2], px[1], px[0]]);
             }
         }
@@ -534,9 +534,7 @@ fn resolution_hint_from_name(name: &str) -> u64 {
         167 * 167
     } else if lower.contains("76x76@2x") || lower.contains("152") {
         152 * 152
-    } else if lower.contains("60x60@2x") || lower.contains("120") {
-        120 * 120
-    } else if lower.contains("40x40@3x") {
+    } else if lower.contains("60x60@2x") || lower.contains("120") || lower.contains("40x40@3x") {
         120 * 120
     } else if lower.contains("40x40@2x") || lower.contains("80") {
         80 * 80
@@ -672,7 +670,8 @@ pub fn select_best_icon_from_app_dir(
         }
     }
 
-    let mut ranked: Vec<(u8, u8, u64, u8, u64, String, Vec<u8>)> = Vec::new();
+    type RankedIcon = (u8, u8, u64, u8, u64, String, Vec<u8>);
+    let mut ranked: Vec<RankedIcon> = Vec::new();
     for (rel_name, path) in candidates {
         let Some(tier) = icon_match_tier(&rel_name, &primary_files, &primary_names, preferred)
         else {

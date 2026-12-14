@@ -61,6 +61,35 @@ fn main() -> Result<(), String> {
     let key_pwd = "harmonios123456";
     let subject = "C=CN,O=Harmonios,OU=Debug,CN=Harmonios Installer Debug";
 
+    let force_refresh = std::env::args().any(|a| a == "--refresh-cert")
+        || std::env::var("HM_REFRESH_SIGNING").ok().as_deref() == Some("1");
+    let unsigned = PathBuf::from("ohos-installer/entry/build/default/outputs/default/entry-default-unsigned.hap");
+    let signed = PathBuf::from("ohos-installer/entry/build/default/outputs/default/entry-default-signed.hap");
+
+    let cached_cer = signing_dir.join("harmonios-debug.cer");
+    let cached_p7b = signing_dir.join("harmonios-debug.p7b");
+    if !force_refresh && p12_path.is_file() && cached_cer.is_file() && cached_p7b.is_file() {
+        let mat = SigningMaterial {
+            keystore_file: p12_path.to_string_lossy().to_string(),
+            keystore_pwd: key_pwd.to_string(),
+            key_alias: key_alias.to_string(),
+            key_pwd: key_pwd.to_string(),
+            app_cert_file: cached_cer.to_string_lossy().to_string(),
+            profile_file: cached_p7b.to_string_lossy().to_string(),
+            sign_alg: "SHA256withECDSA".to_string(),
+            compatible_version: 12,
+        };
+        match sign_hap_native(&mat, &unsigned, &signed) {
+            Ok(()) => {
+                eprintln!("Signed successfully (cached cert/profile): {}", signed.display());
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("Cached signing material failed ({e}); refreshing via Huawei Cloud...");
+            }
+        }
+    }
+
     let cancel = AtomicBool::new(false);
     let res = execute_huawei_auto_sign(
         &HuaweiEndpoints::production(),
@@ -78,8 +107,6 @@ fn main() -> Result<(), String> {
         |msg, pct| eprintln!("[{pct}%] {msg}"),
     )?;
 
-    let unsigned = PathBuf::from("ohos-installer/entry/build/default/outputs/default/entry-default-unsigned.hap");
-    let signed = PathBuf::from("ohos-installer/entry/build/default/outputs/default/entry-default-signed.hap");
     let mat = SigningMaterial {
         keystore_file: p12_path.to_string_lossy().to_string(),
         keystore_pwd: key_pwd.to_string(),

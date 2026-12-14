@@ -2,7 +2,7 @@ use super::ir::{
     Architecture, DependencyInfo, ExportInfo, FixupInfo, ImportInfo, IosImage, SegmentInfo,
 };
 use super::unpacker::ExtractedApp;
-use harmonios_runtime::macho;
+use harmonios_format::macho;
 use std::path::Path;
 
 pub fn analyze_app<P: AsRef<Path>>(app: &ExtractedApp, source_path: P) -> Result<IosImage, String> {

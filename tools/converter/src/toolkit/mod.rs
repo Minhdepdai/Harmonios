@@ -501,7 +501,7 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             Ok(())
         }
         "cache-info" => {
-            let c = harmonios_runtime::cache::read(Path::new(arg(&a, 1)?))?;
+            let c = harmonios_format::cache::read(Path::new(arg(&a, 1)?))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?
@@ -580,7 +580,7 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
     let _pack_rep = data_pack::pack(primary, &data_pack_path)?;
 
     emit_progress(76, "Writing cache-info.json...");
-    let info = harmonios_runtime::cache::read(primary)?;
+    let info = harmonios_format::cache::read(primary)?;
     write_json(&sysroot_dir.join("cache-info.json"), &info)?;
     let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v2"), b"2");
     Ok(())
@@ -628,8 +628,8 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
             &sys_dmg,
             &fcs_cache,
             |written, total| {
-                if total > 0 {
-                    let pct = 10 + ((written.saturating_mul(25)) / total).min(25) as u32;
+                if let Some(scaled) = written.saturating_mul(25).checked_div(total) {
+                    let pct = 10 + scaled.min(25) as u32;
                     emit_progress(
                         pct,
                         &format!(
@@ -663,8 +663,27 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
         );
         let _ = std::fs::remove_file(&sys_dmg);
 
+        for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+            let dst = sysroot_dir.join(rel);
+            let src = cache_dir.join(rel);
+            if !dst.is_file() && src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+
         // 3. Build libhm_ioscache.so (pure Rust, no clang) + cache-data.pack + cache-info.json
         build_ioscache_and_data_pack_from_primary(&primary, sysroot_dir)?;
+        let boot_so = sysroot_dir.join("libhm_iosboot.so");
+        if !boot_so.is_file() {
+            let dyld_bin = sysroot_dir.join("usr/lib/dyld");
+            let objc_bin = sysroot_dir.join("usr/lib/libobjc-trampolines.dylib");
+            if dyld_bin.is_file() && objc_bin.is_file() {
+                macho::build_iosboot_so(&dyld_bin, &objc_bin, &boot_so, true, 8)?;
+            }
+        }
 
         // Reclaim ~4 GB raw dyld_shared_cache immediately
         let _ = std::fs::remove_dir_all(&cache_dir);
@@ -687,8 +706,8 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
                 &rf_dmg,
                 &fcs_cache,
                 |written, total| {
-                    if total > 0 {
-                        let pct = 81 + ((written.saturating_mul(13)) / total).min(13) as u32;
+                    if let Some(scaled) = written.saturating_mul(13).checked_div(total) {
+                        let pct = 81 + scaled.min(13) as u32;
                         emit_progress(
                             pct,
                             &format!(
@@ -746,8 +765,8 @@ pub fn extract_system_apps_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Re
         let dec = work_dir.join(rf_leaf.trim_end_matches(".aea"));
         emit_progress(35, "正在解密 RootFS (AEA)...");
         aea_decrypt::decrypt_aea_file(&rf_raw, &dec, &fcs_cache, |written, total| {
-            if total > 0 {
-                let pct = 35 + ((written.saturating_mul(55)) / total).min(55) as u32;
+            if let Some(scaled) = written.saturating_mul(55).checked_div(total) {
+                let pct = 35 + scaled.min(55) as u32;
                 emit_progress(
                     pct,
                     &format!(

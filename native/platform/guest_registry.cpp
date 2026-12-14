@@ -886,6 +886,14 @@ bool hm_guest_registry_surface_attached(uint64_t id) {
     auto record=Find(id);if(!record)return false;
     hm::probe::GuestSessionScope scope(record->owner->session);return hm_harmony_surface_is_attached();
 }
+bool hm_guest_registry_present_iosurface_gpu(
+    uint64_t id, uint32_t swapId, uint32_t surfaceId, bool directScanout) {
+    auto record = Find(id);
+    if (!record) return false;
+    hm::probe::GuestSessionScope scope(record->owner->session);
+    return hm_harmony_surface_present_iosurface_gpu(
+        swapId, surfaceId, nullptr, 0, directScanout);
+}
 bool hm_guest_registry_set_interface_style(uint64_t id, int32_t style) {
     auto record = Find(id);
     if (!record) return false;

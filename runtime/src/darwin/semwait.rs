@@ -146,7 +146,7 @@ pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let deadline = if timeout == 0 {
         None
     } else if relative == 1 {
-        Some(now.checked_add(duration).unwrap_or(u64::MAX))
+        Some(now.saturating_add(duration))
     } else if duration >= 1_000_000_000_000_000_000 {
         // Absolute CLOCK_REALTIME (Unix epoch) deadline: convert relative to
         // wall-clock time so we never sleep 50+ years against monotonic clock_now.
@@ -155,7 +155,7 @@ pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let delta = duration.saturating_sub(realtime_now);
-        Some(now.checked_add(delta).unwrap_or(u64::MAX))
+        Some(now.saturating_add(delta))
     } else {
         Some(duration)
     };
@@ -181,7 +181,7 @@ pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 return Some(ETIMEDOUT);
             }
             let remaining = Duration::from_nanos(deadline - now);
-            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            std::thread::sleep(remaining.min(Duration::from_millis(200)));
         }
     }
     loop {

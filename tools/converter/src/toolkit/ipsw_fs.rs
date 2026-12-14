@@ -1458,12 +1458,10 @@ pub fn extract_sysroot_resources_with_reader(
                 from_ipsw += 1;
             }
         }
-        if resolved.is_none() && try_dir_file(local_firmware_dir, rel, &dest)? {
-            resolved = Some("local-firmware");
-            from_ipsw += 1;
-        } else if resolved.is_none()
-            && rel.ends_with("/dyld_shared_cache_arm64e")
-            && try_dir_file(local_firmware_dir, "cache/dyld_shared_cache_arm64e", &dest)?
+        if resolved.is_none()
+            && (try_dir_file(local_firmware_dir, rel, &dest)?
+                || (rel.ends_with("/dyld_shared_cache_arm64e")
+                    && try_dir_file(local_firmware_dir, "cache/dyld_shared_cache_arm64e", &dest)?))
         {
             resolved = Some("local-firmware");
             from_ipsw += 1;

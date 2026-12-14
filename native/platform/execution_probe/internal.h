@@ -202,6 +202,7 @@ extern thread_local uint64_t sceneRetryAfterNs;
 extern thread_local uint64_t sceneResumePc;
 extern thread_local bool earlyHooksPending;
 extern thread_local bool simMetalRegisterPending;
+extern thread_local bool simExceptionObserverPending;
 extern thread_local uint64_t idleMachReceiveCount;
 extern thread_local uint32_t lastIdleMachReceivePort;
 extern thread_local uint64_t lastIdleTrapCount;

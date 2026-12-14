@@ -192,9 +192,16 @@ struct PresentCore {
     acquire_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
     src_ready_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
     in_flight_fences: [vk::Fence; MAX_IN_FLIGHT],
+    fence_needs_wait: [bool; MAX_IN_FLIGHT],
     present_semaphores: Vec<vk::Semaphore>,
     images_in_flight: Vec<Option<vk::Fence>>,
     destroyed: bool,
+}
+
+impl Drop for PresentCore {
+    fn drop(&mut self) {
+        self.destroy_inner();
+    }
 }
 
 // SAFETY: `PresentCore` is moved once at construction onto its dedicated
@@ -203,20 +210,27 @@ unsafe impl Send for PresentCore {}
 
 #[cfg(target_os = "linux")]
 fn boost_present_thread_qos() {
-    unsafe {
+    use std::sync::OnceLock;
+    static QOS_FN: OnceLock<Option<extern "C" fn(i32) -> i32>> = OnceLock::new();
+    let sym = *QOS_FN.get_or_init(|| unsafe {
         extern "C" {
             fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         }
         const RTLD_NOW: i32 = 2;
         let lib = dlopen(c"libqos.so".as_ptr(), RTLD_NOW);
-        if !lib.is_null() {
-            let sym = dlsym(lib, c"OH_QoS_SetThreadQoS".as_ptr());
-            if !sym.is_null() {
-                let set_qos: extern "C" fn(i32) -> i32 = std::mem::transmute(sym);
-                let _ = set_qos(5); // QOS_USER_INTERACTIVE
-            }
+        if lib.is_null() {
+            return None;
         }
+        let raw = dlsym(lib, c"OH_QoS_SetThreadQoS".as_ptr());
+        if raw.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, extern "C" fn(i32) -> i32>(raw))
+        }
+    });
+    if let Some(set_qos) = sym {
+        let _ = set_qos(5); // QOS_USER_INTERACTIVE
     }
 }
 
@@ -536,6 +550,7 @@ impl OhosSwapchain {
             acquire_semaphores,
             src_ready_semaphores,
             in_flight_fences,
+            fence_needs_wait: [true; MAX_IN_FLIGHT],
             present_semaphores,
             images_in_flight,
             destroyed: false,
@@ -737,6 +752,70 @@ impl OhosSwapchain {
         Ok(status)
     }
 
+    /// Zero-copy HWC direct-scanout path for a single fullscreen GPU IOSurface
+    /// texture: skips staging texture allocation and redundant GPU->GPU copy.
+    unsafe fn present_iosurface_direct(
+        &mut self,
+        queue: &CommandQueue,
+        texture: &Texture,
+    ) -> Result<i32, String> {
+        let src_width = u32::try_from(texture.width()).map_err(|_| "texture width overflow")?;
+        let src_height = u32::try_from(texture.height()).map_err(|_| "texture height overflow")?;
+        if src_width == 0 || src_height == 0 {
+            return Err("render target texture has zero extent".to_owned());
+        }
+        let src_image = unsafe { texture.vk_image() }
+            .ok_or_else(|| "IOSurface texture has no raw VkImage".to_owned())?;
+
+        let slot = self.frame_slot;
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = &guard.last_status {
+                return Err(err.clone());
+            }
+            if let Ok(2) = guard.last_status {
+                return Ok(2);
+            }
+            while guard.slot_busy[slot] {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Err(err) = &guard.last_status {
+                return Err(err.clone());
+            }
+            if let Ok(2) = guard.last_status {
+                return Ok(2);
+            }
+        }
+
+        let sync_cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "android"))]
+        unsafe { sync_cmd.encode_signal_vk_semaphore(self.src_ready_semaphores[slot]) }
+            .map_err(|e| e.to_string())?;
+        sync_cmd.commit().map_err(|e| e.to_string())?;
+
+        let status = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.slot_busy[slot] = true;
+            guard.jobs.push_back(PresentJob {
+                slot,
+                sync_cmd,
+                src_image,
+                src_width,
+                src_height,
+                overlays: Vec::new(),
+                _staging_keepalive: texture.clone(),
+            });
+            cvar.notify_one();
+            match &guard.last_status {
+                Ok(code) => *code,
+                Err(_) => 0,
+            }
+        };
+        self.frame_slot = (slot + 1) % MAX_IN_FLIGHT;
+        Ok(status)
+    }
+
     fn destroy_inner(&mut self) {
         if self.destroyed {
             return;
@@ -773,12 +852,12 @@ impl PresentCore {
         let vk_device = handles.device;
         let fence = self.in_flight_fences[slot];
 
-        let t0 = std::time::Instant::now();
         // Wait for the previous use of this slot (4 frames ago) so its
         // acquire semaphore, src_ready semaphore, and command buffer are idle.
-        unsafe { vk_device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS) }
-            .map_err(|e| format!("vkWaitForFences(slot) failed: {e:?}"))?;
-        let t_fence = t0.elapsed();
+        if self.fence_needs_wait[slot] {
+            unsafe { vk_device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS) }
+                .map_err(|e| format!("vkWaitForFences(slot) failed: {e:?}"))?;
+        }
 
         let acquire_sem = self.acquire_semaphores[slot];
         let (image_index, acquire_suboptimal) = match unsafe {
@@ -793,7 +872,6 @@ impl PresentCore {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(2),
             Err(e) => return Err(format!("vkAcquireNextImageKHR failed: {e:?}")),
         };
-        let t_acq = t0.elapsed();
         let idx = image_index as usize;
         if idx >= self.images.len() {
             return Err(format!("swapchain image index {idx} out of range"));
@@ -820,7 +898,6 @@ impl PresentCore {
         let src_ready_sem = self.src_ready_semaphores[slot];
         #[cfg(not(target_os = "android"))]
         sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
-        let t_sched = t0.elapsed();
 
         // Record the GPU copy/blit command buffer.
         let cmd = self.command_buffers[slot];
@@ -871,7 +948,7 @@ impl PresentCore {
             ];
             vk_device.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -963,7 +1040,8 @@ impl PresentCore {
                 ];
                 vk_device.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -1020,7 +1098,8 @@ impl PresentCore {
                 vk_device.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -1051,7 +1130,8 @@ impl PresentCore {
             vk_device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -1065,7 +1145,7 @@ impl PresentCore {
 
         unsafe { vk_device.reset_fences(&[fence]) }
             .map_err(|e| format!("vkResetFences failed: {e:?}"))?;
-        self.images_in_flight[idx] = Some(fence);
+        self.fence_needs_wait[slot] = false;
 
         let present_sem = self.present_semaphores[idx];
         #[cfg(target_os = "android")]
@@ -1097,19 +1177,13 @@ impl PresentCore {
         let present_res = unsafe {
             self.queue.with_vk_queue(|vk_queue, _| -> Result<bool, vk::Result> {
                 vk_device.queue_submit(vk_queue, &[submit_info], fence)?;
+                self.fence_needs_wait[slot] = true;
+                self.images_in_flight[idx] = Some(fence);
                 self.swapchain_loader.queue_present(vk_queue, &present_info)
             })
         };
-        let t_total = t0.elapsed();
-        if t_total.as_micros() >= 3500 {
-            eprintln!(
-                "[swapchain-slow] total={:.2}ms fence={:.2}ms acq={:.2}ms sched={:.2}ms submit={:.2}ms",
-                t_total.as_secs_f64() * 1e3,
-                t_fence.as_secs_f64() * 1e3,
-                (t_acq - t_fence).as_secs_f64() * 1e3,
-                (t_sched - t_acq).as_secs_f64() * 1e3,
-                (t_total - t_sched).as_secs_f64() * 1e3,
-            );
+        if present_res.is_err() && !self.fence_needs_wait[slot] {
+            self.images_in_flight[idx] = None;
         }
 
         match present_res {
@@ -1128,7 +1202,17 @@ impl PresentCore {
         unsafe {
             let handles = self.device.raw();
             let vk_device = handles.device;
-            let _ = vk_device.wait_for_fences(&self.in_flight_fences, true, FENCE_TIMEOUT_NS);
+            let live_fences: Vec<vk::Fence> = self
+                .in_flight_fences
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| {
+                    (self.fence_needs_wait[i] && f != vk::Fence::null()).then_some(f)
+                })
+                .collect();
+            if !live_fences.is_empty() {
+                let _ = vk_device.wait_for_fences(&live_fences, true, FENCE_TIMEOUT_NS);
+            }
             self.queue.with_vk_queue(|vk_queue, _| {
                 let _ = vk_device.queue_wait_idle(vk_queue);
             });
@@ -1172,6 +1256,9 @@ impl Drop for OhosSwapchain {
     }
 }
 
+/// # Safety
+/// All caller pointers must remain valid for the duration of the call and point to properly
+/// aligned storage or NUL-terminated UTF-8 strings.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_swapchain_supported(device: u64) -> bool {
     protect(false, || {
@@ -1180,6 +1267,8 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_supported(device: u64) -> bool 
     })
 }
 
+/// # Safety
+/// `native_window` must be a valid OHOS native window handle; `info_out` may be null or writable up to `info_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_swapchain_create(
     device: u64,
@@ -1202,9 +1291,8 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_create(
     })
 }
 
-/// Present `texture` to `swapchain` on `queue`.
-/// Returns 0 on OK, 1 on SUBOPTIMAL (presented), 2 on OUT_OF_DATE (recreate),
-/// or -1 on error (check `hm_metal_objc_last_error`).
+/// # Safety
+/// `swapchain`, `queue`, and `texture` must be valid live handles created by this module.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_swapchain_present(
     swapchain: u64,
@@ -1222,6 +1310,8 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present(
 /// Present a shared GPU `IOSurface` (and optional GPU overlay `IOSurface`s) directly
 /// onto `swapchain` on `queue` with zero CPU pixel copies.
 /// Returns 0 on OK, 1 on SUBOPTIMAL, 2 on OUT_OF_DATE, -1 on error / missing GPU backing.
+/// # Safety
+/// `swapchain` and `queue` must be valid live handles; `overlay_surface_ids` may be null or point to `overlay_count` readable IDs.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
     swapchain: u64,
@@ -1250,10 +1340,16 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
                 }
             }
         }
-        unsafe { swapchain.present_with_overlays(queue, &base_tex, &overlays) }
+        if direct_scanout && overlays.is_empty() {
+            unsafe { swapchain.present_iosurface_direct(queue, &base_tex) }
+        } else {
+            unsafe { swapchain.present_with_overlays(queue, &base_tex, &overlays) }
+        }
     })
 }
 
+/// # Safety
+/// `swapchain` must be 0 or a valid handle returned by `hm_metal_objc_swapchain_create` not yet destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_swapchain_destroy(swapchain: u64) {
     protect((), || {

@@ -377,6 +377,8 @@ fn create_guest(target: &Path) -> Result<Value> {
             let mut permissions = fs::metadata(&output)
                 .map_err(|e| e.to_string())?
                 .permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            // Clear read-only flag from template copy before overwriting shared sysroot.
             permissions.set_readonly(false);
             fs::set_permissions(&output, permissions).map_err(|e| e.to_string())?;
         }

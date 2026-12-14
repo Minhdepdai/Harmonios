@@ -10,8 +10,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#ifdef HM_HAS_OBJC_AOT
-#include "objc_trampolines.h"
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
+#include "ios_boot_loader.h"
 struct HmEmbeddedDylibRuntime {
     HmEmbeddedDylibView view;
     bool reserved = false;
@@ -19,12 +19,13 @@ struct HmEmbeddedDylibRuntime {
     std::vector<uint8_t> maxPermissions;
 };
 struct HmObjcAotState {
+    const HmResolvedIosBoot *boot = nullptr;
     bool pendingImage=false,imageReserved=false;
     const uint8_t *image=nullptr;
-    std::array<uint8_t *,HM_OBJC_POOL_COUNT> pools {};
-    std::array<uint8_t,HM_OBJC_SPAN/0x4000> imagePermissions {};
-    std::array<bool,HM_OBJC_POOL_COUNT> poolsReserved {};
-    std::array<std::array<uint8_t,4>,HM_OBJC_POOL_COUNT> poolPermissions {};
+    std::vector<uint8_t *> pools;
+    std::vector<uint8_t> imagePermissions;
+    std::vector<bool> poolsReserved;
+    std::vector<std::array<uint8_t,4>> poolPermissions;
     int pendingEmbedded = -1;
     std::vector<HmEmbeddedDylibRuntime> embedded;
 };
@@ -40,28 +41,29 @@ bool Contains(uint64_t base, uint64_t length, uint64_t address, uint64_t size)
     return address >= base && size <= length && address - base <= length - size;
 }
 
-bool IsLegacyRange(uint64_t address,uint64_t size) {
+bool IsLegacyRange(const HmResolvedIosBoot *boot, uint64_t address, uint64_t size) {
     const auto overlaps=[&](const void *base,uint64_t length) {
         const auto begin=reinterpret_cast<uintptr_t>(base);
         return address<begin+length && begin<address+size;
     };
-    if (overlaps(hm_objc_image,HM_OBJC_SPAN)) return true;
-    for (auto *pool:HM_OBJC_POOLS) if (overlaps(pool,4*Page)) return true;
+    if (overlaps(boot->objcImage, boot->objcSpan)) return true;
+    for (auto *pool : boot->objcPools) if (overlaps(pool, 4 * Page)) return true;
     return false;
 }
 
-bool MatchesFile(int fd)
+bool MatchesFile(const HmResolvedIosBoot *boot, int fd)
 {
+    if (!boot || !boot->objcSource || !boot->objcFileSize) return false;
     struct stat info {};
     if (fd < 0 || fstat(fd, &info) || !S_ISREG(info.st_mode) ||
-        uint64_t(info.st_size) != HM_OBJC_FILESIZE) return false;
+        uint64_t(info.st_size) != boot->objcFileSize) return false;
     // Compare every source byte, including the CodeDirectory, with bytes in
-    // this HAP's immutable signed ELF. No arbitrary file gains RX permission.
+    // this signed iOS boot ELF. No arbitrary file gains RX permission.
     uint8_t bytes[4096];
-    for (size_t at = 0; at < HM_OBJC_FILESIZE;) {
-        const auto size = std::min(sizeof(bytes), size_t(HM_OBJC_FILESIZE - at));
+    for (size_t at = 0; at < boot->objcFileSize;) {
+        const auto size = std::min(sizeof(bytes), size_t(boot->objcFileSize - at));
         const auto count = pread(fd, bytes, size, static_cast<off_t>(at));
-        if (count != static_cast<ssize_t>(size) || std::memcmp(bytes, hm_objc_source + at, size)) return false;
+        if (count != static_cast<ssize_t>(size) || std::memcmp(bytes, boot->objcSource + at, size)) return false;
         at += size;
     }
     return true;
@@ -102,11 +104,12 @@ int MatchEmbeddedFd(const HmObjcAotState *state, int fd)
 struct View { uint64_t base, size; uint8_t *permissions; const uint8_t *maxPermissions; bool image; int embeddedIndex; };
 View Find(HmObjcAotState *state, uint64_t address, uint64_t size)
 {
-    if (!state) return {};
+    if (!state || !state->boot) return {};
+    const auto span = state->boot->objcSpan;
     const auto base = reinterpret_cast<uintptr_t>(state->image);
-    if (state->imageReserved && Contains(base, HM_OBJC_SPAN, address, size))
-        return {base, HM_OBJC_SPAN, state->imagePermissions.data(), nullptr, true, -1};
-    for (size_t i = 0; i < HM_OBJC_POOL_COUNT; ++i) {
+    if (state->imageReserved && Contains(base, span, address, size))
+        return {base, span, state->imagePermissions.data(), nullptr, true, -1};
+    for (size_t i = 0; i < state->pools.size(); ++i) {
         const auto pool = reinterpret_cast<uintptr_t>(state->pools[i]);
         if (state->poolsReserved[i] && Contains(pool, 4 * Page, address, size))
             return {pool, 4 * Page, state->poolPermissions[i].data(), nullptr, false, -1};
@@ -124,26 +127,36 @@ View Find(HmObjcAotState *state, uint64_t address, uint64_t size)
 
 std::string hm_prepare_objc_aot(HmCacheImage &image,const HmObjcAotMapping *mapping,bool legacy)
 {
-#ifdef HM_HAS_OBJC_AOT
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     if (!legacy && !mapping) return "private-objc-mapping-required";
+    std::string bootErr;
+    const HmResolvedIosBoot *boot = hm_resolve_ios_boot(bootErr);
+    if (!boot || !boot->objcImage || !boot->objcSpan || (boot->objcSpan % Page) != 0)
+        return bootErr.empty() ? "objc-boot-unavailable" : bootErr;
     auto state=std::make_shared<HmObjcAotState>();
-    state->image=mapping ? mapping->image : hm_objc_image;
-    if (mapping && mapping->pools.size()!=HM_OBJC_POOL_COUNT) return "invalid-objc-pool-count";
+    state->boot = boot;
+    const size_t poolCount = boot->objcPools.size();
+    state->pools.resize(poolCount, nullptr);
+    state->imagePermissions.assign(static_cast<size_t>(boot->objcSpan / Page), 0);
+    state->poolsReserved.assign(poolCount, false);
+    state->poolPermissions.assign(poolCount, {});
+    state->image=mapping ? mapping->image : boot->objcImage;
+    if (mapping && mapping->pools.size()!=poolCount) return "invalid-objc-pool-count";
     const auto code=reinterpret_cast<uintptr_t>(state->image);
-    if (!code || code%Page || code>UINTPTR_MAX-HM_OBJC_SPAN ||
-        (!legacy && IsLegacyRange(code,HM_OBJC_SPAN))) return "invalid-objc-image-view";
-    if (std::memcmp(state->image,hm_objc_image,HM_OBJC_SPAN)) return "objc-image-bytes-mismatch";
-    for (size_t i=0;i<HM_OBJC_POOL_COUNT;++i) {
-        auto *pool=mapping ? mapping->pools[i] : HM_OBJC_POOLS[i];
+    if (!code || code%Page || code>UINTPTR_MAX-boot->objcSpan ||
+        (!legacy && IsLegacyRange(boot,code,boot->objcSpan))) return "invalid-objc-image-view";
+    if (std::memcmp(state->image,boot->objcImage,static_cast<size_t>(boot->objcSpan))) return "objc-image-bytes-mismatch";
+    for (size_t i=0;i<poolCount;++i) {
+        auto *pool=mapping ? mapping->pools[i] : boot->objcPools[i];
         const auto at=reinterpret_cast<uintptr_t>(pool);
         if (!at || at%Page || at>UINTPTR_MAX-4*Page ||
-            (!legacy && IsLegacyRange(at,4*Page)) ||
-            (at<code+HM_OBJC_SPAN && code<at+4*Page)) return "invalid-objc-pool-view";
+            (!legacy && IsLegacyRange(boot,at,4*Page)) ||
+            (at<code+boot->objcSpan && code<at+4*Page)) return "invalid-objc-pool-view";
         for (size_t j=0;j<i;++j) {
             const auto previous=reinterpret_cast<uintptr_t>(state->pools[j]);
             if (at<previous+4*Page && previous<at+4*Page) return "overlapping-objc-pools";
         }
-        if (std::memcmp(pool+Page,hm_objc_image,HM_OBJC_TEXTSIZE)) return "objc-pool-code-mismatch";
+        if (std::memcmp(pool+Page,boot->objcImage,static_cast<size_t>(boot->objcTextSize))) return "objc-pool-code-mismatch";
         state->pools[i]=pool;
     }
     // All immutable code was checked before modifying this guest's data pages.
@@ -177,7 +190,7 @@ std::string hm_prepare_objc_aot(HmCacheImage &image,const HmObjcAotMapping *mapp
 
 void hm_objc_aot_note_mapped_fd(const void *context, int32_t descriptor)
 {
-#ifdef HM_HAS_OBJC_AOT
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto *state = State(context);
     if (!state || state->embedded.empty()) return;
     const int idx = MatchEmbeddedFd(state, descriptor);
@@ -192,15 +205,15 @@ void hm_objc_aot_note_mapped_fd(const void *context, int32_t descriptor)
 int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t size, uint64_t mask,
     uint32_t flags, uint32_t protection)
 {
-#ifdef HM_HAS_OBJC_AOT
-    auto *state=State(context); if (!state) return -1;
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
+    auto *state=State(context); if (!state || !state->boot) return -1;
     if (!address || (flags & 0x00ffffffU) != 1 || mask > Page - 1 || protection & ~3U) return -1;
     const auto tag = flags >> 24;
-    if (state->pendingImage && !state->imageReserved && size == HM_OBJC_SPAN && (tag == 60 || tag == 0)) {
+    if (state->pendingImage && !state->imageReserved && size == state->boot->objcSpan && (tag == 60 || tag == 0)) {
         *address = reinterpret_cast<uintptr_t>(state->image);
         state->imageReserved = true;
         state->pendingImage = false;
-        state->imagePermissions.fill(0);
+        std::fill(state->imagePermissions.begin(), state->imagePermissions.end(), 0);
         return 0;
     }
     if (state->pendingEmbedded >= 0 && static_cast<size_t>(state->pendingEmbedded) < state->embedded.size() &&
@@ -224,8 +237,8 @@ int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t siz
         }
     }
     // Apple's block IMP allocator reserves data + the entire TEXT segment.
-    if (state->imageReserved && size == Page + HM_OBJC_TEXTSIZE && tag == 41 && protection == 3) {
-        for (size_t i = 0; i < HM_OBJC_POOL_COUNT; ++i) {
+    if (state->imageReserved && size == Page + state->boot->objcTextSize && tag == 41 && protection == 3) {
+        for (size_t i = 0; i < state->pools.size(); ++i) {
             if (state->poolsReserved[i]) continue;
             state->poolsReserved[i] = true;
             state->poolPermissions[i].fill(0);
@@ -242,7 +255,7 @@ int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t siz
 
 bool hm_objc_aot_contains_code(const void *context, uintptr_t address) noexcept
 {
-#ifdef HM_HAS_OBJC_AOT
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     const auto *state = State(context);
     if (!state) return false;
     for (const auto &e : state->embedded) {
@@ -265,7 +278,7 @@ bool hm_objc_aot_contains_code(const void *context, uintptr_t address) noexcept
 
 bool hm_objc_aot_access(const void *context, uint64_t address, size_t size, uint32_t protection)
 {
-#ifdef HM_HAS_OBJC_AOT
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto *state=State(context); if (!state) return false;
     const auto view = Find(state,address, size);
     if (!view.permissions) return false;
@@ -282,7 +295,7 @@ bool hm_objc_aot_access(const void *context, uint64_t address, size_t size, uint
 
 int32_t hm_objc_aot_protect(const void *context, uint64_t address, uint64_t size, uint32_t protection)
 {
-#ifdef HM_HAS_OBJC_AOT
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto *state=State(context); if (!state) return -1;
     const auto view = Find(state,address, size);
     if (!view.permissions) return -1;
@@ -303,7 +316,7 @@ int32_t hm_objc_aot_protect(const void *context, uint64_t address, uint64_t size
 
 int32_t hm_objc_aot_deallocate(const void *context, uint64_t address, uint64_t size)
 {
-#ifdef HM_HAS_OBJC_AOT
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto *state=State(context); if (!state) return -1;
     const auto view = Find(state,address, size);
     if (!view.permissions) return -1;
@@ -312,9 +325,11 @@ int32_t hm_objc_aot_deallocate(const void *context, uint64_t address, uint64_t s
         auto &e = state->embedded[view.embeddedIndex];
         e.reserved = false;
         std::fill(e.permissions.begin(), e.permissions.end(), 0);
-    } else if (view.image) { state->imageReserved = false; state->imagePermissions.fill(0); }
-    else {
-        for (size_t i = 0; i < HM_OBJC_POOL_COUNT; ++i) if (address == reinterpret_cast<uintptr_t>(state->pools[i])) {
+    } else if (view.image) {
+        state->imageReserved = false;
+        std::fill(state->imagePermissions.begin(), state->imagePermissions.end(), 0);
+    } else {
+        for (size_t i = 0; i < state->pools.size(); ++i) if (address == reinterpret_cast<uintptr_t>(state->pools[i])) {
             state->poolsReserved[i] = false;
             state->poolPermissions[i].fill(0);
             std::memset(state->pools[i], 0, Page);
@@ -330,15 +345,15 @@ int32_t hm_objc_aot_deallocate(const void *context, uint64_t address, uint64_t s
 extern "C" uint32_t hm_objc_aot_fcntl(const void *context, int32_t descriptor,
     uint32_t command, uint64_t argument)
 {
-#ifdef HM_HAS_OBJC_AOT
-    auto *state=State(context); if (!state) return 45;
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
+    auto *state=State(context); if (!state || !state->boot) return 45;
     if (command != 97 && command != 98) return 78;
-    if (MatchesFile(descriptor)) {
-        if (command == 98) return 0; // The exact signed HAP image satisfies local library validation.
+    if (MatchesFile(state->boot, descriptor)) {
+        if (command == 98) return 0; // The exact signed boot ELF image satisfies local library validation.
         uint64_t signature[3];
         if (hm_guest_copy_in(context, argument, reinterpret_cast<uint8_t *>(signature), sizeof(signature))) return 14;
-        if (signature[0] || signature[1] != HM_OBJC_SIGNATUREOFFSET || signature[2] != HM_OBJC_SIGNATURESIZE) return 22;
-        const uint64_t end = HM_OBJC_CODEEND;
+        if (signature[0] || signature[1] != state->boot->objcSignatureOffset || signature[2] != state->boot->objcSignatureSize) return 22;
+        const uint64_t end = state->boot->objcCodeEnd;
         if (hm_guest_copy_out(context, argument, reinterpret_cast<const uint8_t *>(&end), sizeof(end))) return 14;
         state->pendingImage = true;
         return 0;
@@ -379,8 +394,8 @@ extern "C" uint32_t hm_objc_aot_fcntl(const void *context, int32_t descriptor,
 extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
     uint64_t size, uint32_t protection, uint32_t flags, int32_t descriptor, uint64_t offset)
 {
-#ifdef HM_HAS_OBJC_AOT
-    auto *state=State(context); if (!state) return 45;
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
+    auto *state=State(context); if (!state || !state->boot) return 45;
     if (!address) return 45;
 #if defined(__ANDROID__)
     const bool isFixed = (flags == 0x12 || flags == 0x40012);
@@ -389,9 +404,10 @@ extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
 #else
     if (flags != 0x12 && flags != 0x40012) return 45; // PRIVATE | FIXED [| UNIX03]
 #endif
-    if (state->imageReserved && MatchesFile(descriptor)) {
+    if (state->imageReserved && MatchesFile(state->boot, descriptor)) {
         const auto base = reinterpret_cast<uintptr_t>(state->image);
-        if (!size || offset % Page || size % Page || offset > HM_OBJC_SPAN || size > HM_OBJC_SPAN - offset ||
+        const auto span = state->boot->objcSpan;
+        if (!size || offset % Page || size % Page || offset > span || size > span - offset ||
             *address != base + offset) return 22;
         const auto result = hm_objc_aot_protect(context,*address, size, protection);
         return result < 0 ? 45 : static_cast<uint32_t>(result);
@@ -449,16 +465,16 @@ extern "C" uint32_t hm_objc_aot_remap(const void *context, uint64_t *address,
     uint32_t *current, uint32_t *maximum, uint32_t inheritance)
 {
     if (!address || !current || !maximum || !size || !source) return 4;
-#ifdef HM_HAS_OBJC_AOT
+#if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto *state = State(context);
-    if (state && state->imageReserved && source == reinterpret_cast<uintptr_t>(state->image) &&
-            size == HM_OBJC_TEXTSIZE && !mask && flags == 0x4000 && copy == 1 && inheritance == 0) {
-        for (size_t i = 0; i < HM_OBJC_POOL_COUNT; ++i) {
+    if (state && state->boot && state->imageReserved && source == reinterpret_cast<uintptr_t>(state->image) &&
+            size == state->boot->objcTextSize && !mask && flags == 0x4000 && copy == 1 && inheritance == 0) {
+        for (size_t i = 0; i < state->pools.size(); ++i) {
             if (!state->poolsReserved[i] || *address != reinterpret_cast<uintptr_t>(state->pools[i] + Page)) continue;
             // The copied instruction pages were already embedded and signed at
             // build time. Only the data page is mutable; no RX mapping or code
             // copying happens at runtime.
-            if (std::memcmp(state->pools[i] + Page, state->image, HM_OBJC_TEXTSIZE)) return 2;
+            if (std::memcmp(state->pools[i] + Page, state->image, static_cast<size_t>(state->boot->objcTextSize))) return 2;
             std::fill(state->poolPermissions[i].begin()+1, state->poolPermissions[i].end(), 5);
             *current = *maximum = 5;
             return 0;
@@ -479,7 +495,7 @@ extern "C" uint32_t hm_objc_aot_remap(const void *context, uint64_t *address,
         if (!*address || (*address & 0xfffULL) != 0) return 4;
     }
     bool isExecSource = false;
-#if defined(HM_HAS_OBJC_AOT) && defined(__aarch64__)
+#if (defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)) && defined(__aarch64__)
     if (state) {
         for (size_t i = 0; i < state->embedded.size(); ++i) {
             if (!state->embedded[i].reserved) continue;

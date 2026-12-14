@@ -1487,6 +1487,47 @@ napi_value GetIosSimulatorStatus(napi_env env, napi_callback_info)
     return Text(env, hm_ios_simulator_status_json());
 }
 
+napi_value AttachIosSimulatorAppWindow(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value args[3] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t pid = 0;
+    int64_t handleSigned = 0;
+    if (argc < 2 ||
+        napi_get_value_uint32(env, args[0], &pid) != napi_ok ||
+        napi_get_value_int64(env, args[1], &handleSigned) != napi_ok ||
+        handleSigned <= 0) {
+        napi_throw_type_error(env, nullptr, "Expected (pid, sessionHandle[, bundleId])");
+        return nullptr;
+    }
+    std::string bundleId;
+    if (argc >= 3) {
+        (void)ReadString(env, args[2], bundleId);
+    }
+    const bool ok = hm_ios_simulator_attach_app_window(
+        pid, static_cast<uint64_t>(handleSigned), bundleId);
+    napi_value result;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
+napi_value DetachIosSimulatorAppWindow(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t pid = 0;
+    if (argc < 1 || napi_get_value_uint32(env, args[0], &pid) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected (pid)");
+        return nullptr;
+    }
+    const bool ok = hm_ios_simulator_detach_app_window(pid);
+    napi_value result;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
@@ -1528,6 +1569,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"dispatchIosSimulatorTouch",nullptr,DispatchIosSimulatorTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorButton",nullptr,DispatchIosSimulatorButton,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"attachIosSimulatorAppWindow",nullptr,AttachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"detachIosSimulatorAppWindow",nullptr,DetachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},

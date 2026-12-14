@@ -9,6 +9,32 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// >1,030,000 chained fixups).
 const MAX_FIXUP_LOCATIONS: usize = 4_000_000;
 
+fn build_mapped_ranges(segments: &[super::Segment]) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = segments
+        .iter()
+        .filter(|s| s.protection != 0)
+        .map(|s| (s.vm_address, s.vm_address.saturating_add(s.vm_size)))
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+#[inline]
+fn mapped_ranges_contain(ranges: &[(u64, u64)], address: u64) -> bool {
+    let idx = ranges.partition_point(|&(start, _)| start <= address);
+    idx > 0 && address <= ranges[idx - 1].1
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Import {
@@ -244,7 +270,14 @@ pub fn parse(bytes: &[u8], image: &Image) -> Result<Plan, String> {
         return Err("chained segment count exceeds load commands".into());
     }
     range(payload, starts + 4, count * 4)?;
-    let mut visited = HashSet::new();
+    let mapped_ranges = build_mapped_ranges(&image.segments);
+    let est_pages: usize = image
+        .segments
+        .iter()
+        .take(count)
+        .map(|s| (s.file_size / 0x4000) as usize)
+        .sum();
+    let mut visited = HashSet::with_capacity((est_pages * 16).clamp(64, 65_536));
     for (index, segment) in image.segments.iter().take(count).enumerate() {
         let relative = u32le(payload, starts + 4 + index * 4)? as usize;
         if relative == 0 {
@@ -320,11 +353,7 @@ pub fn parse(bytes: &[u8], image: &Image) -> Result<Plan, String> {
                         Target::Rebase { offset, .. } => {
                             let address =
                                 base.checked_add(offset).ok_or("rebase address overflow")?;
-                            if !image.segments.iter().any(|s| {
-                                s.protection != 0
-                                    && address >= s.vm_address
-                                    && address <= s.vm_address + s.vm_size
-                            }) {
+                            if !mapped_ranges_contain(&mapped_ranges, address) {
                                 return Err("rebase target outside mapped image".into());
                             }
                         }
@@ -412,6 +441,7 @@ fn parse_legacy_dyld_info(
     };
     let mut slot_index: BTreeMap<u64, usize> = BTreeMap::new();
     let mut import_index: BTreeMap<(i32, String, bool), usize> = BTreeMap::new();
+    let mapped_ranges = build_mapped_ranges(&image.segments);
 
     let mut intern_import = |plan: &mut Plan, ordinal: i32, name: String, weak: bool| -> Result<usize, String> {
         if ordinal > image.dependencies.len() as i32 || ordinal < -3 {
@@ -462,9 +492,7 @@ fn parse_legacy_dyld_info(
             let offset = addr
                 .checked_sub(base)
                 .ok_or("legacy rebase target below image")?;
-            if !image.segments.iter().any(|s| {
-                s.protection != 0 && addr >= s.vm_address && addr <= s.vm_address + s.vm_size
-            }) {
+            if !mapped_ranges_contain(&mapped_ranges, addr) {
                 return Err("legacy rebase target outside mapped image".into());
             }
             if plan.fixups.len() >= MAX_FIXUP_LOCATIONS {
@@ -509,22 +537,34 @@ fn parse_legacy_dyld_info(
                 }
                 0x60 => {
                     let count = read_uleb128(stream, &mut pos)?;
+                    if count > MAX_FIXUP_LOCATIONS as u64 {
+                        return Err("excessive legacy rebase repeat count".into());
+                    }
                     for _ in 0..count {
                         emit_rebase(seg_idx, seg_off, kind)?;
-                        seg_off = seg_off.wrapping_add(8);
+                        seg_off = seg_off.checked_add(8).ok_or("legacy rebase offset overflow")?;
                     }
                 }
                 0x70 => {
                     emit_rebase(seg_idx, seg_off, kind)?;
                     let skip = read_uleb128(stream, &mut pos)?;
-                    seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
+                    seg_off = seg_off
+                        .checked_add(8)
+                        .and_then(|v| v.checked_add(skip))
+                        .ok_or("legacy rebase offset overflow")?;
                 }
                 0x80 => {
                     let count = read_uleb128(stream, &mut pos)?;
                     let skip = read_uleb128(stream, &mut pos)?;
+                    if count > MAX_FIXUP_LOCATIONS as u64 {
+                        return Err("excessive legacy rebase stride count".into());
+                    }
                     for _ in 0..count {
                         emit_rebase(seg_idx, seg_off, kind)?;
-                        seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
+                        seg_off = seg_off
+                            .checked_add(8)
+                            .and_then(|v| v.checked_add(skip))
+                            .ok_or("legacy rebase stride overflow")?;
                     }
                 }
                 _ => return Err(format!("unsupported legacy rebase opcode {op:#x}")),
@@ -629,18 +669,29 @@ fn parse_legacy_dyld_info(
                 0xa0 => {
                     do_bind(&mut plan, seg_idx, seg_off)?;
                     let skip = read_uleb128(stream, &mut pos)?;
-                    seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
+                    seg_off = seg_off
+                        .checked_add(8)
+                        .and_then(|v| v.checked_add(skip))
+                        .ok_or("legacy bind offset overflow")?;
                 }
                 0xb0 => {
                     do_bind(&mut plan, seg_idx, seg_off)?;
-                    seg_off = seg_off.wrapping_add(8).wrapping_add((imm as u64) * 8);
+                    seg_off = seg_off
+                        .checked_add(8 + (imm as u64) * 8)
+                        .ok_or("legacy bind offset overflow")?;
                 }
                 0xc0 => {
                     let count = read_uleb128(stream, &mut pos)?;
                     let skip = read_uleb128(stream, &mut pos)?;
+                    if count > MAX_FIXUP_LOCATIONS as u64 {
+                        return Err("excessive legacy bind stride count".into());
+                    }
                     for _ in 0..count {
                         do_bind(&mut plan, seg_idx, seg_off)?;
-                        seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
+                        seg_off = seg_off
+                            .checked_add(8)
+                            .and_then(|v| v.checked_add(skip))
+                            .ok_or("legacy bind stride overflow")?;
                     }
                 }
                 _ => return Err(format!("unsupported legacy bind opcode {op:#x}")),
@@ -857,5 +908,84 @@ mod tests {
                 addend: 0
             }
         ));
+    }
+
+    #[test]
+    fn rejects_legacy_bind_wrapping_skip_dos() {
+        let base = 0x1_0000_0000u64;
+        let mut file = vec![0u8; 0x9000];
+        let mut bind_ops = vec![0x11, 0x40];
+        bind_ops.extend_from_slice(b"_sym\0");
+        bind_ops.extend_from_slice(&[0x71, 0x00, 0xc0, 100]);
+        let mut v = u64::MAX - 7;
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            bind_ops.push(if v != 0 { byte | 0x80 } else { byte });
+            if v == 0 {
+                break;
+            }
+        }
+        bind_ops.push(0x00);
+        file[0x8000..0x8000 + bind_ops.len()].copy_from_slice(&bind_ops);
+
+        let image = Image {
+            architecture: "arm64",
+            cpu_subtype: 0,
+            file_type: 2,
+            slice_offset: 0,
+            slice_size: file.len(),
+            entry_file_offset: Some(0x1000),
+            entry_vm_address: Some(base + 0x1000),
+            entry_command: Some("LC_MAIN"),
+            flags: 0,
+            mapped_vm_span: 0x8000,
+            interpreter: None,
+            minimum_os: Some("12.0.0".into()),
+            platform: Some(2),
+            encrypted: false,
+            chained_fixups: false,
+            chained_fixups_data: None,
+            exports_trie: false,
+            legacy_dyld_info: true,
+            legacy_dyld_info_data: Some(DyldInfoData {
+                rebase: crate::macho::LinkeditData { file_offset: 0, size: 0 },
+                bind: crate::macho::LinkeditData {
+                    file_offset: 0x8000,
+                    size: bind_ops.len() as u32,
+                },
+                weak_bind: crate::macho::LinkeditData { file_offset: 0, size: 0 },
+                lazy_bind: crate::macho::LinkeditData { file_offset: 0, size: 0 },
+                export: crate::macho::LinkeditData { file_offset: 0, size: 0 },
+            }),
+            segments: vec![
+                crate::macho::Segment {
+                    name: "__TEXT".into(),
+                    vm_address: base,
+                    vm_size: 0x4000,
+                    file_offset: 0,
+                    file_size: 0x4000,
+                    protection: 5,
+                },
+                crate::macho::Segment {
+                    name: "__DATA".into(),
+                    vm_address: base + 0x4000,
+                    vm_size: 0x4000,
+                    file_offset: 0x4000,
+                    file_size: 0x4000,
+                    protection: 3,
+                },
+            ],
+            sections: vec![],
+            dependencies: vec![crate::macho::Dependency {
+                path: "/usr/lib/libSystem.B.dylib".into(),
+                weak: false,
+                reexport: false,
+            }],
+            rpaths: vec![],
+            undefined_symbols: vec![],
+        };
+        let err = parse(&file, &image).unwrap_err();
+        assert!(err.contains("overflow"), "unexpected error: {err}");
     }
 }

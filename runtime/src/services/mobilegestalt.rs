@@ -55,7 +55,8 @@ impl SystemService for MobileGestaltService {
         _process: &Process,
         connections: &[u32],
     ) -> bool {
-        if remote_dest == self.port.load(Ordering::Acquire) {
+        let port = self.port.load(Ordering::Acquire);
+        if port != 0 && remote_dest == port {
             return true;
         }
         // Connection ports are shared across local services; only claim a

@@ -50,7 +50,7 @@ impl SystemService for BackBoardHidService {
         _process: &Process,
         reply_buf: &mut [u8],
     ) -> Option<usize> {
-        Some(XpcEncoder::build_preferences_unavailable_reply(
+        Some(XpcEncoder::build_service_unavailable_reply(
             reply_buf, reply_port,
         ))
     }

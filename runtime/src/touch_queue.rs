@@ -31,7 +31,7 @@ pub struct TouchQueue {
 
 impl TouchQueue {
     pub fn push(&self, event: TouchEvent) {
-        let mut events = self.events.lock().unwrap();
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if event.kind == 2 {
             // Coalesce consecutive Move events for the same pointer even when
             // interleaved with other fingers' events, stopping if a phase
@@ -71,22 +71,34 @@ impl TouchQueue {
     }
 
     pub fn pop(&self) -> Option<TouchEvent> {
-        let mut events = self.events.lock().unwrap();
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
         let event = events.pop_front();
         self.pending.store(!events.is_empty(), Ordering::Release);
         event
     }
 
     pub fn front(&self) -> Option<TouchEvent> {
-        self.events.lock().unwrap().front().copied()
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .front()
+            .copied()
     }
 
     pub fn len(&self) -> usize {
-        self.events.lock().unwrap().len()
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub fn clear(&self) {
-        self.events.lock().unwrap().clear();
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        events.clear();
         self.pending.store(false, Ordering::Release);
     }
 

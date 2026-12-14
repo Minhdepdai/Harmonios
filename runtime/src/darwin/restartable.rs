@@ -31,7 +31,7 @@ impl Ranges {
             return KernReturn::NoSpace.code();
         }
         let mut entries = [[0u64; 2]; 64];
-        for (out, raw) in entries[..total].iter_mut().zip(bytes.chunks_exact(16)) {
+        for (out, raw) in entries[..total].iter_mut().zip(bytes.as_chunks::<16>().0) {
             out[0] = u64::from_le_bytes(raw[..8].try_into().unwrap());
             out[1] = u64::from_le_bytes(raw[8..].try_into().unwrap());
         }

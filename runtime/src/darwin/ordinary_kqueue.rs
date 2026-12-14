@@ -7,6 +7,7 @@
 
 use super::{Process, TrapFrame};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const EBADF: u32 = 9;
@@ -14,7 +15,7 @@ const EINTR: u32 = 4;
 const EINVAL: u32 = 22;
 const EFAULT: u32 = 14;
 const ENOENT: u32 = 2;
-const ENOSPC: u32 = 35;
+const ENOSPC: u32 = 28;
 const ENOTSUP: u32 = 45;
 const EIO: u32 = 5;
 
@@ -95,7 +96,20 @@ impl Timer {
     }
 
     fn begin_update(&self) {
-        self.sequence.fetch_add(1, Ordering::AcqRel);
+        loop {
+            let cur = self.sequence.load(Ordering::Acquire);
+            if cur & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self
+                .sequence
+                .compare_exchange_weak(cur, cur.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
 
     fn end_update(&self) {
@@ -162,7 +176,20 @@ impl SocketNote {
         self.sequence.store(0, Ordering::Release);
     }
     fn begin_update(&self) {
-        self.sequence.fetch_add(1, Ordering::AcqRel);
+        loop {
+            let cur = self.sequence.load(Ordering::Acquire);
+            if cur & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self
+                .sequence
+                .compare_exchange_weak(cur, cur.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
     fn end_update(&self) {
         self.sequence.fetch_add(1, Ordering::Release);
@@ -241,9 +268,16 @@ struct Queue {
 #[derive(Default)]
 pub struct State {
     queues: [Queue; QUEUES],
+    wait_mu: Mutex<u64>,
+    wait_cv: Condvar,
 }
 
 impl State {
+    pub fn notify(&self) {
+        let mut epoch = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch = epoch.wrapping_add(1);
+        self.wait_cv.notify_all();
+    }
     /// Allocate a virtual kqueue FD. No host file descriptor is created.
     pub fn create(&self) -> u32 {
         for (index, queue) in self.queues.iter().enumerate() {
@@ -389,6 +423,9 @@ impl State {
                 stored_error = error;
             }
         }
+        if nchanges > 0 {
+            self.notify();
+        }
         if stored_error != 0 {
             return Some(Err(stored_error));
         }
@@ -396,10 +433,7 @@ impl State {
             return Some(Ok(output_count as u64));
         }
 
-        let timeout_ns = match timeout {
-            Some(value) => value,
-            None => 0,
-        };
+        let timeout_ns: u64 = timeout.unwrap_or_default();
         let mut wait_deadline = match timeout {
             Some(_) => {
                 match clock_now(process).and_then(|now| now.checked_add(timeout_ns).ok_or(EINVAL)) {
@@ -420,6 +454,7 @@ impl State {
             if !queue.open.load(Ordering::Acquire) {
                 return Some(Err(EBADF));
             }
+            let observed = *self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             let now = match clock_now(process) {
                 Ok(value) => value,
                 Err(error) => return Some(Err(error)),
@@ -472,13 +507,32 @@ impl State {
             if timeout_ns == 0 && timeout.is_some() {
                 return Some(Ok(0));
             }
+            let wait_dur = if stalled > 0 {
+                Duration::from_millis(1)
+            } else {
+                let earliest = match (wait_deadline, next_timer) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                match earliest {
+                    Some(dl) => Duration::from_nanos(dl.saturating_sub(now))
+                        .clamp(Duration::from_millis(1), Duration::from_millis(50)),
+                    None => Duration::from_millis(25),
+                }
+            };
             let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) else {
                 return Some(Err(ENOTSUP));
             };
-            // Re-evaluate deadlines after every real clock sample. A timer can
-            // expire only when the injected/process clock reaches its deadline.
+            // Re-evaluate deadlines after every real clock sample or wake signal.
             unsafe { leave() };
-            std::thread::sleep(Duration::from_millis(1));
+            {
+                let guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard == observed && !process.stopping.load(Ordering::Acquire) {
+                    let _ = self.wait_cv.wait_timeout(guard, wait_dur);
+                }
+            }
             unsafe { enter() };
             if let Some(deadline) = wait_deadline {
                 if deadline <= now {
@@ -508,7 +562,7 @@ impl State {
                 let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
                 let target_pid = u64::from_le_bytes(event[..8].try_into().unwrap()) as u32;
                 let udata = u64::from_le_bytes(event[24..32].try_into().unwrap());
-                let mut procs = queue.procs.lock().unwrap();
+                let mut procs = queue.procs.lock().unwrap_or_else(|e| e.into_inner());
                 if flags & EV_DELETE != 0 {
                     procs.retain(|p| !(p.used && p.ident == target_pid));
                     return Ok(());
@@ -546,7 +600,7 @@ impl State {
                 let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
                 let ident = u64::from_le_bytes(event[..8].try_into().unwrap());
                 let udata = u64::from_le_bytes(event[24..32].try_into().unwrap());
-                let mut users = queue.users.lock().unwrap();
+                let mut users = queue.users.lock().unwrap_or_else(|e| e.into_inner());
                 if flags & EV_DELETE != 0 {
                     users.retain(|u| !(u.used && u.ident == ident));
                     return Ok(());
@@ -1921,5 +1975,15 @@ mod tests {
         assert_eq!(state.kevent(&process, &frame), None);
         frame.number = 368;
         assert_eq!(state.kevent(&process, &frame), None);
+    }
+
+    #[test]
+    fn enospc_matches_darwin_errno_and_timer_seqlock_stays_even() {
+        assert_eq!(ENOSPC, 28);
+        let timer = Timer::default();
+        timer.begin_update();
+        assert_eq!(timer.sequence.load(Ordering::Acquire) & 1, 1);
+        timer.end_update();
+        assert_eq!(timer.sequence.load(Ordering::Acquire), 2);
     }
 }

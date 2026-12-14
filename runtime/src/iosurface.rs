@@ -123,6 +123,7 @@ pub fn parse_surface_props(bytes: &[u8]) -> Option<IoSurfaceProps> {
     Some(p)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_rows(
     width: u64,
     height: u64,
@@ -134,8 +135,8 @@ fn layout_rows(
     stride: &mut u64,
     size: &mut u64,
 ) -> Option<u64> {
-    let columns = width / ew + u64::from(width % ew != 0);
-    let rows = height / eh + u64::from(height % eh != 0);
+    let columns = width / ew + u64::from(!width.is_multiple_of(ew));
+    let rows = height / eh + u64::from(!height.is_multiple_of(eh));
     let mut row_bytes = columns.checked_mul(bytes)?;
     if *stride == 0 {
         *stride = align_up(row_bytes, row_align)?;
@@ -1041,7 +1042,7 @@ impl IoSurfaceTable {
                 out[0x22..0x24].copy_from_slice(&1u16.to_le_bytes());
                 (K_IORETURN_SUCCESS, Vec::new(), out)
             }
-            14 | 15 | 16 => {
+            14..=16 => {
                 // increment_use_count (14), decrement_use_count (15), get_use_count (16)
                 let Some(&raw_id) = scalars_in.first() else {
                     return (K_IORETURN_BAD_ARGUMENT, Vec::new(), Vec::new());
@@ -1055,14 +1056,9 @@ impl IoSurfaceTable {
                     let atom = unsafe { &*((surf.host_ptr + ST_USE_COUNT) as *const AtomicU64) };
                     match selector {
                         14 => atom.fetch_add(1, Ordering::AcqRel) + 1,
-                        15 => {
-                            let cur = atom.load(Ordering::Acquire);
-                            if cur > 0 {
-                                atom.fetch_sub(1, Ordering::AcqRel).saturating_sub(1)
-                            } else {
-                                0
-                            }
-                        }
+                        15 => atom
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+                            .map_or(0, |prev| prev - 1),
                         _ => atom.load(Ordering::Acquire),
                     }
                 } else {
@@ -1132,8 +1128,10 @@ impl IoSurfaceTable {
                             unsafe { &*((surf.host_ptr + ST_USE_COUNT) as *const AtomicU64) };
                         if index == 0 {
                             atom.fetch_add(1, Ordering::AcqRel);
-                        } else if atom.load(Ordering::Acquire) > 0 {
-                            atom.fetch_sub(1, Ordering::AcqRel);
+                        } else {
+                            let _ = atom.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                                c.checked_sub(1)
+                            });
                         }
                     }
                 }
@@ -1204,21 +1202,54 @@ impl IoSurfaceTable {
         id: u32,
         f: impl FnOnce(&IoSurfaceProps, &[u8]) -> R,
     ) -> Option<R> {
-        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let surf = st.surfaces.get(&id)?;
-        if surf.host_ptr == 0 || surf.total_len <= STATE_PAGE_SIZE as usize {
-            return None;
+        struct UseCountPin(*const AtomicU64);
+        impl Drop for UseCountPin {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    let atom = unsafe { &*self.0 };
+                    let _ = atom.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        c.checked_sub(1)
+                    });
+                }
+            }
         }
-        let pixel_len = surf.total_len - STATE_PAGE_SIZE as usize;
-        let pixels = unsafe {
-            std::slice::from_raw_parts((surf.host_ptr + STATE_PAGE_SIZE as usize) as *const u8, pixel_len)
+        let (props, host_ptr, total_len, use_atom_ptr) = {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let surf = st.surfaces.get(&id)?;
+            if surf.host_ptr == 0 || surf.total_len <= STATE_PAGE_SIZE as usize {
+                return None;
+            }
+            let atom_ptr = (surf.host_ptr + ST_USE_COUNT) as *const AtomicU64;
+            unsafe { &*atom_ptr }.fetch_add(1, Ordering::AcqRel);
+            (surf.props, surf.host_ptr, surf.total_len, atom_ptr)
         };
-        Some(f(&surf.props, pixels))
+        let _pin = UseCountPin(use_atom_ptr);
+        let pixel_len = total_len - STATE_PAGE_SIZE as usize;
+        let pixels = unsafe {
+            std::slice::from_raw_parts((host_ptr + STATE_PAGE_SIZE as usize) as *const u8, pixel_len)
+        };
+        Some(f(&props, pixels))
     }
 
     pub fn surface_props(&self, id: u32) -> Option<IoSurfaceProps> {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.surfaces.get(&id).map(|s| s.props)
+    }
+
+    /// Batch-snapshot GPU backing and properties for up to 4 layer IDs in one lock acquisition.
+    pub fn snapshot_layers(
+        &self,
+        ids: &[u32; 4],
+        count: usize,
+    ) -> [(Option<GpuBacking>, Option<IoSurfaceProps>); 4] {
+        let mut out: [(Option<GpuBacking>, Option<IoSurfaceProps>); 4] = Default::default();
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, &id) in ids.iter().take(count.min(4)).enumerate() {
+            if let Some(s) = st.surfaces.get(&id) {
+                out[i] = (s.gpu, Some(s.props));
+            }
+        }
+        out
     }
 
     /// Attach or replace a shared GPU `VkImage` backing on an existing `IOSurface`.
@@ -1555,5 +1586,84 @@ mod tests {
         assert!(table().lookup_gpu_image(sid).is_none());
 
         set_gpu_release_callback(None);
+    }
+
+    #[test]
+    fn saturating_use_count_decrement_never_underflows() {
+        let p = Process::new(501, 1, 0);
+        let fd = create_shared_fd(STATE_PAGE_SIZE).expect("shared fd created");
+        let ptr = unsafe { host_mmap_shared_rw(fd, STATE_PAGE_SIZE as usize) }.expect("mmap page");
+        let sid = table().insert_test_surface(64, 64, 0x4247_5241);
+        {
+            let mut st = table().inner.lock().unwrap();
+            let surf = st.surfaces.get_mut(&sid).expect("test surface inserted");
+            surf.fd = fd;
+            surf.total_len = STATE_PAGE_SIZE as usize;
+            surf.host_ptr = ptr as usize;
+            st.local_maps.insert(
+                (p.pid, sid),
+                LocalSurfaceMap {
+                    addr: 0x1000_0000,
+                    len: STATE_PAGE_SIZE,
+                    refs: 1,
+                },
+            );
+        }
+
+        // Decrement at 0 stays 0 via both trap and selector 15
+        assert_eq!(table().trap(&p, 1, &[u64::from(sid), 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            table().method(&p, 16, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, vec![0], Vec::new())
+        );
+
+        assert_eq!(
+            table().method(&p, 14, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            table().method(&p, 16, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, vec![1], Vec::new())
+        );
+        assert_eq!(
+            table().method(&p, 15, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            table().method(&p, 16, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, vec![0], Vec::new())
+        );
+        assert_eq!(
+            table().method(&p, 15, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            table().method(&p, 16, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, vec![0], Vec::new())
+        );
+
+        assert_eq!(table().trap(&p, 0, &[u64::from(sid), 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            table().method(&p, 16, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, vec![1], Vec::new())
+        );
+        assert_eq!(table().trap(&p, 1, &[u64::from(sid), 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            table().method(&p, 16, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, vec![0], Vec::new())
+        );
+        assert_eq!(table().trap(&p, 1, &[u64::from(sid), 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            table().method(&p, 16, &[u64::from(sid)], &[]),
+            (K_IORETURN_SUCCESS, vec![0], Vec::new())
+        );
+
+        table()
+            .inner
+            .lock()
+            .unwrap()
+            .local_maps
+            .remove(&(p.pid, sid));
+        table().release_global(sid);
     }
 }

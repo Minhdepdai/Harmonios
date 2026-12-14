@@ -2,7 +2,8 @@
 //! independent of the host allocator and signal-unsafe locks.
 use crate::darwin::abi::{KernReturn, MachNotifyId, MPO_INSERT_SEND_RIGHT, MPO_REPLY_PORT};
 use crate::mig::PortDisposition;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const GENERATION: u64 = 3;
@@ -15,6 +16,7 @@ const TIMER: u64 = 1 << 13;
 const DEAD_NAME: u64 = 1 << 14;
 const KERNEL: u64 = 1 << 15;
 const SEND_ONE: u64 = 1 << 16;
+const RECLAIMING: u64 = 1 << 63;
 pub(crate) const CAPACITY: usize = 4096;
 const MEMBER_WORDS: usize = CAPACITY / 64;
 const VOUCHER_PERSONA_TAG: u64 = 0x5643_4852_0000_0000;
@@ -25,18 +27,24 @@ pub struct SpaceTables {
     guards: [AtomicU64; CAPACITY],
     contexts: [AtomicU64; CAPACITY],
     notifications: [AtomicU64; CAPACITY],
-    members: [[AtomicU64; MEMBER_WORDS]; CAPACITY],
     timers: [AtomicU64; CAPACITY],
     queue_limits: [AtomicU32; CAPACITY],
     next_generation: [AtomicU32; CAPACITY],
     receive_cursors: [AtomicU32; CAPACITY],
     send_once_targets: [AtomicU32; CAPACITY],
+    self_send_once_refs: [AtomicU32; CAPACITY],
 }
+
+type SlotTraceEntry = (u32, &'static str, u32, u64, u64);
 
 pub struct Space {
     tables: Box<SpaceTables>,
+    port_sets: Mutex<HashMap<usize, Box<[u64; MEMBER_WORDS]>>>,
+    port_set_count: AtomicUsize,
+    min_free_hint: AtomicUsize,
+    active_timers: AtomicUsize,
     trace_enabled: AtomicBool,
-    slot_trace: Mutex<std::collections::HashMap<usize, Vec<(u32, &'static str, u32, u64, u64)>>>,
+    slot_trace: Mutex<std::collections::HashMap<usize, Vec<SlotTraceEntry>>>,
 }
 
 impl std::ops::Deref for Space {
@@ -72,6 +80,10 @@ impl Default for Space {
         let _ = &mut tables;
         Self {
             tables,
+            port_sets: Mutex::new(HashMap::new()),
+            port_set_count: AtomicUsize::new(0),
+            min_free_hint: AtomicUsize::new(3),
+            active_timers: AtomicUsize::new(0),
             trace_enabled: AtomicBool::new(false),
             slot_trace: Mutex::new(std::collections::HashMap::new()),
         }
@@ -79,6 +91,35 @@ impl Default for Space {
 }
 
 impl Space {
+    fn note_slot_freed(&self, index: usize) {
+        if index >= 3 {
+            self.min_free_hint.fetch_min(index, Ordering::Release);
+        }
+    }
+
+    fn clear_timer_slot(&self, index: usize) {
+        if self.timers[index].swap(0, Ordering::AcqRel) != 0 {
+            self.active_timers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn clear_port_set_state(&self, index: usize) {
+        if self.port_set_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut sets = self.port_sets.lock().unwrap_or_else(|e| e.into_inner());
+        if sets.is_empty() {
+            return;
+        }
+        sets.remove(&index);
+        let bit = 1u64 << (index % 64);
+        let word = index / 64;
+        for words in sets.values_mut() {
+            words[word] &= !bit;
+        }
+        self.port_set_count.store(sets.len(), Ordering::Release);
+    }
+
     pub fn enable_slot_trace(&self) {
         self.trace_enabled.store(true, Ordering::Release);
     }
@@ -160,6 +201,8 @@ impl Space {
                 self.record_slot(index, "discard", name, value, 0);
                 self.guards[index].store(0, Ordering::Release);
                 self.notifications[index].store(0, Ordering::Release);
+                self.self_send_once_refs[index].store(0, Ordering::Release);
+                self.note_slot_freed(index);
             }
         }
     }
@@ -192,6 +235,13 @@ impl Space {
         }
         let rights = (if value & PORT_SET != 0 { 1 << 19 } else { 0 })
             | (if value & RECEIVE != 0 { 1 << 17 } else { 0 })
+            | (if value & RECEIVE != 0
+                && self.self_send_once_refs[index].load(Ordering::Acquire) > 0
+            {
+                1 << 18
+            } else {
+                0
+            })
             | (if value & DEAD_NAME != 0 {
                 1 << 20
             } else if value >> 16 != 0 {
@@ -239,9 +289,7 @@ impl Space {
     }
 
     pub fn get_context(&self, name: u32) -> Result<u64, u32> {
-        if let Err(error) = self.port_type(name) {
-            return Err(error);
-        }
+        self.port_type(name)?;
         if !self.has_receive(name) {
             return Err(KernReturn::InvalidRight.code());
         }
@@ -382,7 +430,13 @@ impl Space {
                 }
             }
             crate::darwin::abi::MachPortRight::Receive => u32::from(value & RECEIVE != 0),
-            crate::darwin::abi::MachPortRight::SendOnce => 0,
+            crate::darwin::abi::MachPortRight::SendOnce => {
+                if value & RECEIVE != 0 {
+                    self.self_send_once_refs[index].load(Ordering::Acquire)
+                } else {
+                    0
+                }
+            }
             crate::darwin::abi::MachPortRight::PortSet => u32::from(value & PORT_SET != 0),
             crate::darwin::abi::MachPortRight::DeadName => {
                 if value & DEAD_NAME != 0 {
@@ -423,6 +477,9 @@ impl Space {
             match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     self.record_slot(index, "mod_dead", name, old, value);
+                    if value == 0 {
+                        self.note_slot_freed(index);
+                    }
                     return KernReturn::Success.code();
                 }
                 Err(actual) => old = actual,
@@ -450,25 +507,21 @@ impl Space {
             let next = if old & KERNEL != 0 {
                 old & 65535 // preserve kernel identity slot, drop user refs
             } else {
-                0
+                RECLAIMING
             };
             match slot.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     self.record_slot(index, "destroy_name", name, old, next);
-                    if next == 0 {
+                    if next == RECLAIMING {
                         self.guards[index].store(0, Ordering::Release);
                         self.contexts[index].store(0, Ordering::Release);
                         self.notifications[index].store(0, Ordering::Release);
-                        self.timers[index].store(0, Ordering::Release);
+                        self.clear_timer_slot(index);
                         self.send_once_targets[index].store(0, Ordering::Release);
-                        self.members[index]
-                            .iter()
-                            .for_each(|word| word.store(0, Ordering::Release));
-                        let bit = 1u64 << (index % 64);
-                        let word = index / 64;
-                        for port_set in &self.members {
-                            port_set[word].fetch_and(!bit, Ordering::AcqRel);
-                        }
+                        self.self_send_once_refs[index].store(0, Ordering::Release);
+                        self.clear_port_set_state(index);
+                        slot.store(0, Ordering::Release);
+                        self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();
                 }
@@ -489,15 +542,19 @@ impl Space {
 
     pub fn member_pset_count(&self, member: u32) -> u32 {
         let member_index = (member >> 8).wrapping_sub(1) as usize;
-        if !self.has_receive(member) || member_index >= CAPACITY {
+        if !self.has_receive(member)
+            || member_index >= CAPACITY
+            || self.port_set_count.load(Ordering::Acquire) == 0
+        {
             return 0;
         }
         let word = member_index / 64;
         let bit = 1u64 << (member_index % 64);
+        let sets = self.port_sets.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0u32;
-        for (set_idx, words) in self.members.iter().enumerate() {
+        for (&set_idx, words) in sets.iter() {
             if self.slots[set_idx].load(Ordering::Acquire) & PORT_SET != 0
-                && words[word].load(Ordering::Acquire) & bit != 0
+                && words[word] & bit != 0
             {
                 count += 1;
             }
@@ -583,6 +640,7 @@ impl Space {
                 .is_ok();
         if ok {
             self.record_slot(index, "discard_so", name, u64::from(name & 255), 0);
+            self.note_slot_freed(index);
         }
         ok
     }
@@ -600,6 +658,48 @@ impl Space {
     /// via `MachHub`.
     pub fn allocate_external_send_once(&self) -> Option<u32> {
         self.allocate_slot(SEND_ONE)
+    }
+
+    /// Add one send-once user reference onto an owned receive right
+    /// (`mach_port_insert_right(..., MACH_MSG_TYPE_MAKE_SEND_ONCE)`).
+    pub fn insert_send_once(&self, name: u32) -> u32 {
+        if let Err(error) = self.port_type(name) {
+            return error;
+        }
+        if !self.has_receive(name) {
+            return KernReturn::InvalidRight.code();
+        }
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        self.self_send_once_refs[index].fetch_add(1, Ordering::AcqRel);
+        KernReturn::Success.code()
+    }
+
+    pub fn self_send_once_refs(&self, name: u32) -> u32 {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        self.slots.get(index).map_or(0, |slot| {
+            let value = slot.load(Ordering::Acquire);
+            if value != 0 && value & 255 == u64::from(name & 255) && value & RECEIVE != 0 {
+                self.self_send_once_refs[index].load(Ordering::Acquire)
+            } else {
+                0
+            }
+        })
+    }
+
+    pub fn consume_self_send_once(&self, name: u32) -> bool {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return false;
+        };
+        let value = slot.load(Ordering::Acquire);
+        if value == 0 || value & 255 != u64::from(name & 255) || value & RECEIVE == 0 {
+            return false;
+        }
+        self.self_send_once_refs[index]
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |refs| {
+                (refs > 0).then(|| refs - 1)
+            })
+            .is_ok()
     }
 
     /// Remove a receive right from this task's namespace after transferring it
@@ -675,7 +775,7 @@ impl Space {
             let next = if send_refs > 0 {
                 current & !(RECEIVE | REPLY | GUARDED | STRICT_GUARD)
             } else {
-                0
+                RECLAIMING
             };
             match slot.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
@@ -686,14 +786,13 @@ impl Space {
                     // stale guard behind for the next `mach_port_construct`.
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
-                    self.timers[index].store(0, Ordering::Release);
-                    let bit = 1u64 << (index % 64);
-                    let word = index / 64;
-                    for port_set in &self.members {
-                        port_set[word].fetch_and(!bit, Ordering::AcqRel);
-                    }
-                    if next == 0 {
+                    self.clear_timer_slot(index);
+                    self.self_send_once_refs[index].store(0, Ordering::Release);
+                    self.clear_port_set_state(index);
+                    if next == RECLAIMING {
                         self.notifications[index].store(0, Ordering::Release);
+                        slot.store(0, Ordering::Release);
+                        self.note_slot_freed(index);
                     }
                     return true;
                 }
@@ -721,11 +820,11 @@ impl Space {
     }
 
     fn allocate_slot(&self, kind: u64) -> Option<u32> {
-        self.slots
-            .iter()
-            .enumerate()
-            .skip(3)
-            .find_map(|(index, slot)| {
+        let start = self.min_free_hint.load(Ordering::Acquire).clamp(3, CAPACITY - 1);
+        (start..CAPACITY)
+            .chain(3..start)
+            .find_map(|index| {
+                let slot = &self.slots[index];
                 if slot.load(Ordering::Acquire) != 0 {
                     return None;
                 }
@@ -742,16 +841,20 @@ impl Space {
                 )
                 .ok()
                 .map(|_| {
+                    let _ = self.min_free_hint.compare_exchange(
+                        start,
+                        (index + 1).min(CAPACITY - 1),
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
                     self.notifications[index].store(0, Ordering::Release);
-                    self.timers[index].store(0, Ordering::Release);
+                    self.clear_timer_slot(index);
                     self.queue_limits[index].store(5, Ordering::Release);
                     self.receive_cursors[index].store(0, Ordering::Release);
                     self.send_once_targets[index].store(0, Ordering::Release);
-                    self.members[index]
-                        .iter()
-                        .for_each(|word| word.store(0, Ordering::Release));
+                    self.self_send_once_refs[index].store(0, Ordering::Release);
                     let name = (((index + 1) as u32) << 8) | generation;
                     self.record_slot(index, "alloc", name, 0, u64::from(generation) | kind);
                     name
@@ -815,7 +918,12 @@ impl Space {
             return KernReturn::InvalidRight.code();
         }
         let index = (name >> 8) as usize - 1;
-        self.timers[index].store(deadline, Ordering::Release);
+        let prev = self.timers[index].swap(deadline, Ordering::AcqRel);
+        if prev == 0 && deadline != 0 {
+            self.active_timers.fetch_add(1, Ordering::AcqRel);
+        } else if prev != 0 && deadline == 0 {
+            self.active_timers.fetch_sub(1, Ordering::AcqRel);
+        }
         KernReturn::Success.code()
     }
 
@@ -824,13 +932,15 @@ impl Space {
         if self.is_timer(receive) {
             return self.timer_deadline(receive);
         }
-        if !self.has_port_set(receive) {
+        if !self.has_port_set(receive) || self.port_set_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let set_index = (receive >> 8).wrapping_sub(1) as usize;
+        let sets = self.port_sets.lock().unwrap_or_else(|e| e.into_inner());
+        let words = sets.get(&set_index)?;
         let mut earliest: Option<u64> = None;
-        for (word_index, members) in self.members[set_index].iter().enumerate() {
-            let mut bits = members.load(Ordering::Acquire);
+        for (word_index, &members) in words.iter().enumerate() {
+            let mut bits = members;
             while bits != 0 {
                 let index = word_index * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -848,10 +958,17 @@ impl Space {
             return Err(KernReturn::InvalidRight.code());
         }
         let index = (name >> 8) as usize - 1;
-        Ok(self.timers[index].swap(0, Ordering::AcqRel))
+        let prev = self.timers[index].swap(0, Ordering::AcqRel);
+        if prev != 0 {
+            self.active_timers.fetch_sub(1, Ordering::AcqRel);
+        }
+        Ok(prev)
     }
 
     pub fn has_expired_timer(&self, now: u64) -> bool {
+        if self.active_timers.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.timers.iter().any(|deadline| {
             let deadline = deadline.load(Ordering::Acquire);
             deadline != 0 && deadline <= now
@@ -867,13 +984,18 @@ impl Space {
                 .filter(|deadline| *deadline <= now)
                 .map(|_| receive);
         }
-        if !self.has_port_set(receive) {
+        if self.active_timers.load(Ordering::Acquire) == 0
+            || !self.has_port_set(receive)
+            || self.port_set_count.load(Ordering::Acquire) == 0
+        {
             return None;
         }
         let set_index = (receive >> 8).wrapping_sub(1) as usize;
+        let sets = self.port_sets.lock().unwrap_or_else(|e| e.into_inner());
+        let words = sets.get(&set_index)?;
         let mut earliest: Option<(u32, u64)> = None;
-        for (word_index, members) in self.members[set_index].iter().enumerate() {
-            let mut bits = members.load(Ordering::Acquire);
+        for (word_index, &members) in words.iter().enumerate() {
+            let mut bits = members;
             while bits != 0 {
                 let index = word_index * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -946,13 +1068,11 @@ impl Space {
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
                     self.notifications[index].store(0, Ordering::Release);
-                    self.timers[index].store(0, Ordering::Release);
-                    self.members[index]
-                        .iter()
-                        .for_each(|word| word.store(0, Ordering::Release));
-                    let bit = 1u64 << (index % 64);
-                    for set in &self.members {
-                        set[index / 64].fetch_and(!bit, Ordering::AcqRel);
+                    self.clear_timer_slot(index);
+                    self.self_send_once_refs[index].store(0, Ordering::Release);
+                    self.clear_port_set_state(index);
+                    if new == 0 {
+                        self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();
                 }
@@ -1004,13 +1124,11 @@ impl Space {
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
                     self.notifications[index].store(0, Ordering::Release);
-                    self.timers[index].store(0, Ordering::Release);
-                    self.members[index]
-                        .iter()
-                        .for_each(|word| word.store(0, Ordering::Release));
-                    let bit = 1u64 << (index % 64);
-                    for set in &self.members {
-                        set[index / 64].fetch_and(!bit, Ordering::AcqRel);
+                    self.clear_timer_slot(index);
+                    self.self_send_once_refs[index].store(0, Ordering::Release);
+                    self.clear_port_set_state(index);
+                    if new == 0 {
+                        self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();
                 }
@@ -1039,15 +1157,10 @@ impl Space {
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
                     self.notifications[index].store(0, Ordering::Release);
-                    self.timers[index].store(0, Ordering::Release);
-                    self.members[index]
-                        .iter()
-                        .for_each(|word| word.store(0, Ordering::Release));
-                    let bit = 1u64 << (index % 64);
-                    let word = index / 64;
-                    for port_set in &self.members {
-                        port_set[word].fetch_and(!bit, Ordering::AcqRel);
-                    }
+                    self.clear_timer_slot(index);
+                    self.self_send_once_refs[index].store(0, Ordering::Release);
+                    self.clear_port_set_state(index);
+                    self.note_slot_freed(index);
                     return KernReturn::Success.code();
                 }
                 Err(actual) => old = actual,
@@ -1055,9 +1168,7 @@ impl Space {
         }
     }
 
-    /// Add an owned receive right to a port set. Membership is tracked as a
-    /// bounded bitmap so receive-on-port-set can be implemented without host
-    /// allocation on the trap path.
+    /// Add an owned receive right to a port set.
     pub fn insert_member(&self, member: u32, port_set: u32) -> u32 {
         let member_index = (member >> 8).wrapping_sub(1) as usize;
         let set_index = (port_set >> 8).wrapping_sub(1) as usize;
@@ -1078,7 +1189,19 @@ impl Space {
         }
         let word = member_index / 64;
         let bit = 1u64 << (member_index % 64);
-        if self.members[set_index][word].fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+        let mut sets = self.port_sets.lock().unwrap_or_else(|e| e.into_inner());
+        let already = {
+            let words = sets
+                .entry(set_index)
+                .or_insert_with(|| Box::new([0u64; MEMBER_WORDS]));
+            let was_set = words[word] & bit != 0;
+            if !was_set {
+                words[word] |= bit;
+            }
+            was_set
+        };
+        self.port_set_count.store(sets.len(), Ordering::Release);
+        if already {
             return KernReturn::AlreadyInSet.code();
         }
         KernReturn::Success.code()
@@ -1104,8 +1227,17 @@ impl Space {
         }
         let word = member_index / 64;
         let bit = 1u64 << (member_index % 64);
-        if self.members[set_index][word].fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+        let mut sets = self.port_sets.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(words) = sets.get_mut(&set_index) else {
             return KernReturn::NotInSet.code();
+        };
+        if words[word] & bit == 0 {
+            return KernReturn::NotInSet.code();
+        }
+        words[word] &= !bit;
+        if words.iter().all(|&w| w == 0) {
+            sets.remove(&set_index);
+            self.port_set_count.store(sets.len(), Ordering::Release);
         }
         KernReturn::Success.code()
     }
@@ -1142,26 +1274,32 @@ impl Space {
         };
         let word = member_index / 64;
         let bit = 1u64 << (member_index % 64);
-        for set in self.members.iter() {
-            set[word].fetch_and(!bit, Ordering::AcqRel);
+        let mut sets = self.port_sets.lock().unwrap_or_else(|e| e.into_inner());
+        for words in sets.values_mut() {
+            words[word] &= !bit;
         }
         if let Some(idx) = target_index {
-            self.members[idx][word].fetch_or(bit, Ordering::AcqRel);
+            let words = sets
+                .entry(idx)
+                .or_insert_with(|| Box::new([0u64; MEMBER_WORDS]));
+            words[word] |= bit;
         }
+        self.port_set_count.store(sets.len(), Ordering::Release);
         KernReturn::Success.code()
     }
 
     pub fn port_set_contains(&self, port_set: u32, member: u32) -> bool {
+        if self.port_set_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let member_index = (member >> 8).wrapping_sub(1) as usize;
         let set_index = (port_set >> 8).wrapping_sub(1) as usize;
-        let Some(words) = self.members.get(set_index) else {
+        if member_index >= CAPACITY || !self.has_port_set(port_set) {
             return false;
-        };
-        let Some(word) = words.get(member_index / 64) else {
-            return false;
-        };
-        self.has_port_set(port_set)
-            && word.load(Ordering::Acquire) & (1u64 << (member_index % 64)) != 0
+        }
+        let sets = self.port_sets.lock().unwrap_or_else(|e| e.into_inner());
+        sets.get(&set_index)
+            .is_some_and(|words| words[member_index / 64] & (1u64 << (member_index % 64)) != 0)
     }
 
     pub fn has_receive(&self, name: u32) -> bool {
@@ -1304,7 +1442,9 @@ impl Space {
                         self.guards[index].store(0, Ordering::Release);
                         self.contexts[index].store(0, Ordering::Release);
                         self.notifications[index].store(0, Ordering::Release);
-                        self.timers[index].store(0, Ordering::Release);
+                        self.clear_timer_slot(index);
+                        self.self_send_once_refs[index].store(0, Ordering::Release);
+                        self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();
                 }
@@ -1334,10 +1474,9 @@ impl Space {
                 {
                     Ok(_) => {
                         self.record_slot(index, "mod_pset", name, old, 0);
-                        self.members[index]
-                            .iter()
-                            .for_each(|word| word.store(0, Ordering::Release));
+                        self.clear_port_set_state(index);
                         self.receive_cursors[index].store(0, Ordering::Release);
+                        self.note_slot_freed(index);
                         return KernReturn::Success.code();
                     }
                     Err(actual) => old = actual,
@@ -1384,7 +1523,9 @@ impl Space {
                         self.guards[index].store(0, Ordering::Release);
                         self.contexts[index].store(0, Ordering::Release);
                         self.notifications[index].store(0, Ordering::Release);
-                        self.timers[index].store(0, Ordering::Release);
+                        self.clear_timer_slot(index);
+                        self.self_send_once_refs[index].store(0, Ordering::Release);
+                        self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();
                 }
@@ -1402,12 +1543,12 @@ mod tests {
     fn recycled_guarded_receive_port_slot_constructs_new_guarded_port_cleanly() {
         let space = Space::default();
         let first = space.construct(0x10).unwrap();
-        assert_eq!(space.apply_guard(first, 0x5b2c_9900_00, true), 0);
+        assert_eq!(space.apply_guard(first, 0x005b_2c99_0000, true), 0);
         assert!(space.revoke_receive_keep_send(first));
         assert_eq!(space.deallocate(first), 0);
         let second = space.construct(0x10).unwrap();
         assert_eq!(second >> 8, first >> 8);
-        assert_eq!(space.apply_guard(second, 0x61b3_1f40_00, true), 0);
+        assert_eq!(space.apply_guard(second, 0x0061_b31f_4000, true), 0);
     }
     #[test]
     fn recycled_port_names_preserve_the_unfair_lock_owner_flag_bits() {

@@ -5,6 +5,13 @@
 //! `-dealloc`; clone operations retain the underlying Rust `Arc` rather than
 //! manufacturing a second view of raw Vulkan state.
 
+//!
+//! # Safety
+//! All exported `hm_metal_objc_*` handles must be non-null values previously
+//! returned by a corresponding constructor and not yet released, and any raw
+//! slice or output pointers passed from C++ must be valid for the duration of the call.
+#![allow(clippy::missing_safety_doc)]
+
 use ash::vk::{self, Handle as VkHandle};
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
@@ -22,11 +29,11 @@ use metal2vulkan::pipeline::{
 };
 use metal2vulkan_runtime::{
     BlitCommandEncoder, BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus,
-    CommandQueue, CpuCacheMode, DepthStencilState, Device, DeviceOptions, Function,
-    FunctionDescriptor as RuntimeFunctionDescriptor, HazardTrackingMode, Library, LoadAction,
-    Origin, PipelineOptions, PrivateCount, Region, RenderCommandEncoder, RenderPassDescriptor,
-    RenderPipelineState, ResourceOptions, SamplerState, SamplerStateOptions, ScissorRect,
-    ShaderCacheOptions, Size, StorageMode, StoreAction, StoreActionOptions, Texture,
+    CommandQueue, ComputePipelineState, CpuCacheMode, DepthStencilState, Device, DeviceOptions,
+    Function, FunctionDescriptor as RuntimeFunctionDescriptor, HazardTrackingMode, Library,
+    LoadAction, Origin, PipelineOptions, PrivateCount, Region, RenderCommandEncoder,
+    RenderPassDescriptor, RenderPipelineState, ResourceOptions, SamplerState, SamplerStateOptions,
+    ScissorRect, ShaderCacheOptions, Size, StorageMode, StoreAction, StoreActionOptions, Texture,
     TextureDescriptor, Viewport,
 };
 use std::cell::RefCell;
@@ -667,6 +674,27 @@ pub fn resolve_vulkan_cache_dir() -> Option<PathBuf> {
     None
 }
 
+type CacheWriteTx = std::sync::mpsc::SyncSender<(PathBuf, Vec<u8>)>;
+
+fn enqueue_async_atomic_write(dest: PathBuf, bytes: Vec<u8>) {
+    static WRITER_TX: OnceLock<Option<CacheWriteTx>> = OnceLock::new();
+    let tx = WRITER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<u8>)>(32);
+        std::thread::Builder::new()
+            .name("hm-vk-cache-io".to_owned())
+            .spawn(move || {
+                while let Ok((path, data)) = rx.recv() {
+                    let _ = atomic_write_file(&path, &data);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(sender) = tx {
+        let _ = sender.try_send((dest, bytes));
+    }
+}
+
 fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
@@ -853,6 +881,16 @@ pub fn save_shader_disk_cache(
     payload: &[u8],
 ) -> Result<PathBuf, String> {
     let path = shader_disk_cache_path(cache_dir, kind, source_bytes, options_hash);
+    let out = encode_shader_disk_cache_blob(kind, source_bytes, payload);
+    atomic_write_file(&path, &out)?;
+    Ok(path)
+}
+
+fn encode_shader_disk_cache_blob(
+    kind: ShaderArtifactKind,
+    source_bytes: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(SHADER_DISK_CACHE_HEADER_LEN + payload.len());
     out.extend_from_slice(&kind.magic());
     out.extend_from_slice(&SHADER_DISK_CACHE_VERSION.to_le_bytes());
@@ -861,8 +899,19 @@ pub fn save_shader_disk_cache(
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(&fnv1a_64(payload).to_le_bytes());
     out.extend_from_slice(payload);
-    atomic_write_file(&path, &out)?;
-    Ok(path)
+    out
+}
+
+fn save_shader_disk_cache_async(
+    cache_dir: &Path,
+    kind: ShaderArtifactKind,
+    source_bytes: &[u8],
+    options_hash: u64,
+    payload: &[u8],
+) {
+    let path = shader_disk_cache_path(cache_dir, kind, source_bytes, options_hash);
+    let out = encode_shader_disk_cache_blob(kind, source_bytes, payload);
+    enqueue_async_atomic_write(path, out);
 }
 
 struct SharedPipelineCacheState {
@@ -905,6 +954,15 @@ pub(crate) fn lookup_iosurface_texture(surface_id: u32) -> Option<Texture> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     map.get(&surface_id).cloned()
+}
+
+pub(crate) fn shared_vk_pipeline_cache() -> vk::PipelineCache {
+    SHARED_PIPELINE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.cache)
+        .unwrap_or_else(vk::PipelineCache::null)
 }
 
 fn init_shared_pipeline_cache_for_device(device: &Device) {
@@ -1016,7 +1074,9 @@ pub unsafe extern "C" fn hm_vulkan_flush_pipeline_cache(device: u64) -> bool {
         if data.is_empty() {
             return Ok(false);
         }
-        save_validated_vk_pipeline_cache(&cache_dir, &identity, &data)?;
+        let path = pipeline_cache_file_path(&cache_dir, &identity);
+        let blob = encode_pipeline_cache_blob(&identity, &data);
+        enqueue_async_atomic_write(path, blob);
         Ok(true)
     })
 }
@@ -1253,7 +1313,10 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         descriptor.usage = parsed_usage | TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
         // Prefer StorageMode::Private (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, AFBC-ready)
         // for zero-copy GPU IOSurfaces unless caller explicitly demands Shared.
-        let sm = if storage_mode == 0 && std::env::var_os("HM_IOSURFACE_FORCE_SHARED").is_some() {
+        static FORCE_SHARED: OnceLock<bool> = OnceLock::new();
+        let force_shared = *FORCE_SHARED
+            .get_or_init(|| std::env::var_os("HM_IOSURFACE_FORCE_SHARED").is_some());
+        let sm = if storage_mode == 0 && force_shared {
             StorageMode::Shared
         } else {
             StorageMode::Private
@@ -1263,6 +1326,15 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             CpuCacheMode::DefaultCache,
             HazardTrackingMode::Default,
         );
+        if let Some(existing) = iosurface_textures()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&surface_id)
+            .filter(|t| t.width() == width && t.height() == height)
+            .cloned()
+        {
+            return Ok(owned_handle(existing));
+        }
         let texture = dev.new_texture(&descriptor).map_err(|e| e.to_string())?;
         let raw_vk_image = unsafe { texture.vk_image() }
             .map(|img| img.as_raw())
@@ -1272,6 +1344,13 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             let mut map = iosurface_textures()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if let Some(winner) = map
+                .get(&surface_id)
+                .filter(|t| t.width() == width && t.height() == height)
+                .cloned()
+            {
+                return Ok(owned_handle(winner));
+            }
             map.insert(surface_id, texture.clone());
             // Use the raw VkImage as canonical identifier; `IOSURFACE_TEXTURES` owns the Texture lifetime.
             raw_vk_image
@@ -1287,7 +1366,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         let is_fullscreen = width >= u64::from(render_metrics.render_width) / 2
             && height >= u64::from(render_metrics.render_height) / 2;
 
-        let _ = crate::iosurface::table().register_gpu_image(
+        let registered = crate::iosurface::table().register_gpu_image(
             surface_id,
             crate::iosurface::GpuBacking {
                 vk_image: raw_vk_image,
@@ -1304,6 +1383,18 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
                 ..Default::default()
             },
         );
+        if !registered {
+            let mut map = iosurface_textures()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&surface_id)
+                .is_some_and(|t| unsafe { t.vk_image() }.map(|i| i.as_raw()).unwrap_or(0) == raw_vk_image)
+            {
+                map.remove(&surface_id);
+            }
+            return Err(format!("IOSurface {surface_id} released before GPU registration"));
+        }
 
         Ok(owned_handle(texture))
     })
@@ -1375,6 +1466,23 @@ pub unsafe extern "C" fn hm_metal_objc_device_image_sites(device: u64, output: *
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_release(device: u64) {
     protect((), || {
+        let release_vk_raw = {
+            let dev = unsafe { handle_ref::<Device>(device, "device")? };
+            let raw_vk = unsafe { dev.raw().device.handle().as_raw() };
+            let shared_vk = SHARED_DEVICE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|s| unsafe { s.raw().device.handle().as_raw() });
+            if shared_vk == Some(raw_vk) {
+                0
+            } else {
+                raw_vk
+            }
+        };
+        if release_vk_raw != 0 {
+            crate::glass_renderer::destroy_glass_state_for_device(release_vk_raw);
+        }
         unsafe { release_handle::<Device>(device) };
         Ok(())
     });
@@ -2290,7 +2398,8 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    static AIR_CACHE: OnceLock<Mutex<HashMap<u64, (String, Vec<u8>)>>> = OnceLock::new();
+    type AirCacheMap = HashMap<u64, (String, Vec<u8>)>;
+    static AIR_CACHE: OnceLock<Mutex<AirCacheMap>> = OnceLock::new();
 
     protect(0, || {
         if source.is_null() || source_len == 0 {
@@ -2301,12 +2410,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
             .map_err(|e| format!("MSL source is not valid UTF-8: {e}"))?;
         let dev = unsafe { handle_ref::<Device>(device, "device")? };
 
-        // Fast FNV-1a 64-bit hash for in-memory AIR cache lookup
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        let h = fnv1a_64(bytes);
 
         let cache = AIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let cached_air = cache.lock().ok().and_then(|map| {
@@ -2327,7 +2431,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
                     None => {
                         let fresh = crate::msl_compiler::compile_msl_to_air(src)?;
                         if let Some(dir) = resolve_vulkan_cache_dir() {
-                            let _ = save_shader_disk_cache(
+                            save_shader_disk_cache_async(
                                 &dir,
                                 ShaderArtifactKind::MslAir,
                                 bytes,
@@ -2850,6 +2954,58 @@ pub unsafe extern "C" fn hm_metal_objc_pipeline_release(pipeline: u64) {
         unsafe { release_handle::<RenderPipelineState>(pipeline) };
         Ok(())
     });
+}
+
+/// Create a compute pipeline from a real compute `MTLFunction`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
+    device: u64,
+    compute_function: u64,
+) -> u64 {
+    protect(0, || {
+        let device = unsafe { handle_ref::<Device>(device, "device")? };
+        let function = unsafe { handle_ref::<Function>(compute_function, "compute function")? };
+        let pipeline = device
+            .new_compute_pipeline_state_with_function(function, &PipelineOptions::default())
+            .map_err(|e| e.to_string())?;
+        Ok(owned_handle(pipeline))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_release(pipeline: u64) {
+    protect((), || {
+        unsafe { release_handle::<ComputePipelineState>(pipeline) };
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_max_total_threads(pipeline: u64) -> u64 {
+    protect(0, || {
+        let pso = unsafe { handle_ref::<ComputePipelineState>(pipeline, "compute pipeline")? };
+        Ok(u64::from(pso.max_total_threads_per_threadgroup()))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_thread_execution_width(
+    pipeline: u64,
+) -> u64 {
+    protect(0, || {
+        let pso = unsafe { handle_ref::<ComputePipelineState>(pipeline, "compute pipeline")? };
+        Ok(u64::from(pso.thread_execution_width()))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_static_threadgroup_memory(
+    pipeline: u64,
+) -> u64 {
+    protect(0, || {
+        let pso = unsafe { handle_ref::<ComputePipelineState>(pipeline, "compute pipeline")? };
+        Ok(u64::from(pso.static_threadgroup_memory_length()))
+    })
 }
 
 /// Return the runtime texture's actual protection options (Metal's default is
@@ -4206,7 +4362,7 @@ mod volume_texture_tests {
                 },
                 0
             );
-            assert!(bytes.chunks_exact(4).all(|actual| actual == pixel));
+            assert!(bytes.as_chunks::<4>().0.iter().all(|actual| actual == &pixel));
         }
     }
 

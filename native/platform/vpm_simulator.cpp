@@ -3,6 +3,7 @@
 #include "entry_prologue.h"
 #include "execution_probe.h"
 #include "guest_files.h"
+#include "guest_registry.h"
 #include "guest_session_owner.h"
 #include "harmonios.h"
 #include "harmony_surface.h"
@@ -22,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -52,6 +54,12 @@ using HmPresentSurfaceCallback = void (*)(
     size_t byte_len);
 
 using HmCKillCallback = void (*)(uint32_t pid, int32_t sig);
+typedef bool (*HmPresentProjectedSurfaceCallback)(
+    uint64_t windowId,
+    uint64_t swapchainHandle,
+    uint32_t swapId,
+    uint32_t surfaceId,
+    bool directScanout);
 
 void hm_vpm_set_simulator_mode(bool enabled);
 bool hm_vpm_is_simulator_mode();
@@ -60,6 +68,14 @@ void hm_vpm_register_process(uint32_t pid, uint32_t ppid, uint32_t uid, uint32_t
 void hm_vpm_mark_process_exited(uint32_t pid, int32_t status);
 void hm_vpm_set_c_full_spawner(HmCFullSpawnCallback cb);
 void hm_vpm_set_c_kill_handler(HmCKillCallback cb);
+bool hm_vpm_attach_app_window(
+    uint32_t pid,
+    uint64_t windowId,
+    uint64_t swapchainHandle,
+    const char *bundleId,
+    HmPresentProjectedSurfaceCallback cb);
+bool hm_vpm_detach_app_window(uint32_t pid);
+bool hm_vpm_lookup_app_window(uint32_t pid, uint64_t *outWindowId, uint64_t *outSwapchain);
 void hm_set_shared_fd_dir(const char *dir);
 
 void hm_iokit_set_root_and_panel(
@@ -302,7 +318,7 @@ bool UnpackPendingIosRootTar(const std::string &hostFilesDir, const std::string 
 
     std::string gnuLongName;
     std::string gnuLongLink;
-    std::vector<char> copyBuf(64 * 1024);
+    std::vector<char> copyBuf(512 * 1024);
     uint64_t extractedEntries = 0;
 
     for (;;) {
@@ -792,6 +808,28 @@ bool ResolveSpawnTargetLocked(SimulatorState &sim, const std::string &rawGuestEx
     return true;
 }
 
+extern "C" bool OnProjectedAppPresentSurface(
+    uint64_t windowId,
+    uint64_t /*swapchainHandle*/,
+    uint32_t swapId,
+    uint32_t surfaceId,
+    bool directScanout)
+{
+    if (!hm_guest_registry_present_iosurface_gpu(windowId, swapId, surfaceId, directScanout)) {
+        return false;
+    }
+    static std::atomic<uint64_t> projectedFrames {0};
+    const uint64_t count = projectedFrames.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (count <= 5 || (count % 120) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Projected app GPU frame #%{public}llu window=%{public}llu swap=%{public}u surface=%{public}u direct=%{public}d",
+            static_cast<unsigned long long>(count),
+            static_cast<unsigned long long>(windowId),
+            swapId, surfaceId, directScanout ? 1 : 0);
+    }
+    return true;
+}
+
 extern "C" bool OnSimulatorPresentSurfaceGpu(
     uint32_t swapId, uint32_t baseSurfaceId,
     const uint32_t *overlaySurfaceIds, size_t overlayCount,
@@ -837,7 +875,7 @@ void OnSimulatorPresentSurface(
     const uint64_t frameNo = sim.presentedFrames.fetch_add(1, std::memory_order_release) + 1;
     hm::probe::GuestSessionScope legacyScope(hm::probe::LegacySession());
     const auto res = hm_harmony_surface_present_bgra(pixels, len, width, height, bytesPerRow);
-    if (frameNo == 1 || (frameNo % 300) == 0) {
+    if (frameNo <= 10 || (frameNo % 300) == 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
             "backboardd scanout frame=%{public}llu surface=%{public}u %{public}ux%{public}u stride=%{public}u ok=%{public}d status=%{public}s",
             (unsigned long long)frameNo, surfaceId, width, height, bytesPerRow,
@@ -845,34 +883,37 @@ void OnSimulatorPresentSurface(
     }
 }
 
-void *OpenBundleSharedLibrary(const std::string &soname, int flags)
+const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int flags)
 {
     if (soname.empty()) return nullptr;
     static std::mutex s_dlMutex;
-    static std::unordered_map<std::string, void *> s_cachedHandles;
+    static std::unordered_map<std::string, const HmTargetDescriptor *> s_cachedDescs;
     std::lock_guard<std::mutex> dlLock(s_dlMutex);
-    auto cached = s_cachedHandles.find(soname);
-    if (cached != s_cachedHandles.end() && cached->second) {
-        return cached->second;
+    auto it = s_cachedDescs.find(soname);
+    if (it != s_cachedDescs.end() && it->second) {
+        return it->second;
     }
-    if (void *h = dlopen(soname.c_str(), flags)) {
-        s_cachedHandles[soname] = h;
-        return h;
-    }
-    if (soname[0] != '/') {
+    void *h = dlopen(soname.c_str(), flags);
+    if (!h && soname[0] != '/') {
         const char *prefixes[] = {
             "/data/storage/el1/bundle/libs/arm64/",
             "/data/storage/el1/bundle/iossystm/libs/arm64/",
         };
         for (const char *prefix : prefixes) {
             const std::string full = std::string(prefix) + soname;
-            if (void *h = dlopen(full.c_str(), flags)) {
-                s_cachedHandles[soname] = h;
-                return h;
+            if ((h = dlopen(full.c_str(), flags)) != nullptr) {
+                break;
             }
         }
     }
-    return nullptr;
+    if (!h) return nullptr;
+    using DescribeFn = const HmTargetDescriptor *(*)();
+    auto describe = reinterpret_cast<DescribeFn>(dlsym(h, "hm_target_descriptor_v1"));
+    const HmTargetDescriptor *desc = describe ? describe() : nullptr;
+    if (desc) {
+        s_cachedDescs[soname] = desc;
+    }
+    return desc;
 }
 
 void RunVirtualProcessThread(SpawnJob job)
@@ -896,31 +937,60 @@ void RunVirtualProcessThread(SpawnJob job)
             job.targetSoname.c_str(), job.argv.size(),
             job.argv.size() >= 2 ? job.argv[1].c_str() : "");
 
-        void *soHandle = OpenBundleSharedLibrary(job.targetSoname, RTLD_NOW | RTLD_LOCAL);
-        if (!soHandle) {
+        if (job.guestExecutable.find("/chronod") != std::string::npos &&
+            sim.presentedFrames.load(std::memory_order_acquire) == 0) {
+            uint64_t waitStartNs = 0;
+            hm_guest_clock(nullptr, 0, &waitStartNs);
+            bool simRunning = true;
+            uint64_t frames = 0;
+            for (int i = 0; i < 1000; ++i) {
+                frames = sim.presentedFrames.load(std::memory_order_acquire);
+                if (frames >= 1) {
+                    break;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(sim.mutex);
+                    simRunning = sim.running;
+                }
+                if (!simRunning) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                frames = sim.presentedFrames.load(std::memory_order_acquire);
+                if (frames >= 1) {
+                    break;
+                }
+            }
+            uint64_t waitEndNs = waitStartNs;
+            hm_guest_clock(nullptr, 0, &waitEndNs);
+            const uint64_t waitedMs = (waitEndNs >= waitStartNs)
+                ? ((waitEndNs - waitStartNs) / 1000000ULL)
+                : 0;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "VPM chronod display-gate wait pid=%{public}u waitedMs=%{public}llu frames=%{public}llu",
+                job.pid, (unsigned long long)waitedMs, (unsigned long long)frames);
+            {
+                std::lock_guard<std::mutex> lock(sim.mutex);
+                simRunning = sim.running;
+            }
+            if (!simRunning) {
+                hm_vpm_mark_process_exited(job.pid, 0);
+                std::lock_guard<std::mutex> lock(sim.mutex);
+                sim.liveProcs.erase(job.pid);
+                return;
+            }
+        }
+
+        const HmTargetDescriptor *desc = OpenBundleDescriptor(job.targetSoname, RTLD_NOW | RTLD_LOCAL);
+        if (!desc) {
             const char *dlErr = dlerror();
             OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSim",
-                "VPM dlopen failed pid=%{public}u so=%{public}s err=%{public}s",
+                "VPM dlopen/descriptor failed pid=%{public}u so=%{public}s err=%{public}s",
                 job.pid, job.targetSoname.c_str(), dlErr ? dlErr : "unknown");
             hm_vpm_mark_process_exited(job.pid, 127 << 8);
             std::lock_guard<std::mutex> lock(sim.mutex);
             sim.liveProcs.erase(job.pid);
             sim.recentExits.push_back({job.pid, job.guestExecutable, "dlopen-failed", 0, 0});
-            if (sim.recentExits.size() > 24) sim.recentExits.pop_front();
-            return;
-        }
-
-        using DescribeFn = const HmTargetDescriptor *(*)();
-        auto describe = reinterpret_cast<DescribeFn>(dlsym(soHandle, "hm_target_descriptor_v1"));
-        const HmTargetDescriptor *desc = describe ? describe() : nullptr;
-        if (!desc) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSim",
-                "VPM descriptor missing pid=%{public}u so=%{public}s",
-                job.pid, job.targetSoname.c_str());
-            hm_vpm_mark_process_exited(job.pid, 127 << 8);
-            std::lock_guard<std::mutex> lock(sim.mutex);
-            sim.liveProcs.erase(job.pid);
-            sim.recentExits.push_back({job.pid, job.guestExecutable, "descriptor-missing", 0, 0});
             if (sim.recentExits.size() > 24) sim.recentExits.pop_front();
             return;
         }
@@ -981,15 +1051,35 @@ void RunVirtualProcessThread(SpawnJob job)
             if (sim.recentExits.size() > 24) sim.recentExits.pop_front();
             return;
         }
+        const bool isXpcProxy = job.guestExecutable.find("xpcproxy") != std::string::npos;
+        const bool isCriticalBoot =
+            job.guestExecutable.find("/launchd") != std::string::npos ||
+            job.guestExecutable.find("backboardd") != std::string::npos ||
+            job.guestExecutable.find("SpringBoard") != std::string::npos ||
+            job.guestExecutable.find("runningboardd") != std::string::npos ||
+            job.guestExecutable.find("/lsd") != std::string::npos ||
+            job.guestExecutable.find("containermanagerd") != std::string::npos;
+        const bool isHeavyDaemon =
+            isCriticalBoot ||
+            job.guestExecutable.find("/installd") != std::string::npos ||
+            job.guestExecutable.find("PosterBoard") != std::string::npos ||
+            job.guestExecutable.find("chronod") != std::string::npos ||
+            job.guestExecutable.find(".app/") != std::string::npos;
+        if (isCriticalBoot) {
+            (void)setpriority(PRIO_PROCESS, 0, -8);
+        }
+        hm_cache_set_data_cluster_pages(owner->cache, isHeavyDaemon ? 64 : 32);
+
         uint64_t prepDoneNs = 0;
         hm_guest_clock(nullptr, 0, &prepDoneNs);
         const uint64_t prepMs = prepDoneNs > launchStartNs ? (prepDoneNs - launchStartNs) / 1000000ULL : 0;
         const uint64_t sinceBootMs = prepDoneNs > bootNs ? (prepDoneNs - bootNs) / 1000000ULL : 0;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "VPM ready pid=%{public}u exe=%{public}s prepMs=%{public}llu tMs=%{public}llu",
+            "VPM ready pid=%{public}u exe=%{public}s prepMs=%{public}llu tMs=%{public}llu cacheBase=0x%{public}llx",
             job.pid, job.guestExecutable.c_str(),
             static_cast<unsigned long long>(prepMs),
-            static_cast<unsigned long long>(sinceBootMs));
+            static_cast<unsigned long long>(sinceBootMs),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(owner->cache.base)));
 
         owner->executable = job.guestExecutable;
         owner->sysroot = iosRoot;
@@ -1020,22 +1110,10 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find(".app/") != std::string::npos) {
             owner->session.simNeedsMetalDevice.store(true, std::memory_order_release);
         }
-        const bool isXpcProxy = job.guestExecutable.find("xpcproxy") != std::string::npos;
-        const bool isHeavyDaemon =
-            job.guestExecutable.find("SpringBoard") != std::string::npos ||
-            job.guestExecutable.find("backboardd") != std::string::npos ||
-            job.guestExecutable.find("/launchd") != std::string::npos ||
-            job.guestExecutable.find("runningboardd") != std::string::npos ||
-            job.guestExecutable.find("powerd") != std::string::npos ||
-            job.guestExecutable.find("/lsd") != std::string::npos ||
-            job.guestExecutable.find("/installd") != std::string::npos ||
-            job.guestExecutable.find("coreservicesd") != std::string::npos ||
-            job.guestExecutable.find("audiomxd") != std::string::npos ||
-            job.guestExecutable.find("chronod") != std::string::npos ||
-            job.guestExecutable.find("containermanagerd") != std::string::npos ||
-            job.guestExecutable.find(".app/") != std::string::npos;
+        const bool isSpringBoard = job.guestExecutable.find("SpringBoard") != std::string::npos;
+        const bool isBackboard = job.guestExecutable.find("backboardd") != std::string::npos;
         owner->session.workqueueWorkerCount.store(
-            isXpcProxy ? 2 : (isHeavyDaemon ? 16 : 6),
+            isXpcProxy ? 1 : ((isSpringBoard || isBackboard) ? 64 : (isHeavyDaemon ? 24 : 12)),
             std::memory_order_release);
         owner->session.rootTid.store(static_cast<uint64_t>(gettid()), std::memory_order_release);
         {
@@ -1062,6 +1140,14 @@ void RunVirtualProcessThread(SpawnJob job)
         const bool execReplaced = owner->session.execReplaced;
         const std::string lastExcName = owner->session.lastExceptionName;
         const std::string lastExcReason = owner->session.lastExceptionReason;
+        const int32_t waitStatus = (res.signal != 0 && res.status != "dyld-execution-cancelled")
+            ? (res.signal & 0x7f)
+            : 0;
+        if (!execReplaced) {
+            // Mark exited before tearing down `Process` / MachHub ports so
+            // `launchd` waking from `PORT_DESTROYED`/`DEAD_NAME` sees `exited=true`.
+            hm_vpm_mark_process_exited(job.pid, waitStatus);
+        }
         // Immediately unmap ~3.8 GiB cacheView before either exec handoff or thread exit.
         // Keep `soHandle` resident in `OpenBundleSharedLibrary` so concurrent virtual
         // processes loading the same `.so` never race against musl `dlclose`.
@@ -1113,10 +1199,6 @@ void RunVirtualProcessThread(SpawnJob job)
                 job.pid, job.guestExecutable.c_str(), res.status.c_str());
         }
 
-        const int32_t waitStatus = (res.signal != 0 && res.status != "dyld-execution-cancelled")
-            ? (res.signal & 0x7f)
-            : 0;
-        hm_vpm_mark_process_exited(job.pid, waitStatus);
         {
             std::lock_guard<std::mutex> lock(sim.mutex);
             sim.liveProcs.erase(job.pid);
@@ -1239,14 +1321,12 @@ extern "C" void OnVpmKillProcess(uint32_t pid, int32_t /*sig*/)
 std::string ResolveOverlayLibraryPath(const std::string &soname)
 {
     if (soname.empty()) return {};
-    void *h = OpenBundleSharedLibrary(soname, RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return soname;
+    const HmTargetDescriptor *desc = OpenBundleDescriptor(soname, RTLD_LAZY | RTLD_LOCAL);
+    if (!desc) return soname;
     std::string resolved = soname;
-    if (const void *sym = dlsym(h, "hm_target_descriptor_v1")) {
-        Dl_info info {};
-        if (dladdr(sym, &info) && info.dli_fname && info.dli_fname[0]) {
-            resolved = info.dli_fname;
-        }
+    Dl_info info {};
+    if (dladdr(desc, &info) && info.dli_fname && info.dli_fname[0]) {
+        resolved = info.dli_fname;
     }
     return resolved;
 }
@@ -1352,15 +1432,21 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
     sim.totalSpawns.store(1, std::memory_order_relaxed);
     std::thread(RunVirtualProcessThread, std::move(launchdJob)).detach();
     std::thread([]() {
-        for (int round = 1; round <= 3; ++round) {
-            std::this_thread::sleep_for(std::chrono::seconds(12));
+        for (int round = 1; round <= 12; ++round) {
+            std::this_thread::sleep_for(std::chrono::seconds(8));
             auto &s = Sim();
             std::lock_guard<std::mutex> lock(s.mutex);
             if (!s.running) return;
             for (const auto &[pid, rec] : s.liveProcs) {
                 const bool interesting =
+                    rec.executable.find("/launchd") != std::string::npos ||
                     rec.executable.find("backboardd") != std::string::npos ||
                     rec.executable.find("SpringBoard") != std::string::npos ||
+                    rec.executable.find("PosterBoard") != std::string::npos ||
+                    rec.executable.find("/dasd") != std::string::npos ||
+                    rec.executable.find("/configd") != std::string::npos ||
+                    rec.executable.find("/securityd") != std::string::npos ||
+                    rec.executable.find("/assistantd") != std::string::npos ||
                     rec.executable.find("audiomxd") != std::string::npos ||
                     rec.executable.find("powerd") != std::string::npos ||
                     rec.executable.find("chronod") != std::string::npos ||
@@ -1402,17 +1488,26 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     return out;
                 };
                 const std::string bt = walkBt(fp0);
+                const uint64_t gateTid = sess.guestGateOwnerTid.load(std::memory_order_acquire);
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                    "SimRootState#%{public}d pid=%{public}u exe=%{public}s sys=%{public}lld pc=%{public}s lr=%{public}s a0=0x%{public}llx a1=0x%{public}llx bt=[%{public}s]",
+                    "SimRootState#%{public}d pid=%{public}u exe=%{public}s sys=%{public}lld pc=%{public}s lr=%{public}s a0=0x%{public}llx a1=0x%{public}llx gateTid=%{public}llu bt=[%{public}s]",
                     round, pid, rec.executable.c_str(), (long long)sys,
                     fmtOff(pc).c_str(), fmtOff(lr).c_str(),
-                    (unsigned long long)a0, (unsigned long long)a1, bt.c_str());
-                if (round >= 2 && (rec.executable.find("backboardd") != std::string::npos ||
-                                   rec.executable.find("SpringBoard") != std::string::npos)) {
-                    for (uint32_t wi = 0; wi < 16; ++wi) {
+                    (unsigned long long)a0, (unsigned long long)a1,
+                    (unsigned long long)gateTid, bt.c_str());
+                if ((round >= 1 && (rec.executable.find("/launchd") != std::string::npos ||
+                                    rec.executable.find("SpringBoard") != std::string::npos)) ||
+                    (round >= 2 && (rec.executable.find("backboardd") != std::string::npos ||
+                                    rec.executable.find("chronod") != std::string::npos ||
+                                    rec.executable.find("/dasd") != std::string::npos ||
+                                    rec.executable.find("/configd") != std::string::npos ||
+                                    rec.executable.find("/securityd") != std::string::npos ||
+                                    rec.executable.find("/assistantd") != std::string::npos ||
+                                    rec.executable.find("PosterBoard") != std::string::npos))) {
+                    for (uint32_t wi = 0; wi < std::size(sess.activeWorkers); ++wi) {
                         const int64_t wsys = sess.activeWorkers[wi].syscall.load(std::memory_order_acquire);
-                        if (!wsys) continue;
-                        const uint64_t wwl = sess.activeWorkers[wi].workloop.load(std::memory_order_relaxed);
+                        const uint64_t wwl = sess.activeWorkers[wi].workloop.load(std::memory_order_acquire);
+                        if (!wsys && !wwl) continue;
                         const uint64_t wpc = sess.activeWorkers[wi].pc.load(std::memory_order_relaxed);
                         const uint64_t wlr = sess.activeWorkers[wi].lr.load(std::memory_order_relaxed);
                         const uint64_t wfp = sess.activeWorkers[wi].fp.load(std::memory_order_relaxed);
@@ -1480,6 +1575,18 @@ void hm_ios_simulator_button(uint32_t usagePage, uint32_t usage, bool down, uint
 void hm_ios_simulator_set_battery(uint32_t percent, bool charging, bool external)
 {
     hm_iokit_set_battery(percent, charging, external);
+}
+
+bool hm_ios_simulator_attach_app_window(uint32_t pid, uint64_t sessionHandle, const std::string &bundleId)
+{
+    if (pid == 0 || sessionHandle == 0) return false;
+    return hm_vpm_attach_app_window(
+        pid, sessionHandle, 0, bundleId.c_str(), &OnProjectedAppPresentSurface);
+}
+
+bool hm_ios_simulator_detach_app_window(uint32_t pid)
+{
+    return hm_vpm_detach_app_window(pid);
 }
 
 std::string hm_ios_simulator_status_json()

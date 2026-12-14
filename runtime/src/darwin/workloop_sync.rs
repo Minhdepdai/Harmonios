@@ -11,6 +11,8 @@ type Key = (u64, u64); // dynamic workloop ID, userspace waiter ident
 #[derive(Default)]
 pub(super) struct State(Mutex<HashMap<Key, Arc<Waiter>>>);
 
+const MAX_SYNC_WAITERS: usize = 4096;
+
 #[derive(Default)]
 struct Status {
     woken: bool,
@@ -24,6 +26,10 @@ pub(super) struct Waiter {
 }
 
 impl State {
+    pub(super) fn len(&self) -> usize {
+        self.0.try_lock().map(|g| g.len()).unwrap_or(0)
+    }
+
     pub(super) fn change(
         &self,
         key: Key,
@@ -59,7 +65,7 @@ impl State {
             if flags & DISABLE == 0 {
                 return Err(22);
             }
-            if notes.len() == 64 {
+            if notes.len() == MAX_SYNC_WAITERS {
                 return Err(35);
             }
             let note = Arc::new(Waiter::default());
@@ -105,7 +111,7 @@ pub(super) fn wait(
         }
         status = note
             .condition
-            .wait_timeout(status, Duration::from_millis(25))
+            .wait_timeout(status, Duration::from_millis(200))
             .unwrap_or_else(|e| e.into_inner())
             .0;
     };
@@ -155,9 +161,12 @@ mod tests {
         assert_eq!(wait(&note, &AtomicBool::new(true), None, None), Err(4));
         state.change(key, 6, 8, 2).unwrap();
         assert_eq!(wait(&note, &AtomicBool::new(false), None, None), Ok(()));
-        for n in 0..64 {
+        for n in 0..MAX_SYNC_WAITERS as u64 {
             state.change((0x4000, n), 9, 8, 1).unwrap();
         }
-        assert!(matches!(state.change((0x4000, 65), 9, 8, 1), Err(35)));
+        assert!(matches!(
+            state.change((0x4000, MAX_SYNC_WAITERS as u64 + 1), 9, 8, 1),
+            Err(35)
+        ));
     }
 }

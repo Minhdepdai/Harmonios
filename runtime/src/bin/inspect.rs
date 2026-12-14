@@ -14,6 +14,6 @@ fn main() -> ExitCode {
     if report["status"] == "blocked" {
         ExitCode::from(3)
     } else {
-        ExitCode::from(2)
+        ExitCode::SUCCESS
     }
 }

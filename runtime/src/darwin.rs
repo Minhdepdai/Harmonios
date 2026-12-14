@@ -3,9 +3,23 @@
 //! Called on the synchronous trap path without allocation, locks or panic.
 //! Native callbacks supply validated VM operations and the host random source.
 //! Mach self ports identify real objects in this process model; IPC is separate.
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+type IopolKey = (u32, i32, i32);
+
+fn proc_iopol_map() -> &'static Mutex<HashMap<IopolKey, i32>> {
+    static PROC_IOPOL: OnceLock<Mutex<HashMap<IopolKey, i32>>> = OnceLock::new();
+    PROC_IOPOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn cleanup_process_iopol(pid: u32) {
+    let mut map = proc_iopol_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|&(p, _, _), _| p != pid);
+}
 pub(crate) mod abi;
 mod activity;
 mod csops;
@@ -530,6 +544,56 @@ impl Process {
             unsupported: AtomicU64::new(0),
             last_unsupported: AtomicI32::new(0),
         }
+    }
+
+    pub(crate) fn copy_in_cstr(
+        process: &Process,
+        address: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, u32> {
+        if dst.is_empty() {
+            return Err(Errno::Efault.code());
+        }
+        let read = process.copy_in.ok_or_else(|| Errno::Efault.code())?;
+        let mut copied = 0usize;
+        while copied < dst.len() {
+            let cur = address
+                .checked_add(copied as u64)
+                .ok_or_else(|| Errno::Efault.code())?;
+            let page_rem = (4096 - (cur & 4095) as usize).max(1);
+            let chunk = page_rem.min(256).min(dst.len() - copied);
+            if unsafe {
+                read(
+                    process.host_context,
+                    cur,
+                    dst.as_mut_ptr().add(copied),
+                    chunk,
+                )
+            } != 0
+            {
+                if chunk == 1 {
+                    return Err(Errno::Efault.code());
+                }
+                while copied < dst.len() {
+                    let byte_addr = address
+                        .checked_add(copied as u64)
+                        .ok_or_else(|| Errno::Efault.code())?;
+                    if unsafe { read(process.host_context, byte_addr, dst.as_mut_ptr().add(copied), 1) } != 0 {
+                        return Err(Errno::Efault.code());
+                    }
+                    if dst[copied] == 0 {
+                        return Ok(copied);
+                    }
+                    copied += 1;
+                }
+                return Err(Errno::Enametoolong.code());
+            }
+            if let Some(rel) = dst[copied..copied + chunk].iter().position(|&b| b == 0) {
+                return Ok(copied + rel);
+            }
+            copied += chunk;
+        }
+        Err(Errno::Enametoolong.code())
     }
 
     fn map_guest(
@@ -1280,9 +1344,7 @@ impl Process {
     }
 
     fn dispatch_fsgetpath(&self, frame: &mut TrapFrame) -> Option<bool> {
-        let (Some(resolve), Some(read), Some(write)) =
-            (self.resolve_file_id, self.copy_in, self.copy_out)
-        else {
+        let (Some(read), Some(write)) = (self.copy_in, self.copy_out) else {
             return None;
         };
         let mut fsid = [0u8; 8];
@@ -1297,15 +1359,30 @@ impl Process {
             )
         };
         if error == 0 {
-            error = unsafe {
-                resolve(
-                    self.host_context,
-                    u64::from_le_bytes(fsid),
-                    frame.arguments[3],
-                    path.as_mut_ptr(),
-                    &mut size,
-                )
-            };
+            let fsid_val = i32::from_le_bytes(fsid[0..4].try_into().unwrap());
+            let ino = frame.arguments[3];
+            if let Some(cached) = files::lookup_inode_path(fsid_val, ino) {
+                let bytes = cached.as_bytes();
+                let need = bytes.len() + 1;
+                if need <= path.len() {
+                    path[..bytes.len()].copy_from_slice(bytes);
+                    path[bytes.len()] = 0;
+                    size = need;
+                } else {
+                    error = Errno::Enametoolong.code();
+                }
+            } else {
+                let resolve = self.resolve_file_id?;
+                error = unsafe {
+                    resolve(
+                        self.host_context,
+                        u64::from_le_bytes(fsid),
+                        ino,
+                        path.as_mut_ptr(),
+                        &mut size,
+                    )
+                };
+            }
         }
         if error == 0 {
             if size > path.len() || size as u64 > frame.arguments[1] {
@@ -1740,12 +1817,12 @@ impl Process {
                     return self.complete_bsd_ok(frame, 0);
                 }
                 if let Some(close_cb) = self.close {
-                    let _ = self.files.close(g1, self.host_context, close_cb);
+                    let _ = unsafe { self.files.close(g1, self.host_context, close_cb) };
                 }
                 host_sv[1] = -1;
             }
             if let Some(close_cb) = self.close {
-                let _ = self.files.close(g0, self.host_context, close_cb);
+                let _ = unsafe { self.files.close(g0, self.host_context, close_cb) };
             }
             host_sv[0] = -1;
         }
@@ -1782,7 +1859,7 @@ impl Process {
                     return true;
                 }
                 if let Some(close_cb) = self.close {
-                    let _ = self.files.close(rfd, self.host_context, close_cb);
+                    let _ = unsafe { self.files.close(rfd, self.host_context, close_cb) };
                 }
             }
             unsafe {
@@ -1810,23 +1887,11 @@ impl Process {
         let mut path = [0u8; 1024];
         let mut length = None;
         let address = frame.arguments[if is_at { 1 } else { 0 }];
-        if let Some(read) = self.copy_in {
-            for i in 0..path.len() {
-                if unsafe {
-                    read(
-                        self.host_context,
-                        address.wrapping_add(i as u64),
-                        path.as_mut_ptr().add(i),
-                        1,
-                    )
-                } != 0
-                {
-                    return Some(self.complete_bsd_errno(frame, Errno::Efault));
-                }
-                if path[i] == 0 {
-                    length = Some(i);
-                    break;
-                }
+        if self.copy_in.is_some() {
+            match Self::copy_in_cstr(self, address, &mut path) {
+                Ok(n) => length = Some(n),
+                Err(code) if code == Errno::Enametoolong.code() => {}
+                Err(code) => return Some(self.complete_bsd_err(frame, code)),
             }
         }
         let mut parent = -1;
@@ -1977,9 +2042,12 @@ impl Process {
                 if invalid {
                     Some(self.complete_bsd_errno(frame, Errno::Einval))
                 } else {
-                    let parallelism = std::thread::available_parallelism()
-                        .map(|count| count.get() as u64)
-                        .unwrap_or(1);
+                    static PARALLELISM: OnceLock<u64> = OnceLock::new();
+                    let parallelism = *PARALLELISM.get_or_init(|| {
+                        std::thread::available_parallelism()
+                            .map(|count| count.get() as u64)
+                            .unwrap_or(1)
+                    });
                     Some(self.complete_bsd_ok(frame, parallelism))
                 }
             }
@@ -2191,8 +2259,8 @@ impl Process {
             Syscall::Issetugid | Syscall::WorkqOpen => self.complete_bsd_ok(frame, 0),
             Syscall::Getpid => self.complete_bsd_ok(frame, u64::from(self.pid)),
             Syscall::Getppid => {
-                let ppid = vpm_proc::snapshot_pid(self.pid)
-                    .map(|e| e.ppid)
+                let ppid = vpm_proc::cred_of_pid(self.pid)
+                    .map(|c| c.0)
                     .unwrap_or(self.parent_pid);
                 self.complete_bsd_ok(frame, u64::from(ppid))
             }
@@ -2282,9 +2350,7 @@ impl Process {
                         files::on_close_host_fd(self.pid, hfd);
                     }
                     self.ordinary_kqueue.close_fd(close_fd);
-                    let error = self
-                        .files
-                        .close(close_fd, self.host_context, close)
+                    let error = unsafe { self.files.close(close_fd, self.host_context, close) }
                         .unwrap_or(Errno::Ebadf.code());
                     self.complete_bsd_status(frame, error)
                 } else {
@@ -2532,14 +2598,16 @@ impl Process {
                             if err != 0 { err } else { Errno::Ebadf.code() },
                         );
                     }
-                    if self.files.insert_at(
-                        new_fd,
-                        cloned,
-                        path_slice,
-                        lease.kind(),
-                        self.host_context,
-                        Some(close),
-                    ) {
+                    if unsafe {
+                        self.files.insert_at(
+                            new_fd,
+                            cloned,
+                            path_slice,
+                            lease.kind(),
+                            self.host_context,
+                            Some(close),
+                        )
+                    } {
                         self.complete_bsd_ok(frame, u64::from(new_fd))
                     } else {
                         unsafe {
@@ -2932,14 +3000,11 @@ impl Process {
                 .unwrap_or_else(|| self.complete_unsupported(frame, syscall.raw())),
 
             Syscall::ThreadGetSpecialReplyPort => {
-                // XNU ipc_tt.c: unbind the thread's previous special reply port,
-                // then allocate a new receive right with one send user ref.
-                let previous = threads::swap_reply(self, 0);
-                if previous != 0 {
-                    self.ports.discard_unpublished(previous);
-                }
+                // XNU ipc_tt.c: rebinding a thread's special reply port only drops
+                // the kernel's internal turnstile reference to the previous port;
+                // userspace owns and destroys the Mach port name explicitly.
                 let name = self.ports.construct(MPO_INSERT_SEND_RIGHT).unwrap_or(0);
-                threads::swap_reply(self, name);
+                let _ = threads::swap_reply(self, name);
                 self.complete_mach(frame, u64::from(name))
             }
             Syscall::MachMsg | Syscall::MachMsgOverwrite => match ipc::message(self, frame) {
@@ -3128,17 +3193,29 @@ impl Process {
             {
                 let target_name = frame.arguments[1] as u32;
                 let msgid = frame.arguments[2] as u32;
+                let sync = frame.arguments[3] as u32;
                 let notify_name = frame.arguments[4] as u32;
                 let notify_poly = frame.arguments[5] as u32;
-                let result = self.ports.request_notification(
-                    target_name,
-                    msgid,
-                    notify_name,
-                    notify_poly,
-                );
+                let result = if vpm_proc::is_simulator_mode() {
+                    xpc::request_notification_sim(
+                        self,
+                        target_name,
+                        msgid,
+                        sync,
+                        notify_name,
+                        notify_poly,
+                    )
+                } else {
+                    self.ports.request_notification(
+                        target_name,
+                        msgid,
+                        notify_name,
+                        notify_poly,
+                    )
+                };
                 let out = match result {
                     Ok(mut previous) => {
-                        if msgid == 69 {
+                        if msgid == 69 && !vpm_proc::is_simulator_mode() {
                             if let Some(hub_prev) = self.mach_hub.set_port_destroyed_notify(
                                 self,
                                 target_name,
@@ -3187,14 +3264,20 @@ impl Process {
                         return self.complete_mach(frame, 0);
                     }
                 }
-                let result = if let Some(res) = xpc::drop_send_once(self, name) {
+                let result = if let Some(res) = xpc::drop_alias_or_external_send_once(self, name) {
                     res
                 } else {
                     let r = self.ports.deallocate(name);
-                    if vpm_proc::is_simulator_mode() && r == KernReturn::InvalidRight.code() {
-                        let dr = self.ports.modify_dead_name_refs(name, -1);
-                        if dr == KernReturn::Success.code() {
-                            dr
+                    if r == KernReturn::InvalidRight.code() {
+                        if let Some(res) = xpc::drop_self_send_once(self, name) {
+                            res
+                        } else if vpm_proc::is_simulator_mode() {
+                            let dr = self.ports.modify_dead_name_refs(name, -1);
+                            if dr == KernReturn::Success.code() {
+                                dr
+                            } else {
+                                r
+                            }
                         } else {
                             r
                         }
@@ -3243,10 +3326,6 @@ impl Process {
                 // IOPOL_CMD_GET = 1, IOPOL_CMD_SET = 2; scope 0=PROCESS, 1=THREAD, 2=DARWIN_BG.
                 // Needed by Foundation `NSFileCoordinator` (`IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES`).
                 use std::cell::RefCell;
-                use std::collections::HashMap;
-                use std::sync::{Mutex, OnceLock};
-                static PROC_IOPOL: OnceLock<Mutex<HashMap<(u32, i32, i32), i32>>> =
-                    OnceLock::new();
                 thread_local! {
                     static THREAD_IOPOL: RefCell<[i32; 32]> = const { RefCell::new([0i32; 32]) };
                 }
@@ -3275,8 +3354,8 @@ impl Process {
                         if scope == 1 {
                             THREAD_IOPOL.with(|t| t.borrow_mut()[iotype as usize] = policy);
                         } else {
-                            let map = PROC_IOPOL.get_or_init(|| Mutex::new(HashMap::new()));
-                            map.lock()
+                            proc_iopol_map()
+                                .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .insert((self.pid, scope, iotype), policy);
                         }
@@ -3287,8 +3366,8 @@ impl Process {
                         let val = if scope == 1 {
                             THREAD_IOPOL.with(|t| t.borrow()[iotype as usize])
                         } else {
-                            let map = PROC_IOPOL.get_or_init(|| Mutex::new(HashMap::new()));
-                            *map.lock()
+                            *proc_iopol_map()
+                                .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .get(&(self.pid, scope, iotype))
                                 .unwrap_or(&0)
@@ -3524,6 +3603,8 @@ impl Drop for Process {
             self.mach_hub.detach_process_for_exec(self.pid);
         } else {
             self.mach_hub.unregister_process(self.pid);
+            cleanup_process_iopol(self.pid);
+            files::cleanup_process(self.pid);
         }
         if let Some(close) = self.close {
             self.files.drain(|fd| unsafe {
@@ -3582,6 +3663,8 @@ pub extern "C" fn hm_mach_hub_set_exec_spawner(spawner: Option<OnDemandExecSpawn
     }
 }
 
+/// # Safety
+/// `name` must be null or a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn hm_mach_hub_abort_service_activation(name: *const std::ffi::c_char) {
     if name.is_null() {
@@ -3623,10 +3706,7 @@ pub unsafe extern "C" fn hm_process_set_executable(
         process.executable = path;
         process.executable_len = length;
         if !path.is_null() && length > 0 {
-            let slice = std::slice::from_raw_parts(path as *const u8, length);
-            if slice.ends_with(b"/SpringBoard") {
-                process.ports.enable_slot_trace();
-            }
+            let _ = std::slice::from_raw_parts(path as *const u8, length);
         }
     }
 }
@@ -3737,9 +3817,11 @@ pub unsafe extern "C" fn hm_process_set_display_refresh_rate(process: *mut Proce
     }
 }
 
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_set_touch_pending(process: *mut Process, pending: bool) {
-    if let Some(process) = process.as_mut() {
+    if let Some(process) = process.as_ref() {
         process.touch_pending.store(pending, Ordering::Release);
         if pending {
             if let Ok(mut epoch) = process.xpc.epoch.lock() {
@@ -3760,6 +3842,9 @@ pub(crate) fn note_timer_probe(now: u64, deadline: Option<u64>) {
 }
 
 /// Guest-requested cancels and delivery-driven cancels, for the timer probe.
+///
+/// # Safety
+/// `process` must be null or live; `out` must be writable for `capacity` `u64` entries.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_timer_cancels(process: *const Process, out: *mut u64,
     capacity: usize) -> bool {
@@ -3773,6 +3858,9 @@ pub unsafe extern "C" fn hm_process_timer_cancels(process: *const Process, out: 
 }
 
 /// Connect attempts, successes and the last errno, for the network question.
+///
+/// # Safety
+/// `process` must be null or live; `out` must be writable for `capacity` `u64` entries.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_net_stats(process: *const Process, out: *mut u64,
     capacity: usize) -> bool {
@@ -3787,6 +3875,9 @@ pub unsafe extern "C" fn hm_process_net_stats(process: *const Process, out: *mut
 }
 
 /// Which stage the last connect reached, for the socket-versus-address question.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_net_stage(process: *const Process) -> u64 {
     process.as_ref().map_or(0, |p| p.net_connect_stage.load(Ordering::Acquire))
@@ -3797,6 +3888,9 @@ pub(crate) static TIMER_PROBE_DEADLINE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TIMER_PROBE_VALID: AtomicU64 = AtomicU64::new(0);
 
 /// Values from the last receive that found no due timer: host now, guest deadline.
+///
+/// # Safety
+/// `out` must be null or writable for `capacity` `u64` entries.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_timer_probe(out: *mut u64, capacity: usize) -> bool {
     if out.is_null() || capacity < 3 || TIMER_PROBE_VALID.load(Ordering::Acquire) == 0 {
@@ -3809,11 +3903,16 @@ pub unsafe extern "C" fn hm_process_timer_probe(out: *mut u64, capacity: usize) 
 }
 
 /// How many times the guest asked the runtime to arm a timer.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_timer_arm_count(process: *const Process) -> u64 {
     process.as_ref().map_or(0, |p| p.timer_arms.load(Ordering::Acquire))
 }
 
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_timer_delivery_count(process: *const Process) -> u64 {
     process.as_ref().map_or(0, |p| p.timer_deliveries.load(Ordering::Acquire))
@@ -3824,6 +3923,9 @@ pub unsafe extern "C" fn hm_process_timer_delivery_count(process: *const Process
 /// The bundle reads the file once at launch, so the value must be in
 /// place before dyld starts the executable. Idempotent; writes only when
 /// the key would change. Returns zero on success or no-op.
+///
+/// # Safety
+/// `executable` must be null or a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn hm_guest_patch_design_compatibility(
     executable: *const std::ffi::c_char,
@@ -3872,18 +3974,27 @@ pub unsafe extern "C" fn hm_guest_patch_design_compatibility(
 
 
 /// Bind exactly one guest-owned receive port for native main-RunLoop events.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_register_scene_port(process: *const Process, port: u32) -> bool {
     process.as_ref().is_some_and(|p| xpc::register_scene_port(p, port))
 }
 
 /// Coalesce a wake without entering Apple code on the host UI thread.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_post_scene_event(process: *const Process) -> bool {
     process.as_ref().is_some_and(xpc::post_scene_event)
 }
 
 /// Read the posted and consumed generations for the guest scene port.
+///
+/// # Safety
+/// `process` must be null or live; `output` must be writable for `capacity` `u64` entries.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_scene_event_generations(
     process: *const Process,
@@ -3898,10 +4009,12 @@ pub unsafe extern "C" fn hm_process_scene_event_generations(
     true
 }
 
-/// Return the local CoreAnimation render-server port for explicit client binding.
 /// Return the task's bootstrap port name. libxpc caches it in its per-task
 /// object; CARenderServerGetServerPort requires a live (non-null, non-dead)
 /// value in that slot before it will look up "com.apple.CARenderServer".
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_bootstrap_port(process: *mut Process) -> u32 {
     let Some(process) = process.as_ref() else {
@@ -3912,6 +4025,9 @@ pub unsafe extern "C" fn hm_process_bootstrap_port(process: *mut Process) -> u32
 
 /// Bit 0 = the name has a send right, bit 1 = a receive right in this
 /// process's port table. Diagnostic for the libxpc lookup-connection study.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_port_rights(process: *mut Process, name: u32) -> u32 {
     let Some(process) = process.as_ref() else {
@@ -3920,6 +4036,8 @@ pub unsafe extern "C" fn hm_process_port_rights(process: *mut Process, name: u32
     u32::from(process.ports.has_send(name)) | (u32::from(process.ports.has_receive(name)) << 1)
 }
 
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_core_animation_port(process: *mut Process) -> u32 {
     let Some(process) = process.as_ref() else {
@@ -3934,6 +4052,8 @@ pub unsafe extern "C" fn hm_process_core_animation_port(process: *mut Process) -
     service.bootstrap_port(process).unwrap_or(0)
 }
 
+/// # Safety
+/// `process` must be null or live; `output` must be writable for `capacity` `u64` entries.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_core_animation_diagnostics(
     process: *const Process,
@@ -3959,6 +4079,9 @@ pub unsafe extern "C" fn hm_process_core_animation_diagnostics(
 /// Bitmap of task special-port indices the guest has requested via
 /// task_get_special_port (bit N set = index N requested). Used to identify the
 /// CoreAnimation render-server special-port index for future render-server work.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_task_special_port_requests(process: *const Process) -> u64 {
     let Some(process) = process.as_ref() else {
@@ -3969,6 +4092,9 @@ pub unsafe extern "C" fn hm_process_task_special_port_requests(process: *const P
 
 /// Return the current guest display scale used to convert surface pixels to
 /// UIKit points. A missing or invalid process configuration falls back to 1.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_display_scale(process: *const Process) -> f32 {
     process
@@ -4000,6 +4126,7 @@ pub unsafe extern "C" fn hm_process_set_dynamic_thread_validator(
     }
 }
 
+/// # Safety
 /// Configure before guest execution. Callback validates guest pointers and
 /// owns every mapping it creates until this guest attempt is discarded.
 #[no_mangle]
@@ -4302,6 +4429,8 @@ pub unsafe extern "C" fn hm_process_stop_threads(process: *const Process) {
     if let Some(process) = process.as_ref() {
         process.stopping.store(true, Ordering::Release);
         process.xpc.notify();
+        process.semaphores.notify_all();
+        process.ordinary_kqueue.notify();
     }
 }
 
@@ -4351,6 +4480,64 @@ pub unsafe extern "C" fn hm_process_pthread_layout(process: *const Process, out:
     *out = process.pthread_size.load(Ordering::Relaxed);
     *out.add(1) = process.mach_thread_self_offset.load(Ordering::Relaxed);
     true
+}
+
+/// Read-only diagnostics for an IOKit/Mach port in an active process.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_darwin_debug_port(process: *const Process, port: u32) -> u64 {
+    let Some(process) = (unsafe { process.as_ref() }) else {
+        return 0;
+    };
+    u64::from(process.ports.has_send(port))
+        | (u64::from(process.ports.has_receive(port)) << 1)
+        | (u64::from(process.io_main_port.load(Ordering::Acquire)) << 32)
+}
+
+/// Read-only armed deadline of a timer in the specified port set.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_darwin_debug_timer_deadline(
+    process: *const Process,
+    set: u32,
+    timer: u32,
+) -> u64 {
+    let Some(process) = (unsafe { process.as_ref() }) else {
+        return 0;
+    };
+    if process.ports.port_set_contains(set, timer) {
+        process.ports.timer_deadline(timer).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Return whether this process has been requested to stop (`exit` / `POSIX_SPAWN_SETEXEC`).
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_is_stopping(process: *const Process) -> bool {
+    let Some(process) = (unsafe { process.as_ref() }) else {
+        return false;
+    };
+    process.stopping.load(Ordering::Acquire)
+}
+
+/// Read-only count of IOServiceOpen requests reaching the IOKit dispatcher.
+///
+/// # Safety
+/// `process` must be null or point to a live `Process`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_darwin_debug_iokit_open(process: *const Process) -> u32 {
+    let Some(process) = (unsafe { process.as_ref() }) else {
+        return 0;
+    };
+    process.iokit_open_count.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -4771,9 +4958,50 @@ mod tests {
         assert!(process.dispatch(&mut second));
         let replacement = second.result[0] as u32;
         assert_ne!(replacement, 0);
-        assert!(!process.ports.has_receive(initial) || replacement == initial);
+        assert_ne!(replacement, initial);
+        assert!(process.ports.has_receive(initial));
+        assert!(process.ports.has_send(initial));
         assert!(process.ports.has_receive(replacement));
         assert!(process.ports.has_send(replacement));
+    }
+
+    #[test]
+    fn special_reply_port_rebind_does_not_clobber_recycled_guarded_port() {
+        let process = Process::new(1, 0, 2);
+        let mut first = TrapFrame {
+            number: -50,
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut first));
+        let initial = first.result[0] as u32;
+        assert_ne!(initial, 0);
+        assert_eq!(process.ports.destroy_name(initial), 0);
+
+        let mut recycled = 0u32;
+        for _ in 0..63 {
+            let candidate = process.ports.construct(MPO_INSERT_SEND_RIGHT).unwrap();
+            assert_eq!(process.ports.destroy_name(candidate), 0);
+            recycled = process.ports.construct(MPO_INSERT_SEND_RIGHT).unwrap();
+            if recycled == initial {
+                break;
+            }
+            assert_eq!(process.ports.destroy_name(recycled), 0);
+        }
+        assert_eq!(recycled, initial);
+        assert_eq!(process.ports.apply_guard(recycled, 0xdead_beef, false), 0);
+        let port_set = process.ports.allocate_port_set().unwrap();
+
+        let mut second = TrapFrame {
+            number: -50,
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut second));
+        let replacement = second.result[0] as u32;
+        assert_ne!(replacement, 0);
+        assert_ne!(replacement, initial);
+        assert!(process.ports.has_receive(initial));
+        assert!(process.ports.has_send(initial));
+        assert_eq!(process.ports.insert_member(initial, port_set), 0);
     }
 
     #[test]
@@ -5311,7 +5539,7 @@ mod tests {
         // Clean up both pipe fds via VFS close
         for fd in [rfd, wfd] {
             assert_eq!(
-                process.files.close(fd as u32, std::ptr::null(), host_close),
+                unsafe { process.files.close(fd as u32, std::ptr::null(), host_close) },
                 Some(0)
             );
         }
@@ -5564,50 +5792,84 @@ mod tests {
         assert_ne!(zero.nzcv & CARRY, 0);
         assert_eq!(zero.result[0], u64::from(Errno::Enotsup.code()));
     }
-}
 
-/// Read-only diagnostics for an IOKit/Mach port in an active process.
-#[no_mangle]
-pub unsafe extern "C" fn hm_darwin_debug_port(process: *const Process, port: u32) -> u64 {
-    let Some(process) = (unsafe { process.as_ref() }) else {
-        return 0;
-    };
-    u64::from(process.ports.has_send(port))
-        | (u64::from(process.ports.has_receive(port)) << 1)
-        | (u64::from(process.io_main_port.load(Ordering::Acquire)) << 32)
-}
+    #[test]
+    fn copy_in_cstr_handles_page_boundaries_unmapped_tail_empty_and_too_long() {
+        use std::cell::UnsafeCell;
+        use std::ffi::c_void;
 
-/// Read-only armed deadline of a timer in the specified port set.
-#[no_mangle]
-pub unsafe extern "C" fn hm_darwin_debug_timer_deadline(
-    process: *const Process,
-    set: u32,
-    timer: u32,
-) -> u64 {
-    let Some(process) = (unsafe { process.as_ref() }) else {
-        return 0;
-    };
-    if process.ports.port_set_contains(set, timer) {
-        process.ports.timer_deadline(timer).unwrap_or(0)
-    } else {
-        0
+        struct TwoPageMem {
+            page0: [u8; 4096],
+            page1: [u8; 4096],
+            page1_mapped: bool,
+        }
+
+        unsafe extern "C" fn read(ctx: *const c_void, addr: u64, out: *mut u8, len: usize) -> u32 {
+            let mem = &*(*(ctx as *const UnsafeCell<TwoPageMem>)).get();
+            for i in 0..len {
+                let a = addr as usize + i;
+                let byte = if a < 4096 {
+                    mem.page0[a]
+                } else if mem.page1_mapped && a < 8192 {
+                    mem.page1[a - 4096]
+                } else {
+                    return 14;
+                };
+                *out.add(i) = byte;
+            }
+            0
+        }
+
+        let mem = UnsafeCell::new(TwoPageMem {
+            page0: [0; 4096],
+            page1: [0; 4096],
+            page1_mapped: true,
+        });
+        unsafe {
+            let m = &mut *mem.get();
+            m.page0[100..112].copy_from_slice(b"/bin/launchd");
+            m.page0[112] = 0;
+            m.page0[4090..4096].copy_from_slice(b"/Syst/");
+            m.page1[0..5].copy_from_slice(b"test\0");
+            m.page0[200] = 0;
+        }
+
+        let mut process = Process::new(1, 0, 2);
+        process.host_context = (&mem as *const UnsafeCell<TwoPageMem>).cast();
+        process.copy_in = Some(read);
+
+        let mut buf = [0u8; 32];
+        assert_eq!(Process::copy_in_cstr(&process, 100, &mut buf), Ok(12));
+        assert_eq!(&buf[..12], b"/bin/launchd");
+
+        assert_eq!(Process::copy_in_cstr(&process, 4090, &mut buf), Ok(10));
+        assert_eq!(&buf[..10], b"/Syst/test");
+
+        assert_eq!(Process::copy_in_cstr(&process, 200, &mut buf), Ok(0));
+
+        let mut small = [0u8; 4];
+        assert_eq!(
+            Process::copy_in_cstr(&process, 100, &mut small),
+            Err(Errno::Enametoolong.code())
+        );
+
+        // Ending right before an unmapped page must not over-read page 1.
+        unsafe {
+            let m = &mut *mem.get();
+            m.page1_mapped = false;
+            m.page0[4088..4095].copy_from_slice(b"abc/def");
+            m.page0[4095] = 0;
+        }
+        assert_eq!(Process::copy_in_cstr(&process, 4088, &mut buf), Ok(7));
+        assert_eq!(&buf[..7], b"abc/def");
+
+        // Crossing into unmapped page returns EFAULT.
+        unsafe {
+            (*mem.get()).page0[4095] = b'x';
+        }
+        assert_eq!(
+            Process::copy_in_cstr(&process, 4088, &mut buf),
+            Err(Errno::Efault.code())
+        );
     }
-}
-
-/// Return whether this process has been requested to stop (`exit` / `POSIX_SPAWN_SETEXEC`).
-#[no_mangle]
-pub unsafe extern "C" fn hm_process_is_stopping(process: *const Process) -> bool {
-    let Some(process) = (unsafe { process.as_ref() }) else {
-        return false;
-    };
-    process.stopping.load(Ordering::Acquire)
-}
-
-/// Read-only count of IOServiceOpen requests reaching the IOKit dispatcher.
-#[no_mangle]
-pub unsafe extern "C" fn hm_darwin_debug_iokit_open(process: *const Process) -> u32 {
-    let Some(process) = (unsafe { process.as_ref() }) else {
-        return 0;
-    };
-    process.iokit_open_count.load(Ordering::Acquire)
 }

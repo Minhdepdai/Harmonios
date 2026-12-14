@@ -103,11 +103,13 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                                 let rescued = process
                                     .mach_hub
                                     .notify_receive_port_destroyed(process.pid, name, keep_send);
-                                if rescued {
+                                let r = if rescued {
                                     process.ports.destruct_relaxed_with_rescue(name, 0, true)
                                 } else {
                                     process.ports.destruct_relaxed_with_rescue(name, 0, false)
-                                }
+                                };
+                                process.xpc.notify();
+                                r
                             }
                         } else if delta == 0 && process.ports.has_receive(name) {
                             KernReturn::Success.code()
@@ -117,7 +119,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     }
                     MachPortRight::SendOnce => {
                         if delta < 0 {
-                            let _ = xpc::drop_send_once(process, name);
+                            for _ in 0..delta.saturating_neg() {
+                                let _ = xpc::drop_send_once(process, name);
+                            }
                         }
                         KernReturn::Success.code()
                     }
@@ -203,7 +207,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             let guard = frame.arguments[3];
             if vpm_proc::is_simulator_mode() {
                 if !process.ports.has_receive(name) {
-                    if let Some(res) = xpc::drop_send_once(process, name) {
+                    if let Some(res) = xpc::drop_alias_or_external_send_once(process, name) {
                         return Some(res);
                     }
                 }
@@ -215,6 +219,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                         .notify_receive_port_destroyed(process.pid, name, keep_send);
                 }
                 let r = process.ports.destruct_relaxed_with_rescue(name, delta, rescued);
+                process.xpc.notify();
                 if !process.ports.has_send(name) && !process.ports.has_receive(name) {
                     super::iokit_sim::remove_port(process.pid, name);
                     process.mach_hub.unbind_deallocated_port(process.pid, name);
@@ -454,13 +459,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                             KernReturn::InvalidRight.code()
                         }
                     }
-                    PortDisposition::MakeSendOnce => {
-                        if process.ports.has_receive(name) {
-                            KernReturn::Success.code()
-                        } else {
-                            KernReturn::InvalidRight.code()
-                        }
-                    }
+                    PortDisposition::MakeSendOnce => process.ports.insert_send_once(name),
                     _ => KernReturn::InvalidArgument.code(),
                 });
             }
@@ -986,5 +985,136 @@ mod tests {
         );
         assert!(!process.dispatch(&mut frame));
         assert_eq!(process.ports.port_type(name), Ok(MACH_PORT_TYPE_RECEIVE));
+    }
+
+    #[test]
+    fn mig_insert_make_send_once_mod_refs_and_deallocate_precedence() {
+        unsafe extern "C" fn mem_read(
+            ctx: *const c_void,
+            addr: u64,
+            out: *mut u8,
+            len: usize,
+        ) -> u32 {
+            if addr > 4096 || len > 4096 - addr as usize {
+                return 10;
+            }
+            std::ptr::copy_nonoverlapping((ctx as *const u8).add(addr as usize), out, len);
+            0
+        }
+        unsafe extern "C" fn mem_write(
+            ctx: *const c_void,
+            addr: u64,
+            data: *const u8,
+            len: usize,
+        ) -> u32 {
+            if addr > 4096 || len > 4096 - addr as usize {
+                return 10;
+            }
+            std::ptr::copy_nonoverlapping(data, (ctx as *mut u8).add(addr as usize), len);
+            0
+        }
+        let mut memory = [0u8; 4096];
+        let mut process = Process::new(1, 0, 2);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(mem_read);
+        process.copy_out = Some(mem_write);
+        assert!(process.ports.acquire_send(SELF_TASK_PORT));
+        let reply = process.ports.construct(0x1000).unwrap();
+        let name = process.ports.construct(0x10).unwrap(); // RECEIVE | SEND(1)
+
+        // MIG mach_port_insert_right(MAKE_SEND_ONCE) adds self_send_once_refs.
+        let mut req = [0u8; 52];
+        req[0..4].copy_from_slice(&0x8000_1513u32.to_le_bytes());
+        req[4..8].copy_from_slice(&52u32.to_le_bytes());
+        req[8..12].copy_from_slice(&SELF_TASK_PORT.to_le_bytes());
+        req[12..16].copy_from_slice(&reply.to_le_bytes());
+        req[20..24].copy_from_slice(&3214u32.to_le_bytes()); // InsertRight
+        req[24..28].copy_from_slice(&1u32.to_le_bytes());
+        req[28..32].copy_from_slice(&name.to_le_bytes());
+        req[38] = PortDisposition::MakeSendOnce as u8;
+        req[40..48].copy_from_slice(&crate::mig::NDR);
+        req[48..52].copy_from_slice(&name.to_le_bytes());
+        memory[..52].copy_from_slice(&req);
+        let mut frame = trap_frame(
+            Syscall::MachMsg2,
+            [
+                0,
+                0x2_0000_0003,
+                ((52u64) << 32) | 0x8000_1513,
+                (u64::from(reply) << 32) | u64::from(SELF_TASK_PORT),
+                3214u64 << 32,
+                u64::from(reply) << 32,
+                256,
+                0,
+            ],
+        );
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        assert_eq!(
+            process.ports.port_type(name),
+            Ok(MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_SEND | (1 << 18))
+        );
+        assert_eq!(
+            process.ports.get_refs(name, MachPortRight::SendOnce),
+            Ok(1)
+        );
+
+        // First MachPortDeallocate consumes SEND ref (precedence over self SEND_ONCE).
+        let mut dealloc = trap_frame(Syscall::MachPortDeallocate, [SELF_TASK_PORT as u64, name as u64, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut dealloc));
+        assert_eq!(dealloc.result[0], 0);
+        assert!(!process.ports.has_send(name));
+        assert_eq!(process.ports.self_send_once_refs(name), 1);
+
+        // Second MachPortDeallocate consumes self SEND_ONCE and enqueues id=71.
+        assert!(process.dispatch(&mut dealloc));
+        assert_eq!(dealloc.result[0], 0);
+        assert_eq!(process.ports.self_send_once_refs(name), 0);
+        let mut rx = trap_frame(
+            Syscall::MachMsg2,
+            [2048, 2, 0, 0, 0, u64::from(name) << 32, 256, 0],
+        );
+        assert!(process.dispatch(&mut rx));
+        assert_eq!(rx.result[0], 0);
+        assert_eq!(
+            u32::from_le_bytes(memory[2048 + 20..2048 + 24].try_into().unwrap()),
+            71
+        );
+
+        // Direct MachPortInsertRight(MAKE_SEND_ONCE) + MIG ModRefs(SendOnce, -1) also delivers 71.
+        assert_eq!(process.ports.insert_send_once(name), 0);
+        let mut mod_req = [0u8; 44];
+        mod_req[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        mod_req[4..8].copy_from_slice(&44u32.to_le_bytes());
+        mod_req[8..12].copy_from_slice(&SELF_TASK_PORT.to_le_bytes());
+        mod_req[12..16].copy_from_slice(&reply.to_le_bytes());
+        mod_req[20..24].copy_from_slice(&3208u32.to_le_bytes()); // ModRefs
+        mod_req[24..32].copy_from_slice(&crate::mig::NDR);
+        mod_req[32..36].copy_from_slice(&name.to_le_bytes());
+        mod_req[36..40].copy_from_slice(&2u32.to_le_bytes()); // MACH_PORT_RIGHT_SEND_ONCE
+        mod_req[40..44].copy_from_slice(&(-1i32 as u32).to_le_bytes());
+        memory[..44].copy_from_slice(&mod_req);
+        let mut mod_frame = trap_frame(
+            Syscall::MachMsg2,
+            [
+                0,
+                0x2_0000_0003,
+                ((44u64) << 32) | 0x1513,
+                (u64::from(reply) << 32) | u64::from(SELF_TASK_PORT),
+                3208u64 << 32,
+                u64::from(reply) << 32,
+                256,
+                0,
+            ],
+        );
+        assert!(process.dispatch(&mut mod_frame));
+        assert_eq!(mod_frame.result[0], 0);
+        assert_eq!(process.ports.self_send_once_refs(name), 0);
+        assert!(process.dispatch(&mut rx));
+        assert_eq!(rx.result[0], 0);
+        assert_eq!(
+            u32::from_le_bytes(memory[2048 + 20..2048 + 24].try_into().unwrap()),
+            71
+        );
     }
 }

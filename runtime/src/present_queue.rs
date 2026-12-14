@@ -73,12 +73,46 @@ pub struct PresentStats {
 
 struct Inner {
     state: SlotState,
+    pending: Option<RenderJob>,
     stop: bool,
     stats: PresentStats,
-    /// Spare buffers the main thread may fill directly. Rendering into one of
-    /// these and handing it over means no copy happens anywhere on the frame
-    /// path; the worker returns it once it has presented the frame.
-    spare: Vec<Vec<u8>>,
+}
+
+impl Inner {
+    fn push_job(&mut self, job: RenderJob) -> bool {
+        if self.stop {
+            return false;
+        }
+        self.stats.offered += 1;
+        match &mut self.state {
+            SlotState::Idle => {
+                self.state = SlotState::Offered(job);
+            }
+            SlotState::Offered(_) => {
+                self.stats.dropped += 1;
+                self.state = SlotState::Offered(job);
+            }
+            SlotState::Taken => {
+                if self.pending.replace(job).is_some() {
+                    self.stats.dropped += 1;
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_slot(&mut self, ok: bool) {
+        self.stats.completed += 1;
+        if !ok {
+            self.stats.failures += 1;
+        }
+        if matches!(self.state, SlotState::Taken) {
+            self.state = match self.pending.take() {
+                Some(next) => SlotState::Offered(next),
+                None => SlotState::Idle,
+            };
+        }
+    }
 }
 
 /// One-slot hand-off with a stop flag.
@@ -113,6 +147,9 @@ pub struct Taken {
     /// state as `Rendered` would hide exactly the leak this type exists to
     /// catch.
     outcome: Outcome,
+    /// Handed off to the C ABI two-call finish path (`hm_present_finish`);
+    /// dropping this guard drops the `Arc` without releasing the slot early.
+    detached: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -135,21 +172,27 @@ impl Taken {
     pub fn fail(mut self) {
         self.outcome = Outcome::Failed;
     }
+
+    /// Release ownership of the `Arc` handle to `hm_present_finish` while
+    /// keeping `SlotState::Taken` active across the C ABI boundary.
+    fn detach_slot(mut self) {
+        self.detached = true;
+    }
+
+    /// Release the slot immediately without counting a failure (for already-rendered pixels).
+    fn release_slot(mut self) {
+        self.outcome = Outcome::Rendered;
+    }
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         let (lock, ready) = &*self.inner;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.stats.completed += 1;
-        if self.outcome != Outcome::Rendered {
-            inner.stats.failures += 1;
-        }
-        // Only return to idle if nothing was offered while this job ran; a
-        // newer offer must stay queued.
-        if matches!(inner.state, SlotState::Taken) {
-            inner.state = SlotState::Idle;
-        }
+        inner.finish_slot(self.outcome == Outcome::Rendered);
         drop(inner);
         ready.notify_all();
     }
@@ -164,15 +207,15 @@ impl PresentHandle {
         }
         let (lock, ready) = &*self.queue.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.stats.completed += 1;
-        if !ok {
-            inner.stats.failures += 1;
-        }
-        if matches!(inner.state, SlotState::Taken) {
-            inner.state = SlotState::Idle;
-        }
+        inner.finish_slot(ok);
         drop(inner);
         ready.notify_all();
+    }
+}
+
+impl Default for PresentQueue {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -182,76 +225,36 @@ impl PresentQueue {
             shared: Arc::new((
                 Mutex::new(Inner {
                     state: SlotState::Idle,
+                    pending: None,
                     stop: false,
                     stats: PresentStats::default(),
-                    spare: Vec::new(),
                 }),
                 Condvar::new(),
             )),
         }
     }
 
-    /// Rent a buffer at least `size` bytes long for the caller to render into.
-    ///
-    /// A spare from a previous frame is reused when it is big enough, so the
-    /// steady state allocates nothing. The caller owns the buffer until it
-    /// hands it back through [`PresentQueue::offer_pixels`].
+    /// Rent a fresh exact-capacity buffer at least `size` bytes long for the
+    /// caller to render into.
     pub fn rent_buffer(&self, size: usize) -> Vec<u8> {
-        // A fresh buffer every time, so a frame being rendered and a frame
-        // being presented can never be the same memory. The old pool reused
-        // buffers across the two sides and that raced when two guests ran.
         let _ = &self.shared;
-        vec![0u8; size]
+        vec![0u8; size].into_boxed_slice().into_vec()
     }
 
     /// Hand back a rendered buffer as the next frame.
-    ///
-    /// The buffer must have come from [`PresentQueue::rent_buffer`]. Returns
-    /// false when the queue is stopping, in which case the buffer is returned to
-    /// the spares so it is not lost.
     pub fn offer_pixels(&self, pixels: Vec<u8>, width: u32, height: u32) -> bool {
-        let (lock, ready) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.stop {
-            inner.spare.push(pixels);
-            return false;
-        }
-        inner.stats.offered += 1;
-        if matches!(inner.state, SlotState::Offered(_) | SlotState::Taken) {
-            inner.stats.dropped += 1;
-        }
-        // The frame that was waiting, if any, goes back to the spares rather
-        // than being dropped on the floor: its memory is what makes the next
-        // render allocation free.
-        if let SlotState::Offered(previous) = std::mem::replace(&mut inner.state, SlotState::Idle) {
-            if !previous.pixels.is_empty() {
-                inner.spare.push(previous.pixels);
-            }
-        }
-        inner.state = SlotState::Offered(RenderJob {
+        self.offer(RenderJob {
             root: std::ptr::null_mut(),
             width,
             height,
             logical_width: 0.0,
             logical_height: 0.0,
             pixels,
-        });
-        drop(inner);
-        ready.notify_all();
-        true
+        })
     }
 
-    /// Return a presented buffer to the spares.
-    pub fn recycle(&self, _pixels: Vec<u8>) {
-        // Deliberately dropped rather than pooled.
-        //
-        // Pooling the buffer meant a frame could be handed back while the main
-        // thread was still rendering into a buffer taken from the same pool, and
-        // the two guests racing made that visible as a signal 11 in the
-        // dual-app run. Allocation per frame costs a malloc, but the plan is to
-        // allocate the whole frame anyway and the safety is worth more than the
-        // reuse here.
-    }
+    /// Return a presented buffer (deliberately dropped rather than pooled).
+    pub fn recycle(&self, _pixels: Vec<u8>) {}
 
     /// Offer a job. Never blocks; replaces a job that is still waiting.
     ///
@@ -260,25 +263,12 @@ impl PresentQueue {
     pub fn offer(&self, job: RenderJob) -> bool {
         let (lock, ready) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.stop {
-            return false;
-        }
-        inner.stats.offered += 1;
-        if matches!(inner.state, SlotState::Offered(_)) {
-            // A newer frame supersedes the waiting one; the caller counts the
-            // drop so a starving worker is visible in the counters.
-            inner.stats.dropped += 1;
-        }
-        if matches!(inner.state, SlotState::Taken) {
-            // The worker is busy. Keeping this as "offered" would mean two jobs
-            // in flight, which the single CARenderer target cannot serve; drop
-            // the older waiting one and keep the newest.
-            inner.stats.dropped += 1;
-        }
-        inner.state = SlotState::Offered(job);
+        let accepted = inner.push_job(job);
         drop(inner);
-        ready.notify_all();
-        true
+        if accepted {
+            ready.notify_all();
+        }
+        accepted
     }
 
     /// Wait for a job, or for the stop flag.
@@ -315,6 +305,7 @@ impl PresentQueue {
             inner: Arc::clone(&self.shared),
             job,
             outcome: Outcome::Abandoned,
+            detached: false,
         })
     }
 
@@ -438,7 +429,7 @@ pub unsafe extern "C" fn hm_present_take(
     logical_width: *mut f64,
     logical_height: *mut f64,
 ) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
         return 0;
     };
     if root.is_null()
@@ -459,10 +450,9 @@ pub unsafe extern "C" fn hm_present_take(
                 logical_width.write(taken.job.logical_width);
                 logical_height.write(taken.job.logical_height);
             }
-            // Record the job as taken but keep the slot busy: the worker will
-            // call hm_present_finish when it is done, and until then the main
-            // thread must not render into the shared target.
-            std::mem::forget(taken);
+            // Record the job as taken while releasing our Rust `Taken` handle's
+            // Arc refcount; the worker releases the slot via `hm_present_finish`.
+            taken.detach_slot();
             handle
                 .taken_pending
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -480,7 +470,7 @@ pub unsafe extern "C" fn hm_present_take(
 /// been taken with `hm_present_take`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_present_finish(handle: *mut PresentHandle, ok: i32) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
         return;
     };
     handle.finish_taken(ok != 0);
@@ -502,6 +492,362 @@ pub unsafe extern "C" fn hm_present_busy(handle: *const PresentHandle) -> i32 {
     match unsafe { handle.as_ref() } {
         Some(handle) => i32::from(handle.queue.busy()),
         None => 0,
+    }
+}
+
+/// Offer a frame whose pixels are already rendered.
+///
+/// The bytes are copied into a buffer the queue owns, so the caller may reuse
+/// its own array as soon as this returns.
+///
+/// Returns 1 when accepted, 0 when the queue is stopping or the arguments are
+/// unusable.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`; `pixels` must point
+/// at `size` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_offer_pixels(
+    handle: *mut PresentHandle,
+    pixels: *const u8,
+    size: usize,
+    width: u32,
+    height: u32,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    if pixels.is_null() || size == 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pixels, size) };
+    let job = RenderJob {
+        root: std::ptr::null_mut(),
+        width,
+        height,
+        logical_width: 0.0,
+        logical_height: 0.0,
+        pixels: slice.to_vec().into_boxed_slice().into_vec(),
+    };
+    i32::from(handle.queue.offer(job))
+}
+
+/// What the worker took.
+pub enum Work {
+    /// Pixels are already rendered; `pixels` holds them and the slot stays taken
+    /// until the host reports the presentation outcome.
+    Pixels {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    /// The worker must render `root` itself.
+    Render {
+        root: *mut u8,
+        width: u32,
+        height: u32,
+        logical_width: f64,
+        logical_height: f64,
+    },
+    /// Nothing to do.
+    Idle,
+    /// The queue is stopping.
+    Stop,
+}
+
+impl PresentQueue {
+    /// Take whatever is waiting, distinguishing ready pixels from a render job.
+    ///
+    /// Keeping this as one call matters: two separate takes would let the pixel
+    /// path consume a render job and lose it, which is a frame silently dropped.
+    pub fn take_work(&self, timeout: Duration) -> Work {
+        match self.take(timeout) {
+            Take::Stop => Work::Stop,
+            Take::Idle => Work::Idle,
+            Take::Job(taken) => {
+                if taken.job.pixels.is_empty() {
+                    let root = taken.job.root;
+                    let width = taken.job.width;
+                    let height = taken.job.height;
+                    let lw = taken.job.logical_width;
+                    let lh = taken.job.logical_height;
+                    // Detach the slot cleanly instead of leaking the Arc; `hm_present_finish`
+                    // releases `SlotState::Taken` once rendering finishes.
+                    taken.detach_slot();
+                    Work::Render {
+                        root,
+                        width,
+                        height,
+                        logical_width: lw,
+                        logical_height: lh,
+                    }
+                } else {
+                    // Move the buffer out; the slot is released at once without
+                    // recording a false failure.
+                    let mut taken = taken;
+                    let pixels = std::mem::take(&mut taken.job.pixels);
+                    let width = taken.job.width;
+                    let height = taken.job.height;
+                    taken.release_slot();
+                    Work::Pixels {
+                        pixels,
+                        width,
+                        height,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Take the next work item and describe it to the caller.
+///
+/// Returns 1 for pixels (copied into `out`, slot released), 2 for a render job
+/// (root and size filled, slot stays taken until `hm_present_finish`), 0 for idle
+/// or stopping, -2 when `out` is too small for the pixels.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`; `out` must have room
+/// for `capacity` bytes; all out-pointers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_take_work(
+    handle: *mut PresentHandle,
+    timeout_ms: u64,
+    out: *mut u8,
+    capacity: usize,
+    root: *mut *mut u8,
+    width: *mut u32,
+    height: *mut u32,
+    logical_width: *mut f64,
+    logical_height: *mut f64,
+    size: *mut usize,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    if root.is_null()
+        || width.is_null()
+        || height.is_null()
+        || logical_width.is_null()
+        || logical_height.is_null()
+        || size.is_null()
+    {
+        return 0;
+    }
+    match handle.queue.take_work(Duration::from_millis(timeout_ms)) {
+        Work::Stop | Work::Idle => 0,
+        Work::Render {
+            root: r,
+            width: w,
+            height: h,
+            logical_width: lw,
+            logical_height: lh,
+        } => {
+            unsafe {
+                root.write(r);
+                width.write(w);
+                height.write(h);
+                logical_width.write(lw);
+                logical_height.write(lh);
+                size.write(0);
+            }
+            handle.taken_pending.store(true, Ordering::Release);
+            2
+        }
+        Work::Pixels {
+            pixels,
+            width: w,
+            height: h,
+        } => {
+            if out.is_null() || pixels.len() > capacity {
+                return -2;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), out, pixels.len());
+                width.write(w);
+                height.write(h);
+                size.write(pixels.len());
+                root.write(std::ptr::null_mut());
+            }
+            1
+        }
+    }
+}
+
+/// Rent a buffer of at least `size` bytes for the caller to render into.
+///
+/// Returns a stable pointer to the buffer's contents; `out_len` receives the
+/// buffer length. The host must hand this pointer back through
+/// `hm_present_offer_rented`. Returns null on a null handle or zero size.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`; `out_len` must be a
+/// valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_rent(
+    handle: *mut PresentHandle,
+    size: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    if size == 0 || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let buffer = handle.queue.rent_buffer(size);
+    unsafe { out_len.write(buffer.len()) };
+    // The buffer is parked in the handle so its address stays valid while the
+    // host renders into it; offering it moves it back out.
+    let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
+    *parked = Some(buffer);
+    match parked.as_mut() {
+        Some(buffer) => buffer.as_mut_ptr(),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Hand back a buffer from `hm_present_rent` as the next frame.
+///
+/// Returns 1 when accepted, 0 when the queue is stopping or nothing was rented.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`, and the buffer must
+/// have been rented from it and not yet offered.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_offer_rented(
+    handle: *mut PresentHandle,
+    width: u32,
+    height: u32,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
+    match parked.take() {
+        Some(buffer) => i32::from(handle.queue.offer_pixels(buffer, width, height)),
+        None => 0,
+    }
+}
+
+/// Give a presented buffer back so it is freed cleanly.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`, and if non-null,
+/// `pixels` must have been uniquely allocated by `rent_buffer` / `Box<[u8]>` with exact size `size`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_recycle(
+    handle: *mut PresentHandle,
+    pixels: *mut u8,
+    size: usize,
+) {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return;
+    };
+    if pixels.is_null() || size == 0 || size > isize::MAX as usize {
+        return;
+    }
+    let buffer = unsafe {
+        let raw_slice = std::ptr::slice_from_raw_parts_mut(pixels, size);
+        Box::from_raw(raw_slice).into_vec()
+    };
+    handle.queue.recycle(buffer);
+}
+
+/// Take the next job and, when it carries pixels, present them through the host
+/// callback without copying them anywhere.
+///
+/// This is the whole point of renting: the frame never leaves the buffer the
+/// queue owns, so a 14MB memcpy per frame disappears from the main thread.
+///
+/// `present` is called with the buffer and the frame size; its return value
+/// decides the recorded outcome.
+///
+/// Returns 1 when a frame was presented, 2 when the job needs rendering through
+/// `hm_present_take_work`, 0 when idle or stopping.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`; `present` must be a
+/// valid function pointer.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_take_and_present(
+    handle: *mut PresentHandle,
+    timeout_ms: u64,
+    present: unsafe extern "C" fn(
+        context: *mut u8,
+        pixels: *const u8,
+        size: usize,
+        width: u32,
+        height: u32,
+    ) -> bool,
+    context: *mut u8,
+    root: *mut *mut u8,
+    width: *mut u32,
+    height: *mut u32,
+    logical_width: *mut f64,
+    logical_height: *mut f64,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    if root.is_null()
+        || width.is_null()
+        || height.is_null()
+        || logical_width.is_null()
+        || logical_height.is_null()
+    {
+        return 0;
+    }
+    match handle.queue.take_work(Duration::from_millis(timeout_ms)) {
+        Work::Stop | Work::Idle => 0,
+        Work::Pixels {
+            pixels,
+            width: w,
+            height: h,
+        } => {
+            let presented = unsafe { present(context, pixels.as_ptr(), pixels.len(), w, h) };
+            // The buffer goes back to the pool, so the next rent allocates
+            // nothing.
+            handle.queue.recycle(pixels);
+            i32::from(presented)
+        }
+        Work::Render {
+            root: r,
+            width: w,
+            height: h,
+            logical_width: lw,
+            logical_height: lh,
+        } => {
+            unsafe {
+                root.write(r);
+                width.write(w);
+                height.write(h);
+                logical_width.write(lw);
+                logical_height.write(lh);
+            }
+            handle.taken_pending.store(true, Ordering::Release);
+            2
+        }
+    }
+}
+
+/// Return a buffer that was rented but never offered.
+///
+/// Must be called on every path that rents and then does not hand the frame
+/// over: rendering failed, or the frame took the synchronous route. Leaving it
+/// rented leaks the buffer and the next rent overwrites the slot, so the caller
+/// would keep writing through a stale pointer.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_release_rented(handle: *mut PresentHandle) {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return;
+    };
+    let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(buffer) = parked.take() {
+        handle.queue.recycle(buffer);
     }
 }
 
@@ -559,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn offering_while_the_worker_holds_the_slot_counts_a_drop() {
+    fn offering_while_the_worker_holds_the_slot_preserves_mutual_exclusion() {
         let queue = PresentQueue::new();
         queue.offer(job(5));
         let taken = match queue.take(Duration::from_millis(10)) {
@@ -567,13 +913,24 @@ mod tests {
             Take::Stop | Take::Idle => panic!("expected a job"),
         };
         assert!(queue.busy());
-        queue.offer(job(6));
+        // First offer while busy waits in `pending` without breaking mutual exclusion.
+        assert!(queue.offer(job(6)));
+        assert!(
+            queue.busy(),
+            "slot must remain Taken until worker completes or fails"
+        );
+        assert!(matches!(queue.take(Duration::from_millis(1)), Take::Idle));
+        assert_eq!(queue.stats().dropped, 0);
+        // Second offer while busy supersedes the waiting `pending` job.
+        assert!(queue.offer(job(7)));
         assert_eq!(queue.stats().dropped, 1);
         taken.complete();
-        // The offer made while busy is still there for the next take.
+        assert!(!queue.busy());
         if let Take::Job(next) = queue.take(Duration::from_millis(10)) {
-            assert_eq!(next.job.root as usize, 6);
+            assert_eq!(next.job.root as usize, 7);
             next.complete();
+        } else {
+            panic!("expected pending job to be promoted when Taken completes");
         }
     }
 
@@ -685,6 +1042,25 @@ mod tests {
             _ => panic!("expected pixels"),
         }
         assert!(!queue.busy(), "presenting pixels needs no held slot");
+        assert_eq!(queue.stats().failures, 0);
+    }
+
+    #[test]
+    fn hm_present_take_and_finish_drops_arc_refcount_cleanly() {
+        let handle = hm_present_create();
+        let mut root: *mut u8 = std::ptr::null_mut();
+        let (mut w, mut h, mut lw, mut lh) = (0u32, 0u32, 0.0f64, 0.0f64);
+        unsafe {
+            assert_eq!(hm_present_offer(handle, 11 as *mut u8, 4, 4, 4.0, 4.0), 1);
+            assert_eq!(
+                hm_present_take(handle, 10, &mut root, &mut w, &mut h, &mut lw, &mut lh),
+                1
+            );
+            assert_eq!(Arc::strong_count(&(*handle).queue.shared), 1);
+            hm_present_finish(handle, 1);
+            assert_eq!(hm_present_busy(handle), 0);
+            hm_present_destroy(handle);
+        }
     }
 
     #[test]
@@ -714,370 +1090,5 @@ mod tests {
             matches!(queue.take(Duration::from_millis(5)), Take::Idle),
             "an empty queue must honour the timeout, not spin forever"
         );
-    }
-}
-
-/// Offer a frame whose pixels are already rendered.
-///
-/// The bytes are copied into a buffer the queue owns, so the caller may reuse
-/// its own array as soon as this returns.
-///
-/// Returns 1 when accepted, 0 when the queue is stopping or the arguments are
-/// unusable.
-///
-/// # Safety
-/// `handle` must be a live handle from `hm_present_create`; `pixels` must point
-/// at `size` readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn hm_present_offer_pixels(
-    handle: *mut PresentHandle,
-    pixels: *const u8,
-    size: usize,
-    width: u32,
-    height: u32,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return 0;
-    };
-    if pixels.is_null() || size == 0 {
-        return 0;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(pixels, size) };
-    let job = RenderJob {
-        root: std::ptr::null_mut(),
-        width,
-        height,
-        logical_width: 0.0,
-        logical_height: 0.0,
-        pixels: slice.to_vec(),
-    };
-    i32::from(handle.queue.offer(job))
-}
-
-/// What the worker took.
-pub enum Work {
-    /// Pixels are already rendered; `pixels` holds them and the slot stays taken
-    /// until the host reports the presentation outcome.
-    Pixels {
-        pixels: Vec<u8>,
-        width: u32,
-        height: u32,
-    },
-    /// The worker must render `root` itself.
-    Render {
-        root: *mut u8,
-        width: u32,
-        height: u32,
-        logical_width: f64,
-        logical_height: f64,
-    },
-    /// Nothing to do.
-    Idle,
-    /// The queue is stopping.
-    Stop,
-}
-
-impl PresentQueue {
-    /// Take whatever is waiting, distinguishing ready pixels from a render job.
-    ///
-    /// Keeping this as one call matters: two separate takes would let the pixel
-    /// path consume a render job and lose it, which is a frame silently dropped.
-    pub fn take_work(&self, timeout: Duration) -> Work {
-        match self.take(timeout) {
-            Take::Stop => Work::Stop,
-            Take::Idle => Work::Idle,
-            Take::Job(taken) => {
-                if taken.job.pixels.is_empty() {
-                    let root = taken.job.root;
-                    let width = taken.job.width;
-                    let height = taken.job.height;
-                    let lw = taken.job.logical_width;
-                    let lh = taken.job.logical_height;
-                    // The slot must stay taken while the worker renders, so the
-                    // guard is leaked here and released through finish_taken by
-                    // the C ABI when the worker reports the outcome.
-                    std::mem::forget(taken);
-                    Work::Render {
-                        root,
-                        width,
-                        height,
-                        logical_width: lw,
-                        logical_height: lh,
-                    }
-                } else {
-                    // Move the buffer out; the slot is released at once because
-                    // presenting needs no shared state. Copying here instead was
-                    // 14MB of memcpy per frame on the main thread.
-                    let mut taken = taken;
-                    let pixels = std::mem::take(&mut taken.job.pixels);
-                    let width = taken.job.width;
-                    let height = taken.job.height;
-                    taken.fail();
-                    Work::Pixels {
-                        pixels,
-                        width,
-                        height,
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Take the next work item and describe it to the caller.
-///
-/// Returns 1 for pixels (copied into `out`, slot released), 2 for a render job
-/// (root and size filled, slot stays taken until `hm_present_finish`), 0 for idle
-/// or stopping, -2 when `out` is too small for the pixels.
-///
-/// # Safety
-/// `handle` must be a live handle from `hm_present_create`; `out` must have room
-/// for `capacity` bytes; all out-pointers must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn hm_present_take_work(
-    handle: *mut PresentHandle,
-    timeout_ms: u64,
-    out: *mut u8,
-    capacity: usize,
-    root: *mut *mut u8,
-    width: *mut u32,
-    height: *mut u32,
-    logical_width: *mut f64,
-    logical_height: *mut f64,
-    size: *mut usize,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return 0;
-    };
-    if root.is_null()
-        || width.is_null()
-        || height.is_null()
-        || logical_width.is_null()
-        || logical_height.is_null()
-        || size.is_null()
-    {
-        return 0;
-    }
-    match handle.queue.take_work(Duration::from_millis(timeout_ms)) {
-        Work::Stop | Work::Idle => 0,
-        Work::Render {
-            root: r,
-            width: w,
-            height: h,
-            logical_width: lw,
-            logical_height: lh,
-        } => {
-            unsafe {
-                root.write(r);
-                width.write(w);
-                height.write(h);
-                logical_width.write(lw);
-                logical_height.write(lh);
-                size.write(0);
-            }
-            handle.taken_pending.store(true, Ordering::Release);
-            2
-        }
-        Work::Pixels {
-            pixels,
-            width: w,
-            height: h,
-        } => {
-            if out.is_null() || pixels.len() > capacity {
-                return -2;
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(pixels.as_ptr(), out, pixels.len());
-                width.write(w);
-                height.write(h);
-                size.write(pixels.len());
-                root.write(std::ptr::null_mut());
-            }
-            1
-        }
-    }
-}
-
-/// Rent a buffer of at least `size` bytes for the caller to render into.
-///
-/// Returns a stable pointer to the buffer's contents; `out_len` receives the
-/// buffer length. The host must hand this pointer back through
-/// `hm_present_offer_rented`. Returns null on a null handle or zero size.
-///
-/// # Safety
-/// `handle` must be a live handle from `hm_present_create`; `out_len` must be a
-/// valid pointer.
-#[no_mangle]
-pub unsafe extern "C" fn hm_present_rent(
-    handle: *mut PresentHandle,
-    size: usize,
-    out_len: *mut usize,
-) -> *mut u8 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return std::ptr::null_mut();
-    };
-    if size == 0 || out_len.is_null() {
-        return std::ptr::null_mut();
-    }
-    let buffer = handle.queue.rent_buffer(size);
-    unsafe { out_len.write(buffer.len()) };
-    // The buffer is parked in the handle so its address stays valid while the
-    // host renders into it; offering it moves it back out.
-    let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
-    *parked = Some(buffer);
-    match parked.as_mut() {
-        Some(buffer) => buffer.as_mut_ptr(),
-        None => std::ptr::null_mut(),
-    }
-}
-
-/// Hand back a buffer from `hm_present_rent` as the next frame.
-///
-/// Returns 1 when accepted, 0 when the queue is stopping or nothing was rented.
-///
-/// # Safety
-/// `handle` must be a live handle from `hm_present_create`, and the buffer must
-/// have been rented from it and not yet offered.
-#[no_mangle]
-pub unsafe extern "C" fn hm_present_offer_rented(
-    handle: *mut PresentHandle,
-    width: u32,
-    height: u32,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return 0;
-    };
-    let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
-    match parked.take() {
-        Some(buffer) => i32::from(handle.queue.offer_pixels(buffer, width, height)),
-        None => 0,
-    }
-}
-
-/// Give a presented buffer back so the next rent reuses it.
-///
-/// # Safety
-/// `handle` must be a live handle from `hm_present_create`.
-#[no_mangle]
-pub unsafe extern "C" fn hm_present_recycle(
-    handle: *mut PresentHandle,
-    pixels: *mut u8,
-    size: usize,
-) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return;
-    };
-    if pixels.is_null() || size == 0 {
-        return;
-    }
-    // The worker no longer needs the frame; take ownership back so the memory is
-    // reused instead of freed and reallocated every frame.
-    let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
-    if parked.is_some() {
-        return;
-    }
-    let buffer = unsafe { Vec::from_raw_parts(pixels, size, size) };
-    *parked = Some(buffer);
-    let taken = parked.take();
-    drop(parked);
-    if let Some(buffer) = taken {
-        handle.queue.recycle(buffer);
-    }
-}
-
-/// Take the next job and, when it carries pixels, present them through the host
-/// callback without copying them anywhere.
-///
-/// This is the whole point of renting: the frame never leaves the buffer the
-/// queue owns, so a 14MB memcpy per frame disappears from the main thread.
-///
-/// `present` is called with the buffer and the frame size; its return value
-/// decides the recorded outcome.
-///
-/// Returns 1 when a frame was presented, 2 when the job needs rendering through
-/// `hm_present_take_work`, 0 when idle or stopping.
-///
-/// # Safety
-/// `handle` must be a live handle from `hm_present_create`; `present` must be a
-/// valid function pointer.
-#[no_mangle]
-pub unsafe extern "C" fn hm_present_take_and_present(
-    handle: *mut PresentHandle,
-    timeout_ms: u64,
-    present: unsafe extern "C" fn(
-        context: *mut u8,
-        pixels: *const u8,
-        size: usize,
-        width: u32,
-        height: u32,
-    ) -> bool,
-    context: *mut u8,
-    root: *mut *mut u8,
-    width: *mut u32,
-    height: *mut u32,
-    logical_width: *mut f64,
-    logical_height: *mut f64,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return 0;
-    };
-    if root.is_null()
-        || width.is_null()
-        || height.is_null()
-        || logical_width.is_null()
-        || logical_height.is_null()
-    {
-        return 0;
-    }
-    match handle.queue.take_work(Duration::from_millis(timeout_ms)) {
-        Work::Stop | Work::Idle => 0,
-        Work::Pixels {
-            pixels,
-            width: w,
-            height: h,
-        } => {
-            let presented = unsafe { present(context, pixels.as_ptr(), pixels.len(), w, h) };
-            // The buffer goes back to the pool, so the next rent allocates
-            // nothing.
-            handle.queue.recycle(pixels);
-            i32::from(presented)
-        }
-        Work::Render {
-            root: r,
-            width: w,
-            height: h,
-            logical_width: lw,
-            logical_height: lh,
-        } => {
-            unsafe {
-                root.write(r);
-                width.write(w);
-                height.write(h);
-                logical_width.write(lw);
-                logical_height.write(lh);
-            }
-            handle.taken_pending.store(true, Ordering::Release);
-            2
-        }
-    }
-}
-
-/// Return a buffer that was rented but never offered.
-///
-/// Must be called on every path that rents and then does not hand the frame
-/// over: rendering failed, or the frame took the synchronous route. Leaving it
-/// rented leaks the buffer and the next rent overwrites the slot, so the caller
-/// would keep writing through a stale pointer.
-///
-/// # Safety
-/// `handle` must be a live handle from `hm_present_create`.
-#[no_mangle]
-pub unsafe extern "C" fn hm_present_release_rented(handle: *mut PresentHandle) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return;
-    };
-    let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(buffer) = parked.take() {
-        handle.queue.recycle(buffer);
     }
 }

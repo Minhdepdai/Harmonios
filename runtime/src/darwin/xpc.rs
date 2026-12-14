@@ -42,7 +42,7 @@ const XPC_PIPE_REPLY: u32 = MiscMachRoutine::XpcPipeReply.raw();
 const REPLY_CAPACITY: usize = 32;
 // QuartzCore's DisplayInfo MIG reply has a 1096-byte maximum body.
 const MACH_SERVICE_REPLY_CAPACITY: usize = 1096;
-const LOCAL_MESSAGE_CAPACITY: usize = 8;
+pub(crate) const LOCAL_MESSAGE_CAPACITY: usize = 64;
 const LOCAL_MESSAGE_BODY_CAPACITY: usize = 4096;
 const MAX_TRAILER_SIZE: usize = 68;
 const LOCAL_MESSAGE_BYTES: usize = LOCAL_MESSAGE_BODY_CAPACITY + MAX_TRAILER_SIZE;
@@ -158,6 +158,7 @@ struct Buffers {
     replies: [PendingReply; REPLY_CAPACITY],
     reply_count: usize,
     local_messages: [LocalMessage; LOCAL_MESSAGE_CAPACITY],
+    local_head: usize,
     local_message_count: usize,
     connections: [u32; 64],
     /// The launchd-pipe endpoint handed to the guest after the "w00t"
@@ -209,12 +210,15 @@ impl Default for State {
                 std::alloc::handle_alloc_error(layout);
             }
             // Write valid default values for any non-all-zero fields (Option::None
-            // with niche or enums) in place without a stack temporary.
-            for slot in &mut (*ptr).replies {
-                std::ptr::write(slot, PendingReply::default());
+            // with niche or enums) via raw pointers without materializing `&mut`
+            // references over zeroed memory.
+            let replies_ptr = std::ptr::addr_of_mut!((*ptr).replies).cast::<PendingReply>();
+            for i in 0..REPLY_CAPACITY {
+                std::ptr::write(replies_ptr.add(i), PendingReply::default());
             }
-            for slot in &mut (*ptr).local_messages {
-                std::ptr::write(slot, LocalMessage::default());
+            let local_ptr = std::ptr::addr_of_mut!((*ptr).local_messages).cast::<LocalMessage>();
+            for i in 0..LOCAL_MESSAGE_CAPACITY {
+                std::ptr::write(local_ptr.add(i), LocalMessage::default());
             }
             Box::from_raw(ptr)
         };
@@ -239,8 +243,8 @@ unsafe impl Sync for State {}
 struct Claim<'a>(&'a State);
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.0.owner_tid.store(0, Ordering::Release);
-        if self.0.waiters.load(Ordering::Acquire) > 0 {
+        self.0.owner_tid.store(0, Ordering::SeqCst);
+        if self.0.waiters.load(Ordering::SeqCst) > 0 {
             let _guard = self.0.lock_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.0.lock_cv.notify_all();
         }
@@ -279,17 +283,17 @@ impl State {
         let me = current_thread_token();
         match self
             .owner_tid
-            .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
         {
             Ok(_) => {}
             Err(cur) if cur == me => return None,
             Err(_) => {
-                self.waiters.fetch_add(1, Ordering::AcqRel);
+                self.waiters.fetch_add(1, Ordering::SeqCst);
                 let mut guard = self.lock_mu.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     match self
                         .owner_tid
-                        .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+                        .compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
                     {
                         Ok(_) => break,
                         Err(cur) if cur == me => {
@@ -310,7 +314,7 @@ impl State {
             }
         }
         let _claim = Claim(self);
-        Some(operation(unsafe { &mut **self.buffers.get() }))
+        Some(operation(unsafe { &mut *self.buffers.get() }))
     }
 }
 
@@ -354,12 +358,47 @@ impl Buffers {
         self.replies[self.reply_count] = PendingReply::default();
     }
 
+    #[inline]
+    fn local_slot_index(&self, logical_index: usize) -> usize {
+        (self.local_head + logical_index) % LOCAL_MESSAGE_CAPACITY
+    }
+
+    #[inline]
+    fn local_message_at(&self, logical_index: usize) -> &LocalMessage {
+        &self.local_messages[self.local_slot_index(logical_index)]
+    }
+
+    #[inline]
+    fn local_message_at_mut(&mut self, logical_index: usize) -> &mut LocalMessage {
+        let phys = self.local_slot_index(logical_index);
+        &mut self.local_messages[phys]
+    }
+
+    #[inline]
+    fn local_push_slot(&mut self) -> Option<&mut LocalMessage> {
+        if self.local_message_count == LOCAL_MESSAGE_CAPACITY {
+            None
+        } else {
+            let phys = (self.local_head + self.local_message_count) % LOCAL_MESSAGE_CAPACITY;
+            Some(&mut self.local_messages[phys])
+        }
+    }
+
     fn remove_local_message(&mut self, index: usize) {
+        if index == 0 {
+            self.local_messages[self.local_head] = LocalMessage::default();
+            self.local_head = (self.local_head + 1) % LOCAL_MESSAGE_CAPACITY;
+            self.local_message_count -= 1;
+            return;
+        }
         for position in index..self.local_message_count - 1 {
-            self.local_messages[position] = self.local_messages[position + 1];
+            let dst = self.local_slot_index(position);
+            let src = self.local_slot_index(position + 1);
+            self.local_messages[dst] = self.local_messages[src];
         }
         self.local_message_count -= 1;
-        self.local_messages[self.local_message_count] = LocalMessage::default();
+        let last = self.local_slot_index(self.local_message_count);
+        self.local_messages[last] = LocalMessage::default();
     }
 }
 
@@ -478,12 +517,27 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
     if let Some(routed) = process.mach_hub.try_route_send(process, address, size, &[]) {
         return Some(routed);
     }
+    send_unrouted(process, frame, address, size)
+}
+
+pub(super) fn send_unrouted(
+    process: &Process,
+    frame: &TrapFrame,
+    address: u64,
+    size: usize,
+) -> Option<u32> {
+    if !(24..=1_048_576).contains(&size) {
+        return None;
+    }
     if super::vpm_proc::is_simulator_mode() {
+        let remote = frame.arguments[3] as u32;
+        if remote != 0 && process.ports.has_receive(remote) {
+            return None;
+        }
         // In Full Simulator Mode, `/sbin/launchd`, `backboardd`, and all daemons are real:
         // never intercept sends with standalone mock services.
         let id = (frame.arguments[4] >> 32) as u32;
         if id == 0x7730_3074 || id == 0x7749_4e74 {
-            let remote = frame.arguments[3] as u32;
             let info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, remote);
             console_line(
                 process,
@@ -746,10 +800,11 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                     process.ports.acquire_send(buffers.pipe_port);
                     Some(buffers.pipe_port)
                 } else {
-                    process.ports.construct(0x10).ok().map(|p| {
-                        buffers.pipe_port = p;
-                        p
-                    })
+                    process
+                        .ports
+                        .construct(0x10)
+                        .ok()
+                        .inspect(|&p| buffers.pipe_port = p)
                 };
                 if let Some(pipe) = pipe_opt {
                     let mut msg = [0u8; 44];
@@ -760,8 +815,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                     put(&mut msg, 24, 1); // one port descriptor
                     put(&mut msg, 28, pipe);
                     put(&mut msg, 36, 17 << 16); // MOVE_SEND
-                    if buffers.local_message_count < LOCAL_MESSAGE_CAPACITY {
-                        let m = &mut buffers.local_messages[buffers.local_message_count];
+                    if let Some(m) = buffers.local_push_slot() {
                         m.bytes[..44].copy_from_slice(&msg);
                         m.length = 44;
                         m.port = client_recv;
@@ -1256,7 +1310,7 @@ pub(super) fn local_message_waiting(process: &Process, port: u32) -> bool {
         .xpc
         .with(|buffers| {
             (0..buffers.local_message_count).any(|index| {
-                let member = buffers.local_messages[index].port;
+                let member = buffers.local_message_at(index).port;
                 (direct && member == port)
                     || (port_set && process.ports.port_set_contains(port, member))
             })
@@ -1292,12 +1346,12 @@ pub(super) fn complete_machport_event_with_data(
         .xpc
         .with(|buffers| {
             let Some(index) = (0..buffers.local_message_count).find(|i| {
-                let member = buffers.local_messages[*i].port;
+                let member = buffers.local_message_at(*i).port;
                 member == ident || process.ports.port_set_contains(ident, member)
             }) else {
                 return false;
             };
-            let message = &mut buffers.local_messages[index];
+            let message = buffers.local_message_at_mut(index);
             if options & 2 == 0 {
                 // XNU ipc_pset.c:filt_machportprocess: readiness-only EVFILT_MACHPORT
                 // (e.g. launchd's MACH_RCV_SYNC_PEEK = 0x8000 without MACH_RCV_MSG = 0x2)
@@ -1555,6 +1609,15 @@ pub(super) fn send_local(
     send_local_with_auxiliary(process, _frame, address, message_size, &[])
 }
 
+pub(super) fn send_local_unrouted(
+    process: &Process,
+    _frame: &TrapFrame,
+    address: u64,
+    message_size: usize,
+) -> u32 {
+    send_local_unrouted_with_auxiliary(process, _frame, address, message_size, &[])
+}
+
 pub(super) fn send_local_with_auxiliary(
     process: &Process,
     _frame: &TrapFrame,
@@ -1569,6 +1632,17 @@ pub(super) fn send_local_with_auxiliary(
     {
         return routed;
     }
+    send_local_unrouted_with_auxiliary(process, _frame, address, message_size, auxiliary)
+}
+
+pub(super) fn send_local_unrouted_with_auxiliary(
+    process: &Process,
+    _frame: &TrapFrame,
+    address: u64,
+    message_size: usize,
+    auxiliary: &[u8],
+) -> u32 {
+    if auxiliary.len() > 128 { return INVALID_DATA; }
     let Some(read) = process.copy_in else {
         return INVALID_DATA;
     };
@@ -1594,14 +1668,23 @@ pub(super) fn send_local_with_auxiliary(
         return INVALID_DATA;
     };
     let send_once = word(&header, 0).unwrap_or(0) & 255 == 18;
+    let mut self_send_once = false;
     let port = if send_once {
         // Inline send-only messages. Descriptor/reply/voucher transfers need
         // their own copyin transaction, not a silently discarded header field.
         if word(&header, 0) != Some(18) || word(&header, 12) != Some(0) || word(&header, 16) != Some(0) {
             return INVALID_DATA;
         }
-        let Some(target) = process.ports.send_once_target(destination) else { return SEND_INVALID_DEST; };
-        target
+        if let Some(target) = process.ports.send_once_target(destination) {
+            target
+        } else if process.ports.has_receive(destination)
+            && process.ports.self_send_once_refs(destination) > 0
+        {
+            self_send_once = true;
+            destination
+        } else {
+            return SEND_INVALID_DEST;
+        }
     } else { destination };
     if !process.ports.has_receive(port) {
         return SEND_INVALID_DEST;
@@ -1613,15 +1696,14 @@ pub(super) fn send_local_with_auxiliary(
         for index in (0..buffers.local_message_count).rev() {
             if !process
                 .ports
-                .has_receive(buffers.local_messages[index].port)
+                .has_receive(buffers.local_message_at(index).port)
             {
                 buffers.remove_local_message(index);
             }
         }
-        if buffers.local_message_count == LOCAL_MESSAGE_CAPACITY {
+        let Some(slot) = buffers.local_push_slot() else {
             return SEND_TIMED_OUT;
-        }
-        let slot = &mut buffers.local_messages[buffers.local_message_count];
+        };
         slot.bytes.fill(0);
         slot.length = message_size;
         slot.port = port;
@@ -1649,7 +1731,12 @@ pub(super) fn send_local_with_auxiliary(
             return SEND_INVALID_DEST;
         }
         if send_once {
-            if !process.ports.consume_send_once(destination, port) {
+            let consumed = if self_send_once {
+                process.ports.consume_self_send_once(destination)
+            } else {
+                process.ports.consume_send_once(destination, port)
+            };
+            if !consumed {
                 *slot = LocalMessage::default();
                 return SEND_INVALID_DEST;
             }
@@ -1671,9 +1758,68 @@ pub(super) fn send_local_with_auxiliary(
     result.unwrap_or(SEND_TIMED_OUT)
 }
 
-/// Dropping a live send-once right delivers MACH_NOTIFY_SEND_ONCE. Merely
-/// clearing its name would lose a real notification on which clients can wait.
-pub(crate) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
+pub(crate) fn enqueue_kernel_notification(
+    process: &Process,
+    target: u32,
+    msgid: u32,
+    payload_u32: Option<u32>,
+) -> bool {
+    if target == 0 || target == u32::MAX || !process.ports.has_receive(target) {
+        return false;
+    }
+    let size = if payload_u32.is_some() { 36 } else { 24 };
+    let mut raw = vec![0u8; size];
+    for (index, value) in [18 << 8, size as u32, 0, target, 0, msgid]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut raw, index * 4, value);
+    }
+    if let Some(val) = payload_u32 {
+        raw[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        put(&mut raw, 32, val);
+    }
+    if super::vpm_proc::is_simulator_mode() {
+        let ok = process.vpm_inbox.push(crate::mach_hub::DeliveredMessage {
+            dest_port: target,
+            bytes: raw,
+            ool_segments: Vec::new(),
+            auxiliary: Vec::new(),
+            sender_pid: 0,
+            sender_uid: 0,
+            sender_tid: 0,
+        });
+        if ok {
+            process.workqueue.machport_message_arrived(target);
+            process.workqueue.dispatch_manager_message_arrived();
+            process.xpc.notify();
+        }
+        return ok;
+    }
+    let pushed = process
+        .xpc
+        .with(|buffers| {
+            let Some(slot) = buffers.local_push_slot() else {
+                return false;
+            };
+            *slot = LocalMessage::default();
+            slot.port = target;
+            slot.length = size;
+            slot.sender = ReplySender::Kernel;
+            slot.bytes[..size].copy_from_slice(&raw);
+            buffers.local_message_count += 1;
+            true
+        })
+        .unwrap_or(false);
+    if pushed {
+        process.workqueue.machport_message_arrived(target);
+        process.workqueue.dispatch_manager_message_arrived();
+        process.xpc.notify();
+    }
+    pushed
+}
+
+pub(crate) fn drop_alias_or_external_send_once(process: &Process, name: u32) -> Option<u32> {
     if let Some(res) = process.mach_hub.drop_external_send_once(process, name) {
         return Some(res);
     }
@@ -1681,9 +1827,15 @@ pub(crate) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
     if !process.ports.has_receive(target) {
         return Some(if process.ports.discard_send_once(name) { 0 } else { 15 });
     }
+    if super::vpm_proc::is_simulator_mode() {
+        if !process.ports.consume_send_once(name, target) {
+            return Some(15);
+        }
+        let _ = enqueue_kernel_notification(process, target, 71, None);
+        return Some(0);
+    }
     let result = process.xpc.with(|buffers| {
-        if buffers.local_message_count == LOCAL_MESSAGE_CAPACITY { return 6; }
-        let slot = &mut buffers.local_messages[buffers.local_message_count];
+        let Some(slot) = buffers.local_push_slot() else { return 6; };
         *slot = LocalMessage::default();
         slot.port = target;
         slot.length = 24;
@@ -1704,6 +1856,178 @@ pub(crate) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
         process.xpc.notify();
     }
     Some(result)
+}
+
+pub(crate) fn drop_self_send_once(process: &Process, name: u32) -> Option<u32> {
+    if !process.ports.consume_self_send_once(name) {
+        return None;
+    }
+    if process.ports.has_receive(name) {
+        let _ = enqueue_kernel_notification(process, name, 71, None);
+    }
+    Some(0)
+}
+
+/// Dropping a live send-once right delivers MACH_NOTIFY_SEND_ONCE. Merely
+/// clearing its name would lose a real notification on which clients can wait.
+pub(crate) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
+    drop_alias_or_external_send_once(process, name).or_else(|| drop_self_send_once(process, name))
+}
+
+/// Simulator `mach_port_request_notification` following XNU / `iDroid` `ipc.cpp`:
+/// fires `MACH_NOTIFY_DEAD_NAME` (72) for `SEND_POSSIBLE` on an already-dead name,
+/// `MACH_NOTIFY_SEND_POSSIBLE` (66) immediately when `sync != 0`, and
+/// `MACH_NOTIFY_SEND_ONCE` (71) if an error fails after consuming the notify right.
+pub(crate) fn request_notification_sim(
+    process: &Process,
+    target_name: u32,
+    msgid: u32,
+    sync: u32,
+    notify_name: u32,
+    notify_poly: u32,
+) -> Result<u32, u32> {
+    use crate::darwin::abi::KernReturn;
+    use crate::mig::PortDisposition;
+
+    let disp = PortDisposition::from_raw(notify_poly);
+    enum NotifyCopyin {
+        None,
+        LocalReceive(u32),
+        LocalAlias(u32),
+        SelfSendOnce(u32),
+        ExternalSendOnce(u32),
+    }
+
+    let notify_copyin = if notify_name == 0 {
+        NotifyCopyin::None
+    } else if notify_name == u32::MAX {
+        return Err(KernReturn::InvalidCapability.code());
+    } else {
+        match disp {
+            Some(PortDisposition::MakeSendOnce) => {
+                if !process.ports.has_receive(notify_name) && !process.ports.has_send(notify_name) {
+                    return Err(KernReturn::InvalidRight.code());
+                }
+                NotifyCopyin::LocalReceive(notify_name)
+            }
+            Some(PortDisposition::MoveSendOnce) => {
+                if let Some(target) = process.ports.send_once_target(notify_name) {
+                    if !process.ports.consume_send_once(notify_name, target) {
+                        return Err(KernReturn::InvalidRight.code());
+                    }
+                    NotifyCopyin::LocalAlias(target)
+                } else if process.ports.consume_self_send_once(notify_name) {
+                    NotifyCopyin::SelfSendOnce(notify_name)
+                } else if process.mach_hub.is_remote_port(process.pid, notify_name) {
+                    NotifyCopyin::ExternalSendOnce(notify_name)
+                } else {
+                    return Err(KernReturn::InvalidRight.code());
+                }
+            }
+            _ => return Err(KernReturn::InvalidRight.code()),
+        }
+    };
+
+    let notify_target = match notify_copyin {
+        NotifyCopyin::None => 0,
+        NotifyCopyin::LocalReceive(t)
+        | NotifyCopyin::LocalAlias(t)
+        | NotifyCopyin::SelfSendOnce(t) => t,
+        NotifyCopyin::ExternalSendOnce(_) => 0,
+    };
+
+    let fail_notify = || match notify_copyin {
+        NotifyCopyin::None => {}
+        NotifyCopyin::LocalReceive(t)
+        | NotifyCopyin::LocalAlias(t)
+        | NotifyCopyin::SelfSendOnce(t) => {
+            let _ = enqueue_kernel_notification(process, t, 71, None);
+        }
+        NotifyCopyin::ExternalSendOnce(n) => {
+            let _ = process.mach_hub.drop_external_send_once(process, n);
+        }
+    };
+
+    if target_name == 0 {
+        fail_notify();
+        return Err(KernReturn::InvalidArgument.code());
+    }
+
+    let is_already_dead = target_name == u32::MAX
+        || process.ports.port_type(target_name) == Ok(1 << 20);
+    if is_already_dead {
+        if msgid == 72 {
+            if notify_name != 0 {
+                fail_notify();
+                return Err(KernReturn::InvalidArgument.code());
+            }
+            return Ok(0);
+        }
+        if msgid == 66 {
+            if notify_name != 0 {
+                if target_name != u32::MAX {
+                    let _ = process.ports.modify_dead_name_refs(target_name, 1);
+                }
+                if matches!(notify_copyin, NotifyCopyin::ExternalSendOnce(n) if n != 0) {
+                    let _ = process.mach_hub.drop_external_send_once(process, notify_name);
+                } else {
+                    let _ = enqueue_kernel_notification(process, notify_target, 72, Some(target_name));
+                }
+            }
+            return Ok(0);
+        }
+    }
+
+    let store_notify = match notify_copyin {
+        NotifyCopyin::None => 0,
+        NotifyCopyin::LocalReceive(n)
+        | NotifyCopyin::LocalAlias(n)
+        | NotifyCopyin::SelfSendOnce(n) => n,
+        NotifyCopyin::ExternalSendOnce(n) => n,
+    };
+    let store_poly = if matches!(
+        notify_copyin,
+        NotifyCopyin::LocalAlias(_) | NotifyCopyin::SelfSendOnce(_)
+    ) {
+        PortDisposition::MakeSendOnce as u32
+    } else {
+        notify_poly
+    };
+
+    let (swap_notify, swap_poly) = if msgid == 66 && sync != 0 && notify_name != 0 {
+        (0, store_poly)
+    } else {
+        (store_notify, store_poly)
+    };
+
+    let mut previous = match process
+        .ports
+        .request_notification(target_name, msgid, swap_notify, swap_poly)
+    {
+        Ok(prev) => prev,
+        Err(err) => {
+            fail_notify();
+            return Err(err);
+        }
+    };
+
+    if msgid == 69 {
+        if let Some(hub_prev) = process.mach_hub.set_port_destroyed_notify(
+            process,
+            target_name,
+            swap_notify,
+            previous == 0,
+        ) {
+            previous = hub_prev;
+        }
+    } else if msgid == 66 && sync != 0 && notify_name != 0 {
+        let _ = enqueue_kernel_notification(process, notify_target, 66, Some(target_name));
+    }
+
+    if previous != 0 && previous != u32::MAX && process.ports.has_receive(previous) {
+        previous = process.ports.make_send_once(previous).unwrap_or(0);
+    }
+    Ok(previous)
 }
 
 fn encode_trailer(
@@ -1745,15 +2069,8 @@ fn encode_trailer(
         put(bytes, length + 16, uid);
         if trailer >= 52 {
             let (euid, egid, ruid, rgid, asid, pidver) = if super::vpm_proc::is_simulator_mode() {
-                if let Some(snap) = super::vpm_proc::snapshot_pid(pid) {
-                    (
-                        snap.cred.euid,
-                        snap.cred.egid,
-                        snap.cred.ruid,
-                        snap.cred.rgid,
-                        snap.asid as u32,
-                        1u32,
-                    )
+                if let Some((_, euid, egid, ruid, rgid, asid)) = super::vpm_proc::cred_of_pid(pid) {
+                    (euid, egid, ruid, rgid, asid, 1u32)
                 } else {
                     (uid, uid, uid, uid, 100_000, 1)
                 }
@@ -1803,7 +2120,8 @@ fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveL
             auxiliary_capacity: 0,
         });
     }
-    if a[2] >> 32 != 2 {
+    let nvec = ((a[2] >> 32) as u32).max(a[6] as u32);
+    if nvec != 1 && nvec != 2 {
         return None;
     }
     let read = process.copy_in?;
@@ -1813,17 +2131,28 @@ fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveL
             process.host_context,
             a[0],
             vectors.as_mut_ptr(),
-            vectors.len(),
+            (nvec as usize) * 24,
         )
     } != 0
     {
         return None;
     }
-    let auxiliary_data = u64::from_le_bytes(vectors[24..32].try_into().ok()?);
-    let auxiliary_overwrite = u64::from_le_bytes(vectors[32..40].try_into().ok()?);
-    let auxiliary_capacity = word(&vectors, 44)? as usize;
-    let auxiliary_address = if auxiliary_overwrite != 0 { auxiliary_overwrite } else { auxiliary_data };
-    if auxiliary_capacity != 0 && (auxiliary_address == 0 || auxiliary_capacity < 8) { return None; }
+    let (auxiliary_address, auxiliary_capacity) = if nvec == 2 {
+        let auxiliary_data = u64::from_le_bytes(vectors[24..32].try_into().ok()?);
+        let auxiliary_overwrite = u64::from_le_bytes(vectors[32..40].try_into().ok()?);
+        let cap = word(&vectors, 44)? as usize;
+        let addr = if auxiliary_overwrite != 0 {
+            auxiliary_overwrite
+        } else {
+            auxiliary_data
+        };
+        if cap != 0 && (addr == 0 || cap < 8) {
+            return None;
+        }
+        (addr, cap)
+    } else {
+        (0, 0)
+    };
     let data = u64::from_le_bytes(vectors[..8].try_into().ok()?);
     let receive_address = u64::from_le_bytes(vectors[8..16].try_into().ok()?);
     Some(ReceiveLayout {
@@ -1934,11 +2263,11 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let write = process.copy_out?;
     process.xpc.with(|buffers| {
         let index = (0..buffers.local_message_count).find(|index| {
-            let member = buffers.local_messages[*index].port;
+            let member = buffers.local_message_at(*index).port;
             (direct && member == port)
                 || (port_set && process.ports.port_set_contains(port, member))
         })?;
-        let message = &mut buffers.local_messages[index];
+        let message = buffers.local_message_at_mut(index);
         let length = message.length;
         // Witness: deliveries to the launchd-pipe registration port show
         // whether the guest actually picks up the queued pipe endpoint.
@@ -2094,15 +2423,8 @@ fn encode_trailer_explicit(
         put(bytes, length + 16, uid);
         if trailer >= 52 {
             let (euid, egid, ruid, rgid, asid, pidver) = if super::vpm_proc::is_simulator_mode() {
-                if let Some(snap) = super::vpm_proc::snapshot_pid(pid) {
-                    (
-                        snap.cred.euid,
-                        snap.cred.egid,
-                        snap.cred.ruid,
-                        snap.cred.rgid,
-                        snap.asid as u32,
-                        1u32,
-                    )
+                if let Some((_, euid, egid, ruid, rgid, asid)) = super::vpm_proc::cred_of_pid(pid) {
+                    (euid, egid, ruid, rgid, asid, 1u32)
                 } else {
                     (uid, uid, uid, uid, 100_000, 1)
                 }
@@ -2178,11 +2500,10 @@ fn deliver_vpm_message_bytes(
         }
     }
     let body_len = msg.bytes.len();
-    let mut out = vec![0u8; body_len + trailer];
-    out[..body_len].copy_from_slice(&msg.bytes);
+    msg.bytes.resize(body_len + trailer, 0);
     let port_context = process.ports.get_context(msg.dest_port).unwrap_or(0);
     encode_trailer_explicit(
-        &mut out,
+        &mut msg.bytes,
         body_len,
         trailer,
         msg.sender_uid,
@@ -2190,7 +2511,15 @@ fn deliver_vpm_message_bytes(
         msg.sender_tid,
         port_context,
     );
-    if unsafe { write(process.host_context, dest_address, out.as_ptr(), out.len()) } != 0 {
+    if unsafe {
+        write(
+            process.host_context,
+            dest_address,
+            msg.bytes.as_ptr(),
+            msg.bytes.len(),
+        )
+    } != 0
+    {
         if let Some(deallocate) = process.vm_deallocate {
             for (_, addr, alloc_size) in mappings {
                 unsafe { deallocate(process.host_context, addr, alloc_size) };
@@ -2218,12 +2547,12 @@ fn receive_vpm_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if layout.capacity < length + trailer {
         let dest_port = msg.dest_port;
         process.vpm_inbox.push_front(msg);
-        if a[1] & RCV_LARGE != 0 && a[1] & RCV_STACK == 0 && layout.capacity >= 16 {
+        if a[1] & RCV_LARGE != 0 && a[1] & RCV_STACK == 0 && layout.capacity >= 8 {
             if let Some(size_addr) = layout.address.checked_add(4) {
                 let bytes = (length as u32).to_le_bytes();
                 let _ = unsafe { write(process.host_context, size_addr, bytes.as_ptr(), 4) };
             }
-            if a[1] & RCV_LARGE_IDENTITY != 0 {
+            if a[1] & RCV_LARGE_IDENTITY != 0 && layout.capacity >= 16 {
                 if let Some(port_addr) = layout.address.checked_add(12) {
                     let bytes = dest_port.to_le_bytes();
                     let _ = unsafe { write(process.host_context, port_addr, bytes.as_ptr(), 4) };
@@ -2283,7 +2612,7 @@ pub(super) fn receive_ready(process: &Process, frame: &TrapFrame, _vector: bool)
             1 => receive_timer_once(process, frame),
             2 => receive_once(process, frame),
             3 => receive_local_once(process, frame),
-            4 | _ => receive_vpm_once(process, frame),
+            4.. => receive_vpm_once(process, frame),
         };
         if let Some(result) = result {
             if result == 0 {
@@ -2299,9 +2628,14 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
     process.copy_out?;
     let a = frame.arguments;
     let vector = a[1] & 0x1_0000_0000 != 0;
+    let nvec = if vector {
+        ((a[2] >> 32) as u32).max(a[6] as u32)
+    } else {
+        0
+    };
     // The scalar receive-only ABI ignores the packed send header. Libxpc
     // keeps those words when retrying a MACH_RCV_LARGE receive.
-    if a[1] & 3 != 2 || (vector && a[2] >> 32 != 2) || requested_trailer(a[1]).is_none() {
+    if a[1] & 3 != 2 || (vector && nvec != 1 && nvec != 2) || requested_trailer(a[1]).is_none() {
         return None;
     }
     if vector && !local_receive_layout(process, frame).is_some_and(|layout| layout.address != 0) {
@@ -2311,17 +2645,30 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) else {
         return receive_ready(process, frame, vector);
     };
-    if a[1] & 0x100 != 0 {
-        return receive_ready(process, frame, vector);
-    }
+    let timed_wait = a[1] & 0x100 != 0;
     let started = std::time::Instant::now();
+    let rcv_deadline = if timed_wait {
+        let timeout_ms = a[7] as u32;
+        if timeout_ms == 0 {
+            return receive_ready(process, frame, vector);
+        }
+        Some(started + Duration::from_millis(u64::from(timeout_ms)))
+    } else {
+        None
+    };
     let is_port_set = process.ports.has_port_set(port);
     let is_scene_port = port != 0 && port == process.xpc.scene_port.load(Ordering::Acquire);
     let mut logged_sim_wait = false;
+    let mut waited = false;
     loop {
         let observed = *process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(result) = receive_ready(process, frame, vector) {
             return Some(result);
+        }
+        if let Some(deadline) = rcv_deadline {
+            if std::time::Instant::now() >= deadline {
+                return Some(0x1000_4003);
+            }
         }
         if process.stopping.load(Ordering::Acquire) {
             return Some(0x10004005);
@@ -2330,7 +2677,11 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(0x10004003);
         }
         if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
-            return Some(0x10004002);
+            return Some(if super::vpm_proc::is_simulator_mode() && waited {
+                0x1000_4009 // MACH_RCV_PORT_DIED
+            } else {
+                0x10004002 // MACH_RCV_INVALID_NAME
+            });
         }
         // Synchronous XPC/MIG waits (e.g. NSXPCConnection -> com.apple.lsd.advertisingidentifiers
         // or MobileGestalt) block on a single private reply port, never a RunLoop port set or
@@ -2351,13 +2702,26 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             console_line(
                 process,
                 format_args!(
-                    "SimXpcWait >=3s: pid={} exe={} port=0x{port:x} ({owner_info})",
-                    process.pid, exe
+                    "SimXpcWait >=3s: pid={} exe={} port=0x{port:x} opts=0x{:x} ({owner_info})",
+                    process.pid, exe, a[1]
                 ),
             );
-            if owner_info.contains("holders=[]") {
+            if owner_info.contains("holders=[]") || owner_info == "local-only" {
                 let (p_in, p_kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(process.pid);
-                console_line(process, format_args!("SimXpcWaitEmpty pid={}: {p_in}", process.pid));
+                let local_n = process
+                    .xpc
+                    .with(|b| b.local_message_count)
+                    .unwrap_or(usize::MAX);
+                console_line(
+                    process,
+                    format_args!(
+                        "SimXpcWaitEmpty pid={}: ptype={:?} self_so={} local_n={local_n} a2=0x{:x} a3=0x{:x} a4=0x{:x} a5=0x{:x} a6=0x{:x} a7=0x{:x} {p_in}",
+                        process.pid,
+                        process.ports.port_type(port),
+                        process.ports.self_send_once_refs(port),
+                        a[2], a[3], a[4], a[5], a[6], a[7]
+                    ),
+                );
                 console_line(process, format_args!("SimXpcWaitEmpty pid={}: {p_kq}", process.pid));
             }
             static LAST_LAUNCHD_DIAG_MS: std::sync::atomic::AtomicU64 =
@@ -2369,8 +2733,9 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let prev_ms = LAST_LAUNCHD_DIAG_MS.load(std::sync::atomic::Ordering::Relaxed);
-            if owner_info.contains("peer=1(/sbin/launchd)")
-                && LAUNCHD_DIAG_COUNT.load(std::sync::atomic::Ordering::Relaxed) < 4
+            if (owner_info.contains("peer=1(/sbin/launchd)")
+                || owner_info.contains("/backboardd)"))
+                && LAUNCHD_DIAG_COUNT.load(std::sync::atomic::Ordering::Relaxed) < 8
                 && now_ms.saturating_sub(prev_ms) >= 5000
                 && LAST_LAUNCHD_DIAG_MS
                     .compare_exchange(
@@ -2422,23 +2787,40 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             continue;
         }
         // Wake near the earliest armed Mach timer on this port/set instead of
-        // polling at a fixed 20ms quantum, while clamping to >=250us so a
-        // racing timer deadline can never spin the host CPU.
-        let wait = match (process.clock, process.ports.earliest_timer_deadline(port)) {
+        // polling at a fixed 20ms quantum, while avoiding idle 50Hz wake storms
+        // across dormant simulator daemon threads.
+        let idle_fallback =
+            if super::vpm_proc::is_simulator_mode() && !is_port_set && !logged_sim_wait {
+                Duration::from_secs(3)
+                    .saturating_sub(started.elapsed())
+                    .clamp(Duration::from_millis(20), Duration::from_millis(250))
+            } else {
+                Duration::from_millis(500)
+            };
+        let mut wait = match (process.clock, process.ports.earliest_timer_deadline(port)) {
             (Some(clock), Some(deadline)) => {
                 let mut now = 0u64;
                 if unsafe { clock(process.host_context, 0, &mut now) } == 0 {
                     Duration::from_nanos(deadline.saturating_sub(now))
-                        .clamp(Duration::from_micros(250), Duration::from_millis(20))
+                        .clamp(Duration::from_micros(250), Duration::from_millis(250))
                 } else {
-                    Duration::from_millis(20)
+                    idle_fallback
                 }
             }
-            _ => Duration::from_millis(20),
+            _ => idle_fallback,
         };
+        if let Some(deadline) = rcv_deadline {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                drop(epoch);
+                return receive_ready(process, frame, vector).or(Some(0x1000_4003));
+            }
+            wait = wait.min(rem);
+        }
         // As with ulock, let another guest worker execute while the calling
         // thread waits for a real reply or local message. Never hold the
         // notification mutex while reacquiring the guest execution gate.
+        waited = true;
         unsafe {
             leave();
         }
@@ -3958,5 +4340,179 @@ mod tests {
         for (format, size) in expected {
             assert_eq!(requested_trailer(format << 24), size, "format={format}");
         }
+    }
+
+    #[test]
+    fn mach_rcv_timeout_with_nonzero_ms_waits_and_times_out_or_wakes_and_supports_one_vector() {
+        unsafe extern "C" fn noop_gate() {}
+
+        let mut memory = [0u8; 8192];
+        let mut process = Process::new(1001, 1, 1);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.wait_leave = Some(noop_gate);
+        process.wait_enter = Some(noop_gate);
+
+        let recv_port = process.ports.construct(0x10).unwrap();
+        // 1. Timed receive with 30ms timeout on empty port waits >=25ms and returns MACH_RCV_TIMED_OUT.
+        let vec_addr = 512usize;
+        let rx_buf = 1024usize;
+        memory[vec_addr..vec_addr + 8].copy_from_slice(&(rx_buf as u64).to_le_bytes());
+        memory[vec_addr + 8..vec_addr + 16].copy_from_slice(&0u64.to_le_bytes());
+        put(&mut memory[vec_addr..], 16, 0);
+        put(&mut memory[vec_addr..], 20, 256);
+
+        let timed_vec_frame = TrapFrame {
+            number: -47,
+            arguments: [
+                vec_addr as u64,
+                0x1_0000_0102 | (7 << 24), // MACH64_MSG_VECTOR | MACH_RCV_MSG | MACH_RCV_TIMEOUT
+                (1u64 << 32),              // nvec = 1
+                0,
+                0,
+                u64::from(recv_port) << 32,
+                1,
+                30, // 30ms timeout
+            ],
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        assert_eq!(receive(&process, &timed_vec_frame), Some(0x1000_4003));
+        assert!(t0.elapsed() >= Duration::from_millis(20));
+
+        // 2. Same 1-vector receive wakes immediately once a local message is queued.
+        let send_buf = 2048usize;
+        put(&mut memory[send_buf..], 0, 19); // COPY_SEND
+        put(&mut memory[send_buf..], 4, 24);
+        put(&mut memory[send_buf..], 8, recv_port);
+        put(&mut memory[send_buf..], 20, 0x1234);
+        assert_eq!(send_local(&process, &TrapFrame::default(), send_buf as u64, 24), 0);
+        assert_eq!(receive(&process, &timed_vec_frame), Some(0));
+        assert_eq!(word(&memory[rx_buf..], 20), Some(0x1234));
+    }
+
+    #[test]
+    fn receive_vpm_once_writes_size_for_8_byte_rcv_large_probe_and_keeps_message() {
+        let mut memory = [0u8; 8192];
+        let mut process = Process::new(1002, 1, 1);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let recv_port = process.ports.construct(0x10).unwrap();
+
+        let mut msg_bytes = vec![0u8; 64];
+        put(&mut msg_bytes, 0, 0x1200);
+        put(&mut msg_bytes, 4, 64);
+        put(&mut msg_bytes, 12, recv_port);
+        put(&mut msg_bytes, 20, 0x5678);
+        assert!(process.vpm_inbox.push(crate::mach_hub::DeliveredMessage {
+            dest_port: recv_port,
+            bytes: msg_bytes,
+            ool_segments: Vec::new(),
+            auxiliary: Vec::new(),
+            sender_pid: 1,
+            sender_uid: 0,
+            sender_tid: 1,
+        }));
+
+        let probe_addr = 1024u64;
+        let probe_frame = TrapFrame {
+            number: -47,
+            arguments: [
+                probe_addr,
+                2 | RCV_LARGE | RCV_LARGE_IDENTITY | (7 << 24),
+                0,
+                0,
+                0,
+                u64::from(recv_port) << 32,
+                8,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(receive_vpm_once(&process, &probe_frame), Some(RCV_TOO_LARGE));
+        assert_eq!(word(&memory[probe_addr as usize..], 4), Some(64));
+
+        let full_addr = 2048u64;
+        let full_frame = TrapFrame {
+            number: -47,
+            arguments: [
+                full_addr,
+                2 | (7 << 24),
+                0,
+                0,
+                0,
+                u64::from(recv_port) << 32,
+                256,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(receive_vpm_once(&process, &full_frame), Some(0));
+        assert_eq!(word(&memory[full_addr as usize..], 20), Some(0x5678));
+    }
+
+    #[test]
+    fn request_notification_sim_handles_send_possible_dead_name_and_error_send_once() {
+        let mut memory = [0u8; 8192];
+        let mut process = Process::new(1003, 1, 1);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let notify = process.ports.construct(0).unwrap();
+        let target = process.ports.construct(0x10).unwrap();
+
+        // 1. SEND_POSSIBLE (66) with sync=1 immediately enqueues MACH_NOTIFY_SEND_POSSIBLE (66).
+        assert_eq!(
+            request_notification_sim(&process, target, 66, 1, notify, 21),
+            Ok(0)
+        );
+        let rx_frame = TrapFrame {
+            number: -47,
+            arguments: [
+                2048,
+                2 | (7 << 24),
+                0,
+                0,
+                0,
+                u64::from(notify) << 32,
+                256,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(receive_local_once(&process, &rx_frame), Some(0));
+        assert_eq!(word(&memory[2048..], 20), Some(66));
+        assert_eq!(word(&memory[2048..], 32), Some(target));
+
+        // 2. Kill target receive right leaving a DEAD_NAME slot, then request SEND_POSSIBLE (66):
+        //    must increment dead_name refs and immediately enqueue MACH_NOTIFY_DEAD_NAME (72).
+        assert_eq!(process.ports.destruct_relaxed_with_rescue(target, 0, false), 0);
+        assert_eq!(process.ports.port_type(target), Ok(1 << 20));
+        assert_eq!(
+            process.ports.get_refs(target, super::super::abi::MachPortRight::DeadName),
+            Ok(1)
+        );
+        assert_eq!(
+            request_notification_sim(&process, target, 66, 0, notify, 21),
+            Ok(0)
+        );
+        assert_eq!(
+            process.ports.get_refs(target, super::super::abi::MachPortRight::DeadName),
+            Ok(2)
+        );
+        assert_eq!(receive_local_once(&process, &rx_frame), Some(0));
+        assert_eq!(word(&memory[2048..], 20), Some(72));
+        assert_eq!(word(&memory[2048..], 32), Some(target));
+
+        // 3. DEAD_NAME (72) on an already-dead target returns InvalidArgument (4) AND fires
+        //    MACH_NOTIFY_SEND_ONCE (71) onto notify.
+        assert_eq!(
+            request_notification_sim(&process, target, 72, 0, notify, 21),
+            Err(4)
+        );
+        assert_eq!(receive_local_once(&process, &rx_frame), Some(0));
+        assert_eq!(word(&memory[2048..], 20), Some(71));
     }
 }

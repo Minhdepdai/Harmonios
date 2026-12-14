@@ -16,24 +16,15 @@ const EBADF: u32 = 9;
 const ENAMETOOLONG: u32 = 63;
 
 fn read_path(process: &Process, address: u64, path: &mut [u8; MAX_PATH]) -> Result<usize, u32> {
-    let read = process.copy_in.ok_or(EFAULT)?;
-    for index in 0..MAX_PATH {
-        if unsafe {
-            read(
-                process.host_context,
-                address.wrapping_add(index as u64),
-                path.as_mut_ptr().add(index),
-                1,
-            )
-        } != 0
-        {
-            return Err(EFAULT);
-        }
-        if path[index] == 0 {
-            return if index == 0 { Err(ENOENT) } else { Ok(index) };
-        }
+    if address == 0 {
+        return Err(EFAULT);
     }
-    Err(ENAMETOOLONG)
+    let len = Process::copy_in_cstr(process, address, path)?;
+    if len == 0 {
+        Err(ENOENT)
+    } else {
+        Ok(len)
+    }
 }
 
 fn rooted_relative_path(
@@ -297,14 +288,123 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     Some(0)
 }
 
-fn bulk_dir_cache() -> &'static Mutex<HashMap<(u32, i32), VecDeque<Vec<u8>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(u32, i32), VecDeque<Vec<u8>>>>> = OnceLock::new();
+const MAX_INODE_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Default)]
+struct InodePathCache {
+    entries: HashMap<(i32, u64), String>,
+    order: VecDeque<(i32, u64)>,
+}
+
+fn inode_path_cache() -> &'static Mutex<InodePathCache> {
+    static CACHE: OnceLock<Mutex<InodePathCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(InodePathCache::default()))
+}
+
+pub(crate) fn record_inode_path(fsid: i32, ino: u64, guest_path: &str) {
+    if !guest_path.starts_with('/') || ino <= 2 {
+        return;
+    }
+    let trimmed = if guest_path.len() > 1 {
+        guest_path.trim_end_matches('/')
+    } else {
+        guest_path
+    };
+    if trimmed.is_empty() || trimmed.len() >= MAX_PATH {
+        return;
+    }
+    let Ok(mut cache) = inode_path_cache().lock() else {
+        return;
+    };
+    let key = (fsid, ino);
+    if let Some(existing) = cache.entries.get_mut(&key) {
+        if existing != trimmed {
+            *existing = trimmed.to_string();
+        }
+        return;
+    }
+    if cache.entries.len() >= MAX_INODE_CACHE_ENTRIES {
+        while let Some(evict_key) = cache.order.pop_front() {
+            if cache.entries.remove(&evict_key).is_some() {
+                break;
+            }
+        }
+    }
+    cache.entries.insert(key, trimmed.to_string());
+    cache.order.push_back(key);
+}
+
+pub(crate) fn lookup_inode_path(fsid: i32, ino: u64) -> Option<String> {
+    if ino == 2 {
+        if let Some(m) = vpm_proc::IOS_MOUNTS.iter().find(|m| m.fsid == fsid) {
+            return Some(m.on.to_string());
+        }
+    }
+    inode_path_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.entries.get(&(fsid, ino)).cloned())
+}
+
+fn resolve_parent_inode(process: &Process, fsid: i32, trimmed: &[u8]) -> u64 {
+    let parent = match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(0) => b"/" as &[u8],
+        Some(pos) => &trimmed[..pos],
+        None => return 2,
+    };
+    if parent == b"/"
+        || parent == b"/private/var"
+        || parent == b"/var"
+        || parent == b"/private/preboot"
+        || parent == b"/System/Cryptexes/OS"
+    {
+        return 2;
+    }
+    let Some(stat) = process.file_stat else {
+        return 2;
+    };
+    let mut parent_meta = [0u8; STAT64_SIZE];
+    let err = unsafe {
+        stat(
+            process.host_context,
+            -1,
+            parent.as_ptr(),
+            parent.len(),
+            0,
+            parent_meta.as_mut_ptr(),
+            parent_meta.len(),
+        )
+    };
+    if err == 0 {
+        let p_ino = u64::from_le_bytes(parent_meta[8..16].try_into().unwrap());
+        if p_ino > 2 {
+            if let Ok(parent_str) = std::str::from_utf8(parent) {
+                record_inode_path(fsid, p_ino, parent_str);
+            }
+        }
+        if p_ino != 0 {
+            return p_ino;
+        }
+    }
+    2
+}
+
+type BulkDirMap = HashMap<(u32, i32), VecDeque<Vec<u8>>>;
+
+fn bulk_dir_cache() -> &'static Mutex<BulkDirMap> {
+    static CACHE: OnceLock<Mutex<BulkDirMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(super) fn on_close_host_fd(pid: u32, host_fd: i32) {
     if let Ok(mut map) = bulk_dir_cache().lock() {
         map.remove(&(pid, host_fd));
+    }
+}
+
+pub(super) fn cleanup_process(pid: u32) {
+    if let Ok(mut map) = bulk_dir_cache().lock() {
+        map.retain(|&(p, _), _| p != pid);
     }
 }
 
@@ -599,13 +699,24 @@ fn pack_attrlist_record(
     if returned & OBJTAG != 0 {
         put_u32(out, &mut used, 29)?; // VT_APFS
     }
-    let is_vol_root = guest_path == b"/" || guest_path == b"/private/var" || guest_path == b"/var";
+    let is_vol_root = trimmed == mnt.on.as_bytes() || trimmed == b"/var";
     let ino = if sim && is_vol_root {
         2u64
     } else {
         u64::from_le_bytes(metadata[8..16].try_into().unwrap())
     };
-    let parent_ino: u64 = if is_vol_root { 1 } else { 2 };
+    if !is_vol_root && ino > 2 && trimmed.starts_with(b"/") {
+        if let Ok(path_s) = std::str::from_utf8(trimmed) {
+            record_inode_path(mnt.fsid, ino, path_s);
+        }
+    }
+    let parent_ino: u64 = if is_vol_root {
+        1
+    } else if (returned & (PAROBJID | PARENT_ID)) != 0 {
+        resolve_parent_inode(process, mnt.fsid, trimmed)
+    } else {
+        2
+    };
     if returned & OBJID != 0 {
         put_u64(out, &mut used, ino)?;
     }
@@ -2606,5 +2717,152 @@ mod tests {
         assert_eq!(call.result[0], ENOENT as u64);
         assert_ne!(call.nzcv & super::super::CARRY, 0);
         assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn inode_path_cache_records_looks_up_and_resolves_volume_roots() {
+        assert_eq!(lookup_inode_path(0x0100_0001, 2).as_deref(), Some("/"));
+        assert_eq!(
+            lookup_inode_path(0x0100_0002, 2).as_deref(),
+            Some("/private/var")
+        );
+        record_inode_path(0x0100_0002, 2, "/should/ignore/root/ino");
+        assert_eq!(
+            lookup_inode_path(0x0100_0002, 2).as_deref(),
+            Some("/private/var")
+        );
+        record_inode_path(0x0100_0002, 987654, "/private/var/mobile/test_item/");
+        assert_eq!(
+            lookup_inode_path(0x0100_0002, 987654).as_deref(),
+            Some("/private/var/mobile/test_item")
+        );
+    }
+
+    #[test]
+    fn getattrlist_packs_real_parent_inode_and_fsgetpath_resolves_cached_paths() {
+        unsafe extern "C" fn custom_read(
+            context: *const c_void,
+            address: u64,
+            out: *mut u8,
+            size: usize,
+        ) -> u32 {
+            if address == 0x200 && size == 24 {
+                let mut list = [0u8; 24];
+                list[0] = 5;
+                // RETURNED_ATTRS | PAROBJID | FILE_ID | PARENT_ID
+                let cmn: u32 = 0x8000_0000 | 0x0000_0080 | 0x0200_0000 | 0x0400_0000;
+                list[4..8].copy_from_slice(&cmn.to_le_bytes());
+                std::ptr::copy_nonoverlapping(list.as_ptr(), out, list.len());
+                return 0;
+            }
+            if address == 0x240 && size == 8 {
+                let mut fsid = [0u8; 8];
+                fsid[..4].copy_from_slice(&0x0100_0002i32.to_le_bytes());
+                fsid[4..8].copy_from_slice(&0x1ai32.to_le_bytes());
+                std::ptr::copy_nonoverlapping(fsid.as_ptr(), out, fsid.len());
+                return 0;
+            }
+            read(context, address, out, size)
+        }
+        unsafe extern "C" fn custom_write(
+            context: *const c_void,
+            address: u64,
+            data: *const u8,
+            size: usize,
+        ) -> u32 {
+            if !matches!(address, 0x300 | 0x400) || size > STAT64_SIZE {
+                return EFAULT;
+            }
+            let host = &mut *(context as *mut Host);
+            std::ptr::copy_nonoverlapping(data, host.output.as_mut_ptr(), size);
+            0
+        }
+        unsafe extern "C" fn path_aware_stat(
+            _context: *const c_void,
+            _parent: i32,
+            path: *const u8,
+            size: usize,
+            _flags: u32,
+            output: *mut u8,
+            output_size: usize,
+        ) -> u32 {
+            if output_size != STAT64_SIZE {
+                return EFAULT;
+            }
+            let slice = std::slice::from_raw_parts(path, size);
+            let ino: u64 = if slice == b"/private/var/mobile/Containers/lsd.plist" {
+                551002
+            } else if slice == b"/private/var/mobile/Containers" {
+                551001
+            } else {
+                return ENOENT;
+            };
+            let mut meta = [0u8; STAT64_SIZE];
+            meta[4..6].copy_from_slice(&0o100644u16.to_le_bytes());
+            meta[8..16].copy_from_slice(&ino.to_le_bytes());
+            std::ptr::copy_nonoverlapping(meta.as_ptr(), output, STAT64_SIZE);
+            0
+        }
+
+        let child = b"/private/var/mobile/Containers/lsd.plist";
+        let mut host = host(child);
+        let mut process = process(&mut host);
+        process.copy_in = Some(custom_read);
+        process.copy_out = Some(custom_write);
+        process.file_stat = Some(path_aware_stat);
+
+        let mut meta = [0u8; STAT64_SIZE];
+        meta[4..6].copy_from_slice(&0o100644u16.to_le_bytes());
+        meta[8..16].copy_from_slice(&551002u64.to_le_bytes());
+        let mut list = [0u8; 24];
+        list[0] = 5;
+        let cmn: u32 = 0x8000_0000 | 0x0000_0080 | 0x0200_0000 | 0x0400_0000;
+        list[4..8].copy_from_slice(&cmn.to_le_bytes());
+        let mut rec_buf = [0u8; 128];
+        let used = pack_attrlist_record(&process, child, &meta, &list, 0, true, &mut rec_buf)
+            .expect("pack_attrlist_record succeeds");
+        // Layout: 4B len + 20B returned set + 8B PAROBJID + 8B FILE_ID + 8B PARENT_ID = 48B
+        assert_eq!(used, 48);
+        assert_eq!(u32::from_le_bytes(rec_buf[0..4].try_into().unwrap()), 48);
+        let parobjid = u64::from_le_bytes(rec_buf[24..32].try_into().unwrap());
+        let fileid = u64::from_le_bytes(rec_buf[32..40].try_into().unwrap());
+        let parentid = u64::from_le_bytes(rec_buf[40..48].try_into().unwrap());
+        assert_eq!(fileid, 551002);
+        assert_eq!(parobjid, 551001);
+        assert_eq!(parentid, 551001);
+
+        // Volume root child (`/private/var/mobile`) must resolve parent_ino to 2 without statting.
+        let mut mobile_meta = [0u8; STAT64_SIZE];
+        mobile_meta[4..6].copy_from_slice(&0o040755u16.to_le_bytes());
+        mobile_meta[8..16].copy_from_slice(&551000u64.to_le_bytes());
+        let mut mobile_buf = [0u8; 128];
+        let m_used = pack_attrlist_record(
+            &process,
+            b"/private/var/mobile",
+            &mobile_meta,
+            &list,
+            0,
+            true,
+            &mut mobile_buf,
+        )
+        .expect("volume root child packs parent_ino=2");
+        assert_eq!(m_used, 48);
+        assert_eq!(u64::from_le_bytes(mobile_buf[24..32].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(mobile_buf[40..48].try_into().unwrap()), 2);
+
+        // Now fsgetpath(427) should resolve both child and parent inodes without calling resolve_file_id.
+        let mut fsget_child = frame(427, [0x400, STAT64_SIZE as u64, 0x240, 551002, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut fsget_child));
+        assert_eq!(fsget_child.nzcv & super::super::CARRY, 0);
+        let written = fsget_child.result[0] as usize;
+        assert_eq!(&host.output[..written - 1], child);
+        assert_eq!(host.output[written - 1], 0);
+
+        let mut fsget_parent = frame(427, [0x400, STAT64_SIZE as u64, 0x240, 551001, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut fsget_parent));
+        assert_eq!(fsget_parent.nzcv & super::super::CARRY, 0);
+        let pwritten = fsget_parent.result[0] as usize;
+        assert_eq!(&host.output[..pwritten - 1], b"/private/var/mobile/Containers");
+        assert_eq!(host.output[pwritten - 1], 0);
     }
 }

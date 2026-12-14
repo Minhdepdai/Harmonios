@@ -220,10 +220,14 @@ fn lock() -> std::sync::MutexGuard<'static, Diagnostics> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(FNV_OFFSET, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+fn fnv1a_update(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |h, &byte| {
+        (h ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
     })
+}
+
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    fnv1a_update(FNV_OFFSET, bytes)
 }
 
 /// # Safety
@@ -263,19 +267,23 @@ pub unsafe extern "C" fn hm_rust_frame_record(
     frame.sampled = sampled;
     if sampled {
         let pixels = unsafe { std::slice::from_raw_parts(pixels, size) };
+        let mut hash = FNV_OFFSET;
         for y in 0..frame.height as usize {
             let row = y * frame.source_stride as usize;
             let row = &pixels[row..row + row_bytes as usize];
             if mode >= 1 {
-                frame.hash = fnv1a(row);
+                hash = fnv1a_update(hash, row);
             }
-            for pixel in row.chunks_exact(4) {
+            for pixel in row.as_chunks::<4>().0 {
                 let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
                 frame.non_transparent += u64::from(a > 0);
                 frame.non_black += u64::from(a > 0 && (b > 0 || g > 0 || r > 0));
                 frame.red += u64::from(a >= 128 && r >= 192 && g <= 100 && b <= 100);
                 frame.blue += u64::from(a >= 128 && b >= 192 && g <= 63 && r <= 63);
             }
+        }
+        if mode >= 1 {
+            frame.hash = hash;
         }
     }
     frame.timestamp_ns = timestamp_ns;
@@ -471,5 +479,32 @@ mod tests {
         assert!(out[0].sampled);
         assert_eq!(out[0].non_black, 1272 * 2860);
         assert_eq!(out[0].non_transparent, 1272 * 2860);
+    }
+
+    #[test]
+    fn frame_hash_reflects_top_row_changes() {
+        hm_rust_frame_reset();
+        let make = |top_b: u8, sid: u64| {
+            let mut buf = [0u8; 2 * 4 * 2];
+            buf[0] = top_b;
+            buf[3] = 255;
+            let rec = FrameRecord {
+                source: 1,
+                width: 2,
+                height: 2,
+                source_stride: 8,
+                buffer_stride: 8,
+                pixel_format: 12,
+                session_id: sid,
+                presented: true,
+                ..FrameRecord::default()
+            };
+            unsafe { hm_rust_frame_record(rec, buf.as_ptr(), buf.len(), 1, 1) };
+            let mut out = [FrameRecord::default(); 1];
+            let n = unsafe { hm_rust_frame_snapshot(sid, true, 1, out.as_mut_ptr()) };
+            assert_eq!(n, 1);
+            out[0].hash
+        };
+        assert_ne!(make(10, 11), make(20, 12));
     }
 }

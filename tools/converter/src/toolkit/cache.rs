@@ -1,5 +1,5 @@
 use super::Result;
-use harmonios_runtime::cache::{CacheFile, CacheSet, CachedImage, Mapping};
+use harmonios_format::cache::{CacheFile, CacheSet, CachedImage, Mapping};
 use std::{
     collections::{BTreeSet, HashMap},
     fs::File,
@@ -170,10 +170,11 @@ fn hsp_cache_base(
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        if &cache_header[..16] == b"dyld_v1  arm64e\0" && uuid == expected_uuid {
-            if found.replace(elf_u64(header, at + 16)?).is_some() {
-                return Err("multiple cache base mappings".into());
-            }
+        if &cache_header[..16] == b"dyld_v1  arm64e\0"
+            && uuid == expected_uuid
+            && found.replace(elf_u64(header, at + 16)?).is_some()
+        {
+            return Err("multiple cache base mappings".into());
         }
     }
     found.ok_or_else(|| "cache base mapping not found".into())
@@ -198,7 +199,7 @@ fn data_pack_mappings(path: &Path, preferred_base: u64) -> Result<Vec<Mapping>> 
     let mut records = vec![0u8; count * 80];
     file.read_exact(&mut records).map_err(|e| e.to_string())?;
     let mut mappings = Vec::new();
-    for (index, record) in records.chunks_exact(80).enumerate() {
+    for (index, record) in records.as_chunks::<80>().0.iter().enumerate() {
         let field = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
         let offset = field(0);
         let size = field(8);
@@ -288,7 +289,7 @@ pub fn load(p: &Path) -> Result<CacheSet> {
     if p.extension().is_some_and(|ext| ext == "so") {
         return load_hsp(p);
     }
-    match harmonios_runtime::cache::read(p) {
+    match harmonios_format::cache::read(p) {
         Ok(cache) => Ok(cache),
         Err(original) => {
             let hsp = super::root().join("ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so");
@@ -665,7 +666,7 @@ pub fn value_witness_export(c: &CacheSet, path: &str, name: &str) -> Result<u64>
 pub(crate) fn find_image<'a>(
     c: &'a CacheSet,
     path: &str,
-) -> Option<&'a harmonios_runtime::cache::CachedImage> {
+) -> Option<&'a harmonios_format::cache::CachedImage> {
     if let Some(img) = c.images.iter().find(|i| i.path == path) {
         return Some(img);
     }

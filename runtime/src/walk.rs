@@ -545,6 +545,7 @@ pub unsafe extern "C" fn hm_walk_tracked(handle: *const WalkHandle) -> usize {
 // pruning and the dirty-rect collection without crossing back.
 
 /// What the traversal needs to know about one layer.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LayerFacts {
     /// Window-space rect, already offset by the ancestors.
@@ -578,6 +579,7 @@ pub struct WalkApi {
 }
 
 /// Result of one traversal.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalkOutcome {
     pub visited: u64,
@@ -766,8 +768,10 @@ mod traversal_tests {
     use super::*;
     use std::cell::RefCell;
 
+    type LayerRow = (u32, f32, f32, f32, f32, bool, bool, u32);
+
     thread_local! {
-        static LAYERS: RefCell<Vec<(u32, f32, f32, f32, f32, bool, bool, u32)>> = const { RefCell::new(Vec::new()) };
+        static LAYERS: RefCell<Vec<LayerRow>> = const { RefCell::new(Vec::new()) };
         static LAYOUTS: RefCell<u32> = const { RefCell::new(0) };
         static RASTERS: RefCell<u32> = const { RefCell::new(0) };
     }
@@ -820,7 +824,7 @@ mod traversal_tests {
         }
     }
 
-    fn reset(layers: Vec<(u32, f32, f32, f32, f32, bool, bool, u32)>) {
+    fn reset(layers: Vec<LayerRow>) {
         LAYERS.with(|l| *l.borrow_mut() = layers);
         LAYOUTS.with(|c| *c.borrow_mut() = 0);
         RASTERS.with(|c| *c.borrow_mut() = 0);

@@ -12,6 +12,46 @@
 #include <vector>
 
 #include "signed_guest_view.h"
+
+namespace {
+constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
+
+void *ReserveAbovePageZero(size_t length) noexcept {
+    void *reservation = mmap(nullptr, length, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (reservation == MAP_FAILED ||
+        reinterpret_cast<uintptr_t>(reservation) >= kDarwinPageZeroEnd) {
+        return reservation;
+    }
+    static constexpr uintptr_t kHints[] = {
+        0x6000000000ULL, 0x5000000000ULL, 0x4000000000ULL, 0x3000000000ULL,
+        0x2000000000ULL, 0x1000000000ULL, 0x0400000000ULL, 0x0200000000ULL,
+        0,
+    };
+    std::vector<void *> lowHolds;
+    lowHolds.reserve(16);
+    lowHolds.push_back(reservation);
+    void *result = MAP_FAILED;
+    for (size_t attempt = 0; attempt < 16; ++attempt) {
+        const uintptr_t hint = kHints[attempt % std::size(kHints)];
+        void *candidate = mmap(reinterpret_cast<void *>(hint), length, PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (candidate == MAP_FAILED) {
+            break;
+        }
+        if (reinterpret_cast<uintptr_t>(candidate) >= kDarwinPageZeroEnd) {
+            result = candidate;
+            break;
+        }
+        lowHolds.push_back(candidate);
+    }
+    for (void *low : lowHolds) {
+        munmap(low, length);
+    }
+    return result;
+}
+} // namespace
+
 void HmSignedGuestView::Clear() noexcept {
     if(base!=MAP_FAILED) munmap(base,size);
     base=MAP_FAILED;size=0;entry=originalEntry=originalBase=nullptr;ranges.clear();
@@ -85,7 +125,7 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     bool complete=false;
     struct Rollback { HmSignedGuestView &view;bool &complete;~Rollback(){if(!complete)view.Clear();} } rollback{alias,complete};
     alias.size = span;
-    void *reservation=mmap(nullptr,span+alignment,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+    void *reservation=ReserveAbovePageZero(span+alignment);
     if (reservation==MAP_FAILED) { alias.base=MAP_FAILED;return error("reserve-alias"); }
     const auto raw=reinterpret_cast<uintptr_t>(reservation);
     const auto aligned=(raw+alignment-1)&~(alignment-1);

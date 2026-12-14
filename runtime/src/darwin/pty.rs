@@ -15,7 +15,7 @@ use super::abi::Errno;
 use super::{Process, TrapFrame};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +41,7 @@ const DARWIN_TERMIOS_SIZE: usize = 72;
 #[derive(Default)]
 pub(crate) struct State {
     inner: Mutex<PtyTable>,
+    active: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -142,14 +143,14 @@ pub(crate) fn stat_tty_path(process: &Process, path: &[u8], out: &mut [u8; 144])
         fill_darwin_tty_stat(0, out);
         return true;
     }
-    if !is_slave_tty_path(path) {
+    if !is_slave_tty_path(path) || process.pty.active.load(Ordering::Acquire) == 0 {
         return false;
     }
     let normalized = path.strip_prefix(b"/private").unwrap_or(path);
     let Ok(target_name) = std::str::from_utf8(normalized) else {
         return false;
     };
-    let table = process.pty.inner.lock().unwrap();
+    let table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = table.entries.iter().find(|e| e.name == target_name) {
         fill_darwin_tty_stat(entry.id, out);
         return true;
@@ -158,7 +159,10 @@ pub(crate) fn stat_tty_path(process: &Process, path: &[u8], out: &mut [u8; 144])
 }
 
 pub(crate) fn stat_tty_fd(process: &Process, guest_fd: u32, out: &mut [u8; 144]) -> bool {
-    let table = process.pty.inner.lock().unwrap();
+    if process.pty.active.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = table
         .entries
         .iter()
@@ -171,7 +175,10 @@ pub(crate) fn stat_tty_fd(process: &Process, guest_fd: u32, out: &mut [u8; 144])
 }
 
 pub(crate) fn is_pty_fd(process: &Process, guest_fd: u32) -> bool {
-    let table = process.pty.inner.lock().unwrap();
+    if process.pty.active.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     table
         .entries
         .iter()
@@ -212,7 +219,7 @@ pub(crate) fn open_ptmx(process: &Process) -> Result<u32, Errno> {
         }
         return Err(Errno::Emfile);
     };
-    let mut table = process.pty.inner.lock().unwrap();
+    let mut table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     let id = table.next_id;
     table.next_id = table.next_id.wrapping_add(1);
     table.entries.push(PtyEntry {
@@ -229,6 +236,7 @@ pub(crate) fn open_ptmx(process: &Process) -> Result<u32, Errno> {
         child_exited: Arc::new(AtomicBool::new(false)),
         child_kill: Arc::new(AtomicBool::new(false)),
     });
+    process.pty.active.store(table.entries.len(), Ordering::Release);
     Ok(master_guest_fd)
 }
 
@@ -241,7 +249,7 @@ pub(crate) fn open_ptmx(_process: &Process) -> Result<u32, Errno> {
 pub(crate) fn open_slave(process: &Process, path: &[u8]) -> Result<u32, Errno> {
     let normalized = path.strip_prefix(b"/private").unwrap_or(path);
     let target_name = std::str::from_utf8(normalized).map_err(|_| Errno::Enoent)?;
-    let mut table = process.pty.inner.lock().unwrap();
+    let mut table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = table.entries.iter_mut().find(|e| e.name == target_name) else {
         return Err(Errno::Enoent);
     };
@@ -265,7 +273,10 @@ pub(crate) fn open_slave(_process: &Process, _path: &[u8]) -> Result<u32, Errno>
 }
 
 pub(crate) fn on_close(process: &Process, guest_fd: u32) {
-    let mut table = process.pty.inner.lock().unwrap();
+    if process.pty.active.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     let mut remove_idx = None;
     for (idx, entry) in table.entries.iter_mut().enumerate() {
         if entry.master_guest_fd == guest_fd {
@@ -284,6 +295,7 @@ pub(crate) fn on_close(process: &Process, guest_fd: u32) {
     }
     if let Some(idx) = remove_idx {
         table.entries.remove(idx);
+        process.pty.active.store(table.entries.len(), Ordering::Release);
     }
 }
 
@@ -312,7 +324,7 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
         return process.complete_bsd_ok(frame, 0);
     }
 
-    let mut table = process.pty.inner.lock().unwrap();
+    let mut table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = find_entry_mut(&mut table, fd) else {
         let group = ((req >> 8) & 0xff) as u8;
         if group == b't' {
@@ -340,7 +352,7 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
             let Some(copy_out) = process.copy_out else {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             };
-            let ws = *entry.winsize.lock().unwrap();
+            let ws = *entry.winsize.lock().unwrap_or_else(|e| e.into_inner());
             let mut raw = [0u8; 8];
             for (i, &v) in ws.iter().enumerate() {
                 raw[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
@@ -358,7 +370,7 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
             if unsafe { copy_in(process.host_context, arg, raw.as_mut_ptr(), raw.len()) } != 0 {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
-            let mut ws = entry.winsize.lock().unwrap();
+            let mut ws = entry.winsize.lock().unwrap_or_else(|e| e.into_inner());
             for i in 0..4 {
                 ws[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
             }
@@ -368,7 +380,7 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
             let Some(copy_out) = process.copy_out else {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             };
-            let t = *entry.termios.lock().unwrap();
+            let t = *entry.termios.lock().unwrap_or_else(|e| e.into_inner());
             if unsafe { copy_out(process.host_context, arg, t.as_ptr(), t.len()) } != 0 {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
@@ -382,7 +394,7 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
             if unsafe { copy_in(process.host_context, arg, raw.as_mut_ptr(), raw.len()) } != 0 {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
-            *entry.termios.lock().unwrap() = raw;
+            *entry.termios.lock().unwrap_or_else(|e| e.into_inner()) = raw;
             process.complete_bsd_ok(frame, 0)
         }
         TIOCGPGRP => {
@@ -419,31 +431,33 @@ pub(crate) fn posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     // the interactive PTY shell path.
     if path_ptr != 0 {
         let mut path_buf = [0u8; 512];
-        if let Some(copy_in) = process.copy_in {
-            let copied = unsafe { copy_in(process.host_context, path_ptr, path_buf.as_mut_ptr(), path_buf.len() - 1) } as usize;
-            if copied > 0 {
-                let nul = path_buf[..copied].iter().position(|&b| b == 0).unwrap_or(copied);
-                if let Ok(path_str) = std::str::from_utf8(&path_buf[..nul]) {
-                    if let Some(vpid) = process.mach_hub.spawn_executable(path_str) {
-                        if pid_ptr != 0 {
-                            if let Some(copy_out) = process.copy_out {
-                                let raw = (vpid as i32).to_le_bytes();
-                                if unsafe { copy_out(process.host_context, pid_ptr, raw.as_ptr(), raw.len()) } != 0 {
-                                    return process.complete_bsd_errno(frame, Errno::Efault);
-                                }
+        if let Ok(total) = super::Process::copy_in_cstr(process, path_ptr, &mut path_buf) {
+            if let Ok(path_str) = std::str::from_utf8(&path_buf[..total]) {
+                if let Some(vpid) = process.mach_hub.spawn_executable(path_str) {
+                    if pid_ptr != 0 {
+                        if let Some(copy_out) = process.copy_out {
+                            let raw = (vpid as i32).to_le_bytes();
+                            if unsafe {
+                                copy_out(process.host_context, pid_ptr, raw.as_ptr(), raw.len())
+                            } != 0
+                            {
+                                return process.complete_bsd_errno(frame, Errno::Efault);
                             }
                         }
-                        crate::darwin::xpc::console_line(
-                            process,
-                            format_args!("VPM posix_spawn: parent={} path={} -> vpid={}", process.pid, path_str, vpid),
-                        );
-                        return process.complete_bsd_ok(frame, 0);
                     }
+                    crate::darwin::xpc::console_line(
+                        process,
+                        format_args!(
+                            "VPM posix_spawn: parent={} path={} -> vpid={}",
+                            process.pid, path_str, vpid
+                        ),
+                    );
+                    return process.complete_bsd_ok(frame, 0);
                 }
             }
         }
     }
-    let mut table = process.pty.inner.lock().unwrap();
+    let mut table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = table
         .entries
         .iter_mut()
@@ -510,7 +524,7 @@ pub(crate) fn wait4(process: &Process, frame: &mut TrapFrame) -> bool {
     let status_ptr = frame.arguments[1];
     let options = frame.arguments[2] as u32;
 
-    let mut table = process.pty.inner.lock().unwrap();
+    let mut table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     let mut found_any = false;
     for entry in table.entries.iter_mut() {
         let Some(cpid) = entry.child_pid else {
@@ -543,7 +557,7 @@ pub(crate) fn kill(process: &Process, frame: &mut TrapFrame) -> bool {
     let pid = frame.arguments[0] as i32;
     let sig = frame.arguments[1] as i32;
     let target = pid.unsigned_abs();
-    let table = process.pty.inner.lock().unwrap();
+    let table = process.pty.inner.lock().unwrap_or_else(|e| e.into_inner());
     for entry in &table.entries {
         if entry.child_pid == Some(target) {
             if entry.child_exited.load(Ordering::Acquire) {
@@ -812,7 +826,7 @@ impl ShellState {
     }
 
     fn echo_enabled(&self) -> bool {
-        let t = self.termios.lock().unwrap();
+        let t = self.termios.lock().unwrap_or_else(|e| e.into_inner());
         let lflag = u64::from_le_bytes(t[24..32].try_into().unwrap());
         (lflag & 0x0008) != 0 // Darwin ECHO = 0x8
     }
@@ -1355,7 +1369,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
     st.last_status = 0;
 
     match cmd {
-        "exit" | "logout" => return (false, "logout\n\n[Process completed]\n".to_string()),
+        "exit" | "logout" => (false, "logout\n\n[Process completed]\n".to_string()),
         "true" => (true, String::new()),
         "false" => {
             st.last_status = 1;
@@ -1456,7 +1470,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             (true, out)
         }
         "stty" => {
-            let ws = *st.winsize.lock().unwrap();
+            let ws = *st.winsize.lock().unwrap_or_else(|e| e.into_inner());
             if args.get(1).map(|s| s.as_str()) == Some("size") {
                 (true, format!("{} {}\n", ws[0], ws[1]))
             } else {

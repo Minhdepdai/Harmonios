@@ -30,6 +30,29 @@ extern "C" uint64_t hm_scene_probe_from_guest()
         inspectingUiSnapshot = previousInspecting;
         return savedResumePc;
     }
+    if (simExceptionObserverPending) {
+        simExceptionObserverPending = false;
+        const uint64_t savedResumePc = sceneResumePc;
+        auto *previousProbe = activeProbe;
+        const bool previousInspecting = inspectingUiSnapshot;
+        sigjmp_buf excJump;
+        if (sigsetjmp(excJump, 1) == 0) {
+            activeProbe = &excJump;
+            inspectingUiSnapshot = true;
+            InstallExceptionObserver();
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "Installed simulator exception observer for pid=%{public}llu ok=%{public}d",
+                static_cast<unsigned long long>(CurrentSession().logicalPid),
+                CurrentSession().exceptionObserverInstalled ? 1 : 0);
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                "Simulator exception observer install faulted for pid=%{public}llu",
+                static_cast<unsigned long long>(CurrentSession().logicalPid));
+        }
+        activeProbe = previousProbe;
+        inspectingUiSnapshot = previousInspecting;
+        return savedResumePc;
+    }
     if (earlyHooksPending) {
         earlyHooksPending = false;
         const uint64_t savedResumePc = sceneResumePc;

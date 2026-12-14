@@ -522,7 +522,7 @@ fn prepare_spawn_file_state(
             VpmFileActionKind::Inherit { fd } => {
                 if *fd >= 3 {
                     let gfd = *fd as u32;
-                    if !staged.contains_key(&gfd) {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = staged.entry(gfd) {
                         if let Some(hfd) = process.files.host(gfd) {
                             let kind = process
                                 .files
@@ -534,15 +534,12 @@ fn prepare_spawn_file_state(
                                 Vec::new()
                             };
                             if let Some(dup_fd) = dup_host_fd_for_spawn(process, hfd) {
-                                staged.insert(
-                                    gfd,
-                                    PendingSpawnFd {
-                                        guest_fd: gfd,
-                                        host_fd: dup_fd,
-                                        kind,
-                                        path,
-                                    },
-                                );
+                                slot.insert(PendingSpawnFd {
+                                    guest_fd: gfd,
+                                    host_fd: dup_fd,
+                                    kind,
+                                    path,
+                                });
                             }
                         }
                     }
@@ -721,18 +718,20 @@ pub fn apply_pending_spawn_ports(process: &mut Process) {
         if let Some(files) = h.files {
             process.files = files;
         }
-        process.mach_hub.register_process(process as *const Process);
+        unsafe { process.mach_hub.register_process(process as *const Process) };
     }
 
     for item in staged_fds {
-        if !process.files.insert_at(
-            item.guest_fd,
-            item.host_fd,
-            &item.path,
-            item.kind,
-            process.host_context,
-            process.close,
-        ) {
+        if unsafe {
+            !process.files.insert_at(
+                item.guest_fd,
+                item.host_fd,
+                &item.path,
+                item.kind,
+                process.host_context,
+                process.close,
+            )
+        } {
             if let Some(close_cb) = process.close {
                 unsafe {
                     close_cb(process.host_context, item.host_fd);
@@ -746,7 +745,7 @@ pub fn apply_pending_spawn_ports(process: &mut Process) {
             VpmFileActionKind::Close { fd } => {
                 if fd >= 3 {
                     if let Some(close_cb) = process.close {
-                        let _ = process.files.close(fd as u32, process.host_context, close_cb);
+                        let _ = unsafe { process.files.close(fd as u32, process.host_context, close_cb) };
                     }
                 }
             }
@@ -770,19 +769,22 @@ pub fn apply_pending_spawn_ports(process: &mut Process) {
                                 &mut host_fd,
                             )
                         };
-                        if rc == 0 && host_fd >= 0 {
-                            if !process.files.insert_at(
-                                fd as u32,
-                                host_fd,
-                                path.as_bytes(),
-                                crate::vfs::DescriptorKind::File,
-                                process.host_context,
-                                process.close,
-                            ) {
-                                if let Some(close_cb) = process.close {
-                                    unsafe {
-                                        close_cb(process.host_context, host_fd);
-                                    }
+                        if rc == 0
+                            && host_fd >= 0
+                            && unsafe {
+                                !process.files.insert_at(
+                                    fd as u32,
+                                    host_fd,
+                                    path.as_bytes(),
+                                    crate::vfs::DescriptorKind::File,
+                                    process.host_context,
+                                    process.close,
+                                )
+                            }
+                        {
+                            if let Some(close_cb) = process.close {
+                                unsafe {
+                                    close_cb(process.host_context, host_fd);
                                 }
                             }
                         }
@@ -851,6 +853,8 @@ pub fn wait_if_suspended(pid: u32, stopping: &AtomicBool) {
 
 pub fn mark_process_exited(pid: u32, status: i32) {
     super::posix_shm::cleanup_process(pid);
+    super::cleanup_process_iopol(pid);
+    super::files::cleanup_process(pid);
     let k = kernel();
     let mut ppid = 0u32;
     {
@@ -1084,6 +1088,31 @@ pub fn snapshot_pid(pid: u32) -> Option<VpmProcEntry> {
     t.procs.get(&pid).filter(|e| !e.reaped).cloned()
 }
 
+pub fn cred_of_pid(pid: u32) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let t = kernel()
+        .proc_table
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    t.procs.get(&pid).filter(|e| !e.reaped).map(|e| {
+        (
+            e.ppid,
+            e.cred.euid,
+            e.cred.egid,
+            e.cred.ruid,
+            e.cred.rgid,
+            e.asid as u32,
+        )
+    })
+}
+
+pub fn pid_exists(pid: u32) -> bool {
+    let t = kernel()
+        .proc_table
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    t.procs.get(&pid).is_some_and(|e| !e.reaped)
+}
+
 /// Poll `EVFILT_PROC` state for `target_pid` against a watcher's last observed counters.
 /// Updates `seen_execs`, `seen_forks`, and `delivered_exit` in-place when returning an event.
 pub fn poll_proc_watch(
@@ -1101,11 +1130,8 @@ pub fn poll_proc_watch(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Some(entry) = t.procs.get(&target_pid) else {
-        if (wanted_fflags & NOTE_EXIT) != 0 {
-            *delivered_exit = true;
-            return Some((NOTE_EXIT, 0));
-        }
-        return None;
+        *delivered_exit = true;
+        return Some((NOTE_EXIT, 0));
     };
     let mut fired = 0u32;
     let mut data = 0i64;
@@ -1117,7 +1143,7 @@ pub fn poll_proc_watch(
         *seen_forks = entry.fork_count;
         fired |= NOTE_FORK;
     }
-    if (wanted_fflags & NOTE_EXIT) != 0 && entry.exited {
+    if entry.exited {
         *delivered_exit = true;
         fired |= NOTE_EXIT;
         if (wanted_fflags & NOTE_EXITSTATUS) != 0 {
@@ -1179,16 +1205,37 @@ pub(crate) fn copy_in_cstring(
     }
     let read = process.copy_in.ok_or(Errno::Efault)?;
     let mut out = Vec::with_capacity(64);
-    let mut byte = 0u8;
-    for i in 0..max_len {
-        let rc = unsafe { read(process.host_context, addr.wrapping_add(i as u64), &mut byte, 1) };
+    let mut scratch = [0u8; 256];
+    let mut copied = 0usize;
+    while copied < max_len {
+        let cur = addr.wrapping_add(copied as u64);
+        let page_rem = (4096 - (cur & 4095) as usize).max(1);
+        let chunk = page_rem.min(scratch.len()).min(max_len - copied);
+        let rc = unsafe { read(process.host_context, cur, scratch.as_mut_ptr(), chunk) };
         if rc != 0 {
-            return Err(Errno::Efault);
+            if chunk == 1 {
+                return Err(Errno::Efault);
+            }
+            while copied < max_len {
+                let byte_addr = addr.wrapping_add(copied as u64);
+                let mut byte = 0u8;
+                if unsafe { read(process.host_context, byte_addr, &mut byte, 1) } != 0 {
+                    return Err(Errno::Efault);
+                }
+                if byte == 0 {
+                    return Ok(String::from_utf8_lossy(&out).into_owned());
+                }
+                out.push(byte);
+                copied += 1;
+            }
+            return Err(Errno::Enametoolong);
         }
-        if byte == 0 {
+        if let Some(rel) = scratch[..chunk].iter().position(|&b| b == 0) {
+            out.extend_from_slice(&scratch[..rel]);
             return Ok(String::from_utf8_lossy(&out).into_owned());
         }
-        out.push(byte);
+        out.extend_from_slice(&scratch[..chunk]);
+        copied += chunk;
     }
     Err(Errno::Enametoolong)
 }
@@ -1975,7 +2022,8 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         Ok(v) => v,
         Err(e) => return process.complete_bsd_errno(frame, e),
     };
-    for required in ["CA_DISABLE_ASYNCHRONOUS=1"] {
+    {
+        let required = "CA_DISABLE_ASYNCHRONOUS=1";
         let key = required.split('=').next().unwrap_or(required);
         let prefix = format!("{key}=");
         if !envp.iter().any(|e| e.starts_with(&prefix)) {
@@ -2487,7 +2535,7 @@ pub fn dispatch_wait4(process: &Process, frame: &mut TrapFrame) -> bool {
             let mut t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
             let mut any_child = false;
             let mut found: Option<(u32, i32)> = None;
-            for entry in t.procs.values_mut() {
+            for entry in t.procs.values() {
                 if entry.reaped || entry.ppid != process.pid {
                     continue;
                 }
@@ -2496,15 +2544,27 @@ pub fn dispatch_wait4(process: &Process, frame: &mut TrapFrame) -> bool {
                 }
                 any_child = true;
                 if entry.exited {
-                    entry.reaped = true;
                     found = Some((entry.pid, entry.exit_status));
                     break;
                 }
+            }
+            if let Some((cpid, _)) = found {
+                t.procs.remove(&cpid);
             }
             (found, any_child)
         };
 
         if let Some((cpid, st)) = reaped {
+            if process.pid == 1 {
+                static LAUNCHD_REAP_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if LAUNCHD_REAP_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
+                    super::xpc::console_line(
+                        process,
+                        format_args!("SimLaunchdReap: cpid={cpid} status=0x{st:x}"),
+                    );
+                }
+            }
             if status_ptr != 0 && copy_out_bytes(process, status_ptr, &st.to_le_bytes()).is_err() {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
@@ -2557,7 +2617,7 @@ pub fn dispatch_kill(process: &Process, frame: &mut TrapFrame) -> bool {
             return process.complete_bsd_ok(frame, 0);
         }
         if sig == 0 {
-            let exists = snapshot_pid(target).is_some()
+            let exists = pid_exists(target)
                 || target == process.pid
                 || process.mach_hub.is_process_live(target);
             return if exists {
@@ -2621,7 +2681,16 @@ pub const IOS_MOUNTS: &[IosMountSpec] = &[
 ];
 
 pub fn mount_for_guest_path(guest_path: &str) -> &'static IosMountSpec {
-    let normalized = if guest_path.starts_with("/var/") || guest_path == "/var" {
+    let is_under = |prefix: &str| {
+        guest_path == prefix
+            || (guest_path.starts_with(prefix)
+                && guest_path.as_bytes().get(prefix.len()) == Some(&b'/'))
+    };
+    let normalized = if is_under("/var")
+        || is_under("/tmp")
+        || is_under("/Library")
+        || is_under("/Users")
+    {
         "/private/var"
     } else {
         guest_path
@@ -2699,14 +2768,43 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
     let _ = std::fs::create_dir_all(&mobile_prefs);
     let _ = std::fs::create_dir_all(&keybags);
     for rel in [
+        "Library",
         "private/preboot",
         "private/xarts",
+        "private/var/Keychains",
+        "private/var/Managed Preferences",
+        "private/var/preferences",
+        "private/var/Caches",
+        "private/var/logs",
+        "private/var/Application Support",
+        "private/var/mobile/Library/Keychains",
+        "private/var/run/lockdown",
         "private/var/installd/Library/Caches",
         "private/var/installd/Library/MobileInstallation",
         "private/var/mobile/Library/Logs/MobileInstallation",
         "private/var/mobile/Library/ControlCenter",
+        "private/var/mobile/Library/DuetActivityScheduler",
+        "private/var/mobile/Library/DuetExpertCenter",
     ] {
         let _ = std::fs::create_dir_all(ios_root.join(rel));
+    }
+    #[cfg(unix)]
+    {
+        for (link_rel, target) in [
+            ("Library/Keychains", "/private/var/Keychains"),
+            ("Library/Managed Preferences", "/private/var/Managed Preferences"),
+            ("Library/Preferences", "/private/var/preferences"),
+            ("Library/Caches", "/private/var/Caches"),
+            ("Library/Logs", "/private/var/logs"),
+            ("Library/Application Support", "/private/var/Application Support"),
+        ] {
+            let link_path = ios_root.join(link_rel);
+            if std::fs::symlink_metadata(&link_path).is_err()
+                && std::os::unix::fs::symlink(target, &link_path).is_err()
+            {
+                let _ = std::fs::create_dir_all(&link_path);
+            }
+        }
     }
     let xart_gl = ios_root.join("private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl");
     if !xart_gl.is_file() {
@@ -2738,6 +2836,12 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
     );
     buddy.insert("SetupVersion".into(), plist::Value::Integer(11.into()));
     buddy.insert("ForceNoBuddy".into(), plist::Value::Boolean(true));
+    buddy.insert(
+        "SetupLastExit".into(),
+        plist::Value::Date(plist::Date::from(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_083_200),
+        )),
+    );
     buddy.insert(
         "setupMigratorVersion".into(),
         plist::Value::Integer(13.into()),
@@ -2919,7 +3023,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             }
         }
     }
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v12");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v19");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!("targets={};cache_len={}\n", targets_arr.len(), cur_cache_len);
     if std::fs::read_to_string(&stamp_path)
@@ -2970,10 +3074,10 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.ClarityBoard",
         "com.apple.checkerboard",
         "com.apple.devicerecoveryassistant",
-        "com.apple.mobileactivationd",
         "com.apple.donotdisturbd",
         "com.apple.timed",
-        "com.apple.mobile.lockdown",
+        "com.apple.audiomxd",
+        "com.apple.liveactivitiesd",
     ];
     // Strict allowlist of core boot daemons allowed to keep eager RunAtLoad/KeepAlive
     // at second 0. Every other compiled daemon stays on-demand via its MachServices,
@@ -2984,14 +3088,11 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.runningboardd",
         "com.apple.logd",
         "com.apple.notifyd",
-        "com.apple.distnoted.xpc.daemon",
         "com.apple.cfprefsd.xpc.daemon.system",
         "com.apple.containermanagerd",
         "com.apple.containermanagerd.system",
         "com.apple.mobile.keybagd",
         "com.apple.mobile.usermanagerd",
-        "com.apple.configd",
-        "com.apple.powerd",
         "com.apple.lsd",
     ];
     let mut removed = 0u32;
@@ -3030,10 +3131,10 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                                 .filter(|s| s.starts_with('/'))
                         });
                     let remove = match prog {
-                        Some(p) => !allowed.contains(p) && !p.starts_with("/Applications/"),
+                        Some(p) => !allowed.contains(p),
                         None => {
                             if section == "XPCServices" {
-                                !key.starts_with("/Applications/") && !allowed.contains(&key)
+                                !allowed.contains(&key)
                             } else {
                                 job.get("BundleProgram").is_some()
                             }
@@ -3048,13 +3149,31 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             if should_remove {
                 lds.remove(&key);
                 removed += 1;
-            } else if should_defer {
-                if let Some(job) = lds.get_mut(&key).and_then(plist::Value::as_dictionary_mut) {
+            } else if let Some(job) = lds.get_mut(&key).and_then(plist::Value::as_dictionary_mut) {
+                if should_defer {
                     job.remove("RunAtLoad");
                     job.remove("KeepAlive");
                     job.remove("LaunchEvents");
                     job.remove("StartInterval");
                     job.remove("StartCalendarInterval");
+                }
+                if job.get("Label").and_then(plist::Value::as_string) == Some("com.apple.configd")
+                    && !allowed.contains("/System/Library/SystemConfiguration/IPMonitor.bundle/IPMonitor")
+                    && !ios_root.join("System/Library/SystemConfiguration/IPMonitor.bundle").exists()
+                {
+                    if let Some(ms) = job.get_mut("MachServices").and_then(plist::Value::as_dictionary_mut) {
+                        for svc in [
+                            "com.apple.SystemConfiguration.NetworkInformation",
+                            "com.apple.SystemConfiguration.DNSConfiguration",
+                            "com.apple.SystemConfiguration.IPMonitorControl",
+                            "com.apple.SystemConfiguration.NetworkCategoryManager",
+                            "com.apple.SystemConfiguration.USBDeviceConfig",
+                            "com.apple.network.IPConfiguration",
+                            "com.apple.network.EAPOLController",
+                        ] {
+                            ms.remove(svc);
+                        }
+                    }
                 }
             }
         }
@@ -3326,5 +3445,133 @@ mod tests {
             ),
             Some((NOTE_EXIT | NOTE_EXITSTATUS, 0x0200))
         );
+
+        let (mut execs2, mut forks2) = (0u32, 0u32);
+        let mut exited2 = false;
+        assert_eq!(
+            poll_proc_watch(9001, 0, &mut execs2, &mut forks2, &mut exited2),
+            Some((NOTE_EXIT, 0))
+        );
+        assert!(exited2);
+
+        let mut exited3 = false;
+        assert_eq!(
+            poll_proc_watch(9001, NOTE_EXITSTATUS, &mut execs2, &mut forks2, &mut exited3),
+            Some((NOTE_EXIT | NOTE_EXITSTATUS, 0x0200))
+        );
+        assert!(exited3);
+    }
+
+    #[test]
+    fn launchd_prune_removes_uncompiled_app_jobs_and_configd_plugin_services() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "harmonios_launchd_prune_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let caches_dir = root.join("System/Library/Caches/idroid");
+        let xpc_dir = root.join("System/Library/xpc");
+        std::fs::create_dir_all(&caches_dir).unwrap();
+        std::fs::create_dir_all(&xpc_dir).unwrap();
+        std::fs::write(
+            caches_dir.join("ios-system-targets.json"),
+            r#"{"targets":[{"guestPath":"/usr/libexec/configd"},{"guestPath":"/Applications/PosterBoard.app/PosterBoard"}]}"#,
+        )
+        .unwrap();
+
+        let mut configd_ms = plist::Dictionary::new();
+        for svc in [
+            "com.apple.SystemConfiguration.configd",
+            "com.apple.networking.captivenetworksupport",
+            "com.apple.SystemConfiguration.NetworkInformation",
+            "com.apple.SystemConfiguration.DNSConfiguration",
+        ] {
+            configd_ms.insert(svc.into(), plist::Value::Boolean(true));
+        }
+        let mut configd = plist::Dictionary::new();
+        configd.insert("Label".into(), plist::Value::String("com.apple.configd".into()));
+        configd.insert(
+            "ProgramArguments".into(),
+            plist::Value::Array(vec![plist::Value::String("/usr/libexec/configd".into())]),
+        );
+        configd.insert("MachServices".into(), plist::Value::Dictionary(configd_ms));
+
+        let mut poster = plist::Dictionary::new();
+        poster.insert("Label".into(), plist::Value::String("com.apple.PosterBoard".into()));
+        poster.insert(
+            "ProgramArguments".into(),
+            plist::Value::Array(vec![plist::Value::String("/Applications/PosterBoard.app/PosterBoard".into())]),
+        );
+
+        let mut uncompiled_app = plist::Dictionary::new();
+        uncompiled_app.insert(
+            "Label".into(),
+            plist::Value::String("com.apple.systemvoiceassistant".into()),
+        );
+        uncompiled_app.insert(
+            "ProgramArguments".into(),
+            plist::Value::Array(vec![plist::Value::String(
+                "/Applications/SystemVoiceAssistant.app/SystemVoiceAssistant".into(),
+            )]),
+        );
+
+        let mut launch_daemons = plist::Dictionary::new();
+        launch_daemons.insert("com.apple.configd".into(), plist::Value::Dictionary(configd));
+        launch_daemons.insert("com.apple.PosterBoard".into(), plist::Value::Dictionary(poster));
+        launch_daemons.insert(
+            "com.apple.systemvoiceassistant".into(),
+            plist::Value::Dictionary(uncompiled_app),
+        );
+
+        let mut doc = plist::Dictionary::new();
+        doc.insert("LaunchDaemons".into(), plist::Value::Dictionary(launch_daemons));
+        plist::Value::Dictionary(doc)
+            .to_file_binary(xpc_dir.join("launchd.plist"))
+            .unwrap();
+
+        let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
+        let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
+        assert_eq!(removed, 1);
+
+        let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
+        assert!(lds.contains_key("com.apple.PosterBoard"));
+        assert!(!lds.contains_key("com.apple.systemvoiceassistant"));
+
+        let cfg_ms = lds
+            .get("com.apple.configd")
+            .unwrap()
+            .as_dictionary()
+            .unwrap()
+            .get("MachServices")
+            .unwrap()
+            .as_dictionary()
+            .unwrap();
+        assert!(cfg_ms.contains_key("com.apple.SystemConfiguration.configd"));
+        assert!(cfg_ms.contains_key("com.apple.networking.captivenetworksupport"));
+        assert!(!cfg_ms.contains_key("com.apple.SystemConfiguration.NetworkInformation"));
+        assert!(!cfg_ms.contains_key("com.apple.SystemConfiguration.DNSConfiguration"));
+
+        assert!(root.join("private/var/mobile/Library/DuetActivityScheduler").is_dir());
+        assert!(root.join("private/var/mobile/Library/DuetExpertCenter").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mount_for_guest_path_marks_library_and_tmp_writable() {
+        assert_eq!(
+            mount_for_guest_path("/Library/Keychains/keychain-2.db").flags & 0x1,
+            0
+        );
+        assert_eq!(mount_for_guest_path("/tmp/test").flags & 0x1, 0);
+        assert_eq!(mount_for_guest_path("/Users/mobile").flags & 0x1, 0);
+        assert_eq!(mount_for_guest_path("/System/Library/CoreServices").flags & 0x1, 1);
     }
 }

@@ -61,3 +61,9 @@ inline bool HmReplayEntryPrologue(uint32_t kind, RegT &stackPointer,
     std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(stackPointer)), saved, sizeof(saved));
     return true;
 }
+
+template <typename RegT>
+inline bool HmReplayEntryPrologue(uint32_t, RegT &, std::nullptr_t, size_t, uint32_t = 0)
+{
+    return false;
+}

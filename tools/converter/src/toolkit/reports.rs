@@ -16,7 +16,7 @@ fn number(v: &Value) -> Result<u64> {
         }
     }
 }
-fn image(c: &harmonios_runtime::cache::CacheSet, a: u64) -> Result<Value> {
+fn image(c: &harmonios_format::cache::CacheSet, a: u64) -> Result<Value> {
     let lower = a & 0x0000_ffff_ffff_ffff;
     for i in &c.images {
         let Ok(m) = cache::image(c, i.address) else { continue };

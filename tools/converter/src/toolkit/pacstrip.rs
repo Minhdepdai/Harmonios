@@ -1,6 +1,6 @@
 //! Device-pipeline view of the shared arm64e PAC stripping pass.
 //!
-//! The transformation itself lives in `harmonios_runtime::macho::pacstrip` so the
+//! The transformation itself lives in `harmonios_format::macho::pacstrip` so the
 //! AOT cache packer and the macOS emulator cannot drift apart: the same table
 //! decides how a cached image and a standalone image are converted, and a
 //! divergent copy produces crashes that look like guest bugs.
@@ -9,11 +9,11 @@
 //! configured mode comes from the packaged cache manifest, and the report is
 //! folded into that manifest.
 
-pub use harmonios_runtime::macho::pacstrip::{
+pub use harmonios_format::macho::pacstrip::{
     ldra_whitelisted, may_contain_pac, rewrite_word, PacMode, PacReport, TRANSFORM_VERSION,
 };
 #[cfg(test)]
-pub use harmonios_runtime::macho::pacstrip::RET;
+pub use harmonios_format::macho::pacstrip::RET;
 
 /// The mode the packaged cache was built with. Missing manifest means the
 /// pipeline default (strip), which is what `keysOff` devices need.
@@ -30,6 +30,5 @@ pub fn configured_mode() -> super::Result<PacMode> {
 /// Transform only instruction sections of a standalone Mach-O, honouring the
 /// per-image `LDRAA`/`LDRAB` whitelist the cache builder needs.
 pub fn strip_macho_code(bytes: &mut [u8]) -> super::Result<PacReport> {
-    harmonios_runtime::macho::pacstrip::strip_macho_code(bytes)
-        .map_err(|error| error.into())
+    harmonios_format::macho::pacstrip::strip_macho_code(bytes)
 }

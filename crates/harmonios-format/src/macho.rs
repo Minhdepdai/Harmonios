@@ -449,7 +449,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, String> {
             count.checked_mul(16).ok_or("symbol table overflow")?,
         )?;
         let strings = range(b, strings_offset, strings_size)?;
-        for s in symbols.chunks_exact(16) {
+        for s in symbols.as_chunks::<16>().0 {
             if s[4] & 0xe0 == 0 && s[4] & 0x0e == 0 && u64le(s, 8)? == 0 {
                 image
                     .undefined_symbols

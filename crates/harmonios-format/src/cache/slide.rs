@@ -74,6 +74,7 @@ pub fn walk_selected(
         .checked_sub(cache_base)
         .ok_or("cache mapping is below region")?;
     let mut summary = Summary::default();
+    let mut page_buf = vec![0u8; page_size];
     for index in 0..pages {
         let mut offset =
             u16::from_le_bytes(metadata[24 + index * 2..26 + index * 2].try_into().unwrap())
@@ -90,7 +91,8 @@ pub fn walk_selected(
         }) {
             continue;
         }
-        let data = reader.bytes(mapping.file_offset + page_offset, available)?;
+        let data = &mut page_buf[..available];
+        reader.read_into(mapping.file_offset + page_offset, data)?;
         summary.pages += 1;
         loop {
             if offset & 7 != 0
@@ -101,7 +103,7 @@ pub fn walk_selected(
             {
                 return Err("cache rebase chain escapes data page".into());
             }
-            let raw = quad(&data, offset);
+            let raw = quad(data, offset);
             let auth = raw >> 63 != 0;
             if !auth && (raw >> 42) & 0x3ff != 0 {
                 return Err("reserved cache rebase bits are nonzero".into());

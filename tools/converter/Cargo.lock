@@ -462,7 +462,7 @@ dependencies = [
  "base64 0.22.1",
  "crc32fast",
  "flate2",
- "harmonios-runtime",
+ "harmonios-format",
  "hkdf",
  "lzfse_rust",
  "p256",
@@ -475,12 +475,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "harmonios-runtime"
+name = "harmonios-format"
 version = "0.1.0"
 dependencies = [
- "plist",
  "serde",
- "serde_json",
 ]
 
 [[package]]

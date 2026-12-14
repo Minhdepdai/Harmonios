@@ -809,13 +809,19 @@ impl MigSubsystem for TaskSubsystem {
                 })
             }
             TaskRoutine::SemaphoreDestroy => {
-                if request.size != 40 || !request.is_complex() {
+                if request.size != 40 || !request.is_complex() || request.word(24)? != 1 {
                     return None;
                 }
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
-                Some(MigReply::kern_return(KernReturn::Success))
+                let sem_port = request.word(28)?;
+                let res = process.semaphores.destroy(process, sem_port);
+                if res == KernReturn::Success.code() {
+                    Some(MigReply::kern_return(KernReturn::Success))
+                } else {
+                    Some(MigReply::failure(res))
+                }
             }
             TaskRoutine::GetExcGuardBehavior => {
                 if request.size != 24 || request.is_complex() {

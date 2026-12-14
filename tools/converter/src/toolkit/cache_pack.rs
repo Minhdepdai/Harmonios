@@ -1,5 +1,5 @@
 use super::{cache, hash, json, pacstrip, run, write, write_json, Result};
-use harmonios_runtime::cache::{slide, CacheSet};
+use harmonios_format::cache::{slide, CacheSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::{
@@ -72,8 +72,8 @@ pub fn audit_full(primary: &Path) -> Result<Value> {
                                     while offset < section.size {
                                         let len = (section.size - offset).min(1024 * 1024) as usize;
                                         let bytes = cache::vm(&c, section.address + offset, len)?;
-                                        for (index, word) in bytes.chunks_exact(4).enumerate() {
-                                            let word = u32::from_le_bytes(word.try_into().unwrap());
+                                        for (index, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                                            let word = u32::from_le_bytes(*word);
                                             let pc = section.address + offset + index as u64 * 4;
                                             // AArch64 LDR literal forms: imm19 is signed and scaled by four.
                                             // This identifies referenced words, not complete literal pools.
@@ -300,9 +300,9 @@ fn stubs(c: &CacheSet, instructions: &[(u64, u64)]) -> Result<Vec<(u64, u64)>> {
     let mut todo = instructions.to_vec();
     while let Some((a, n)) = todo.pop() {
         let b = cache::vm(c, a, n as usize)?;
-        for (i, w) in b.chunks_exact(4).enumerate() {
+        for (i, w) in b.as_chunks::<4>().0.iter().enumerate() {
             if let Some(p) =
-                branch(a + i as u64 * 4, u32::from_le_bytes(w.try_into().unwrap())).and_then(page)
+                branch(a + i as u64 * 4, u32::from_le_bytes(*w)).and_then(page)
             {
                 if pages.insert(p) {
                     todo.push((p, PAGE))
@@ -363,8 +363,8 @@ fn selectors(c: &CacheSet) -> Result<Vec<(u64, u64)>> {
         }
         cache::location(c, table, size)?;
         spans.push((table, size));
-        for w in offsets.chunks_exact(4) {
-            let rel = i32::from_le_bytes(w.try_into().unwrap());
+        for w in offsets.as_chunks::<4>().0 {
+            let rel = i32::from_le_bytes(*w);
             if rel == 0 {
                 continue;
             }
@@ -458,7 +458,7 @@ fn elf_verify(
         .and_then(|_| f.read_exact(&mut table))
         .map_err(|e| e.to_string())?;
     let mut loads = vec![];
-    for b in table.chunks_exact(56) {
+    for b in table.as_chunks::<56>().0 {
         if cache::u32le(b, 0)? != 1 {
             continue;
         }
@@ -1204,7 +1204,7 @@ pub fn derive_demand(
 ) -> Result<Value> {
     let c = cache::load(primary)?;
     let bytes = super::read(app_executable)?;
-    let image = harmonios_runtime::macho::parse(&bytes)?;
+    let image = harmonios_format::macho::parse(&bytes)?;
     let mut images: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     for dependency in &image.dependencies {
@@ -1370,7 +1370,7 @@ pub fn read_ioscache_rx_ranges(ioscache_so: &Path) -> Result<Vec<(u64, u64)>> {
         let sh_type = u32::from_le_bytes(sh_buf[off + 4..off + 8].try_into().unwrap());
         let sh_offset = u64::from_le_bytes(sh_buf[off + 24..off + 32].try_into().unwrap());
         let sh_size = u64::from_le_bytes(sh_buf[off + 32..off + 40].try_into().unwrap());
-        if sh_type != 1 || sh_size < 64 || sh_size > 256 * 1024 * 1024 {
+        if sh_type != 1 || !(64..=256 * 1024 * 1024).contains(&sh_size) {
             continue;
         }
         let mut magic = [0u8; 8];
@@ -1457,7 +1457,7 @@ pub fn compute_merged_missing_cache_overlays(
         let Ok(exec_bytes) = super::read(exec_path) else {
             continue;
         };
-        let Ok(app_image) = harmonios_runtime::macho::parse(&exec_bytes) else {
+        let Ok(app_image) = harmonios_format::macho::parse(&exec_bytes) else {
             continue;
         };
         for dep in &app_image.dependencies {
@@ -1700,7 +1700,7 @@ pub fn collect_app_framework_dirs(
         by_path.insert(img.path.as_str(), img.address);
     }
     let exec_bytes = super::read(exec_path)?;
-    let app_image = harmonios_runtime::macho::parse(&exec_bytes)?;
+    let app_image = harmonios_format::macho::parse(&exec_bytes)?;
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
     let mut seen_dirs = BTreeSet::new();
@@ -1861,12 +1861,12 @@ mod tests {
             dyld_header_address: 0,
             dyld_entry_address: 0,
             images: vec![],
-            files: vec![harmonios_runtime::cache::CacheFile {
+            files: vec![harmonios_format::cache::CacheFile {
                 path: PathBuf::from("cache"),
                 uuid: String::new(),
                 size: 0x10000,
                 mappings: vec![
-                    harmonios_runtime::cache::Mapping {
+                    harmonios_format::cache::Mapping {
                         address: 0x180000000,
                         size: 0x8000,
                         file_offset: 0,
@@ -1877,7 +1877,7 @@ mod tests {
                         flags: 0,
                         slide_version: None,
                     },
-                    harmonios_runtime::cache::Mapping {
+                    harmonios_format::cache::Mapping {
                         address: 0x180008000,
                         size: 0x8000,
                         file_offset: 0x8000,

@@ -369,11 +369,11 @@ impl<'a> Codegen<'a> {
                 ScalarTy::Float => self.air.ty_float(),
             },
             MslType::Vec(sc, n) => {
-                let elem = self.lower_type(&MslType::Scalar(sc.clone()))?;
+                let elem = self.lower_type(&MslType::Scalar(*sc))?;
                 self.air.ty_vec(*n as u32, elem)
             }
             MslType::Mat(sc, cols, rows) => {
-                let col_ty = self.lower_type(&MslType::Vec(sc.clone(), *rows))?;
+                let col_ty = self.lower_type(&MslType::Vec(*sc, *rows))?;
                 self.air.ty_array(*cols as u64, col_ty)
             }
             MslType::Texture(_, _) => self.air.ty_ptr(AddrSpace::Device),
@@ -412,15 +412,15 @@ impl<'a> Codegen<'a> {
                 ScalarTy::Float => "float",
             }
             .to_owned(),
-            MslType::Vec(sc, n) => format!("{}{n}", self.msl_type_name(&MslType::Scalar(sc.clone()))),
+            MslType::Vec(sc, n) => format!("{}{n}", self.msl_type_name(&MslType::Scalar(*sc))),
             MslType::Mat(sc, c, r) => {
-                format!("{}{c}x{r}", self.msl_type_name(&MslType::Scalar(sc.clone())))
+                format!("{}{c}x{r}", self.msl_type_name(&MslType::Scalar(*sc)))
             }
             MslType::Texture(kind, sc) => {
                 format!(
                     "{}<{}, sample>",
                     kind.air_prefix(),
-                    self.msl_type_name(&MslType::Scalar(sc.clone()))
+                    self.msl_type_name(&MslType::Scalar(*sc))
                 )
             }
             MslType::Sampler => "sampler".to_owned(),
@@ -439,12 +439,12 @@ impl<'a> Codegen<'a> {
                 ScalarTy::Int | ScalarTy::UInt | ScalarTy::Float => (4, 4),
             },
             MslType::Vec(sc, n) => {
-                let (es, _) = self.msl_type_size_align(&MslType::Scalar(sc.clone()));
+                let (es, _) = self.msl_type_size_align(&MslType::Scalar(*sc));
                 let count = if *n == 3 { 4 } else { *n as u32 };
                 (es * count, es * count)
             }
             MslType::Mat(sc, cols, rows) => {
-                let (cs, ca) = self.msl_type_size_align(&MslType::Vec(sc.clone(), *rows));
+                let (cs, ca) = self.msl_type_size_align(&MslType::Vec(*sc, *rows));
                 (cs * (*cols as u32), ca)
             }
             MslType::Array(elem, n) => {
@@ -597,7 +597,7 @@ impl<'a> Codegen<'a> {
                     _ => None,
                 }) {
                     let (addr_space, pointee) = match &p.ty {
-                        MslType::Ptr(sp, inner) | MslType::Ref(sp, inner) => (sp.clone(), (**inner).clone()),
+                        MslType::Ptr(sp, inner) | MslType::Ref(sp, inner) => (*sp, (**inner).clone()),
                         other => (AddrSpace::Constant, other.clone()),
                     };
                     ParamBinding::Buffer { slot, addr_space, pointee }
@@ -606,7 +606,7 @@ impl<'a> Codegen<'a> {
                     _ => None,
                 }) {
                     let (kind, elem) = match &p.ty {
-                        MslType::Texture(k, sc) => (*k, sc.clone()),
+                        MslType::Texture(k, sc) => (*k, *sc),
                         _ => (TextureKind::Tex2D, ScalarTy::Float),
                     };
                     ParamBinding::Texture { slot, kind, elem }
@@ -1011,7 +1011,7 @@ impl<'a> Codegen<'a> {
                         let mv_slot = self.air.md_value(i32_ty, c_slot);
                         let s_tex = self.air.md_string("air.texture");
                         let s_smp = self.air.md_string("air.sample");
-                        let ty_s = self.air.md_string(&self.msl_type_name(&MslType::Texture(*kind, elem.clone())));
+                        let ty_s = self.air.md_string(&self.msl_type_name(&MslType::Texture(*kind, *elem)));
                         self.air.md_node(vec![
                             Some(mv_pi),
                             Some(s_tex),
@@ -1175,7 +1175,7 @@ impl<'a> Codegen<'a> {
                 let agg_ty = self.lower_type(ty)?;
                 let i32_ty = self.air.ty_i32();
                 let c0 = fb.const_val(AirConst::Int(i32_ty, 0));
-                let col_ty = MslType::Vec(sc.clone(), *rows);
+                let col_ty = MslType::Vec(*sc, *rows);
                 let mut agg = fb.const_val(AirConst::Undef(agg_ty));
                 for c in 0..*cols {
                     let ci = fb.const_val(AirConst::Int(i32_ty, c as i64));
@@ -1263,7 +1263,7 @@ impl<'a> Codegen<'a> {
                 let agg_ty = self.lower_type(ty)?;
                 let i32_ty = self.air.ty_i32();
                 let c0 = fb.const_val(AirConst::Int(i32_ty, 0));
-                let col_ty = MslType::Vec(sc.clone(), *rows);
+                let col_ty = MslType::Vec(*sc, *rows);
                 for c in 0..*cols {
                     let ci = fb.const_val(AirConst::Int(i32_ty, c as i64));
                     let col_ptr = fb.emit(AirInst::Gep {
@@ -1530,22 +1530,20 @@ impl<'a> Codegen<'a> {
                     }
                 }
                 for (i, c) in cases.iter().enumerate() {
-                    for lbl in &c.labels {
-                        if let Some(val) = lbl {
-                            let next_check = fb.new_block();
-                            let k = self.const_i32(fb, *val);
-                            let eq = fb.emit(AirInst::Cmp {
-                                pred: CmpPred::ICmpEq,
-                                lhs: cv.val,
-                                rhs: k,
-                            });
-                            fb.emit(AirInst::CondBr {
-                                cond: eq,
-                                true_bb: case_bbs[i] as u32,
-                                false_bb: next_check as u32,
-                            });
-                            fb.switch_to(next_check);
-                        }
+                    for val in c.labels.iter().flatten() {
+                        let next_check = fb.new_block();
+                        let k = self.const_i32(fb, *val);
+                        let eq = fb.emit(AirInst::Cmp {
+                            pred: CmpPred::ICmpEq,
+                            lhs: cv.val,
+                            rhs: k,
+                        });
+                        fb.emit(AirInst::CondBr {
+                            cond: eq,
+                            true_bb: case_bbs[i] as u32,
+                            false_bb: next_check as u32,
+                        });
+                        fb.switch_to(next_check);
                     }
                 }
                 if !fb.cur_terminated {
@@ -1712,6 +1710,226 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// Purely inspect whether `expr` is an addressable lvalue and return its pointee type
+    /// without emitting any IR instructions or evaluating sub-expressions.
+    fn peek_lvalue_type(&self, fb: &FnBuilder, expr: &Expr) -> Option<MslType> {
+        match expr {
+            Expr::Ident(name) => fb.lookup_var(name).map(|var| match &var.ty {
+                MslType::Ptr(_, inner) | MslType::Ref(_, inner) => (**inner).clone(),
+                other => other.clone(),
+            }),
+            Expr::Member(base, field) => {
+                let bty = self.peek_lvalue_type(fb, base)?;
+                if let MslType::Struct(st_name) = bty {
+                    let st = self.structs.get(&st_name)?;
+                    st.fields
+                        .iter()
+                        .find(|f| f.name == *field)
+                        .map(|f| f.ty.clone())
+                } else {
+                    None
+                }
+            }
+            Expr::Index(base, _) => {
+                let bty = self.peek_lvalue_type(fb, base)?;
+                Some(match bty {
+                    MslType::Ptr(_, elem) | MslType::Array(elem, _) => (*elem).clone(),
+                    MslType::Mat(sc, _, rows) => MslType::Vec(sc, rows),
+                    MslType::Vec(sc, _) => MslType::Scalar(sc),
+                    other => other,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_has_side_effects(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call(_, _)
+            | Expr::MethodCall(_, _, _)
+            | Expr::Unary(
+                UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec,
+                _,
+            )
+            | Expr::Binary(
+                BinaryOp::Assign
+                | BinaryOp::AddAssign
+                | BinaryOp::SubAssign
+                | BinaryOp::MulAssign
+                | BinaryOp::DivAssign
+                | BinaryOp::RemAssign,
+                _,
+                _,
+            ) => true,
+            Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_) | Expr::Ident(_) => {
+                false
+            }
+            Expr::Unary(_, e)
+            | Expr::Cast(_, e)
+            | Expr::Bitcast(_, e)
+            | Expr::Member(e, _) => self.expr_has_side_effects(e),
+            Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+                self.expr_has_side_effects(l) || self.expr_has_side_effects(r)
+            }
+            Expr::Ternary(c, t, f) => {
+                self.expr_has_side_effects(c)
+                    || self.expr_has_side_effects(t)
+                    || self.expr_has_side_effects(f)
+            }
+            Expr::StructLit(_, fields) => fields.iter().any(|(_, e)| self.expr_has_side_effects(e)),
+            Expr::InitList(items) | Expr::Comma(items) => {
+                items.iter().any(|e| self.expr_has_side_effects(e))
+            }
+        }
+    }
+
+    fn infer_expr_type(&self, fb: &FnBuilder, expr: &Expr) -> Option<MslType> {
+        match expr {
+            Expr::IntLit(_, is_u) => Some(MslType::Scalar(if *is_u {
+                ScalarTy::UInt
+            } else {
+                ScalarTy::Int
+            })),
+            Expr::FloatLit(_, is_h) => Some(MslType::Scalar(if *is_h {
+                ScalarTy::Half
+            } else {
+                ScalarTy::Float
+            })),
+            Expr::BoolLit(_) => Some(MslType::Scalar(ScalarTy::Bool)),
+            Expr::Ident(name) => {
+                if let Some(var) = fb.lookup_var(name) {
+                    return Some(match &var.ty {
+                        MslType::Ref(_, inner) => (**inner).clone(),
+                        other => other.clone(),
+                    });
+                }
+                self.globals.get(name).map(|g| g.ty.clone())
+            }
+            Expr::Cast(ty, _) | Expr::Bitcast(ty, _) => Some(ty.clone()),
+            Expr::StructLit(st, _) => Some(MslType::Struct(st.clone())),
+            Expr::Member(base, field) => {
+                let bty = self.infer_expr_type(fb, base)?;
+                match bty {
+                    MslType::Struct(st_name) => self
+                        .structs
+                        .get(&st_name)?
+                        .fields
+                        .iter()
+                        .find(|f| f.name == *field)
+                        .map(|f| f.ty.clone()),
+                    MslType::Vec(sc, n) => {
+                        let lanes = parse_swizzle(field, n).ok()?;
+                        Some(if lanes.len() == 1 {
+                            MslType::Scalar(sc)
+                        } else {
+                            MslType::Vec(sc, lanes.len() as u8)
+                        })
+                    }
+                    MslType::Scalar(sc) => {
+                        let lanes = parse_swizzle(field, 1).ok()?;
+                        Some(if lanes.len() == 1 {
+                            MslType::Scalar(sc)
+                        } else {
+                            MslType::Vec(sc, lanes.len() as u8)
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Index(base, _) => {
+                let bty = self.infer_expr_type(fb, base)?;
+                match bty {
+                    MslType::Ptr(_, elem) | MslType::Array(elem, _) => Some((*elem).clone()),
+                    MslType::Mat(sc, _, rows) => Some(MslType::Vec(sc, rows)),
+                    MslType::Vec(sc, _) => Some(MslType::Scalar(sc)),
+                    _ => None,
+                }
+            }
+            Expr::Unary(op, inner) => {
+                if matches!(op, UnaryOp::Not) {
+                    Some(MslType::Scalar(ScalarTy::Bool))
+                } else {
+                    self.infer_expr_type(fb, inner)
+                }
+            }
+            Expr::Binary(op, lhs, rhs) => match op {
+                BinaryOp::Assign
+                | BinaryOp::AddAssign
+                | BinaryOp::SubAssign
+                | BinaryOp::MulAssign
+                | BinaryOp::DivAssign
+                | BinaryOp::RemAssign => self.infer_expr_type(fb, lhs),
+                BinaryOp::LogAnd | BinaryOp::LogOr => Some(MslType::Scalar(ScalarTy::Bool)),
+                BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Eq
+                | BinaryOp::Ne => {
+                    let lt = self.infer_expr_type(fb, lhs)?;
+                    let rt = self.infer_expr_type(fb, rhs)?;
+                    let target = common_type(&lt, &rt);
+                    Some(match target {
+                        MslType::Vec(_, n) => MslType::Vec(ScalarTy::Bool, n),
+                        _ => MslType::Scalar(ScalarTy::Bool),
+                    })
+                }
+                _ => {
+                    let lt = self.infer_expr_type(fb, lhs)?;
+                    let rt = self.infer_expr_type(fb, rhs)?;
+                    if *op == BinaryOp::Mul {
+                        match (&lt, &rt) {
+                            (MslType::Mat(sm, _, rows), MslType::Vec(sv, _)) => {
+                                return Some(MslType::Vec(promote_scalar(sm, sv), *rows));
+                            }
+                            (MslType::Vec(sv, _), MslType::Mat(sm, cols, _)) => {
+                                return Some(MslType::Vec(promote_scalar(sm, sv), *cols));
+                            }
+                            (MslType::Mat(s1, _, r1), MslType::Mat(s2, c2, _)) => {
+                                return Some(MslType::Mat(promote_scalar(s1, s2), *c2, *r1));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(common_type(&lt, &rt))
+                }
+            },
+            Expr::Ternary(_, t, f) => {
+                let tt = self.infer_expr_type(fb, t)?;
+                let ft = self.infer_expr_type(fb, f)?;
+                Some(common_type(&tt, &ft))
+            }
+            Expr::Comma(items) => items.last().and_then(|e| self.infer_expr_type(fb, e)),
+            Expr::Call(name, args) => {
+                if let Some(ty) = parse_builtin_type(name) {
+                    return Some(ty);
+                }
+                if let Some((_, _, decl)) = self.user_funcs.get(name) {
+                    return Some(decl.ret_ty.clone());
+                }
+                if matches!(
+                    name.as_str(),
+                    "min" | "max" | "clamp" | "mix" | "step" | "smoothstep" | "fma" | "pow"
+                        | "atan2" | "fmod"
+                ) && args.len() >= 2
+                {
+                    let mut ty = self.infer_expr_type(fb, &args[0])?;
+                    for arg in &args[1..] {
+                        ty = common_type(&ty, &self.infer_expr_type(fb, arg)?);
+                    }
+                    return Some(ty);
+                }
+                if matches!(name.as_str(), "select") && args.len() >= 2 {
+                    let a = self.infer_expr_type(fb, &args[0])?;
+                    let b = self.infer_expr_type(fb, &args[1])?;
+                    return Some(common_type(&a, &b));
+                }
+                args.first().and_then(|a| self.infer_expr_type(fb, a))
+            }
+            Expr::MethodCall(_, _, _) | Expr::InitList(_) => None,
+        }
+    }
+
     /// Resolve an lvalue expression to `(ptr, pointee_ty)` or handle swizzle assignment separately.
     fn emit_lvalue_ptr(&mut self, fb: &mut FnBuilder, expr: &Expr) -> Result<(u32, MslType), String> {
         match expr {
@@ -1785,7 +2003,7 @@ impl<'a> Codegen<'a> {
                             base: bptr,
                             indices: vec![c0, idx_i32.val],
                         });
-                        Ok((col_ptr, MslType::Vec(sc.clone(), *rows)))
+                        Ok((col_ptr, MslType::Vec(*sc, *rows)))
                     }
                     MslType::Vec(sc, _) => {
                         let vec_aty = self.lower_type(&bty)?;
@@ -1796,7 +2014,7 @@ impl<'a> Codegen<'a> {
                             base: bptr,
                             indices: vec![c0, idx_i32.val],
                         });
-                        Ok((eptr, MslType::Scalar(sc.clone())))
+                        Ok((eptr, MslType::Scalar(*sc)))
                     }
                     _ => {
                         // Pointer indexing `ptr[i]`
@@ -1886,23 +2104,33 @@ impl<'a> Codegen<'a> {
                 }
             }
             Expr::Member(base, field) => {
-                // Fast path: if base is a buffer/struct lvalue, GEP directly!
-                if let Ok((bptr, bty)) = self.emit_lvalue_ptr(fb, base) {
-                    if let MslType::Struct(st_name) = &bty {
-                        let st = *self.structs.get(st_name).ok_or_else(|| format!("unknown struct '{st_name}'"))?;
-                        if let Some((fi, fdecl)) = st.fields.iter().enumerate().find(|(_, f)| f.name == *field) {
-                            let st_aty = self.lower_type(&bty)?;
-                            let c0 = self.const_i32(fb, 0);
-                            let cfi = self.const_i32(fb, fi as i64);
-                            let fptr = fb.emit(AirInst::Gep {
-                                inbounds: true,
-                                src_ty: st_aty,
-                                base: bptr,
-                                indices: vec![c0, cfi],
-                            });
-                            let v = self.emit_load(fb, fptr, &fdecl.ty)?;
-                            return Ok(TypedVal { val: v, ty: fdecl.ty.clone() });
-                        }
+                // Fast path: if base is a struct lvalue with this field, GEP directly
+                // without speculative IR emission on non-struct bases (which could duplicate side effects).
+                if let Some(MslType::Struct(st_name)) = self.peek_lvalue_type(fb, base) {
+                    let has_field = self
+                        .structs
+                        .get(&st_name)
+                        .is_some_and(|st| st.fields.iter().any(|f| f.name == *field));
+                    if has_field {
+                        let (bptr, bty) = self.emit_lvalue_ptr(fb, base)?;
+                        let st = *self.structs.get(&st_name).ok_or_else(|| format!("unknown struct '{st_name}'"))?;
+                        let (fi, fdecl) = st
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name == *field)
+                            .ok_or_else(|| format!("struct '{st_name}' has no field '{field}'"))?;
+                        let st_aty = self.lower_type(&bty)?;
+                        let c0 = self.const_i32(fb, 0);
+                        let cfi = self.const_i32(fb, fi as i64);
+                        let fptr = fb.emit(AirInst::Gep {
+                            inbounds: true,
+                            src_ty: st_aty,
+                            base: bptr,
+                            indices: vec![c0, cfi],
+                        });
+                        let v = self.emit_load(fb, fptr, &fdecl.ty)?;
+                        return Ok(TypedVal { val: v, ty: fdecl.ty.clone() });
                     }
                 }
                 let bv = self.emit_expr(fb, base)?;
@@ -1935,13 +2163,13 @@ impl<'a> Codegen<'a> {
                 }
             }
             Expr::Index(base, idx_expr) => {
-                if let Ok((bptr, bty)) = self.emit_lvalue_ptr(fb, base) {
-                    if matches!(bty, MslType::Array(_, _) | MslType::Mat(_, _, _)) {
-                        let (eptr, ety) = self.emit_lvalue_ptr(fb, expr)?;
-                        let v = self.emit_load(fb, eptr, &ety)?;
-                        return Ok(TypedVal { val: v, ty: ety });
-                    }
-                    let _ = bptr;
+                if matches!(
+                    self.peek_lvalue_type(fb, base),
+                    Some(MslType::Array(_, _) | MslType::Mat(_, _, _))
+                ) {
+                    let (eptr, ety) = self.emit_lvalue_ptr(fb, expr)?;
+                    let v = self.emit_load(fb, eptr, &ety)?;
+                    return Ok(TypedVal { val: v, ty: ety });
                 }
                 let bv = self.emit_expr(fb, base)?;
                 let idx_v = self.emit_expr(fb, idx_expr)?;
@@ -1949,7 +2177,7 @@ impl<'a> Codegen<'a> {
                 match &bv.ty {
                     MslType::Vec(sc, _) => {
                         let elt = fb.emit(AirInst::ExtractElement { vec: bv.val, idx: idx_i32.val });
-                        Ok(TypedVal { val: elt, ty: MslType::Scalar(sc.clone()) })
+                        Ok(TypedVal { val: elt, ty: MslType::Scalar(*sc) })
                     }
                     MslType::Mat(sc, _, rows) => {
                         // Constant index fast path on matrix rvalue
@@ -1958,7 +2186,7 @@ impl<'a> Codegen<'a> {
                                 agg: bv.val,
                                 indices: vec![*col as u32],
                             });
-                            return Ok(TypedVal { val: col_v, ty: MslType::Vec(sc.clone(), *rows) });
+                            return Ok(TypedVal { val: col_v, ty: MslType::Vec(*sc, *rows) });
                         }
                         // Dynamic index: spill matrix to temp alloca
                         let ptr = self.emit_alloca(fb, &bv.ty)?;
@@ -1971,7 +2199,7 @@ impl<'a> Codegen<'a> {
                             base: ptr,
                             indices: vec![c0, idx_i32.val],
                         });
-                        let col_ty = MslType::Vec(sc.clone(), *rows);
+                        let col_ty = MslType::Vec(*sc, *rows);
                         let col_v = self.emit_load(fb, col_ptr, &col_ty)?;
                         Ok(TypedVal { val: col_v, ty: col_ty })
                     }
@@ -2034,6 +2262,39 @@ impl<'a> Codegen<'a> {
             },
             Expr::Binary(op, lhs, rhs) => self.emit_binary(fb, *op, lhs, rhs),
             Expr::Ternary(cond, t_expr, f_expr) => {
+                if self.expr_has_side_effects(t_expr) || self.expr_has_side_effects(f_expr) {
+                    if let (Some(tt), Some(ft)) = (
+                        self.infer_expr_type(fb, t_expr),
+                        self.infer_expr_type(fb, f_expr),
+                    ) {
+                        let common = common_type(&tt, &ft);
+                        let slot = self.emit_alloca(fb, &common)?;
+                        let c = self.emit_cond(fb, cond)?;
+                        let then_bb = fb.new_block();
+                        let else_bb = fb.new_block();
+                        let merge_bb = fb.new_block();
+                        fb.emit(AirInst::CondBr {
+                            cond: c,
+                            true_bb: then_bb as u32,
+                            false_bb: else_bb as u32,
+                        });
+                        fb.switch_to(then_bb);
+                        let tv = self.emit_expr_as(fb, t_expr, &common)?;
+                        if !fb.cur_terminated {
+                            self.emit_store(fb, slot, tv.val, &common)?;
+                            fb.emit(AirInst::Br { dest_bb: merge_bb as u32 });
+                        }
+                        fb.switch_to(else_bb);
+                        let fv = self.emit_expr_as(fb, f_expr, &common)?;
+                        if !fb.cur_terminated {
+                            self.emit_store(fb, slot, fv.val, &common)?;
+                            fb.emit(AirInst::Br { dest_bb: merge_bb as u32 });
+                        }
+                        fb.switch_to(merge_bb);
+                        let res = self.emit_load(fb, slot, &common)?;
+                        return Ok(TypedVal { val: res, ty: common });
+                    }
+                }
                 let cv = self.emit_expr(fb, cond)?;
                 let tv = self.emit_expr(fb, t_expr)?;
                 let fv = self.emit_expr(fb, f_expr)?;
@@ -2093,13 +2354,14 @@ impl<'a> Codegen<'a> {
         ) {
             // Check swizzle assignment: `base.xy = rhs`
             if let Expr::Member(base, field) = lhs {
-                if let Ok((bptr, bty)) = self.emit_lvalue_ptr(fb, base) {
+                if matches!(self.peek_lvalue_type(fb, base), Some(MslType::Vec(_, _))) {
+                    let (bptr, bty) = self.emit_lvalue_ptr(fb, base)?;
                     if let MslType::Vec(sc, n) = &bty {
                         let lanes = parse_swizzle(field, *n)?;
                         let rhs_ty = if lanes.len() == 1 {
-                            MslType::Scalar(sc.clone())
+                            MslType::Scalar(*sc)
                         } else {
-                            MslType::Vec(sc.clone(), lanes.len() as u8)
+                            MslType::Vec(*sc, lanes.len() as u8)
                         };
                         let cur_vec = self.emit_load(fb, bptr, &bty)?;
                         let rv = if op == BinaryOp::Assign {
@@ -2144,13 +2406,40 @@ impl<'a> Codegen<'a> {
             return Ok(val);
         }
 
-        // Logical AND / OR
+        // Logical AND / OR (true short-circuit evaluation)
         if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
-            let l = self.emit_cond(fb, lhs)?;
-            let r = self.emit_cond(fb, rhs)?;
-            let bop = if op == BinaryOp::LogAnd { BinOpCode::And } else { BinOpCode::Or };
-            let res = fb.emit(AirInst::BinOp { op: bop, lhs: l, rhs: r });
-            return Ok(TypedVal { val: res, ty: MslType::Scalar(ScalarTy::Bool) });
+            let bool_ty = MslType::Scalar(ScalarTy::Bool);
+            let slot = self.emit_alloca(fb, &bool_ty)?;
+            let lhs_c = self.emit_cond(fb, lhs)?;
+            let rhs_bb = fb.new_block();
+            let short_bb = fb.new_block();
+            let merge_bb = fb.new_block();
+            if op == BinaryOp::LogAnd {
+                fb.emit(AirInst::CondBr {
+                    cond: lhs_c,
+                    true_bb: rhs_bb as u32,
+                    false_bb: short_bb as u32,
+                });
+            } else {
+                fb.emit(AirInst::CondBr {
+                    cond: lhs_c,
+                    true_bb: short_bb as u32,
+                    false_bb: rhs_bb as u32,
+                });
+            }
+            fb.switch_to(rhs_bb);
+            let rhs_c = self.emit_cond(fb, rhs)?;
+            if !fb.cur_terminated {
+                self.emit_store(fb, slot, rhs_c, &bool_ty)?;
+                fb.emit(AirInst::Br { dest_bb: merge_bb as u32 });
+            }
+            fb.switch_to(short_bb);
+            let short_k = self.const_i1(fb, op == BinaryOp::LogOr);
+            self.emit_store(fb, slot, short_k, &bool_ty)?;
+            fb.emit(AirInst::Br { dest_bb: merge_bb as u32 });
+            fb.switch_to(merge_bb);
+            let res = self.emit_load(fb, slot, &bool_ty)?;
+            return Ok(TypedVal { val: res, ty: bool_ty });
         }
 
         let lv = self.emit_expr(fb, lhs)?;
@@ -2164,25 +2453,25 @@ impl<'a> Codegen<'a> {
             if let (MslType::Mat(sc_m, cols, rows), MslType::Vec(sc_v, vlen)) = (lv.ty.clone(), rv.ty.clone()) {
                 if cols == vlen {
                     let sc = promote_scalar(&sc_m, &sc_v);
-                    let m = self.convert_val(fb, lv, &MslType::Mat(sc.clone(), cols, rows))?;
-                    let v = self.convert_val(fb, rv, &MslType::Vec(sc.clone(), cols))?;
+                    let m = self.convert_val(fb, lv, &MslType::Mat(sc, cols, rows))?;
+                    let v = self.convert_val(fb, rv, &MslType::Vec(sc, cols))?;
                     return self.emit_mat_mul_vec(fb, m.val, v.val, &sc, cols, rows);
                 }
             }
             if let (MslType::Vec(sc_v, vlen), MslType::Mat(sc_m, cols, rows)) = (lv.ty.clone(), rv.ty.clone()) {
                 if rows == vlen {
                     let sc = promote_scalar(&sc_m, &sc_v);
-                    let v = self.convert_val(fb, lv, &MslType::Vec(sc.clone(), rows))?;
-                    let m = self.convert_val(fb, rv, &MslType::Mat(sc.clone(), cols, rows))?;
+                    let v = self.convert_val(fb, lv, &MslType::Vec(sc, rows))?;
+                    let m = self.convert_val(fb, rv, &MslType::Mat(sc, cols, rows))?;
                     return self.emit_vec_mul_mat(fb, v.val, m.val, &sc, cols, rows);
                 }
             }
             if let (MslType::Mat(sc1, c1, r1), MslType::Mat(sc2, c2, r2)) = (lv.ty.clone(), rv.ty.clone()) {
                 if c1 == r2 {
                     let sc = promote_scalar(&sc1, &sc2);
-                    let m1 = self.convert_val(fb, lv, &MslType::Mat(sc.clone(), c1, r1))?;
-                    let m2 = self.convert_val(fb, rv, &MslType::Mat(sc.clone(), c2, r2))?;
-                    let out_ty = MslType::Mat(sc.clone(), c2, r1);
+                    let m1 = self.convert_val(fb, lv, &MslType::Mat(sc, c1, r1))?;
+                    let m2 = self.convert_val(fb, rv, &MslType::Mat(sc, c2, r2))?;
+                    let out_ty = MslType::Mat(sc, c2, r1);
                     let out_aty = self.lower_type(&out_ty)?;
                     let mut acc = fb.const_val(AirConst::Undef(out_aty));
                     for c in 0..c2 {
@@ -2283,7 +2572,7 @@ impl<'a> Codegen<'a> {
         cols: u8,
         rows: u8,
     ) -> Result<TypedVal, String> {
-        let out_ty = MslType::Vec(sc.clone(), rows);
+        let out_ty = MslType::Vec(*sc, rows);
         let mut acc: Option<u32> = None;
         for c in 0..cols {
             let col = fb.emit(AirInst::ExtractValue { agg: mat, indices: vec![c as u32] });
@@ -2308,7 +2597,7 @@ impl<'a> Codegen<'a> {
         cols: u8,
         rows: u8,
     ) -> Result<TypedVal, String> {
-        let out_ty = MslType::Vec(sc.clone(), cols);
+        let out_ty = MslType::Vec(*sc, cols);
         let out_aty = self.lower_type(&out_ty)?;
         let mut out = fb.const_val(AirConst::Undef(out_aty));
         for c in 0..cols {
@@ -2331,7 +2620,7 @@ impl<'a> Codegen<'a> {
                 Some(prev) => fb.emit(AirInst::BinOp { op: BinOpCode::Add, lhs: prev, rhs: e }),
             });
         }
-        Ok(TypedVal { val: sum.unwrap(), ty: MslType::Scalar(sc.clone()) })
+        Ok(TypedVal { val: sum.unwrap(), ty: MslType::Scalar(*sc) })
     }
 
     fn emit_method_call(&mut self, fb: &mut FnBuilder, recv: &Expr, method: &str, args: &[Expr]) -> Result<TypedVal, String> {
@@ -2762,7 +3051,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_vec_ctor(&mut self, fb: &mut FnBuilder, sc: &ScalarTy, n: u8, args: &[Expr]) -> Result<TypedVal, String> {
-        let out_ty = MslType::Vec(sc.clone(), n);
+        let out_ty = MslType::Vec(*sc, n);
         if args.is_empty() {
             let z = self.emit_zero_const(fb, &out_ty)?;
             return Ok(TypedVal { val: z, ty: out_ty });
@@ -2770,7 +3059,7 @@ impl<'a> Codegen<'a> {
         if args.len() == 1 {
             let v = self.emit_expr(fb, &args[0])?;
             if let MslType::Scalar(_) = &v.ty {
-                let s = self.convert_val(fb, v, &MslType::Scalar(sc.clone()))?;
+                let s = self.convert_val(fb, v, &MslType::Scalar(*sc))?;
                 return self.splat_scalar(fb, s.val, sc, n);
             }
             if let MslType::Vec(_, vn) = &v.ty {
@@ -2782,7 +3071,7 @@ impl<'a> Codegen<'a> {
         let out_aty = self.lower_type(&out_ty)?;
         let mut acc = fb.const_val(AirConst::Undef(out_aty));
         let mut lane = 0u8;
-        let scalar_target = MslType::Scalar(sc.clone());
+        let scalar_target = MslType::Scalar(*sc);
         for arg in args {
             let v = self.emit_expr(fb, arg)?;
             match &v.ty {
@@ -2796,14 +3085,14 @@ impl<'a> Codegen<'a> {
                 }
                 MslType::Vec(vsc, vn) => {
                     let vn = *vn;
-                    let vsc = vsc.clone();
+                    let vsc = *vsc;
                     for i in 0..vn {
                         if lane >= n {
                             break;
                         }
                         let ci = self.const_i32(fb, i as i64);
                         let elt = fb.emit(AirInst::ExtractElement { vec: v.val, idx: ci });
-                        let conv = self.convert_val(fb, TypedVal { val: elt, ty: MslType::Scalar(vsc.clone()) }, &scalar_target)?;
+                        let conv = self.convert_val(fb, TypedVal { val: elt, ty: MslType::Scalar(vsc) }, &scalar_target)?;
                         let cl = self.const_i32(fb, lane as i64);
                         acc = fb.emit(AirInst::InsertElement { vec: acc, elt: conv.val, idx: cl });
                         lane += 1;
@@ -2816,9 +3105,9 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_mat_ctor(&mut self, fb: &mut FnBuilder, sc: &ScalarTy, cols: u8, rows: u8, args: &[Expr]) -> Result<TypedVal, String> {
-        let out_ty = MslType::Mat(sc.clone(), cols, rows);
+        let out_ty = MslType::Mat(*sc, cols, rows);
         let out_aty = self.lower_type(&out_ty)?;
-        let col_ty = MslType::Vec(sc.clone(), rows);
+        let col_ty = MslType::Vec(*sc, rows);
         let mut acc = fb.const_val(AirConst::Null(out_aty));
         if args.len() == cols as usize {
             for (c, arg) in args.iter().enumerate() {
@@ -2837,7 +3126,7 @@ impl<'a> Codegen<'a> {
         }
         if args.len() == 1 {
             // Diagonal scalar matrix `float3x3(1.0)`
-            let diag = self.emit_expr_as(fb, &args[0], &MslType::Scalar(sc.clone()))?;
+            let diag = self.emit_expr_as(fb, &args[0], &MslType::Scalar(*sc))?;
             let col_aty = self.lower_type(&col_ty)?;
             for c in 0..cols {
                 let mut col_v = fb.const_val(AirConst::Null(col_aty));
@@ -2922,9 +3211,14 @@ impl<'a> Codegen<'a> {
                     });
                     Ok(TypedVal { val: res, ty })
                 } else {
-                    let c1 = fb.emit(AirInst::Cmp { pred: CmpPred::ICmpSgt, lhs: x.val, rhs: lo.val });
+                    let (gt_pred, lt_pred) = if is_unsigned_ty(&ty) {
+                        (CmpPred::ICmpUgt, CmpPred::ICmpUlt)
+                    } else {
+                        (CmpPred::ICmpSgt, CmpPred::ICmpSlt)
+                    };
+                    let c1 = fb.emit(AirInst::Cmp { pred: gt_pred, lhs: x.val, rhs: lo.val });
                     let m1 = fb.emit(AirInst::Select { cond: c1, true_val: x.val, false_val: lo.val });
-                    let c2 = fb.emit(AirInst::Cmp { pred: CmpPred::ICmpSlt, lhs: m1, rhs: hi.val });
+                    let c2 = fb.emit(AirInst::Cmp { pred: lt_pred, lhs: m1, rhs: hi.val });
                     let m2 = fb.emit(AirInst::Select { cond: c2, true_val: m1, false_val: hi.val });
                     Ok(TypedVal { val: m2, ty })
                 }
@@ -3183,9 +3477,9 @@ impl<'a> Codegen<'a> {
                 let x = vals.into_iter().next().ok_or("transpose needs 1 arg")?;
                 match &x.ty {
                     MslType::Mat(sc, cols, rows) => {
-                        let out_ty = MslType::Mat(sc.clone(), *rows, *cols);
+                        let out_ty = MslType::Mat(*sc, *rows, *cols);
                         let out_aty = self.lower_type(&out_ty)?;
-                        let out_col_aty = self.lower_type(&MslType::Vec(sc.clone(), *cols))?;
+                        let out_col_aty = self.lower_type(&MslType::Vec(*sc, *cols))?;
                         let in_cols: Vec<u32> = (0..*cols)
                             .map(|c| fb.emit(AirInst::ExtractValue { agg: x.val, indices: vec![c as u32] }))
                             .collect();
@@ -3240,9 +3534,9 @@ impl<'a> Codegen<'a> {
         if lanes.len() == 1 {
             let ci = self.const_i32(fb, lanes[0] as i64);
             let e = fb.emit(AirInst::ExtractElement { vec, idx: ci });
-            return Ok(TypedVal { val: e, ty: MslType::Scalar(sc.clone()) });
+            return Ok(TypedVal { val: e, ty: MslType::Scalar(*sc) });
         }
-        let out_ty = MslType::Vec(sc.clone(), lanes.len() as u8);
+        let out_ty = MslType::Vec(*sc, lanes.len() as u8);
         let out_aty = self.lower_type(&out_ty)?;
         let mut acc = fb.const_val(AirConst::Undef(out_aty));
         for (dst, &src) in lanes.iter().enumerate() {
@@ -3255,7 +3549,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn splat_scalar(&mut self, fb: &mut FnBuilder, val: u32, sc: &ScalarTy, n: u8) -> Result<TypedVal, String> {
-        let out_ty = MslType::Vec(sc.clone(), n);
+        let out_ty = MslType::Vec(*sc, n);
         let out_aty = self.lower_type(&out_ty)?;
         let mut acc = fb.const_val(AirConst::Undef(out_aty));
         for i in 0..n {
@@ -3289,7 +3583,7 @@ impl<'a> Codegen<'a> {
                 Ok(fb.const_val(AirConst::Int(aty, v)))
             }
             MslType::Vec(sc, n) => {
-                let saty = self.lower_type(&MslType::Scalar(sc.clone()))?;
+                let saty = self.lower_type(&MslType::Scalar(*sc))?;
                 let s = fb.const_val(AirConst::Int(saty, v));
                 Ok(self.splat_scalar(fb, s, sc, *n)?.val)
             }
@@ -3303,7 +3597,7 @@ impl<'a> Codegen<'a> {
         }
         // Scalar -> Vector splat
         if let (MslType::Scalar(_), MslType::Vec(dst_sc, n)) = (&v.ty, target) {
-            let s = self.convert_val(fb, v, &MslType::Scalar(dst_sc.clone()))?;
+            let s = self.convert_val(fb, v, &MslType::Scalar(*dst_sc))?;
             return self.splat_scalar(fb, s.val, dst_sc, *n);
         }
         // Matrix half <-> float conversion
@@ -3311,10 +3605,10 @@ impl<'a> Codegen<'a> {
             if c1 == c2 && r1 == r2 {
                 let out_aty = self.lower_type(target)?;
                 let mut acc = fb.const_val(AirConst::Undef(out_aty));
-                let dst_col_ty = MslType::Vec(sc_dst.clone(), *r2);
+                let dst_col_ty = MslType::Vec(*sc_dst, *r2);
                 for c in 0..*c1 {
                     let col = fb.emit(AirInst::ExtractValue { agg: v.val, indices: vec![c as u32] });
-                    let cv = self.convert_val(fb, TypedVal { val: col, ty: MslType::Vec(sc_src.clone(), *r1) }, &dst_col_ty)?;
+                    let cv = self.convert_val(fb, TypedVal { val: col, ty: MslType::Vec(*sc_src, *r1) }, &dst_col_ty)?;
                     acc = fb.emit(AirInst::InsertValue { agg: acc, val: cv.val, indices: vec![c as u32] });
                 }
                 return Ok(TypedVal { val: acc, ty: target.clone() });
@@ -3448,24 +3742,46 @@ fn parse_swizzle(field: &str, max_lanes: u8) -> Result<Vec<u8>, String> {
 }
 
 /// IEEE 754 float32 -> float16 bit conversion (round-to-nearest-even).
-fn f32_to_f16_bits(val: f32) -> u16 {
+pub(crate) fn f32_to_f16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
     let mant = bits & 0x007F_FFFF;
     if exp == 255 {
-        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+        return sign | 0x7C00 | if mant != 0 { (0x0200 | (mant >> 13)) as u16 } else { 0 };
+    }
+    if exp == 0 {
+        return sign;
     }
     let new_exp = exp - 127 + 15;
     if new_exp >= 31 {
         return sign | 0x7C00;
     }
     if new_exp <= 0 {
-        if new_exp < -10 {
+        let shift = (14 - new_exp) as u32;
+        if shift > 24 {
             return sign;
         }
-        let m = (mant | 0x0080_0000) >> (14 - new_exp);
+        let sig = 0x0080_0000u32 | mant;
+        let halfway = 1u32 << (shift - 1);
+        let rem = sig & ((1u32 << shift) - 1);
+        let mut m = sig >> shift;
+        if rem > halfway || (rem == halfway && (m & 1) != 0) {
+            m += 1;
+        }
         return sign | (m as u16);
     }
-    sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+    let round_bits = mant & 0x1FFF;
+    let mut m10 = (mant >> 13) as u16;
+    if round_bits > 0x1000 || (round_bits == 0x1000 && (m10 & 1) != 0) {
+        m10 += 1;
+    }
+    if m10 >= 0x0400 {
+        let next_exp = new_exp + 1;
+        if next_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | ((next_exp as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | m10
 }

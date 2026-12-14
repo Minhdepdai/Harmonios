@@ -5,10 +5,13 @@ use std::collections::{HashMap, HashSet};
 use super::ast::*;
 use super::lexer::Token;
 
+const MAX_PARSE_DEPTH: usize = 128;
+
 pub fn parse(tokens: &[Token]) -> Result<TranslationUnit, String> {
     let mut p = Parser {
         toks: tokens,
         pos: 0,
+        depth: 0,
         struct_names: HashSet::new(),
         const_int_arrays: HashMap::new(),
     };
@@ -18,25 +21,48 @@ pub fn parse(tokens: &[Token]) -> Result<TranslationUnit, String> {
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
+    depth: usize,
     struct_names: HashSet<String>,
     const_int_arrays: HashMap<String, Vec<u32>>,
 }
 
 impl<'a> Parser<'a> {
-    fn peek(&self) -> &Token {
+    #[inline]
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(format!("parser recursion limit ({MAX_PARSE_DEPTH}) exceeded at tok {}", self.pos));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
+    fn peek(&self) -> &'a Token {
         self.toks.get(self.pos).unwrap_or(&Token::Eof)
     }
 
-    fn peek_at(&self, off: usize) -> &Token {
+    fn peek_at(&self, off: usize) -> &'a Token {
         self.toks.get(self.pos + off).unwrap_or(&Token::Eof)
     }
 
-    fn bump(&mut self) -> Token {
-        let t = self.peek().clone();
+    #[inline]
+    fn skip(&mut self) {
         if self.pos < self.toks.len() {
             self.pos += 1;
         }
-        t
+    }
+
+    #[inline]
+    fn advance(&mut self) -> &'a Token {
+        let tok = self.toks.get(self.pos).unwrap_or(&Token::Eof);
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+        tok
     }
 
     fn eat(&mut self, expected: &Token) -> bool {
@@ -70,9 +96,10 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_ident(&mut self) -> Result<String, String> {
-        match self.bump() {
-            Token::Ident(s) => Ok(s),
-            other => Err(format!("expected identifier, got {other:?} at tok {}", self.pos)),
+        let pos = self.pos;
+        match self.advance() {
+            Token::Ident(s) => Ok(s.clone()),
+            other => Err(format!("expected identifier, got {other:?} at tok {pos}")),
         }
     }
 
@@ -88,7 +115,7 @@ impl<'a> Parser<'a> {
             // `using namespace metal;`
             if self.eat_ident("using") {
                 while !matches!(self.peek(), Token::Semi | Token::Eof) {
-                    self.bump();
+                    self.skip();
                 }
                 self.eat(&Token::Semi);
                 continue;
@@ -102,7 +129,7 @@ impl<'a> Parser<'a> {
             }
             // Forward struct declaration `struct Name;`
             if self.is_ident("struct") && matches!(self.peek_at(2), Token::Semi) {
-                self.bump();
+                self.skip();
                 let name = self.expect_ident()?;
                 self.struct_names.insert(name);
                 self.expect(&Token::Semi)?;
@@ -124,7 +151,7 @@ impl<'a> Parser<'a> {
                         is_global_const = true;
                     }
                 } else if self.is_ident("constant") && stage == FnStage::Helper {
-                    self.bump();
+                    self.skip();
                     is_global_const = true;
                 } else {
                     break;
@@ -140,7 +167,7 @@ impl<'a> Parser<'a> {
                 let mut ty = ret_ty;
                 let mut unsized_array = false;
                 if *self.peek() == Token::LBracket && *self.peek_at(1) != Token::LBracket {
-                    self.bump();
+                    self.skip();
                     if self.eat(&Token::RBracket) {
                         unsized_array = true;
                     } else {
@@ -190,7 +217,7 @@ impl<'a> Parser<'a> {
                         p_name = self.expect_ident()?;
                     }
                     if *self.peek() == Token::LBracket && *self.peek_at(1) != Token::LBracket {
-                        self.bump();
+                        self.skip();
                         let n = self.parse_array_len()?;
                         self.expect(&Token::RBracket)?;
                         p_ty = MslType::Array(Box::new(p_ty), n);
@@ -242,7 +269,7 @@ impl<'a> Parser<'a> {
             let mut ty = self.parse_type()?;
             let fname = self.expect_ident()?;
             if *self.peek() == Token::LBracket && *self.peek_at(1) != Token::LBracket {
-                self.bump();
+                self.skip();
                 let n = self.parse_array_len()?;
                 self.expect(&Token::RBracket)?;
                 ty = MslType::Array(Box::new(ty), n);
@@ -260,9 +287,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array_len(&mut self) -> Result<usize, String> {
-        match self.bump() {
+        match *self.advance() {
             Token::IntLit(v, _) if v >= 0 => Ok(v as usize),
-            other => Err(format!("expected array size integer, got {other:?}")),
+            ref other => Err(format!("expected array size integer, got {other:?}")),
         }
     }
 
@@ -273,9 +300,10 @@ impl<'a> Parser<'a> {
             loop {
                 let key = self.expect_ident()?;
                 let attr = if self.eat(&Token::LParen) {
-                    let arg = match self.bump() {
-                        Token::IntLit(v, _) => Some(v as u32),
+                    let arg = match self.advance() {
+                        Token::IntLit(v, _) => Some(*v as u32),
                         Token::Ident(s) => {
+                            let s = s.clone();
                             if self.eat(&Token::LBracket) {
                                 let idx = self.parse_array_len()?;
                                 self.expect(&Token::RBracket)?;
@@ -378,7 +406,7 @@ impl<'a> Parser<'a> {
                 let tname = self.expect_ident()?;
                 elem = parse_scalar_name(&tname).unwrap_or(ScalarTy::Float);
                 while !matches!(self.peek(), Token::Gt | Token::Eof) {
-                    self.bump();
+                    self.skip();
                 }
                 self.expect(&Token::Gt)?;
             }
@@ -395,9 +423,9 @@ impl<'a> Parser<'a> {
             if self.eat_ident("const") {
                 continue;
             } else if self.eat(&Token::Star) {
-                base = MslType::Ptr(addr.clone(), Box::new(base));
+                base = MslType::Ptr(addr, Box::new(base));
             } else if self.eat(&Token::Amp) {
-                base = MslType::Ref(addr.clone(), Box::new(base));
+                base = MslType::Ref(addr, Box::new(base));
             } else {
                 break;
             }
@@ -487,6 +515,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) -> Result<(), String> {
+        self.with_depth(|p| p.parse_stmt_into_inner(out))
+    }
+
+    fn parse_stmt_into_inner(&mut self, out: &mut Vec<Stmt>) -> Result<(), String> {
         if *self.peek() == Token::LBrace {
             out.push(Stmt::Block(self.parse_block()?));
             return Ok(());
@@ -562,8 +594,8 @@ impl<'a> Parser<'a> {
                 loop {
                     if self.eat_ident("case") {
                         let neg = self.eat(&Token::Minus);
-                        let val = match self.bump() {
-                            Token::IntLit(v, _) => if neg { -(v as i64) } else { v as i64 },
+                        let val = match self.advance() {
+                            Token::IntLit(v, _) => if neg { -(*v) } else { *v },
                             other => return Err(format!("expected integer case label, got {other:?}")),
                         };
                         self.expect(&Token::Colon)?;
@@ -663,7 +695,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_assign()
+        self.with_depth(|p| p.parse_assign())
     }
 
     fn parse_assign(&mut self) -> Result<Expr, String> {
@@ -678,7 +710,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if let Some(op) = op {
-            self.bump();
+            self.skip();
             let rhs = self.parse_assign()?;
             return Ok(Expr::Binary(op, Box::new(lhs), Box::new(rhs)));
         }
@@ -702,7 +734,7 @@ impl<'a> Parser<'a> {
             if prec < min_prec {
                 break;
             }
-            self.bump();
+            self.skip();
             let rhs = self.parse_binary(prec + 1)?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
@@ -734,6 +766,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        self.with_depth(|p| p.parse_unary_inner())
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
         if self.eat(&Token::Minus) {
             return Ok(Expr::Unary(UnaryOp::Neg, Box::new(self.parse_unary()?)));
         }
@@ -849,28 +885,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
-        match self.peek().clone() {
+        self.with_depth(|p| p.parse_primary_inner())
+    }
+
+    fn parse_primary_inner(&mut self) -> Result<Expr, String> {
+        match *self.peek() {
             Token::IntLit(v, u) => {
-                self.bump();
+                self.skip();
                 Ok(Expr::IntLit(v, u))
             }
             Token::FloatLit(v, h) => {
-                self.bump();
+                self.skip();
                 Ok(Expr::FloatLit(v, h))
             }
             Token::LParen => {
-                self.bump();
+                self.skip();
                 let e = self.parse_expr()?;
                 self.expect(&Token::RParen)?;
                 Ok(e)
             }
             Token::LBrace => {
-                self.bump();
+                self.skip();
                 let mut items = Vec::new();
                 if !self.eat(&Token::RBrace) {
                     loop {
                         if *self.peek() == Token::RBrace {
-                            self.bump();
+                            self.skip();
                             break;
                         }
                         items.push(self.parse_expr()?);
@@ -882,8 +922,9 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Expr::InitList(items))
             }
-            Token::Ident(name) => {
-                self.bump();
+            Token::Ident(ref name) => {
+                let name = name.clone();
+                self.skip();
                 // Handle `metal::abs(...)`, `simd::...`, `access::sample`
                 let full_name = if self.eat(&Token::ColonColon) {
                     self.expect_ident()?
@@ -902,7 +943,7 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Expr::Ident(full_name))
             }
-            other => Err(format!("unexpected token in expression: {other:?} at tok {}", self.pos)),
+            ref other => Err(format!("unexpected token in expression: {other:?} at tok {}", self.pos)),
         }
     }
 }

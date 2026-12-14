@@ -1613,7 +1613,7 @@ fn decode_dmp2_block(block: &[u8], w: usize, h: usize, bpp: usize) -> Option<Vec
                 if p_off + eff_bpp <= palette.len() {
                     out.extend_from_slice(&palette[p_off..p_off + eff_bpp]);
                 } else {
-                    out.extend(std::iter::repeat(0).take(eff_bpp));
+                    out.extend(std::iter::repeat_n(0, eff_bpp));
                 }
             }
             Some(out)

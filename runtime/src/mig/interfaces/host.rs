@@ -81,9 +81,12 @@ impl MigSubsystem for HostSubsystem {
                 let count = request.word(36)?;
                 match flavor {
                     HostInfoFlavor::Basic => {
-                        let ncpu = std::thread::available_parallelism()
-                            .map(|n| n.get().clamp(1, 32) as u32)
-                            .unwrap_or(8);
+                        static NCPU: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+                        let ncpu = *NCPU.get_or_init(|| {
+                            std::thread::available_parallelism()
+                                .map(|n| n.get().clamp(1, 32) as u32)
+                                .unwrap_or(8)
+                        });
                         let max_mem: u64 = 6 * 1024 * 1024 * 1024;
                         let words: [u32; 12] = [
                             ncpu,
@@ -420,9 +423,7 @@ impl MigSubsystem for HostSubsystem {
                     return None;
                 }
                 let raw_which = request.word(36)?;
-                let Some(which) = HostSpecialPort::from_raw(raw_which) else {
-                    return None;
-                };
+                let which = HostSpecialPort::from_raw(raw_which)?;
                 if rcv_cap < 40 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }

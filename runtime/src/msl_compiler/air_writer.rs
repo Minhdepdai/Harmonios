@@ -185,6 +185,8 @@ const AIR_TRIPLE: &str = "air64_v28-apple-macosx26.0.0";
 
 struct BitWriter {
     bytes: Vec<u8>,
+    bit_buf: u64,
+    bit_count: u32,
     bit_pos: usize,
     abbrev_widths: Vec<u32>,
     block_len_patches: Vec<usize>,
@@ -194,6 +196,8 @@ impl BitWriter {
     fn new() -> Self {
         let mut w = Self {
             bytes: Vec::with_capacity(4096),
+            bit_buf: 0,
+            bit_count: 0,
             bit_pos: 0,
             abbrev_widths: vec![2],
             block_len_patches: Vec::new(),
@@ -208,19 +212,32 @@ impl BitWriter {
         *self.abbrev_widths.last().unwrap_or(&2)
     }
 
-    fn write_bits(&mut self, mut val: u64, width: u32) {
-        for _ in 0..width {
-            let byte_idx = self.bit_pos / 8;
-            let bit_off = self.bit_pos % 8;
-            if byte_idx == self.bytes.len() {
-                self.bytes.push(0);
-            }
-            if (val & 1) != 0 {
-                self.bytes[byte_idx] |= 1u8 << bit_off;
-            }
-            val >>= 1;
-            self.bit_pos += 1;
+    #[inline]
+    fn write_bits(&mut self, val: u64, width: u32) {
+        if width == 0 {
+            return;
         }
+        let masked = if width >= 64 {
+            val
+        } else {
+            val & ((1u64 << width) - 1)
+        };
+        if self.bit_count + width <= 64 {
+            self.bit_buf |= masked << self.bit_count;
+            self.bit_count += width;
+        } else {
+            let first = 64 - self.bit_count;
+            self.bit_buf |= (masked & ((1u64 << first) - 1)) << self.bit_count;
+            self.bytes.extend_from_slice(&self.bit_buf.to_le_bytes());
+            self.bit_buf = masked >> first;
+            self.bit_count = width - first;
+        }
+        while self.bit_count >= 8 {
+            self.bytes.push(self.bit_buf as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+        self.bit_pos += width as usize;
     }
 
     fn write_vbr(&mut self, mut val: u64, width: u32) {
@@ -235,11 +252,26 @@ impl BitWriter {
         }
     }
 
+    #[inline]
+    fn flush_partial(&mut self) {
+        while self.bit_count >= 8 {
+            self.bytes.push(self.bit_buf as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+        if self.bit_count > 0 {
+            self.bytes.push(self.bit_buf as u8);
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
+    }
+
     fn align32(&mut self) {
         let rem = self.bit_pos % 32;
         if rem != 0 {
             self.write_bits(0, (32 - rem) as u32);
         }
+        debug_assert_eq!(self.bit_count, 0);
     }
 
     fn enter_subblock(&mut self, block_id: BlockId, new_abbrev_width: u32) {
@@ -469,6 +501,12 @@ pub struct AirModule {
     named_md: Vec<(String, Vec<u32>)>,
 }
 
+impl Default for AirModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AirModule {
     pub fn new() -> Self {
         Self {
@@ -686,6 +724,8 @@ impl AirModule {
                 // Encode lengths as VBR6 bitstream + concatenated bytes in a blob record
                 let mut len_bits = BitWriter {
                     bytes: Vec::new(),
+                    bit_buf: 0,
+                    bit_count: 0,
                     bit_pos: 0,
                     abbrev_widths: vec![2],
                     block_len_patches: Vec::new(),
@@ -693,6 +733,7 @@ impl AirModule {
                 for s in &self.md_strings {
                     len_bits.write_vbr(s.len() as u64, 6);
                 }
+                len_bits.flush_partial();
                 let offset = len_bits.bytes.len() as u64;
                 let mut blob = len_bits.bytes;
                 for s in &self.md_strings {

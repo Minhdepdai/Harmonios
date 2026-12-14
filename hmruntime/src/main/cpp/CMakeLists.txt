@@ -11,16 +11,16 @@ endif()
 get_filename_component(HM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 file(GLOB_RECURSE HM_TOOL_SOURCES CONFIGURE_DEPENDS "${HM_ROOT}/tools/converter/src/*.rs")
-set(HM_TOOL_COMMAND "${CARGO_EXECUTABLE}" run --quiet --locked
+file(GLOB_RECURSE HM_FORMAT_SOURCES CONFIGURE_DEPENDS "${HM_ROOT}/crates/harmonios-format/src/*.rs")
+set(HM_TOOL_COMMAND "${CMAKE_COMMAND}" -E env "RUSTC_WRAPPER="
+    "${CARGO_EXECUTABLE}" run --quiet --locked
     --manifest-path "${HM_ROOT}/tools/converter/Cargo.toml" --)
 if(DEFINED ENV{HARMONIOS_TOOLS_BINARY})
     set(HM_TOOL_COMMAND "$ENV{HARMONIOS_TOOLS_BINARY}")
 endif()
-list(APPEND HM_TOOL_SOURCES "${HM_ROOT}/tools/converter/Cargo.toml" "${HM_ROOT}/tools/converter/Cargo.lock")
-set(HM_CACHE_PACKAGE "${HM_ROOT}/artifacts/ios27-aot/package.json")
-if(EXISTS "${HM_CACHE_PACKAGE}")
-    list(APPEND HM_TOOL_SOURCES "${HM_CACHE_PACKAGE}")
-endif()
+list(APPEND HM_TOOL_SOURCES ${HM_FORMAT_SOURCES}
+    "${HM_ROOT}/crates/harmonios-format/Cargo.toml"
+    "${HM_ROOT}/tools/converter/Cargo.toml" "${HM_ROOT}/tools/converter/Cargo.lock")
 if(OHOS_ARCH STREQUAL "arm64-v8a" OR CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
     set(HM_RUST_TARGET aarch64-unknown-linux-ohos)
 elseif(OHOS_ARCH STREQUAL "x86_64" OR CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
@@ -35,11 +35,18 @@ file(GLOB_RECURSE HM_RUST_SOURCES CONFIGURE_DEPENDS "${HM_ROOT}/runtime/src/*.rs
 file(GLOB_RECURSE HM_METAL_SOURCES CONFIGURE_DEPENDS
     "${HM_ROOT}/external_refs/metal2vulkan/crates/*/src/*.rs"
     "${HM_ROOT}/external_refs/metal2vulkan/crates/*/Cargo.toml")
+if(DEFINED ENV{HM_DISABLE_RUST_INCREMENTAL})
+    set(HM_RUST_ENV "CARGO_TARGET_DIR=${HM_CARGO_DIR}")
+else()
+    set(HM_RUST_ENV "CARGO_TARGET_DIR=${HM_CARGO_DIR}" "RUSTC_WRAPPER=" "CARGO_INCREMENTAL=1")
+endif()
 add_custom_command(OUTPUT "${HM_RUST_LIBRARY}"
-    COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${HM_CARGO_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E env ${HM_RUST_ENV}
         "${CARGO_EXECUTABLE}" build --manifest-path "${HM_ROOT}/runtime/Cargo.toml"
         --target "${HM_RUST_TARGET}" --release --lib --locked
-    DEPENDS ${HM_RUST_SOURCES} ${HM_METAL_SOURCES} "${HM_ROOT}/runtime/Cargo.toml" "${HM_ROOT}/runtime/Cargo.lock"
+    DEPENDS ${HM_RUST_SOURCES} ${HM_METAL_SOURCES} ${HM_FORMAT_SOURCES}
+        "${HM_ROOT}/crates/harmonios-format/Cargo.toml"
+        "${HM_ROOT}/runtime/Cargo.toml" "${HM_ROOT}/runtime/Cargo.lock"
     COMMENT "Building Rust Mach-O runtime for ${HM_RUST_TARGET}" VERBATIM)
 add_custom_target(harmonios_rust_build DEPENDS "${HM_RUST_LIBRARY}")
 add_library(harmonios_runtime STATIC IMPORTED)
@@ -110,6 +117,7 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp"
     "${HM_ROOT}/native/platform/data_pager.cpp"
+    "${HM_ROOT}/native/platform/ios_boot_loader.cpp"
     "${HM_ROOT}/native/platform/target_image.cpp"
     "${HM_ROOT}/native/graphics/harmony_surface.cpp"
     "${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
@@ -143,61 +151,8 @@ if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
             "${HM_BOOTSTRAP_DIR}/packed_bootstrap.ld"
         COMMAND ${HM_TOOL_COMMAND} pack-macho
             "${HM_BOOTSTRAP_DIR}/bootstrap.macho" "${HM_BOOTSTRAP_DIR}" --role bootstrap
-        DEPENDS "${HM_BOOTSTRAP_DIR}/bootstrap.macho" ${HM_TOOL_SOURCES} ${HM_RUST_SOURCES} VERBATIM)
+        DEPENDS "${HM_BOOTSTRAP_DIR}/bootstrap.macho" ${HM_TOOL_SOURCES} VERBATIM)
     list(APPEND HM_NATIVE_SOURCES "${HM_BOOTSTRAP_DIR}/packed_bootstrap.S" "${HM_BOOTSTRAP_DIR}/packed_bootstrap.h")
-    set(HM_SHARED_CACHE "${HM_ROOT}/artifacts/ios27-system/cache/dyld_shared_cache_arm64e")
-    set(HM_FULL_HSP "${HM_ROOT}/ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so")
-    # Read immutable cache inputs while Hvigor refreshes stripped intermediates.
-    if(EXISTS "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
-        set(HM_FULL_HSP "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
-    endif()
-    if(NOT EXISTS "${HM_SHARED_CACHE}" AND EXISTS "${HM_FULL_HSP}")
-        set(HM_SHARED_CACHE "${HM_FULL_HSP}")
-        message(STATUS "Using the complete HSP as the target AOT metadata source")
-    endif()
-    set(HM_APPLE_DYLD "${HM_ROOT}/artifacts/ios27-system/bootstrap/dyld")
-    if(NOT EXISTS "${HM_APPLE_DYLD}")
-        set(HM_APPLE_DYLD "${HM_ROOT}/runtime/sysroot/usr/lib/dyld")
-    endif()
-    if(EXISTS "${HM_APPLE_DYLD}")
-        set(HM_DYLD_DIR "${CMAKE_CURRENT_BINARY_DIR}/apple-dyld")
-        if(EXISTS "${HM_SHARED_CACHE}")
-            add_custom_command(OUTPUT "${HM_DYLD_DIR}/packed_dyld.S" "${HM_DYLD_DIR}/packed_dyld.h"
-                    "${HM_DYLD_DIR}/packed_dyld.ld"
-                COMMAND ${HM_TOOL_COMMAND} prepare-bootstrap
-                    "${HM_APPLE_DYLD}" "${HM_SHARED_CACHE}" "${HM_DYLD_DIR}"
-                DEPENDS "${HM_APPLE_DYLD}" "${HM_SHARED_CACHE}" ${HM_TOOL_SOURCES} ${HM_RUST_SOURCES} VERBATIM)
-        elseif(EXISTS "${HM_DYLD_DIR}/packed_dyld.S" AND EXISTS "${HM_DYLD_DIR}/packed_dyld.h"
-                AND EXISTS "${HM_DYLD_DIR}/packed_dyld.ld" AND EXISTS "${HM_DYLD_DIR}/bridge.json")
-            message(STATUS "Reusing the audited packed dyld; the original shared cache is unavailable")
-        else()
-            message(FATAL_ERROR "The original shared cache and reusable packed dyld are both unavailable")
-        endif()
-        list(APPEND HM_NATIVE_SOURCES "${HM_DYLD_DIR}/packed_dyld.S" "${HM_DYLD_DIR}/packed_dyld.h")
-    endif()
-    set(HM_OBJC_DYLIB "${HM_ROOT}/artifacts/ios27-system/usr/lib/libobjc-trampolines.dylib")
-    if(NOT EXISTS "${HM_OBJC_DYLIB}")
-        set(HM_OBJC_DYLIB "${HM_ROOT}/artifacts/staged-sysroot/usr/lib/libobjc-trampolines.dylib")
-    endif()
-    if(EXISTS "${HM_OBJC_DYLIB}")
-        set(HM_OBJC_DIR "${CMAKE_CURRENT_BINARY_DIR}/objc-trampolines")
-        add_custom_command(OUTPUT "${HM_OBJC_DIR}/objc_trampolines.S"
-                "${HM_OBJC_DIR}/objc_trampolines.h" "${HM_OBJC_DIR}/objc_trampolines.ld"
-            COMMAND ${HM_TOOL_COMMAND} pack-objc-trampolines
-                "${HM_OBJC_DYLIB}" "${HM_OBJC_DIR}"
-            DEPENDS "${HM_OBJC_DYLIB}" ${HM_TOOL_SOURCES} VERBATIM)
-        list(APPEND HM_NATIVE_SOURCES "${HM_OBJC_DIR}/objc_trampolines.S")
-    endif()
-    set(HM_SWIFTDATA_SUBCACHE "/Volumes/Rave24A437.D28SystemCryptex/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.46")
-    if(EXISTS "${HM_SWIFTDATA_SUBCACHE}")
-        set(HM_OVERLAY_DIR "${CMAKE_CURRENT_BINARY_DIR}/cache-overlay")
-        add_custom_command(OUTPUT "${HM_OVERLAY_DIR}/swiftdata_overlay.S" "${HM_OVERLAY_DIR}/swiftdata_overlay.bin"
-            COMMAND ${HM_TOOL_COMMAND} pack-cache-overlay
-                "${HM_SWIFTDATA_SUBCACHE}" "${HM_OVERLAY_DIR}"
-            DEPENDS "${HM_SWIFTDATA_SUBCACHE}" ${HM_TOOL_SOURCES} VERBATIM)
-        list(APPEND HM_NATIVE_SOURCES "${HM_OVERLAY_DIR}/swiftdata_overlay.S")
-        set(HM_HAS_SWIFTDATA_OVERLAY_FLAG 1)
-    endif()
 endif()
 
 add_library(harmonios SHARED ${HM_NATIVE_SOURCES})
@@ -227,7 +182,7 @@ if(NOT DEFINED ENV{HM_CA_NO_PENDING_BITMAP})
     target_compile_definitions(harmonios PRIVATE HM_CA_PENDING_BITMAP_PROBE)
 endif()
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
-    target_compile_definitions(harmonios PRIVATE HM_HAS_AOT_TARGET=1)
+    target_compile_definitions(harmonios PRIVATE HM_HAS_AOT_TARGET=1 HM_HAS_IOS_CACHE=1 HM_HAS_DYNAMIC_IOS_BOOT=1)
 endif()
 if(DEFINED HM_DARWIN_DIR)
     target_include_directories(harmonios PRIVATE "${HM_DARWIN_DIR}")
@@ -237,33 +192,8 @@ if(DEFINED HM_BOOTSTRAP_DIR)
     target_link_options(harmonios PRIVATE "-Wl,-T,${HM_BOOTSTRAP_DIR}/packed_bootstrap.ld")
     set_property(TARGET harmonios APPEND PROPERTY LINK_DEPENDS "${HM_BOOTSTRAP_DIR}/packed_bootstrap.ld")
 endif()
-if(DEFINED HM_OBJC_DIR)
-    target_include_directories(harmonios PRIVATE "${HM_OBJC_DIR}")
-    target_compile_definitions(harmonios PRIVATE HM_HAS_OBJC_AOT=1)
-    target_link_options(harmonios PRIVATE "-Wl,-T,${HM_OBJC_DIR}/objc_trampolines.ld")
-    set_property(TARGET harmonios APPEND PROPERTY LINK_DEPENDS "${HM_OBJC_DIR}/objc_trampolines.ld")
-    add_custom_command(TARGET harmonios POST_BUILD
-        COMMAND ${HM_TOOL_COMMAND} pack-objc-trampolines
-            "${HM_OBJC_DYLIB}" --verify-elf "$<TARGET_FILE:harmonios>"
-        VERBATIM)
-endif()
-if(DEFINED HM_DYLD_DIR)
-    target_include_directories(harmonios PRIVATE "${HM_DYLD_DIR}")
-    target_compile_definitions(harmonios PRIVATE HM_HAS_BOOT_DYLD=1)
-    target_link_options(harmonios PRIVATE "-Wl,-T,${HM_DYLD_DIR}/packed_dyld.ld")
-    set_property(TARGET harmonios APPEND PROPERTY LINK_DEPENDS "${HM_DYLD_DIR}/packed_dyld.ld")
-endif()
-if(HM_HAS_SWIFTDATA_OVERLAY_FLAG)
-    target_compile_definitions(harmonios PRIVATE HM_HAS_SWIFTDATA_OVERLAY=1)
-endif()
 target_include_directories(harmonios PRIVATE "${HM_ROOT}/include" "${HM_ROOT}/native/include"
     "${HM_ROOT}/native/platform" "${HM_ROOT}/native/graphics")
-set(HM_CACHE_ELF "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
-if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos" AND EXISTS "${HM_CACHE_ELF}")
-    target_compile_definitions(harmonios PRIVATE HM_HAS_IOS_CACHE=1)
-    target_link_options(harmonios PRIVATE "-L${HM_ROOT}/artifacts/ios27-aot"
-        "-Wl,--no-as-needed" "-lhm_ioscache" "-Wl,--as-needed")
-endif()
 target_link_libraries(harmonios PRIVATE harmonios_runtime libace_napi.z.so libhilog_ndk.z.so
     native_window libnative_drawing.so dl m)
 target_link_options(harmonios PRIVATE "-Wl,--exclude-libs,ALL")

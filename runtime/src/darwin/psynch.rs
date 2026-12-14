@@ -146,7 +146,7 @@ impl RwQueue {
 
     fn wake_first(&mut self, kind: usize, bits: u32) {
         let (_, slot) = self.waiters[kind].remove(0);
-        *slot.result.lock().unwrap() = Some(bits);
+        *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(bits);
         slot.wake.notify_one();
     }
 
@@ -269,7 +269,7 @@ fn seq_ge(a: u32, b: u32) -> bool {
 
 impl State {
     fn register(&self, address: u64, generation: u32) -> Result<u32, Arc<Slot>> {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let queue = tables.mutexes.entry(address).or_default();
         if queue.preposts > 0 {
             queue.preposts -= 1;
@@ -285,14 +285,14 @@ impl State {
     }
 
     fn post(&self, address: u64) {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let queue = tables.mutexes.entry(address).or_default();
         let Some((generation, slot)) = queue.waiters.pop_front() else {
             queue.preposts = queue.preposts.saturating_add(1);
             return;
         };
         let high = queue.waiters.back().map_or(generation, |(seq, _)| *seq);
-        *slot.result.lock().unwrap() = Some(high | KBIT_EBIT);
+        *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(high | KBIT_EBIT);
         slot.wake.notify_one();
         if queue.waiters.is_empty() && queue.preposts == 0 {
             tables.mutexes.remove(&address);
@@ -300,7 +300,7 @@ impl State {
     }
 
     fn cancel(&self, address: u64, slot: &Arc<Slot>) {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(queue) = tables.mutexes.get_mut(&address) {
             queue.waiters.retain(|(_, other)| !Arc::ptr_eq(slot, other));
             if queue.waiters.is_empty() && queue.preposts == 0 {
@@ -310,7 +310,7 @@ impl State {
     }
 
     fn cv_register(&self, cv: u64, lgen: u32) -> Result<u32, Arc<Slot>> {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let queue = tables.conds.entry(cv).or_default();
         if queue.broad_sgen.is_some_and(|sgen| seq_ge(sgen, lgen)) {
             return Ok(PTHRW_INC);
@@ -336,7 +336,7 @@ impl State {
         rw_wc: u32,
     ) -> Result<u32, Arc<Slot>> {
         let seq = lgen & RW_COUNT;
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let q = tables.rwlocks.entry(address).or_default();
         q.touch();
         q.check_init(lgen);
@@ -375,7 +375,7 @@ impl State {
     }
 
     fn rw_cancel(&self, address: u64, kind: usize, slot: &Arc<Slot>) {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(q) = tables.rwlocks.get_mut(&address) {
             q.waiters[kind].retain(|(_, other)| !Arc::ptr_eq(slot, other));
         }
@@ -383,7 +383,7 @@ impl State {
 
     fn rw_unlock(&self, address: u64, lgen: u32, ugen: u32, rw_wc: u32) -> u32 {
         let seq = lgen & RW_COUNT;
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let q = tables.rwlocks.entry(address).or_default();
         q.touch();
         let init = q.check_init(lgen);
@@ -423,13 +423,13 @@ impl State {
     }
 
     fn cv_signal(&self, cv: u64) {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let queue = tables.conds.entry(cv).or_default();
         let Some((_, slot)) = queue.waiters.pop_front() else {
             queue.signal_preposts = queue.signal_preposts.saturating_add(1);
             return;
         };
-        *slot.result.lock().unwrap() = Some(PTHRW_INC);
+        *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(PTHRW_INC);
         slot.wake.notify_one();
         if queue.waiters.is_empty() && queue.signal_preposts == 0 && queue.broad_sgen.is_none() {
             tables.conds.remove(&cv);
@@ -437,16 +437,16 @@ impl State {
     }
 
     fn cv_broadcast(&self, cv: u64, sgen: u32) {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let queue = tables.conds.entry(cv).or_default();
-        if queue.broad_sgen.map_or(true, |prev| seq_ge(sgen, prev)) {
+        if queue.broad_sgen.is_none_or(|prev| seq_ge(sgen, prev)) {
             queue.broad_sgen = Some(sgen);
         }
         queue.signal_preposts = 0;
         let mut remaining = VecDeque::new();
         while let Some((lgen, slot)) = queue.waiters.pop_front() {
             if seq_ge(sgen, lgen) {
-                *slot.result.lock().unwrap() = Some(PTHRW_INC);
+                *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(PTHRW_INC);
                 slot.wake.notify_one();
             } else {
                 remaining.push_back((lgen, slot));
@@ -456,7 +456,7 @@ impl State {
     }
 
     fn cv_clear_prepost(&self, cv: u64) {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(queue) = tables.conds.get_mut(&cv) {
             queue.signal_preposts = 0;
             queue.broad_sgen = None;
@@ -467,7 +467,7 @@ impl State {
     }
 
     fn cv_cancel(&self, cv: u64, slot: &Arc<Slot>) {
-        let mut tables = self.0.lock().unwrap();
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(queue) = tables.conds.get_mut(&cv) {
             queue.waiters.retain(|(_, other)| !Arc::ptr_eq(slot, other));
             if queue.waiters.is_empty() && queue.signal_preposts == 0 && queue.broad_sgen.is_none()
@@ -494,12 +494,12 @@ fn wait(
     if let Some((leave, _)) = hooks {
         unsafe { leave() };
     }
-    let mut result = slot.result.lock().unwrap();
+    let mut result = slot.result.lock().unwrap_or_else(|e| e.into_inner());
     while result.is_none() && !stopping.load(Ordering::Acquire) {
         result = slot
             .wake
-            .wait_timeout(result, Duration::from_millis(100))
-            .unwrap()
+            .wait_timeout(result, Duration::from_millis(250))
+            .unwrap_or_else(|e| e.into_inner())
             .0;
     }
     let value = *result;
@@ -530,7 +530,7 @@ fn cv_wait(
     }
     let deadline = timeout.map(|dur| Instant::now() + dur);
     let mut timed_out = false;
-    let mut result = slot.result.lock().unwrap();
+    let mut result = slot.result.lock().unwrap_or_else(|e| e.into_inner());
     while result.is_none() && !stopping.load(Ordering::Acquire) {
         let wait_for = match deadline {
             Some(end) => {
@@ -543,7 +543,11 @@ fn cv_wait(
             }
             None => Duration::from_millis(100),
         };
-        result = slot.wake.wait_timeout(result, wait_for).unwrap().0;
+        result = slot
+            .wake
+            .wait_timeout(result, wait_for)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
     let value = *result;
     drop(result);
@@ -653,12 +657,12 @@ pub(super) fn dispatch(process: &Process, frame: &mut TrapFrame) {
                         if let Some((leave, _)) = hooks {
                             unsafe { leave() };
                         }
-                        let mut result = slot.result.lock().unwrap();
+                        let mut result = slot.result.lock().unwrap_or_else(|e| e.into_inner());
                         while result.is_none() && !process.stopping.load(Ordering::Acquire) {
                             let (guard, _) = slot
                                 .wake
                                 .wait_timeout(result, Duration::from_millis(20))
-                                .unwrap();
+                                .unwrap_or_else(|e| e.into_inner());
                             result = guard;
                         }
                         let value = *result;

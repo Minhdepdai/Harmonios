@@ -2,7 +2,7 @@
 //! plus pure-Rust installer template slimmer/versioner (zero Python, zero Go).
 
 use super::{cache, cache_pack, elf_builder, hap_repack, ipsw_fs, macho, pacstrip, write_json, Result};
-use harmonios_runtime::iokit_registry::{
+use harmonios_format::iokit_registry::{
     build_registry, identity_for_device_tree, parse_device_tree, parse_im4p_payload,
     serialize_os_binary,
 };
@@ -450,11 +450,30 @@ pub const SIMULATOR_ROOT_TREES: &[&str] = &[
     "System/Library/Frameworks/CoreGraphics.framework",
     "System/Library/Frameworks/CoreText.framework",
     "System/Library/Frameworks/Metal.framework",
+    "System/Library/Frameworks/MetalPerformanceShaders.framework",
+    "System/Library/Frameworks/CoreImage.framework",
+    "System/Library/Frameworks/CoreMotion.framework",
+    "System/Library/Frameworks/UserNotifications.framework",
     "System/Library/Frameworks/IOKit.framework",
     "System/Library/Frameworks/IOSurface.framework",
     "System/Library/Frameworks/CoreFoundation.framework",
     "System/Library/Frameworks/Foundation.framework",
+    "System/Library/PrivateFrameworks/SiriUICore.framework",
+    "System/Library/PrivateFrameworks/SiriUIActivation.framework",
+    "System/Library/PrivateFrameworks/SiriUIFoundation.framework",
+    "System/Library/PrivateFrameworks/SpringBoardIntents.framework",
+    "System/Library/PrivateFrameworks/AssistantServices.framework",
+    "System/Library/PrivateFrameworks/UserNotificationsServer.framework",
+    "System/Library/PrivateFrameworks/UserNotificationsUIKit.framework",
+    "System/Library/PrivateFrameworks/SpotlightUI.framework",
+    "System/Library/PrivateFrameworks/SpotlightUIInternal.framework",
+    "System/Library/PrivateFrameworks/WidgetRenderer.framework",
+    "System/Library/PrivateFrameworks/RemoteTextInput.framework",
+    "System/Library/PrivateFrameworks/TextInputUI.framework",
+    "System/Library/PrivateFrameworks/TextInputCore.framework",
+    "System/Library/PrivateFrameworks/KeyboardArbiter.framework",
     "System/Library/FeatureFlags",
+    "Applications/InputUI.app",
     "Applications/PosterBoard.app",
 ];
 
@@ -663,6 +682,10 @@ fn stamp_template_vcode(zpath: &Path, vc: u32) -> Result<()> {
                 continue;
             }
             let name = entry.name().to_string();
+            if name != "module.json" && name != "pack.info" {
+                zout.raw_copy_file(entry).map_err(|e| e.to_string())?;
+                continue;
+            }
             let method = entry.compression();
             let mut raw = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
@@ -672,7 +695,7 @@ fn stamp_template_vcode(zpath: &Path, vc: u32) -> Result<()> {
                     obj["app"]["versionCode"] = json!(vc);
                 }
                 raw = serde_json::to_vec(&obj).map_err(|e| e.to_string())?;
-            } else if name == "pack.info" {
+            } else {
                 let mut obj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                 if obj["summary"]["app"]["version"].is_object() {
                     obj["summary"]["app"]["version"]["code"] = json!(vc);
@@ -694,6 +717,11 @@ fn stamp_template_vcode(zpath: &Path, vc: u32) -> Result<()> {
 
 pub fn optimize_installer_hap(hap_path: &Path) -> Result<()> {
     let before = fs::metadata(hap_path).map_err(|e| e.to_string())?.len();
+    let level: i32 = std::env::var("HM_HAP_COMPRESS_LEVEL")
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 9);
     let tmp = hap_path.with_extension("opt_tmp");
     {
         let mut zin = ZipArchive::new(File::open(hap_path).map_err(|e| e.to_string())?)
@@ -715,7 +743,7 @@ pub fn optimize_installer_hap(hap_path: &Path) -> Result<()> {
             } else {
                 FileOptions::default()
                     .compression_method(CompressionMethod::Deflated)
-                    .compression_level(Some(6))
+                    .compression_level(Some(level))
             };
             zout.start_file(&name, opts).map_err(|e| e.to_string())?;
             zout.write_all(&raw).map_err(|e| e.to_string())?;
@@ -809,7 +837,7 @@ fn lookup_local_symbols_in_stream<R: Read + Seek>(
         .map_err(|e| e.to_string())?;
 
     let mut target_range: Option<(u64, u64)> = None;
-    for chunk in entries_buf.chunks_exact(16) {
+    for chunk in entries_buf.as_chunks::<16>().0 {
         let doff = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
         let start_idx = u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as u64;
         let count = u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as u64;
@@ -840,7 +868,7 @@ fn lookup_local_symbols_in_stream<R: Read + Seek>(
     // the entire ~200 MB strings pool when streaming from disk.
     let mut min_strx = u64::MAX;
     let mut max_strx = 0u64;
-    for nl in nlists.chunks_exact(16) {
+    for nl in nlists.as_chunks::<16>().0 {
         let strx = u32::from_le_bytes(nl[0..4].try_into().unwrap()) as u64;
         if strx < strings_size {
             min_strx = min_strx.min(strx);
@@ -856,7 +884,7 @@ fn lookup_local_symbols_in_stream<R: Read + Seek>(
                 .seek(SeekFrom::Start(strings_abs + min_strx))
                 .map_err(|e| e.to_string())?;
             sym_stream.read_exact(&mut sbuf).map_err(|e| e.to_string())?;
-            for nl in nlists.chunks_exact(16) {
+            for nl in nlists.as_chunks::<16>().0 {
                 let strx = u32::from_le_bytes(nl[0..4].try_into().unwrap()) as u64;
                 let n_value = u64::from_le_bytes(nl[8..16].try_into().unwrap());
                 if n_value == 0 || strx < min_strx || strx >= span_end {
@@ -880,7 +908,7 @@ fn lookup_local_symbols_in_stream<R: Read + Seek>(
 
     // Fallback per-entry read if strings are non-contiguous across >64 MiB
     let mut name_buf = [0u8; 256];
-    for nl in nlists.chunks_exact(16) {
+    for nl in nlists.as_chunks::<16>().0 {
         let strx = u32::from_le_bytes(nl[0..4].try_into().unwrap()) as u64;
         let n_value = u64::from_le_bytes(nl[8..16].try_into().unwrap());
         if n_value == 0 || strx >= strings_size {
@@ -966,9 +994,9 @@ pub fn resolve_quartzcore_windowserver_patches_with_reader(
         } else if cache_uuid == "55c72a0a0bfa3cd1b18ca83ff3411ac3" {
             return Ok(QuartzCorePatchSpec {
                 cache_uuid,
-                accel_renderer_addr: 0x18440_FA38,
-                sw_renderer_addr: 0x18477_654C,
-                metal_context_create_addr: 0x1847B_D61C,
+                accel_renderer_addr: 0x0001_8440_FA38,
+                sw_renderer_addr: 0x0001_8477_654C,
+                metal_context_create_addr: 0x0001_847B_D61C,
                 branch_word: 0x140D_9AC5,
             });
         } else {
@@ -1195,15 +1223,22 @@ pub fn prepare_ios_data_volume_and_launchd(
         fs::write(&gl_file, b"").map_err(|e| e.to_string())?;
     }
 
+    fs::create_dir_all(ios_root.join("Library")).map_err(|e| e.to_string())?;
     for sub in [
         "tmp",
         "vm",
         "boot",
+        "Keychains",
+        "Managed Preferences",
+        "preferences",
+        "Caches",
+        "Application Support",
         "containers/Shared/SystemGroup",
         "containers/Data/System",
         "containers/Bundle/Application",
         "mobile/Library/Preferences",
         "mobile/Library/Caches",
+        "mobile/Library/Keychains",
         "mobile/Library/SpringBoard",
         "mobile/Media",
         "root/Library/Preferences",
@@ -1218,7 +1253,7 @@ pub fn prepare_ios_data_volume_and_launchd(
         fs::create_dir_all(var_dir.join(sub)).map_err(|e| e.to_string())?;
     }
 
-    // Ensure `/var`, `/tmp`, and `/etc` symlinks or directories resolve cleanly inside `ios_root`
+    // Ensure `/var`, `/tmp`, `/etc`, and `/Library/*` symlinks or directories resolve cleanly inside `ios_root`
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1235,6 +1270,21 @@ pub fn prepare_ios_data_volume_and_launchd(
             let lp = ios_root.join(link_name);
             if !lp.exists() && fs::symlink_metadata(&lp).is_err() {
                 let _ = std::os::unix::fs::symlink(target, &lp);
+            }
+        }
+        for (link_rel, target) in [
+            ("Library/Keychains", "/private/var/Keychains"),
+            ("Library/Managed Preferences", "/private/var/Managed Preferences"),
+            ("Library/Preferences", "/private/var/preferences"),
+            ("Library/Caches", "/private/var/Caches"),
+            ("Library/Logs", "/private/var/logs"),
+            ("Library/Application Support", "/private/var/Application Support"),
+        ] {
+            let lp = ios_root.join(link_rel);
+            if fs::symlink_metadata(&lp).is_err()
+                && std::os::unix::fs::symlink(target, &lp).is_err()
+            {
+                let _ = fs::create_dir_all(&lp);
             }
         }
     }
@@ -1694,8 +1744,8 @@ pub fn prepare_ios_simulator_system(
                 &dec_path,
                 &fcs_cache,
                 |w, total| {
-                    if total > 0 {
-                        let pct = 20 + ((w.saturating_mul(25)) / total).min(25) as u32;
+                    if let Some(scaled) = w.saturating_mul(25).checked_div(total) {
+                        let pct = 20 + scaled.min(25) as u32;
                         super::emit_progress(
                             pct,
                             &format!(
@@ -1766,7 +1816,7 @@ pub fn prepare_ios_simulator_system(
         ios_root.join("System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon");
     if pkd_dylib.is_file() {
         if let Ok(mut bytes) = fs::read(&pkd_dylib) {
-            if let Ok(parsed) = harmonios_runtime::macho::parse(&bytes) {
+            if let Ok(parsed) = harmonios_format::macho::parse(&bytes) {
                 if (parsed.cpu_subtype & 0x00ff_ffff) == 2
                     && pacstrip::strip_macho_code(&mut bytes)
                         .map(|r| r.left.is_empty())
@@ -1976,9 +2026,8 @@ pub fn patch_ios_simulator_targets(
                         &dec_path,
                         &fcs_cache,
                         |w, total| {
-                            if total > 0 {
-                                let pct =
-                                    15 + ((w.saturating_mul(35)) / total).min(35) as u32;
+                            if let Some(scaled) = w.saturating_mul(35).checked_div(total) {
+                                let pct = 15 + scaled.min(35) as u32;
                                 super::emit_progress(
                                     pct,
                                     &format!(
@@ -2175,6 +2224,12 @@ pub fn patch_ios_simulator_targets(
     Ok(manifest)
 }
 
+type CompiledDaemonEntry = (String, PathBuf, SystemTargetEntry);
+type CompiledDaemonList = Vec<(String, PathBuf)>;
+type DaemonPlanEntry = (String, PathBuf, String, Vec<elf_builder::CacheOverlayData>);
+type DaemonCompileSlot = Option<Result<Option<CompiledDaemonEntry>>>;
+
+#[allow(clippy::too_many_arguments)]
 fn compile_daemons_parallel(
     extracted_execs: &[(String, PathBuf)],
     preload_ctx: &macho::PreloadedArm64eCacheContext,
@@ -2184,11 +2239,11 @@ fn compile_daemons_parallel(
     so_dir: &Path,
     pct_start: u32,
     pct_end: u32,
-) -> Result<(Vec<(String, PathBuf)>, Vec<SystemTargetEntry>)> {
+) -> Result<(CompiledDaemonList, Vec<SystemTargetEntry>)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut used_sonames = BTreeSet::new();
-    let mut plan: Vec<(String, PathBuf, String, Vec<elf_builder::CacheOverlayData>)> =
+    let mut plan: Vec<DaemonPlanEntry> =
         Vec::with_capacity(extracted_execs.len());
     for (guest_path, host_path) in extracted_execs {
         let soname = if guest_path == "/sbin/launchd" {
@@ -2217,7 +2272,7 @@ fn compile_daemons_parallel(
         .min(total_bins);
     let pct_span = pct_end.saturating_sub(pct_start);
 
-    let slot_out: std::sync::Mutex<Vec<Option<Result<Option<(String, PathBuf, SystemTargetEntry)>>>>> =
+    let slot_out: std::sync::Mutex<Vec<DaemonCompileSlot>> =
         std::sync::Mutex::new((0..plan.len()).map(|_| None).collect());
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -2354,8 +2409,8 @@ pub fn build_unified_environment_from_ipsw(
         &sys_dmg,
         &fcs_cache,
         |w, total| {
-            if total > 0 {
-                let pct = 4 + ((w.saturating_mul(20)) / total).min(20) as u32;
+            if let Some(scaled) = w.saturating_mul(20).checked_div(total) {
+                let pct = 4 + scaled.min(20) as u32;
                 super::emit_progress(
                     pct,
                     &format!(
@@ -2386,6 +2441,16 @@ pub fn build_unified_environment_from_ipsw(
         false,
         sysroot_dir,
     );
+    for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+        let dst = sysroot_dir.join(rel);
+        let src = cache_dir.join(rel);
+        if !dst.is_file() && src.is_file() {
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&src, &dst);
+        }
+    }
 
     let mut sys_readers = [sys_reader];
     let mut unresolved_root_files: Vec<&str> = Vec::new();
@@ -2405,10 +2470,23 @@ pub fn build_unified_environment_from_ipsw(
     drop(sys_readers);
     let _ = fs::remove_file(&sys_dmg);
 
-    // Build sysroot/libhm_ioscache.so + cache-data.pack + cache-info.json before RootFS
-    super::emit_progress(33, "正在构建系统缓存与数据包...");
+    // Build sysroot/libhm_ioscache.so + libhm_iosboot.so + cache-data.pack + cache-info.json before RootFS
+    super::emit_progress(33, "正在构建系统缓存、引导库与数据包...");
     super::build_ioscache_and_data_pack_from_primary(&primary_cache, sysroot_dir)?;
     let ioscache_so = sysroot_dir.join("libhm_ioscache.so");
+    {
+        let boot_so = sysroot_dir.join("libhm_iosboot.so");
+        let dyld_bin = sysroot_dir.join("usr/lib/dyld");
+        let objc_bin = sysroot_dir.join("usr/lib/libobjc-trampolines.dylib");
+        if !dyld_bin.is_file() || !objc_bin.is_file() {
+            return Err(format!(
+                "缺少构建 libhm_iosboot.so 所需文件: dyld={} objc={}",
+                dyld_bin.display(),
+                objc_bin.display()
+            ));
+        }
+        macho::build_iosboot_so(&dyld_bin, &objc_bin, &boot_so, true, 8)?;
+    }
 
     // ------------------------------------------------------------------------
     // Pass 2: Stream-decrypt RootFS DMG ONCE -> open APFS ONCE -> reclaim DMG
@@ -2431,8 +2509,8 @@ pub fn build_unified_environment_from_ipsw(
             &rf_dmg,
             &fcs_cache,
             |w, total| {
-                if total > 0 {
-                    let pct = 45 + ((w.saturating_mul(22)) / total).min(22) as u32;
+                if let Some(scaled) = w.saturating_mul(22).checked_div(total) {
+                    let pct = 45 + scaled.min(22) as u32;
                     super::emit_progress(
                         pct,
                         &format!(
@@ -2496,7 +2574,7 @@ pub fn build_unified_environment_from_ipsw(
         ios_root.join("System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon");
     if pkd_dylib.is_file() {
         if let Ok(mut bytes) = fs::read(&pkd_dylib) {
-            if let Ok(parsed) = harmonios_runtime::macho::parse(&bytes) {
+            if let Ok(parsed) = harmonios_format::macho::parse(&bytes) {
                 if (parsed.cpu_subtype & 0x00ff_ffff) == 2
                     && pacstrip::strip_macho_code(&mut bytes)
                         .map(|r| r.left.is_empty())
@@ -2765,7 +2843,7 @@ mod tests {
     #[test]
     fn arm64_branch_encodes_forward_and_backward_jumps() {
         // Forward +0x36F824 (0x184301BB4 -> 0x1846713D8 from iDroid reference)
-        let b = arm64_unconditional_branch(0x18430_1BB4, 0x18467_13D8).unwrap();
+        let b = arm64_unconditional_branch(0x0001_8430_1BB4, 0x0001_8467_13D8).unwrap();
         assert_eq!(b, 0x140d_be09);
         // Backward -4
         assert_eq!(arm64_unconditional_branch(0x1004, 0x1000).unwrap(), 0x17ff_ffff);

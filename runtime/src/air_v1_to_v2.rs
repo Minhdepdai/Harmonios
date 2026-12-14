@@ -24,6 +24,11 @@ const VST_ENTRY: u32 = 1;
 const VST_FNENTRY: u32 = 3;
 const STRTAB_BLOB: u32 = 1;
 
+const MAX_ABBREV_OPS: usize = 64;
+const MAX_ABBREV_DEPTH: usize = 16;
+const MAX_RECORD_OPS: usize = 65_536;
+const MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
+
 const CHAR6: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
 
 #[derive(Clone, Debug)]
@@ -50,6 +55,7 @@ impl<'a> BitReader<'a> {
         self.data.len() * 8
     }
 
+    #[inline]
     fn read(&mut self, width: u32) -> Option<u64> {
         if width == 0 {
             return Some(0);
@@ -57,18 +63,24 @@ impl<'a> BitReader<'a> {
         if width > 64 || self.bit.checked_add(width as usize)? > self.total_bits() {
             return None;
         }
-        let mut out = 0u64;
-        for i in 0..width as usize {
-            let byte = self.data[self.bit >> 3];
-            let bit = (byte >> (self.bit & 7)) & 1;
-            out |= u64::from(bit) << i;
-            self.bit += 1;
+        let byte_off = self.bit >> 3;
+        let bit_off = (self.bit & 7) as u32;
+        let bytes_needed = ((bit_off + width + 7) >> 3) as usize;
+        let mut raw = 0u128;
+        for (idx, &byte) in self.data[byte_off..byte_off + bytes_needed].iter().enumerate() {
+            raw |= u128::from(byte) << (idx * 8);
         }
-        Some(out)
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        self.bit += width as usize;
+        Some(((raw >> bit_off) as u64) & mask)
     }
 
     fn vbr(&mut self, width: u32) -> Option<u64> {
-        if width < 2 || width > 32 {
+        if !(2..=32).contains(&width) {
             return None;
         }
         let mut out = 0u64;
@@ -99,16 +111,27 @@ impl<'a> BitReader<'a> {
 
     fn read_abbrev_def(&mut self) -> Option<Vec<AbbrevOp>> {
         let count = self.vbr(5)? as usize;
+        if count > MAX_ABBREV_OPS {
+            return None;
+        }
         let mut ops = Vec::with_capacity(count);
         let mut i = 0;
         while i < count {
-            let op = self.read_one_abbrev_op(&mut i, count)?;
+            let op = self.read_one_abbrev_op(&mut i, count, 0)?;
             ops.push(op);
         }
         Some(ops)
     }
 
-    fn read_one_abbrev_op(&mut self, i: &mut usize, count: usize) -> Option<AbbrevOp> {
+    fn read_one_abbrev_op(
+        &mut self,
+        i: &mut usize,
+        count: usize,
+        depth: usize,
+    ) -> Option<AbbrevOp> {
+        if depth >= MAX_ABBREV_DEPTH {
+            return None;
+        }
         *i += 1;
         let is_lit = self.read(1)?;
         if is_lit != 0 {
@@ -121,7 +144,7 @@ impl<'a> BitReader<'a> {
                 if *i >= count {
                     return None;
                 }
-                let elem = self.read_one_abbrev_op(i, count)?;
+                let elem = self.read_one_abbrev_op(i, count, depth + 1)?;
                 Some(AbbrevOp::Array(Box::new(elem)))
             }
             4 => Some(AbbrevOp::Char6),
@@ -149,14 +172,21 @@ impl<'a> BitReader<'a> {
         for op in abbrev {
             match op {
                 AbbrevOp::Array(elem) => {
-                    let count = self.vbr(6)? as usize;
+                    let count = usize::try_from(self.vbr(6)?).ok()?;
+                    let rem_bits = self.total_bits().saturating_sub(self.bit);
+                    if count > MAX_RECORD_OPS || count > rem_bits {
+                        return None;
+                    }
                     vals.reserve(count);
                     for _ in 0..count {
                         vals.push(self.read_abbrev_scalar(elem)?);
                     }
                 }
                 AbbrevOp::Blob => {
-                    let len = self.vbr(6)? as usize;
+                    let len = usize::try_from(self.vbr(6)?).ok()?;
+                    if len > MAX_BLOB_BYTES {
+                        return None;
+                    }
                     self.align32();
                     let byte_start = self.bit / 8;
                     let byte_end = byte_start.checked_add(len)?;
@@ -174,6 +204,8 @@ impl<'a> BitReader<'a> {
 
 struct BitWriter {
     bytes: Vec<u8>,
+    bit_buf: u64,
+    bit_count: u32,
     bit_len: usize,
 }
 
@@ -181,23 +213,38 @@ impl BitWriter {
     fn new() -> Self {
         Self {
             bytes: Vec::new(),
+            bit_buf: 0,
+            bit_count: 0,
             bit_len: 0,
         }
     }
 
-    fn write(&mut self, mut value: u64, width: u32) {
-        for _ in 0..width {
-            let byte_idx = self.bit_len >> 3;
-            let bit_idx = self.bit_len & 7;
-            if byte_idx == self.bytes.len() {
-                self.bytes.push(0);
-            }
-            if (value & 1) != 0 {
-                self.bytes[byte_idx] |= 1 << bit_idx;
-            }
-            value >>= 1;
-            self.bit_len += 1;
+    #[inline]
+    fn write(&mut self, value: u64, width: u32) {
+        if width == 0 {
+            return;
         }
+        let masked = if width >= 64 {
+            value
+        } else {
+            value & ((1u64 << width) - 1)
+        };
+        if self.bit_count + width <= 64 {
+            self.bit_buf |= masked << self.bit_count;
+            self.bit_count += width;
+        } else {
+            let first = 64 - self.bit_count;
+            self.bit_buf |= (masked & ((1u64 << first) - 1)) << self.bit_count;
+            self.bytes.extend_from_slice(&self.bit_buf.to_le_bytes());
+            self.bit_buf = masked >> first;
+            self.bit_count = width - first;
+        }
+        while self.bit_count >= 8 {
+            self.bytes.push(self.bit_buf as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+        self.bit_len += width as usize;
     }
 
     fn vbr(&mut self, mut value: u64, width: u32) {
@@ -313,7 +360,11 @@ fn parse_blockinfo(
             }
             3 => {
                 let rc = r.vbr(6)? as u32;
-                let n = r.vbr(6)? as usize;
+                let n = usize::try_from(r.vbr(6)?).ok()?;
+                let rem_bits = end_bit.saturating_sub(r.bit);
+                if n > MAX_RECORD_OPS || n.saturating_mul(6) > rem_bits {
+                    return None;
+                }
                 let mut ops = Vec::with_capacity(n);
                 for _ in 0..n {
                     ops.push(r.vbr(6)?);
@@ -351,7 +402,11 @@ fn parse_value_symtab(
             }
             3 => {
                 let rc = r.vbr(6)? as u32;
-                let n = r.vbr(6)? as usize;
+                let n = usize::try_from(r.vbr(6)?).ok()?;
+                let rem_bits = end_bit.saturating_sub(r.bit);
+                if n > MAX_RECORD_OPS || n.saturating_mul(6) > rem_bits {
+                    return None;
+                }
                 let mut ops = Vec::with_capacity(n);
                 for _ in 0..n {
                     ops.push(r.vbr(6)?);
@@ -480,7 +535,11 @@ pub(crate) fn upgrade_bitcode_module_v1_to_v2(raw: &[u8]) -> Option<Vec<u8>> {
                         }
                         3 => {
                             let rc = r.vbr(6)? as u32;
-                            let n = r.vbr(6)? as usize;
+                            let n = usize::try_from(r.vbr(6)?).ok()?;
+                            let rem_bits = end_bit.saturating_sub(r.bit);
+                            if n > MAX_RECORD_OPS || n.saturating_mul(6) > rem_bits {
+                                return None;
+                            }
                             let mut ops = Vec::with_capacity(n);
                             for _ in 0..n {
                                 ops.push(r.vbr(6)?);
@@ -587,17 +646,17 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(data);
     msg.push(0x80);
     while msg.len() % 64 != 56 {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(word.try_into().unwrap());
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -640,6 +699,14 @@ pub(crate) fn upgrade_mtlb_bitcode_v1_to_v2(mtlb: &[u8]) -> Option<Vec<u8>> {
     if mtlb.len() < 88 || &mtlb[0..4] != b"MTLB" {
         return None;
     }
+    let ver_major = u16::from_le_bytes([mtlb[6], mtlb[7]]);
+    let ver_minor = u16::from_le_bytes([mtlb[8], mtlb[9]]);
+    // LLVM Bitcode v1 (without STRTAB_BLOCK) only appears in legacy Metal 1.x /
+    // early 2.x metallibs (e.g. Flutter Impeller). Metal 2.4+ (including all
+    // iOS 27 Metal 2.9 system metallibs) already uses Bitcode v2.
+    if ver_major > 2 || (ver_major == 2 && ver_minor >= 4) {
+        return None;
+    }
     let read_u64 = |off: usize| -> u64 {
         u64::from_le_bytes(mtlb[off..off + 8].try_into().unwrap())
     };
@@ -655,8 +722,8 @@ pub(crate) fn upgrade_mtlb_bitcode_v1_to_v2(mtlb: &[u8]) -> Option<Vec<u8>> {
     // Parse all function entries in function_list to find (entry_offt_pos, entry_mdsz_pos, entry_hash_pos, old_bc_off, old_mdsz).
     let fn_count = u32::from_le_bytes(mtlb[fl_off..fl_off + 4].try_into().unwrap()) as usize;
     let mut pos = fl_off + 4;
-    let mut patches: Vec<(usize, Option<usize>, Option<usize>, usize, usize)> =
-        Vec::with_capacity(fn_count);
+    type PatchEntry = (usize, Option<usize>, Option<usize>, usize, usize);
+    let mut patches: Vec<PatchEntry> = Vec::with_capacity(fn_count);
     let mut unique_slices: Vec<(usize, usize)> = Vec::new();
     let mut seen_offsets: HashMap<usize, usize> = HashMap::new();
 
@@ -787,6 +854,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skips_metal_2_4_and_newer_metallibs_immediately() {
+        let mut hdr = vec![0u8; 88];
+        hdr[0..4].copy_from_slice(b"MTLB");
+        hdr[4..6].copy_from_slice(&1u16.to_le_bytes()); // platform
+        hdr[6..8].copy_from_slice(&2u16.to_le_bytes()); // major = 2
+        hdr[8..10].copy_from_slice(&9u16.to_le_bytes()); // minor = 9 (iOS 27)
+        assert!(upgrade_mtlb_bitcode_v1_to_v2(&hdr).is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_oversized_abbrev_and_record_counts_without_panic() {
+        // Malformed V1 header with truncated/corrupt abbrev count & oversized VBR
+        let mut w = BitWriter::new();
+        w.bytes.extend_from_slice(b"BC\xc0\xde");
+        w.bit_len = 32;
+        let mod_pos = w.enter_subblock(2, MODULE_BLOCK, 3);
+        w.write(2, 3); // DEFINE_ABBREV
+        w.vbr(100, 5); // exceeds MAX_ABBREV_OPS (64)
+        w.end_subblock(3, mod_pos);
+        let bytes = w.finish();
+        assert!(upgrade_bitcode_module_v1_to_v2(&bytes).is_none());
+
+        // Malformed deeply nested array abbrev
+        let mut w2 = BitWriter::new();
+        w2.bytes.extend_from_slice(b"BC\xc0\xde");
+        w2.bit_len = 32;
+        let mod_pos2 = w2.enter_subblock(2, MODULE_BLOCK, 3);
+        w2.write(2, 3); // DEFINE_ABBREV
+        w2.vbr(30, 5);
+        for _ in 0..20 {
+            w2.write(0, 1); // non-lit
+            w2.write(3, 3); // Array
+        }
+        w2.end_subblock(3, mod_pos2);
+        let bytes2 = w2.finish();
+        assert!(upgrade_bitcode_module_v1_to_v2(&bytes2).is_none());
+    }
+
+    #[test]
     fn upgrade_and_compile_external_metallib_if_provided() {
         let Ok(path) = std::env::var("HM_TEST_METALLIB") else {
             return;
@@ -808,7 +914,7 @@ mod tests {
         let mut ok = 0usize;
         let mut errs = Vec::new();
         for info in lib.functions() {
-            let func = lib.function(&info.name).expect("lookup function");
+            let func = lib.function(info.name).expect("lookup function");
             let mut fdesc = metal2vulkan::pipeline::FunctionDescriptor::new(func);
             fdesc.constants = metal2vulkan::library::FunctionConstantValues::defaults();
             match dev.compile_function(

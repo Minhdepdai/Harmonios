@@ -102,6 +102,8 @@ export interface RuntimeExports {
   dispatchIosSimulatorTouch?: (finger: number, phase: number, normX: number, normY: number, timeNs?: number) => boolean;
   dispatchIosSimulatorButton?: (usagePage: number, usage: number, down: boolean, timeNs?: number) => boolean;
   getIosSimulatorStatus?: () => string;
+  attachIosSimulatorAppWindow?: (pid: number, sessionHandle: number, bundleId?: string) => boolean;
+  detachIosSimulatorAppWindow?: (pid: number) => boolean;
   startGuestSession: (target: GuestTargetDescriptor, executable: string, sysroot: string, surface?: GuestSurfaceOptions) => Promise<number>;
   startGuestSessionByTargetSo?: (targetSoName: string, executable: string, sysroot: string, surface?: GuestSurfaceOptions) => Promise<number>;
   attachGuestSessionSurface: (handle: number, id: string, width: number, height: number, pixelRatio: number) => RenderSurfaceResult;

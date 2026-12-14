@@ -70,7 +70,7 @@ pub unsafe extern "C" fn hm_copy_bgra_frame(
 
 fn convert_snapshot(pixels: &mut [u8], row_bytes: usize, height: usize, stride: usize) {
     let (top, rest) = pixels.split_at_mut((height / 2) * stride);
-    let middle_extent = if height % 2 == 0 {
+    let middle_extent = if height.is_multiple_of(2) {
         0
     } else {
         stride.min(rest.len())

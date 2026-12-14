@@ -11,6 +11,8 @@ use std::fmt::Write as _;
 pub const PLANE_IO_SERVICE: u64 = 1;
 pub const PLANE_IO_DEVICE_TREE: u64 = 2;
 
+const MAX_IOKIT_DEPTH: usize = 64;
+
 const S_DICT: u32 = 0x0100_0000;
 const S_ARRAY: u32 = 0x0200_0000;
 const S_SET: u32 = 0x0300_0000;
@@ -266,7 +268,7 @@ pub fn parse_os_binary(bytes: &[u8]) -> Result<OsValue, String> {
         pos: 4,
         objs: Vec::new(),
     };
-    let (val, _) = parser.parse_one()?;
+    let (val, _) = parser.parse_one(0)?;
     Ok(val)
 }
 
@@ -286,7 +288,10 @@ impl<'a> BinParser<'a> {
         Ok(w)
     }
 
-    fn parse_one(&mut self) -> Result<(OsValue, bool), String> {
+    fn parse_one(&mut self, depth: usize) -> Result<(OsValue, bool), String> {
+        if depth >= MAX_IOKIT_DEPTH {
+            return Err("OSSerializeBinary recursion limit exceeded".into());
+        }
         let key = self.next_word()?;
         let kind = key & 0x7f00_0000;
         let len = (key & 0x00ff_ffff) as usize;
@@ -308,8 +313,8 @@ impl<'a> BinParser<'a> {
                 let mut entries = Vec::with_capacity(len.min(256));
                 let mut e = len == 0;
                 while !e {
-                    let (k_val, _) = self.parse_one()?;
-                    let (v_val, is_end) = self.parse_one()?;
+                    let (k_val, _) = self.parse_one(depth + 1)?;
+                    let (v_val, is_end) = self.parse_one(depth + 1)?;
                     e = is_end;
                     let mut ks = match k_val {
                         OsValue::String(s) => s,
@@ -327,7 +332,7 @@ impl<'a> BinParser<'a> {
                 let mut items = Vec::with_capacity(len.min(256));
                 let mut e = len == 0;
                 while !e {
-                    let (item, is_end) = self.parse_one()?;
+                    let (item, is_end) = self.parse_one(depth + 1)?;
                     e = is_end;
                     items.push(item);
                 }
@@ -604,12 +609,12 @@ impl<'a> XmlParser<'a> {
         let save = self.pos;
         let (name, _, close, empty) = self.next_tag()?;
         if name == "plist" && !close && !empty {
-            let v = self.parse_value()?;
+            let v = self.parse_value(0)?;
             let _ = self.next_tag();
             return Ok(v);
         }
         self.pos = save;
-        self.parse_value()
+        self.parse_value(0)
     }
 
     fn attr_u32(attrs: &str, key: &str) -> Option<u32> {
@@ -620,7 +625,10 @@ impl<'a> XmlParser<'a> {
         rest[..end].parse::<u32>().ok()
     }
 
-    fn parse_value(&mut self) -> Result<OsValue, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<OsValue, String> {
+        if depth >= MAX_IOKIT_DEPTH {
+            return Err("OSSerialize XML recursion limit exceeded".into());
+        }
         let (name, attrs, close, empty) = self.next_tag()?;
         if close {
             return Err(format!("unexpected closing tag </{name}>"));
@@ -655,7 +663,7 @@ impl<'a> XmlParser<'a> {
                         if !kc || kn != "key" {
                             return Err("expected </key>".into());
                         }
-                        let v = self.parse_value()?;
+                        let v = self.parse_value(depth + 1)?;
                         entries.push((k, v));
                     }
                 }
@@ -671,7 +679,7 @@ impl<'a> XmlParser<'a> {
                             break;
                         }
                         self.pos = save;
-                        items.push(self.parse_value()?);
+                        items.push(self.parse_value(depth + 1)?);
                     }
                 }
                 if name == "array" {
@@ -824,7 +832,10 @@ pub fn parse_im4p_payload(bytes: &[u8]) -> Result<(&[u8], bool), String> {
 }
 
 pub fn parse_device_tree(bytes: &[u8]) -> Result<DtNode, String> {
-    fn parse_node(b: &[u8], mut off: usize) -> Result<(DtNode, usize), String> {
+    fn parse_node(b: &[u8], mut off: usize, depth: usize) -> Result<(DtNode, usize), String> {
+        if depth >= MAX_IOKIT_DEPTH {
+            return Err("DeviceTree recursion limit exceeded".into());
+        }
         if off + 8 > b.len() {
             return Err("short DeviceTree node header".into());
         }
@@ -853,14 +864,14 @@ pub fn parse_device_tree(bytes: &[u8]) -> Result<DtNode, String> {
         }
         let mut children = Vec::with_capacity(nchildren.min(256));
         for _ in 0..nchildren {
-            let (child, next) = parse_node(b, off)?;
+            let (child, next) = parse_node(b, off, depth + 1)?;
             children.push(child);
             off = next;
         }
         Ok((DtNode { props, children }, off))
     }
 
-    let (root, _) = parse_node(bytes, 0)?;
+    let (root, _) = parse_node(bytes, 0, 0)?;
     Ok(root)
 }
 
@@ -893,6 +904,13 @@ impl RegNode {
     }
 
     pub fn from_os_value(val: &OsValue) -> Result<Self, String> {
+        Self::from_os_value_depth(val, 0)
+    }
+
+    fn from_os_value_depth(val: &OsValue, depth: usize) -> Result<Self, String> {
+        if depth >= MAX_IOKIT_DEPTH {
+            return Err("registry node recursion limit exceeded".into());
+        }
         let name = val
             .get("name")
             .and_then(OsValue::as_str)
@@ -926,7 +944,7 @@ impl RegNode {
         let mut children = Vec::new();
         if let Some(arr) = val.get("children").and_then(OsValue::as_array) {
             for child in arr {
-                children.push(Self::from_os_value(child)?);
+                children.push(Self::from_os_value_depth(child, depth + 1)?);
             }
         }
         Ok(Self {
@@ -1894,5 +1912,33 @@ mod tests {
         assert!(id_text.contains("machine=iPhone14,8"));
         assert!(id_text.contains("panel_width=1284"));
         assert!(id_text.contains("panel_height=2778"));
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_in_xml_binary_and_devicetree() {
+        let mut xml = String::new();
+        for _ in 0..80 {
+            xml.push_str("<array>");
+        }
+        for _ in 0..80 {
+            xml.push_str("</array>");
+        }
+        assert!(parse_os_xml(&xml).unwrap_err().contains("recursion limit"));
+
+        let mut bin = vec![0xd3, 0, 0, 0];
+        for i in 0..80u32 {
+            let end = if i == 79 { S_END } else { 0 };
+            bin.extend_from_slice(&(S_ARRAY | end | 1).to_le_bytes());
+        }
+        assert!(parse_os_binary(&bin).unwrap_err().contains("recursion limit"));
+
+        let mut dt = Vec::new();
+        for _ in 0..70 {
+            dt.extend_from_slice(&0u32.to_le_bytes());
+            dt.extend_from_slice(&1u32.to_le_bytes());
+        }
+        dt.extend_from_slice(&0u32.to_le_bytes());
+        dt.extend_from_slice(&0u32.to_le_bytes());
+        assert!(parse_device_tree(&dt).unwrap_err().contains("recursion limit"));
     }
 }

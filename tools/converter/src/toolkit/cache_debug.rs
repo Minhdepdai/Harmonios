@@ -142,7 +142,7 @@ pub fn address(primary: &Path, input: u64, runtime_base: Option<u64>) -> Result<
     Ok(result)
 }
 
-fn rebased_pointer(c: &harmonios_runtime::cache::CacheSet, address: u64) -> Result<u64> {
+fn rebased_pointer(c: &harmonios_format::cache::CacheSet, address: u64) -> Result<u64> {
     let offset = address
         .checked_sub(c.preferred_base)
         .ok_or("pointer precedes cache")?;
@@ -151,11 +151,11 @@ fn rebased_pointer(c: &harmonios_runtime::cache::CacheSet, address: u64) -> Resu
         return packed_pointer(c, address);
     }
     let mut target = None;
-    harmonios_runtime::cache::slide::walk_selected(
+    harmonios_format::cache::slide::walk_selected(
         file,
         mapping,
         c.preferred_base,
-        Some(&[offset..offset + 8]),
+        Some(std::slice::from_ref(&(offset..offset + 8))),
         |entry| {
             if entry.location_offset == offset {
                 target = c.preferred_base.checked_add(entry.target_offset);
@@ -168,7 +168,7 @@ fn rebased_pointer(c: &harmonios_runtime::cache::CacheSet, address: u64) -> Resu
 
 // The disk-saving HSP fallback has synthetic mappings. HMDATA01 preserves
 // the original v5 page starts/valueAdd separately from its raw page bytes.
-fn packed_pointer(c: &harmonios_runtime::cache::CacheSet, address: u64) -> Result<u64> {
+fn packed_pointer(c: &harmonios_format::cache::CacheSet, address: u64) -> Result<u64> {
     let file = c
         .files
         .iter()
@@ -206,7 +206,7 @@ fn packed_pointer(c: &harmonios_runtime::cache::CacheSet, address: u64) -> Resul
     if crc32fast::hash(&metadata) != cache::u32le(&header, 60)? {
         return Err("data pack metadata CRC mismatch".into());
     }
-    for record in metadata[..count as usize * 80].chunks_exact(80) {
+    for record in metadata[..count as usize * 80].as_chunks::<80>().0 {
         let base = c
             .preferred_base
             .checked_add(cache::u64le(record, 0)?)

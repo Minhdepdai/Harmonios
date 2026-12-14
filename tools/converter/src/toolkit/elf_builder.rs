@@ -170,6 +170,40 @@ pub struct CacheElfSummary {
     pub program_headers: usize,
 }
 
+pub const IOS_BOOT_DESCRIPTOR_MAGIC: u64 = 0x0031_544f_4f42_4d48; // "HMBOOT1\0"
+pub const IOS_BOOT_DESCRIPTOR_ABI_VERSION: u32 = 1;
+pub const IOS_BOOT_DESCRIPTOR_SIZE: usize = 168;
+
+#[derive(Clone, Debug)]
+pub struct IosBootSegmentData {
+    pub offset: u64,
+    pub vm_size: u64,
+    /// Darwin protection bits: 1=R, 2=W, 4=X
+    pub protection: u64,
+    /// Bridged segment bytes (padded to `vm_size`).
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct IosBootElfInput {
+    pub dyld_span: u64,
+    pub dyld_entry_offset: u64,
+    pub dyld_witness_location: u64,
+    pub dyld_witness_target: u64,
+    pub dyld_original: Vec<u8>,
+    pub dyld_segments: Vec<IosBootSegmentData>,
+    pub objc_source: Vec<u8>,
+    pub objc_text: Vec<u8>,
+    pub objc_linkedit: Vec<u8>,
+    pub objc_file_size: u64,
+    pub objc_text_size: u64,
+    pub objc_span: u64,
+    pub objc_signature_offset: u64,
+    pub objc_signature_size: u64,
+    pub objc_code_end: u64,
+    pub objc_pool_count: usize,
+}
+
 fn align_up(v: u64, align: u64) -> u64 {
     if align <= 1 {
         return v;
@@ -223,7 +257,7 @@ fn encode_add_imm12(rd: u32, rn: u32, imm12: u64) -> Result<u32> {
 }
 
 fn encode_ldr_u64_imm(rt: u32, rn: u32, byte_off: u64) -> Result<u32> {
-    if byte_off % 8 != 0 || byte_off / 8 >= 0x1000 {
+    if !byte_off.is_multiple_of(8) || byte_off / 8 >= 0x1000 {
         return Err(format!("LDR u64 offset invalid: {byte_off:#x}"));
     }
     let scaled = (byte_off / 8) as u32;
@@ -1590,8 +1624,8 @@ pub fn write_cache_elf(
     let off_data_end = cur;
     let load0_end = cur;
 
-    // Layout LOAD 1 (RW .dynamic)
-    let off_dynamic = align_up(load0_end, PAGE_4K);
+    // Layout LOAD 1 (RW .dynamic) — aligned to 16 KiB so LOAD 0 (p_align=16K) never overlaps
+    let off_dynamic = align_up(load0_end, PAGE_16K);
     let vaddr_dynamic = off_dynamic;
     let dyn_entries = 9u64;
     let size_dynamic = dyn_entries * 16;
@@ -1998,6 +2032,575 @@ pub fn write_cache_elf(
     })
 }
 
+/// Emits a standalone zero-relocation HarmonyOS AArch64 ELF64 (`libhm_iosboot.so`)
+/// containing the bridged `/usr/lib/dyld` image and `/usr/lib/libobjc-trampolines.dylib`
+/// (+ pool pages), plus `HmIosBootDescriptorV1`.
+pub fn build_iosboot_elf(soname: &str, input: &IosBootElfInput) -> Result<Vec<u8>> {
+    if input.dyld_segments.is_empty()
+        || input.dyld_span == 0
+        || !input.dyld_span.is_multiple_of(PAGE_16K)
+    {
+        return Err("invalid dyld segments or span for libhm_iosboot.so".into());
+    }
+    if input.objc_pool_count == 0 || input.objc_pool_count > 64 {
+        return Err("invalid objc pool count for libhm_iosboot.so".into());
+    }
+    if input.objc_text_size == 0
+        || !input.objc_text_size.is_multiple_of(PAGE_16K)
+        || input.objc_text.len() as u64 != input.objc_text_size
+    {
+        return Err("invalid objc text size for libhm_iosboot.so".into());
+    }
+    let linkedit_size = input
+        .objc_span
+        .checked_sub(input.objc_text_size)
+        .ok_or("objc span smaller than text size")?;
+    if linkedit_size == 0
+        || linkedit_size % PAGE_16K != 0
+        || input.objc_linkedit.len() as u64 != linkedit_size
+    {
+        return Err("invalid objc linkedit size for libhm_iosboot.so".into());
+    }
+    for s in &input.dyld_segments {
+        if s.offset % PAGE_16K != 0 || s.vm_size == 0 || s.vm_size % PAGE_16K != 0 {
+            return Err(format!(
+                "dyld segment must be 16 KiB aligned: off={:#x} size={:#x}",
+                s.offset, s.vm_size
+            ));
+        }
+        if s.protection & 6 == 6 {
+            return Err("iosboot ELF rejects writable executable dyld segment".into());
+        }
+        if s.bytes.len() as u64 != s.vm_size {
+            return Err("dyld segment bytes length must equal vm_size".into());
+        }
+    }
+
+    // Program headers:
+    // PHDR + LOAD(R metadata/source) + LOAD(RW .dynamic) + dyld segments
+    // + objcText(RX) + objcLinkedit(R) + pools*(RW data + RX text)
+    // + DYNAMIC + GNU_STACK + NOTE
+    let dyld_load_count = input.dyld_segments.len();
+    let pool_load_count = input.objc_pool_count * 2;
+    let phnum = 6 + dyld_load_count + 2 + pool_load_count;
+    let phdr_bytes = (phnum * 56) as u64;
+
+    const SHIDX_RODATA: u16 = 6;
+
+    let mut dynstr = StrTab::new();
+    let str_soname = dynstr.add(soname);
+
+    let gnu_nbuckets = 4u32;
+    let mut exported = vec![
+        ("hm_ios_boot_base", SHIDX_RODATA, 0u64),
+        (
+            "hm_ios_boot_descriptor_v1",
+            SHIDX_RODATA,
+            IOS_BOOT_DESCRIPTOR_SIZE as u64,
+        ),
+    ];
+    exported.sort_by_key(|(name, _, _)| gnu_hash(name.as_bytes()) % gnu_nbuckets);
+
+    let mut dynsyms = vec![DynSym {
+        name: String::new(),
+        name_off: 0,
+        info: 0,
+        shndx: SHN_UNDEF,
+        value: 0,
+        size: 0,
+    }];
+    let symoffset = 1u32;
+    for &(name, shndx, size) in &exported {
+        let name_off = dynstr.add(name);
+        dynsyms.push(DynSym {
+            name: name.into(),
+            name_off,
+            info: (STB_GLOBAL << 4) | STT_OBJECT,
+            shndx,
+            value: 0,
+            size,
+        });
+    }
+    let gnu_hash_bytes = build_gnu_hash_table(&dynsyms, symoffset, gnu_nbuckets);
+    let sysv_hash_bytes = build_sysv_hash_table(&dynsyms, 5);
+
+    // Layout LOAD 0 (R)
+    let mut cur = align_up(64 + phdr_bytes, 8);
+    let off_note = cur;
+    cur += OHOS_IDENT_NOTE.len() as u64;
+    cur = align_up(cur, 8);
+    let off_dynsym = cur;
+    let size_dynsym = (dynsyms.len() * 24) as u64;
+    cur += size_dynsym;
+    cur = align_up(cur, 8);
+    let off_gnu_hash = cur;
+    cur += gnu_hash_bytes.len() as u64;
+    cur = align_up(cur, 4);
+    let off_sysv_hash = cur;
+    cur += sysv_hash_bytes.len() as u64;
+    let off_dynstr = cur;
+    cur += dynstr.bytes.len() as u64;
+
+    cur = align_up(cur, 8);
+    let off_desc = cur;
+    cur += IOS_BOOT_DESCRIPTOR_SIZE as u64;
+    cur = align_up(cur, 8);
+    let off_dyld_segs = cur;
+    cur += (input.dyld_segments.len() * 24) as u64;
+    cur = align_up(cur, 8);
+    let off_pool_offsets = cur;
+    cur += (input.objc_pool_count * 8) as u64;
+    cur = align_up(cur, 8);
+    let off_dyld_orig = cur;
+    cur += input.dyld_original.len() as u64;
+    cur = align_up(cur, 8);
+    let off_objc_source = cur;
+    cur += input.objc_source.len() as u64;
+    let load0_end = cur;
+
+    // Layout LOAD 1 (RW .dynamic) — aligned to 16 KiB so LOAD 0 (p_align=16K) never overlaps
+    let off_dynamic = align_up(load0_end, PAGE_16K);
+    let vaddr_dynamic = off_dynamic;
+    let dyn_entries = 9u64;
+    let size_dynamic = dyn_entries * 16;
+
+    // Dyld + Objc + Pools mapped with vaddr == file_offset and 16 KiB alignment
+    let dyld_base_vaddr = align_up(off_dynamic + size_dynamic, PAGE_16K);
+    let objc_base_vaddr = align_up(dyld_base_vaddr + input.dyld_span, PAGE_16K);
+    let pools_start_vaddr = align_up(objc_base_vaddr + input.objc_span, PAGE_16K);
+    let pool_stride = PAGE_16K + input.objc_text_size;
+    let mut pool_vaddrs = Vec::with_capacity(input.objc_pool_count);
+    for i in 0..input.objc_pool_count {
+        pool_vaddrs.push(pools_start_vaddr + (i as u64) * pool_stride);
+    }
+    let pools_end_vaddr = pools_start_vaddr + (input.objc_pool_count as u64) * pool_stride;
+
+    for sym in &mut dynsyms[1..] {
+        sym.value = match sym.name.as_str() {
+            "hm_ios_boot_base" => 0,
+            "hm_ios_boot_descriptor_v1" => off_desc,
+            _ => 0,
+        };
+    }
+
+    // Serialize HmIosBootDescriptorV1 (168 bytes)
+    let mut rodata = Vec::with_capacity((load0_end - off_desc) as usize);
+    rodata.extend_from_slice(&IOS_BOOT_DESCRIPTOR_MAGIC.to_le_bytes());
+    rodata.extend_from_slice(&IOS_BOOT_DESCRIPTOR_ABI_VERSION.to_le_bytes());
+    rodata.extend_from_slice(&(IOS_BOOT_DESCRIPTOR_SIZE as u32).to_le_bytes());
+    rodata.extend_from_slice(&dyld_base_vaddr.to_le_bytes());
+    rodata.extend_from_slice(&input.dyld_span.to_le_bytes());
+    rodata.extend_from_slice(&input.dyld_entry_offset.to_le_bytes());
+    rodata.extend_from_slice(&off_dyld_orig.to_le_bytes());
+    rodata.extend_from_slice(&(input.dyld_original.len() as u64).to_le_bytes());
+    rodata.extend_from_slice(&input.dyld_witness_location.to_le_bytes());
+    rodata.extend_from_slice(&input.dyld_witness_target.to_le_bytes());
+    rodata.extend_from_slice(&off_dyld_segs.to_le_bytes());
+    rodata.extend_from_slice(&(input.dyld_segments.len() as u64).to_le_bytes());
+    rodata.extend_from_slice(&objc_base_vaddr.to_le_bytes());
+    rodata.extend_from_slice(&off_objc_source.to_le_bytes());
+    rodata.extend_from_slice(&input.objc_file_size.to_le_bytes());
+    rodata.extend_from_slice(&input.objc_text_size.to_le_bytes());
+    rodata.extend_from_slice(&input.objc_span.to_le_bytes());
+    rodata.extend_from_slice(&input.objc_signature_offset.to_le_bytes());
+    rodata.extend_from_slice(&input.objc_signature_size.to_le_bytes());
+    rodata.extend_from_slice(&input.objc_code_end.to_le_bytes());
+    rodata.extend_from_slice(&(input.objc_pool_count as u64).to_le_bytes());
+    rodata.extend_from_slice(&off_pool_offsets.to_le_bytes());
+    assert_eq!(rodata.len(), IOS_BOOT_DESCRIPTOR_SIZE);
+
+    pad_to(&mut rodata, (off_dyld_segs - off_desc) as usize);
+    for s in &input.dyld_segments {
+        rodata.extend_from_slice(&s.offset.to_le_bytes());
+        rodata.extend_from_slice(&s.vm_size.to_le_bytes());
+        rodata.extend_from_slice(&s.protection.to_le_bytes());
+    }
+    pad_to(&mut rodata, (off_pool_offsets - off_desc) as usize);
+    for &pv in &pool_vaddrs {
+        rodata.extend_from_slice(&pv.to_le_bytes());
+    }
+    pad_to(&mut rodata, (off_dyld_orig - off_desc) as usize);
+    rodata.extend_from_slice(&input.dyld_original);
+    pad_to(&mut rodata, (off_objc_source - off_desc) as usize);
+    rodata.extend_from_slice(&input.objc_source);
+    assert_eq!(rodata.len(), (load0_end - off_desc) as usize);
+
+    // Build .dynamic
+    let mut dynamic_bytes = Vec::with_capacity(size_dynamic as usize);
+    write_dyn(&mut dynamic_bytes, DT_SONAME, str_soname as u64);
+    write_dyn(&mut dynamic_bytes, DT_HASH, off_sysv_hash);
+    write_dyn(&mut dynamic_bytes, DT_GNU_HASH, off_gnu_hash);
+    write_dyn(&mut dynamic_bytes, DT_STRTAB, off_dynstr);
+    write_dyn(&mut dynamic_bytes, DT_SYMTAB, off_dynsym);
+    write_dyn(&mut dynamic_bytes, DT_STRSZ, dynstr.bytes.len() as u64);
+    write_dyn(&mut dynamic_bytes, DT_SYMENT, 24);
+    write_dyn(&mut dynamic_bytes, DT_FLAGS, DF_BIND_NOW);
+    write_dyn(&mut dynamic_bytes, DT_NULL, 0);
+
+    // Build Program Headers
+    let mut phdrs = Vec::with_capacity(phnum);
+    phdrs.push(Phdr {
+        p_type: PT_PHDR,
+        p_flags: PF_R,
+        p_offset: 64,
+        p_vaddr: 64,
+        p_paddr: 64,
+        p_filesz: phdr_bytes,
+        p_memsz: phdr_bytes,
+        p_align: 8,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R,
+        p_offset: 0,
+        p_vaddr: 0,
+        p_paddr: 0,
+        p_filesz: load0_end,
+        p_memsz: load0_end,
+        p_align: PAGE_16K,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R | PF_W,
+        p_offset: off_dynamic,
+        p_vaddr: vaddr_dynamic,
+        p_paddr: vaddr_dynamic,
+        p_filesz: size_dynamic,
+        p_memsz: size_dynamic,
+        p_align: PAGE_4K,
+    });
+    for s in &input.dyld_segments {
+        let va = dyld_base_vaddr + s.offset;
+        phdrs.push(Phdr {
+            p_type: PT_LOAD,
+            p_flags: darwin_prot_to_elf_flags(s.protection),
+            p_offset: va,
+            p_vaddr: va,
+            p_paddr: va,
+            p_filesz: s.vm_size,
+            p_memsz: s.vm_size,
+            p_align: PAGE_16K,
+        });
+    }
+    phdrs.push(Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R | PF_X,
+        p_offset: objc_base_vaddr,
+        p_vaddr: objc_base_vaddr,
+        p_paddr: objc_base_vaddr,
+        p_filesz: input.objc_text_size,
+        p_memsz: input.objc_text_size,
+        p_align: PAGE_16K,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R,
+        p_offset: objc_base_vaddr + input.objc_text_size,
+        p_vaddr: objc_base_vaddr + input.objc_text_size,
+        p_paddr: objc_base_vaddr + input.objc_text_size,
+        p_filesz: linkedit_size,
+        p_memsz: linkedit_size,
+        p_align: PAGE_16K,
+    });
+    for &pv in &pool_vaddrs {
+        phdrs.push(Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_W,
+            p_offset: pv,
+            p_vaddr: pv,
+            p_paddr: pv,
+            p_filesz: PAGE_16K,
+            p_memsz: PAGE_16K,
+            p_align: PAGE_16K,
+        });
+        phdrs.push(Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: pv + PAGE_16K,
+            p_vaddr: pv + PAGE_16K,
+            p_paddr: pv + PAGE_16K,
+            p_filesz: input.objc_text_size,
+            p_memsz: input.objc_text_size,
+            p_align: PAGE_16K,
+        });
+    }
+    phdrs.push(Phdr {
+        p_type: PT_DYNAMIC,
+        p_flags: PF_R | PF_W,
+        p_offset: off_dynamic,
+        p_vaddr: vaddr_dynamic,
+        p_paddr: vaddr_dynamic,
+        p_filesz: size_dynamic,
+        p_memsz: size_dynamic,
+        p_align: 8,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_GNU_STACK,
+        p_flags: PF_R | PF_W,
+        p_offset: 0,
+        p_vaddr: 0,
+        p_paddr: 0,
+        p_filesz: 0,
+        p_memsz: 0,
+        p_align: 16,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_NOTE,
+        p_flags: PF_R,
+        p_offset: off_note,
+        p_vaddr: off_note,
+        p_paddr: off_note,
+        p_filesz: OHOS_IDENT_NOTE.len() as u64,
+        p_memsz: OHOS_IDENT_NOTE.len() as u64,
+        p_align: 8,
+    });
+    assert_eq!(phdrs.len(), phnum);
+
+    // Build Section Headers
+    let mut shstrtab = StrTab::new();
+    let mut shdrs = Vec::new();
+    shdrs.push(Shdr {
+        sh_name: 0,
+        sh_type: SHT_NULL,
+        sh_flags: 0,
+        sh_addr: 0,
+        sh_offset: 0,
+        sh_size: 0,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 0,
+        sh_entsize: 0,
+    });
+    let n_note = shstrtab.add(".note.ohos.ident");
+    shdrs.push(Shdr {
+        sh_name: n_note,
+        sh_type: SHT_NOTE,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_note,
+        sh_offset: off_note,
+        sh_size: OHOS_IDENT_NOTE.len() as u64,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 0,
+    });
+    let n_dynsym = shstrtab.add(".dynsym");
+    shdrs.push(Shdr {
+        sh_name: n_dynsym,
+        sh_type: SHT_DYNSYM,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_dynsym,
+        sh_offset: off_dynsym,
+        sh_size: size_dynsym,
+        sh_link: 5,
+        sh_info: 1,
+        sh_addralign: 8,
+        sh_entsize: 24,
+    });
+    let n_gnu = shstrtab.add(".gnu.hash");
+    shdrs.push(Shdr {
+        sh_name: n_gnu,
+        sh_type: SHT_GNU_HASH,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_gnu_hash,
+        sh_offset: off_gnu_hash,
+        sh_size: gnu_hash_bytes.len() as u64,
+        sh_link: 2,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 0,
+    });
+    let n_hash = shstrtab.add(".hash");
+    shdrs.push(Shdr {
+        sh_name: n_hash,
+        sh_type: SHT_HASH,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_sysv_hash,
+        sh_offset: off_sysv_hash,
+        sh_size: sysv_hash_bytes.len() as u64,
+        sh_link: 2,
+        sh_info: 0,
+        sh_addralign: 4,
+        sh_entsize: 4,
+    });
+    let n_dynstr = shstrtab.add(".dynstr");
+    shdrs.push(Shdr {
+        sh_name: n_dynstr,
+        sh_type: SHT_STRTAB,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_dynstr,
+        sh_offset: off_dynstr,
+        sh_size: dynstr.bytes.len() as u64,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 1,
+        sh_entsize: 0,
+    });
+    let n_rodata = shstrtab.add(".rodata.hm_ios_boot");
+    shdrs.push(Shdr {
+        sh_name: n_rodata,
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_desc,
+        sh_offset: off_desc,
+        sh_size: rodata.len() as u64,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 0,
+    });
+    let n_dyn = shstrtab.add(".dynamic");
+    shdrs.push(Shdr {
+        sh_name: n_dyn,
+        sh_type: SHT_DYNAMIC,
+        sh_flags: SHF_ALLOC | SHF_WRITE,
+        sh_addr: vaddr_dynamic,
+        sh_offset: off_dynamic,
+        sh_size: size_dynamic,
+        sh_link: 5,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 16,
+    });
+    for (i, s) in input.dyld_segments.iter().enumerate() {
+        let n = shstrtab.add(&format!(".hm_dyld_{i}"));
+        let mut flags = SHF_ALLOC;
+        if s.protection & 2 != 0 {
+            flags |= SHF_WRITE;
+        }
+        if s.protection & 4 != 0 {
+            flags |= SHF_EXECINSTR;
+        }
+        let va = dyld_base_vaddr + s.offset;
+        shdrs.push(Shdr {
+            sh_name: n,
+            sh_type: SHT_PROGBITS,
+            sh_flags: flags,
+            sh_addr: va,
+            sh_offset: va,
+            sh_size: s.vm_size,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: PAGE_16K,
+            sh_entsize: 0,
+        });
+    }
+    let n_objc_text = shstrtab.add(".hm_objc_image_text");
+    shdrs.push(Shdr {
+        sh_name: n_objc_text,
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: objc_base_vaddr,
+        sh_offset: objc_base_vaddr,
+        sh_size: input.objc_text_size,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: PAGE_16K,
+        sh_entsize: 0,
+    });
+    let n_objc_link = shstrtab.add(".hm_objc_image_linkedit");
+    shdrs.push(Shdr {
+        sh_name: n_objc_link,
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC,
+        sh_addr: objc_base_vaddr + input.objc_text_size,
+        sh_offset: objc_base_vaddr + input.objc_text_size,
+        sh_size: linkedit_size,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: PAGE_16K,
+        sh_entsize: 0,
+    });
+    for (i, &pv) in pool_vaddrs.iter().enumerate() {
+        let n_data = shstrtab.add(&format!(".hm_objc_pool_{i}_data"));
+        shdrs.push(Shdr {
+            sh_name: n_data,
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_WRITE,
+            sh_addr: pv,
+            sh_offset: pv,
+            sh_size: PAGE_16K,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: PAGE_16K,
+            sh_entsize: 0,
+        });
+        let n_text = shstrtab.add(&format!(".hm_objc_pool_{i}_text"));
+        shdrs.push(Shdr {
+            sh_name: n_text,
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            sh_addr: pv + PAGE_16K,
+            sh_offset: pv + PAGE_16K,
+            sh_size: input.objc_text_size,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: PAGE_16K,
+            sh_entsize: 0,
+        });
+    }
+    let off_shstrtab = pools_end_vaddr;
+    let n_shstrtab = shstrtab.add(".shstrtab");
+    let shstrndx = shdrs.len() as u16;
+    shdrs.push(Shdr {
+        sh_name: n_shstrtab,
+        sh_type: SHT_STRTAB,
+        sh_flags: 0,
+        sh_addr: 0,
+        sh_offset: off_shstrtab,
+        sh_size: shstrtab.bytes.len() as u64,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 1,
+        sh_entsize: 0,
+    });
+    let off_shdrs = align_up(off_shstrtab + shstrtab.bytes.len() as u64, 8);
+    let final_size = off_shdrs + (shdrs.len() * 64) as u64;
+
+    let mut elf = Vec::with_capacity(final_size as usize);
+    write_ehdr(&mut elf, 64, off_shdrs, phdrs.len() as u16, shdrs.len() as u16, shstrndx);
+    for p in &phdrs {
+        p.write_to(&mut elf);
+    }
+    pad_to(&mut elf, off_note as usize);
+    elf.extend_from_slice(&OHOS_IDENT_NOTE);
+    pad_to(&mut elf, off_dynsym as usize);
+    for sym in &dynsyms {
+        write_sym(&mut elf, sym);
+    }
+    pad_to(&mut elf, off_gnu_hash as usize);
+    elf.extend_from_slice(&gnu_hash_bytes);
+    pad_to(&mut elf, off_sysv_hash as usize);
+    elf.extend_from_slice(&sysv_hash_bytes);
+    pad_to(&mut elf, off_dynstr as usize);
+    elf.extend_from_slice(&dynstr.bytes);
+    pad_to(&mut elf, off_desc as usize);
+    elf.extend_from_slice(&rodata);
+    pad_to(&mut elf, off_dynamic as usize);
+    elf.extend_from_slice(&dynamic_bytes);
+    for s in &input.dyld_segments {
+        let va = dyld_base_vaddr + s.offset;
+        pad_to(&mut elf, va as usize);
+        elf.extend_from_slice(&s.bytes);
+    }
+    pad_to(&mut elf, objc_base_vaddr as usize);
+    elf.extend_from_slice(&input.objc_text);
+    elf.extend_from_slice(&input.objc_linkedit);
+    for &pv in &pool_vaddrs {
+        pad_to(&mut elf, pv as usize);
+        elf.resize(elf.len() + PAGE_16K as usize, 0);
+        elf.extend_from_slice(&input.objc_text);
+    }
+    pad_to(&mut elf, off_shstrtab as usize);
+    elf.extend_from_slice(&shstrtab.bytes);
+    pad_to(&mut elf, off_shdrs as usize);
+    for sh in &shdrs {
+        sh.write_to(&mut elf);
+    }
+    assert_eq!(elf.len() as u64, final_size);
+    Ok(elf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2224,7 +2827,110 @@ mod tests {
         assert_eq!(&elf[0..4], b"\x7fELF");
         assert_eq!(u16le(&elf, 16), ET_DYN);
         assert_eq!(u16le(&elf, 18), EM_AARCH64);
-        assert!(summary.cache_start % PAGE_16K == 0);
+        assert!(summary.cache_start.is_multiple_of(PAGE_16K));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_valid_ohos_iosboot_elf64_without_clang() {
+        let input = IosBootElfInput {
+            dyld_span: 0x8000,
+            dyld_entry_offset: 0x100,
+            dyld_witness_location: 0x4010,
+            dyld_witness_target: 0x200,
+            dyld_original: vec![0x77; 128],
+            dyld_segments: vec![
+                IosBootSegmentData {
+                    offset: 0,
+                    vm_size: 0x4000,
+                    protection: 5,
+                    bytes: vec![0x11; 0x4000],
+                },
+                IosBootSegmentData {
+                    offset: 0x4000,
+                    vm_size: 0x4000,
+                    protection: 3,
+                    bytes: vec![0x22; 0x4000],
+                },
+            ],
+            objc_source: vec![0x88; 256],
+            objc_text: vec![0x33; (3 * PAGE_16K) as usize],
+            objc_linkedit: vec![0x44; (2 * PAGE_16K) as usize],
+            objc_file_size: 256,
+            objc_text_size: 3 * PAGE_16K,
+            objc_span: 5 * PAGE_16K,
+            objc_signature_offset: 0xc0,
+            objc_signature_size: 0x40,
+            objc_code_end: 0xc0,
+            objc_pool_count: 8,
+        };
+        let elf = build_iosboot_elf("libhm_iosboot.so", &input).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        assert_eq!(u16le(&elf, 16), ET_DYN);
+        assert_eq!(u16le(&elf, 18), EM_AARCH64);
+
+        let phoff = u64le(&elf, 32) as usize;
+        let phnum = u16le(&elf, 56) as usize;
+        let mut loads = Vec::new();
+        for i in 0..phnum {
+            let p = phoff + i * 56;
+            if u32le(&elf, p) == PT_LOAD {
+                let p_flags = u32le(&elf, p + 4);
+                let p_offset = u64le(&elf, p + 8);
+                let p_vaddr = u64le(&elf, p + 16);
+                let p_filesz = u64le(&elf, p + 32);
+                assert_ne!(p_flags & (PF_W | PF_X), PF_W | PF_X);
+                assert_eq!(p_offset % PAGE_4K, p_vaddr % PAGE_4K);
+                loads.push((p_flags, p_offset, p_vaddr, p_filesz));
+            }
+        }
+        // R, RW(.dynamic), 2 dyld segs, 2 objc segs, 8*2 pool segs = 22 PT_LOADs
+        assert_eq!(loads.len(), 22);
+        assert_eq!(loads[0].2, 0, "hm_ios_boot_base must be vaddr 0");
+
+        // Locate hm_ios_boot_descriptor_v1 from .dynsym and verify fields
+        let shoff = u64le(&elf, 40) as usize;
+        let shnum = u16le(&elf, 60) as usize;
+        let dynsym_off = u64le(&elf, shoff + 2 * 64 + 24) as usize;
+        let dynsym_sz = u64le(&elf, shoff + 2 * 64 + 32) as usize;
+        let dynstr_off = u64le(&elf, shoff + 5 * 64 + 24) as usize;
+        let dynstr_sz = u64le(&elf, shoff + 5 * 64 + 32) as usize;
+        assert!(shnum >= 8);
+        let dynstr_bytes = &elf[dynstr_off..dynstr_off + dynstr_sz];
+        let mut desc_off = None;
+        let mut base_sym = None;
+        for sym_i in 0..(dynsym_sz / 24) {
+            let s = dynsym_off + sym_i * 24;
+            let st_name = u32le(&elf, s) as usize;
+            let st_shndx = u16le(&elf, s + 6);
+            let st_value = u64le(&elf, s + 8) as usize;
+            let end = dynstr_bytes[st_name..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|p| st_name + p)
+                .unwrap();
+            if &dynstr_bytes[st_name..end] == b"hm_ios_boot_descriptor_v1" {
+                assert_ne!(st_shndx, 0, "descriptor symbol must not be SHN_UNDEF");
+                desc_off = Some(st_value);
+            } else if &dynstr_bytes[st_name..end] == b"hm_ios_boot_base" {
+                assert_ne!(st_shndx, 0, "hm_ios_boot_base must not be SHN_UNDEF");
+                base_sym = Some(st_value);
+            }
+        }
+        assert_eq!(base_sym, Some(0), "hm_ios_boot_base must resolve to vaddr 0");
+        let d = desc_off.expect("hm_ios_boot_descriptor_v1 symbol missing");
+        assert_eq!(u64le(&elf, d), IOS_BOOT_DESCRIPTOR_MAGIC);
+        assert_eq!(u32le(&elf, d + 8), IOS_BOOT_DESCRIPTOR_ABI_VERSION);
+        assert_eq!(u32le(&elf, d + 12), IOS_BOOT_DESCRIPTOR_SIZE as u32);
+        let dyld_va = u64le(&elf, d + 16) as usize;
+        assert_eq!(dyld_va as u64, loads[2].2);
+        assert_eq!(elf[dyld_va], 0x11);
+        assert_eq!(elf[dyld_va + 0x4000], 0x22);
+        let objc_va = u64le(&elf, d + 88) as usize;
+        assert_eq!(elf[objc_va], 0x33);
+        assert_eq!(elf[objc_va + (3 * PAGE_16K) as usize], 0x44);
+        let pool_offsets_off = u64le(&elf, d + 160) as usize;
+        let pool0_va = u64le(&elf, pool_offsets_off) as usize;
+        assert_eq!(elf[pool0_va + PAGE_16K as usize], 0x33);
     }
 }
