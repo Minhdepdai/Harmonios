@@ -4,6 +4,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display } from '@kit.ArkUI';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
+import { simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSimulator';
@@ -20,6 +21,11 @@ interface SimulatorExitInfo {
   status: string;
   signal: number;
   syscall: number;
+}
+
+interface SimulatorHwRuntimeExports extends RuntimeExports {
+  setIosSimulatorMicPermission?: (granted: boolean) => boolean;
+  setIosSimulatorBluetoothState?: (cbState: number, poweredOn: boolean) => boolean;
 }
 
 interface SimulatorStatusPayload {
@@ -40,6 +46,8 @@ interface SimulatorStatusPayload {
   bootError?: string;
   liveProcesses?: SimulatorLiveProcess[];
   recentExits?: SimulatorExitInfo[];
+  displayBrightness?: number;
+  displayBrightnessSeq?: number;
 }
 
 class SimulatorXComponentController extends XComponentController {
@@ -76,6 +84,7 @@ struct SimulatorRunner {
   private displayPpi: number = 458;
   private bootStartedMs: number = 0;
   private statusTimer: number = -1;
+  private hwSyncTimer: number = -1;
   private simulatorStarted: boolean = false;
   private iosRootDir: string = '';
 
@@ -95,6 +104,8 @@ struct SimulatorRunner {
 
   aboutToDisappear(): void {
     this.stopBootStatusPoller();
+    this.stopHardwareSyncPoller();
+    simulatorHardwareBridge.stopBluetoothObserver();
     try {
       this.runtime?.detachRenderSurface();
     } catch (_) {}
@@ -224,6 +235,59 @@ struct SimulatorRunner {
     }
     this.simulatorStarted = true;
     this.bootErrorText = '';
+    this.initHardwareBridges(ctx);
+  }
+
+  private initHardwareBridges(ctx: common.UIAbilityContext | undefined): void {
+    this.startHardwareSyncPoller();
+    if (!ctx) {
+      return;
+    }
+    simulatorHardwareBridge.requestHardwarePermissions(ctx).then((state) => {
+      this.syncHostHardwareState(state.microphoneGranted, state.bluetoothCbState, state.bluetoothPoweredOn);
+      simulatorHardwareBridge.startBluetoothObserver((cbState: number, poweredOn: boolean) => {
+        this.syncHostHardwareState(state.microphoneGranted, cbState, poweredOn);
+      });
+    }).catch(() => {});
+  }
+
+  private syncHostHardwareState(micGranted: boolean, btCbState: number, btPoweredOn: boolean): void {
+    const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+    if (!rt) {
+      return;
+    }
+    try {
+      rt.setIosSimulatorMicPermission?.(micGranted);
+    } catch (_) {}
+    try {
+      rt.setIosSimulatorBluetoothState?.(btCbState, btPoweredOn);
+    } catch (_) {}
+  }
+
+  private startHardwareSyncPoller(): void {
+    if (this.hwSyncTimer !== -1) {
+      return;
+    }
+    this.hwSyncTimer = setInterval(() => {
+      const statusFn = this.runtime?.getIosSimulatorStatus;
+      if (!statusFn) {
+        return;
+      }
+      try {
+        const snap = JSON.parse(statusFn()) as SimulatorStatusPayload;
+        if (typeof snap.displayBrightness === 'number' && typeof snap.displayBrightnessSeq === 'number' &&
+          snap.displayBrightnessSeq > 0) {
+          simulatorHardwareBridge.applyGuestBrightness(snap.displayBrightness, snap.displayBrightnessSeq);
+        }
+      } catch (_) {}
+    }, 250);
+  }
+
+  private stopHardwareSyncPoller(): void {
+    if (this.hwSyncTimer !== -1) {
+      clearInterval(this.hwSyncTimer);
+      this.hwSyncTimer = -1;
+    }
   }
 
   private describeBootError(code: string, iosRoot: string): string {

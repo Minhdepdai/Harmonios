@@ -1293,8 +1293,27 @@ std::string hm_prepare_commpage()
         uint16_t version = 3; std::memcpy(page + 0x1e, &version, 2);
         // Emulate Darwin's 16 KiB guest VM granule, independently of host pages.
         page[0x24] = page[0x25] = page[0x37] = 14;
+        const uint16_t cacheLine = 64;
+        std::memcpy(page + 0x26, &cacheLine, 2);
         const auto cpus = static_cast<uint8_t>(std::min<long>(255, std::max<long>(1, sysconf(_SC_NPROCESSORS_ONLN))));
         page[0x22] = page[0x34] = page[0x35] = page[0x36] = cpus;
+        const uint64_t memSize = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+        std::memcpy(page + 0x38, &memSize, 8);
+        const uint32_t cpuFamily = 0xda33d83du; // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
+        std::memcpy(page + 0x80, &cpuFamily, 4);
+        // Populate _COMM_PAGE_BOOTTIME_USEC (0x0A0) so mach_boottime_usec() and
+        // CoreTime/timed/Foundation wall-to-monotonic conversions do not read 0 (1970).
+        timespec realNow {};
+        timespec monoNow {};
+        if (clock_gettime(CLOCK_REALTIME, &realNow) == 0 &&
+            clock_gettime(CLOCK_MONOTONIC, &monoNow) == 0) {
+            const uint64_t realUs = static_cast<uint64_t>(realNow.tv_sec) * 1000000ULL +
+                                    static_cast<uint64_t>(realNow.tv_nsec) / 1000ULL;
+            const uint64_t monoUs = static_cast<uint64_t>(monoNow.tv_sec) * 1000000ULL +
+                                    static_cast<uint64_t>(monoNow.tv_nsec) / 1000ULL;
+            const uint64_t bootUs = realUs > monoUs ? (realUs - monoUs) : 0ULL;
+            std::memcpy(page + 0xA0, &bootUs, 8);
+        }
     }
     for (auto *page : allocations) if (mprotect(page, 0x4000, PROT_READ)) {
         for (auto *allocation : allocations) munmap(allocation, 0x4000);

@@ -267,15 +267,7 @@ pub const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.assetsd.nebulad",
 ];
 
-const PRUNED_POSTER_APPS: &[&str] = &[
-    "AegirProxyApp.app",
-    "EmojiPoster.app",
-    "GradientPoster.app",
-    "KaleidoscopePosterApp.app",
-    "PridePosterApp.app",
-    "UnityPosterApp.app",
-    "WeatherPosterApp.app",
-];
+const PRUNED_POSTER_APPS: &[&str] = &[];
 
 /// Essential on-demand daemons beyond `LAUNCHD_CORE_KEEP_LABELS` that SpringBoard /
 /// PosterBoard / tccd / backboardd / lockdownd / apps wake during boot & interaction.
@@ -336,7 +328,7 @@ const SIMULATOR_ROOT_FILES: &[&str] = &[
     "System/Library/CoreServices/SystemVersion.plist",
 ];
 
-pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v4\n";
+pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v6\n";
 pub const ROOTFS_MANIFEST_FILE: &str = ".rootfs_manifest.tsv";
 pub const ROOTFS_EXTRACT_STAMP_REL: &str = "System/Library/Caches/idroid/.rootfs_extract_version";
 pub const ROOTFS_FULL_UPGRADE_TOKEN: &str = "__FULL_ROOTFS__";
@@ -407,7 +399,6 @@ pub fn should_skip_rootfs_entry(guest_rel: &str, name: &str, is_dir: bool) -> bo
         "Library/Dictionaries",
         "Library/Audio",
         "Library/Ringtones",
-        "Library/Wallpaper",
         "private/var/vm",
         "Developer",
     ];
@@ -484,9 +475,12 @@ fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
         "usr",
         "bin",
         "Applications",
+        "Library/Wallpaper",
         "System/Library/CoreServices",
+        "System/Library/ExtensionKit/Extensions",
         "System/Library/HIDPlugins",
         "System/Library/DuetActivityScheduler",
+        "System/Library/PrivateFrameworks/PlugInKitDaemon.framework",
         "private/etc",
     ];
     if UNLIMITED_PREFIXES
@@ -543,6 +537,12 @@ fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
             "System/Library/PrivateFrameworks/SpringBoardUI.framework",
             "System/Library/PrivateFrameworks/SpringBoardHome.framework",
             "System/Library/PrivateFrameworks/PaperBoardUI.framework",
+            "System/Library/PrivateFrameworks/PosterBoard.framework",
+            "System/Library/PrivateFrameworks/PosterKit.framework",
+            "System/Library/PrivateFrameworks/PosterBoardUI.framework",
+            "System/Library/PrivateFrameworks/PosterBoardUIServices.framework",
+            "System/Library/PrivateFrameworks/PosterBoardServices.framework",
+            "System/Library/PrivateFrameworks/PosterFoundation.framework",
             "System/Library/PrivateFrameworks/IconServices.framework",
             "System/Library/PrivateFrameworks/ChronoServices.framework",
             "System/Library/PrivateFrameworks/ChronoUIServices.framework",
@@ -1633,9 +1633,9 @@ fn pac_strip_simulator_standalone_plugins(ios_root: &Path) {
     const REL_PATHS: &[&str] = &[
         "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
         "System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin/IOHIDEventServicePlugin",
-        "System/Library/HIDPlugins/ServiceFilters/IOHIDKeyboardFilter.plugin/IOHIDKeyboardFilter",
-        "System/Library/HIDPlugins/ServiceFilters/IOHIDEventProcessorFilter.plugin/IOHIDEventProcessorFilter",
-        "System/Library/HIDPlugins/ServiceFilters/IOHIDPointerScrollFilter.plugin/IOHIDPointerScrollFilter",
+        "System/Library/HIDPlugins/IOHIDKeyboardFilter.plugin/IOHIDKeyboardFilter",
+        "System/Library/HIDPlugins/IOHIDEventProcessorFilter.plugin/IOHIDEventProcessorFilter",
+        "System/Library/HIDPlugins/IOHIDPointerScrollFilter.plugin/IOHIDPointerScrollFilter",
     ];
     for rel in REL_PATHS {
         if let Some(resolved) = ipsw_fs::resolve_virtual_file(ios_root, &ios_root.join(rel)) {
@@ -1742,8 +1742,170 @@ fn stage_and_collect_system_app_execs(
         if seen_guest_paths.insert(guest_path.clone()) {
             extracted_execs.push((guest_path, host_exe));
         }
+        collect_bundles_in_dir(
+            ios_root,
+            &app_dir.join("PlugIns"),
+            &format!("/Applications/{app_name}/PlugIns"),
+            ".appex",
+            seen_guest_paths,
+            extracted_execs,
+        );
+        collect_bundles_in_dir(
+            ios_root,
+            &app_dir.join("Extensions"),
+            &format!("/Applications/{app_name}/Extensions"),
+            ".appex",
+            seen_guest_paths,
+            extracted_execs,
+        );
+        collect_bundles_in_dir(
+            ios_root,
+            &app_dir.join("XPCServices"),
+            &format!("/Applications/{app_name}/XPCServices"),
+            ".xpc",
+            seen_guest_paths,
+            extracted_execs,
+        );
     }
+    collect_system_extension_execs(ios_root, seen_guest_paths, extracted_execs);
     Ok(())
+}
+
+fn collect_bundles_in_dir(
+    ios_root: &Path,
+    dir: &Path,
+    guest_dir: &str,
+    suffix: &str,
+    seen_guest_paths: &mut BTreeSet<String>,
+    extracted_execs: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let bundle_name = ent.file_name().to_string_lossy().into_owned();
+        if !bundle_name.ends_with(suffix) {
+            continue;
+        }
+        let bundle_dir = ent.path();
+        if !bundle_dir.is_dir() {
+            continue;
+        }
+        let info_path = bundle_dir.join("Info.plist");
+        let exe_name = plist::Value::from_file(&info_path)
+            .ok()
+            .and_then(|v| {
+                v.into_dictionary()?
+                    .get("CFBundleExecutable")?
+                    .as_string()
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| bundle_name.trim_end_matches(suffix).to_string());
+        if exe_name.is_empty() || exe_name.contains('/') || exe_name.contains("..") {
+            continue;
+        }
+        let host_exe = bundle_dir.join(&exe_name);
+        let Some(host_exe) = ipsw_fs::resolve_virtual_file(ios_root, &host_exe) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&host_exe) else {
+            continue;
+        };
+        if harmonios_format::macho::parse(&bytes).is_err() {
+            continue;
+        }
+        let guest_path = format!("{guest_dir}/{bundle_name}/{exe_name}");
+        if seen_guest_paths.insert(guest_path.clone()) {
+            extracted_execs.push((guest_path, host_exe));
+        }
+    }
+}
+
+fn collect_system_extension_execs(
+    ios_root: &Path,
+    seen_guest_paths: &mut BTreeSet<String>,
+    extracted_execs: &mut Vec<(String, PathBuf)>,
+) {
+    // 1. All ExtensionKit system extensions (PosterBoard wallpaper providers,
+    //    WidgetKit/Controls/Thumbnail/WebContent extensions, etc.)
+    collect_bundles_in_dir(
+        ios_root,
+        &ios_root.join("System/Library/ExtensionKit/Extensions"),
+        "/System/Library/ExtensionKit/Extensions",
+        ".appex",
+        seen_guest_paths,
+        extracted_execs,
+    );
+    // 2. CoreServices app plugins, extensions, and XPCServices
+    if let Ok(rd) = fs::read_dir(ios_root.join("System/Library/CoreServices")) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".app") && ent.path().is_dir() {
+                collect_bundles_in_dir(
+                    ios_root,
+                    &ent.path().join("PlugIns"),
+                    &format!("/System/Library/CoreServices/{name}/PlugIns"),
+                    ".appex",
+                    seen_guest_paths,
+                    extracted_execs,
+                );
+                collect_bundles_in_dir(
+                    ios_root,
+                    &ent.path().join("Extensions"),
+                    &format!("/System/Library/CoreServices/{name}/Extensions"),
+                    ".appex",
+                    seen_guest_paths,
+                    extracted_execs,
+                );
+                collect_bundles_in_dir(
+                    ios_root,
+                    &ent.path().join("XPCServices"),
+                    &format!("/System/Library/CoreServices/{name}/XPCServices"),
+                    ".xpc",
+                    seen_guest_paths,
+                    extracted_execs,
+                );
+            }
+        }
+    }
+    // 3. Framework & PrivateFramework plugins
+    for fw_root in ["System/Library/Frameworks", "System/Library/PrivateFrameworks"] {
+        if let Ok(rd) = fs::read_dir(ios_root.join(fw_root)) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".framework") && ent.path().is_dir() {
+                    collect_bundles_in_dir(
+                        ios_root,
+                        &ent.path().join("PlugIns"),
+                        &format!("/{fw_root}/{name}/PlugIns"),
+                        ".appex",
+                        seen_guest_paths,
+                        extracted_execs,
+                    );
+                }
+            }
+        }
+    }
+    // 4. Essential framework XPCServices required for ExtensionKit, PosterBoard
+    //    wallpaper rendering, ImageIO, UIKit, and Metal shader compilation.
+    for fw_rel in [
+        "System/Library/Frameworks/ExtensionFoundation.framework",
+        "System/Library/PrivateFrameworks/PaperBoardUI.framework",
+        "System/Library/Frameworks/ImageIO.framework",
+        "System/Library/Frameworks/Metal.framework",
+        "System/Library/PrivateFrameworks/BackBoardServices.framework",
+        "System/Library/PrivateFrameworks/UIKitCore.framework",
+        "System/Library/PrivateFrameworks/UIFoundation.framework",
+    ] {
+        collect_bundles_in_dir(
+            ios_root,
+            &ios_root.join(fw_rel).join("XPCServices"),
+            &format!("/{fw_rel}/XPCServices"),
+            ".xpc",
+            seen_guest_paths,
+            extracted_execs,
+        );
+    }
 }
 
 pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<String>> {
@@ -1856,6 +2018,8 @@ pub struct PreparedIosSystemManifest {
     pub overlay_blocks: usize,
     pub overlay_bytes: usize,
     pub quartzcore_patch: QuartzCorePatchSpec,
+    #[serde(default)]
+    pub hid_bundle_embedded: bool,
     pub targets: Vec<SystemTargetEntry>,
 }
 
@@ -2118,6 +2282,7 @@ pub fn prepare_ios_simulator_system(
             return Err(format!("required boot file '{rel}' not found in firmware APFS"));
         }
     }
+    pac_strip_simulator_standalone_plugins(&ios_root);
     write_rootfs_extract_stamp(&ios_root)?;
 
     // 4. Build registry.bin + identity, prepare /private/var, and prune launchd.plist
@@ -2218,6 +2383,7 @@ pub fn prepare_ios_simulator_system(
         overlay_blocks,
         overlay_bytes,
         quartzcore_patch: qc_patch,
+        hid_bundle_embedded: true,
         targets,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -2808,6 +2974,12 @@ fn is_newly_allowed_since_v3(guest_rel: &str, name: &str) -> bool {
     let rel = trimmed
         .strip_prefix("System/Cryptexes/OS/")
         .unwrap_or(trimmed);
+    if rel_matches_prefix(rel, "Library/Wallpaper")
+        || rel_matches_prefix(rel, "System/Library/ExtensionKit/Extensions")
+        || rel_matches_prefix(rel, "System/Library/PrivateFrameworks/PlugInKitDaemon.framework")
+    {
+        return true;
+    }
     if ends_with_ignore_ascii_case(name, ".metallib") {
         return true;
     }
@@ -2816,6 +2988,12 @@ fn is_newly_allowed_since_v3(guest_rel: &str, name: &str) -> bool {
             "System/Library/PrivateFrameworks/CoreMaterial.framework",
             "System/Library/PrivateFrameworks/MaterialKit.framework",
             "System/Library/PrivateFrameworks/CoverSheet.framework",
+            "System/Library/PrivateFrameworks/PosterBoard.framework",
+            "System/Library/PrivateFrameworks/PosterKit.framework",
+            "System/Library/PrivateFrameworks/PosterBoardUI.framework",
+            "System/Library/PrivateFrameworks/PosterBoardUIServices.framework",
+            "System/Library/PrivateFrameworks/PosterBoardServices.framework",
+            "System/Library/PrivateFrameworks/PosterFoundation.framework",
         ]
         .iter()
         .any(|p| rel_matches_prefix(rel, p))
@@ -2842,7 +3020,10 @@ pub fn extract_incremental_rootfs_from_ipsw(
 
     let existing_manifest = load_rootfs_manifest(sysroot_dir);
     let is_v3_fallback = existing_manifest.is_none()
-        && device_rootfs_version.map(|v| v.trim()) == Some("full-blacklist-v3");
+        && matches!(
+            device_rootfs_version.map(|v| v.trim()),
+            Some("full-blacklist-v3" | "full-blacklist-v4" | "full-blacklist-v5")
+        );
     let mut updated_manifest = existing_manifest.clone().unwrap_or_default();
 
     super::emit_progress(3, "正在解析 IPSW 增量更新清单...");
@@ -2937,6 +3118,7 @@ pub fn extract_incremental_rootfs_from_ipsw(
         let _ = fs::remove_file(&dmg_path);
     }
 
+    pac_strip_simulator_standalone_plugins(&ios_root);
     write_rootfs_extract_stamp(&ios_root)?;
     let _ = save_rootfs_manifest(sysroot_dir, &updated_manifest);
     result.manifest_entries = updated_manifest.len();
@@ -3151,6 +3333,7 @@ pub fn build_unified_environment_from_ipsw(
             return Err(format!("required boot file '{rel}' not found in firmware APFS"));
         }
     }
+    pac_strip_simulator_standalone_plugins(&ios_root);
     write_rootfs_extract_stamp(&ios_root)?;
     save_rootfs_manifest_from_dir(sysroot_dir, &ios_root);
 
@@ -3234,6 +3417,7 @@ pub fn build_unified_environment_from_ipsw(
         overlay_blocks,
         overlay_bytes,
         quartzcore_patch: qc_patch,
+        hid_bundle_embedded: true,
         targets,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -3572,11 +3756,21 @@ mod tests {
             "fr.lproj",
             true
         ));
-        assert!(should_skip_rootfs_entry(
-            "private/var/staged_system_apps/EmojiPoster.app",
-            "EmojiPoster.app",
-            true
+        assert!(!should_skip_rootfs_entry(
+            "Library/Wallpaper/Collections/default.heic",
+            "default.plist",
+            false
         ));
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
+            "CollectionsPoster",
+            false
+        ));
+        assert!(max_bytes_for_rootfs_entry(
+            "System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
+            "CollectionsPoster",
+        )
+        .is_none());
         assert!(should_skip_rootfs_entry(
             "Applications/Calculator.app/SC_Info",
             "SC_Info",
@@ -3694,6 +3888,24 @@ mod tests {
                 "weights.bin"
             ),
             Some(256 * 1024)
+        );
+        assert_eq!(
+            max_bytes_for_rootfs_entry(
+                "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
+                "PlugInKitDaemon"
+            ),
+            None
+        );
+        assert!(is_newly_allowed_since_v3(
+            "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
+            "PlugInKitDaemon"
+        ));
+        assert_eq!(
+            max_bytes_for_rootfs_entry(
+                "System/Library/PrivateFrameworks/PosterKit.framework/Assets.car",
+                "Assets.car"
+            ),
+            Some(32 * 1024 * 1024)
         );
         assert_eq!(
             max_bytes_for_rootfs_entry(

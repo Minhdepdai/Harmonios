@@ -3,7 +3,7 @@
 //! Operation leases prevent close/reuse from changing a live host operation.
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 const FREE: i32 = -1;
@@ -24,6 +24,7 @@ struct Entry {
     operations: AtomicU32,
     kind: AtomicU8,
     synthetic_dir_emitted: AtomicU8,
+    ofd_id: AtomicU64,
 }
 
 impl Entry {
@@ -73,6 +74,7 @@ impl Drop for DescriptorLease<'_> {
 pub struct Files {
     entries: Box<[Entry]>,
     paths: Mutex<HashMap<usize, Box<[u8]>>>,
+    next_ofd_id: AtomicU64,
 }
 impl Default for Files {
     fn default() -> Self {
@@ -83,10 +85,12 @@ impl Default for Files {
                     operations: AtomicU32::new(0),
                     kind: AtomicU8::new(DescriptorKind::File as u8),
                     synthetic_dir_emitted: AtomicU8::new(0),
+                    ofd_id: AtomicU64::new(0),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             paths: Mutex::new(HashMap::new()),
+            next_ofd_id: AtomicU64::new(1),
         }
     }
 }
@@ -110,9 +114,25 @@ impl Files {
         path: &[u8],
         kind: DescriptorKind,
     ) -> Option<u32> {
+        let ofd_id = self.next_ofd_id.fetch_add(1, Ordering::Relaxed);
+        self.insert_from_with_ofd(min_guest, host, path, kind, ofd_id)
+    }
+    pub fn insert_from_with_ofd(
+        &self,
+        min_guest: u32,
+        host: i32,
+        path: &[u8],
+        kind: DescriptorKind,
+        ofd_id: u64,
+    ) -> Option<u32> {
         if host < 0 || path.len() >= 1024 || path.contains(&0) {
             return None;
         }
+        let assigned_ofd = if ofd_id == 0 {
+            self.next_ofd_id.fetch_add(1, Ordering::Relaxed)
+        } else {
+            ofd_id
+        };
         let skip = (min_guest as usize).max(3);
         self.entries
             .iter()
@@ -129,6 +149,7 @@ impl Files {
                     .insert(index, path.to_vec().into_boxed_slice());
                 entry.kind.store(kind as u8, Ordering::Relaxed);
                 entry.synthetic_dir_emitted.store(0, Ordering::Relaxed);
+                entry.ofd_id.store(assigned_ofd, Ordering::Relaxed);
                 entry.descriptor.store(host, Ordering::Release);
                 Some(index as u32)
             })
@@ -166,8 +187,32 @@ impl Files {
             .insert(guest as usize, path.to_vec().into_boxed_slice());
         entry.kind.store(kind as u8, Ordering::Relaxed);
         entry.synthetic_dir_emitted.store(0, Ordering::Relaxed);
+        entry
+            .ofd_id
+            .store(self.next_ofd_id.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         entry.descriptor.store(host, Ordering::Release);
         true
+    }
+    pub fn ofd_id(&self, guest: u32) -> Option<u64> {
+        let entry = self.entries.get(guest as usize)?;
+        let host = entry.descriptor.load(Ordering::Acquire);
+        if host < 0 {
+            return None;
+        }
+        let id = entry.ofd_id.load(Ordering::Acquire);
+        (entry.descriptor.load(Ordering::Acquire) == host && id != 0).then_some(id)
+    }
+    pub fn any_with_ofd(&self, ofd_id: u64, exclude_guest: Option<u32>) -> bool {
+        if ofd_id == 0 {
+            return false;
+        }
+        self.entries.iter().enumerate().any(|(idx, entry)| {
+            if exclude_guest == Some(idx as u32) {
+                return false;
+            }
+            let host = entry.descriptor.load(Ordering::Acquire);
+            host >= 0 && entry.ofd_id.load(Ordering::Acquire) == ofd_id
+        })
     }
     pub fn host(&self, guest: u32) -> Option<i32> {
         self.entries.get(guest as usize).and_then(|slot| {
@@ -418,5 +463,26 @@ mod tests {
         drop(lease);
         assert_eq!(files.take(3), Some(91));
         assert!(closed.is_empty());
+    }
+
+    #[test]
+    fn ofd_ids_distinguish_separate_opens_and_share_across_dup() {
+        let files = Files::default();
+        let fd1 = files.insert_path(10, b"/tmp/lock.db").unwrap();
+        let fd2 = files.insert_path(11, b"/tmp/lock.db").unwrap();
+        let ofd1 = files.ofd_id(fd1).unwrap();
+        let ofd2 = files.ofd_id(fd2).unwrap();
+        assert_ne!(ofd1, ofd2);
+        let fd3 = files
+            .insert_from_with_ofd(3, 12, b"/tmp/lock.db", DescriptorKind::File, ofd1)
+            .unwrap();
+        assert_eq!(files.ofd_id(fd3), Some(ofd1));
+        assert!(files.any_with_ofd(ofd1, Some(fd1)));
+        assert!(!files.any_with_ofd(ofd2, Some(fd2)));
+        assert_eq!(files.take(fd1), Some(10));
+        assert!(files.ofd_id(fd1).is_none());
+        assert!(files.any_with_ofd(ofd1, None));
+        assert_eq!(files.take(fd3), Some(12));
+        assert!(!files.any_with_ofd(ofd1, None));
     }
 }

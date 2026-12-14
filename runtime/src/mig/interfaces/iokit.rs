@@ -6,7 +6,18 @@ use crate::mig::encoder::MigEncoder;
 use crate::mig::ids::{IOKitRoutine, IOReturn, MachMsgDescriptorType, MigSubsystemId};
 use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+
+fn client_service_map() -> &'static Mutex<HashMap<(usize, u32), u32>> {
+    static MAP: OnceLock<Mutex<HashMap<(usize, u32), u32>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn process_key(process: &Process) -> usize {
+    Arc::as_ptr(&process.vpm_inbox) as usize
+}
 
 pub struct IOKitSubsystem;
 
@@ -191,12 +202,31 @@ impl MigSubsystem for IOKitSubsystem {
                 if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
                     return None;
                 }
-                let path: &[u8] = if is_display_port {
-                    b"IODeviceTree:/arm-io/disp0\0"
+                let plane_len = request.word(36)? as usize;
+                let plane_bytes = request
+                    .raw
+                    .get(40..40 + plane_len)
+                    .map(|raw| {
+                        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                        &raw[..end]
+                    })
+                    .unwrap_or(b"");
+                let plane = if plane_bytes.is_empty() {
+                    b"IODeviceTree".as_slice()
                 } else {
-                    b"IODeviceTree:/product\0"
+                    plane_bytes
                 };
-                Some(Self::encode_cstring_reply(rcv_cap, path))
+                let entry_path: &[u8] = if is_display_port {
+                    b"arm-io/disp0"
+                } else {
+                    b"product"
+                };
+                let mut full_path = Vec::with_capacity(plane.len() + 2 + entry_path.len() + 1);
+                full_path.extend_from_slice(plane);
+                full_path.extend_from_slice(b":/");
+                full_path.extend_from_slice(entry_path);
+                full_path.push(0);
+                Some(Self::encode_cstring_reply(rcv_cap, &full_path))
             }
             IOKitRoutine::RegistryEntryInPlane => {
                 if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
@@ -254,6 +284,40 @@ impl MigSubsystem for IOKitSubsystem {
             | IOKitRoutine::ServiceMatchPropertyTableBin => {
                 Some(Self::encode_u32_reply(rcv_cap, 0))
             }
+            IOKitRoutine::ServiceOpenExtended => {
+                if !request.is_complex() || request.size < 40 || request.word(24)? < 1 {
+                    return None;
+                }
+                if rcv_cap < 52 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let Some(client) = process.ports.construct_send() else {
+                    return Some(Self::encode_status(rcv_cap, IOReturn::NoResources));
+                };
+                process
+                    .ports
+                    .set_kobject(client, 28 /* IKOT_IOKIT_CONNECT */, u64::from(request.remote));
+                process.iokit_open_count.fetch_add(1, Ordering::Relaxed);
+                client_service_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((process_key(process), client), request.remote);
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_port_descriptor(
+                    &mut reply,
+                    28,
+                    client,
+                    PortDisposition::MoveSend,
+                );
+                MigEncoder::write_ndr(&mut reply, 40);
+                MigEncoder::write_word(&mut reply, 48, IOReturn::Success.code());
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 52,
+                    complex: true,
+                })
+            }
             IOKitRoutine::ConnectGetService => {
                 if request.size != 24 || request.is_complex() {
                     return None;
@@ -261,8 +325,21 @@ impl MigSubsystem for IOKitSubsystem {
                 if rcv_cap < 40 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
-                let Some(service) = io_registry_service(process) else {
-                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                let mapped_service = client_service_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(process_key(process), request.remote))
+                    .copied();
+                let service = if let Some(svc) = mapped_service {
+                    if !process.ports.acquire_send(svc) {
+                        return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                    }
+                    svc
+                } else {
+                    let Some(svc) = io_registry_service(process) else {
+                        return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                    };
+                    svc
                 };
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
@@ -282,6 +359,10 @@ impl MigSubsystem for IOKitSubsystem {
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
+                client_service_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(process_key(process), request.remote));
                 Some(Self::encode_status(rcv_cap, IOReturn::Success))
             }
             IOKitRoutine::DeviceTreeEntryExistsWithName => {
@@ -512,7 +593,6 @@ impl MigSubsystem for IOKitSubsystem {
             | IOKitRoutine::ConnectAsyncMethod
             | IOKitRoutine::ConnectMethodVarOutput
             | IOKitRoutine::ConnectSetNotificationPort
-            | IOKitRoutine::ServiceOpenExtended
             | IOKitRoutine::ServiceAddNotification
             | IOKitRoutine::ServiceAddInterestNotification
             | IOKitRoutine::ServiceAddNotificationOol

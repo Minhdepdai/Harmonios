@@ -897,7 +897,7 @@ fn emit_embedded_dylibs(
         let Ok(mut m) = macho::parse(&bytes) else {
             continue;
         };
-        if m.architecture != "arm64" || m.encrypted || m.file_type != 6 {
+        if m.architecture != "arm64" || m.encrypted || !matches!(m.file_type, 6 | 8) {
             continue;
         }
         let slice_size = bytes.len().saturating_sub(m.slice_offset);
@@ -1143,9 +1143,9 @@ fn collect_embedded_dylibs_for_elf(
         if target_exe.file_name().and_then(|n| n.to_str()) == Some("backboardd") {
             const BACKBOARDD_HID_PLUGINS: &[&str] = &[
                 "/System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin/IOHIDEventServicePlugin",
-                "/System/Library/HIDPlugins/ServiceFilters/IOHIDKeyboardFilter.plugin/IOHIDKeyboardFilter",
-                "/System/Library/HIDPlugins/ServiceFilters/IOHIDEventProcessorFilter.plugin/IOHIDEventProcessorFilter",
-                "/System/Library/HIDPlugins/ServiceFilters/IOHIDPointerScrollFilter.plugin/IOHIDPointerScrollFilter",
+                "/System/Library/HIDPlugins/IOHIDKeyboardFilter.plugin/IOHIDKeyboardFilter",
+                "/System/Library/HIDPlugins/IOHIDEventProcessorFilter.plugin/IOHIDEventProcessorFilter",
+                "/System/Library/HIDPlugins/IOHIDPointerScrollFilter.plugin/IOHIDPointerScrollFilter",
             ];
             for &plugin_abs in BACKBOARDD_HID_PLUGINS {
                 let rel = plugin_abs.trim_start_matches('/').to_string();
@@ -1231,7 +1231,7 @@ fn collect_embedded_dylibs_for_elf(
         let Ok(mut m) = macho::parse(&bytes) else {
             continue;
         };
-        if m.architecture != "arm64" || m.encrypted || m.file_type != 6 {
+        if m.architecture != "arm64" || m.encrypted || !matches!(m.file_type, 6 | 8) {
             continue;
         }
         let slice_size = bytes.len().saturating_sub(m.slice_offset);

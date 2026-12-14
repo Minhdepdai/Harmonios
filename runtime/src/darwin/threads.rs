@@ -2,6 +2,7 @@
 use super::abi::{IdentityPort, KernReturn};
 use super::{Process, TrapFrame};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -28,10 +29,67 @@ pub struct DynamicThreadStart {
 
 pub const BSD_THREAD_SLOT: u32 = 0x8000_0000;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ThreadExceptionEntry {
+    pub mask: u32,
+    pub port: u32,
+    pub behavior: u32,
+    pub flavor: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ThreadPolicyState {
+    pub policy: u32,
+    pub base: Vec<u32>,
+    pub limit: Vec<u32>,
+}
+
+impl Default for ThreadPolicyState {
+    fn default() -> Self {
+        Self {
+            policy: 1, // POLICY_TIMESHARE
+            base: Vec::new(),
+            limit: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ThreadExtendedState {
+    pub neon_state64: [u8; 528],
+    pub debug_state64: [u8; 520],
+    pub debug_state64_len: usize,
+    pub exception_state64: [u8; 16],
+    pub exception_state64_v2: [u8; 24],
+    pub exception_state64_v2_len: usize,
+    pub special_ports: HashMap<u32, u32>,
+    pub voucher_port: u32,
+    pub exception_ports: Vec<ThreadExceptionEntry>,
+    pub policy: ThreadPolicyState,
+}
+
+impl Default for ThreadExtendedState {
+    fn default() -> Self {
+        Self {
+            neon_state64: [0u8; 528],
+            debug_state64: [0u8; 520],
+            debug_state64_len: 0,
+            exception_state64: [0u8; 16],
+            exception_state64_v2: [0u8; 24],
+            exception_state64_v2_len: 0,
+            special_ports: HashMap::new(),
+            voucher_port: 0,
+            exception_ports: Vec::new(),
+            policy: ThreadPolicyState::default(),
+        }
+    }
+}
+
 pub(crate) struct Objects {
     ports: [AtomicU32; 96],
     records: [Mutex<DynamicThreadStart>; 96],
     main_state: Mutex<DynamicThreadState>,
+    extended: Mutex<HashMap<u32, ThreadExtendedState>>,
 }
 
 impl Default for Objects {
@@ -40,6 +98,7 @@ impl Default for Objects {
             ports: std::array::from_fn(|_| AtomicU32::new(0)),
             records: std::array::from_fn(|_| Mutex::new(DynamicThreadStart::default())),
             main_state: Mutex::new(DynamicThreadState::default()),
+            extended: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -203,6 +262,132 @@ impl Objects {
         }
     }
 
+    pub(crate) fn with_extended<R>(
+        &self,
+        port: u32,
+        f: impl FnOnce(&ThreadExtendedState) -> R,
+    ) -> R {
+        let map = self.extended.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = map.get(&port) {
+            f(state)
+        } else {
+            let default_state = ThreadExtendedState::default();
+            f(&default_state)
+        }
+    }
+
+    pub(crate) fn with_extended_mut<R>(
+        &self,
+        port: u32,
+        f: impl FnOnce(&mut ThreadExtendedState) -> R,
+    ) -> R {
+        let mut map = self.extended.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(port).or_default();
+        f(entry)
+    }
+
+    fn clear_extended(&self, port: u32) {
+        if port != 0 && port != IdentityPort::Thread.raw() {
+            self.extended
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&port);
+        }
+    }
+
+    pub(crate) fn set_exception_ports(
+        &self,
+        thread_port: u32,
+        mask: u32,
+        handler_port: u32,
+        behavior: u32,
+        flavor: u32,
+    ) {
+        self.with_extended_mut(thread_port, |ext| {
+            for entry in &mut ext.exception_ports {
+                entry.mask &= !mask;
+            }
+            ext.exception_ports.retain(|e| e.mask != 0);
+            if handler_port != 0 && mask != 0 {
+                if let Some(existing) = ext.exception_ports.iter_mut().find(|e| {
+                    e.port == handler_port && e.behavior == behavior && e.flavor == flavor
+                }) {
+                    existing.mask |= mask;
+                } else if ext.exception_ports.len() < 32 {
+                    ext.exception_ports.push(ThreadExceptionEntry {
+                        mask,
+                        port: handler_port,
+                        behavior,
+                        flavor,
+                    });
+                }
+            }
+        });
+    }
+
+    pub(crate) fn get_exception_ports(&self, thread_port: u32, mask: u32) -> Vec<ThreadExceptionEntry> {
+        self.with_extended(thread_port, |ext| {
+            ext.exception_ports
+                .iter()
+                .filter_map(|e| {
+                    let matched = e.mask & mask;
+                    (matched != 0).then_some(ThreadExceptionEntry {
+                        mask: matched,
+                        port: e.port,
+                        behavior: e.behavior,
+                        flavor: e.flavor,
+                    })
+                })
+                .take(32)
+                .collect()
+        })
+    }
+
+    pub(crate) fn swap_exception_ports(
+        &self,
+        thread_port: u32,
+        mask: u32,
+        handler_port: u32,
+        behavior: u32,
+        flavor: u32,
+    ) -> Vec<ThreadExceptionEntry> {
+        self.with_extended_mut(thread_port, |ext| {
+            let old: Vec<ThreadExceptionEntry> = ext
+                .exception_ports
+                .iter()
+                .filter_map(|e| {
+                    let matched = e.mask & mask;
+                    (matched != 0).then_some(ThreadExceptionEntry {
+                        mask: matched,
+                        port: e.port,
+                        behavior: e.behavior,
+                        flavor: e.flavor,
+                    })
+                })
+                .take(32)
+                .collect();
+            for entry in &mut ext.exception_ports {
+                entry.mask &= !mask;
+            }
+            ext.exception_ports.retain(|e| e.mask != 0);
+            if handler_port != 0 && mask != 0 {
+                if let Some(existing) = ext.exception_ports.iter_mut().find(|e| {
+                    e.port == handler_port && e.behavior == behavior && e.flavor == flavor
+                }) {
+                    existing.mask |= mask;
+                } else if ext.exception_ports.len() < 32 {
+                    ext.exception_ports.push(ThreadExceptionEntry {
+                        mask,
+                        port: handler_port,
+                        behavior,
+                        flavor,
+                    });
+                }
+            }
+            old
+        })
+    }
+
     pub(crate) fn publish(&self, port: u32) -> bool {
         self.ports.iter().any(|slot| {
             slot.compare_exchange(
@@ -244,6 +429,7 @@ impl Objects {
                 .compare_exchange(value, 0, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                self.clear_extended(port);
                 if value & Self::SELF_REF != 0 {
                     process.ports.deallocate(port);
                 }
@@ -290,6 +476,7 @@ impl Objects {
                 if !process.ports.has_send(port) {
                     slot.store(0, Ordering::Release);
                 }
+                self.clear_extended(port);
                 return KernReturn::Success.code();
             }
         }
@@ -366,6 +553,7 @@ impl Objects {
             }
         }
         slot.store(port | Self::TERMINATED, Ordering::Release);
+        self.clear_extended(port);
         if value & Self::SELF_REF != 0 {
             process.ports.deallocate(port);
         }

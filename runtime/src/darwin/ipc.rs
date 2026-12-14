@@ -727,7 +727,11 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || (IOKitRoutine::from_raw(id).is_some()
             && ((known_io_main != 0 && remote == known_io_main)
                 || (known_io_registry != 0 && remote == known_io_registry)
-                || (known_io_display != 0 && remote == known_io_display)))
+                || (known_io_display != 0 && remote == known_io_display)
+                || process
+                    .ports
+                    .kobject(remote)
+                    .is_ok_and(|(ktype, _)| ktype == 28 || ktype == 29)))
         || deferred_reclamation
         || bootstrap_lookup;
     let sim_kobject_fallback = sim_mode
@@ -805,7 +809,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || (!sim_mode && word(&request, 16) != 0)
         || word(&request, 20) != id
     {
-        return Some(MachMsgReturn::SendMsgTooSmall.code());
+        return Some(MachMsgReturn::SendInvalidHeader.code());
     }
 
     if bootstrap_lookup {
@@ -1006,7 +1010,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             && is_complex
             && !process.thread_objects.publish(word(reply, 28))
         {
-            return Some(MachMsgReturn::SendMsgTooSmall.code());
+            return Some(MachMsgReturn::SendInvalidHeader.code());
         }
         Some(MachMsgReturn::Success.code())
     }

@@ -1092,7 +1092,40 @@ impl OhosInstallerEngine {
                 )
                 .unwrap_or_default();
             let stamp_trimmed = device_stamp.trim();
-            if !stamp_trimmed.is_empty() && stamp_trimmed != "MISS" && !stamp_trimmed.contains("[Fail]")
+            let has_ext_targets = self
+                .run_hdc(
+                    Some(addr),
+                    &[
+                        "shell",
+                        "-b",
+                        &bundle,
+                        "grep -c 'ExtensionKit/Extensions' data/storage/el2/base/files/ios-root/System/Library/Caches/idroid/ios-system-targets.json 2>/dev/null || echo 0",
+                    ],
+                )
+                .unwrap_or_default()
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0)
+                > 0
+                && self
+                    .run_hdc(
+                        Some(addr),
+                        &[
+                            "shell",
+                            "-b",
+                            &bundle,
+                            "grep -c '\"hidBundleEmbedded\": true' data/storage/el2/base/files/ios-root/System/Library/Caches/idroid/ios-system-targets.json 2>/dev/null || echo 0",
+                        ],
+                    )
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(0)
+                    > 0;
+            if !stamp_trimmed.is_empty()
+                && stamp_trimmed != "MISS"
+                && !stamp_trimmed.contains("[Fail]")
+                && has_ext_targets
             {
                 self.push_log(format!(
                     "incremental rootfs update: detected existing ios-root ({stamp_trimmed}) -> delta sync to {}",
@@ -1348,7 +1381,7 @@ impl OhosInstallerEngine {
                 "shell",
                 "-b",
                 &bundle,
-                "mkdir -p data/storage/el2/base/files && rm -rf data/storage/el2/base/files/ios-root data/storage/el2/base/files/ios-root.tar",
+                "mkdir -p data/storage/el2/base/files && rm -f data/storage/el2/base/files/ios-root.tar",
             ],
         );
         let remote_tar = "data/storage/el2/base/files/ios-root.tar";

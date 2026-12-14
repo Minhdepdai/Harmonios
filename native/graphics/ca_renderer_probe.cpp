@@ -2576,26 +2576,33 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
 uint32_t ResolveGuestIOSurfaceID(void *ioSurface)
 {
     if (!ioSurface) return 0;
-    using GetIdFn = uint32_t (*)(void *);
-    static std::atomic<uintptr_t> sGetIdPtr {0};
-    uintptr_t raw = sGetIdPtr.load(std::memory_order_acquire);
-    if (raw == 0 && Renderer().runtime.dlsym) {
+    // Note: in single-process VPM simulator mode each virtual process maps the
+    // dyld shared cache at a distinct base address, so never cache a process-global
+    // `IOSurfaceGetID` function pointer across sessions. Resolve per-session via
+    // `Renderer().runtime.dlsym`, with ObjC `[ioSurface surfaceID]` fallback.
+    if (Renderer().runtime.dlsym) {
+        using GetIdFn = uint32_t (*)(void *);
         void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
         if (void *sym = Renderer().runtime.dlsym(rtldDefault, "IOSurfaceGetID")) {
-            raw = reinterpret_cast<uintptr_t>(sym);
-            sGetIdPtr.store(raw, std::memory_order_release);
+            const uint32_t id = reinterpret_cast<GetIdFn>(sym)(ioSurface);
+            if (id != 0) return id;
         }
     }
-    if (raw != 0) {
-        return reinterpret_cast<GetIdFn>(raw)(ioSurface);
-    }
-    return 0;
+    return static_cast<uint32_t>(CallUint(ioSurface, "surfaceID"));
 }
 
 void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *ioSurface, uint64_t /*plane*/)
 {
     if (!descriptor) return nullptr;
     const uint32_t surfaceId = ResolveGuestIOSurfaceID(ioSurface);
+#if HM_CA_HAS_HILOG
+    static std::atomic<uint32_t> sIosTexLogs {0};
+    if (sIosTexLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "DeviceNewTextureIOSurface pid=%{public}llu ioSurface=%{public}p sid=%{public}u",
+            (unsigned long long)hm::probe::CurrentSession().logicalPid, ioSurface, surfaceId);
+    }
+#endif
     if (surfaceId == 0) {
         return DeviceNewTexture(self, nullptr, descriptor);
     }

@@ -33,6 +33,12 @@ pub struct SpaceTables {
     receive_cursors: [AtomicU32; CAPACITY],
     send_once_targets: [AtomicU32; CAPACITY],
     self_send_once_refs: [AtomicU32; CAPACITY],
+    seqnos: [AtomicU32; CAPACITY],
+    mscounts: [AtomicU32; CAPACITY],
+    kobject_types: [AtomicU32; CAPACITY],
+    kobject_addrs: [AtomicU64; CAPACITY],
+    service_throttled: [AtomicBool; CAPACITY],
+    qos_meta: [AtomicU64; CAPACITY],
 }
 
 type SlotTraceEntry = (u32, &'static str, u32, u64, u64);
@@ -77,6 +83,10 @@ impl Default for Space {
         for slot in &tables.slots[..3] {
             slot.store(GENERATION | KERNEL, Ordering::Relaxed);
         }
+        // IKOT_TASK_CONTROL=2 (0x103), IKOT_THREAD_CONTROL=1 (0x203), IKOT_HOST=3 (0x303)
+        tables.kobject_types[0].store(2, Ordering::Relaxed);
+        tables.kobject_types[1].store(1, Ordering::Relaxed);
+        tables.kobject_types[2].store(3, Ordering::Relaxed);
         let _ = &mut tables;
         Self {
             tables,
@@ -101,6 +111,15 @@ impl Space {
         if self.timers[index].swap(0, Ordering::AcqRel) != 0 {
             self.active_timers.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    fn clear_port_metadata(&self, index: usize) {
+        self.seqnos[index].store(0, Ordering::Release);
+        self.mscounts[index].store(0, Ordering::Release);
+        self.kobject_types[index].store(0, Ordering::Release);
+        self.kobject_addrs[index].store(0, Ordering::Release);
+        self.service_throttled[index].store(false, Ordering::Release);
+        self.qos_meta[index].store(0, Ordering::Release);
     }
 
     fn clear_port_set_state(&self, index: usize) {
@@ -202,6 +221,7 @@ impl Space {
                 self.guards[index].store(0, Ordering::Release);
                 self.notifications[index].store(0, Ordering::Release);
                 self.self_send_once_refs[index].store(0, Ordering::Release);
+                self.clear_port_metadata(index);
                 self.note_slot_freed(index);
             }
         }
@@ -270,10 +290,135 @@ impl Space {
             return KernReturn::InvalidRight.code();
         }
         if self.acquire_send(name) {
+            if make {
+                let index = (name >> 8).wrapping_sub(1) as usize;
+                if let Some(ms) = self.mscounts.get(index) {
+                    ms.fetch_add(1, Ordering::AcqRel);
+                }
+            }
             KernReturn::Success.code()
         } else {
             KernReturn::UrefsOverflow.code()
         }
+    }
+
+    pub fn set_seqno(&self, name: u32, seqno: u32) -> u32 {
+        if let Err(error) = self.port_type(name) {
+            return error;
+        }
+        if !self.has_receive(name) {
+            return KernReturn::InvalidRight.code();
+        }
+        let index = (name >> 8) as usize - 1;
+        self.seqnos[index].store(seqno, Ordering::Release);
+        KernReturn::Success.code()
+    }
+
+    pub fn seqno(&self, name: u32) -> Result<u32, u32> {
+        self.port_type(name)?;
+        if !self.has_receive(name) {
+            return Err(KernReturn::InvalidRight.code());
+        }
+        let index = (name >> 8) as usize - 1;
+        Ok(self.seqnos[index].load(Ordering::Acquire))
+    }
+
+    pub fn set_mscount(&self, name: u32, mscount: u32) -> u32 {
+        if let Err(error) = self.port_type(name) {
+            return error;
+        }
+        if !self.has_receive(name) {
+            return KernReturn::InvalidRight.code();
+        }
+        let index = (name >> 8) as usize - 1;
+        self.mscounts[index].store(mscount, Ordering::Release);
+        KernReturn::Success.code()
+    }
+
+    pub fn mscount(&self, name: u32) -> Result<u32, u32> {
+        self.port_type(name)?;
+        if !self.has_receive(name) {
+            return Err(KernReturn::InvalidRight.code());
+        }
+        let index = (name >> 8) as usize - 1;
+        Ok(self.mscounts[index].load(Ordering::Acquire))
+    }
+
+    /// Return the count of active `MACH_NOTIFY_DEAD_NAME` (72) requests on `name`.
+    pub fn dnrequest_count(&self, name: u32) -> Result<u32, u32> {
+        self.port_type(name)?;
+        if name == u32::MAX {
+            return Ok(0);
+        }
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let notif = self.notifications[index].load(Ordering::Acquire);
+        Ok(u32::from(notif != 0 && (notif >> 32) == 72))
+    }
+
+    pub fn set_service_throttled(&self, name: u32, throttled: bool) -> u32 {
+        if let Err(error) = self.port_type(name) {
+            return error;
+        }
+        if !self.has_receive(name) {
+            return KernReturn::InvalidRight.code();
+        }
+        let index = (name >> 8) as usize - 1;
+        self.service_throttled[index].store(throttled, Ordering::Release);
+        KernReturn::Success.code()
+    }
+
+    pub fn is_service_throttled(&self, name: u32) -> Result<bool, u32> {
+        self.port_type(name)?;
+        if name == u32::MAX {
+            return Ok(false);
+        }
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        Ok(self.service_throttled[index].load(Ordering::Acquire))
+    }
+
+    pub fn set_kobject(&self, name: u32, ktype: u32, kaddr: u64) {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return;
+        };
+        let value = slot.load(Ordering::Acquire);
+        if value != 0 && (value & 255) == u64::from(name & 255) {
+            self.kobject_types[index].store(ktype, Ordering::Release);
+            self.kobject_addrs[index].store(kaddr, Ordering::Release);
+        }
+    }
+
+    pub fn kobject(&self, name: u32) -> Result<(u32, u64), u32> {
+        self.port_type(name)?;
+        if name == u32::MAX {
+            return Ok((0, 0));
+        }
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        Ok((
+            self.kobject_types[index].load(Ordering::Acquire),
+            self.kobject_addrs[index].load(Ordering::Acquire),
+        ))
+    }
+
+    pub fn set_qos(&self, name: u32, flags: u32, len: u32) {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return;
+        };
+        let value = slot.load(Ordering::Acquire);
+        if value != 0 && (value & 255) == u64::from(name & 255) {
+            self.qos_meta[index].store(u64::from(flags) | (u64::from(len) << 32), Ordering::Release);
+        }
+    }
+
+    pub fn qos(&self, name: u32) -> Option<(u32, u32)> {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let value = self.slots.get(index)?.load(Ordering::Acquire);
+        if value == 0 || (value & 255) != u64::from(name & 255) {
+            return None;
+        }
+        let raw = self.qos_meta[index].load(Ordering::Acquire);
+        Some((raw as u32, (raw >> 32) as u32))
     }
 
     pub fn set_context(&self, name: u32, context: u64) -> u32 {
@@ -445,6 +590,7 @@ impl Space {
                     0
                 }
             }
+            crate::darwin::abi::MachPortRight::LabelH => 0,
         })
     }
 
@@ -519,6 +665,7 @@ impl Space {
                         self.clear_timer_slot(index);
                         self.send_once_targets[index].store(0, Ordering::Release);
                         self.self_send_once_refs[index].store(0, Ordering::Release);
+                        self.clear_port_metadata(index);
                         self.clear_port_set_state(index);
                         slot.store(0, Ordering::Release);
                         self.note_slot_freed(index);
@@ -791,6 +938,7 @@ impl Space {
                     self.clear_port_set_state(index);
                     if next == RECLAIMING {
                         self.notifications[index].store(0, Ordering::Release);
+                        self.clear_port_metadata(index);
                         slot.store(0, Ordering::Release);
                         self.note_slot_freed(index);
                     }
@@ -855,6 +1003,7 @@ impl Space {
                     self.receive_cursors[index].store(0, Ordering::Release);
                     self.send_once_targets[index].store(0, Ordering::Release);
                     self.self_send_once_refs[index].store(0, Ordering::Release);
+                    self.clear_port_metadata(index);
                     let name = (((index + 1) as u32) << 8) | generation;
                     self.record_slot(index, "alloc", name, 0, u64::from(generation) | kind);
                     name
@@ -1072,6 +1221,7 @@ impl Space {
                     self.self_send_once_refs[index].store(0, Ordering::Release);
                     self.clear_port_set_state(index);
                     if new == 0 {
+                        self.clear_port_metadata(index);
                         self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();
@@ -1128,6 +1278,7 @@ impl Space {
                     self.self_send_once_refs[index].store(0, Ordering::Release);
                     self.clear_port_set_state(index);
                     if new == 0 {
+                        self.clear_port_metadata(index);
                         self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();
@@ -1159,6 +1310,7 @@ impl Space {
                     self.notifications[index].store(0, Ordering::Release);
                     self.clear_timer_slot(index);
                     self.self_send_once_refs[index].store(0, Ordering::Release);
+                    self.clear_port_metadata(index);
                     self.clear_port_set_state(index);
                     self.note_slot_freed(index);
                     return KernReturn::Success.code();
@@ -1444,6 +1596,7 @@ impl Space {
                         self.notifications[index].store(0, Ordering::Release);
                         self.clear_timer_slot(index);
                         self.self_send_once_refs[index].store(0, Ordering::Release);
+                        self.clear_port_metadata(index);
                         self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();
@@ -1476,6 +1629,7 @@ impl Space {
                         self.record_slot(index, "mod_pset", name, old, 0);
                         self.clear_port_set_state(index);
                         self.receive_cursors[index].store(0, Ordering::Release);
+                        self.clear_port_metadata(index);
                         self.note_slot_freed(index);
                         return KernReturn::Success.code();
                     }
@@ -1525,6 +1679,7 @@ impl Space {
                         self.notifications[index].store(0, Ordering::Release);
                         self.clear_timer_slot(index);
                         self.self_send_once_refs[index].store(0, Ordering::Release);
+                        self.clear_port_metadata(index);
                         self.note_slot_freed(index);
                     }
                     return KernReturn::Success.code();

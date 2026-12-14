@@ -30,6 +30,35 @@ const K_IO_RETURN_BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
 const K_IO_RETURN_UNSUPPORTED: i32 = 0xe000_02c7_u32 as i32;
 const K_IO_RETURN_NO_SPACE: i32 = 0xe000_02db_u32 as i32;
 const K_IO_RETURN_NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+const K_IO_RETURN_NOT_PERMITTED: i32 = 0xe000_02e2_u32 as i32;
+
+const BT_LOCAL_MAC_ADDR: [u8; 6] = [0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02];
+/// CoreBluetooth `CBManagerState` constants (matches Apple `CBManager.h`).
+pub const CB_MANAGER_STATE_UNKNOWN: u32 = 0;
+pub const CB_MANAGER_STATE_RESETTING: u32 = 1;
+pub const CB_MANAGER_STATE_UNSUPPORTED: u32 = 2;
+pub const CB_MANAGER_STATE_UNAUTHORIZED: u32 = 3;
+pub const CB_MANAGER_STATE_POWERED_OFF: u32 = 4;
+pub const CB_MANAGER_STATE_POWERED_ON: u32 = 5;
+
+/// Host callback invoked when guest iOS (`AppleARMBacklight` / `IOMobileFramebuffer` /
+/// `BacklightServices`) updates display brightness (`0.0..=1.0`).
+pub type SetBrightnessCallback = extern "C" fn(brightness: f32);
+
+/// Host callback invoked when virtual `IOAudioEngine` starts or stops audio output.
+pub type AudioOutputControlCallback =
+    extern "C" fn(start: bool, sample_rate: u32, channels: u32) -> i32;
+
+/// Host callback invoked when virtual `IOAudioEngine` writes PCM S16LE output frames.
+pub type AudioOutputWriteCallback =
+    extern "C" fn(pcm_ptr: *const u8, byte_len: usize, sample_rate: u32, channels: u32) -> i32;
+
+/// Host callback invoked when virtual `IOAudioEngineInput` starts or stops microphone capture.
+pub type AudioInputControlCallback =
+    extern "C" fn(start: bool, sample_rate: u32, channels: u32) -> i32;
+
+/// Host callback invoked when virtual `IOAudioEngineInput` reads captured PCM S16LE frames.
+pub type AudioInputReadCallback = extern "C" fn(out_ptr: *mut u8, cap_bytes: usize) -> i32;
 
 const WRAPPED_KEY_MAGIC: u32 = 0x574b_4449; // 'IDKW'
 const HID_EVENT_SERVICE_CLIENT_TYPE: u32 = 0x6573_7563; // 'esuc'
@@ -186,6 +215,209 @@ static BATTERY_ENV_LOADED: AtomicBool = AtomicBool::new(false);
 
 static PRESENT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 static PRESENT_GPU_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+// Screen brightness bridge state (`AppleARMBacklight` / `IOMobileFramebuffer` <-> HarmonyOS window)
+static DISPLAY_BRIGHTNESS_BITS: AtomicU32 = AtomicU32::new(0x3f00_0000); // 0.5f32
+static DISPLAY_BRIGHTNESS_SEQ: AtomicU64 = AtomicU64::new(0);
+static BRIGHTNESS_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+// Audio Output & Microphone Input bridge state (`IOAudioEngine` <-> HarmonyOS OHAudio)
+static AUDIO_OUTPUT_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+static AUDIO_OUTPUT_RUNNING: AtomicBool = AtomicBool::new(false);
+static AUDIO_INPUT_RUNNING: AtomicBool = AtomicBool::new(false);
+static AUDIO_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
+static AUDIO_OUTPUT_CHANNELS: AtomicU32 = AtomicU32::new(2);
+static AUDIO_INPUT_CHANNELS: AtomicU32 = AtomicU32::new(1);
+static MIC_PERMISSION_GRANTED: AtomicBool = AtomicBool::new(true);
+static AUDIO_OUT_CTRL_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_OUT_WRITE_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_IN_CTRL_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_IN_READ_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+// Bluetooth bridge state (`IOBluetoothHCIController` / `CoreBluetooth` <-> HarmonyOS Bluetooth)
+static BT_STATE: AtomicU32 = AtomicU32::new(CB_MANAGER_STATE_POWERED_ON);
+static BT_POWERED_ON: AtomicBool = AtomicBool::new(true);
+static BT_SCANNING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_brightness_callback(cb: Option<SetBrightnessCallback>) {
+    BRIGHTNESS_CALLBACK.store(cb.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+}
+
+pub fn display_brightness() -> f32 {
+    let v = f32::from_bits(DISPLAY_BRIGHTNESS_BITS.load(Ordering::Acquire));
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+pub fn display_brightness_seq() -> u64 {
+    DISPLAY_BRIGHTNESS_SEQ.load(Ordering::Acquire)
+}
+
+pub fn set_display_brightness(brightness: f32, notify_host: bool) {
+    let clamped = if brightness.is_finite() {
+        brightness.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    DISPLAY_BRIGHTNESS_BITS.store(clamped.to_bits(), Ordering::Release);
+    DISPLAY_BRIGHTNESS_SEQ.fetch_add(1, Ordering::AcqRel);
+
+    if let Ok(mut reg) = registry_lock().try_write() {
+        if reg.loaded {
+            sync_backlight_properties(&mut reg, clamped);
+        }
+    }
+
+    if notify_host {
+        let raw_cb = BRIGHTNESS_CALLBACK.load(Ordering::Acquire);
+        if raw_cb != 0 {
+            let cb: SetBrightnessCallback = unsafe { std::mem::transmute(raw_cb) };
+            cb(clamped);
+        }
+    }
+}
+
+pub fn set_audio_callbacks(
+    out_ctrl: Option<AudioOutputControlCallback>,
+    out_write: Option<AudioOutputWriteCallback>,
+    in_ctrl: Option<AudioInputControlCallback>,
+    in_read: Option<AudioInputReadCallback>,
+) {
+    AUDIO_OUT_CTRL_CALLBACK.store(out_ctrl.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+    AUDIO_OUT_WRITE_CALLBACK.store(out_write.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+    AUDIO_IN_CTRL_CALLBACK.store(in_ctrl.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+    AUDIO_IN_READ_CALLBACK.store(in_read.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+}
+
+pub fn set_mic_permission(granted: bool) {
+    MIC_PERMISSION_GRANTED.store(granted, Ordering::Release);
+}
+
+pub fn is_mic_permission_granted() -> bool {
+    MIC_PERMISSION_GRANTED.load(Ordering::Acquire)
+}
+
+pub fn set_audio_volume(volume: f32) {
+    let clamped = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    AUDIO_OUTPUT_VOLUME_BITS.store(clamped.to_bits(), Ordering::Release);
+}
+
+pub fn audio_volume() -> f32 {
+    let v = f32::from_bits(AUDIO_OUTPUT_VOLUME_BITS.load(Ordering::Acquire));
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+pub fn audio_output_control(start: bool, sample_rate: u32, channels: u32) -> i32 {
+    let rate = if (8_000..=192_000).contains(&sample_rate) {
+        sample_rate
+    } else {
+        48_000
+    };
+    let ch = channels.clamp(1, 2);
+    AUDIO_SAMPLE_RATE.store(rate, Ordering::Release);
+    AUDIO_OUTPUT_CHANNELS.store(ch, Ordering::Release);
+    AUDIO_OUTPUT_RUNNING.store(start, Ordering::Release);
+    let raw_cb = AUDIO_OUT_CTRL_CALLBACK.load(Ordering::Acquire);
+    if raw_cb != 0 {
+        let cb: AudioOutputControlCallback = unsafe { std::mem::transmute(raw_cb) };
+        cb(start, rate, ch)
+    } else {
+        0
+    }
+}
+
+pub fn audio_output_write(pcm: &[u8], sample_rate: u32, channels: u32) -> i32 {
+    if pcm.is_empty() {
+        return 0;
+    }
+    let rate = if (8_000..=192_000).contains(&sample_rate) {
+        sample_rate
+    } else {
+        AUDIO_SAMPLE_RATE.load(Ordering::Acquire)
+    };
+    let ch = if (1..=2).contains(&channels) {
+        channels
+    } else {
+        AUDIO_OUTPUT_CHANNELS.load(Ordering::Acquire)
+    };
+    let raw_cb = AUDIO_OUT_WRITE_CALLBACK.load(Ordering::Acquire);
+    if raw_cb != 0 {
+        let cb: AudioOutputWriteCallback = unsafe { std::mem::transmute(raw_cb) };
+        cb(pcm.as_ptr(), pcm.len(), rate, ch)
+    } else {
+        pcm.len().min(i32::MAX as usize) as i32
+    }
+}
+
+pub fn audio_input_control(start: bool, sample_rate: u32, channels: u32) -> i32 {
+    if start && !is_mic_permission_granted() {
+        AUDIO_INPUT_RUNNING.store(false, Ordering::Release);
+        return K_IO_RETURN_NOT_PERMITTED;
+    }
+    let rate = if (8_000..=192_000).contains(&sample_rate) {
+        sample_rate
+    } else {
+        48_000
+    };
+    let ch = channels.clamp(1, 2);
+    AUDIO_SAMPLE_RATE.store(rate, Ordering::Release);
+    AUDIO_INPUT_CHANNELS.store(ch, Ordering::Release);
+    AUDIO_INPUT_RUNNING.store(start, Ordering::Release);
+    let raw_cb = AUDIO_IN_CTRL_CALLBACK.load(Ordering::Acquire);
+    if raw_cb != 0 {
+        let cb: AudioInputControlCallback = unsafe { std::mem::transmute(raw_cb) };
+        cb(start, rate, ch)
+    } else {
+        0
+    }
+}
+
+pub fn audio_input_read(out: &mut [u8]) -> i32 {
+    if !is_mic_permission_granted() {
+        return K_IO_RETURN_NOT_PERMITTED;
+    }
+    if out.is_empty() {
+        return 0;
+    }
+    let raw_cb = AUDIO_IN_READ_CALLBACK.load(Ordering::Acquire);
+    if raw_cb != 0 {
+        let cb: AudioInputReadCallback = unsafe { std::mem::transmute(raw_cb) };
+        cb(out.as_mut_ptr(), out.len())
+    } else {
+        out.fill(0);
+        0
+    }
+}
+
+pub fn set_bluetooth_state(cb_state: u32, powered_on: bool) {
+    let clamped_state = cb_state.min(CB_MANAGER_STATE_POWERED_ON);
+    BT_STATE.store(clamped_state, Ordering::Release);
+    BT_POWERED_ON.store(powered_on, Ordering::Release);
+    if let Ok(mut reg) = registry_lock().try_write() {
+        if reg.loaded {
+            sync_bluetooth_properties(&mut reg, powered_on);
+        }
+    }
+}
+
+pub fn bluetooth_state() -> u32 {
+    BT_STATE.load(Ordering::Acquire)
+}
+
+pub fn bluetooth_powered_on() -> bool {
+    BT_POWERED_ON.load(Ordering::Acquire)
+}
 
 // Real 120Hz OH_NativeVSync pacing state (zero lock contention on read path)
 static VSYNC_LAST_TIMESTAMP_NS: AtomicU64 = AtomicU64::new(0);
@@ -1324,6 +1556,8 @@ fn post_process_registry(reg: &mut SimRegistry) {
     }
     add_network_stack(reg);
     add_backlight_service(reg);
+    add_audio_services(reg);
+    add_bluetooth_service(reg);
     add_smc(reg);
     add_haptics(reg);
 }
@@ -1513,6 +1747,36 @@ fn add_virtual_services(reg: &mut SimRegistry) {
             id: top,
             planes: PLANE_IO_SERVICE,
             props: OsValue::Dict(Vec::new()),
+            parent: Some(platform),
+            children: Vec::new(),
+        });
+        reg.nodes[platform].children.push(idx);
+    }
+    if !reg
+        .nodes
+        .iter()
+        .any(|n| node_conforms(n, "IOAcceleratorES"))
+    {
+        top += 1;
+        let idx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "IOAccelerator".to_string(),
+            cls: "IOAcceleratorES".to_string(),
+            chain: vec![
+                "IOAcceleratorES".to_string(),
+                "IOGraphicsAccelerator2".to_string(),
+                "IOAccelerator".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id: top,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::dict(vec![
+                ("IOClass", OsValue::str("IOAcceleratorES")),
+                ("IOProviderClass", OsValue::str("IOResources")),
+                ("IOMatchCategory", OsValue::str("IOAcceleratorES")),
+            ]),
             parent: Some(platform),
             children: Vec::new(),
         });
@@ -1743,6 +2007,239 @@ fn add_backlight_service(reg: &mut SimRegistry) {
         children: Vec::new(),
     });
     reg.nodes[parent_idx].children.push(idx);
+    sync_backlight_properties(reg, display_brightness());
+}
+
+fn sync_backlight_properties(reg: &mut SimRegistry, norm: f32) {
+    let clamped = norm.clamp(0.0, 1.0);
+    let fixed = (clamped * 65536.0).round() as u64;
+    let milli_nits = (2_000.0 + clamped * 798_000.0).round() as u64;
+    let micro_amps = (clamped * 25_000.0).round() as u64;
+    let level = |min: u64, max: u64, val: u64| -> OsValue {
+        OsValue::dict(vec![
+            ("min", OsValue::num64(min)),
+            ("max", OsValue::num64(max)),
+            ("value", OsValue::num64(val)),
+        ])
+    };
+    for node in &mut reg.nodes {
+        if node.cls == "AppleARMBacklight" {
+            if let Some(props) = node.props.as_dict_mut() {
+                dict_set(
+                    props,
+                    "IODisplayParameters",
+                    OsValue::dict(vec![
+                        ("brightness", level(0, 0x10000, fixed)),
+                        ("BrightnessMilliNits", level(2_000, 800_000, milli_nits)),
+                        ("BrightnessMicroAmps", level(0, 25_000, micro_amps)),
+                    ]),
+                );
+                dict_set(props, "DisplayBrightness", OsValue::num64(fixed));
+            }
+        } else if node.cls == "IOMobileFramebufferShim" {
+            if let Some(props) = node.props.as_dict_mut() {
+                dict_set(props, "DisplayBrightness", OsValue::num64(fixed));
+            }
+        }
+    }
+}
+
+fn add_audio_services(reg: &mut SimRegistry) {
+    let Some(parent_idx) = reg.nodes.iter().position(|n| n.cls == "AppleARMPE") else {
+        return;
+    };
+    if !reg.nodes.iter().any(|n| n.cls == "IOAudioEngine") {
+        let id = max_entry_id(reg) + 1;
+        let idx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "speaker".to_string(),
+            cls: "IOAudioEngine".to_string(),
+            chain: vec![
+                "IOAudioEngine".to_string(),
+                "IOAudio2Device".to_string(),
+                "AppleHDA".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::dict(vec![
+                ("IOClass", OsValue::str("IOAudioEngine")),
+                ("IOProviderClass", OsValue::str("AppleARMIODevice")),
+                ("IOAudioEngineDescription", OsValue::str("Harmonios Speaker")),
+                ("IOAudio2DeviceUID", OsValue::str("Speaker")),
+                ("IOAudioEngineState", OsValue::num32(1)),
+                ("IOAudioEngineSampleRate", OsValue::num32(48_000)),
+                ("IOAudioEngineNumSampleFramesPerBuffer", OsValue::num32(480)),
+                ("IOAudioEngineOutputChannelLayout", OsValue::num32(2)),
+                ("IOAudioDeviceTransportType", OsValue::num32(0x626c_746e)), // 'bltn'
+            ]),
+            parent: Some(parent_idx),
+            children: Vec::new(),
+        });
+        reg.nodes[parent_idx].children.push(idx);
+    }
+
+    if !reg.nodes.iter().any(|n| n.cls == "IOAudioEngineInput") {
+        let id = max_entry_id(reg) + 1;
+        let idx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "microphone".to_string(),
+            cls: "IOAudioEngineInput".to_string(),
+            chain: vec![
+                "IOAudioEngineInput".to_string(),
+                "IOAudioEngine".to_string(),
+                "IOAudio2Device".to_string(),
+                "AppleHDA".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::dict(vec![
+                ("IOClass", OsValue::str("IOAudioEngineInput")),
+                ("IOProviderClass", OsValue::str("AppleARMIODevice")),
+                ("IOAudioEngineDescription", OsValue::str("Harmonios Microphone")),
+                ("IOAudio2DeviceUID", OsValue::str("BuiltInMicrophone")),
+                ("IOAudioEngineState", OsValue::num32(1)),
+                ("IOAudioEngineSampleRate", OsValue::num32(48_000)),
+                ("IOAudioEngineNumSampleFramesPerBuffer", OsValue::num32(480)),
+                ("IOAudioEngineInputChannelLayout", OsValue::num32(1)),
+                ("IOAudioDeviceTransportType", OsValue::num32(0x626c_746e)), // 'bltn'
+            ]),
+            parent: Some(parent_idx),
+            children: Vec::new(),
+        });
+        reg.nodes[parent_idx].children.push(idx);
+    }
+}
+
+fn add_bluetooth_service(reg: &mut SimRegistry) {
+    if reg.nodes.iter().any(|n| n.cls == "IOBluetoothHCIController") {
+        return;
+    }
+    let parent_idx = reg
+        .nodes
+        .iter()
+        .position(|n| n.name == "bluetooth" || n.name == "bt")
+        .or_else(|| reg.nodes.iter().position(|n| n.cls == "AppleARMPE"));
+    let Some(parent_idx) = parent_idx else {
+        return;
+    };
+    let powered = bluetooth_powered_on();
+    let id = max_entry_id(reg) + 1;
+    let idx = reg.nodes.len();
+    reg.nodes.push(RegNode {
+        name: "IOBluetoothHCIController".to_string(),
+        cls: "IOBluetoothHCIController".to_string(),
+        chain: vec![
+            "IOBluetoothHCIController".to_string(),
+            "AppleBluetoothModule".to_string(),
+            "IOService".to_string(),
+            "IORegistryEntry".to_string(),
+            "OSObject".to_string(),
+        ],
+        id,
+        planes: PLANE_IO_SERVICE,
+        props: OsValue::dict(vec![
+            ("IOClass", OsValue::str("IOBluetoothHCIController")),
+            ("IOProviderClass", OsValue::str("AppleARMIODevice")),
+            ("Transport", OsValue::str("UART")),
+            ("BluetoothTransportType", OsValue::num32(4)),
+            ("BluetoothPowerState", OsValue::num32(u32::from(powered))),
+            ("HCIControllerPowerState", OsValue::num32(u32::from(powered))),
+            ("BluetoothAddress", OsValue::Data(BT_LOCAL_MAC_ADDR.to_vec())),
+            ("local-mac-address", OsValue::Data(BT_LOCAL_MAC_ADDR.to_vec())),
+        ]),
+        parent: Some(parent_idx),
+        children: Vec::new(),
+    });
+    reg.nodes[parent_idx].children.push(idx);
+}
+
+fn sync_bluetooth_properties(reg: &mut SimRegistry, powered_on: bool) {
+    for node in &mut reg.nodes {
+        if node.cls == "IOBluetoothHCIController" || node.cls == "AppleBluetoothModule" {
+            if let Some(props) = node.props.as_dict_mut() {
+                dict_set(props, "BluetoothPowerState", OsValue::num32(u32::from(powered_on)));
+                dict_set(
+                    props,
+                    "HCIControllerPowerState",
+                    OsValue::num32(u32::from(powered_on)),
+                );
+            }
+        }
+    }
+}
+
+fn extract_brightness_from_os_value(val: &OsValue) -> Option<f32> {
+    let norm_from_u64 = |raw: u64, key: &str| -> f32 {
+        if key.eq_ignore_ascii_case("BrightnessMilliNits") {
+            ((raw as f32 - 2_000.0) / 798_000.0).clamp(0.0, 1.0)
+        } else if raw <= 100 && key.to_ascii_lowercase().contains("percent") {
+            (raw as f32 / 100.0).clamp(0.0, 1.0)
+        } else if raw <= 0x10000 {
+            (raw as f32 / 65536.0).clamp(0.0, 1.0)
+        } else {
+            // Possibly IEEE-754 f32 bit pattern passed as u32/u64.
+            let as_f32 = f32::from_bits(raw as u32);
+            if as_f32.is_finite() && (0.0..=1.0).contains(&as_f32) {
+                as_f32
+            } else {
+                1.0
+            }
+        }
+    };
+    let read_entry = |key: &str, v: &OsValue| -> Option<f32> {
+        match v {
+            OsValue::Number { raw, .. } => Some(norm_from_u64(*raw, key)),
+            OsValue::Data(bytes) if bytes.len() == 4 => {
+                let f = f32::from_le_bytes(bytes[..4].try_into().ok()?);
+                if f.is_finite() && (0.0..=1.0).contains(&f) {
+                    Some(f)
+                } else {
+                    let u = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+                    Some(norm_from_u64(u64::from(u), key))
+                }
+            }
+            OsValue::Dict(_) => {
+                if let Some(inner) = v.get("value") {
+                    match inner {
+                        OsValue::Number { raw, .. } => Some(norm_from_u64(*raw, key)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    for key in [
+        "brightness",
+        "DisplayBrightness",
+        "DisplayBrightnessFactor",
+        "backlight-brightness",
+        "BrightnessMilliNits",
+    ] {
+        if let Some(v) = val.get(key) {
+            if let Some(norm) = read_entry(key, v) {
+                return Some(norm);
+            }
+        }
+    }
+    if let Some(params) = val.get("IODisplayParameters") {
+        for key in ["brightness", "BrightnessMilliNits"] {
+            if let Some(v) = params.get(key) {
+                if let Some(norm) = read_entry(key, v) {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn add_smc(reg: &mut SimRegistry) {
@@ -2995,6 +3492,12 @@ fn accepting_user_client(cls: &str) -> bool {
             | "IOHIDSystem"
             | "IONetworkStack"
             | "AppleARMBacklight"
+            | "IOAudioEngine"
+            | "IOAudioEngineInput"
+            | "IOAudio2Device"
+            | "AppleHDA"
+            | "IOBluetoothHCIController"
+            | "AppleBluetoothModule"
     )
 }
 
@@ -3101,6 +3604,20 @@ fn present_iosurface_layers(swap_id: u32, layers: &[u32], panel_w: u32, panel_h:
         ScanoutMode::LegacyCpuFallback { surface_id } => surface_id,
     };
     FRONT_SURFACE_ID.store(base_surface_id, Ordering::Release);
+
+    static SCANOUT_MODE_LOGS: AtomicU32 = AtomicU32::new(0);
+    if SCANOUT_MODE_LOGS.fetch_add(1, Ordering::Relaxed) < 5 {
+        let tag = match mode {
+            ScanoutMode::DirectScanout { .. } => "DirectScanout",
+            ScanoutMode::GpuComposite { .. } => "GpuComposite",
+            ScanoutMode::LegacyCpuFallback { .. } => "LegacyCpuFallback",
+        };
+        let msg = format!(
+            "SimScanoutMode: swap={swap_id} mode={tag} base_sid={base_surface_id} layers={layers:?} gpu_cb={}\n",
+            PRESENT_GPU_CALLBACK.load(Ordering::Relaxed) != 0
+        );
+        eprint!("{msg}");
+    }
 
     let direct_scanout = matches!(mode, ScanoutMode::DirectScanout { .. });
     if try_present_projected_surface(swap_id, base_surface_id, direct_scanout) {
@@ -3316,6 +3833,9 @@ fn serve_iokit_request(
             };
             let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
             let matched = reg.nodes.get(idx).is_some() && entry_matches(&reg, idx, &m);
+            if rq.id == 2858 {
+                out.push_u32(0); // result = KERN_SUCCESS
+            }
             out.push_u32(u32::from(matched));
             Some(out)
         }
@@ -3405,7 +3925,28 @@ fn serve_iokit_request(
             ) {
                 if let Ok(m) = parse_os_prop(&raw_match) {
                     let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
-                    match_all(&reg, &m)
+                    let matches = match_all(&reg, &m);
+                    let hid_count = matches
+                        .iter()
+                        .filter(|&&idx| {
+                            reg.nodes
+                                .get(idx)
+                                .is_some_and(|n| node_conforms(n, "IOHIDEventService"))
+                        })
+                        .count();
+                    if hid_count > 0 {
+                        super::xpc::console_line(
+                            process,
+                            format_args!(
+                                "SimHidMatchNotif: pid={} type={} total={} hid={}",
+                                process.pid,
+                                notif_type,
+                                matches.len(),
+                                hid_count
+                            ),
+                        );
+                    }
+                    matches
                 } else {
                     Vec::new()
                 }
@@ -4156,15 +4697,25 @@ fn serve_iokit_request(
             // io_connect_set_notification_port(_64)
             if let IoHandle::Connect { node, .. } = handle {
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
-                if reg
+                if let Some(n) = reg
                     .nodes
                     .get(node)
-                    .is_some_and(|n| node_conforms(n, "IOHIDEventService"))
+                    .filter(|n| node_conforms(n, "IOHIDEventService"))
                 {
-                    let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
-                    let svc = ensure_hid_service_locked(&mut hid, &reg, node);
-                    svc.owner_pid = process.pid;
-                    svc.notify_port = if rq.nports > 0 { rq.ports[0] } else { 0 };
+                    let port = if rq.nports > 0 { rq.ports[0] } else { 0 };
+                    {
+                        let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        let svc = ensure_hid_service_locked(&mut hid, &reg, node);
+                        svc.owner_pid = process.pid;
+                        svc.notify_port = port;
+                    }
+                    super::xpc::console_line(
+                        process,
+                        format_args!(
+                            "SimHidNotifyPort: pid={} cls={} name={} port=0x{:x}",
+                            process.pid, n.cls, n.name, port
+                        ),
+                    );
                 }
             }
             Some(out)
@@ -4204,6 +4755,65 @@ fn serve_iokit_request(
                 }
             }
             if rq.id == 2828 || rq.id == 2821 {
+                let target_node = match handle {
+                    IoHandle::Object { node } => Some(node),
+                    IoHandle::Connect { node, .. } => Some(node),
+                    _ => None,
+                };
+                if let Some(node_idx) = target_node {
+                    if rq.has_ool && rq.ool_addr != 0 && rq.ool_size > 0 && rq.ool_size <= 65536 {
+                        if let Some(read_cb) = process.copy_in {
+                            let mut prop_bytes = vec![0u8; rq.ool_size as usize];
+                            if unsafe {
+                                read_cb(
+                                    process.host_context,
+                                    rq.ool_addr,
+                                    prop_bytes.as_mut_ptr(),
+                                    prop_bytes.len(),
+                                )
+                            } == 0
+                            {
+                                if let Ok(props) = parse_os_prop(&prop_bytes) {
+                                    let node_cls = {
+                                        let reg = registry_lock()
+                                            .read()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        reg.nodes.get(node_idx).map(|n| n.cls.clone())
+                                    };
+                                    match node_cls.as_deref() {
+                                        Some("AppleARMBacklight" | "IOMobileFramebufferShim") => {
+                                            if let Some(norm) =
+                                                extract_brightness_from_os_value(&props)
+                                            {
+                                                set_display_brightness(norm, true);
+                                            }
+                                        }
+                                        Some("IOBluetoothHCIController" | "AppleBluetoothModule") => {
+                                            for key in [
+                                                "BluetoothPowerState",
+                                                "HCIControllerPowerState",
+                                            ] {
+                                                if let Some(OsValue::Number { raw, .. }) =
+                                                    props.get(key)
+                                                {
+                                                    let on = *raw != 0;
+                                                    let cb_st = if on {
+                                                        CB_MANAGER_STATE_POWERED_ON
+                                                    } else {
+                                                        CB_MANAGER_STATE_POWERED_OFF
+                                                    };
+                                                    set_bluetooth_state(cb_st, on);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 out.push_u32(0); // result
             }
             Some(out)
@@ -4579,6 +5189,231 @@ fn serve_iokit_request(
                             ),
                         );
                     }
+                }
+            } else if cls == "AppleARMBacklight" {
+                match selector {
+                    0 => {
+                        // Set display brightness via scalar (0..=0x10000 or f32 bits) or 4-byte f32 inband
+                        let norm = if !scalars.is_empty() {
+                            let raw = scalars[0];
+                            if raw <= 0x10000 {
+                                (raw as f32 / 65536.0).clamp(0.0, 1.0)
+                            } else {
+                                let f = f32::from_bits(raw as u32);
+                                if f.is_finite() {
+                                    f.clamp(0.0, 1.0)
+                                } else {
+                                    0.5
+                                }
+                            }
+                        } else if inband.len() >= 4 {
+                            let f = f32::from_le_bytes(inband[..4].try_into().unwrap());
+                            if f.is_finite() {
+                                f.clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            }
+                        } else {
+                            display_brightness()
+                        };
+                        set_display_brightness(norm, true);
+                    }
+                    1 => {
+                        // Get display brightness
+                        let b = display_brightness();
+                        if scalar_out >= 1 {
+                            oscal[0] = (b * 65536.0).round() as u64;
+                        }
+                        if scalar_out >= 2 {
+                            oscal[1] = u64::from(b.to_bits());
+                        }
+                    }
+                    _ => {}
+                }
+            } else if matches!(
+                cls.as_str(),
+                "IOAudioEngine" | "IOAudioEngineInput" | "IOAudio2Device" | "AppleHDA"
+            ) {
+                let is_input = cls == "IOAudioEngineInput";
+                match selector {
+                    0 => {
+                        // Start audio output or microphone input
+                        let rate = scalars.first().copied().unwrap_or(48_000) as u32;
+                        let ch = scalars
+                            .get(1)
+                            .copied()
+                            .unwrap_or(if is_input { 1 } else { 2 })
+                            as u32;
+                        let ret = if is_input {
+                            audio_input_control(true, rate, ch)
+                        } else {
+                            audio_output_control(true, rate, ch)
+                        };
+                        if ret != 0 {
+                            out.ret = ret;
+                            return Some(out);
+                        }
+                    }
+                    1 => {
+                        // Stop audio output or microphone input
+                        let rate = AUDIO_SAMPLE_RATE.load(Ordering::Acquire);
+                        let ch = if is_input {
+                            AUDIO_INPUT_CHANNELS.load(Ordering::Acquire)
+                        } else {
+                            AUDIO_OUTPUT_CHANNELS.load(Ordering::Acquire)
+                        };
+                        let _ = if is_input {
+                            audio_input_control(false, rate, ch)
+                        } else {
+                            audio_output_control(false, rate, ch)
+                        };
+                    }
+                    2 => {
+                        // Write PCM S16LE output samples
+                        let rate = scalars
+                            .first()
+                            .copied()
+                            .unwrap_or(u64::from(AUDIO_SAMPLE_RATE.load(Ordering::Acquire)))
+                            as u32;
+                        let ch = scalars
+                            .get(1)
+                            .copied()
+                            .unwrap_or(u64::from(AUDIO_OUTPUT_CHANNELS.load(Ordering::Acquire)))
+                            as u32;
+                        let written = audio_output_write(&inband, rate, ch);
+                        if written < 0 {
+                            out.ret = written;
+                            return Some(out);
+                        }
+                        if scalar_out >= 1 {
+                            oscal[0] = written as u64;
+                        }
+                    }
+                    3 => {
+                        // Read captured microphone PCM S16LE samples
+                        if !is_mic_permission_granted() {
+                            out.ret = K_IO_RETURN_NOT_PERMITTED;
+                            return Some(out);
+                        }
+                        if ool_out_addr != 0 && ool_out_cap > 0 {
+                            let cap = (ool_out_cap as usize).min(65536);
+                            let mut buf = vec![0u8; cap];
+                            let n = audio_input_read(&mut buf);
+                            if n < 0 {
+                                out.ret = n;
+                                return Some(out);
+                            }
+                            let n_usize = (n as usize).min(cap);
+                            if n_usize > 0 {
+                                let write_cb = process.copy_out?;
+                                if unsafe {
+                                    write_cb(
+                                        process.host_context,
+                                        ool_out_addr,
+                                        buf.as_ptr(),
+                                        n_usize,
+                                    )
+                                } != 0
+                                {
+                                    out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                                    return Some(out);
+                                }
+                            }
+                            ool_written = n_usize as u64;
+                            inband_out = 0;
+                            obytes.clear();
+                            if scalar_out >= 1 {
+                                oscal[0] = ool_written;
+                            }
+                        } else {
+                            let n = audio_input_read(&mut obytes);
+                            if n < 0 {
+                                out.ret = n;
+                                return Some(out);
+                            }
+                            inband_out = (n as usize).min(obytes.len());
+                            if scalar_out >= 1 {
+                                oscal[0] = inband_out as u64;
+                            }
+                        }
+                    }
+                    4 => {
+                        // Set/get output volume
+                        if let Some(&raw) = scalars.first() {
+                            let vol = if raw <= 0x10000 {
+                                (raw as f32 / 65536.0).clamp(0.0, 1.0)
+                            } else {
+                                f32::from_bits(raw as u32).clamp(0.0, 1.0)
+                            };
+                            set_audio_volume(vol);
+                        }
+                        if scalar_out >= 1 {
+                            oscal[0] = (audio_volume() * 65536.0).round() as u64;
+                        }
+                    }
+                    5 => {
+                        // Query audio engine status
+                        let running = if is_input {
+                            AUDIO_INPUT_RUNNING.load(Ordering::Acquire)
+                        } else {
+                            AUDIO_OUTPUT_RUNNING.load(Ordering::Acquire)
+                        };
+                        if scalar_out >= 1 {
+                            oscal[0] = u64::from(running);
+                        }
+                        if scalar_out >= 2 {
+                            oscal[1] = u64::from(AUDIO_SAMPLE_RATE.load(Ordering::Acquire));
+                        }
+                        if scalar_out >= 3 {
+                            oscal[2] = u64::from(if is_input {
+                                AUDIO_INPUT_CHANNELS.load(Ordering::Acquire)
+                            } else {
+                                AUDIO_OUTPUT_CHANNELS.load(Ordering::Acquire)
+                            });
+                        }
+                        if scalar_out >= 4 {
+                            oscal[3] = u64::from(is_mic_permission_granted());
+                        }
+                    }
+                    _ => {}
+                }
+            } else if cls == "IOBluetoothHCIController" || cls == "AppleBluetoothModule" {
+                match selector {
+                    0 => {
+                        // Query CoreBluetooth CBManagerState & powered_on
+                        if scalar_out >= 1 {
+                            oscal[0] = u64::from(bluetooth_state());
+                        }
+                        if scalar_out >= 2 {
+                            oscal[1] = u64::from(bluetooth_powered_on());
+                        }
+                    }
+                    1 => {
+                        // Set Bluetooth power state
+                        let on = scalars.first().copied().unwrap_or(1) != 0;
+                        let st = if on {
+                            CB_MANAGER_STATE_POWERED_ON
+                        } else {
+                            CB_MANAGER_STATE_POWERED_OFF
+                        };
+                        set_bluetooth_state(st, on);
+                    }
+                    2 => {
+                        // Read local 6-byte Bluetooth MAC address
+                        if inband_out >= BT_LOCAL_MAC_ADDR.len() {
+                            obytes[..BT_LOCAL_MAC_ADDR.len()].copy_from_slice(&BT_LOCAL_MAC_ADDR);
+                            inband_out = BT_LOCAL_MAC_ADDR.len();
+                        }
+                    }
+                    3 => {
+                        // Toggle BLE/classic scan state
+                        let scanning = scalars.first().copied().unwrap_or(0) != 0;
+                        BT_SCANNING.store(scanning, Ordering::Release);
+                        if scalar_out >= 1 {
+                            oscal[0] = u64::from(scanning);
+                        }
+                    }
+                    _ => {}
                 }
             } else if conforms_smc {
                 const SMC_BLOCK: usize = 0xa8;
@@ -5123,6 +5958,93 @@ pub unsafe extern "C" fn hm_vpm_lookup_app_window(
     true
 }
 
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_brightness_callback(cb: Option<SetBrightnessCallback>) {
+    set_brightness_callback(cb);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_display_brightness(brightness: f32) {
+    set_display_brightness(brightness, false);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_display_brightness() -> f32 {
+    display_brightness()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_brightness_seq() -> u64 {
+    display_brightness_seq()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_audio_callbacks(
+    out_ctrl: Option<AudioOutputControlCallback>,
+    out_write: Option<AudioOutputWriteCallback>,
+    in_ctrl: Option<AudioInputControlCallback>,
+    in_read: Option<AudioInputReadCallback>,
+) {
+    set_audio_callbacks(out_ctrl, out_write, in_ctrl, in_read);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_mic_permission(granted: bool) {
+    set_mic_permission(granted);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_is_mic_permission_granted() -> bool {
+    is_mic_permission_granted()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_audio_volume(volume: f32) {
+    set_audio_volume(volume);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_audio_volume() -> f32 {
+    audio_volume()
+}
+
+/// # Safety
+/// `pcm_ptr` must be valid for `byte_len` readable bytes when `byte_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_iokit_audio_output_write(
+    pcm_ptr: *const u8,
+    byte_len: usize,
+    sample_rate: u32,
+    channels: u32,
+) -> i32 {
+    if pcm_ptr.is_null() || byte_len == 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pcm_ptr, byte_len) };
+    audio_output_write(slice, sample_rate, channels)
+}
+
+/// # Safety
+/// `out_ptr` must be valid for `cap_bytes` writable bytes when `cap_bytes > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_iokit_audio_input_read(out_ptr: *mut u8, cap_bytes: usize) -> i32 {
+    if out_ptr.is_null() || cap_bytes == 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(out_ptr, cap_bytes) };
+    audio_input_read(slice)
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_bluetooth_state(cb_state: u32, powered_on: bool) {
+    set_bluetooth_state(cb_state, powered_on);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_bluetooth_state() -> u32 {
+    bluetooth_state()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5532,5 +6454,350 @@ mod tests {
                 Some("IOHIDEventServiceUserClient")
             );
         }
+    }
+
+    fn build_mig_inband(buf: &mut Vec<u8>, bytes: &[u8]) {
+        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(bytes);
+        while (buf.len() & 3) != 0 {
+            buf.push(0);
+        }
+    }
+
+    fn build_mig_cstr(buf: &mut Vec<u8>, s: &str) {
+        let len = (s.len() + 1) as u32;
+        buf.extend_from_slice(&0u32.to_le_bytes()); // offset
+        buf.extend_from_slice(&len.to_le_bytes()); // count
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        while (buf.len() & 3) != 0 {
+            buf.push(0);
+        }
+    }
+
+    #[test]
+    fn hid_matching_notification_finds_touchscreen_by_hid_service_support() {
+        ensure_registry_loaded();
+        let process = Process::new(4320, 1, 1);
+        // Exact `Matching` dict from iOS 27 `IOHIDEventServicePlugin.plugin/Info.plist`:
+        // `{ "HIDServiceSupport": true }`.
+        let match_dict = OsValue::dict(vec![("HIDServiceSupport", OsValue::Bool(true))]);
+        let match_bin = serialize_os_binary(&match_dict);
+
+        let mut data = Vec::new();
+        build_mig_cstr(&mut data, "IOServiceFirstMatch");
+        build_mig_inband(&mut data, &match_bin);
+        let rq = ParsedMigRequest {
+            id: 2884, // io_service_add_notification_bin_64
+            remote: 0x103,
+            local: 0x203,
+            ports: [0x303, 0, 0, 0, 0, 0, 0, 0],
+            nports: 1,
+            ool_addr: 0,
+            ool_size: 0,
+            has_ool: false,
+            data: &data,
+        };
+        let reply = serve_iokit_request(&process, IoHandle::IoMain, &rq)
+            .expect("2884 should be handled");
+        assert_eq!(reply.ret, 0);
+        assert_eq!(reply.ports.len(), 1);
+        let iter_port = reply.ports[0];
+        assert_ne!(iter_port, 0);
+
+        // Drain iterator via `io_iterator_next` (2802) and verify `touchscreen` is matched.
+        let mut saw_touchscreen = false;
+        let mut touchscreen_port = 0u32;
+        for _ in 0..32 {
+            let next_rq = ParsedMigRequest {
+                id: 2802,
+                remote: iter_port,
+                local: 0x203,
+                ports: [0; 8],
+                nports: 0,
+                ool_addr: 0,
+                ool_size: 0,
+                has_ool: false,
+                data: &[],
+            };
+            let next_rep = serve_iokit_request(
+                &process,
+                lookup_handle(&process, iter_port).expect("iterator handle"),
+                &next_rq,
+            )
+            .expect("2802 should be handled");
+            let svc_port = next_rep.ports[0];
+            if svc_port == 0 {
+                break;
+            }
+            if let Some(IoHandle::Object { node }) = lookup_handle(&process, svc_port) {
+                let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
+                if reg.nodes[node].name == "touchscreen" {
+                    saw_touchscreen = true;
+                    touchscreen_port = svc_port;
+                }
+            }
+        }
+        assert!(saw_touchscreen, "touchscreen not matched by HIDServiceSupport=true");
+
+        // Verify `io_service_match_property_table_bin` (2882) matches touchscreen.
+        let mut match_data = Vec::new();
+        build_mig_inband(&mut match_data, &match_bin);
+        let m_rq = ParsedMigRequest {
+            id: 2882,
+            remote: touchscreen_port,
+            local: 0x203,
+            ports: [0; 8],
+            nports: 0,
+            ool_addr: 0,
+            ool_size: 0,
+            has_ool: false,
+            data: &match_data,
+        };
+        let m_rep = serve_iokit_request(
+            &process,
+            lookup_handle(&process, touchscreen_port).expect("touchscreen handle"),
+            &m_rq,
+        )
+        .expect("2882 should be handled");
+        assert_eq!(m_rep.ret, 0);
+        assert_eq!(read_u32(&m_rep.payload, 0), Some(1));
+
+        cleanup_process(process.pid);
+    }
+
+    #[test]
+    fn hid_event_service_open_map_notify_and_touch_delivery_end_to_end() {
+        ensure_registry_loaded();
+        let mut process = Process::new(4321, 1, 1);
+
+        // Stub `map_file` callback so `io_connect_map_memory_into_task` succeeds in unit tests.
+        unsafe extern "C" fn stub_map_file(
+            _ctx: *const core::ffi::c_void,
+            address: *mut u64,
+            _size: u64,
+            _prot: u32,
+            _flags: u32,
+            _fd: i32,
+            _offset: u64,
+        ) -> u32 {
+            unsafe {
+                *address = 0x7000_0000;
+            }
+            0
+        }
+        process.map_file = Some(stub_map_file);
+
+        // Locate the `touchscreen` node in the loaded registry.
+        let touch_node = {
+            let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
+            reg.nodes
+                .iter()
+                .position(|n| {
+                    node_conforms(n, "IOHIDEventService")
+                        && n.props.get("PrimaryUsagePage").and_then(|v| v.integer())
+                            == Some(u64::from(USAGE_PAGE_DIGITIZER))
+                        && n.props.get("PrimaryUsage").and_then(|v| v.integer())
+                            == Some(u64::from(USAGE_TOUCH_SCREEN))
+                })
+                .expect("touchscreen node must exist")
+        };
+        let touch_obj_port = alloc_object_port(&process, Some(touch_node));
+        assert_ne!(touch_obj_port, 0);
+
+        // 1. `IOServiceOpen(touchscreen, task, 'esuc', &connect)` (MIG 2862)
+        let mut open_data = Vec::new();
+        open_data.extend_from_slice(&HID_EVENT_SERVICE_CLIENT_TYPE.to_le_bytes());
+        let open_rq = ParsedMigRequest {
+            id: 2862,
+            remote: touch_obj_port,
+            local: 0x203,
+            ports: [0; 8],
+            nports: 0,
+            ool_addr: 0,
+            ool_size: 0,
+            has_ool: false,
+            data: &open_data,
+        };
+        let open_rep = serve_iokit_request(
+            &process,
+            lookup_handle(&process, touch_obj_port).unwrap(),
+            &open_rq,
+        )
+        .expect("2862 should be handled");
+        assert_eq!(open_rep.ret, 0);
+        let conn_port = open_rep.ports[0];
+        assert_ne!(conn_port, 0);
+
+        // 2. `IOConnectMapMemory64(connect, 0, ...)` (MIG 2863)
+        let map_data = 0u32.to_le_bytes();
+        let map_rq = ParsedMigRequest {
+            id: 2863,
+            remote: conn_port,
+            local: 0x203,
+            ports: [0; 8],
+            nports: 0,
+            ool_addr: 0,
+            ool_size: 0,
+            has_ool: false,
+            data: &map_data,
+        };
+        let map_rep = serve_iokit_request(
+            &process,
+            lookup_handle(&process, conn_port).unwrap(),
+            &map_rq,
+        )
+        .expect("2863 should be handled");
+        assert_eq!(map_rep.ret, 0);
+        assert_eq!(read_u64(&map_rep.payload, 0), Some(0x7000_0000));
+        assert_eq!(read_u64(&map_rep.payload, 8), Some(HID_QUEUE_BYTES));
+
+        // 3. `IOConnectSetNotificationPort(connect, 0, notify_port, 0)` (MIG 2867)
+        let notify_port = process.ports.allocate_receive().expect("notify receive port");
+        let notif_rq = ParsedMigRequest {
+            id: 2867,
+            remote: conn_port,
+            local: 0x203,
+            ports: [notify_port, 0, 0, 0, 0, 0, 0, 0],
+            nports: 1,
+            ool_addr: 0,
+            ool_size: 0,
+            has_ool: false,
+            data: &[],
+        };
+        let notif_rep = serve_iokit_request(
+            &process,
+            lookup_handle(&process, conn_port).unwrap(),
+            &notif_rq,
+        )
+        .expect("2867 should be handled");
+        assert_eq!(notif_rep.ret, 0);
+
+        // 4. Inject a Down + Up touch and verify `IOSharedDataQueue` tail advances with 2x188B elements.
+        inject_hid_touch(0, 0, 0.5, 0.5, 1_000_000);
+        inject_hid_touch(0, 2, 0.5, 0.5, 2_000_000);
+        {
+            let hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let svc = hid
+                .services
+                .iter()
+                .find(|s| s.node == touch_node)
+                .expect("hid service binding");
+            assert_eq!(svc.owner_pid, process.pid);
+            assert_eq!(svc.notify_port, notify_port);
+            assert!(!svc.host_queue.is_null());
+            let tail = unsafe { (*(svc.host_queue.add(2) as *const AtomicU32)).load(Ordering::Acquire) };
+            let expected_entry = 4 + 2 * (std::mem::size_of::<HidDigitizerElement>() as u32);
+            assert_eq!(tail, 2 * expected_entry);
+        }
+
+        cleanup_process(process.pid);
+    }
+
+    #[test]
+    fn post_process_registry_registers_audio_and_bluetooth_nodes() {
+        let mut reg = SimRegistry::default();
+        build_fallback_minimal_registry(&mut reg);
+        post_process_registry(&mut reg);
+
+        assert!(!match_all(&reg, &OsValue::dict(vec![("IOProviderClass", OsValue::str("IOAudioEngine"))])).is_empty());
+        assert!(!match_all(&reg, &OsValue::dict(vec![("IOProviderClass", OsValue::str("IOAudioEngineInput"))])).is_empty());
+        assert!(!match_all(&reg, &OsValue::dict(vec![("IOProviderClass", OsValue::str("IOBluetoothHCIController"))])).is_empty());
+
+        assert!(accepting_user_client("IOAudioEngine"));
+        assert!(accepting_user_client("IOAudioEngineInput"));
+        assert!(accepting_user_client("IOBluetoothHCIController"));
+    }
+
+    #[test]
+    fn brightness_bridge_updates_registry_and_invokes_host_callback() {
+        static LAST_CB_BITS: AtomicU32 = AtomicU32::new(0);
+        static CB_CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn on_brightness(level: f32) {
+            LAST_CB_BITS.store(level.to_bits(), Ordering::Release);
+            CB_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        LAST_CB_BITS.store(0, Ordering::Release);
+        CB_CALLS.store(0, Ordering::Release);
+        set_brightness_callback(Some(on_brightness));
+
+        // Guest update notifies host callback
+        set_display_brightness(0.75, true);
+        assert!((display_brightness() - 0.75).abs() < 1e-5);
+        assert_eq!(CB_CALLS.load(Ordering::Acquire), 1);
+        assert!((f32::from_bits(LAST_CB_BITS.load(Ordering::Acquire)) - 0.75).abs() < 1e-5);
+
+        // Host -> guest sync does not re-trigger host callback
+        set_display_brightness(0.25, false);
+        assert!((display_brightness() - 0.25).abs() < 1e-5);
+        assert_eq!(CB_CALLS.load(Ordering::Acquire), 1);
+
+        // Property extraction supports IODisplayParameters fixed-point brightness
+        let props = OsValue::dict(vec![(
+            "IODisplayParameters",
+            OsValue::dict(vec![(
+                "brightness",
+                OsValue::dict(vec![("value", OsValue::num64(0x4000))]),
+            )]),
+        )]);
+        let extracted = extract_brightness_from_os_value(&props).expect("brightness extracted");
+        assert!((extracted - 0.25).abs() < 1e-4);
+
+        set_brightness_callback(None);
+    }
+
+    #[test]
+    fn audio_and_mic_bridge_routes_callbacks_and_enforces_permission() {
+        static OUT_BYTES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn out_ctrl(_start: bool, _rate: u32, _ch: u32) -> i32 {
+            0
+        }
+        extern "C" fn out_write(_ptr: *const u8, len: usize, _rate: u32, _ch: u32) -> i32 {
+            OUT_BYTES.fetch_add(len, Ordering::AcqRel);
+            len as i32
+        }
+        extern "C" fn in_ctrl(_start: bool, _rate: u32, _ch: u32) -> i32 {
+            0
+        }
+        extern "C" fn in_read(out_ptr: *mut u8, cap: usize) -> i32 {
+            let n = cap.min(4);
+            unsafe {
+                std::ptr::write_bytes(out_ptr, 0x5A, n);
+            }
+            n as i32
+        }
+
+        OUT_BYTES.store(0, Ordering::Release);
+        set_audio_callbacks(Some(out_ctrl), Some(out_write), Some(in_ctrl), Some(in_read));
+        set_mic_permission(true);
+
+        assert_eq!(audio_output_control(true, 48_000, 2), 0);
+        assert_eq!(audio_output_write(&[1, 2, 3, 4], 48_000, 2), 4);
+        assert_eq!(OUT_BYTES.load(Ordering::Acquire), 4);
+
+        let mut cap_buf = [0u8; 8];
+        assert_eq!(audio_input_control(true, 48_000, 1), 0);
+        assert_eq!(audio_input_read(&mut cap_buf), 4);
+        assert_eq!(&cap_buf[..4], &[0x5A, 0x5A, 0x5A, 0x5A]);
+
+        // Denied mic permission blocks capture cleanly
+        set_mic_permission(false);
+        assert_eq!(audio_input_control(true, 48_000, 1), K_IO_RETURN_NOT_PERMITTED);
+        assert_eq!(audio_input_read(&mut cap_buf), K_IO_RETURN_NOT_PERMITTED);
+
+        set_mic_permission(true);
+        set_audio_callbacks(None, None, None, None);
+    }
+
+    #[test]
+    fn bluetooth_bridge_tracks_power_and_cb_state() {
+        set_bluetooth_state(CB_MANAGER_STATE_POWERED_OFF, false);
+        assert_eq!(bluetooth_state(), CB_MANAGER_STATE_POWERED_OFF);
+        assert!(!bluetooth_powered_on());
+
+        set_bluetooth_state(CB_MANAGER_STATE_POWERED_ON, true);
+        assert_eq!(bluetooth_state(), CB_MANAGER_STATE_POWERED_ON);
+        assert!(bluetooth_powered_on());
     }
 }

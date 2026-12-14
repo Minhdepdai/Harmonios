@@ -596,6 +596,18 @@ bool DispatchDarwinTrap(int number, void *context)
         // threads during map/asset loading (madvise, swtch_pri, gettimeofday,
         // __pthread_canceled, and parallel thread-safe VFS file I/O).
         const int64_t fastNum = static_cast<int64_t>(state.regs[16]);
+        if (fastNum == -3 || fastNum == 0xfffffffdLL || fastNum == -4 || fastNum == 0xfffffffcLL) {
+            // mach_absolute_time (-3 / 0xfffffffd) & mach_continuous_time (-4 / 0xfffffffc):
+            // lock-free monotonic clock without acquiring global guestGate.
+            uint64_t ticks = 0;
+            const uint32_t continuous = (fastNum == -4 || fastNum == 0xfffffffcLL) ? 1U : 0U;
+            if (hm_guest_clock(fastGuest, continuous, &ticks) == 0) {
+                recordSyscallPerf(continuous ? -4 : -3, true, 0, 0, 0);
+                state.regs[0] = ticks;
+                state.pc = pc + 4;
+                return true;
+            }
+        }
         if (fastNum == 75 && state.regs[2] <= 10) {
             // madvise(addr, len, MADV_NORMAL..MADV_PAGEOUT): advisory no-op.
             recordSyscallPerf(fastNum, true, 0, 0, 0);
@@ -612,8 +624,10 @@ bool DispatchDarwinTrap(int number, void *context)
             state.pc = pc + 4;
             return true;
         }
-        if (fastNum == 333) {
-            // __pthread_canceled: always not canceled.
+        if (fastNum == 333 || fastNum == 327 ||
+            fastNum == 178 || fastNum == 179 || fastNum == 180 || fastNum == 529) {
+            // __pthread_canceled (333), issetugid (327), kdebug_trace* (178..180),
+            // os_fault_with_payload (529): lock-free zero return without guestGate.
             recordSyscallPerf(fastNum, true, 0, 0, 0);
             state.regs[0] = 0;
             state.pstate &= ~(1ULL << 29);
@@ -644,17 +658,23 @@ bool DispatchDarwinTrap(int number, void *context)
         // and Bedrock worker threads execute and synchronize concurrently.
         const bool isParallelSyscall =
             fastNum == 3 || fastNum == 4 || fastNum == 5 || fastNum == 6 ||
-            fastNum == 20 || fastNum == 33 || fastNum == 39 ||
+            fastNum == 20 || fastNum == 24 || fastNum == 25 ||
+            fastNum == 33 || fastNum == 39 || fastNum == 43 || fastNum == 47 || fastNum == 48 ||
             fastNum == 92 || fastNum == 95 || fastNum == 116 ||
-            fastNum == 153 || fastNum == 154 ||
-            fastNum == 194 || fastNum == 195 || fastNum == 199 ||
-            (fastNum >= 266 && fastNum <= 273) || fastNum == 286 ||
+            fastNum == 153 || fastNum == 154 || fastNum == 169 || fastNum == 170 ||
+            fastNum == 194 || fastNum == 195 || fastNum == 199 || fastNum == 202 ||
+            fastNum == 220 || fastNum == 228 ||
+            (fastNum >= 266 && fastNum <= 274) || fastNum == 286 ||
             (fastNum >= 301 && fastNum <= 308) || fastNum == 312 ||
-            fastNum == 327 || fastNum == 334 ||
+            fastNum == 327 || fastNum == 329 || fastNum == 334 || fastNum == 336 ||
             fastNum == 338 || fastNum == 339 || fastNum == 340 || fastNum == 344 ||
+            fastNum == 345 || fastNum == 346 || fastNum == 372 ||
             fastNum == 396 || fastNum == 397 || fastNum == 398 || fastNum == 399 ||
             fastNum == 406 || fastNum == 408 || fastNum == 414 || fastNum == 415 ||
-            fastNum == 420 || fastNum == 463 || fastNum == 466 || fastNum == 469 ||
+            fastNum == 420 || fastNum == 423 || fastNum == 441 || fastNum == 442 ||
+            fastNum == 461 || fastNum == 463 || fastNum == 466 || fastNum == 469 ||
+            fastNum == 470 || fastNum == 472 || fastNum == 476 ||
+            fastNum == 484 || fastNum == 485 || fastNum == 486 || fastNum == 502 ||
             fastNum == 515 || fastNum == 516 || fastNum == 544 ||
             fastNum == -36 || fastNum == -35 || fastNum == -34 || fastNum == -33;
         if (isParallelSyscall) {
@@ -1081,9 +1101,8 @@ bool DispatchDarwinTrap(int number, void *context)
     }
 #endif
     if (frame.number == -11) {
-        static thread_local unsigned purgeControlNotices = 0;
-        if (purgeControlNotices < 4) {
-            ++purgeControlNotices;
+        static std::atomic<uint32_t> purgeControlNotices {0};
+        if (purgeControlNotices.fetch_add(1, std::memory_order_relaxed) < 4) {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
                 "Purge control reply: task=0x%{public}llx address=0x%{public}llx control=%{public}llu state=0x%{public}llx result=%{public}llu dispatched=%{public}d",
                 (unsigned long long)frame.arguments[0], (unsigned long long)frame.arguments[1],

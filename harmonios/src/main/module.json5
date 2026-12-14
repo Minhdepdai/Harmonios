@@ -21,6 +21,30 @@
       },
       {
         "name": "ohos.permission.VIBRATE"
+      },
+      {
+        "name": "ohos.permission.MICROPHONE",
+        "reason": "$string:permission_microphone_reason",
+        "usedScene": {
+          "abilities": [
+            "HarmoniosSimulatorAbility",
+            "HarmoniosAbility",
+            "HarmoniosSpecifiedAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.ACCESS_BLUETOOTH",
+        "reason": "$string:permission_bluetooth_reason",
+        "usedScene": {
+          "abilities": [
+            "HarmoniosSimulatorAbility",
+            "HarmoniosAbility",
+            "HarmoniosSpecifiedAbility"
+          ],
+          "when": "inuse"
+        }
       }
     ],
     "abilities": [

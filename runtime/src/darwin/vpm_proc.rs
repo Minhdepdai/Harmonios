@@ -2826,6 +2826,20 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
     let _ = plist::Value::Dictionary(gp_dict)
         .to_file_binary(managed.join(".GlobalPreferences.plist"));
 
+    // 2b. Mobile GlobalPreferences: ensure NSDateFormatter / NSLocale has a valid
+    // locale & language on first boot so SBStatusBarStateAggregator._updateTimeItems
+    // never receives an empty locale/date format.
+    let mobile_gp_path = mobile_prefs.join(".GlobalPreferences.plist");
+    if !mobile_gp_path.is_file() {
+        let mut mobile_gp = plist::Dictionary::new();
+        mobile_gp.insert("AppleLocale".into(), plist::Value::String("en_US".into()));
+        mobile_gp.insert(
+            "AppleLanguages".into(),
+            plist::Value::Array(vec![plist::Value::String("en-US".into())]),
+        );
+        let _ = plist::Value::Dictionary(mobile_gp).to_file_binary(&mobile_gp_path);
+    }
+
     // 3. PurpleBuddy Setup Assistant completion plist
     let mut buddy = plist::Dictionary::new();
     buddy.insert("SetupDone".into(), plist::Value::Boolean(true));
@@ -2916,45 +2930,257 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
     }
 
     // 6. Heal stale/empty LaunchServices `.csstore` databases created before
-    // `installd` + `containermanagerd` were ready. If a `com.apple.LaunchServices-*.csstore`
-    // does not contain `com.apple.springboard`, remove the stale `.csstore` files and
-    // `installd`'s `LastBuildInfo.plist` so `lsd` + `installd` perform a clean rebuild.
-    let internal_daemons = var_dir.join("mobile/Containers/Data/InternalDaemon");
-    if let Ok(entries) = std::fs::read_dir(&internal_daemons) {
-        let mut stale_lsdb = false;
-        let mut csstore_paths = Vec::new();
-        for entry in entries.flatten() {
-            let caches = entry.path().join("Library/Caches");
-            let Ok(files) = std::fs::read_dir(&caches) else {
+    // `installd` + `containermanagerd` (or ExtensionKit wallpaper `.appex`
+    // bundles) were present. Scan all iOS `lsd` cache roots (both user-domain
+    // `mobile/Containers/Data/InternalDaemon`, system-domain
+    // `containers/Data/System`, `containers/Data/InternalDaemon`,
+    // `mobile/Library/Caches`, and `db/lsd`). If a `com.apple.LaunchServices-*.csstore`
+    // lacks `com.apple.springboard` — or if poster `.appex` extensions exist on
+    // disk while `.csstore` lacks `com.apple.posterkit.provider` or the concrete
+    // poster provider (`CollectionsPoster` / `MercuryPosterExtension`) — remove
+    // the stale `.csstore` files and `installd`'s `LastBuildInfo.plist` so `lsd`
+    // + `installd` perform a clean rebuild.
+    let has_collections_poster = [
+        "System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
+        "System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
+    ]
+    .iter()
+    .any(|rel| ios_root.join(rel).exists());
+    let has_mercury_poster = [
+        "System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
+        "System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
+    ]
+    .iter()
+    .any(|rel| ios_root.join(rel).exists());
+    let has_poster_appex_on_disk = has_collections_poster || has_mercury_poster;
+
+    let mut candidate_cache_dirs: Vec<std::path::PathBuf> = vec![
+        var_dir.join("mobile/Library/Caches"),
+        var_dir.join("db/lsd"),
+    ];
+    for container_root in [
+        var_dir.join("mobile/Containers/Data/InternalDaemon"),
+        var_dir.join("containers/Data/System"),
+        var_dir.join("containers/Data/InternalDaemon"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&container_root) {
+            for entry in entries.flatten() {
+                candidate_cache_dirs.push(entry.path().join("Library/Caches"));
+            }
+        }
+    }
+
+    let mut stale_lsdb = false;
+    let mut csstore_paths = Vec::new();
+    for caches in candidate_cache_dirs {
+        let Ok(files) = std::fs::read_dir(&caches) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let p = file.path();
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            for file in files.flatten() {
-                let p = file.path();
-                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if fname.ends_with(".csstore") {
-                    csstore_paths.push(p.clone());
-                    if fname.starts_with("com.apple.LaunchServices-") {
-                        let has_sb = std::fs::read(&p).ok().is_some_and(|bytes| {
-                            bytes.windows(b"com.apple.springboard".len()).any(|w| {
-                                w.eq_ignore_ascii_case(b"com.apple.springboard")
-                            })
-                        });
-                        if !has_sb {
-                            stale_lsdb = true;
+            if fname.ends_with(".csstore") {
+                csstore_paths.push(p.clone());
+                if fname.starts_with("com.apple.LaunchServices-") {
+                    let lsdb_ok = std::fs::read(&p).ok().is_some_and(|bytes| {
+                        let has_needle = |needle: &[u8]| {
+                            bytes
+                                .windows(needle.len())
+                                .any(|w| w.eq_ignore_ascii_case(needle))
+                        };
+                        if !has_needle(b"com.apple.springboard") {
+                            return false;
                         }
+                        if !has_poster_appex_on_disk {
+                            return true;
+                        }
+                        if !has_needle(b"com.apple.posterkit.provider") {
+                            return false;
+                        }
+                        if has_collections_poster {
+                            has_needle(b"CollectionsPoster")
+                        } else {
+                            has_needle(b"MercuryPosterExtension")
+                        }
+                    });
+                    if !lsdb_ok {
+                        stale_lsdb = true;
                     }
                 }
             }
         }
-        if stale_lsdb {
-            for p in csstore_paths {
-                let _ = std::fs::remove_file(p);
+    }
+    if stale_lsdb {
+        for p in csstore_paths {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_file(
+            var_dir.join("installd/Library/MobileInstallation/LastBuildInfo.plist"),
+        );
+    }
+
+    // 7. Ensure PosterBoard / wallpaper / statusbar daemons are not left disabled
+    // in a pre-existing `private/var/db/com.apple.xpc.launchd/disabled.plist`
+    // carried over from an earlier rootfs version.
+    let disabled_plist = var_dir.join("db/com.apple.xpc.launchd/disabled.plist");
+    if disabled_plist.is_file() {
+        if let Ok(plist::Value::Dictionary(mut dict)) = plist::Value::from_file(&disabled_plist) {
+            let mut changed = false;
+            for label in [
+                "com.apple.dasd",
+                "com.apple.nanoregistryd",
+                "com.apple.nanoregistrylaunchd",
+                "com.apple.pluginkit.pkd",
+                "com.apple.extensionkitservice",
+                "com.apple.assistivetouchd",
+                "com.apple.PosterBoard",
+                "com.apple.systemstatusd",
+            ] {
+                if dict.remove(label).is_some() {
+                    changed = true;
+                }
             }
-            let _ = std::fs::remove_file(
-                var_dir.join("installd/Library/MobileInstallation/LastBuildInfo.plist"),
-            );
+            if changed {
+                let _ = plist::Value::Dictionary(dict).to_file_xml(&disabled_plist);
+            }
+        }
+    }
+
+    // 7b. Enable iOS AssistiveTouch by default so users can always return to
+    // the Home Screen / invoke Control Center without fighting HarmonyOS edge
+    // gestures. Only seed keys when absent so the user can still turn it off
+    // in iOS Settings.
+    let ax_plist = mobile_prefs.join("com.apple.Accessibility.plist");
+    let mut ax_dict = plist::Value::from_file(&ax_plist)
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .unwrap_or_default();
+    let mut ax_changed = false;
+    for key in [
+        "AssistiveTouchEnabled",
+        "AssistiveTouchEnabledByiTunes",
+        "AssistiveTouchUIEnabled",
+    ] {
+        if !ax_dict.contains_key(key) {
+            ax_dict.insert(key.into(), plist::Value::Boolean(true));
+            ax_changed = true;
+        }
+    }
+    if ax_changed {
+        let _ = plist::Value::Dictionary(ax_dict).to_file_binary(&ax_plist);
+    }
+
+    // 7c. Replicate iDroid's fast-boot Data-volume optimizations (`fwprep/data.go`):
+    // - Disable 10-bit/16-bit deep framebuffers (`CAEnableDeepFramebuffer = false`)
+    //   in Managed Preferences to halve CoreAnimation scanout bandwidth.
+    // - Mark firmware `24A437` as already migrated (`com.apple.migration.plist`)
+    //   so SpringBoard/PosterBoard/backboardd/powerd skip DataMigrator waits.
+    // - Move optional auto-removable wallpaper proxy apps out of `/Applications`
+    //   into `/private/var/staged_system_apps/.pruned` so PosterBoard never spawns
+    //   a 7-extension boot burst while keeping `CollectionsPoster` & `MercuryPoster`.
+    let managed_prefs = var_dir.join("Managed Preferences/mobile");
+    let _ = std::fs::create_dir_all(&managed_prefs);
+    let managed_global = managed_prefs.join(".GlobalPreferences.plist");
+    let mut mg_dict = plist::Value::from_file(&managed_global)
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .unwrap_or_default();
+    if mg_dict
+        .get("CAEnableDeepFramebuffer")
+        .and_then(plist::Value::as_boolean)
+        != Some(false)
+    {
+        mg_dict.insert(
+            "CAEnableDeepFramebuffer".into(),
+            plist::Value::Boolean(false),
+        );
+        let _ = plist::Value::Dictionary(mg_dict).to_file_binary(&managed_global);
+    }
+
+    let migration_plist = mobile_prefs.join("com.apple.migration.plist");
+    if !migration_plist.is_file() {
+        let build = "24A437";
+        let mut results = plist::Dictionary::new();
+        results.insert("buildVersion".into(), plist::Value::String(build.into()));
+        results.insert("success".into(), plist::Value::Boolean(true));
+        let mut disp = plist::Dictionary::new();
+        disp.insert(
+            "EraseIsRapidReturnToService".into(),
+            plist::Value::Boolean(false),
+        );
+        disp.insert("SyntheticDidUpgrade".into(), plist::Value::Boolean(false));
+        disp.insert("buildVersion".into(), plist::Value::String(build.into()));
+        let mut mig = plist::Dictionary::new();
+        mig.insert(
+            "DMLastMigrationResults".into(),
+            plist::Value::Dictionary(results),
+        );
+        mig.insert(
+            "DMUserDataDisposition".into(),
+            plist::Value::Dictionary(disp),
+        );
+        mig.insert(
+            "LastSystemVersion".into(),
+            plist::Value::String(build.into()),
+        );
+        let _ = plist::Value::Dictionary(mig).to_file_binary(&migration_plist);
+    }
+
+    let apps_dir = ios_root.join("Applications");
+    let pruned_dir = var_dir.join("staged_system_apps/.pruned");
+    for proxy_app in [
+        "AegirProxyApp.app",
+        "EmojiPoster.app",
+        "GradientPoster.app",
+        "KaleidoscopePosterApp.app",
+        "PridePosterApp.app",
+        "UnityPosterApp.app",
+        "WeatherPosterApp.app",
+    ] {
+        let src = apps_dir.join(proxy_app);
+        if src.exists() {
+            let _ = std::fs::create_dir_all(&pruned_dir);
+            let dst = pruned_dir.join(proxy_app);
+            if dst.exists() {
+                let _ = std::fs::remove_dir_all(&dst);
+            }
+            let _ = std::fs::rename(&src, &dst);
+        }
+    }
+
+    // 8. Heal an empty PosterBoard `PRBPosterExtensionDataStore` created before
+    // `extensionkitservice.xpc` / `SBRendererService.xpc` / `CollectionsPoster`
+    // were compiled. If the store exists on disk but has no `CollectionsPoster`
+    // or `MercuryPoster` extension directory (while `CollectionsPoster.appex`
+    // and `extensionkitservice.xpc` are present on disk), remove the stale store
+    // and `com.apple.PosterBoard.unprotectedUserDefaults.plist` so PosterBoard
+    // cleanly generates the default iOS 27 Home/Lock Screen wallpaper.
+    let has_exkit_service = ios_root
+        .join("System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice")
+        .exists();
+    if has_poster_appex_on_disk && has_exkit_service {
+        let prb_store = var_dir.join("mobile/Library/Application Support/PRBPosterExtensionDataStore");
+        if prb_store.is_dir() {
+            let mut has_system_poster_ext = false;
+            if let Ok(ver_dirs) = std::fs::read_dir(&prb_store) {
+                for ver in ver_dirs.flatten() {
+                    let ext_dir = ver.path().join("Extensions");
+                    if ext_dir.join("com.apple.WallpaperKit.CollectionsPoster").is_dir()
+                        || ext_dir.join("com.apple.MercuryPoster").is_dir()
+                    {
+                        has_system_poster_ext = true;
+                        break;
+                    }
+                }
+            }
+            if !has_system_poster_ext {
+                let _ = std::fs::remove_dir_all(&prb_store);
+                let _ = std::fs::remove_file(
+                    var_dir.join("mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist"),
+                );
+            }
         }
     }
 }
@@ -3023,9 +3249,20 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             }
         }
     }
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v19");
+    let pkd_daemon_ready = [
+        "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
+        "System/Cryptexes/OS/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
+    ]
+    .iter()
+    .any(|rel| ios_root.join(rel).is_file());
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v31");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
-    let stamp_expected = format!("targets={};cache_len={}\n", targets_arr.len(), cur_cache_len);
+    let stamp_expected = format!(
+        "targets={};cache_len={};pkd_ready={}\n",
+        targets_arr.len(),
+        cur_cache_len,
+        u8::from(pkd_daemon_ready)
+    );
     if std::fs::read_to_string(&stamp_path)
         .map(|s| s == stamp_expected)
         .unwrap_or(false)
@@ -3075,9 +3312,27 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.checkerboard",
         "com.apple.devicerecoveryassistant",
         "com.apple.donotdisturbd",
-        "com.apple.timed",
         "com.apple.audiomxd",
         "com.apple.liveactivitiesd",
+        "com.apple.cameracaptured",
+        "com.apple.locationd",
+        "com.apple.geod",
+        "com.apple.assistantd",
+        "com.apple.purplebuddy.budd",
+        "com.apple.mediaremoted",
+        "com.apple.DiskArbitration.diskarbitrationd",
+        "com.apple.diskarbitrationd",
+        // Note: `com.apple.dasd`, `com.apple.nanoregistryd`, and
+        // `com.apple.nanoregistrylaunchd` MUST remain enabled (on-demand):
+        // PosterBoard creates its poster store / Home Screen wallpaper in a
+        // dasd-scheduled task, and dasd initializes NanoRegistry on startup
+        // (disabling nanoregistryd causes a re-entrant dispatch_once deadlock
+        // inside NanoRegistry.framework).
+        // `com.apple.pluginkit.pkd` is dynamically gated on `pkd_daemon_ready`
+        // below so it runs whenever PlugInKitDaemon.framework is extracted.
+        // iPad trackpad/mouse pointer UI daemon (unused in iPhone simulator; left unread
+        // wINt messages in launchd inbox from SpringBoard).
+        "com.apple.PointerUI.pointeruid",
     ];
     // Strict allowlist of core boot daemons allowed to keep eager RunAtLoad/KeepAlive
     // at second 0. Every other compiled daemon stays on-demand via its MachServices,
@@ -3094,6 +3349,11 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.mobile.keybagd",
         "com.apple.mobile.usermanagerd",
         "com.apple.lsd",
+        "com.apple.iconservices.iconservicesagent",
+        "com.apple.pluginkit.pkd",
+    ];
+    const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
+        "com.apple.iconservices.iconservicesagent",
     ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
@@ -3113,9 +3373,13 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     .get("Label")
                     .and_then(plist::Value::as_string)
                     .unwrap_or("");
-                let key_disabled = DISABLED_HARDWARE_OR_TELEMETRY_LABELS
-                    .iter()
-                    .any(|&d| label == d || key.contains(d));
+                let is_pkd = label == "com.apple.pluginkit.pkd"
+                    || label == "com.apple.pkd"
+                    || key.contains("com.apple.pluginkit.pkd");
+                let key_disabled = (!pkd_daemon_ready && is_pkd)
+                    || DISABLED_HARDWARE_OR_TELEMETRY_LABELS
+                        .iter()
+                        .any(|&d| label == d || key.contains(d));
                 if key_disabled {
                     (true, false)
                 } else {
@@ -3156,6 +3420,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     job.remove("LaunchEvents");
                     job.remove("StartInterval");
                     job.remove("StartCalendarInterval");
+                } else if job
+                    .get("Label")
+                    .and_then(plist::Value::as_string)
+                    .is_some_and(|l| FORCE_RUN_AT_LOAD_LABELS.contains(&l))
+                {
+                    job.insert("RunAtLoad".to_string(), plist::Value::Boolean(true));
                 }
                 if job.get("Label").and_then(plist::Value::as_string) == Some("com.apple.configd")
                     && !allowed.contains("/System/Library/SystemConfiguration/IPMonitor.bundle/IPMonitor")
@@ -3221,6 +3491,36 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             removed += (before - bundles.len()) as u32;
         }
     }
+    // Prune heavy gallery poster & boot-time ControlCenter AppExtensions in
+    // single-process VPM simulator mode: spawning 15+ UIKit poster `.appex`es
+    // simultaneously during first boot exhausts Linux `vm.max_map_count`
+    // (`cache-data-page-map-failed`) and adds 15-20s of CPU starvation on the
+    // White Apple boot screen. Keep `CollectionsPoster.appex` and
+    // `MercuryPosterExtension.appex` for the default iOS 27 wallpaper.
+    const PRUNED_BOOT_APPEX_SUBSTRINGS: &[&str] = &[
+        "UnityPosterApp.app/Extensions/",
+        "GradientPoster.app/Extensions/",
+        "EmojiPoster.app/Extensions/",
+        "KaleidoscopePosterApp.app/Extensions/",
+        "PridePosterApp.app/Extensions/",
+        "WeatherPosterApp.app/Extensions/",
+        "ClockPosterExtension.appex",
+        "PhotosPosterProvider.appex",
+        "AmbientPhotoFramePosterProvider.appex",
+        "AvatarPosterExtension.appex",
+        "InfographPoster.appex",
+        "DynamicBackgroundPosterExtension.appex",
+        "GradientBackgroundPosterExtension.appex",
+        "PSECollectionExtension.appex",
+        "MonogramPosterExtension.appex",
+        "LegacyPoster.appex",
+        "LoadingPoster.appex",
+        "NullPoster.appex",
+        "ToggleCellularDataModeExtension.appex",
+        "ControlCenterControlsExtension.appex",
+        "ToggleAirplaneModeExtension.appex",
+        "PersonalHotspotControlExtension.appex",
+    ];
     for ext_section in ["AppExtensions", "AppRemovalServices"] {
         if let Some(exts) = doc
             .get_mut(ext_section)
@@ -3228,12 +3528,38 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         {
             let keys: Vec<String> = exts.keys().cloned().collect();
             for key in keys {
+                if PRUNED_BOOT_APPEX_SUBSTRINGS
+                    .iter()
+                    .any(|pat| key.contains(pat))
+                {
+                    exts.remove(&key);
+                    removed += 1;
+                    continue;
+                }
                 let keep = exts
                     .get(&key)
                     .and_then(plist::Value::as_dictionary)
-                    .and_then(|d| d.get("_executablePath"))
-                    .and_then(plist::Value::as_string)
-                    .map(|exec| allowed.contains(exec) || exec.starts_with("/Applications/"))
+                    .map(|d| {
+                        let exec = d
+                            .get("_executablePath")
+                            .and_then(plist::Value::as_string)
+                            .or_else(|| {
+                                d.get("_infoPlist")
+                                    .and_then(plist::Value::as_dictionary)
+                                    .and_then(|ip| ip.get("CFBundleExecutable"))
+                                    .and_then(plist::Value::as_string)
+                            });
+                        match exec {
+                            Some(p) if p.starts_with('/') => {
+                                allowed.contains(p) || p.starts_with("/Applications/")
+                            }
+                            Some(rel) if !rel.is_empty() => {
+                                let joined = format!("{}/{}", key.trim_end_matches('/'), rel);
+                                allowed.contains(&joined) || key.starts_with("/Applications/")
+                            }
+                            _ => false,
+                        }
+                    })
                     .unwrap_or(false);
                 if !keep {
                     exts.remove(&key);
@@ -3247,7 +3573,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         .is_ok()
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
-        let stamp_final = format!("targets={};cache_len={}\n", targets_arr.len(), new_cache_len);
+        let stamp_final = format!(
+            "targets={};cache_len={};pkd_ready={}\n",
+            targets_arr.len(),
+            new_cache_len,
+            u8::from(pkd_daemon_ready)
+        );
         let _ = std::fs::write(&stamp_path, stamp_final);
     }
     removed
@@ -3573,5 +3904,365 @@ mod tests {
         assert_eq!(mount_for_guest_path("/tmp/test").flags & 0x1, 0);
         assert_eq!(mount_for_guest_path("/Users/mobile").flags & 0x1, 0);
         assert_eq!(mount_for_guest_path("/System/Library/CoreServices").flags & 0x1, 1);
+    }
+
+    #[test]
+    fn prune_uncompiled_launchd_jobs_retains_compiled_timed_on_demand() {
+        let root = std::env::temp_dir().join(format!(
+            "hm_vpm_timed_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let xpc_dir = root.join("System/Library/xpc");
+        let manifest_dir = root.join("System/Library/Caches/idroid");
+        std::fs::create_dir_all(&xpc_dir).unwrap();
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("ios-system-targets.json"),
+            r#"{"targets":[{"guestPath":"/usr/libexec/timed"}]}"#,
+        )
+        .unwrap();
+
+        let mut timed = plist::Dictionary::new();
+        timed.insert("Label".into(), plist::Value::String("com.apple.timed".into()));
+        timed.insert("RunAtLoad".into(), plist::Value::Boolean(true));
+        timed.insert(
+            "ProgramArguments".into(),
+            plist::Value::Array(vec![plist::Value::String("/usr/libexec/timed".into())]),
+        );
+        let mut ms = plist::Dictionary::new();
+        ms.insert("com.apple.timed.xpc".into(), plist::Value::Boolean(true));
+        timed.insert("MachServices".into(), plist::Value::Dictionary(ms));
+
+        let mut launch_daemons = plist::Dictionary::new();
+        launch_daemons.insert("com.apple.timed".into(), plist::Value::Dictionary(timed));
+        let mut doc = plist::Dictionary::new();
+        doc.insert("LaunchDaemons".into(), plist::Value::Dictionary(launch_daemons));
+        plist::Value::Dictionary(doc)
+            .to_file_binary(xpc_dir.join("launchd.plist"))
+            .unwrap();
+
+        let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
+        let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
+        assert_eq!(removed, 0);
+
+        let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
+        let timed_job = lds
+            .get("com.apple.timed")
+            .expect("com.apple.timed must be retained for CoreTime/status bar clock")
+            .as_dictionary()
+            .unwrap();
+        assert!(timed_job.get("RunAtLoad").is_none(), "com.apple.timed should stay on-demand");
+        assert!(timed_job
+            .get("MachServices")
+            .and_then(plist::Value::as_dictionary)
+            .is_some_and(|m| m.contains_key("com.apple.timed.xpc")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_uncompiled_launchd_jobs_retains_posterboard_deps_and_gates_pkd() {
+        let root = std::env::temp_dir().join(format!(
+            "hm_vpm_boot_opt_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let xpc_dir = root.join("System/Library/xpc");
+        let manifest_dir = root.join("System/Library/Caches/idroid");
+        std::fs::create_dir_all(&xpc_dir).unwrap();
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("ios-system-targets.json"),
+            r#"{"targets":[
+                {"guestPath":"/usr/libexec/securityd"},
+                {"guestPath":"/usr/libexec/mobileactivationd"},
+                {"guestPath":"/usr/libexec/profiled"},
+                {"guestPath":"/usr/libexec/dasd"},
+                {"guestPath":"/usr/libexec/nanoregistryd"},
+                {"guestPath":"/usr/libexec/nanoregistrylaunchd"},
+                {"guestPath":"/usr/libexec/pkd"},
+                {"guestPath":"/System/Library/PrivateFrameworks/PointerUIServices.framework/Support/pointeruid"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let make_job = |label: &str, prog: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("Label".into(), plist::Value::String(label.into()));
+            d.insert(
+                "ProgramArguments".into(),
+                plist::Value::Array(vec![plist::Value::String(prog.into())]),
+            );
+            plist::Value::Dictionary(d)
+        };
+
+        let mut lds = plist::Dictionary::new();
+        lds.insert(
+            "com.apple.securityd".into(),
+            make_job("com.apple.securityd", "/usr/libexec/securityd"),
+        );
+        lds.insert(
+            "com.apple.mobileactivationd".into(),
+            make_job("com.apple.mobileactivationd", "/usr/libexec/mobileactivationd"),
+        );
+        lds.insert(
+            "com.apple.managedconfiguration.profiled".into(),
+            make_job(
+                "com.apple.managedconfiguration.profiled",
+                "/usr/libexec/profiled",
+            ),
+        );
+        lds.insert(
+            "com.apple.dasd".into(),
+            make_job("com.apple.dasd", "/usr/libexec/dasd"),
+        );
+        lds.insert(
+            "com.apple.nanoregistryd".into(),
+            make_job("com.apple.nanoregistryd", "/usr/libexec/nanoregistryd"),
+        );
+        lds.insert(
+            "com.apple.nanoregistrylaunchd".into(),
+            make_job(
+                "com.apple.nanoregistrylaunchd",
+                "/usr/libexec/nanoregistrylaunchd",
+            ),
+        );
+        lds.insert(
+            "com.apple.pluginkit.pkd".into(),
+            make_job("com.apple.pluginkit.pkd", "/usr/libexec/pkd"),
+        );
+        lds.insert(
+            "com.apple.PointerUI.pointeruid".into(),
+            make_job(
+                "com.apple.PointerUI.pointeruid",
+                "/System/Library/PrivateFrameworks/PointerUIServices.framework/Support/pointeruid",
+            ),
+        );
+        let mut doc = plist::Dictionary::new();
+        doc.insert("LaunchDaemons".into(), plist::Value::Dictionary(lds));
+        plist::Value::Dictionary(doc)
+            .to_file_binary(xpc_dir.join("launchd.plist"))
+            .unwrap();
+
+        let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
+        // Without PlugInKitDaemon on disk, pkd and pointeruid are pruned while
+        // dasd + nanoregistryd + nanoregistrylaunchd stay enabled on-demand.
+        let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
+        assert_eq!(removed, 2);
+
+        let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
+        assert!(!lds.contains_key("com.apple.PointerUI.pointeruid"));
+        assert!(!lds.contains_key("com.apple.pluginkit.pkd"));
+        for label in [
+            "com.apple.securityd",
+            "com.apple.mobileactivationd",
+            "com.apple.managedconfiguration.profiled",
+            "com.apple.dasd",
+            "com.apple.nanoregistryd",
+            "com.apple.nanoregistrylaunchd",
+        ] {
+            let job = lds.get(label).expect(label).as_dictionary().unwrap();
+            assert!(
+                !job.contains_key("RunAtLoad"),
+                "{label} stays on-demand so early boot stays uncontended"
+            );
+        }
+
+        // Once PlugInKitDaemon.framework/PlugInKitDaemon is extracted on disk,
+        // re-pruning from launchd.plist.orig automatically re-enables pkd.
+        let pkd_fw = root.join("System/Library/PrivateFrameworks/PlugInKitDaemon.framework");
+        std::fs::create_dir_all(&pkd_fw).unwrap();
+        std::fs::write(pkd_fw.join("PlugInKitDaemon"), b"\xcf\xfa\xed\xfe").unwrap();
+        let removed2 = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
+        assert_eq!(removed2, 1);
+        let pruned2 = plist::Value::from_file(xpc_dir.join("launchd.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let lds2 = pruned2.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
+        assert!(lds2.contains_key("com.apple.pluginkit.pkd"));
+        assert!(!lds2.contains_key("com.apple.PointerUI.pointeruid"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_uncompiled_launchd_jobs_keeps_poster_appextensions_with_relative_or_absolute_exec() {
+        let root = std::env::temp_dir().join(format!(
+            "hm_vpm_appex_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let xpc_dir = root.join("System/Library/xpc");
+        let manifest_dir = root.join("System/Library/Caches/idroid");
+        std::fs::create_dir_all(&xpc_dir).unwrap();
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("ios-system-targets.json"),
+            r#"{"targets":[
+                {"guestPath":"/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster"},
+                {"guestPath":"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension"},
+                {"guestPath":"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let mut appex = plist::Dictionary::new();
+        // 1. Absolute _executablePath
+        let mut abs_ext = plist::Dictionary::new();
+        abs_ext.insert(
+            "_executablePath".into(),
+            plist::Value::String(
+                "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster"
+                    .into(),
+            ),
+        );
+        appex.insert(
+            "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex".into(),
+            plist::Value::Dictionary(abs_ext),
+        );
+        // 2. Relative _executablePath
+        let mut rel_ext = plist::Dictionary::new();
+        rel_ext.insert(
+            "_executablePath".into(),
+            plist::Value::String("MercuryPosterExtension".into()),
+        );
+        appex.insert(
+            "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex".into(),
+            plist::Value::Dictionary(rel_ext),
+        );
+        // 3. Fallback via _infoPlist.CFBundleExecutable
+        let mut info_ext = plist::Dictionary::new();
+        let mut info_plist = plist::Dictionary::new();
+        info_plist.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String("PhotosPosterProvider".into()),
+        );
+        info_ext.insert("_infoPlist".into(), plist::Value::Dictionary(info_plist));
+        appex.insert(
+            "/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex".into(),
+            plist::Value::Dictionary(info_ext),
+        );
+        // 4. Uncompiled extension -> must be pruned
+        let mut uncompiled = plist::Dictionary::new();
+        uncompiled.insert(
+            "_executablePath".into(),
+            plist::Value::String("MissingPoster".into()),
+        );
+        appex.insert(
+            "/System/Library/ExtensionKit/Extensions/MissingPoster.appex".into(),
+            plist::Value::Dictionary(uncompiled),
+        );
+
+        let mut doc = plist::Dictionary::new();
+        doc.insert("AppExtensions".into(), plist::Value::Dictionary(appex));
+        plist::Value::Dictionary(doc)
+            .to_file_binary(xpc_dir.join("launchd.plist"))
+            .unwrap();
+
+        let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
+        let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
+        assert_eq!(removed, 2);
+
+        let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let got = pruned.get("AppExtensions").unwrap().as_dictionary().unwrap();
+        assert!(got.contains_key("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"));
+        assert!(got.contains_key("/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex"));
+        assert!(!got.contains_key("/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"));
+        assert!(!got.contains_key("/System/Library/ExtensionKit/Extensions/MissingPoster.appex"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn heal_simulator_data_volume_rebuilds_csstore_missing_poster_extensions() {
+        let root = std::env::temp_dir().join(format!(
+            "hm_heal_csstore_poster_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let poster_dir =
+            root.join("System/Library/ExtensionKit/Extensions/CollectionsPoster.appex");
+        let caches_dir = root.join(
+            "private/var/mobile/Containers/Data/InternalDaemon/lsd-uuid/Library/Caches",
+        );
+        let installd_dir = root.join("private/var/installd/Library/MobileInstallation");
+        std::fs::create_dir_all(&poster_dir).unwrap();
+        std::fs::create_dir_all(&caches_dir).unwrap();
+        std::fs::create_dir_all(&installd_dir).unwrap();
+
+        let csstore = caches_dir.join("com.apple.LaunchServices-6059-v2.csstore");
+        let last_build = installd_dir.join("LastBuildInfo.plist");
+        // Stale .csstore from pre-ExtensionKit boot: has SpringBoard + posterkit.provider
+        // string (e.g. from PosterBoard.app), but lacks CollectionsPoster extension itself.
+        std::fs::write(
+            &csstore,
+            b"fake csstore com.apple.springboard com.apple.posterkit.provider only",
+        )
+        .unwrap();
+        std::fs::write(&last_build, b"old").unwrap();
+        // Also place a stale system-domain csstore and a disabled.plist with com.apple.dasd.
+        let sys_caches = root.join("private/var/containers/Data/System/sys-lsd-uuid/Library/Caches");
+        std::fs::create_dir_all(&sys_caches).unwrap();
+        let sys_csstore = sys_caches.join("com.apple.LaunchServices-6059-v2.csstore");
+        std::fs::write(&sys_csstore, b"stale system csstore com.apple.springboard").unwrap();
+        let disabled_dir = root.join("private/var/db/com.apple.xpc.launchd");
+        std::fs::create_dir_all(&disabled_dir).unwrap();
+        let disabled_path = disabled_dir.join("disabled.plist");
+        let mut dis = plist::Dictionary::new();
+        dis.insert("com.apple.dasd".into(), plist::Value::Boolean(true));
+        dis.insert("com.apple.wifid".into(), plist::Value::Boolean(true));
+        plist::Value::Dictionary(dis).to_file_xml(&disabled_path).unwrap();
+
+        seed_simulator_boot_preferences(&root);
+        assert!(
+            !csstore.exists(),
+            "stale .csstore without CollectionsPoster must be removed"
+        );
+        assert!(
+            !sys_csstore.exists(),
+            "stale system-domain .csstore without CollectionsPoster must be removed"
+        );
+        assert!(
+            !last_build.exists(),
+            "LastBuildInfo.plist must be removed alongside stale .csstore"
+        );
+        let dis_after = plist::Value::from_file(&disabled_path)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert!(!dis_after.contains_key("com.apple.dasd"));
+        assert_eq!(
+            dis_after.get("com.apple.wifid").and_then(plist::Value::as_boolean),
+            Some(true)
+        );
+
+        // Fresh .csstore with SpringBoard, posterkit.provider, and CollectionsPoster must be preserved
+        std::fs::write(
+            &csstore,
+            b"fresh csstore com.apple.springboard com.apple.posterkit.provider CollectionsPoster",
+        )
+        .unwrap();
+        std::fs::write(&last_build, b"new").unwrap();
+        seed_simulator_boot_preferences(&root);
+        assert!(
+            csstore.exists(),
+            "fresh .csstore with CollectionsPoster must be preserved"
+        );
+        assert!(
+            last_build.exists(),
+            "LastBuildInfo.plist must be preserved for fresh .csstore"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2091,7 +2091,7 @@ impl MachHub {
             || base.join("usr/libexec/sleepd").is_file()
     }
 
-    fn is_sleepd_bootstrap_lookup(bytes: &[u8], complex: bool) -> bool {
+    fn parked_bootstrap_lookup_service(bytes: &[u8], complex: bool) -> Option<&'static str> {
         let payload = if !complex {
             bytes.get(24..)
         } else {
@@ -2107,20 +2107,22 @@ impl MachHub {
             }
             found
         };
-        let Some(payload) = payload else {
-            return false;
-        };
-        let Some(root) = crate::xpc::XpcDecoder::parse_root(payload) else {
-            return false;
-        };
+        let payload = payload?;
+        let root = crate::xpc::XpcDecoder::parse_root(payload)?;
         let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
             .and_then(crate::xpc::XpcDecoder::integer);
         if matches!(routine, Some(206 | 805)) {
-            return false;
+            return None;
         }
-        crate::xpc::XpcDecoder::dictionary_get(root, b"name")
-            .and_then(crate::xpc::XpcDecoder::string)
-            .is_some_and(|s| s.trim_end_matches('\0') == "com.apple.sleepd.sleepserver")
+        let name = crate::xpc::XpcDecoder::dictionary_get(root, b"name")
+            .and_then(crate::xpc::XpcDecoder::string)?
+            .trim_end_matches('\0');
+        match name {
+            "com.apple.sleepd.sleepserver" if !Self::sleepd_binary_exists_on_disk() => {
+                Some("com.apple.sleepd.sleepserver")
+            }
+            _ => None,
+        }
     }
 
     fn consume_sender_send_once_locked(
@@ -2169,15 +2171,16 @@ impl MachHub {
         sender: &Process,
         reply_port: u32,
         reply_bytes: Vec<u8>,
+        reply_sender_pid: u32,
     ) -> bool {
         let delivered = DeliveredMessage {
             dest_port: reply_port,
             bytes: reply_bytes,
             ool_segments: Vec::new(),
             auxiliary: Vec::new(),
-            sender_pid: 0,
+            sender_pid: reply_sender_pid,
             sender_uid: 0,
-            sender_tid: 0,
+            sender_tid: if reply_sender_pid == 1 { 1 } else { 0 },
         };
         if !sender.vpm_inbox.push(delivered) {
             return false;
@@ -2615,6 +2618,7 @@ impl MachHub {
                             sender,
                             orig_local_port,
                             reply_buf[..len].to_vec(),
+                            0,
                         );
                     }
                 }
@@ -2644,57 +2648,59 @@ impl MachHub {
             && msg_id == 0x4000_0324
             && orig_local_port != 0
             && local_disp != 0
-            && !state.services.contains_key("com.apple.sleepd.sleepserver")
-            && !Self::sleepd_binary_exists_on_disk()
-            && Self::is_sleepd_bootstrap_lookup(&bytes, complex)
         {
-            let parked_gid = if let Some(&gid) =
-                state.parked_services.get("com.apple.sleepd.sleepserver")
-            {
-                gid
-            } else {
-                let gid = self.alloc_global_id();
-                state.ports.insert(
-                    gid,
-                    PortObject {
-                        owner_pid: 0,
-                        owner_port: 0,
-                        send_holders: Vec::new(),
-                        port_destroyed_notify: None,
-                    },
-                );
-                state.parked_ports.insert(gid);
-                state
-                    .parked_services
-                    .insert("com.apple.sleepd.sleepserver".to_string(), gid);
-                gid
-            };
-            if let Some(send_port) = Self::grant_global_send_locked(&mut state, sender, parked_gid)
-            {
-                Self::consume_sender_send_once_locked(
-                    &mut state,
-                    sender,
-                    remote_port,
-                    remote_binding,
-                    remote_disp,
-                );
-                let mut reply_buf = [0u8; 512];
-                let len = crate::xpc::XpcEncoder::build_bootstrap_service_reply(
-                    &mut reply_buf,
-                    orig_local_port,
-                    send_port,
-                    sender.pid,
-                    sender.thread_id as u32,
-                );
-                write_u32(&mut reply_buf, 20, 0x2000_0000);
-                if Self::queue_parked_xpc_reply(
-                    sender,
-                    orig_local_port,
-                    reply_buf[..len].to_vec(),
-                ) {
-                    drop(state);
-                    Self::dealloc_sender_ool(sender, &sender_deallocs);
-                    return Some(0);
+            if let Some(parked_name) = Self::parked_bootstrap_lookup_service(&bytes, complex) {
+                if !state.services.contains_key(parked_name) {
+                    let parked_gid = if let Some(&gid) = state.parked_services.get(parked_name) {
+                        gid
+                    } else {
+                        let gid = self.alloc_global_id();
+                        state.ports.insert(
+                            gid,
+                            PortObject {
+                                owner_pid: 0,
+                                owner_port: 0,
+                                send_holders: Vec::new(),
+                                port_destroyed_notify: None,
+                            },
+                        );
+                        state.parked_ports.insert(gid);
+                        state.parked_services.insert(parked_name.to_string(), gid);
+                        gid
+                    };
+                    if let Some(send_port) =
+                        Self::grant_global_send_locked(&mut state, sender, parked_gid)
+                    {
+                        Self::consume_sender_send_once_locked(
+                            &mut state,
+                            sender,
+                            remote_port,
+                            remote_binding,
+                            remote_disp,
+                        );
+                        let mut reply_buf = [0u8; 512];
+                        let len = crate::xpc::XpcEncoder::build_bootstrap_service_reply(
+                            &mut reply_buf,
+                            orig_local_port,
+                            send_port,
+                            sender.pid,
+                            sender.thread_id as u32,
+                        );
+                        write_u32(&mut reply_buf, 20, 0x2000_0000);
+                        // Spoof `launchd` (pid=1) in the audit trailer so privileged
+                        // `libxpc` bootstrap pipes (`_xpc_pipe_routine_with_flags`)
+                        // accept the reply instead of trapping with SIGTRAP.
+                        if Self::queue_parked_xpc_reply(
+                            sender,
+                            orig_local_port,
+                            reply_buf[..len].to_vec(),
+                            1,
+                        ) {
+                            drop(state);
+                            Self::dealloc_sender_ool(sender, &sender_deallocs);
+                            return Some(0);
+                        }
+                    }
                 }
             }
         }
@@ -2918,6 +2924,242 @@ impl MachHub {
             );
         }
         if crate::darwin::vpm_proc::is_simulator_mode() {
+            let port_svc = state
+                .port_lookup_names
+                .get(&remote_binding.global_id)
+                .map(String::as_str);
+            let sb_msg_id = read_u32(&bytes, 20);
+            let is_status_bar_port = state
+                .services
+                .get(crate::darwin::wifi::status_bar::UI_STATUS_BAR_SERVER_SERVICE)
+                == Some(&remote_binding.global_id)
+                || port_svc.is_some_and(crate::darwin::wifi::status_bar::is_status_bar_service);
+            let is_status_bar_mig =
+                crate::darwin::wifi::status_bar::is_status_bar_mig_id(sb_msg_id);
+            if is_status_bar_port || is_status_bar_mig {
+                let mut matched_sb = false;
+                for seg in &mut ool_segments {
+                    if seg.data.len() == crate::darwin::wifi::status_bar::UI_STATUS_BAR_DATA_SIZE {
+                        matched_sb = true;
+                        let snap = crate::darwin::wifi::status_bar::current_snapshot();
+                        let patch = crate::darwin::wifi::status_bar::patch_status_bar_data(
+                            &mut seg.data,
+                            &snap,
+                        );
+                        static SB_OOL_LOGS: AtomicU64 = AtomicU64::new(0);
+                        if SB_OOL_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!(
+                                    "SimStatusBarPatch(ool): pid={}->{} id=0x{:x} oolLen={} time={} wifi={} cell={}",
+                                    sender.pid,
+                                    dest_pid,
+                                    sb_msg_id,
+                                    seg.data.len(),
+                                    patch.patched_time,
+                                    patch.patched_wifi,
+                                    patch.patched_cellular,
+                                ),
+                            );
+                        }
+                    }
+                }
+                if let Some(patch) = crate::darwin::wifi::status_bar::maybe_patch_mach_message(
+                    &mut bytes,
+                    is_status_bar_port,
+                ) {
+                    matched_sb = true;
+                    static SB_PATCH_LOGS: AtomicU64 = AtomicU64::new(0);
+                    if SB_PATCH_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::darwin::xpc::console_line(
+                            sender,
+                            format_args!(
+                                "SimStatusBarPatch: pid={}->{} id=0x{:x} off={} time={} wifi={} cell={}",
+                                sender.pid,
+                                dest_pid,
+                                patch.msg_id,
+                                patch.data_offset,
+                                patch.patched_time,
+                                patch.patched_wifi,
+                                patch.patched_cellular,
+                            ),
+                        );
+                    }
+                }
+                if !matched_sb && is_status_bar_mig {
+                    static SB_MISS_LOGS: AtomicU64 = AtomicU64::new(0);
+                    if SB_MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::darwin::xpc::console_line(
+                            sender,
+                            format_args!(
+                                "SimStatusBarMiss: pid={}->{} id=0x{:x} bits=0x{:x} len={} ool={}",
+                                sender.pid,
+                                dest_pid,
+                                sb_msg_id,
+                                read_u32(&bytes, 0),
+                                bytes.len(),
+                                ool_segments.len(),
+                            ),
+                        );
+                    }
+                }
+            }
+            // Enrich `systemstatusd` (`com.apple.systemstatus.domains` /
+            // `com.apple.systemstatus.publisher.domains`) NSXPCConnection payloads
+            // with live Wi-Fi & Cellular status domain data in Simulator Mode.
+            static SYSTEM_STATUS_PID: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            static SPRINGBOARD_PID: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            static POSTERBOARD_PID: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let is_ss_svc =
+                port_svc.is_some_and(crate::darwin::wifi::status_bar::is_system_status_service);
+            if is_ss_svc && dest_pid > 1 {
+                SYSTEM_STATUS_PID.store(dest_pid, Ordering::Relaxed);
+            }
+            let mut ss_pid = SYSTEM_STATUS_PID.load(Ordering::Relaxed);
+            if ss_pid == 0 && (sender.pid > 1 || dest_pid > 1) {
+                if sender.pid > 1
+                    && crate::darwin::vpm_proc::executable_of(sender.pid).ends_with("/systemstatusd")
+                {
+                    SYSTEM_STATUS_PID.store(sender.pid, Ordering::Relaxed);
+                    ss_pid = sender.pid;
+                } else if dest_pid > 1
+                    && crate::darwin::vpm_proc::executable_of(dest_pid).ends_with("/systemstatusd")
+                {
+                    SYSTEM_STATUS_PID.store(dest_pid, Ordering::Relaxed);
+                    ss_pid = dest_pid;
+                }
+            }
+            let mut sb_pid = SPRINGBOARD_PID.load(Ordering::Relaxed);
+            if sb_pid == 0 && (sender.pid > 1 || dest_pid > 1) {
+                if sender.pid > 1
+                    && crate::darwin::vpm_proc::executable_of(sender.pid).ends_with("/SpringBoard")
+                {
+                    SPRINGBOARD_PID.store(sender.pid, Ordering::Relaxed);
+                    sb_pid = sender.pid;
+                } else if dest_pid > 1
+                    && crate::darwin::vpm_proc::executable_of(dest_pid).ends_with("/SpringBoard")
+                {
+                    SPRINGBOARD_PID.store(dest_pid, Ordering::Relaxed);
+                    sb_pid = dest_pid;
+                }
+            }
+            let mut pb_pid = POSTERBOARD_PID.load(Ordering::Relaxed);
+            if pb_pid == 0 && (sender.pid > 1 || dest_pid > 1) {
+                if sender.pid > 1
+                    && crate::darwin::vpm_proc::executable_of(sender.pid).ends_with("/PosterBoard")
+                {
+                    POSTERBOARD_PID.store(sender.pid, Ordering::Relaxed);
+                    pb_pid = sender.pid;
+                } else if dest_pid > 1
+                    && crate::darwin::vpm_proc::executable_of(dest_pid).ends_with("/PosterBoard")
+                {
+                    POSTERBOARD_PID.store(dest_pid, Ordering::Relaxed);
+                    pb_pid = dest_pid;
+                }
+            }
+            // Note: sim_upd116/117 confirmed that rewriting `systemstatusd -> SpringBoard`
+            // `bplist17` messages in-flight during `applicationDidFinishLaunching` triggers
+            // an NSAssert at `SpringBoard +0x9c8e90` 650ms later; keep gated until that
+            // assertion is resolved while preserving all unit-tested encoders/decoders.
+            const ENABLE_LIVE_SYSTEMSTATUS_BPLIST17_REWRITE: bool = false;
+            if ENABLE_LIVE_SYSTEMSTATUS_BPLIST17_REWRITE
+                && (is_ss_svc || (ss_pid != 0 && (sender.pid == ss_pid || dest_pid == ss_pid)))
+            {
+                let snap = crate::darwin::wifi::status_bar::current_snapshot();
+                if let Some(patch) =
+                    crate::darwin::wifi::status_bar::maybe_patch_system_status_xpc_inline(
+                        &mut bytes,
+                        &snap,
+                    )
+                {
+                    static SS_INLINE_LOGS: AtomicU64 = AtomicU64::new(0);
+                    if SS_INLINE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::darwin::xpc::console_line(
+                            sender,
+                            format_args!(
+                                "SimSystemStatusPatch(inline): pid={}->{} wifi={} cell={}",
+                                sender.pid, dest_pid, patch.patched_wifi, patch.patched_cellular,
+                            ),
+                        );
+                    }
+                }
+                for seg in &mut ool_segments {
+                    if let Some((new_bplist, patch)) =
+                        crate::darwin::wifi::status_bar::patch_system_status_bplist_any(
+                            &seg.data,
+                            &snap,
+                        )
+                    {
+                        seg.data = new_bplist;
+                        static SS_OOL_LOGS: AtomicU64 = AtomicU64::new(0);
+                        if SS_OOL_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!(
+                                    "SimSystemStatusPatch(ool): pid={}->{} wifi={} cell={}",
+                                    sender.pid,
+                                    dest_pid,
+                                    patch.patched_wifi,
+                                    patch.patched_cellular,
+                                ),
+                            );
+                        }
+                    }
+                }
+                let involves_sb = sb_pid != 0 && (sender.pid == sb_pid || dest_pid == sb_pid);
+                if involves_sb && bytes.len() >= 36 {
+                    static SS_WIRE_LOGS: AtomicU64 = AtomicU64::new(0);
+                    if SS_WIRE_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+                        let ool_refs: Vec<&[u8]> =
+                            ool_segments.iter().map(|s| s.data.as_slice()).collect();
+                        let summary = crate::darwin::wifi::status_bar::summarize_xpc_wire_payload(
+                            &bytes, &ool_refs,
+                        );
+                        let dom_info =
+                            crate::darwin::wifi::status_bar::inspect_xpc_observe_domain(&bytes);
+                        crate::darwin::xpc::console_line(
+                            sender,
+                            format_args!(
+                                "SimSystemStatusXpc: pid={}->{} id=0x{:x} len={} ool={} dom={:?} {}",
+                                sender.pid,
+                                dest_pid,
+                                sb_msg_id,
+                                bytes.len(),
+                                ool_segments.len(),
+                                dom_info,
+                                summary,
+                            ),
+                        );
+                    }
+                }
+            }
+            if pb_pid != 0 && (sender.pid == pb_pid || dest_pid == pb_pid) && bytes.len() >= 36 {
+                static PB_WIRE_LOGS: AtomicU64 = AtomicU64::new(0);
+                let peer_pid = if sender.pid == pb_pid { dest_pid } else { sender.pid };
+                let peer_exe = crate::darwin::vpm_proc::executable_of(peer_pid);
+                let peer_short = peer_exe.rsplit('/').next().unwrap_or(&peer_exe);
+                let interesting_peer = !matches!(peer_short, "notifyd" | "cfprefsd" | "logd");
+                if interesting_peer && PB_WIRE_LOGS.load(Ordering::Relaxed) < 32 {
+                    let ool_refs: Vec<&[u8]> =
+                        ool_segments.iter().map(|s| s.data.as_slice()).collect();
+                    let summary = crate::darwin::wifi::status_bar::summarize_xpc_wire_payload(
+                        &bytes, &ool_refs,
+                    );
+                    if !summary.ends_with("tokens=[]") {
+                        PB_WIRE_LOGS.fetch_add(1, Ordering::Relaxed);
+                        crate::darwin::xpc::console_line(
+                            sender,
+                            format_args!(
+                                "SimPosterBoardXpc: pid={}->{}({}) id=0x{:x} len={} {}",
+                                sender.pid, dest_pid, peer_short, sb_msg_id, bytes.len(), summary,
+                            ),
+                        );
+                    }
+                }
+            }
             let msg_id = read_u32(&bytes, 20);
             // Track launchd XPC lookup/checkin service names only on bootstrap lookup/checkin requests.
             if dest_pid == 1
@@ -4572,6 +4814,7 @@ mod tests {
             .pop_matching(&sb.ports, lookup_reply_port)
             .unwrap();
         assert_eq!(read_u32(&reply.bytes, 20), 0x2000_0000);
+        assert_eq!(reply.sender_pid, 1, "bootstrap pipe replies must carry launchd pid=1");
         let parked_service_port = read_u32(&reply.bytes, 28);
         assert_ne!(parked_service_port, 0);
         assert!(sb.ports.has_send(parked_service_port));
@@ -4621,5 +4864,54 @@ mod tests {
             .unwrap();
         assert_eq!(read_u32(&rpc_reply.bytes, 20), 0x2000_0000);
         assert!(launchd.ports.has_receive(launchd_recv));
+    }
+
+    #[test]
+    fn dasd_0x4000_0324_lookup_forwards_to_real_launchd_without_intercept() {
+        let hub = Arc::new(MachHub::new());
+        let mut launchd_vm = FakeVm::new();
+        let mut chronod_vm = FakeVm::new();
+        let launchd = make_virtual_process(1, hub.clone(), &mut launchd_vm);
+        let chronod = make_virtual_process(41, hub.clone(), &mut chronod_vm);
+
+        let launchd_recv = hub
+            .check_in_service(&launchd, "com.apple.xpc.launchd.dasd_test")
+            .expect("launchd check_in");
+        let chronod_to_launchd = hub
+            .lookup_service(&chronod, "com.apple.xpc.launchd.dasd_test")
+            .expect("chronod->launchd lookup");
+
+        let lookup_reply_port = chronod.ports.construct(0).expect("lookup reply");
+        let lookup_addr = 0x400usize;
+        let mut req_buf = [0u8; 512];
+        let mut b =
+            crate::xpc::XpcReplyBuilder::new_simple(&mut req_buf, lookup_reply_port).unwrap();
+        b.put_uint64(b"handle", 0).unwrap();
+        b.put_uint64(b"flags", 8).unwrap();
+        b.put_string(b"name", b"com.apple.duetactivityscheduler").unwrap();
+        b.put_uint64(b"type", 7).unwrap();
+        b.put_uint64(b"lookup-handle", 0).unwrap();
+        let req_len = b.finish().unwrap();
+        write_u32(&mut req_buf, 0, 0x1513);
+        write_u32(&mut req_buf, 8, chronod_to_launchd);
+        write_u32(&mut req_buf, 12, lookup_reply_port);
+        write_u32(&mut req_buf, 20, 0x4000_0324);
+        chronod_vm.mem[lookup_addr..lookup_addr + req_len].copy_from_slice(&req_buf[..req_len]);
+
+        assert_eq!(
+            hub.try_route_send_with_mode(&chronod, lookup_addr as u64, req_len, &[], None, true),
+            Some(0)
+        );
+        // Must forward directly to real launchd so launchd formats the authentic
+        // 0x4000_0324 BOOTSTRAP_UNKNOWN_SERVICE reply without crashing chronod.
+        assert!(chronod
+            .vpm_inbox
+            .pop_matching(&chronod.ports, lookup_reply_port)
+            .is_none());
+        let forwarded = launchd
+            .vpm_inbox
+            .pop_matching(&launchd.ports, launchd_recv)
+            .expect("launchd must receive 0x4000_0324 lookup for duetactivityscheduler");
+        assert_eq!(read_u32(&forwarded.bytes, 20), 0x4000_0324);
     }
 }

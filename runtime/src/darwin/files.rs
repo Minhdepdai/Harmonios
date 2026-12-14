@@ -15,7 +15,11 @@ const ENOENT: u32 = 2;
 const EBADF: u32 = 9;
 const ENAMETOOLONG: u32 = 63;
 
-fn read_path(process: &Process, address: u64, path: &mut [u8; MAX_PATH]) -> Result<usize, u32> {
+pub(super) fn read_path(
+    process: &Process,
+    address: u64,
+    path: &mut [u8; MAX_PATH],
+) -> Result<usize, u32> {
     if address == 0 {
         return Err(EFAULT);
     }
@@ -27,7 +31,7 @@ fn read_path(process: &Process, address: u64, path: &mut [u8; MAX_PATH]) -> Resu
     }
 }
 
-fn rooted_relative_path(
+pub(super) fn rooted_relative_path(
     process: &Process,
     descriptor: u32,
     path: &[u8],
@@ -47,12 +51,15 @@ fn rooted_relative_path(
     Ok((parent, size))
 }
 
-fn fstatat_path(
+pub(super) fn fstatat_path(
     process: &Process,
     descriptor: i32,
     path: &[u8],
 ) -> Result<([u8; MAX_PATH], usize), u32> {
     if path.first() == Some(&b'/') {
+        if path.len() >= MAX_PATH {
+            return Err(ENAMETOOLONG);
+        }
         let mut rooted = [0u8; MAX_PATH];
         rooted[..path.len()].copy_from_slice(path);
         return Ok((rooted, path.len()));
@@ -1931,14 +1938,6 @@ pub(super) fn mutate(process: &Process, frame: &TrapFrame, number: i32) -> Optio
             0,
         ),
         475 => (136, args[0] as i32, args[1], None, false, args[2] as u32),
-        487 if (args[2] & !0x1f) == 0 => (
-            128,
-            AT_FDCWD,
-            args[0],
-            Some((AT_FDCWD, args[1])),
-            false,
-            (args[2] as u32) & 0x7,
-        ),
         488 if (args[4] & !0x1f) == 0 => (
             128,
             args[0] as i32,
@@ -2050,6 +2049,202 @@ pub(super) fn seek(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
         return Some(Err(EINVAL));
     }
     Some(Ok(position as u64))
+}
+
+/// Opens `path` relative to `dir_fd` (or `AT_FDCWD`), registering the resulting
+/// host descriptor in `process.files`. Shared by `F_OPENFROM` and `open_extended`.
+#[allow(dead_code)]
+pub(super) fn open_from_dir(
+    process: &Process,
+    dir_fd: i32,
+    path: &[u8],
+    flags: u32,
+    mode: u32,
+) -> Result<u32, u32> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    let open = process.open.ok_or(78u32)?; // ENOSYS
+    let close = process.close.ok_or(78u32)?;
+    let parent = if path.first() != Some(&b'/') && dir_fd != AT_FDCWD {
+        if dir_fd < 0 {
+            return Err(EBADF);
+        }
+        process.files.host(dir_fd as u32).ok_or(EBADF)?
+    } else {
+        -1
+    };
+    let (resolved, size) = fstatat_path(process, dir_fd, path)?;
+    let slice = &resolved[..size];
+    if super::pty::is_ptmx_path(slice) {
+        return super::pty::open_ptmx(process).map_err(|e| e.code());
+    }
+    if super::pty::is_slave_tty_path(slice) {
+        return super::pty::open_slave(process, slice).map_err(|e| e.code());
+    }
+    let mut host = -1i32;
+    let error = unsafe {
+        open(
+            process.host_context,
+            parent,
+            resolved.as_ptr(),
+            size,
+            flags,
+            mode,
+            &mut host,
+        )
+    };
+    if error != 0 {
+        return Err(error);
+    }
+    if let Some(guest) = process.files.insert_path(host, slice) {
+        Ok(guest)
+    } else {
+        if host >= 0 {
+            unsafe {
+                close(process.host_context, host);
+            }
+        }
+        Err(if host < 0 { 5 } else { 24 }) // EIO / EMFILE
+    }
+}
+
+/// Unlinks `path` relative to `dir_fd` (or `AT_FDCWD`). Shared by `F_UNLINKFROM`.
+#[allow(dead_code)]
+pub(super) fn unlink_from_dir(
+    process: &Process,
+    dir_fd: i32,
+    path: &[u8],
+    flags: u32,
+) -> Result<(), u32> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    if flags & !0x80 != 0 {
+        return Err(EINVAL);
+    }
+    let mutate = process.file_mutate.ok_or(30u32)?; // EROFS
+    let (resolved, size) = fstatat_path(process, dir_fd, path)?;
+    let err = unsafe {
+        mutate(
+            process.host_context,
+            10, // unlink/rmdir
+            resolved.as_ptr(),
+            size,
+            std::ptr::null(),
+            0,
+            flags,
+        )
+    };
+    if err == 0 {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+/// Creates a directory relative to `dir_fd` (or `AT_FDCWD`). Shared by `mkdir_extended`.
+#[allow(dead_code)]
+pub(super) fn mkdir_path(
+    process: &Process,
+    dir_fd: i32,
+    path: &[u8],
+    mode: u32,
+) -> Result<(), u32> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    let mutate = process.file_mutate.ok_or(30u32)?; // EROFS
+    let (resolved, size) = fstatat_path(process, dir_fd, path)?;
+    let err = unsafe {
+        mutate(
+            process.host_context,
+            136, // mkdir
+            resolved.as_ptr(),
+            size,
+            std::ptr::null(),
+            0,
+            mode & 0o7777,
+        )
+    };
+    if err == 0 {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+/// Creates a FIFO or regular file node relative to `dir_fd` (`mkfifo`/`mkfifoat`/`mknod`/`mknodat`).
+/// Character/block device creation requires kernel privilege and returns `EPERM`.
+#[allow(dead_code)]
+pub(super) fn make_special_node(
+    process: &Process,
+    dir_fd: i32,
+    path: &[u8],
+    mode: u32,
+    _dev: u32,
+    fifo_only: bool,
+) -> Result<(), u32> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    let (resolved, size) = fstatat_path(process, dir_fd, path)?;
+    let ftype = mode & 0o170000;
+    if !fifo_only {
+        match ftype {
+            0 | 0o010000 | 0o100000 => {}          // default / S_IFIFO / S_IFREG
+            0o020000 | 0o060000 => return Err(1),  // S_IFCHR / S_IFBLK -> EPERM
+            _ => return Err(EINVAL),
+        }
+    }
+    // Check if target already exists when file_stat is available.
+    if let Some(stat_cb) = process.file_stat {
+        let mut st = [0u8; STAT64_SIZE];
+        let st_err = unsafe {
+            stat_cb(
+                process.host_context,
+                -1,
+                resolved.as_ptr(),
+                size,
+                1, // AT_SYMLINK_NOFOLLOW
+                st.as_mut_ptr(),
+                st.len(),
+            )
+        };
+        if st_err == 0 {
+            return Err(17); // EEXIST
+        }
+    }
+    let open = process.open.ok_or(30u32)?; // EROFS
+    let close = process.close.ok_or(30u32)?;
+    let parent = if path.first() != Some(&b'/') && dir_fd != AT_FDCWD {
+        process.files.host(dir_fd as u32).ok_or(EBADF)?
+    } else {
+        -1
+    };
+    // Darwin O_RDWR(0x2) | O_CREAT(0x200) | O_EXCL(0x800) = 0xa02
+    const DARWIN_O_CREAT_EXCL_RDWR: u32 = 0x0a02;
+    let mut host = -1i32;
+    let err = unsafe {
+        open(
+            process.host_context,
+            parent,
+            resolved.as_ptr(),
+            size,
+            DARWIN_O_CREAT_EXCL_RDWR,
+            mode & 0o7777,
+            &mut host,
+        )
+    };
+    if err != 0 {
+        return Err(err);
+    }
+    if host >= 0 {
+        unsafe {
+            close(process.host_context, host);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

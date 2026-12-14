@@ -127,6 +127,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     }
                     MachPortRight::PortSet => process.ports.modify_port_set_refs(name, delta),
                     MachPortRight::DeadName => process.ports.modify_dead_name_refs(name, delta),
+                    MachPortRight::LabelH => KernReturn::InvalidValue.code(),
                 });
             }
             return match MachPortRight::from_raw(raw_right) {

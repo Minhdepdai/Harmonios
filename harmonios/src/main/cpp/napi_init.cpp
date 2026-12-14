@@ -4,6 +4,7 @@
 #include "guest_registry.h"
 #include "vpm_daemons.h"
 #include "vpm_simulator.h"
+#include "vpm_hardware_bridge.h"
 #include "entry_prologue.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
@@ -1487,6 +1488,40 @@ napi_value GetIosSimulatorStatus(napi_env env, napi_callback_info)
     return Text(env, hm_ios_simulator_status_json());
 }
 
+napi_value SetIosSimulatorMicPermission(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool granted = false;
+    if (argc >= 1) {
+        (void)napi_get_value_bool(env, args[0], &granted);
+    }
+    hm_vpm_hw_set_mic_permission(granted);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value SetIosSimulatorBluetoothState(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value args[2] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t cbState = 5;
+    bool poweredOn = true;
+    if (argc >= 1) {
+        (void)napi_get_value_uint32(env, args[0], &cbState);
+    }
+    if (argc >= 2) {
+        (void)napi_get_value_bool(env, args[1], &poweredOn);
+    }
+    hm_vpm_hw_set_bluetooth_state(cbState, poweredOn);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
 napi_value AttachIosSimulatorAppWindow(napi_env env, napi_callback_info info)
 {
     size_t argc = 3;
@@ -1607,6 +1642,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"dispatchIosSimulatorTouch",nullptr,DispatchIosSimulatorTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorButton",nullptr,DispatchIosSimulatorButton,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorMicPermission",nullptr,SetIosSimulatorMicPermission,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorBluetoothState",nullptr,SetIosSimulatorBluetoothState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"attachIosSimulatorAppWindow",nullptr,AttachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"detachIosSimulatorAppWindow",nullptr,DetachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"createProjectedWindow",nullptr,CreateProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},

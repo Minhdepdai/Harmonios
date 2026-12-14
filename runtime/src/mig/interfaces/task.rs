@@ -10,7 +10,148 @@ use crate::mig::ids::{
 };
 use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TaskExceptionEntry {
+    mask: u32,
+    port: u32,
+    behavior: u32,
+    flavor: u32,
+}
+
+#[derive(Clone, Debug)]
+struct TaskMigState {
+    resource_notify_port: u32,
+    extra_special_ports: HashMap<u32, u32>,
+    voucher_port: u32,
+    exception_ports: Vec<TaskExceptionEntry>,
+    exc_guard_behavior: u32,
+    affinity_tag: u32,
+    flags: u32,
+    dyld_all_image_info_addr: u64,
+    dyld_all_image_info_size: u64,
+    dyld_all_image_info_format: u32,
+    power_info: [u32; 12],
+    security_config: u32,
+    ipc_space_policy: u32,
+    policy: u32,
+    policy_base: Vec<u32>,
+    policy_limit: Vec<u32>,
+    policy_flavors: HashMap<u32, Vec<u32>>,
+    phys_footprint_limit: i32,
+    corpse_forking_behavior: u32,
+}
+
+impl Default for TaskMigState {
+    fn default() -> Self {
+        Self {
+            resource_notify_port: 0,
+            extra_special_ports: HashMap::new(),
+            voucher_port: 0,
+            exception_ports: Vec::new(),
+            exc_guard_behavior: 0,
+            affinity_tag: 0,
+            flags: 0x3,
+            dyld_all_image_info_addr: 0,
+            dyld_all_image_info_size: 0,
+            dyld_all_image_info_format: 1,
+            power_info: [0; 12],
+            security_config: 0,
+            ipc_space_policy: 0,
+            policy: SchedulingPolicy::Timeshare.raw(),
+            policy_base: Vec::new(),
+            policy_limit: Vec::new(),
+            policy_flavors: HashMap::new(),
+            phys_footprint_limit: -1,
+            corpse_forking_behavior: 0,
+        }
+    }
+}
+
+type TaskStateKey = (u32, usize);
+
+fn task_state_map() -> &'static Mutex<HashMap<TaskStateKey, TaskMigState>> {
+    static TASK_STATE: OnceLock<Mutex<HashMap<TaskStateKey, TaskMigState>>> = OnceLock::new();
+    TASK_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn task_state_key(process: &Process, target_pid: u32) -> TaskStateKey {
+    let instance = if target_pid == process.pid && !vpm_proc::is_simulator_mode() {
+        Arc::as_ptr(&process.vpm_inbox) as usize
+    } else {
+        0
+    };
+    (target_pid, instance)
+}
+
+fn with_task_state<R>(process: &Process, target_pid: u32, f: impl FnOnce(&TaskMigState) -> R) -> R {
+    let key = task_state_key(process, target_pid);
+    let map = task_state_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = map.get(&key) {
+        f(state)
+    } else {
+        let default_state = TaskMigState::default();
+        f(&default_state)
+    }
+}
+
+fn with_task_state_mut<R>(
+    process: &Process,
+    target_pid: u32,
+    f: impl FnOnce(&mut TaskMigState) -> R,
+) -> R {
+    let key = task_state_key(process, target_pid);
+    let mut map = task_state_map().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(key).or_default();
+    f(entry)
+}
+
+fn apply_exception_ports(
+    entries: &mut Vec<TaskExceptionEntry>,
+    mask: u32,
+    port: u32,
+    behavior: u32,
+    flavor: u32,
+) {
+    for entry in entries.iter_mut() {
+        entry.mask &= !mask;
+    }
+    entries.retain(|e| e.mask != 0);
+    if port != 0 && mask != 0 {
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|e| e.port == port && e.behavior == behavior && e.flavor == flavor)
+        {
+            existing.mask |= mask;
+        } else if entries.len() < 32 {
+            entries.push(TaskExceptionEntry {
+                mask,
+                port,
+                behavior,
+                flavor,
+            });
+        }
+    }
+}
+
+fn matching_exception_ports(entries: &[TaskExceptionEntry], mask: u32) -> Vec<TaskExceptionEntry> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let matched = e.mask & mask;
+            (matched != 0).then_some(TaskExceptionEntry {
+                mask: matched,
+                port: e.port,
+                behavior: e.behavior,
+                flavor: e.flavor,
+            })
+        })
+        .take(32)
+        .collect()
+}
 
 pub struct TaskSubsystem;
 
@@ -27,6 +168,87 @@ impl TaskSubsystem {
         MigEncoder::write_ndr(&mut reply, 24);
         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
         MigEncoder::write_word(&mut reply, 36, words);
+        MigReply::LargeBuffer {
+            bytes: reply,
+            complex: false,
+        }
+    }
+
+    fn encode_u32_info(rcv_cap: u32, count: u32, value: u32) -> MigReply {
+        if count < 1 {
+            return MigReply::kern_return(KernReturn::InvalidArgument);
+        }
+        if rcv_cap < 44 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = [0u8; 72];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+        MigEncoder::write_word(&mut reply, 36, 1);
+        MigEncoder::write_word(&mut reply, 40, value);
+        MigReply::Buffer {
+            bytes: reply,
+            size: 44,
+            complex: false,
+        }
+    }
+
+    fn encode_exception_ports_reply(
+        process: &Process,
+        rcv_cap: u32,
+        entries: &[TaskExceptionEntry],
+    ) -> MigReply {
+        let n = entries.len().min(32);
+        let reply_size = 424 + n * 12;
+        if rcv_cap < reply_size as u32 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = vec![0u8; reply_size];
+        MigEncoder::write_word(&mut reply, 24, 32);
+        for (i, entry) in entries[..n].iter().enumerate() {
+            if entry.port != 0 {
+                let _ = process.ports.acquire_send(entry.port);
+            }
+            MigEncoder::write_port_descriptor(
+                &mut reply,
+                28 + i * 12,
+                entry.port,
+                PortDisposition::MoveSend,
+            );
+        }
+        MigEncoder::write_ndr(&mut reply, 412);
+        MigEncoder::write_word(&mut reply, 420, n as u32);
+        for (i, entry) in entries[..n].iter().enumerate() {
+            MigEncoder::write_word(&mut reply, 424 + i * 4, entry.mask);
+            MigEncoder::write_word(&mut reply, 424 + n * 4 + i * 4, entry.behavior);
+            MigEncoder::write_word(&mut reply, 424 + n * 8 + i * 4, entry.flavor);
+        }
+        MigReply::LargeBuffer {
+            bytes: reply,
+            complex: true,
+        }
+    }
+
+    fn encode_exception_ports_info_reply(
+        rcv_cap: u32,
+        entries: &[TaskExceptionEntry],
+    ) -> MigReply {
+        let n = entries.len().min(32);
+        let reply_size = 40 + n * 20;
+        if rcv_cap < reply_size as u32 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = vec![0u8; reply_size];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+        MigEncoder::write_word(&mut reply, 36, n as u32);
+        for (i, entry) in entries[..n].iter().enumerate() {
+            MigEncoder::write_word(&mut reply, 40 + i * 4, entry.mask);
+            MigEncoder::write_word(&mut reply, 40 + n * 4 + i * 8, entry.port);
+            MigEncoder::write_word(&mut reply, 40 + n * 4 + i * 8 + 4, entry.port);
+            MigEncoder::write_word(&mut reply, 40 + n * 12 + i * 4, entry.behavior);
+            MigEncoder::write_word(&mut reply, 40 + n * 16 + i * 4, entry.flavor);
+        }
         MigReply::LargeBuffer {
             bytes: reply,
             complex: false,
@@ -152,13 +374,14 @@ impl MigSubsystem for TaskSubsystem {
                         if rcv_cap < REPLY_SIZE {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let policy = with_task_state(process, target_pid, |s| s.policy);
                         let mut reply = [0u8; 72];
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, WORDS);
                         MigEncoder::write_word(&mut reply, 44, 512 * 1024 * 1024);
                         MigEncoder::write_word(&mut reply, 48, 128 * 1024 * 1024);
-                        MigEncoder::write_word(&mut reply, 68, SchedulingPolicy::Timeshare.raw());
+                        MigEncoder::write_word(&mut reply, 68, policy);
                         Some(MigReply::Buffer {
                             bytes: reply,
                             size: REPLY_SIZE as usize,
@@ -174,13 +397,14 @@ impl MigSubsystem for TaskSubsystem {
                         if rcv_cap < REPLY_SIZE {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let policy = with_task_state(process, target_pid, |s| s.policy);
                         let mut reply = vec![0u8; REPLY_SIZE as usize];
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, BASIC64_WORDS);
                         MigEncoder::write_quad(&mut reply, 44, 512 * 1024 * 1024);
                         MigEncoder::write_quad(&mut reply, 52, 128 * 1024 * 1024);
-                        MigEncoder::write_word(&mut reply, 76, SchedulingPolicy::Timeshare.raw());
+                        MigEncoder::write_word(&mut reply, 76, policy);
                         Some(MigReply::LargeBuffer {
                             bytes: reply,
                             complex: false,
@@ -192,7 +416,32 @@ impl MigSubsystem for TaskSubsystem {
                     TaskInfoFlavor::SchedTimeshare
                     | TaskInfoFlavor::SchedRr
                     | TaskInfoFlavor::SchedFifo
-                    | TaskInfoFlavor::Sched => Some(Self::encode_zeroed_info(rcv_cap, count, 5)),
+                    | TaskInfoFlavor::Sched => {
+                        if count < 5 {
+                            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                        }
+                        const WORDS: u32 = 5;
+                        const REPLY_SIZE: u32 = 40 + WORDS * 4;
+                        if rcv_cap < REPLY_SIZE {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let (base, limit) = with_task_state(process, target_pid, |s| {
+                            (s.policy_base.clone(), s.policy_limit.clone())
+                        });
+                        let mut reply = vec![0u8; REPLY_SIZE as usize];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, WORDS);
+                        MigEncoder::write_word(&mut reply, 40, limit.first().copied().unwrap_or(63));
+                        MigEncoder::write_word(&mut reply, 44, base.first().copied().unwrap_or(31));
+                        for (i, &w) in base.iter().skip(1).take(3).enumerate() {
+                            MigEncoder::write_word(&mut reply, 48 + i * 4, w);
+                        }
+                        Some(MigReply::LargeBuffer {
+                            bytes: reply,
+                            complex: false,
+                        })
+                    }
                     TaskInfoFlavor::SecurityToken => {
                         const WORDS: u32 = 2;
                         const REPLY_SIZE: u32 = 40 + WORDS * 4;
@@ -289,8 +538,17 @@ impl MigSubsystem for TaskSubsystem {
                             complex: false,
                         })
                     }
-                    TaskInfoFlavor::AffinityTag | TaskInfoFlavor::SecurityConfig | TaskInfoFlavor::IpcSpacePolicy => {
-                        Some(Self::encode_zeroed_info(rcv_cap, count, 1))
+                    TaskInfoFlavor::AffinityTag => {
+                        let tag = with_task_state(process, target_pid, |s| s.affinity_tag);
+                        Some(Self::encode_u32_info(rcv_cap, count, tag))
+                    }
+                    TaskInfoFlavor::SecurityConfig => {
+                        let cfg = with_task_state(process, target_pid, |s| s.security_config);
+                        Some(Self::encode_u32_info(rcv_cap, count, cfg))
+                    }
+                    TaskInfoFlavor::IpcSpacePolicy => {
+                        let pol = with_task_state(process, target_pid, |s| s.ipc_space_policy);
+                        Some(Self::encode_u32_info(rcv_cap, count, pol))
                     }
                     TaskInfoFlavor::Dyld => {
                         const WORDS: u32 = 5;
@@ -301,11 +559,20 @@ impl MigSubsystem for TaskSubsystem {
                         if rcv_cap < REPLY_SIZE {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let (addr, size, fmt) = with_task_state(process, target_pid, |s| {
+                            (
+                                s.dyld_all_image_info_addr,
+                                s.dyld_all_image_info_size,
+                                s.dyld_all_image_info_format,
+                            )
+                        });
                         let mut reply = [0u8; 72];
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, WORDS);
-                        MigEncoder::write_word(&mut reply, 56, 1);
+                        MigEncoder::write_quad(&mut reply, 40, addr);
+                        MigEncoder::write_quad(&mut reply, 48, size);
+                        MigEncoder::write_word(&mut reply, 56, fmt);
                         Some(MigReply::Buffer {
                             bytes: reply,
                             size: REPLY_SIZE as usize,
@@ -322,6 +589,7 @@ impl MigSubsystem for TaskSubsystem {
                         if rcv_cap < REPLY_SIZE {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let policy = with_task_state(process, target_pid, |s| s.policy);
                         let mut reply = vec![0u8; REPLY_SIZE as usize];
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
@@ -329,19 +597,55 @@ impl MigSubsystem for TaskSubsystem {
                         MigEncoder::write_quad(&mut reply, 40, 512 * 1024 * 1024);
                         MigEncoder::write_quad(&mut reply, 48, 128 * 1024 * 1024);
                         MigEncoder::write_quad(&mut reply, 56, 128 * 1024 * 1024);
-                        MigEncoder::write_word(&mut reply, 80, SchedulingPolicy::Timeshare.raw());
+                        MigEncoder::write_word(&mut reply, 80, policy);
                         Some(MigReply::LargeBuffer {
                             bytes: reply,
                             complex: false,
                         })
                     }
-                    TaskInfoFlavor::Power => Some(Self::encode_zeroed_info(rcv_cap, count, 12)),
+                    TaskInfoFlavor::Power => {
+                        const WORDS: u32 = 12;
+                        const REPLY_SIZE: u32 = 40 + WORDS * 4;
+                        if count < WORDS {
+                            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                        }
+                        if rcv_cap < REPLY_SIZE {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let power = with_task_state(process, target_pid, |s| s.power_info);
+                        let mut reply = vec![0u8; REPLY_SIZE as usize];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, WORDS);
+                        for (i, w) in power.into_iter().enumerate() {
+                            MigEncoder::write_word(&mut reply, 40 + i * 4, w);
+                        }
+                        Some(MigReply::LargeBuffer {
+                            bytes: reply,
+                            complex: false,
+                        })
+                    }
                     TaskInfoFlavor::PowerV2 => {
                         let words = count.min(24);
                         if words < 12 {
                             return Some(MigReply::kern_return(KernReturn::InvalidArgument));
                         }
-                        Some(Self::encode_zeroed_info(rcv_cap, count, words))
+                        let reply_size = 40 + words * 4;
+                        if rcv_cap < reply_size {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let power = with_task_state(process, target_pid, |s| s.power_info);
+                        let mut reply = vec![0u8; reply_size as usize];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, words);
+                        for (i, w) in power.into_iter().enumerate() {
+                            MigEncoder::write_word(&mut reply, 40 + i * 4, w);
+                        }
+                        Some(MigReply::LargeBuffer {
+                            bytes: reply,
+                            complex: false,
+                        })
                     }
                     TaskInfoFlavor::TaskVmInfo
                     | TaskInfoFlavor::TaskVmInfoPurgeable
@@ -355,6 +659,13 @@ impl MigSubsystem for TaskSubsystem {
                         if rcv_cap < reply_size {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let limit_mb =
+                            with_task_state(process, target_pid, |s| s.phys_footprint_limit);
+                        let limit_bytes = if limit_mb >= 0 {
+                            (limit_mb as u64).saturating_mul(1024 * 1024)
+                        } else {
+                            2 * 1024 * 1024 * 1024
+                        };
                         let mut reply = vec![0u8; reply_size as usize];
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
@@ -368,7 +679,7 @@ impl MigSubsystem for TaskSubsystem {
                             MigEncoder::write_quad(&mut reply, 40 + 160, 128 * 1024 * 1024);
                         }
                         if words * 4 >= 232 {
-                            MigEncoder::write_quad(&mut reply, 40 + 224, 2 * 1024 * 1024 * 1024);
+                            MigEncoder::write_quad(&mut reply, 40 + 224, limit_bytes);
                         }
                         Some(MigReply::LargeBuffer {
                             bytes: reply,
@@ -376,24 +687,8 @@ impl MigSubsystem for TaskSubsystem {
                         })
                     }
                     TaskInfoFlavor::Flags => {
-                        const WORDS: u32 = 1;
-                        const REPLY_SIZE: u32 = 40 + WORDS * 4;
-                        if count < WORDS {
-                            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
-                        }
-                        if rcv_cap < REPLY_SIZE {
-                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                        }
-                        let mut reply = [0u8; 72];
-                        MigEncoder::write_ndr(&mut reply, 24);
-                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                        MigEncoder::write_word(&mut reply, 36, WORDS);
-                        MigEncoder::write_word(&mut reply, 40, 0x3);
-                        Some(MigReply::Buffer {
-                            bytes: reply,
-                            size: REPLY_SIZE as usize,
-                            complex: false,
-                        })
+                        let flags = with_task_state(process, target_pid, |s| s.flags);
+                        Some(Self::encode_u32_info(rcv_cap, count, flags))
                     }
                     TaskInfoFlavor::VmSharedCache | TaskInfoFlavor::SharedRegion => {
                         const WORDS: u32 = 4;
@@ -516,12 +811,18 @@ impl MigSubsystem for TaskSubsystem {
                         if rcv_cap < 40 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let mut port = with_task_state(process, target_pid, |s| {
+                            s.extra_special_ports.get(&which_port).copied().unwrap_or(0)
+                        });
+                        if port != 0 && !process.ports.acquire_send(port) {
+                            port = 0;
+                        }
                         let mut reply = [0u8; 72];
                         MigEncoder::write_word(&mut reply, 24, 1);
                         MigEncoder::write_port_descriptor(
                             &mut reply,
                             28,
-                            0,
+                            port,
                             PortDisposition::MoveSend,
                         );
                         return Some(MigReply::Buffer {
@@ -619,7 +920,15 @@ impl MigSubsystem for TaskSubsystem {
                             (svc, PortDisposition::MoveSend)
                         }
                     }
-                    TaskSpecialPort::ResourceNotify => (0, PortDisposition::MoveSend),
+                    TaskSpecialPort::ResourceNotify => {
+                        let port =
+                            with_task_state(process, target_pid, |s| s.resource_notify_port);
+                        if port != 0 && process.ports.acquire_send(port) {
+                            (port, PortDisposition::MoveSend)
+                        } else {
+                            (0, PortDisposition::MoveSend)
+                        }
+                    }
                 };
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
@@ -655,6 +964,10 @@ impl MigSubsystem for TaskSubsystem {
                         if rcv_cap < 36 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let port = request.word(28)? & 0x0fff_ffff;
+                        with_task_state_mut(process, target_pid, |s| {
+                            s.extra_special_ports.insert(raw_which, port);
+                        });
                         return Some(MigReply::kern_return(KernReturn::Success));
                     }
                     return Some(MigReply::kern_return(KernReturn::InvalidArgument));
@@ -708,6 +1021,9 @@ impl MigSubsystem for TaskSubsystem {
                         }
                     }
                     TaskSpecialPort::ResourceNotify => {
+                        with_task_state_mut(process, target_pid, |s| {
+                            s.resource_notify_port = port;
+                        });
                         Some(MigReply::kern_return(KernReturn::Success))
                     }
                     TaskSpecialPort::Kernel
@@ -720,64 +1036,63 @@ impl MigSubsystem for TaskSubsystem {
                 }
             }
             TaskRoutine::SetExceptionPorts => {
-                if request.size != 60 || !request.is_complex() || !request.has_ndr_at(40) {
+                if request.size != 60
+                    || !request.is_complex()
+                    || request.word(24)? != 1
+                    || !request.has_ndr_at(40)
+                {
                     return None;
                 }
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
+                let port = request.word(28)? & 0x0fff_ffff;
+                let mask = request.word(48)?;
+                let behavior = request.word(52)?;
+                let flavor = request.word(56)?;
+                with_task_state_mut(process, target_pid, |s| {
+                    apply_exception_ports(&mut s.exception_ports, mask, port, behavior, flavor);
+                });
                 Some(MigReply::kern_return(KernReturn::Success))
             }
             TaskRoutine::GetExceptionPorts => {
                 if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
                     return None;
                 }
-                const EMPTY_REPLY_SIZE: u32 = 424;
-                if rcv_cap < EMPTY_REPLY_SIZE {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                }
-                let mut reply = vec![0u8; EMPTY_REPLY_SIZE as usize];
-                MigEncoder::write_word(&mut reply, 24, 32);
-                MigEncoder::write_ndr(&mut reply, 412);
-                MigEncoder::write_word(&mut reply, 420, 0);
-                Some(MigReply::LargeBuffer {
-                    bytes: reply,
-                    complex: true,
-                })
+                let mask = request.word(32)?;
+                let entries = with_task_state(process, target_pid, |s| {
+                    matching_exception_ports(&s.exception_ports, mask)
+                });
+                Some(Self::encode_exception_ports_reply(process, rcv_cap, &entries))
             }
             TaskRoutine::SwapExceptionPorts => {
-                if request.size != 60 || !request.is_complex() || !request.has_ndr_at(40) {
+                if request.size != 60
+                    || !request.is_complex()
+                    || request.word(24)? != 1
+                    || !request.has_ndr_at(40)
+                {
                     return None;
                 }
-                const EMPTY_REPLY_SIZE: u32 = 424;
-                if rcv_cap < EMPTY_REPLY_SIZE {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                }
-                let mut reply = vec![0u8; EMPTY_REPLY_SIZE as usize];
-                MigEncoder::write_word(&mut reply, 24, 32);
-                MigEncoder::write_ndr(&mut reply, 412);
-                MigEncoder::write_word(&mut reply, 420, 0);
-                Some(MigReply::LargeBuffer {
-                    bytes: reply,
-                    complex: true,
-                })
+                let port = request.word(28)? & 0x0fff_ffff;
+                let mask = request.word(48)?;
+                let behavior = request.word(52)?;
+                let flavor = request.word(56)?;
+                let old = with_task_state_mut(process, target_pid, |s| {
+                    let old = matching_exception_ports(&s.exception_ports, mask);
+                    apply_exception_ports(&mut s.exception_ports, mask, port, behavior, flavor);
+                    old
+                });
+                Some(Self::encode_exception_ports_reply(process, rcv_cap, &old))
             }
             TaskRoutine::GetExceptionPortsInfo => {
                 if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
                     return None;
                 }
-                if rcv_cap < 40 {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                }
-                let mut reply = [0u8; 72];
-                MigEncoder::write_ndr(&mut reply, 24);
-                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 0);
-                Some(MigReply::Buffer {
-                    bytes: reply,
-                    size: 40,
-                    complex: false,
-                })
+                let mask = request.word(32)?;
+                let entries = with_task_state(process, target_pid, |s| {
+                    matching_exception_ports(&s.exception_ports, mask)
+                });
+                Some(Self::encode_exception_ports_info_reply(rcv_cap, &entries))
             }
             TaskRoutine::SemaphoreCreate => {
                 if request.size != 40 || request.is_complex() || !request.has_ndr_at(24) {
@@ -794,6 +1109,9 @@ impl MigSubsystem for TaskSubsystem {
                     Ok(name) => name,
                     Err(error) => return Some(MigReply::failure(error)),
                 };
+                process
+                    .ports
+                    .set_kobject(service, 26 /* IKOT_SEMAPHORE */, u64::from(service));
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
                 MigEncoder::write_port_descriptor(
@@ -830,10 +1148,11 @@ impl MigSubsystem for TaskSubsystem {
                 if rcv_cap < 40 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
+                let behavior = with_task_state(process, target_pid, |s| s.exc_guard_behavior);
                 let mut reply = [0u8; 72];
                 MigEncoder::write_ndr(&mut reply, 24);
                 MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-                MigEncoder::write_word(&mut reply, 36, 0);
+                MigEncoder::write_word(&mut reply, 36, behavior);
                 Some(MigReply::Buffer {
                     bytes: reply,
                     size: 40,
@@ -847,6 +1166,10 @@ impl MigSubsystem for TaskSubsystem {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
+                let behavior = request.word(32)?;
+                with_task_state_mut(process, target_pid, |s| {
+                    s.exc_guard_behavior = behavior;
+                });
                 Some(MigReply::kern_return(KernReturn::Success))
             }
             TaskRoutine::IsSelf => {
@@ -870,9 +1193,18 @@ impl MigSubsystem for TaskSubsystem {
                 if rcv_cap < 40 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
+                let voucher = with_task_state(process, target_pid, |s| s.voucher_port);
+                if voucher != 0 {
+                    let _ = process.ports.acquire_send(voucher);
+                }
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
-                MigEncoder::write_port_descriptor(&mut reply, 28, 0, PortDisposition::MoveSend);
+                MigEncoder::write_port_descriptor(
+                    &mut reply,
+                    28,
+                    voucher,
+                    PortDisposition::MoveSend,
+                );
                 Some(MigReply::Buffer {
                     bytes: reply,
                     size: 40,
@@ -880,18 +1212,48 @@ impl MigSubsystem for TaskSubsystem {
                 })
             }
             TaskRoutine::SetMachVoucher => {
+                if !request.is_complex() || request.size < 40 || request.word(24)? != 1 {
+                    return None;
+                }
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
+                let desc = MigDecoder::parse_port_descriptor(request, 28)?;
+                let voucher = desc.name & 0x0fff_ffff;
+                if voucher != 0 {
+                    let _ = process.ports.acquire_send(voucher);
+                }
+                with_task_state_mut(process, target_pid, |s| {
+                    s.voucher_port = voucher;
+                });
                 Some(MigReply::kern_return(KernReturn::Success))
             }
             TaskRoutine::SwapMachVoucher => {
+                if !request.is_complex() || request.size < 40 || request.word(24)? < 1 {
+                    return None;
+                }
                 if rcv_cap < 40 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
+                let new_desc = MigDecoder::parse_port_descriptor(request, 28)?;
+                let new_voucher = new_desc.name & 0x0fff_ffff;
+                if new_voucher != 0 {
+                    let _ = process.ports.acquire_send(new_voucher);
+                }
+                let old_voucher = with_task_state_mut(process, target_pid, |s| {
+                    std::mem::replace(&mut s.voucher_port, new_voucher)
+                });
+                if old_voucher != 0 {
+                    let _ = process.ports.acquire_send(old_voucher);
+                }
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
-                MigEncoder::write_port_descriptor(&mut reply, 28, 0, PortDisposition::MoveSend);
+                MigEncoder::write_port_descriptor(
+                    &mut reply,
+                    28,
+                    old_voucher,
+                    PortDisposition::MoveSend,
+                );
                 Some(MigReply::Buffer {
                     bytes: reply,
                     size: 40,
@@ -1048,12 +1410,230 @@ impl MigSubsystem for TaskSubsystem {
                     complex: true,
                 })
             }
-            TaskRoutine::SetInfo
-            | TaskRoutine::PolicySet
-            | TaskRoutine::SetPolicy
-            | TaskRoutine::SetPhysFootprintLimit
-            | TaskRoutine::SetCorpseForkingBehavior
-            | TaskRoutine::RegisterDyldImageInfos
+            TaskRoutine::SetInfo => {
+                if request.size < 40 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let Some(flavor) = TaskInfoFlavor::from_raw(request.word(32)?) else {
+                    return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                };
+                let count = request.word(36)? as usize;
+                if count > 94 || request.size < 40 + count * 4 {
+                    return None;
+                }
+                with_task_state_mut(process, target_pid, |s| match flavor {
+                    TaskInfoFlavor::AffinityTag if count >= 1 => {
+                        if let Some(v) = request.word(40) {
+                            s.affinity_tag = v;
+                        }
+                    }
+                    TaskInfoFlavor::Flags if count >= 1 => {
+                        if let Some(v) = request.word(40) {
+                            s.flags = v;
+                        }
+                    }
+                    TaskInfoFlavor::Dyld if count >= 5 => {
+                        if let (Some(a), Some(sz), Some(fmt)) =
+                            (request.quad(40), request.quad(48), request.word(56))
+                        {
+                            s.dyld_all_image_info_addr = a;
+                            s.dyld_all_image_info_size = sz;
+                            s.dyld_all_image_info_format = fmt;
+                        }
+                    }
+                    TaskInfoFlavor::Power if count >= 1 => {
+                        for i in 0..count.min(12) {
+                            if let Some(w) = request.word(40 + i * 4) {
+                                s.power_info[i] = w;
+                            }
+                        }
+                    }
+                    TaskInfoFlavor::SecurityConfig if count >= 1 => {
+                        if let Some(v) = request.word(40) {
+                            s.security_config = v;
+                        }
+                    }
+                    TaskInfoFlavor::IpcSpacePolicy if count >= 1 => {
+                        if let Some(v) = request.word(40) {
+                            s.ipc_space_policy = v;
+                        }
+                    }
+                    _ => {}
+                });
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            TaskRoutine::PolicySet => {
+                if request.size < 40 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let flavor = request.word(32)?;
+                let count = request.word(36)? as usize;
+                if count > 16 || request.size < 40 + count * 4 {
+                    return None;
+                }
+                let mut params = Vec::with_capacity(count);
+                for i in 0..count {
+                    params.push(request.word(40 + i * 4)?);
+                }
+                with_task_state_mut(process, target_pid, |s| {
+                    s.policy_flavors.insert(flavor, params);
+                });
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            TaskRoutine::PolicyGet => {
+                if request.size != 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                let flavor = request.word(32)?;
+                let max_count = request.word(36)?.min(16) as usize;
+                let get_default = request.word(40)? != 0;
+                let stored = if get_default {
+                    None
+                } else {
+                    with_task_state(process, target_pid, |s| {
+                        s.policy_flavors.get(&flavor).cloned()
+                    })
+                };
+                let (params, is_default) = match stored {
+                    Some(v) => (v, 0u32),
+                    None => (vec![0u32; max_count], 1u32),
+                };
+                let out_cnt = params.len().min(max_count);
+                let reply_size = 44 + out_cnt * 4;
+                if rcv_cap < reply_size as u32 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = vec![0u8; reply_size];
+                MigEncoder::write_ndr(&mut reply, 24);
+                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                MigEncoder::write_word(&mut reply, 36, out_cnt as u32);
+                for (i, &w) in params[..out_cnt].iter().enumerate() {
+                    MigEncoder::write_word(&mut reply, 40 + i * 4, w);
+                }
+                MigEncoder::write_word(&mut reply, 40 + out_cnt * 4, is_default);
+                Some(MigReply::LargeBuffer {
+                    bytes: reply,
+                    complex: false,
+                })
+            }
+            TaskRoutine::Policy => {
+                if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let policy = request.word(32)?;
+                if SchedulingPolicy::from_raw(policy).is_none() {
+                    return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                }
+                let count = request.word(36)? as usize;
+                if count > 16 || request.size < 44 + count * 4 {
+                    return None;
+                }
+                let mut base = Vec::with_capacity(count);
+                for i in 0..count {
+                    base.push(request.word(40 + i * 4)?);
+                }
+                let set_limit = request.word(40 + count * 4)? != 0;
+                with_task_state_mut(process, target_pid, |s| {
+                    s.policy = policy;
+                    if set_limit {
+                        s.policy_limit = base.clone();
+                    }
+                    s.policy_base = base;
+                });
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            TaskRoutine::SetPolicy => {
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let (policy, base, limit) =
+                    if request.is_complex() && request.size >= 60 && request.has_ndr_at(40) {
+                        let policy = request.word(48)?;
+                        let base_cnt = (request.word(52)? as usize).min(16);
+                        let mut base = Vec::with_capacity(base_cnt);
+                        for i in 0..base_cnt {
+                            if let Some(w) = request.word(56 + i * 4) {
+                                base.push(w);
+                            }
+                        }
+                        let limit_off = 56 + base_cnt * 4;
+                        let limit_cnt = request.word(limit_off).unwrap_or(0).min(16) as usize;
+                        let mut limit = Vec::with_capacity(limit_cnt);
+                        for i in 0..limit_cnt {
+                            if let Some(w) = request.word(limit_off + 4 + i * 4) {
+                                limit.push(w);
+                            }
+                        }
+                        (policy, base, limit)
+                    } else if !request.is_complex() && request.size >= 40 && request.has_ndr_at(24) {
+                        let policy = request.word(32)?;
+                        let base_cnt = (request.word(36)? as usize).min(16);
+                        let mut base = Vec::with_capacity(base_cnt);
+                        for i in 0..base_cnt {
+                            if let Some(w) = request.word(40 + i * 4) {
+                                base.push(w);
+                            }
+                        }
+                        (policy, base, Vec::new())
+                    } else {
+                        return None;
+                    };
+                if SchedulingPolicy::from_raw(policy).is_none() {
+                    return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                }
+                with_task_state_mut(process, target_pid, |s| {
+                    s.policy = policy;
+                    s.policy_base = base;
+                    if !limit.is_empty() {
+                        s.policy_limit = limit;
+                    }
+                });
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            TaskRoutine::SetPhysFootprintLimit => {
+                if request.size != 36 || !request.has_ndr_at(24) || request.is_complex() {
+                    return None;
+                }
+                if rcv_cap < 40 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let new_limit = request.word(32)? as i32;
+                let old_limit = with_task_state_mut(process, target_pid, |s| {
+                    std::mem::replace(&mut s.phys_footprint_limit, new_limit)
+                });
+                let mut reply = [0u8; 72];
+                MigEncoder::write_ndr(&mut reply, 24);
+                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                MigEncoder::write_word(&mut reply, 36, old_limit as u32);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: false,
+                })
+            }
+            TaskRoutine::SetCorpseForkingBehavior => {
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                if request.size >= 36 && request.has_ndr_at(24) {
+                    if let Some(b) = request.word(32) {
+                        with_task_state_mut(process, target_pid, |s| {
+                            s.corpse_forking_behavior = b;
+                        });
+                    }
+                }
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            TaskRoutine::RegisterDyldImageInfos
             | TaskRoutine::UnregisterDyldImageInfos
             | TaskRoutine::RegisterDyldSharedCacheImageInfo
             | TaskRoutine::RegisterDyldSetDyldState => {
@@ -1066,9 +1646,7 @@ impl MigSubsystem for TaskSubsystem {
             | TaskRoutine::Terminate
             | TaskRoutine::LockSetCreate
             | TaskRoutine::LockSetDestroy
-            | TaskRoutine::PolicyGet
             | TaskRoutine::Sample
-            | TaskRoutine::Policy
             | TaskRoutine::SetEmulation
             | TaskRoutine::GetEmulationVector
             | TaskRoutine::SetEmulationVector

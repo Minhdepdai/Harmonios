@@ -1019,8 +1019,29 @@ mod tests {
         assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
         assert_eq!(read_u32(&mem, 36), 5);
 
-        // mach_vm_page_query (4814) and vm_map_page_query (3817)
+        // mach_vm_page_query (4814) and vm_map_page_query (3817):
+        // Mapped address (0x100 inside 4096-byte test mem) -> PRESENT | REF (0x5), ref_count=1.
+        // Unmapped address (0x1000_0000 outside test mem) -> disposition=0, ref_count=0.
         for id in [MachVmRoutine::PageQuery.raw(), VmMapRoutine::PageQuery.raw()] {
+            mem.fill(0);
+            MigEncoder::write_ndr(&mut mem, 24);
+            MigEncoder::write_quad(&mut mem, 32, 0x100);
+            assert_eq!(
+                send_mig(
+                    &process,
+                    &mut mem,
+                    IdentityPort::Task.raw(),
+                    local,
+                    id,
+                    40,
+                    false,
+                ),
+                0
+            );
+            assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+            assert_eq!(read_u32(&mem, 36), 0x5);
+            assert_eq!(read_u32(&mem, 40), 1);
+
             mem.fill(0);
             MigEncoder::write_ndr(&mut mem, 24);
             MigEncoder::write_quad(&mut mem, 32, 0x1000_0000);
@@ -1037,8 +1058,931 @@ mod tests {
                 0
             );
             assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
-            assert_eq!(read_u32(&mem, 36), 0x5);
-            assert_eq!(read_u32(&mem, 40), 1);
+            assert_eq!(read_u32(&mem, 36), 0);
+            assert_eq!(read_u32(&mem, 40), 0);
+        }
+    }
+
+    #[test]
+    fn port_mig_stateful_seqno_dnrequest_throttled_qos_and_kobjects() {
+        let mut process = Process::new(31, 1, 600);
+        let mut mem = [0u8; 4096];
+        process.host_context = mem.as_mut_ptr().cast();
+        process.copy_in = Some(test_read);
+        process.copy_out = Some(test_write);
+        assert!(process.ports.acquire_send(IdentityPort::Task.raw()));
+        assert!(process.ports.acquire_send(IdentityPort::Host.raw()));
+        let local = process.ports.construct(0x1000).unwrap();
+        let target = process.ports.construct(0x10).unwrap();
+
+        // 1. SetSeqno (3216) -> GetAttributes(ReceiveStatus | InfoExt) reflects seqno
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, target);
+        MigEncoder::write_word(&mut mem, 36, 77);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachPortRoutine::SetSeqno.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        for (flavor, expected_words) in [
+            (MachPortFlavor::ReceiveStatus.raw(), 10u32),
+            (MachPortFlavor::InfoExt.raw(), 17u32),
+        ] {
+            mem.fill(0);
+            MigEncoder::write_ndr(&mut mem, 24);
+            MigEncoder::write_word(&mut mem, 32, target);
+            MigEncoder::write_word(&mut mem, 36, flavor);
+            MigEncoder::write_word(&mut mem, 40, expected_words);
+            assert_eq!(
+                send_mig(
+                    &process,
+                    &mut mem,
+                    IdentityPort::Task.raw(),
+                    local,
+                    MachPortRoutine::GetAttributes.raw(),
+                    44,
+                    false,
+                ),
+                0
+            );
+            assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+            assert_eq!(read_u32(&mem, 36), expected_words);
+            assert_eq!(read_u32(&mem, 44), 77); // mps_seqno at base + 4
+        }
+
+        // 2. DnrequestInfo (3224): 0 before MACH_NOTIFY_DEAD_NAME, 1 after
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, target);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachPortRoutine::DnrequestInfo.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 36), 0);
+        assert_eq!(read_u32(&mem, 40), 0);
+
+        assert!(process
+            .ports
+            .request_notification(target, NotifyRoutine::DeadName.raw(), local, 21)
+            .is_ok());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, target);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachPortRoutine::DnrequestInfo.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 36), 1);
+        assert_eq!(read_u32(&mem, 40), 1);
+
+        // 3. ServiceThrottled real state
+        assert_eq!(process.ports.set_service_throttled(target, true), 0);
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, target);
+        MigEncoder::write_word(&mut mem, 36, MachPortFlavor::ServiceThrottled.raw());
+        MigEncoder::write_word(&mut mem, 40, 1);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachPortRoutine::GetAttributes.raw(),
+                44,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 40), 1);
+
+        // 4. AllocateQos (3219) applies qos metadata
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, MachPortRight::Receive.as_u32());
+        MigEncoder::write_word(&mut mem, 36, 2); // prealloc
+        MigEncoder::write_word(&mut mem, 40, 256); // len
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachPortRoutine::AllocateQos.raw(),
+                44,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+        assert_eq!(read_u32(&mem, 36), 2);
+        assert_eq!(read_u32(&mem, 40), 256);
+        let qos_port = read_u32(&mem, 44);
+        assert!(process.ports.has_receive(qos_port));
+        assert_eq!(process.ports.qos(qos_port), Some((2, 256)));
+
+        // 5. KernelObject / Kobject identifies Semaphore (26) and Clock (25)
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, 0); // SYNC_POLICY_FIFO
+        MigEncoder::write_word(&mut mem, 36, 1);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::SemaphoreCreate.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        let sem_port = read_u32(&mem, 28);
+        assert_ne!(sem_port, 0);
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, sem_port);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachPortRoutine::Kobject.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+        assert_eq!(read_u32(&mem, 36), 26); // IKOT_SEMAPHORE
+    }
+
+    #[test]
+    fn thread_act_stateful_neon_debug_exception_voucher_special_and_policy() {
+        let mut process = Process::new(32, 1, 700);
+        let mut mem = [0u8; 4096];
+        process.host_context = mem.as_mut_ptr().cast();
+        process.copy_in = Some(test_read);
+        process.copy_out = Some(test_write);
+        assert!(process.ports.acquire_send(IdentityPort::Thread.raw()));
+        let local = process.ports.construct(0x1000).unwrap();
+        let handler = process.ports.construct(0x10).unwrap();
+        let voucher = process.ports.construct(0x10).unwrap();
+        let voucher2 = process.ports.construct(0x10).unwrap();
+        let special = process.ports.construct(0x10).unwrap();
+
+        // 1. SetState(ArmNeonState64, 132 words = 528B) -> GetState exact round-trip
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, ThreadStateFlavor::ArmNeonState64.raw());
+        MigEncoder::write_word(&mut mem, 36, 132);
+        for i in 0..528usize {
+            mem[40 + i] = ((i * 7 + 3) & 0xff) as u8;
+        }
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::SetState.raw(),
+                40 + 528,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, ThreadStateFlavor::ArmNeonState64.raw());
+        MigEncoder::write_word(&mut mem, 36, 132);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::GetState.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+        assert_eq!(read_u32(&mem, 36), 132);
+        for i in 0..528usize {
+            assert_eq!(mem[40 + i], ((i * 7 + 3) & 0xff) as u8);
+        }
+
+        // 2. SetState(ArmDebugState64, 68 words = 272B) -> GetState round-trip
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, ThreadStateFlavor::ArmDebugState64.raw());
+        MigEncoder::write_word(&mut mem, 36, 68);
+        MigEncoder::write_quad(&mut mem, 40, 0xfeed_face_cafe_beef);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::SetState.raw(),
+                40 + 272,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, ThreadStateFlavor::ArmDebugState64.raw());
+        MigEncoder::write_word(&mut mem, 36, 68);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::GetState.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 36), 68);
+        assert_eq!(read_u64(&mem, 40), 0xfeed_face_cafe_beef);
+
+        // 3. SetSpecialPort -> GetSpecialPort
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(&mut mem, 28, special, PortDisposition::CopySend);
+        MigEncoder::write_ndr(&mut mem, 40);
+        MigEncoder::write_word(&mut mem, 48, ThreadSpecialPort::Inspect.raw());
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::SetSpecialPort.raw(),
+                52,
+                true,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, ThreadSpecialPort::Inspect.raw());
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::GetSpecialPort.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 28), special);
+
+        // 4. SetMachVoucher -> GetMachVoucher -> SwapMachVoucher
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(&mut mem, 28, voucher, PortDisposition::CopySend);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::SetMachVoucher.raw(),
+                40,
+                true,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, 0);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::GetMachVoucher.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 28), voucher);
+
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 2);
+        MigEncoder::write_port_descriptor(&mut mem, 28, voucher2, PortDisposition::CopySend);
+        MigEncoder::write_port_descriptor(&mut mem, 40, voucher, PortDisposition::CopySend);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::SwapMachVoucher.raw(),
+                52,
+                true,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 28), voucher);
+
+        // 5. SetExceptionPorts -> GetExceptionPorts & GetExceptionPortsInfo
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(&mut mem, 28, handler, PortDisposition::CopySend);
+        MigEncoder::write_ndr(&mut mem, 40);
+        MigEncoder::write_word(&mut mem, 48, 0x2); // EXC_MASK_BAD_ACCESS
+        MigEncoder::write_word(&mut mem, 52, 1); // EXCEPTION_DEFAULT
+        MigEncoder::write_word(&mut mem, 56, ThreadStateFlavor::ArmThreadState64.raw());
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::SetExceptionPorts.raw(),
+                60,
+                true,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, 0x3fe);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::GetExceptionPorts.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 28), handler);
+        assert_eq!(read_u32(&mem, 420), 1);
+        assert_eq!(read_u32(&mem, 424), 0x2);
+        assert_eq!(read_u32(&mem, 428), 1);
+        assert_eq!(read_u32(&mem, 432), ThreadStateFlavor::ArmThreadState64.raw());
+
+        // 6. Thread SetPolicy (3624) -> ThreadInfoFlavor::Basic & Extended reflect new policy & priority
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(&mut mem, 28, 0, PortDisposition::CopySend);
+        MigEncoder::write_ndr(&mut mem, 40);
+        MigEncoder::write_word(&mut mem, 48, SchedulingPolicy::Rr.raw());
+        MigEncoder::write_word(&mut mem, 52, 1); // baseCnt
+        MigEncoder::write_word(&mut mem, 56, 45); // base priority
+        MigEncoder::write_word(&mut mem, 60, 1); // limitCnt
+        MigEncoder::write_word(&mut mem, 64, 60); // max priority
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::SetPolicy.raw(),
+                68,
+                true,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, ThreadInfoFlavor::Basic.raw());
+        MigEncoder::write_word(&mut mem, 36, 10);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::Info.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 40 + 20), SchedulingPolicy::Rr.raw());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, ThreadInfoFlavor::Extended.raw());
+        MigEncoder::write_word(&mut mem, 36, 28);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Thread.raw(),
+                local,
+                ThreadActRoutine::Info.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 40 + 20), SchedulingPolicy::Rr.raw());
+        assert_eq!(read_u32(&mem, 40 + 36), 45);
+        assert_eq!(read_u32(&mem, 40 + 44), 60);
+    }
+
+    #[test]
+    fn task_host_vm_and_iokit_stateful_mig_round_trips() {
+        let mut process = Process::new(33, 1, 800);
+        let mut mem = [0u8; 4096];
+        process.host_context = mem.as_mut_ptr().cast();
+        process.copy_in = Some(test_read);
+        process.copy_out = Some(test_write);
+        assert!(process.ports.acquire_send(IdentityPort::Task.raw()));
+        assert!(process.ports.acquire_send(IdentityPort::Host.raw()));
+        let local = process.ports.construct(0x1000).unwrap();
+        let handler = process.ports.construct(0x10).unwrap();
+        let voucher = process.ports.construct(0x10).unwrap();
+        let res_notify = process.ports.construct(0x10).unwrap();
+
+        // 1. Task SetSpecialPort(ResourceNotify) -> GetSpecialPort(ResourceNotify)
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(&mut mem, 28, res_notify, PortDisposition::CopySend);
+        MigEncoder::write_ndr(&mut mem, 40);
+        MigEncoder::write_word(&mut mem, 48, TaskSpecialPort::ResourceNotify.raw());
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::SetSpecialPort.raw(),
+                52,
+                true,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, TaskSpecialPort::ResourceNotify.raw());
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::GetSpecialPort.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 28), res_notify);
+
+        // 2. Task SetExceptionPorts -> GetExceptionPorts & GetExceptionPortsInfo
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(&mut mem, 28, handler, PortDisposition::CopySend);
+        MigEncoder::write_ndr(&mut mem, 40);
+        MigEncoder::write_word(&mut mem, 48, 0x6);
+        MigEncoder::write_word(&mut mem, 52, 2);
+        MigEncoder::write_word(&mut mem, 56, 6);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::SetExceptionPorts.raw(),
+                60,
+                true,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, 0x3fe);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::GetExceptionPorts.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 28), handler);
+        assert_eq!(read_u32(&mem, 420), 1);
+        assert_eq!(read_u32(&mem, 424), 0x6);
+        assert_eq!(read_u32(&mem, 428), 2);
+        assert_eq!(read_u32(&mem, 432), 6);
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, 0x3fe);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::GetExceptionPortsInfo.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 36), 1);
+        assert_eq!(read_u32(&mem, 40), 0x6);
+        assert_eq!(read_u32(&mem, 44), handler);
+
+        // 3. Task SetMachVoucher -> GetMachVoucher
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(&mut mem, 28, voucher, PortDisposition::CopySend);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::SetMachVoucher.raw(),
+                40,
+                true,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, 0);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::GetMachVoucher.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 28), voucher);
+
+        // 4. Task SetInfo(AffinityTag) -> Info(AffinityTag) & SetPhysFootprintLimit
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, TaskInfoFlavor::AffinityTag.raw());
+        MigEncoder::write_word(&mut mem, 36, 1);
+        MigEncoder::write_word(&mut mem, 40, 0x42);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::SetInfo.raw(),
+                44,
+                false,
+            ),
+            0
+        );
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, TaskInfoFlavor::AffinityTag.raw());
+        MigEncoder::write_word(&mut mem, 36, 1);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::Info.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 40), 0x42);
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, 512);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                TaskRoutine::SetPhysFootprintLimit.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 36), (-1i32) as u32);
+
+        // 5. Host ResourceSizes, CpuLoad, and ExceptionPorts
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, HostInfoFlavor::ResourceSizes.raw());
+        MigEncoder::write_word(&mut mem, 36, 5);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Host.raw(),
+                local,
+                HostRoutine::Info.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 48), crate::mach::CAPACITY as u32);
+        assert_eq!(read_u32(&mem, 52), 16384);
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, HostStatisticsFlavor::CpuLoad.raw());
+        MigEncoder::write_word(&mut mem, 36, 4);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Host.raw(),
+                local,
+                HostRoutine::Statistics.raw(),
+                40,
+                false,
+            ),
+            0
+        );
+        assert!(read_u32(&mem, 40) >= 1);
+        assert!(read_u32(&mem, 48) >= 100);
+
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(&mut mem, 28, handler, PortDisposition::CopySend);
+        MigEncoder::write_ndr(&mut mem, 40);
+        MigEncoder::write_word(&mut mem, 48, 0x4);
+        MigEncoder::write_word(&mut mem, 52, 1);
+        MigEncoder::write_word(&mut mem, 56, 6);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Host.raw(),
+                local,
+                HostRoutine::SetExceptionPorts.raw(),
+                60,
+                true,
+            ),
+            0
+        );
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 32, 0x3fe);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Host.raw(),
+                local,
+                HostRoutine::GetExceptionPorts.raw(),
+                36,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 28), handler);
+        assert_eq!(read_u32(&mem, 420), 1);
+
+        // 6. VmSubsystem Region & RegionRecurse: mapped vs unmapped
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_quad(&mut mem, 32, 0x100);
+        MigEncoder::write_word(&mut mem, 40, 9); // VM_REGION_BASIC_INFO_64
+        MigEncoder::write_word(&mut mem, 44, 9);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachVmRoutine::Region.raw(),
+                48,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u64(&mem, 48), 0); // page-aligned base
+        assert_eq!(read_u64(&mem, 56), 16384); // 1 page size
+        assert_eq!(read_u32(&mem, 64), 9);
+        assert_eq!(read_u32(&mem, 68), 3); // RW protection
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_quad(&mut mem, 32, 0x9000_0000);
+        MigEncoder::write_word(&mut mem, 40, 9);
+        MigEncoder::write_word(&mut mem, 44, 9);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachVmRoutine::Region.raw(),
+                48,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::InvalidAddress.code());
+
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_quad(&mut mem, 32, 0x100);
+        MigEncoder::write_word(&mut mem, 40, 0); // nesting_depth
+        MigEncoder::write_word(&mut mem, 44, 21); // VM_REGION_SUBMAP_INFO_COUNT_64
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                IdentityPort::Task.raw(),
+                local,
+                MachVmRoutine::RegionRecurse.raw(),
+                48,
+                false,
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mem, 32), KernReturn::Success.code());
+        assert_eq!(read_u64(&mem, 36), 0);
+        assert_eq!(read_u64(&mem, 44), 16384);
+        assert_eq!(read_u32(&mem, 56), 21);
+        assert_eq!(read_u32(&mem, 60), 3);
+
+        // 7. IOKitSubsystem RegistryEntryGetPath honors plane & ServiceOpenExtended -> ConnectGetService
+        let io_svc = crate::darwin::ipc::io_display_service(&process).unwrap();
+        mem.fill(0);
+        MigEncoder::write_ndr(&mut mem, 24);
+        MigEncoder::write_word(&mut mem, 36, 10);
+        mem[40..50].copy_from_slice(b"IOService\0");
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                io_svc,
+                local,
+                IOKitRoutine::RegistryEntryGetPath.raw(),
+                52,
+                false,
+            ),
+            0
+        );
+        let len = read_u32(&mem, 40) as usize;
+        assert_eq!(&mem[44..44 + len], b"IOService:/arm-io/disp0\0");
+
+        // Open client via IOKitSubsystem directly (or via MIG 2862) and verify ConnectGetService returns io_svc
+        mem.fill(0);
+        MigEncoder::write_word(&mut mem, 24, 1);
+        MigEncoder::write_port_descriptor(
+            &mut mem,
+            28,
+            IdentityPort::Task.raw(),
+            PortDisposition::CopySend,
+        );
+        MigEncoder::write_ndr(&mut mem, 40);
+        assert_eq!(
+            send_mig(
+                &process,
+                &mut mem,
+                io_svc,
+                local,
+                IOKitRoutine::ServiceOpenExtended.raw(),
+                48,
+                true,
+            ),
+            0
+        );
+        let client_port = read_u32(&mem, 28);
+        assert_ne!(client_port, 0);
+
+        // Verify ConnectGetService & ServiceClose via process.mig.dispatch on client_port
+        let mut connect_raw = [0u8; 24];
+        MigEncoder::write_header(
+            &mut connect_raw,
+            0x1513,
+            24,
+            client_port,
+            local,
+            0,
+            IOKitRoutine::ConnectGetService.raw(),
+        );
+        let connect_msg = MachMessage::parse(&connect_raw).unwrap();
+        let connect_frame = TrapFrame {
+            number: Syscall::MachMsg2 as i64,
+            arguments: [0, 0x2_0000_0003, 0, 0, 0, 0, 1024, 0],
+            ..Default::default()
+        };
+        match process
+            .mig
+            .dispatch(&process, &connect_frame, &connect_msg)
+            .expect("ConnectGetService reply")
+        {
+            MigReply::Buffer {
+                bytes,
+                size,
+                complex,
+            } => {
+                assert!(complex);
+                assert_eq!(size, 40);
+                assert_eq!(read_u32(&bytes, 28), io_svc);
+            }
+            other => panic!("unexpected ConnectGetService reply: {other:?}"),
+        }
+
+        let mut close_raw = [0u8; 24];
+        MigEncoder::write_header(
+            &mut close_raw,
+            0x1513,
+            24,
+            client_port,
+            local,
+            0,
+            IOKitRoutine::ServiceClose.raw(),
+        );
+        let close_msg = MachMessage::parse(&close_raw).unwrap();
+        match process
+            .mig
+            .dispatch(&process, &connect_frame, &close_msg)
+            .expect("ServiceClose reply")
+        {
+            MigReply::Buffer { bytes, .. } => {
+                assert_eq!(read_u32(&bytes, 32), IOReturn::Success.code());
+            }
+            MigReply::Status(code) => assert_eq!(code, IOReturn::Success.code()),
+            other => panic!("unexpected ServiceClose reply: {other:?}"),
         }
     }
 }

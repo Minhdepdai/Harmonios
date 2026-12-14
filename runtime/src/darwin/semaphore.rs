@@ -78,7 +78,11 @@ impl State {
     }
 
     pub(crate) fn create(&self, process: &Process, policy: u32, count: i32) -> Result<u32, u32> {
-        if SyncPolicy::from_raw(policy).is_none() || count < 0 {
+        if !matches!(
+            SyncPolicy::from_raw(policy),
+            Some(SyncPolicy::Fifo | SyncPolicy::Lifo)
+        ) || count < 0
+        {
             return Err(KernReturn::InvalidArgument.code());
         }
         let name = process

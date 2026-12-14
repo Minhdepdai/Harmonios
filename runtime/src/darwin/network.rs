@@ -9,7 +9,39 @@ use crate::vfs::{DescriptorKind, DescriptorLease};
 mod readiness;
 pub(crate) use readiness::{socket_readiness, POLLERR, POLLHUP, POLLIN, POLLOUT};
 pub use readiness::{HmNetPollFd, NetPoll, NetSocketError};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SocketFcntlState {
+    host_fd: i32,
+    fd_flags: u32,
+    owner_pid: i32,
+    nosigpipe: bool,
+    confined: bool,
+    status_flags: u64,
+}
+
+fn socket_fcntl_map() -> &'static Mutex<HashMap<(usize, u32), SocketFcntlState>> {
+    static MAP: OnceLock<Mutex<HashMap<(usize, u32), SocketFcntlState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn process_key(process: &Process) -> usize {
+    Arc::as_ptr(&process.vpm_inbox) as usize
+}
+
+fn reset_socket_fcntl_state(process: &Process, guest: u32, host_fd: i32) {
+    let mut map = socket_fcntl_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        (process_key(process), guest),
+        SocketFcntlState {
+            host_fd,
+            ..Default::default()
+        },
+    );
+}
 
 const IO_CAPACITY: usize = 4096;
 const EFAULT: u32 = 14;
@@ -235,6 +267,7 @@ fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
         return Err(EIO);
     }
     if let Some(guest) = process.files.insert_socket(host) {
+        reset_socket_fcntl_state(process, guest, host);
         return Ok(u64::from(guest));
     }
     unsafe { close(process.host_context, host) };
@@ -605,6 +638,7 @@ fn accept_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
         unsafe { close(process.host_context, accepted) };
         return Err(EMFILE);
     };
+    reset_socket_fcntl_state(process, guest, accepted);
     if addr_ptr != 0 && len_ptr != 0 {
         let mut darwin_sa = [0u8; 28];
         let sa_len = host_sockaddr_to_darwin(&host_addr[..host_len as usize], &mut darwin_sa);
@@ -704,6 +738,517 @@ fn sock_endpoint_name(process: &Process, frame: &TrapFrame, peer: bool) -> Resul
     Ok(0)
 }
 
+fn send_once_to_socket(
+    process: &Process,
+    host_fd: i32,
+    data: &[u8],
+    flags: u32,
+    address: Option<&HmNetAddress>,
+) -> Result<usize, u32> {
+    let callback = process.net_send.ok_or(ENOSYS)?;
+    let mut count = 0usize;
+    let _gate = HostGate::new(process);
+    let error = unsafe {
+        callback(
+            process.host_context,
+            host_fd,
+            data.as_ptr(),
+            data.len(),
+            flags,
+            address.map_or(std::ptr::null(), |value| value),
+            &mut count,
+        )
+    };
+    drop(_gate);
+    if error != 0 {
+        return Err(error);
+    }
+    if count > data.len() {
+        return Err(EIO);
+    }
+    Ok(count)
+}
+
+fn send_slice_to_socket(
+    process: &Process,
+    host_fd: i32,
+    mut data: &[u8],
+    flags: u32,
+) -> (usize, Option<u32>) {
+    let mut total = 0usize;
+    while !data.is_empty() {
+        let chunk = &data[..data.len().min(IO_CAPACITY)];
+        match send_once_to_socket(process, host_fd, chunk, flags, None) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                data = &data[n..];
+            }
+            Err(err) => return (total, Some(err)),
+        }
+    }
+    (total, None)
+}
+
+fn recv_once_from_socket(
+    process: &Process,
+    host_fd: i32,
+    output: &mut [u8],
+    flags: u32,
+    want_source: bool,
+) -> Result<(usize, Option<HmNetAddress>), u32> {
+    let callback = process.net_receive.ok_or(ENOSYS)?;
+    let mut source = HmNetAddress::default();
+    let mut count = 0usize;
+    let _gate = HostGate::new(process);
+    let error = unsafe {
+        callback(
+            process.host_context,
+            host_fd,
+            output.as_mut_ptr(),
+            output.len(),
+            flags,
+            if want_source {
+                &mut source
+            } else {
+                std::ptr::null_mut()
+            },
+            &mut count,
+        )
+    };
+    drop(_gate);
+    if error != 0 {
+        return Err(error);
+    }
+    if count > output.len() {
+        return Err(EIO);
+    }
+    let src = (want_source && source.family != 0).then_some(source);
+    Ok((count, src))
+}
+
+fn darwin_address_any(address: &HmNetAddress, out: &mut [u8; 28]) -> Result<usize, u32> {
+    if address.family == 30 {
+        out.fill(0);
+        out[0] = 28;
+        out[1] = 30;
+        out[2..4].copy_from_slice(&address.port.to_be_bytes());
+        out[8..24].copy_from_slice(&address.address);
+        out[24..28].copy_from_slice(&address.scope_id.to_le_bytes());
+        Ok(28)
+    } else {
+        let v4 = darwin_address(address)?;
+        out[..16].copy_from_slice(&v4);
+        Ok(16)
+    }
+}
+
+pub(super) fn recvmsg_x(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    const MSGHDR_X_SIZE: usize = 56;
+    const MAX_MSGS: u32 = 1024;
+    const MAX_IOV: i32 = 1024;
+    const MAX_MSG_BYTES: usize = 65536;
+
+    let host = host_socket(process, frame.arguments[0])?;
+    let msgp = frame.arguments[1];
+    let cnt = frame.arguments[2] as u32;
+    let flags = frame.arguments[3] as u32;
+    if cnt == 0 {
+        return Ok(0);
+    }
+    if cnt > MAX_MSGS {
+        return Err(EINVAL);
+    }
+    if msgp == 0 {
+        return Err(EFAULT);
+    }
+
+    let mut processed = 0u64;
+    for idx in 0..cnt {
+        let entry_addr = msgp
+            .checked_add(u64::from(idx) * MSGHDR_X_SIZE as u64)
+            .ok_or(EFAULT)?;
+        let mut raw = [0u8; MSGHDR_X_SIZE];
+        copy_in(process, entry_addr, &mut raw)?;
+
+        let msg_name = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let msg_namelen = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let msg_iov = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let msg_iovlen = i32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let msg_control = u64::from_le_bytes(raw[32..40].try_into().unwrap());
+        if !(0..=MAX_IOV).contains(&msg_iovlen) {
+            if processed > 0 {
+                break;
+            }
+            return Err(EINVAL);
+        }
+
+        let mut iovs = Vec::with_capacity(msg_iovlen as usize);
+        let mut total_cap = 0usize;
+        for j in 0..(msg_iovlen as usize) {
+            let iov_addr = msg_iov.checked_add((j as u64) * 16).ok_or(EFAULT)?;
+            let mut iov_raw = [0u8; 16];
+            copy_in(process, iov_addr, &mut iov_raw)?;
+            let base = u64::from_le_bytes(iov_raw[0..8].try_into().unwrap());
+            let len = u64::from_le_bytes(iov_raw[8..16].try_into().unwrap()) as usize;
+            if len > 0 && base == 0 {
+                return Err(EFAULT);
+            }
+            iovs.push((base, len));
+            total_cap = total_cap.saturating_add(len).min(MAX_MSG_BYTES);
+        }
+
+        let want_source = msg_name != 0 && msg_namelen > 0;
+        let mut buf = vec![0u8; total_cap];
+        let (count, source) =
+            match recv_once_from_socket(process, host.host(), &mut buf, flags, want_source) {
+                Ok(res) => res,
+                Err(err) => {
+                    if processed > 0 {
+                        break;
+                    }
+                    return Err(err);
+                }
+            };
+        if count == 0 && processed > 0 {
+            break;
+        }
+
+        let mut remaining = &buf[..count];
+        for (base, len) in iovs {
+            if remaining.is_empty() {
+                break;
+            }
+            let take = remaining.len().min(len);
+            if take > 0 {
+                copy_out(process, base, &remaining[..take])?;
+                remaining = &remaining[take..];
+            }
+        }
+
+        if want_source {
+            let actual_len = if let Some(src) = source {
+                let mut sa = [0u8; 28];
+                let sa_len = darwin_address_any(&src, &mut sa)?;
+                let write_len = (msg_namelen as usize).min(sa_len);
+                copy_out(process, msg_name, &sa[..write_len])?;
+                sa_len as u32
+            } else {
+                0u32
+            };
+            copy_out(process, entry_addr + 8, &actual_len.to_le_bytes())?;
+        }
+        if msg_control != 0 {
+            copy_out(process, entry_addr + 40, &0u32.to_le_bytes())?;
+        }
+        copy_out(process, entry_addr + 44, &0u32.to_le_bytes())?;
+        copy_out(process, entry_addr + 48, &(count as u64).to_le_bytes())?;
+        processed += 1;
+        if count == 0 {
+            break;
+        }
+    }
+    Ok(processed)
+}
+
+pub(super) fn sendmsg_x(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    const MSGHDR_X_SIZE: usize = 56;
+    const MAX_MSGS: u32 = 1024;
+    const MAX_IOV: i32 = 1024;
+    const MAX_MSG_BYTES: usize = 1024 * 1024;
+
+    let host = host_socket(process, frame.arguments[0])?;
+    let msgp = frame.arguments[1];
+    let cnt = frame.arguments[2] as u32;
+    let flags = frame.arguments[3] as u32;
+    if cnt == 0 {
+        return Ok(0);
+    }
+    if cnt > MAX_MSGS {
+        return Err(EINVAL);
+    }
+    if msgp == 0 {
+        return Err(EFAULT);
+    }
+
+    let mut processed = 0u64;
+    for idx in 0..cnt {
+        let entry_addr = msgp
+            .checked_add(u64::from(idx) * MSGHDR_X_SIZE as u64)
+            .ok_or(EFAULT)?;
+        let mut raw = [0u8; MSGHDR_X_SIZE];
+        copy_in(process, entry_addr, &mut raw)?;
+
+        let msg_name = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let msg_namelen = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let msg_iov = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let msg_iovlen = i32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let msg_flags = u32::from_le_bytes(raw[44..48].try_into().unwrap());
+        if !(0..=MAX_IOV).contains(&msg_iovlen) {
+            if processed > 0 {
+                break;
+            }
+            return Err(EINVAL);
+        }
+
+        let destination = if msg_name != 0 && msg_namelen > 0 {
+            Some(read_address(process, msg_name, u64::from(msg_namelen))?)
+        } else {
+            None
+        };
+
+        let mut payload = Vec::new();
+        for j in 0..(msg_iovlen as usize) {
+            let iov_addr = msg_iov.checked_add((j as u64) * 16).ok_or(EFAULT)?;
+            let mut iov_raw = [0u8; 16];
+            copy_in(process, iov_addr, &mut iov_raw)?;
+            let base = u64::from_le_bytes(iov_raw[0..8].try_into().unwrap());
+            let len = u64::from_le_bytes(iov_raw[8..16].try_into().unwrap()) as usize;
+            if payload.len().saturating_add(len) > MAX_MSG_BYTES {
+                return Err(EINVAL);
+            }
+            if len > 0 {
+                let start = payload.len();
+                payload.resize(start + len, 0);
+                copy_in(process, base, &mut payload[start..])?;
+            }
+        }
+
+        let sent = match send_once_to_socket(
+            process,
+            host.host(),
+            &payload,
+            flags | msg_flags,
+            destination.as_ref(),
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                if processed > 0 {
+                    break;
+                }
+                return Err(err);
+            }
+        };
+        copy_out(process, entry_addr + 44, &0u32.to_le_bytes())?;
+        copy_out(process, entry_addr + 48, &(sent as u64).to_le_bytes())?;
+        processed += 1;
+    }
+    Ok(processed)
+}
+
+pub(super) fn sendfile(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let file_guest = u32::try_from(frame.arguments[0]).map_err(|_| EBADF)?;
+    let sock_lease = host_socket(process, frame.arguments[1])?;
+    let offset = frame.arguments[2] as i64;
+    let len_ptr = frame.arguments[3];
+    let hdtr_ptr = frame.arguments[4];
+    let _flags = frame.arguments[5] as u32;
+
+    if offset < 0 || len_ptr == 0 {
+        return Err(EINVAL);
+    }
+    let mut len_bytes = [0u8; 8];
+    copy_in(process, len_ptr, &mut len_bytes)?;
+    let requested_len = i64::from_le_bytes(len_bytes);
+    if requested_len < 0 {
+        return Err(EINVAL);
+    }
+
+    let close = process.close.ok_or(ENOSYS)?;
+    let file_lease = process
+        .files
+        .lease(file_guest, process.host_context, Some(close))
+        .ok_or(EBADF)?;
+    if file_lease.kind() != DescriptorKind::File {
+        return Err(EINVAL);
+    }
+    let file_read = process.file_read.ok_or(ENOSYS)?;
+
+    let (headers_ptr, hdr_cnt, trailers_ptr, trl_cnt) = if hdtr_ptr != 0 {
+        let mut hdtr_raw = [0u8; 32];
+        copy_in(process, hdtr_ptr, &mut hdtr_raw)?;
+        let hp = u64::from_le_bytes(hdtr_raw[0..8].try_into().unwrap());
+        let hc = i32::from_le_bytes(hdtr_raw[8..12].try_into().unwrap());
+        let tp = u64::from_le_bytes(hdtr_raw[16..24].try_into().unwrap());
+        let tc = i32::from_le_bytes(hdtr_raw[24..28].try_into().unwrap());
+        if !(0..=1024).contains(&hc) || !(0..=1024).contains(&tc) {
+            return Err(EINVAL);
+        }
+        (hp, hc as usize, tp, tc as usize)
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    let mut total_sent = 0u64;
+    let mut staging = [0u8; IO_CAPACITY];
+
+    // 1. Optional sf_hdtr headers
+    for i in 0..hdr_cnt {
+        let iov_addr = headers_ptr.checked_add((i as u64) * 16).ok_or(EFAULT)?;
+        let mut iov_raw = [0u8; 16];
+        copy_in(process, iov_addr, &mut iov_raw)?;
+        let base = u64::from_le_bytes(iov_raw[0..8].try_into().unwrap());
+        let mut rem = u64::from_le_bytes(iov_raw[8..16].try_into().unwrap());
+        let mut off = 0u64;
+        while rem > 0 {
+            let chunk = rem.min(IO_CAPACITY as u64) as usize;
+            copy_in(process, base.checked_add(off).ok_or(EFAULT)?, &mut staging[..chunk])?;
+            let (sent, err) = send_slice_to_socket(process, sock_lease.host(), &staging[..chunk], 0);
+            total_sent = total_sent.saturating_add(sent as u64);
+            if let Some(e) = err {
+                let _ = copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes());
+                return Err(e);
+            }
+            if sent < chunk {
+                copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes())?;
+                return Ok(0);
+            }
+            off += chunk as u64;
+            rem -= chunk as u64;
+        }
+    }
+
+    // 2. File bytes starting at `offset` (up to `*len`, or until EOF if `*len == 0`)
+    let file_limit = if requested_len == 0 {
+        u64::MAX
+    } else {
+        requested_len as u64
+    };
+    let mut file_sent = 0u64;
+    let mut cur_offset = offset;
+    while file_sent < file_limit {
+        let want = (file_limit - file_sent).min(IO_CAPACITY as u64) as usize;
+        let mut read_count = 0usize;
+        let gate = HostGate::new(process);
+        let err = unsafe {
+            file_read(
+                process.host_context,
+                file_lease.host(),
+                staging.as_mut_ptr(),
+                want,
+                cur_offset,
+                &mut read_count,
+            )
+        };
+        drop(gate);
+        if err != 0 {
+            let _ = copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes());
+            return Err(err);
+        }
+        if read_count == 0 {
+            break;
+        }
+        if read_count > want {
+            let _ = copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes());
+            return Err(EIO);
+        }
+        let (sent, send_err) =
+            send_slice_to_socket(process, sock_lease.host(), &staging[..read_count], 0);
+        total_sent = total_sent.saturating_add(sent as u64);
+        file_sent = file_sent.saturating_add(sent as u64);
+        cur_offset = cur_offset.saturating_add(sent as i64);
+        if let Some(e) = send_err {
+            let _ = copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes());
+            return Err(e);
+        }
+        if sent < read_count {
+            copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes())?;
+            return Ok(0);
+        }
+    }
+
+    // 3. Optional sf_hdtr trailers
+    for i in 0..trl_cnt {
+        let iov_addr = trailers_ptr.checked_add((i as u64) * 16).ok_or(EFAULT)?;
+        let mut iov_raw = [0u8; 16];
+        copy_in(process, iov_addr, &mut iov_raw)?;
+        let base = u64::from_le_bytes(iov_raw[0..8].try_into().unwrap());
+        let mut rem = u64::from_le_bytes(iov_raw[8..16].try_into().unwrap());
+        let mut off = 0u64;
+        while rem > 0 {
+            let chunk = rem.min(IO_CAPACITY as u64) as usize;
+            copy_in(process, base.checked_add(off).ok_or(EFAULT)?, &mut staging[..chunk])?;
+            let (sent, err) = send_slice_to_socket(process, sock_lease.host(), &staging[..chunk], 0);
+            total_sent = total_sent.saturating_add(sent as u64);
+            if let Some(e) = err {
+                let _ = copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes());
+                return Err(e);
+            }
+            if sent < chunk {
+                copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes())?;
+                return Ok(0);
+            }
+            off += chunk as u64;
+            rem -= chunk as u64;
+        }
+    }
+
+    copy_out(process, len_ptr, &(total_sent as i64).to_le_bytes())?;
+    Ok(0)
+}
+
+pub(super) fn disconnectx(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let shut_frame = TrapFrame {
+        number: 134,
+        arguments: [frame.arguments[0], 2, 0, 0, 0, 0, 0, 0],
+        ..Default::default()
+    };
+    shutdown(process, &shut_frame)
+}
+
+pub(super) fn socket_delegate(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    create(process, frame)
+}
+
+pub(super) fn necp_match_policy(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    const NECP_KERNEL_POLICY_RESULT_PASS: u32 = 1;
+    let params_ptr = frame.arguments[0];
+    let params_size = frame.arguments[1];
+    let out_ptr = frame.arguments[2];
+    if out_ptr == 0 || params_size > 4096 {
+        return Err(EINVAL);
+    }
+    if params_size > 0 {
+        let mut params = vec![0u8; params_size as usize];
+        copy_in(process, params_ptr, &mut params)?;
+    }
+    // struct necp_aggregate_result (40 bytes):
+    // routing_result=NECP_KERNEL_POLICY_RESULT_PASS(1), policy_id=1.
+    let mut result = [0u8; 40];
+    result[0..4].copy_from_slice(&NECP_KERNEL_POLICY_RESULT_PASS.to_le_bytes());
+    result[24..28].copy_from_slice(&1u32.to_le_bytes());
+    copy_out(process, out_ptr, &result)?;
+    Ok(0)
+}
+
+pub(super) fn netagent_trigger(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let uuid_ptr = frame.arguments[0];
+    let uuid_len = frame.arguments[1];
+    if uuid_len != 16 {
+        return Err(EINVAL);
+    }
+    let mut uuid = [0u8; 16];
+    copy_in(process, uuid_ptr, &mut uuid)?;
+    Ok(0)
+}
+
+pub(super) fn net_qos_guideline(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let param_ptr = frame.arguments[0];
+    let out_ptr = frame.arguments[1];
+    if out_ptr == 0 {
+        return Err(EINVAL);
+    }
+    if param_ptr != 0 {
+        let mut probe = [0u8; 4];
+        copy_in(process, param_ptr, &mut probe)?;
+    }
+    // struct net_qos_guideline (16B): version=1, flags=0, dscp=0 (BE), service_class=0 (SO_TC_BE).
+    let mut guideline = [0u8; 16];
+    guideline[0..4].copy_from_slice(&1u32.to_le_bytes());
+    copy_out(process, out_ptr, &guideline)?;
+    Ok(0)
+}
+
 pub(super) fn dispatch(
     process: &Process,
     frame: &TrapFrame,
@@ -725,6 +1270,7 @@ pub(super) fn dispatch(
         133 => Some(send(process, frame, true)),
         29 => Some(receive(process, frame, true)),
         134 => Some(shutdown(process, frame)),
+        337 => Some(sendfile(process, frame)),
         118 => {
             #[cfg(unix)]
             if let Some(res) = super::sim_socket::try_getsockopt(process, frame) {
@@ -735,6 +1281,13 @@ pub(super) fn dispatch(
         93 | 230 => readiness::dispatch(process, frame, number),
         #[cfg(unix)]
         447 => Some(super::sim_socket::dispatch_connectx(process, frame)),
+        448 => Some(disconnectx(process, frame)),
+        450 => Some(socket_delegate(process, frame)),
+        460 => Some(necp_match_policy(process, frame)),
+        480 => Some(recvmsg_x(process, frame)),
+        481 => Some(sendmsg_x(process, frame)),
+        490 => Some(netagent_trigger(process, frame)),
+        525 => Some(net_qos_guideline(process, frame)),
         _ => None,
     }
 }
@@ -778,32 +1331,108 @@ pub(super) fn fcntl(process: &Process, frame: &TrapFrame) -> Option<Result<u64, 
         None => return Some(Err(EBADF)),
     }
     let command = frame.arguments[1] as u32;
-    if matches!(command, 1 | 2) {
-        return Some(Ok(0));
-    }
-    if !matches!(command, 3 | 4) {
-        // TODO: socket-specific Darwin fcntl commands beyond F_GETFL/F_SETFL.
-        return Some(Err(ENOTSUP));
-    }
+    let arg = frame.arguments[2];
     let host = match host_socket(process, frame.arguments[0]) {
         Ok(host) => host,
         Err(error) => return Some(Err(error)),
     };
+    let host_fd = host.host();
+    let key = (process_key(process), guest);
+
+    let with_state = |f: &dyn Fn(&mut SocketFcntlState) -> u64| -> u64 {
+        let mut map = socket_fcntl_map().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_insert(SocketFcntlState {
+            host_fd,
+            ..Default::default()
+        });
+        if entry.host_fd != host_fd {
+            *entry = SocketFcntlState {
+                host_fd,
+                ..Default::default()
+            };
+        }
+        f(entry)
+    };
+
+    match command {
+        1 => return Some(Ok(with_state(&|s| u64::from(s.fd_flags)))), // F_GETFD
+        2 => {
+            // F_SETFD (FD_CLOEXEC=1 | FD_CLOFORK=2)
+            with_state(&|s| {
+                s.fd_flags = (arg as u32) & 0x3;
+                0
+            });
+            return Some(Ok(0));
+        }
+        5 => return Some(Ok(with_state(&|s| s.owner_pid as i64 as u64))), // F_GETOWN
+        6 => {
+            // F_SETOWN
+            with_state(&|s| {
+                s.owner_pid = arg as i32;
+                0
+            });
+            return Some(Ok(0));
+        }
+        73 => {
+            // F_SETNOSIGPIPE
+            with_state(&|s| {
+                s.nosigpipe = arg != 0;
+                0
+            });
+            return Some(Ok(0));
+        }
+        74 => return Some(Ok(with_state(&|s| u64::from(s.nosigpipe)))), // F_GETNOSIGPIPE
+        95 => {
+            // F_SETCONFINED
+            with_state(&|s| {
+                s.confined = arg != 0;
+                0
+            });
+            return Some(Ok(0));
+        }
+        96 => return Some(Ok(with_state(&|s| u64::from(s.confined)))), // F_GETCONFINED
+        3 | 4 => {}
+        _ => return Some(Err(ENOTSUP)),
+    }
+
     let Some(callback) = process.net_fcntl else {
-        return Some(Err(ENOSYS));
+        return Some(Ok(match command {
+            3 => with_state(&|s| s.status_flags),
+            4 => {
+                with_state(&|s| {
+                    s.status_flags = arg;
+                    0
+                });
+                0
+            }
+            _ => unreachable!(),
+        }));
     };
     let mut result = 0u64;
     let _gate = HostGate::new(process);
     let error = unsafe {
         callback(
             process.host_context,
-            host.host(),
+            host_fd,
             command,
-            frame.arguments[2],
+            arg,
             &mut result,
         )
     };
-    Some(if error == 0 { Ok(result) } else { Err(error) })
+    drop(_gate);
+    if error != 0 {
+        return Some(Err(error));
+    }
+    if command == 4 {
+        with_state(&|s| {
+            s.status_flags = arg;
+            0
+        });
+        Some(Ok(result))
+    } else {
+        let extra = with_state(&|s| s.status_flags & !4);
+        Some(Ok(result | extra))
+    }
 }
 
 #[cfg(test)]
@@ -1629,5 +2258,242 @@ mod tests {
         let mut bad = trap(97, [2, 2, 6, 0, 0, 0, 0, 0]);
         assert!(proc.dispatch(&mut bad));
         assert_eq!(bad.result[0], EPROTONOSUPPORT as u64);
+    }
+
+    #[test]
+    fn socket_fcntl_persists_fd_flags_owner_nosigpipe_confined_and_status_flags() {
+        let mut host = Host::new();
+        let proc = process(&mut host);
+        let guest = socket(&proc);
+
+        // F_SETFD / F_GETFD (FD_CLOEXEC=1 | FD_CLOFORK=2)
+        let mut frame = trap(92, [guest as u64, 2, 3, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        let mut get_fd = trap(92, [guest as u64, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut get_fd));
+        assert_eq!(get_fd.result[0], 3);
+
+        // F_SETOWN / F_GETOWN
+        let mut set_own = trap(92, [guest as u64, 6, 4242, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut set_own));
+        assert_eq!(set_own.result[0], 0);
+        let mut get_own = trap(92, [guest as u64, 5, 0, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut get_own));
+        assert_eq!(get_own.result[0], 4242);
+
+        // F_SETNOSIGPIPE / F_GETNOSIGPIPE
+        let mut set_nsp = trap(92, [guest as u64, 73, 1, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut set_nsp));
+        let mut get_nsp = trap(92, [guest as u64, 74, 0, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut get_nsp));
+        assert_eq!(get_nsp.result[0], 1);
+
+        // F_SETCONFINED / F_GETCONFINED
+        let mut set_conf = trap(92, [guest as u64, 95, 1, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut set_conf));
+        let mut get_conf = trap(92, [guest as u64, 96, 0, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut get_conf));
+        assert_eq!(get_conf.result[0], 1);
+
+        // F_SETFL / F_GETFL preserves both O_NONBLOCK (4) and O_ASYNC (0x40)
+        let mut set_fl = trap(92, [guest as u64, 4, 0x44, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut set_fl));
+        let mut get_fl = trap(92, [guest as u64, 3, 0, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut get_fl));
+        assert_eq!(get_fl.result[0], 0x44);
+    }
+
+    #[test]
+    fn sendmsg_x_and_recvmsg_x_process_msghdr_x_arrays_and_update_lengths() {
+        let mut host = Host::new();
+        let proc = process(&mut host);
+        let guest = socket(&proc);
+        put_address(&mut host, 8080);
+
+        // Place two payload buffers and two iovecs in guest memory
+        host.memory[0x1000..0x1005].copy_from_slice(b"hello");
+        host.memory[0x1010..0x1016].copy_from_slice(b"_world");
+        // iov0 at 0x1100: (0x1000, 5), iov1 at 0x1110: (0x1010, 6)
+        host.memory[0x1100..0x1108].copy_from_slice(&0x1000u64.to_le_bytes());
+        host.memory[0x1108..0x1110].copy_from_slice(&5u64.to_le_bytes());
+        host.memory[0x1110..0x1118].copy_from_slice(&0x1010u64.to_le_bytes());
+        host.memory[0x1118..0x1120].copy_from_slice(&6u64.to_le_bytes());
+
+        // Build 2 msghdr_x entries (56 bytes each) at 0x1200
+        host.memory[0x1200..0x1270].fill(0);
+        // Entry 0: 2 iovecs -> "hello_world" (11 bytes) with dest SOCKADDR
+        host.memory[0x1200..0x1208].copy_from_slice(&SOCKADDR.to_le_bytes());
+        host.memory[0x1208..0x120c].copy_from_slice(&16u32.to_le_bytes());
+        host.memory[0x1210..0x1218].copy_from_slice(&0x1100u64.to_le_bytes());
+        host.memory[0x1218..0x121c].copy_from_slice(&2i32.to_le_bytes());
+        // Entry 1: 1 iovec -> "hello" (5 bytes)
+        host.memory[0x1238 + 16..0x1238 + 24].copy_from_slice(&0x1100u64.to_le_bytes());
+        host.memory[0x1238 + 24..0x1238 + 28].copy_from_slice(&1i32.to_le_bytes());
+
+        let send_frame = trap(481, [guest as u64, 0x1200, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(sendmsg_x(&proc, &send_frame), Ok(2));
+        assert_eq!(host.send_calls, 2);
+        assert_eq!(host.sent, b"hello"); // second send
+        assert_eq!(
+            u64::from_le_bytes(host.memory[0x1200 + 48..0x1200 + 56].try_into().unwrap()),
+            11
+        );
+        assert_eq!(
+            u64::from_le_bytes(host.memory[0x1238 + 48..0x1238 + 56].try_into().unwrap()),
+            5
+        );
+
+        // Now test recvmsg_x scattering "echo" across 2 iovecs (2 + 2 bytes)
+        host.received = b"echo".to_vec();
+        host.memory[0x2000..0x2020].fill(0);
+        host.memory[0x2100..0x2108].copy_from_slice(&0x2000u64.to_le_bytes());
+        host.memory[0x2108..0x2110].copy_from_slice(&2u64.to_le_bytes());
+        host.memory[0x2110..0x2118].copy_from_slice(&0x2010u64.to_le_bytes());
+        host.memory[0x2118..0x2120].copy_from_slice(&4u64.to_le_bytes());
+        host.memory[0x2200..0x2238].fill(0);
+        host.memory[0x2200..0x2208].copy_from_slice(&SOCKADDR.to_le_bytes());
+        host.memory[0x2208..0x220c].copy_from_slice(&16u32.to_le_bytes());
+        host.memory[0x2210..0x2218].copy_from_slice(&0x2100u64.to_le_bytes());
+        host.memory[0x2218..0x221c].copy_from_slice(&2i32.to_le_bytes());
+
+        let recv_frame = trap(480, [guest as u64, 0x2200, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(recvmsg_x(&proc, &recv_frame), Ok(1));
+        assert_eq!(&host.memory[0x2000..0x2002], b"ec");
+        assert_eq!(&host.memory[0x2010..0x2012], b"ho");
+        assert_eq!(
+            u64::from_le_bytes(host.memory[0x2200 + 48..0x2200 + 56].try_into().unwrap()),
+            4
+        );
+        assert_eq!(
+            u32::from_le_bytes(host.memory[0x2200 + 8..0x2200 + 12].try_into().unwrap()),
+            16
+        );
+    }
+
+    #[test]
+    fn sendfile_streams_headers_file_bytes_and_trailers_and_writes_len() {
+        unsafe extern "C" fn mock_file_read(
+            _ctx: *const c_void,
+            descriptor: i32,
+            out: *mut u8,
+            size: usize,
+            offset: i64,
+            count: *mut usize,
+        ) -> u32 {
+            assert_eq!(descriptor, 77);
+            let content = b"0123456789ABCDEF";
+            let start = (offset as usize).min(content.len());
+            let avail = &content[start..];
+            let take = avail.len().min(size);
+            std::ptr::copy_nonoverlapping(avail.as_ptr(), out, take);
+            *count = take;
+            0
+        }
+
+        unsafe extern "C" fn append_send_socket(
+            context: *const c_void,
+            descriptor: i32,
+            data: *const u8,
+            size: usize,
+            _flags: u32,
+            _destination: *const HmNetAddress,
+            count: *mut usize,
+        ) -> u32 {
+            let host = &mut *(context as *mut Host);
+            host.last_fd = descriptor;
+            host.send_calls += 1;
+            let bytes = std::slice::from_raw_parts(data, size);
+            host.sent.extend_from_slice(bytes);
+            *count = size;
+            0
+        }
+
+        let mut host = Host::new();
+        let mut proc = process(&mut host);
+        proc.file_read = Some(mock_file_read);
+        proc.net_send = Some(append_send_socket);
+        let sock_fd = socket(&proc);
+        let file_fd = proc.files.insert(77).unwrap();
+
+        // Header "HDR:", Trailer ":TRL"
+        host.memory[0x1000..0x1004].copy_from_slice(b"HDR:");
+        host.memory[0x1010..0x1014].copy_from_slice(b":TRL");
+        // hdr iov at 0x1100, trl iov at 0x1110
+        host.memory[0x1100..0x1108].copy_from_slice(&0x1000u64.to_le_bytes());
+        host.memory[0x1108..0x1110].copy_from_slice(&4u64.to_le_bytes());
+        host.memory[0x1110..0x1118].copy_from_slice(&0x1010u64.to_le_bytes());
+        host.memory[0x1118..0x1120].copy_from_slice(&4u64.to_le_bytes());
+        // sf_hdtr (32B) at 0x1140
+        host.memory[0x1140..0x1160].fill(0);
+        host.memory[0x1140..0x1148].copy_from_slice(&0x1100u64.to_le_bytes());
+        host.memory[0x1148..0x114c].copy_from_slice(&1i32.to_le_bytes());
+        host.memory[0x1150..0x1158].copy_from_slice(&0x1110u64.to_le_bytes());
+        host.memory[0x1158..0x115c].copy_from_slice(&1i32.to_le_bytes());
+        // *len = 6 bytes from offset 4 ("456789")
+        host.memory[0x1180..0x1188].copy_from_slice(&6i64.to_le_bytes());
+
+        let sf_frame = trap(
+            337,
+            [file_fd as u64, sock_fd as u64, 4, 0x1180, 0x1140, 0, 0, 0],
+        );
+        assert_eq!(sendfile(&proc, &sf_frame), Ok(0));
+        assert_eq!(host.sent, b"HDR:456789:TRL");
+        assert_eq!(
+            i64::from_le_bytes(host.memory[0x1180..0x1188].try_into().unwrap()),
+            14
+        );
+
+        // Also test *len == 0 (read until EOF) from offset 10 ("ABCDEF")
+        host.sent.clear();
+        host.memory[0x1180..0x1188].copy_from_slice(&0i64.to_le_bytes());
+        let sf_eof = trap(337, [file_fd as u64, sock_fd as u64, 10, 0x1180, 0, 0, 0, 0]);
+        assert_eq!(sendfile(&proc, &sf_eof), Ok(0));
+        assert_eq!(host.sent, b"ABCDEF");
+        assert_eq!(
+            i64::from_le_bytes(host.memory[0x1180..0x1188].try_into().unwrap()),
+            6
+        );
+    }
+
+    #[test]
+    fn disconnectx_socket_delegate_necp_match_netagent_and_qos_guideline_work() {
+        let mut host = Host::new();
+        let proc = process(&mut host);
+
+        // socket_delegate (450)
+        let del_frame = trap(450, [2, 1, 0, 100, 0, 0, 0, 0]);
+        let sock_fd = socket_delegate(&proc, &del_frame).unwrap();
+        assert_eq!(proc.files.kind(sock_fd as u32), Some(DescriptorKind::Socket));
+
+        // disconnectx (448) shuts down socket
+        let disc_frame = trap(448, [sock_fd, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(disconnectx(&proc, &disc_frame), Ok(0));
+        assert_eq!(host.shutdown_calls, 1);
+
+        // necp_match_policy (460) writes NECP_KERNEL_POLICY_RESULT_PASS (1)
+        host.memory[0x2000..0x2028].fill(0);
+        let necp_frame = trap(460, [0, 0, 0x2000, 0, 0, 0, 0, 0]);
+        assert_eq!(necp_match_policy(&proc, &necp_frame), Ok(0));
+        assert_eq!(
+            u32::from_le_bytes(host.memory[0x2000..0x2004].try_into().unwrap()),
+            1
+        );
+
+        // netagent_trigger (490) validates 16-byte UUID
+        host.memory[0x2100..0x2110].copy_from_slice(&[0xab; 16]);
+        let agent_frame = trap(490, [0x2100, 16, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(netagent_trigger(&proc, &agent_frame), Ok(0));
+        let bad_agent = trap(490, [0x2100, 8, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(netagent_trigger(&proc, &bad_agent), Err(EINVAL));
+
+        // net_qos_guideline (525) writes valid guideline struct (version=1)
+        host.memory[0x2200..0x2210].fill(0);
+        let qos_frame = trap(525, [0, 0x2200, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(net_qos_guideline(&proc, &qos_frame), Ok(0));
+        assert_eq!(
+            u32::from_le_bytes(host.memory[0x2200..0x2204].try_into().unwrap()),
+            1
+        );
     }
 }

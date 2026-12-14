@@ -19,13 +19,59 @@ pub fn build_stack(
 
 pub(crate) const GUEST_DATA_HOME: &str = "/HarmoniosData";
 
-/// Format the host's current UTC offset as a `TZ=GMT±HHMM` environment entry
-/// understood directly by Apple CoreFoundation/Foundation `CFTimeZone` without
-/// requiring `/var/db/timezone/zoneinfo` files inside the guest sysroot.
+/// Format a UTC offset in seconds as a `TZ=...` environment entry understood by
+/// BOTH Darwin POSIX `localtime_r`/`tzset` and Apple `CFTimeZone`/`NSDateFormatter`.
+/// Whole-hour offsets use IANA `Etc/GMT` names (inverted sign: UTC+8 -> `Etc/GMT-8`)
+/// or `UTC`; fractional offsets fall back to `GMT±HHMM` for `CFTimeZone`.
+fn format_tz_for_offset(secs: i64) -> String {
+    if secs == 0 {
+        return "TZ=UTC".to_string();
+    }
+    if secs % 3600 == 0 {
+        let hours = secs / 3600;
+        if (1..=14).contains(&hours) {
+            return format!("TZ=Etc/GMT-{hours}");
+        }
+        if (-12..=-1).contains(&hours) {
+            return format!("TZ=Etc/GMT+{}", -hours);
+        }
+    }
+    let sign = if secs >= 0 { '+' } else { '-' };
+    let abs = secs.unsigned_abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    format!("TZ=GMT{sign}{hours:02}{mins:02}")
+}
+
+fn is_iana_tz_env(val: &str) -> bool {
+    let trimmed = val.strip_prefix(':').unwrap_or(val);
+    if trimmed == "UTC" {
+        return true;
+    }
+    if !trimmed.contains('/')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+}
+
+/// Format the host's current timezone as a `TZ=...` environment entry
+/// understood by both POSIX `localtime_r` and Apple `CFTimeZone`.
 fn host_gmt_offset_tz() -> Option<String> {
     if let Ok(explicit) = std::env::var("HM_TZ") {
         if !explicit.is_empty() {
             return Some(format!("TZ={explicit}"));
+        }
+    }
+    if let Ok(host_tz) = std::env::var("TZ") {
+        if is_iana_tz_env(&host_tz) {
+            let trimmed = host_tz.strip_prefix(':').unwrap_or(&host_tz);
+            return Some(format!("TZ={trimmed}"));
         }
     }
     #[cfg(all(unix, target_pointer_width = "64"))]
@@ -53,12 +99,7 @@ fn host_gmt_offset_tz() -> Option<String> {
         if localtime_r(&now, &mut tm).is_null() {
             return None;
         }
-        let secs = tm.tm_gmtoff;
-        let sign = if secs >= 0 { '+' } else { '-' };
-        let abs = secs.unsigned_abs();
-        let hours = abs / 3600;
-        let mins = (abs % 3600) / 60;
-        Some(format!("TZ=GMT{sign}{hours:02}{mins:02}"))
+        Some(format_tz_for_offset(tm.tm_gmtoff as i64))
     }
     #[cfg(not(all(unix, target_pointer_width = "64")))]
     {
@@ -651,5 +692,63 @@ mod tests {
             assert!(build_stack(&mut bytes, base, header, path).is_err());
             assert!(bytes.iter().all(|b| *b == 0xa5));
         }
+    }
+
+    #[test]
+    fn format_tz_for_offset_uses_iana_etc_gmt_for_whole_hours_and_gmt_for_fractional() {
+        assert_eq!(format_tz_for_offset(0), "TZ=UTC");
+        assert_eq!(format_tz_for_offset(8 * 3600), "TZ=Etc/GMT-8");
+        assert_eq!(format_tz_for_offset(-5 * 3600), "TZ=Etc/GMT+5");
+        assert_eq!(format_tz_for_offset(14 * 3600), "TZ=Etc/GMT-14");
+        assert_eq!(format_tz_for_offset(-12 * 3600), "TZ=Etc/GMT+12");
+        assert_eq!(format_tz_for_offset(5 * 3600 + 30 * 60), "TZ=GMT+0530");
+        assert_eq!(format_tz_for_offset(-(3 * 3600 + 30 * 60)), "TZ=GMT-0330");
+        assert!(is_iana_tz_env("Asia/Shanghai"));
+        assert!(is_iana_tz_env(":Asia/Shanghai"));
+        assert!(is_iana_tz_env("UTC"));
+        assert!(!is_iana_tz_env("GMT+0800"));
+        assert!(!is_iana_tz_env("../etc/passwd"));
+    }
+
+    #[test]
+    fn build_stack_full_injects_tz_when_missing() {
+        let mut bytes = vec![0u8; 8192];
+        let base = 0x4000_0000;
+        let layout = build_stack_full(
+            &mut bytes,
+            base,
+            0x5000_0000,
+            "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+            &["/System/Library/CoreServices/SpringBoard.app/SpringBoard"],
+            &["HOME=/var/mobile"],
+        )
+        .unwrap();
+        let offset = (layout.stack_pointer - base) as usize;
+        let word = |i: usize| {
+            u64::from_le_bytes(
+                bytes[offset + i * 8..offset + i * 8 + 8]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let mut env_strings = Vec::new();
+        let mut idx = 4;
+        while word(idx) != 0 {
+            let off = (word(idx) - base) as usize;
+            let s = bytes[off..].split(|b| *b == 0).next().unwrap();
+            env_strings.push(std::str::from_utf8(s).unwrap().to_string());
+            idx += 1;
+        }
+        let tz = env_strings
+            .iter()
+            .find(|e| e.starts_with("TZ="))
+            .expect("build_stack_full must inject TZ");
+        assert!(
+            tz == "TZ=UTC"
+                || tz.starts_with("TZ=Etc/GMT")
+                || tz.starts_with("TZ=GMT")
+                || tz.contains('/'),
+            "unexpected TZ value: {tz}"
+        );
     }
 }

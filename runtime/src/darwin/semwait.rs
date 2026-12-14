@@ -160,6 +160,21 @@ pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Some(duration)
     };
     if let Some(deadline) = deadline {
+        if super::vpm_proc::is_simulator_mode() && deadline.saturating_sub(now) >= 3_000_000_000 {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                eprintln!(
+                    "SimLongSemwait: pid={} cond=0x{:x} mutex=0x{:x} rel={} sec={} nsec={} delta_ms={}",
+                    process.pid,
+                    frame.arguments[0] as u32,
+                    frame.arguments[1] as u32,
+                    relative,
+                    seconds,
+                    nanoseconds,
+                    deadline.saturating_sub(now) / 1_000_000
+                );
+            }
+        }
         // Timed sleep (usleep / nanosleep / timed semwait): never wake
         // spuriously on unrelated Mach-timer/XPC notifications, and release
         // the native scheduler gate once for the entire sleep duration.

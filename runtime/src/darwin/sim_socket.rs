@@ -14,7 +14,7 @@
 //!   boot are cleaned in `reset_for_boot()` so `launchd` `bind()` succeeds cleanly.
 
 use super::abi::Errno;
-use super::{vpm_proc, Process, TrapFrame};
+use super::{vpm_proc, wifi, Process, TrapFrame};
 use crate::vfs::DescriptorKind;
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_os = "macos"))]
@@ -256,6 +256,9 @@ struct SimSocketRegistry {
     non_sim_fds: HashSet<i32>,
     /// Held peer ends for `PF_SYSTEM` sockets so unread writes/polls never see EOF/EPIPE.
     held_peers: Vec<i32>,
+    /// Peer end for `PF_ROUTE` socketpairs (`guest_host_fd -> peer_fd`) so `write()` delivers
+    /// `RTF_DONE` route acknowledgements back to `configd`'s `read()` on `guest_host_fd`.
+    route_peers: HashMap<i32, i32>,
     /// Guest paths bound by `AF_UNIX` `bind()` during this boot (`host_fd -> guest_path`).
     bound_paths: HashMap<i32, String>,
     /// Set of socket files already created during the current boot so a second `bind()`
@@ -316,9 +319,11 @@ pub fn reset_for_boot(ios_root: &str) {
         }
         guard.kinds.clear();
         guard.non_sim_fds.clear();
+        guard.route_peers.clear();
         guard.bound_paths.clear();
         guard.fresh_binds.clear();
     }
+    wifi::ensure_guest_resolv_conf(ios_root);
     if !ios_root.is_empty() {
         let run_dir = Path::new(ios_root).join("private/var/run");
         let _ = std::fs::create_dir_all(&run_dir);
@@ -342,6 +347,7 @@ pub fn on_close_host_fd(host_fd: i32) {
         let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
         guard.kinds.remove(&host_fd);
         guard.non_sim_fds.remove(&host_fd);
+        guard.route_peers.remove(&host_fd);
         guard.bound_paths.remove(&host_fd);
     }
 }
@@ -843,6 +849,7 @@ pub fn try_create(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u3
                 {
                     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
                     guard.held_peers.push(sv[1]);
+                    guard.route_peers.insert(sv[0], sv[1]);
                 }
                 (sv[0], SimSockKind::Route)
             }
@@ -1123,9 +1130,15 @@ pub fn try_send(
                 buf[16..20].copy_from_slice(&(process.pid as i32).to_le_bytes());
                 buf[24..28].fill(0);
             }
+            // Write the ACK into the peer end of the socketpair so `configd`'s `read()`
+            // on `leased.host()` immediately receives its own route acknowledgement.
+            let target_fd = {
+                let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+                guard.route_peers.get(&leased.host()).copied().unwrap_or(leased.host())
+            };
             let _ = unsafe {
                 sendto(
-                    leased.host(),
+                    target_fd,
                     buf.as_ptr(),
                     buf.len(),
                     sys::MSG_DONTWAIT | sys::MSG_NOSIGNAL,
@@ -1687,16 +1700,141 @@ pub fn try_setsockopt(process: &Process, frame: &TrapFrame) -> Option<Result<u64
     Some(Ok(0))
 }
 
+fn is_host_loopback_sockaddr(sa: &[u8]) -> bool {
+    if sa.len() < 8 {
+        return false;
+    }
+    let family = if cfg!(target_os = "macos") {
+        u16::from(sa[1])
+    } else {
+        u16::from_le_bytes([sa[0], sa[1]])
+    };
+    if family == 2 {
+        sa[4] == 127
+    } else if (cfg!(target_os = "macos") && family == 30)
+        || (!cfg!(target_os = "macos") && family == 10)
+    {
+        sa.len() >= 24
+            && sa[8..23].iter().all(|&b| b == 0)
+            && sa[23] == 1
+    } else {
+        false
+    }
+}
+
+fn host_inet_sockaddr_to_darwin(host_sa: &[u8]) -> Option<[u8; 28]> {
+    if host_sa.len() < 16 {
+        return None;
+    }
+    let family = if cfg!(target_os = "macos") {
+        u16::from(host_sa[1])
+    } else {
+        u16::from_le_bytes([host_sa[0], host_sa[1]])
+    };
+    let mut out = [0u8; 28];
+    if family == 2 {
+        out[0] = 16;
+        out[1] = 2; // Darwin AF_INET
+        out[2..8].copy_from_slice(&host_sa[2..8]);
+        Some(out)
+    } else if host_sa.len() >= 28
+        && ((cfg!(target_os = "macos") && family == 30)
+            || (!cfg!(target_os = "macos") && family == 10))
+    {
+        out[0] = 28;
+        out[1] = 30; // Darwin AF_INET6
+        out[2..28].copy_from_slice(&host_sa[2..28]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub fn try_getsockopt(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
-    let (leased, kind) = match lease_sim_socket(process, frame.arguments[0])? {
+    let level = frame.arguments[1] as i32;
+    let optname = frame.arguments[2] as i32;
+    let val_ptr = frame.arguments[3];
+    let len_ptr = frame.arguments[4];
+
+    // Handle Network.framework / BSD options on AF_INET / AF_INET6 sockets too
+    // (`IP_OUTIF = 0x25e0`, `SO_NOSIGPIPE = 0x1022`, `SO_TYPE = 0x1008`, `SO_SNDBUF/RCVBUF`).
+    let sim = lease_sim_socket(process, frame.arguments[0]);
+    if sim.is_none() {
+        let is_inet_opt = ((level == 0 || level == 41) && optname == 0x25e0)
+            || (level == DARWIN_SOL_SOCKET && matches!(optname, 0x1022 | 0x1008 | 0x1001 | 0x1002));
+        if !is_inet_opt {
+            return None;
+        }
+        let Ok(guest_fd) = u32::try_from(frame.arguments[0]) else {
+            return Some(Err(Errno::Ebadf.code()));
+        };
+        let leased = process
+            .files
+            .lease(guest_fd, process.host_context, process.close)?;
+        if leased.kind() != DescriptorKind::Socket {
+            return None;
+        }
+        return Some((|| {
+            if val_ptr == 0 || len_ptr == 0 {
+                return Err(Errno::Efault.code());
+            }
+            let mut cap_bytes = [0u8; 4];
+            copy_in_bytes(process, len_ptr, &mut cap_bytes)?;
+            let cap = u32::from_le_bytes(cap_bytes) as usize;
+            if cap < 4 {
+                return Err(Errno::Einval.code());
+            }
+            let val: i32 = if (level == 0 || level == 41) && optname == 0x25e0 {
+                // Network.framework associates a connected socket with its NECP path interface.
+                let mut peer = [0u8; 128];
+                let mut peer_len: u32 = peer.len() as u32;
+                if unsafe { getpeername(leased.host(), peer.as_mut_ptr(), &mut peer_len) } == 0 {
+                    if is_host_loopback_sockaddr(&peer[..(peer_len as usize).min(peer.len())]) {
+                        wifi::LO0_IF_INDEX as i32
+                    } else {
+                        wifi::EN0_IF_INDEX as i32
+                    }
+                } else {
+                    let err = last_darwin_errno();
+                    if err == 57 {
+                        // ENOTCONN
+                        0
+                    } else {
+                        return Err(err);
+                    }
+                }
+            } else if optname == 0x1022 {
+                1 // SO_NOSIGPIPE
+            } else if optname == 0x1008 {
+                let mut ty: c_int = 0;
+                let mut olen: u32 = 4;
+                if unsafe {
+                    getsockopt(
+                        leased.host(),
+                        sys::SOL_SOCKET,
+                        sys::SO_TYPE,
+                        (&mut ty as *mut c_int).cast(),
+                        &mut olen,
+                    )
+                } != 0
+                {
+                    return Err(last_darwin_errno());
+                }
+                ty
+            } else {
+                65536 // SO_SNDBUF / SO_RCVBUF
+            };
+            copy_out_bytes(process, val_ptr, &val.to_le_bytes())?;
+            copy_out_bytes(process, len_ptr, &4u32.to_le_bytes())?;
+            Ok(0)
+        })());
+    }
+
+    let (leased, kind) = match sim? {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
     Some((|| {
-        let level = frame.arguments[1] as i32;
-        let optname = frame.arguments[2] as i32;
-        let val_ptr = frame.arguments[3];
-        let len_ptr = frame.arguments[4];
         if val_ptr == 0 || len_ptr == 0 {
             return Ok(0);
         }
@@ -1965,8 +2103,72 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame) -> Option<bool> {
         _ => {}
     }
 
-    // Common `SIOCGIF*` interface queries on sockets (`lo0` / `en0`) for `configd`.
+    // SIOCGCONNINFO64 (`struct so_cinforeq64`, 64 bytes) for Network.framework connected sockets.
+    if req == 0xc040_7398 && process.files.kind(guest_fd) == Some(DescriptorKind::Socket) {
+        let Some(host_fd) = process.files.host(guest_fd) else {
+            return Some(process.complete_bsd_errno(frame, Errno::Ebadf));
+        };
+        let mut req_buf = [0u8; 64];
+        if arg == 0 || copy_in_bytes(process, arg, &mut req_buf).is_err() {
+            return Some(process.complete_bsd_errno(frame, Errno::Efault));
+        }
+        let mut src_sa = [0u8; 128];
+        let mut src_len: u32 = src_sa.len() as u32;
+        if unsafe { getsockname(host_fd, src_sa.as_mut_ptr(), &mut src_len) } != 0 {
+            return Some(process.complete_bsd_err(frame, last_darwin_errno()));
+        }
+        let Some(d_src) = host_inet_sockaddr_to_darwin(&src_sa[..(src_len as usize).min(src_sa.len())]) else {
+            return Some(process.complete_bsd_errno(frame, Errno::Enotsup));
+        };
+        let mut dst_sa = [0u8; 128];
+        let mut dst_len: u32 = dst_sa.len() as u32;
+        if unsafe { getpeername(host_fd, dst_sa.as_mut_ptr(), &mut dst_len) } != 0 {
+            return Some(process.complete_bsd_err(frame, last_darwin_errno()));
+        }
+        let Some(d_dst) = host_inet_sockaddr_to_darwin(&dst_sa[..(dst_len as usize).min(dst_sa.len())]) else {
+            return Some(process.complete_bsd_errno(frame, Errno::Enotsup));
+        };
+        let cif_flags: u32 = 0x2 | 0x80; // CIF_CONNECTED | CIF_PREFERRED
+        let if_index: u32 = if is_host_loopback_sockaddr(&dst_sa[..(dst_len as usize).min(dst_sa.len())]) {
+            wifi::LO0_IF_INDEX
+        } else {
+            wifi::EN0_IF_INDEX
+        };
+        req_buf[4..8].copy_from_slice(&cif_flags.to_le_bytes());
+        req_buf[8..12].copy_from_slice(&if_index.to_le_bytes());
+        req_buf[12..16].copy_from_slice(&0i32.to_le_bytes()); // error = 0
+        let src_ptr = u64::from_le_bytes(req_buf[16..24].try_into().unwrap());
+        let src_cap = u32::from_le_bytes(req_buf[24..28].try_into().unwrap()) as usize;
+        let d_src_len = usize::from(d_src[0]);
+        if src_ptr != 0
+            && src_cap > 0
+            && copy_out_bytes(process, src_ptr, &d_src[..src_cap.min(d_src_len)]).is_err()
+        {
+            return Some(process.complete_bsd_errno(frame, Errno::Efault));
+        }
+        req_buf[24..28].copy_from_slice(&(d_src_len as u32).to_le_bytes());
+
+        let dst_ptr = u64::from_le_bytes(req_buf[32..40].try_into().unwrap());
+        let dst_cap = u32::from_le_bytes(req_buf[40..44].try_into().unwrap()) as usize;
+        let d_dst_len = usize::from(d_dst[0]);
+        if dst_ptr != 0
+            && dst_cap > 0
+            && copy_out_bytes(process, dst_ptr, &d_dst[..dst_cap.min(d_dst_len)]).is_err()
+        {
+            return Some(process.complete_bsd_errno(frame, Errno::Efault));
+        }
+        req_buf[40..44].copy_from_slice(&(d_dst_len as u32).to_le_bytes());
+        req_buf[44..48].fill(0); // aux_type = 0
+        req_buf[56..60].fill(0); // aux_len = 0
+        if copy_out_bytes(process, arg, &req_buf).is_err() {
+            return Some(process.complete_bsd_errno(frame, Errno::Efault));
+        }
+        return Some(process.complete_bsd_ok(frame, 0));
+    }
+
+    // Common `SIOCGIF*` interface queries on sockets (`lo0` / `en0`) for `configd` & `Network.framework`.
     if process.files.kind(guest_fd) == Some(DescriptorKind::Socket) && (req >> 8) & 0xff == b'i' as u32 {
+        let info = wifi::current_info();
         if req == 0xc00c_6924 {
             // SIOCGIFCONF (12-byte packed `{ i32 ifc_len; u64 ifc_buf }`)
             let mut conf = [0u8; 12];
@@ -1978,19 +2180,26 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame) -> Option<bool> {
             if cap < 0 {
                 return Some(process.complete_bsd_errno(frame, Errno::Einval));
             }
-            let mut lo_entry = [0u8; 32];
-            lo_entry[..3].copy_from_slice(b"lo0");
-            lo_entry[16] = 16;
-            lo_entry[17] = 2;
-            lo_entry[20..24].copy_from_slice(&[127, 0, 0, 1]);
+            let mut entries = [0u8; 64];
+            // Entry 0: lo0 (127.0.0.1)
+            entries[0..3].copy_from_slice(b"lo0");
+            entries[16] = 16;
+            entries[17] = 2;
+            entries[20..24].copy_from_slice(&[127, 0, 0, 1]);
+            // Entry 1: en0 (real host Wi-Fi IPv4 when online)
+            entries[32..35].copy_from_slice(b"en0");
+            entries[48] = 16;
+            entries[49] = 2;
+            entries[52..56].copy_from_slice(&info.ipv4_addr);
+            let total_len: i32 = if info.online { 64 } else { 32 };
             let out_len = if buf_ptr != 0 {
-                let fit = ((cap / 32) * 32).clamp(0, 32) as usize;
-                if fit > 0 && copy_out_bytes(process, buf_ptr, &lo_entry[..fit]).is_err() {
+                let fit = ((cap / 32) * 32).clamp(0, total_len) as usize;
+                if fit > 0 && copy_out_bytes(process, buf_ptr, &entries[..fit]).is_err() {
                     return Some(process.complete_bsd_errno(frame, Errno::Efault));
                 }
                 fit as i32
             } else {
-                32
+                total_len
             };
             if copy_out_bytes(process, arg, &out_len.to_le_bytes()).is_err() {
                 return Some(process.complete_bsd_errno(frame, Errno::Efault));
@@ -2006,33 +2215,178 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame) -> Option<bool> {
             if !is_lo && !is_en {
                 return Some(process.complete_bsd_errno(frame, Errno::Enxio));
             }
+            let mtu: i32 = if is_lo { 16384 } else { info.mtu as i32 };
             match req {
                 0xc020_6911 => {
                     // SIOCGIFFLAGS
-                    let flags: i16 = if is_lo { 0x8049u16 as i16 } else { 0x8863u16 as i16 };
-                    let _ = copy_out_bytes(process, arg + 16, &flags.to_le_bytes());
+                    let flags: i16 = if is_lo {
+                        0x8049u16 as i16
+                    } else {
+                        info.darwin_flags() as i16
+                    };
+                    if copy_out_bytes(process, arg + 16, &flags.to_le_bytes()).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
                     return Some(process.complete_bsd_ok(frame, 0));
                 }
-                0xc020_6921 | 0xc020_6925 => {
-                    // SIOCGIFADDR / SIOCGIFNETMASK
+                0xc020_6922 => {
+                    // SIOCGIFDSTADDR: Ethernet/Wi-Fi is not point-to-point
+                    if !is_lo {
+                        return Some(process.complete_bsd_err(frame, 49)); // EADDRNOTAVAIL
+                    }
                     let mut sa = [0u8; 16];
                     sa[0] = 16;
                     sa[1] = 2;
-                    let ip = if req == 0xc020_6925 {
-                        if is_lo { [255, 0, 0, 0] } else { [255, 255, 255, 0] }
-                    } else if is_lo {
-                        [127, 0, 0, 1]
-                    } else {
-                        [10, 0, 0, 2]
+                    sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+                    if copy_out_bytes(process, arg + 16, &sa).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc020_6921 | 0xc020_6923 | 0xc020_6925 => {
+                    // SIOCGIFADDR / SIOCGIFBRDADDR / SIOCGIFNETMASK
+                    if (!is_lo && !info.online) || (is_lo && req == 0xc020_6923) {
+                        return Some(process.complete_bsd_err(frame, 49)); // EADDRNOTAVAIL
+                    }
+                    let mut sa = [0u8; 16];
+                    sa[0] = 16;
+                    sa[1] = 2;
+                    let ip = match req {
+                        0xc020_6925 => {
+                            if is_lo { [255, 0, 0, 0] } else { info.ipv4_mask }
+                        }
+                        0xc020_6923 => info.ipv4_broadcast,
+                        _ => {
+                            if is_lo { [127, 0, 0, 1] } else { info.ipv4_addr }
+                        }
                     };
                     sa[4..8].copy_from_slice(&ip);
-                    let _ = copy_out_bytes(process, arg + 16, &sa);
+                    if copy_out_bytes(process, arg + 16, &sa).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
                     return Some(process.complete_bsd_ok(frame, 0));
                 }
                 0xc020_6933 => {
                     // SIOCGIFMTU
-                    let mtu: i32 = if is_lo { 16384 } else { 1500 };
-                    let _ = copy_out_bytes(process, arg + 16, &mtu.to_le_bytes());
+                    if copy_out_bytes(process, arg + 16, &mtu.to_le_bytes()).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc020_6944 => {
+                    // SIOCGIFDEVMTU (`struct ifdevmtu { int current, min, max; }`)
+                    let mut devmtu = [0u8; 12];
+                    devmtu[0..4].copy_from_slice(&mtu.to_le_bytes());
+                    devmtu[4..8].copy_from_slice(&68i32.to_le_bytes());
+                    devmtu[8..12].copy_from_slice(&mtu.to_le_bytes());
+                    if copy_out_bytes(process, arg + 16, &devmtu).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc020_695b | 0xc020_698e => {
+                    // SIOCGIFCAP / SIOCGIFEFLAGS
+                    if copy_out_bytes(process, arg + 16, &0u64.to_le_bytes()).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc020_698a => {
+                    // SIOCGIFLINKQUALITYMETRIC (100 = good Wi-Fi, -2 = offline)
+                    let lqm: i32 = if is_lo || info.online { 100 } else { -2 };
+                    if copy_out_bytes(process, arg + 16, &lqm.to_le_bytes()).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc020_69d9 => {
+                    // SIOCGIFGENERATIONID
+                    if copy_out_bytes(process, arg + 16, &1u64.to_le_bytes()).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc020_69a0 | 0xc020_69c8 => {
+                    // SIOCGIFEXPENSIVE / SIOCGIFCONSTRAINED (Wi-Fi is not expensive/constrained)
+                    if copy_out_bytes(process, arg + 16, &0u32.to_le_bytes()).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc020_699f => {
+                    // SIOCGIFTYPE: (IFT, family, subfamily)
+                    let mut kind = [0u8; 12];
+                    let ift: u32 = if is_lo { 24 } else { 6 };
+                    let fam: u32 = if is_lo { 1 } else { 2 };
+                    let subfam: u32 = if is_lo { 0 } else { 3 }; // IFNET_SUBFAMILY_WIFI = 3
+                    kind[0..4].copy_from_slice(&ift.to_le_bytes());
+                    kind[4..8].copy_from_slice(&fam.to_le_bytes());
+                    kind[8..12].copy_from_slice(&subfam.to_le_bytes());
+                    if copy_out_bytes(process, arg + 16, &kind).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc020_69ad => {
+                    // SIOCGIFFUNCTIONALTYPE: 1 = LOOPBACK, 3 = WIFI_INFRA
+                    let ftype: u32 = if is_lo {
+                        wifi::IFRTYPE_FUNCTIONAL_LOOPBACK
+                    } else {
+                        wifi::IFRTYPE_FUNCTIONAL_WIFI_INFRA
+                    };
+                    if copy_out_bytes(process, arg + 16, &ftype.to_le_bytes()).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc030_694c => {
+                    // SIOCGIFINFO_IN6 (`struct in6_ondireq`, 32B payload)
+                    let mut nd = [0u8; 32];
+                    let link = mtu as u32;
+                    nd[0..4].copy_from_slice(&link.to_le_bytes()); // link_mtu
+                    nd[4..8].copy_from_slice(&link.to_le_bytes()); // max_mtu
+                    nd[8..12].copy_from_slice(&30000u32.to_le_bytes()); // base_reachable
+                    nd[12..16].copy_from_slice(&30000u32.to_le_bytes()); // reachable
+                    nd[16..20].copy_from_slice(&1000u32.to_le_bytes()); // retrans
+                    nd[20..24].copy_from_slice(&1u32.to_le_bytes()); // flags
+                    nd[28] = 64; // hop_limit
+                    if copy_out_bytes(process, arg + 16, &nd).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    return Some(process.complete_bsd_ok(frame, 0));
+                }
+                0xc02c_6938 | 0xc02c_6948 => {
+                    // SIOCGIFMEDIA / SIOCGIFXMEDIA
+                    if is_lo {
+                        return Some(process.complete_bsd_errno(frame, Errno::Enxio));
+                    }
+                    let mut count_bytes = [0u8; 4];
+                    let mut list_bytes = [0u8; 8];
+                    if copy_in_bytes(process, arg + 32, &mut count_bytes).is_err()
+                        || copy_in_bytes(process, arg + 36, &mut list_bytes).is_err()
+                    {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    let count = i32::from_le_bytes(count_bytes);
+                    let list_ptr = u64::from_le_bytes(list_bytes);
+                    const MEDIA: i32 = 0x20; // IFM_ETHER | IFM_AUTO
+                    if count > 0
+                        && list_ptr != 0
+                        && copy_out_bytes(process, list_ptr, &MEDIA.to_le_bytes()).is_err()
+                    {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
+                    let mut res = [0u8; 20];
+                    res[0..4].copy_from_slice(&MEDIA.to_le_bytes()); // ifm_current
+                    res[4..8].copy_from_slice(&0i32.to_le_bytes()); // ifm_mask
+                    let status: i32 = if info.online { 3 } else { 1 }; // IFM_AVALID | [IFM_ACTIVE]
+                    let active: i32 = if info.online { MEDIA } else { 0 };
+                    res[8..12].copy_from_slice(&status.to_le_bytes());
+                    res[12..16].copy_from_slice(&active.to_le_bytes());
+                    res[16..20].copy_from_slice(&1i32.to_le_bytes()); // ifm_count
+                    if copy_out_bytes(process, arg + 16, &res).is_err() {
+                        return Some(process.complete_bsd_errno(frame, Errno::Efault));
+                    }
                     return Some(process.complete_bsd_ok(frame, 0));
                 }
                 0xc020_6950 | 0xc020_6926 | 0xc020_6928 | 0xc080_696e | 0xc080_6982 => {
@@ -2179,5 +2533,103 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn wifi_ioctls_and_pf_route_ack_loopback() {
+        let mut host = MemHost {
+            mem: vec![0u8; 65536],
+        };
+        let mut proc_a = Process::new(42, 0, 2);
+        proc_a.host_context = (&mut host as *mut MemHost).cast();
+        proc_a.copy_in = Some(mem_in);
+        proc_a.copy_out = Some(mem_out);
+        proc_a.close = Some(host_close);
+
+        // Open PF_ROUTE (17) SOCK_RAW (3) socket
+        let mut f_rt = TrapFrame {
+            number: 97,
+            arguments: [17, 3, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(proc_a.dispatch(&mut f_rt));
+        let rt_fd = f_rt.result[0];
+
+        // Write a 92-byte rt_msghdr (RTM_VERSION=5) and verify configd reads back RTF_DONE + pid=42
+        let mut rtm = [0u8; 92];
+        rtm[0..2].copy_from_slice(&92u16.to_le_bytes());
+        rtm[2] = 5; // RTM_VERSION
+        rtm[3] = 4; // RTM_GET
+        host.mem[0x200..0x200 + 92].copy_from_slice(&rtm);
+        let mut f_wr = TrapFrame {
+            number: 4, // write
+            arguments: [rt_fd, 0x200, 92, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(proc_a.dispatch(&mut f_wr));
+        assert_eq!(f_wr.result[0], 92);
+
+        let mut f_rd = TrapFrame {
+            number: 3, // read
+            arguments: [rt_fd, 0x400, 92, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(proc_a.dispatch(&mut f_rd));
+        assert_eq!(f_rd.result[0], 92);
+        assert_ne!(host.mem[0x400 + 8] & 0x40, 0); // RTF_DONE set
+        assert_eq!(
+            i32::from_le_bytes(host.mem[0x400 + 16..0x400 + 20].try_into().unwrap()),
+            42
+        );
+
+        // SIOCGIFFUNCTIONALTYPE on en0 -> 3 (IFRTYPE_FUNCTIONAL_WIFI_INFRA)
+        host.mem[0x600..0x620].fill(0);
+        host.mem[0x600..0x603].copy_from_slice(b"en0");
+        let mut f_ft = TrapFrame {
+            number: 54,
+            arguments: [rt_fd, 0xc020_69ad, 0x600, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(proc_a.dispatch(&mut f_ft));
+        assert_eq!(f_ft.result[0], 0);
+        assert_eq!(
+            u32::from_le_bytes(host.mem[0x610..0x614].try_into().unwrap()),
+            wifi::IFRTYPE_FUNCTIONAL_WIFI_INFRA
+        );
+
+        // SIOCGIFTYPE on en0 -> (IFT_ETHER=6, IFNET_FAMILY_ETHERNET=2, IFNET_SUBFAMILY_WIFI=3)
+        host.mem[0x640..0x660].fill(0);
+        host.mem[0x640..0x643].copy_from_slice(b"en0");
+        let mut f_type = TrapFrame {
+            number: 54,
+            arguments: [rt_fd, 0xc020_699f, 0x640, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(proc_a.dispatch(&mut f_type));
+        assert_eq!(f_type.result[0], 0);
+        assert_eq!(u32::from_le_bytes(host.mem[0x650..0x654].try_into().unwrap()), 6);
+        assert_eq!(u32::from_le_bytes(host.mem[0x654..0x658].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(host.mem[0x658..0x65c].try_into().unwrap()), 3);
+
+        // SIOCGIFMEDIA on en0 -> IFM_ETHER | IFM_AUTO (0x20)
+        host.mem[0x700..0x740].fill(0);
+        host.mem[0x700..0x703].copy_from_slice(b"en0");
+        host.mem[0x720..0x724].copy_from_slice(&1i32.to_le_bytes()); // count = 1
+        host.mem[0x724..0x72c].copy_from_slice(&0x800u64.to_le_bytes()); // list ptr
+        let mut f_med = TrapFrame {
+            number: 54,
+            arguments: [rt_fd, 0xc02c_6938, 0x700, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(proc_a.dispatch(&mut f_med));
+        assert_eq!(f_med.result[0], 0);
+        assert_eq!(
+            i32::from_le_bytes(host.mem[0x710..0x714].try_into().unwrap()),
+            0x20
+        );
+        assert_eq!(
+            i32::from_le_bytes(host.mem[0x800..0x804].try_into().unwrap()),
+            0x20
+        );
     }
 }

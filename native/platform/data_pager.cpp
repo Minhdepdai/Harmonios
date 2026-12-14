@@ -550,10 +550,16 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         }
     }
 
-    // Publish all fully-rebased pages atomically via memfd + mmap(MAP_FIXED) when available
-    // so sibling threads never observe kernel zero-pages between mprotect and memcpy.
+    // Level 1: Publish all fully-rebased pages atomically via memfd + mmap(MAP_FIXED)
+    // when available so sibling threads never observe kernel zero-pages between
+    // mprotect and memcpy. If the host tmpfs/shmem quota fills up (ENOSPC/ENOMEM)
+    // across many concurrent VPM processes, transparently demote this process to
+    // Level 2 anonymous mprotect+memcpy (backed by normal swappable RAM with VMA
+    // coalescing) instead of faulting.
+    bool mappedViaMemfd = false;
     if (memfd_ >= 0) {
         uint64_t fileOff = 0;
+        bool prepOk = true;
         if (memfdSparse_) {
             fileOff = m.start + clusterStart * PAGE;
         } else {
@@ -561,44 +567,52 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             if (ftruncate(memfd_, static_cast<off_t>(memfdSize_ + clusterBytes)) != 0) {
                 const int err = errno;
                 static std::atomic<uint32_t> sTruncErrLogs {0};
-                if (sTruncErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                        "Load ftruncate memfd failed errno=%{public}d size=0x%{public}llx",
-                        err, static_cast<unsigned long long>(memfdSize_ + clusterBytes));
+                if (sTruncErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
+                        "Level-1 memfd ftruncate failed errno=%{public}d; demoting to Level-2 anon mprotect",
+                        err);
                 }
-                error_ = "cache-data-page-map-failed";
-                return false;
+                prepOk = false;
+            } else {
+                memfdSize_ += clusterBytes;
             }
-            memfdSize_ += clusterBytes;
         }
-        if (!PwriteAll(memfd_, stagingBase, static_cast<size_t>(clusterBytes), static_cast<off_t>(fileOff))) {
+        if (prepOk && !PwriteAll(memfd_, stagingBase, static_cast<size_t>(clusterBytes), static_cast<off_t>(fileOff))) {
             const int err = errno;
             static std::atomic<uint32_t> sPwriteErrLogs {0};
-            if (sPwriteErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                    "Load pwrite memfd failed errno=%{public}d fileOff=0x%{public}llx len=%{public}llu",
-                    err, static_cast<unsigned long long>(fileOff),
-                    static_cast<unsigned long long>(clusterBytes));
+            if (sPwriteErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
+                    "Level-1 memfd pwrite failed errno=%{public}d len=%{public}llu; demoting to Level-2 anon mprotect",
+                    err, static_cast<unsigned long long>(clusterBytes));
             }
-            error_ = "cache-data-page-map-failed";
-            return false;
+            prepOk = false;
         }
-        void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
-            targetPerm, MAP_SHARED | MAP_FIXED, memfd_, static_cast<off_t>(fileOff));
-        if (mappedAddr == MAP_FAILED) {
-            const int err = errno;
-            static std::atomic<uint32_t> sMapErrLogs {0};
-            if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                const size_t vmas = CountSelfVmas();
-                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                    "Load mmap(memfd) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu sparse=%{public}d",
-                    err, vmas, static_cast<void *>(clusterAddr),
-                    static_cast<unsigned long long>(clusterBytes), int(memfdSparse_));
+        if (prepOk) {
+            void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
+                targetPerm, MAP_SHARED | MAP_FIXED, memfd_, static_cast<off_t>(fileOff));
+            if (mappedAddr != MAP_FAILED) {
+                mappedViaMemfd = true;
+            } else {
+                const int err = errno;
+                static std::atomic<uint32_t> sMapErrLogs {0};
+                if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    const size_t vmas = CountSelfVmas();
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
+                        "Level-1 memfd mmap failed errno=%{public}d vmas=%{public}zu; demoting to Level-2 anon mprotect",
+                        err, vmas);
+                }
             }
-            error_ = "cache-data-page-map-failed";
-            return false;
         }
-    } else {
+        if (!mappedViaMemfd) {
+            // Stop using tmpfs memfd for future faults in this process so we
+            // don't keep hitting ENOSPC/ENOMEM; existing mapped pages remain valid.
+            close(memfd_);
+            memfd_ = -1;
+            memfdSparse_ = false;
+            memfdSize_ = 0;
+        }
+    }
+    if (!mappedViaMemfd) {
         if (mprotect(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE)) {
             const int err = errno;
             static std::atomic<uint32_t> sMapErrLogs {0};

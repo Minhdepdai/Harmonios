@@ -9,12 +9,16 @@
 #include "harmony_surface.h"
 #include "hm_log.h"
 #include "target_image.h"
+#include "vpm_hardware_bridge.h"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -666,25 +670,107 @@ bool UnpackPendingIosRootTar(
     return true;
 }
 
+bool IsSafeIanaZoneName(const std::string &zone)
+{
+    if (zone.empty() || zone.front() == '/' || zone.back() == '/' ||
+        zone.find("..") != std::string::npos) {
+        return false;
+    }
+    for (unsigned char c : zone) {
+        if (!(std::isalnum(c) || c == '/' || c == '_' || c == '+' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string DetectHostIanaZone(const std::string &iosRoot)
+{
+    const std::string zoneRoot = iosRoot + "/usr/share/zoneinfo.default/";
+    auto zoneExists = [&](const std::string &z) {
+        if (!IsSafeIanaZoneName(z)) return false;
+        struct stat zst {};
+        return stat((zoneRoot + z).c_str(), &zst) == 0 && S_ISREG(zst.st_mode);
+    };
+    for (const char *envName : {"HM_TZ", "TZ"}) {
+        if (const char *val = std::getenv(envName)) {
+            std::string candidate(val);
+            if (!candidate.empty() && candidate[0] == ':') {
+                candidate.erase(candidate.begin());
+            }
+            if (zoneExists(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    const time_t now = std::time(nullptr);
+    struct tm localTm {};
+    if (localtime_r(&now, &localTm) != nullptr) {
+        const long secs = localTm.tm_gmtoff;
+        if (secs == 0) {
+            return "UTC";
+        }
+        if (secs % 3600 == 0) {
+            const long hours = secs / 3600;
+            // IANA Etc/GMT uses POSIX inverted signs: UTC+8 == Etc/GMT-8.
+            if (hours > 0 && hours <= 14) {
+                const std::string z = "Etc/GMT-" + std::to_string(hours);
+                if (zoneExists(z)) return z;
+            } else if (hours < 0 && -hours <= 12) {
+                const std::string z = "Etc/GMT+" + std::to_string(-hours);
+                if (zoneExists(z)) return z;
+            }
+        }
+    }
+    return "UTC";
+}
+
+void SyncGuestTimeZone(const std::string &iosRoot)
+{
+    struct stat st {};
+    EnsureDirRecursive(iosRoot + "/private/var/db/timezone");
+
+    // `/usr/libexec/tzinit` normally creates `/private/var/db/timezone/zoneinfo` ->
+    // `/usr/share/zoneinfo.default` at early boot, and `/usr/share/zoneinfo` ->
+    // `/var/db/timezone/zoneinfo`. Recreate both as virtual symlinks when absent.
+    const std::string tzZoneinfo = iosRoot + "/private/var/db/timezone/zoneinfo";
+    if (lstat(tzZoneinfo.c_str(), &st) != 0) {
+        (void)hm_sim_create_symlink(tzZoneinfo.c_str(), "/usr/share/zoneinfo.default", false);
+    }
+    const std::string usrZoneinfo = iosRoot + "/usr/share/zoneinfo";
+    const std::string usrZoneinfoDefault = iosRoot + "/usr/share/zoneinfo.default";
+    if (lstat(usrZoneinfo.c_str(), &st) != 0 && stat(usrZoneinfoDefault.c_str(), &st) == 0) {
+        (void)hm_sim_create_symlink(usrZoneinfo.c_str(), "/var/db/timezone/zoneinfo", false);
+    }
+
+    // Point `/private/var/db/timezone/localtime` into `/var/db/timezone/zoneinfo/<zone>`
+    // matching iOS Settings & CFTimeZoneCopySystem(), refreshing on every boot so stale
+    // `/usr/share/zoneinfo.default/UTC` links or host timezone changes stay in sync.
+    const std::string zone = DetectHostIanaZone(iosRoot);
+    const std::string target = "/var/db/timezone/zoneinfo/" + zone;
+    const std::string localtimeLink = iosRoot + "/private/var/db/timezone/localtime";
+    (void)unlink(localtimeLink.c_str());
+    (void)hm_sim_create_symlink(localtimeLink.c_str(), target.c_str(), false);
+}
+
 void EnsureCacheLinksInIosRoot(const std::string &iosRoot, const std::string &hostFilesDir)
 {
     struct stat st {};
 
-    // Ensure top-level POSIX `/var`, `/etc`, `/tmp`, and `localtime` virtual symlinks exist
+    // Ensure top-level POSIX `/var`, `/etc`, `/tmp` virtual symlinks exist
     // even on HarmonyOS filesystems where kernel `symlink()` is blocked by SELinux.
     const std::pair<const char *, const char *> guestLinks[] = {
         {"/var", "private/var"},
         {"/etc", "private/etc"},
         {"/tmp", "private/var/tmp"},
-        {"/private/var/db/timezone/localtime", "/usr/share/zoneinfo.default/UTC"},
     };
-    EnsureDirRecursive(iosRoot + "/private/var/db/timezone");
     for (const auto &kv : guestLinks) {
         const std::string lp = iosRoot + kv.first;
         if (lstat(lp.c_str(), &st) != 0) {
             (void)hm_sim_create_symlink(lp.c_str(), kv.second, false);
         }
     }
+    SyncGuestTimeZone(iosRoot);
 
     if (hostFilesDir.empty()) return;
     const std::string hostSysroot = hostFilesDir + "/sysroot";
@@ -1053,17 +1139,27 @@ extern "C" bool OnProjectedAppPresentSurface(
     return true;
 }
 
+namespace {
+std::mutex g_bootGateMutex;
+std::condition_variable g_bootGateCv;
+void NotifyBootHomeScreenReady() {
+    g_bootGateCv.notify_all();
+}
+} // namespace
+
 extern "C" bool OnSimulatorPresentSurfaceGpu(
     uint32_t swapId, uint32_t baseSurfaceId,
     const uint32_t *overlaySurfaceIds, size_t overlayCount,
     bool directScanout)
 {
+    hm::probe::GuestSessionScope legacyScope(hm::probe::LegacySession());
     if (!hm_harmony_surface_present_iosurface_gpu(
             swapId, baseSurfaceId, overlaySurfaceIds, overlayCount, directScanout)) {
         return false;
     }
     auto &sim = Sim();
     const uint64_t count = sim.presentedFrames.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (count == 8) NotifyBootHomeScreenReady();
     sim.frontSurfaceId.store(baseSurfaceId, std::memory_order_relaxed);
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
@@ -1096,6 +1192,7 @@ void OnSimulatorPresentSurface(
     hm_guest_clock(nullptr, 0, &nowNs);
     sim.lastPresentNs.store(nowNs, std::memory_order_relaxed);
     const uint64_t frameNo = sim.presentedFrames.fetch_add(1, std::memory_order_release) + 1;
+    if (frameNo == 8) NotifyBootHomeScreenReady();
     hm::probe::GuestSessionScope legacyScope(hm::probe::LegacySession());
     const auto res = hm_harmony_surface_present_bgra(pixels, len, width, height, bytesPerRow);
     if (frameNo <= 10 || (frameNo % 300) == 0) {
@@ -1160,13 +1257,19 @@ void RunVirtualProcessThread(SpawnJob job)
             job.targetSoname.c_str(), job.argv.size(),
             job.argv.size() >= 2 ? job.argv[1].c_str() : "");
 
+        // Wait for backboardd's first frame before starting chronod: launching
+        // chronod at t=4s before backboardd/WindowServer is ready triggers a
+        // SIGTRAP in chronod (cache+0x5d5290), leaving SpringBoard blocked on
+        // com.apple.chronoservices. With the QuartzCore 30s stall fixed,
+        // frame=1 arrives at ~8.5s, so this gate adds only ~4s and keeps
+        // chronod healthy.
         if (job.guestExecutable.find("/chronod") != std::string::npos &&
             sim.presentedFrames.load(std::memory_order_acquire) == 0) {
             uint64_t waitStartNs = 0;
             hm_guest_clock(nullptr, 0, &waitStartNs);
             bool simRunning = true;
             uint64_t frames = 0;
-            for (int i = 0; i < 1000; ++i) {
+            for (int i = 0; i < 600; ++i) {
                 frames = sim.presentedFrames.load(std::memory_order_acquire);
                 if (frames >= 1) {
                     break;
@@ -1274,6 +1377,18 @@ void RunVirtualProcessThread(SpawnJob job)
             if (sim.recentExits.size() > 24) sim.recentExits.pop_front();
             return;
         }
+        // Defer heavy ExtensionKit `.appex` startup (gallery posters, ControlCenter
+        // controls, widgets) until SpringBoard renders the Home Screen (frame >= 4),
+        // preventing 7-15 concurrent UIKit `.appex`es from starving SpringBoard CPU
+        // and flooding launchd during the White Apple boot phase.
+        const bool isAppex = job.guestExecutable.find(".appex/") != std::string::npos;
+        if (isAppex && Sim().presentedFrames.load(std::memory_order_acquire) < 8) {
+            std::unique_lock<std::mutex> gateLock(g_bootGateMutex);
+            g_bootGateCv.wait_for(gateLock, std::chrono::seconds(25), [&]() {
+                return !Sim().running || Sim().presentedFrames.load(std::memory_order_acquire) >= 8;
+            });
+            if (!Sim().running) return;
+        }
         const bool isXpcProxy = job.guestExecutable.find("xpcproxy") != std::string::npos;
         const bool isCriticalBoot =
             job.guestExecutable.find("/launchd") != std::string::npos ||
@@ -1281,16 +1396,26 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("SpringBoard") != std::string::npos ||
             job.guestExecutable.find("runningboardd") != std::string::npos ||
             job.guestExecutable.find("/lsd") != std::string::npos ||
-            job.guestExecutable.find("containermanagerd") != std::string::npos;
+            job.guestExecutable.find("iconservicesagent") != std::string::npos ||
+            job.guestExecutable.find("containermanagerd") != std::string::npos ||
+            job.guestExecutable.find("/cfprefsd") != std::string::npos ||
+            job.guestExecutable.find("coreservicesd") != std::string::npos ||
+            job.guestExecutable.find("/profiled") != std::string::npos ||
+            job.guestExecutable.find("/mobileactivationd") != std::string::npos;
         const bool isHeavyDaemon =
             isCriticalBoot ||
             job.guestExecutable.find("/installd") != std::string::npos ||
+            job.guestExecutable.find("/securityd") != std::string::npos ||
             job.guestExecutable.find("PosterBoard") != std::string::npos ||
             job.guestExecutable.find("chronod") != std::string::npos ||
             job.guestExecutable.find(".app/") != std::string::npos;
         if (isCriticalBoot) {
-            (void)setpriority(PRIO_PROCESS, 0, -8);
+            (void)setpriority(PRIO_PROCESS, 0, -10);
+        } else if (!isXpcProxy) {
+            (void)setpriority(PRIO_PROCESS, 0, 10);
         }
+        // Keep 64/32-page clusters to minimize Linux VMA fragmentation; Level-2
+        // anonymous mprotect fallback in HmDataPager handles any tmpfs ENOSPC.
         hm_cache_set_data_cluster_pages(owner->cache, isHeavyDaemon ? 64 : 32);
 
         uint64_t prepDoneNs = 0;
@@ -1619,6 +1744,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 return;
             }
             EnsureCacheLinksInIosRoot(sim.config.iosRoot, sim.config.hostFilesDir);
+            hm_vpm_hw_init();
             sim.targetByGuestPath.clear();
             if (!LoadSystemTargetManifestLocked(sim, bootErr)) {
                 sim.bootError = bootErr;
@@ -1853,10 +1979,14 @@ std::string hm_ios_simulator_status_json()
 {
     auto &sim = Sim();
     std::ostringstream out;
+    uint64_t brSeq = 0;
+    const float br = hm_vpm_hw_get_brightness(&brSeq);
     std::lock_guard<std::mutex> lock(sim.mutex);
     out << "{"
         << "\"running\":" << (sim.running ? "true" : "false")
         << ",\"booting\":" << (sim.booting ? "true" : "false")
+        << ",\"displayBrightness\":" << br
+        << ",\"displayBrightnessSeq\":" << brSeq
         << ",\"unpackingRoot\":" << (sim.unpackingRoot.load(std::memory_order_acquire) ? "true" : "false")
         << ",\"unpackBytesDone\":" << sim.unpackBytesDone.load(std::memory_order_relaxed)
         << ",\"unpackBytesTotal\":" << sim.unpackBytesTotal.load(std::memory_order_relaxed)

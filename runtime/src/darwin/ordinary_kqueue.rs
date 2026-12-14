@@ -45,9 +45,20 @@ const NOTE_SECONDS: u32 = 0x1;
 const NOTE_USECONDS: u32 = 0x2;
 const NOTE_NSECONDS: u32 = 0x4;
 pub(crate) const NOTE_ABSOLUTE: u32 = 0x8;
+const NOTE_CRITICAL: u32 = 0x10;
+const NOTE_BACKGROUND: u32 = 0x20;
+const NOTE_LEEWAY: u32 = 0x40;
+const NOTE_MACH_CONTINUOUS_TIME: u32 = 0x80;
 pub(crate) const NOTE_MACHTIME: u32 = 0x100;
-const TIMER_FFLAGS: u32 =
-    NOTE_SECONDS | NOTE_USECONDS | NOTE_NSECONDS | NOTE_MACHTIME | NOTE_ABSOLUTE;
+const TIMER_FFLAGS: u32 = NOTE_SECONDS
+    | NOTE_USECONDS
+    | NOTE_NSECONDS
+    | NOTE_ABSOLUTE
+    | NOTE_CRITICAL
+    | NOTE_BACKGROUND
+    | NOTE_LEEWAY
+    | NOTE_MACH_CONTINUOUS_TIME
+    | NOTE_MACHTIME;
 const EVENT_FLAGS: u16 =
     EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_ONESHOT | EV_CLEAR | EV_RECEIPT;
 
@@ -648,11 +659,8 @@ impl State {
         }
         let ident = u64::from_le_bytes(event[..8].try_into().unwrap());
         let data = i64::from_le_bytes(event[16..24].try_into().unwrap());
-        if fflags & NOTE_ABSOLUTE != 0 && fflags & NOTE_MACHTIME == 0 {
-            // Calendar absolute deadlines need a separate realtime clock domain.
-            return Err(ENOTSUP);
-        }
-        let interval = scale_interval(data, fflags)?;
+        let wall_absolute = fflags & NOTE_ABSOLUTE != 0 && fflags & NOTE_MACHTIME == 0;
+        let interval = scale_interval(data, fflags & !NOTE_ABSOLUTE)?;
         let existing = queue.timers.iter().position(|timer| {
             let snapshot = timer.snapshot();
             snapshot.state & USED != 0 && snapshot.ident == ident
@@ -692,7 +700,13 @@ impl State {
         }
         let now = clock_now(process)?;
         let deadline = if flags & EV_ADD != 0 {
-            if fflags & NOTE_ABSOLUTE != 0 {
+            if wall_absolute {
+                let wall_now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                now.saturating_add(interval.saturating_sub(wall_now_ns))
+            } else if fflags & NOTE_ABSOLUTE != 0 {
                 interval
             } else {
                 now.checked_add(interval).ok_or(EINVAL)?
@@ -1589,6 +1603,29 @@ mod tests {
         host.now += 10;
         assert_eq!(
             state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(1))
+        );
+
+        // Wall-clock absolute EVFILT_TIMER (NOTE_ABSOLUTE | NOTE_NSECONDS without NOTE_MACHTIME)
+        // plus NOTE_LEEWAY / NOTE_MACH_CONTINUOUS_TIME must succeed and fire when due.
+        let past_wall_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            - 1_000_000;
+        put_timer(
+            &mut host,
+            1024,
+            &timer(
+                3,
+                EV_ADD | EV_ENABLE | EV_ONESHOT,
+                NOTE_NSECONDS | NOTE_ABSOLUTE | NOTE_LEEWAY | NOTE_MACH_CONTINUOUS_TIME,
+                past_wall_ns as i64,
+                0,
+            ),
+        );
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 1024, 1, 4096, 1, 0)),
             Some(Ok(1))
         );
     }

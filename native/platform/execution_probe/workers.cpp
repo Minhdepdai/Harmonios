@@ -169,7 +169,8 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             const bool anonymousEvent = timerEvent || managerEvent;
             if (managerEvent) {
                 const uint64_t call = worker.calls + 1;
-                if (call <= 8 || (call & (call - 1)) == 0) {
+                if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed) &&
+                        (call <= 4 || (call & (call - 1)) == 0)) {
                     uint64_t evIdent = 0;
                     int16_t evFilter = 0;
                     uint16_t evFlags = 0;

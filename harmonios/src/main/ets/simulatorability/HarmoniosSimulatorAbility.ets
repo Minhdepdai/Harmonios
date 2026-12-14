@@ -1,6 +1,7 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
+import { simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSimulator';
@@ -79,15 +80,35 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
     this.localState.setOrCreate('simulatorWantSeq', ++this.incomingWantSeq);
   }
 
+  private applyEdgeAntiMistouch(): void {
+    const mainWindow = this.mainWindow;
+    if (!mainWindow) return;
+    // Prevent accidental edge back gestures and require double-swipe to reveal
+    // HarmonyOS status bar / bottom navigation pill (game-grade edge guard).
+    try {
+      mainWindow.setGestureBackEnabled(false).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'setGestureBackEnabled(false) unsupported/failed: %{public}s', String(err));
+      });
+    } catch (_) {}
+    try {
+      mainWindow.setSpecificSystemBarEnabled('status', false, true).catch(() => {});
+      mainWindow.setSpecificSystemBarEnabled('navigationIndicator', false, true).catch(() => {});
+      mainWindow.setSpecificSystemBarEnabled('navigation', false, true).catch(() => {});
+    } catch (_) {}
+  }
+
   onWindowStageCreate(windowStage: window.WindowStage): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSimulatorAbility onWindowStageCreate');
     try {
       const mainWindow = windowStage.getMainWindowSync();
       this.mainWindow = mainWindow;
+      simulatorHardwareBridge.attachWindow(mainWindow);
       mainWindow.on('avoidAreaChange', this.avoidAreaListener);
       mainWindow.setWindowKeepScreenOn(true).catch(() => {});
       mainWindow.setWindowSystemBarEnable([]).catch(() => {});
+      this.applyEdgeAntiMistouch();
       mainWindow.setWindowLayoutFullScreen(true).then(() => {
+        this.applyEdgeAntiMistouch();
         this.updateSafeArea();
         this.updateSystemBars();
       }).catch((error: Error) => {
@@ -100,18 +121,23 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
         hilog.error(DOMAIN, TAG, 'Failed to load SimulatorRunner: %{public}s', JSON.stringify(err));
         return;
       }
+      this.applyEdgeAntiMistouch();
       this.updateSafeArea();
       this.updateSystemBars();
     });
   }
 
   onWindowStageDestroy(): void {
+    if (this.mainWindow) {
+      simulatorHardwareBridge.detachWindow(this.mainWindow);
+    }
     this.mainWindow?.off('avoidAreaChange', this.avoidAreaListener);
     this.mainWindow = undefined;
   }
 
   onForeground(): void {
     this.localState.setOrCreate('simulatorActive', true);
+    this.applyEdgeAntiMistouch();
   }
 
   onBackground(): void {

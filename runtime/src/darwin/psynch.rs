@@ -26,10 +26,28 @@ const RW_COUNT: u32 = !0xff;
 const RWL_K: u32 = 0x01;
 const RWL_E: u32 = 0x02;
 const RWL_W: u32 = 0x04;
+const RWL_Y: u32 = 0x08;
+const RWL_L: u32 = 0x10;
+const RWL_U: u32 = 0x20;
 const RWL_M: u32 = 0x40;
 const RWL_I: u32 = 0x80;
 const RWS_S: u32 = 0x01;
 const RWS_SAVE: u32 = 0x04;
+const DARWIN_EBUSY: u32 = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+enum RwKind {
+    Read = 0,
+    Write = 1,
+    LongRead = 2,
+    YieldWrite = 3,
+    Upgrade = 4,
+}
+
+impl RwKind {
+    const COUNT: usize = 5;
+}
 
 fn rw_lower(x: u32, y: u32) -> bool {
     let (x, y) = (x & RW_COUNT, y & RW_COUNT);
@@ -71,8 +89,9 @@ fn rw_diff(mut upto: u32, mut lowest: u32) -> u32 {
 }
 
 struct RwQueue {
-    // [0] = readers, [1] = writers, sorted ascending by seq
-    waiters: [Vec<(u32, Arc<Slot>)>; 2],
+    // [0] = readers, [1] = writers, [2] = long readers, [3] = yield writers, [4] = upgrade
+    // Each list is sorted ascending by sequence number.
+    waiters: [Vec<(u32, Arc<Slot>)>; RwKind::COUNT],
     init_cleared: bool,
     overlap_guard: bool,
     next_seq: u32,
@@ -87,7 +106,7 @@ struct RwQueue {
 impl Default for RwQueue {
     fn default() -> Self {
         Self {
-            waiters: [Vec::new(), Vec::new()],
+            waiters: std::array::from_fn(|_| Vec::new()),
             init_cleared: false,
             overlap_guard: false,
             next_seq: RWS_S,
@@ -103,7 +122,7 @@ impl Default for RwQueue {
 
 impl RwQueue {
     fn in_use(&self) -> bool {
-        !self.waiters[0].is_empty() || !self.waiters[1].is_empty() || self.prepost_count > 0
+        self.waiters.iter().any(|list| !list.is_empty()) || self.prepost_count > 0
     }
 
     fn touch(&mut self) {
@@ -173,9 +192,9 @@ impl RwQueue {
         self.last_unlock_seq = rw_wc & RW_COUNT;
         self.overlap_guard = false;
 
-        let mut present = [false; 2];
-        let mut low = [0u32; 2];
-        for k in 0..2 {
+        let mut present = [false; RwKind::COUNT];
+        let mut low = [0u32; RwKind::COUNT];
+        for k in 0..RwKind::COUNT {
             present[k] = !self.waiters[k].is_empty() || self_kind == Some(k);
             if !present[k] {
                 continue;
@@ -189,44 +208,139 @@ impl RwQueue {
                 low[k] = self_seq;
             }
         }
-        if !present[0] && !present[1] {
+        if present.iter().all(|&p| !p) {
             return (0, false);
+        }
+
+        let r = RwKind::Read as usize;
+        let w = RwKind::Write as usize;
+        let lr = RwKind::LongRead as usize;
+        let yw = RwKind::YieldWrite as usize;
+        let up = RwKind::Upgrade as usize;
+
+        // 1. Upgrade waiter always gets top priority (already holds read access).
+        if present[up] {
+            let mut bits = RW_INC | RWL_K | RWL_E;
+            if present[w] {
+                bits |= RWL_W;
+            }
+            if present[yw] {
+                bits |= RWL_Y;
+            }
+            let self_granted = if self_kind == Some(up) && self.waiters[up].is_empty() {
+                true
+            } else {
+                self.wake_first(up, bits);
+                false
+            };
+            self.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
+            return (bits, self_granted);
         }
 
         let mut bits = 0u32;
         let mut self_granted = false;
-        if present[0] && !(present[1] && rw_lower(low[1], low[0])) {
-            let mut n = if present[1] {
-                bits |= RWL_W | RWL_K;
-                self_granted = self_kind == Some(0) && rw_lower(self_seq, low[1]);
-                self.count_to(0, low[1])
+
+        // 2. Normal readers win unless a writer or long-reader arrived earlier.
+        if present[r]
+            && !(present[w] && rw_lower(low[w], low[r]))
+            && !(present[lr] && rw_lower(low[lr], low[r]))
+        {
+            let barrier = match (present[w], present[lr]) {
+                (true, true) => Some(if rw_lower(low[w], low[lr]) {
+                    low[w]
+                } else {
+                    low[lr]
+                }),
+                (true, false) => Some(low[w]),
+                (false, true) => Some(low[lr]),
+                (false, false) => None,
+            };
+            let mut n = if let Some(limit) = barrier {
+                bits |= RWL_K;
+                if present[w] {
+                    bits |= RWL_W;
+                }
+                if present[yw] {
+                    bits |= RWL_Y;
+                }
+                self_granted = self_kind == Some(r) && rw_lower(self_seq, limit);
+                self.count_to(r, limit)
             } else {
-                self.overlap_guard = true;
-                self_granted = self_kind == Some(0);
-                self.waiters[0].len() as u32
+                if present[yw] {
+                    bits |= RWL_K | RWL_Y;
+                } else {
+                    self.overlap_guard = true;
+                }
+                self_granted = self_kind == Some(r);
+                self.waiters[r].len() as u32
             };
             if self_granted {
                 n += 1;
             }
             bits = bits.wrapping_add(n << 8);
             self.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
-            while !self.waiters[0].is_empty()
-                && (!present[1] || rw_lower(self.waiters[0][0].0, low[1]))
+            while !self.waiters[r].is_empty()
+                && barrier.is_none_or(|limit| rw_lower(self.waiters[r][0].0, limit))
             {
-                self.wake_first(0, bits);
+                self.wake_first(r, bits);
             }
-        } else {
+        } else if present[lr] && !(present[w] && rw_lower(low[w], low[lr])) {
+            // 3. Long readers: grant batch before the next writer with RWL_L set.
+            bits |= RWL_K | RWL_L;
+            if present[w] {
+                bits |= RWL_W;
+            }
+            if present[yw] {
+                bits |= RWL_Y;
+            }
+            let mut n = if present[w] {
+                self_granted = self_kind == Some(lr) && rw_lower(self_seq, low[w]);
+                self.count_to(lr, low[w])
+            } else {
+                self_granted = self_kind == Some(lr);
+                self.waiters[lr].len() as u32
+            };
+            if self_granted {
+                n += 1;
+            }
+            bits = bits.wrapping_add(n << 8);
+            self.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
+            while !self.waiters[lr].is_empty()
+                && (!present[w] || rw_lower(self.waiters[lr][0].0, low[w]))
+            {
+                self.wake_first(lr, bits);
+            }
+        } else if present[w] {
+            // 4. Normal writer: grant one exclusive writer.
             bits = RW_INC | RWL_K | RWL_E;
-            if self_kind == Some(1) && low[1] == (self_seq & RW_COUNT) {
-                if !self.waiters[1].is_empty() {
+            if present[yw] {
+                bits |= RWL_Y;
+            }
+            if self_kind == Some(w) && low[w] == (self_seq & RW_COUNT) {
+                if !self.waiters[w].is_empty() {
                     bits |= RWL_W;
                 }
                 self_granted = true;
             } else {
-                if self.waiters[1].len() > 1 || self_kind == Some(1) {
+                if self.waiters[w].len() > 1 || self_kind == Some(w) {
                     bits |= RWL_W;
                 }
-                self.wake_first(1, bits);
+                self.wake_first(w, bits);
+            }
+            self.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
+        } else if present[yw] {
+            // 5. Yielding writer: only granted once no normal readers/long-readers/writers remain.
+            bits = RW_INC | RWL_K | RWL_E;
+            if self_kind == Some(yw) && low[yw] == (self_seq & RW_COUNT) {
+                if !self.waiters[yw].is_empty() {
+                    bits |= RWL_W | RWL_Y;
+                }
+                self_granted = true;
+            } else {
+                if self.waiters[yw].len() > 1 || self_kind == Some(yw) {
+                    bits |= RWL_W | RWL_Y;
+                }
+                self.wake_first(yw, bits);
             }
             self.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
         }
@@ -389,17 +503,25 @@ impl State {
         let init = q.check_init(lgen);
         let mut bits = 0u32;
         if q.last_unlock_seq == RWL_I || !rw_lower(ugen, q.last_unlock_seq) {
+            let has_upgrade = !q.waiters[RwKind::Upgrade as usize].is_empty();
             let want = rw_diff(lgen, ugen);
-            if want == 0 {
+            if want == 0 && !has_upgrade {
                 // No lockers between ugen and lgen: nothing to prepost or wake.
                 // Returning `lgen` here would leave K/E bits set and spin libpthread!
                 return 0;
             }
-            let mut have = q.count_to(0, seq);
-            if have < want {
-                have += q.count_to(1, seq);
+            let mut have = 0u32;
+            for k in 0..RwKind::COUNT {
+                if k == RwKind::Upgrade as usize {
+                    have += q.waiters[k].len() as u32;
+                } else {
+                    have += q.count_to(k, seq);
+                }
+                if have >= want && want > 0 {
+                    break;
+                }
             }
-            if have == 0 || have < want {
+            if !has_upgrade && (have == 0 || have < want) {
                 if (q.prepost_sseq & RWS_S) != 0
                     || rw_higher(rw_wc, q.prepost_sseq)
                     || rw_same(rw_wc, q.prepost_sseq)
@@ -420,6 +542,106 @@ impl State {
             }
         }
         bits
+    }
+
+    fn rw_downgrade(&self, address: u64, lgen: u32, _ugen: u32, rw_wc: u32) -> u32 {
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let q = tables.rwlocks.entry(address).or_default();
+        q.touch();
+        q.check_init(lgen);
+        q.overlap_guard = false;
+        q.last_seq = rw_wc;
+        q.last_unlock_seq = rw_wc & RW_COUNT;
+
+        let r = RwKind::Read as usize;
+        let w = RwKind::Write as usize;
+        let yw = RwKind::YieldWrite as usize;
+        let has_writer = !q.waiters[w].is_empty();
+        let has_yield_writer = !q.waiters[yw].is_empty();
+        let mut bits = 0u32;
+
+        if !q.waiters[r].is_empty()
+            && (!has_writer || rw_lower(q.waiters[r][0].0, q.waiters[w][0].0))
+        {
+            let n = if has_writer {
+                bits |= RWL_K | RWL_W;
+                q.count_to(r, q.waiters[w][0].0)
+            } else {
+                bits |= RWL_K;
+                if has_yield_writer {
+                    bits |= RWL_Y;
+                }
+                q.waiters[r].len() as u32
+            };
+            bits = bits.wrapping_add(n << 8);
+            q.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
+            while !q.waiters[r].is_empty()
+                && (!has_writer || rw_lower(q.waiters[r][0].0, q.waiters[w][0].0))
+            {
+                q.wake_first(r, bits);
+            }
+            bits
+        } else {
+            if has_writer {
+                bits |= RWL_K | RWL_W;
+            }
+            if has_yield_writer {
+                bits |= RWL_K | RWL_Y;
+            }
+            bits
+        }
+    }
+
+    fn rw_upgrade_register(
+        &self,
+        address: u64,
+        lgen: u32,
+        ugen: u32,
+        rw_wc: u32,
+    ) -> Result<Result<u32, Arc<Slot>>, u32> {
+        let seq = lgen & RW_COUNT;
+        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let q = tables.rwlocks.entry(address).or_default();
+        q.touch();
+        q.check_init(lgen);
+
+        let up = RwKind::Upgrade as usize;
+        if !q.waiters[up].is_empty() {
+            return Err(DARWIN_EBUSY);
+        }
+
+        // If no other readers hold the lock (diff <= 1) or a matching prepost exists,
+        // upgrade immediately to exclusive write ownership.
+        let holders = rw_diff(lgen, ugen);
+        let prepost_ready =
+            q.prepost_count > 0 && (rw_lower(seq, q.prepost_lseq) || rw_same(seq, q.prepost_lseq));
+        if holders <= 1 || prepost_ready {
+            if prepost_ready {
+                q.prepost_count -= 1;
+                if q.prepost_count == 0 {
+                    q.prepost_lseq = 0;
+                    q.prepost_sseq = RWS_S;
+                    q.init_cleared = false;
+                }
+            }
+            q.overlap_guard = false;
+            q.last_seq = rw_wc;
+            q.last_unlock_seq = rw_wc & RW_COUNT;
+            let mut bits = RW_INC | RWL_K | RWL_E;
+            if !q.waiters[RwKind::Write as usize].is_empty() {
+                bits |= RWL_W;
+            }
+            if !q.waiters[RwKind::YieldWrite as usize].is_empty() {
+                bits |= RWL_Y;
+            }
+            q.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
+            return Ok(Ok(bits));
+        }
+
+        let slot = Arc::new(Slot::default());
+        q.enqueue(up, seq, Arc::clone(&slot));
+        let _ = RWL_U; // Upgrade waiter registered; woken with top priority on unlock.
+        Ok(Err(slot))
     }
 
     fn cv_signal(&self, cv: u64) {
@@ -564,8 +786,130 @@ fn cv_wait(
     }
 }
 
+fn rw_wait_slot(process: &Process, address: u64, kind: usize, slot: Arc<Slot>) -> Result<u32, u64> {
+    let hooks = process.wait_leave.zip(process.wait_enter);
+    if let Some((leave, _)) = hooks {
+        unsafe { leave() };
+    }
+    let mut result = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    while result.is_none() && !process.stopping.load(Ordering::Acquire) {
+        let (guard, _) = slot
+            .wake
+            .wait_timeout(result, Duration::from_millis(20))
+            .unwrap_or_else(|e| e.into_inner());
+        result = guard;
+    }
+    let value = *result;
+    drop(result);
+    if value.is_none() {
+        process.psynch.rw_cancel(address, kind, &slot);
+    }
+    if let Some((_, enter)) = hooks {
+        unsafe { enter() };
+    }
+    value.ok_or(DARWIN_EINTR)
+}
+
+/// `SYS_psynch_rw_longrdlock` (297): acquire a long-held shared read lock.
+pub(super) fn rw_longrdlock(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let [address, lgen, _ugen, rw_wc, ..] = frame.arguments;
+    if address == 0 || address & 3 != 0 {
+        return Err(DARWIN_EINVAL as u32);
+    }
+    let kind = RwKind::LongRead as usize;
+    match process
+        .psynch
+        .rw_register(address, kind, lgen as u32, rw_wc as u32)
+    {
+        Ok(bits) => Ok(u64::from(bits)),
+        Err(slot) => rw_wait_slot(process, address, kind, slot)
+            .map(u64::from)
+            .map_err(|e| e as u32),
+    }
+}
+
+/// `SYS_psynch_rw_yieldwrlock` (298): acquire a yielding exclusive write lock.
+pub(super) fn rw_yieldwrlock(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let [address, lgen, _ugen, rw_wc, ..] = frame.arguments;
+    if address == 0 || address & 3 != 0 {
+        return Err(DARWIN_EINVAL as u32);
+    }
+    let kind = RwKind::YieldWrite as usize;
+    match process
+        .psynch
+        .rw_register(address, kind, lgen as u32, rw_wc as u32)
+    {
+        Ok(bits) => Ok(u64::from(bits)),
+        Err(slot) => rw_wait_slot(process, address, kind, slot)
+            .map(u64::from)
+            .map_err(|e| e as u32),
+    }
+}
+
+/// `SYS_psynch_rw_downgrade` (299): downgrade an exclusive write lock to shared read,
+/// waking any waiting readers queued ahead of the next writer.
+pub(super) fn rw_downgrade(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let [address, lgen, ugen, rw_wc, ..] = frame.arguments;
+    if address == 0 || address & 3 != 0 {
+        return Err(DARWIN_EINVAL as u32);
+    }
+    Ok(u64::from(process.psynch.rw_downgrade(
+        address,
+        lgen as u32,
+        ugen as u32,
+        rw_wc as u32,
+    )))
+}
+
+/// `SYS_psynch_rw_upgrade` (300): upgrade a held shared read lock to exclusive write.
+pub(super) fn rw_upgrade(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let [address, lgen, ugen, rw_wc, ..] = frame.arguments;
+    if address == 0 || address & 3 != 0 {
+        return Err(DARWIN_EINVAL as u32);
+    }
+    let kind = RwKind::Upgrade as usize;
+    match process
+        .psynch
+        .rw_upgrade_register(address, lgen as u32, ugen as u32, rw_wc as u32)?
+    {
+        Ok(bits) => Ok(u64::from(bits)),
+        Err(slot) => rw_wait_slot(process, address, kind, slot)
+            .map(u64::from)
+            .map_err(|e| e as u32),
+    }
+}
+
+/// `SYS_psynch_rw_unlock2` (309): unlock an rwlock with extended long-read/upgrade/yield handling.
+pub(super) fn rw_unlock2(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let [address, lgen, ugen, rw_wc, ..] = frame.arguments;
+    if address == 0 || address & 3 != 0 {
+        return Err(DARWIN_EINVAL as u32);
+    }
+    Ok(u64::from(process.psynch.rw_unlock(
+        address,
+        lgen as u32,
+        ugen as u32,
+        rw_wc as u32,
+    )))
+}
+
 pub(super) fn dispatch(process: &Process, frame: &mut TrapFrame) {
     let result = match frame.number {
+        297 => rw_longrdlock(process, frame)
+            .map(|v| v as u32)
+            .map_err(u64::from),
+        298 => rw_yieldwrlock(process, frame)
+            .map(|v| v as u32)
+            .map_err(u64::from),
+        299 => rw_downgrade(process, frame)
+            .map(|v| v as u32)
+            .map_err(u64::from),
+        300 => rw_upgrade(process, frame)
+            .map(|v| v as u32)
+            .map_err(u64::from),
+        309 => rw_unlock2(process, frame)
+            .map(|v| v as u32)
+            .map_err(u64::from),
         301 | 302 => {
             let [address, mgen, _, _, flags, ..] = frame.arguments;
             let flags = flags as u32;
@@ -652,29 +996,7 @@ pub(super) fn dispatch(process: &Process, frame: &mut TrapFrame) {
                     .rw_register(address, kind, lgen as u32, rw_wc as u32)
                 {
                     Ok(bits) => Ok(bits),
-                    Err(slot) => {
-                        let hooks = process.wait_leave.zip(process.wait_enter);
-                        if let Some((leave, _)) = hooks {
-                            unsafe { leave() };
-                        }
-                        let mut result = slot.result.lock().unwrap_or_else(|e| e.into_inner());
-                        while result.is_none() && !process.stopping.load(Ordering::Acquire) {
-                            let (guard, _) = slot
-                                .wake
-                                .wait_timeout(result, Duration::from_millis(20))
-                                .unwrap_or_else(|e| e.into_inner());
-                            result = guard;
-                        }
-                        let value = *result;
-                        drop(result);
-                        if value.is_none() {
-                            process.psynch.rw_cancel(address, kind, &slot);
-                        }
-                        if let Some((_, enter)) = hooks {
-                            unsafe { enter() };
-                        }
-                        value.ok_or(DARWIN_EINTR)
-                    }
+                    Err(slot) => rw_wait_slot(process, address, kind, slot),
                 }
             }
         }
@@ -813,7 +1135,10 @@ mod tests {
     fn rwlock_grants_readers_then_writer_in_sequence_order() {
         let state = State::default();
         // Two readers arrive at seq 0x100 and 0x200, writer at 0x300.
-        let r1 = state.rw_register(0x5000, 0, 0x100 | RWL_I, 0x100).err().unwrap();
+        let r1 = state
+            .rw_register(0x5000, 0, 0x100 | RWL_I, 0x100)
+            .err()
+            .unwrap();
         let r2 = state.rw_register(0x5000, 0, 0x200, 0x100).err().unwrap();
         let w1 = state.rw_register(0x5000, 1, 0x300, 0x100).err().unwrap();
         // Unlock covering up to 0x300 grants both readers first (below writer 0x300).
@@ -860,7 +1185,10 @@ mod tests {
                             let deadline = Instant::now() + Duration::from_secs(2);
                             while guard.is_none() {
                                 let rem = deadline.saturating_duration_since(Instant::now());
-                                assert!(!rem.is_zero(), "rwlock waiter 1 timed out in round {round}");
+                                assert!(
+                                    !rem.is_zero(),
+                                    "rwlock waiter 1 timed out in round {round}"
+                                );
                                 guard = slot.wake.wait_timeout(guard, rem).unwrap().0;
                             }
                             assert_ne!(guard.unwrap() & RW_COUNT, 0);
@@ -877,7 +1205,10 @@ mod tests {
                             let deadline = Instant::now() + Duration::from_secs(2);
                             while guard.is_none() {
                                 let rem = deadline.saturating_duration_since(Instant::now());
-                                assert!(!rem.is_zero(), "rwlock waiter 2 timed out in round {round}");
+                                assert!(
+                                    !rem.is_zero(),
+                                    "rwlock waiter 2 timed out in round {round}"
+                                );
                                 guard = slot.wake.wait_timeout(guard, rem).unwrap().0;
                             }
                             assert_ne!(guard.unwrap() & RW_COUNT, 0);
@@ -896,5 +1227,188 @@ mod tests {
             }
         });
         assert_eq!(completed.load(Ordering::Acquire), 80);
+    }
+
+    #[test]
+    fn rw_longrdlock_yieldwrlock_and_unlock2_preserve_priority_and_bits() {
+        let process = Process::new(1, 0, 2);
+        let addr = 0x7000u64;
+
+        // Register a yielding writer first (seq 0x100), then a long reader (seq 0x200),
+        // then a normal reader (seq 0x300).
+        let yw = process
+            .psynch
+            .rw_register(addr, RwKind::YieldWrite as usize, 0x100 | RWL_I, 0x100)
+            .err()
+            .unwrap();
+        let lr = process
+            .psynch
+            .rw_register(addr, RwKind::LongRead as usize, 0x200, 0x100)
+            .err()
+            .unwrap();
+        let r = process
+            .psynch
+            .rw_register(addr, RwKind::Read as usize, 0x300, 0x100)
+            .err()
+            .unwrap();
+
+        // rw_unlock2 wakes the long-reader (lower seq than normal reader) while
+        // keeping the yielding writer queued with RWL_Y set.
+        let unlock_frame = TrapFrame {
+            number: 309,
+            arguments: [addr, 0x300, 0x0, 0x100, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let lr_bits = rw_unlock2(&process, &unlock_frame).unwrap() as u32;
+        assert_ne!(lr_bits & RWL_L, 0);
+        assert_ne!(lr_bits & RWL_Y, 0);
+        assert_eq!(*lr.result.lock().unwrap(), Some(lr_bits));
+        assert_eq!(*r.result.lock().unwrap(), None);
+        assert_eq!(*yw.result.lock().unwrap(), None);
+
+        // Next unlock wakes the normal reader before the yielding writer.
+        let unlock_frame2 = TrapFrame {
+            number: 309,
+            arguments: [addr, 0x300, 0x100, 0x200, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let r_bits = rw_unlock2(&process, &unlock_frame2).unwrap() as u32;
+        assert_ne!(r_bits & RWL_Y, 0);
+        assert_eq!(*r.result.lock().unwrap(), Some(r_bits));
+        assert_eq!(*yw.result.lock().unwrap(), None);
+
+        // Final unlock grants the yielding writer exclusively.
+        let unlock_frame3 = TrapFrame {
+            number: 309,
+            arguments: [addr, 0x300, 0x200, 0x300, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let yw_bits = rw_unlock2(&process, &unlock_frame3).unwrap() as u32;
+        assert_ne!(yw_bits & RWL_E, 0);
+        assert_eq!(*yw.result.lock().unwrap(), Some(yw_bits));
+    }
+
+    #[test]
+    fn rw_downgrade_wakes_readers_before_writer() {
+        let process = Process::new(1, 0, 2);
+        let addr = 0x8000u64;
+
+        let r1 = process
+            .psynch
+            .rw_register(addr, RwKind::Read as usize, 0x100 | RWL_I, 0x100)
+            .err()
+            .unwrap();
+        let w1 = process
+            .psynch
+            .rw_register(addr, RwKind::Write as usize, 0x200, 0x100)
+            .err()
+            .unwrap();
+
+        let downgrade_frame = TrapFrame {
+            number: 299,
+            arguments: [addr, 0x200, 0x0, 0x100, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let bits = rw_downgrade(&process, &downgrade_frame).unwrap() as u32;
+        assert_ne!(bits & RWL_K, 0);
+        assert_ne!(bits & RWL_W, 0);
+        assert_eq!(*r1.result.lock().unwrap(), Some(bits));
+        assert_eq!(*w1.result.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn rw_upgrade_grants_immediately_or_waits_with_top_priority_and_rejects_second_upgrader() {
+        let process = Process::new(1, 0, 2);
+        let addr = 0x9000u64;
+
+        // Sole reader (diff == 1) upgrades immediately to exclusive write.
+        let immediate_frame = TrapFrame {
+            number: 300,
+            arguments: [addr, u64::from(0x100 | RWL_I), 0x0, 0x100, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let imm_bits = rw_upgrade(&process, &immediate_frame).unwrap() as u32;
+        assert_ne!(imm_bits & RWL_E, 0);
+        assert_ne!(imm_bits & RWL_K, 0);
+
+        // Two readers active (diff == 2): first upgrader blocks, second gets EBUSY,
+        // and unlock2 wakes the upgrader ahead of a queued writer.
+        let addr2 = 0x9100u64;
+        let w1 = process
+            .psynch
+            .rw_register(addr2, RwKind::Write as usize, 0x300 | RWL_I, 0x100)
+            .err()
+            .unwrap();
+        let up_slot = process
+            .psynch
+            .rw_upgrade_register(addr2, 0x300, 0x100, 0x100)
+            .unwrap()
+            .err()
+            .unwrap();
+        // Concurrent second upgrade attempt fails with EBUSY (16).
+        let second_frame = TrapFrame {
+            number: 300,
+            arguments: [addr2, 0x300, 0x100, 0x100, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(rw_upgrade(&process, &second_frame), Err(DARWIN_EBUSY));
+
+        // Unlocking wakes the upgrader first, keeping w1 pending with RWL_W set.
+        let unlock_frame = TrapFrame {
+            number: 309,
+            arguments: [addr2, 0x300, 0x200, 0x200, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let up_bits = rw_unlock2(&process, &unlock_frame).unwrap() as u32;
+        assert_ne!(up_bits & RWL_E, 0);
+        assert_ne!(up_bits & RWL_W, 0);
+        assert_eq!(*up_slot.result.lock().unwrap(), Some(up_bits));
+        assert_eq!(*w1.result.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn rw_longrdlock_and_yieldwrlock_end_to_end_via_prepost_and_invalid_addr() {
+        let process = Process::new(1, 0, 2);
+        let bad = TrapFrame {
+            number: 297,
+            arguments: [0, 0x100, 0, 0x100, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(rw_longrdlock(&process, &bad), Err(DARWIN_EINVAL as u32));
+        assert_eq!(rw_yieldwrlock(&process, &bad), Err(DARWIN_EINVAL as u32));
+        assert_eq!(rw_downgrade(&process, &bad), Err(DARWIN_EINVAL as u32));
+        assert_eq!(rw_upgrade(&process, &bad), Err(DARWIN_EINVAL as u32));
+        assert_eq!(rw_unlock2(&process, &bad), Err(DARWIN_EINVAL as u32));
+
+        // Prepost via unlock2, then longrdlock consumes it immediately without blocking.
+        let addr = 0x9200u64;
+        let prepost = TrapFrame {
+            number: 309,
+            arguments: [addr, u64::from(0x100 | RWL_I), 0x0, 0x100, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let _ = rw_unlock2(&process, &prepost).unwrap();
+        let long_rd = TrapFrame {
+            number: 297,
+            arguments: [addr, 0x100, 0x0, 0x100, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let bits = rw_longrdlock(&process, &long_rd).unwrap() as u32;
+        assert_ne!(bits & RWL_L, 0);
+
+        // Prepost again, then yieldwrlock consumes it immediately.
+        let prepost2 = TrapFrame {
+            number: 309,
+            arguments: [addr, 0x200, 0x100, 0x200, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let _ = rw_unlock2(&process, &prepost2).unwrap();
+        let yield_wr = TrapFrame {
+            number: 298,
+            arguments: [addr, 0x200, 0x100, 0x200, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let ybits = rw_yieldwrlock(&process, &yield_wr).unwrap() as u32;
+        assert_ne!(ybits & RWL_E, 0);
     }
 }

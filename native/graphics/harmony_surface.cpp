@@ -529,9 +529,20 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
     void *retainedWindow = nullptr;
     uint32_t scWidth = 0, scHeight = 0;
     uint64_t device = 0, queue = 0;
+    static std::atomic<uint32_t> s_gpuFailLogs {0};
+    auto logGpuFail = [&](const char *why) {
+        if (s_gpuFailLogs.fetch_add(1, std::memory_order_relaxed) < 5) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                "GPU zero-copy present fallback: %{public}s sid=%{public}u w=%{public}u h=%{public}u dev=%{public}llu q=%{public}llu err=%{public}s",
+                why, base_surface_id, scWidth, scHeight,
+                (unsigned long long)device, (unsigned long long)queue,
+                hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "");
+        }
+    };
     {
         std::lock_guard<std::mutex> lock(surface.mutex);
         if (!surface.visible || !Window() || !surface.width || !surface.height) {
+            logGpuFail("surface-not-ready");
             return false;
         }
         scWidth = surface.width;
@@ -541,7 +552,7 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
         if (surface.overlayCount > 0) {
             direct_scanout = false;
         }
-        if (!RetainHostWindow(Window())) return false;
+        if (!RetainHostWindow(Window())) { logGpuFail("retain-window-failed"); return false; }
         retainedWindow = Window();
     }
     struct WindowReleaser {
@@ -559,10 +570,11 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
         queue = hm_metal_objc_get_shared_queue();
         if (queue) hm_harmony_surface_set_shared_device(device, queue);
     }
-    if (!device || !queue) return false;
+    if (!device || !queue) { logGpuFail("no-shared-device-or-queue"); return false; }
 
     std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
     if (surface.swapchainFailed && surface.swapchainWindow == retainedWindow) {
+        logGpuFail("swapchain-marked-failed");
         return false;
     }
 

@@ -163,8 +163,8 @@ pub fn parse(bytes: &[u8]) -> Result<Image, String> {
         return Err("only little-endian ARM64 Mach-O is supported".into());
     }
     let file_type = u32le(b, 12)?;
-    if ![2, 6, 7].contains(&file_type) {
-        return Err("expected executable, dylib or dyld".into());
+    if ![2, 6, 7, 8].contains(&file_type) {
+        return Err("expected executable, dylib, dyld or bundle".into());
     }
     let count = u32le(b, 16)? as usize;
     let commands_size = u32le(b, 20)? as usize;

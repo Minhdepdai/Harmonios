@@ -587,15 +587,13 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return emit(process, frame, &[]);
     }
 
-    // CTL_NET (`net.link.generic.system.ifcount` or empty route/iflist fallback)
+    // CTL_NET (`PF_ROUTE` / `PF_LINK` interface list, routing table, and ifmib)
     if namelen >= 2 && oids[0] == CTL_NET {
-        if namelen == 5 && oids[..5] == [4, 18, 0, 1, 1] {
-            return emit_value(process, frame, SysctlValue::Int(1));
+        match super::wifi::query_ctl_net_mib(&oids[..namelen as usize]) {
+            Ok(bytes) => return emit(process, frame, &bytes),
+            Err(_) if oids[1] == 17 || oids[1] == 18 => return emit(process, frame, &[]),
+            Err(errno) => return Some(errno),
         }
-        if oids[1] == 17 || oids[1] == 18 {
-            return emit(process, frame, &[]);
-        }
-        return Some(2);
     }
 
     if namelen != 2 {

@@ -484,6 +484,9 @@ impl VmSubsystem {
         ) else {
             return Some(MigReply::kern_return(KernReturn::NoSpace));
         };
+        process
+            .ports
+            .set_kobject(entry_port, 27 /* IKOT_NAMED_ENTRY */, actual_size);
         let mut reply = [0u8; 72];
         MigEncoder::write_word(&mut reply, 24, 1);
         MigEncoder::write_port_descriptor(&mut reply, 28, entry_port, PortDisposition::MoveSend);
@@ -552,22 +555,183 @@ impl VmSubsystem {
         })
     }
 
-    fn handle_page_query(rcv_cap: u32, request: &MachMessage<'_>) -> Option<MigReply> {
+    fn probe_readable(process: &Process, addr: u64) -> bool {
+        let Some(read) = process.copy_in else {
+            return false;
+        };
+        let mut byte = 0u8;
+        unsafe { read(process.host_context, addr, &mut byte, 1) == 0 }
+    }
+
+    fn probe_region_extent(process: &Process, address: u64) -> Option<(u64, u64)> {
+        if !Self::probe_readable(process, address) {
+            return None;
+        }
+        const PAGE_SIZE: u64 = ARM64_PAGE_MASK + 1;
+        const MAX_SCAN_PAGES: u64 = 256;
+        let base = address & !ARM64_PAGE_MASK;
+        let mut size = PAGE_SIZE;
+        for page in 1..MAX_SCAN_PAGES {
+            let Some(next) = base.checked_add(page * PAGE_SIZE) else {
+                break;
+            };
+            if Self::probe_readable(process, next) {
+                size += PAGE_SIZE;
+            } else {
+                break;
+            }
+        }
+        Some((base, size))
+    }
+
+    fn handle_page_query(
+        process: &Process,
+        rcv_cap: u32,
+        request: &MachMessage<'_>,
+    ) -> Option<MigReply> {
         if request.size != 40 || request.is_complex() || !request.has_ndr_at(24) {
             return None;
         }
         if rcv_cap < 44 {
             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
         }
+        let offset = request.quad(32)?;
         // VM_PAGE_QUERY_PAGE_PRESENT (0x1) | VM_PAGE_QUERY_PAGE_REF (0x4)
+        let (disposition, ref_count) = if Self::probe_readable(process, offset) {
+            (0x5u32, 1u32)
+        } else {
+            (0u32, 0u32)
+        };
         let mut reply = [0u8; 72];
         MigEncoder::write_ndr(&mut reply, 24);
         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
-        MigEncoder::write_word(&mut reply, 36, 0x5);
-        MigEncoder::write_word(&mut reply, 40, 1);
+        MigEncoder::write_word(&mut reply, 36, disposition);
+        MigEncoder::write_word(&mut reply, 40, ref_count);
         Some(MigReply::Buffer {
             bytes: reply,
             size: 44,
+            complex: false,
+        })
+    }
+
+    fn handle_region(
+        process: &Process,
+        rcv_cap: u32,
+        request: &MachMessage<'_>,
+    ) -> Option<MigReply> {
+        // __Request__mach_vm_region_t / __Request__vm_region_64_t (48B):
+        // NDR(24..32), address(u64@32), flavor(u32@40), infoCnt(u32@44).
+        if request.size != 48 || request.is_complex() || !request.has_ndr_at(24) {
+            return None;
+        }
+        let address = request.quad(32)?;
+        let flavor = request.word(40)?;
+        let max_count = request.word(44)?;
+        // VM_REGION_BASIC_INFO_64 = 9, VM_REGION_BASIC_INFO = 10
+        const VM_REGION_BASIC_INFO_64: u32 = 9;
+        const VM_REGION_BASIC_INFO: u32 = 10;
+        const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
+        if flavor != VM_REGION_BASIC_INFO_64 && flavor != VM_REGION_BASIC_INFO {
+            if rcv_cap < 36 {
+                return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+            }
+            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+        }
+        if max_count < VM_REGION_BASIC_INFO_COUNT_64 {
+            if rcv_cap < 36 {
+                return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+            }
+            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+        }
+        let Some((base, region_size)) = Self::probe_region_extent(process, address) else {
+            if rcv_cap < 36 {
+                return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+            }
+            return Some(MigReply::kern_return(KernReturn::InvalidAddress));
+        };
+        // __Reply__mach_vm_region_t (104B complex):
+        // Head(24) + msgh_body(4@24) + object_name(12@28..40) + NDR(8@40..48) +
+        // address(8@48..56) + size(8@56..64) + infoCnt(4@64..68) + info[9](36@68..104)
+        const REPLY_SIZE: usize = 68 + (VM_REGION_BASIC_INFO_COUNT_64 as usize) * 4;
+        if rcv_cap < REPLY_SIZE as u32 {
+            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+        }
+        let mut reply = vec![0u8; REPLY_SIZE];
+        MigEncoder::write_word(&mut reply, 24, 1);
+        MigEncoder::write_port_descriptor(&mut reply, 28, 0, PortDisposition::MoveSend);
+        MigEncoder::write_ndr(&mut reply, 40);
+        MigEncoder::write_quad(&mut reply, 48, base);
+        MigEncoder::write_quad(&mut reply, 56, region_size);
+        MigEncoder::write_word(&mut reply, 64, VM_REGION_BASIC_INFO_COUNT_64);
+        // vm_region_basic_info_64:
+        MigEncoder::write_word(&mut reply, 68, 3); // protection: VM_PROT_READ | VM_PROT_WRITE
+        MigEncoder::write_word(&mut reply, 72, 7); // max_protection: R|W|X
+        MigEncoder::write_word(&mut reply, 76, 1); // inheritance: VM_INHERIT_COPY
+        MigEncoder::write_word(&mut reply, 80, 0); // shared
+        MigEncoder::write_word(&mut reply, 84, 0); // reserved
+        MigEncoder::write_quad(&mut reply, 88, 0); // offset
+        MigEncoder::write_word(&mut reply, 96, 0); // behavior: VM_BEHAVIOR_DEFAULT
+        MigEncoder::write_word(&mut reply, 100, 0); // user_wired_count
+        Some(MigReply::LargeBuffer {
+            bytes: reply,
+            complex: true,
+        })
+    }
+
+    fn handle_region_recurse(
+        process: &Process,
+        rcv_cap: u32,
+        request: &MachMessage<'_>,
+    ) -> Option<MigReply> {
+        // __Request__mach_vm_region_recurse_t / __Request__vm_region_recurse_64_t (48B):
+        // NDR(24..32), address(u64@32), nesting_depth(u32@40), infoCnt(u32@44).
+        if request.size != 48 || request.is_complex() || !request.has_ndr_at(24) {
+            return None;
+        }
+        let address = request.quad(32)?;
+        let nesting_depth = request.word(40)?;
+        let max_count = request.word(44)?;
+        // VM_REGION_SUBMAP_SHORT_INFO_COUNT_64 = 16, VM_REGION_SUBMAP_INFO_COUNT_64 = 21
+        if max_count < 16 {
+            if rcv_cap < 36 {
+                return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+            }
+            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+        }
+        let Some((base, region_size)) = Self::probe_region_extent(process, address) else {
+            if rcv_cap < 36 {
+                return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+            }
+            return Some(MigReply::kern_return(KernReturn::InvalidAddress));
+        };
+        let out_words = max_count.min(21);
+        // __Reply__mach_vm_region_recurse_t (simple):
+        // Head(24) + NDR(8@24) + RetCode(4@32) + address(8@36) + size(8@44) +
+        // nesting_depth(4@52) + infoCnt(4@56) + info[out_words](@60..)
+        let reply_size = 60 + (out_words as usize) * 4;
+        if rcv_cap < reply_size as u32 {
+            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+        }
+        let pages_resident = (region_size / (ARM64_PAGE_MASK + 1)) as u32;
+        let mut reply = vec![0u8; reply_size];
+        MigEncoder::write_ndr(&mut reply, 24);
+        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+        MigEncoder::write_quad(&mut reply, 36, base);
+        MigEncoder::write_quad(&mut reply, 44, region_size);
+        MigEncoder::write_word(&mut reply, 52, nesting_depth);
+        MigEncoder::write_word(&mut reply, 56, out_words);
+        // vm_region_submap_info_64 at offset 60:
+        MigEncoder::write_word(&mut reply, 60, 3); // protection: R|W
+        MigEncoder::write_word(&mut reply, 64, 7); // max_protection: R|W|X
+        MigEncoder::write_word(&mut reply, 68, 1); // inheritance: VM_INHERIT_COPY
+        MigEncoder::write_quad(&mut reply, 72, 0); // offset
+        MigEncoder::write_word(&mut reply, 80, 0); // user_tag
+        MigEncoder::write_word(&mut reply, 84, pages_resident); // pages_resident
+        reply[60 + 47] = 4; // share_mode = SM_PRIVATE
+        MigEncoder::write_word(&mut reply, 60 + 48, 0); // is_submap = 0
+        MigEncoder::write_word(&mut reply, 60 + 52, 0); // behavior = VM_BEHAVIOR_DEFAULT
+        Some(MigReply::LargeBuffer {
+            bytes: reply,
             complex: false,
         })
     }
@@ -675,7 +839,11 @@ impl MigSubsystem for VmSubsystem {
                     Self::handle_read_overwrite(process, rcv_cap, request)
                 }
                 MachVmRoutine::Map => Self::handle_map(process, rcv_cap, request),
-                MachVmRoutine::PageQuery => Self::handle_page_query(rcv_cap, request),
+                MachVmRoutine::PageQuery => Self::handle_page_query(process, rcv_cap, request),
+                MachVmRoutine::Region => Self::handle_region(process, rcv_cap, request),
+                MachVmRoutine::RegionRecurse => {
+                    Self::handle_region_recurse(process, rcv_cap, request)
+                }
                 MachVmRoutine::MakeMemoryEntry => {
                     Self::handle_make_memory_entry(process, rcv_cap, request)
                 }
@@ -685,8 +853,6 @@ impl MigSubsystem for VmSubsystem {
                 MachVmRoutine::Read
                 | MachVmRoutine::ReadList
                 | MachVmRoutine::MachineAttribute
-                | MachVmRoutine::RegionRecurse
-                | MachVmRoutine::Region
                 | MachVmRoutine::PageInfo
                 | MachVmRoutine::PageRangeQuery
                 | MachVmRoutine::RemapNew
@@ -721,24 +887,26 @@ impl MigSubsystem for VmSubsystem {
                 VmMapRoutine::Map | VmMapRoutine::Map64 => {
                     Self::handle_map(process, rcv_cap, request)
                 }
-                VmMapRoutine::PageQuery => Self::handle_page_query(rcv_cap, request),
+                VmMapRoutine::PageQuery => Self::handle_page_query(process, rcv_cap, request),
+                VmMapRoutine::Region | VmMapRoutine::Region64 => {
+                    Self::handle_region(process, rcv_cap, request)
+                }
+                VmMapRoutine::RegionRecurse | VmMapRoutine::RegionRecurse64 => {
+                    Self::handle_region_recurse(process, rcv_cap, request)
+                }
                 VmMapRoutine::MakeMemoryEntry | VmMapRoutine::MakeMemoryEntry64 => {
                     Self::handle_make_memory_entry(process, rcv_cap, request)
                 }
                 VmMapRoutine::Remap => Self::handle_remap(process, rcv_cap, request),
                 VmMapRoutine::PurgableControl => Self::handle_purgable_control(rcv_cap, request),
                 VmMapRoutine::Reallocate => Self::handle_reallocate(process, rcv_cap, request),
-                VmMapRoutine::Region
-                | VmMapRoutine::Read
+                VmMapRoutine::Read
                 | VmMapRoutine::ReadList
                 | VmMapRoutine::MachineAttribute
                 | VmMapRoutine::TaskWire
                 | VmMapRoutine::MachVmRegionInfo
                 | VmMapRoutine::MappedPagesInfo
-                | VmMapRoutine::RegionRecurse
-                | VmMapRoutine::RegionRecurse64
                 | VmMapRoutine::MachVmRegionInfo64
-                | VmMapRoutine::Region64
                 | VmMapRoutine::ExecLockdown
                 | VmMapRoutine::RemapNew => {
                     if rcv_cap < 36 {

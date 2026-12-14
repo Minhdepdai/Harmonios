@@ -1,4 +1,5 @@
-use crate::darwin::abi::{IdentityPort, KernReturn, MachMsgReturn};
+use crate::darwin::abi::{ClockKind, IdentityPort, KernReturn, MachMsgReturn};
+use crate::darwin::vpm_proc;
 use crate::darwin::{Process, TrapFrame};
 use crate::mig::decoder::PortDisposition;
 use crate::mig::encoder::MigEncoder;
@@ -7,6 +8,9 @@ use crate::mig::ids::{
 };
 use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const PRIORITIES: [u32; 8] = [80, 80, 64, 31, 0, 0, 0, 79];
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -16,9 +20,148 @@ const GUEST_PAGE_SIZE: u64 = 16384;
 const KERNEL_VERSION: &[u8] =
     b"Darwin Kernel Version 26.0.0: Harmonios ARM64 Compatibility Kernel\0";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostExceptionEntry {
+    mask: u32,
+    port: u32,
+    behavior: u32,
+    flavor: u32,
+}
+
+#[derive(Default)]
+struct HostMigState {
+    exception_ports: Vec<HostExceptionEntry>,
+    atm_diagnostic_flag: u32,
+    multiuser_config_flags: u32,
+}
+
+fn host_state_map() -> &'static Mutex<HashMap<usize, HostMigState>> {
+    static HOST_STATE: OnceLock<Mutex<HashMap<usize, HostMigState>>> = OnceLock::new();
+    HOST_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn host_state_key(process: &Process) -> usize {
+    if vpm_proc::is_simulator_mode() {
+        0
+    } else {
+        Arc::as_ptr(&process.vpm_inbox) as usize
+    }
+}
+
+fn with_host_state<R>(process: &Process, f: impl FnOnce(&HostMigState) -> R) -> R {
+    let key = host_state_key(process);
+    let map = host_state_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = map.get(&key) {
+        f(state)
+    } else {
+        let default_state = HostMigState::default();
+        f(&default_state)
+    }
+}
+
+fn with_host_state_mut<R>(process: &Process, f: impl FnOnce(&mut HostMigState) -> R) -> R {
+    let key = host_state_key(process);
+    let mut map = host_state_map().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(key).or_default();
+    f(entry)
+}
+
+fn apply_host_exception_ports(
+    entries: &mut Vec<HostExceptionEntry>,
+    mask: u32,
+    port: u32,
+    behavior: u32,
+    flavor: u32,
+) {
+    for entry in entries.iter_mut() {
+        entry.mask &= !mask;
+    }
+    entries.retain(|e| e.mask != 0);
+    if port != 0 && mask != 0 {
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|e| e.port == port && e.behavior == behavior && e.flavor == flavor)
+        {
+            existing.mask |= mask;
+        } else if entries.len() < 32 {
+            entries.push(HostExceptionEntry {
+                mask,
+                port,
+                behavior,
+                flavor,
+            });
+        }
+    }
+}
+
+fn matching_host_exception_ports(entries: &[HostExceptionEntry], mask: u32) -> Vec<HostExceptionEntry> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let matched = e.mask & mask;
+            (matched != 0).then_some(HostExceptionEntry {
+                mask: matched,
+                port: e.port,
+                behavior: e.behavior,
+                flavor: e.flavor,
+            })
+        })
+        .take(32)
+        .collect()
+}
+
 pub struct HostSubsystem;
 
 impl HostSubsystem {
+    fn encode_exception_ports_reply(
+        process: &Process,
+        rcv_cap: u32,
+        entries: &[HostExceptionEntry],
+    ) -> MigReply {
+        let n = entries.len().min(32);
+        let reply_size = 424 + n * 12;
+        if rcv_cap < reply_size as u32 {
+            return MigReply::msg_status(MachMsgReturn::RcvTooLarge);
+        }
+        let mut reply = vec![0u8; reply_size];
+        MigEncoder::write_word(&mut reply, 24, 32);
+        for (i, entry) in entries[..n].iter().enumerate() {
+            if entry.port != 0 {
+                let _ = process.ports.acquire_send(entry.port);
+            }
+            MigEncoder::write_port_descriptor(
+                &mut reply,
+                28 + i * 12,
+                entry.port,
+                PortDisposition::MoveSend,
+            );
+        }
+        MigEncoder::write_ndr(&mut reply, 412);
+        MigEncoder::write_word(&mut reply, 420, n as u32);
+        for (i, entry) in entries[..n].iter().enumerate() {
+            MigEncoder::write_word(&mut reply, 424 + i * 4, entry.mask);
+            MigEncoder::write_word(&mut reply, 424 + n * 4 + i * 4, entry.behavior);
+            MigEncoder::write_word(&mut reply, 424 + n * 8 + i * 4, entry.flavor);
+        }
+        MigReply::LargeBuffer {
+            bytes: reply,
+            complex: true,
+        }
+    }
+
+    fn read_monotonic_ns(process: &Process) -> u64 {
+        if let Some(read_clock) = process.clock {
+            let mut value = 0u64;
+            if unsafe { read_clock(process.host_context, ClockKind::Monotonic.raw(), &mut value) } == 0
+                && value != 0
+            {
+                return value;
+            }
+        }
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        start.elapsed().as_nanos().max(1_000_000) as u64
+    }
     fn encode_zeroed_words(rcv_cap: u32, count: u32, words: u32) -> MigReply {
         if count < words {
             return MigReply::kern_return(KernReturn::Failure);
@@ -155,8 +298,29 @@ impl MigSubsystem for HostSubsystem {
                         })
                     }
                     HostInfoFlavor::ResourceSizes => {
-                        // kernel_resource_sizes_t = 5 words
-                        Some(Self::encode_zeroed_words(rcv_cap, count, 5))
+                        // struct kernel_resource_sizes (5 words):
+                        // task, thread, port, memory_region, memory_object
+                        const WORDS: u32 = 5;
+                        const SIZE: usize = 40 + (WORDS as usize) * 4;
+                        if count < WORDS {
+                            return Some(MigReply::kern_return(KernReturn::Failure));
+                        }
+                        if rcv_cap < SIZE as u32 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let mut reply = vec![0u8; SIZE];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, WORDS);
+                        MigEncoder::write_word(&mut reply, 40, 1024); // task limit
+                        MigEncoder::write_word(&mut reply, 44, 4096); // thread limit
+                        MigEncoder::write_word(&mut reply, 48, crate::mach::CAPACITY as u32); // port limit
+                        MigEncoder::write_word(&mut reply, 52, GUEST_PAGE_SIZE as u32); // memory_region (16384)
+                        MigEncoder::write_word(&mut reply, 56, GUEST_PAGE_SIZE as u32); // memory_object (16384)
+                        Some(MigReply::LargeBuffer {
+                            bytes: reply,
+                            complex: false,
+                        })
                     }
                     HostInfoFlavor::PreferredUserArch => {
                         let size = if count >= 2 { 48 } else { 36 };
@@ -288,6 +452,9 @@ impl MigSubsystem for HostSubsystem {
                 let Some(service) = crate::darwin::ipc::io_main_service(process) else {
                     return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
                 };
+                process
+                    .ports
+                    .set_kobject(service, 29 /* IKOT_IOKIT_OBJECT */, u64::from(service));
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
                 MigEncoder::write_port_descriptor(
@@ -309,6 +476,9 @@ impl MigSubsystem for HostSubsystem {
                 let Some(service) = crate::darwin::ipc::clock_service(process) else {
                     return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
                 };
+                process
+                    .ports
+                    .set_kobject(service, 25 /* IKOT_CLOCK */, u64::from(service));
                 if rcv_cap < 40 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
@@ -337,7 +507,32 @@ impl MigSubsystem for HostSubsystem {
                 match flavor {
                     HostStatisticsFlavor::Load => Some(Self::encode_zeroed_words(rcv_cap, count, 6)),
                     HostStatisticsFlavor::CpuLoad => {
-                        Some(Self::encode_zeroed_words(rcv_cap, count, 4))
+                        const WORDS: u32 = 4;
+                        const SIZE: usize = 40 + (WORDS as usize) * 4;
+                        if count < WORDS {
+                            return Some(MigReply::kern_return(KernReturn::Failure));
+                        }
+                        if rcv_cap < SIZE as u32 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let handled = process.handled.load(Ordering::Relaxed);
+                        let elapsed_ticks = (Self::read_monotonic_ns(process) / 10_000_000) as u32;
+                        let user_ticks = (handled as u32).max(1);
+                        let sys_ticks = ((handled / 4) as u32).max(1);
+                        let idle_ticks = elapsed_ticks.max(100);
+                        let mut reply = [0u8; 72];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, WORDS);
+                        MigEncoder::write_word(&mut reply, 40, user_ticks); // CPU_STATE_USER
+                        MigEncoder::write_word(&mut reply, 44, sys_ticks); // CPU_STATE_SYSTEM
+                        MigEncoder::write_word(&mut reply, 48, idle_ticks); // CPU_STATE_IDLE
+                        MigEncoder::write_word(&mut reply, 52, 0); // CPU_STATE_NICE
+                        Some(MigReply::Buffer {
+                            bytes: reply,
+                            size: SIZE,
+                            complex: false,
+                        })
                     }
                     HostStatisticsFlavor::Vm => {
                         const MAX_WORDS: u32 = 15;
@@ -349,14 +544,20 @@ impl MigSubsystem for HostSubsystem {
                         if rcv_cap < size as u32 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let (_, _, ports_inuse) = process.ports.space_basic_info();
+                        let active_pages = 65_536u32.saturating_add(ports_inuse);
                         let mut reply = vec![0u8; size];
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, words);
-                        MigEncoder::write_word(&mut reply, 40, 262_144);
-                        MigEncoder::write_word(&mut reply, 44, 65_536);
-                        MigEncoder::write_word(&mut reply, 48, 32_768);
-                        MigEncoder::write_word(&mut reply, 52, 32_768);
+                        MigEncoder::write_word(&mut reply, 40, 262_144); // free_count
+                        MigEncoder::write_word(&mut reply, 44, active_pages); // active_count
+                        MigEncoder::write_word(&mut reply, 48, 32_768); // inactive_count
+                        MigEncoder::write_word(&mut reply, 52, 32_768); // wire_count
+                        if words >= 8 {
+                            let handled = process.handled.load(Ordering::Relaxed) as u32;
+                            MigEncoder::write_word(&mut reply, 68, handled.max(1)); // faults
+                        }
                         Some(MigReply::LargeBuffer {
                             bytes: reply,
                             complex: false,
@@ -372,14 +573,25 @@ impl MigSubsystem for HostSubsystem {
                         if rcv_cap < size as u32 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
+                        let (_, _, ports_inuse) = process.ports.space_basic_info();
+                        let active_pages = 65_536u32.saturating_add(ports_inuse);
+                        let handled = process.handled.load(Ordering::Relaxed);
                         let mut reply = vec![0u8; size];
                         MigEncoder::write_ndr(&mut reply, 24);
                         MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                         MigEncoder::write_word(&mut reply, 36, words);
-                        MigEncoder::write_word(&mut reply, 40, 262_144);
-                        MigEncoder::write_word(&mut reply, 44, 65_536);
-                        MigEncoder::write_word(&mut reply, 48, 32_768);
-                        MigEncoder::write_word(&mut reply, 52, 32_768);
+                        MigEncoder::write_word(&mut reply, 40, 262_144); // free_count
+                        MigEncoder::write_word(&mut reply, 44, active_pages); // active_count
+                        MigEncoder::write_word(&mut reply, 48, 32_768); // inactive_count
+                        MigEncoder::write_word(&mut reply, 52, 32_768); // wire_count
+                        if words >= 10 {
+                            MigEncoder::write_quad(&mut reply, 56, 1024); // zero_fill_count
+                            MigEncoder::write_quad(&mut reply, 72, handled.max(1)); // faults
+                        }
+                        if words >= 24 {
+                            MigEncoder::write_word(&mut reply, 40 + 88, 16_384); // internal_page_count
+                            MigEncoder::write_word(&mut reply, 40 + 92, 8_192); // external_page_count
+                        }
                         Some(MigReply::LargeBuffer {
                             bytes: reply,
                             complex: false,
@@ -396,7 +608,31 @@ impl MigSubsystem for HostSubsystem {
                         Some(Self::encode_zeroed_words(rcv_cap, count, words))
                     }
                     HostStatisticsFlavor::CpuCounters => {
-                        Some(Self::encode_zeroed_words(rcv_cap, count, 8))
+                        // host_cpu_counters_info: up to 12 words (6 x u64), minimum 8 words.
+                        let words = count.min(12);
+                        if words < 8 {
+                            return Some(MigReply::kern_return(KernReturn::Failure));
+                        }
+                        let size = 40 + (words as usize) * 4;
+                        if rcv_cap < size as u32 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let now_ns = Self::read_monotonic_ns(process);
+                        let handled = process.handled.load(Ordering::Relaxed);
+                        let user_ns = handled.saturating_mul(1_000).max(1_000);
+                        let sys_ns = handled.saturating_mul(250).max(500);
+                        let idle_ns = now_ns.saturating_sub(user_ns.saturating_add(sys_ns)).max(1_000);
+                        let mut reply = vec![0u8; size];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, words);
+                        MigEncoder::write_quad(&mut reply, 40, user_ns); // user_time_mach
+                        MigEncoder::write_quad(&mut reply, 48, sys_ns); // system_time_mach
+                        MigEncoder::write_quad(&mut reply, 56, idle_ns); // idle_time_mach
+                        Some(MigReply::LargeBuffer {
+                            bytes: reply,
+                            complex: false,
+                        })
                     }
                 }
             }
@@ -406,9 +642,21 @@ impl MigSubsystem for HostSubsystem {
                 }
                 Some(MigReply::kern_return(KernReturn::Success))
             }
-            HostRoutine::GetAtmDiagnosticFlag
-            | HostRoutine::GetMultiuserConfigFlags
-            | HostRoutine::CheckMultiuserMode => {
+            HostRoutine::GetAtmDiagnosticFlag => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                let flag = with_host_state(process, |s| s.atm_diagnostic_flag);
+                Some(Self::encode_u32_reply(rcv_cap, flag))
+            }
+            HostRoutine::GetMultiuserConfigFlags => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                let flags = with_host_state(process, |s| s.multiuser_config_flags);
+                Some(Self::encode_u32_reply(rcv_cap, flags))
+            }
+            HostRoutine::CheckMultiuserMode => {
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
@@ -495,6 +743,9 @@ impl MigSubsystem for HostSubsystem {
                 ) else {
                     return Some(MigReply::kern_return(KernReturn::NoSpace));
                 };
+                process
+                    .ports
+                    .set_kobject(entry_port, 27 /* IKOT_NAMED_ENTRY */, actual_size);
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
                 MigEncoder::write_port_descriptor(
@@ -521,9 +772,25 @@ impl MigSubsystem for HostSubsystem {
                     })
                 }
             }
-            HostRoutine::SetAtmDiagnosticFlag | HostRoutine::SetMultiuserConfigFlags => {
+            HostRoutine::SetAtmDiagnosticFlag => {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                if request.size >= 36 && request.has_ndr_at(24) {
+                    if let Some(flag) = request.word(32) {
+                        with_host_state_mut(process, |s| s.atm_diagnostic_flag = flag);
+                    }
+                }
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            HostRoutine::SetMultiuserConfigFlags => {
+                if rcv_cap < 36 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                if request.size >= 36 && request.has_ndr_at(24) {
+                    if let Some(flags) = request.word(32) {
+                        with_host_state_mut(process, |s| s.multiuser_config_flags = flags);
+                    }
                 }
                 Some(MigReply::kern_return(KernReturn::Success))
             }
@@ -531,38 +798,50 @@ impl MigSubsystem for HostSubsystem {
                 if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
                     return None;
                 }
-                const EMPTY_REPLY_SIZE: u32 = 424;
-                if rcv_cap < EMPTY_REPLY_SIZE {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
-                }
-                let mut reply = vec![0u8; EMPTY_REPLY_SIZE as usize];
-                MigEncoder::write_word(&mut reply, 24, 32);
-                MigEncoder::write_ndr(&mut reply, 412);
-                MigEncoder::write_word(&mut reply, 420, 0);
-                Some(MigReply::LargeBuffer {
-                    bytes: reply,
-                    complex: true,
-                })
+                let mask = request.word(32)?;
+                let entries = with_host_state(process, |s| {
+                    matching_host_exception_ports(&s.exception_ports, mask)
+                });
+                Some(Self::encode_exception_ports_reply(process, rcv_cap, &entries))
             }
             HostRoutine::SetExceptionPorts => {
+                if request.size != 60
+                    || !request.is_complex()
+                    || request.word(24)? != 1
+                    || !request.has_ndr_at(40)
+                {
+                    return None;
+                }
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
+                let port = request.word(28)? & 0x0fff_ffff;
+                let mask = request.word(48)?;
+                let behavior = request.word(52)?;
+                let flavor = request.word(56)?;
+                with_host_state_mut(process, |s| {
+                    apply_host_exception_ports(&mut s.exception_ports, mask, port, behavior, flavor);
+                });
                 Some(MigReply::kern_return(KernReturn::Success))
             }
             HostRoutine::SwapExceptionPorts => {
-                const EMPTY_REPLY_SIZE: u32 = 424;
-                if rcv_cap < EMPTY_REPLY_SIZE {
-                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                if request.size != 60
+                    || !request.is_complex()
+                    || request.word(24)? != 1
+                    || !request.has_ndr_at(40)
+                {
+                    return None;
                 }
-                let mut reply = vec![0u8; EMPTY_REPLY_SIZE as usize];
-                MigEncoder::write_word(&mut reply, 24, 32);
-                MigEncoder::write_ndr(&mut reply, 412);
-                MigEncoder::write_word(&mut reply, 420, 0);
-                Some(MigReply::LargeBuffer {
-                    bytes: reply,
-                    complex: true,
-                })
+                let port = request.word(28)? & 0x0fff_ffff;
+                let mask = request.word(48)?;
+                let behavior = request.word(52)?;
+                let flavor = request.word(56)?;
+                let old = with_host_state_mut(process, |s| {
+                    let old = matching_host_exception_ports(&s.exception_ports, mask);
+                    apply_host_exception_ports(&mut s.exception_ports, mask, port, behavior, flavor);
+                    old
+                });
+                Some(Self::encode_exception_ports_reply(process, rcv_cap, &old))
             }
             HostRoutine::CreateMachVoucher
             | HostRoutine::ProcessorInfo

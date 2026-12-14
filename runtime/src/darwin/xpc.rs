@@ -43,7 +43,9 @@ const REPLY_CAPACITY: usize = 32;
 // QuartzCore's DisplayInfo MIG reply has a 1096-byte maximum body.
 const MACH_SERVICE_REPLY_CAPACITY: usize = 1096;
 pub(crate) const LOCAL_MESSAGE_CAPACITY: usize = 64;
-const LOCAL_MESSAGE_BODY_CAPACITY: usize = 4096;
+// iOS 27 `UIStatusBarServer` MIG messages carry a 4,184-byte `UIStatusBarData`
+// payload (4,216–4,252 bytes total), which exceeded the old 4,096-byte cap.
+const LOCAL_MESSAGE_BODY_CAPACITY: usize = 6144;
 const MAX_TRAILER_SIZE: usize = 68;
 const LOCAL_MESSAGE_BYTES: usize = LOCAL_MESSAGE_BODY_CAPACITY + MAX_TRAILER_SIZE;
 
@@ -1729,6 +1731,55 @@ pub(super) fn send_local_unrouted_with_auxiliary(
         if slot.bytes[..24] != header {
             *slot = LocalMessage::default();
             return SEND_INVALID_DEST;
+        }
+        if crate::darwin::vpm_proc::is_simulator_mode() {
+            if let Some(patch) = crate::darwin::wifi::status_bar::maybe_patch_mach_message(
+                &mut slot.bytes[..message_size],
+                false,
+            ) {
+                static LOCAL_SB_LOGS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if LOCAL_SB_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    console_line(
+                        process,
+                        format_args!(
+                            "SimStatusBarPatch(local): pid={} id=0x{:x} off={} time={} wifi={} cell={}",
+                            process.pid,
+                            patch.msg_id,
+                            patch.data_offset,
+                            patch.patched_time,
+                            patch.patched_wifi,
+                            patch.patched_cellular,
+                        ),
+                    );
+                }
+            } else if message_size >= 24 {
+                let local_id = u32::from_le_bytes([
+                    slot.bytes[20],
+                    slot.bytes[21],
+                    slot.bytes[22],
+                    slot.bytes[23],
+                ]);
+                if crate::darwin::wifi::status_bar::is_status_bar_mig_id(local_id) {
+                    static LOCAL_SB_MISS_LOGS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if LOCAL_SB_MISS_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        let local_bits = u32::from_le_bytes([
+                            slot.bytes[0],
+                            slot.bytes[1],
+                            slot.bytes[2],
+                            slot.bytes[3],
+                        ]);
+                        console_line(
+                            process,
+                            format_args!(
+                                "SimStatusBarPatch(local-miss): pid={} id=0x{:x} bits=0x{:x} len={}",
+                                process.pid, local_id, local_bits, message_size,
+                            ),
+                        );
+                    }
+                }
+            }
         }
         if send_once {
             let consumed = if self_send_once {
