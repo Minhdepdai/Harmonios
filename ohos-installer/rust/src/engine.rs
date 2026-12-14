@@ -9,9 +9,7 @@
 //! progress/log snapshots via JSON so ArkTS UI never blocks.
 
 use harmonios_installer_core::huawei_sign::{self, HuaweiAuthStatus, HuaweiEndpoints};
-use harmonios_installer_core::native_sign::{
-    generate_keystore_and_csr, sign_hap_native, verify_keystore_matches_cert,
-};
+use harmonios_installer_core::native_sign::{generate_keystore_and_csr, sign_hap_native};
 use harmonios_converter::toolkit::hap_repack::{
     fast_file_fingerprint, inspect_p7b_profile, read_guest_hap_identity,
     read_package_version_code, repack_base_hap_or_hsp, repack_guest_hap,
@@ -20,13 +18,10 @@ use harmonios_converter::toolkit::hap_repack::{
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
 use harmonios_converter::toolkit::ios_system_prep::{
     build_unified_environment_from_ipsw, extract_incremental_rootfs_from_ipsw,
-    pack_directory_with_symlinks_tar, patch_ios_simulator_targets, prepare_ios_simulator_system,
-    PrepareIosSystemOptions, ROOTFS_EXTRACT_STAMP_REL, ROOTFS_EXTRACT_VERSION,
+    pack_directory_with_symlinks_tar, ROOTFS_EXTRACT_STAMP_REL, ROOTFS_EXTRACT_VERSION,
 };
 use harmonios_converter::toolkit::macho::build_iosboot_so;
-use harmonios_converter::toolkit::{
-    extract_system_apps_from_ipsw, set_progress_hook,
-};
+use harmonios_converter::toolkit::{set_cancel_flag, set_progress_hook, CANCELLED_ERR};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -97,21 +92,10 @@ pub struct JobStatus {
     pub progress: u8,
     pub done: bool,
     pub ok: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub error: String,
     pub logs: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SystemAppEntry {
-    pub id: String,
-    pub name: String,
-    pub bundle_id: String,
-    pub category: String,
-    pub recommended: bool,
-    pub available: bool,
-    pub installed: bool,
-    pub source_kind: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,11 +109,7 @@ pub struct InstallerSnapshot {
     pub huawei_auth: HuaweiAuthStatus,
     pub pending_auth_url: String,
     pub ioscache_so_ready: bool,
-    pub data_pack_ready: bool,
     pub templates_ready: bool,
-    pub home_app_bundled: bool,
-    pub system_apps_ready_count: usize,
-    pub system_apps: Vec<SystemAppEntry>,
     pub bundled_version_code: u32,
     pub runtime_update_available: bool,
     pub job: JobStatus,
@@ -143,6 +123,7 @@ struct JobInner {
     progress: u8,
     done: bool,
     ok: bool,
+    cancelled: bool,
     error: String,
     logs: VecDeque<String>,
     cli_job_id: String,
@@ -158,10 +139,7 @@ struct CachedDiskStatus {
     signing_summary: String,
     huawei_auth: HuaweiAuthStatus,
     ioscache_so_ready: bool,
-    data_pack_ready: bool,
     templates_ready: bool,
-    home_app_bundled: bool,
-    available_system_app_ids: Vec<String>,
     bundled_version_code: u32,
 }
 
@@ -172,10 +150,7 @@ impl Default for CachedDiskStatus {
             signing_summary: String::new(),
             huawei_auth: HuaweiAuthStatus::logged_out(),
             ioscache_so_ready: false,
-            data_pack_ready: false,
             templates_ready: false,
-            home_app_bundled: false,
-            available_system_app_ids: Vec::new(),
             bundled_version_code: DEFAULT_VERSION_CODE,
         }
     }
@@ -190,6 +165,7 @@ pub struct OhosInstallerEngine {
     job: Mutex<JobInner>,
     pending_auth_url: Mutex<String>,
     huawei_cancel: Arc<AtomicBool>,
+    job_cancel: Arc<AtomicBool>,
 }
 
 static ENGINE: OnceLock<Arc<OhosInstallerEngine>> = OnceLock::new();
@@ -230,6 +206,7 @@ impl OhosInstallerEngine {
             job: Mutex::new(JobInner::default()),
             pending_auth_url: Mutex::new(String::new()),
             huawei_cancel: Arc::new(AtomicBool::new(false)),
+            job_cancel: Arc::new(AtomicBool::new(false)),
         });
         let _ = ENGINE.set(engine.clone());
         let active = ENGINE.get().cloned().unwrap_or(engine);
@@ -335,13 +312,17 @@ impl OhosInstallerEngine {
         }
     }
 
-    fn capture_cli_status(job: &JobInner) -> serde_json::Value {
-        serde_json::json!({
+    fn capture_cli_status(job: &JobInner) -> Option<serde_json::Value> {
+        if job.cli_job_id.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
             "jobId": job.cli_job_id,
             "kind": job.kind,
             "running": job.running,
             "done": job.done,
             "ok": job.ok,
+            "cancelled": job.cancelled,
             "progress": job.progress,
             "stage": job.stage,
             "error": job.error,
@@ -349,7 +330,7 @@ impl OhosInstallerEngine {
             "appName": job.app_name,
             "moduleName": job.module_name,
             "abilityName": job.ability_name,
-        })
+        }))
     }
 
     fn write_cli_status(&self, mut payload: serde_json::Value) {
@@ -385,7 +366,7 @@ impl OhosInstallerEngine {
                 job.logs.pop_front();
             }
             job.logs.push_back(format!("[{progress}%] {s}"));
-            Some(Self::capture_cli_status(&job))
+            Self::capture_cli_status(&job)
         } else {
             None
         };
@@ -412,6 +393,7 @@ impl OhosInstallerEngine {
             job.progress = 1;
             job.done = false;
             job.ok = false;
+            job.cancelled = false;
             job.error.clear();
             job.logs.clear();
             job.logs.push_back(format!("[1%] {stage}"));
@@ -422,29 +404,64 @@ impl OhosInstallerEngine {
             job.ability_name.clear();
             Self::capture_cli_status(&job)
         };
-        self.write_cli_status(cli_payload);
+        self.job_cancel.store(false, Ordering::SeqCst);
+        if let Some(payload) = cli_payload {
+            self.write_cli_status(payload);
+        }
         Ok(())
     }
 
+    pub fn cancel_current_job(&self) {
+        self.job_cancel.store(true, Ordering::SeqCst);
+        self.huawei_cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut job) = self.job.lock() {
+            if job.running {
+                job.stage = "正在取消...".to_string();
+                if job.logs.len() >= MAX_LOGS {
+                    job.logs.pop_front();
+                }
+                job.logs.push_back("[CANCEL] 用户请求取消当前任务...".to_string());
+            }
+        }
+    }
+
+    fn check_job_cancelled(&self) -> Result<(), String> {
+        if self.job_cancel.load(Ordering::Relaxed) {
+            Err(CANCELLED_ERR.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     fn finish_job(&self, res: Result<String, String>) {
+        let was_cancelled = self.job_cancel.load(Ordering::SeqCst);
         let cli_payload = if let Ok(mut job) = self.job.lock() {
             job.running = false;
             job.done = true;
             match res {
                 Ok(msg) => {
                     job.ok = true;
+                    job.cancelled = false;
                     job.progress = 100;
                     job.stage = msg.clone();
                     job.logs.push_back(format!("[100%] {msg}"));
                 }
+                Err(err) if was_cancelled || err == CANCELLED_ERR || err.contains(CANCELLED_ERR) => {
+                    job.ok = false;
+                    job.cancelled = true;
+                    job.error = CANCELLED_ERR.to_string();
+                    job.stage = "已取消安装".to_string();
+                    job.logs.push_back("[CANCELLED] 任务已取消".to_string());
+                }
                 Err(err) => {
                     job.ok = false;
+                    job.cancelled = false;
                     job.error = err.clone();
                     job.stage = format!("失败: {err}");
                     job.logs.push_back(format!("[ERROR] {err}"));
                 }
             }
-            Some(Self::capture_cli_status(&job))
+            Self::capture_cli_status(&job)
         } else {
             None
         };
@@ -641,20 +658,10 @@ impl OhosInstallerEngine {
         let sysroot = self.sysroot_dir();
         let ioscache_so_ready = sysroot.join("libhm_ioscache.so").is_file()
             && sysroot.join(".ioscache_overrides_v2").is_file();
-        let data_pack_ready = sysroot.join("cache-data.pack").is_file()
-            && sysroot.join(".ioscache_overrides_v2").is_file();
         let templates_ready = self.templates_dir.join("harmonios-unsigned.hap").is_file()
             && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
             && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
             && self.templates_dir.join("ioscache-shell-unsigned.hsp").is_file();
-        let home_app_bundled = self.templates_dir.join("HarmoniosHome.ipa").is_file();
-        let sys_apps_dir = sysroot.join("system_apps");
-        let mut available_system_app_ids = Vec::new();
-        for spec in SYSTEM_APP_CATALOG {
-            if sys_apps_dir.join(spec.app_dir).join("Info.plist").is_file() {
-                available_system_app_ids.push(spec.id.to_string());
-            }
-        }
         let bundled_version_code = self.bundled_version_code_from_disk();
 
         if let Ok(mut cached) = self.disk_status.lock() {
@@ -663,10 +670,7 @@ impl OhosInstallerEngine {
                 signing_summary,
                 huawei_auth,
                 ioscache_so_ready,
-                data_pack_ready,
                 templates_ready,
-                home_app_bundled,
-                available_system_app_ids,
                 bundled_version_code,
             };
         }
@@ -715,34 +719,11 @@ impl OhosInstallerEngine {
                 progress: j.progress,
                 done: j.done,
                 ok: j.ok,
+                cancelled: j.cancelled,
                 error: j.error.clone(),
                 logs: j.logs.iter().cloned().collect(),
             })
             .unwrap_or_default();
-
-        let installed_bids: std::collections::HashSet<String> = device
-            .installed_apps
-            .iter()
-            .map(|a| a.bundle_id.to_ascii_lowercase())
-            .collect();
-        let mut system_apps = Vec::with_capacity(SYSTEM_APP_CATALOG.len());
-        for spec in SYSTEM_APP_CATALOG {
-            let avail = cached
-                .available_system_app_ids
-                .iter()
-                .any(|id| id == spec.id);
-            system_apps.push(SystemAppEntry {
-                id: spec.id.into(),
-                name: spec.display_name.into(),
-                bundle_id: spec.bundle_id.into(),
-                category: spec.category.into(),
-                recommended: spec.recommended,
-                available: avail,
-                installed: installed_bids.contains(&spec.bundle_id.to_ascii_lowercase()),
-                source_kind: "ipsw".into(),
-            });
-        }
-        let system_apps_ready_count = cached.available_system_app_ids.len();
 
         InstallerSnapshot {
             initialized: true,
@@ -753,11 +734,7 @@ impl OhosInstallerEngine {
             huawei_auth: cached.huawei_auth,
             pending_auth_url,
             ioscache_so_ready: cached.ioscache_so_ready,
-            data_pack_ready: cached.data_pack_ready,
             templates_ready: cached.templates_ready,
-            home_app_bundled: cached.home_app_bundled,
-            system_apps_ready_count,
-            system_apps,
             bundled_version_code: cached.bundled_version_code,
             runtime_update_available,
             job,
@@ -775,48 +752,6 @@ impl OhosInstallerEngine {
         } else {
             (vc, format!("{vc}:{fp_entry}:{fp_runtime}"))
         }
-    }
-
-    pub fn import_signing_files(
-        &self,
-        p12_src: &str,
-        cer_src: &str,
-        p7b_src: &str,
-        password: &str,
-        alias: &str,
-    ) -> Result<String, String> {
-        let dir = self.signing_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("create signing dir failed: {e}"))?;
-        let p12_dst = dir.join("imported.p12");
-        let cer_dst = dir.join("imported.cer");
-        let p7b_dst = dir.join("imported.p7b");
-        fs::copy(p12_src, &p12_dst).map_err(|e| format!("copy .p12 failed: {e}"))?;
-        fs::copy(cer_src, &cer_dst).map_err(|e| format!("copy .cer failed: {e}"))?;
-        fs::copy(p7b_src, &p7b_dst).map_err(|e| format!("copy .p7b failed: {e}"))?;
-
-        let resolved_alias = if alias.trim().is_empty() {
-            "debugKey"
-        } else {
-            alias.trim()
-        };
-        verify_keystore_matches_cert(&p12_dst, password, resolved_alias, password, &cer_dst)?;
-        let prof = inspect_p7b_profile(&p7b_dst, None)?;
-
-        {
-            let mut p = self.persisted.lock().map_err(|e| e.to_string())?;
-            p.keystore_file = p12_dst.to_string_lossy().to_string();
-            p.keystore_pwd = password.to_string();
-            p.key_alias = resolved_alias.to_string();
-            p.key_pwd = password.to_string();
-            p.app_cert_file = cer_dst.to_string_lossy().to_string();
-            p.profile_file = p7b_dst.to_string_lossy().to_string();
-            if !prof.bundle_name.is_empty() {
-                p.target_bundle = prof.bundle_name.clone();
-            }
-        }
-        self.save_persisted();
-        self.refresh_disk_status();
-        Ok(format!("签名凭证导入成功 ({})", prof.bundle_name))
     }
 
     pub fn start_huawei_auto_sign(self: &Arc<Self>) -> Result<(), String> {
@@ -913,26 +848,6 @@ impl OhosInstallerEngine {
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
             let res = engine.run_import_ipsw_and_install_env_inner(&dev.addr, Path::new(&ipsw_path));
-            engine.refresh_disk_status();
-            engine.finish_job(res);
-        });
-        Ok(())
-    }
-
-    pub fn start_install_env_only(self: &Arc<Self>) -> Result<(), String> {
-        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
-        if !dev.connected {
-            return Err("请先连接本机无线调试".into());
-        }
-        let _ = self.signing_material()?;
-        if !self.sysroot_dir().join("libhm_ioscache.so").is_file() {
-            return Err("尚未生成 libhm_ioscache.so，请先导入 iOS 固件 (.ipsw)".into());
-        }
-        self.begin_job("install-env", "正在打包并签名 Harmonios 运行环境...")?;
-
-        let engine = Arc::clone(self);
-        std::thread::spawn(move || {
-            let res = engine.install_base_environment(&dev.addr);
             engine.refresh_disk_status();
             engine.finish_job(res);
         });
@@ -1119,8 +1034,12 @@ impl OhosInstallerEngine {
         impl Drop for ProgressHookGuard {
             fn drop(&mut self) {
                 set_progress_hook(None);
+                set_cancel_flag(None);
             }
         }
+        set_cancel_flag(Some(Arc::clone(&self.job_cancel)));
+        let _cancel_guard = ProgressHookGuard;
+        self.check_job_cancelled()?;
 
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
@@ -1185,14 +1104,13 @@ impl OhosInstallerEngine {
                     let mapped = 2u8.saturating_add(((pct.min(100) * 80) / 100) as u8);
                     engine_for_cb.set_progress(mapped, msg);
                 })));
-                let _guard = ProgressHookGuard;
                 let inc_res = extract_incremental_rootfs_from_ipsw(
                     ipsw_path,
                     &sysroot,
                     &sim_work,
                     Some(stamp_trimmed),
                 );
-                drop(_guard);
+                set_progress_hook(None);
                 if ipsw_path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1207,11 +1125,18 @@ impl OhosInstallerEngine {
                         return Err(e);
                     }
                 };
+                self.check_job_cancelled()?;
                 self.set_progress(85, "正在打包增量 RootFS 补丁...");
                 let ios_root_dir = sim_work.join("ios-root");
                 let ios_root_tar = sim_work.join("ios-root.tar");
-                let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)?;
+                let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)
+                    .inspect_err(|_| {
+                        let _ = fs::remove_dir_all(&sim_work);
+                    })?;
                 let _ = fs::remove_dir_all(&ios_root_dir);
+                self.check_job_cancelled().inspect_err(|_| {
+                    let _ = fs::remove_dir_all(&sim_work);
+                })?;
                 let tar_bytes = fs::metadata(&ios_root_tar).map(|m| m.len()).unwrap_or(0);
                 self.push_log(format!(
                     "packed incremental ios-root.tar ({entry_count} entries, {tar_bytes} bytes; {} files, {} symlinks, manifest={})",
@@ -1266,7 +1191,6 @@ impl OhosInstallerEngine {
             let mapped = 2u8.saturating_add(((pct.min(100) * 64) / 100) as u8);
             engine_for_cb.set_progress(mapped, msg);
         })));
-        let _guard = ProgressHookGuard;
         let build_res = build_unified_environment_from_ipsw(
             ipsw_path,
             &sysroot,
@@ -1275,7 +1199,7 @@ impl OhosInstallerEngine {
             &bundle,
             target_version_code,
         );
-        drop(_guard);
+        set_progress_hook(None);
         if ipsw_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1291,6 +1215,9 @@ impl OhosInstallerEngine {
             }
         };
         self.refresh_disk_status();
+        self.check_job_cancelled().inspect_err(|_| {
+            let _ = fs::remove_dir_all(&sim_work);
+        })?;
 
         // Repack ioscache (+ hmruntime/harmonios if versionCode adjusted) and sign all 4 in parallel
         let work = self.work_dir().join("env");
@@ -1353,6 +1280,13 @@ impl OhosInstallerEngine {
         let _ = fs::remove_file(&runtime_unsigned);
         let _ = fs::remove_file(&entry_unsigned);
 
+        self.check_job_cancelled().inspect_err(|_| {
+            let _ = fs::remove_dir_all(&sim_work);
+            let _ = fs::remove_file(&ioscache_signed);
+            let _ = fs::remove_file(&iossystm_signed);
+            let _ = fs::remove_file(&runtime_signed);
+            let _ = fs::remove_file(&entry_signed);
+        })?;
         // Install ioscache -> iossystm -> hmruntime -> harmonios in dependency order
         self.force_stop_target_bundle(addr);
         for (pct, label, path) in [
@@ -1361,6 +1295,13 @@ impl OhosInstallerEngine {
             (76u8, "hmruntime.hsp", &runtime_signed),
             (78u8, "harmonios.hap", &entry_signed),
         ] {
+            self.check_job_cancelled().inspect_err(|_| {
+                let _ = fs::remove_dir_all(&sim_work);
+                let _ = fs::remove_file(&ioscache_signed);
+                let _ = fs::remove_file(&iossystm_signed);
+                let _ = fs::remove_file(&runtime_signed);
+                let _ = fs::remove_file(&entry_signed);
+            })?;
             self.set_progress(pct, format!("正在安装 {label}..."));
             let pstr = path.to_string_lossy().to_string();
             let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
@@ -1375,12 +1316,21 @@ impl OhosInstallerEngine {
             }
         }
 
+        self.check_job_cancelled().inspect_err(|_| {
+            let _ = fs::remove_dir_all(&sim_work);
+        })?;
         // Pack ios-root.tar, wake sandbox once, then push sysroot + ios-root.tar
         self.set_progress(80, "正在打包完整 iOS 27 根文件系统...");
         let ios_root_dir = sim_work.join("ios-root");
         let ios_root_tar = sim_work.join("ios-root.tar");
-        let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)?;
+        let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)
+            .inspect_err(|_| {
+                let _ = fs::remove_dir_all(&sim_work);
+            })?;
         let _ = fs::remove_dir_all(&ios_root_dir);
+        self.check_job_cancelled().inspect_err(|_| {
+            let _ = fs::remove_dir_all(&sim_work);
+        })?;
         let tar_bytes = fs::metadata(&ios_root_tar).map(|m| m.len()).unwrap_or(0);
         self.push_log(format!(
             "packed unified ios-root.tar ({entry_count} entries, {tar_bytes} bytes)"
@@ -1436,16 +1386,10 @@ impl OhosInstallerEngine {
                 })
         });
 
+        self.check_job_cancelled()?;
         // Automatically install ALL extracted iOS system apps as part of unified environment setup
         let sysapps_msg = if built.system_apps_extracted > 0 {
-            match self.run_install_system_apps_with_progress(
-                &refreshed_dev,
-                "system_all",
-                false,
-                false,
-                87,
-                99,
-            ) {
+            match self.run_install_system_apps_with_progress(&refreshed_dev, 87, 99) {
                 Ok(m) => m,
                 Err(e) => {
                     self.push_log(format!("自动安装系统应用跳过/部分失败: {e}"));
@@ -1463,125 +1407,6 @@ impl OhosInstallerEngine {
             built.manifest.targets.len(),
             sysapps_msg
         ))
-    }
-
-    fn install_base_environment(&self, addr: &str) -> Result<String, String> {
-        let signing = self.signing_material()?;
-        let bundle = self.target_bundle();
-        let sysroot = self.sysroot_dir();
-        let work = self.work_dir().join("env");
-        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-
-        let cache_so = sysroot.join("libhm_ioscache.so");
-        let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
-        let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
-        let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
-        for p in [&tmpl_ioscache, &tmpl_runtime, &tmpl_entry] {
-            if !p.is_file() {
-                return Err(format!("缺少内置运行时模板: {}", p.display()));
-            }
-        }
-
-        let dev_version_code = self
-            .device
-            .lock()
-            .ok()
-            .map(|d| d.version_code)
-            .unwrap_or(0);
-        let bundled_version_code = self.bundled_version_code_from_disk();
-        // If Harmonios is already installed with guest_* modules, align the
-        // updated ioscache/hmruntime/harmonios versionCode to the device's
-        // existing BMS versionCode so upgrading ioscache never clashes with
-        // installed guest modules or wipes user apps.
-        let target_version_code = if dev_version_code > 0 {
-            dev_version_code
-        } else {
-            bundled_version_code
-        };
-
-        // 1. Repack ioscache HSP
-        let boot_so = self.ensure_iosboot_so(Some(addr))?;
-        self.set_progress(72, "正在打包 ioscache.hsp...");
-        let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
-        repack_ioscache_hsp_with_boot(
-            &tmpl_ioscache,
-            &cache_so,
-            Some(&boot_so),
-            &bundle,
-            target_version_code,
-            &ioscache_unsigned,
-        )?;
-
-        // 2. Sign ioscache, hmruntime, harmonios with the SAME signing material
-        let ioscache_signed = work.join("ioscache-signed.hsp");
-        let runtime_unsigned = work.join("hmruntime-unsigned.hsp");
-        let entry_unsigned = work.join("harmonios-unsigned.hap");
-        let runtime_signed = work.join("hmruntime-signed.hsp");
-        let entry_signed = work.join("harmonios-signed.hap");
-
-        self.set_progress(78, "正在签名 ioscache.hsp...");
-        sign_hap_native(&signing, &ioscache_unsigned, &ioscache_signed)?;
-        let _ = fs::remove_file(&ioscache_unsigned);
-
-        self.set_progress(83, "正在签名 hmruntime.hsp...");
-        let runtime_src = if target_version_code != bundled_version_code {
-            repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_version_code, &runtime_unsigned)?;
-            runtime_unsigned.as_path()
-        } else {
-            tmpl_runtime.as_path()
-        };
-        sign_hap_native(&signing, runtime_src, &runtime_signed)?;
-        let _ = fs::remove_file(&runtime_unsigned);
-
-        self.set_progress(86, "正在签名 harmonios.hap...");
-        let entry_src = if target_version_code != bundled_version_code {
-            repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_version_code, &entry_unsigned)?;
-            entry_unsigned.as_path()
-        } else {
-            tmpl_entry.as_path()
-        };
-        sign_hap_native(&signing, entry_src, &entry_signed)?;
-        let _ = fs::remove_file(&entry_unsigned);
-
-        // 3. Install via embedded muka_hdc in dependency order: ioscache -> hmruntime -> harmonios
-        self.force_stop_target_bundle(addr);
-        for (pct, label, path) in [
-            (88u8, "ioscache.hsp", &ioscache_signed),
-            (92u8, "hmruntime.hsp", &runtime_signed),
-            (94u8, "harmonios.hap", &entry_signed),
-        ] {
-            self.set_progress(pct, format!("正在通过本机无线调试安装 {label}..."));
-            let pstr = path.to_string_lossy().to_string();
-            let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
-            self.push_log(format!("install {label}: {}", out.trim()));
-            if !out.to_ascii_lowercase().contains("install bundle successfully") {
-                return Err(format!("安装 {label} 失败: {}", out.trim()));
-            }
-            if label == "ioscache.hsp" {
-                let _ = fs::write(sysroot.join(".ioscache_has_boot_v2"), b"1");
-            }
-        }
-
-        // 4. Wake sandbox once so `shell -b` / `file send -b` works, then push sysroot resources
-        self.set_progress(96, "正在初始化运行环境沙箱并同步 cache-data.pack / 字体...");
-        let _ = self.run_hdc(
-            Some(addr),
-            &["shell", "aa", "start", "-a", "HarmoniosAbility", "-b", &bundle],
-        );
-        std::thread::sleep(Duration::from_millis(1200));
-
-        self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot)?;
-        let _ = fs::remove_file(&ioscache_signed);
-        let _ = fs::remove_file(&runtime_signed);
-        let _ = fs::remove_file(&entry_signed);
-        let (_, bundled_fp) = self.bundled_runtime_info();
-        if let Ok(mut p) = self.persisted.lock() {
-            p.installed_runtime_fingerprint = bundled_fp;
-            p.installed_runtime_version_code = bundled_version_code;
-        }
-        self.save_persisted();
-        let _ = self.refresh_device(addr);
-        Ok("果易通运行环境安装完成".into())
     }
 
     fn ensure_iosboot_so(&self, addr: Option<&str>) -> Result<PathBuf, String> {
@@ -1817,463 +1642,14 @@ impl OhosInstallerEngine {
         Ok(())
     }
 
-    pub fn start_extract_system_apps(
-        self: &Arc<Self>,
-        ipsw_path: String,
-    ) -> Result<(), String> {
-        self.begin_job("extract-sysapps", "正在准备从固件提取 iOS 系统应用...")?;
-        let engine = Arc::clone(self);
-        std::thread::spawn(move || {
-            struct Guard;
-            impl Drop for Guard {
-                fn drop(&mut self) {
-                    set_progress_hook(None);
-                }
-            }
-            let eng_cb = Arc::clone(&engine);
-            set_progress_hook(Some(Arc::new(move |pct, msg| {
-                eng_cb.set_progress(pct.min(99) as u8, msg);
-            })));
-            let _g = Guard;
-            let res = extract_system_apps_from_ipsw(Path::new(&ipsw_path), &engine.sysroot_dir())
-                .map(|n| format!("已从固件提取 {n} 个 iOS 系统应用，可立即一键安装"));
-            drop(_g);
-            engine.refresh_disk_status();
-            engine.finish_job(res);
-        });
-        Ok(())
-    }
-
-    pub fn start_prepare_simulator(
-        self: &Arc<Self>,
-        ipsw_path: String,
-        launch: bool,
-    ) -> Result<(), String> {
-        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
-        if !dev.connected {
-            return Err("请先连接本机无线调试".into());
-        }
-        let _ = self.signing_material()?;
-        let cache_so = self.sysroot_dir().join("libhm_ioscache.so");
-        if !cache_so.is_file() {
-            return Err("本地缺少 libhm_ioscache.so，请先前往「安装环境」一键安装运行环境".into());
-        }
-        self.begin_job("prepare-simulator", "正在准备完整 iOS 27 模拟器系统 (SpringBoard + backboardd)...")?;
-
-        let engine = Arc::clone(self);
-        std::thread::spawn(move || {
-            let res = engine.run_prepare_simulator_inner(&dev, &ipsw_path, launch);
-            engine.refresh_disk_status();
-            engine.finish_job(res);
-        });
-        Ok(())
-    }
-
-    fn resolve_simulator_ipsw_path(
-        &self,
-        addr: &str,
-        raw_ipsw_path: &str,
-        work_dir: &Path,
-    ) -> Result<(PathBuf, bool), String> {
-        let trimmed = raw_ipsw_path.trim();
-        if !trimmed.is_empty() {
-            let direct = PathBuf::from(trimmed);
-            if fs::File::open(&direct).is_ok() {
-                return Ok((direct, false));
-            }
-        }
-
-        // Auto-discover IPSW on device media storage via hdcd if path wasn't directly readable
-        let candidate = if !trimmed.is_empty() && !trimmed.starts_with("/proc/") {
-            trimmed.to_string()
-        } else {
-            let found = self
-                .run_hdc(
-                    Some(addr),
-                    &[
-                        "shell",
-                        "find /storage/media/100/local/files/Docs/Download -maxdepth 3 -name '*.ipsw' 2>/dev/null | head -n 1",
-                    ],
-                )
-                .unwrap_or_default();
-            found
-                .lines()
-                .map(str::trim)
-                .find(|l| l.ends_with(".ipsw"))
-                .unwrap_or("")
-                .to_string()
-        };
-        if candidate.is_empty() {
-            return Err("未找到 iOS 固件 (.ipsw)，请选择已下载的 iPhone14,8_27.0_24A437_Restore.ipsw".into());
-        }
-
-        let _ = self.run_hdc(
-            Some(addr),
-            &["shell", &format!("chmod o+r '{candidate}' 2>/dev/null || true")],
-        );
-        let cand_path = PathBuf::from(&candidate);
-        if fs::File::open(&cand_path).is_ok() {
-            return Ok((cand_path, false));
-        }
-
-        // Fallback: stage via local hdcd debugtmp mount (zero TCP overhead) or `file recv`
-        fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
-        let staged = work_dir.join("cli-sim.ipsw");
-        let _ = fs::remove_file(&staged);
-        self.set_progress(3, "正在从本机下载目录读取 iOS 27 固件...");
-        let debugtmp_dst = "/mnt/debugtmp/100/debug_hap/fun.oboard.harmonios.installer/data/storage/el2/base/files/work/sim/cli-sim.ipsw";
-        let _ = self.run_hdc(
-            Some(addr),
-            &[
-                "shell",
-                &format!(
-                    "(ln '{candidate}' '{debugtmp_dst}' 2>/dev/null || cp '{candidate}' '{debugtmp_dst}') && chmod 0644 '{debugtmp_dst}'"
-                ),
-            ],
-        );
-        if staged.is_file() && fs::File::open(&staged).is_ok() {
-            return Ok((staged, true));
-        }
-        let staged_str = staged.to_string_lossy().to_string();
-        let out = self.run_hdc(Some(addr), &["file", "recv", &candidate, &staged_str])?;
-        if out.contains("[Fail]") || !staged.is_file() {
-            return Err(format!("读取本机固件失败: {}", out.trim()));
-        }
-        Ok((staged, true))
-    }
-
-    fn run_prepare_simulator_inner(
-        self: &Arc<Self>,
-        dev: &DeviceStatus,
-        raw_ipsw_path: &str,
-        launch: bool,
-    ) -> Result<String, String> {
-        struct ProgressHookGuard;
-        impl Drop for ProgressHookGuard {
-            fn drop(&mut self) {
-                set_progress_hook(None);
-            }
-        }
-
-        let signing = self.signing_material()?;
-        let bundle = self.target_bundle();
-        let sysroot = self.sysroot_dir();
-        let cache_so = sysroot.join("libhm_ioscache.so");
-        let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
-        let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
-        let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
-        for p in [&cache_so, &tmpl_ioscache, &tmpl_runtime, &tmpl_entry] {
-            if !p.is_file() {
-                return Err(format!("缺少必需构建文件: {}", p.display()));
-            }
-        }
-
-        let sim_work = self.work_dir().join("sim");
-        let _ = fs::remove_dir_all(&sim_work);
-        fs::create_dir_all(&sim_work).map_err(|e| e.to_string())?;
-
-        let (bundled_vc, bundled_fp) = self.bundled_runtime_info();
-        let target_bms_vc = if dev.version_code > 0 && dev.has_ioscache {
-            dev.version_code
-        } else {
-            bundled_vc
-        };
-
-        let force_full = raw_ipsw_path.trim() == "force-full";
-        let effective_raw_ipsw = if force_full { "" } else { raw_ipsw_path };
-        let prev_iossystm_hsp = sim_work.join("prev-iossystm.hsp");
-        let mut can_patch_delta = false;
-        if dev.has_iossystm && !force_full {
-            let root_probe = self
-                .run_hdc(
-                    Some(&dev.addr),
-                    &[
-                        "shell",
-                        "-b",
-                        &bundle,
-                        "test -f data/storage/el2/base/files/ios-root/System/Library/Caches/idroid/ios-system-targets.json && echo READY",
-                    ],
-                )
-                .unwrap_or_default();
-            if root_probe.contains("READY") {
-                let remote_hsp = format!("/data/app/el1/bundle/public/{bundle}/iossystm.hsp");
-                let prev_str = prev_iossystm_hsp.to_string_lossy().to_string();
-                if let Ok(recv_out) =
-                    self.run_hdc(Some(&dev.addr), &["file", "recv", &remote_hsp, &prev_str])
-                {
-                    if !recv_out.contains("[Fail]") && prev_iossystm_hsp.is_file() {
-                        can_patch_delta = true;
-                        self.push_log(
-                            "detected existing ios-root & iossystm.hsp -> using fast incremental delta mode"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
-        }
-
-        let preserve_existing_ios_root = can_patch_delta;
-        let (ipsw_file, remove_ipsw_after) =
-            self.resolve_simulator_ipsw_path(&dev.addr, effective_raw_ipsw, &sim_work)?;
-
-        let eng_cb = Arc::clone(self);
-        set_progress_hook(Some(Arc::new(move |pct, msg| {
-            let mapped = 5u8.saturating_add(((pct.min(100) * 65) / 100) as u8);
-            eng_cb.set_progress(mapped, msg);
-        })));
-        let hook_guard = ProgressHookGuard;
-        let prep_opts = PrepareIosSystemOptions {
-            ipsw_path: &ipsw_file,
-            out_dir: &sim_work,
-            existing_cryptex_dmg: None,
-            existing_rootfs_dmg: None,
-            existing_cache_primary: None,
-            ioscache_so: &cache_so,
-            template_ioscache_hsp: &tmpl_ioscache,
-            host_bundle_name: &bundle,
-            version_code: target_bms_vc,
-        };
-        let missing_root_trees: Vec<String> = Vec::new();
-        if can_patch_delta {
-            let probe = self
-                .run_hdc(
-                    Some(&dev.addr),
-                    &[
-                        "shell",
-                        "-b",
-                        &bundle,
-                        &format!("cat 'data/storage/el2/base/files/ios-root/{ROOTFS_EXTRACT_STAMP_REL}' 2>/dev/null || echo 'MISS'"),
-                    ],
-                )
-                .unwrap_or_default();
-            if probe.trim() != ROOTFS_EXTRACT_VERSION.trim() {
-                can_patch_delta = false;
-                self.push_log(
-                    "delta probe: ios-root needs full+blacklist sync -> using parallel full prepare while preserving existing ios-root"
-                        .to_string(),
-                );
-            } else {
-                self.push_log("delta probe: ios-root full+blacklist stamp up to date");
-            }
-        }
-
-        let prep_res = if can_patch_delta {
-            patch_ios_simulator_targets(&prev_iossystm_hsp, &prep_opts, &missing_root_trees)
-        } else {
-            prepare_ios_simulator_system(&prep_opts)
-        };
-        let _ = fs::remove_file(&prev_iossystm_hsp);
-        drop(hook_guard);
-        if remove_ipsw_after {
-            let _ = fs::remove_file(&ipsw_file);
-        }
-        let manifest = match prep_res {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&sim_work);
-                return Err(format!("构建 iOS 模拟器系统失败: {e}"));
-            }
-        };
-        self.push_log(format!(
-            "prepared iOS {} ({}) simulator: {} system AOT targets, {} overlay blocks",
-            manifest.product_version,
-            manifest.build_version,
-            manifest.targets.len(),
-            manifest.overlay_blocks
-        ));
-
-        // 1. Sign iossystm.hsp, hmruntime.hsp, harmonios.hap in parallel
-        let iossystm_unsigned = sim_work.join("iossystm-unsigned.hsp");
-        let iossystm_signed = sim_work.join("iossystm-signed.hsp");
-        let runtime_unsigned = sim_work.join("hmruntime-unsigned.hsp");
-        let runtime_signed = sim_work.join("hmruntime-signed.hsp");
-        let entry_unsigned = sim_work.join("harmonios-unsigned.hap");
-        let entry_signed = sim_work.join("harmonios-signed.hap");
-
-        self.set_progress(73, "正在并行签名系统守护进程包与运行环境...");
-        let runtime_src = if target_bms_vc != bundled_vc {
-            repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_bms_vc, &runtime_unsigned)?;
-            runtime_unsigned.as_path()
-        } else {
-            tmpl_runtime.as_path()
-        };
-        let entry_src = if target_bms_vc != bundled_vc {
-            repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_bms_vc, &entry_unsigned)?;
-            entry_unsigned.as_path()
-        } else {
-            tmpl_entry.as_path()
-        };
-        let sign_jobs = [
-            (iossystm_unsigned.as_path(), iossystm_signed.as_path()),
-            (runtime_src, runtime_signed.as_path()),
-            (entry_src, entry_signed.as_path()),
-        ];
-        std::thread::scope(|s| -> Result<(), String> {
-            let handles: Vec<_> = sign_jobs
-                .iter()
-                .map(|&(src, dst)| {
-                    let signing_ref = &signing;
-                    s.spawn(move || sign_hap_native(signing_ref, src, dst))
-                })
-                .collect();
-            for h in handles {
-                h.join().map_err(|_| "并行签名线程异常终止".to_string())??;
-            }
-            Ok(())
-        })?;
-        let _ = fs::remove_file(&iossystm_unsigned);
-        let _ = fs::remove_file(&runtime_unsigned);
-        let _ = fs::remove_file(&entry_unsigned);
-
-        // 2. Install iossystm.hsp -> hmruntime.hsp -> harmonios.hap
-        self.force_stop_target_bundle(&dev.addr);
-        for (pct, label, path) in [
-            (83u8, "iossystm.hsp", &iossystm_signed),
-            (86u8, "hmruntime.hsp", &runtime_signed),
-            (89u8, "harmonios.hap", &entry_signed),
-        ] {
-            self.set_progress(pct, format!("正在安装 {label}..."));
-            let pstr = path.to_string_lossy().to_string();
-            let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
-            let _ = fs::remove_file(path);
-            self.push_log(format!("install {label}: {}", out.trim()));
-            if !out.to_ascii_lowercase().contains("install bundle successfully") {
-                let _ = fs::remove_dir_all(&sim_work);
-                return Err(format!("安装 {label} 失败: {}", out.trim()));
-            }
-            if label == "ioscache.hsp" {
-                let _ = fs::write(sysroot.join(".ioscache_has_boot_v2"), b"1");
-            }
-        }
-
-        // 3. Pack ios-root (preserving POSIX symlinks & 0755 modes) into ios-root.tar
-        self.set_progress(92, "正在打包完整 iOS 27 根文件系统 (ios-root.tar)...");
-        let ios_root_dir = sim_work.join("ios-root");
-        let ios_root_tar = sim_work.join("ios-root.tar");
-        let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)?;
-        let _ = fs::remove_dir_all(&ios_root_dir);
-        let tar_bytes = fs::metadata(&ios_root_tar).map(|m| m.len()).unwrap_or(0);
-        self.push_log(format!(
-            "packed ios-root.tar ({entry_count} entries, {tar_bytes} bytes)"
-        ));
-
-        // 4. Ensure target sandbox dir exists (without leaving installer backgrounded) and push ios-root.tar
-        self.set_progress(95, "正在同步 iOS 27 根文件系统至果易通沙箱...");
-        self.ensure_target_sandbox_dir(&dev.addr, &bundle);
-        let clean_cmd = if preserve_existing_ios_root {
-            "mkdir -p data/storage/el2/base/files && rm -f data/storage/el2/base/files/ios-root.tar"
-        } else {
-            "mkdir -p data/storage/el2/base/files && rm -rf data/storage/el2/base/files/ios-root data/storage/el2/base/files/ios-root.tar"
-        };
-        let _ = self.run_hdc(Some(&dev.addr), &["shell", "-b", &bundle, clean_cmd]);
-        let remote_tar = "data/storage/el2/base/files/ios-root.tar";
-        let tar_str = ios_root_tar.to_string_lossy().to_string();
-        let send_out = self.run_hdc(
-            Some(&dev.addr),
-            &["file", "send", "-b", &bundle, &tar_str, remote_tar],
-        )?;
-        let _ = fs::remove_dir_all(&sim_work);
-        if send_out.contains("[Fail]") {
-            return Err(format!("推送 ios-root.tar 失败: {}", send_out.trim()));
-        }
-        let remote_sz = self
-            .remote_file_size(&dev.addr, &bundle, remote_tar)
-            .unwrap_or(0);
-        if tar_bytes == 0 || remote_sz != tar_bytes {
-            return Err(format!(
-                "推送 ios-root.tar 大小不匹配（预期 {tar_bytes}，实际 {remote_sz}）"
-            ));
-        }
-
-        if let Ok(mut p) = self.persisted.lock() {
-            p.installed_runtime_fingerprint = bundled_fp;
-            p.installed_runtime_version_code = bundled_vc;
-        }
-        self.save_persisted();
-        let _ = self.refresh_device(&dev.addr);
-
-        if launch {
-            self.set_progress(99, "正在启动完整 iOS 27 模拟器 (SpringBoard)...");
-            let _ = self.run_hdc(
-                Some(&dev.addr),
-                &[
-                    "shell",
-                    "aa",
-                    "start",
-                    "-b",
-                    &bundle,
-                    "-m",
-                    "harmonios",
-                    "-a",
-                    "HarmoniosSimulatorAbility",
-                ],
-            );
-        }
-        Ok(format!(
-            "完整 iOS {} ({}) 模拟器已部署（{} 个守护进程）",
-            manifest.product_version,
-            manifest.build_version,
-            manifest.targets.len()
-        ))
-    }
-
-    pub fn start_install_system_apps(
-        self: &Arc<Self>,
-        ids_csv: String,
-        force_reinstall: bool,
-        launch_home: bool,
-    ) -> Result<(), String> {
-        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
-        if !dev.connected {
-            return Err("请先连接本机无线调试".into());
-        }
-        let _ = self.signing_material()?;
-        let cache_so = self.sysroot_dir().join("libhm_ioscache.so");
-        if !cache_so.is_file() {
-            return Err("本地缺少 libhm_ioscache.so，请先前往「安装环境」一键安装运行环境".into());
-        }
-        self.begin_job("install-sysapps", "正在准备批量安装 iOS 桌面与系统应用...")?;
-
-        let engine = Arc::clone(self);
-        std::thread::spawn(move || {
-            let res = engine.run_install_system_apps_inner(
-                &dev,
-                &ids_csv,
-                force_reinstall,
-                launch_home,
-            );
-            engine.refresh_disk_status();
-            engine.finish_job(res);
-        });
-        Ok(())
-    }
-
-    fn run_install_system_apps_inner(
-        self: &Arc<Self>,
-        dev: &DeviceStatus,
-        ids_csv: &str,
-        force_reinstall: bool,
-        launch_home: bool,
-    ) -> Result<String, String> {
-        self.run_install_system_apps_with_progress(
-            dev,
-            ids_csv,
-            force_reinstall,
-            launch_home,
-            5,
-            96,
-        )
-    }
-
     fn run_install_system_apps_with_progress(
         self: &Arc<Self>,
         dev: &DeviceStatus,
-        ids_csv: &str,
-        force_reinstall: bool,
-        launch_home: bool,
         pct_start: u8,
         pct_end: u8,
     ) -> Result<String, String> {
+        let ids_csv = "system_all";
+        let force_reinstall = false;
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
         let sysroot = self.sysroot_dir();
@@ -2369,9 +1745,6 @@ impl OhosInstallerEngine {
 
         if targets.is_empty() {
             if skipped > 0 {
-                if launch_home {
-                    let _ = self.launch_home_if_installed(&dev.addr);
-                }
                 return Ok(format!("选中的 {skipped} 个应用均已安装，无需重复安装"));
             }
             return Err("没有找到可安装的应用（请先导入固件或从固件提取系统应用）".into());
@@ -2394,7 +1767,6 @@ impl OhosInstallerEngine {
             name: String,
             bundle_id: String,
             module_name: String,
-            ability_name: String,
             signed_hap: PathBuf,
             prep_secs: f64,
         }
@@ -2405,9 +1777,13 @@ impl OhosInstallerEngine {
         let tmpl_prod = tmpl_guest.clone();
         let cache_prod = cache_so.clone();
         let bundle_prod = bundle.clone();
+        let cancel_prod = Arc::clone(&self.job_cancel);
 
         let producer = std::thread::spawn(move || {
             for (idx, target) in targets.into_iter().enumerate() {
+                if cancel_prod.load(Ordering::Relaxed) {
+                    break;
+                }
                 let t0 = std::time::Instant::now();
                 let unsigned = work_prod.join(format!("sys-{ts}-{idx}-unsigned.hap"));
                 let signed = work_prod.join(format!("sys-{ts}-{idx}-signed.hap"));
@@ -2433,25 +1809,32 @@ impl OhosInstallerEngine {
                     continue;
                 }
                 let _ = fs::remove_file(&unsigned);
-                let _ = tx.send(Ok(PreparedHap {
-                    idx,
-                    name: target.name,
-                    bundle_id: repacked.bundle_id,
-                    module_name: repacked.module_name,
-                    ability_name: repacked.ability_name,
-                    signed_hap: signed,
-                    prep_secs: t0.elapsed().as_secs_f64(),
-                }));
+                if tx
+                    .send(Ok(PreparedHap {
+                        idx,
+                        name: target.name,
+                        bundle_id: repacked.bundle_id,
+                        module_name: repacked.module_name,
+                        signed_hap: signed,
+                        prep_secs: t0.elapsed().as_secs_f64(),
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
 
         let mut ok_count = 0usize;
         let mut failures: Vec<String> = Vec::new();
-        let mut installed_home_mod: Option<(String, String)> = None;
 
         let pct_span = pct_end.saturating_sub(pct_start).max(1) as usize;
         self.force_stop_target_bundle(&dev.addr);
         for item in rx {
+            if self.job_cancel.load(Ordering::Relaxed) {
+                let _ = fs::remove_dir_all(&work);
+                return Err(CANCELLED_ERR.to_string());
+            }
             match item {
                 Ok(prep) => {
                     let pct = (pct_start as usize + ((prep.idx * pct_span) / total.max(1)))
@@ -2479,9 +1862,6 @@ impl OhosInstallerEngine {
                                 prep.prep_secs,
                                 t_inst.elapsed().as_secs_f64()
                             ));
-                            if prep.bundle_id.eq_ignore_ascii_case("fun.oboard.harmonios.home") {
-                                installed_home_mod = Some((prep.module_name.clone(), prep.ability_name.clone()));
-                            }
                             self.uninstall_duplicate_guest_modules(
                                 &dev.addr,
                                 &bundle,
@@ -2514,17 +1894,6 @@ impl OhosInstallerEngine {
         self.set_progress(pct_end, "正在刷新设备应用列表...");
         let _ = self.refresh_device(&dev.addr);
 
-        if launch_home {
-            if let Some((ref m, ref a)) = installed_home_mod {
-                let _ = self.run_hdc(
-                    Some(&dev.addr),
-                    &["shell", "aa", "start", "-b", &bundle, "-m", m, "-a", a],
-                );
-            } else {
-                let _ = self.launch_home_if_installed(&dev.addr);
-            }
-        }
-
         let elapsed = t_batch.elapsed().as_secs_f64();
         if ok_count == 0 && !failures.is_empty() {
             return Err(format!("安装失败: {}", failures.join("; ")));
@@ -2537,23 +1906,6 @@ impl OhosInstallerEngine {
             summary.push_str(&format!("，{} 个失败", failures.len()));
         }
         Ok(summary)
-    }
-
-    fn launch_home_if_installed(&self, addr: &str) -> Result<(), String> {
-        let bundle = self.target_bundle();
-        let target = self.device.lock().ok().and_then(|d| {
-            d.installed_apps
-                .iter()
-                .find(|a| a.bundle_id.eq_ignore_ascii_case("fun.oboard.harmonios.home"))
-                .map(|a| (a.module_name.clone(), a.ability_name.clone()))
-        });
-        if let Some((m, a)) = target {
-            let _ = self.run_hdc(
-                Some(addr),
-                &["shell", "aa", "start", "-b", &bundle, "-m", &m, "-a", &a],
-            );
-        }
-        Ok(())
     }
 
     pub fn start_install_ipa(

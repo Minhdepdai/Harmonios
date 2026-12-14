@@ -2640,6 +2640,9 @@ fn compile_daemons_parallel(
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| loop {
+                if super::is_cancelled() {
+                    break;
+                }
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                 if idx >= plan.len() {
                     break;
@@ -2703,6 +2706,7 @@ fn compile_daemons_parallel(
             });
         }
     });
+    super::check_cancelled()?;
     let results: Vec<Result<Option<(String, PathBuf, SystemTargetEntry)>>> = slot_out
         .into_inner()
         .unwrap_or_else(|e| e.into_inner())
@@ -3064,9 +3068,11 @@ pub fn build_unified_environment_from_ipsw(
     drop(sys_readers);
     let _ = fs::remove_file(&sys_dmg);
 
+    super::check_cancelled()?;
     // Build sysroot/libhm_ioscache.so + libhm_iosboot.so + cache-data.pack + cache-info.json before RootFS
     super::emit_progress(33, "正在构建系统缓存、引导库与数据包...");
     super::build_ioscache_and_data_pack_from_primary(&primary_cache, sysroot_dir)?;
+    super::check_cancelled()?;
     let ioscache_so = sysroot_dir.join("libhm_ioscache.so");
     {
         let boot_so = sysroot_dir.join("libhm_iosboot.so");
@@ -3148,6 +3154,7 @@ pub fn build_unified_environment_from_ipsw(
     write_rootfs_extract_stamp(&ios_root)?;
     save_rootfs_manifest_from_dir(sysroot_dir, &ios_root);
 
+    super::check_cancelled()?;
     super::emit_progress(75, "正在构建设备树注册表与配置 launchd...");
     install_iokit_registry_to_root(&dt_im4p_bytes, &ios_root)?;
     let core_programs = prepare_ios_data_volume_and_launchd(&ios_root, false)?;
@@ -3180,6 +3187,7 @@ pub fn build_unified_environment_from_ipsw(
     // ------------------------------------------------------------------------
     // Pass 3: Overlays + Parallel Daemon Compilation -> iossystm-unsigned.hsp
     // ------------------------------------------------------------------------
+    super::check_cancelled()?;
     super::emit_progress(78, "正在计算共享缓存代码覆盖区...");
     let exec_host_paths: Vec<PathBuf> = extracted_execs.iter().map(|(_, p)| p.clone()).collect();
     let shared_overlays = cache_pack::compute_merged_missing_cache_overlays(
@@ -3237,6 +3245,7 @@ pub fn build_unified_environment_from_ipsw(
     fs::write(sim_out_dir.join("ios-system-targets.json"), &manifest_bytes)
         .map_err(|e| e.to_string())?;
 
+    super::check_cancelled()?;
     super::emit_progress(97, "正在打包系统守护进程包 iossystm.hsp...");
     let unsigned_hsp = sim_out_dir.join("iossystm-unsigned.hsp");
     hap_repack::repack_iossystem_hsp(
@@ -3334,6 +3343,9 @@ fn pack_tar_entry_recursive<W: Write>(
     entries.sort_by_key(|e| e.file_name());
 
     for ent in entries {
+        if (*count).is_multiple_of(64) {
+            super::check_cancelled()?;
+        }
         let path = ent.path();
         let rel = path
             .strip_prefix(base)

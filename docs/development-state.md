@@ -1,3 +1,19 @@
+### 2026-12-14 安装器第 3 步四宫格改造与 IPSW 安装态锁定/取消闭环（宿主机编包已验，待上机实测）
+
+1. **第 3 步 UI 改造与安装态锁定（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+   - **第二张卡片改为 2×2 四宫格**：将原 4 行垂直列表（果易通、运行库、iOS 共享缓存、完整 iOS 模拟器）重构为紧凑 2×2 四宫格 `step3StatusGridCard()` + `envStatusGridCell()`，大幅降低卡片高度。
+   - **安装中原地切换进度卡 + 全局交互锁定 + 可取消**：选择 `.ipsw` 启动 `ipsw-env` 后，最后一张卡片原地切换为 `step3ProgressCard()`（不再额外叠加第 3 张卡片），展示进度条、当前阶段、折叠日志与「取消安装」按钮；安装期间通过 `isStep3InstallLocked()` 锁定顶部步骤切换、连接状态胶囊、关于按钮、底部「上一步/下一步」、第 3 步下载/复制/选包按钮以及系统返回手势 `onBackPress()`；取消完成后自动解除锁定并切回四宫格，失败时保留日志与「返回环境状态」按钮。
+2. **纯 Rust + NAPI 端到端任务取消支持**：
+   - [mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)、[aea_decrypt.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/aea_decrypt.rs)、[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)、[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)：新增线程安全 `set_cancel_flag` / `is_cancelled` / `check_cancelled`（`CANCELLED_ERR`），在 AEA 流式解密 cluster 循环、APFS 全量/增量遍历、并行守护进程编译、tar 打包等高频节点检查取消并清理临时 `.partial` 文件。
+   - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[Index.d.ts](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/types/libhm_installer/Index.d.ts)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)：新增 `JobStatus.cancelled` 与 `cancelJob()` / `hm_ohos_inst_cancel_job`，在 `ipsw-env` 全量与增量流程各阶段响应取消并清理 `sim_work` 及临时签名产物。
+3. **安装器死代码清理与性能优化**：
+   - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[Index.d.ts](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/types/libhm_installer/Index.d.ts)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)：删除 5 组已废弃旧接口及实现（`importSigning`、`startInstallEnv`/`install_base_environment`、`startExtractSystemApps`、`startInstallSystemApps`/`launch_home_if_installed`、`startPrepareSimulator`/`run_prepare_simulator_inner`，净减 ~930 行）；移除未使用的 `SystemAppEntry` / `systemApps` / `dataPackReady` / `homeAppBundled` 字段及对应磁盘扫描，消除每 350 ms 轮询中的 `HashSet` 构建与大体积 JSON 序列化；仅在 `cli_job_id` 非空时才落盘 `cli_status.json`，省去 UI 模式下大量 `write + rename` 磁盘 I/O；系统应用批量安装的 `producer` 线程同步接入 `job_cancel` 早停。
+   - [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)：移除只写不读的 `@State statusMessage` 与废弃 `prepareSimulator` 分支；在 `applySnapshotRaw()` 预计算 `userApps` / `systemApps`（消除第 4 步每次渲染重复 6 次 `.filter().sort()`）；抽取公共 `jobLogConsole()` 复用日志渲染。
+4. **验证结果（宿主机全链路通过，真机交互待装机实测）**：
+   - `cargo clippy --manifest-path tools/converter/Cargo.toml --all-targets -- -D warnings` 与 `cargo clippy --manifest-path ohos-installer/rust/Cargo.toml --all-targets -- -D warnings` 均 **0 warnings / 0 errors**；
+   - `cargo test --manifest-path tools/converter/Cargo.toml --lib -q` **84 passed, 0 failed, 9 ignored**；
+   - `./ohos-installer/scripts/package_installer.sh` 全链路编译（`aarch64-unknown-linux-ohos` Rust + C++ NAPI + ArkTS + HAP 打包）成功生成 `Harmonios-Installer-ohos-unsigned.hap`（25.18 MB，耗时 16.30s）。
+
 ### 2026-12-14 `.metallib` 提取上限修复与安装器 RootFS 增量更新闭环（宿主机已验，安装器已装机待选 IPSW 增量实测）
 
 1. **白苹果卡死根因（`sim_upd100` 后续 `SpringBoard` 崩溃）**：

@@ -934,6 +934,7 @@ impl ApfsReader {
         let mut stack = vec![(root_oid, String::new())];
         let mut symlinks_supported = true;
         while let Some((dir_oid, cur_rel)) = stack.pop() {
+            super::check_cancelled()?;
             let entries = {
                 let vol = self
                     .volumes
@@ -947,6 +948,9 @@ impl ApfsReader {
                 }
             };
             for entry in entries {
+                if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(64) {
+                    super::check_cancelled()?;
+                }
                 if entry.name == "."
                     || entry.name == ".."
                     || entry.name.is_empty()
@@ -1150,6 +1154,7 @@ impl ApfsReader {
         let mut symlinks_supported = true;
         let mut scanned = 0usize;
         while let Some((dir_oid, cur_rel)) = stack.pop() {
+            super::check_cancelled()?;
             let entries = {
                 let vol = self
                     .volumes
@@ -1163,6 +1168,9 @@ impl ApfsReader {
                 }
             };
             for entry in entries {
+                if scanned.is_multiple_of(64) {
+                    super::check_cancelled()?;
+                }
                 if entry.name == "."
                     || entry.name == ".."
                     || entry.name.is_empty()

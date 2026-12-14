@@ -45,19 +45,9 @@ export interface JobStatus {
   progress: number;
   done: boolean;
   ok: boolean;
+  cancelled?: boolean;
   error: string;
   logs: string[];
-}
-
-export interface SystemAppEntry {
-  id: string;
-  name: string;
-  bundleId: string;
-  category: string;
-  recommended: boolean;
-  available: boolean;
-  installed: boolean;
-  sourceKind: string;
 }
 
 export interface InstallerSnapshot {
@@ -69,11 +59,7 @@ export interface InstallerSnapshot {
   huaweiAuth: HuaweiAuthStatus;
   pendingAuthUrl: string;
   ioscacheSoReady: boolean;
-  dataPackReady: boolean;
   templatesReady: boolean;
-  homeAppBundled: boolean;
-  systemAppsReadyCount: number;
-  systemApps: SystemAppEntry[];
   bundledVersionCode: number;
   runtimeUpdateAvailable: boolean;
   job: JobStatus;
@@ -191,12 +177,12 @@ export function cancelHuaweiSign(): void {
   parseEnvelope<Object>(native.cancelHuaweiSign());
 }
 
-export function startImportIpsw(ipswPath: string): void {
-  parseEnvelope<Object>(native.startImportIpsw(ipswPath));
+export function cancelJob(): void {
+  parseEnvelope<Object>(native.cancelJob());
 }
 
-export function startInstallEnv(): void {
-  parseEnvelope<Object>(native.startInstallEnv());
+export function startImportIpsw(ipswPath: string): void {
+  parseEnvelope<Object>(native.startImportIpsw(ipswPath));
 }
 
 export function startUpdateRuntime(): void {
@@ -205,18 +191,6 @@ export function startUpdateRuntime(): void {
 
 export function startInstallIpa(ipaPath: string, launch: boolean): void {
   parseEnvelope<Object>(native.startInstallIpa(ipaPath, launch));
-}
-
-export function startExtractSystemApps(ipswPath: string): void {
-  parseEnvelope<Object>(native.startExtractSystemApps(ipswPath));
-}
-
-export function startInstallSystemApps(idsCsv: string, forceReinstall: boolean, launchHome: boolean): void {
-  parseEnvelope<Object>(native.startInstallSystemApps(idsCsv, forceReinstall, launchHome));
-}
-
-export function startPrepareSimulator(ipswPath: string, launch: boolean): void {
-  parseEnvelope<Object>(native.startPrepareSimulator(ipswPath, launch));
 }
 
 export async function launchApp(moduleName: string, abilityName: string): Promise<void> {

@@ -5,6 +5,7 @@ import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   cancelHuaweiSign,
+  cancelJob,
   connectHdc,
   ensureTemplatesExtracted,
   formatBytes,
@@ -21,7 +22,6 @@ import {
   startHuaweiSign,
   startImportIpsw,
   startInstallIpa,
-  startPrepareSimulator,
   startUpdateRuntime,
   uninstallApp
 } from '../model/InstallerBridge';
@@ -82,7 +82,6 @@ struct Index {
   @State snapshot?: InstallerSnapshot = undefined;
   @State hdcAddrInput: string = '127.0.0.1:';
   @State connecting: boolean = false;
-  @State statusMessage: string = '正在初始化...';
   @State authSheetVisible: boolean = false;
   @State authUrl: string = '';
   @State aboutSheetVisible: boolean = false;
@@ -91,6 +90,10 @@ struct Index {
   @State installerVersionName: string = '1.0.0';
   @State installerVersionCode: number = 0;
   @State installQueue: QueuedInstallItem[] = [];
+  @State userApps: InstalledGuestItem[] = [];
+  @State systemApps: InstalledGuestItem[] = [];
+  @State step3Cancelling: boolean = false;
+  @State step3JobDismissed: boolean = false;
   private wasIpswJobRunning: boolean = false;
 
   private pollTimer: number = -1;
@@ -128,6 +131,34 @@ struct Index {
     this.pageVisible = false;
     this.stopPolling();
     this.closeActiveIpswFd();
+  }
+
+  onBackPress(): boolean {
+    if (this.isStep3InstallLocked()) {
+      this.showToast('正在安装运行环境，请先取消后再离开');
+      return true;
+    }
+    return false;
+  }
+
+  private isStep3InstallLocked(): boolean {
+    return this.step === 2
+      && this.snapshot !== undefined
+      && this.snapshot.job.running
+      && this.snapshot.job.kind === 'ipsw-env';
+  }
+
+  private shouldShowStep3ProgressCard(): boolean {
+    if (!this.snapshot || this.snapshot.job.kind !== 'ipsw-env') {
+      return false;
+    }
+    if (this.snapshot.job.running) {
+      return true;
+    }
+    return this.snapshot.job.done
+      && !this.snapshot.job.ok
+      && !this.snapshot.job.cancelled
+      && !this.step3JobDismissed;
   }
 
   private closeActiveIpswFd(): void {
@@ -178,10 +209,10 @@ struct Index {
       const snap = await initEngine(baseFilesDir, templatesDir);
       this.engineReady = true;
       this.snapshot = snap;
+      this.syncAppLists(snap);
       if (snap.device.addr && snap.device.addr.length > 0) {
         this.hdcAddrInput = snap.device.addr;
       }
-      this.statusMessage = '已就绪';
       // Returning user with signing + sysroot already prepared: land on step 4 immediately
       // while auto-reconnecting wireless debugging in the background.
       if (snap.signingReady && snap.ioscacheSoReady && snap.device.addr && snap.device.addr.length > 0) {
@@ -211,7 +242,6 @@ struct Index {
       // Process any file received via Open-With or System Share during cold start
       await this.consumePendingIncomingPackage();
     } catch (err) {
-      this.statusMessage = `初始化失败: ${String(err)}`;
       hilog.error(DOMAIN, 'HmInstaller', 'Bootstrap error: %{public}s', String(err));
     }
   }
@@ -271,7 +301,7 @@ struct Index {
     const cliAction = AppStorage.get<string>('incomingCliAction') ?? 'install';
     const autoLaunch = AppStorage.get<boolean>('incomingPkgLaunch') ?? false;
     const uninstallAppName = AppStorage.get<string>('incomingUninstallAppName') ?? '';
-    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'prepareSimulator')) {
+    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime')) {
       return;
     }
     this.handledIncomingSeq = seq;
@@ -344,21 +374,6 @@ struct Index {
       return;
     }
 
-    if (cliAction === 'prepareSimulator') {
-      this.step = 2;
-      try {
-        this.stageCliJobId(cliJobId);
-        startPrepareSimulator(pkgPath, autoLaunch);
-        await this.refreshSnapshotNow();
-        this.showToast('正在增量同步模拟器系统资源...');
-      } catch (err) {
-        const msg = `准备模拟器系统失败: ${String(err)}`;
-        this.writeCliPreconditionError(cliJobId, 'prepare-simulator', msg);
-        this.showToast(msg);
-      }
-      return;
-    }
-
     if (cliAction === 'importIpsw') {
       this.step = 2;
       try {
@@ -418,6 +433,7 @@ struct Index {
     const snap = parseSnapshot(raw);
     this.lastSnapshotRaw = raw;
     this.snapshot = snap;
+    this.syncAppLists(snap);
     if (snap.pendingAuthUrl && snap.pendingAuthUrl.length > 0 && snap.pendingAuthUrl !== this.authUrl) {
       this.authUrl = snap.pendingAuthUrl;
       this.authSheetVisible = true;
@@ -427,10 +443,14 @@ struct Index {
     }
     if (snap.job.kind === 'ipsw-env' && snap.job.running) {
       this.wasIpswJobRunning = true;
+      this.step3JobDismissed = false;
     } else if (this.wasIpswJobRunning && snap.job.kind === 'ipsw-env' && !snap.job.running) {
       this.wasIpswJobRunning = false;
+      this.step3Cancelling = false;
       if (snap.job.done && snap.job.ok) {
         this.step = 3;
+      } else if (snap.job.done && snap.job.cancelled) {
+        this.showToast('已取消环境安装');
       }
     }
     if (!snap.job.running && this.activeIpswFile) {
@@ -512,11 +532,9 @@ struct Index {
       this.getUIContext().getFocusController().clearFocus();
     } catch (_) {}
     this.connecting = true;
-    this.statusMessage = `正在连接 ${addr}...`;
     try {
       const dev = await connectHdc(addr);
       const updated = await this.refreshSnapshotNow();
-      this.statusMessage = `已连接 ${dev.model} (${dev.addr})`;
       this.showToast(`连接成功: ${dev.model}`);
       if (updated) {
         const next = this.recommendedStep(updated);
@@ -525,7 +543,6 @@ struct Index {
         }
       }
     } catch (err) {
-      this.statusMessage = String(err);
       this.showToast(String(err));
     } finally {
       this.connecting = false;
@@ -586,11 +603,27 @@ struct Index {
       const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
       this.activeIpswFile = opened;
       const fdPath = `/proc/self/fd/${opened.fd}`;
+      this.step3Cancelling = false;
+      this.step3JobDismissed = false;
       startImportIpsw(fdPath);
       await this.refreshSnapshotNow();
     } catch (err) {
       this.closeActiveIpswFd();
       this.showToast(`导入 IPSW 失败: ${String(err)}`);
+    }
+  }
+
+  private async onCancelStep3Install(): Promise<void> {
+    if (this.step3Cancelling || !this.isStep3InstallLocked()) {
+      return;
+    }
+    this.step3Cancelling = true;
+    try {
+      cancelJob();
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.step3Cancelling = false;
+      this.showToast(`取消失败: ${String(err)}`);
     }
   }
 
@@ -1084,6 +1117,27 @@ struct Index {
   }
 
   @Builder
+  private jobLogConsole(logs: string[]) {
+    Scroll() {
+      Column({ space: 2 }) {
+        ForEach(logs.slice(-15), (line: string) => {
+          Text(line)
+            .fontSize(10.5)
+            .fontFamily('monospace')
+            .fontColor($r('app.color.log_text'))
+            .width('100%')
+        })
+      }
+      .width('100%')
+      .padding(10)
+    }
+    .width('100%')
+    .height(104)
+    .backgroundColor($r('app.color.log_background'))
+    .borderRadius(10)
+  }
+
+  @Builder
   private jobProgressCard() {
     if (this.snapshot && this.jobMatchesCurrentStep()) {
       Column({ space: 10 }) {
@@ -1123,23 +1177,7 @@ struct Index {
           .width('100%')
 
         if (this.snapshot.job.logs.length > 0 && (this.showJobLogs || (!this.snapshot.job.running && !this.snapshot.job.ok))) {
-          Scroll() {
-            Column({ space: 2 }) {
-              ForEach(this.snapshot.job.logs.slice(-15), (line: string) => {
-                Text(line)
-                  .fontSize(10.5)
-                  .fontFamily('monospace')
-                  .fontColor($r('app.color.log_text'))
-                  .width('100%')
-              })
-            }
-            .width('100%')
-            .padding(10)
-          }
-          .width('100%')
-          .height(104)
-          .backgroundColor($r('app.color.log_background'))
-          .borderRadius(10)
+          this.jobLogConsole(this.snapshot.job.logs)
         }
       }
       .width('100%')
@@ -1353,6 +1391,8 @@ struct Index {
             .height(40)
             .borderRadius(12)
             .backgroundColor($r('app.color.inset_background'))
+            .enabled(!this.isStep3InstallLocked())
+            .opacity(this.isStep3InstallLocked() ? 0.5 : 1)
             .onClick(() => this.onOpenIpswDownload())
           Button() {
             Row({ space: 6 }) {
@@ -1368,6 +1408,8 @@ struct Index {
             .height(40)
             .borderRadius(12)
             .backgroundColor($r('app.color.inset_background'))
+            .enabled(!this.isStep3InstallLocked())
+            .opacity(this.isStep3InstallLocked() ? 0.5 : 1)
             .onClick(() => this.onCopyIpswUrl())
         }
         .width('100%')
@@ -1377,7 +1419,7 @@ struct Index {
             SymbolGlyph($r('sys.symbol.folder_fill'))
               .fontSize(16)
               .fontColor(['#FFFFFF'])
-            Text('选择 .ipsw 安装完整运行环境')
+            Text(this.isStep3InstallLocked() ? '正在安装完整运行环境...' : '选择 .ipsw 安装完整运行环境')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
@@ -1397,60 +1439,198 @@ struct Index {
       .border({ width: 0.5, color: $r('app.color.border_subtle') })
 
       if (this.snapshot) {
-        Column({ space: 8 }) {
-          CheckItemRow({
-            title: '果易通',
-            detail: this.snapshot.device.hasLauncher
-              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
-              : '未安装',
-            ok: this.snapshot.device.hasLauncher
-          })
-          Divider().color($r('app.color.border_subtle'))
-          CheckItemRow({
-            title: '运行库',
-            detail: this.snapshot.device.hasRuntime
-              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
-              : '未安装',
-            ok: this.snapshot.device.hasRuntime
-          })
-          Divider().color($r('app.color.border_subtle'))
-          CheckItemRow({
-            title: 'iOS 共享缓存',
-            detail: (this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
-              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
-              : (this.snapshot.device.hasIoscache ? '本地缓存待同步' : '未安装'),
-            ok: this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady
-          })
-          Divider().color($r('app.color.border_subtle'))
-          CheckItemRow({
-            title: '完整 iOS 模拟器',
-            detail: this.snapshot.device.hasIossystm ? '已安装 (含系统应用)' : '未安装',
-            ok: this.snapshot.device.hasIossystm === true
-          })
-          if (this.snapshot.bundledVersionCode > 0) {
-            Divider().color($r('app.color.border_subtle'))
-            Row() {
-              Text('内置模板 versionCode')
-                .fontSize(12.5)
-                .fontColor($r('app.color.text_secondary'))
-              Blank()
-              Text(`${this.snapshot.bundledVersionCode}`)
-                .fontSize(12.5)
-                .fontFamily('monospace')
-                .fontColor($r('app.color.text_primary'))
-            }
-            .width('100%')
-            .padding({ top: 4, bottom: 2 })
-          }
+        if (this.shouldShowStep3ProgressCard()) {
+          this.step3ProgressCard()
+        } else {
+          this.step3StatusGridCard()
         }
-        .width('100%')
-        .padding(16)
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(16)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
       }
     }
     .width('100%')
+  }
+
+  @Builder
+  private envStatusGridCell(title: string, detail: string, ok: boolean) {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        SymbolGlyph(ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
+          .fontSize(16)
+          .fontColor([ok ? $r('app.color.status_success') : $r('app.color.status_warning')])
+        Text(title)
+          .fontSize(13.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(detail)
+        .fontSize(11.5)
+        .fontColor($r('app.color.text_secondary'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+    }
+    .alignItems(HorizontalAlign.Start)
+    .layoutWeight(1)
+    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+    .backgroundColor($r('app.color.inset_background'))
+    .borderRadius(12)
+  }
+
+  @Builder
+  private step3StatusGridCard() {
+    if (this.snapshot) {
+      Column({ space: 10 }) {
+        Row({ space: 10 }) {
+          this.envStatusGridCell(
+            '果易通',
+            this.snapshot.device.hasLauncher ? `已安装 · v${this.snapshot.device.versionCode}` : '未安装',
+            this.snapshot.device.hasLauncher
+          )
+          this.envStatusGridCell(
+            '运行库',
+            this.snapshot.device.hasRuntime ? `已安装 · v${this.snapshot.device.versionCode}` : '未安装',
+            this.snapshot.device.hasRuntime
+          )
+        }
+        .width('100%')
+
+        Row({ space: 10 }) {
+          this.envStatusGridCell(
+            'iOS 共享缓存',
+            (this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
+              ? `已安装 · v${this.snapshot.device.versionCode}`
+              : (this.snapshot.device.hasIoscache ? '本地缓存待同步' : '未安装'),
+            this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady
+          )
+          this.envStatusGridCell(
+            '完整 iOS 模拟器',
+            this.snapshot.device.hasIossystm ? '已安装 (含系统应用)' : '未安装',
+            this.snapshot.device.hasIossystm === true
+          )
+        }
+        .width('100%')
+
+        if (this.snapshot.bundledVersionCode > 0) {
+          Row() {
+            Text('内置模板 versionCode')
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+            Blank()
+            Text(`${this.snapshot.bundledVersionCode}`)
+              .fontSize(12)
+              .fontFamily('monospace')
+              .fontColor($r('app.color.text_primary'))
+          }
+          .width('100%')
+          .padding({ left: 2, right: 2, top: 2 })
+        }
+      }
+      .width('100%')
+      .padding(14)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(16)
+      .border({ width: 0.5, color: $r('app.color.border_subtle') })
+    }
+  }
+
+  @Builder
+  private step3ProgressCard() {
+    if (this.snapshot) {
+      Column({ space: 12 }) {
+        Row({ space: 8 }) {
+          if (this.snapshot.job.running) {
+            LoadingProgress()
+              .width(16)
+              .height(16)
+              .color($r('sys.color.ohos_id_color_emphasize'))
+          } else {
+            SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+              .fontSize(16)
+              .fontColor([$r('app.color.status_danger')])
+          }
+          Text(this.snapshot.job.running
+            ? (this.step3Cancelling ? '正在取消安装' : '正在安装运行环境')
+            : '安装失败')
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.snapshot.job.running
+              ? $r('sys.color.ohos_id_color_emphasize')
+              : $r('app.color.status_danger'))
+          Blank()
+          Text(`${this.snapshot.job.progress}%`)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_secondary'))
+          if (this.snapshot.job.logs.length > 0) {
+            Text(this.showJobLogs || (!this.snapshot.job.running && !this.snapshot.job.ok) ? '收起日志' : '查看日志')
+              .fontSize(12)
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              .onClick(() => {
+                this.showJobLogs = !this.showJobLogs;
+              })
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Progress({ value: this.snapshot.job.progress, total: 100, type: ProgressType.Linear })
+          .width('100%')
+          .color(this.snapshot.job.running
+            ? $r('sys.color.ohos_id_color_emphasize')
+            : $r('app.color.status_danger'))
+
+        Text(this.snapshot.job.stage)
+          .fontSize(12.5)
+          .lineHeight(18)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+
+        if (this.snapshot.job.logs.length > 0 && (this.showJobLogs || (!this.snapshot.job.running && !this.snapshot.job.ok))) {
+          this.jobLogConsole(this.snapshot.job.logs)
+        }
+
+        if (this.snapshot.job.running) {
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.xmark_circle'))
+                .fontSize(15)
+                .fontColor([$r('app.color.status_danger')])
+              Text(this.step3Cancelling ? '正在取消...' : '取消安装')
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.status_danger'))
+            }
+          }
+            .width('100%')
+            .height(40)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.danger_soft'))
+            .enabled(!this.step3Cancelling)
+            .onClick(() => this.onCancelStep3Install())
+        } else {
+          Button('返回环境状态')
+            .width('100%')
+            .height(40)
+            .fontSize(14)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.inset_background'))
+            .fontColor($r('app.color.text_primary'))
+            .onClick(() => {
+              this.step3JobDismissed = true;
+            })
+        }
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(16)
+      .border({ width: 0.5, color: $r('app.color.border_subtle') })
+    }
   }
 
   private isSystemApp(app: InstalledGuestItem): boolean {
@@ -1458,18 +1638,20 @@ struct Index {
     return bid.startsWith('com.apple.') || bid === 'fun.oboard.harmonios.home';
   }
 
-  private userInstalledApps(): InstalledGuestItem[] {
-    const all = this.snapshot?.device.installedApps ?? [];
-    return all
-      .filter((app: InstalledGuestItem) => !this.isSystemApp(app))
-      .sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
-  }
-
-  private systemInstalledApps(): InstalledGuestItem[] {
-    const all = this.snapshot?.device.installedApps ?? [];
-    return all
-      .filter((app: InstalledGuestItem) => this.isSystemApp(app))
-      .sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
+  private syncAppLists(snap: InstallerSnapshot): void {
+    const users: InstalledGuestItem[] = [];
+    const sys: InstalledGuestItem[] = [];
+    for (const app of snap.device.installedApps) {
+      if (this.isSystemApp(app)) {
+        sys.push(app);
+      } else {
+        users.push(app);
+      }
+    }
+    users.sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
+    sys.sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
+    this.userApps = users;
+    this.systemApps = sys;
   }
 
   private appInitial(name: string): string {
@@ -1688,7 +1870,7 @@ struct Index {
             // User-installed apps grouped in one clean card
             Column({ space: 6 }) {
               Row() {
-                Text(`用户应用 (${this.userInstalledApps().length})`)
+                Text(`用户应用 (${this.userApps.length})`)
                   .fontSize(12.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.text_secondary'))
@@ -1703,7 +1885,7 @@ struct Index {
               .padding({ left: 4, right: 4 })
               .width('100%')
 
-              if (this.userInstalledApps().length === 0) {
+              if (this.userApps.length === 0) {
                 Text('暂无用户安装的应用，支持多选 .ipa / .tipa / .deb 排队安装。')
                   .fontSize(13)
                   .fontColor($r('app.color.text_secondary'))
@@ -1715,7 +1897,7 @@ struct Index {
                   .border({ width: 0.5, color: $r('app.color.border_subtle') })
               } else {
                 Column() {
-                  ForEach(this.userInstalledApps(), (app: InstalledGuestItem, idx: number) => {
+                  ForEach(this.userApps, (app: InstalledGuestItem, idx: number) => {
                     if (idx > 0) {
                       Divider().color($r('app.color.border_subtle'))
                     }
@@ -1732,10 +1914,10 @@ struct Index {
             .width('100%')
 
             // System apps cleanly separated in a collapsible grouped card
-            if (this.systemInstalledApps().length > 0) {
+            if (this.systemApps.length > 0) {
               Column({ space: 6 }) {
                 Row() {
-                  Text(`系统应用 (${this.systemInstalledApps().length})`)
+                  Text(`系统应用 (${this.systemApps.length})`)
                     .fontSize(12.5)
                     .fontWeight(FontWeight.Medium)
                     .fontColor($r('app.color.text_secondary'))
@@ -1753,7 +1935,7 @@ struct Index {
 
                 if (this.showSystemApps) {
                   Column() {
-                    ForEach(this.systemInstalledApps(), (app: InstalledGuestItem, idx: number) => {
+                    ForEach(this.systemApps, (app: InstalledGuestItem, idx: number) => {
                       if (idx > 0) {
                         Divider().color($r('app.color.border_subtle'))
                       }
@@ -1798,7 +1980,12 @@ struct Index {
           .padding({ left: 8, right: 8, top: 4, bottom: 4 })
           .backgroundColor($r('app.color.inset_background'))
           .borderRadius(10)
+          .enabled(!this.isStep3InstallLocked())
+          .opacity(this.isStep3InstallLocked() ? 0.45 : 1)
           .onClick(() => {
+            if (this.isStep3InstallLocked()) {
+              return;
+            }
             this.step = 0;
           })
 
@@ -1809,7 +1996,12 @@ struct Index {
             .padding({ left: 9, right: 9, top: 4, bottom: 4 })
             .backgroundColor($r('app.color.inset_background'))
             .borderRadius(10)
+            .enabled(!this.isStep3InstallLocked())
+            .opacity(this.isStep3InstallLocked() ? 0.45 : 1)
             .onClick(() => {
+              if (this.isStep3InstallLocked()) {
+                return;
+              }
               this.aboutSheetVisible = true;
             })
         }
@@ -1830,7 +2022,12 @@ struct Index {
                 ? $r('sys.color.ohos_id_color_emphasize')
                 : $r('app.color.inset_background'))
               .borderRadius(16)
+              .enabled(!this.isStep3InstallLocked())
+              .opacity(this.isStep3InstallLocked() && this.step !== idx ? 0.45 : 1)
               .onClick(() => {
+                if (this.isStep3InstallLocked()) {
+                  return;
+                }
                 this.step = idx;
               })
           }, (label: string) => label)
@@ -1860,7 +2057,7 @@ struct Index {
             this.step4InstallIpa()
           }
 
-          if (this.step !== 3) {
+          if (this.step !== 2 && this.step !== 3) {
             this.jobProgressCard()
           }
         }
@@ -1882,7 +2079,12 @@ struct Index {
               .borderRadius(12)
               .backgroundColor($r('app.color.inset_background'))
               .fontColor($r('app.color.text_primary'))
+              .enabled(!this.isStep3InstallLocked())
+              .opacity(this.isStep3InstallLocked() ? 0.45 : 1)
               .onClick(() => {
+                if (this.isStep3InstallLocked()) {
+                  return;
+                }
                 this.step = Math.max(0, this.step - 1);
               })
           }
@@ -1890,7 +2092,12 @@ struct Index {
             .layoutWeight(1)
             .height(44)
             .borderRadius(12)
+            .enabled(!this.isStep3InstallLocked())
+            .opacity(this.isStep3InstallLocked() ? 0.45 : 1)
             .onClick(() => {
+              if (this.isStep3InstallLocked()) {
+                return;
+              }
               this.step = Math.min(3, this.step + 1);
             })
         }
