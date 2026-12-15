@@ -5,14 +5,13 @@ pub mod darwin;
 pub mod frame_diagnostics;
 mod frame_schedule;
 pub mod guest_session;
+pub mod ios_apps;
 pub mod iosurface;
 pub mod mach;
 pub mod mach_hub;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 mod air_v1_to_v2;
 pub mod msl_compiler;
-#[cfg(all(feature = "metal-renderer", not(windows)))]
-pub mod glass_renderer;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod gpu;
 #[cfg(all(feature = "metal-renderer", not(windows)))]

@@ -113,3 +113,17 @@
 3. **验证证据（`MRT-AL10`，`vCode 1000411`）**：
    - 宿主机：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --lib -q` **540 passed, 0 failed, 5 ignored**（0 warnings）。
    - 真机：`MRT-AL10` 桌面零拷贝呈现 `p50 = 1.22–1.37 ms`，备忘录（`MobileNotes`）全彩渲染清晰，0 GPU Reset，0 `40601000`，0 `sceneboard` 重启；用户卸载重装干净环境后验证 `Settings` 可正常打开。
+
+## 2026-12-16 续接：`metal2vulkan 910b1df4` + 删掉重写 `metal_objc.rs` + 原生毛玻璃/小组件圆角与壁纸扩展拉起（`vCode 1000422`–`1000425`）
+
+- **改动**：
+  - `external_refs/metal2vulkan` 升级至 `master` (`910b1df4`)，仅打最小 Maleoon 920C 补丁（`floor.rs` 7 项可选特性 + workgroup 512、`derive.rs` / `check.rs` 放宽 `ShaderInt64`、`pass.rs` `DONT_CARE → CLEAR`、`texture.rs` / `device.rs` 访问器）。
+  - 删除 `runtime/src/glass_renderer.rs`（2,079 行），彻底删掉并重写 `runtime/src/metal_objc.rs`（5,585 → 1,180 行），改用 `Instance::new` 绕过鸿蒙 `MUSL-LDSO` 对绝对路径 `/system/lib64/libvulkan.so` 的命名空间拦截。
+  - `native/platform/vpm_simulator.cpp` 将 `MercuryPosterExtension`/`InfographPoster`/`PhotosPoster`/`PosterBoard`/`dasd` 加入前台优先槽位。
+- **真机实测（`MRT-AL10`，`vCode 1000425`）**：
+  - `Registered shared Vulkan MTLDevice ok=1`：`SpringBoard`(25)、`backboardd`(31)、`PosterBoard`(52)、`CollectionsPoster`(124)、`InfographPoster`(129)、`MercuryPosterExtension`(131)。
+  - `SimMemStats#5`：`procs=51, thr=568, VmRSS=5306 MB, PSS=2259 MB, MemAvail=5354 MB, vmas=34,116, bgReclaimed=1056 MB/13`。
+  - 0 GPU Reset，0 `VK_ERROR_DEVICE_LOST`，0 `40601000`；用户确认小组件圆角与控制中心原生毛玻璃已生效。
+- **新发现待修**：
+  - `PosterBoard` (`pid=52`) 在 `MercuryPosterExtension` 启动 0.3s 后触发 `Workqueue SIGTRAP: 'Invalid condition not satisfying: switcherConfig'`；
+  - 图标白边待排查（关注 `DualSrcBlend` 或图标混合/alpha 预乘）。

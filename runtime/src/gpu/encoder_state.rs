@@ -6,7 +6,7 @@
 //! buffer/inline-bytes/texture/sampler slots) so mid-pass blur/glass flushes
 //! replay the exact pipeline & stencil state without breaking rounded-corner masks.
 
-use crate::glass_renderer::HmGlassDescriptor;
+use crate::gpu::glass_registry::HmGlassDescriptor;
 use crate::metal_objc::{
     hm_metal_objc_encoder_set_blend_color, hm_metal_objc_encoder_set_buffer,
     hm_metal_objc_encoder_set_bytes, hm_metal_objc_encoder_set_cull_mode,

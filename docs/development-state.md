@@ -1,3 +1,42 @@
+### 2026-12-16 升级 `metal2vulkan` 至最新 `910b1df4`、删除 `glass_renderer.rs` 并重写极简 `metal_objc.rs`（5,585 → 1,180 行）、打通原生毛玻璃/小组件圆角与壁纸扩展拉起（`vCode 1000422`–`1000425`）
+
+1. **升级 `external_refs/metal2vulkan` 至 `master` (`910b1df4`) 并适配 Maleoon 920C 最小补丁**：
+   - 保留 `pass.rs` `DONT_CARE → CLEAR` 清屏补丁、`texture.rs` `device()/vk_image()/home_layout()` 访问器与 `device.rs` `RawDevice.entry`。
+   - 针对 Maleoon 920C 真机 `BelowFloor` 实测报错，在 `floor.rs` / `derive.rs` / `check.rs` 将 7 个桌面可选特性（`shaderInt64`、`logicOp`、`shaderOutputLayer`、`multiViewport`、`shaderOutputViewportIndex`、`dualSrcBlend`、`vertexPipelineStoresAndAtomics`）从 `REQUIRED` 移至 `OPTIONAL`，并将 `WORKGROUP_INVOCATIONS`/`WORKGROUP_SIZE` 从 1024 降至 512。
+   - 利用 `910b1df4` 内置无 `VK_EXT_rasterization_order_attachment_access` 的 `own_inputs` 原生支持，让 iOS QuartzCore 自行执行毛玻璃/Liquid Glass 着色器。
+2. **删除 2,079 行 `glass_renderer.rs`，彻底删掉并重写 [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)（5,585 → 1,180 行，-78.9%）**：
+   - 移除所有冗余自研 Vulkan 管线/着色器磁盘缓存（直接复用 `metal2vulkan-runtime` `DeviceOptions::pipeline_cache_dir`）、`glass_renderer` 残留与 40+ 废弃旧接口，仅保留 `metal_objc_ffi.h` 与 `ohos_swapchain.rs` 实际使用的薄封装。
+   - 修复鸿蒙 `MUSL-LDSO` 拦截绝对路径 `/system/lib64/libvulkan.so` 导致的 `MTLDevice ok=0` 问题（改用 `Instance::new` 按库名加载 `libvulkan.so`）。
+   - 同步迁移 [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)、[metal_probe.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_probe.rs)、[air_v1_to_v2.rs](file:///Users/oboard/Development/Harmonios/runtime/src/air_v1_to_v2.rs) 与 [msl_compiler/mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/msl_compiler/mod.rs)。
+3. **修复壁纸扩展 VA 槽位优先级（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+   - 将 `MercuryPosterExtension.appex/`、`InfographPoster.appex/`、`PhotosPosterProvider.appex/` 加入 `isWallpaperPosterAppex`，将 `dasd`、`PosterBoard` 等加入 `foregroundPriority` 并移除旧的 `PosterBoard` 排除条件，消除 `private-cache-reserve-alias-fg-reserved` 拒绝。
+4. **真机与单测验证（`MRT-AL10`，`vCode 1000425`）**：
+   - **宿主机单测**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --lib --features metal-renderer -q` 全部通过（0 errors）。
+   - **真机实测**：
+     - `SpringBoard` (`pid=25`)、`backboardd` (`pid=31`)、`PosterBoard` (`pid=52`)、`CollectionsPoster` (`pid=124`)、`InfographPoster` (`pid=129`)、`MercuryPosterExtension` (`pid=131`) 全部 `Registered shared Vulkan MTLDevice ok=1`。
+     - **用户真机目视确认**：**小组件圆角已正常渲染，控制中心毛玻璃模糊已正常生效**；0 GPU Reset，0 `VK_ERROR_DEVICE_LOST`，0 `40601000`。
+     - `SimMemStats#5`：`procs=51, PSS=2259 MB, MemAvail=5354 MB, vmas=34,116, bgReclaimed=1056 MB/13`。
+   - **待继续排查**：
+     - 壁纸：`PosterBoard` (`pid=52`) 在 `MercuryPosterExtension` 拉起 0.3s 后于 `worker=65537` 触发 `SIGTRAP: 'Invalid condition not satisfying: switcherConfig'`；下一步聚焦定位并修复 `switcherConfig` 与图标白边（`SiriUICore` / 图标透明混合或 `DeviceFeature` 拒绝）。
+
+### 2026-12-16 废弃 JSON 应用表，改为直接从 `ios-root` 实时提取系统/用户应用并打通安装器 ↔ 果易通主程序通信（`vCode 1000421`–`1000422`）
+
+1. **架构切换：以 `ios-root` 为唯一事实来源，移除 JSON 注册表依赖**：
+   - **果易通主程序侧（[ios_apps.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ios_apps.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/Index.ets)）**：
+     - 新增 `scan_ios_root_apps(ios_root, icon_cache_dir)`，直接扫描 `<ios-root>/private/var/containers/Bundle/Application/<UUID>/*.app`（用户应用，`category="user"`，`removable=true`，透明解析 `HMHOSTLINK`）与 `<ios-root>/Applications/*.app`（系统应用，`category="system"`，`removable=false`，按标准 Apple `Info.plist` 可见性键过滤隐藏 ViewService/LaunchAngel）。
+     - 新增本地环回 IPC 服务 `start_ios_app_bridge_server`（`127.0.0.1:48491`，提供 `GET /v1/ping`、`GET /v1/apps`、`GET /v1/icon?bundleId=...`），在 `SimulatorRunner` 与 `Index` 启动时自动拉起；同时废弃旧版 `SpringBoard/apps.json` 同步与 `bundleManager` `harmonios.guest` JSON 解析。
+   - **安装器侧（[ios_root_apps.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/ios_root_apps.rs)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)、[InstallerAbility.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/entryability/InstallerAbility.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+     - 从 `parse_bm_dump()` 移除 `harmonios.guest` JSON 应用读取；新增 `discover_ios_root_apps()` 优先通过 `127.0.0.1:48491` 与果易通主程序实时通信，主程序未运行时自动回退至 `hdc shell -b fun.oboard.harmonios` 直接扫描 `ios-root` 的用户/系统目录（踩坑记录：鸿蒙沙盒 toybox 无 `tr` 命令，已改用 `===HMUSER===`/`===HMEND===` 行分隔块由 Rust 解析）。
+     - 安装 IPA 时在 `stage_guest_hap_for_vpm()` 立即在 `ios-root/private/var/containers/Bundle/Application/<UUID>/` 写入 `HMHOSTLINK` 与 `.com.apple.mobile_container_manager.metadata.plist` 并清理过期 `.csstore`；卸载时同步删除 `ios-root` 容器目录并拒绝卸载系统应用。
+     - 修复 `ohos-installer` UI 中 `ForEach` 键与 `shortcutBusyId` 在 `moduleName` 为空（系统应用）时的冲突，列表按 `category` 区分「用户应用」与「系统应用」，系统应用菜单自动隐藏「卸载」。
+2. **真机与单测验证（`MRT-AL10`，`10.0.0.140:37269`）**：
+   - **宿主机单测**：`runtime::ios_apps` 2/2 通过（`--no-default-features`），`harmonios-ohos-installer::ios_root_apps` 2/2 通过。
+   - **真机实测**：
+     - 果易通主程序停止时，安装器通过回退直读 `ios-root` 实时提取 **44 个系统应用**（App Store、Books、Calculator、Calendar、Camera 等）；
+     - 果易通更新至 `vCode 1000421` 启动后 `127.0.0.1:48491` 正常监听，`/v1/ping` 与 `/v1/apps` 实时返回 `ok: true`；
+     - 通过安装器安装 `Calculator_UI.ipa` 后立即在 `ios-root/private/var/containers/Bundle/Application/E8EA8CA0-5E42-50BE-BC3E-364CE65E1ED9/` 生成容器与 `HMHOSTLINK`，主程序 IPC 与安装器回退路径均一致返回 **`用户应用 (1)` + `系统应用 (44)`**；
+     - 通过安装器执行卸载后，`ios-root` 对应容器目录彻底删除，界面恢复 **`用户应用 (0)` + `系统应用 (44)`**（截图与 `ls` 核验通过）。
+
 ### 2026-12-15 高帧率 MVP：删除重写 `scene_refresh.cpp`（6,482 → 245 行）、对齐 iDroid GPU 环境与 80% 半透明材质、`iconservicesagent` 崩溃根治（`vCode 1000398`–`1000411`）
 
 详尽数据见当日实验记录：[vpm-memory-swap-2026-12-15.md](file:///Users/oboard/Development/Harmonios/docs/vpm-memory-swap-2026-12-15.md)。

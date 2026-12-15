@@ -5,7 +5,23 @@
 //! ID wraparound and occluder clobbering between `SpringBoard`, `Preferences`,
 //! and `ControlCenter`.
 
-use crate::glass_renderer::HmGlassDescriptor;
+/// C-ABI descriptor for a glass overlay region (kept for FFI ABI compatibility).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HmGlassDescriptor {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub corner_radius: f32,
+    pub kind: u32,
+    pub dark_mode: u32,
+    pub flags: u32,
+    pub tint_r: f32,
+    pub tint_g: f32,
+    pub tint_b: f32,
+    pub tint_a: f32,
+}
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};

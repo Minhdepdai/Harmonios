@@ -1428,6 +1428,9 @@ void RunVirtualProcessThread(SpawnJob job)
         const bool isAppex = job.guestExecutable.find(".appex/") != std::string::npos;
         const bool isWallpaperPosterAppex =
             job.guestExecutable.find("CollectionsPoster.appex/") != std::string::npos ||
+            job.guestExecutable.find("MercuryPosterExtension.appex/") != std::string::npos ||
+            job.guestExecutable.find("InfographPoster.appex/") != std::string::npos ||
+            job.guestExecutable.find("PhotosPosterProvider.appex/") != std::string::npos ||
             job.guestExecutable.find("LoadingPoster.appex/") != std::string::npos ||
             job.guestExecutable.find("NullPoster.appex/") != std::string::npos;
         const bool isControlCenter =
@@ -1541,6 +1544,7 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("calaccessd") != std::string::npos) ||
             (job.guestExecutable.find("coreauthd") != std::string::npos) ||
             (job.guestExecutable.find("AppSSODaemon") != std::string::npos) ||
+            (job.guestExecutable.find("/dasd") != std::string::npos) ||
             (arg1.find("UIKitApplication:") != std::string::npos) ||
             (arg1.find("splashboard") != std::string::npos) ||
             (arg1.find("fontservicesd") != std::string::npos) ||
@@ -1548,11 +1552,16 @@ void RunVirtualProcessThread(SpawnJob job)
             (arg1.find("calaccessd") != std::string::npos) ||
             (arg1.find("CoreAuthentication") != std::string::npos) ||
             (arg1.find("AppSSO") != std::string::npos) ||
+            (arg1.find("com.apple.dasd") != std::string::npos) ||
+            (arg1.find("PosterBoard") != std::string::npos) ||
             (arg1.find("CollectionsPoster") != std::string::npos) ||
             (arg1.find("MercuryPoster") != std::string::npos) ||
+            (arg1.find("InfographPoster") != std::string::npos) ||
+            (arg1.find("PhotosPoster") != std::string::npos) ||
+            (arg1.find("LoadingPoster") != std::string::npos) ||
+            (arg1.find("NullPoster") != std::string::npos) ||
             ((job.guestExecutable.find(".app/") != std::string::npos) &&
-             (job.guestExecutable.find(".appex/") == std::string::npos) &&
-             (job.guestExecutable.find("PosterBoard") == std::string::npos));
+             (job.guestExecutable.find(".appex/") == std::string::npos));
         const std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
         {
             std::lock_guard<std::mutex> pLock(s_prepGateMutex);

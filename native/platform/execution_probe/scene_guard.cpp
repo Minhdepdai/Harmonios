@@ -2,6 +2,8 @@
 #include "scene.h"
 #include "ca_layer_renderer.h"
 
+extern "C" const char *hm_metal_objc_last_error();
+
 namespace hm::probe {
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
@@ -86,9 +88,11 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     static_cast<unsigned long long>(CurrentSession().logicalPid), swizzled);
             } else {
                 const bool ok = hm_ca_renderer_register_default_metal_device();
+                const char *err = ok ? "" : hm_metal_objc_last_error();
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                    "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d",
-                    static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0);
+                    "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d err=%{public}s",
+                    static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0,
+                    err ? err : "");
             }
             if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {
                 InstallVpmGlassAndCornerObserver();
