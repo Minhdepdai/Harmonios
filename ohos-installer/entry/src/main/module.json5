@@ -61,6 +61,12 @@
                 "utd": "fun.oboard.harmonios.installer.deb",
                 "linkFeature": "FileOpen",
                 "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "fun.oboard.harmonios.installer.app",
+                "linkFeature": "FileOpen",
+                "maxFileSupported": 1
               }
             ]
           },
@@ -82,6 +88,11 @@
               {
                 "scheme": "file",
                 "utd": "fun.oboard.harmonios.installer.deb",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "fun.oboard.harmonios.installer.app",
                 "maxFileSupported": 1
               }
             ]

@@ -1,6 +1,8 @@
 import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
-import { pasteboard } from '@kit.BasicServicesKit';
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { productViewManager } from '@kit.AppGalleryKit';
+import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -92,6 +94,7 @@ struct Index {
   @State installQueue: QueuedInstallItem[] = [];
   @State userApps: InstalledGuestItem[] = [];
   @State systemApps: InstalledGuestItem[] = [];
+  @State shortcutBusyId: string = '';
   @State step3Cancelling: boolean = false;
   @State step3JobDismissed: boolean = false;
   private wasIpswJobRunning: boolean = false;
@@ -686,7 +689,11 @@ struct Index {
     }
     try {
       if (fs.accessSync(path)) {
-        fs.unlinkSync(path);
+        if (fs.statSync(path).isDirectory()) {
+          fs.rmdirSync(path);
+        } else {
+          fs.unlinkSync(path);
+        }
       }
     } catch (_) {}
   }
@@ -749,8 +756,15 @@ struct Index {
       if (!fs.accessSync(workDir)) {
         fs.mkdirSync(workDir, true);
       }
-      const lowerUri = nextItem.sourceUri.toLowerCase();
-      const ext = lowerUri.endsWith('.deb') ? '.deb' : (lowerUri.endsWith('.tipa') ? '.tipa' : '.ipa');
+      const lowerUri = decodeURIComponent(nextItem.sourceUri).toLowerCase();
+      let ext = '.ipa';
+      if (lowerUri.endsWith('.deb')) {
+        ext = '.deb';
+      } else if (lowerUri.endsWith('.tipa')) {
+        ext = '.tipa';
+      } else if (lowerUri.endsWith('.app')) {
+        ext = '.app';
+      }
       localPkg = `${workDir}/queue_${nextItem.id}${ext}`;
       const src = fs.openSync(nextItem.sourceUri, fs.OpenMode.READ_ONLY);
       try {
@@ -779,7 +793,7 @@ struct Index {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options = new picker.DocumentSelectOptions();
-      options.fileSuffixFilters = ['iOS 安装包|.ipa,.tipa,.deb'];
+      options.fileSuffixFilters = ['iOS 安装包|.ipa,.tipa,.app,.deb'];
       options.maxSelectNumber = 50;
       const uris = await new picker.DocumentViewPicker(context).select(options);
       if (uris.length === 0) {
@@ -855,11 +869,169 @@ struct Index {
     }
   }
 
-  private async onOpenSimulator(): Promise<void> {
+  private shortcutIdFor(app: InstalledGuestItem): string {
+    const key = app.bundleId || app.moduleName;
+    let hash = 2166136261;
+    for (let i = 0; i < key.length; ++i) {
+      hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+    }
+    return `guest_${(hash >>> 0).toString(16)}`;
+  }
+
+  private async resolveShortcutIcon(app: InstalledGuestItem, context: common.UIAbilityContext): Promise<string> {
+    const directory = `${context.filesDir}/shortcut-icons`;
+    const fallbackPath = `${directory}/default.png`;
     try {
-      await launchApp('harmonios', 'HarmoniosSimulatorAbility');
-    } catch (err) {
-      this.showToast(`启动 iOS 模拟器失败: ${String(err)}`);
+      if (app.iconPath && app.iconPath.length > 0) {
+        const lowerPath = app.iconPath.toLowerCase();
+        const supported = lowerPath.endsWith('.png') || lowerPath.endsWith('.webp');
+        if (supported && fs.accessSync(app.iconPath) && fs.statSync(app.iconPath).size <= 100 * 1024) {
+          return app.iconPath;
+        }
+      }
+      if (!fs.accessSync(directory)) {
+        fs.mkdirSync(directory, true);
+      }
+      if (!fs.accessSync(fallbackPath)) {
+        const bytes = await context.resourceManager.getMediaContent($r('app.media.startIcon').id);
+        const file = fs.openSync(fallbackPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        } finally {
+          fs.closeSync(file);
+        }
+      }
+    } catch (_) {}
+    return fallbackPath;
+  }
+
+  private shortcutErrorMessage(appName: string, code: number): string {
+    if (code === 1006620003) {
+      return `「${appName}」已在主屏幕上`;
+    }
+    if (code === 1006620004) {
+      return '主屏幕快捷方式数量已达上限';
+    }
+    if (code === 1006620007) {
+      return '已取消添加到主屏幕';
+    }
+    return `无法添加「${appName}」到主屏幕 (${code})`;
+  }
+
+  private async addAppToHomeScreen(app: InstalledGuestItem): Promise<void> {
+    if (this.shortcutBusyId.length > 0) {
+      return;
+    }
+    this.shortcutBusyId = app.moduleName;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const iconPath = await this.resolveShortcutIcon(app, context);
+      const shortcutId = this.shortcutIdFor(app);
+      const targetBundle = this.snapshot?.targetBundle || 'fun.oboard.harmonios';
+      const directWant: Want = {
+        bundleName: targetBundle,
+        moduleName: app.moduleName,
+        abilityName: app.abilityName,
+        parameters: {
+          'bundleId': app.bundleId,
+          'appName': app.name
+        }
+      };
+      const trampolineWant: Want = {
+        bundleName: context.abilityInfo.bundleName,
+        moduleName: 'entry',
+        abilityName: 'InstallerAbility',
+        parameters: {
+          'shortcutLaunch': true,
+          'targetBundle': targetBundle,
+          'launchModule': app.moduleName,
+          'launchAbility': app.abilityName,
+          'bundleId': app.bundleId,
+          'appName': app.name
+        }
+      };
+
+      let tid: string = '';
+      let lastCode: number = -1;
+      try {
+        const directRes = await productViewManager.checkPinShortcutPermitted(
+          context, shortcutId, directWant, app.name, iconPath, '');
+        lastCode = directRes.code;
+        if (directRes.code === 0 && directRes.tid) {
+          tid = directRes.tid;
+        }
+      } catch (directErr) {
+        const derr = directErr as BusinessError;
+        lastCode = derr.code || -1;
+      }
+
+      if (!tid && lastCode !== 1006620003 && lastCode !== 1006620004 && lastCode !== 1006620007) {
+        const fallbackRes = await productViewManager.checkPinShortcutPermitted(
+          context, shortcutId, trampolineWant, app.name, iconPath, '');
+        lastCode = fallbackRes.code;
+        if (fallbackRes.code === 0 && fallbackRes.tid) {
+          tid = fallbackRes.tid;
+        }
+      }
+
+      if (!tid) {
+        this.showToast(this.shortcutErrorMessage(app.name, lastCode));
+        return;
+      }
+
+      await productViewManager.requestNewPinShortcut(context, tid);
+      hilog.info(DOMAIN, 'HmInstaller', 'Home screen shortcut added: %{public}s (%{public}s)', app.name, shortcutId);
+      this.showToast(`已将「${app.name}」添加到主屏幕`);
+    } catch (error) {
+      const err = error as BusinessError;
+      const code = err.code || -1;
+      if (code !== 1006620007) {
+        hilog.error(DOMAIN, 'HmInstaller', 'Add Home screen shortcut failed: %{public}d %{public}s',
+          code, err.message || String(error));
+      }
+      this.showToast(this.shortcutErrorMessage(app.name, code));
+    } finally {
+      this.shortcutBusyId = '';
+    }
+  }
+
+  @Builder
+  private appActionMenu(app: InstalledGuestItem) {
+    Menu() {
+      MenuItem({
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.play_circle'))
+          .fontSize(18)
+          .fontColor([$r('app.color.text_primary')]),
+        content: '打开'
+      })
+        .onClick(() => {
+          this.onLaunchGuest(app);
+        })
+
+      MenuItem({
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.house'))
+          .fontSize(18)
+          .fontColor([$r('app.color.text_primary')]),
+        content: '添加到主屏幕'
+      })
+        .enabled(this.shortcutBusyId.length === 0)
+        .onClick(() => {
+          this.addAppToHomeScreen(app);
+        })
+
+      MenuItem({
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
+          .fontSize(18)
+          .fontColor([this.isSystemApp(app) ? $r('app.color.text_secondary') : $r('app.color.status_danger')]),
+        content: this.isSystemApp(app) ? '卸载（系统应用不可卸载）' : '卸载'
+      })
+        .enabled(!this.isSystemApp(app))
+        .contentFontColor(this.isSystemApp(app) ? $r('app.color.text_secondary') : $r('app.color.status_danger'))
+        .onClick(() => {
+          if (!this.isSystemApp(app)) {
+            this.onConfirmUninstallGuest(app);
+          }
+        })
     }
   }
 
@@ -1661,66 +1833,71 @@ struct Index {
 
   @Builder
   private installedAppRow(app: InstalledGuestItem) {
-    Row({ space: 12 }) {
-      if (app.iconPath && app.iconPath.length > 0) {
-        Image(`file://${app.iconPath}`)
+    Row({ space: 10 }) {
+      Row({ space: 12 }) {
+        if (app.iconPath && app.iconPath.length > 0) {
+          Image(`file://${app.iconPath}`)
+            .width(40)
+            .height(40)
+            .borderRadius(10)
+            .objectFit(ImageFit.Cover)
+            .backgroundColor($r('app.color.inset_background'))
+        } else {
+          Column() {
+            Text(this.appInitial(app.name))
+              .fontSize(17)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
+          }
           .width(40)
           .height(40)
           .borderRadius(10)
-          .objectFit(ImageFit.Cover)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
           .backgroundColor($r('app.color.inset_background'))
-      } else {
-        Column() {
-          Text(this.appInitial(app.name))
-            .fontSize(17)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('sys.color.ohos_id_color_emphasize'))
         }
-        .width(40)
-        .height(40)
-        .borderRadius(10)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .backgroundColor($r('app.color.inset_background'))
-      }
 
-      Column({ space: 2 }) {
-        Text(app.name)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_primary'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(`${app.version} · ${app.bundleId}`)
-          .fontSize(11.5)
-          .fontColor($r('app.color.text_secondary'))
-          .maxLines(1)
-          .wordBreak(WordBreak.BREAK_ALL)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Column({ space: 2 }) {
+          Text(app.name)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(`${app.version} · ${app.bundleId}`)
+            .fontSize(11.5)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .wordBreak(WordBreak.BREAK_ALL)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
       }
-      .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => this.onLaunchGuest(app))
 
-      Button() {
-        SymbolGlyph($r('sys.symbol.trash'))
-          .fontSize(14)
-          .fontColor([$r('app.color.status_danger')])
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        if (this.shortcutBusyId === app.moduleName) {
+          LoadingProgress()
+            .width(16)
+            .height(16)
+            .color($r('sys.color.ohos_id_color_emphasize'))
+        } else {
+          SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+            .fontSize(18)
+            .fontColor([$r('app.color.text_secondary')])
+        }
       }
-        .width(30)
-        .height(30)
-        .borderRadius(15)
-        .backgroundColor($r('app.color.danger_soft'))
-        .onClick(() => this.onConfirmUninstallGuest(app))
-
-      Button('打开')
-        .fontSize(12.5)
-        .height(30)
-        .padding({ left: 13, right: 13 })
-        .borderRadius(15)
-        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-        .onClick(() => this.onLaunchGuest(app))
+        .width(34)
+        .height(34)
+        .backgroundColor($r('app.color.inset_background'))
+        .accessibilityText(`${app.name} 更多操作`)
+        .bindMenu(this.appActionMenu(app))
     }
     .width('100%')
+    .alignItems(VerticalAlign.Center)
     .padding({ top: 10, bottom: 10 })
   }
 
@@ -1767,14 +1944,14 @@ struct Index {
         .border({ width: 1, color: $r('app.color.update_card_border') })
       }
 
-      // Primary action card: IPA install + Simulator / Harmonios launch
+      // Primary action card: IPA install + Harmonios launch
       Column({ space: 10 }) {
         Button() {
           Row({ space: 8 }) {
             SymbolGlyph(this.hasActiveInstallQueue() ? $r('sys.symbol.plus') : $r('sys.symbol.folder_fill'))
               .fontSize(17)
               .fontColor(['#FFFFFF'])
-            Text(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包 (.ipa / .tipa / .deb)')
+            Text(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包 (.ipa / .tipa / .app / .deb)')
               .fontSize(15.5)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
@@ -1787,45 +1964,22 @@ struct Index {
           .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
           .onClick(() => this.onPickAndInstallIpa())
 
-        if (this.snapshot && (this.snapshot.device.hasLauncher || this.snapshot.device.hasIossystm)) {
-          Row({ space: 10 }) {
-            if (this.snapshot.device.hasIossystm) {
-              Button() {
-                Row({ space: 6 }) {
-                  SymbolGlyph($r('sys.symbol.square_grid_2x2'))
-                    .fontSize(15)
-                    .fontColor([$r('app.color.text_primary')])
-                  Text('进入 iOS 模拟器')
-                    .fontSize(13.5)
-                    .fontColor($r('app.color.text_primary'))
-                }
-              }
-                .layoutWeight(1)
-                .height(38)
-                .borderRadius(10)
-                .backgroundColor($r('app.color.inset_background'))
-                .onClick(() => this.onOpenSimulator())
-            }
-
-            if (this.snapshot.device.hasLauncher) {
-              Button() {
-                Row({ space: 6 }) {
-                  SymbolGlyph($r('sys.symbol.play_circle'))
-                    .fontSize(15)
-                    .fontColor([$r('app.color.text_primary')])
-                  Text('打开果易通')
-                    .fontSize(13.5)
-                    .fontColor($r('app.color.text_primary'))
-                }
-              }
-                .layoutWeight(1)
-                .height(38)
-                .borderRadius(10)
-                .backgroundColor($r('app.color.inset_background'))
-                .onClick(() => this.onOpenHarmonios())
+        if (this.snapshot && this.snapshot.device.hasLauncher) {
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.play_circle'))
+                .fontSize(15)
+                .fontColor([$r('app.color.text_primary')])
+              Text('打开果易通')
+                .fontSize(13.5)
+                .fontColor($r('app.color.text_primary'))
             }
           }
-          .width('100%')
+            .width('100%')
+            .height(38)
+            .borderRadius(10)
+            .backgroundColor($r('app.color.inset_background'))
+            .onClick(() => this.onOpenHarmonios())
         }
       }
       .width('100%')
@@ -1857,7 +2011,7 @@ struct Index {
             .padding({ left: 4, right: 4 })
             .width('100%')
 
-            Text('暂无已安装的应用，支持多选 .ipa / .tipa / .deb 排队安装。')
+            Text('暂无已安装的应用，支持多选 .ipa / .tipa / .app / .deb 排队安装。')
               .fontSize(13)
               .fontColor($r('app.color.text_secondary'))
               .textAlign(TextAlign.Center)
@@ -1886,7 +2040,7 @@ struct Index {
               .width('100%')
 
               if (this.userApps.length === 0) {
-                Text('暂无用户安装的应用，支持多选 .ipa / .tipa / .deb 排队安装。')
+                Text('暂无用户安装的应用，支持多选 .ipa / .tipa / .app / .deb 排队安装。')
                   .fontSize(13)
                   .fontColor($r('app.color.text_secondary'))
                   .textAlign(TextAlign.Center)

@@ -1329,18 +1329,19 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("WirelessModemSettingsControlsExtension") != std::string::npos ||
             job.guestExecutable.find("DisplayAndBrightnessSettingsExtension") != std::string::npos ||
             job.guestExecutable.find("SoundAndHapticsControls") != std::string::npos ||
-            job.guestExecutable.find("LauncherControlExtension") != std::string::npos ||
-            job.guestExecutable.find("CalculatorWidget") != std::string::npos ||
-            job.guestExecutable.find("WorldClockWidget") != std::string::npos;
+            job.guestExecutable.find("LauncherControlExtension") != std::string::npos;
+        const bool isWeatherWidget =
+            job.guestExecutable.find("WeatherWidget.appex/") != std::string::npos;
         // Skip background Home Screen widget extensions and non-essential enterprise/SSO
         // background daemons that aren't needed for Wallpaper/ControlCenter/Settings/Apps:
         // each process maps private dyld_shared_cache data and spawning waves of widgets
         // or background daemons pushed RSS past 5.2 GB and triggered HarmonyOS LMK /
-        // sceneboard resets. Wallpaper, Control Center controls, and WidgetRenderer_Default
-        // (required by chronod to render iOS 18/26/27 Control Center ControlWidgets) stay active.
+        // sceneboard resets. Wallpaper, Control Center controls, Page-1 Weather
+        // widget, and WidgetRenderer_Default stay active.
         const bool isSkippedWidgetAppex =
-            isAppex && !isWallpaperPosterAppex && !isControlCenter &&
+            isAppex && !isWallpaperPosterAppex && !isControlCenter && !isWeatherWidget &&
             (job.guestExecutable.find("Widget") != std::string::npos ||
+             job.guestExecutable.find("AdaptiveMusicControl") != std::string::npos ||
              job.guestExecutable.find("NewsTag.appex/") != std::string::npos ||
              job.guestExecutable.find("NewsToday2.appex/") != std::string::npos);
         const bool isSkippedBackgroundDaemon =
@@ -1355,8 +1356,6 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.argv[1].find("WidgetRenderer-Default") != std::string::npos ||
              job.argv[1].find("ControlCenter") != std::string::npos ||
              job.argv[1].find("LauncherControl") != std::string::npos ||
-             job.argv[1].find("CalculatorWidget") != std::string::npos ||
-             job.argv[1].find("WorldClockWidget") != std::string::npos ||
              job.argv[1].find("ToggleAirplaneMode") != std::string::npos ||
              job.argv[1].find("ToggleCellularDataMode") != std::string::npos ||
              job.argv[1].find("PersonalHotspotControl") != std::string::npos ||
@@ -1364,11 +1363,17 @@ void RunVirtualProcessThread(SpawnJob job)
              job.argv[1].find("WirelessModemSettingsControls") != std::string::npos ||
              job.argv[1].find("DisplayAndBrightnessSettings") != std::string::npos ||
              job.argv[1].find("SoundAndHapticsControls") != std::string::npos);
+        const bool isWeatherWidgetXpcProxy =
+            job.argv.size() >= 2 &&
+            (job.argv[1].find("com.apple.weather.widget") != std::string::npos ||
+             job.argv[1].find("WeatherWidget") != std::string::npos);
         const bool isSkippedWidgetXpcProxy =
             job.guestExecutable.find("xpcproxy") != std::string::npos &&
             job.argv.size() >= 2 &&
             !isControlCenterXpcProxy &&
+            !isWeatherWidgetXpcProxy &&
             (job.argv[1].find("Widget") != std::string::npos ||
+             job.argv[1].find("AdaptiveMusicControl") != std::string::npos ||
              job.argv[1].find("com.apple.news.tag") != std::string::npos ||
              job.argv[1].find("NewsToday") != std::string::npos);
         if (isSkippedWidgetAppex || isSkippedBackgroundDaemon || isSkippedWidgetXpcProxy) {
@@ -1484,6 +1489,7 @@ void RunVirtualProcessThread(SpawnJob job)
         const bool isWallpaperService =
             isWallpaperPosterAppex ||
             job.guestExecutable.find("PosterBoard") != std::string::npos ||
+            job.guestExecutable.find("/dasd") != std::string::npos ||
             job.guestExecutable.find("extensionkitservice") != std::string::npos ||
             job.guestExecutable.find("SBRendererService") != std::string::npos;
         const bool isHeavyDaemon =
@@ -1492,8 +1498,9 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("/installd") != std::string::npos ||
             job.guestExecutable.find("/securityd") != std::string::npos ||
             job.guestExecutable.find("PosterBoard") != std::string::npos ||
-            job.guestExecutable.find("chronod") != std::string::npos ||
             job.guestExecutable.find(".app/") != std::string::npos;
+        const bool isChronod =
+            job.guestExecutable.find("/chronod") != std::string::npos;
         // Never raise guest threads above nice 0: out-prioritizing HarmonyOS
         // `com.ohos.sceneboard` / `render_service` under heavy boot load can starve
         // system watchdogs and trigger a SystemUI soft-reset back to the lock screen.
@@ -1545,6 +1552,20 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         const bool isIconServices =
             job.guestExecutable.find("iconservicesagent") != std::string::npos;
+        if (isIconServices) {
+            // In iOS 27 IconServices (792.102), `isEnhancedGlassEnabled`,
+            // `isSolariumEnabled`, and `isSolariumCornerRadiusEnabled` are
+            // compiled to hardcoded `mov w0, #1; ret` (bypassing both
+            // FeatureFlags plists and FEATUREFLAGS_DISABLED). Keep
+            // FEATUREFLAGS_DISABLED for the segmentation/dimming flags that
+            // still consult libsystem_featureflags.dylib, AND swizzle
+            // ISDefaults/ISCompositor at iconservicesagent startup via
+            // `simDisableIconGlass` in scene_guard.cpp so icon generation
+            // avoids the multi-second CPU CoreImage/RenderBox glass path.
+            owner->session.customEnvp.push_back(
+                "FEATUREFLAGS_DISABLED=IconServices/EnhancedGlass:IconServices/OverrideSolarium:IconServices/SolariumCornerRadius:IconServices/dark_icon_segmentation:IconServices/dark_icon_segmentation_color_enhancement:IconServices/dim_dark_icons:IconServices/dim_dedicated_dark_assets:IconServices/icon_segmentation_analytics_for_all_icons:SwiftUI/Solarium");
+            owner->session.simDisableIconGlass.store(true, std::memory_order_release);
+        }
         if (isBackboard || isSpringBoard || isIconServices ||
             job.guestExecutable.find(".app/") != std::string::npos ||
             isWallpaperPosterAppex ||
@@ -1552,8 +1573,18 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("SBRendererService") != std::string::npos) {
             owner->session.simNeedsMetalDevice.store(true, std::memory_order_release);
         }
+        // Keep SpringBoard/backboardd at 64 workers, chronod/heavy/wallpaper
+        // daemons at 16 (6 workers starved chronod's internal dispatch_sync/ulock
+        // workqueue and stalled SpringBoard CoverSheet), iconservicesagent at 12,
+        // and background daemons at 8 (workers.cpp 20ms idle backoff eliminates
+        // the idle polling CPU storm without risking workqueue starvation).
         owner->session.workqueueWorkerCount.store(
-            isXpcProxy ? 1 : ((isSpringBoard || isBackboard) ? 64 : (isIconServices ? 24 : ((isHeavyDaemon || isWallpaperService) ? 16 : 12))),
+            isXpcProxy ? 1
+            : (isSpringBoard || isBackboard) ? 64
+            : isChronod ? 32
+            : isIconServices ? 12
+            : (isHeavyDaemon || isWallpaperService) ? 16
+            : 8,
             std::memory_order_release);
         owner->session.rootTid.store(static_cast<uint64_t>(gettid()), std::memory_order_release);
         {
@@ -1927,6 +1958,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         rec.executable.find("audiomxd") != std::string::npos ||
                         rec.executable.find("powerd") != std::string::npos ||
                         rec.executable.find("chronod") != std::string::npos ||
+                        rec.executable.find("iconservicesagent") != std::string::npos ||
+                        rec.executable.find("runningboardd") != std::string::npos ||
                         rec.executable.find("/lsd") != std::string::npos;
                     if (!interesting) continue;
                     auto oit = s.activeOwnersByPid.find(pid);
@@ -1982,6 +2015,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                         rec.executable.find("SpringBoard") != std::string::npos)) ||
                         (round >= 2 && (rec.executable.find("backboardd") != std::string::npos ||
                                         rec.executable.find("chronod") != std::string::npos ||
+                                        rec.executable.find("iconservicesagent") != std::string::npos ||
                                         rec.executable.find("/dasd") != std::string::npos ||
                                         rec.executable.find("/configd") != std::string::npos ||
                                         rec.executable.find("/securityd") != std::string::npos ||

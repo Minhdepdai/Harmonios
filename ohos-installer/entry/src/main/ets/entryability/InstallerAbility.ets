@@ -68,6 +68,30 @@ export default class InstallerAbility extends UIAbility {
     if (!want) {
       return;
     }
+    const isShortcutLaunch = want.parameters?.['shortcutLaunch'] === true ||
+      want.parameters?.['shortcutLaunch'] === 'true';
+    if (isShortcutLaunch) {
+      const targetBundle = (want.parameters?.['targetBundle'] as string | undefined) || 'fun.oboard.harmonios';
+      const launchModule = (want.parameters?.['launchModule'] as string | undefined) ?? '';
+      const launchAbility = (want.parameters?.['launchAbility'] as string | undefined) || 'HarmoniosAbility';
+      const bundleId = (want.parameters?.['bundleId'] as string | undefined) ?? '';
+      const appName = (want.parameters?.['appName'] as string | undefined) ?? '';
+      const targetWant: Want = {
+        bundleName: targetBundle,
+        moduleName: launchModule,
+        abilityName: launchAbility,
+        parameters: {
+          'bundleId': bundleId,
+          'appName': appName
+        }
+      };
+      this.context.startAbility(targetWant).then(() => {
+        hilog.info(DOMAIN, 'HmInstaller', 'Shortcut launched %{public}s/%{public}s', launchModule, launchAbility);
+      }).catch((err: Error) => {
+        hilog.error(DOMAIN, 'HmInstaller', 'Shortcut launch failed: %{public}s', String(err));
+      });
+      return;
+    }
     const cliJobId = (want.parameters?.['cliJobId'] as string | undefined) ?? '';
     const cliAction = (want.parameters?.['cliAction'] as string | undefined) ?? '';
     const launchRaw = want.parameters?.['autoInstallLaunch'];

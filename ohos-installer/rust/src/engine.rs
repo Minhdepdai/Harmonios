@@ -2215,13 +2215,16 @@ impl OhosInstallerEngine {
         self.set_progress(82, "正在安装到设备...");
         let pstr = signed_hap.to_string_lossy().to_string();
         let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
-        let _ = fs::remove_file(&signed_hap);
         if ipa_path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("cli-"))
         {
-            let _ = fs::remove_file(ipa_path);
+            if ipa_path.is_dir() {
+                let _ = fs::remove_dir_all(ipa_path);
+            } else {
+                let _ = fs::remove_file(ipa_path);
+            }
         }
         self.push_log(format!(
             "install guest ({:.2}s, total {:.2}s): {}",
@@ -2230,8 +2233,27 @@ impl OhosInstallerEngine {
             out.trim()
         ));
         if !out.to_ascii_lowercase().contains("install bundle successfully") {
+            let _ = fs::remove_file(&signed_hap);
             return Err(format!("安装 {} 失败: {}", repacked.app_name, out.trim()));
         }
+
+        // Stage the unpacked .app bundle + manifest.json into the host sandbox
+        // (`haps/<modName>/files/apps/<App>.app`) so the VPM simulator discovers
+        // the newly installed app immediately on boot, and cache its icon locally.
+        if !repacked.bundle_directory.is_empty() {
+            self.set_progress(90, format!("正在注册 {} 到 VPM 模拟环境...", repacked.app_name));
+            if let Err(e) = self.stage_guest_hap_for_vpm(
+                addr,
+                &bundle,
+                &signed_hap,
+                &repacked.module_name,
+                &repacked.bundle_directory,
+                &work,
+            ) {
+                self.push_log(format!("warn: VPM bundle staging skipped: {e}"));
+            }
+        }
+        let _ = fs::remove_file(&signed_hap);
 
         // Remove any legacy/duplicate guest_* modules sharing the same iOS bundle ID
         // (e.g. older installs whose module name included a binary SHA-256 suffix).
@@ -2261,6 +2283,103 @@ impl OhosInstallerEngine {
             );
         }
         Ok(format!("{} 安装成功", repacked.app_name))
+    }
+
+    /// Stage a newly installed guest HAP's `.app` bundle + `manifest.json` into
+    /// `data/storage/el2/base/haps/<module_name>/files/apps/<bundle_directory>`
+    /// so `DiscoverInstalledGuestAppsLocked` in the VPM simulator immediately
+    /// maps `/Applications/<bundle_directory>` -> `libhm_target_<module_name>.so`,
+    /// and cache `target/icon.png` into the installer's local `guest-icons/` dir.
+    fn stage_guest_hap_for_vpm(
+        &self,
+        addr: &str,
+        host_bundle: &str,
+        hap_path: &Path,
+        module_name: &str,
+        bundle_directory: &str,
+        work_dir: &Path,
+    ) -> Result<(), String> {
+        let stage_root = work_dir.join(format!("vpm-stage-{module_name}"));
+        let _ = fs::remove_dir_all(&stage_root);
+        fs::create_dir_all(&stage_root).map_err(|e| e.to_string())?;
+
+        let hap_file = fs::File::open(hap_path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::new(hap_file))
+            .map_err(|e| format!("open guest HAP: {e}"))?;
+
+        let mut files_to_tar: Vec<(PathBuf, String)> = Vec::new();
+        let bundle_prefix = "resources/rawfile/target/bundle/";
+
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            if name == "resources/rawfile/target/icon.png" {
+                let mut icon_bytes = Vec::new();
+                if std::io::Read::read_to_end(&mut entry, &mut icon_bytes).is_ok()
+                    && icon_bytes.len() > 8
+                    && &icon_bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+                {
+                    let icons_dir = self.files_dir.join("guest-icons");
+                    let _ = fs::create_dir_all(&icons_dir);
+                    let _ = fs::write(icons_dir.join(format!("{module_name}.png")), &icon_bytes);
+                }
+                continue;
+            }
+            let rel_opt = if name == "resources/rawfile/target/manifest.json" {
+                Some("manifest.json".to_string())
+            } else {
+                name.strip_prefix(bundle_prefix).map(|s| s.to_string())
+            };
+            let Some(rel) = rel_opt else {
+                continue;
+            };
+            if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+                continue;
+            }
+            let dst = stage_root.join(&rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = fs::File::create(&dst).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            files_to_tar.push((dst, rel));
+        }
+
+        if files_to_tar.is_empty() {
+            let _ = fs::remove_dir_all(&stage_root);
+            return Ok(());
+        }
+
+        let tar_path = work_dir.join(format!("vpm-stage-{module_name}.tar"));
+        let tar_res = write_uncompressed_ustar(&tar_path, &files_to_tar);
+        let _ = fs::remove_dir_all(&stage_root);
+        tar_res?;
+
+        let remote_dir = format!("data/storage/el2/base/haps/{module_name}/files/apps/{bundle_directory}");
+        let remote_tar = format!("data/storage/el2/base/files/.vpm-stage-{module_name}.tar");
+        let lstr = tar_path.to_string_lossy().to_string();
+        let send_res = self.run_hdc(
+            Some(addr),
+            &["file", "send", "-b", host_bundle, &lstr, &remote_tar],
+        );
+        let _ = fs::remove_file(&tar_path);
+        let send_out = send_res?;
+        if send_out.contains("[Fail]") {
+            return Err(format!("push VPM stage tar failed: {}", send_out.trim()));
+        }
+
+        let unpack_cmd = format!(
+            "mkdir -p '{remote_dir}' && tar -xf '{remote_tar}' -C '{remote_dir}' && rm -f '{remote_tar}'"
+        );
+        let unpack_out = self.run_hdc(Some(addr), &["shell", "-b", host_bundle, &unpack_cmd])?;
+        if unpack_out.contains("[Fail]") {
+            return Err(format!("unpack VPM stage tar failed: {}", unpack_out.trim()));
+        }
+        self.push_log(format!("staged VPM bundle -> {remote_dir}"));
+        Ok(())
     }
 
     pub fn launch_app(
@@ -2304,6 +2423,16 @@ impl OhosInstallerEngine {
         if low.contains("error:") || low.contains("failed") || low.contains("[fail]") {
             return Err(format!("卸载失败: {}", out.trim()));
         }
+        let _ = fs::remove_file(self.files_dir.join("guest-icons").join(format!("{module_name}.png")));
+        let _ = self.run_hdc(
+            Some(&dev.addr),
+            &[
+                "shell",
+                "-b",
+                &bundle,
+                &format!("rm -rf 'data/storage/el2/base/haps/{module_name}/files/apps'"),
+            ],
+        );
         let _ = self.refresh_device(&dev.addr);
         Ok(out.trim().to_string())
     }

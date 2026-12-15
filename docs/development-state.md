@@ -1,3 +1,15 @@
+### 2026-12-15 第一梯队 iOS 守护进程原生 Rust 替换（`logd` / `notifyd` / `cfprefsd` / `timed`，宿主机单测通过，待真机实测）
+
+1. **核心改动（砍掉 3 个开机常驻 + 1 个按需虚拟进程，`EAGER_CORE_BOOT_LABELS` 从 13 降至 10）**：
+   - **原生 `logd`（[logd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/logd.rs)）**：新增 `NativeLogdEngine` 接管 `com.apple.logd` / `com.apple.logd.events` / `com.apple.logd.admin` / `com.apple.logd.watchdog`，fire-and-forget 日志零分配消费，同步请求回 `status=0` XPC 字典。
+   - **原生 `timed`（[timed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/timed.rs)）**：新增 `NativeTimedEngine` 接管 `com.apple.timed.xpc`，直接桥接宿主时钟与时区服务 `TMGetReferenceTime` / `TMIsAutomaticTimeEnabled` / `TMIsAutomaticTimeZoneEnabled` / `TMSetAutomaticTime*` / `TMSetManualTime` / `TMGetRTCResetCount` / `TMGetTimeZone`。
+   - **原生跨 VPM `notifyd`（[notification_center.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/notification_center.rs)）**：新增 `NativeNotifydEngine` 实现 Apple `notify_ipc.defs`（subsystem 1000）全套核心 MIG routine（`1002`–`1032`，含 `checkin`、`generate_common_port`、`register_common_port`、`register_mach_port_2/3`、`register_check_2(slot=-1)`、`post_2/3/4`、`get_state/set_state`、`cancel_2`、`suspend/resume`、`regenerate`），通过 `MachHub::send_kernel_notification` 实现跨虚拟进程 O(1) 通知推送，并在 `unregister_process` 时自动清理订阅。
+   - **原生 `cfprefsd`（[cfprefsd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/cfprefsd.rs)）**：新增 `NativeCfprefsdEngine` 接管 `com.apple.cfprefsd.daemon` / `com.apple.cfprefsd.agent` / `com.apple.cfprefsd.daemon.system`，内置内存缓存与 `<ios_root>/.../Library/Preferences/*.plist` 原子持久化，完整支持 `plist::Value` ↔ XPC 递归编解码及 `CFPreferencesOperation` 1/2/4/5(batch)/7。
+   - **`MachHub` 路由与 `launchd.plist` 裁剪（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）**：扩展 `MachHub` 同时拦截 `0x4000_0324` 与 `0x4000_00cf`（仅当无真实进程 check-in 时生效，释放 `HubState` 锁后分发避免死锁）；升级 `.launchd.compiled_only_v37` 裁除 `com.apple.logd`、`com.apple.notifyd`、`com.apple.cfprefsd.xpc.*`、`com.apple.timed`。
+2. **验证状态与边界**：
+   - **宿主机**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --lib -q` **527 passed, 0 failed, 5 ignored**（新增 `logd`/`timed`/`notifyd`/`cfprefsd`/`MachHub` 端到端跨 VPM 路由与 `vpm_proc` 裁剪单测全过）；本次新增/修改文件 `clippy -D warnings` **0 warnings**。
+   - **未验证边界**：尚未打包部署至 `MRT-AL10` 真机做开机时间、VMA 数量与 `SpringBoard`/`Settings` 端到端交互复测。
+
 ### 2026-12-15 用户态 `fast_svc` 跳板（`sigtrap=0`）、128MB 分片直写 RootFS、全量 260 系统 App 与 GPU/壁纸/状态栏时间专项修复（`vCode 1000297`–`1000299`）
 
 1. **已真机验证的核心成果（MRT-AL10 `sim_upd126`–`sim_goal_298`）**：

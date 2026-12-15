@@ -34,7 +34,7 @@ const PLATFORM_SURFACE_EXT: &str = "VK_KHR_android_surface";
 #[cfg(not(target_os = "android"))]
 const PLATFORM_SURFACE_EXT: &str = "VK_OHOS_surface";
 
-const MAX_IN_FLIGHT: usize = 4;
+const MAX_IN_FLIGHT: usize = 2;
 const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000; // 100ms
 const FENCE_TIMEOUT_NS: u64 = 2_000_000_000; // 2s
 
@@ -852,24 +852,52 @@ impl PresentCore {
         let vk_device = handles.device;
         let fence = self.in_flight_fences[slot];
 
-        // Wait for the previous use of this slot (4 frames ago) so its
+        // Wait for the previous use of this slot (2 frames ago) so its
         // acquire semaphore, src_ready semaphore, and command buffer are idle.
+        // Keeping MAX_IN_FLIGHT=2 against HarmonyOS's 4-buffer BufferQueue
+        // guarantees at least 2 free buffers so NativeWindowRequestBuffer
+        // never hits 40601000 (NATIVE_ERROR_NO_BUFFER -> ERROR_SURFACE_LOST_KHR).
         if self.fence_needs_wait[slot] {
             unsafe { vk_device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS) }
                 .map_err(|e| format!("vkWaitForFences(slot) failed: {e:?}"))?;
         }
 
+        // Wait until `sync_cmd` is scheduled/completed BEFORE acquiring a
+        // swapchain image so we never hold a BufferQueue slot while shaders
+        // compile or GPU work is still queued.
+        #[cfg(target_os = "android")]
+        sync_cmd.wait_until_completed().map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "android"))]
+        let src_ready_sem = self.src_ready_semaphores[slot];
+        #[cfg(not(target_os = "android"))]
+        sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
+
         let acquire_sem = self.acquire_semaphores[slot];
-        let (image_index, acquire_suboptimal) = match unsafe {
-            self.swapchain_loader.acquire_next_image(
-                self.swapchain,
-                ACQUIRE_TIMEOUT_NS,
-                acquire_sem,
-                vk::Fence::null(),
-            )
-        } {
+        let mut acquire_result = Err(vk::Result::TIMEOUT);
+        for attempt in 0..8 {
+            acquire_result = unsafe {
+                self.swapchain_loader.acquire_next_image(
+                    self.swapchain,
+                    ACQUIRE_TIMEOUT_NS,
+                    acquire_sem,
+                    vk::Fence::null(),
+                )
+            };
+            match acquire_result {
+                Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => break,
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY | vk::Result::ERROR_SURFACE_LOST_KHR)
+                    if attempt < 7 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                Err(_) => break,
+            }
+        }
+        let (image_index, acquire_suboptimal) = match acquire_result {
             Ok(pair) => pair,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(2),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                return Ok(2)
+            }
             Err(e) => return Err(format!("vkAcquireNextImageKHR failed: {e:?}")),
         };
         let idx = image_index as usize;
@@ -885,19 +913,6 @@ impl PresentCore {
                     .map_err(|e| format!("vkWaitForFences(image) failed: {e:?}"))?;
             }
         }
-
-        // Wait until `sync_cmd` (which copies target -> staging[slot]) is ready.
-        // On Android/Turnip KGSL, merging a KGSL timestamp semaphore with an
-        // Android sync_file acquire semaphore in a single vkQueueSubmit triggers
-        // a null queue dereference in kgsl_syncobj_merge. Waiting for completion
-        // on this background present thread keeps the main thread non-blocking
-        // and submits only the single acquire semaphore.
-        #[cfg(target_os = "android")]
-        sync_cmd.wait_until_completed().map_err(|e| e.to_string())?;
-        #[cfg(not(target_os = "android"))]
-        let src_ready_sem = self.src_ready_semaphores[slot];
-        #[cfg(not(target_os = "android"))]
-        sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
 
         // Record the GPU copy/blit command buffer.
         let cmd = self.command_buffers[slot];

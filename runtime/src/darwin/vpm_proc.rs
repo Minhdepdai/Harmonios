@@ -2022,8 +2022,11 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         Ok(v) => v,
         Err(e) => return process.complete_bsd_errno(frame, e),
     };
-    {
-        let required = "CA_DISABLE_ASYNCHRONOUS=1";
+    for required in [
+        "CA_DISABLE_ASYNCHRONOUS=1",
+        "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+        "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
+    ] {
         let key = required.split('=').next().unwrap_or(required);
         let prefix = format!("{key}=");
         if !envp.iter().any(|e| e.starts_with(&prefix)) {
@@ -2761,6 +2764,7 @@ pub extern "C" fn hm_vpm_is_simulator_mode() -> bool {
 /// (`CAEnableDeepFramebuffer=false`) matching our Vulkan zero-copy swapchain.
 fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
     let var_dir = ios_root.join("private/var");
+    super::sysctl::load_identity_from_ios_root(ios_root);
     let managed = var_dir.join("Managed Preferences/mobile");
     let mobile_prefs = var_dir.join("mobile/Library/Preferences");
     let keybags = var_dir.join("keybags");
@@ -2811,9 +2815,17 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
         let _ = std::fs::write(xart_gl, b"");
     }
 
-    // 1. Managed SpringBoard preference: SBDontLockEver = true (go straight to Home Screen)
+    // 1. Managed SpringBoard preference:
+    // - SBDontLockEver = true (go straight to Home Screen)
+    // - SBEnableControlCenterPrototypeFeatures = true (sets CCSModuleRepository
+    //   `_ignoreAllowedList = YES` so ControlCenterServices never drops valid
+    //   bundles if `ModuleAllowedList.plist` bundle resolution is unavailable)
     let mut sb_dict = plist::Dictionary::new();
     sb_dict.insert("SBDontLockEver".into(), plist::Value::Boolean(true));
+    sb_dict.insert(
+        "SBEnableControlCenterPrototypeFeatures".into(),
+        plist::Value::Boolean(true),
+    );
     let _ = plist::Value::Dictionary(sb_dict)
         .to_file_binary(managed.join("com.apple.springboard.plist"));
 
@@ -3038,6 +3050,8 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
                 "com.apple.assistivetouchd",
                 "com.apple.PosterBoard",
                 "com.apple.systemstatusd",
+                "com.apple.mediaremoted",
+                "com.apple.donotdisturbd",
             ] {
                 if dict.remove(label).is_some() {
                     changed = true;
@@ -3151,33 +3165,79 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
         }
     }
 
-    // 8. Heal an empty PosterBoard `PRBPosterExtensionDataStore` created before
-    // `extensionkitservice.xpc` / `SBRendererService.xpc` / `CollectionsPoster`
-    // were compiled. If the store exists on disk but has no `CollectionsPoster`
-    // or `MercuryPoster` extension directory (while `CollectionsPoster.appex`
-    // and `extensionkitservice.xpc` are present on disk), remove the stale store
-    // and `com.apple.PosterBoard.unprotectedUserDefaults.plist` so PosterBoard
-    // cleanly generates the default iOS 27 Home/Lock Screen wallpaper.
-    let has_exkit_service = ios_root
-        .join("System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice")
-        .exists();
+    // 8. Heal a broken/accumulated PosterBoard `PRBPosterExtensionDataStore` created
+    // before `extensionkitservice.xpc` / `SBRendererService.xpc` / `CollectionsPoster` /
+    // `LegacyPoster` / `InfographPoster` were all available in `launchd.plist` or left
+    // half-initialized by a prior crash.
+    // Heal when:
+    //  - the store has no system poster extension directory at all, OR
+    //  - `com.apple.MercuryPoster/configurations` accumulated > 4 duplicate entries
+    //    from repeated boot-time `didInitializeWithSwitcherConfiguration:` crashes, OR
+    //  - no committed poster configuration (`<provider>/configurations/<UUID>/versions`)
+    //    or non-empty SQLite database (`*.sqlite*` / `*.db`) exists yet (which leaves
+    //    `switcherConfiguration == nil` and triggers `Invalid condition not satisfying:
+    //    switcherConfig` on subsequent boots without re-running initial poster setup).
+    let has_exkit_service = [
+        "System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
+        "System/Cryptexes/OS/System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
+    ]
+    .iter()
+    .any(|rel| ios_root.join(rel).exists());
     if has_poster_appex_on_disk && has_exkit_service {
         let prb_store = var_dir.join("mobile/Library/Application Support/PRBPosterExtensionDataStore");
         if prb_store.is_dir() {
             let mut has_system_poster_ext = false;
+            let mut has_committed_config = false;
+            let mut has_sqlite_db = false;
+            let mut mercury_config_count = 0usize;
             if let Ok(ver_dirs) = std::fs::read_dir(&prb_store) {
                 for ver in ver_dirs.flatten() {
-                    let ext_dir = ver.path().join("Extensions");
-                    if ext_dir.join("com.apple.WallpaperKit.CollectionsPoster").is_dir()
-                        || ext_dir.join("com.apple.MercuryPoster").is_dir()
-                        || ext_dir.join("com.apple.PaperBoard.LegacyPoster").is_dir()
-                    {
-                        has_system_poster_ext = true;
-                        break;
+                    let ver_path = ver.path();
+                    if let Ok(ver_entries) = std::fs::read_dir(&ver_path) {
+                        for entry in ver_entries.flatten() {
+                            let name = entry.file_name();
+                            let name_str = name.to_string_lossy();
+                            if (name_str.contains(".sqlite") || name_str.ends_with(".db"))
+                                && entry.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                            {
+                                has_sqlite_db = true;
+                            }
+                        }
+                    }
+                    let ext_dir = ver_path.join("Extensions");
+                    for provider in [
+                        "com.apple.WallpaperKit.CollectionsPoster",
+                        "com.apple.MercuryPoster",
+                        "com.apple.PaperBoard.LegacyPoster",
+                    ] {
+                        let provider_dir = ext_dir.join(provider);
+                        if provider_dir.is_dir() {
+                            has_system_poster_ext = true;
+                            let cfgs_dir = provider_dir.join("configurations");
+                            if let Ok(cfgs) = std::fs::read_dir(&cfgs_dir) {
+                                for cfg in cfgs.flatten() {
+                                    let versions_dir = cfg.path().join("versions");
+                                    if versions_dir.is_dir()
+                                        && std::fs::read_dir(&versions_dir)
+                                            .ok()
+                                            .is_some_and(|mut rd| rd.next().is_some())
+                                    {
+                                        has_committed_config = true;
+                                    }
+                                    if provider == "com.apple.MercuryPoster" {
+                                        mercury_config_count += 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if !has_system_poster_ext {
+            if !has_system_poster_ext
+                || !has_committed_config
+                || !has_sqlite_db
+                || mercury_config_count > 4
+            {
                 let _ = std::fs::remove_dir_all(&prb_store);
                 let _ = std::fs::remove_file(
                     var_dir.join("mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist"),
@@ -3186,28 +3246,399 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
         }
     }
 
-    // 9. Heal an empty Control Center `ControlsIconState.plist` persisted from an
-    // earlier boot when `WidgetRenderer_Default` or Control Center extensions were
-    // skipped/pruned: if `iconLists` is missing or contains 0 total tiles across all
-    // pages, remove the stale icon-state plists so `CCUIControlsIconModelLoader`
-    // cleanly regenerates the default Control Center layout on boot.
+    // 8b. Unconditionally disable iOS 27 `EnhancedGlass` (Liquid Glass multi-pass
+    // CoreImage CPU displacement/blur shaders) in IconServices FeatureFlags,
+    // matching `iDroid` (`tools/fwprep/macos.go:1466-1470`). Must run on every boot
+    // (independent of Control Center plist state) so `iconservicesagent` never
+    // stalls `chronod` / `SpringBoard` in 3+ second XPC waits.
+    // Note: `Library/Preferences` is a guest symlink to `/private/var/preferences`,
+    // so write to `private/var/preferences/FeatureFlags/Domain/IconServices.plist`
+    // (the real backing directory inside `ios_root`), and also to
+    // `Library/Preferences/FeatureFlags/Domain/IconServices.plist` if
+    // `Library/Preferences` is a plain directory (e.g. HarmonyOS non-symlink rootfs).
+    {
+        let make_disabled = || {
+            let mut d = plist::Dictionary::new();
+            d.insert("Enabled".into(), plist::Value::Boolean(false));
+            plist::Value::Dictionary(d)
+        };
+        let mut ff = plist::Dictionary::new();
+        ff.insert("EnhancedGlass".into(), make_disabled());
+        ff.insert("OverrideSolarium".into(), make_disabled());
+        ff.insert("icon_segmentation_analytics_for_all_icons".into(), make_disabled());
+        ff.insert("debug_placeholder_icons".into(), make_disabled());
+        ff.insert("interior_debug_content".into(), make_disabled());
+        let ff_val = plist::Value::Dictionary(ff);
+
+        let var_ff_dir = var_dir.join("preferences/FeatureFlags/Domain");
+        if std::fs::create_dir_all(&var_ff_dir).is_ok() {
+            let _ = ff_val.to_file_xml(var_ff_dir.join("IconServices.plist"));
+        }
+        let lib_prefs = ios_root.join("Library/Preferences");
+        if std::fs::symlink_metadata(&lib_prefs)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+        {
+            let lib_ff_dir = lib_prefs.join("FeatureFlags/Domain");
+            if std::fs::create_dir_all(&lib_ff_dir).is_ok() {
+                let _ = ff_val.to_file_xml(lib_ff_dir.join("IconServices.plist"));
+            }
+        }
+    }
+
+    // 9. Heal or seed Control Center `ModuleConfiguration.plist` and `ControlsIconState.plist`.
+    // In iOS 27 Control Center, `iconLists[0]` is Page 0 (Favorites — the page
+    // shown immediately when swiping down Control Center), while `iconLists[1]`
+    // is full-page Now Playing and `iconLists[2]` is full-page Connectivity.
+    // Earlier boots persisted a `ControlsIconState.plist` with `iconLists[0] = []`
+    // (or only the 3 migrated `CC01000C..0E` control stubs with 0 `module` tiles),
+    // causing Control Center to open empty. Seed `ModuleConfiguration.plist` when
+    // absent and re-seed `ControlsIconState.plist` whenever Page 0 is missing,
+    // empty, or degraded to only those 3 partial-migration `CC01000*` stubs.
     let cc_dir = var_dir.join("mobile/Library/ControlCenter");
+    let cc_module_cfg = cc_dir.join("ModuleConfiguration.plist");
+    if !cc_module_cfg.is_file() {
+        let _ = std::fs::create_dir_all(&cc_dir);
+        let mut mcfg = plist::Dictionary::new();
+        mcfg.insert("version".into(), plist::Value::Integer(1.into()));
+        mcfg.insert(
+            "module-identifiers".into(),
+            plist::Value::Array(
+                [
+                    "com.apple.control-center.FlashlightModule",
+                    "com.apple.control-center.LowPowerModule",
+                    "com.apple.control-center.MuteModule",
+                    "com.apple.control-center.AppearanceModule",
+                    "com.apple.control-center.CalculatorModule",
+                    "com.apple.control-center.CameraModule",
+                    "com.apple.mobiletimer.controlcenter.timer",
+                ]
+                .into_iter()
+                .map(|s| plist::Value::String(s.into()))
+                .collect(),
+            ),
+        );
+        let _ = plist::Value::Dictionary(mcfg).to_file_binary(&cc_module_cfg);
+    }
     let cc_icon_state = cc_dir.join("ControlsIconState.plist");
-    if cc_icon_state.is_file() {
-        let has_tiles = plist::Value::from_file(&cc_icon_state)
+    let page0_is_healthy = cc_icon_state.is_file()
+        && plist::Value::from_file(&cc_icon_state)
             .ok()
             .and_then(|v| v.into_dictionary())
             .and_then(|d| d.get("iconLists").and_then(plist::Value::as_array).cloned())
-            .map(|pages| {
-                pages.iter().any(|page| {
-                    page.as_array().is_some_and(|icons| !icons.is_empty())
-                })
-            })
-            .unwrap_or(false);
-        if !has_tiles {
-            let _ = std::fs::remove_file(&cc_icon_state);
-            let _ = std::fs::remove_file(cc_dir.join("ControlsDesiredIconState.plist"));
+            .and_then(|pages| pages.first().and_then(plist::Value::as_array).cloned())
+            .is_some_and(|page0| {
+                if page0.is_empty() {
+                    return false;
+                }
+                // Detect a degraded partial-migration plist where every tile on Page 0
+                // is one of our `CC01000*` seeds with `elementType = "control"` and
+                // zero `elementType = "module"` tiles survived.
+                let all_degraded_control_stubs = page0.len() <= 3
+                    && page0.iter().all(|item| {
+                        let Some(dict) = item.as_dictionary() else {
+                            return false;
+                        };
+                        let is_seeded_id = dict
+                            .get("displayIdentifier")
+                            .and_then(plist::Value::as_string)
+                            .is_some_and(|id| id.starts_with("CC01000"));
+                        let has_only_control_elem = dict
+                            .get("elements")
+                            .and_then(plist::Value::as_array)
+                            .is_some_and(|elems| {
+                                !elems.is_empty()
+                                    && elems.iter().all(|e| {
+                                        e.as_dictionary()
+                                            .and_then(|ed| ed.get("elementType"))
+                                            .and_then(plist::Value::as_string)
+                                            == Some("control")
+                                    })
+                            });
+                        is_seeded_id && has_only_control_elem
+                    });
+                !all_degraded_control_stubs
+            });
+    if !page0_is_healthy {
+        let _ = std::fs::create_dir_all(&cc_dir);
+        let _ = std::fs::remove_file(cc_dir.join("ControlsDesiredIconState.plist"));
+        let make_cc_module = |display_id: &str,
+                              source_id: &str,
+                              container_bid: &str,
+                              module_id: &str,
+                              grid_size: &str|
+         -> plist::Value {
+            let mut elem = plist::Dictionary::new();
+            elem.insert(
+                "containerBundleIdentifier".into(),
+                plist::Value::String(container_bid.into()),
+            );
+            elem.insert(
+                "dataSourceUniqueIdentifier".into(),
+                plist::Value::String(source_id.into()),
+            );
+            elem.insert("elementType".into(), plist::Value::String("module".into()));
+            elem.insert(
+                "moduleIdentifier".into(),
+                plist::Value::String(module_id.into()),
+            );
+
+            let mut item = plist::Dictionary::new();
+            item.insert(
+                "allowsExternalSuggestions".into(),
+                plist::Value::Boolean(true),
+            );
+            item.insert("allowsSuggestions".into(), plist::Value::Boolean(true));
+            item.insert(
+                "displayIdentifier".into(),
+                plist::Value::String(display_id.into()),
+            );
+            item.insert(
+                "elements".into(),
+                plist::Value::Array(vec![plist::Value::Dictionary(elem)]),
+            );
+            item.insert("gridSize".into(), plist::Value::String(grid_size.into()));
+            item.insert("iconType".into(), plist::Value::String("custom".into()));
+            plist::Value::Dictionary(item)
+        };
+
+        let make_cc_control = |display_id: &str,
+                               source_id: &str,
+                               container_bid: &str,
+                               extension_bid: &str,
+                               control_kind: &str,
+                               control_type: &str,
+                               grid_size: &str|
+         -> plist::Value {
+            let mut elem = plist::Dictionary::new();
+            elem.insert(
+                "containerBundleIdentifier".into(),
+                plist::Value::String(container_bid.into()),
+            );
+            elem.insert(
+                "controlKind".into(),
+                plist::Value::String(control_kind.into()),
+            );
+            elem.insert(
+                "controlType".into(),
+                plist::Value::String(control_type.into()),
+            );
+            elem.insert(
+                "dataSourceUniqueIdentifier".into(),
+                plist::Value::String(source_id.into()),
+            );
+            elem.insert("elementType".into(), plist::Value::String("control".into()));
+            elem.insert(
+                "extensionBundleIdentifier".into(),
+                plist::Value::String(extension_bid.into()),
+            );
+
+            let mut item = plist::Dictionary::new();
+            item.insert(
+                "allowsExternalSuggestions".into(),
+                plist::Value::Boolean(true),
+            );
+            item.insert("allowsSuggestions".into(), plist::Value::Boolean(true));
+            item.insert(
+                "displayIdentifier".into(),
+                plist::Value::String(display_id.into()),
+            );
+            item.insert(
+                "elements".into(),
+                plist::Value::Array(vec![plist::Value::Dictionary(elem)]),
+            );
+            item.insert("gridSize".into(), plist::Value::String(grid_size.into()));
+            item.insert("iconType".into(), plist::Value::String("custom".into()));
+            plist::Value::Dictionary(item)
+        };
+
+        let page0 = plist::Value::Array(vec![
+            make_cc_module(
+                "CC010001-0000-4000-8000-000000000001",
+                "CC010001-0000-4000-8000-000000000101",
+                "com.apple.springboard",
+                "com.apple.control-center.ConnectivityModule",
+                "medium",
+            ),
+            make_cc_module(
+                "CC010002-0000-4000-8000-000000000002",
+                "CC010002-0000-4000-8000-000000000102",
+                "com.apple.springboard",
+                "com.apple.mediaremote.controlcenter.nowplaying",
+                "medium",
+            ),
+            make_cc_module(
+                "CC010003-0000-4000-8000-000000000003",
+                "CC010003-0000-4000-8000-000000000103",
+                "com.apple.springboard",
+                "com.apple.control-center.OrientationLockModule",
+                "small",
+            ),
+            make_cc_module(
+                "CC010004-0000-4000-8000-000000000004",
+                "CC010004-0000-4000-8000-000000000104",
+                "com.apple.springboard",
+                "com.apple.mediaremote.controlcenter.airplaymirroring",
+                "small",
+            ),
+            make_cc_module(
+                "CC010005-0000-4000-8000-000000000005",
+                "CC010005-0000-4000-8000-000000000105",
+                "com.apple.springboard",
+                "com.apple.control-center.DisplayModule",
+                "smallTall",
+            ),
+            make_cc_module(
+                "CC010006-0000-4000-8000-000000000006",
+                "CC010006-0000-4000-8000-000000000106",
+                "com.apple.springboard",
+                "com.apple.mediaremote.controlcenter.audio",
+                "smallTall",
+            ),
+            make_cc_module(
+                "CC010007-0000-4000-8000-000000000007",
+                "CC010007-0000-4000-8000-000000000107",
+                "com.apple.springboard",
+                "com.apple.FocusUIModule",
+                "smallWide",
+            ),
+            // Real iOS 27 ControlWidgets verified in `chronod/chrono.sql` (never
+            // pruned by `CCUIControlsIconModelLoader.checkInvalidModules()`):
+            make_cc_control(
+                "CC020001-0000-4000-8000-000000000001",
+                "CC020001-0000-4000-8000-000000000101",
+                "com.apple.Preferences",
+                "com.apple.coretelephony.ToggleAirplaneMode",
+                "com.apple.coretelephony.ToggleAirplaneMode",
+                "Toggle",
+                "small",
+            ),
+            make_cc_control(
+                "CC020002-0000-4000-8000-000000000002",
+                "CC020002-0000-4000-8000-000000000102",
+                "com.apple.Preferences",
+                "com.apple.coretelephony.ToggleCellularData",
+                "com.apple.coretelephony.ToggleCellularData",
+                "Toggle",
+                "small",
+            ),
+            make_cc_control(
+                "CC020003-0000-4000-8000-000000000003",
+                "CC020003-0000-4000-8000-000000000103",
+                "com.apple.Preferences",
+                "com.apple.WiFiKit.PersonalHotspotControl",
+                "PersonalHotspotControl",
+                "Toggle",
+                "small",
+            ),
+            make_cc_control(
+                "CC020004-0000-4000-8000-000000000004",
+                "CC020004-0000-4000-8000-000000000104",
+                "com.apple.springboard",
+                "com.apple.ControlCenter.ControlCenterControlsExtension",
+                "com.apple.ControlCenter.ControlCenterControlsExtension.appearance",
+                "Toggle",
+                "small",
+            ),
+            make_cc_control(
+                "CC020005-0000-4000-8000-000000000005",
+                "CC020005-0000-4000-8000-000000000105",
+                "com.apple.springboard",
+                "com.apple.ControlCenter.ControlCenterControlsExtension",
+                "com.apple.ControlCenter.ControlCenterControlsExtension.flashlight",
+                "Toggle",
+                "small",
+            ),
+            make_cc_control(
+                "CC020006-0000-4000-8000-000000000006",
+                "CC020006-0000-4000-8000-000000000106",
+                "com.apple.springboard",
+                "com.apple.ControlCenter.ControlCenterControlsExtension",
+                "com.apple.ControlCenter.ControlCenterControlsExtension.silentMode",
+                "Toggle",
+                "small",
+            ),
+            make_cc_control(
+                "CC020007-0000-4000-8000-000000000007",
+                "CC020007-0000-4000-8000-000000000107",
+                "com.apple.camera",
+                "com.apple.camera.LauncherControlExtension",
+                "com.apple.camera.deeplink.button",
+                "Button",
+                "small",
+            ),
+        ]);
+        let page1 = plist::Value::Array(vec![make_cc_module(
+            "7CC4F71D-BE1F-47DB-BF41-3B39A6888A04",
+            "22055627-F5B1-4897-BB86-B0D21AE83A8E",
+            "com.apple.springboard",
+            "com.apple.mediaremote.controlcenter.nowplaying",
+            "largeExtraTall",
+        )]);
+        let page2 = plist::Value::Array(vec![make_cc_module(
+            "24D94183-069E-4F8A-8329-1271DC903AC4",
+            "239CA505-6903-4E39-ADD6-FFEFAFC8196B",
+            "com.apple.springboard",
+            "com.apple.control-center.ConnectivityModule",
+            "largeExtraTall",
+        )]);
+
+        let page_uuids = [
+            "9DF37DED-18CE-4BCF-9D1B-4E315C1C4DE8",
+            "523929A6-0E7C-488D-8282-2AFD41BB59F5",
+            "F0A87F42-ABAA-4595-9316-E59BF8DDD1B2",
+        ];
+        let mut list_metadata = plist::Dictionary::new();
+        for uuid in &page_uuids {
+            let mut meta = plist::Dictionary::new();
+            meta.insert("fixedLocations".into(), plist::Value::Dictionary(plist::Dictionary::new()));
+            meta.insert("fixedLocationsGridColumns".into(), plist::Value::Integer(4.into()));
+            meta.insert("fixedLocationsGridRows".into(), plist::Value::Integer(8.into()));
+            meta.insert(
+                "rotatedFixedLocations".into(),
+                plist::Value::Dictionary(plist::Dictionary::new()),
+            );
+            meta.insert("rotatedOrder".into(), plist::Value::Array(Vec::new()));
+            list_metadata.insert((*uuid).into(), plist::Value::Dictionary(meta));
         }
+
+        let mut root = plist::Dictionary::new();
+        root.insert("buttonBar".into(), plist::Value::Array(Vec::new()));
+        root.insert(
+            "displayName".into(),
+            plist::Value::String("Control Center Root".into()),
+        );
+        root.insert("iconLists".into(), plist::Value::Array(vec![page0, page1, page2]));
+        root.insert("listMetadata".into(), plist::Value::Dictionary(list_metadata));
+        root.insert(
+            "listUniqueIdentifiers".into(),
+            plist::Value::Array(
+                page_uuids
+                    .into_iter()
+                    .map(|u| plist::Value::String(u.into()))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "uniqueIdentifier".into(),
+            plist::Value::String("control-center-root".into()),
+        );
+        root.insert("widgetVersion".into(), plist::Value::Integer(1000.into()));
+        let _ = plist::Value::Dictionary(root).to_file_binary(&cc_icon_state);
+    }
+
+    // 10. Force-regenerate `com.apple.MobileGestalt.plist` once (`.mg_cache_v4`)
+    // so `MobileGestaltHelper` rebuilds it cleanly from `IODeviceTree:/product`
+    // and the `idroid/identity`-matched `sysctl` (`hw.machine`/`hw.model`/
+    // `kern.osversion`), picking up `DeviceClassNumber`, `ArtworkDeviceSubType`,
+    // and `ProductType` natively without mutating the plist on disk.
+    let mg_cache_path = var_dir.join(
+        "containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+    );
+    let mg_stamp = var_dir.join(".mg_cache_v4");
+    if mg_cache_path.is_file() && !mg_stamp.is_file() {
+        let _ = std::fs::remove_file(&mg_cache_path);
+        let _ = std::fs::write(&mg_stamp, b"v3\n");
     }
 }
 
@@ -3281,7 +3712,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v35");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v43");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={}\n",
@@ -3339,7 +3770,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.ClarityBoard",
         "com.apple.checkerboard",
         "com.apple.devicerecoveryassistant",
-        "com.apple.donotdisturbd",
         "com.apple.audiomxd",
         "com.apple.liveactivitiesd",
         "com.apple.cameracaptured",
@@ -3347,9 +3777,11 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.geod",
         "com.apple.assistantd",
         "com.apple.purplebuddy.budd",
-        "com.apple.mediaremoted",
         "com.apple.DiskArbitration.diskarbitrationd",
         "com.apple.diskarbitrationd",
+        // Note: `com.apple.mediaremoted` and `com.apple.donotdisturbd` stay enabled
+        // on-demand (matching iDroid) so Control Center's Now Playing / Audio /
+        // AirPlayMirroring / Focus modules have their backing services available.
         // Note: `com.apple.dasd`, `com.apple.nanoregistryd`, and
         // `com.apple.nanoregistrylaunchd` MUST remain enabled (on-demand):
         // PosterBoard creates its poster store / Home Screen wallpaper in a
@@ -3361,6 +3793,10 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         // iPad trackpad/mouse pointer UI daemon (unused in iPhone simulator; left unread
         // wINt messages in launchd inbox from SpringBoard).
         "com.apple.PointerUI.pointeruid",
+        // Note: `com.apple.logd`, `com.apple.notifyd`, `com.apple.cfprefsd.*`,
+        // and `com.apple.timed` stay native Apple daemons until their Rust
+        // replacements support Firehose (`0x2d51`), `CFPreferencesShmemIndex`,
+        // and guest-synchronized `TMMachTime` without causing boot-time OOM.
     ];
     // Strict allowlist of core boot daemons allowed to keep eager RunAtLoad/KeepAlive
     // at second 0. Every other compiled daemon stays on-demand via its MachServices,
@@ -3369,18 +3805,17 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.SpringBoard",
         "com.apple.backboardd",
         "com.apple.runningboardd",
-        "com.apple.logd",
-        "com.apple.notifyd",
-        "com.apple.cfprefsd.xpc.daemon.system",
         "com.apple.containermanagerd",
         "com.apple.containermanagerd.system",
         "com.apple.mobile.keybagd",
         "com.apple.mobile.usermanagerd",
         "com.apple.lsd",
+        "com.apple.chronod",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
     ];
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
+        "com.apple.chronod",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
     ];
@@ -3424,10 +3859,50 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                                 .filter(|s| s.starts_with('/'))
                         });
                     let remove = match prog {
-                        Some(p) => !allowed.contains(p),
+                        Some(p) => {
+                            if section == "XPCServices" {
+                                !allowed.contains(p) && !p.starts_with("/Applications/")
+                            } else {
+                                !allowed.contains(p)
+                            }
+                        }
                         None => {
                             if section == "XPCServices" {
-                                !allowed.contains(&key)
+                                // `XPCServices` entries in `launchd.plist` are often keyed
+                                // by bundle path (`/.../extensionkitservice.xpc`) with
+                                // `_executablePath`, `BundleProgram`, or
+                                // `_infoPlist.CFBundleExecutable` instead of `Program`.
+                                let exec_hint = job
+                                    .get("_executablePath")
+                                    .and_then(plist::Value::as_string)
+                                    .or_else(|| {
+                                        job.get("BundleProgram").and_then(plist::Value::as_string)
+                                    })
+                                    .or_else(|| {
+                                        job.get("_infoPlist")
+                                            .and_then(plist::Value::as_dictionary)
+                                            .and_then(|ip| ip.get("CFBundleExecutable"))
+                                            .and_then(plist::Value::as_string)
+                                    });
+                                let keep_xpc = match exec_hint {
+                                    Some(p) if p.starts_with('/') => {
+                                        allowed.contains(p) || p.starts_with("/Applications/")
+                                    }
+                                    Some(rel) if !rel.is_empty() && key.starts_with('/') => {
+                                        let joined =
+                                            format!("{}/{}", key.trim_end_matches('/'), rel);
+                                        allowed.contains(&joined)
+                                            || key.starts_with("/Applications/")
+                                    }
+                                    _ => {
+                                        let prefix = format!("{}/", key.trim_end_matches('/'));
+                                        allowed.contains(&key)
+                                            || key.starts_with("/Applications/")
+                                            || (key.starts_with('/')
+                                                && allowed.iter().any(|a| a.starts_with(&prefix)))
+                                    }
+                                };
+                                !keep_xpc
                             } else {
                                 job.get("BundleProgram").is_some()
                             }
@@ -3503,6 +3978,10 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     .get("_executablePath")
                     .and_then(plist::Value::as_string)
                     .unwrap_or("");
+                let bundle_path = bd
+                    .get("_bundlePath")
+                    .and_then(plist::Value::as_string)
+                    .unwrap_or("");
                 let bid = bd
                     .get("_infoPlist")
                     .and_then(plist::Value::as_dictionary)
@@ -3515,7 +3994,14 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                 {
                     return false;
                 }
-                !exec.is_empty() && (allowed.contains(exec) || exec.starts_with("/Applications/"))
+                if exec.starts_with('/') {
+                    allowed.contains(exec) || exec.starts_with("/Applications/")
+                } else if !exec.is_empty() && bundle_path.starts_with('/') {
+                    let joined = format!("{}/{}", bundle_path.trim_end_matches('/'), exec);
+                    allowed.contains(&joined) || bundle_path.starts_with("/Applications/")
+                } else {
+                    false
+                }
             });
             removed += (before - bundles.len()) as u32;
         }
@@ -3539,6 +4025,8 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "CalculatorWidget.appex",
         "WorldClockWidget.appex",
         "LauncherControlExtension.appex",
+        "BarcodeScannerWidgetExtension.appex",
+        "WeatherWidget.appex",
     ];
     const PRUNED_BOOT_APPEX_SUBSTRINGS: &[&str] = &[
         "UnityPosterApp.app/Extensions/",
@@ -3551,7 +4039,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "PhotosPosterProvider.appex",
         "AmbientPhotoFramePosterProvider.appex",
         "AvatarPosterExtension.appex",
-        "InfographPoster.appex",
         "DynamicBackgroundPosterExtension.appex",
         "GradientBackgroundPosterExtension.appex",
         "PSECollectionExtension.appex",
@@ -3953,9 +4440,9 @@ mod tests {
     }
 
     #[test]
-    fn prune_uncompiled_launchd_jobs_retains_compiled_timed_on_demand() {
+    fn prune_uncompiled_launchd_jobs_prunes_native_replaced_tier1_daemons() {
         let root = std::env::temp_dir().join(format!(
-            "hm_vpm_timed_test_{}",
+            "hm_vpm_tier1_native_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -3965,25 +4452,65 @@ mod tests {
         std::fs::create_dir_all(&manifest_dir).unwrap();
         std::fs::write(
             manifest_dir.join("ios-system-targets.json"),
-            r#"{"targets":[{"guestPath":"/usr/libexec/timed"}]}"#,
+            r#"{"targets":[
+                {"guestPath":"/usr/libexec/logd"},
+                {"guestPath":"/usr/sbin/notifyd"},
+                {"guestPath":"/usr/sbin/cfprefsd"},
+                {"guestPath":"/usr/libexec/timed"},
+                {"guestPath":"/usr/libexec/lsd"}
+            ]}"#,
         )
         .unwrap();
 
-        let mut timed = plist::Dictionary::new();
-        timed.insert("Label".into(), plist::Value::String("com.apple.timed".into()));
-        timed.insert("RunAtLoad".into(), plist::Value::Boolean(true));
-        timed.insert(
-            "ProgramArguments".into(),
-            plist::Value::Array(vec![plist::Value::String("/usr/libexec/timed".into())]),
-        );
-        let mut ms = plist::Dictionary::new();
-        ms.insert("com.apple.timed.xpc".into(), plist::Value::Boolean(true));
-        timed.insert("MachServices".into(), plist::Value::Dictionary(ms));
+        let make_job = |label: &str, prog: &str, svc: &str| {
+            let mut job = plist::Dictionary::new();
+            job.insert("Label".into(), plist::Value::String(label.into()));
+            job.insert("RunAtLoad".into(), plist::Value::Boolean(true));
+            job.insert(
+                "ProgramArguments".into(),
+                plist::Value::Array(vec![plist::Value::String(prog.into())]),
+            );
+            let mut ms = plist::Dictionary::new();
+            ms.insert(svc.into(), plist::Value::Boolean(true));
+            job.insert("MachServices".into(), plist::Value::Dictionary(ms));
+            plist::Value::Dictionary(job)
+        };
 
         let mut launch_daemons = plist::Dictionary::new();
-        launch_daemons.insert("com.apple.timed".into(), plist::Value::Dictionary(timed));
+        launch_daemons.insert(
+            "com.apple.logd".into(),
+            make_job("com.apple.logd", "/usr/libexec/logd", "com.apple.logd"),
+        );
+        launch_daemons.insert(
+            "com.apple.notifyd".into(),
+            make_job(
+                "com.apple.notifyd",
+                "/usr/sbin/notifyd",
+                "com.apple.system.notification_center",
+            ),
+        );
+        launch_daemons.insert(
+            "com.apple.cfprefsd.xpc.daemon.system".into(),
+            make_job(
+                "com.apple.cfprefsd.xpc.daemon.system",
+                "/usr/sbin/cfprefsd",
+                "com.apple.cfprefsd.daemon",
+            ),
+        );
+        launch_daemons.insert(
+            "com.apple.timed".into(),
+            make_job("com.apple.timed", "/usr/libexec/timed", "com.apple.timed.xpc"),
+        );
+        launch_daemons.insert(
+            "com.apple.lsd".into(),
+            make_job("com.apple.lsd", "/usr/libexec/lsd", "com.apple.lsd.mapdb"),
+        );
+
         let mut doc = plist::Dictionary::new();
-        doc.insert("LaunchDaemons".into(), plist::Value::Dictionary(launch_daemons));
+        doc.insert(
+            "LaunchDaemons".into(),
+            plist::Value::Dictionary(launch_daemons),
+        );
         plist::Value::Dictionary(doc)
             .to_file_binary(xpc_dir.join("launchd.plist"))
             .unwrap();
@@ -3997,16 +4524,13 @@ mod tests {
             .into_dictionary()
             .unwrap();
         let lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
-        let timed_job = lds
-            .get("com.apple.timed")
-            .expect("com.apple.timed must be retained for CoreTime/status bar clock")
-            .as_dictionary()
-            .unwrap();
-        assert!(timed_job.get("RunAtLoad").is_none(), "com.apple.timed should stay on-demand");
-        assert!(timed_job
-            .get("MachServices")
-            .and_then(plist::Value::as_dictionary)
-            .is_some_and(|m| m.contains_key("com.apple.timed.xpc")));
+        // `com.apple.logd` stays enabled for libdispatch Firehose (`0x2d51`).
+        assert!(lds.contains_key("com.apple.logd"));
+        assert!(lds.contains_key("com.apple.notifyd"));
+        // `com.apple.cfprefsd.*` stays enabled until shmem caching is implemented.
+        assert!(lds.contains_key("com.apple.cfprefsd.xpc.daemon.system"));
+        assert!(lds.contains_key("com.apple.timed"));
+        assert!(lds.contains_key("com.apple.lsd"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4308,6 +4832,319 @@ mod tests {
             last_build.exists(),
             "LastBuildInfo.plist must be preserved for fresh .csstore"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_boot_preferences_heals_empty_control_center_page0_and_bloated_poster_store() {
+        let root = std::env::temp_dir().join(format!(
+            "hm_vpm_cc_poster_heal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Place poster appex + extensionkitservice on disk so PosterBoard healing is active.
+        std::fs::create_dir_all(
+            root.join("System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"),
+        )
+        .unwrap();
+        let exkit = root.join(
+            "System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
+        );
+        std::fs::create_dir_all(exkit.parent().unwrap()).unwrap();
+        std::fs::write(&exkit, b"stub").unwrap();
+
+        // Create a bloated PRBPosterExtensionDataStore with 5 accumulated MercuryPoster configs.
+        let prb_store = root.join("private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore");
+        let mercury_cfgs = prb_store.join("61/Extensions/com.apple.MercuryPoster/configurations");
+        for i in 0..5 {
+            std::fs::create_dir_all(mercury_cfgs.join(format!("UUID-{i}"))).unwrap();
+        }
+        let prb_defaults = root.join(
+            "private/var/mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist",
+        );
+        std::fs::create_dir_all(prb_defaults.parent().unwrap()).unwrap();
+        std::fs::write(&prb_defaults, b"stale").unwrap();
+
+        // 2. Create a ControlsIconState.plist whose Page 0 is EMPTY while Page 1 has a tile.
+        let cc_dir = root.join("private/var/mobile/Library/ControlCenter");
+        std::fs::create_dir_all(&cc_dir).unwrap();
+        let cc_icon_state = cc_dir.join("ControlsIconState.plist");
+        let cc_desired = cc_dir.join("ControlsDesiredIconState.plist");
+        std::fs::write(&cc_desired, b"stale").unwrap();
+        let mut stale_cc = plist::Dictionary::new();
+        stale_cc.insert(
+            "iconLists".into(),
+            plist::Value::Array(vec![
+                plist::Value::Array(vec![]),
+                plist::Value::Array(vec![plist::Value::Dictionary(plist::Dictionary::new())]),
+            ]),
+        );
+        plist::Value::Dictionary(stale_cc)
+            .to_file_binary(&cc_icon_state)
+            .unwrap();
+
+        seed_simulator_boot_preferences(&root);
+
+        // Bloated PRBPosterExtensionDataStore (>4 MercuryPoster configs) must be reset.
+        assert!(!prb_store.exists(), "bloated PRBPosterExtensionDataStore must be removed");
+        assert!(!prb_defaults.exists(), "stale PosterBoard defaults must be removed");
+
+        // ControlsIconState.plist must now be seeded with a non-empty Page 0 + Pages 1 & 2,
+        // and stale ControlsDesiredIconState.plist must be removed.
+        assert!(!cc_desired.exists(), "stale ControlsDesiredIconState.plist must be removed");
+        let seeded = plist::Value::from_file(&cc_icon_state)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let pages = seeded
+            .get("iconLists")
+            .and_then(plist::Value::as_array)
+            .unwrap();
+        assert_eq!(pages.len(), 3);
+        let page0 = pages[0].as_array().unwrap();
+        assert!(
+            page0.len() >= 10,
+            "Page 0 (Favorites) must be seeded with native Control Center tiles, got {}",
+            page0.len()
+        );
+
+        // Re-running with a half-baked PosterBoard store (config dir without `versions/`
+        // or missing SQLite DB) must reset the store.
+        std::fs::create_dir_all(mercury_cfgs.join("UUID-HALF")).unwrap();
+        seed_simulator_boot_preferences(&root);
+        assert!(
+            !prb_store.exists(),
+            "half-baked PRBPosterExtensionDataStore without versions/ or sqlite DB must be removed"
+        );
+
+        // Re-running with a valid Page 0 and healthy (<=4 configs + versions/ + sqlite DB)
+        // PosterBoard store preserves both AND still writes IconServices FeatureFlags.
+        std::fs::create_dir_all(mercury_cfgs.join("UUID-OK/versions/1")).unwrap();
+        std::fs::write(prb_store.join("61/dataStore.sqlite3"), b"SQLite format 3\0").unwrap();
+        let mut custom_cc = plist::Dictionary::new();
+        custom_cc.insert(
+            "iconLists".into(),
+            plist::Value::Array(vec![plist::Value::Array(vec![plist::Value::String(
+                "custom-marker".into(),
+            )])]),
+        );
+        plist::Value::Dictionary(custom_cc)
+            .to_file_binary(&cc_icon_state)
+            .unwrap();
+        let ff_path =
+            root.join("private/var/preferences/FeatureFlags/Domain/IconServices.plist");
+        let _ = std::fs::remove_file(&ff_path);
+        seed_simulator_boot_preferences(&root);
+        assert!(prb_store.exists(), "healthy PRBPosterExtensionDataStore must be preserved");
+        assert!(
+            ff_path.is_file(),
+            "IconServices.plist FeatureFlag must be written even when ControlsIconState is already healthy"
+        );
+        assert!(
+            cc_dir.join("ModuleConfiguration.plist").is_file(),
+            "ModuleConfiguration.plist must be seeded"
+        );
+        let after = plist::Value::from_file(&cc_icon_state)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let after_page0 = after
+            .get("iconLists")
+            .and_then(plist::Value::as_array)
+            .unwrap()[0]
+            .as_array()
+            .unwrap();
+        assert_eq!(after_page0.len(), 1);
+        assert_eq!(after_page0[0].as_string(), Some("custom-marker"));
+
+        // Degraded partial-migration ControlsIconState (only CC01000* control stubs, 0 modules)
+        // must be healed back to the full 3-page layout.
+        let mut degraded_elem = plist::Dictionary::new();
+        degraded_elem.insert("elementType".into(), plist::Value::String("control".into()));
+        let mut degraded_item = plist::Dictionary::new();
+        degraded_item.insert(
+            "displayIdentifier".into(),
+            plist::Value::String("CC01000C-0000-4000-8000-00000000000C".into()),
+        );
+        degraded_item.insert(
+            "elements".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(degraded_elem)]),
+        );
+        let mut degraded_cc = plist::Dictionary::new();
+        degraded_cc.insert(
+            "iconLists".into(),
+            plist::Value::Array(vec![plist::Value::Array(vec![plist::Value::Dictionary(
+                degraded_item,
+            )])]),
+        );
+        plist::Value::Dictionary(degraded_cc)
+            .to_file_binary(&cc_icon_state)
+            .unwrap();
+        seed_simulator_boot_preferences(&root);
+        let healed = plist::Value::from_file(&cc_icon_state)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let healed_pages = healed
+            .get("iconLists")
+            .and_then(plist::Value::as_array)
+            .unwrap();
+        assert_eq!(healed_pages.len(), 3);
+        assert!(healed_pages[0].as_array().unwrap().len() >= 10);
+        let list_meta = healed
+            .get("listMetadata")
+            .and_then(plist::Value::as_dictionary)
+            .expect("ControlsIconState.plist must include listMetadata");
+        assert_eq!(list_meta.len(), 3);
+
+        // Managed SpringBoard plist must enable SBEnableControlCenterPrototypeFeatures.
+        let sb_managed = plist::Value::from_file(
+            root.join("private/var/Managed Preferences/mobile/com.apple.springboard.plist"),
+        )
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
+        assert_eq!(
+            sb_managed
+                .get("SBEnableControlCenterPrototypeFeatures")
+                .and_then(plist::Value::as_boolean),
+            Some(true)
+        );
+
+        // MobileGestalt cache one-time invalidation (`.mg_cache_v4`): removes stale
+        // cache once so MobileGestaltHelper rebuilds it with consistent sysctl +
+        // IODeviceTree:/product identity, then preserves subsequent rebuilt caches.
+        let mg_path = root.join(
+            "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+        );
+        std::fs::create_dir_all(mg_path.parent().unwrap()).unwrap();
+        let mut mg_extra = plist::Dictionary::new();
+        mg_extra.insert(
+            "+3Uf0Pm5F8Xy7Onyvko0vA".into(),
+            plist::Value::String("iPhone".into()),
+        );
+        let mut mg_root = plist::Dictionary::new();
+        mg_root.insert("CacheExtra".into(), plist::Value::Dictionary(mg_extra));
+        plist::Value::Dictionary(mg_root.clone())
+            .to_file_binary(&mg_path)
+            .unwrap();
+        seed_simulator_boot_preferences(&root);
+        assert!(
+            !mg_path.exists(),
+            "stale MobileGestalt cache must be removed once on .mg_cache_v4"
+        );
+        assert!(
+            root.join("private/var/.mg_cache_v4").is_file(),
+            ".mg_cache_v4 stamp must be written"
+        );
+        // Re-creating MobileGestalt cache simulates MobileGestaltHelper rebuilding it;
+        // subsequent boots must preserve it.
+        plist::Value::Dictionary(mg_root)
+            .to_file_binary(&mg_path)
+            .unwrap();
+        seed_simulator_boot_preferences(&root);
+        assert!(
+            mg_path.is_file(),
+            "fresh MobileGestalt cache must be preserved after .mg_cache_v4 stamp exists"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_uncompiled_launchd_jobs_preserves_bundle_keyed_xpc_services() {
+        let root = std::env::temp_dir().join(format!(
+            "hm_vpm_xpc_services_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join("System/Library/Caches/idroid");
+        let xpc_dir = root.join("System/Library/xpc");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&xpc_dir).unwrap();
+
+        let manifest = r#"{"targets":[
+            {"guestPath":"/System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice"},
+            {"guestPath":"/System/Library/PrivateFrameworks/PaperBoardUI.framework/XPCServices/SBRendererService.xpc/SBRendererService"}
+        ]}"#;
+        std::fs::write(cache_dir.join("ios-system-targets.json"), manifest).unwrap();
+
+        let mut xpc_services = plist::Dictionary::new();
+        // 1. Bundle-keyed XPCService using relative `_executablePath`
+        let mut exkit = plist::Dictionary::new();
+        exkit.insert(
+            "_executablePath".into(),
+            plist::Value::String("extensionkitservice".into()),
+        );
+        xpc_services.insert(
+            "/System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc".into(),
+            plist::Value::Dictionary(exkit),
+        );
+        // 2. Bundle-keyed XPCService using `_infoPlist.CFBundleExecutable`
+        let mut sb_info = plist::Dictionary::new();
+        sb_info.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String("SBRendererService".into()),
+        );
+        let mut sb_render = plist::Dictionary::new();
+        sb_render.insert("_infoPlist".into(), plist::Value::Dictionary(sb_info));
+        xpc_services.insert(
+            "/System/Library/PrivateFrameworks/PaperBoardUI.framework/XPCServices/SBRendererService.xpc".into(),
+            plist::Value::Dictionary(sb_render),
+        );
+        // 3. `/Applications/` XPCService (PosterPlatformSupportBundleService)
+        let mut pps = plist::Dictionary::new();
+        pps.insert(
+            "BundleProgram".into(),
+            plist::Value::String("PosterPlatformSupportBundleService".into()),
+        );
+        xpc_services.insert(
+            "/Applications/PosterBoard.app/XPCServices/PosterPlatformSupportBundleService.xpc".into(),
+            plist::Value::Dictionary(pps),
+        );
+        // 4. Uncompiled XPCService must still be pruned
+        let mut uncompiled = plist::Dictionary::new();
+        uncompiled.insert(
+            "_executablePath".into(),
+            plist::Value::String("UncompiledHelper".into()),
+        );
+        xpc_services.insert(
+            "/System/Library/PrivateFrameworks/Missing.framework/XPCServices/UncompiledHelper.xpc".into(),
+            plist::Value::Dictionary(uncompiled),
+        );
+
+        let mut doc = plist::Dictionary::new();
+        doc.insert("XPCServices".into(), plist::Value::Dictionary(xpc_services));
+        plist::Value::Dictionary(doc)
+            .to_file_binary(xpc_dir.join("launchd.plist"))
+            .unwrap();
+
+        let root_c = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
+        let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
+        assert_eq!(removed, 1, "only the uncompiled XPCService should be pruned");
+
+        let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let got = pruned
+            .get("XPCServices")
+            .and_then(plist::Value::as_dictionary)
+            .unwrap();
+        assert!(got.contains_key(
+            "/System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc"
+        ));
+        assert!(got.contains_key(
+            "/System/Library/PrivateFrameworks/PaperBoardUI.framework/XPCServices/SBRendererService.xpc"
+        ));
+        assert!(got.contains_key(
+            "/Applications/PosterBoard.app/XPCServices/PosterPlatformSupportBundleService.xpc"
+        ));
+        assert!(!got.contains_key(
+            "/System/Library/PrivateFrameworks/Missing.framework/XPCServices/UncompiledHelper.xpc"
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -334,6 +334,15 @@ pub type OnDemandSpawner = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Returns the virtual PID (`> 0`) or `0` if not registered.
 pub type OnDemandExecSpawner = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeServiceKind {
+    Parked,
+    Logd,
+    Notifyd,
+    Cfprefsd,
+    Timed,
+}
+
 #[derive(Default)]
 struct HubState {
     /// Registered live virtual processes (`pid -> *const Process`).
@@ -349,8 +358,11 @@ struct HubState {
     /// Virtual kernel-parked services for optional daemons whose binary is
     /// absent on disk (e.g. `com.apple.sleepd.sleepserver`).
     parked_services: HashMap<String, GlobalPortId>,
-    /// Global port IDs backed by the kernel parked stub rather than a live daemon.
+    /// Global port IDs backed by the kernel parked stub or a native in-process
+    /// service replacement rather than a live virtual daemon.
     parked_ports: HashSet<GlobalPortId>,
+    /// Native in-process service handler kind associated with each parked/native port.
+    native_port_kinds: HashMap<GlobalPortId, NativeServiceKind>,
     /// Optional on-demand daemon spawner hook (registered by native host).
     spawner: Option<OnDemandSpawner>,
     /// Optional executable spawner hook for Darwin `posix_spawn`.
@@ -454,6 +466,10 @@ pub struct MachHub {
     next_port_id: AtomicU64,
     inner: Mutex<HubState>,
     service_ready: Condvar,
+    native_logd: crate::services::NativeLogdEngine,
+    native_notifyd: crate::services::NativeNotifydEngine,
+    native_cfprefsd: crate::services::NativeCfprefsdEngine,
+    native_timed: crate::services::NativeTimedEngine,
 }
 
 unsafe impl Send for MachHub {}
@@ -479,7 +495,27 @@ impl MachHub {
             next_port_id: AtomicU64::new(1),
             inner: Mutex::new(HubState::default()),
             service_ready: Condvar::new(),
+            native_logd: crate::services::NativeLogdEngine::new(),
+            native_notifyd: crate::services::NativeNotifydEngine::new(),
+            native_cfprefsd: crate::services::NativeCfprefsdEngine::new(),
+            native_timed: crate::services::NativeTimedEngine::new(),
         }
+    }
+
+    pub fn native_logd(&self) -> &crate::services::NativeLogdEngine {
+        &self.native_logd
+    }
+
+    pub fn native_notifyd(&self) -> &crate::services::NativeNotifydEngine {
+        &self.native_notifyd
+    }
+
+    pub fn native_cfprefsd(&self) -> &crate::services::NativeCfprefsdEngine {
+        &self.native_cfprefsd
+    }
+
+    pub fn native_timed(&self) -> &crate::services::NativeTimedEngine {
+        &self.native_timed
     }
 
     fn alloc_global_id(&self) -> GlobalPortId {
@@ -840,6 +876,7 @@ impl MachHub {
     /// `launchd`), removing remaining services, firing `MACH_NOTIFY_DEAD_NAME`
     /// (72) on peer send rights, and releasing cross-process bindings.
     pub fn unregister_process(&self, pid: u32) {
+        self.native_notifyd.unregister_pid(pid);
         crate::iosurface::table().cleanup_process(pid, None);
         crate::darwin::iokit_sim::cleanup_process(pid);
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2091,23 +2128,26 @@ impl MachHub {
             || base.join("usr/libexec/sleepd").is_file()
     }
 
-    fn parked_bootstrap_lookup_service(bytes: &[u8], complex: bool) -> Option<&'static str> {
-        let payload = if !complex {
-            bytes.get(24..)
-        } else {
-            let mut off = 28usize;
-            let limit = bytes.len().min(28 + 16 * 16 + 16);
-            let mut found = None;
-            while off + 4 <= limit {
-                if read_u32(bytes, off) == crate::xpc::XPC_MAGIC {
-                    found = bytes.get(off..);
-                    break;
-                }
-                off += 4;
+    fn extract_xpc_payload(bytes: &[u8], complex: bool) -> Option<&[u8]> {
+        if !complex {
+            return bytes.get(24..);
+        }
+        let mut off = 28usize;
+        let limit = bytes.len().min(28 + 16 * 16 + 16);
+        while off + 4 <= limit {
+            if read_u32(bytes, off) == crate::xpc::XPC_MAGIC {
+                return bytes.get(off..);
             }
-            found
-        };
-        let payload = payload?;
+            off += 4;
+        }
+        None
+    }
+
+    fn parked_bootstrap_lookup_service(
+        bytes: &[u8],
+        complex: bool,
+    ) -> Option<(&'static str, NativeServiceKind)> {
+        let payload = Self::extract_xpc_payload(bytes, complex)?;
         let root = crate::xpc::XpcDecoder::parse_root(payload)?;
         let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
             .and_then(crate::xpc::XpcDecoder::integer);
@@ -2118,8 +2158,11 @@ impl MachHub {
             .and_then(crate::xpc::XpcDecoder::string)?
             .trim_end_matches('\0');
         match name {
+            // `com.apple.logd*`, `com.apple.system.notification_center`,
+            // `com.apple.cfprefsd.*`, and `com.apple.timed.xpc` stay on the
+            // native Apple daemons until Firehose/shmem/TMMachTime parity is complete.
             "com.apple.sleepd.sleepserver" if !Self::sleepd_binary_exists_on_disk() => {
-                Some("com.apple.sleepd.sleepserver")
+                Some(("com.apple.sleepd.sleepserver", NativeServiceKind::Parked))
             }
             _ => None,
         }
@@ -2559,6 +2602,11 @@ impl MachHub {
             return Some(MACH_SEND_INVALID_DEST);
         };
         if state.parked_ports.contains(&remote_binding.global_id) {
+            let svc_kind = state
+                .native_port_kinds
+                .get(&remote_binding.global_id)
+                .copied()
+                .unwrap_or(NativeServiceKind::Parked);
             let remote_disp = orig_bits & 0x1f;
             let local_disp = (orig_bits >> 8) & 0x1f;
             let orig_local_port = read_u32(&bytes, 12);
@@ -2597,6 +2645,7 @@ impl MachHub {
                         },
                     );
                     state.parked_ports.insert(conn_gid);
+                    state.native_port_kinds.insert(conn_gid, svc_kind);
                     if kept_send {
                         state.bindings.insert(
                             (sender.pid, conn_port),
@@ -2607,23 +2656,76 @@ impl MachHub {
                         );
                     }
                 }
-            } else if orig_local_port != 0 && local_disp != 0 {
-                let mut reply_buf = [0u8; 128];
-                if let Some(mut builder) =
-                    crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, orig_local_port)
-                {
-                    builder.set_message_id(0x2000_0000);
-                    if let Some(len) = builder.finish() {
-                        Self::queue_parked_xpc_reply(
-                            sender,
-                            orig_local_port,
-                            reply_buf[..len].to_vec(),
-                            0,
+                drop(state);
+                Self::dealloc_sender_ool(sender, &sender_deallocs);
+                return Some(0);
+            }
+            // Drop `HubState` lock before invoking native service engines so
+            // disk-backed services (cfprefsd) and cross-process fanout (notifyd)
+            // never contend with or deadlock on `self.inner`.
+            drop(state);
+
+            let reply_port = if orig_local_port != 0 && local_disp != 0 {
+                orig_local_port
+            } else {
+                0
+            };
+            match svc_kind {
+                NativeServiceKind::Logd => {
+                    let payload = Self::extract_xpc_payload(&bytes, complex);
+                    if let Some(reply) = self.native_logd.handle_message(payload, reply_port) {
+                        Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
+                    }
+                }
+                NativeServiceKind::Timed => {
+                    let payload = Self::extract_xpc_payload(&bytes, complex);
+                    if let Some(reply) = self.native_timed.handle_message(payload, reply_port) {
+                        Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
+                    }
+                }
+                NativeServiceKind::Cfprefsd => {
+                    let payload = Self::extract_xpc_payload(&bytes, complex);
+                    if let Some(reply) = self.native_cfprefsd.handle_message(payload, reply_port) {
+                        Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
+                    }
+                }
+                NativeServiceKind::Notifyd => {
+                    let outcome = self.native_notifyd.handle_mig(sender, &bytes);
+                    if let Some(reply) = outcome.reply {
+                        if reply_port != 0 {
+                            Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
+                        }
+                    }
+                    for delivery in outcome.deliveries {
+                        let msg = crate::services::NativeNotifydEngine::build_delivery_message(
+                            delivery,
+                        );
+                        self.send_kernel_notification(
+                            delivery.target_pid,
+                            delivery.target_port,
+                            msg,
                         );
                     }
                 }
+                NativeServiceKind::Parked => {
+                    if reply_port != 0 {
+                        let mut reply_buf = [0u8; 128];
+                        if let Some(mut builder) =
+                            crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)
+                        {
+                            builder.set_message_id(0x2000_0000);
+                            if let Some(len) = builder.finish() {
+                                Self::queue_parked_xpc_reply(
+                                    sender,
+                                    reply_port,
+                                    reply_buf[..len].to_vec(),
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
             }
-            drop(state);
             Self::dealloc_sender_ool(sender, &sender_deallocs);
             return Some(0);
         }
@@ -2645,11 +2747,13 @@ impl MachHub {
 
         if sim_mode
             && dest_pid == 1
-            && msg_id == 0x4000_0324
+            && (msg_id == 0x4000_0324 || msg_id == 0x4000_00cf)
             && orig_local_port != 0
             && local_disp != 0
         {
-            if let Some(parked_name) = Self::parked_bootstrap_lookup_service(&bytes, complex) {
+            if let Some((parked_name, svc_kind)) =
+                Self::parked_bootstrap_lookup_service(&bytes, complex)
+            {
                 if !state.services.contains_key(parked_name) {
                     let parked_gid = if let Some(&gid) = state.parked_services.get(parked_name) {
                         gid
@@ -2665,6 +2769,7 @@ impl MachHub {
                             },
                         );
                         state.parked_ports.insert(gid);
+                        state.native_port_kinds.insert(gid, svc_kind);
                         state.parked_services.insert(parked_name.to_string(), gid);
                         gid
                     };
@@ -2679,12 +2784,16 @@ impl MachHub {
                             remote_disp,
                         );
                         let mut reply_buf = [0u8; 512];
+                        // In simulator mode both `TASK_AUDIT_TOKEN` and
+                        // `encode_trailer_explicit` report `pidversion = 1`.
+                        // Passing `sender.thread_id` causes `libxpc` to abort
+                        // with "request originated from a different execcnt".
                         let len = crate::xpc::XpcEncoder::build_bootstrap_service_reply(
                             &mut reply_buf,
                             orig_local_port,
                             send_port,
                             sender.pid,
-                            sender.thread_id as u32,
+                            1,
                         );
                         write_u32(&mut reply_buf, 20, 0x2000_0000);
                         // Spoof `launchd` (pid=1) in the audit trailer so privileged
@@ -3172,24 +3281,23 @@ impl MachHub {
                 // Bounded diagnostic for `systemstatusd -> SpringBoard` status-bar domains (13/14).
                 if !patched_inline {
                     if let Some((dom, is_nil, detail)) = pre_dom_detail {
-                        if dom == crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_DATA_ADDITIONS
+                        if (dom == crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_DATA_ADDITIONS
                             || dom
-                                == crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_OVERRIDES
+                                == crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_OVERRIDES)
+                            && SS_DOM_LOGS.fetch_add(1, Ordering::Relaxed) < 8
                         {
-                            if SS_DOM_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
-                                crate::darwin::xpc::console_line(
-                                    sender,
-                                    format_args!(
-                                        "SimSystemStatusDomain(unpatched): pid={}->{} dom={} nil={} len={} detail=[{}]",
-                                        sender.pid,
-                                        dest_pid,
-                                        dom,
-                                        is_nil,
-                                        bytes.len(),
-                                        detail,
-                                    ),
-                                );
-                            }
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!(
+                                    "SimSystemStatusDomain(unpatched): pid={}->{} dom={} nil={} len={} detail=[{}]",
+                                    sender.pid,
+                                    dest_pid,
+                                    dom,
+                                    is_nil,
+                                    bytes.len(),
+                                    detail,
+                                ),
+                            );
                         }
                     }
                 }
@@ -3270,18 +3378,33 @@ impl MachHub {
             }
             if pb_pid != 0 && (sender.pid == pb_pid || dest_pid == pb_pid) && bytes.len() >= 36 {
                 static PB_WIRE_LOGS: AtomicU64 = AtomicU64::new(0);
+                static PB_EXT_WIRE_LOGS: AtomicU64 = AtomicU64::new(0);
                 let peer_pid = if sender.pid == pb_pid { dest_pid } else { sender.pid };
                 let peer_exe = crate::darwin::vpm_proc::executable_of(peer_pid);
                 let peer_short = peer_exe.rsplit('/').next().unwrap_or(&peer_exe);
+                let is_poster_ext_peer = peer_short.contains("Poster")
+                    || matches!(
+                        peer_short,
+                        "extensionkitservice"
+                            | "SBRendererService"
+                            | "PosterPlatformSupportBundleService"
+                    );
                 let interesting_peer = !matches!(peer_short, "notifyd" | "cfprefsd" | "logd");
-                if interesting_peer && PB_WIRE_LOGS.load(Ordering::Relaxed) < 32 {
+                let should_log = (is_poster_ext_peer
+                    && PB_EXT_WIRE_LOGS.load(Ordering::Relaxed) < 64)
+                    || (interesting_peer && PB_WIRE_LOGS.load(Ordering::Relaxed) < 32);
+                if should_log {
                     let ool_refs: Vec<&[u8]> =
                         ool_segments.iter().map(|s| s.data.as_slice()).collect();
                     let summary = crate::darwin::wifi::status_bar::summarize_xpc_wire_payload(
                         &bytes, &ool_refs,
                     );
                     if !summary.ends_with("tokens=[]") {
-                        PB_WIRE_LOGS.fetch_add(1, Ordering::Relaxed);
+                        if is_poster_ext_peer {
+                            PB_EXT_WIRE_LOGS.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            PB_WIRE_LOGS.fetch_add(1, Ordering::Relaxed);
+                        }
                         crate::darwin::xpc::console_line(
                             sender,
                             format_args!(
@@ -3289,6 +3412,68 @@ impl MachHub {
                                 sender.pid, dest_pid, peer_short, sb_msg_id, bytes.len(), summary,
                             ),
                         );
+                        if is_poster_ext_peer
+                            && (summary.contains("NSError") || summary.contains("<BSAction"))
+                        {
+                            // `console_line` uses a 256-byte FixedWriter, so skip the
+                            // repetitive BSActionResponse/NSError header prefix (start at
+                            // `yNSDomain` / `bplist17` / `objects`) and emit chunks <=180B
+                            // on dedicated lines so the full NSError domain/code/reason
+                            // is never truncated.
+                            let mut ascii = String::new();
+                            let scan_ascii = |slice: &[u8], out: &mut String| {
+                                let start_off = slice
+                                    .windows(9)
+                                    .position(|w| w == b"yNSDomain")
+                                    .or_else(|| {
+                                        slice.windows(8).position(|w| w == b"bplist17")
+                                    })
+                                    .unwrap_or(0);
+                                let mut i = start_off;
+                                while i < slice.len() && out.len() < 540 {
+                                    if (0x20..=0x7e).contains(&slice[i]) {
+                                        let start = i;
+                                        while i < slice.len() && (0x20..=0x7e).contains(&slice[i]) {
+                                            i += 1;
+                                        }
+                                        if i - start >= 3 {
+                                            if let Ok(s) = std::str::from_utf8(&slice[start..i]) {
+                                                let trimmed = s.trim();
+                                                if trimmed.len() >= 3 {
+                                                    if !out.is_empty() {
+                                                        out.push_str(" | ");
+                                                    }
+                                                    let take = trimmed
+                                                        .len()
+                                                        .min(540usize.saturating_sub(out.len()));
+                                                    out.push_str(&trimmed[..take]);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                            };
+                            scan_ascii(&bytes, &mut ascii);
+                            for blob in &ool_refs {
+                                if ascii.len() >= 540 {
+                                    break;
+                                }
+                                scan_ascii(blob, &mut ascii);
+                            }
+                            for (idx, chunk) in ascii.as_bytes().chunks(175).take(3).enumerate() {
+                                if let Ok(s) = std::str::from_utf8(chunk) {
+                                    crate::darwin::xpc::console_line(
+                                        sender,
+                                        format_args!(
+                                            "SimPosterErr#{}: pid={}->{}({}) [{}]",
+                                            idx, sender.pid, dest_pid, peer_short, s,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -5045,5 +5230,200 @@ mod tests {
             .pop_matching(&launchd.ports, launchd_recv)
             .expect("launchd must receive 0x4000_0324 lookup for duetactivityscheduler");
         assert_eq!(read_u32(&forwarded.bytes, 20), 0x4000_0324);
+    }
+
+    #[test]
+    fn native_tier1_services_route_end_to_end_without_waking_launchd() {
+        let hub = Arc::new(MachHub::new());
+        let mut launchd_vm = FakeVm::new();
+        let mut sb_vm = FakeVm::new();
+        let mut app_vm = FakeVm::new();
+        let launchd = make_virtual_process(1, hub.clone(), &mut launchd_vm);
+        let sb = make_virtual_process(26, hub.clone(), &mut sb_vm);
+        let app = make_virtual_process(60, hub.clone(), &mut app_vm);
+
+        let launchd_recv = hub
+            .check_in_service(&launchd, "com.apple.xpc.launchd.tier1_test")
+            .expect("launchd check_in");
+        let sb_to_launchd = hub
+            .lookup_service(&sb, "com.apple.xpc.launchd.tier1_test")
+            .expect("sb->launchd");
+        let app_to_launchd = hub
+            .lookup_service(&app, "com.apple.xpc.launchd.tier1_test")
+            .expect("app->launchd");
+
+        let lookup_service = |proc_: &Process,
+                              vm: &mut FakeVm,
+                              to_launchd: u32,
+                              msg_id: u32,
+                              svc: &str,
+                              addr: usize|
+         -> u32 {
+            let reply_port = proc_.ports.construct(0).unwrap();
+            let mut req_buf = [0u8; 512];
+            let mut b = crate::xpc::XpcReplyBuilder::new_simple(&mut req_buf, reply_port).unwrap();
+            b.put_string(b"name", svc.as_bytes()).unwrap();
+            b.put_uint64(b"routine", 207).unwrap();
+            let len = b.finish().unwrap();
+            write_u32(&mut req_buf, 0, 0x1513);
+            write_u32(&mut req_buf, 8, to_launchd);
+            write_u32(&mut req_buf, 12, reply_port);
+            write_u32(&mut req_buf, 20, msg_id);
+            vm.mem[addr..addr + len].copy_from_slice(&req_buf[..len]);
+            assert_eq!(
+                hub.try_route_send_with_mode(proc_, addr as u64, len, &[], None, true),
+                Some(0)
+            );
+            let reply = proc_
+                .vpm_inbox
+                .pop_matching(&proc_.ports, reply_port)
+                .expect("bootstrap reply");
+            assert_eq!(reply.sender_pid, 1);
+            assert_eq!(read_u32(&reply.bytes, 20), 0x2000_0000);
+            read_u32(&reply.bytes, 28)
+        };
+
+        let do_w00t = |proc_: &Process, vm: &mut FakeVm, svc_port: u32, addr: usize| -> u32 {
+            let conn_port = proc_.ports.construct(0x10).unwrap();
+            let client_ev = proc_.ports.construct(0).unwrap();
+            write_u32(&mut vm.mem, addr, 0x8000_0013);
+            write_u32(&mut vm.mem, addr + 4, 52);
+            write_u32(&mut vm.mem, addr + 8, svc_port);
+            write_u32(&mut vm.mem, addr + 20, 0x7730_3074);
+            write_u32(&mut vm.mem, addr + 24, 2);
+            write_u32(&mut vm.mem, addr + 28, conn_port);
+            vm.mem[addr + 38] = MACH_MSG_TYPE_MOVE_RECEIVE as u8;
+            vm.mem[addr + 39] = MACH_MSG_PORT_DESCRIPTOR;
+            write_u32(&mut vm.mem, addr + 40, client_ev);
+            vm.mem[addr + 50] = MACH_MSG_TYPE_MAKE_SEND as u8;
+            vm.mem[addr + 51] = MACH_MSG_PORT_DESCRIPTOR;
+            assert_eq!(
+                hub.try_route_send_with_mode(proc_, addr as u64, 52, &[], None, true),
+                Some(0)
+            );
+            conn_port
+        };
+
+        // 1. logd: lookup + w00t + fire-and-forget
+        let logd_port = lookup_service(&sb, &mut sb_vm, sb_to_launchd, 0x4000_0324, "com.apple.logd", 0x400);
+        let logd_conn = do_w00t(&sb, &mut sb_vm, logd_port, 0x600);
+        let mut log_msg = [0u8; 64];
+        let log_b = crate::xpc::XpcReplyBuilder::new_simple(&mut log_msg, 0).unwrap();
+        let log_len = log_b.finish().unwrap();
+        write_u32(&mut log_msg, 0, 0x0013);
+        write_u32(&mut log_msg, 8, logd_conn);
+        write_u32(&mut log_msg, 12, 0);
+        write_u32(&mut log_msg, 20, 0x1000_0000);
+        sb_vm.mem[0x800..0x800 + log_len].copy_from_slice(&log_msg[..log_len]);
+        assert_eq!(
+            hub.try_route_send_with_mode(&sb, 0x800, log_len, &[], None, true),
+            Some(0)
+        );
+        assert_eq!(hub.native_logd().messages_received(), 1);
+
+        // 2. timed: lookup + w00t + TMGetReferenceTime
+        let timed_port = lookup_service(
+            &sb,
+            &mut sb_vm,
+            sb_to_launchd,
+            0x4000_0324,
+            "com.apple.timed.xpc",
+            0x900,
+        );
+        let timed_conn = do_w00t(&sb, &mut sb_vm, timed_port, 0xb00);
+        let timed_reply_p = sb.ports.construct(0).unwrap();
+        let mut tbuf = [0u8; 256];
+        let mut tb = crate::xpc::XpcReplyBuilder::new_simple(&mut tbuf, timed_reply_p).unwrap();
+        tb.put_string(b"TMCommand", b"TMGetReferenceTime").unwrap();
+        let tlen = tb.finish().unwrap();
+        write_u32(&mut tbuf, 0, 0x1513);
+        write_u32(&mut tbuf, 8, timed_conn);
+        write_u32(&mut tbuf, 12, timed_reply_p);
+        write_u32(&mut tbuf, 20, 0x1000_0000);
+        sb_vm.mem[0xd00..0xd00 + tlen].copy_from_slice(&tbuf[..tlen]);
+        assert_eq!(
+            hub.try_route_send_with_mode(&sb, 0xd00, tlen, &[], None, true),
+            Some(0)
+        );
+        let timed_reply = sb
+            .vpm_inbox
+            .pop_matching(&sb.ports, timed_reply_p)
+            .expect("timed reply");
+        let timed_root = crate::xpc::XpcDecoder::parse_root(&timed_reply.bytes[24..]).unwrap();
+        assert!(crate::xpc::XpcDecoder::dictionary_get(timed_root, b"TMCurrentTime").is_some());
+
+        // 3. notifyd via 0x4000_00cf (bootstrap_look_up): cross-VPM common port delivery
+        let sb_notify = lookup_service(
+            &sb,
+            &mut sb_vm,
+            sb_to_launchd,
+            0x4000_00cf,
+            "com.apple.system.notification_center",
+            0x1000,
+        );
+        let app_notify = lookup_service(
+            &app,
+            &mut app_vm,
+            app_to_launchd,
+            0x4000_00cf,
+            "com.apple.system.notification_center",
+            0x400,
+        );
+
+        // sb requests common port (1025)
+        let cp_reply = sb.ports.construct(0).unwrap();
+        write_u32(&mut sb_vm.mem, 0x1200, 0x1513);
+        write_u32(&mut sb_vm.mem, 0x1204, 24);
+        write_u32(&mut sb_vm.mem, 0x1208, sb_notify);
+        write_u32(&mut sb_vm.mem, 0x120c, cp_reply);
+        write_u32(&mut sb_vm.mem, 0x1214, 1025);
+        assert_eq!(hub.try_route_send_with_mode(&sb, 0x1200, 24, &[], None, true), Some(0));
+        let cp_msg = sb.vpm_inbox.pop_matching(&sb.ports, cp_reply).unwrap();
+        let sb_common_port = read_u32(&cp_msg.bytes, 28);
+        assert!(sb.ports.has_receive(sb_common_port));
+
+        // sb registers token 11 for "com.test.ping" (1026)
+        let name = b"com.test.ping\0\0\0"; // 16 bytes aligned
+        let reg_len = 32 + 8 + name.len() + 4;
+        write_u32(&mut sb_vm.mem, 0x1300, 0x0013);
+        write_u32(&mut sb_vm.mem, 0x1304, reg_len as u32);
+        write_u32(&mut sb_vm.mem, 0x1308, sb_notify);
+        write_u32(&mut sb_vm.mem, 0x1314, 1026);
+        sb_vm.mem[0x1318..0x1320].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        write_u32(&mut sb_vm.mem, 0x1320, 0);
+        write_u32(&mut sb_vm.mem, 0x1324, 14);
+        sb_vm.mem[0x1328..0x1328 + name.len()].copy_from_slice(name);
+        write_u32(&mut sb_vm.mem, 0x1328 + name.len(), 11);
+        assert_eq!(
+            hub.try_route_send_with_mode(&sb, 0x1300, reg_len, &[], None, true),
+            Some(0)
+        );
+
+        // app posts "com.test.ping" (1010) -> sb receives Mach msg with msgh_id=11 on sb_common_port!
+        let post_len = 32 + 8 + name.len() + 4;
+        write_u32(&mut app_vm.mem, 0x700, 0x0013);
+        write_u32(&mut app_vm.mem, 0x704, post_len as u32);
+        write_u32(&mut app_vm.mem, 0x708, app_notify);
+        write_u32(&mut app_vm.mem, 0x714, 1010);
+        app_vm.mem[0x718..0x720].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        write_u32(&mut app_vm.mem, 0x720, 0);
+        write_u32(&mut app_vm.mem, 0x724, 14);
+        app_vm.mem[0x728..0x728 + name.len()].copy_from_slice(name);
+        write_u32(&mut app_vm.mem, 0x728 + name.len(), 0);
+        assert_eq!(
+            hub.try_route_send_with_mode(&app, 0x700, post_len, &[], None, true),
+            Some(0)
+        );
+        let delivered = sb
+            .vpm_inbox
+            .pop_matching(&sb.ports, sb_common_port)
+            .expect("sb must receive cross-VPM notify_post wakeup");
+        assert_eq!(read_u32(&delivered.bytes, 20), 11);
+
+        // launchd must never have been woken for any of these native lookups!
+        assert!(launchd
+            .vpm_inbox
+            .pop_matching(&launchd.ports, launchd_recv)
+            .is_none());
     }
 }

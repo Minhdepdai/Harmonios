@@ -835,7 +835,23 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         Dl_info targetInfo {};
         if (dladdr(target->segments, &targetInfo) && targetInfo.dli_fname && targetInfo.dli_fbase) {
             if (sharedOverlayPath.empty() || sharedOverlayPath != targetInfo.dli_fname) {
-                applyOverlayLibrary(targetInfo.dli_fname, !sharedOverlayPath.empty());
+                const bool isBackboarddTarget =
+                    std::strstr(targetInfo.dli_fname, "libhm_sys_backboardd.so") != nullptr;
+                const char *forceSw = std::getenv("HM_BACKBOARDD_SW_RENDERER");
+                const bool allowBackboarddSwPatch = forceSw && forceSw[0] == '1';
+                if (isBackboarddTarget && !sharedOverlayPath.empty() && !allowBackboarddSwPatch) {
+                    // `libhm_sys_backboardd.so`'s target overlay contains the legacy
+                    // CPU-fallback QuartzCore patches (`AccelServer::renderer -> sw_renderer`
+                    // and `CAMetalContextCreate -> return 0`). Skip applying them so
+                    // backboardd uses the native Vulkan Metal compositor (matching iDroid's
+                    // `restore_metal_compositor()`).
+#ifdef __OHOS__
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCache",
+                        "Skipping legacy backboardd sw_renderer target overlay for Metal GPU compositing");
+#endif
+                } else {
+                    applyOverlayLibrary(targetInfo.dli_fname, !sharedOverlayPath.empty());
+                }
             }
         }
     }

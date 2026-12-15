@@ -4,6 +4,63 @@
 
 namespace hm::probe {
 
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+namespace {
+
+// Pure leaf IMP (`mov w0, #0; ret`): safe to invoke directly from guest ARM64
+// code with guest x18 active (touches no host TLS or libc state).
+bool SimIconServicesReturnFalse(void *, void *)
+{
+    return false;
+}
+
+int DisableIconServicesGlassInGuest()
+{
+    using GetClassFn = void *(*)(const char *);
+    using RegisterSelFn = void *(*)(const char *);
+    using GetMethodFn = void *(*)(void *, void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getClass = reinterpret_cast<GetClassFn>(GuestObjcRuntimeSymbol("_objc_getClass"));
+    const auto regSel = reinterpret_cast<RegisterSelFn>(GuestObjcRuntimeSymbol("_sel_registerName"));
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getClass || !regSel || !getMethod || !setImp) return 0;
+
+    int swizzled = 0;
+    auto swizzleFalse = [&](const char *clsName, const char *selName) {
+        SyncCurrentGuestX18();
+        void *cls = getClass(clsName);
+        if (!cls) return;
+        SyncCurrentGuestX18();
+        void *sel = regSel(selName);
+        if (!sel) return;
+        SyncCurrentGuestX18();
+        void *method = getMethod(cls, sel);
+        if (!method) return;
+        SyncCurrentGuestX18();
+        (void)setImp(method, reinterpret_cast<void *>(&SimIconServicesReturnFalse));
+        ++swizzled;
+    };
+
+    // iOS 27 IconServices compiles isEnhancedGlassEnabled / isSolariumEnabled /
+    // isSolariumCornerRadiusEnabled to hardcoded `mov w0, #1; ret`, ignoring
+    // FeatureFlags plists and FEATUREFLAGS_DISABLED. Swizzle them to NO so
+    // iconservicesagent renders standard fast icons instead of stalling in
+    // multi-second CPU CoreImage/RenderBox Liquid Glass shaders.
+    swizzleFalse("ISDefaults", "isEnhancedGlassEnabled");
+    swizzleFalse("ISDefaults", "isSolariumEnabled");
+    swizzleFalse("ISDefaults", "isSolariumCornerRadiusEnabled");
+    swizzleFalse("ISDefaults", "iconStackAppIconsAllowed");
+    swizzleFalse("ISDefaults", "isDarkIconSegmentationEnabled");
+    swizzleFalse("ISDefaults", "isIconSegmentationAnalyticsForAllIconsEnabled");
+    swizzleFalse("ISCompositor", "canUseCoreImage");
+    swizzleFalse("ISCompositor", "canUseCoreImageForEffects");
+    return swizzled;
+}
+
+} // namespace
+#endif
+
 extern "C" uint64_t hm_scene_probe_from_guest()
 {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
@@ -21,6 +78,12 @@ extern "C" uint64_t hm_scene_probe_from_guest()
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                 "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d",
                 static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0);
+            if (CurrentSession().simDisableIconGlass.exchange(false, std::memory_order_acq_rel)) {
+                const int swizzled = DisableIconServicesGlassInGuest();
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                    "Disabled IconServices EnhancedGlass/Solarium/CoreImage for pid=%{public}llu swizzled=%{public}d",
+                    static_cast<unsigned long long>(CurrentSession().logicalPid), swizzled);
+            }
         } else {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
                 "Shared Vulkan MTLDevice registration faulted for pid=%{public}llu",

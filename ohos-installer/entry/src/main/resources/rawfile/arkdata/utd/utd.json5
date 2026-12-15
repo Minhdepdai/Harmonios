@@ -42,6 +42,20 @@
       ],
       "Description": "Debian Package (.deb)",
       "ReferenceURL": ""
+    },
+    {
+      "TypeId": "fun.oboard.harmonios.installer.app",
+      "BelongingToTypes": [
+        "general.archive"
+      ],
+      "FilenameExtensions": [
+        ".app"
+      ],
+      "MIMETypes": [
+        "application/x-ios-app-bundle"
+      ],
+      "Description": "iOS App Bundle (.app)",
+      "ReferenceURL": ""
     }
   ]
 }

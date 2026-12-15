@@ -1,6 +1,7 @@
+use flate2::read::GzDecoder;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -312,6 +313,193 @@ fn merge_bundled_deb_frameworks(data_dir: &Path, app_dir: &Path) -> Result<(), S
     Ok(())
 }
 
+fn sanitize_tar_rel_path(raw: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            Component::ParentDir => return None,
+            Component::Normal(seg) => clean.push(seg),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn unpack_tar_reader_safe<R: Read>(reader: R, data_dir: &Path) -> Result<(), String> {
+    let mut archive = tar::Archive::new(reader);
+    let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("failed to read tar entries: {e}"))?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("corrupt tar entry: {e}"))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("invalid tar entry path: {e}"))?
+            .into_owned();
+        let Some(rel) = sanitize_tar_rel_path(&raw_path) else {
+            continue;
+        };
+        let dst = data_dir.join(&rel);
+        let etype = entry.header().entry_type();
+        if etype.is_dir() {
+            fs::create_dir_all(&dst)
+                .map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+        } else if etype.is_file() {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create parent {}: {e}", parent.display()))?;
+            }
+            let mut out = File::create(&dst)
+                .map_err(|e| format!("create file {}: {e}", dst.display()))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("extract file {}: {e}", dst.display()))?;
+        } else if etype.is_symlink() {
+            if let Ok(Some(target)) = entry.link_name() {
+                let target_buf = target.into_owned();
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::remove_file(&dst);
+                #[cfg(unix)]
+                {
+                    if std::os::unix::fs::symlink(&target_buf, &dst).is_err() {
+                        // HarmonyOS app sandbox denies symlink() with EPERM; materialize after unpack.
+                        deferred_symlinks.push((dst, target_buf));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    deferred_symlinks.push((dst, target_buf));
+                }
+            }
+        } else if etype.is_hard_link() {
+            if let Ok(Some(target)) = entry.link_name() {
+                if let Some(target_rel) = sanitize_tar_rel_path(&target) {
+                    deferred_hardlinks.push((dst, data_dir.join(target_rel)));
+                }
+            }
+        }
+    }
+
+    let root_guard = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    for (dst, src) in deferred_hardlinks {
+        if src.is_file() {
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+    for (dst, target) in deferred_symlinks {
+        let candidate = if target.is_absolute() {
+            sanitize_tar_rel_path(&target).map(|r| data_dir.join(r))
+        } else {
+            dst.parent().map(|p| p.join(&target))
+        };
+        let Some(cand) = candidate else {
+            continue;
+        };
+        let Ok(resolved) = fs::canonicalize(&cand) else {
+            continue;
+        };
+        if !resolved.starts_with(&root_guard) {
+            continue;
+        }
+        if resolved.is_dir() {
+            let _ = copy_dir_deref(&resolved, &dst, &root_guard);
+        } else if resolved.is_file() {
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&resolved, &dst);
+        }
+    }
+
+    Ok(())
+}
+
+/// Pure-Rust extraction of Debian `data.tar*` members supporting uncompressed `.tar`,
+/// `.tar.gz`, `.tar.xz`, `.tar.lzma`, `.tar.zst` (plus external `tar` fallback for `.tar.bz2`).
+fn extract_data_tar_member(
+    data_tar_name: &str,
+    data_tar_path: &Path,
+    data_dir: &Path,
+) -> Result<(), String> {
+    let lower = data_tar_name.to_ascii_lowercase();
+    let mut magic = [0u8; 6];
+    let magic_len = {
+        let mut f = File::open(data_tar_path)
+            .map_err(|e| format!("failed to open temp {data_tar_name}: {e}"))?;
+        f.read(&mut magic).unwrap_or(0)
+    };
+
+    let is_gz = lower.ends_with(".gz")
+        || lower.ends_with(".tgz")
+        || (magic_len >= 2 && magic[0] == 0x1f && magic[1] == 0x8b);
+    let is_xz = lower.ends_with(".xz")
+        || (magic_len >= 6 && &magic[..6] == b"\xfd7zXZ\x00");
+    let is_lzma = lower.ends_with(".lzma") || lower.ends_with(".tlz");
+    let is_zst = lower.ends_with(".zst")
+        || lower.ends_with(".zstd")
+        || (magic_len >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd]);
+    let is_bz2 = lower.ends_with(".bz2") || (magic_len >= 3 && &magic[..3] == b"BZh");
+
+    if is_gz {
+        let f = File::open(data_tar_path).map_err(|e| e.to_string())?;
+        let decoder = GzDecoder::new(BufReader::new(f));
+        return unpack_tar_reader_safe(decoder, data_dir);
+    }
+    if is_xz {
+        let f = File::open(data_tar_path).map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(f);
+        let mut tar_bytes = Vec::new();
+        lzma_rs::xz_decompress(&mut reader, &mut tar_bytes)
+            .map_err(|e| format!("failed to decompress {data_tar_name} (xz): {e}"))?;
+        return unpack_tar_reader_safe(Cursor::new(tar_bytes), data_dir);
+    }
+    if is_lzma {
+        let f = File::open(data_tar_path).map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(f);
+        let mut tar_bytes = Vec::new();
+        lzma_rs::lzma_decompress(&mut reader, &mut tar_bytes)
+            .map_err(|e| format!("failed to decompress {data_tar_name} (lzma): {e}"))?;
+        return unpack_tar_reader_safe(Cursor::new(tar_bytes), data_dir);
+    }
+    if is_zst {
+        let f = File::open(data_tar_path).map_err(|e| e.to_string())?;
+        let decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::new(f))
+            .map_err(|e| format!("failed to initialize zstd decoder for {data_tar_name}: {e}"))?;
+        return unpack_tar_reader_safe(decoder, data_dir);
+    }
+    if is_bz2 {
+        let tar_output = Command::new("tar")
+            .arg("-xjf")
+            .arg(data_tar_path)
+            .arg("-C")
+            .arg(data_dir)
+            .output()
+            .map_err(|e| {
+                format!("failed to extract bzip2 .deb ({data_tar_name}); please repack with gzip/xz/zstd: {e}")
+            })?;
+        if !tar_output.status.success() {
+            let stderr = String::from_utf8_lossy(&tar_output.stderr).trim().to_string();
+            return Err(format!("failed to extract {data_tar_name}: {stderr}"));
+        }
+        return Ok(());
+    }
+
+    // Default: uncompressed data.tar
+    let f = File::open(data_tar_path).map_err(|e| e.to_string())?;
+    unpack_tar_reader_safe(BufReader::new(f), data_dir)
+}
+
 /// Extract an iOS jailbreak `.deb` package (`ar` archive containing `data.tar.*`)
 /// into a temporary directory and locate its `.app` bundle (supporting both
 /// rootful `Applications/*.app` and rootless `var/jb/Applications/*.app` layouts).
@@ -370,23 +558,9 @@ pub fn extract_deb_app(deb_path: &Path) -> Result<ExtractedDeb, String> {
         out.flush().map_err(|e| e.to_string())?;
     }
 
-    let tar_output = Command::new("tar")
-        .arg("-xf")
-        .arg(&data_tar_path)
-        .arg("-C")
-        .arg(&data_dir)
-        .output()
-        .map_err(|e| format!("failed to run `tar` to extract {data_tar_name}: {e}"))?;
+    let extract_res = extract_data_tar_member(data_tar_name, &data_tar_path, &data_dir);
     let _ = fs::remove_file(&data_tar_path);
-    if !tar_output.status.success() {
-        let stderr = String::from_utf8_lossy(&tar_output.stderr).trim().to_string();
-        return Err(format!(
-            "failed to extract {} from {}: {}",
-            data_member.name,
-            deb_path.display(),
-            stderr
-        ));
-    }
+    extract_res?;
 
     // Search standard jailbreak app locations first (rootful + rootless)
     let mut candidates = Vec::new();
@@ -579,6 +753,45 @@ mod tests {
 
         let err = extract_deb_app(&deb_path).err().unwrap();
         assert!(err.contains("no iOS .app bundle found"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_xz_and_lzma_and_uncompressed_deb_apps() {
+        let dir = std::env::temp_dir().join(format!("hm-deb-test-formats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut tar_bytes = Vec::new();
+        tar_bytes.extend_from_slice(&tar_entry("Applications/Demo.app/Info.plist", TEST_PLIST));
+        tar_bytes.extend_from_slice(&tar_entry("Applications/Demo.app/Demo", b"\xcf\xfa\xed\xfe"));
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+        // 1. Uncompressed data.tar
+        let deb_raw = dir.join("demo_raw.deb");
+        fs::write(&deb_raw, build_ar(&[("debian-binary", b"2.0\n"), ("data.tar", &tar_bytes)])).unwrap();
+        let ex_raw = extract_deb_app(&deb_raw).unwrap();
+        assert_eq!(ex_raw.app_dir_name, "Demo.app");
+        assert!(ex_raw.app_dir.join("Info.plist").is_file());
+
+        // 2. data.tar.xz
+        let mut xz_bytes = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(&tar_bytes), &mut xz_bytes).unwrap();
+        let deb_xz = dir.join("demo_xz.deb");
+        fs::write(&deb_xz, build_ar(&[("debian-binary", b"2.0\n"), ("data.tar.xz", &xz_bytes)])).unwrap();
+        let ex_xz = extract_deb_app(&deb_xz).unwrap();
+        assert_eq!(ex_xz.app_dir_name, "Demo.app");
+        assert_eq!(fs::read(ex_xz.app_dir.join("Demo")).unwrap(), b"\xcf\xfa\xed\xfe");
+
+        // 3. data.tar.lzma
+        let mut lzma_bytes = Vec::new();
+        lzma_rs::lzma_compress(&mut Cursor::new(&tar_bytes), &mut lzma_bytes).unwrap();
+        let deb_lzma = dir.join("demo_lzma.deb");
+        fs::write(&deb_lzma, build_ar(&[("debian-binary", b"2.0\n"), ("data.tar.lzma", &lzma_bytes)])).unwrap();
+        let ex_lzma = extract_deb_app(&deb_lzma).unwrap();
+        assert_eq!(ex_lzma.app_dir_name, "Demo.app");
+        assert!(ex_lzma.app_dir.join("Info.plist").is_file());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

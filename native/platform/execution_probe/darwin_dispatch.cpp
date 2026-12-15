@@ -453,7 +453,13 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         // The packer replaces dispatch_main's initial NOP. This is a stable
         // lifecycle boundary: UIApplication exists, but the main queue has not
         // started its long-running service loop yet.
-        if (!guestWorker && sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
+        if (isFullSim && !guestWorker &&
+            CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
+            !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
+            simMetalRegisterPending = true;
+            sceneResumePc = pc + 4;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else if (!guestWorker && sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;

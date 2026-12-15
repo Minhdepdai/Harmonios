@@ -823,10 +823,10 @@ fn read_bplist17_string(buf: &[u8], pos: usize) -> Option<String> {
             let byte_len = units.checked_mul(2)?;
             let end = start.checked_add(byte_len)?;
             let raw = buf.get(start..end)?;
-            let code_units: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
+            let mut code_units = Vec::with_capacity(units);
+            for i in (0..byte_len).step_by(2) {
+                code_units.push(u16::from_le_bytes([raw[i], raw[i + 1]]));
+            }
             String::from_utf16(&code_units).ok()
         }
         0x70..=0x7f => {
@@ -1327,7 +1327,7 @@ pub fn patch_system_status_bplist17(
     let call = parse_bplist17_observe_data(bplist)?;
     match call.domain {
         ST_DOMAIN_STATUS_BAR_OVERRIDES if !snap.time_string.is_empty() => {
-            if !bplist17_overrides_needs_patch(bplist, call.arg0_pos) {
+            if !bplist17_overrides_needs_patch(bplist, call.arg0_pos, snap) {
                 return None;
             }
             let out = encode_bplist17_observe_status_bar_overrides(call.signature, snap);

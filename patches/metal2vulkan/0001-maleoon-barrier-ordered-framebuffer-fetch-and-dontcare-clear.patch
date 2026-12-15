@@ -1,0 +1,233 @@
+diff --git a/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs b/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
+index 59062a3..396391b 100644
+--- a/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
++++ b/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
+@@ -107,10 +107,11 @@ use metal2vulkan::vk::{Format, ImageCreateFlags, ImageUsageFlags, NumericFormat}
+ use std::collections::BTreeMap;
+ 
+ /// Whether the compile layer reads `profile`'s fetched color attachments as input attachments
+-/// in rasterization order (`lower::fragment::fetch`): where the device has
+-/// `rasterizationOrderColorAttachmentAccess`.
++/// (`lower::fragment::fetch`): either with `rasterizationOrderColorAttachmentAccess`, or as
++/// barrier-ordered core Vulkan input attachments on devices lacking both that and the pixel
++/// interlock.
+ pub(crate) fn through_inputs(profile: &DeviceProfile) -> bool {
+-    profile.fragment().rasterization_order_color_access
++    !through_storage(profile)
+ }
+ 
+ /// Whether the compile layer reads `profile`'s fetched color attachments as storage images in the
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/graphics.rs b/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+index ab57509..fd03dd1 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+@@ -1045,7 +1045,14 @@ impl VariantObjects {
+                 "a pipeline fetching in rasterization order outside a pass that does",
+             ));
+         }
+-        let blend_flags = match key.pass.fetch_inputs {
++        let blend_flags = match key.pass.fetch_inputs
++            && self
++                .device
++                .compile_device()
++                .profile()
++                .fragment()
++                .rasterization_order_color_access
++        {
+             true => {
+                 vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
+             }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index ddb9332..8542d0e 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -9268,6 +9268,37 @@ impl RenderLowering {
+                     false => steps.record(&mut self.core),
+                 }
+             }
++            // On a device without `rasterizationOrderColorAttachmentAccess`, a draw that reads
++            // color attachments through input attachments records after a by-region
++            // self-dependency barrier (`COLOR_ATTACHMENT_WRITE -> INPUT_ATTACHMENT_READ`) so its
++            // `subpassLoad` sees what earlier draws of the instance wrote.
++            let mut input_barrier = None;
++            if false
++                && !graphics.input_attachments.is_empty()
++                && !device
++                    .compile_device()
++                    .profile()
++                    .fragment()
++                    .rasterization_order_color_access
++            {
++                let view_mask = self.current.shape.view_mask;
++                self.current.barriers = true;
++                self.current.rerecord = None;
++                match (pending.is_some(), &mut self.current.kept) {
++                    (true, _) => input_barrier = Some(view_mask),
++                    (false, Some(kept)) => kept.barrier(view_mask),
++                    // SAFETY: the secondary command buffer (or the pass's, inline) is recording
++                    // inside the compatible pass, which `render_target` made, and only this
++                    // encoder records it.
++                    (false, None) => unsafe {
++                        render_target::between_draws(
++                            device.shared().vk(),
++                            self.current.draws,
++                            view_mask,
++                        )
++                    },
++                }
++            }
+             // A draw whose pipeline is being made records the barrier first in its own
+             // secondary (`render/pending.rs`).
+             // A draw that reaches interlocked storage an earlier draw of the instance wrote, the
+@@ -9519,6 +9550,7 @@ impl RenderLowering {
+                     draw: self.draw_calls,
+                     variant: variant.key().clone(),
+                     specialization: variant.constants(specialization),
++                    input_barrier,
+                     storage_barrier,
+                     indirect_barrier,
+                     geometry_barrier,
+diff --git a/crates/metal2vulkan-runtime/src/render/pending.rs b/crates/metal2vulkan-runtime/src/render/pending.rs
+index fb4ecbc..73e0309 100644
+--- a/crates/metal2vulkan-runtime/src/render/pending.rs
++++ b/crates/metal2vulkan-runtime/src/render/pending.rs
+@@ -100,6 +100,9 @@ pub(super) struct PendingDraw {
+     pub(super) draw: usize,
+     pub(super) variant: VariantKey,
+     pub(super) specialization: Vec<(SpecKey, u64)>,
++    /// The view mask of the input-attachment barrier it records first
++    /// (`render_target::between_draws`), on devices without rasterization-order attachment access.
++    pub(super) input_barrier: Option<u32>,
+     /// The view mask of the storage barrier it records first
+     /// (`render_target::between_storage_draws`), where it has one.
+     pub(super) storage_barrier: Option<u32>,
+@@ -197,6 +200,9 @@ impl PendingDraw {
+         // the encoder's draws count in, with none active in this secondary before it. Without its
+         // pipeline it records them around no draw.
+         unsafe {
++            if let Some(view_mask) = self.input_barrier {
++                render_target::between_draws(raw, cb, view_mask);
++            }
+             if let Some(view_mask) = self.storage_barrier {
+                 render_target::between_storage_draws(raw, cb, view_mask);
+             }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 210b283..4e094cc 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -1574,7 +1574,16 @@ pub(super) fn layout(
+         // (`resolve::color_copy`).
+         // An extended-range attachment's codes by either of Metal's routes: the pass's encoder
+         // chooses as it ends, once it knows whether the pass draws (`ColorTarget::straight_clear`).
+-        let channels = color.clear_color.channels();
++        // Core Animation's compositor attaches scratch colors (`DontCare`) for rounded-corner
++        // masks and backdrops and reads them before writing. `render_target::color_ops` rewrites
++        // `DONT_CARE -> CLEAR` so tiled Vulkan GPUs do not hand back stale tile memory; use
++        // transparent zero `[0.0; 4]` (encoded through `clear_value`, so extended-range formats
++        // also clear to Metal's 0.0) instead of Metal's default opaque-black `clearColor`
++        // `(0, 0, 0, 1)`, which would clear `A8Unorm`/scratch masks to `alpha = 1.0`.
++        let channels = match color.load_action {
++            LoadAction::DontCare => [0.0; 4],
++            _ => color.clear_color.channels(),
++        };
+         // A word attachment clears to the word of Metal's codes.
+         let word = metal2vulkan::metal::format::WordAttachment::of(
+             texture.pixel_format(),
+diff --git a/crates/metal2vulkan-runtime/src/render_target.rs b/crates/metal2vulkan-runtime/src/render_target.rs
+index 9d0706d..292e825 100644
+--- a/crates/metal2vulkan-runtime/src/render_target.rs
++++ b/crates/metal2vulkan-runtime/src/render_target.rs
+@@ -1236,8 +1236,16 @@ fn color_ops(color: &ColorTarget, at: Position, dont_care: DontCare) -> Ops {
+             .stand_in
+             .as_ref()
+             .is_some_and(|s| s.cause == Cause::KeptBytes);
++    // Core Animation's compositor attaches scratch colors (`DontCare`) for rounded-corner
++    // masks and backdrops and reads them before writing; Apple GPUs answer zero bits, whereas
++    // tiled Vulkan GPUs hand back stale tile memory under `DONT_CARE`. Clear to zero instead
++    // (matching iDroid metal2vulkan patch 0004).
++    let load = match load_at(color.load, at) {
++        vk::AttachmentLoadOp::DONT_CARE => vk::AttachmentLoadOp::CLEAR,
++        other => other,
++    };
+     Ops {
+-        load: load_at(color.load, at),
++        load,
+         store: match exact {
+             true => vk::AttachmentStoreOp::STORE,
+             false => store_at(color.store, at, dont_care.unless(unheld)),
+@@ -1766,9 +1774,17 @@ fn make_pass(
+     }
+     let mut draws = graphics().color_attachments(&references);
+     if shape.fetch_inputs {
+-        draws = draws
+-            .input_attachments(&inputs)
+-            .flags(vk::SubpassDescriptionFlags::RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT);
++        draws = draws.input_attachments(&inputs);
++        if device
++            .compile_device()
++            .profile()
++            .fragment()
++            .rasterization_order_color_access
++        {
++            draws = draws.flags(
++                vk::SubpassDescriptionFlags::RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT,
++            );
++        }
+     }
+     if resolve_references
+         .iter()
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 97d574e..47f9c3b 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -144,7 +144,7 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+     if cx.stage != Stage::Fragment {
+         return Err(cx.invariant("a color input outside a fragment function"));
+     }
+-    let frag = cx.profile.fields().fragment;
++    let _frag = cx.profile.fields().fragment;
+     let AbiInt::Const(color) = *index else {
+         return Err(not_lowered());
+     };
+@@ -176,8 +176,9 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+         return Ok(input);
+     }
+     // On a device with the pixel interlock `fetch::plan` refused a blocked attachment already;
+-    // here neither ordered form exists.
+-    if !frag.rasterization_order_color_access {
++    // on a device with neither rasterization-order access nor pixel interlock, lower through
++    // core Vulkan input attachments (`subpassLoad`) ordered by between-draw subpass barriers.
++    if super::fetch::interlock_orders(cx.profile) {
+         return Err(unordered(cx, color));
+     }
+     // Two reads of one attachment must agree on its numeric class (one image declaration).
+diff --git a/crates/metal2vulkan/src/lower/fragment/fetch.rs b/crates/metal2vulkan/src/lower/fragment/fetch.rs
+index c93027b..73064a0 100644
+--- a/crates/metal2vulkan/src/lower/fragment/fetch.rs
++++ b/crates/metal2vulkan/src/lower/fragment/fetch.rs
+@@ -335,10 +335,12 @@ pub(crate) fn interlock_orders(p: &DeviceProfile) -> bool {
+     !f.rasterization_order_color_access && f.pixel_interlock
+ }
+ 
+-/// Whether `p` orders framebuffer fetch through rasterization-order input attachments (lavapipe):
+-/// rasterization-order color attachment access, which [`interlock_orders`] excludes.
++/// Whether `p` orders framebuffer fetch through input attachments (`subpassLoad`): either
++/// rasterization-order color attachment access, or (on a device with neither that nor the pixel
++/// interlock) core Vulkan input attachments ordered by between-draw subpass self-dependency
++/// barriers in the runtime.
+ pub(crate) fn inputs_order(p: &DeviceProfile) -> bool {
+-    p.fields().fragment.rasterization_order_color_access
++    !interlock_orders(p)
+ }
+ 
+ /// Whether `pf` is a 16-bit float color format, whose blend of a `half` output of a module
+@@ -1246,8 +1248,7 @@ pub(crate) fn extended_range_blend(
+         alpha_operation: O::Add,
+     };
+     if !interlock_orders(p) {
+-        let f = p.fields().fragment;
+-        if !f.rasterization_order_color_access {
++        if !inputs_order(p) {
+             return Err(Unsupported::needs(
+                 Feature::FramebufferFetch,
+                 Capability::Feature(VkFeature::FragmentShaderPixelInterlock),

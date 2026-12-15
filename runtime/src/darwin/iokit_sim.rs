@@ -503,7 +503,7 @@ pub fn compute_scaled_framebuffer_dims(
     };
     let actual_scale = (rw as f32) / (nw as f32);
     let effective_ppi = ((nppi as f32 * actual_scale).round() as u32).max(160);
-    let display_scale: u8 = if effective_ppi < 340 || actual_scale <= 0.72 {
+    let display_scale: u8 = if effective_ppi < 340 || actual_scale <= 0.72 || rw < 1125 {
         2
     } else {
         3
@@ -519,14 +519,16 @@ pub fn compute_scaled_framebuffer_dims(
     }
 }
 
-/// Smart default scale factor for the host panel: 3K panels (>= 2.8 MP, e.g. MRT-AL10
-/// `1260x2800` / `1284x2778`) default to the ~1080p balanced tier so Maleoon 920C
-/// sustains 120 FPS and linearly upscales via `vkCmdBlitImage` (`VK_FILTER_LINEAR`).
+/// Smart default scale factor for the host panel: target 1206 px short side
+/// (`402 pt @3x`, exact `iPhone17,1` logical width) on >= 3K panels so
+/// `STUIStatusBarVisualProvider_DynamicSplit` never squeezes below `375 pt`
+/// and hides the top-left status bar clock, while Vulkan GPU compositing
+/// sustains 60–120 FPS and linearly upscales via `vkCmdBlitImage`.
 pub fn default_render_scale_for_panel(native_w: u32, native_h: u32) -> f32 {
     let pixels = u64::from(native_w) * u64::from(native_h);
     let short_side = native_w.min(native_h);
-    if pixels >= 2_800_000 && short_side > 1080 {
-        (1080.0 / short_side as f32).clamp(0.50, 1.0)
+    if pixels >= 2_800_000 && short_side > 1206 {
+        (1206.0 / short_side as f32).clamp(0.50, 1.0)
     } else {
         1.0
     }
@@ -877,6 +879,221 @@ pub fn decide_scanout_mode(
     }
 }
 
+/// Kernel-backed cross-process `MTLSharedEvent` table used to bridge
+/// `HarmoniosMetalSharedEvent.eventPort` with `IOMobileFramebufferShim` `SwapEnd`
+/// wait/signal slots (matching `QuartzCore` `CA::shared_event_submit` and
+/// `IOMobileFramebuffer` `kern_SwapSetEventWait`/`kern_SwapSetEventSignal`).
+struct SharedEventTable {
+    next_id: u64,
+    values: HashMap<u64, u64>,
+    pid_port_to_id: HashMap<(u32, u32), u64>,
+    port_to_id: HashMap<u32, u64>,
+    refcounts: HashMap<u64, u32>,
+}
+
+impl Default for SharedEventTable {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            values: HashMap::new(),
+            pid_port_to_id: HashMap::new(),
+            port_to_id: HashMap::new(),
+            refcounts: HashMap::new(),
+        }
+    }
+}
+
+static SHARED_EVENT_TABLE: OnceLock<(Mutex<SharedEventTable>, Condvar)> = OnceLock::new();
+static SHARED_EVENT_SIGNAL_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn shared_event_sync() -> &'static (Mutex<SharedEventTable>, Condvar) {
+    SHARED_EVENT_TABLE.get_or_init(|| (Mutex::new(SharedEventTable::default()), Condvar::new()))
+}
+
+/// Register a shared event for `(pid, port)`. When `port == 0`, allocates a
+/// non-zero fallback port (`0x7f00_0000 | id`). Returns `(event_id, final_port)`.
+pub fn register_shared_event(pid: u32, port: u32) -> (u64, u32) {
+    let (mtx, _) = shared_event_sync();
+    let mut table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let id = table.next_id;
+    table.next_id = table.next_id.wrapping_add(1).max(1);
+    let final_port = if port != 0 {
+        port
+    } else {
+        0x7f00_0000u32 | ((id as u32) & 0x00ff_ffff)
+    };
+    table.values.insert(id, 0);
+    table.refcounts.insert(id, 1);
+    table.pid_port_to_id.insert((pid, final_port), id);
+    table.port_to_id.insert(final_port, id);
+    (id, final_port)
+}
+
+/// Look up a shared event ID by `(pid, port)`, falling back to global `port`
+/// lookup for cross-process port transfers.
+pub fn lookup_shared_event(pid: u32, port: u32) -> u64 {
+    if port == 0 {
+        return 0;
+    }
+    let (mtx, _) = shared_event_sync();
+    let table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .pid_port_to_id
+        .get(&(pid, port))
+        .copied()
+        .or_else(|| table.port_to_id.get(&port).copied())
+        .unwrap_or(0)
+}
+
+/// Bind an additional `(pid, port)` reference to an existing shared event ID.
+pub fn retain_shared_event(event_id: u64, pid: u32, port: u32) -> bool {
+    if event_id == 0 {
+        return false;
+    }
+    let (mtx, _) = shared_event_sync();
+    let mut table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    if !table.values.contains_key(&event_id) {
+        return false;
+    }
+    *table.refcounts.entry(event_id).or_insert(0) += 1;
+    if port != 0 {
+        table.pid_port_to_id.insert((pid, port), event_id);
+        table.port_to_id.entry(port).or_insert(event_id);
+    }
+    true
+}
+
+/// Advance a shared event's signaled value monotonically and wake waiters.
+pub fn signal_shared_event(event_id: u64, value: u64) -> u64 {
+    if event_id == 0 {
+        return 0;
+    }
+    let (mtx, cvar) = shared_event_sync();
+    let mut table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = table.values.entry(event_id).or_insert(0);
+    if value > *entry {
+        *entry = value;
+        SHARED_EVENT_SIGNAL_GEN.fetch_add(1, Ordering::Release);
+        cvar.notify_all();
+    }
+    *entry
+}
+
+/// Read the current signaled value of a shared event.
+pub fn shared_event_value(event_id: u64) -> u64 {
+    if event_id == 0 {
+        return 0;
+    }
+    let (mtx, _) = shared_event_sync();
+    let table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    table.values.get(&event_id).copied().unwrap_or(0)
+}
+
+/// Wait until a shared event reaches at least `value` or `timeout_ms` elapses.
+pub fn wait_shared_event(event_id: u64, value: u64, timeout_ms: u64) -> bool {
+    if event_id == 0 {
+        return true;
+    }
+    let (mtx, cvar) = shared_event_sync();
+    let mut table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    if table.values.get(&event_id).copied().unwrap_or(0) >= value {
+        return true;
+    }
+    if timeout_ms == 0 {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if table.values.get(&event_id).copied().unwrap_or(0) >= value {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, res) = cvar
+            .wait_timeout(table, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+        table = next;
+        if res.timed_out() {
+            return table.values.get(&event_id).copied().unwrap_or(0) >= value;
+        }
+    }
+}
+
+/// Unregister a `(pid, port)` binding and drop the event when its last ref goes away.
+pub fn unregister_shared_event(pid: u32, port: u32, event_id: u64) {
+    let (mtx, cvar) = shared_event_sync();
+    let mut table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    if port != 0 && table.pid_port_to_id.get(&(pid, port)).copied() == Some(event_id) {
+        table.pid_port_to_id.remove(&(pid, port));
+    }
+    if event_id == 0 {
+        return;
+    }
+    let remove_all = match table.refcounts.get_mut(&event_id) {
+        Some(rc) if *rc > 1 => {
+            *rc -= 1;
+            false
+        }
+        _ => true,
+    };
+    if remove_all {
+        table.refcounts.remove(&event_id);
+        table.values.remove(&event_id);
+        table.pid_port_to_id.retain(|_, v| *v != event_id);
+        table.port_to_id.retain(|_, v| *v != event_id);
+        cvar.notify_all();
+    }
+}
+
+/// Parse `IOMobileFramebuffer` `SwapEnd` (selector 5) wait and signal event slots.
+/// Layout (matches iOS 27 `IOMobileFramebuffer.framework` and iDroid `iokit.cpp:2900`):
+/// - 5 slots, wait values at `0x50 + 8*slot` (`u64`), signal values at `0x78 + 8*slot` (`u64`)
+/// - wait ports at `0x2a8 + 4*slot` (`u32`), signal ports at `0x2bc + 4*slot` (`u32`)
+pub fn parse_swap_end_events(pid: u32, inband: &[u8]) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let mut waits = Vec::new();
+    let mut signals = Vec::new();
+    if inband.len() < 0x2d0 {
+        return (waits, signals);
+    }
+    for slot in 0..5usize {
+        let wait_port = u32::from_le_bytes(
+            inband[0x2a8 + 4 * slot..0x2a8 + 4 * slot + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let sig_port = u32::from_le_bytes(
+            inband[0x2bc + 4 * slot..0x2bc + 4 * slot + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let wait_val = u64::from_le_bytes(
+            inband[0x50 + 8 * slot..0x50 + 8 * slot + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let sig_val = u64::from_le_bytes(
+            inband[0x78 + 8 * slot..0x78 + 8 * slot + 8]
+                .try_into()
+                .unwrap(),
+        );
+        if wait_port != 0 {
+            let ev_id = lookup_shared_event(pid, wait_port);
+            if ev_id != 0 {
+                waits.push((ev_id, wait_val));
+            }
+        }
+        if sig_port != 0 {
+            let ev_id = lookup_shared_event(pid, sig_port);
+            if ev_id != 0 {
+                signals.push((ev_id, sig_val));
+            }
+        }
+    }
+    (waits, signals)
+}
+
 #[derive(Clone, Debug)]
 pub struct RegNode {
     pub name: String,
@@ -1160,8 +1377,11 @@ fn ensure_registry_loaded() {
 
     let mut loaded_from_file = false;
     if let Some(root_dir) = reg.ios_root.clone() {
+        super::sysctl::load_identity_from_ios_root(&root_dir);
         let id_path = root_dir.join("System/Library/Caches/idroid/identity");
         if let Ok(text) = std::fs::read_to_string(&id_path) {
+            let mut id_w: Option<u32> = None;
+            let mut id_h: Option<u32> = None;
             for line in text.lines() {
                 if let Some(panel) = line.strip_prefix("panel=") {
                     let (wh, ppi_opt) = match panel.split_once('@') {
@@ -1181,6 +1401,22 @@ fn ensure_registry_loaded() {
                             PANEL_PPI.store(p, Ordering::Release);
                         }
                     }
+                } else if let Some(v) = line.strip_prefix("panel_width=") {
+                    id_w = v.trim().parse::<u32>().ok();
+                } else if let Some(v) = line.strip_prefix("panel_height=") {
+                    id_h = v.trim().parse::<u32>().ok();
+                } else if let Some(v) = line.strip_prefix("panel_ppi=") {
+                    if let Ok(p) = v.trim().parse::<u32>() {
+                        if PANEL_PPI.load(Ordering::Acquire) == 0 {
+                            PANEL_PPI.store(p, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            if let (Some(w), Some(h)) = (id_w, id_h) {
+                if PANEL_WIDTH.load(Ordering::Acquire) == 0 {
+                    PANEL_WIDTH.store(w, Ordering::Release);
+                    PANEL_HEIGHT.store(h, Ordering::Release);
                 }
             }
         }
@@ -1318,9 +1554,15 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         ],
         id: 0x1_0000_0102,
         planes: PLANE_IO_DEVICE_TREE,
-        props: OsValue::dict(vec![("model", OsValue::data(b"iPhone14,8\0".to_vec()))]),
+        props: OsValue::dict(vec![
+            ("model", OsValue::data(b"iPhone17,1\0".to_vec())),
+            (
+                "compatible",
+                OsValue::data(b"D93AP\0iPhone17,1\0AppleARM\0".to_vec()),
+            ),
+        ]),
         parent: Some(0),
-        children: vec![10],
+        children: vec![10, 11, 12],
     };
     let io_res = RegNode {
         name: "IOResources".to_string(),
@@ -1372,6 +1614,9 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         planes: PLANE_IO_SERVICE,
         props: OsValue::dict(vec![
             ("IOClass", OsValue::str("IOMobileFramebufferShim")),
+            ("IOProviderClass", OsValue::str("AppleARMIODevice")),
+            ("IOUserClientClass", OsValue::str("IOMobileFramebufferUserClient")),
+            ("IOMFBDisplayExternal", OsValue::Bool(false)),
             ("IOMFBDisplayRefresh", OsValue::num32(120)),
             ("NormalModeHeight", OsValue::num32(h)),
             ("NormalModeWidth", OsValue::num32(w)),
@@ -1462,9 +1707,58 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         parent: Some(2),
         children: Vec::new(),
     };
+    let product = RegNode {
+        name: "product".to_string(),
+        cls: "IORegistryEntry".to_string(),
+        chain: vec!["IORegistryEntry".to_string(), "OSObject".to_string()],
+        id: 0x1_0000_010b,
+        planes: PLANE_IO_DEVICE_TREE,
+        props: OsValue::dict(vec![
+            ("product-name", OsValue::data(b"iPhone\0".to_vec())),
+            ("product-description", OsValue::data(b"iPhone\0".to_vec())),
+            ("marketing-name", OsValue::data(b"iPhone 14 Plus\0".to_vec())),
+            (
+                "artwork-device-idiom",
+                OsValue::data(b"phone\0".to_vec()),
+            ),
+            (
+                "artwork-device-subtype",
+                OsValue::data(2778u32.to_le_bytes().to_vec()),
+            ),
+            (
+                "artwork-scale-factor",
+                OsValue::data(3u32.to_le_bytes().to_vec()),
+            ),
+            (
+                "artwork-display-gamut",
+                OsValue::data(0u32.to_le_bytes().to_vec()),
+            ),
+            (
+                "artwork-dynamic-displaymode",
+                OsValue::data(0u32.to_le_bytes().to_vec()),
+            ),
+            (
+                "display-corner-radius",
+                OsValue::data(0u32.to_le_bytes().to_vec()),
+            ),
+        ]),
+        parent: Some(2),
+        children: Vec::new(),
+    };
+    let arm_io = RegNode {
+        name: "arm-io".to_string(),
+        cls: "IORegistryEntry".to_string(),
+        chain: vec!["IORegistryEntry".to_string(), "OSObject".to_string()],
+        id: 0x1_0000_010c,
+        planes: PLANE_IO_DEVICE_TREE,
+        props: OsValue::dict(vec![("soc-generation", OsValue::data(b"H17\0".to_vec()))]),
+        parent: Some(2),
+        children: Vec::new(),
+    };
     reg.dt_root = Some(2);
     reg.nodes = vec![
-        root, arm_pe, dt_root, io_res, surf_root, disp0, aks, pm, touch, buttons, chosen,
+        root, arm_pe, dt_root, io_res, surf_root, disp0, aks, pm, touch, buttons, chosen, product,
+        arm_io,
     ];
 }
 
@@ -1543,6 +1837,47 @@ fn post_process_registry(reg: &mut SimRegistry) {
                 }
                 ensure_chosen_demoted_fuses(d);
             }
+        } else if n.name == "product" && scale != 3 {
+            if let Some(d) = n.props.as_dict_mut() {
+                for (k, val) in d.iter_mut() {
+                    if k == "artwork-scale-factor" {
+                        if let OsValue::Data(bytes) = val {
+                            if bytes.len() == 4 {
+                                bytes[0] = scale;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dt_root) = reg.dt_root {
+        if entry_from_path(reg, "IODeviceTree:/product").is_none() {
+            let prod_idx = reg.nodes.len();
+            reg.nodes.push(RegNode {
+                name: "product".to_string(),
+                cls: "IORegistryEntry".to_string(),
+                chain: vec!["IORegistryEntry".to_string(), "OSObject".to_string()],
+                id: 0x1_0000_010b,
+                planes: PLANE_IO_DEVICE_TREE,
+                props: OsValue::dict(vec![
+                    ("product-name", OsValue::data(b"iPhone\0".to_vec())),
+                    ("product-description", OsValue::data(b"iPhone\0".to_vec())),
+                    ("marketing-name", OsValue::data(b"iPhone 14 Plus\0".to_vec())),
+                    ("artwork-device-idiom", OsValue::data(b"phone\0".to_vec())),
+                    (
+                        "artwork-device-subtype",
+                        OsValue::data(2778u32.to_le_bytes().to_vec()),
+                    ),
+                    (
+                        "artwork-scale-factor",
+                        OsValue::data(u32::from(scale).to_le_bytes().to_vec()),
+                    ),
+                ]),
+                parent: Some(dt_root),
+                children: Vec::new(),
+            });
+            reg.nodes[dt_root].children.push(prod_idx);
         }
     }
     sync_display_timing(reg);
@@ -1576,6 +1911,20 @@ fn sync_display_timing(reg: &mut SimRegistry) {
             if let Some(d) = n.props.as_dict_mut() {
                 for (k, val) in d.iter_mut() {
                     if k == "display-scale" {
+                        if let OsValue::Data(bytes) = val {
+                            if bytes.len() == 4 {
+                                bytes[0] = metrics.display_scale;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if n.name == "product" {
+            if let Some(d) = n.props.as_dict_mut() {
+                for (k, val) in d.iter_mut() {
+                    if k == "artwork-scale-factor" {
                         if let OsValue::Data(bytes) = val {
                             if bytes.len() == 4 {
                                 bytes[0] = metrics.display_scale;
@@ -1764,6 +2113,7 @@ fn add_virtual_services(reg: &mut SimRegistry) {
             cls: "IOAcceleratorES".to_string(),
             chain: vec![
                 "IOAcceleratorES".to_string(),
+                "IOGPU".to_string(),
                 "IOGraphicsAccelerator2".to_string(),
                 "IOAccelerator".to_string(),
                 "IOService".to_string(),
@@ -5182,18 +5532,27 @@ fn serve_iokit_request(
                             layers[idx] =
                                 u32::from_le_bytes(inband[off..off + 4].try_into().unwrap());
                         }
+                        let (waits, signals) = parse_swap_end_events(process.pid, &inband);
                         if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
                             super::xpc::console_line(
                                 process,
                                 format_args!(
-                                    "SimFB SwapEnd: pid={} swap={swap_id} in_b={} layers={:?}",
+                                    "SimFB SwapEnd: pid={} swap={swap_id} in_b={} layers={:?} waits={} signals={}",
                                     process.pid,
                                     inband.len(),
-                                    layers
+                                    layers,
+                                    waits.len(),
+                                    signals.len()
                                 ),
                             );
                         }
+                        for (ev_id, wait_val) in waits {
+                            let _ = wait_shared_event(ev_id, wait_val, 1000);
+                        }
                         present_iosurface_layers(process, swap_id, &layers, pw, ph);
+                        for (ev_id, sig_val) in signals {
+                            let _ = signal_shared_event(ev_id, sig_val);
+                        }
                     } else if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
                         super::xpc::console_line(
                             process,
@@ -6061,6 +6420,61 @@ pub extern "C" fn hm_iokit_get_bluetooth_state() -> u32 {
     bluetooth_state()
 }
 
+/// Register a shared event for `(pid, port)` and write the final non-zero port
+/// to `out_port` when non-null. Returns the kernel shared event ID.
+///
+/// # Safety
+/// `out_port`, if non-null, must be valid for a single `u32` write.
+#[no_mangle]
+pub unsafe extern "C" fn hm_iokit_shared_event_register(
+    pid: u32,
+    port: u32,
+    out_port: *mut u32,
+) -> u64 {
+    let (id, final_port) = register_shared_event(pid, port);
+    if !out_port.is_null() {
+        unsafe {
+            *out_port = final_port;
+        }
+    }
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_shared_event_lookup(pid: u32, port: u32) -> u64 {
+    lookup_shared_event(pid, port)
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_shared_event_retain(event_id: u64, pid: u32, port: u32) -> bool {
+    retain_shared_event(event_id, pid, port)
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_shared_event_signal(event_id: u64, value: u64) -> u64 {
+    signal_shared_event(event_id, value)
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_shared_event_value(event_id: u64) -> u64 {
+    shared_event_value(event_id)
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_shared_event_wait(event_id: u64, value: u64, timeout_ms: u64) -> bool {
+    wait_shared_event(event_id, value, timeout_ms)
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_shared_event_unregister(pid: u32, port: u32, event_id: u64) {
+    unregister_shared_event(pid, port, event_id);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_shared_event_signal_gen() -> u64 {
+    SHARED_EVENT_SIGNAL_GEN.load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6097,6 +6511,12 @@ mod tests {
         )
         .is_empty());
         assert!(entry_from_path(&reg, "IODeviceTree:/chosen").is_some());
+        let arm_io_idx = entry_from_path(&reg, "IODeviceTree:/arm-io")
+            .expect("IODeviceTree:/arm-io must exist for MobileGestalt");
+        assert_eq!(
+            reg.nodes[arm_io_idx].props.get("soc-generation").and_then(|v| v.as_bytes()),
+            Some(&b"H17\0"[..])
+        );
     }
 
     #[test]
@@ -6177,14 +6597,19 @@ mod tests {
 
     #[test]
     fn render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb() {
-        // MRT-AL10 3K panel (~1260x2800 @ 460ppi)
+        // MRT-AL10 3K panel (~1260x2800 @ 460ppi) targets 1206px (402pt @3x)
         let default_scale = default_render_scale_for_panel(1260, 2800);
-        assert!(default_scale < 0.90 && default_scale > 0.80);
+        assert!(default_scale < 0.98 && default_scale > 0.93);
         let balanced = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
-        assert_eq!(balanced.render_width, 1080);
-        assert_eq!(balanced.render_height, 2400);
+        assert_eq!(balanced.render_width, 1206);
+        assert_eq!(balanced.render_height, 2680);
+        assert_eq!(balanced.display_scale, 3);
         assert_eq!(balanced.render_width % 2, 0);
         assert_eq!(balanced.render_height % 2, 0);
+        // Sub-1125px widths must drop to @2x so logical width never squeezes < 375pt
+        let narrow = compute_scaled_framebuffer_dims(1260, 2800, 460, 1080.0 / 1260.0);
+        assert_eq!(narrow.render_width, 1080);
+        assert_eq!(narrow.display_scale, 2);
         // Physical width in mm stays consistent with proportional effective PPI
         let native_mm = 1260.0 * 25.4 / 460.0;
         let scaled_mm = balanced.render_width as f32 * 25.4 / balanced.effective_ppi as f32;
@@ -6815,5 +7240,48 @@ mod tests {
         set_bluetooth_state(CB_MANAGER_STATE_POWERED_ON, true);
         assert_eq!(bluetooth_state(), CB_MANAGER_STATE_POWERED_ON);
         assert!(bluetooth_powered_on());
+    }
+
+    #[test]
+    fn shared_event_registry_and_swap_end_wait_signal_roundtrip() {
+        // 1. Registering with port=0 allocates a non-zero fallback port; explicit port preserves it.
+        let (wait_id, wait_port) = register_shared_event(31, 0x1903);
+        let (sig_id, sig_port) = register_shared_event(31, 0);
+        assert_ne!(wait_id, 0);
+        assert_eq!(wait_port, 0x1903);
+        assert_ne!(sig_id, 0);
+        assert_ne!(sig_port, 0);
+        assert_eq!(lookup_shared_event(31, wait_port), wait_id);
+        assert_eq!(lookup_shared_event(31, sig_port), sig_id);
+
+        // 2. Signal monotonicity and wait behavior.
+        assert!(!wait_shared_event(wait_id, 1, 0));
+        assert_eq!(signal_shared_event(wait_id, 5), 5);
+        assert_eq!(signal_shared_event(wait_id, 3), 5);
+        assert!(wait_shared_event(wait_id, 5, 0));
+
+        // 3. Parse SwapEnd 1760-byte payload (wait at 0x2a8/0x50, signal at 0x2bc/0x78).
+        let mut payload = vec![0u8; 1760];
+        payload[0x2a8..0x2ac].copy_from_slice(&wait_port.to_le_bytes());
+        payload[0x50..0x58].copy_from_slice(&5u64.to_le_bytes());
+        payload[0x2bc + 4..0x2bc + 8].copy_from_slice(&sig_port.to_le_bytes());
+        payload[0x78 + 8..0x78 + 16].copy_from_slice(&7u64.to_le_bytes());
+
+        let (waits, signals) = parse_swap_end_events(31, &payload);
+        assert_eq!(waits, vec![(wait_id, 5)]);
+        assert_eq!(signals, vec![(sig_id, 7)]);
+
+        // 4. Signaling from SwapEnd advances the signal event so backboardd frame 3 does not stall.
+        for (ev, val) in signals {
+            signal_shared_event(ev, val);
+        }
+        assert_eq!(shared_event_value(sig_id), 7);
+        assert!(wait_shared_event(sig_id, 7, 0));
+
+        // 5. Unregister cleans up table entries cleanly.
+        unregister_shared_event(31, wait_port, wait_id);
+        unregister_shared_event(31, sig_port, sig_id);
+        assert_eq!(lookup_shared_event(31, wait_port), 0);
+        assert_eq!(lookup_shared_event(31, sig_port), 0);
     }
 }

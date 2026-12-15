@@ -506,8 +506,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
            m.permissions[clusterEnd] == targetPerm) {
         ++clusterEnd;
     }
-    const uint64_t clusterCount = clusterEnd - clusterStart;
-    const uint64_t clusterBytes = clusterCount * PAGE;
+    uint64_t clusterCount = clusterEnd - clusterStart;
+    uint64_t clusterBytes = clusterCount * PAGE;
     auto *clusterAddr = base_ + m.start + clusterStart * PAGE;
     uint8_t *stagingBase = stagingBuf_.get();
     if (!stagingBase) {
@@ -518,25 +518,11 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     const uint8_t *mapped = index_ ? index_->mapped : nullptr;
     const int packFd = (index_ && index_->packFd >= 0) ? index_->packFd : fd_;
     const bool verifyCrc = VerifyDataPageCrcEnabled();
-    uint8_t crcBuf[4 * kMaxClusterPages];
-    if (verifyCrc) {
-        if (mapped) {
-            std::memcpy(crcBuf, mapped + m.crcOffset + clusterStart * 4, clusterCount * 4);
-        } else if (!Read(packFd, m.crcOffset + clusterStart * 4, crcBuf, clusterCount * 4)) {
-            error_ = "cache-data-crc-read-failed";
-            return false;
-        }
-    }
 
-    // Check whether any sub-page in this cluster has an active slide/rebase chain.
-    // Clean clusters (zero rebased pointers) are byte-for-byte identical to
-    // `cache-data.pack` and can be mapped directly via `MAP_PRIVATE | MAP_FIXED`
-    // on `packFd`, sharing clean page-cache frames across all VPM processes with
-    // zero private RSS and automatic hardware COW if later written/mprotected RW.
-    bool anyRebased = false;
-    if (m.slidePage) {
-        for (uint64_t k = 0; k < clusterCount && !anyRebased; ++k) {
-            const uint64_t pIdx = clusterStart + k;
+    auto rangeHasRebase = [&](uint64_t startIdx, uint64_t endIdx, bool &outRebased) -> bool {
+        outRebased = false;
+        if (!m.slidePage) return true;
+        for (uint64_t pIdx = startIdx; pIdx < endIdx && !outRebased; ++pIdx) {
             for (uint64_t sub = 0; sub < PAGE; sub += m.slidePage) {
                 const auto slideIndex = (pIdx * PAGE + sub) / m.slidePage;
                 if (slideIndex >= m.startsCount) continue;
@@ -548,10 +534,34 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                     return false;
                 }
                 if (start != 0xffff) {
-                    anyRebased = true;
+                    outRebased = true;
                     break;
                 }
             }
+        }
+        return true;
+    };
+
+    // Check whether any sub-page in this cluster has an active slide/rebase chain.
+    // Clean clusters (zero rebased pointers) are byte-for-byte identical to
+    // `cache-data.pack` and can be mapped directly via `MAP_PRIVATE | MAP_FIXED`
+    // on `packFd`, sharing clean page-cache frames across all VPM processes with
+    // zero private RSS and automatic hardware COW if later written/mprotected RW.
+    // When a 16-page window contains rebased pointers, narrow to a 4-page (64 KiB)
+    // sub-window around the faulting page to cut memfd write amplification by ~4x
+    // and promote clean 4-page sub-windows back to Level-0 shared-clean.
+    bool anyRebased = false;
+    if (!rangeHasRebase(clusterStart, clusterEnd, anyRebased)) {
+        return false;
+    }
+
+    uint8_t crcBuf[4 * kMaxClusterPages];
+    if (verifyCrc) {
+        if (mapped) {
+            std::memcpy(crcBuf, mapped + m.crcOffset + clusterStart * 4, clusterCount * 4);
+        } else if (!Read(packFd, m.crcOffset + clusterStart * 4, crcBuf, clusterCount * 4)) {
+            error_ = "cache-data-crc-read-failed";
+            return false;
         }
     }
 

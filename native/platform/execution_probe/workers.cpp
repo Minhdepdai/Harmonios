@@ -194,7 +194,8 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                 GuestWaitLeave();
                 ++idleSpins;
-                const uint32_t sleepMs = idleSpins <= 4 ? 1 : (idleSpins <= 16 ? 2 : 5);
+                const uint32_t sleepMs = idleSpins <= 4 ? 1
+                    : (idleSpins <= 16 ? 2 : (idleSpins <= 64 ? 5 : 20));
                 std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
                 continue;
             }
@@ -366,6 +367,21 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                         faultFrameCount > 1 ? (unsigned long long)(faultFrames[1] - guestBegin) : 0ULL,
                         faultFrameCount > 2 ? (unsigned long long)(faultFrames[2] - guestBegin) : 0ULL,
                         faultFrameCount > 3 ? (unsigned long long)(faultFrames[3] - guestBegin) : 0ULL);
+                } else if (worker.signal == 5 && faultArguments[0] >= 0x10000ULL) {
+                    // Log BSInvalidParameterAssert / __bs_set_crash_log_message string in x0.
+                    char trapMsg[256] = {};
+                    const char *src = reinterpret_cast<const char *>(faultArguments[0]);
+                    for (size_t i = 0; i + 1 < sizeof(trapMsg); ++i) {
+                        const char byte = src[i];
+                        if (!byte) break;
+                        trapMsg[i] = byte >= 32 && byte < 127 ? byte : '?';
+                    }
+                    if (trapMsg[0]) {
+                        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                            "Workqueue SIGTRAP message pid=%{public}llu worker=%{public}llu: '%{public}s'",
+                            (unsigned long long)CurrentSession().logicalPid,
+                            (unsigned long long)id, trapMsg);
+                    }
                 }
                 std::ostringstream detail;
                 detail << "args" << std::hex;
@@ -498,7 +514,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 {
                     const uint64_t zero = 0;
                     static constexpr uint64_t kDispatchTransientTsds[] = {
-                        0x28, 0xa0, 0xc8, 0xd8, 0xe8
+                        0x28, 0xa0, 0xa8, 0xb8, 0xc8, 0xd8, 0xe0, 0xe8, 0xf0
                     };
                     for (uint64_t offset : kDispatchTransientTsds) {
                         std::memcpy(reinterpret_cast<void *>(self + tsd + offset),

@@ -417,19 +417,9 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
     inspect_ipa_or_app_inner(path, true)
 }
 
-/// Find the `Payload/<Name>.app/` prefix inside an `.ipa`/`.tipa` ZIP archive.
+/// Find the `.app` root prefix inside an `.ipa`/`.tipa`/zipped `.app` ZIP archive.
 fn find_ipa_app_prefix<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>) -> Option<String> {
-    for i in 0..zip.len() {
-        if let Ok(entry) = zip.by_index(i) {
-            let name = entry.name();
-            if let Some(rest) = name.strip_prefix("Payload/") {
-                if let Some(pos) = rest.find(".app/") {
-                    return Some(format!("Payload/{}", &rest[..pos + 5]));
-                }
-            }
-        }
-    }
-    None
+    crate::unpacker::find_zip_app_layout(zip, None).map(|(prefix, _, _)| prefix)
 }
 
 /// Return true if a relative path inside `<App>.app/` is needed on disk for
@@ -481,7 +471,11 @@ fn extract_ipa_selective<R: Read + std::io::Seek>(
         if entry.is_dir() {
             continue;
         }
-        let Some(rel) = entry.name().strip_prefix(app_prefix) else {
+        let raw_name = entry.name().trim_start_matches("./");
+        if raw_name.starts_with("__MACOSX/") || raw_name.contains("/__MACOSX/") {
+            continue;
+        }
+        let Some(rel) = raw_name.strip_prefix(app_prefix) else {
             continue;
         };
         if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
@@ -524,7 +518,11 @@ fn raw_copy_ipa_bundle_into_zip<R: Read + std::io::Seek, W: Write + std::io::See
         if entry.is_dir() {
             continue;
         }
-        let Some(rel_owned) = entry.name().strip_prefix(app_prefix).map(|s| s.to_string()) else {
+        let raw_name = entry.name().trim_start_matches("./");
+        if raw_name.starts_with("__MACOSX/") || raw_name.contains("/__MACOSX/") {
+            continue;
+        }
+        let Some(rel_owned) = raw_name.strip_prefix(app_prefix).map(|s| s.to_string()) else {
             continue;
         };
         if rel_owned.is_empty() || rel_owned.starts_with('/') || rel_owned.contains("..") {
@@ -570,7 +568,7 @@ fn inspect_ipa_or_app_inner(path: &Path, extract_icon: bool) -> Result<Inspected
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     let (source_kind, name, bundle_id, version, minimum_os, executable, exec_bytes, sha, size_bytes, icon_bytes) =
-        if path.is_dir() && ext_lower.as_deref() == Some("app") {
+        if path.is_dir() {
             let app_root = resolve_ios_app_bundle_dir(path)?;
             let info_path = app_root.join("Info.plist");
             let info = plist::Value::from_file(&info_path)
@@ -663,6 +661,7 @@ fn inspect_ipa_or_app_inner(path: &Path, extract_icon: bool) -> Result<Inspected
             let archive_kind = match ext_lower.as_deref() {
                 Some("tipa") => "tipa",
                 Some("deb") => "deb",
+                Some("app") => "app",
                 _ => "ipa",
             };
             (
@@ -861,6 +860,10 @@ pub struct RepackedGuestResult {
     pub unsigned_hap: String,
     pub target_so_bytes: usize,
     pub pure_rust_elf: bool,
+    #[serde(default)]
+    pub bundle_directory: String,
+    #[serde(default)]
+    pub executable: String,
 }
 
 fn copy_bundle_dir_into_zip<W: Write + std::io::Seek>(
@@ -1397,6 +1400,8 @@ pub fn repack_guest_hap(
         unsigned_hap: output_unsigned_hap.to_string_lossy().into_owned(),
         target_so_bytes: target_so_bytes.len(),
         pure_rust_elf: true,
+        bundle_directory,
+        executable: inspected.executable,
     })
 }
 

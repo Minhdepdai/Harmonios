@@ -55,7 +55,7 @@ struct CATransform3D { double m[16]; };
 
 enum class FacadeKind {
     Device, Texture, Queue, CommandBuffer, Library, Function, Pipeline, Buffer, RenderEncoder,
-    Sampler, BlitEncoder, DepthStencil, ComputePipeline, Count
+    Sampler, BlitEncoder, DepthStencil, ComputePipeline, ComputeEncoder, Count
 };
 constexpr size_t kFacadeCount = static_cast<size_t>(FacadeKind::Count);
 
@@ -91,6 +91,13 @@ struct HandleEntry {
     uint32_t iosurfaceId = 0;
     void *iosurface = nullptr;
     uint64_t iosurfacePlane = 0;
+    void *parentBuffer = nullptr;
+    uint64_t bufferOffset = 0;
+    uint64_t bufferBytesPerRow = 0;
+    void *parentTexture = nullptr;
+    uint64_t parentRelativeLevel = 0;
+    uint64_t parentRelativeSlice = 0;
+    uint64_t computeDispatchType = 0;
     std::vector<uint32_t> writtenIosurfaceIds {};
 };
 

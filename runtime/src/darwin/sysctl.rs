@@ -1,6 +1,7 @@
 //! Darwin `sysctl` (202) and `sysctlbyname` (274) implementation.
 use super::{vpm_proc, Process, TrapFrame};
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock, RwLock};
 
 // Private sysctls use kernel-assigned OIDs. This namespace owns its number;
 // callers discover it through NAME2OID rather than relying on an Apple number.
@@ -83,6 +84,98 @@ const PRIV_WQ_MAX_THREADS: [u32; 2] = [PRIV_DOMAIN, 25];
 const PRIV_SANDBOX_SENTINEL: [u32; 2] = [PRIV_DOMAIN, 26];
 const DYN_DOMAIN: u32 = 0x484d_0002;
 const MAX_DYN_SYSCTLS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct DeviceIdentity {
+    machine: Vec<u8>,
+    board: Vec<u8>,
+    target_type: Vec<u8>,
+    os_version: Vec<u8>,
+    os_build: Vec<u8>,
+}
+
+impl Default for DeviceIdentity {
+    fn default() -> Self {
+        Self {
+            machine: b"iPhone17,1\0".to_vec(),
+            board: b"D93AP\0".to_vec(),
+            target_type: b"D93\0".to_vec(),
+            os_version: b"27.0\0".to_vec(),
+            os_build: b"24A335\0".to_vec(),
+        }
+    }
+}
+
+fn identity_store() -> &'static RwLock<DeviceIdentity> {
+    static STORE: OnceLock<RwLock<DeviceIdentity>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(DeviceIdentity::default()))
+}
+
+fn cstr_bytes(s: &str) -> Vec<u8> {
+    let mut v = s.trim().as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+/// Populate Darwin `sysctl` device identity (`hw.machine`, `hw.product`,
+/// `hw.model`, `hw.target`, `hw.targettype`, `kern.osversion`,
+/// `kern.osproductversion`) from `<ios_root>/System/Library/Caches/idroid/identity`
+/// (with fallback to `SystemVersion.plist` for `os_build`/`os_version`) so
+/// `MobileGestalt`, `ControlCenterServices`, and `WallpaperKit` (`CollectionsPoster`)
+/// observe a consistent device & build identity matching `registry.bin`.
+pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
+    let mut id = DeviceIdentity::default();
+    let mut has_os_build = false;
+    let mut has_os_version = false;
+
+    let id_path = ios_root.join("System/Library/Caches/idroid/identity");
+    if let Ok(text) = std::fs::read_to_string(&id_path) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("machine=").filter(|s| !s.is_empty()) {
+                id.machine = cstr_bytes(v);
+            } else if let Some(v) = line.strip_prefix("board=").filter(|s| !s.is_empty()) {
+                id.board = cstr_bytes(v);
+            } else if let Some(v) = line.strip_prefix("target_type=").filter(|s| !s.is_empty()) {
+                id.target_type = cstr_bytes(v);
+            } else if let Some(v) = line.strip_prefix("os_version=").filter(|s| !s.is_empty()) {
+                id.os_version = cstr_bytes(v);
+                has_os_version = true;
+            } else if let Some(v) = line.strip_prefix("os_build=").filter(|s| !s.is_empty()) {
+                id.os_build = cstr_bytes(v);
+                has_os_build = true;
+            }
+        }
+    }
+
+    if !has_os_build || !has_os_version {
+        let sys_ver = ios_root.join("System/Library/CoreServices/SystemVersion.plist");
+        if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(&sys_ver) {
+            if !has_os_build {
+                if let Some(b) = dict
+                    .get("ProductBuildVersion")
+                    .and_then(plist::Value::as_string)
+                    .filter(|s| !s.is_empty())
+                {
+                    id.os_build = cstr_bytes(b);
+                }
+            }
+            if !has_os_version {
+                if let Some(v) = dict
+                    .get("ProductVersion")
+                    .and_then(plist::Value::as_string)
+                    .filter(|s| !s.is_empty())
+                {
+                    id.os_version = cstr_bytes(v);
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = identity_store().write() {
+        *guard = id;
+    }
+}
 
 #[derive(Clone)]
 struct DynSysctlEntry {
@@ -251,6 +344,7 @@ enum SysctlValue {
     Uint32(u32),
     Uint64(u64),
     Bytes(&'static [u8]),
+    OwnedBytes(Vec<u8>),
     Timeval([u8; 16]),
 }
 
@@ -293,6 +387,7 @@ fn emit_value(process: &Process, frame: &TrapFrame, value: SysctlValue) -> Optio
         SysctlValue::Uint32(v) => emit(process, frame, &v.to_le_bytes()),
         SysctlValue::Uint64(v) => emit(process, frame, &v.to_le_bytes()),
         SysctlValue::Bytes(b) => emit(process, frame, b),
+        SysctlValue::OwnedBytes(b) => emit(process, frame, &b),
         SysctlValue::Timeval(b) => emit(process, frame, &b),
     }
 }
@@ -316,10 +411,25 @@ fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
         [CTL_KERN, KERN_MAXFILESPERPROC] => Some(SysctlValue::Int(10240)),
         [CTL_KERN, KERN_MAXPROCPERUID] => Some(SysctlValue::Int(2048)),
         [CTL_KERN, KERN_USRSTACK64] => Some(SysctlValue::Uint64(process.stack_top)),
-        [CTL_KERN, KERN_OSVERSION] => Some(SysctlValue::Bytes(b"24A335\0")),
+        [CTL_KERN, KERN_OSVERSION] => Some(SysctlValue::OwnedBytes(
+            identity_store()
+                .read()
+                .map(|g| g.os_build.clone())
+                .unwrap_or_else(|_| b"24A335\0".to_vec()),
+        )),
 
-        [CTL_HW, HW_MACHINE] | [CTL_HW, HW_PRODUCT] => Some(SysctlValue::Bytes(b"iPhone17,1\0")),
-        [CTL_HW, HW_MODEL] | [CTL_HW, HW_TARGET] => Some(SysctlValue::Bytes(b"D93AP\0")),
+        [CTL_HW, HW_MACHINE] | [CTL_HW, HW_PRODUCT] => Some(SysctlValue::OwnedBytes(
+            identity_store()
+                .read()
+                .map(|g| g.machine.clone())
+                .unwrap_or_else(|_| b"iPhone17,1\0".to_vec()),
+        )),
+        [CTL_HW, HW_MODEL] | [CTL_HW, HW_TARGET] => Some(SysctlValue::OwnedBytes(
+            identity_store()
+                .read()
+                .map(|g| g.board.clone())
+                .unwrap_or_else(|_| b"D93AP\0".to_vec()),
+        )),
         [CTL_HW, HW_NCPU] | [CTL_HW, HW_AVAILCPU] => Some(SysctlValue::Int(host_ncpu())),
         [CTL_HW, HW_BYTEORDER] => Some(SysctlValue::Int(1234)),
         [CTL_HW, HW_PHYSMEM] | [CTL_HW, HW_USERMEM] => Some(SysctlValue::Uint32(GUEST_PHYSMEM32)),
@@ -332,7 +442,12 @@ fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
         [CTL_HW, HW_TB_FREQ] => Some(SysctlValue::Uint64(GUEST_TBFREQ)),
         [CTL_HW, HW_MEMSIZE] => Some(SysctlValue::Uint64(GUEST_MEMSIZE)),
 
-        x if x == PRIV_OSPRODUCTVERSION => Some(SysctlValue::Bytes(b"27.0\0")),
+        x if x == PRIV_OSPRODUCTVERSION => Some(SysctlValue::OwnedBytes(
+            identity_store()
+                .read()
+                .map(|g| g.os_version.clone())
+                .unwrap_or_else(|_| b"27.0\0".to_vec()),
+        )),
         x if x == PRIV_SECURE_KERNEL => Some(SysctlValue::Int(0)),
         x if x == PRIV_CPUTYPE => Some(SysctlValue::Uint32(0x0100_000c)), // CPU_TYPE_ARM64
         x if x == PRIV_CPUSUBTYPE => Some(SysctlValue::Uint32(2)), // CPU_SUBTYPE_ARM64E
@@ -357,7 +472,12 @@ fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
         x if x == PRIV_WAKETIME => Some(SysctlValue::Timeval([0u8; 16])),
         x if x == PRIV_CPUFAMILY => Some(SysctlValue::Uint32(0xda33_d83d)),
         x if x == PRIV_CPUSUBFAMILY => Some(SysctlValue::Int(2)),
-        x if x == PRIV_TARGETTYPE => Some(SysctlValue::Bytes(b"D93\0")),
+        x if x == PRIV_TARGETTYPE => Some(SysctlValue::OwnedBytes(
+            identity_store()
+                .read()
+                .map(|g| g.target_type.clone())
+                .unwrap_or_else(|_| b"D93\0".to_vec()),
+        )),
         x if x == PRIV_PAGE_FREE_COUNT => Some(SysctlValue::Int(100_000)),
         x if x == PRIV_PAGE_FREE_TARGET => Some(SysctlValue::Int(4000)),
         x if x == PRIV_WQ_MAX_THREADS => Some(SysctlValue::Int(512)),
@@ -914,5 +1034,35 @@ mod tests {
             u32::from_le_bytes(memory[512..516].try_into().unwrap()),
             0xda33_d83d
         );
+    }
+
+    #[test]
+    fn load_identity_from_ios_root_parses_idroid_identity_file() {
+        let root = std::env::temp_dir().join(format!(
+            "harmonios_sysctl_id_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let id_dir = root.join("System/Library/Caches/idroid");
+        std::fs::create_dir_all(&id_dir).unwrap();
+        std::fs::write(
+            id_dir.join("identity"),
+            "machine=iPhone14,8\nboard=D28AP\ntarget_type=D28\nos_version=27.0\nos_build=24A437\n",
+        )
+        .unwrap();
+
+        let prev = identity_store().read().unwrap().clone();
+        load_identity_from_ios_root(&root);
+        let loaded = identity_store().read().unwrap().clone();
+        if let Ok(mut guard) = identity_store().write() {
+            *guard = prev;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(loaded.machine, b"iPhone14,8\0");
+        assert_eq!(loaded.board, b"D28AP\0");
+        assert_eq!(loaded.target_type, b"D28\0");
+        assert_eq!(loaded.os_version, b"27.0\0");
+        assert_eq!(loaded.os_build, b"24A437\0");
     }
 }

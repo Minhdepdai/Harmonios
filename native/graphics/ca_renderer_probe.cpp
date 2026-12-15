@@ -94,6 +94,14 @@ uint64_t hm_metal_objc_iosurface_ensure_texture(uint64_t device, uint32_t surfac
     uint64_t width, uint64_t height, uint64_t pixel_format, uint32_t usage,
     uint64_t storage_mode, uint32_t owner_pid);
 uint64_t hm_iosurface_mark_gpu_written(uint32_t surface_id);
+uint64_t hm_iokit_shared_event_register(uint32_t pid, uint32_t port, uint32_t *out_port);
+uint64_t hm_iokit_shared_event_lookup(uint32_t pid, uint32_t port);
+bool hm_iokit_shared_event_retain(uint64_t event_id, uint32_t pid, uint32_t port);
+uint64_t hm_iokit_shared_event_signal(uint64_t event_id, uint64_t value);
+uint64_t hm_iokit_shared_event_value(uint64_t event_id);
+bool hm_iokit_shared_event_wait(uint64_t event_id, uint64_t value, uint64_t timeout_ms);
+void hm_iokit_shared_event_unregister(uint32_t pid, uint32_t port, uint64_t event_id);
+uint64_t hm_iokit_shared_event_signal_gen();
 #if defined(HM_CA_APPLE_SPECIALIZATION_PROBE) || defined(HM_CA_SNAPSHOT_CANDIDATE)
 uint64_t hm_metal_objc_probe_function_with_air(uint64_t, const uint8_t *, size_t);
 int32_t hm_metal_objc_probe_bind_target_copy(uint64_t, uint64_t);
@@ -327,6 +335,22 @@ struct HmMetalDepthStencilInfo {
 uint64_t hm_metal_objc_device_new_texture_ex(uint64_t device, uint64_t width, uint64_t height,
     uint64_t depth, uint64_t mipmap_level_count, uint64_t array_length, uint64_t sample_count,
     uint64_t texture_type, uint32_t usage, uint64_t pixel_format, uint64_t storage_mode);
+uint64_t hm_metal_objc_device_new_texture_ex2(uint64_t device, uint64_t width, uint64_t height,
+    uint64_t depth, uint64_t mipmap_level_count, uint64_t array_length, uint64_t sample_count,
+    uint64_t texture_type, uint32_t usage, uint64_t pixel_format, uint64_t storage_mode,
+    uint32_t swizzle);
+uint64_t hm_metal_objc_buffer_new_texture(uint64_t buffer, uint64_t width, uint64_t height,
+    uint64_t depth, uint64_t mipmap_level_count, uint64_t array_length, uint64_t sample_count,
+    uint64_t texture_type, uint32_t usage, uint64_t pixel_format, uint32_t swizzle,
+    uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t is_linear_spi);
+uint64_t hm_metal_objc_texture_new_view(uint64_t texture, uint64_t pixel_format);
+uint64_t hm_metal_objc_texture_new_view_range(uint64_t texture, uint64_t pixel_format,
+    uint64_t texture_type, uint64_t level_start, uint64_t level_len,
+    uint64_t slice_start, uint64_t slice_len);
+uint64_t hm_metal_objc_texture_new_view_swizzle(uint64_t texture, uint64_t pixel_format,
+    uint64_t texture_type, uint64_t level_start, uint64_t level_len,
+    uint64_t slice_start, uint64_t slice_len, uint32_t swizzle);
+uint32_t hm_metal_objc_texture_swizzle(uint64_t texture);
 uint64_t hm_metal_objc_device_new_render_pipeline_ex(uint64_t device, uint64_t vertex,
     uint64_t fragment, const HmMetalColorAttachmentInfo *attachment,
     const HmMetalVertexAttributeInfo *attributes, uint64_t attribute_count,
@@ -366,6 +390,31 @@ int32_t hm_metal_objc_blit_copy_texture_to_texture(uint64_t encoder, uint64_t sr
     uint64_t w, uint64_t h, uint64_t d, uint64_t dst_texture, uint64_t dst_slice,
     uint64_t dst_level, uint64_t dst_x, uint64_t dst_y, uint64_t dst_z);
 int32_t hm_metal_objc_blit_generate_mipmaps(uint64_t encoder, uint64_t texture);
+uint64_t hm_metal_objc_command_buffer_compute_encoder(uint64_t command_buffer, uint64_t dispatch_type);
+void hm_metal_objc_compute_release(uint64_t encoder);
+int32_t hm_metal_objc_compute_end(uint64_t encoder);
+int32_t hm_metal_objc_compute_set_pipeline(uint64_t encoder, uint64_t pipeline);
+int32_t hm_metal_objc_compute_set_buffer(uint64_t encoder, uint64_t buffer, uint64_t offset, uint64_t index);
+int32_t hm_metal_objc_compute_set_buffer_offset(uint64_t encoder, uint64_t offset, uint64_t index);
+int32_t hm_metal_objc_compute_set_bytes(uint64_t encoder, const uint8_t *bytes, uint64_t length, uint64_t index);
+int32_t hm_metal_objc_compute_set_texture(uint64_t encoder, uint64_t texture, uint64_t index);
+int32_t hm_metal_objc_compute_set_sampler(uint64_t encoder, uint64_t sampler, uint64_t index);
+int32_t hm_metal_objc_compute_set_threadgroup_memory_length(uint64_t encoder, uint64_t length, uint64_t index);
+int32_t hm_metal_objc_compute_dispatch_threadgroups(uint64_t encoder,
+    uint64_t gx, uint64_t gy, uint64_t gz, uint64_t tx, uint64_t ty, uint64_t tz);
+int32_t hm_metal_objc_compute_dispatch_threads(uint64_t encoder,
+    uint64_t wx, uint64_t wy, uint64_t wz, uint64_t tx, uint64_t ty, uint64_t tz);
+int32_t hm_metal_objc_compute_memory_barrier_scope(uint64_t encoder, uint64_t scope);
+int32_t hm_metal_objc_compute_dispatch_threadgroups_indirect(uint64_t encoder, uint64_t buffer,
+    uint64_t offset, uint64_t tx, uint64_t ty, uint64_t tz);
+int32_t hm_metal_objc_blit_fill_buffer(uint64_t encoder, uint64_t buffer, uint64_t location,
+    uint64_t length, uint8_t value);
+int32_t hm_metal_objc_encoder_set_color_store_action(uint64_t encoder, uint64_t action, uint64_t index);
+int32_t hm_metal_objc_encoder_set_depth_store_action(uint64_t encoder, uint64_t action);
+int32_t hm_metal_objc_encoder_set_stencil_store_action(uint64_t encoder, uint64_t action);
+uint64_t hm_metal_objc_device_max_threadgroup_memory_length(uint64_t device);
+int32_t hm_metal_objc_device_max_threads_per_threadgroup(uint64_t device,
+    uint64_t *out_w, uint64_t *out_h, uint64_t *out_d);
 bool hm_metal_objc_device_supports_family(uint64_t device, int64_t family);
 bool hm_metal_objc_device_supports_framebuffer_fetch(uint64_t device);
 int32_t hm_metal_objc_glass_render(uint64_t device, uint64_t queue, uint64_t target_texture,
@@ -864,6 +913,16 @@ bool CallVoidObjects(void *receiver, const char *name, void *a0 = nullptr,
     return true;
 }
 
+constexpr uint32_t kDefaultTextureSwizzle = 0x05040302u;
+
+uint32_t CallSwizzle(void *receiver, const char *name)
+{
+    void *implementation = Lookup(receiver, name);
+    if (!implementation) return kDefaultTextureSwizzle;
+    using Method = uint32_t (*)(void *, void *);
+    return reinterpret_cast<Method>(implementation)(receiver, Selector(name));
+}
+
 uint64_t CallUint(void *receiver, const char *name)
 {
     void *implementation = Lookup(receiver, name);
@@ -1036,20 +1095,21 @@ void NoteUnimplemented(void *receiver, void *selector)
 #endif
 }
 
-constexpr const char *kFacadeProtocols[kFacadeCount][3] = {
-    {"MTLDeviceSPI", "MTLDevice", nullptr},
-    {"MTLTexture", "MTLTextureImplementation", "MTLResource"},
-    {"MTLCommandQueueSPI", "MTLCommandQueue", nullptr},
-    {"MTLCommandBufferSPI", "MTLCommandBuffer", nullptr},
-    {"MTLLibrary", nullptr, nullptr},
-    {"MTLFunction", nullptr, nullptr},
-    {"MTLRenderPipelineState", nullptr, nullptr},
-    {"MTLBuffer", "MTLResource", nullptr},
-    {"MTLRenderCommandEncoder", "MTLCommandEncoder", nullptr},
-    {"MTLSamplerState", "MTLAllocation", nullptr},
-    {"MTLBlitCommandEncoder", "MTLCommandEncoder", nullptr},
-    {"MTLDepthStencilState", nullptr, nullptr},
-    {"MTLComputePipelineState", nullptr, nullptr},
+constexpr const char *kFacadeProtocols[kFacadeCount][4] = {
+    {"MTLDeviceSPI", "MTLDevice", nullptr, nullptr},
+    {"MTLTextureSPI", "MTLTexture", "MTLTextureImplementation", "MTLResourceSPI"},
+    {"MTLCommandQueueSPI", "MTLCommandQueue", nullptr, nullptr},
+    {"MTLCommandBufferSPI", "MTLCommandBuffer", nullptr, nullptr},
+    {"MTLLibrarySPI", "MTLLibrary", nullptr, nullptr},
+    {"MTLFunctionSPI", "MTLFunction", nullptr, nullptr},
+    {"MTLRenderPipelineStateSPI", "MTLRenderPipelineState", nullptr, nullptr},
+    {"MTLBufferSPI", "MTLBuffer", "MTLResourceSPI", "MTLResource"},
+    {"MTLRenderCommandEncoderSPI", "MTLRenderCommandEncoder", "MTLCommandEncoder", nullptr},
+    {"MTLSamplerStateSPI", "MTLSamplerState", "MTLAllocation", nullptr},
+    {"MTLBlitCommandEncoderSPI", "MTLBlitCommandEncoder", "MTLCommandEncoder", nullptr},
+    {"MTLDepthStencilStateSPI", "MTLDepthStencilState", nullptr, nullptr},
+    {"MTLComputePipelineStateSPI", "MTLComputePipelineState", nullptr, nullptr},
+    {"MTLComputeCommandEncoderSPI", "MTLComputeCommandEncoder", "MTLCommandEncoder", nullptr},
 };
 
 void *MethodSignatureForSelector(void *self, void *, void *selector)
@@ -1079,7 +1139,18 @@ void *MethodSignatureForSelector(void *self, void *, void *selector)
         }
     }
     const char *name = Renderer().runtime.sel_getName(selector);
-    Log("INFO", std::string("Metal facade missing signature: ") + (name ? name : "<unknown>"));
+    const char *clsName = Renderer().runtime.class_getName(cls);
+    Log("INFO", std::string("Metal facade missing signature: ") + (clsName ? clsName : "?") + " " + (name ? name : "<unknown>"));
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> missingSigLogs {0};
+    if (missingSigLogs.fetch_add(1, std::memory_order_relaxed) < 32) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+            "MTL missing signature pid=%{public}llu %{public}s %{public}s",
+            static_cast<unsigned long long>(hm::probe::CurrentSession().logicalPid),
+            clsName ? clsName : "?",
+            name ? name : "<unknown>");
+    }
+#endif
     return nullptr;
 }
 
@@ -1105,7 +1176,8 @@ const std::array<const char *, kFacadeCount> g_facadeNames {{
     "HarmoniosMetalLibrary", "HarmoniosMetalFunction", "HarmoniosMetalRenderPipelineState",
     "HarmoniosMetalBuffer", "HarmoniosMetalRenderCommandEncoder",
     "HarmoniosMetalSamplerState", "HarmoniosMetalBlitCommandEncoder",
-    "HarmoniosMetalDepthStencilState", "HarmoniosMetalComputePipelineState"
+    "HarmoniosMetalDepthStencilState", "HarmoniosMetalComputePipelineState",
+    "HarmoniosMetalComputeCommandEncoder"
 }};
 
 
@@ -1202,6 +1274,8 @@ uint64_t TakeHandle(void *object, FacadeKind expected, uint64_t *snapshot = null
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
     if (entry.iosurface) CallVoid(entry.iosurface, "release");
+    if (entry.parentBuffer) CallVoid(entry.parentBuffer, "release");
+    if (entry.parentTexture) CallVoid(entry.parentTexture, "release");
     for (void *drawable : entry.presentDrawables) {
         if (drawable) CallVoid(drawable, "release");
     }
@@ -1246,6 +1320,7 @@ void ReleaseRustHandle(FacadeKind kind, uint64_t handle)
     case FacadeKind::BlitEncoder: hm_metal_objc_blit_release(handle); break;
     case FacadeKind::DepthStencil: hm_metal_objc_depth_stencil_release(handle); break;
     case FacadeKind::ComputePipeline: hm_metal_objc_compute_pipeline_release(handle); break;
+    case FacadeKind::ComputeEncoder: hm_metal_objc_compute_release(handle); break;
     case FacadeKind::Count: break;
     }
 }
@@ -1257,6 +1332,14 @@ struct QueueDispatchQueues {
 std::mutex g_queueDispatchMutex;
 std::unordered_map<void *, QueueDispatchQueues> g_queueDispatchMap;
 
+struct BufferNoCopyDeallocator {
+    void *block = nullptr;
+    void *bytes = nullptr;
+    uint64_t length = 0;
+};
+std::mutex g_bufferDeallocatorMutex;
+std::unordered_map<void *, BufferNoCopyDeallocator> g_bufferDeallocatorMap;
+
 struct SharedEventWaiter {
     uint64_t value = 0;
     void *block = nullptr; // copied ObjC block
@@ -1265,10 +1348,16 @@ struct SharedEventState {
     void *device = nullptr;
     void *label = nullptr;
     uint64_t signaledValue = 0;
+    uint64_t eventId = 0;
+    uint32_t eventPort = 0;
+    uint32_t ownerPid = 0;
+    bool ownsMachPort = false;
     std::vector<SharedEventWaiter> waiters {};
 };
 std::mutex g_sharedEventMutex;
 std::unordered_map<void *, SharedEventState> g_sharedEventMap;
+std::atomic<uint64_t> g_lastDrainedSharedEventGen {0};
+void DrainReadySharedEventWaiters();
 
 std::mutex g_cbSignalEventsMutex;
 std::unordered_map<void *, std::vector<std::pair<void *, uint64_t>>> g_cbSignalEventsMap;
@@ -1316,8 +1405,37 @@ void Dealloc(void *self, void *)
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
     if (entry.iosurface) CallVoid(entry.iosurface, "release");
+    if (entry.parentBuffer) CallVoid(entry.parentBuffer, "release");
+    if (entry.parentTexture) CallVoid(entry.parentTexture, "release");
     for (void *drawable : entry.presentDrawables) {
         if (drawable) CallVoid(drawable, "release");
+    }
+    if (entry.kind == FacadeKind::Buffer) {
+        BufferNoCopyDeallocator deallocInfo {};
+        {
+            std::lock_guard<std::mutex> lock(g_bufferDeallocatorMutex);
+            auto it = g_bufferDeallocatorMap.find(self);
+            if (it != g_bufferDeallocatorMap.end()) {
+                deallocInfo = it->second;
+                g_bufferDeallocatorMap.erase(it);
+            }
+        }
+        if (deallocInfo.block) {
+            struct GuestDeallocatorBlock {
+                void *isa;
+                int32_t flags;
+                int32_t reserved;
+                void *invoke;
+                void *descriptor;
+            };
+            auto *lit = static_cast<GuestDeallocatorBlock *>(deallocInfo.block);
+            auto fn = CodePointer<void (*)(void *, void *, uint64_t)>(
+                reinterpret_cast<uint64_t>(lit->invoke));
+            if (fn) fn(deallocInfo.block, deallocInfo.bytes, deallocInfo.length);
+            if (Renderer().runtime.block_release) {
+                Renderer().runtime.block_release(deallocInfo.block);
+            }
+        }
     }
     if (entry.kind == FacadeKind::Queue) {
         void *subQ = nullptr;
@@ -1419,9 +1537,25 @@ void SharedEventSetSignaledValue(void *self, void *, uint64_t value);
 bool SharedEventWaitUntilSignaledValue(void *self, void *, uint64_t value, uint64_t timeoutMs);
 void SharedEventNotifyListener(void *self, void *, void *listener, uint64_t value, void *block);
 void *SharedEventNewHandle(void *self, void *);
-uint32_t SharedEventPort(void *, void *) { return 0; }
+uint32_t SharedEventPort(void *self, void *);
+bool SharedEventSupportsRollback(void *, void *) { return false; }
 void SharedEventDealloc(void *self, void *);
+void *DeviceNewTextureBytesNoCopy(void *self, void *, void *bytes, uint64_t length, void *descriptor, void *deallocator);
+void *DeviceNewBufferIOSurface(void *self, void *, void *ioSurface);
 uint64_t DeviceMinConstantBufferAlignmentBytes(void *, void *) { return 256; }
+uint64_t DeviceMinLinearTextureAlignmentForFormat(void *, void *, uint64_t) { return 64; }
+uint64_t DeviceReturn64(void *, void *) { return 64; }
+uint64_t DeviceReturnPageSize(void *, void *) { return 16384; }
+uint64_t DeviceReturn16384(void *, void *) { return 16384; }
+uint64_t DeviceReturn2048(void *, void *) { return 2048; }
+uint64_t DeviceReturn31(void *, void *) { return 31; }
+uint64_t DeviceReturn32(void *, void *) { return 32; }
+uint64_t DeviceReturn124(void *, void *) { return 124; }
+uint64_t DeviceReturn256(void *, void *) { return 256; }
+uint64_t DeviceRecommendedMaxWorkingSetSize(void *, void *) { return 2ULL << 30; }
+uint64_t DeviceReturn65536(void *, void *) { return 65536; }
+uint64_t DeviceReturn2(void *, void *) { return 2; }
+uint64_t DeviceReturn1(void *, void *) { return 1; }
 bool DeviceReturnTrue(void *, void *) { return true; }
 bool DeviceReturnFalse(void *, void *) { return false; }
 void *DeviceNewTextureLayout(void *, void *, void *, bool) { return nullptr; }
@@ -1505,6 +1639,11 @@ void LibraryNewFunctionConstantsAsync(void *self, void *, void *name, void *cons
 void *LibraryNewFunctionDescriptorNoArchive(void *self, void *, void *descriptor, void **error);
 void *LibraryNewFunctionDescriptor(void *self, void *, void *descriptor, void *archive, void **error);
 void LibraryNewFunctionDescriptorAsync(void *self, void *, void *descriptor, void *completionHandler);
+void *LibraryNewFunctionConstantsPipelineLib(void *self, void *, void *name, void *constantValues, void *pipelineLib, void **error);
+void LibraryNewFunctionConstantsPipelineLibAsync(void *self, void *, void *name, void *constantValues, void *pipelineLib, void *completionHandler);
+void LibraryNewFunctionConstantsCacheNamedAsync(void *self, void *, void *name, void *constantValues, void *cache, void *specializedName, void *completionHandler);
+void *LibraryNewSpecializedDescriptorInternal(void *self, void *, void *descriptor, void *archive, void *cache, void **error);
+uint64_t LibraryType(void *, void *) { return 0; }
 void *FunctionName(void *self, void *);
 uint64_t FunctionType(void *self, void *);
 void *FunctionVertexAttributes(void *self, void *);
@@ -1533,11 +1672,21 @@ void *UnsupportedObjectObjectError(void *self, void *selector, void *object, voi
 void *DeviceNewBufferLength(void *self, void *, uint64_t length, uint64_t options);
 void *DeviceNewBufferBytes(void *self, void *, const void *bytes,
     uint64_t length, uint64_t options);
+void *DeviceNewBufferBytesNoCopy(void *self, void *, void *bytes,
+    uint64_t length, uint64_t options, void *deallocator);
 void *BufferDevice(void *self, void *);
 uint64_t BufferLength(void *self, void *);
 void *BufferContents(void *self, void *);
+void *BufferNewTexture(void *self, void *, void *descriptor, uint64_t offset, uint64_t bytesPerRow);
+void *BufferNewLinearTexture(void *self, void *, void *descriptor, uint64_t offset,
+    uint64_t bytesPerRow, uint64_t bytesPerImage);
 void BufferSetLabel(void *self, void *, void *label);
 void TextureSetLabel(void *self, void *, void *label);
+void TextureSetResponsibleProcess(void *, void *, int32_t) {}
+uint64_t ReturnZeroUint(void *, void *) { return 0; }
+uint64_t TextureSetPurgeable(void *, void *, uint64_t state) { return state == 1 ? 2 : state; }
+struct GuestNSRange { uint64_t location; uint64_t length; };
+void BufferDidModifyRange(void *, void *, GuestNSRange) {}
 void *TextureLabel(void *self, void *);
 void *BufferLabel(void *self, void *);
 void *TextureDevice(void *self, void *);
@@ -1567,6 +1716,20 @@ bool TextureFramebufferOnly(void *, void *) { return false; }
 uint64_t TextureProtectionOptions(void *self, void *);
 void *TextureIOSurface(void *self, void *);
 uint64_t TextureIOSurfacePlane(void *self, void *);
+bool TextureIsShareable(void *self, void *);
+void *TextureNewViewPixelFormat(void *self, void *, uint64_t pixelFormat);
+void *TextureNewViewRange(void *self, void *, uint64_t pixelFormat, uint64_t textureType, uint64_t lvlLoc, uint64_t lvlLen, uint64_t sliceLoc, uint64_t sliceLen);
+void *TextureNewViewSwizzle(void *self, void *, uint64_t pixelFormat, uint64_t textureType, uint64_t lvlLoc, uint64_t lvlLen, uint64_t sliceLoc, uint64_t sliceLen, uint32_t swizzle);
+void *TextureParentTexture(void *self, void *);
+void *TextureBuffer(void *self, void *);
+void *TextureRootResource(void *self, void *);
+uint64_t TextureParentRelativeLevel(void *self, void *);
+uint64_t TextureParentRelativeSlice(void *self, void *);
+uint64_t TextureBufferOffset(void *self, void *);
+uint64_t TextureBufferBytesPerRow(void *self, void *);
+uint32_t TextureSwizzle(void *self, void *);
+void *TextureReturnNil(void *, void *) { return nullptr; }
+uint64_t TextureReturnZero(void *, void *) { return 0; }
 uint64_t ResourceSizeAudit(void *self, void *selector);
 void TextureGetBytes(void *self, void *, void *bytes, uint64_t bytesPerRow,
     MTLRegion region, uint64_t level);
@@ -1612,6 +1775,63 @@ void CommandBufferPresentDrawableAfterMinDuration(void *self, void *, void *draw
 void *CommandBufferRenderEncoder(void *self, void *, void *descriptor);
 void *CommandBufferBlitEncoder(void *self, void *);
 void *CommandBufferBlitEncoderDescriptor(void *self, void *, void *);
+void *CommandBufferComputeEncoder(void *self, void *);
+void *CommandBufferComputeEncoderDescriptor(void *self, void *, void *);
+void *CommandBufferComputeEncoderDispatchType(void *self, void *, uint64_t dispatchType);
+uint64_t DeviceMaxThreadgroupMemoryLength(void *self, void *)
+{
+    return hm_metal_objc_device_max_threadgroup_memory_length(Handle(self));
+}
+MTLSize DeviceMaxThreadsPerThreadgroup(void *self, void *)
+{
+    uint64_t w = 1024, h = 1024, d = 64;
+    if (hm_metal_objc_device_max_threads_per_threadgroup(Handle(self), &w, &h, &d) == 0) {
+        return {w, h, d};
+    }
+    return {1024, 1024, 64};
+}
+void ComputeSetLabel(void *self, void *, void *label);
+void *ComputeLabel(void *self, void *);
+uint64_t ComputeDispatchType(void *self, void *);
+void ComputeSetPipeline(void *self, void *, void *pipeline);
+void ComputeSetBuffer(void *self, void *, void *buffer, uint64_t offset, uint64_t index);
+void ComputeSetBuffers(void *self, void *, void *const *buffers, const uint64_t *offsets, GuestNSRange range);
+void ComputeSetBufferOffset(void *self, void *, uint64_t offset, uint64_t index);
+void ComputeSetBytes(void *self, void *, const void *bytes, uint64_t length, uint64_t index);
+void ComputeSetTexture(void *self, void *, void *texture, uint64_t index);
+void ComputeSetTextures(void *self, void *, void *const *textures, GuestNSRange range);
+void ComputeSetSampler(void *self, void *, void *sampler, uint64_t index);
+void ComputeSetSamplers(void *self, void *, void *const *samplers, GuestNSRange range);
+void ComputeSetSamplerLod(void *self, void *, void *sampler, float lodMin, float lodMax, uint64_t index);
+void ComputeSetSamplersLod(void *self, void *, void *const *samplers, const float *lodMins, const float *lodMaxs, GuestNSRange range);
+void ComputeSetThreadgroupMemoryLength(void *self, void *, uint64_t length, uint64_t index);
+void ComputeDispatchThreadgroups(void *self, void *, MTLSize groups, MTLSize threadsPerGroup);
+void ComputeDispatchThreadgroupsIndirect(void *self, void *, void *buffer, uint64_t offset, MTLSize threadsPerGroup);
+void ComputeDispatchThreads(void *self, void *, MTLSize threads, MTLSize threadsPerGroup);
+void ComputeMemoryBarrierScope(void *self, void *, uint64_t scope);
+void ComputeMemoryBarrierResources(void *self, void *, void *const *resources, uint64_t count);
+void ComputeUseResourceNoOp(void *, void *, void *, uint64_t) {}
+void ComputeUseResourcesNoOp(void *, void *, void *const *, uint64_t, uint64_t) {}
+void ComputeUseHeapNoOp(void *, void *, void *) {}
+void ComputeUseHeapsNoOp(void *, void *, void *const *, uint64_t) {}
+void ComputeEnd(void *self, void *);
+void EncoderSetFragmentTextures(void *self, void *, void *const *textures, GuestNSRange range);
+void EncoderSetFragmentBuffers(void *self, void *, void *const *buffers, const uint64_t *offsets, GuestNSRange range);
+void EncoderSetFragmentSamplers(void *self, void *, void *const *samplers, GuestNSRange range);
+void EncoderSetFragmentSamplerLod(void *self, void *, void *sampler, float lodMin, float lodMax, uint64_t index);
+void EncoderSetVertexTextures(void *self, void *, void *const *textures, GuestNSRange range);
+void EncoderSetVertexBuffers(void *self, void *, void *const *buffers, const uint64_t *offsets, GuestNSRange range);
+void EncoderSetVertexSamplers(void *self, void *, void *const *samplers, GuestNSRange range);
+void EncoderSetVertexSamplerLod(void *self, void *, void *sampler, float lodMin, float lodMax, uint64_t index);
+void EncoderSetColorStoreAction(void *self, void *, uint64_t action, uint64_t index);
+void EncoderSetDepthStoreAction(void *self, void *, uint64_t action);
+void EncoderSetStencilStoreAction(void *self, void *, uint64_t action);
+void EncoderUseResourceStagesNoOp(void *, void *, void *, uint64_t, uint64_t) {}
+void EncoderUseResourcesStagesNoOp(void *, void *, void *const *, uint64_t, uint64_t, uint64_t) {}
+void BlitFillBuffer(void *self, void *, void *buffer, GuestNSRange range, uint8_t value);
+void BlitCopyTextureWhole(void *self, void *, void *srcTex, void *dstTex);
+void BlitCopyTextureSlices(void *self, void *, void *srcTex, uint64_t srcSlice, uint64_t srcLevel,
+    void *dstTex, uint64_t dstSlice, uint64_t dstLevel, uint64_t sliceCount, uint64_t levelCount);
 void EncoderSetLabel(void *self, void *, void *label);
 void *EncoderLabel(void *self, void *);
 void EncoderSetViewport(void *self, void *, MTLViewport viewport);
@@ -1680,10 +1900,13 @@ bool EnsureFacades()
 
     const MethodSpec deviceMethods[] = {
         {"newTextureWithDescriptor:", reinterpret_cast<void *>(&DeviceNewTexture), "@24@0:8@16"},
+        {"newSharedTextureWithDescriptor:", reinterpret_cast<void *>(&DeviceNewTexture), "@24@0:8@16"},
+        {"newTextureWithBytesNoCopy:length:descriptor:deallocator:", reinterpret_cast<void *>(&DeviceNewTextureBytesNoCopy), "@48@0:8^v16Q24@32@?40"},
         {"newTextureWithDescriptor:iosurface:plane:", reinterpret_cast<void *>(&DeviceNewTextureIOSurface), "@40@0:8@16^{__IOSurface=}24Q32"},
         {"newTextureWithDescriptor:iosurface:plane:slice:", reinterpret_cast<void *>(&DeviceNewTextureIOSurfaceSlice), "@48@0:8@16^{__IOSurface=}24Q32Q40"},
         {"newTextureWithDescriptor:iosurface:plane:options:", reinterpret_cast<void *>(&DeviceNewTextureIOSurfaceOptions), "@48@0:8@16^{__IOSurface=}24Q32Q40"},
         {"newTextureWithDescriptor:iosurface:plane:slice:options:", reinterpret_cast<void *>(&DeviceNewTextureIOSurfaceSliceOptions), "@56@0:8@16^{__IOSurface=}24Q32Q40Q48"},
+        {"newBufferWithIOSurface:", reinterpret_cast<void *>(&DeviceNewBufferIOSurface), "@24@0:8^{__IOSurface=}16"},
         {"newCommandQueue", reinterpret_cast<void *>(&DeviceNewQueue), "@16@0:8"},
         {"newCommandQueueWithMaxCommandBufferCount:", reinterpret_cast<void *>(&DeviceNewQueueMaxCount), "@24@0:8Q16"},
         {"newCommandQueueWithDescriptor:", reinterpret_cast<void *>(&DeviceNewQueueDescriptor), "@24@0:8@16"},
@@ -1713,6 +1936,7 @@ bool EnsureFacades()
         {"maxTileSamplers", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"maxComputeLocalMemorySizes", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"maxComputeThreadgroupMemory", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
+        {"maxThreadgroupMemoryLength", reinterpret_cast<void *>(&DeviceMaxThreadgroupMemoryLength), "Q16@0:8"},
         {"maxComputeThreadgroupMemoryAlignmentBytes", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"maxPredicatedNestingDepth", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"maxRasterizationRateLayerCount", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
@@ -1720,12 +1944,79 @@ bool EnsureFacades()
         {"maxTextureHeight2D", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"maxTextureLayers", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"maxTotalComputeThreadsPerThreadgroup", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
+        {"maxThreadsPerThreadgroup", reinterpret_cast<void *>(&DeviceMaxThreadsPerThreadgroup), "{?=QQQ}16@0:8"},
         {"maxViewportCount", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"supportsVertexAmplificationCount:", reinterpret_cast<void *>(&DeviceSupportsVertexAmplification), "B24@0:8Q16"},
         {"supportsTextureSampleCount:", reinterpret_cast<void *>(&DeviceSupportsTextureSampleCount), "B24@0:8Q16"},
         {"supportsFamily:", reinterpret_cast<void *>(&DeviceSupportsFamily), "B24@0:8q16"},
         {"supportsFeatureSet:", reinterpret_cast<void *>(&DeviceSupportsFeatureSet), "B24@0:8Q16"},
         {"minConstantBufferAlignmentBytes", reinterpret_cast<void *>(&DeviceMinConstantBufferAlignmentBytes), "Q16@0:8"},
+        {"minimumLinearTextureAlignmentForPixelFormat:", reinterpret_cast<void *>(&DeviceMinLinearTextureAlignmentForFormat), "Q24@0:8Q16"},
+        {"minLinearTextureAlignmentForPixelFormat:", reinterpret_cast<void *>(&DeviceMinLinearTextureAlignmentForFormat), "Q24@0:8Q16"},
+        {"minimumTextureBufferAlignmentForPixelFormat:", reinterpret_cast<void *>(&DeviceMinLinearTextureAlignmentForFormat), "Q24@0:8Q16"},
+        {"minBufferNoCopyAlignmentBytes", reinterpret_cast<void *>(&DeviceReturnPageSize), "Q16@0:8"},
+        {"linearTextureArrayAlignmentBytes", reinterpret_cast<void *>(&DeviceReturn64), "Q16@0:8"},
+        {"linearTextureArrayAlignmentSlice", reinterpret_cast<void *>(&DeviceReturn64), "Q16@0:8"},
+        {"deviceLinearReadOnlyTextureAlignmentBytes", reinterpret_cast<void *>(&DeviceReturn64), "Q16@0:8"},
+        {"maxTextureWidth1D", reinterpret_cast<void *>(&DeviceReturn16384), "Q16@0:8"},
+        {"maxTextureWidth3D", reinterpret_cast<void *>(&DeviceReturn2048), "Q16@0:8"},
+        {"maxTextureHeight3D", reinterpret_cast<void *>(&DeviceReturn2048), "Q16@0:8"},
+        {"maxTextureDepth3D", reinterpret_cast<void *>(&DeviceReturn2048), "Q16@0:8"},
+        {"maxTextureDimensionCube", reinterpret_cast<void *>(&DeviceReturn16384), "Q16@0:8"},
+        {"maxTextureBufferWidth", reinterpret_cast<void *>(&DeviceReturn16384), "Q16@0:8"},
+        {"maxVertexAttributes", reinterpret_cast<void *>(&DeviceReturn31), "Q16@0:8"},
+        {"maxInterpolants", reinterpret_cast<void *>(&DeviceReturn32), "Q16@0:8"},
+        {"maxInterpolatedComponents", reinterpret_cast<void *>(&DeviceReturn124), "Q16@0:8"},
+        {"maxFramebufferStorageBits", reinterpret_cast<void *>(&DeviceReturn256), "Q16@0:8"},
+        {"maxFunctionConstantIndices", reinterpret_cast<void *>(&DeviceReturn65536), "Q16@0:8"},
+        {"maxConstantBufferArguments", reinterpret_cast<void *>(&DeviceReturn31), "Q16@0:8"},
+        {"readWriteTextureSupport", reinterpret_cast<void *>(&DeviceReturn2), "Q16@0:8"},
+        {"argumentBuffersSupport", reinterpret_cast<void *>(&DeviceReturn1), "Q16@0:8"},
+        {"hasUnifiedMemory", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsSharedStorageTextures", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsBufferWithIOSurface", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsSharedTextureHandles", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsRenderToLinearTextures", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsLinearTextureFromSharedBuffer", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsNonPrivateDepthStencilTextures", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsSRGBwrites", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsTextureSwizzle", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsBGR10A2", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsRGBA10A2Gamma", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supports32BitFloatFiltering", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsRenderTextureWrites", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsRelaxedTextureViewRequirements", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsSeparateDepthStencil", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsRenderTargetTextureRotation", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsFragmentOnlyEncoders", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsLargeFramebufferConfigs", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsASTCTextureCompression", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsFastMathInfNaNPropagation", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsInvariantVertexPosition", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsComputeMemoryBarrier", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsRenderMemoryBarrier", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsPartialRenderMemoryBarrier", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsDepthClipMode", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsBaseVertexInstanceDrawing", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsSamplerCompareFunction", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsArrayOfTextures", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsArrayOfSamplers", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsFragmentBufferWrites", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsRenderPassWithoutRenderTarget", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsTextureOutOfBoundsReads", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsQuadGroup", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsQuadShufflesAndBroadcast", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsNonUniformThreadgroupSize", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsMipLevelsSmallerThanBlockSize", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsConcurrentComputeDispatch", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsReadWriteBufferArguments", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsReadWriteTextureArguments", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsExtendedYUVFormats", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsLimitedYUVFormats", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsPublicXR10Formats", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsExtendedXR10Formats", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsDynamicAttributeStride", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsLinearTexture2DArray", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
         {"supportsMemorylessRenderTargets", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
         {"supportsNativeHardwareFP16", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
         {"supportsTileShaders", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
@@ -1754,6 +2045,8 @@ bool EnsureFacades()
         {"newDefaultLibraryWithBundle:error:", reinterpret_cast<void *>(&DeviceNewDefaultLibraryWithBundle), "@32@0:8@16^@24"},
         {"newBufferWithLength:options:", reinterpret_cast<void *>(&DeviceNewBufferLength), "@32@0:8Q16Q24"},
         {"newBufferWithBytes:length:options:", reinterpret_cast<void *>(&DeviceNewBufferBytes), "@40@0:8r^v16Q24Q32"},
+        {"newBufferWithBytesNoCopy:length:options:deallocator:",
+            reinterpret_cast<void *>(&DeviceNewBufferBytesNoCopy), "@48@0:8^v16Q24Q32@?40"},
         {"newRenderPipelineStateWithDescriptor:error:", reinterpret_cast<void *>(&DeviceNewRenderPipeline), "@32@0:8@16^@24"},
         {"newRenderPipelineStateWithDescriptor:completionHandler:",
             reinterpret_cast<void *>(&DeviceNewRenderPipelineAsync), "v32@0:8@16@?24"},
@@ -1777,6 +2070,12 @@ bool EnsureFacades()
             reinterpret_cast<void *>(&DeviceNewComputePipelineOptionsAsync), "v40@0:8@16Q24@?32"},
         {"newSamplerStateWithDescriptor:", reinterpret_cast<void *>(&DeviceNewSampler), "@24@0:8@16"},
         {"newDepthStencilStateWithDescriptor:", reinterpret_cast<void *>(&DeviceNewDepthStencil), "@24@0:8@16"},
+        {"recommendedMaxWorkingSetSize", reinterpret_cast<void *>(&DeviceRecommendedMaxWorkingSetSize), "Q16@0:8"},
+        {"isLowPower", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"isHeadless", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"isRemovable", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"supportsDynamicLibraries", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"supportsFunctionPointers", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
     };
     const MethodSpec textureMethods[] = {
         {"heap", reinterpret_cast<void *>(&StandaloneResourceHeap), "@16@0:8"},
@@ -1790,6 +2089,7 @@ bool EnsureFacades()
         {"sampleCount", reinterpret_cast<void *>(&TextureSamples), "Q16@0:8"},
         {"pixelFormat", reinterpret_cast<void *>(&TexturePixelFormat), "Q16@0:8"},
         {"setLabel:", reinterpret_cast<void *>(&TextureSetLabel), "v24@0:8@16"},
+        {"setResponsibleProcess:", reinterpret_cast<void *>(&TextureSetResponsibleProcess), "v20@0:8i16"},
         {"label", reinterpret_cast<void *>(&TextureLabel), "@16@0:8"},
         {"textureType", reinterpret_cast<void *>(&TextureType), "Q16@0:8"},
         {"usage", reinterpret_cast<void *>(&TextureUsage), "Q16@0:8"},
@@ -1803,6 +2103,18 @@ bool EnsureFacades()
         {"protectionOptions", reinterpret_cast<void *>(&TextureProtectionOptions), "Q16@0:8"},
         {"iosurface", reinterpret_cast<void *>(&TextureIOSurface), "^{__IOSurface=}16@0:8"},
         {"iosurfacePlane", reinterpret_cast<void *>(&TextureIOSurfacePlane), "Q16@0:8"},
+        {"isShareable", reinterpret_cast<void *>(&TextureIsShareable), "B16@0:8"},
+        {"parentTexture", reinterpret_cast<void *>(&TextureParentTexture), "@16@0:8"},
+        {"buffer", reinterpret_cast<void *>(&TextureBuffer), "@16@0:8"},
+        {"rootResource", reinterpret_cast<void *>(&TextureRootResource), "@16@0:8"},
+        {"parentRelativeLevel", reinterpret_cast<void *>(&TextureParentRelativeLevel), "Q16@0:8"},
+        {"parentRelativeSlice", reinterpret_cast<void *>(&TextureParentRelativeSlice), "Q16@0:8"},
+        {"bufferOffset", reinterpret_cast<void *>(&TextureBufferOffset), "Q16@0:8"},
+        {"bufferBytesPerRow", reinterpret_cast<void *>(&TextureBufferBytesPerRow), "Q16@0:8"},
+        {"swizzle", reinterpret_cast<void *>(&TextureSwizzle), "{?=CCCC}16@0:8"},
+        {"newTextureViewWithPixelFormat:", reinterpret_cast<void *>(&TextureNewViewPixelFormat), "@24@0:8Q16"},
+        {"newTextureViewWithPixelFormat:textureType:levels:slices:", reinterpret_cast<void *>(&TextureNewViewRange), "@64@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48"},
+        {"newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:", reinterpret_cast<void *>(&TextureNewViewSwizzle), "@68@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48{?=CCCC}64"},
         {"getBytes:bytesPerRow:fromRegion:mipmapLevel:", reinterpret_cast<void *>(&TextureGetBytes),
             "v88@0:8^v16Q24{?={?=QQQ}{?=QQQ}}32Q80"},
         {"getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:",
@@ -1868,21 +2180,34 @@ bool EnsureFacades()
         {"presentDrawable:atTime:", reinterpret_cast<void *>(&CommandBufferPresentDrawableAtTime), "v32@0:8@16d24"},
         {"presentDrawable:afterMinimumDuration:", reinterpret_cast<void *>(&CommandBufferPresentDrawableAfterMinDuration), "v32@0:8@16d24"},
         {"blitCommandEncoder", reinterpret_cast<void *>(&CommandBufferBlitEncoder), "@16@0:8"},
-        {"computeCommandEncoder", reinterpret_cast<void *>(&UnsupportedObject), "@16@0:8"},
-        {"computeCommandEncoderWithDescriptor:", reinterpret_cast<void *>(&UnsupportedObjectObject), "@24@0:8@16"},
+        {"computeCommandEncoder", reinterpret_cast<void *>(&CommandBufferComputeEncoder), "@16@0:8"},
+        {"computeCommandEncoderWithDescriptor:", reinterpret_cast<void *>(&CommandBufferComputeEncoderDescriptor), "@24@0:8@16"},
+        {"computeCommandEncoderWithDispatchType:", reinterpret_cast<void *>(&CommandBufferComputeEncoderDispatchType), "@24@0:8Q16"},
         {"blitCommandEncoderWithDescriptor:", reinterpret_cast<void *>(&CommandBufferBlitEncoderDescriptor), "@24@0:8@16"},
     };
     const MethodSpec libraryMethods[] = {
         {"device", reinterpret_cast<void *>(&PipelineDevice), "@16@0:8"},
+        {"type", reinterpret_cast<void *>(&LibraryType), "q16@0:8"},
         {"newFunctionWithName:", reinterpret_cast<void *>(&LibraryNewFunction), "@24@0:8@16"},
+        {"newFunctionWithNameInternal:", reinterpret_cast<void *>(&LibraryNewFunction), "@24@0:8@16"},
         {"newFunctionWithName:constantValues:error:",
             reinterpret_cast<void *>(&LibraryNewFunctionConstants), "@40@0:8@16@24^@32"},
         {"newFunctionWithName:constantValues:completionHandler:",
             reinterpret_cast<void *>(&LibraryNewFunctionConstantsAsync), "v40@0:8@16@24@?32"},
+        {"newFunctionWithName:constantValues:pipelineLibrary:error:",
+            reinterpret_cast<void *>(&LibraryNewFunctionConstantsPipelineLib), "@48@0:8@16@24@32^@40"},
+        {"newFunctionWithName:constantValues:pipelineLibrary:completionHandler:",
+            reinterpret_cast<void *>(&LibraryNewFunctionConstantsPipelineLibAsync), "v48@0:8@16@24@32@?40"},
+        {"newFunctionWithName:constantValues:functionCache:error:",
+            reinterpret_cast<void *>(&LibraryNewFunctionConstantsPipelineLib), "@48@0:8@16@24@32^@40"},
+        {"newFunctionWithName:constantValues:functionCache:specializedName:completionHandler:",
+            reinterpret_cast<void *>(&LibraryNewFunctionConstantsCacheNamedAsync), "v56@0:8@16@24@32@40@?48"},
         {"newFunctionWithDescriptor:error:",
             reinterpret_cast<void *>(&LibraryNewFunctionDescriptorNoArchive), "@32@0:8@16^@24"},
         {"newFunctionWithDescriptor:destinationArchive:error:",
             reinterpret_cast<void *>(&LibraryNewFunctionDescriptor), "@40@0:8@16@24^@32"},
+        {"newSpecializedFunctionWithDescriptorInternal:destinationArchive:functionCache:error:",
+            reinterpret_cast<void *>(&LibraryNewSpecializedDescriptorInternal), "@48@0:8@16@24@32^@40"},
         {"newFunctionWithDescriptor:completionHandler:",
             reinterpret_cast<void *>(&LibraryNewFunctionDescriptorAsync), "v32@0:8@16@?24"},
     };
@@ -1902,11 +2227,24 @@ bool EnsureFacades()
     };
     const MethodSpec realBufferMethods[] = {
         {"heap", reinterpret_cast<void *>(&StandaloneResourceHeap), "@16@0:8"},
+        {"heapOffset", reinterpret_cast<void *>(&ReturnZeroUint), "Q16@0:8"},
         {"device", reinterpret_cast<void *>(&BufferDevice), "@16@0:8"},
         {"length", reinterpret_cast<void *>(&BufferLength), "Q16@0:8"},
+        {"allocatedSize", reinterpret_cast<void *>(&BufferLength), "Q16@0:8"},
         {"contents", reinterpret_cast<void *>(&BufferContents), "^v16@0:8"},
+        {"cpuCacheMode", reinterpret_cast<void *>(&ReturnZeroUint), "Q16@0:8"},
+        {"storageMode", reinterpret_cast<void *>(&ReturnZeroUint), "Q16@0:8"},
+        {"hazardTrackingMode", reinterpret_cast<void *>(&ReturnZeroUint), "Q16@0:8"},
+        {"resourceOptions", reinterpret_cast<void *>(&ReturnZeroUint), "Q16@0:8"},
+        {"setPurgeableState:", reinterpret_cast<void *>(&TextureSetPurgeable), "Q24@0:8Q16"},
+        {"didModifyRange:", reinterpret_cast<void *>(&BufferDidModifyRange), "v32@0:8{_NSRange=QQ}16"},
+        {"setResponsibleProcess:", reinterpret_cast<void *>(&TextureSetResponsibleProcess), "v20@0:8i16"},
         {"setLabel:", reinterpret_cast<void *>(&BufferSetLabel), "v24@0:8@16"},
         {"label", reinterpret_cast<void *>(&BufferLabel), "@16@0:8"},
+        {"newTextureWithDescriptor:offset:bytesPerRow:",
+            reinterpret_cast<void *>(&BufferNewTexture), "@40@0:8@16Q24Q32"},
+        {"newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:",
+            reinterpret_cast<void *>(&BufferNewLinearTexture), "@48@0:8@16Q24Q32Q40"},
     };
     const MethodSpec encoderMethods[] = {
         {"setLabel:", reinterpret_cast<void *>(&EncoderSetLabel), "v24@0:8@16"},
@@ -1935,9 +2273,24 @@ bool EnsureFacades()
         {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:", reinterpret_cast<void *>(&EncoderDrawIndexedBaseVertex), "v80@0:8Q16Q24Q32@40Q48Q56q64Q72"},
         {"setRenderPipelineState:", reinterpret_cast<void *>(&EncoderSetPipeline), "v24@0:8@16"},
         {"setVertexBuffer:offset:atIndex:", reinterpret_cast<void *>(&EncoderSetVertexBuffer), "v40@0:8@16Q24Q32"},
+        {"setVertexBuffers:offsets:withRange:", reinterpret_cast<void *>(&EncoderSetVertexBuffers), "v48@0:8r^@16r^Q24{_NSRange=QQ}32"},
+        {"setVertexTextures:withRange:", reinterpret_cast<void *>(&EncoderSetVertexTextures), "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setVertexSamplerStates:withRange:", reinterpret_cast<void *>(&EncoderSetVertexSamplers), "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:", reinterpret_cast<void *>(&EncoderSetVertexSamplerLod), "v40@0:8@16f24f28Q32"},
         {"setFragmentBuffer:offset:atIndex:", reinterpret_cast<void *>(&EncoderSetFragmentBuffer), "v40@0:8@16Q24Q32"},
+        {"setFragmentBuffers:offsets:withRange:", reinterpret_cast<void *>(&EncoderSetFragmentBuffers), "v48@0:8r^@16r^Q24{_NSRange=QQ}32"},
         {"setFragmentTexture:atIndex:", reinterpret_cast<void *>(&EncoderSetFragmentTexture), "v32@0:8@16Q24"},
+        {"setFragmentTextures:withRange:", reinterpret_cast<void *>(&EncoderSetFragmentTextures), "v40@0:8r^@16{_NSRange=QQ}24"},
         {"setFragmentSamplerState:atIndex:", reinterpret_cast<void *>(&EncoderSetFragmentSampler), "v32@0:8@16Q24"},
+        {"setFragmentSamplerStates:withRange:", reinterpret_cast<void *>(&EncoderSetFragmentSamplers), "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:", reinterpret_cast<void *>(&EncoderSetFragmentSamplerLod), "v40@0:8@16f24f28Q32"},
+        {"setColorStoreAction:atIndex:", reinterpret_cast<void *>(&EncoderSetColorStoreAction), "v32@0:8Q16Q24"},
+        {"setDepthStoreAction:", reinterpret_cast<void *>(&EncoderSetDepthStoreAction), "v24@0:8Q16"},
+        {"setStencilStoreAction:", reinterpret_cast<void *>(&EncoderSetStencilStoreAction), "v24@0:8Q16"},
+        {"useResource:usage:", reinterpret_cast<void *>(&ComputeUseResourceNoOp), "v32@0:8@16Q24"},
+        {"useResources:count:usage:", reinterpret_cast<void *>(&ComputeUseResourcesNoOp), "v40@0:8r^@16Q24Q32"},
+        {"useResource:usage:stages:", reinterpret_cast<void *>(&EncoderUseResourceStagesNoOp), "v40@0:8@16Q24Q32"},
+        {"useResources:count:usage:stages:", reinterpret_cast<void *>(&EncoderUseResourcesStagesNoOp), "v48@0:8r^@16Q24Q32Q40"},
         {"drawPrimitives:vertexStart:vertexCount:", reinterpret_cast<void *>(&EncoderDraw), "v40@0:8Q16Q24Q32"},
         {"drawPrimitives:vertexStart:vertexCount:instanceCount:", reinterpret_cast<void *>(&EncoderDrawInstances), "v48@0:8Q16Q24Q32Q40"},
         {"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", reinterpret_cast<void *>(&EncoderDrawBaseInstance), "v56@0:8Q16Q24Q32Q40Q48"},
@@ -1959,6 +2312,9 @@ bool EnsureFacades()
         {"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:", reinterpret_cast<void *>(&BlitCopyTextureToBuffer), "v120@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104Q112"},
         {"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:", reinterpret_cast<void *>(&BlitCopyTextureToBufferOptions), "v128@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104Q112Q120"},
         {"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:", reinterpret_cast<void *>(&BlitCopyTextureToTexture), "v136@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104{?=QQQ}112"},
+        {"copyFromTexture:toTexture:", reinterpret_cast<void *>(&BlitCopyTextureWhole), "v32@0:8@16@24"},
+        {"copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:", reinterpret_cast<void *>(&BlitCopyTextureSlices), "v80@0:8@16Q24Q32@40Q48Q56Q64Q72"},
+        {"fillBuffer:range:value:", reinterpret_cast<void *>(&BlitFillBuffer), "v40@0:8@16{_NSRange=QQ}24C36"},
         {"generateMipmapsForTexture:", reinterpret_cast<void *>(&BlitGenerateMipmaps), "v24@0:8@16"},
         {"synchronizeResource:", reinterpret_cast<void *>(&BlitSynchronizeResource), "v24@0:8@16"},
         {"endEncoding", reinterpret_cast<void *>(&BlitEnd), "v16@0:8"},
@@ -1984,6 +2340,36 @@ bool EnsureFacades()
         {"threadExecutionWidth", reinterpret_cast<void *>(&ComputePipelineThreadExecutionWidth), "Q16@0:8"},
         {"staticThreadgroupMemoryLength", reinterpret_cast<void *>(&ComputePipelineStaticThreadgroupMemory), "Q16@0:8"},
     };
+    const MethodSpec computeEncoderMethods[] = {
+        {"setLabel:", reinterpret_cast<void *>(&ComputeSetLabel), "v24@0:8@16"},
+        {"label", reinterpret_cast<void *>(&ComputeLabel), "@16@0:8"},
+        {"dispatchType", reinterpret_cast<void *>(&ComputeDispatchType), "Q16@0:8"},
+        {"pushDebugGroup:", reinterpret_cast<void *>(&EncoderNoOpObject), "v24@0:8@16"},
+        {"popDebugGroup", reinterpret_cast<void *>(&EncoderNoOpVoid), "v16@0:8"},
+        {"insertDebugSignpost:", reinterpret_cast<void *>(&EncoderNoOpObject), "v24@0:8@16"},
+        {"setComputePipelineState:", reinterpret_cast<void *>(&ComputeSetPipeline), "v24@0:8@16"},
+        {"setBuffer:offset:atIndex:", reinterpret_cast<void *>(&ComputeSetBuffer), "v40@0:8@16Q24Q32"},
+        {"setBuffers:offsets:withRange:", reinterpret_cast<void *>(&ComputeSetBuffers), "v48@0:8r^@16r^Q24{_NSRange=QQ}32"},
+        {"setBufferOffset:atIndex:", reinterpret_cast<void *>(&ComputeSetBufferOffset), "v32@0:8Q16Q24"},
+        {"setBytes:length:atIndex:", reinterpret_cast<void *>(&ComputeSetBytes), "v40@0:8r^v16Q24Q32"},
+        {"setTexture:atIndex:", reinterpret_cast<void *>(&ComputeSetTexture), "v32@0:8@16Q24"},
+        {"setTextures:withRange:", reinterpret_cast<void *>(&ComputeSetTextures), "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setSamplerState:atIndex:", reinterpret_cast<void *>(&ComputeSetSampler), "v32@0:8@16Q24"},
+        {"setSamplerStates:withRange:", reinterpret_cast<void *>(&ComputeSetSamplers), "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setSamplerState:lodMinClamp:lodMaxClamp:atIndex:", reinterpret_cast<void *>(&ComputeSetSamplerLod), "v40@0:8@16f24f28Q32"},
+        {"setSamplerStates:lodMinClamps:lodMaxClamps:withRange:", reinterpret_cast<void *>(&ComputeSetSamplersLod), "v56@0:8r^@16r^f24r^f32{_NSRange=QQ}40"},
+        {"setThreadgroupMemoryLength:atIndex:", reinterpret_cast<void *>(&ComputeSetThreadgroupMemoryLength), "v32@0:8Q16Q24"},
+        {"dispatchThreadgroups:threadsPerThreadgroup:", reinterpret_cast<void *>(&ComputeDispatchThreadgroups), "v64@0:8{?=QQQ}16{?=QQQ}40"},
+        {"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", reinterpret_cast<void *>(&ComputeDispatchThreadgroupsIndirect), "v56@0:8@16Q24{?=QQQ}32"},
+        {"dispatchThreads:threadsPerThreadgroup:", reinterpret_cast<void *>(&ComputeDispatchThreads), "v64@0:8{?=QQQ}16{?=QQQ}40"},
+        {"memoryBarrierWithScope:", reinterpret_cast<void *>(&ComputeMemoryBarrierScope), "v24@0:8Q16"},
+        {"memoryBarrierWithResources:count:", reinterpret_cast<void *>(&ComputeMemoryBarrierResources), "v32@0:8r^@16Q24"},
+        {"useResource:usage:", reinterpret_cast<void *>(&ComputeUseResourceNoOp), "v32@0:8@16Q24"},
+        {"useResources:count:usage:", reinterpret_cast<void *>(&ComputeUseResourcesNoOp), "v40@0:8r^@16Q24Q32"},
+        {"useHeap:", reinterpret_cast<void *>(&ComputeUseHeapNoOp), "v24@0:8@16"},
+        {"useHeaps:count:", reinterpret_cast<void *>(&ComputeUseHeapsNoOp), "v32@0:8r^@16Q24"},
+        {"endEncoding", reinterpret_cast<void *>(&ComputeEnd), "v16@0:8"},
+    };
     const MethodSpec fallbackMethods[] = {
         {"dealloc", reinterpret_cast<void *>(&Dealloc), "v16@0:8"},
         {"methodSignatureForSelector:", reinterpret_cast<void *>(&MethodSignatureForSelector), "@24@0:8:16"},
@@ -1991,16 +2377,18 @@ bool EnsureFacades()
     };
     const MethodSpec *methods[kFacadeCount] = {deviceMethods, textureMethods, queueMethods, bufferMethods,
         libraryMethods, functionMethods, pipelineMethods, realBufferMethods, encoderMethods, samplerMethods,
-        blitMethods, depthStencilMethods, computePipelineMethods};
+        blitMethods, depthStencilMethods, computePipelineMethods, computeEncoderMethods};
     const size_t counts[kFacadeCount] = {
         std::size(deviceMethods), std::size(textureMethods), std::size(queueMethods), std::size(bufferMethods),
         std::size(libraryMethods), std::size(functionMethods), std::size(pipelineMethods),
         std::size(realBufferMethods), std::size(encoderMethods), std::size(samplerMethods),
-        std::size(blitMethods), std::size(depthStencilMethods), std::size(computePipelineMethods)
+        std::size(blitMethods), std::size(depthStencilMethods), std::size(computePipelineMethods),
+        std::size(computeEncoderMethods)
     };
     const char *superclasses[kFacadeCount] = {"_MTLDevice", "_MTLResource", "_MTLCommandQueue", "_MTLCommandBuffer",
         "_MTLLibrary", "_MTLFunction", "_MTLRenderPipelineState", "_MTLBuffer", "_MTLRenderCommandEncoder",
-        "_MTLSamplerState", "_MTLBlitCommandEncoder", "_MTLDepthStencilState", "_MTLComputePipelineState"};
+        "_MTLSamplerState", "_MTLBlitCommandEncoder", "_MTLDepthStencilState", "_MTLComputePipelineState",
+        "_MTLComputeCommandEncoder"};
     const char *protocols[kFacadeCount][3] = {
         {"MTLDeviceSPI", "MTLDevice", nullptr},
         {"MTLTexture", "MTLTextureImplementation", nullptr},
@@ -2015,6 +2403,7 @@ bool EnsureFacades()
         {"MTLBlitCommandEncoder", nullptr, nullptr},
         {"MTLDepthStencilState", nullptr, nullptr},
         {"MTLComputePipelineState", nullptr, nullptr},
+        {"MTLComputeCommandEncoder", nullptr, nullptr},
     };
     void *nsobject = GetClass("NSObject");
     if (!nsobject) {
@@ -2101,6 +2490,7 @@ bool EnsureFacades()
             {"notifyListener:atValue:block:", reinterpret_cast<void *>(&SharedEventNotifyListener), "v40@0:8@16Q24@?32"},
             {"newSharedEventHandle", reinterpret_cast<void *>(&SharedEventNewHandle), "@16@0:8"},
             {"eventPort", reinterpret_cast<void *>(&SharedEventPort), "I16@0:8"},
+            {"supportsRollback", reinterpret_cast<void *>(&SharedEventSupportsRollback), "B16@0:8"},
             {"dealloc", reinterpret_cast<void *>(&SharedEventDealloc), "v16@0:8"},
         };
         // Skip fallbackMethods[0] ("dealloc") because sharedEventMethods already
@@ -2111,6 +2501,7 @@ bool EnsureFacades()
             return false;
         }
         AddProtocol(cls, "MTLSharedEvent");
+        AddProtocol(cls, "MTLSharedEventSPI");
         AddProtocol(cls, "MTLEvent");
         Renderer().runtime.objc_registerClassPair(cls);
     }
@@ -2724,6 +3115,7 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
     const uint64_t arrayLength = CallUint(descriptor, "arrayLength");
     const uint64_t samples = CallUint(descriptor, "sampleCount");
     const uint64_t storageMode = CallUint(descriptor, "storageMode");
+    const uint32_t swizzle = CallSwizzle(descriptor, "swizzle");
     Log("INFO", "texture descriptor pixelFormat=" + std::to_string(pixelFormat) +
         " type=" + std::to_string(textureType) + " depth=" + std::to_string(depth) +
         " mipmaps=" + std::to_string(mipmaps) + " arrayLength=" + std::to_string(arrayLength) +
@@ -2749,10 +3141,10 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
         t_facadeError = "texture usage exceeds the Metal bitset";
         return nullptr;
     }
-    uint64_t texture = hm_metal_objc_device_new_texture_ex(
+    uint64_t texture = hm_metal_objc_device_new_texture_ex2(
         Handle(self), width, height, depth ? depth : 1, mipmaps ? mipmaps : 1,
         arrayLength ? arrayLength : 1, samples ? samples : 1, textureType,
-        static_cast<uint32_t>(usage), pixelFormat, storageMode);
+        static_cast<uint32_t>(usage), pixelFormat, storageMode, swizzle);
     if (!texture) {
         t_facadeError = BridgeError();
         Log("ERROR", "newTextureWithDescriptor: fmt=" + std::to_string(pixelFormat) +
@@ -2788,7 +3180,8 @@ uint32_t ResolveGuestIOSurfaceID(void *ioSurface)
         using GetIdFn = uint32_t (*)(void *);
         void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
         if (void *sym = Renderer().runtime.dlsym(rtldDefault, "IOSurfaceGetID")) {
-            const uint32_t id = reinterpret_cast<GetIdFn>(sym)(ioSurface);
+            auto getIdFn = CodePointer<GetIdFn>(reinterpret_cast<uint64_t>(sym));
+            const uint32_t id = getIdFn ? getIdFn(ioSurface) : 0;
             if (id != 0) return id;
         }
     }
@@ -2875,11 +3268,203 @@ void *TextureIOSurface(void *self, void *)
     return (it != Renderer().handles.end()) ? it->second.iosurface : nullptr;
 }
 
+void *DeviceNewTextureBytesNoCopy(void *self, void *, void *bytes, uint64_t length, void *descriptor, void *)
+{
+    void *tex = DeviceNewTexture(self, nullptr, descriptor);
+    if (tex && bytes && length > 0 && descriptor) {
+        const uint64_t width = CallUint(descriptor, "width");
+        const uint64_t height = CallUint(descriptor, "height");
+        if (width > 0 && height > 0) {
+            const uint64_t bpr = length / height;
+            if (bpr > 0) {
+                const HmMetalRegion r {0, 0, 0, width, height, 1};
+                hm_metal_objc_texture_replace_region(Handle(tex), bytes, static_cast<size_t>(length), bpr, 0, &r, 0, 0);
+            }
+        }
+    }
+    return tex;
+}
+
+void *DeviceNewBufferIOSurface(void *self, void *, void *ioSurface)
+{
+    uint64_t allocSize = 4096;
+    if (ioSurface && Renderer().runtime.dlsym) {
+        using GetSizeFn = size_t (*)(void *);
+        void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        if (void *sym = Renderer().runtime.dlsym(rtldDefault, "IOSurfaceGetAllocSize")) {
+            auto fn = CodePointer<GetSizeFn>(reinterpret_cast<uint64_t>(sym));
+            const size_t sz = fn ? fn(ioSurface) : 0;
+            if (sz > 0) allocSize = sz;
+        }
+    }
+    return DeviceNewBufferLength(self, nullptr, allocSize, 0);
+}
+
 uint64_t TextureIOSurfacePlane(void *self, void *)
 {
     std::lock_guard<std::mutex> lock(Renderer().handleMutex);
     auto it = Renderer().handles.find(self);
     return (it != Renderer().handles.end()) ? it->second.iosurfacePlane : 0;
+}
+
+bool TextureIsShareable(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) && it->second.iosurfaceId != 0;
+}
+
+static void *WrapTextureViewFacade(void *parentTex, uint64_t viewHandle,
+    uint64_t relativeLevel, uint64_t relativeSlice)
+{
+    if (!viewHandle) return nullptr;
+    void *facade = MakeFacade(FacadeKind::Texture, viewHandle);
+    if (!facade) {
+        hm_metal_objc_texture_release(viewHandle);
+        return nullptr;
+    }
+    void *retainedParent = parentTex ? CallObject(parentTex, "retain") : nullptr;
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(facade);
+    if (it != Renderer().handles.end()) {
+        it->second.parentTexture = retainedParent;
+        it->second.parentRelativeLevel = relativeLevel;
+        it->second.parentRelativeSlice = relativeSlice;
+        if (parentTex) {
+            auto pit = Renderer().handles.find(parentTex);
+            if (pit != Renderer().handles.end()) {
+                it->second.geometry = pit->second.geometry;
+            }
+        }
+    } else if (retainedParent) {
+        CallVoid(retainedParent, "release");
+    }
+    return facade;
+}
+
+void *TextureNewViewPixelFormat(void *self, void *, uint64_t pixelFormat)
+{
+    if (!self) return nullptr;
+    const uint64_t h = Handle(self);
+    if (!h) return CallObject(self, "retain");
+    uint64_t view = hm_metal_objc_texture_new_view(h, pixelFormat);
+    if (!view) {
+#if HM_CA_HAS_HILOG
+        static std::atomic<uint32_t> sViewFailLogs {0};
+        if (sViewFailLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "TextureNewViewPixelFormat fmt=%{public}llu failed: %{public}s",
+                (unsigned long long)pixelFormat, BridgeError().c_str());
+        }
+#endif
+        return CallObject(self, "retain");
+    }
+    return WrapTextureViewFacade(self, view, 0, 0);
+}
+
+void *TextureNewViewRange(void *self, void *, uint64_t pixelFormat, uint64_t textureType,
+    uint64_t lvlLoc, uint64_t lvlLen, uint64_t sliceLoc, uint64_t sliceLen)
+{
+    if (!self) return nullptr;
+    const uint64_t h = Handle(self);
+    if (!h) return CallObject(self, "retain");
+    uint64_t view = hm_metal_objc_texture_new_view_range(
+        h, pixelFormat, textureType, lvlLoc, lvlLen, sliceLoc, sliceLen);
+    if (!view) {
+#if HM_CA_HAS_HILOG
+        static std::atomic<uint32_t> sViewRangeFailLogs {0};
+        if (sViewRangeFailLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "TextureNewViewRange fmt=%{public}llu type=%{public}llu lvl=%{public}llu+%{public}llu slice=%{public}llu+%{public}llu failed: %{public}s",
+                (unsigned long long)pixelFormat, (unsigned long long)textureType,
+                (unsigned long long)lvlLoc, (unsigned long long)lvlLen,
+                (unsigned long long)sliceLoc, (unsigned long long)sliceLen,
+                BridgeError().c_str());
+        }
+#endif
+        return CallObject(self, "retain");
+    }
+    return WrapTextureViewFacade(self, view, lvlLoc, sliceLoc);
+}
+
+void *TextureNewViewSwizzle(void *self, void *, uint64_t pixelFormat, uint64_t textureType,
+    uint64_t lvlLoc, uint64_t lvlLen, uint64_t sliceLoc, uint64_t sliceLen, uint32_t swizzle)
+{
+    if (!self) return nullptr;
+    const uint64_t h = Handle(self);
+    if (!h) return CallObject(self, "retain");
+    uint64_t view = hm_metal_objc_texture_new_view_swizzle(
+        h, pixelFormat, textureType, lvlLoc, lvlLen, sliceLoc, sliceLen, swizzle);
+    if (!view) {
+#if HM_CA_HAS_HILOG
+        static std::atomic<uint32_t> sViewSwizFailLogs {0};
+        if (sViewSwizFailLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "TextureNewViewSwizzle fmt=%{public}llu type=%{public}llu swizzle=0x%{public}x failed: %{public}s",
+                (unsigned long long)pixelFormat, (unsigned long long)textureType,
+                swizzle, BridgeError().c_str());
+        }
+#endif
+        return CallObject(self, "retain");
+    }
+    return WrapTextureViewFacade(self, view, lvlLoc, sliceLoc);
+}
+
+void *TextureParentTexture(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) ? it->second.parentTexture : nullptr;
+}
+
+void *TextureBuffer(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) ? it->second.parentBuffer : nullptr;
+}
+
+void *TextureRootResource(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    if (it == Renderer().handles.end()) return nullptr;
+    if (it->second.parentBuffer) return it->second.parentBuffer;
+    return it->second.parentTexture;
+}
+
+uint64_t TextureParentRelativeLevel(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) ? it->second.parentRelativeLevel : 0;
+}
+
+uint64_t TextureParentRelativeSlice(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) ? it->second.parentRelativeSlice : 0;
+}
+
+uint64_t TextureBufferOffset(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) ? it->second.bufferOffset : 0;
+}
+
+uint64_t TextureBufferBytesPerRow(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) ? it->second.bufferBytesPerRow : 0;
+}
+
+uint32_t TextureSwizzle(void *self, void *)
+{
+    const uint64_t h = Handle(self);
+    return h ? hm_metal_objc_texture_swizzle(h) : kDefaultTextureSwizzle;
 }
 
 void *DepthLabel(void *, void *)
@@ -3319,34 +3904,6 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
         vertexAttributes.empty() ? nullptr : vertexAttributes.data(), vertexAttributes.size(),
         vertexLayouts.empty() ? nullptr : vertexLayouts.data(), vertexLayouts.size(),
         depthFormat, stencilFormat, rasterSamples ? rasterSamples : 1);
-    if (pipeline && !Renderer().fallbackRenderPipeline) {
-        Renderer().fallbackRenderPipeline = hm_metal_objc_pipeline_clone(pipeline);
-    }
-    if (!pipeline && fragment) {
-        const std::string err = BridgeError();
-        if (err.find("FramebufferFetch") != std::string::npos) {
-            if (Renderer().fallbackRenderPipeline) {
-                pipeline = hm_metal_objc_pipeline_clone(Renderer().fallbackRenderPipeline);
-            }
-            if (!pipeline) {
-                pipeline = hm_metal_objc_device_new_render_pipeline_ex(
-                    Handle(self), Handle(vertex), 0, colors.data(),
-                    vertexAttributes.empty() ? nullptr : vertexAttributes.data(), vertexAttributes.size(),
-                    vertexLayouts.empty() ? nullptr : vertexLayouts.data(), vertexLayouts.size(),
-                    depthFormat, stencilFormat, rasterSamples ? rasterSamples : 1);
-            }
-            if (pipeline) {
-#if HM_CA_HAS_HILOG
-                static std::atomic<unsigned> fbLogs {0};
-                if (fbLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
-                        "FramebufferFetch unsupported on GPU; substituted valid Vulkan pipeline handle=%{public}llu",
-                        (unsigned long long)pipeline);
-                }
-#endif
-            }
-        }
-    }
     if (!pipeline) {
         t_facadeError = BridgeError();
         Log("ERROR", "CA_FETCH_AUDIT failed fragment=" + std::to_string(fragment ? Handle(fragment) : 0));
@@ -3919,6 +4476,26 @@ void LibraryNewFunctionConstantsAsync(void *self, void *, void *name, void *cons
     if (fn) CallVoid(fn, "release");
 }
 
+void *LibraryNewFunctionConstantsPipelineLib(void *self, void *, void *name, void *constantValues, void *, void **error)
+{
+    return LibraryNewFunctionConstants(self, nullptr, name, constantValues, error);
+}
+
+void LibraryNewFunctionConstantsPipelineLibAsync(void *self, void *, void *name, void *constantValues, void *, void *completionHandler)
+{
+    LibraryNewFunctionConstantsAsync(self, nullptr, name, constantValues, completionHandler);
+}
+
+void LibraryNewFunctionConstantsCacheNamedAsync(void *self, void *, void *name, void *constantValues, void *, void *, void *completionHandler)
+{
+    LibraryNewFunctionConstantsAsync(self, nullptr, name, constantValues, completionHandler);
+}
+
+void *LibraryNewSpecializedDescriptorInternal(void *self, void *, void *descriptor, void *archive, void *, void **error)
+{
+    return LibraryNewFunctionDescriptor(self, nullptr, descriptor, archive, error);
+}
+
 void LibraryNewFunctionDescriptorAsync(void *self, void *, void *descriptor, void *completionHandler)
 {
     void *err = nullptr;
@@ -4238,6 +4815,20 @@ void *DeviceNewBufferBytes(void *self, void *, const void *bytes, uint64_t lengt
     return MakeFacade(FacadeKind::Buffer, buffer, self);
 }
 
+void *DeviceNewBufferBytesNoCopy(void *self, void *, void *bytes,
+    uint64_t length, uint64_t options, void *deallocator)
+{
+    void *buf = DeviceNewBufferBytes(self, nullptr, bytes, length, options);
+    if (buf && deallocator) {
+        void *copied = Renderer().runtime.block_copy
+            ? Renderer().runtime.block_copy(deallocator)
+            : deallocator;
+        std::lock_guard<std::mutex> lock(g_bufferDeallocatorMutex);
+        g_bufferDeallocatorMap[buf] = BufferNoCopyDeallocator {copied, bytes, length};
+    }
+    return buf;
+}
+
 void *BufferDevice(void *self, void *)
 {
     return Renderer().defaultDevice ? Renderer().defaultDevice :
@@ -4550,6 +5141,100 @@ void TextureReplaceRegion(void *self, void *, MTLRegion region, uint64_t level,
     const void *bytes, uint64_t bytesPerRow)
 {
     TextureReplaceRegionSlice(self, nullptr, region, level, 0, bytes, bytesPerRow, 0);
+}
+
+static void *CreateBufferBackedTexture(void *self, void *descriptor,
+    uint64_t offset, uint64_t bytesPerRow, uint64_t bytesPerImage, bool isLinearSpi)
+{
+    if (!self || !descriptor) return nullptr;
+    const uint64_t pixelFormat = CallUint(descriptor, "pixelFormat");
+    const uint64_t textureType = CallUint(descriptor, "textureType");
+    const uint64_t depth = CallUint(descriptor, "depth");
+    const uint64_t mipmaps = CallUint(descriptor, "mipmapLevelCount");
+    const uint64_t arrayLength = CallUint(descriptor, "arrayLength");
+    const uint64_t samples = CallUint(descriptor, "sampleCount");
+    const uint32_t swizzle = CallSwizzle(descriptor, "swizzle");
+    void *privateDescriptor = CallObject(descriptor, "descriptorPrivate");
+    const auto *privateValues = static_cast<const MTLTextureDescriptorPrivatePrefix *>(privateDescriptor);
+    const uint64_t width = privateValues ? privateValues->width : CallUint(descriptor, "width");
+    const uint64_t height = privateValues ? privateValues->height : CallUint(descriptor, "height");
+    const uint64_t usage = privateValues ? privateValues->usage : CallUint(descriptor, "usage");
+
+    if (width > 0 && height > 0 && usage <= std::numeric_limits<uint32_t>::max()) {
+        const uint64_t texHandle = hm_metal_objc_buffer_new_texture(
+            Handle(self), width, height, depth ? depth : 1, mipmaps ? mipmaps : 1,
+            arrayLength ? arrayLength : 1, samples ? samples : 1, textureType,
+            static_cast<uint32_t>(usage), pixelFormat, swizzle,
+            offset, bytesPerRow, bytesPerImage, isLinearSpi ? 1ULL : 0ULL);
+        if (texHandle) {
+            void *facade = MakeFacade(FacadeKind::Texture, texHandle, descriptor);
+            if (facade) {
+                void *retainedBuf = CallObject(self, "retain");
+                std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+                auto it = Renderer().handles.find(facade);
+                if (it != Renderer().handles.end()) {
+                    it->second.parentBuffer = retainedBuf;
+                    it->second.bufferOffset = offset;
+                    it->second.bufferBytesPerRow = bytesPerRow;
+                } else if (retainedBuf) {
+                    CallVoid(retainedBuf, "release");
+                }
+                return facade;
+            }
+            hm_metal_objc_texture_release(texHandle);
+        }
+#if HM_CA_HAS_HILOG
+        static std::atomic<uint32_t> sBufTexFailLogs {0};
+        if (sBufTexFailLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "BufferNewTexture native fallback %{public}llux%{public}llu fmt=%{public}llu off=%{public}llu bpr=%{public}llu spi=%{public}d err=%{public}s",
+                (unsigned long long)width, (unsigned long long)height,
+                (unsigned long long)pixelFormat, (unsigned long long)offset,
+                (unsigned long long)bytesPerRow, int(isLinearSpi), BridgeError().c_str());
+        }
+#endif
+    }
+
+    // Fallback: standalone texture with one-time copy from buffer contents.
+    void *device = BufferDevice(self, nullptr);
+    if (!device) return nullptr;
+    void *tex = DeviceNewTexture(device, nullptr, descriptor);
+    if (!tex) return nullptr;
+    void *contents = BufferContents(self, nullptr);
+    const uint64_t bufLen = BufferLength(self, nullptr);
+    if (contents && offset < bufLen) {
+        HmMetalTextureInfo info {};
+        if (GetTextureInfo(tex, info) && info.width > 0 && info.height > 0) {
+            const uint64_t d = info.depth ? info.depth : 1;
+            const MTLRegion region {{0, 0, 0}, {info.width, info.height, d}};
+            size_t uploadLen = 0;
+            const uint64_t available = bufLen - offset;
+            const auto *src = static_cast<const uint8_t *>(contents) + offset;
+            if (ReadbackLength(tex, uploadLen, bytesPerRow, bytesPerImage, region) &&
+                uploadLen > 0 && uploadLen <= available) {
+                TextureReplaceRegionSlice(tex, nullptr, region, 0, 0, src, bytesPerRow, bytesPerImage);
+            } else if (available > 0) {
+                const HmMetalRegion r {0, 0, 0, info.width, info.height, d};
+                GraphicsWaitScope wait;
+                hm_metal_objc_texture_replace_region(
+                    Handle(tex), src, static_cast<size_t>(available),
+                    bytesPerRow, bytesPerImage, &r, 0, 0);
+            }
+        }
+    }
+    return tex;
+}
+
+void *BufferNewLinearTexture(void *self, void *, void *descriptor,
+    uint64_t offset, uint64_t bytesPerRow, uint64_t bytesPerImage)
+{
+    return CreateBufferBackedTexture(self, descriptor, offset, bytesPerRow, bytesPerImage, true);
+}
+
+void *BufferNewTexture(void *self, void *, void *descriptor,
+    uint64_t offset, uint64_t bytesPerRow)
+{
+    return CreateBufferBackedTexture(self, descriptor, offset, bytesPerRow, 0, false);
 }
 
 void *QueueDevice(void *self, void *)
@@ -4866,6 +5551,7 @@ bool DrainReadyCommandBuffers()
         }
         CallVoid(buffer, "release");
     }
+    DrainReadySharedEventWaiters();
     return ok;
 }
 
@@ -4908,9 +5594,18 @@ void *CommandBufferCompletionThreadMain(void *arg)
             }
         }
         if (!clonedHandle) {
+            if (hm_iokit_shared_event_signal_gen() != g_lastDrainedSharedEventGen.load(std::memory_order_acquire)) {
+                hm::probe::SyncCurrentGuestX18();
+                void *pool = poolPush ? poolPush() : nullptr;
+                DrainReadySharedEventWaiters();
+                if (poolPop && pool) {
+                    hm::probe::SyncCurrentGuestX18();
+                    poolPop(pool);
+                }
+            }
             GraphicsWaitScope wait;
             std::unique_lock<std::mutex> lock(renderer->cbCompleteMutex);
-            renderer->cbCompleteCv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+            renderer->cbCompleteCv.wait_for(lock, std::chrono::milliseconds(16), [&]() {
                 return renderer->cbCompleteNotifySeq != seenSeq ||
                        renderer->cbCompleteThreadStop.load(std::memory_order_acquire) ||
                        hm::probe::CurrentSession().stopRequested.load(std::memory_order_acquire);
@@ -5088,6 +5783,82 @@ void CommandBufferEncodeWaitForEvent(void *, void *, void *, uint64_t)
     // Vulkan FIFO queue submission already serializes prior command buffers.
 }
 
+uint32_t AllocateGuestSharedEventPort(bool *outOwnsMachPort)
+{
+    if (outOwnsMachPort) *outOwnsMachPort = false;
+#if !defined(__APPLE__)
+    if (Renderer().runtime.dlsym) {
+        void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        using MachPortAllocateFn = int (*)(uint32_t, int, uint32_t *);
+        using MachPortInsertRightFn = int (*)(uint32_t, uint32_t, uint32_t, uint32_t);
+        auto *taskSelfPtr = static_cast<const uint32_t *>(
+            Renderer().runtime.dlsym(rtldDefault, "mach_task_self_"));
+        auto allocateFn = CodePointer<MachPortAllocateFn>(reinterpret_cast<uint64_t>(
+            Renderer().runtime.dlsym(rtldDefault, "mach_port_allocate")));
+        auto insertRightFn = CodePointer<MachPortInsertRightFn>(reinterpret_cast<uint64_t>(
+            Renderer().runtime.dlsym(rtldDefault, "mach_port_insert_right")));
+        if (allocateFn) {
+            const uint32_t taskPort = (taskSelfPtr && *taskSelfPtr) ? *taskSelfPtr : 0x103u;
+            uint32_t port = 0;
+            hm::probe::SyncCurrentGuestX18();
+            if (allocateFn(taskPort, 1 /* MACH_PORT_RIGHT_RECEIVE */, &port) == 0 && port != 0) {
+                if (insertRightFn) {
+                    hm::probe::SyncCurrentGuestX18();
+                    (void)insertRightFn(taskPort, port, port, 20 /* MACH_MSG_TYPE_MAKE_SEND */);
+                }
+                if (outOwnsMachPort) *outOwnsMachPort = true;
+                return port;
+            }
+        }
+    }
+#endif
+    return 0;
+}
+
+void DrainReadySharedEventWaiters()
+{
+    const uint64_t curGen = hm_iokit_shared_event_signal_gen();
+    if (curGen == g_lastDrainedSharedEventGen.load(std::memory_order_acquire)) {
+        return;
+    }
+    struct ReadyCallback {
+        void *eventObj = nullptr;
+        uint64_t value = 0;
+        void *block = nullptr;
+    };
+    std::vector<ReadyCallback> ready;
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        for (auto &kv : g_sharedEventMap) {
+            auto &st = kv.second;
+            if (st.waiters.empty() || st.eventId == 0) continue;
+            const uint64_t kvVal = hm_iokit_shared_event_value(st.eventId);
+            if (kvVal > st.signaledValue) {
+                st.signaledValue = kvVal;
+            }
+            for (auto wit = st.waiters.begin(); wit != st.waiters.end(); ) {
+                if (st.signaledValue >= wit->value) {
+                    void *evRetained = kv.first ? CallObject(kv.first, "retain") : nullptr;
+                    ready.push_back({evRetained, wit->value, wit->block});
+                    wit = st.waiters.erase(wit);
+                } else {
+                    ++wit;
+                }
+            }
+        }
+    }
+    g_lastDrainedSharedEventGen.store(curGen, std::memory_order_release);
+    for (const auto &cb : ready) {
+        if (cb.block) {
+            InvokeMetalBlock2(cb.block, cb.eventObj, reinterpret_cast<void *>(static_cast<uintptr_t>(cb.value)));
+            CallVoid(cb.block, "release");
+        }
+        if (cb.eventObj) {
+            CallVoid(cb.eventObj, "release");
+        }
+    }
+}
+
 void *DeviceNewSharedEvent(void *self, void *)
 {
     void *cls = GetClass("HarmoniosMetalSharedEvent");
@@ -5095,19 +5866,28 @@ void *DeviceNewSharedEvent(void *self, void *)
     void *obj = CallObject(CallObject(cls, "alloc"), "init");
     if (!obj) return nullptr;
     void *retainedDevice = self ? CallObject(self, "retain") : nullptr;
+    const uint32_t ownerPid = hm::probe::CurrentSession().logicalPid;
+    bool ownsMachPort = false;
+    const uint32_t reqPort = AllocateGuestSharedEventPort(&ownsMachPort);
+    uint32_t finalPort = reqPort;
+    const uint64_t eventId = hm_iokit_shared_event_register(ownerPid, reqPort, &finalPort);
     {
         std::lock_guard<std::mutex> lock(g_sharedEventMutex);
         auto &st = g_sharedEventMap[obj];
         st.device = retainedDevice;
         st.label = nullptr;
         st.signaledValue = 0;
+        st.eventId = eventId;
+        st.eventPort = finalPort;
+        st.ownerPid = ownerPid;
+        st.ownsMachPort = ownsMachPort;
     }
 #if HM_CA_HAS_HILOG
     static std::atomic<uint32_t> sEvLogs {0};
     if (sEvLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
-            "DeviceNewSharedEvent pid=%{public}llu ev=%{public}p",
-            static_cast<unsigned long long>(hm::probe::CurrentSession().logicalPid), obj);
+            "DeviceNewSharedEvent pid=%{public}u ev=%{public}p port=0x%{public}x id=%{public}llu",
+            ownerPid, obj, finalPort, static_cast<unsigned long long>(eventId));
     }
 #endif
     return obj;
@@ -5129,9 +5909,44 @@ void *DeviceNewSharedEventWithHandle(void *self, void *cmd, void *handle)
     return DeviceNewSharedEvent(self, cmd);
 }
 
-void *DeviceNewSharedEventWithMachPort(void *self, void *cmd, uint32_t)
+void *DeviceNewSharedEventWithMachPort(void *self, void *cmd, uint32_t port)
 {
-    return DeviceNewSharedEvent(self, cmd);
+    if (port == 0) {
+        return DeviceNewSharedEvent(self, cmd);
+    }
+    void *cls = GetClass("HarmoniosMetalSharedEvent");
+    if (!cls) return nullptr;
+    void *obj = CallObject(CallObject(cls, "alloc"), "init");
+    if (!obj) return nullptr;
+    void *retainedDevice = self ? CallObject(self, "retain") : nullptr;
+    const uint32_t ownerPid = hm::probe::CurrentSession().logicalPid;
+    uint32_t finalPort = port;
+    uint64_t eventId = hm_iokit_shared_event_lookup(ownerPid, port);
+    if (eventId != 0) {
+        (void)hm_iokit_shared_event_retain(eventId, ownerPid, port);
+    } else {
+        eventId = hm_iokit_shared_event_register(ownerPid, port, &finalPort);
+    }
+    const uint64_t curVal = hm_iokit_shared_event_value(eventId);
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto &st = g_sharedEventMap[obj];
+        st.device = retainedDevice;
+        st.label = nullptr;
+        st.signaledValue = curVal;
+        st.eventId = eventId;
+        st.eventPort = finalPort;
+        st.ownerPid = ownerPid;
+        st.ownsMachPort = false;
+    }
+    return obj;
+}
+
+uint32_t SharedEventPort(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+    auto it = g_sharedEventMap.find(self);
+    return it != g_sharedEventMap.end() ? it->second.eventPort : 0;
 }
 
 void *SharedEventDevice(void *self, void *)
@@ -5167,31 +5982,49 @@ void SharedEventSetLabel(void *self, void *, void *label)
 
 uint64_t SharedEventSignaledValue(void *self, void *)
 {
-    std::lock_guard<std::mutex> lock(g_sharedEventMutex);
-    auto it = g_sharedEventMap.find(self);
-    return it != g_sharedEventMap.end() ? it->second.signaledValue : 0;
+    uint64_t localVal = 0;
+    uint64_t eventId = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto it = g_sharedEventMap.find(self);
+        if (it != g_sharedEventMap.end()) {
+            localVal = it->second.signaledValue;
+            eventId = it->second.eventId;
+        }
+    }
+    if (eventId != 0) {
+        const uint64_t kernelVal = hm_iokit_shared_event_value(eventId);
+        if (kernelVal > localVal) localVal = kernelVal;
+    }
+    return localVal;
 }
 
 void SharedEventSetSignaledValue(void *self, void *, uint64_t value)
 {
     std::vector<SharedEventWaiter> ready;
+    uint64_t eventId = 0;
+    uint64_t newVal = value;
     {
         std::lock_guard<std::mutex> lock(g_sharedEventMutex);
         auto it = g_sharedEventMap.find(self);
         if (it == g_sharedEventMap.end()) return;
+        eventId = it->second.eventId;
         if (value > it->second.signaledValue) {
             it->second.signaledValue = value;
         }
-        const uint64_t cur = it->second.signaledValue;
+        newVal = it->second.signaledValue;
         auto &waiters = it->second.waiters;
         for (auto wit = waiters.begin(); wit != waiters.end(); ) {
-            if (cur >= wit->value) {
+            if (newVal >= wit->value) {
                 ready.push_back(*wit);
                 wit = waiters.erase(wit);
             } else {
                 ++wit;
             }
         }
+    }
+    if (eventId != 0) {
+        (void)hm_iokit_shared_event_signal(eventId, newVal);
     }
     for (const auto &w : ready) {
         if (w.block) {
@@ -5201,12 +6034,31 @@ void SharedEventSetSignaledValue(void *self, void *, uint64_t value)
     }
 }
 
-bool SharedEventWaitUntilSignaledValue(void *self, void *, uint64_t value, uint64_t)
+bool SharedEventWaitUntilSignaledValue(void *self, void *, uint64_t value, uint64_t timeoutMs)
 {
-    std::lock_guard<std::mutex> lock(g_sharedEventMutex);
-    auto it = g_sharedEventMap.find(self);
-    if (it == g_sharedEventMap.end()) return true;
-    return it->second.signaledValue >= value;
+    uint64_t eventId = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto it = g_sharedEventMap.find(self);
+        if (it == g_sharedEventMap.end()) return true;
+        if (it->second.signaledValue >= value) return true;
+        eventId = it->second.eventId;
+    }
+    if (eventId == 0) return false;
+    bool ok = false;
+    {
+        GraphicsWaitScope wait;
+        ok = hm_iokit_shared_event_wait(eventId, value, timeoutMs);
+    }
+    if (ok) {
+        const uint64_t kv = hm_iokit_shared_event_value(eventId);
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto it = g_sharedEventMap.find(self);
+        if (it != g_sharedEventMap.end() && kv > it->second.signaledValue) {
+            it->second.signaledValue = kv;
+        }
+    }
+    return ok;
 }
 
 void SharedEventNotifyListener(void *self, void *, void *, uint64_t value, void *block)
@@ -5217,15 +6069,34 @@ void SharedEventNotifyListener(void *self, void *, void *, uint64_t value, void 
     {
         std::lock_guard<std::mutex> lock(g_sharedEventMutex);
         auto it = g_sharedEventMap.find(self);
-        if (it == g_sharedEventMap.end() || it->second.signaledValue >= value) {
+        if (it == g_sharedEventMap.end()) {
             alreadyReady = true;
         } else {
-            copied = CallObject(block, "copy");
-            it->second.waiters.push_back({value, copied});
+            if (it->second.eventId != 0) {
+                const uint64_t kv = hm_iokit_shared_event_value(it->second.eventId);
+                if (kv > it->second.signaledValue) {
+                    it->second.signaledValue = kv;
+                }
+            }
+            if (it->second.signaledValue >= value) {
+                alreadyReady = true;
+            } else {
+                copied = CallObject(block, "copy");
+                it->second.waiters.push_back({value, copied});
+            }
         }
     }
     if (alreadyReady) {
         InvokeMetalBlock2(block, self, reinterpret_cast<void *>(static_cast<uintptr_t>(value)));
+    } else {
+#if defined(__aarch64__) && !defined(__APPLE__)
+        EnsureCommandBufferCompletionThread();
+        {
+            std::lock_guard<std::mutex> lock(Renderer().cbCompleteMutex);
+            ++Renderer().cbCompleteNotifySeq;
+        }
+        Renderer().cbCompleteCv.notify_one();
+#endif
     }
 }
 
@@ -5245,6 +6116,24 @@ void SharedEventDealloc(void *self, void *)
             g_sharedEventMap.erase(it);
         }
     }
+    if (st.eventId != 0 || st.eventPort != 0) {
+        hm_iokit_shared_event_unregister(st.ownerPid, st.eventPort, st.eventId);
+    }
+#if !defined(__APPLE__)
+    if (st.ownsMachPort && st.eventPort != 0 && Renderer().runtime.dlsym) {
+        void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        using MachPortDestroyFn = int (*)(uint32_t, uint32_t);
+        auto *taskSelfPtr = static_cast<const uint32_t *>(
+            Renderer().runtime.dlsym(rtldDefault, "mach_task_self_"));
+        auto destroyFn = CodePointer<MachPortDestroyFn>(reinterpret_cast<uint64_t>(
+            Renderer().runtime.dlsym(rtldDefault, "mach_port_destroy")));
+        if (destroyFn) {
+            const uint32_t taskPort = (taskSelfPtr && *taskSelfPtr) ? *taskSelfPtr : 0x103u;
+            hm::probe::SyncCurrentGuestX18();
+            (void)destroyFn(taskPort, st.eventPort);
+        }
+    }
+#endif
     for (const auto &w : st.waiters) {
         if (w.block) CallVoid(w.block, "release");
     }
@@ -5373,6 +6262,54 @@ void *CommandBufferBlitEncoder(void *self, void *)
 void *CommandBufferBlitEncoderDescriptor(void *self, void *, void *)
 {
     return CommandBufferBlitEncoder(self, nullptr);
+}
+
+void *CommandBufferComputeEncoderDispatchType(void *self, void *, uint64_t dispatchType)
+{
+    uint64_t encoder = hm_metal_objc_command_buffer_compute_encoder(Handle(self), dispatchType);
+    if (!encoder) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "computeCommandEncoder: " + t_facadeError);
+#if HM_CA_HAS_HILOG
+        static std::atomic<unsigned> compEncErrLogs {0};
+        if (compEncErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "MTLCommandBuffer computeCommandEncoder failed cb=%{public}llu err=%{public}s",
+                static_cast<unsigned long long>(Handle(self)), t_facadeError.c_str());
+        }
+#endif
+        return nullptr;
+    }
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> compEncLogs {0};
+    if (compEncLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLCommandBuffer computeCommandEncoder ok cb=%{public}llu enc=%{public}llu dt=%{public}llu",
+            static_cast<unsigned long long>(Handle(self)),
+            static_cast<unsigned long long>(encoder),
+            static_cast<unsigned long long>(dispatchType));
+    }
+#endif
+    void *facade = MakeFacade(FacadeKind::ComputeEncoder, encoder, self);
+    if (facade) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto it = Renderer().handles.find(facade);
+        if (it != Renderer().handles.end()) {
+            it->second.computeDispatchType = (dispatchType == 1) ? 1 : 0;
+        }
+    }
+    return Autorelease(facade);
+}
+
+void *CommandBufferComputeEncoder(void *self, void *)
+{
+    return CommandBufferComputeEncoderDispatchType(self, nullptr, 0);
+}
+
+void *CommandBufferComputeEncoderDescriptor(void *self, void *, void *descriptor)
+{
+    const uint64_t dt = descriptor ? CallUint(descriptor, "dispatchType") : 0;
+    return CommandBufferComputeEncoderDispatchType(self, nullptr, dt);
 }
 
 void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
@@ -6558,12 +7495,310 @@ void BlitGenerateMipmaps(void *self, void *, void *texture)
     }
 }
 
+void BlitFillBuffer(void *self, void *, void *buffer, GuestNSRange range, uint8_t value)
+{
+    if (!buffer || Kind(buffer) != FacadeKind::Buffer) return;
+    if (hm_metal_objc_blit_fill_buffer(Handle(self), Handle(buffer), range.location, range.length, value) != 0) {
+        Log("ERROR", "blit fillBuffer: " + BridgeError());
+    }
+}
+
+void BlitCopyTextureSlices(void *self, void *, void *srcTex, uint64_t srcSlice, uint64_t srcLevel,
+    void *dstTex, uint64_t dstSlice, uint64_t dstLevel, uint64_t sliceCount, uint64_t levelCount)
+{
+    if (Kind(srcTex) != FacadeKind::Texture || Kind(dstTex) != FacadeKind::Texture) return;
+    HmMetalTextureInfo sinfo {};
+    if (!GetTextureInfo(srcTex, sinfo)) return;
+    for (uint64_t l = 0; l < levelCount; ++l) {
+        const uint64_t lw = std::max<uint64_t>(1, sinfo.width >> (srcLevel + l));
+        const uint64_t lh = std::max<uint64_t>(1, sinfo.height >> (srcLevel + l));
+        const uint64_t ld = std::max<uint64_t>(1, sinfo.depth >> (srcLevel + l));
+        for (uint64_t s = 0; s < sliceCount; ++s) {
+            if (hm_metal_objc_blit_copy_texture_to_texture(Handle(self),
+                    Handle(srcTex), srcSlice + s, srcLevel + l, 0, 0, 0, lw, lh, ld,
+                    Handle(dstTex), dstSlice + s, dstLevel + l, 0, 0, 0) != 0) {
+                Log("ERROR", "blit copyFromTexture(slices): " + BridgeError());
+                return;
+            }
+        }
+    }
+}
+
+void BlitCopyTextureWhole(void *self, void *, void *srcTex, void *dstTex)
+{
+    if (Kind(srcTex) != FacadeKind::Texture || Kind(dstTex) != FacadeKind::Texture) return;
+    HmMetalTextureInfo sinfo {}, dinfo {};
+    if (!GetTextureInfo(srcTex, sinfo) || !GetTextureInfo(dstTex, dinfo)) return;
+    const uint64_t levels = std::min<uint64_t>(std::max<uint64_t>(1, sinfo.mipmap_level_count),
+        std::max<uint64_t>(1, dinfo.mipmap_level_count));
+    const uint64_t slices = std::min<uint64_t>(std::max<uint64_t>(1, sinfo.array_length),
+        std::max<uint64_t>(1, dinfo.array_length));
+    BlitCopyTextureSlices(self, nullptr, srcTex, 0, 0, dstTex, 0, 0, slices, levels);
+}
+
+void EncoderSetFragmentTextures(void *self, void *, void *const *textures, GuestNSRange range)
+{
+    if (!textures) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        EncoderSetFragmentTexture(self, nullptr, textures[i], range.location + i);
+    }
+}
+
+void EncoderSetFragmentBuffers(void *self, void *, void *const *buffers, const uint64_t *offsets, GuestNSRange range)
+{
+    if (!buffers) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        EncoderSetFragmentBuffer(self, nullptr, buffers[i], offsets ? offsets[i] : 0, range.location + i);
+    }
+}
+
+void EncoderSetFragmentSamplers(void *self, void *, void *const *samplers, GuestNSRange range)
+{
+    if (!samplers) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        EncoderSetFragmentSampler(self, nullptr, samplers[i], range.location + i);
+    }
+}
+
+void EncoderSetFragmentSamplerLod(void *self, void *, void *sampler, float, float, uint64_t index)
+{
+    EncoderSetFragmentSampler(self, nullptr, sampler, index);
+}
+
+void EncoderSetVertexTextures(void *self, void *, void *const *textures, GuestNSRange range)
+{
+    if (!textures) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        EncoderSetVertexTexture(self, nullptr, textures[i], range.location + i);
+    }
+}
+
+void EncoderSetVertexBuffers(void *self, void *, void *const *buffers, const uint64_t *offsets, GuestNSRange range)
+{
+    if (!buffers) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        EncoderSetVertexBuffer(self, nullptr, buffers[i], offsets ? offsets[i] : 0, range.location + i);
+    }
+}
+
+void EncoderSetVertexSamplers(void *self, void *, void *const *samplers, GuestNSRange range)
+{
+    if (!samplers) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        EncoderSetVertexSampler(self, nullptr, samplers[i], range.location + i);
+    }
+}
+
+void EncoderSetVertexSamplerLod(void *self, void *, void *sampler, float, float, uint64_t index)
+{
+    EncoderSetVertexSampler(self, nullptr, sampler, index);
+}
+
+void EncoderSetColorStoreAction(void *self, void *, uint64_t action, uint64_t index)
+{
+    if (hm_metal_objc_encoder_set_color_store_action(Handle(self), action, index) != 0) {
+        Log("ERROR", "setColorStoreAction: " + BridgeError());
+    }
+}
+
+void EncoderSetDepthStoreAction(void *self, void *, uint64_t action)
+{
+    if (hm_metal_objc_encoder_set_depth_store_action(Handle(self), action) != 0) {
+        Log("ERROR", "setDepthStoreAction: " + BridgeError());
+    }
+}
+
+void EncoderSetStencilStoreAction(void *self, void *, uint64_t action)
+{
+    if (hm_metal_objc_encoder_set_stencil_store_action(Handle(self), action) != 0) {
+        Log("ERROR", "setStencilStoreAction: " + BridgeError());
+    }
+}
+
 void BlitEnd(void *self, void *)
 {
     const uint64_t encoder = TakeHandle(self, FacadeKind::BlitEncoder);
     if (!encoder) return;
     if (hm_metal_objc_blit_end(encoder) != 0) {
         Log("ERROR", "blit endEncoding: " + BridgeError());
+    }
+}
+
+void ComputeSetLabel(void *self, void *, void *label)
+{
+    void *retained = label ? CallObject(label, "copy") : nullptr;
+    void *previous = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found != Renderer().handles.end() && found->second.kind == FacadeKind::ComputeEncoder) {
+            previous = found->second.label;
+            found->second.label = retained;
+            retained = nullptr;
+        }
+    }
+    if (previous) CallVoid(previous, "release");
+    if (retained) CallVoid(retained, "release");
+}
+
+void *ComputeLabel(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    return found != Renderer().handles.end() && found->second.kind == FacadeKind::ComputeEncoder
+        ? found->second.label : nullptr;
+}
+
+uint64_t ComputeDispatchType(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    return found != Renderer().handles.end() && found->second.kind == FacadeKind::ComputeEncoder
+        ? found->second.computeDispatchType : 0;
+}
+
+void ComputeSetPipeline(void *self, void *, void *pipeline)
+{
+    if (!pipeline || Kind(pipeline) != FacadeKind::ComputePipeline) return;
+    if (hm_metal_objc_compute_set_pipeline(Handle(self), Handle(pipeline)) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute setComputePipelineState: " + t_facadeError);
+    }
+}
+
+void ComputeSetBuffer(void *self, void *, void *buffer, uint64_t offset, uint64_t index)
+{
+    const uint64_t bh = (buffer && Kind(buffer) == FacadeKind::Buffer) ? Handle(buffer) : 0;
+    if (hm_metal_objc_compute_set_buffer(Handle(self), bh, offset, index) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute setBuffer: " + t_facadeError);
+    }
+}
+
+void ComputeSetBuffers(void *self, void *, void *const *buffers, const uint64_t *offsets, GuestNSRange range)
+{
+    if (!buffers) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        ComputeSetBuffer(self, nullptr, buffers[i], offsets ? offsets[i] : 0, range.location + i);
+    }
+}
+
+void ComputeSetBufferOffset(void *self, void *, uint64_t offset, uint64_t index)
+{
+    if (hm_metal_objc_compute_set_buffer_offset(Handle(self), offset, index) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute setBufferOffset: " + t_facadeError);
+    }
+}
+
+void ComputeSetBytes(void *self, void *, const void *bytes, uint64_t length, uint64_t index)
+{
+    if (hm_metal_objc_compute_set_bytes(Handle(self),
+            reinterpret_cast<const uint8_t *>(bytes), length, index) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute setBytes: " + t_facadeError);
+    }
+}
+
+void ComputeSetTexture(void *self, void *, void *texture, uint64_t index)
+{
+    const uint64_t th = (texture && Kind(texture) == FacadeKind::Texture) ? Handle(texture) : 0;
+    if (hm_metal_objc_compute_set_texture(Handle(self), th, index) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute setTexture: " + t_facadeError);
+    }
+}
+
+void ComputeSetTextures(void *self, void *, void *const *textures, GuestNSRange range)
+{
+    if (!textures) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        ComputeSetTexture(self, nullptr, textures[i], range.location + i);
+    }
+}
+
+void ComputeSetSampler(void *self, void *, void *sampler, uint64_t index)
+{
+    const uint64_t sh = (sampler && Kind(sampler) == FacadeKind::Sampler) ? Handle(sampler) : 0;
+    if (hm_metal_objc_compute_set_sampler(Handle(self), sh, index) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute setSamplerState: " + t_facadeError);
+    }
+}
+
+void ComputeSetSamplers(void *self, void *, void *const *samplers, GuestNSRange range)
+{
+    if (!samplers) return;
+    for (uint64_t i = 0; i < range.length; ++i) {
+        ComputeSetSampler(self, nullptr, samplers[i], range.location + i);
+    }
+}
+
+void ComputeSetSamplerLod(void *self, void *, void *sampler, float, float, uint64_t index)
+{
+    ComputeSetSampler(self, nullptr, sampler, index);
+}
+
+void ComputeSetSamplersLod(void *self, void *, void *const *samplers, const float *, const float *, GuestNSRange range)
+{
+    ComputeSetSamplers(self, nullptr, samplers, range);
+}
+
+void ComputeSetThreadgroupMemoryLength(void *self, void *, uint64_t length, uint64_t index)
+{
+    if (hm_metal_objc_compute_set_threadgroup_memory_length(Handle(self), length, index) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute setThreadgroupMemoryLength: " + t_facadeError);
+    }
+}
+
+void ComputeDispatchThreadgroups(void *self, void *, MTLSize groups, MTLSize threadsPerGroup)
+{
+    if (hm_metal_objc_compute_dispatch_threadgroups(Handle(self),
+            groups.width, groups.height, groups.depth,
+            threadsPerGroup.width, threadsPerGroup.height, threadsPerGroup.depth) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute dispatchThreadgroups: " + t_facadeError);
+    }
+}
+
+void ComputeDispatchThreadgroupsIndirect(void *self, void *, void *buffer, uint64_t offset, MTLSize threadsPerGroup)
+{
+    if (!buffer || Kind(buffer) != FacadeKind::Buffer) return;
+    if (hm_metal_objc_compute_dispatch_threadgroups_indirect(Handle(self), Handle(buffer), offset,
+            threadsPerGroup.width, threadsPerGroup.height, threadsPerGroup.depth) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute dispatchThreadgroupsWithIndirectBuffer: " + t_facadeError);
+    }
+}
+
+void ComputeDispatchThreads(void *self, void *, MTLSize threads, MTLSize threadsPerGroup)
+{
+    if (hm_metal_objc_compute_dispatch_threads(Handle(self),
+            threads.width, threads.height, threads.depth,
+            threadsPerGroup.width, threadsPerGroup.height, threadsPerGroup.depth) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "compute dispatchThreads: " + t_facadeError);
+    }
+}
+
+void ComputeMemoryBarrierScope(void *self, void *, uint64_t scope)
+{
+    hm_metal_objc_compute_memory_barrier_scope(Handle(self), scope);
+}
+
+void ComputeMemoryBarrierResources(void *self, void *, void *const *, uint64_t)
+{
+    // Scope barrier covers both buffers and textures conservatively.
+    hm_metal_objc_compute_memory_barrier_scope(Handle(self), 3);
+}
+
+void ComputeEnd(void *self, void *)
+{
+    const uint64_t encoder = TakeHandle(self, FacadeKind::ComputeEncoder);
+    if (!encoder) return;
+    if (hm_metal_objc_compute_end(encoder) != 0) {
+        Log("ERROR", "compute endEncoding: " + BridgeError());
     }
 }
 

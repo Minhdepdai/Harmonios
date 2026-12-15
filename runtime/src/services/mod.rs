@@ -3,20 +3,26 @@ pub mod bootstrap;
 pub mod cfprefsd;
 pub mod containermanager;
 pub mod core_animation;
+pub mod logd;
 pub mod mobilegestalt;
 pub mod notification_center;
 pub mod runningboard;
 pub mod system_service;
+pub mod timed;
 
 pub use backboard_hid::BackBoardHidService;
 pub use bootstrap::{BootstrapNamespace, ServiceName};
-pub use cfprefsd::CfprefsdService;
+pub use cfprefsd::{CfprefsdService, NativeCfprefsdEngine};
 pub use containermanager::ContainerManagerService;
 pub use core_animation::CoreAnimationRenderService;
+pub use logd::{LogdService, NativeLogdEngine};
 pub use mobilegestalt::MobileGestaltService;
-pub use notification_center::NotificationCenterService;
+pub use notification_center::{
+    NativeNotifydEngine, NotificationCenterService, NotifyDelivery, NotifydDispatchOutcome,
+};
 pub use runningboard::RunningBoardService;
 pub use system_service::{SystemService, XpcMessage};
+pub use timed::{NativeTimedEngine, TimedService};
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;

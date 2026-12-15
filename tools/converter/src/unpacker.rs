@@ -21,33 +21,90 @@ pub struct ExtractedApp {
     pub app_dir_name: String,
 }
 
+/// Locate the iOS `.app` root prefix inside a ZIP-based package (`.ipa`, `.tipa`,
+/// or zipped `.app` bundle).
+///
+/// Supported layouts (checked in priority order):
+/// 1. `Payload/<Name>.app/Info.plist` (standard `.ipa` / TrollStore `.tipa`)
+/// 2. `<Name>.app/Info.plist` (zipped `.app` bundle)
+/// 3. `Info.plist` directly at ZIP root (zipped `.app` contents)
+///
+/// Returns `(entry_prefix, app_dir_name, info_plist_zip_index)`.
+pub fn find_zip_app_layout<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    archive_path: Option<&Path>,
+) -> Option<(String, String, usize)> {
+    let mut direct_app: Option<(String, String, usize)> = None;
+    let mut root_info: Option<usize> = None;
+
+    for i in 0..archive.len() {
+        let Ok(file) = archive.by_index(i) else {
+            continue;
+        };
+        let name = file.name().trim_start_matches("./");
+        if name.starts_with("__MACOSX/") || name.contains("/__MACOSX/") {
+            continue;
+        }
+        if name.starts_with("Payload/") && name.ends_with(".app/Info.plist") {
+            let parts: Vec<&str> = name.split('/').collect();
+            if parts.len() == 3 && !parts[1].is_empty() {
+                let app_dir = parts[1].to_string();
+                let prefix = format!("Payload/{app_dir}/");
+                return Some((prefix, app_dir, i));
+            }
+        } else if direct_app.is_none() && name.ends_with(".app/Info.plist") {
+            let parts: Vec<&str> = name.split('/').collect();
+            if parts.len() == 2 && !parts[0].is_empty() {
+                let app_dir = parts[0].to_string();
+                let prefix = format!("{app_dir}/");
+                direct_app = Some((prefix, app_dir, i));
+            }
+        } else if root_info.is_none() && name == "Info.plist" {
+            root_info = Some(i);
+        }
+    }
+
+    if let Some(found) = direct_app {
+        return Some(found);
+    }
+    if let Some(idx) = root_info {
+        let stem = archive_path
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("App");
+        let app_dir = if stem.to_ascii_lowercase().ends_with(".app") {
+            stem.to_string()
+        } else {
+            format!("{stem}.app")
+        };
+        return Some((String::new(), app_dir, idx));
+    }
+    None
+}
+
 pub fn unpack_ipa<P: AsRef<Path>>(ipa_path: P) -> Result<ExtractedApp, String> {
     let path = ipa_path.as_ref();
+    if path.is_dir() {
+        let app_dir_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("App.app")
+            .to_string();
+        return unpack_app_dir(path, &app_dir_name);
+    }
     if crate::deb::is_deb_path(path) {
         let extracted = crate::deb::extract_deb_app(path)?;
         return unpack_app_dir(&extracted.app_dir, &extracted.app_dir_name);
     }
-    let file = File::open(path).map_err(|e| format!("Failed to open IPA: {e}"))?;
+    let file = File::open(path).map_err(|e| format!("Failed to open package: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
 
-    // Find Info.plist
-    let mut info_plist_entry = None;
-    let mut app_dir_name = String::new();
-    for i in 0..archive.len() {
-        let file = archive.by_index(i).map_err(|e| format!("Zip error: {e}"))?;
-        let name = file.name().to_string();
-        if name.starts_with("Payload/") && name.ends_with(".app/Info.plist") {
-            let parts: Vec<&str> = name.split('/').collect();
-            if parts.len() == 3 {
-                app_dir_name = parts[1].to_string();
-                info_plist_entry = Some(i);
-                break;
-            }
-        }
-    }
+    let (prefix, app_dir_name, info_idx) = find_zip_app_layout(&mut archive, Some(path))
+        .ok_or_else(|| {
+            "Could not find Payload/*.app/Info.plist or *.app/Info.plist in archive".to_string()
+        })?;
 
-    let info_idx = info_plist_entry
-        .ok_or_else(|| "Could not find Payload/*.app/Info.plist in IPA".to_string())?;
     let mut info_bytes = Vec::new();
     {
         let mut f = archive
@@ -104,13 +161,14 @@ pub fn unpack_ipa<P: AsRef<Path>>(ipa_path: P) -> Result<ExtractedApp, String> {
 
     // Collect primary icon candidates using Info.plist metadata
     let (primary_files, primary_names) = collect_primary_icon_prefixes(dict);
-    let prefix = format!("Payload/{}/", app_dir_name);
     let mut icon_candidates: Vec<(String, u64)> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_string();
-            if name.starts_with(&prefix) && !name.contains("__MACOSX") {
-                let filename = &name[prefix.len()..];
+            let raw_name = file.name().trim_start_matches("./");
+            if raw_name.starts_with("__MACOSX/") || raw_name.contains("/__MACOSX/") {
+                continue;
+            }
+            if let Some(filename) = raw_name.strip_prefix(&prefix) {
                 if filename.to_ascii_lowercase().ends_with(".png") {
                     icon_candidates.push((filename.to_string(), file.size()));
                 }
@@ -120,10 +178,18 @@ pub fn unpack_ipa<P: AsRef<Path>>(ipa_path: P) -> Result<ExtractedApp, String> {
     let icon_filename = pick_best_icon_name(&icon_candidates, &primary_files, &primary_names, None);
 
     // Read the main executable binary
-    let exec_path = format!("Payload/{}/{}", app_dir_name, executable_name);
+    let exec_path = format!("{prefix}{executable_name}");
+    let exec_idx = (0..archive.len())
+        .find(|&i| {
+            archive
+                .by_index(i)
+                .ok()
+                .is_some_and(|f| f.name().trim_start_matches("./") == exec_path)
+        })
+        .ok_or_else(|| format!("Could not find executable '{exec_path}' in archive"))?;
     let mut exec_entry = archive
-        .by_name(&exec_path)
-        .map_err(|e| format!("Could not find executable '{exec_path}' in IPA: {e}"))?;
+        .by_index(exec_idx)
+        .map_err(|e| format!("Could not open executable '{exec_path}' in archive: {e}"))?;
 
     let mut executable_bytes = Vec::new();
     exec_entry
@@ -742,12 +808,18 @@ pub fn extract_bundle_to_dir<P: AsRef<Path>, Q: AsRef<Path>>(
 ) -> Result<BundleExtractionResult, String> {
     let path = ipa_path.as_ref();
     let out = out_dir.as_ref();
+    if path.is_dir() {
+        return copy_app_bundle_to_dir(path, out);
+    }
     if crate::deb::is_deb_path(path) {
         let extracted = crate::deb::extract_deb_app(path)?;
         return copy_app_bundle_to_dir(&extracted.app_dir, out);
     }
-    let file = File::open(path).map_err(|e| format!("Failed to open IPA: {e}"))?;
+    let file = File::open(path).map_err(|e| format!("Failed to open package: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
+
+    let (prefix, _, _) = find_zip_app_layout(&mut archive, Some(path))
+        .ok_or_else(|| "Could not find .app bundle inside ZIP archive".to_string())?;
 
     std::fs::create_dir_all(out).map_err(|e| format!("Failed to create output directory: {e}"))?;
 
@@ -756,16 +828,14 @@ pub fn extract_bundle_to_dir<P: AsRef<Path>, Q: AsRef<Path>>(
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| format!("Zip error: {e}"))?;
-        let name = file.name().to_string();
-        if !name.starts_with("Payload/") {
+        let raw_name = file.name().trim_start_matches("./").to_string();
+        if raw_name.starts_with("__MACOSX/") || raw_name.contains("/__MACOSX/") {
             continue;
         }
-        let parts: Vec<&str> = name.split('/').collect();
-        if parts.len() < 2 || !parts[1].ends_with(".app") {
+        let Some(rel_path) = raw_name.strip_prefix(&prefix).map(|s| s.to_string()) else {
             continue;
-        }
-        let rel_path = parts[2..].join("/");
-        if rel_path.is_empty() {
+        };
+        if rel_path.is_empty() || rel_path.starts_with('/') || rel_path.contains("..") {
             continue;
         }
         let target_path = out.join(&rel_path);
@@ -995,6 +1065,77 @@ mod tests {
         assert_eq!(selected, "AppIcon60x60@3x.png");
         assert_eq!(&bytes[12..16], b"IHDR");
         assert_eq!(png_dimensions(&bytes), Some((24, 24)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpacks_tipa_and_zipped_app_bundles() {
+        use zip::write::FileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let dir = std::env::temp_dir().join(format!("hm-unpack-formats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.zipapp</string>
+  <key>CFBundleDisplayName</key><string>ZipApp</string>
+  <key>CFBundleExecutable</key><string>ZipApp</string>
+  <key>CFBundleShortVersionString</key><string>2.1</string>
+</dict></plist>"#;
+
+        let write_zip = |out_path: &Path, entries: &[(&str, &[u8])]| {
+            let f = File::create(out_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, data) in entries {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        };
+
+        // 1. .tipa (Payload/*.app)
+        let tipa = dir.join("Demo.tipa");
+        write_zip(
+            &tipa,
+            &[
+                ("Payload/ZipApp.app/Info.plist", plist),
+                ("Payload/ZipApp.app/ZipApp", b"\xcf\xfa\xed\xfe"),
+            ],
+        );
+        let ex_tipa = unpack_ipa(&tipa).unwrap();
+        assert_eq!(ex_tipa.bundle_id, "com.example.zipapp");
+        assert_eq!(ex_tipa.app_dir_name, "ZipApp.app");
+
+        // 2. Zipped .app (<Name>.app/Info.plist without Payload/)
+        let zipped_app = dir.join("ZipApp.app");
+        write_zip(
+            &zipped_app,
+            &[
+                ("ZipApp.app/Info.plist", plist),
+                ("ZipApp.app/ZipApp", b"\xcf\xfa\xed\xfe"),
+            ],
+        );
+        let ex_zapp = unpack_ipa(&zipped_app).unwrap();
+        assert_eq!(ex_zapp.bundle_id, "com.example.zipapp");
+        assert_eq!(ex_zapp.app_dir_name, "ZipApp.app");
+        let extracted_dir = dir.join("out_zapp");
+        let res = extract_bundle_to_dir(&zipped_app, &extracted_dir).unwrap();
+        assert!(extracted_dir.join("Info.plist").is_file());
+        assert!(res.bundle_files.contains(&"ZipApp".to_string()));
+
+        // 3. Zipped .app contents at ZIP root (Info.plist at root)
+        let root_zip_app = dir.join("RootBundle.app");
+        write_zip(
+            &root_zip_app,
+            &[("Info.plist", plist), ("ZipApp", b"\xcf\xfa\xed\xfe")],
+        );
+        let ex_root = unpack_ipa(&root_zip_app).unwrap();
+        assert_eq!(ex_root.bundle_id, "com.example.zipapp");
+        assert_eq!(ex_root.app_dir_name, "RootBundle.app");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

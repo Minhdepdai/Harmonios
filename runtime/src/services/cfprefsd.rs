@@ -1,6 +1,547 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
-use crate::xpc::{XpcDecoder, XpcEncoder, XPC_TYPE_ARRAY, XPC_TYPE_NULL, XPC_TYPE_STRING};
+use crate::xpc::{
+    Value, XpcDecoder, XpcEncoder, XPC_MAGIC, XPC_TYPE_ARRAY, XPC_TYPE_BOOL, XPC_TYPE_DATA,
+    XPC_TYPE_DATE, XPC_TYPE_DICTIONARY, XPC_TYPE_DOUBLE, XPC_TYPE_INT64, XPC_TYPE_NULL,
+    XPC_TYPE_STRING, XPC_TYPE_UINT64, XPC_VERSION,
+};
+
+/// Native in-process replacement for iOS `cfprefsd`
+/// (`com.apple.cfprefsd.daemon`, `com.apple.cfprefsd.agent`,
+/// `com.apple.cfprefsd.daemon.system`).
+///
+/// Serves `CFPreferences` / `NSUserDefaults` XPC operations directly from an
+/// in-memory cache backed by `<ios_root>/.../Library/Preferences/*.plist`,
+/// eliminating the `cfprefsd` virtual process and converting synchronous boot
+/// XPC storms into microsecond memory lookups.
+#[derive(Debug, Default)]
+pub struct NativeCfprefsdEngine {
+    /// Optional explicit root override (primarily for unit tests); when `None`,
+    /// resolves dynamically from `crate::darwin::vpm_proc::ios_root()`.
+    root_override: Option<PathBuf>,
+    cache: Mutex<HashMap<PathBuf, plist::Dictionary>>,
+}
+
+impl NativeCfprefsdEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_root(root: PathBuf) -> Self {
+        Self {
+            root_override: Some(root),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn ios_root(&self) -> Option<PathBuf> {
+        if let Some(ref r) = self.root_override {
+            return Some(r.clone());
+        }
+        let s = crate::darwin::vpm_proc::ios_root();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+
+    fn sanitize_domain(domain: &str) -> Option<String> {
+        let trimmed = domain.trim().trim_end_matches('\0');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "kCFPreferencesAnyApplication" || trimmed == ".GlobalPreferences" {
+            return Some(".GlobalPreferences".to_string());
+        }
+        if trimmed.contains('/') || trimmed.contains("..") || trimmed.contains('\0') {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    fn resolve_plist_path(
+        &self,
+        domain: &str,
+        user: Option<&str>,
+        container: Option<&str>,
+    ) -> Option<PathBuf> {
+        let root = self.ios_root()?;
+        let clean_domain = Self::sanitize_domain(domain)?;
+        let filename = format!("{clean_domain}.plist");
+
+        // Explicit container path (sandboxed app or group container).
+        if let Some(c) = container.map(|s| s.trim().trim_end_matches('\0')) {
+            if !c.is_empty() && !c.contains("..") {
+                let rel = c.trim_start_matches('/');
+                return Some(root.join(rel).join("Library/Preferences").join(&filename));
+            }
+        }
+
+        let is_system_user = matches!(
+            user.map(|s| s.trim_end_matches('\0')),
+            Some("kCFPreferencesAnyUser" | "root")
+        );
+        if is_system_user {
+            let sys_path = root.join("Library/Preferences").join(&filename);
+            if sys_path.is_file() {
+                return Some(sys_path);
+            }
+            // Fall back to mobile preferences when system plist doesn't exist
+            // (matches iOS simulator single-user layout for .GlobalPreferences).
+            let mobile_path = root
+                .join("private/var/mobile/Library/Preferences")
+                .join(&filename);
+            if mobile_path.is_file() {
+                return Some(mobile_path);
+            }
+            return Some(sys_path);
+        }
+
+        let mobile_path = root
+            .join("private/var/mobile/Library/Preferences")
+            .join(&filename);
+        if mobile_path.is_file() {
+            return Some(mobile_path);
+        }
+        let sys_path = root.join("Library/Preferences").join(&filename);
+        if sys_path.is_file() {
+            return Some(sys_path);
+        }
+        Some(mobile_path)
+    }
+
+    fn load_dict_locked(
+        cache: &mut HashMap<PathBuf, plist::Dictionary>,
+        path: &Path,
+    ) -> plist::Dictionary {
+        if let Some(existing) = cache.get(path) {
+            return existing.clone();
+        }
+        let dict = if path.is_file() {
+            plist::Value::from_file(path)
+                .ok()
+                .and_then(|v| v.into_dictionary())
+                .unwrap_or_default()
+        } else {
+            plist::Dictionary::new()
+        };
+        cache.insert(path.to_path_buf(), dict.clone());
+        dict
+    }
+
+    fn persist_dict(path: &Path, dict: &plist::Dictionary) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("plist.tmp");
+        if plist::Value::Dictionary(dict.clone())
+            .to_file_binary(&tmp)
+            .is_ok()
+        {
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn xpc_to_plist(value: Value<'_>, depth: u32) -> Option<plist::Value> {
+        if depth > 16 {
+            return None;
+        }
+        match value.kind {
+            XPC_TYPE_NULL => None,
+            XPC_TYPE_BOOL => XpcDecoder::bool_val(value).map(plist::Value::Boolean),
+            XPC_TYPE_INT64 => XpcDecoder::int64(value).map(|v| plist::Value::Integer(v.into())),
+            XPC_TYPE_UINT64 => XpcDecoder::uint64(value).map(|v| plist::Value::Integer(v.into())),
+            XPC_TYPE_DOUBLE => XpcDecoder::double(value).map(plist::Value::Real),
+            XPC_TYPE_STRING => XpcDecoder::string(value)
+                .map(|s| plist::Value::String(s.trim_end_matches('\0').to_string())),
+            XPC_TYPE_DATA => XpcDecoder::data(value).map(|d| plist::Value::Data(d.to_vec())),
+            XPC_TYPE_DATE => {
+                let nanos = XpcDecoder::date(value)?;
+                let st = if nanos >= 0 {
+                    UNIX_EPOCH + Duration::from_nanos(nanos as u64)
+                } else {
+                    UNIX_EPOCH
+                };
+                Some(plist::Value::Date(plist::Date::from(st)))
+            }
+            XPC_TYPE_ARRAY => {
+                let mut arr = Vec::with_capacity(value.count as usize);
+                let mut cursor = 0usize;
+                let mut budget = 1024u32;
+                for _ in 0..value.count {
+                    let elem = XpcDecoder::parse_value(value.body, &mut cursor, depth + 1, &mut budget)?;
+                    if let Some(pv) = Self::xpc_to_plist(elem, depth + 1) {
+                        arr.push(pv);
+                    }
+                }
+                Some(plist::Value::Array(arr))
+            }
+            XPC_TYPE_DICTIONARY => {
+                let mut dict = plist::Dictionary::new();
+                let mut cursor = 0usize;
+                let mut budget = 1024u32;
+                for _ in 0..value.count {
+                    let key_bytes = XpcDecoder::key(value.body, &mut cursor)?;
+                    let val = XpcDecoder::parse_value(value.body, &mut cursor, depth + 1, &mut budget)?;
+                    let key = String::from_utf8_lossy(key_bytes).into_owned();
+                    if let Some(pv) = Self::xpc_to_plist(val, depth + 1) {
+                        dict.insert(key, pv);
+                    }
+                }
+                Some(plist::Value::Dictionary(dict))
+            }
+            _ => None,
+        }
+    }
+
+    fn push_u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_u64(out: &mut Vec<u8>, v: u64) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_key(out: &mut Vec<u8>, key: &[u8]) {
+        out.extend_from_slice(key);
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+
+    fn encode_plist_value(out: &mut Vec<u8>, value: &plist::Value, depth: usize) {
+        if depth > 16 {
+            Self::push_u32(out, XPC_TYPE_NULL);
+            return;
+        }
+        match value {
+            plist::Value::Boolean(b) => {
+                Self::push_u32(out, XPC_TYPE_BOOL);
+                Self::push_u32(out, u32::from(*b));
+            }
+            plist::Value::Integer(i) => {
+                if let Some(signed) = i.as_signed() {
+                    Self::push_u32(out, XPC_TYPE_INT64);
+                    Self::push_u64(out, signed as u64);
+                } else if let Some(unsigned) = i.as_unsigned() {
+                    Self::push_u32(out, XPC_TYPE_UINT64);
+                    Self::push_u64(out, unsigned);
+                } else {
+                    Self::push_u32(out, XPC_TYPE_INT64);
+                    Self::push_u64(out, 0);
+                }
+            }
+            plist::Value::Real(f) => {
+                Self::push_u32(out, XPC_TYPE_DOUBLE);
+                Self::push_u64(out, f.to_bits());
+            }
+            plist::Value::String(s) => {
+                let bytes = s.as_bytes();
+                let len_with_nul = bytes.len() + 1;
+                Self::push_u32(out, XPC_TYPE_STRING);
+                Self::push_u32(out, len_with_nul as u32);
+                out.extend_from_slice(bytes);
+                out.push(0);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+            plist::Value::Data(d) => {
+                Self::push_u32(out, XPC_TYPE_DATA);
+                Self::push_u32(out, d.len() as u32);
+                out.extend_from_slice(d);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+            plist::Value::Date(d) => {
+                let st: SystemTime = (*d).into();
+                let nanos = st
+                    .duration_since(UNIX_EPOCH)
+                    .map(|dur| dur.as_nanos() as i64)
+                    .unwrap_or(0);
+                Self::push_u32(out, XPC_TYPE_DATE);
+                Self::push_u64(out, nanos as u64);
+            }
+            plist::Value::Array(arr) => {
+                Self::push_u32(out, XPC_TYPE_ARRAY);
+                let len_pos = out.len();
+                Self::push_u32(out, 0);
+                let content_start = out.len();
+                Self::push_u32(out, arr.len() as u32);
+                for elem in arr {
+                    Self::encode_plist_value(out, elem, depth + 1);
+                }
+                let body_len = (out.len() - content_start) as u32;
+                out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+            }
+            plist::Value::Dictionary(dict) => {
+                Self::encode_plist_dict(out, dict, depth + 1);
+            }
+            plist::Value::Uid(uid) => {
+                Self::push_u32(out, XPC_TYPE_UINT64);
+                Self::push_u64(out, uid.get());
+            }
+            _ => {
+                Self::push_u32(out, XPC_TYPE_NULL);
+            }
+        }
+    }
+
+    fn encode_plist_dict(out: &mut Vec<u8>, dict: &plist::Dictionary, depth: usize) {
+        Self::push_u32(out, XPC_TYPE_DICTIONARY);
+        let len_pos = out.len();
+        Self::push_u32(out, 0);
+        let content_start = out.len();
+        Self::push_u32(out, dict.len() as u32);
+        for (k, v) in dict {
+            Self::push_key(out, k.as_bytes());
+            Self::encode_plist_value(out, v, depth);
+        }
+        let body_len = (out.len() - content_start) as u32;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+
+    fn encode_empty_xpc_dict(out: &mut Vec<u8>) {
+        Self::push_u32(out, XPC_TYPE_DICTIONARY);
+        Self::push_u32(out, 4); // body length = count field (4 bytes)
+        Self::push_u32(out, 0); // entry count = 0
+    }
+
+    fn encode_read_reply_dict(out: &mut Vec<u8>, values: &plist::Dictionary) {
+        Self::push_u32(out, XPC_TYPE_DICTIONARY);
+        let len_pos = out.len();
+        Self::push_u32(out, 0);
+        let content_start = out.len();
+        Self::push_u32(out, 1); // 1 entry: CFPreferencesCurrentApplicationValues
+        Self::push_key(out, b"CFPreferencesCurrentApplicationValues");
+        Self::encode_plist_dict(out, values, 1);
+        let body_len = (out.len() - content_start) as u32;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+
+    fn apply_mutations(
+        &self,
+        req: Value<'_>,
+        path: &Path,
+        cache: &mut HashMap<PathBuf, plist::Dictionary>,
+    ) -> bool {
+        let mut mutated = false;
+        let mut dict = Self::load_dict_locked(cache, path);
+
+        // Single key/value write (`CFPreferencesKey` + optional `CFPreferencesValue`).
+        if let Some(key_str) = XpcDecoder::dictionary_get(req, b"CFPreferencesKey")
+            .and_then(XpcDecoder::string)
+            .map(|s| s.trim_end_matches('\0').to_string())
+        {
+            if let Some(val) = XpcDecoder::dictionary_get(req, b"CFPreferencesValue") {
+                if val.kind == XPC_TYPE_NULL {
+                    dict.remove(&key_str);
+                } else if let Some(pv) = Self::xpc_to_plist(val, 0) {
+                    dict.insert(key_str, pv);
+                }
+                mutated = true;
+            }
+        }
+
+        // Multi-key write (`CFPreferencesKeys` + `CFPreferencesValues`).
+        if let (Some(keys_val), Some(vals_val)) = (
+            XpcDecoder::dictionary_get(req, b"CFPreferencesKeys"),
+            XpcDecoder::dictionary_get(req, b"CFPreferencesValues"),
+        ) {
+            if keys_val.kind == XPC_TYPE_ARRAY && vals_val.kind == XPC_TYPE_ARRAY {
+                let n = keys_val.count.min(vals_val.count);
+                let mut kc = 0usize;
+                let mut vc = 0usize;
+                let mut kb = 512u32;
+                let mut vb = 1024u32;
+                for _ in 0..n {
+                    let Some(k_item) = XpcDecoder::parse_value(keys_val.body, &mut kc, 0, &mut kb)
+                    else {
+                        break;
+                    };
+                    let Some(v_item) = XpcDecoder::parse_value(vals_val.body, &mut vc, 0, &mut vb)
+                    else {
+                        break;
+                    };
+                    if let Some(ks) = XpcDecoder::string(k_item) {
+                        let key_str = ks.trim_end_matches('\0').to_string();
+                        if v_item.kind == XPC_TYPE_NULL {
+                            dict.remove(&key_str);
+                        } else if let Some(pv) = Self::xpc_to_plist(v_item, 0) {
+                            dict.insert(key_str, pv);
+                        }
+                        mutated = true;
+                    }
+                }
+            }
+        }
+
+        if mutated {
+            cache.insert(path.to_path_buf(), dict.clone());
+            Self::persist_dict(path, &dict);
+        }
+        mutated
+    }
+
+    fn execute_single_op(&self, req: Value<'_>, out: &mut Vec<u8>) {
+        if req.kind == XPC_TYPE_NULL {
+            Self::push_u32(out, XPC_TYPE_NULL);
+            return;
+        }
+        if req.kind != XPC_TYPE_DICTIONARY {
+            Self::encode_empty_xpc_dict(out);
+            return;
+        }
+        let op = XpcDecoder::dictionary_get(req, b"CFPreferencesOperation")
+            .and_then(XpcDecoder::integer)
+            .unwrap_or(0);
+        let domain = XpcDecoder::dictionary_get(req, b"CFPreferencesDomain")
+            .and_then(XpcDecoder::string);
+        let user = XpcDecoder::dictionary_get(req, b"CFPreferencesUser")
+            .and_then(XpcDecoder::string);
+        let container = XpcDecoder::dictionary_get(req, b"CFPreferencesContainer")
+            .and_then(XpcDecoder::string);
+
+        match op {
+            1 | 7 => {
+                let dict = if let Some(path) =
+                    domain.and_then(|d| self.resolve_plist_path(d, user, container))
+                {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    self.apply_mutations(req, &path, &mut cache);
+                    Self::load_dict_locked(&mut cache, &path)
+                } else {
+                    plist::Dictionary::new()
+                };
+                Self::encode_read_reply_dict(out, &dict);
+            }
+            2 => {
+                if let Some(path) = domain.and_then(|d| self.resolve_plist_path(d, user, container))
+                {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    self.apply_mutations(req, &path, &mut cache);
+                }
+                Self::encode_empty_xpc_dict(out);
+            }
+            4 => {
+                // List domains in mobile Preferences directory.
+                let mut domains: Vec<String> = Vec::new();
+                if let Some(root) = self.ios_root() {
+                    let prefs_dir = root.join("private/var/mobile/Library/Preferences");
+                    if let Ok(rd) = std::fs::read_dir(prefs_dir) {
+                        for entry in rd.flatten() {
+                            let name = entry.file_name();
+                            let s = name.to_string_lossy();
+                            if let Some(stem) = s.strip_suffix(".plist") {
+                                domains.push(stem.to_string());
+                            }
+                        }
+                    }
+                }
+                Self::push_u32(out, XPC_TYPE_DICTIONARY);
+                let len_pos = out.len();
+                Self::push_u32(out, 0);
+                let content_start = out.len();
+                Self::push_u32(out, 1);
+                Self::push_key(out, b"CFPreferencesDomainList");
+                let plist_arr = plist::Value::Array(
+                    domains.into_iter().map(plist::Value::String).collect(),
+                );
+                Self::encode_plist_value(out, &plist_arr, 1);
+                let body_len = (out.len() - content_start) as u32;
+                out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+            }
+            5 => {
+                // Batch of sub-requests in `CFPreferencesMessages`.
+                if let Some(batch) = XpcDecoder::dictionary_get(req, b"CFPreferencesMessages") {
+                    if batch.kind == XPC_TYPE_ARRAY {
+                        Self::push_u32(out, XPC_TYPE_DICTIONARY);
+                        let outer_len_pos = out.len();
+                        Self::push_u32(out, 0);
+                        let outer_start = out.len();
+                        Self::push_u32(out, 1);
+                        Self::push_key(out, b"CFPreferencesMessages");
+
+                        Self::push_u32(out, XPC_TYPE_ARRAY);
+                        let arr_len_pos = out.len();
+                        Self::push_u32(out, 0);
+                        let arr_start = out.len();
+                        Self::push_u32(out, batch.count);
+
+                        let mut cursor = 0usize;
+                        let mut budget = 1024u32;
+                        for _ in 0..batch.count {
+                            if let Some(sub) =
+                                XpcDecoder::parse_value(batch.body, &mut cursor, 0, &mut budget)
+                            {
+                                self.execute_single_op(sub, out);
+                            } else {
+                                Self::push_u32(out, XPC_TYPE_NULL);
+                            }
+                        }
+                        let arr_len = (out.len() - arr_start) as u32;
+                        out[arr_len_pos..arr_len_pos + 4].copy_from_slice(&arr_len.to_le_bytes());
+                        let outer_len = (out.len() - outer_start) as u32;
+                        out[outer_len_pos..outer_len_pos + 4]
+                            .copy_from_slice(&outer_len.to_le_bytes());
+                        return;
+                    }
+                }
+                Self::encode_empty_xpc_dict(out);
+            }
+            _ => {
+                Self::encode_empty_xpc_dict(out);
+            }
+        }
+    }
+
+    /// Handle an XPC message sent to `cfprefsd`. Returns a full Mach+XPC reply
+    /// buffer when `reply_port != 0`.
+    pub fn handle_message(&self, payload: Option<&[u8]>, reply_port: u32) -> Option<Vec<u8>> {
+        let root = payload.and_then(XpcDecoder::parse_root);
+        if reply_port == 0 {
+            // Even fire-and-forget writes should be applied to the cache/disk.
+            if let Some(r) = root {
+                let mut discard = Vec::new();
+                self.execute_single_op(r, &mut discard);
+            }
+            return None;
+        }
+
+        let mut msg = Vec::with_capacity(256);
+        // 24-byte Mach header (simple reply, local = MOVE_SEND_ONCE = 0x12).
+        Self::push_u32(&mut msg, 0x1200);
+        Self::push_u32(&mut msg, 0); // patched with final length below
+        Self::push_u32(&mut msg, 0); // remote_port
+        Self::push_u32(&mut msg, reply_port); // local_port
+        Self::push_u32(&mut msg, 0); // voucher_port
+        Self::push_u32(&mut msg, 0x2000_0000); // XPC reply msg_id
+        // XPC envelope
+        Self::push_u32(&mut msg, XPC_MAGIC);
+        Self::push_u32(&mut msg, XPC_VERSION);
+
+        if let Some(r) = root {
+            self.execute_single_op(r, &mut msg);
+        } else {
+            Self::encode_empty_xpc_dict(&mut msg);
+        }
+
+        let total_len = msg.len() as u32;
+        msg[4..8].copy_from_slice(&total_len.to_le_bytes());
+        Some(msg)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct CfprefsdService;
@@ -78,5 +619,61 @@ impl SystemService for CfprefsdService {
 
     fn handle(&self, _request: &XpcMessage) -> Option<XpcMessage> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xpc::XpcReplyBuilder;
+
+    #[test]
+    fn write_and_read_roundtrip_persists_plist() {
+        let dir = std::env::temp_dir().join(format!(
+            "harmonios_cfprefsd_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = NativeCfprefsdEngine::with_root(dir.clone());
+
+        // 1. Write key via op=2
+        let mut wbuf = [0u8; 512];
+        let mut wb = XpcReplyBuilder::new_simple(&mut wbuf, 0x103).unwrap();
+        wb.put_int64(b"CFPreferencesOperation", 2).unwrap();
+        wb.put_string(b"CFPreferencesDomain", b"com.apple.springboard")
+            .unwrap();
+        wb.put_string(b"CFPreferencesKey", b"SBShowBatteryPercentage")
+            .unwrap();
+        wb.put_bool(b"CFPreferencesValue", true).unwrap();
+        let wlen = wb.finish().unwrap();
+        assert!(engine
+            .handle_message(Some(&wbuf[24..wlen]), 0x103)
+            .is_some());
+
+        // 2. Read back via op=1 using a fresh engine (verifying disk persistence)
+        let engine2 = NativeCfprefsdEngine::with_root(dir.clone());
+        let mut rbuf = [0u8; 512];
+        let mut rb = XpcReplyBuilder::new_simple(&mut rbuf, 0x103).unwrap();
+        rb.put_int64(b"CFPreferencesOperation", 1).unwrap();
+        rb.put_string(b"CFPreferencesDomain", b"com.apple.springboard")
+            .unwrap();
+        let rlen = rb.finish().unwrap();
+        let reply = engine2
+            .handle_message(Some(&rbuf[24..rlen]), 0x103)
+            .expect("read reply");
+        let root = XpcDecoder::parse_root(&reply[24..]).expect("xpc root");
+        let values =
+            XpcDecoder::dictionary_get(root, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert_eq!(
+            XpcDecoder::bool_val(
+                XpcDecoder::dictionary_get(values, b"SBShowBatteryPercentage").unwrap()
+            ),
+            Some(true)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
