@@ -1316,8 +1316,6 @@ void RunVirtualProcessThread(SpawnJob job)
         const bool isAppex = job.guestExecutable.find(".appex/") != std::string::npos;
         const bool isWallpaperPosterAppex =
             job.guestExecutable.find("CollectionsPoster.appex/") != std::string::npos ||
-            job.guestExecutable.find("MercuryPosterExtension.appex/") != std::string::npos ||
-            job.guestExecutable.find("LegacyPoster.appex/") != std::string::npos ||
             job.guestExecutable.find("LoadingPoster.appex/") != std::string::npos ||
             job.guestExecutable.find("NullPoster.appex/") != std::string::npos;
         const bool isControlCenter =
@@ -1341,6 +1339,7 @@ void RunVirtualProcessThread(SpawnJob job)
         const bool isSkippedWidgetAppex =
             isAppex && !isWallpaperPosterAppex && !isControlCenter && !isWeatherWidget &&
             (job.guestExecutable.find("Widget") != std::string::npos ||
+             job.guestExecutable.find("Poster") != std::string::npos ||
              job.guestExecutable.find("AdaptiveMusicControl") != std::string::npos ||
              job.guestExecutable.find("NewsTag.appex/") != std::string::npos ||
              job.guestExecutable.find("NewsToday2.appex/") != std::string::npos);
@@ -1367,12 +1366,20 @@ void RunVirtualProcessThread(SpawnJob job)
             job.argv.size() >= 2 &&
             (job.argv[1].find("com.apple.weather.widget") != std::string::npos ||
              job.argv[1].find("WeatherWidget") != std::string::npos);
+        const bool isWallpaperPosterXpcProxy =
+            job.argv.size() >= 2 &&
+            (job.argv[1].find("com.apple.PosterBoard") != std::string::npos ||
+             job.argv[1].find("CollectionsPoster") != std::string::npos ||
+             job.argv[1].find("LoadingPoster") != std::string::npos ||
+             job.argv[1].find("NullPoster") != std::string::npos);
         const bool isSkippedWidgetXpcProxy =
             job.guestExecutable.find("xpcproxy") != std::string::npos &&
             job.argv.size() >= 2 &&
             !isControlCenterXpcProxy &&
             !isWeatherWidgetXpcProxy &&
+            !isWallpaperPosterXpcProxy &&
             (job.argv[1].find("Widget") != std::string::npos ||
+             job.argv[1].find("Poster") != std::string::npos ||
              job.argv[1].find("AdaptiveMusicControl") != std::string::npos ||
              job.argv[1].find("com.apple.news.tag") != std::string::npos ||
              job.argv[1].find("NewsToday") != std::string::npos);
