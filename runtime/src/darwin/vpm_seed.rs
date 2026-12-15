@@ -148,13 +148,369 @@ fn file_contains_all_ascii_icase(path: &Path, needles: &[&[u8]]) -> bool {
     remaining == 0
 }
 
+/// Magic header for Harmonios host-bind virtual symlinks (`kHmHostLinkMagic` in
+/// `native/platform/guest_files.cpp`). Works on HarmonyOS where `symlink(2)`
+/// returns `EPERM`, and is presented transparently as a directory/file by the
+/// simulator VFS (`ResolveSimPathRoot` / `getdirentries`).
+const HM_HOST_LINK_MAGIC: &[u8] = b"\x7fHMHOSTLINK\n";
+
+/// Compute a deterministic RFC 4122 v5-style uppercase UUID from `bundle_id`
+/// so a given user app always maps to the same Bundle & Data container UUIDs
+/// across simulator reboots.
+fn deterministic_bundle_uuid(bundle_id: &str) -> String {
+    fn fnv1a_64(seed: u64, data: &[u8]) -> u64 {
+        let mut h = seed;
+        for &b in data {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+    let hi = fnv1a_64(0xcbf2_9ce4_8422_2325, bundle_id.as_bytes());
+    let mut lo_input = Vec::with_capacity(bundle_id.len() + 18);
+    lo_input.extend_from_slice(b"harmonios.mcm.v1:");
+    lo_input.extend_from_slice(bundle_id.as_bytes());
+    let lo = fnv1a_64(0x8422_2325_cbf2_9ce4, &lo_input);
+
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..16].copy_from_slice(&lo.to_be_bytes());
+    // RFC 4122 version 5 + variant 1
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Build an iOS 27 MobileContainerManager `.com.apple.mobile_container_manager.metadata.plist`
+/// dictionary for a Bundle (`content_class = 1`) or Data (`content_class = 2`) container.
+fn build_mcm_metadata_plist(content_class: i64, bundle_id: &str, uuid: &str) -> plist::Dictionary {
+    let mut info = plist::Dictionary::new();
+    if content_class == 2 {
+        info.insert(
+            "com.apple.MobileInstallation.ContentProtectionClass".into(),
+            plist::Value::Integer((-1i64).into()),
+        );
+    }
+
+    let mut ownership = plist::Dictionary::new();
+    ownership.insert("gid".into(), plist::Value::Integer(501.into()));
+    ownership.insert("mode".into(), plist::Value::String("u+rwx,g+rx,o+rx".into()));
+    ownership.insert("uid".into(), plist::Value::Integer(501.into()));
+    ownership.insert("version".into(), plist::Value::Integer(1.into()));
+
+    let mut user_identity = plist::Dictionary::new();
+    user_identity.insert(
+        "personaUniqueString".into(),
+        plist::Value::String("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5".into()),
+    );
+    user_identity.insert("posixGID".into(), plist::Value::Integer(501.into()));
+    user_identity.insert("posixUID".into(), plist::Value::Integer(501.into()));
+    user_identity.insert("type".into(), plist::Value::Integer(0.into()));
+    user_identity.insert("version".into(), plist::Value::String("2".into()));
+
+    let creator = if content_class == 1 {
+        "com.apple.installd"
+    } else {
+        "com.apple.lsd"
+    };
+
+    let mut dict = plist::Dictionary::new();
+    dict.insert(
+        "MCMMetadataActiveDPClass".into(),
+        plist::Value::Integer((-1i64).into()),
+    );
+    dict.insert(
+        "MCMMetadataContentClass".into(),
+        plist::Value::Integer(content_class.into()),
+    );
+    dict.insert("MCMMetadataCreator".into(), plist::Value::String(creator.into()));
+    dict.insert(
+        "MCMMetadataIdentifier".into(),
+        plist::Value::String(bundle_id.into()),
+    );
+    dict.insert("MCMMetadataInfo".into(), plist::Value::Dictionary(info));
+    dict.insert(
+        "MCMMetadataOwnership".into(),
+        plist::Value::Dictionary(ownership),
+    );
+    dict.insert(
+        "MCMMetadataSchemaVersion".into(),
+        plist::Value::Integer(1.into()),
+    );
+    dict.insert("MCMMetadataUUID".into(), plist::Value::String(uuid.into()));
+    dict.insert(
+        "MCMMetadataUserIdentity".into(),
+        plist::Value::Dictionary(user_identity),
+    );
+    dict.insert("MCMMetadataVersion".into(), plist::Value::Integer(9.into()));
+    dict
+}
+
+fn ensure_mcm_metadata_plist(path: &Path, content_class: i64, bundle_id: &str, uuid: &str) {
+    let matches_existing = plist::Value::from_file(path)
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .is_some_and(|d| {
+            d.get("MCMMetadataContentClass")
+                .and_then(plist::Value::as_signed_integer)
+                == Some(content_class)
+                && d.get("MCMMetadataIdentifier")
+                    .and_then(plist::Value::as_string)
+                    == Some(bundle_id)
+                && d.get("MCMMetadataUUID").and_then(plist::Value::as_string) == Some(uuid)
+        });
+    if !matches_existing {
+        let dict = build_mcm_metadata_plist(content_class, bundle_id, uuid);
+        let _ = plist::Value::Dictionary(dict).to_file_binary(path);
+    }
+}
+
+fn read_host_bind_target(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return std::fs::read_link(path)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+    if !meta.file_type().is_file() || meta.len() < HM_HOST_LINK_MAGIC.len() as u64 || meta.len() > 2048 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let target = bytes.strip_prefix(HM_HOST_LINK_MAGIC)?;
+    std::str::from_utf8(target).ok().map(str::to_string)
+}
+
+fn write_host_bind_link(link_path: &Path, target: &str) {
+    let mut payload = Vec::with_capacity(HM_HOST_LINK_MAGIC.len() + target.len());
+    payload.extend_from_slice(HM_HOST_LINK_MAGIC);
+    payload.extend_from_slice(target.as_bytes());
+    if std::fs::read(link_path).ok().as_deref() == Some(payload.as_slice()) {
+        return;
+    }
+    let _ = std::fs::remove_file(link_path);
+    let _ = std::fs::write(link_path, &payload);
+}
+
+struct DiscoveredGuestApp {
+    bundle_id: String,
+    app_name: String,
+    host_app_path: String,
+}
+
+/// Discover installed user guest HAP `.app` bundles under `<ios_root>/../../haps/guest_*/files/apps/*.app`,
+/// stage them into `private/var/containers/Bundle/Application/<UUID>/<AppName>.app` via zero-copy
+/// `HMHOSTLINK` host-bind entries with iOS 27 MobileContainerManager metadata plists, ensure matching
+/// `private/var/mobile/Containers/Data/Application/<UUID>` directories exist, and clean up stale
+/// containers for uninstalled guest HAPs.
+///
+/// Returns `true` when the installed guest app set changed relative to `private/var/.guest_apps_stamp`,
+/// signalling `heal_stale_launchservices_csstore` to invalidate LaunchServices `.csstore` caches.
+fn sync_installed_guest_apps(ios_root: &Path, var_dir: &Path) -> bool {
+    let mut discovered: Vec<DiscoveredGuestApp> = Vec::new();
+    if let Some(haps_dir) = ios_root.parent().and_then(Path::parent).map(|p| p.join("haps")) {
+        if let Ok(hap_entries) = std::fs::read_dir(&haps_dir) {
+            for hap_entry in hap_entries.flatten() {
+                let mod_name = hap_entry.file_name();
+                let Some(mod_str) = mod_name.to_str() else {
+                    continue;
+                };
+                if !mod_str.starts_with("guest_") || !hap_entry.path().is_dir() {
+                    continue;
+                }
+                let apps_dir = hap_entry.path().join("files/apps");
+                let Ok(app_entries) = std::fs::read_dir(&apps_dir) else {
+                    continue;
+                };
+                for app_entry in app_entries.flatten() {
+                    let app_name_os = app_entry.file_name();
+                    let Some(app_name) = app_name_os.to_str() else {
+                        continue;
+                    };
+                    if app_name.starts_with('.')
+                        || !app_name.ends_with(".app")
+                        || app_name == "HarmoniosHome.app"
+                    {
+                        continue;
+                    }
+                    let app_path = app_entry.path();
+                    if !app_path.is_dir() {
+                        continue;
+                    }
+                    let info_plist = app_path.join("Info.plist");
+                    let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(&info_plist) else {
+                        continue;
+                    };
+                    let Some(bundle_id) = dict
+                        .get("CFBundleIdentifier")
+                        .and_then(plist::Value::as_string)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let Some(executable) = dict
+                        .get("CFBundleExecutable")
+                        .and_then(plist::Value::as_string)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if std::fs::symlink_metadata(app_path.join(executable)).is_err() {
+                        continue;
+                    }
+                    discovered.push(DiscoveredGuestApp {
+                        bundle_id,
+                        app_name: app_name.to_string(),
+                        host_app_path: app_path.to_string_lossy().into_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    discovered.sort_by(|a, b| {
+        a.bundle_id
+            .cmp(&b.bundle_id)
+            .then_with(|| a.host_app_path.cmp(&b.host_app_path))
+    });
+    // Keep the deterministic latest entry when duplicate guest HAPs share a bundle ID.
+    let mut deduped: Vec<DiscoveredGuestApp> = Vec::with_capacity(discovered.len());
+    for app in discovered {
+        if deduped
+            .last()
+            .is_some_and(|prev| prev.bundle_id == app.bundle_id)
+        {
+            *deduped.last_mut().unwrap() = app;
+        } else {
+            deduped.push(app);
+        }
+    }
+
+    let bundle_apps_root = var_dir.join("containers/Bundle/Application");
+    let data_apps_root = var_dir.join("mobile/Containers/Data/Application");
+    let mut active_uuids = std::collections::HashSet::with_capacity(deduped.len());
+
+    for app in &deduped {
+        let uuid = deterministic_bundle_uuid(&app.bundle_id);
+        active_uuids.insert(uuid.clone());
+
+        let bundle_container = bundle_apps_root.join(&uuid);
+        if std::fs::create_dir_all(&bundle_container).is_ok() {
+            // Remove any stale `.app` host-bind inside this UUID container if the
+            // bundle directory name changed.
+            if let Ok(entries) = std::fs::read_dir(&bundle_container) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let Some(name_str) = fname.to_str() else {
+                        continue;
+                    };
+                    if name_str.ends_with(".app")
+                        && name_str != app.app_name
+                        && read_host_bind_target(&entry.path()).is_some()
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            write_host_bind_link(&bundle_container.join(&app.app_name), &app.host_app_path);
+            ensure_mcm_metadata_plist(
+                &bundle_container.join(".com.apple.mobile_container_manager.metadata.plist"),
+                1,
+                &app.bundle_id,
+                &uuid,
+            );
+        }
+
+        let data_container = data_apps_root.join(&uuid);
+        for sub in ["Documents", "Library/Caches", "Library/Preferences", "tmp"] {
+            let _ = std::fs::create_dir_all(data_container.join(sub));
+        }
+        ensure_mcm_metadata_plist(
+            &data_container.join(".com.apple.mobile_container_manager.metadata.plist"),
+            2,
+            &app.bundle_id,
+            &uuid,
+        );
+    }
+
+    // Remove stale guest-app Bundle containers whose guest HAP was uninstalled.
+    // Only remove containers that hold a host-bind/symlink `.app` staged by us.
+    if let Ok(entries) = std::fs::read_dir(&bundle_apps_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if active_uuids.contains(&dir_name) {
+                continue;
+            }
+            let has_staged_guest_link = std::fs::read_dir(&path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|child| {
+                    child
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.ends_with(".app"))
+                        && read_host_bind_target(&child.path()).is_some()
+                });
+            if has_staged_guest_link {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    // Remove legacy `/Applications/<AppName>.app` host-binds pointing into `haps/guest_*`
+    // so LaunchServices registers user apps strictly under `/private/var/containers/Bundle/Application/`.
+    let sys_apps_dir = ios_root.join("Applications");
+    if let Ok(entries) = std::fs::read_dir(&sys_apps_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(target) = read_host_bind_target(&path) {
+                if target.contains("/haps/guest_") {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    let mut new_stamp = String::new();
+    for app in &deduped {
+        new_stamp.push_str(&app.bundle_id);
+        new_stamp.push('\t');
+        new_stamp.push_str(&app.host_app_path);
+        new_stamp.push('\n');
+    }
+    let stamp_path = var_dir.join(".guest_apps_stamp");
+    let old_stamp = std::fs::read_to_string(&stamp_path).unwrap_or_default();
+    if new_stamp != old_stamp {
+        let _ = std::fs::write(&stamp_path, &new_stamp);
+        return true;
+    }
+    false
+}
+
 /// Heal stale/empty LaunchServices `.csstore` databases created before
 /// `installd` + `containermanagerd` (or ExtensionKit wallpaper `.appex`
-/// bundles) were present.
+/// bundles) were present, or when installed user guest apps changed.
 fn heal_stale_launchservices_csstore(
     var_dir: &Path,
     has_poster_appex_on_disk: bool,
     has_collections_poster: bool,
+    force_rebuild: bool,
 ) {
     let mut candidate_cache_dirs: Vec<PathBuf> = vec![
         var_dir.join("mobile/Library/Caches"),
@@ -188,7 +544,7 @@ fn heal_stale_launchservices_csstore(
         ]
     };
 
-    let mut stale_lsdb = false;
+    let mut stale_lsdb = force_rebuild;
     let mut csstore_paths = Vec::new();
     for caches in candidate_cache_dirs {
         let Ok(files) = std::fs::read_dir(&caches) else {
@@ -810,6 +1166,10 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
         let _ = plist::Value::Dictionary(pdict).to_file_binary(&persona_kb);
     }
 
+    // 5b. Stage installed user guest HAPs into `/private/var/containers/Bundle/Application/<UUID>`
+    // and ensure matching Data containers exist; invalidate `.csstore` whenever the set changes.
+    let guest_apps_changed = sync_installed_guest_apps(ios_root, &var_dir);
+
     // 6. Heal stale/empty LaunchServices `.csstore` databases (single-pass streaming scan).
     let has_collections_poster = [
         "System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
@@ -824,7 +1184,12 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     .iter()
     .any(|rel| ios_root.join(rel).exists());
     let has_poster_appex_on_disk = has_collections_poster || has_mercury_poster;
-    heal_stale_launchservices_csstore(&var_dir, has_poster_appex_on_disk, has_collections_poster);
+    heal_stale_launchservices_csstore(
+        &var_dir,
+        has_poster_appex_on_disk,
+        has_collections_poster,
+        guest_apps_changed,
+    );
 
     // 7. Ensure PosterBoard / wallpaper / statusbar daemons are not left disabled
     // in a pre-existing `private/var/db/com.apple.xpc.launchd/disabled.plist`.
@@ -958,5 +1323,157 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn guest_app_discovery_stages_containers_invalidates_csstore_and_cleans_up() {
+        let base = std::env::temp_dir().join(format!(
+            "hm_vpm_guest_apps_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ios_root = base.join("files/ios-root");
+        let var_dir = ios_root.join("private/var");
+        let lsd_caches = var_dir.join("mobile/Library/Caches");
+        let installd_mi = var_dir.join("installd/Library/MobileInstallation");
+        std::fs::create_dir_all(&lsd_caches).unwrap();
+        std::fs::create_dir_all(&installd_mi).unwrap();
+
+        let csstore = lsd_caches.join("com.apple.LaunchServices-6031-v2.csstore");
+        let last_build = installd_mi.join("LastBuildInfo.plist");
+        std::fs::write(&csstore, b"com.apple.springboard").unwrap();
+        std::fs::write(&last_build, b"dummy").unwrap();
+
+        // Stage a guest HAP under `<base>/haps/guest_candycru_c873d106/files/apps/candycrushsaga.app`.
+        let guest_hap = base.join("haps/guest_candycru_c873d106");
+        let app_dir = guest_hap.join("files/apps/candycrushsaga.app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let mut info = plist::Dictionary::new();
+        info.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.midasplayer.apps.candycrushsaga".into()),
+        );
+        info.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String("candycrushsaga".into()),
+        );
+        plist::Value::Dictionary(info)
+            .to_file_xml(app_dir.join("Info.plist"))
+            .unwrap();
+        std::fs::write(app_dir.join("candycrushsaga"), b"\xcf\xfa\xed\xfe").unwrap();
+
+        // Also place a legacy `/Applications/candycrushsaga.app` host-bind to verify cleanup.
+        let legacy_apps = ios_root.join("Applications");
+        std::fs::create_dir_all(&legacy_apps).unwrap();
+        write_host_bind_link(
+            &legacy_apps.join("candycrushsaga.app"),
+            &app_dir.to_string_lossy(),
+        );
+
+        // 1. First boot: discovers Candy Crush, stages Bundle + Data containers, invalidates `.csstore`.
+        seed_simulator_boot_preferences(&ios_root);
+
+        let expected_uuid = deterministic_bundle_uuid("com.midasplayer.apps.candycrushsaga");
+        assert_eq!(expected_uuid.len(), 36);
+        assert_eq!(
+            expected_uuid,
+            deterministic_bundle_uuid("com.midasplayer.apps.candycrushsaga")
+        );
+
+        let bundle_container = var_dir
+            .join("containers/Bundle/Application")
+            .join(&expected_uuid);
+        let staged_link = bundle_container.join("candycrushsaga.app");
+        assert_eq!(
+            read_host_bind_target(&staged_link).as_deref(),
+            Some(app_dir.to_string_lossy().as_ref())
+        );
+
+        let bundle_meta = plist::Value::from_file(
+            bundle_container.join(".com.apple.mobile_container_manager.metadata.plist"),
+        )
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
+        assert_eq!(
+            bundle_meta
+                .get("MCMMetadataContentClass")
+                .and_then(plist::Value::as_signed_integer),
+            Some(1)
+        );
+        assert_eq!(
+            bundle_meta
+                .get("MCMMetadataIdentifier")
+                .and_then(plist::Value::as_string),
+            Some("com.midasplayer.apps.candycrushsaga")
+        );
+        assert_eq!(
+            bundle_meta
+                .get("MCMMetadataUUID")
+                .and_then(plist::Value::as_string),
+            Some(expected_uuid.as_str())
+        );
+        assert!(bundle_meta
+            .get("MCMMetadataInfo")
+            .and_then(plist::Value::as_dictionary)
+            .is_some());
+
+        let data_container = var_dir
+            .join("mobile/Containers/Data/Application")
+            .join(&expected_uuid);
+        for sub in ["Documents", "Library/Caches", "Library/Preferences", "tmp"] {
+            assert!(data_container.join(sub).is_dir(), "missing data subdir {sub}");
+        }
+        let data_meta = plist::Value::from_file(
+            data_container.join(".com.apple.mobile_container_manager.metadata.plist"),
+        )
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
+        assert_eq!(
+            data_meta
+                .get("MCMMetadataContentClass")
+                .and_then(plist::Value::as_signed_integer),
+            Some(2)
+        );
+        assert_eq!(
+            data_meta
+                .get("MCMMetadataIdentifier")
+                .and_then(plist::Value::as_string),
+            Some("com.midasplayer.apps.candycrushsaga")
+        );
+        assert_eq!(
+            data_meta
+                .get("MCMMetadataUUID")
+                .and_then(plist::Value::as_string),
+            Some(expected_uuid.as_str())
+        );
+
+        // Legacy `/Applications` host-bind removed, `.csstore` + `LastBuildInfo.plist` invalidated.
+        assert!(!legacy_apps.join("candycrushsaga.app").exists());
+        assert!(!csstore.exists(), "csstore must be invalidated on install");
+        assert!(!last_build.exists(), "LastBuildInfo.plist must be removed on install");
+
+        // 2. Second boot with unchanged guest app: `.csstore` must NOT be invalidated.
+        std::fs::write(&csstore, b"com.apple.springboard").unwrap();
+        seed_simulator_boot_preferences(&ios_root);
+        assert!(
+            csstore.exists(),
+            "csstore must be preserved when guest app set is unchanged"
+        );
+
+        // 3. Uninstall guest HAP: stale Bundle container is removed and `.csstore` invalidated.
+        std::fs::remove_dir_all(&guest_hap).unwrap();
+        seed_simulator_boot_preferences(&ios_root);
+        assert!(
+            !bundle_container.exists(),
+            "stale Bundle container must be removed after guest HAP uninstall"
+        );
+        assert!(
+            !csstore.exists(),
+            "csstore must be invalidated when guest HAP is uninstalled"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

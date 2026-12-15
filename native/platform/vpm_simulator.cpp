@@ -950,47 +950,86 @@ bool LoadSystemTargetManifestLocked(SimulatorState &sim, std::string &error)
     return true;
 }
 
+std::string ExtractGuestModuleFromHostPath(const std::string &hostPath)
+{
+    const size_t hapsPos = hostPath.find("/haps/");
+    if (hapsPos == std::string::npos) return {};
+    const size_t modStart = hapsPos + 6;
+    const size_t modEnd = hostPath.find('/', modStart);
+    const std::string modName = (modEnd == std::string::npos)
+        ? hostPath.substr(modStart)
+        : hostPath.substr(modStart, modEnd - modStart);
+    if (modName.rfind("guest_", 0) != 0) return {};
+    return modName;
+}
+
+std::string ResolveGuestAppTargetSoname(const std::string &hostBundleDir, std::string *outExecutable)
+{
+    if (outExecutable) outExecutable->clear();
+    std::string targetSo;
+    const std::string manifestPath = hostBundleDir + "/manifest.json";
+    std::ifstream mf(manifestPath);
+    if (mf) {
+        std::ostringstream ss;
+        ss << mf.rdbuf();
+        const std::string content = ss.str();
+        if (outExecutable) {
+            *outExecutable = ExtractJsonField(content, "executable");
+        }
+        targetSo = ExtractJsonField(content, "library");
+        if (targetSo.empty()) {
+            targetSo = ExtractJsonField(content, "soname");
+        }
+    }
+    if (targetSo.empty()) {
+        const std::string modName = ExtractGuestModuleFromHostPath(hostBundleDir);
+        if (!modName.empty()) {
+            targetSo = "libhm_target_" + modName + ".so";
+        }
+    }
+    return targetSo;
+}
+
 void DiscoverInstalledGuestAppsLocked(SimulatorState &sim)
 {
-    const std::string hapsDir = "/data/storage/el2/base/haps";
-    DIR *dir = opendir(hapsDir.c_str());
+    const std::string bundleAppsDir = sim.config.iosRoot + "/private/var/containers/Bundle/Application";
+    DIR *dir = opendir(bundleAppsDir.c_str());
     if (!dir) return;
     while (struct dirent *ent = readdir(dir)) {
-        const std::string modName = ent->d_name;
-        if (modName.rfind("guest_", 0) != 0) continue;
-        const std::string appsDir = hapsDir + "/" + modName + "/files/apps";
-        DIR *appDir = opendir(appsDir.c_str());
-        if (!appDir) continue;
-        while (struct dirent *appEnt = readdir(appDir)) {
+        const std::string uuid = ent->d_name;
+        if (uuid.empty() || uuid[0] == '.') continue;
+        const std::string containerDir = bundleAppsDir + "/" + uuid;
+        DIR *cdir = opendir(containerDir.c_str());
+        if (!cdir) continue;
+        while (struct dirent *appEnt = readdir(cdir)) {
             const std::string appName = appEnt->d_name;
             if (appName.empty() || appName[0] == '.') continue;
             if (appName == "HarmoniosHome.app") continue;
             if (appName.size() <= 4 || appName.substr(appName.size() - 4) != ".app") continue;
-            const std::string hostBundleDir = appsDir + "/" + appName;
-            const std::string manifestPath = hostBundleDir + "/manifest.json";
-            std::ifstream mf(manifestPath);
-            if (!mf) continue;
-            std::ostringstream ss;
-            ss << mf.rdbuf();
-            const std::string content = ss.str();
-            const std::string executable = ExtractJsonField(content, "executable");
-            if (executable.empty()) continue;
+
+            const std::string guestBundleDir =
+                "/private/var/containers/Bundle/Application/" + uuid + "/" + appName;
+            std::string hostBundleDir;
+            if (!hm_sim_resolve_host_path(sim.config.iosRoot.c_str(), guestBundleDir.c_str(), hostBundleDir)) {
+                continue;
+            }
+            std::string executable;
+            const std::string targetSo = ResolveGuestAppTargetSoname(hostBundleDir, &executable);
+            if (executable.empty() || targetSo.empty()) continue;
 
             const std::string hostExe = hostBundleDir + "/" + executable;
             struct stat st {};
-            if (stat(hostExe.c_str(), &st) != 0) continue;
+            if (stat(hostExe.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
 
-            const std::string stagedBundle = sim.config.iosRoot + "/Applications/" + appName;
-            if (lstat(stagedBundle.c_str(), &st) != 0) {
-                (void)hm_sim_create_symlink(stagedBundle.c_str(), hostBundleDir.c_str(), true);
-            }
-            const std::string guestExe = "/Applications/" + appName + "/" + executable;
-            const std::string targetSo = "libhm_target_" + modName + ".so";
+            const std::string guestExe = guestBundleDir + "/" + executable;
             if (sim.targetByGuestPath.find(guestExe) == sim.targetByGuestPath.end()) {
                 RegisterTargetAliasesLocked(sim, guestExe, targetSo);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                    "Registered installed user app %{public}s -> %{public}s",
+                    guestExe.c_str(), targetSo.c_str());
             }
         }
-        closedir(appDir);
+        closedir(cdir);
     }
     closedir(dir);
 }
@@ -1101,6 +1140,25 @@ bool ResolveSpawnTargetLocked(SimulatorState &sim, const std::string &rawGuestEx
     if (rawGuestExe.empty()) return false;
     std::string normalized = rawGuestExe[0] == '/' ? rawGuestExe : ("/" + rawGuestExe);
     auto it = sim.targetByGuestPath.find(normalized);
+    if (it == sim.targetByGuestPath.end()) {
+        // Dynamically resolve user apps launched from
+        // `/[private/]var/containers/Bundle/Application/<UUID>/<AppName>.app/<Executable>`.
+        if (normalized.rfind("/private/var/containers/Bundle/Application/", 0) == 0 ||
+            normalized.rfind("/var/containers/Bundle/Application/", 0) == 0) {
+            const size_t appPos = normalized.find(".app/");
+            if (appPos != std::string::npos) {
+                const std::string guestBundleDir = normalized.substr(0, appPos + 4);
+                std::string hostBundleDir;
+                if (hm_sim_resolve_host_path(sim.config.iosRoot.c_str(), guestBundleDir.c_str(), hostBundleDir)) {
+                    const std::string targetSo = ResolveGuestAppTargetSoname(hostBundleDir, nullptr);
+                    if (!targetSo.empty()) {
+                        RegisterTargetAliasesLocked(sim, normalized, targetSo);
+                        it = sim.targetByGuestPath.find(normalized);
+                    }
+                }
+            }
+        }
+    }
     if (it == sim.targetByGuestPath.end()) return false;
 
     std::string hostCandidate;
@@ -1232,6 +1290,35 @@ const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int fl
                 break;
             }
         }
+        // Installed guest HAP target libraries (`libhm_target_<modName>.so`) live under
+        // `/data/storage/el1/bundle/<modName>/libs/arm64/`.
+        if (!h && soname.rfind("libhm_target_", 0) == 0 &&
+            soname.size() > 16 && soname.substr(soname.size() - 3) == ".so") {
+            const std::string modName = soname.substr(13, soname.size() - 16);
+            const std::string candidates[] = {
+                "/data/storage/el1/bundle/" + modName + "/libs/arm64/" + soname,
+                "/data/storage/el1/bundle/" + modName + "/libs/arm64-v8a/" + soname,
+            };
+            for (const auto &full : candidates) {
+                if ((h = dlopen(full.c_str(), flags)) != nullptr) {
+                    break;
+                }
+            }
+        }
+        // Fallback: scan installed `guest_*` HAPs for custom library names (`libhm_app_*.so`, etc.).
+        if (!h) {
+            if (DIR *haps = opendir("/data/storage/el2/base/haps")) {
+                while (struct dirent *ent = readdir(haps)) {
+                    const std::string modName = ent->d_name;
+                    if (modName.rfind("guest_", 0) != 0) continue;
+                    const std::string full = "/data/storage/el1/bundle/" + modName + "/libs/arm64/" + soname;
+                    if ((h = dlopen(full.c_str(), flags)) != nullptr) {
+                        break;
+                    }
+                }
+                closedir(haps);
+            }
+        }
     }
     if (!h) return nullptr;
     using DescribeFn = const HmTargetDescriptor *(*)();
@@ -1350,17 +1437,7 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("WidgetRenderer_CarPlay") != std::string::npos ||
             job.guestExecutable.find("WidgetRenderer_WatchFaces") != std::string::npos ||
             job.guestExecutable.find("AppSSODaemon") != std::string::npos ||
-            job.guestExecutable.find("GSSCred") != std::string::npos ||
-            job.guestExecutable.find("/nanoregistrylaunchd") != std::string::npos ||
-            job.guestExecutable.find("/nanoregistryd") != std::string::npos ||
-            job.guestExecutable.find("/mobile_obliterator") != std::string::npos ||
-            job.guestExecutable.find("/fseventsd") != std::string::npos ||
-            job.guestExecutable.find("/appprotectiond") != std::string::npos ||
-            job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
-            job.guestExecutable.find("/mobiletimerd") != std::string::npos ||
-            job.guestExecutable.find("/localizationswitcherd") != std::string::npos ||
-            job.guestExecutable.find("/logd_helper") != std::string::npos ||
-            job.guestExecutable.find("/xpcroleaccountd") != std::string::npos;
+            job.guestExecutable.find("GSSCred") != std::string::npos;
         const bool isControlCenterXpcProxy =
             job.argv.size() >= 2 &&
             (job.argv[1].find("WidgetRenderer-Default") != std::string::npos ||
@@ -1393,13 +1470,7 @@ void RunVirtualProcessThread(SpawnJob job)
              job.argv[1].find("Poster") != std::string::npos ||
              job.argv[1].find("AdaptiveMusicControl") != std::string::npos ||
              job.argv[1].find("com.apple.news.tag") != std::string::npos ||
-             job.argv[1].find("NewsToday") != std::string::npos ||
-             job.argv[1].find("nanoregistry") != std::string::npos ||
-             job.argv[1].find("donotdisturb") != std::string::npos ||
-             job.argv[1].find("mobiletimerd") != std::string::npos ||
-             job.argv[1].find("localizationswitcherd") != std::string::npos ||
-             job.argv[1].find("appprotectiond") != std::string::npos ||
-             job.argv[1].find("xpcroleaccountd") != std::string::npos);
+             job.argv[1].find("NewsToday") != std::string::npos);
         if (isSkippedWidgetAppex || isSkippedBackgroundDaemon || isSkippedWidgetXpcProxy) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                 "VPM skip background %{public}s pid=%{public}u exe=%{public}s",
@@ -1606,7 +1677,7 @@ void RunVirtualProcessThread(SpawnJob job)
             : isChronod ? 20
             : isIconServices ? 8
             : (isHeavyDaemon || isWallpaperService) ? 12
-            : 4,
+            : 8,
             std::memory_order_release);
         owner->session.rootTid.store(static_cast<uint64_t>(gettid()), std::memory_order_release);
         {
