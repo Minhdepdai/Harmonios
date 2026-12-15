@@ -18,7 +18,7 @@
 
 namespace {
 constexpr uint64_t PAGE = 0x4000;
-constexpr uint64_t kDataPagerDefaultClusterPages = 16;
+constexpr uint64_t kDataPagerDefaultClusterPages = 4;
 
 bool VerifyDataPageCrcEnabled() {
     static const bool enabled = []() {
@@ -198,26 +198,35 @@ HmDataPager::~HmDataPager() {
     if (memfd_ >= 0) close(memfd_);
 }
 
+uint64_t ParseProcKb(const char *path, const char *key) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[4096];
+    const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    const char *p = std::strstr(buf, key);
+    if (!p) return 0;
+    p += std::strlen(key);
+    while (*p == ' ' || *p == '\t') ++p;
+    return std::strtoull(p, nullptr, 10);
+}
+
+uint64_t HmDataPager::CurrentVmRssMb() {
+    return ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
+}
+
+uint64_t HmDataPager::CurrentMemAvailMb() {
+    return ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
+}
+
 void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
-    auto parseKb = [](const char *path, const char *key) -> uint64_t {
-        const int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return 0;
-        char buf[4096];
-        const ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-        if (n <= 0) return 0;
-        buf[n] = '\0';
-        const char *p = std::strstr(buf, key);
-        if (!p) return 0;
-        p += std::strlen(key);
-        while (*p == ' ' || *p == '\t') ++p;
-        return std::strtoull(p, nullptr, 10);
-    };
-    const uint64_t vmRssMb = parseKb("/proc/self/status", "VmRSS:") / 1024;
-    const uint64_t rssAnonMb = parseKb("/proc/self/status", "RssAnon:") / 1024;
-    const uint64_t rssFileMb = parseKb("/proc/self/status", "RssFile:") / 1024;
-    const uint64_t rssShmemMb = parseKb("/proc/self/status", "RssShmem:") / 1024;
-    const uint64_t memAvailMb = parseKb("/proc/meminfo", "MemAvailable:") / 1024;
+    const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
+    const uint64_t rssAnonMb = ParseProcKb("/proc/self/status", "RssAnon:") / 1024;
+    const uint64_t rssFileMb = ParseProcKb("/proc/self/status", "RssFile:") / 1024;
+    const uint64_t rssShmemMb = ParseProcKb("/proc/self/status", "RssShmem:") / 1024;
+    const uint64_t memAvailMb = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
     const size_t vmas = CountSelfVmas();
     const uint64_t cleanMb = (gSharedCleanPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);
     const uint64_t memfdMb = (gRebasedMemfdPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);

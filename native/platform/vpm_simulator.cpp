@@ -1437,7 +1437,13 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("WidgetRenderer_CarPlay") != std::string::npos ||
             job.guestExecutable.find("WidgetRenderer_WatchFaces") != std::string::npos ||
             job.guestExecutable.find("AppSSODaemon") != std::string::npos ||
-            job.guestExecutable.find("GSSCred") != std::string::npos;
+            job.guestExecutable.find("GSSCred") != std::string::npos ||
+            job.guestExecutable.find("/mobile_obliterator") != std::string::npos ||
+            job.guestExecutable.find("/fseventsd") != std::string::npos ||
+            job.guestExecutable.find("/appprotectiond") != std::string::npos ||
+            job.guestExecutable.find("/mobiletimerd") != std::string::npos ||
+            job.guestExecutable.find("/localizationswitcherd") != std::string::npos ||
+            job.guestExecutable.find("/xpcroleaccountd") != std::string::npos;
         const bool isControlCenterXpcProxy =
             job.argv.size() >= 2 &&
             (job.argv[1].find("WidgetRenderer-Default") != std::string::npos ||
@@ -1471,10 +1477,46 @@ void RunVirtualProcessThread(SpawnJob job)
              job.argv[1].find("AdaptiveMusicControl") != std::string::npos ||
              job.argv[1].find("com.apple.news.tag") != std::string::npos ||
              job.argv[1].find("NewsToday") != std::string::npos);
-        if (isSkippedWidgetAppex || isSkippedBackgroundDaemon || isSkippedWidgetXpcProxy) {
+        // Memory pressure guard: never let background non-essential spawns push
+        // HarmonyOS LMK into killing com.ohos.sceneboard.
+        const bool isEssentialForBootOrApp =
+            job.pid <= 2 ||
+            job.guestExecutable.find("xpcproxy") != std::string::npos ||
+            job.guestExecutable.find("SpringBoard") != std::string::npos ||
+            job.guestExecutable.find("backboardd") != std::string::npos ||
+            job.guestExecutable.find("PosterBoard") != std::string::npos ||
+            isWallpaperPosterAppex ||
+            isControlCenter ||
+            job.guestExecutable.find("Preferences") != std::string::npos ||
+            job.guestExecutable.find("/var/containers/Bundle/Application/") != std::string::npos ||
+            job.guestExecutable.find("/lsd") != std::string::npos ||
+            job.guestExecutable.find("/installd") != std::string::npos ||
+            job.guestExecutable.find("MobileInstallation") != std::string::npos ||
+            job.guestExecutable.find("/runningboardd") != std::string::npos ||
+            job.guestExecutable.find("/chronod") != std::string::npos ||
+            job.guestExecutable.find("/iconservicesagent") != std::string::npos ||
+            job.guestExecutable.find("/dasd") != std::string::npos ||
+            job.guestExecutable.find("/cfprefsd") != std::string::npos ||
+            job.guestExecutable.find("/logd") != std::string::npos ||
+            job.guestExecutable.find("/notifyd") != std::string::npos ||
+            job.guestExecutable.find("/configd") != std::string::npos ||
+            job.guestExecutable.find("/securityd") != std::string::npos ||
+            job.guestExecutable.find("/powerd") != std::string::npos ||
+            job.guestExecutable.find("/containermanagerd") != std::string::npos ||
+            job.guestExecutable.find("MobileGestaltHelper") != std::string::npos ||
+            job.guestExecutable.find("/coreservicesd") != std::string::npos ||
+            job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
+            job.guestExecutable.find("/nanoregistry") != std::string::npos ||
+            job.guestExecutable.find("/tccd") != std::string::npos ||
+            job.guestExecutable.find("/pkd") != std::string::npos ||
+            job.guestExecutable.find("/keybagd") != std::string::npos ||
+            job.guestExecutable.find("/usermanagerd") != std::string::npos;
+        const bool memPressureThrottle = !isEssentialForBootOrApp &&
+            (HmDataPager::CurrentVmRssMb() >= 2200 || HmDataPager::CurrentMemAvailMb() < 1500);
+        if (isSkippedWidgetAppex || isSkippedBackgroundDaemon || isSkippedWidgetXpcProxy || memPressureThrottle) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                "VPM skip background %{public}s pid=%{public}u exe=%{public}s",
-                isSkippedWidgetAppex ? "widget appex" : "daemon",
+                "VPM skip %{public}s pid=%{public}u exe=%{public}s",
+                memPressureThrottle ? "mem-pressure" : (isSkippedWidgetAppex ? "widget appex" : "daemon"),
                 job.pid, job.guestExecutable.c_str());
             hm_vpm_mark_process_exited(job.pid, 0);
             std::lock_guard<std::mutex> lock(sim.mutex);
