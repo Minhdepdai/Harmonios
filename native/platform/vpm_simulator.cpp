@@ -1562,12 +1562,21 @@ void RunVirtualProcessThread(SpawnJob job)
         } else if (!isXpcProxy) {
             (void)setpriority(PRIO_PROCESS, 0, 15);
         }
-        // Use 16-page (256 KiB) clusters: the verified sweet spot between VMA count
-        // (~12k-20k VMAs across 50 daemons, well below Linux max_map_count=65535;
-        // 2-page clusters hit 65535 VMAs) and memfd RSS (~2.3-2.6 GB, leaving >4 GB
-        // MemAvailable; 64-page 1 MiB clusters hit >3.7 GB RSS and triggered LMK).
-        hm_cache_set_data_cluster_pages(owner->cache, 16);
-        hm_cache_set_data_foreground(owner->cache, isSpringBoard || isBackboard);
+        // Use configurable cluster size (default 64 pages = 1 MiB) decoupled from
+        // cold-page reclaim; background low-priority thread reclaims cold pages
+        // via TempFile + MADV_PAGEOUT without PROT_NONE or PUNCH_HOLE.
+        const uint64_t cfgClusterPages = HmDataPager::GetGlobalConfig().clusterPages;
+        const bool isLaunchd = (job.pid == 1) ||
+            (job.guestExecutable.find("/launchd") != std::string::npos);
+        const bool isRunningboard =
+            job.guestExecutable.find("runningboardd") != std::string::npos;
+        const bool isForegroundApp =
+            (job.guestExecutable.find(".app/") != std::string::npos) &&
+            (job.guestExecutable.find(".appex/") == std::string::npos) &&
+            (job.guestExecutable.find("PosterBoard") == std::string::npos);
+        hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
+        hm_cache_set_data_foreground(owner->cache,
+            isSpringBoard || isBackboard || isLaunchd || isRunningboard || isForegroundApp);
 
         uint64_t prepDoneNs = 0;
         hm_guest_clock(nullptr, 0, &prepDoneNs);
@@ -1953,6 +1962,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         hm_set_shared_fd_dir(shmDir.c_str());
 
         const std::string probeDir = cfg.hostFilesDir.empty() ? cfg.iosRoot : cfg.hostFilesDir;
+        HmDataPager::SetBackingDir(shmDir + "/pager_tmp");
+        HmDataPager::LoadExperimentConfig(probeDir + "/pager_exp.cfg");
+        HmDataPager::StartReclaimThread();
         const std::string probeTrigger = probeDir + "/run_mem_probe";
         if (access(probeTrigger.c_str(), F_OK) == 0) {
             std::string mode;

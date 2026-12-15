@@ -23,6 +23,26 @@ struct HmDataIndex {
     ~HmDataIndex();
 };
 
+enum class HmPagerBackingMode : uint8_t {
+    Memfd = 0,
+    TempFile = 1,
+};
+
+enum class HmPagerReclaimMode : uint8_t {
+    None = 0,
+    Cold = 1,
+    Pageout = 2,
+    Adaptive = 3,
+};
+
+struct HmPagerGlobalConfig {
+    HmPagerBackingMode backingMode = HmPagerBackingMode::TempFile;
+    HmPagerReclaimMode reclaimMode = HmPagerReclaimMode::Adaptive;
+    uint64_t clusterPages = 128; // 128 * 16 KiB = 2 MiB sweet spot
+    uint64_t reclaimBudgetMb = 128;
+    uint64_t coldIdleSec = 4;
+};
+
 // Only non-executable pages inside the signed ELF's cache reservation are
 // admitted. Open/mark/reset run outside guest execution; fault/access/protect
 // allocate no memory and take no host allocator locks.
@@ -37,15 +57,25 @@ public:
     HmDataPager() = default;
     HmDataPager(const HmDataPager &) = delete;
     HmDataPager &operator=(const HmDataPager &) = delete;
-    static constexpr uint64_t kMaxClusterPages = 64;
-    static constexpr uint64_t kRebasedSubClusterPages = 16;
+
+    static constexpr uint64_t kMaxClusterPages = 256;      // 4 MiB (256 * 16 KiB)
+    static constexpr uint64_t kStagingChunkPages = 16;     // 256 KiB pooled chunk
+
+    static void ConfigureGlobal(const HmPagerGlobalConfig &cfg);
+    static HmPagerGlobalConfig GetGlobalConfig();
+    static void LoadExperimentConfig(const std::string &cfgPath);
+    static void SetBackingDir(const std::string &dir);
+    static void StartReclaimThread();
+    static void StopReclaimThread();
+
     static void LogGlobalMemStats(int round, size_t liveProcs);
     static uint64_t CurrentVmRssMb();
+    static uint64_t CurrentPssMb();
     static uint64_t CurrentMemAvailMb();
     static void ReclaimGlobalIfNeeded(size_t targetVmaLimit = 36000, uint64_t targetVmRssMb = 1800);
+
     void SetClusterPages(uint64_t pages);
     void SetForeground(bool foreground);
-    size_t ReclaimColdReadOnly();
     bool Open(const char *path, uint8_t *base, uint64_t span, const uint8_t *uuid, Signer signer,
         uint64_t expectedPreferred = 0);
     void Reset();
@@ -65,23 +95,39 @@ private:
         uint64_t start, size, dataOffset, maximum, slidePage, valueAdd, startsOffset, startsCount, crcOffset;
         std::vector<uint8_t> permissions, loaded;
     };
+    struct ReclaimRun {
+        uint8_t *addr = nullptr;
+        size_t len = 0;
+        bool zeroRebaseRo = false;
+    };
     Mapping *Find(uint64_t address, uint64_t size);
     bool Load(Mapping &mapping, uint64_t index);
+    size_t ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep);
+    static void RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec);
+    void WaitReclaimIdle();
+
     int fd_ = -1;
-    int memfd_ = -1;
-    bool memfdSparse_ = false;
-    uint64_t memfdSize_ = 0;
+    int backingFd_ = -1;
+    bool backingIsTempFile_ = false;
+    bool backingSparse_ = false;
+    uint64_t backingSize_ = 0;
+    std::string backingPath_;
+
     uint8_t *base_ = nullptr;
-    uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 16;
+    uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 64;
     uint64_t sharedCleanClusters_ = 0, rebasedMemfdClusters_ = 0, anonFallbackClusters_ = 0;
     Signer signer_ = nullptr;
     std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";
     std::vector<Mapping> mappings_;
-    std::unique_ptr<uint8_t[]> stagingBuf_;
+
     std::atomic<bool> isForeground_ {false};
     std::atomic<uint64_t> lastFaultSec_ {0};
+    std::atomic<uint64_t> lastReclaimedSec_ {0};
+    std::atomic<bool> dirtySinceSync_ {false};
+    std::atomic<bool> closing_ {false};
+    std::atomic<int> inReclaim_ {0};
+    size_t reclaimMappingCursor_ = 0;
     bool registered_ = false;
-    bool reclaimRebased_ = false;
     std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
 };

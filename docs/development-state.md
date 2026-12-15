@@ -1,3 +1,19 @@
+### 2026-12-15 单进程 VPM 内存优化：鸿蒙原生 Swap/Pageout 实测、TempFile 替换 `memfd` 与 VMA 减半（`vCode 1000362`–`1000366`）
+
+详尽数据见当日实验记录：[vpm-memory-swap-2026-12-15.md](file:///Users/oboard/Development/Harmonios/docs/vpm-memory-swap-2026-12-15.md)。
+
+1. **第一阶段进程内 Native Memory Probe 真机结论（`MRT-AL10`，`HongMeng Kernel 1.13.0`）**：
+   - 新增 [mem_probe.h](file:///Users/oboard/Development/Harmonios/native/platform/mem_probe.h) / [mem_probe.cpp](file:///Users/oboard/Development/Harmonios/native/platform/mem_probe.cpp) 在 `fun.oboard.harmonios` 进程内以 64 MiB 不可压缩混合 + PAC 指针模式数据实测 6 类映射 × `MADV_COLD`/`MADV_PAGEOUT`/`MADV_DONTNEED`/`mincore` + syscall 直读 + 字节级完整性校验。
+   - **关键发现**：`memfd + MAP_SHARED + MADV_PAGEOUT` 在鸿蒙 1.13.0 内核仅解除 PTE（`VmRSS/PSS` 下降但 `mincore=100%`、`VmSwap +0`、`MemAvailable +0`），**无法真正释放物理内存**；而 **`file_shared`（普通磁盘文件）+ `MADV_PAGEOUT`** 可真正落盘驱逐（`mincore=0%`、`MemAvailable +44 MB`、`VmSwap +0`、262 MB/s、重读 7.24 µs/页、syscall 与 PAC 100% 一致、0 VMA 增长）。
+2. **第二/三阶段 `HmDataPager` 最小化改造（[data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h)、[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+   - **方案 F 落地**：将重定位页后备存储从 `memfd` 替换为 `<shmDir>/pager_tmp/hm_pager_*.bin` 稀疏临时文件，保留原 rebase/PAC/原子 `MAP_SHARED | MAP_FIXED` 发布，零修改 converter / cacheBase。
+   - **VMA 根因治理**：移除 `ReserveUnloaded()` 对 ~250 个 `slidePage == 0` 只读段的预映射（改为首触整段单 VMA 懒加载 `packFd`），将重定位簇升至 2 MiB（128 Darwin 页）并改用 16 × 256 KiB 无锁共享 staging 池（全进程共 4 MiB，SIGSEGV 零堆分配）。
+   - **自适应后台低优先级回收线程（`nice +15`）**：全量游标轮询冷守护进程，按 `MemAvailable`/`PSS`/`majFlt/s` 动态调整回收预算并保护 `SpringBoard`/`backboardd`/`launchd`/`runningboardd`/前台 App，彻底移除 `PROT_NONE`/`PUNCH_HOLE` 活跃数据回收路径。
+3. **MRT-AL10 真机对照实测（对比基线 `sim_361`）**：
+   - **基线 A（`sim_361`，`memfd` 256 KiB）**：47 进程触顶 `vmas = 65,535`（`errno=12`、`dasd` `VPM fault`），`MemAvailable` 跌至 `3,204 MB`。
+   - **最终方案（`vCode 1000366`，`tmpfile` + 2 MiB + 首触整段 RO + 自适应 `MADV_PAGEOUT`）**：**56–58 进程稳定运行**，总 VMA 降至 **`37,635`**（`pack` VMA 从 13,471 降至 `319`，每新增进程 ~576 VMA，理论可撑 104+ 虚拟进程），`MemAvailable` 维持 **`4,963–5,193 MB`**（净省 ~1.8 GiB），`VmRSS` `6,354 → 5,395 MB` / `PSS` `2,835 → 2,513 MB` 平稳回落，`VmSwap` 仅 `166 MB`；完整进入 iOS 27 桌面且点击 `Settings` 正常拉起 `com.apple.Preferences`；0 `VPM fault` / 0 `ENOMEM` / 0 `SIGBUS` / 0 `40601000` / 0 GPU Reset / `com.ohos.sceneboard` 全程零重启；宿主机 `runtime` 单测 **536 passed, 0 failed, 5 ignored**。
+   - **未验证边界**：30 分钟长时烤机、100+ 并发压测与帧时间 P95/P99 专项采样待后续补测。
+
 ### 2026-12-15 第一梯队 iOS 守护进程原生 Rust 替换（`logd` / `notifyd` / `cfprefsd` / `timed`，宿主机单测通过，待真机实测）
 
 1. **核心改动（砍掉 3 个开机常驻 + 1 个按需虚拟进程，`EAGER_CORE_BOOT_LABELS` 从 13 降至 10）**：
