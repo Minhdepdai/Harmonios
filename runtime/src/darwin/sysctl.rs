@@ -119,7 +119,7 @@ fn cstr_bytes(s: &str) -> Vec<u8> {
 
 /// Populate Darwin `sysctl` device identity (`hw.machine`, `hw.product`,
 /// `hw.model`, `hw.target`, `hw.targettype`, `kern.osversion`,
-/// `kern.osproductversion`) from `<ios_root>/System/Library/Caches/idroid/identity`
+/// `kern.osproductversion`) from `<ios_root>/System/Library/Caches/harmonios/identity`
 /// (with fallback to `SystemVersion.plist` for `os_build`/`os_version`) so
 /// `MobileGestalt`, `ControlCenterServices`, and `WallpaperKit` (`CollectionsPoster`)
 /// observe a consistent device & build identity matching `registry.bin`.
@@ -128,7 +128,7 @@ pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
     let mut has_os_build = false;
     let mut has_os_version = false;
 
-    let id_path = ios_root.join("System/Library/Caches/idroid/identity");
+    let id_path = ios_root.join("System/Library/Caches/harmonios/identity");
     if let Ok(text) = std::fs::read_to_string(&id_path) {
         for line in text.lines() {
             let line = line.trim();
@@ -1037,13 +1037,13 @@ mod tests {
     }
 
     #[test]
-    fn load_identity_from_ios_root_parses_idroid_identity_file() {
+    fn load_identity_from_ios_root_parses_identity_file() {
         let root = std::env::temp_dir().join(format!(
             "harmonios_sysctl_id_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let id_dir = root.join("System/Library/Caches/idroid");
+        let id_dir = root.join("System/Library/Caches/harmonios");
         std::fs::create_dir_all(&id_dir).unwrap();
         std::fs::write(
             id_dir.join("identity"),

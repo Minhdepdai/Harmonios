@@ -432,8 +432,7 @@ struct GuestSessionState {
     // surface during foreground virtual-process switching suspends rendering
     // without terminating/reclaiming the virtual process.
     std::atomic<bool> hostedInSimulator {false};
-    // Full iOS Simulator Mode (iDroid-style unmodified launchd + backboardd +
-    // SpringBoard user space running as VPM threads on a single XComponent):
+    // launchd + backboardd + SpringBoard user space running as VPM threads on a single XComponent):
     std::atomic<bool> fullSimulatorProcess {false};
     uint32_t parentLogicalPid = 1;
     std::vector<std::string> customArgv;

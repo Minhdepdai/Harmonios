@@ -2580,7 +2580,7 @@ impl MachHub {
             return Some(MACH_SEND_INVALID_DATA);
         }
         // Normalize msgh_size (and apply scalar mach_msg2 register header overrides
-        // matching XNU / iDroid mach_msg2_trap ONLY when the user buffer header has
+        // matching XNU mach_msg2_trap ONLY when the user buffer header has
         // zero msgh_remote_port, keeping populated in-memory headers authoritative).
         if let Some(hdr) = apply_override {
             if hdr[0] != 0 {

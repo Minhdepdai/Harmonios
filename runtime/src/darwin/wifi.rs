@@ -141,7 +141,7 @@ pub fn current_info() -> WifiInterfaceInfo {
 
 /// Probe the host's default IPv4 route & source address without transmitting any packets.
 ///
-/// Uses a UDP `connect(192.0.2.1:80)` + `getsockname()` (same technique as iDroid `bsd_if.cpp`),
+/// Uses a UDP `connect(192.0.2.1:80)` + `getsockname()`,
 /// then queries netmask/gateway/DNS from the host OS.
 pub fn probe_host_wifi_info() -> WifiInterfaceInfo {
     let Some(ipv4_addr) = probe_default_ipv4_source() else {

@@ -1925,7 +1925,6 @@ pub(crate) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
     drop_alias_or_external_send_once(process, name).or_else(|| drop_self_send_once(process, name))
 }
 
-/// Simulator `mach_port_request_notification` following XNU / `iDroid` `ipc.cpp`:
 /// fires `MACH_NOTIFY_DEAD_NAME` (72) for `SEND_POSSIBLE` on an already-dead name,
 /// `MACH_NOTIFY_SEND_POSSIBLE` (66) immediately when `sync != 0`, and
 /// `MACH_NOTIFY_SEND_ONCE` (71) if an error fails after consuming the notify right.

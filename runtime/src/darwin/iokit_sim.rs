@@ -1095,7 +1095,7 @@ pub fn unregister_shared_event(pid: u32, port: u32, event_id: u64) {
 }
 
 /// Parse `IOMobileFramebuffer` `SwapEnd` (selector 5) wait and signal event slots.
-/// Layout (matches iOS 27 `IOMobileFramebuffer.framework` and iDroid `iokit.cpp:2900`):
+/// Layout (matches iOS 27 `IOMobileFramebuffer.framework`:
 /// - 5 slots, wait values at `0x50 + 8*slot` (`u64`), signal values at `0x78 + 8*slot` (`u64`)
 /// - wait ports at `0x2a8 + 4*slot` (`u32`), signal ports at `0x2bc + 4*slot` (`u32`)
 pub fn parse_swap_end_events(pid: u32, inband: &[u8]) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
@@ -1426,7 +1426,7 @@ fn ensure_registry_loaded() {
     let mut loaded_from_file = false;
     if let Some(root_dir) = reg.ios_root.clone() {
         super::sysctl::load_identity_from_ios_root(&root_dir);
-        let id_path = root_dir.join("System/Library/Caches/idroid/identity");
+        let id_path = root_dir.join("System/Library/Caches/harmonios/identity");
         if let Ok(text) = std::fs::read_to_string(&id_path) {
             let mut id_w: Option<u32> = None;
             let mut id_h: Option<u32> = None;
@@ -1468,7 +1468,7 @@ fn ensure_registry_loaded() {
                 }
             }
         }
-        let reg_path = root_dir.join("System/Library/Caches/idroid/registry.bin");
+        let reg_path = root_dir.join("System/Library/Caches/harmonios/registry.bin");
         if let Ok(bytes) = std::fs::read(&reg_path) {
             if let Ok(val) = parse_os_binary(&bytes) {
                 add_node_recursive(&mut reg, &val, None);
@@ -2254,7 +2254,7 @@ fn add_network_stack(reg: &mut SimRegistry) {
             top += 1;
             let bus_idx = reg.nodes.len();
             reg.nodes.push(RegNode {
-                name: "idroid-net".to_string(),
+                name: "harmonios-net".to_string(),
                 cls: "IOService".to_string(),
                 chain: vec![
                     "IOService".to_string(),

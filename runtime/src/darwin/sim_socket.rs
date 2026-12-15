@@ -3,7 +3,7 @@
 //! `sendmsg` (`28`/`402`), `recvmsg` (`27`/`401`), `connectx` (`447`), and `SCM_RIGHTS`
 //! descriptor passing.
 //!
-//! Modeled on XNU `bsd/kern/uipc_usrreq.c` and `iDroid` `kernel/bsd_net.cpp`:
+//! Modeled on XNU `bsd/kern/uipc_usrreq.c`:
 //! - Local `AF_UNIX` `SOCK_DGRAM` sends always use `MSG_DONTWAIT` and map
 //!   `EAGAIN/EWOULDBLOCK -> Darwin ENOBUFS (55)` so `launchd` logging into
 //!   `/var/run/syslog` before `logd` drains it never blocks.

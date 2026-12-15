@@ -144,7 +144,6 @@ index 9d0706d..292e825 100644
 +    // Core Animation's compositor attaches scratch colors (`DontCare`) for rounded-corner
 +    // masks and backdrops and reads them before writing; Apple GPUs answer zero bits, whereas
 +    // tiled Vulkan GPUs hand back stale tile memory under `DONT_CARE`. Clear to zero instead
-+    // (matching iDroid metal2vulkan patch 0004).
 +    let load = match load_at(color.load, at) {
 +        vk::AttachmentLoadOp::DONT_CARE => vk::AttachmentLoadOp::CLEAR,
 +        other => other,

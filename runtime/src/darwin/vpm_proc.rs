@@ -2303,7 +2303,7 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
             entry.sandboxed |= spawn_sandbox;
             entry.container = child_container.clone();
             entry.exec_count = entry.exec_count.wrapping_add(1);
-            // Match XNU/iDroid in-place exec behavior: `xpcproxy` was already resumed
+            // Match XNU in-place exec behavior: `xpcproxy` was already resumed
             // by `launchd` before calling `posix_spawn(POSIX_SPAWN_SETEXEC)`, so an
             // in-place image replacement must enter `dyld` directly without re-parking.
             entry.suspend_count = 0;
@@ -2783,7 +2783,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     };
     let ios_root = std::path::Path::new(ios_root_str);
     seed_simulator_boot_preferences(ios_root);
-    let manifest_path = ios_root.join("System/Library/Caches/idroid/ios-system-targets.json");
+    let manifest_path = ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json");
     let xpc_dir = ios_root.join("System/Library/xpc");
     let cache_path = xpc_dir.join("launchd.plist");
     if !manifest_path.is_file() || !cache_path.is_file() {
@@ -2835,7 +2835,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v43");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v47");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={}\n",
@@ -2869,18 +2869,70 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     let Some(mut doc) = val.into_dictionary() else {
         return 0;
     };
-    // Hardware-absent or telemetry daemons that waste 4.5 GiB VA + thousands of VMAs
-    // each inside single-process VPM on HarmonyOS (no Apple baseband/NFC/AON/BT/FaceID chip).
+    // hardware drivers absent on non-Apple SoCs, Watch/Vision companion services, always-crashing
+    // daemons, telemetry/proactive/Duet schedulers, and non-essential services that cause boot
+    // storms and exhaust VPM VA slots. Daemons that live clients retry-loop on or that wallpaper /
+    // widgets / Control Center / Settings depend on (`dasd`, `chronod`, `duetexpertd`,
+    // `mobileassetd`, `siriactionsd`, `linkd`, `mediaremoted`, `donotdisturbd`,
+    // `intelligentroutingd`, `generativeexperiencesd`, `assistantd`, `locationd`, `sharingd`,
+    // `liveactivitiesd`, `nanoregistryd`, `videocodecd`, etc.) are intentionally NOT disabled and
+    // stay on-demand (or eager in `EAGER_CORE_BOOT_LABELS`).
     const DISABLED_HARDWARE_OR_TELEMETRY_LABELS: &[&str] = &[
+        // Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
+        "com.apple.fairplayd.H2",
+        "com.apple.fairplayd.A2",
+        "com.apple.watchdogd",
+        "com.apple.DumpPanic",
+        "com.apple.dt.remotepairingdeviced",
+        // Apple Watch / Vision / companion sync.
+        "com.apple.nanoprefsyncd.2",
+        "com.apple.wcd",
+        "com.apple.pairedsyncd",
+        "com.apple.bulletindistributord",
+        "com.apple.brook.brookcompaniond",
+        "com.apple.nanophone",
+        "com.apple.magicswitchd.companion",
+        "com.apple.companioninferenceserviced",
+        "com.apple.replicatord",
+        "com.apple.nanotimekitcompaniond",
+        "com.apple.watchpresenced",
+        "com.apple.visioncompaniond",
+        // Hearing accessibility (spin-loops without Bluetooth/cloudpaird).
+        "com.apple.accessibility.heard",
+        // Hardware / firmware / accessory / UWB / NFC / camera ISP updaters.
+        "com.apple.iomfb_bics_daemon",
+        "com.apple.iomfb_fdr_loader",
+        "com.apple.mtmergeprops",
+        "com.apple.batterytrapd",
+        "com.apple.peakpowermanagerd",
+        "com.apple.accessoryupdaterd",
+        "com.apple.driverkitd",
+        "com.apple.appleh13camerad",
+        "com.apple.dietappleh13camerad",
+        "com.apple.cameracaptured",
+        "com.apple.uarpassetmanagerd",
+        "com.apple.uarpd",
+        "com.apple.uarphidd",
+        "com.apple.uarppersonalizationd",
+        "com.apple.usbsmartcardreaderd",
+        "com.apple.retimerd",
+        "com.apple.ioupsd",
+        "com.apple.wifiFirmwareLoader",
+        "com.apple.corerepaird",
+        "com.apple.sensorkitd",
+        "com.apple.SensorKitALSHelper",
+        "com.apple.facemetricsd",
+        "com.apple.nearbyd",
+        "com.apple.wirelessinsightsd",
+        "com.apple.accessoryd",
+        "com.apple.caraccessoryd",
+        "com.apple.dockaccessoryd",
+        "com.apple.nfcd",
         "com.apple.ACCHWComponentAuthService",
-        "com.apple.datamigrator",
-        "com.apple.datamigratorhelper",
+        // Hardware-absent daemons on HarmonyOS (no FaceID/SEP/baseband/Apple BT/WiFi driver):
+        // leaving `biometrickitd.pearl` registered stalls SpringBoard main thread on `com.apple.pearld`.
         "com.apple.biometrickitd.pearl",
         "com.apple.biometrickitd",
-        "com.apple.videocodecd",
-        "com.apple.misagent",
-        "com.apple.manageddeviced",
-        "com.apple.sleepd",
         "com.apple.WirelessRadioManager",
         "com.apple.seld",
         "com.apple.aonsensed",
@@ -2893,33 +2945,141 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.ClarityBoard",
         "com.apple.checkerboard",
         "com.apple.devicerecoveryassistant",
+        "com.apple.manageddeviced",
+        "com.apple.sleepd",
+        "com.apple.datamigrator",
+        "com.apple.datamigratorhelper",
+        "com.apple.misagent",
+        "com.apple.DiskArbitration.diskarbitrationd",
+        "com.apple.diskarbitrationd",
         "com.apple.audiomxd",
         "com.apple.liveactivitiesd",
-        "com.apple.cameracaptured",
         "com.apple.locationd",
         "com.apple.geod",
         "com.apple.assistantd",
+        "com.apple.videocodecd",
+        // OTA / crash reporters / setup buddy / iPad pointer UI.
+        "com.apple.OTACrashCopier",
+        "com.apple.mobile.softwareupdated",
+        "com.apple.softwareupdateservicesd",
+        "com.apple.DumpBasebandCrash",
+        "com.apple.terminusd",
         "com.apple.purplebuddy.budd",
-        "com.apple.DiskArbitration.diskarbitrationd",
-        "com.apple.diskarbitrationd",
-        // Note: `com.apple.mediaremoted` and `com.apple.donotdisturbd` stay enabled
-        // on-demand (matching iDroid) so Control Center's Now Playing / Audio /
-        // AirPlayMirroring / Focus modules have their backing services available.
-        // Note: `com.apple.dasd`, `com.apple.nanoregistryd`, and
-        // `com.apple.nanoregistrylaunchd` MUST remain enabled (on-demand):
-        // PosterBoard creates its poster store / Home Screen wallpaper in a
-        // dasd-scheduled task, and dasd initializes NanoRegistry on startup
-        // (disabling nanoregistryd causes a re-entrant dispatch_once deadlock
-        // inside NanoRegistry.framework).
-        // `com.apple.pluginkit.pkd` is dynamically gated on `pkd_daemon_ready`
-        // below so it runs whenever PlugInKitDaemon.framework is extracted.
-        // iPad trackpad/mouse pointer UI daemon (unused in iPhone simulator; left unread
-        // wINt messages in launchd inbox from SpringBoard).
         "com.apple.PointerUI.pointeruid",
-        // Note: `com.apple.logd`, `com.apple.notifyd`, `com.apple.cfprefsd.*`,
-        // and `com.apple.timed` stay native Apple daemons until their Rust
-        // replacements support Firehose (`0x2d51`), `CFPreferencesShmemIndex`,
-        // and guest-synchronized `TMMachTime` without causing boot-time OOM.
+        // Pure telemetry, analytics, and diagnostic uploaders.
+        "com.apple.osanalytics.osanalyticshelper",
+        "com.apple.osanalytics.osanalyticshelper.agent",
+        "com.apple.analyticsagent",
+        "com.apple.audioanalyticsd",
+        "com.apple.ecosystemanalyticsd",
+        "com.apple.geoanalyticsd",
+        "com.apple.inputanalyticsd",
+        "com.apple.wifianalyticsd",
+        "com.apple.cloudtelemetryd",
+        "com.apple.hangtelemetryd",
+        "com.apple.libsqlite3.dbtelemetryd",
+        "com.apple.usbctelemetryd",
+        "com.apple.rtcreportingd",
+        "com.apple.diagnosticspushd",
+        "com.apple.logd_reporter",
+        "com.apple.signpost.signpost_reporter",
+        "com.apple.systemstats.microstackshot_periodic",
+        "com.apple.nand.aspcarry",
+        "com.apple.proactiveeventtrackerd",
+        "com.apple.Maps.geocorrectiond",
+        "com.apple.ap.adprivacyd",
+        // Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
+        "com.apple.biomed",
+        "com.apple.contextstored",
+        "com.apple.coreduetd",
+        "com.apple.suggestd",
+        "com.apple.siriknowledged",
+        "com.apple.modelcatalogd",
+        "com.apple.modelmanagerd",
+        "com.apple.visualintelligenced",
+        "com.apple.spotlightknowledged",
+        "com.apple.spotlightknowledged.updater",
+        "com.apple.parsecd",
+        "com.apple.triald",
+        "com.apple.fitcore",
+        "com.apple.fitcore.session",
+        "com.apple.activityawardsd",
+        "com.apple.activitysharingd",
+        // HomeKit / Thread / Siri Speech / MicroLocation.
+        "com.apple.homed",
+        "com.apple.ThreadCommissionerService",
+        "com.apple.sirittsd",
+        "com.apple.corespeechd",
+        "com.apple.ospredictiond",
+        "com.apple.milod",
+        // Cellular / Telephony / FaceTime / iMessage / Voicemail.
+        "com.apple.CommCenter",
+        "com.apple.CommCenterMobileHelper",
+        "com.apple.telephonyutilities.callservicesd",
+        "com.apple.callverificationd",
+        "com.apple.voicemail.vmd",
+        "com.apple.imagent",
+        "com.apple.transparencyd",
+        "com.apple.StatusKitAgent",
+        "com.apple.sociallayerd",
+        "com.apple.cmfsyncagent",
+        // iCloud / Push / Store / TV / GameCenter / Wallet / Finance.
+        "com.apple.backupd",
+        "com.apple.ind",
+        "com.apple.ndoagent",
+        "com.apple.devicecheckd",
+        "com.apple.amsengagementd",
+        "com.apple.watchlistd",
+        "com.apple.videosubscriptionsd",
+        "com.apple.gamed",
+        "com.apple.gamepolicyd",
+        "com.apple.passd",
+        "com.apple.seserviced",
+        "com.apple.frauddefensed",
+        // Routine / Maps Push / Health.
+        "com.apple.routined",
+        "com.apple.Maps.mapspushd",
+        "com.apple.healthd",
+        // Screen Time / Family Controls / MDM / Device Configuration.
+        "com.apple.ScreenTimeSettingsAgent",
+        "com.apple.UsageTrackingAgent",
+        "com.apple.FamilyControlsAgent",
+        "com.apple.ManagedSettingsAgent",
+        "com.apple.familycircled",
+        "com.apple.askpermissiond",
+        "com.apple.deviceconfigurationd",
+        "com.apple.DeviceConfigurationAgent",
+        "com.apple.appmanagedfeaturesd",
+        // Continuity / CarPlay / External Accessories / Telemetry / Indexers.
+        "com.apple.rapportd",
+        "com.apple.cloudpaird",
+        "com.apple.coreservices.useractivityd",
+        "com.apple.carkitd",
+        "com.apple.deviceaccessd",
+        "com.apple.bluetoothuserd",
+        "com.apple.wifip2pd",
+        "com.apple.MobileInternetSharing",
+        "com.apple.analyticsd",
+        "com.apple.privacyaccountingd",
+        "com.apple.batteryintelligenced",
+        "com.apple.powerexperienced",
+        "com.apple.remoted",
+        "com.apple.centaurid",
+        "com.apple.networkserviceproxy",
+        "com.apple.symptomsd",
+        "com.apple.pfd",
+        "com.apple.mediaanalysisd",
+        // Spotlight / Accessibility / Background indexers.
+        "com.apple.searchd",
+        "com.apple.AccessibilityUIServer",
+        "com.apple.accessibility.axassetsd",
+        "com.apple.corespotlightservice",
+        "com.apple.spotlight.IndexAgent",
+        "com.apple.siriappintentsd",
+        "com.apple.remoteappintentsd",
+        "com.apple.contacts.postersyncd",
+        "com.apple.contacts.donation-agent",
+        "com.apple.assetsd.nebulad",
     ];
     // Strict allowlist of core boot daemons allowed to keep eager RunAtLoad/KeepAlive
     // at second 0. Every other compiled daemon stays on-demand via its MachServices,
@@ -2964,9 +3124,8 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     || label == "com.apple.pkd"
                     || key.contains("com.apple.pluginkit.pkd");
                 let key_disabled = (!pkd_daemon_ready && is_pkd)
-                    || DISABLED_HARDWARE_OR_TELEMETRY_LABELS
-                        .iter()
-                        .any(|&d| label == d || key.contains(d));
+                    || (section != "XPCServices"
+                        && DISABLED_HARDWARE_OR_TELEMETRY_LABELS.contains(&label));
                 if key_disabled {
                     (true, false)
                 } else {
@@ -3460,7 +3619,7 @@ mod tests {
             std::process::id(),
             nanos
         ));
-        let caches_dir = root.join("System/Library/Caches/idroid");
+        let caches_dir = root.join("System/Library/Caches/harmonios");
         let xpc_dir = root.join("System/Library/xpc");
         std::fs::create_dir_all(&caches_dir).unwrap();
         std::fs::create_dir_all(&xpc_dir).unwrap();
@@ -3570,7 +3729,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         let xpc_dir = root.join("System/Library/xpc");
-        let manifest_dir = root.join("System/Library/Caches/idroid");
+        let manifest_dir = root.join("System/Library/Caches/harmonios");
         std::fs::create_dir_all(&xpc_dir).unwrap();
         std::fs::create_dir_all(&manifest_dir).unwrap();
         std::fs::write(
@@ -3665,7 +3824,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         let xpc_dir = root.join("System/Library/xpc");
-        let manifest_dir = root.join("System/Library/Caches/idroid");
+        let manifest_dir = root.join("System/Library/Caches/harmonios");
         std::fs::create_dir_all(&xpc_dir).unwrap();
         std::fs::create_dir_all(&manifest_dir).unwrap();
         std::fs::write(
@@ -3794,7 +3953,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         let xpc_dir = root.join("System/Library/xpc");
-        let manifest_dir = root.join("System/Library/Caches/idroid");
+        let manifest_dir = root.join("System/Library/Caches/harmonios");
         std::fs::create_dir_all(&xpc_dir).unwrap();
         std::fs::create_dir_all(&manifest_dir).unwrap();
         std::fs::write(
@@ -4183,7 +4342,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let cache_dir = root.join("System/Library/Caches/idroid");
+        let cache_dir = root.join("System/Library/Caches/harmonios");
         let xpc_dir = root.join("System/Library/xpc");
         std::fs::create_dir_all(&cache_dir).unwrap();
         std::fs::create_dir_all(&xpc_dir).unwrap();

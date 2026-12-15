@@ -963,7 +963,7 @@ fn pack_attrlist_record(
                 }
                 16 => put_u64(out, &mut used, 0)?,
                 17 => {
-                    // Full iOS APFS capabilities (matching XNU/iDroid): persistent IDs,
+                    // Full iOS APFS capabilities (matching XNU): persistent IDs,
                     // symlinks, hard links, case-sensitive/preserving, fast statfs, 2TB,
                     // hidden files, decmpfs, 64-bit IDs, plus extended attrs & attrlist.
                     let fmt_caps: u32 = 0x0000_0001

@@ -843,8 +843,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
                     // `libhm_sys_backboardd.so`'s target overlay contains the legacy
                     // CPU-fallback QuartzCore patches (`AccelServer::renderer -> sw_renderer`
                     // and `CAMetalContextCreate -> return 0`). Skip applying them so
-                    // backboardd uses the native Vulkan Metal compositor (matching iDroid's
-                    // `restore_metal_compositor()`).
+                    // backboardd uses the native Vulkan Metal compositor.
 #ifdef __OHOS__
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCache",
                         "Skipping legacy backboardd sw_renderer target overlay for Metal GPU compositing");

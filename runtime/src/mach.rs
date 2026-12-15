@@ -1231,7 +1231,6 @@ impl Space {
         }
     }
 
-    /// Relaxed Simulator Mode `mach_port_destruct` matching `iDroid` `port_destruct`:
     /// ignores guard mismatches and clamps negative `srdelta` to owned send refs so
     /// system daemons (`launchd`, `libxpc`, `backboardd`) never fault on teardown.
     pub fn destruct_relaxed(&self, name: u32, delta: i32) -> u32 {

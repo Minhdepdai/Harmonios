@@ -1951,7 +1951,7 @@ struct Index {
             SymbolGlyph(this.hasActiveInstallQueue() ? $r('sys.symbol.plus') : $r('sys.symbol.folder_fill'))
               .fontSize(17)
               .fontColor(['#FFFFFF'])
-            Text(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包 (.ipa / .tipa / .app / .deb)')
+            Text(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
               .fontSize(15.5)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')

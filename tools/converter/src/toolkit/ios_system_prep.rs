@@ -330,7 +330,7 @@ const SIMULATOR_ROOT_FILES: &[&str] = &[
 
 pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v8\n";
 pub const ROOTFS_MANIFEST_FILE: &str = ".rootfs_manifest.tsv";
-pub const ROOTFS_EXTRACT_STAMP_REL: &str = "System/Library/Caches/idroid/.rootfs_extract_version";
+pub const ROOTFS_EXTRACT_STAMP_REL: &str = "System/Library/Caches/harmonios/.rootfs_extract_version";
 pub const ROOTFS_FULL_UPGRADE_TOKEN: &str = "__FULL_ROOTFS__";
 
 #[inline]
@@ -1207,7 +1207,7 @@ pub fn install_iokit_registry_to_root(raw_im4p_or_dt: &[u8], ios_root: &Path) ->
     let reg = build_registry(&dt, false);
     let bin = serialize_os_binary(&reg.to_os_value());
 
-    let reg_dir = ios_root.join("System/Library/Caches/idroid");
+    let reg_dir = ios_root.join("System/Library/Caches/harmonios");
     fs::create_dir_all(&reg_dir).map_err(|e| e.to_string())?;
     fs::write(reg_dir.join("DeviceTree"), raw_im4p_or_dt).map_err(|e| e.to_string())?;
 
@@ -1970,7 +1970,7 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
                 } else if disabled_set.contains(label.as_str()) {
                     true
                 } else {
-                    // Align with iDroid `pruneLaunchdDocFor`: keep all non-disabled
+                    // `pruneLaunchdDocFor`: keep all non-disabled
                     // daemons in `launchd.plist` on-demand with `MachServices` intact
                     // and compile their executables into `iossystm.hsp`.
                     if let Some(prog) = job_program_path(job) {
@@ -2391,7 +2391,7 @@ pub fn prepare_ios_simulator_system(
         targets,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    fs::write(ios_root.join("System/Library/Caches/idroid/ios-system-targets.json"), &manifest_bytes)
+    fs::write(ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json"), &manifest_bytes)
         .map_err(|e| e.to_string())?;
     fs::write(opts.out_dir.join("ios-system-targets.json"), &manifest_bytes)
         .map_err(|e| e.to_string())?;
@@ -2734,7 +2734,7 @@ pub fn patch_ios_simulator_targets(
         .targets
         .sort_by(|a, b| a.guest_path.cmp(&b.guest_path));
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    let manifest_dest = ios_root.join("System/Library/Caches/idroid/ios-system-targets.json");
+    let manifest_dest = ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json");
     if let Some(parent) = manifest_dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -3425,7 +3425,7 @@ pub fn build_unified_environment_from_ipsw(
         targets,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    let manifest_dest = ios_root.join("System/Library/Caches/idroid/ios-system-targets.json");
+    let manifest_dest = ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json");
     if let Some(parent) = manifest_dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -3828,7 +3828,7 @@ mod tests {
 
     #[test]
     fn arm64_branch_encodes_forward_and_backward_jumps() {
-        // Forward +0x36F824 (0x184301BB4 -> 0x1846713D8 from iDroid reference)
+        // Forward +0x36F824 (0x184301BB4 -> 0x1846713D8)
         let b = arm64_unconditional_branch(0x0001_8430_1BB4, 0x0001_8467_13D8).unwrap();
         assert_eq!(b, 0x140d_be09);
         // Backward -4
@@ -4044,7 +4044,7 @@ mod tests {
             false
         ));
         assert!(!should_skip_rootfs_entry(
-            "System/Library/Caches/idroid/.rootfs_extract_version",
+            "System/Library/Caches/harmonios/.rootfs_extract_version",
             ".rootfs_extract_version",
             false
         ));

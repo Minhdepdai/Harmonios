@@ -1316,7 +1316,7 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
 
     if include_camera {
         services.push(make_service(
-            "iDroidPreviewScaler",
+            "HarmoniosPreviewScaler",
             "AppleM2ScalerCSCDriver",
             &base,
             vec![(
@@ -1342,7 +1342,7 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
             &mut ids,
         ));
         services.push(make_service(
-            "iDroidCamera",
+            "HarmoniosCamera",
             "AppleCamera",
             &base,
             vec![("FirmwareLoaded", OsValue::Bool(true))],
@@ -1768,7 +1768,7 @@ pub fn builtin_panel_for_model(model: &str) -> Option<(u32, u32, u32)> {
     }
 }
 
-/// Format `System/Library/Caches/idroid/identity` key-value text for a DeviceTree
+/// Format `System/Library/Caches/harmonios/identity` key-value text for a DeviceTree
 /// when the model differs from the default `iPhone14,7` baseline (such as `iPhone14,8` / `d28ap`).
 pub fn identity_for_device_tree(
     dt: &DtNode,

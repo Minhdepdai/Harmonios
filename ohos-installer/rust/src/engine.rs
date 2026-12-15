@@ -1177,7 +1177,7 @@ impl OhosInstallerEngine {
                         "shell",
                         "-b",
                         &bundle,
-                        "grep -c 'ExtensionKit/Extensions' data/storage/el2/base/files/ios-root/System/Library/Caches/idroid/ios-system-targets.json 2>/dev/null || echo 0",
+                        "grep -c 'ExtensionKit/Extensions' data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios/ios-system-targets.json 2>/dev/null || echo 0",
                     ],
                 )
                 .unwrap_or_default()
@@ -1192,7 +1192,7 @@ impl OhosInstallerEngine {
                             "shell",
                             "-b",
                             &bundle,
-                            "grep -c '\"hidBundleEmbedded\": true' data/storage/el2/base/files/ios-root/System/Library/Caches/idroid/ios-system-targets.json 2>/dev/null || echo 0",
+                            "grep -c '\"hidBundleEmbedded\": true' data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios/ios-system-targets.json 2>/dev/null || echo 0",
                         ],
                     )
                     .unwrap_or_default()

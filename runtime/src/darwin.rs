@@ -929,7 +929,7 @@ impl Process {
                 return Some(self.complete_mach_return(frame, KernReturn::InvalidAddress));
             }
             if vpm_proc::is_simulator_mode() {
-                // Match XNU & iDroid bank persona voucher semantics (`mach.cpp:283-327`):
+                // Match XNU bank persona voucher semantics (`mach.cpp:283-327`):
                 // ordinary QoS vouchers carry no bank attribute and return `MACH_PORT_NULL`
                 // (avoiding Mach port exhaustion under heavy `libdispatch` traffic), while
                 // bank persona recipes (`key == 3`) allocate a send-right voucher tagged
@@ -2957,7 +2957,7 @@ impl Process {
             | Syscall::MachPortDeallocate
             | Syscall::MachVmProtect => self.complete_unsupported(frame, syscall.raw()),
 
-            // Additional Darwin BSD syscalls absorbed from XNU / iDroid kernel audit.
+            // Additional Darwin BSD syscalls absorbed from XNU kernel audit.
             Syscall::KdebugTrace
             | Syscall::KdebugTrace64
             | Syscall::KdebugTraceString => self.complete_bsd_ok(frame, 0),

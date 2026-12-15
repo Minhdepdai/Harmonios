@@ -1610,7 +1610,7 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
                     const WL_STATE_EXPECTED: u64 = 0x0000_0020_0000_0001;
                     let cur = u64::from_le_bytes(state_bytes);
                     // While a sync owner drains the workloop in userspace (low 30 lock-owner bits),
-                    // keep the pending NOTE_WL_THREAD_REQUEST intact until ownership ends (iDroid/XNU).
+                    // keep the pending NOTE_WL_THREAD_REQUEST intact until ownership ends (XNU).
                     let lock_owner = (cur as u32) & !3u32;
                     if lock_owner != 0 {
                         continue;

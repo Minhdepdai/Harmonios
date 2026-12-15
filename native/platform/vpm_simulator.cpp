@@ -911,7 +911,7 @@ void RegisterTargetAliasesLocked(SimulatorState &sim, const std::string &guestPa
 
 bool LoadSystemTargetManifestLocked(SimulatorState &sim, std::string &error)
 {
-    const std::string manifestPath = sim.config.iosRoot + "/System/Library/Caches/idroid/ios-system-targets.json";
+    const std::string manifestPath = sim.config.iosRoot + "/System/Library/Caches/harmonios/ios-system-targets.json";
     std::ifstream in(manifestPath);
     if (!in) {
         error = "missing-ios-system-targets-manifest:" + manifestPath;
