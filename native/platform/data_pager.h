@@ -38,6 +38,8 @@ public:
     HmDataPager(const HmDataPager &) = delete;
     HmDataPager &operator=(const HmDataPager &) = delete;
     static constexpr uint64_t kMaxClusterPages = 64;
+    static constexpr uint64_t kRebasedSubClusterPages = 2;
+    static void LogGlobalMemStats(int round, size_t liveProcs);
     void SetClusterPages(uint64_t pages);
     bool Open(const char *path, uint8_t *base, uint64_t span, const uint8_t *uuid, Signer signer,
         uint64_t expectedPreferred = 0);

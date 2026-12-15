@@ -1,5 +1,6 @@
 #include "vpm_simulator.h"
 #include "cache_image.h"
+#include "data_pager.h"
 #include "entry_prologue.h"
 #include "execution_probe.h"
 #include "guest_files.h"
@@ -1349,7 +1350,17 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("WidgetRenderer_CarPlay") != std::string::npos ||
             job.guestExecutable.find("WidgetRenderer_WatchFaces") != std::string::npos ||
             job.guestExecutable.find("AppSSODaemon") != std::string::npos ||
-            job.guestExecutable.find("GSSCred") != std::string::npos;
+            job.guestExecutable.find("GSSCred") != std::string::npos ||
+            job.guestExecutable.find("/nanoregistrylaunchd") != std::string::npos ||
+            job.guestExecutable.find("/nanoregistryd") != std::string::npos ||
+            job.guestExecutable.find("/mobile_obliterator") != std::string::npos ||
+            job.guestExecutable.find("/fseventsd") != std::string::npos ||
+            job.guestExecutable.find("/appprotectiond") != std::string::npos ||
+            job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
+            job.guestExecutable.find("/mobiletimerd") != std::string::npos ||
+            job.guestExecutable.find("/localizationswitcherd") != std::string::npos ||
+            job.guestExecutable.find("/logd_helper") != std::string::npos ||
+            job.guestExecutable.find("/xpcroleaccountd") != std::string::npos;
         const bool isControlCenterXpcProxy =
             job.argv.size() >= 2 &&
             (job.argv[1].find("WidgetRenderer-Default") != std::string::npos ||
@@ -1382,7 +1393,13 @@ void RunVirtualProcessThread(SpawnJob job)
              job.argv[1].find("Poster") != std::string::npos ||
              job.argv[1].find("AdaptiveMusicControl") != std::string::npos ||
              job.argv[1].find("com.apple.news.tag") != std::string::npos ||
-             job.argv[1].find("NewsToday") != std::string::npos);
+             job.argv[1].find("NewsToday") != std::string::npos ||
+             job.argv[1].find("nanoregistry") != std::string::npos ||
+             job.argv[1].find("donotdisturb") != std::string::npos ||
+             job.argv[1].find("mobiletimerd") != std::string::npos ||
+             job.argv[1].find("localizationswitcherd") != std::string::npos ||
+             job.argv[1].find("appprotectiond") != std::string::npos ||
+             job.argv[1].find("xpcroleaccountd") != std::string::npos);
         if (isSkippedWidgetAppex || isSkippedBackgroundDaemon || isSkippedWidgetXpcProxy) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                 "VPM skip background %{public}s pid=%{public}u exe=%{public}s",
@@ -1580,18 +1597,16 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("SBRendererService") != std::string::npos) {
             owner->session.simNeedsMetalDevice.store(true, std::memory_order_release);
         }
-        // Keep SpringBoard/backboardd at 64 workers, chronod/heavy/wallpaper
-        // daemons at 16 (6 workers starved chronod's internal dispatch_sync/ulock
-        // workqueue and stalled SpringBoard CoverSheet), iconservicesagent at 12,
-        // and background daemons at 8 (workers.cpp 20ms idle backoff eliminates
-        // the idle polling CPU storm without risking workqueue starvation).
+        // Keep SpringBoard/backboardd at 32 workers, chronod at 20, heavy/wallpaper
+        // daemons at 12, iconservicesagent at 8, and background daemons at 4 to cut
+        // idle host pthread stacks and guard-page VMAs without starving dispatch queues.
         owner->session.workqueueWorkerCount.store(
             isXpcProxy ? 1
-            : (isSpringBoard || isBackboard) ? 64
-            : isChronod ? 32
-            : isIconServices ? 12
-            : (isHeavyDaemon || isWallpaperService) ? 16
-            : 8,
+            : (isSpringBoard || isBackboard) ? 32
+            : isChronod ? 20
+            : isIconServices ? 8
+            : (isHeavyDaemon || isWallpaperService) ? 12
+            : 4,
             std::memory_order_release);
         owner->session.rootTid.store(static_cast<uint64_t>(gettid()), std::memory_order_release);
         {
@@ -1952,6 +1967,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 auto &s = Sim();
                 std::lock_guard<std::mutex> lock(s.mutex);
                 if (!s.running) return;
+                HmDataPager::LogGlobalMemStats(round, s.liveProcs.size());
                 for (const auto &[pid, rec] : s.liveProcs) {
                     const bool interesting =
                         rec.executable.find("/launchd") != std::string::npos ||

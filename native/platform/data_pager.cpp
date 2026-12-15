@@ -198,10 +198,51 @@ HmDataPager::~HmDataPager() {
     if (memfd_ >= 0) close(memfd_);
 }
 
+void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
+    auto parseKb = [](const char *path, const char *key) -> uint64_t {
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return 0;
+        char buf[4096];
+        const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) return 0;
+        buf[n] = '\0';
+        const char *p = std::strstr(buf, key);
+        if (!p) return 0;
+        p += std::strlen(key);
+        while (*p == ' ' || *p == '\t') ++p;
+        return std::strtoull(p, nullptr, 10);
+    };
+    const uint64_t vmRssMb = parseKb("/proc/self/status", "VmRSS:") / 1024;
+    const uint64_t rssAnonMb = parseKb("/proc/self/status", "RssAnon:") / 1024;
+    const uint64_t rssFileMb = parseKb("/proc/self/status", "RssFile:") / 1024;
+    const uint64_t rssShmemMb = parseKb("/proc/self/status", "RssShmem:") / 1024;
+    const uint64_t memAvailMb = parseKb("/proc/meminfo", "MemAvailable:") / 1024;
+    const size_t vmas = CountSelfVmas();
+    const uint64_t cleanMb = (gSharedCleanPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);
+    const uint64_t memfdMb = (gRebasedMemfdPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);
+    const uint64_t anonMb = (gAnonFallbackPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+        "SimMemStats#%{public}d procs=%{public}zu VmRSS=%{public}lluMB (anon=%{public}llu file=%{public}llu shmem=%{public}llu) MemAvail=%{public}lluMB vmas=%{public}zu pager(clean=%{public}lluMB memfd=%{public}lluMB anon=%{public}lluMB)",
+        round, liveProcs,
+        static_cast<unsigned long long>(vmRssMb),
+        static_cast<unsigned long long>(rssAnonMb),
+        static_cast<unsigned long long>(rssFileMb),
+        static_cast<unsigned long long>(rssShmemMb),
+        static_cast<unsigned long long>(memAvailMb),
+        vmas,
+        static_cast<unsigned long long>(cleanMb),
+        static_cast<unsigned long long>(memfdMb),
+        static_cast<unsigned long long>(anonMb));
+}
+
 void HmDataPager::SetClusterPages(uint64_t pages) {
     clusterPages_ = std::clamp<uint64_t>(pages ? pages : kDataPagerDefaultClusterPages, 1, kMaxClusterPages);
     if (stagingBuf_) {
-        stagingBuf_ = std::make_unique<uint8_t[]>(clusterPages_ * PAGE);
+        const uint64_t bufPages = (index_ && index_->mapped)
+            ? std::min<uint64_t>(clusterPages_, kRebasedSubClusterPages)
+            : clusterPages_;
+        stagingBuf_ = std::make_unique<uint8_t[]>(bufPages * PAGE);
     }
 }
 
@@ -361,7 +402,10 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
     // Pre-allocate staging buffer outside signal context so `Fault()` never
     // touches the host heap or overflows `sigaltstack`.
     const uint64_t activeCluster = std::clamp<uint64_t>(clusterPages_, 1, kMaxClusterPages);
-    stagingBuf_ = std::make_unique<uint8_t[]>(activeCluster * PAGE);
+    const uint64_t bufPages = (index_ && index_->mapped)
+        ? std::min<uint64_t>(activeCluster, kRebasedSubClusterPages)
+        : activeCluster;
+    stagingBuf_ = std::make_unique<uint8_t[]>(bufPages * PAGE);
 #ifdef __NR_memfd_create
     memfd_ = static_cast<int>(syscall(__NR_memfd_create, "hm_cache_data", 1U /* MFD_CLOEXEC */));
     if (memfd_ >= 0) {
@@ -547,12 +591,25 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     // `cache-data.pack` and can be mapped directly via `MAP_PRIVATE | MAP_FIXED`
     // on `packFd`, sharing clean page-cache frames across all VPM processes with
     // zero private RSS and automatic hardware COW if later written/mprotected RW.
-    // When a 16-page window contains rebased pointers, narrow to a 4-page (64 KiB)
-    // sub-window around the faulting page to cut memfd write amplification by ~4x
-    // and promote clean 4-page sub-windows back to Level-0 shared-clean.
+    // When a 16-page window contains rebased pointers, narrow to a 2-page (32 KiB)
+    // sub-window around the faulting page to cut memfd write amplification by ~8x
+    // and promote clean 2-page sub-windows back to Level-0 shared-clean.
     bool anyRebased = false;
     if (!rangeHasRebase(clusterStart, clusterEnd, anyRebased)) {
         return false;
+    }
+    if (anyRebased && clusterCount > kRebasedSubClusterPages) {
+        const uint64_t subAlignedStart = index & ~(kRebasedSubClusterPages - 1);
+        const uint64_t subAlignedEnd = std::min<uint64_t>(
+            subAlignedStart + kRebasedSubClusterPages, clusterEnd);
+        clusterStart = std::max<uint64_t>(clusterStart, subAlignedStart);
+        clusterEnd = std::min<uint64_t>(clusterEnd, subAlignedEnd);
+        clusterCount = clusterEnd - clusterStart;
+        clusterBytes = clusterCount * PAGE;
+        clusterAddr = base_ + m.start + clusterStart * PAGE;
+        if (!rangeHasRebase(clusterStart, clusterEnd, anyRebased)) {
+            return false;
+        }
     }
 
     uint8_t crcBuf[4 * kMaxClusterPages];
