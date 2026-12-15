@@ -809,21 +809,47 @@ pub fn save_validated_vk_pipeline_cache(
     Ok(path)
 }
 
+/// Compute `(hi, lo)` 128-bit FNV-1a key in a single pass over `source_bytes`.
+fn shader_cache_key_parts(
+    kind: ShaderArtifactKind,
+    source_bytes: &[u8],
+    options_hash: u64,
+) -> (u64, u64) {
+    let mut hi = 0xcbf2_9ce4_8422_2325u64 ^ options_hash;
+    let mut lo = fnv1a_64_seeded(
+        0xaf63_dc4c_8601_ec8c ^ options_hash.rotate_left(17),
+        &source_bytes.len().to_le_bytes(),
+    );
+    for &b in source_bytes {
+        hi ^= u64::from(b);
+        hi = hi.wrapping_mul(0x0000_0100_0000_01b3);
+        lo ^= u64::from(b);
+        lo = lo.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hi = fnv1a_64_seeded(hi, &kind.magic());
+    hi = fnv1a_64_seeded(hi, &(source_bytes.len() as u64).to_le_bytes());
+    (hi, lo)
+}
+
 /// Compute a collision-resistant 128-bit hex key for an MSL/SPIR-V shader cache entry.
 pub fn shader_cache_key_hex(
     kind: ShaderArtifactKind,
     source_bytes: &[u8],
     options_hash: u64,
 ) -> String {
-    let mut hi = fnv1a_64_seeded(0xcbf2_9ce4_8422_2325 ^ options_hash, source_bytes);
-    hi = fnv1a_64_seeded(hi, &kind.magic());
-    hi = fnv1a_64_seeded(hi, &(source_bytes.len() as u64).to_le_bytes());
-    let mut lo = fnv1a_64_seeded(
-        0xaf63_dc4c_8601_ec8c ^ options_hash.rotate_left(17),
-        &source_bytes.len().to_le_bytes(),
-    );
-    lo = fnv1a_64_seeded(lo, source_bytes);
+    let (hi, lo) = shader_cache_key_parts(kind, source_bytes, options_hash);
     format!("{hi:016x}{lo:016x}")
+}
+
+fn shader_disk_cache_path_from_key(
+    cache_dir: &Path,
+    kind: ShaderArtifactKind,
+    key: &str,
+) -> PathBuf {
+    cache_dir
+        .join(kind.subdir())
+        .join(&key[0..2])
+        .join(format!("{key}.{}", kind.ext()))
 }
 
 fn shader_disk_cache_path(
@@ -833,20 +859,16 @@ fn shader_disk_cache_path(
     options_hash: u64,
 ) -> PathBuf {
     let key = shader_cache_key_hex(kind, source_bytes, options_hash);
-    cache_dir
-        .join(kind.subdir())
-        .join(&key[0..2])
-        .join(format!("{key}.{}", kind.ext()))
+    shader_disk_cache_path_from_key(cache_dir, kind, &key)
 }
 
-/// Load a validated compiled shader artifact (AIR or SPIR-V) from disk cache.
-pub fn load_shader_disk_cache(
+fn load_shader_disk_cache_by_key(
     cache_dir: &Path,
     kind: ShaderArtifactKind,
-    source_bytes: &[u8],
-    options_hash: u64,
+    key: &str,
+    source_len: usize,
 ) -> Option<Vec<u8>> {
-    let path = shader_disk_cache_path(cache_dir, kind, source_bytes, options_hash);
+    let path = shader_disk_cache_path_from_key(cache_dir, kind, key);
     let raw = std::fs::read(&path).ok()?;
     if raw.len() < SHADER_DISK_CACHE_HEADER_LEN {
         let _ = std::fs::remove_file(&path);
@@ -862,7 +884,7 @@ pub fn load_shader_disk_cache(
     let stored_hash = u64::from_le_bytes(raw[32..40].try_into().ok()?);
     let payload = raw.get(SHADER_DISK_CACHE_HEADER_LEN..)?;
     if version != SHADER_DISK_CACHE_VERSION
-        || stored_src_len != source_bytes.len()
+        || stored_src_len != source_len
         || payload.len() != payload_len
         || fnv1a_64(payload) != stored_hash
     {
@@ -870,6 +892,17 @@ pub fn load_shader_disk_cache(
         return None;
     }
     Some(payload.to_vec())
+}
+
+/// Load a validated compiled shader artifact (AIR or SPIR-V) from disk cache.
+pub fn load_shader_disk_cache(
+    cache_dir: &Path,
+    kind: ShaderArtifactKind,
+    source_bytes: &[u8],
+    options_hash: u64,
+) -> Option<Vec<u8>> {
+    let key = shader_cache_key_hex(kind, source_bytes, options_hash);
+    load_shader_disk_cache_by_key(cache_dir, kind, &key, source_bytes.len())
 }
 
 /// Atomically persist a compiled shader artifact (AIR or SPIR-V) to disk cache.
@@ -881,36 +914,36 @@ pub fn save_shader_disk_cache(
     payload: &[u8],
 ) -> Result<PathBuf, String> {
     let path = shader_disk_cache_path(cache_dir, kind, source_bytes, options_hash);
-    let out = encode_shader_disk_cache_blob(kind, source_bytes, payload);
+    let out = encode_shader_disk_cache_blob(kind, source_bytes.len(), payload);
     atomic_write_file(&path, &out)?;
     Ok(path)
 }
 
 fn encode_shader_disk_cache_blob(
     kind: ShaderArtifactKind,
-    source_bytes: &[u8],
+    source_len: usize,
     payload: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(SHADER_DISK_CACHE_HEADER_LEN + payload.len());
     out.extend_from_slice(&kind.magic());
     out.extend_from_slice(&SHADER_DISK_CACHE_VERSION.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(source_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(source_len as u64).to_le_bytes());
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(&fnv1a_64(payload).to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
 
-fn save_shader_disk_cache_async(
+fn save_shader_disk_cache_async_by_key(
     cache_dir: &Path,
     kind: ShaderArtifactKind,
-    source_bytes: &[u8],
-    options_hash: u64,
+    key: &str,
+    source_len: usize,
     payload: &[u8],
 ) {
-    let path = shader_disk_cache_path(cache_dir, kind, source_bytes, options_hash);
-    let out = encode_shader_disk_cache_blob(kind, source_bytes, payload);
+    let path = shader_disk_cache_path_from_key(cache_dir, kind, key);
+    let out = encode_shader_disk_cache_blob(kind, source_len, payload);
     enqueue_async_atomic_write(path, out);
 }
 
@@ -936,18 +969,36 @@ fn iosurface_cpu_seeds() -> &'static Mutex<HashMap<u32, u32>> {
 
 extern "C" fn iosurface_gpu_release_cb(
     surface_id: u32,
-    _backing: *const crate::iosurface::GpuBacking,
+    backing: *const crate::iosurface::GpuBacking,
 ) {
+    let expected_vk_image = if backing.is_null() {
+        0
+    } else {
+        unsafe { (*backing).vk_image }
+    };
     let removed = {
         let mut map = iosurface_textures()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.remove(&surface_id)
+        let should_remove = if expected_vk_image == 0 {
+            true
+        } else {
+            map.get(&surface_id).is_some_and(|t| {
+                unsafe { t.vk_image() }.map(|i| i.as_raw()).unwrap_or(0) == expected_vk_image
+            })
+        };
+        if should_remove {
+            map.remove(&surface_id)
+        } else {
+            None
+        }
     };
-    iosurface_cpu_seeds()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&surface_id);
+    if removed.is_some() || expected_vk_image == 0 {
+        iosurface_cpu_seeds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&surface_id);
+    }
     drop(removed);
 }
 
@@ -1202,6 +1253,23 @@ pub extern "C" fn hm_metal_objc_last_error() -> *const c_char {
     }
 }
 
+/// Serialize `SHARED_DEVICE` + `SHARED_PIPELINE_CACHE` creation under a single mutex
+/// so `SHARED_PIPELINE_CACHE` can never be bound to a dropped/destroyed `VkDevice`.
+fn get_or_create_shared_device() -> Result<Device, String> {
+    let mut slot = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = slot.as_ref() {
+        return Ok(existing.clone());
+    }
+    let device = match Device::system_default_with(&device_options(true)) {
+        Ok(device) => device,
+        Err(_) => Device::system_default_with(&device_options(false))
+            .map_err(|e| e.to_string())?,
+    };
+    init_shared_pipeline_cache_for_device(&device);
+    *slot = Some(device.clone());
+    Ok(device)
+}
+
 /// Create or return the single shared Vulkan-backed runtime device so `backboardd`,
 /// `SpringBoard`, and foreground apps share ONE `VkDevice` and GPU memory space.
 /// Returns zero on failure.
@@ -1209,21 +1277,7 @@ pub extern "C" fn hm_metal_objc_last_error() -> *const c_char {
 pub extern "C" fn hm_metal_objc_device_create() -> u64 {
     protect(0, || {
         ensure_iosurface_release_hook();
-        if let Some(existing) = SHARED_DEVICE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            return Ok(owned_handle(existing));
-        }
-        let device = match Device::system_default_with(&device_options(true)) {
-            Ok(device) => device,
-            Err(_) => Device::system_default_with(&device_options(false))
-                .map_err(|e| e.to_string())?,
-        };
-        init_shared_pipeline_cache_for_device(&device);
-        let mut slot = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let shared = slot.get_or_insert_with(|| device.clone()).clone();
+        let shared = get_or_create_shared_device()?;
         Ok(owned_handle(shared))
     })
 }
@@ -1245,22 +1299,7 @@ pub extern "C" fn hm_metal_objc_get_shared_queue() -> u64 {
         {
             return Ok(owned_handle(existing));
         }
-        let dev = {
-            let slot = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(d) = slot.clone() {
-                d
-            } else {
-                drop(slot);
-                let created = match Device::system_default_with(&device_options(true)) {
-                    Ok(d) => d,
-                    Err(_) => Device::system_default_with(&device_options(false))
-                        .map_err(|e| e.to_string())?,
-                };
-                init_shared_pipeline_cache_for_device(&created);
-                let mut slot2 = SHARED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-                slot2.get_or_insert_with(|| created.clone()).clone()
-            }
-        };
+        let dev = get_or_create_shared_device()?;
         let queue = dev.new_command_queue().map_err(|e| e.to_string())?;
         let mut qslot = SHARED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let shared_q = qslot.get_or_insert_with(|| queue.clone()).clone();
@@ -1404,7 +1443,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             .map(|img| img.as_raw())
             .unwrap_or(0);
 
-        let canonical_handle = {
+        let (canonical_handle, replaced_old) = {
             let mut map = iosurface_textures()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -1415,10 +1454,17 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             {
                 return Ok(owned_handle(winner));
             }
-            map.insert(surface_id, texture.clone());
+            let old = map.insert(surface_id, texture.clone());
             // Use the raw VkImage as canonical identifier; `IOSURFACE_TEXTURES` owns the Texture lifetime.
-            raw_vk_image
+            (raw_vk_image, old)
         };
+        if replaced_old.is_some() {
+            iosurface_cpu_seeds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&surface_id);
+        }
+        drop(replaced_old);
 
         let vk_format = match pf {
             PixelFormat::BGRA8Unorm => vk::Format::B8G8R8A8_UNORM.as_raw() as u32,
@@ -2473,10 +2519,13 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
     source_len: usize,
 ) -> u64 {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    type AirCacheMap = HashMap<u64, (String, Vec<u8>)>;
+    const AIR_CACHE_MAX_ENTRIES: usize = 512;
+    type AirCacheMap = HashMap<u128, (String, Vec<u8>, u64)>;
     static AIR_CACHE: OnceLock<Mutex<AirCacheMap>> = OnceLock::new();
+    static AIR_CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
 
     protect(0, || {
         if source.is_null() || source_len == 0 {
@@ -2487,32 +2536,41 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
             .map_err(|e| format!("MSL source is not valid UTF-8: {e}"))?;
         let dev = unsafe { handle_ref::<Device>(device, "device")? };
 
-        let h = fnv1a_64(bytes);
+        // Compute the 128-bit MSL source hash ONCE and reuse it for in-memory
+        // lookup, disk-cache read, and disk-cache write.
+        let (hi, lo) = shader_cache_key_parts(ShaderArtifactKind::MslAir, bytes, 0);
+        let cache_key = (u128::from(hi) << 64) | u128::from(lo);
 
         let cache = AIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let cached_air = cache.lock().ok().and_then(|map| {
-            map.get(&h)
-                .filter(|(cached_src, _)| cached_src == src)
-                .map(|(_, air)| air.clone())
+        let cached_air = cache.lock().ok().and_then(|mut map| {
+            let entry = map.get_mut(&cache_key)?;
+            if entry.0 == src {
+                entry.2 = AIR_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+                Some(entry.1.clone())
+            } else {
+                None
+            }
         });
 
         let air = match cached_air {
             Some(air) => air,
             None => {
-                // Tier 2: Persistent on-disk MSL -> AIR cache keyed by source hash + options.
-                let disk_hit = resolve_vulkan_cache_dir().and_then(|dir| {
-                    load_shader_disk_cache(&dir, ShaderArtifactKind::MslAir, bytes, 0)
+                let key_hex = format!("{hi:016x}{lo:016x}");
+                // Tier 2: Persistent on-disk MSL -> AIR cache keyed by precomputed source hash.
+                let cache_dir = resolve_vulkan_cache_dir();
+                let disk_hit = cache_dir.as_deref().and_then(|dir| {
+                    load_shader_disk_cache_by_key(dir, ShaderArtifactKind::MslAir, &key_hex, bytes.len())
                 });
                 let compiled_air = match disk_hit {
                     Some(hit) => hit,
                     None => {
                         let fresh = crate::msl_compiler::compile_msl_to_air(src)?;
-                        if let Some(dir) = resolve_vulkan_cache_dir() {
-                            save_shader_disk_cache_async(
-                                &dir,
+                        if let Some(dir) = cache_dir.as_deref() {
+                            save_shader_disk_cache_async_by_key(
+                                dir,
                                 ShaderArtifactKind::MslAir,
-                                bytes,
-                                0,
+                                &key_hex,
+                                bytes.len(),
                                 &fresh,
                             );
                         }
@@ -2520,10 +2578,17 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
                     }
                 };
                 if let Ok(mut map) = cache.lock() {
-                    if map.len() >= 512 {
-                        map.clear();
+                    if map.len() >= AIR_CACHE_MAX_ENTRIES {
+                        let mut ages: Vec<(u128, u64)> =
+                            map.iter().map(|(&k, (_, _, ts))| (k, *ts)).collect();
+                        ages.sort_unstable_by_key(|&(_, ts)| ts);
+                        let evict_count = map.len() / 2;
+                        for (old_key, _) in ages.into_iter().take(evict_count) {
+                            map.remove(&old_key);
+                        }
                     }
-                    map.insert(h, (src.to_owned(), compiled_air.clone()));
+                    let ts = AIR_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+                    map.insert(cache_key, (src.to_owned(), compiled_air.clone(), ts));
                 }
                 compiled_air
             }

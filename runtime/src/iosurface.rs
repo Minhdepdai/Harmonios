@@ -1202,6 +1202,15 @@ impl IoSurfaceTable {
         id: u32,
         f: impl FnOnce(&IoSurfaceProps, &[u8]) -> R,
     ) -> Option<R> {
+        struct SurfaceRefGuard<'a> {
+            table: &'a IoSurfaceTable,
+            id: u32,
+        }
+        impl Drop for SurfaceRefGuard<'_> {
+            fn drop(&mut self) {
+                self.table.release_global(self.id);
+            }
+        }
         struct UseCountPin(*const AtomicU64);
         impl Drop for UseCountPin {
             fn drop(&mut self) {
@@ -1214,15 +1223,21 @@ impl IoSurfaceTable {
             }
         }
         let (props, host_ptr, total_len, use_atom_ptr) = {
-            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let surf = st.surfaces.get(&id)?;
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let surf = st.surfaces.get_mut(&id)?;
             if surf.host_ptr == 0 || surf.total_len <= STATE_PAGE_SIZE as usize {
                 return None;
             }
+            // Pin global refcount before dropping `self.inner` so a concurrent
+            // destroy cannot `munmap` `host_ptr` while we inspect it.
+            surf.refs += 1;
             let atom_ptr = (surf.host_ptr + ST_USE_COUNT) as *const AtomicU64;
             unsafe { &*atom_ptr }.fetch_add(1, Ordering::AcqRel);
             (surf.props, surf.host_ptr, surf.total_len, atom_ptr)
         };
+        // Drop order: `_pin` decrements `ST_USE_COUNT` while `host_ptr` is still
+        // pinned, then `_ref_guard` releases the global ref (unmapping if 0).
+        let _ref_guard = SurfaceRefGuard { table: self, id };
         let _pin = UseCountPin(use_atom_ptr);
         let pixel_len = total_len - STATE_PAGE_SIZE as usize;
         let pixels = unsafe {
@@ -1238,14 +1253,14 @@ impl IoSurfaceTable {
 
     /// Read the current atomic seed counter from an `IOSurface`'s shared state page.
     pub fn surface_seed(&self, id: u32) -> u32 {
-        let host_ptr = {
-            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            st.surfaces.get(&id).map(|s| s.host_ptr).unwrap_or(0)
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(surf) = st.surfaces.get(&id) else {
+            return 0;
         };
-        if host_ptr == 0 {
+        if surf.host_ptr == 0 || surf.total_len < ST_SEED + std::mem::size_of::<u32>() {
             return 0;
         }
-        let seed_atom = unsafe { &*((host_ptr + ST_SEED) as *const AtomicU32) };
+        let seed_atom = unsafe { &*((surf.host_ptr + ST_SEED) as *const AtomicU32) };
         seed_atom.load(Ordering::Acquire)
     }
 

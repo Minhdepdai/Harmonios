@@ -15,13 +15,14 @@
 
 use super::abi::Errno;
 use super::{vpm_proc, wifi, Process, TrapFrame};
-use crate::vfs::DescriptorKind;
+use crate::vfs::{DescriptorKind, DescriptorLease};
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_os = "macos"))]
 use std::ffi::{c_char, CString};
 use std::ffi::{c_int, c_void};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const DARWIN_AF_UNIX: u32 = 1;
@@ -248,14 +249,56 @@ enum SimSockKind {
     SysControl,
 }
 
+const FAST_FD_CAP: usize = 4096;
+const FAST_UNKNOWN: u8 = 0;
+const FAST_NON_SIM: u8 = 1;
+
+impl SimSockKind {
+    fn to_fast_code(self) -> u8 {
+        match self {
+            SimSockKind::UnixStream => 2,
+            SimSockKind::UnixDgram => 3,
+            SimSockKind::Route => 4,
+            SimSockKind::SysEvent => 5,
+            SimSockKind::SysControl => 6,
+        }
+    }
+
+    fn from_fast_code(code: u8) -> Option<Self> {
+        match code {
+            2 => Some(SimSockKind::UnixStream),
+            3 => Some(SimSockKind::UnixDgram),
+            4 => Some(SimSockKind::Route),
+            5 => Some(SimSockKind::SysEvent),
+            6 => Some(SimSockKind::SysControl),
+            _ => None,
+        }
+    }
+}
+
+/// Lock-free fast-path classification table for host FDs `< FAST_FD_CAP` so
+/// concurrent `AF_INET`/`AF_INET6` `read`/`write`/`send`/`recv` calls do not
+/// serialize on the global `REGISTRY` mutex.
+static FAST_FD_KIND: [AtomicU8; FAST_FD_CAP] = [const { AtomicU8::new(FAST_UNKNOWN) }; FAST_FD_CAP];
+
+#[inline]
+fn set_fast_fd_kind(host_fd: i32, code: u8) {
+    if let Ok(idx) = usize::try_from(host_fd) {
+        if let Some(slot) = FAST_FD_KIND.get(idx) {
+            slot.store(code, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Default)]
 struct SimSocketRegistry {
     /// Active simulator local/system host FDs -> socket kind.
     kinds: HashMap<i32, SimSockKind>,
     /// Probed non-simulator host FDs (e.g. AF_INET) so later socket ops skip getsockopt/getsockname.
     non_sim_fds: HashSet<i32>,
-    /// Held peer ends for `PF_SYSTEM` sockets so unread writes/polls never see EOF/EPIPE.
-    held_peers: Vec<i32>,
+    /// Held peer ends for `PF_ROUTE` / `PF_SYSTEM` sockets (`guest_host_fd -> peer_fd`)
+    /// so unread writes/polls never see EOF/EPIPE and peers are closed when the guest FD closes.
+    held_peers: HashMap<i32, i32>,
     /// Peer end for `PF_ROUTE` socketpairs (`guest_host_fd -> peer_fd`) so `write()` delivers
     /// `RTF_DONE` route acknowledgements back to `configd`'s `read()` on `guest_host_fd`.
     route_peers: HashMap<i32, i32>,
@@ -308,9 +351,12 @@ impl Drop for WaitGuard<'_> {
 /// Reset Simulator local/system socket state on fresh boot and remove stale
 /// `S_IFSOCK` files under `${ios_root}/private/var/run` left by previous runs.
 pub fn reset_for_boot(ios_root: &str) {
+    for slot in &FAST_FD_KIND {
+        slot.store(FAST_UNKNOWN, Ordering::Release);
+    }
     if let Some(reg) = REGISTRY.get() {
         let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
-        for fd in guard.held_peers.drain(..) {
+        for (_, fd) in guard.held_peers.drain() {
             if fd >= 0 {
                 unsafe {
                     let _ = close(fd);
@@ -343,12 +389,24 @@ pub fn on_close_host_fd(host_fd: i32) {
     if host_fd < 0 {
         return;
     }
-    if let Some(reg) = REGISTRY.get() {
+    set_fast_fd_kind(host_fd, FAST_UNKNOWN);
+    let peer_to_close = if let Some(reg) = REGISTRY.get() {
         let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+        set_fast_fd_kind(host_fd, FAST_UNKNOWN);
         guard.kinds.remove(&host_fd);
         guard.non_sim_fds.remove(&host_fd);
         guard.route_peers.remove(&host_fd);
         guard.bound_paths.remove(&host_fd);
+        guard.held_peers.remove(&host_fd)
+    } else {
+        None
+    };
+    if let Some(peer_fd) = peer_to_close {
+        if peer_fd >= 0 {
+            unsafe {
+                let _ = close(peer_fd);
+            }
+        }
     }
 }
 
@@ -356,11 +414,26 @@ fn kind_of(host_fd: i32) -> Option<SimSockKind> {
     if host_fd < 0 {
         return None;
     }
+    if let Ok(idx) = usize::try_from(host_fd) {
+        if let Some(slot) = FAST_FD_KIND.get(idx) {
+            match slot.load(Ordering::Acquire) {
+                FAST_UNKNOWN => {}
+                FAST_NON_SIM => return None,
+                code => {
+                    if let Some(k) = SimSockKind::from_fast_code(code) {
+                        return Some(k);
+                    }
+                }
+            }
+        }
+    }
     let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&k) = guard.kinds.get(&host_fd) {
+        set_fast_fd_kind(host_fd, k.to_fast_code());
         return Some(k);
     }
     if guard.non_sim_fds.contains(&host_fd) {
+        set_fast_fd_kind(host_fd, FAST_NON_SIM);
         return None;
     }
     drop(guard);
@@ -379,21 +452,17 @@ fn kind_of(host_fd: i32) -> Option<SimSockKind> {
         )
     } != 0
     {
-        registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .non_sim_fds
-            .insert(host_fd);
+        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        guard.non_sim_fds.insert(host_fd);
+        set_fast_fd_kind(host_fd, FAST_NON_SIM);
         return None;
     }
     let mut sa = [0u8; 128];
     let mut sa_len: u32 = sa.len() as u32;
     if unsafe { getsockname(host_fd, sa.as_mut_ptr(), &mut sa_len) } != 0 || sa_len < 2 {
-        registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .non_sim_fds
-            .insert(host_fd);
+        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        guard.non_sim_fds.insert(host_fd);
+        set_fast_fd_kind(host_fd, FAST_NON_SIM);
         return None;
     }
     #[cfg(target_os = "macos")]
@@ -401,11 +470,9 @@ fn kind_of(host_fd: i32) -> Option<SimSockKind> {
     #[cfg(not(target_os = "macos"))]
     let family = u32::from(u16::from_le_bytes([sa[0], sa[1]]));
     if family != DARWIN_AF_UNIX {
-        registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .non_sim_fds
-            .insert(host_fd);
+        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        guard.non_sim_fds.insert(host_fd);
+        set_fast_fd_kind(host_fd, FAST_NON_SIM);
         return None;
     }
     let inferred = if sock_type == SOCK_DGRAM_KIND {
@@ -416,6 +483,7 @@ fn kind_of(host_fd: i32) -> Option<SimSockKind> {
     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     guard.non_sim_fds.remove(&host_fd);
     guard.kinds.insert(host_fd, inferred);
+    set_fast_fd_kind(host_fd, inferred.to_fast_code());
     Some(inferred)
 }
 
@@ -423,6 +491,7 @@ fn register_kind(host_fd: i32, kind: SimSockKind) {
     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     guard.non_sim_fds.remove(&host_fd);
     guard.kinds.insert(host_fd, kind);
+    set_fast_fd_kind(host_fd, kind.to_fast_code());
 }
 
 fn configure_new_fd(fd: i32) {
@@ -848,7 +917,7 @@ pub fn try_create(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u3
                 configure_new_fd(sv[1]);
                 {
                     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-                    guard.held_peers.push(sv[1]);
+                    guard.held_peers.insert(sv[0], sv[1]);
                     guard.route_peers.insert(sv[0], sv[1]);
                 }
                 (sv[0], SimSockKind::Route)
@@ -869,7 +938,7 @@ pub fn try_create(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u3
                     }
                     {
                         let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-                        guard.held_peers.push(pfds[1]);
+                        guard.held_peers.insert(pfds[0], pfds[1]);
                     }
                     (pfds[0], SimSockKind::SysEvent)
                 } else if protocol == 2 || protocol == 0 {
@@ -885,7 +954,7 @@ pub fn try_create(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u3
                     configure_new_fd(sv[1]);
                     {
                         let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-                        guard.held_peers.push(sv[1]);
+                        guard.held_peers.insert(sv[0], sv[1]);
                     }
                     (sv[0], SimSockKind::SysControl)
                 } else {
@@ -899,6 +968,7 @@ pub fn try_create(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u3
             register_kind(host_fd, sim_kind);
             Ok(u64::from(guest_fd))
         } else {
+            on_close_host_fd(host_fd);
             unsafe {
                 close_cb(process.host_context, host_fd);
             }
@@ -1274,9 +1344,13 @@ pub fn try_receive(
     })())
 }
 
-fn darwin_control_to_host(process: &Process, ctrl_addr: u64, ctrl_len: usize) -> Result<Vec<u8>, u32> {
+fn darwin_control_to_host<'a>(
+    process: &'a Process,
+    ctrl_addr: u64,
+    ctrl_len: usize,
+) -> Result<(Vec<u8>, Vec<DescriptorLease<'a>>), u32> {
     if ctrl_len == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     if ctrl_len > 4096 {
         return Err(Errno::Einval.code());
@@ -1284,7 +1358,7 @@ fn darwin_control_to_host(process: &Process, ctrl_addr: u64, ctrl_len: usize) ->
     let mut raw = vec![0u8; ctrl_len];
     copy_in_bytes(process, ctrl_addr, &mut raw)?;
 
-    let mut host_fds: Vec<i32> = Vec::new();
+    let mut leases: Vec<DescriptorLease<'a>> = Vec::new();
     let mut at = 0usize;
     while at + DARWIN_CMSG_HDR_LEN <= ctrl_len {
         let clen = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
@@ -1295,14 +1369,17 @@ fn darwin_control_to_host(process: &Process, ctrl_addr: u64, ctrl_len: usize) ->
         }
         if level == DARWIN_SOL_SOCKET && ty == DARWIN_SCM_RIGHTS {
             let count = (clen - DARWIN_CMSG_HDR_LEN) / 4;
-            if host_fds.len() + count > MAX_PASSED_FDS {
+            if leases.len() + count > MAX_PASSED_FDS {
                 return Err(Errno::Einval.code());
             }
             for i in 0..count {
                 let off = at + DARWIN_CMSG_HDR_LEN + i * 4;
                 let gfd = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-                let hfd = process.files.host(gfd).ok_or(Errno::Ebadf.code())?;
-                host_fds.push(hfd);
+                let lease = process
+                    .files
+                    .lease(gfd, process.host_context, process.close)
+                    .ok_or(Errno::Ebadf.code())?;
+                leases.push(lease);
             }
         }
         let step = (clen + 3) & !3;
@@ -1312,12 +1389,12 @@ fn darwin_control_to_host(process: &Process, ctrl_addr: u64, ctrl_len: usize) ->
         at += step;
     }
 
-    if host_fds.is_empty() {
-        return Ok(Vec::new());
+    if leases.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let hdr_size = std::mem::size_of::<sys::CmsgHdr>();
-    let payload_bytes = host_fds.len() * 4;
+    let payload_bytes = leases.len() * 4;
     let total_space = sys::cmsg_align(hdr_size) + sys::cmsg_align(payload_bytes);
     let mut out = vec![0u8; total_space];
     let hdr = sys::CmsgHdr {
@@ -1334,11 +1411,12 @@ fn darwin_control_to_host(process: &Process, ctrl_addr: u64, ctrl_len: usize) ->
             hdr_size,
         );
         let data_off = sys::cmsg_align(hdr_size);
-        for (idx, &fd) in host_fds.iter().enumerate() {
+        for (idx, lease) in leases.iter().enumerate() {
+            let fd = lease.host();
             out[data_off + idx * 4..data_off + (idx + 1) * 4].copy_from_slice(&fd.to_le_bytes());
         }
     }
-    Ok(out)
+    Ok((out, leases))
 }
 
 fn host_control_to_darwin(
@@ -1499,27 +1577,73 @@ pub fn dispatch_socket_msg(
                 cur += len;
             }
         }
-        let prep_unix = if msg_name != 0 && msg_namelen >= 2 {
-            Some(read_unix_sockaddr(
-                process,
-                msg_name,
-                u64::from(msg_namelen),
-                false,
-            )?)
+        enum PreparedMsgName {
+            Unix(PreparedUnixAddr),
+            Inet4([u8; 16]),
+            Inet6([u8; 28]),
+        }
+        let prep_name = if msg_name != 0 && msg_namelen >= 2 {
+            let mut hdr2 = [0u8; 2];
+            copy_in_bytes(process, msg_name, &mut hdr2)?;
+            let fam = u32::from(hdr2[1]);
+            if fam == DARWIN_AF_INET {
+                if msg_namelen < 16 {
+                    return Err(Errno::Einval.code());
+                }
+                let mut guest_sa = [0u8; 16];
+                copy_in_bytes(process, msg_name, &mut guest_sa)?;
+                let mut host_sa = [0u8; 16];
+                if cfg!(target_os = "macos") {
+                    host_sa[0] = 16;
+                    host_sa[1] = 2;
+                } else {
+                    host_sa[0] = 2;
+                    host_sa[1] = 0;
+                }
+                host_sa[2..8].copy_from_slice(&guest_sa[2..8]);
+                Some(PreparedMsgName::Inet4(host_sa))
+            } else if fam == DARWIN_AF_INET6 {
+                if msg_namelen < 28 {
+                    return Err(Errno::Einval.code());
+                }
+                let mut guest_sa = [0u8; 28];
+                copy_in_bytes(process, msg_name, &mut guest_sa)?;
+                let mut host_sa = [0u8; 28];
+                if cfg!(target_os = "macos") {
+                    host_sa[0] = 28;
+                    host_sa[1] = 30;
+                } else {
+                    host_sa[0] = 10;
+                    host_sa[1] = 0;
+                }
+                host_sa[2..28].copy_from_slice(&guest_sa[2..28]);
+                Some(PreparedMsgName::Inet6(host_sa))
+            } else if sim_kind.is_some() || fam == DARWIN_AF_UNIX {
+                Some(PreparedMsgName::Unix(read_unix_sockaddr(
+                    process,
+                    msg_name,
+                    u64::from(msg_namelen),
+                    false,
+                )?))
+            } else {
+                return Err(47); // EAFNOSUPPORT
+            }
         } else {
             None
         };
-        let mut host_ctrl = if msg_control != 0 && msg_controllen > 0 {
+        let (mut host_ctrl, _ctrl_leases) = if msg_control != 0 && msg_controllen > 0 {
             darwin_control_to_host(process, msg_control, msg_controllen)?
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let mut one_iov = sys::IoVec {
             iov_base: flat.as_mut_ptr(),
             iov_len: flat.len(),
         };
-        let (name_ptr, name_len) = match &prep_unix {
-            Some(p) => ((&p.sa as *const sys::SockAddrUn) as *mut u8, p.len),
+        let (name_ptr, name_len) = match &prep_name {
+            Some(PreparedMsgName::Unix(p)) => ((&p.sa as *const sys::SockAddrUn) as *mut u8, p.len),
+            Some(PreparedMsgName::Inet4(sa)) => (sa.as_ptr() as *mut u8, sa.len() as u32),
+            Some(PreparedMsgName::Inet6(sa)) => (sa.as_ptr() as *mut u8, sa.len() as u32),
             None => (std::ptr::null_mut(), 0),
         };
         let mhdr = sys::MsgHdr {
@@ -1630,13 +1754,55 @@ pub fn dispatch_socket_msg(
     }
     if msg_name != 0 {
         let namelen_slot = hdr_addr + 8;
-        write_unix_sockaddr_to_guest(
-            process,
-            -1,
-            &peer_sa[..(mhdr.msg_namelen as usize).min(peer_sa.len())],
-            msg_name,
-            namelen_slot,
-        )?;
+        let peer_len = (mhdr.msg_namelen as usize).min(peer_sa.len());
+        let peer_slice = &peer_sa[..peer_len];
+        let host_family = if peer_len >= 2 {
+            if cfg!(target_os = "macos") {
+                u32::from(peer_slice[1])
+            } else {
+                u32::from(u16::from_ne_bytes([peer_slice[0], peer_slice[1]]))
+            }
+        } else {
+            0
+        };
+        let is_host_v4 = host_family == DARWIN_AF_INET;
+        let is_host_v6 = if cfg!(target_os = "macos") {
+            host_family == DARWIN_AF_INET6
+        } else {
+            host_family == 10
+        };
+        if peer_len == 0 {
+            copy_out_bytes(process, namelen_slot, &0u32.to_le_bytes())?;
+        } else if is_host_v4 || is_host_v6 {
+            let mut darwin_sa = [0u8; 28];
+            let sa_len = if is_host_v6 && peer_len >= 28 {
+                darwin_sa[0] = 28;
+                darwin_sa[1] = DARWIN_AF_INET6 as u8;
+                darwin_sa[2..28].copy_from_slice(&peer_slice[2..28]);
+                28usize
+            } else {
+                darwin_sa[0] = 16;
+                darwin_sa[1] = DARWIN_AF_INET as u8;
+                let avail = peer_len.min(8);
+                if avail > 2 {
+                    darwin_sa[2..avail].copy_from_slice(&peer_slice[2..avail]);
+                }
+                16usize
+            };
+            let copy_n = sa_len.min(msg_namelen as usize);
+            if copy_n > 0 {
+                copy_out_bytes(process, msg_name, &darwin_sa[..copy_n])?;
+            }
+            copy_out_bytes(process, namelen_slot, &(sa_len as u32).to_le_bytes())?;
+        } else {
+            write_unix_sockaddr_to_guest(
+                process,
+                -1,
+                peer_slice,
+                msg_name,
+                namelen_slot,
+            )?;
+        }
     }
     let (darwin_ctrl, ctrunc) = if ctrl_room > 0 && mhdr.msg_controllen > 0 {
         host_control_to_darwin(
@@ -2093,7 +2259,7 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame) -> Option<bool> {
             };
             {
                 let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-                guard.held_peers.push(pfds[1]);
+                guard.held_peers.insert(pfds[0], pfds[1]);
             }
             if copy_out_bytes(process, out_fd_ptr, &(new_gfd as i32).to_le_bytes()).is_err() {
                 return Some(process.complete_bsd_errno(frame, Errno::Efault));

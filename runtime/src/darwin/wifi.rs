@@ -237,16 +237,60 @@ fn probe_netmask_for_ipv4(target_ip: [u8; 4]) -> Option<[u8; 4]> {
     while !cur.is_null() {
         let entry = unsafe { &*cur };
         if !entry.ifa_addr.is_null() && !entry.ifa_netmask.is_null() {
-            let sa = unsafe { std::slice::from_raw_parts(entry.ifa_addr, 8) };
-            let is_v4 = if cfg!(target_os = "macos") {
-                sa[1] == 2
-            } else {
-                u16::from_le_bytes([sa[0], sa[1]]) == 2
-            };
-            if is_v4 && sa[4..8] == target_ip {
-                let mask_sa = unsafe { std::slice::from_raw_parts(entry.ifa_netmask, 8) };
-                found = Some([mask_sa[4], mask_sa[5], mask_sa[6], mask_sa[7]]);
-                break;
+            #[cfg(target_os = "macos")]
+            {
+                // BSD `sockaddr` begins with `[sa_len: u8, sa_family: u8]`.
+                // Check `sa_len` before reading past the header; BSD compressed
+                // `ifa_netmask` structs are often shorter than 8 bytes with
+                // implicit trailing zero octets.
+                let sa_len = unsafe { *entry.ifa_addr } as usize;
+                let sa_family = if sa_len >= 2 {
+                    unsafe { *entry.ifa_addr.add(1) }
+                } else {
+                    0
+                };
+                if sa_family == 2 && sa_len >= 8 {
+                    let sa = unsafe { std::slice::from_raw_parts(entry.ifa_addr, 8) };
+                    if sa[4..8] == target_ip {
+                        let mask_len = unsafe { *entry.ifa_netmask } as usize;
+                        let mask_family = if mask_len >= 2 {
+                            unsafe { *entry.ifa_netmask.add(1) }
+                        } else {
+                            0
+                        };
+                        if mask_len == 0 || mask_family == 0 || mask_family == 2 {
+                            let avail = mask_len.min(8);
+                            let mut mask = [0u8; 4];
+                            if avail > 4 {
+                                let mask_sa =
+                                    unsafe { std::slice::from_raw_parts(entry.ifa_netmask, avail) };
+                                let n = avail - 4;
+                                mask[..n].copy_from_slice(&mask_sa[4..avail]);
+                            }
+                            found = Some(mask);
+                            break;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let fam_bytes = unsafe { std::slice::from_raw_parts(entry.ifa_addr, 2) };
+                let is_v4 = u16::from_ne_bytes([fam_bytes[0], fam_bytes[1]]) == 2;
+                if is_v4 {
+                    let sa = unsafe { std::slice::from_raw_parts(entry.ifa_addr, 8) };
+                    if sa[4..8] == target_ip {
+                        let mask_fam_bytes =
+                            unsafe { std::slice::from_raw_parts(entry.ifa_netmask, 2) };
+                        let mask_fam = u16::from_ne_bytes([mask_fam_bytes[0], mask_fam_bytes[1]]);
+                        if mask_fam == 2 || mask_fam == 0 {
+                            let mask_sa =
+                                unsafe { std::slice::from_raw_parts(entry.ifa_netmask, 8) };
+                            found = Some([mask_sa[4], mask_sa[5], mask_sa[6], mask_sa[7]]);
+                            break;
+                        }
+                    }
+                }
             }
         }
         cur = entry.ifa_next;

@@ -334,6 +334,20 @@ pub type OnDemandSpawner = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Returns the virtual PID (`> 0`) or `0` if not registered.
 pub type OnDemandExecSpawner = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
 
+const ROLE_SYSTEM_STATUS: u8 = 1 << 0;
+const ROLE_SPRINGBOARD: u8 = 1 << 1;
+const ROLE_POSTERBOARD: u8 = 1 << 2;
+const ROLE_SECURITYD: u8 = 1 << 3;
+const ROLE_MOBILEACTIVATIOND: u8 = 1 << 4;
+const ROLE_CHECKED: u8 = 1 << 7;
+
+/// Explicit toggle for Tier-1 in-process native service interception (`logd`,
+/// `notifyd`, `cfprefsd`, `timed`). Disabled by default in simulator runtime
+/// so real iOS daemons handle those services; enabled in unit tests via an
+/// RAII guard.
+static NATIVE_TIER1_INTERCEPTION_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeServiceKind {
     Parked,
@@ -398,6 +412,12 @@ struct HubState {
     hot_pair_window_start: Option<std::time::Instant>,
     hot_pair_counts: HashMap<(u32, u32), u32>,
     hot_pair_logged: u8,
+    /// Cached per-PID process role bitmask so hot-path Mach sends avoid
+    /// repeated `vpm_proc::executable_of` lock + `String` allocations.
+    process_roles: HashMap<u32, u8>,
+    system_status_pid: u32,
+    springboard_pid: u32,
+    posterboard_pid: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -964,8 +984,18 @@ impl MachHub {
             state.pending_lookups.remove(id);
             state.port_lookup_names.remove(id);
         }
+        state.process_roles.remove(&pid);
+        if state.system_status_pid == pid {
+            state.system_status_pid = 0;
+        }
+        if state.springboard_pid == pid {
+            state.springboard_pid = 0;
+        }
+        if state.posterboard_pid == pid {
+            state.posterboard_pid = 0;
+        }
         state.last_reply_context.retain(|&(p, _), ctx| {
-            p != pid && !destroyed_set.contains(&ctx.dest_global_id)
+            p != pid && ctx.dest_pid != pid && !destroyed_set.contains(&ctx.dest_global_id)
         });
 
         // Also collect any unused cross-process SEND_ONCE rights held by `pid` so
@@ -1074,6 +1104,9 @@ impl MachHub {
             state.ports.remove(&id);
             state.fileports.remove(&id);
             state.memory_entries.remove(&id);
+            state.parked_ports.remove(&id);
+            state.native_port_kinds.remove(&id);
+            state.parked_services.retain(|_, v| *v != id);
             if let Some(surf_id) = state.iosurface_ports.remove(&id) {
                 released_surfaces.push(surf_id);
             }
@@ -1539,11 +1572,18 @@ impl MachHub {
             return Some((port, rounded_size));
         }
 
+        const MAX_MEMORY_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
         let named_create = (permission & 0x02_0000) != 0; // MAP_MEM_NAMED_CREATE
         let want_copy = (permission & 0x20_0000) != 0; // MAP_MEM_VM_COPY
         let page_offset = if named_create { 0 } else { req_offset & 0x3fff };
         let aligned_addr = if named_create { 0 } else { req_offset & !0x3fff };
-        let alloc_len = (req_size + page_offset + 0x3fff) & !0x3fff;
+        let alloc_len = req_size
+            .checked_add(page_offset)
+            .and_then(|v| v.checked_add(0x3fff))
+            .map(|v| v & !0x3fff)?;
+        if alloc_len == 0 || alloc_len > MAX_MEMORY_ENTRY_BYTES {
+            return None;
+        }
 
         // Allocate shared backing FD whenever either `MAP_MEM_NAMED_CREATE` is requested
         // or `process` uses real host VM mappings (`process.map_file.is_some()`).
@@ -1557,12 +1597,14 @@ impl MachHub {
                 {
                     #[cfg(unix)]
                     unsafe {
-                        let mut copied_first_page = false;
+                        let mut all_pages_valid = false;
                         if let Some(tmp) =
                             crate::iosurface::host_mmap_shared_rw(fd, alloc_len as usize)
                         {
                             if let Some(read_cb) = process.copy_in {
-                                // Copy page-by-page so untouched pages simply stay zeroed.
+                                // Validate and copy every page in `alloc_len` so host
+                                // `MAP_FIXED` can never clobber unmapped/OOB host memory.
+                                all_pages_valid = true;
                                 let mut off = 0u64;
                                 while off < alloc_len {
                                     let rc = read_cb(
@@ -1571,8 +1613,8 @@ impl MachHub {
                                         tmp.add(off as usize),
                                         0x4000,
                                     );
-                                    if off == 0 && rc == 0 {
-                                        copied_first_page = true;
+                                    if rc != 0 {
+                                        all_pages_valid = false;
                                     }
                                     off += 0x4000;
                                 }
@@ -1592,8 +1634,9 @@ impl MachHub {
 
                             // For live shared entries (`CA::Render::Shmem` / `VM_SHARE`),
                             // remap the creator's own pages `MAP_SHARED | MAP_FIXED` onto `fd`
-                            // so future writes by the creator are immediately visible to `backboardd`!
-                            if !want_copy && copied_first_page && process.map_file.is_some() {
+                            // ONLY when every page in `aligned_addr..aligned_addr + alloc_len`
+                            // was validated as readable guest memory.
+                            if !want_copy && all_pages_valid && process.map_file.is_some() {
                                 const PROT_RW: i32 = 0x1 | 0x2;
                                 const MAP_SHARED_FIXED: i32 = 0x01 | 0x10;
                                 let mapped = mmap(
@@ -2117,15 +2160,59 @@ impl MachHub {
     }
 
     fn sleepd_binary_exists_on_disk() -> bool {
+        static SLEEPD_EXISTS_CACHE: Mutex<Option<(String, bool)>> = Mutex::new(None);
         let root = crate::darwin::vpm_proc::ios_root();
         let root = root.trim();
         if root.is_empty() {
             return false;
         }
+        {
+            let cache = SLEEPD_EXISTS_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_root, exists)) = cache.as_ref() {
+                if cached_root == root {
+                    return *exists;
+                }
+            }
+        }
         let base = std::path::Path::new(root);
-        base.join("System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd")
+        let exists = base
+            .join("System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd")
             .is_file()
-            || base.join("usr/libexec/sleepd").is_file()
+            || base.join("usr/libexec/sleepd").is_file();
+        let mut cache = SLEEPD_EXISTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *cache = Some((root.to_string(), exists));
+        exists
+    }
+
+    fn cached_process_role_locked(state: &mut HubState, pid: u32) -> u8 {
+        if pid <= 1 {
+            return 0;
+        }
+        if let Some(&role) = state.process_roles.get(&pid) {
+            return role;
+        }
+        let exe = crate::darwin::vpm_proc::executable_of(pid);
+        let mut role = ROLE_CHECKED;
+        if exe.ends_with("/systemstatusd") {
+            role |= ROLE_SYSTEM_STATUS;
+            state.system_status_pid = pid;
+        } else if exe.ends_with("/SpringBoard") {
+            role |= ROLE_SPRINGBOARD;
+            state.springboard_pid = pid;
+        } else if exe.ends_with("/PosterBoard") {
+            role |= ROLE_POSTERBOARD;
+            state.posterboard_pid = pid;
+        } else if exe.ends_with("/securityd") {
+            role |= ROLE_SECURITYD;
+        } else if exe.ends_with("/mobileactivationd") {
+            role |= ROLE_MOBILEACTIVATIOND;
+        }
+        state.process_roles.insert(pid, role);
+        role
     }
 
     fn extract_xpc_payload(bytes: &[u8], complex: bool) -> Option<&[u8]> {
@@ -2157,10 +2244,34 @@ impl MachHub {
         let name = crate::xpc::XpcDecoder::dictionary_get(root, b"name")
             .and_then(crate::xpc::XpcDecoder::string)?
             .trim_end_matches('\0');
+        let tier1_enabled = NATIVE_TIER1_INTERCEPTION_ENABLED.load(Ordering::Acquire);
         match name {
             // `com.apple.logd*`, `com.apple.system.notification_center`,
             // `com.apple.cfprefsd.*`, and `com.apple.timed.xpc` stay on the
-            // native Apple daemons until Firehose/shmem/TMMachTime parity is complete.
+            // native Apple daemons by default (`tier1_enabled == false`) until
+            // Firehose/shmem/TMMachTime parity is complete.
+            "com.apple.logd"
+            | "com.apple.logd.events"
+            | "com.apple.logd.admin"
+            | "com.apple.logd.watchdog"
+                if tier1_enabled =>
+            {
+                Some(("com.apple.logd", NativeServiceKind::Logd))
+            }
+            "com.apple.system.notification_center" if tier1_enabled => Some((
+                "com.apple.system.notification_center",
+                NativeServiceKind::Notifyd,
+            )),
+            "com.apple.cfprefsd.daemon"
+            | "com.apple.cfprefsd.agent"
+            | "com.apple.cfprefsd.daemon.system"
+                if tier1_enabled =>
+            {
+                Some(("com.apple.cfprefsd.daemon", NativeServiceKind::Cfprefsd))
+            }
+            "com.apple.timed.xpc" if tier1_enabled => {
+                Some(("com.apple.timed.xpc", NativeServiceKind::Timed))
+            }
             "com.apple.sleepd.sleepserver" if !Self::sleepd_binary_exists_on_disk() => {
                 Some(("com.apple.sleepd.sleepserver", NativeServiceKind::Parked))
             }
@@ -2387,7 +2498,12 @@ impl MachHub {
             {
                 return None;
             }
-            let is_bound_or_local = {
+            enum SimPortCheck {
+                NotRoutable,
+                BoundOk,
+                Unbound,
+            }
+            let check = {
                 let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(b) = state.bindings.get(&(sender.pid, remote_port)) {
                     if state.task_pids_by_port.contains_key(&b.global_id)
@@ -2395,43 +2511,58 @@ impl MachHub {
                         || state.iosurface_ports.contains_key(&b.global_id)
                         || state.fileports.contains_key(&b.global_id)
                     {
-                        return None;
-                    }
-                    let ok = state.parked_ports.contains(&b.global_id)
-                        || state
-                            .ports
-                            .get(&b.global_id)
-                            .is_some_and(|o| o.owner_pid != 0);
-                    if !ok && sim_mode {
-                        let msg_id = match apply_override {
-                            Some(hdr) if hdr[0] != 0 => hdr[5],
-                            _ => read_u32(&header, 20),
-                        };
-                        if msg_id == 0x7730_3074 || msg_id == 0x7749_4e74 {
-                            let svc = state
-                                .port_lookup_names
+                        SimPortCheck::NotRoutable
+                    } else {
+                        let ok = state.parked_ports.contains(&b.global_id)
+                            || state
+                                .ports
                                 .get(&b.global_id)
-                                .map(String::as_str)
-                                .unwrap_or("?");
-                            crate::darwin::xpc::console_line(
-                                sender,
-                                format_args!(
-                                    "SimSendFail(hub-dead): pid={} id=0x{msg_id:x} remote=0x{remote_port:x} gid={} svc={svc}",
-                                    sender.pid, b.global_id.0
-                                ),
-                            );
+                                .is_some_and(|o| o.owner_pid != 0);
+                        if !ok && sim_mode {
+                            let msg_id = match apply_override {
+                                Some(hdr) if hdr[0] != 0 => hdr[5],
+                                _ => read_u32(&header, 20),
+                            };
+                            if msg_id == 0x7730_3074 || msg_id == 0x7749_4e74 {
+                                let svc = state
+                                    .port_lookup_names
+                                    .get(&b.global_id)
+                                    .map(String::as_str)
+                                    .unwrap_or("?");
+                                crate::darwin::xpc::console_line(
+                                    sender,
+                                    format_args!(
+                                        "SimSendFail(hub-dead): pid={} id=0x{msg_id:x} remote=0x{remote_port:x} gid={} svc={svc}",
+                                        sender.pid, b.global_id.0
+                                    ),
+                                );
+                            }
+                        }
+                        if ok {
+                            SimPortCheck::BoundOk
+                        } else {
+                            SimPortCheck::NotRoutable
                         }
                     }
-                    ok
-                } else if crate::darwin::iokit_sim::is_iokit_port(sender, remote_port) {
-                    return None;
                 } else {
-                    sender.ports.has_receive(remote_port)
-                        || sender.ports.send_once_target(remote_port).is_some()
+                    SimPortCheck::Unbound
                 }
             };
-            if !is_bound_or_local {
-                return None;
+            // Release `self.inner` BEFORE calling into `iokit_sim` to preserve
+            // strict lock ordering and prevent 3-thread RWLock AB-BA deadlocks.
+            match check {
+                SimPortCheck::NotRoutable => return None,
+                SimPortCheck::BoundOk => {}
+                SimPortCheck::Unbound => {
+                    if crate::darwin::iokit_sim::is_iokit_port(sender, remote_port) {
+                        return None;
+                    }
+                    if !(sender.ports.has_receive(remote_port)
+                        || sender.ports.send_once_target(remote_port).is_some())
+                    {
+                        return None;
+                    }
+                }
             }
         }
 
@@ -2563,6 +2694,21 @@ impl MachHub {
                 }
             }
         }
+
+        // Pre-evaluate parked bootstrap lookup (which may check `sleepd` on disk)
+        // BEFORE acquiring `self.inner` so no filesystem syscalls run under the global lock.
+        let pre_local_disp = (orig_bits >> 8) & 0x1f;
+        let pre_local_port = read_u32(&bytes, 12);
+        let pre_msg_id = read_u32(&bytes, 20);
+        let pre_parked_lookup = if sim_mode
+            && (pre_msg_id == 0x4000_0324 || pre_msg_id == 0x4000_00cf)
+            && pre_local_port != 0
+            && pre_local_disp != 0
+        {
+            Self::parked_bootstrap_lookup_service(&bytes, complex)
+        } else {
+            None
+        };
 
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -2751,9 +2897,7 @@ impl MachHub {
             && orig_local_port != 0
             && local_disp != 0
         {
-            if let Some((parked_name, svc_kind)) =
-                Self::parked_bootstrap_lookup_service(&bytes, complex)
-            {
+            if let Some((parked_name, svc_kind)) = pre_parked_lookup {
                 if !state.services.contains_key(parked_name) {
                     let parked_gid = if let Some(&gid) = state.parked_services.get(parked_name) {
                         gid
@@ -2830,6 +2974,9 @@ impl MachHub {
         // 1. Translate sender's reply port (`msgh_local_port`) into receiver's
         //    `msgh_remote_port` per XNU `ipc_kmsg_copyout_header`.
         if orig_local_port != 0 && local_disp != 0 && sim_mode {
+            if state.last_reply_context.len() >= 4096 {
+                state.last_reply_context.clear();
+            }
             state.last_reply_context.insert(
                 (sender.pid, orig_local_port),
                 ReplyContext {
@@ -3032,7 +3179,11 @@ impl MachHub {
                 ),
             );
         }
+        let mut sender_role = 0u8;
+        let mut dest_role = 0u8;
         if crate::darwin::vpm_proc::is_simulator_mode() {
+            sender_role = Self::cached_process_role_locked(&mut state, sender.pid);
+            dest_role = Self::cached_process_role_locked(&mut state, dest_pid);
             let port_svc = state
                 .port_lookup_names
                 .get(&remote_binding.global_id)
@@ -3155,74 +3306,43 @@ impl MachHub {
             // Enrich `systemstatusd` (`com.apple.systemstatus.domains` /
             // `com.apple.systemstatus.publisher.domains`) NSXPCConnection payloads
             // with live Wi-Fi & Cellular status domain data in Simulator Mode.
-            static SYSTEM_STATUS_PID: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
-            static SPRINGBOARD_PID: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
-            static POSTERBOARD_PID: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
             let is_ss_svc =
                 port_svc.is_some_and(crate::darwin::wifi::status_bar::is_system_status_service);
             if is_ss_svc && dest_pid > 1 {
-                SYSTEM_STATUS_PID.store(dest_pid, Ordering::Relaxed);
+                state.system_status_pid = dest_pid;
             }
-            let mut ss_pid = SYSTEM_STATUS_PID.load(Ordering::Relaxed);
-            if ss_pid == 0 && (sender.pid > 1 || dest_pid > 1) {
-                if sender.pid > 1
-                    && crate::darwin::vpm_proc::executable_of(sender.pid).ends_with("/systemstatusd")
-                {
-                    SYSTEM_STATUS_PID.store(sender.pid, Ordering::Relaxed);
-                    ss_pid = sender.pid;
-                } else if dest_pid > 1
-                    && crate::darwin::vpm_proc::executable_of(dest_pid).ends_with("/systemstatusd")
-                {
-                    SYSTEM_STATUS_PID.store(dest_pid, Ordering::Relaxed);
-                    ss_pid = dest_pid;
-                }
-            }
-            let mut sb_pid = SPRINGBOARD_PID.load(Ordering::Relaxed);
-            if sb_pid == 0 && (sender.pid > 1 || dest_pid > 1) {
-                if sender.pid > 1
-                    && crate::darwin::vpm_proc::executable_of(sender.pid).ends_with("/SpringBoard")
-                {
-                    SPRINGBOARD_PID.store(sender.pid, Ordering::Relaxed);
-                    sb_pid = sender.pid;
-                } else if dest_pid > 1
-                    && crate::darwin::vpm_proc::executable_of(dest_pid).ends_with("/SpringBoard")
-                {
-                    SPRINGBOARD_PID.store(dest_pid, Ordering::Relaxed);
-                    sb_pid = dest_pid;
-                }
-            }
-            let mut pb_pid = POSTERBOARD_PID.load(Ordering::Relaxed);
-            if pb_pid == 0 && (sender.pid > 1 || dest_pid > 1) {
-                if sender.pid > 1
-                    && crate::darwin::vpm_proc::executable_of(sender.pid).ends_with("/PosterBoard")
-                {
-                    POSTERBOARD_PID.store(sender.pid, Ordering::Relaxed);
-                    pb_pid = sender.pid;
-                } else if dest_pid > 1
-                    && crate::darwin::vpm_proc::executable_of(dest_pid).ends_with("/PosterBoard")
-                {
-                    POSTERBOARD_PID.store(dest_pid, Ordering::Relaxed);
-                    pb_pid = dest_pid;
-                }
-            }
-            let involves_ss =
-                is_ss_svc || (ss_pid != 0 && (sender.pid == ss_pid || dest_pid == ss_pid));
+            let ss_pid = state.system_status_pid;
+            let sb_pid = state.springboard_pid;
+            let pb_pid = state.posterboard_pid;
+            let involves_ss = is_ss_svc
+                || (sender_role & ROLE_SYSTEM_STATUS) != 0
+                || (dest_role & ROLE_SYSTEM_STATUS) != 0
+                || (ss_pid != 0 && (sender.pid == ss_pid || dest_pid == ss_pid));
             if involves_ss {
                 // Live StatusBar Time injection via `ST_DOMAIN_STATUS_BAR_OVERRIDES` (domain 14).
-                // Unlike Wi-Fi (12) and Telephony (10), domain 14 is consumed solely by
-                // `STUIStatusBarDataBroadcaster` as a pure UI overlay (`customOverrides`),
-                // preserving live Battery while displaying the top-left clock without
-                // triggering `SpringBoard`'s `applicationDidFinishLaunching` assertions.
-                let snap = crate::darwin::wifi::status_bar::current_snapshot();
+                // Defer `current_snapshot()` until we confirm the message actually
+                // targets a status-bar domain or carries an OOL `bplist17` payload.
+                let mut cached_snap: Option<crate::darwin::wifi::status_bar::StatusBarSnapshot> =
+                    None;
                 static SS_TIME_INLINE_LOGS: AtomicU64 = AtomicU64::new(0);
                 static SS_DOM_LOGS: AtomicU64 = AtomicU64::new(0);
                 let is_ss_to_sb =
                     ss_pid != 0 && sb_pid != 0 && sender.pid == ss_pid && dest_pid == sb_pid;
                 let pre_len = bytes.len();
+                let pre_dom = crate::darwin::wifi::status_bar::inspect_xpc_observe_domain(&bytes);
+                let is_time_override_inline = matches!(
+                    pre_dom,
+                    Some((crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_OVERRIDES, _))
+                );
                 let pre_dom_detail = if is_ss_to_sb
+                    && matches!(
+                        pre_dom,
+                        Some((
+                            crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_DATA_ADDITIONS
+                                | crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_OVERRIDES,
+                            _
+                        ))
+                    )
                     && (SS_TIME_INLINE_LOGS.load(Ordering::Relaxed) < 8
                         || SS_DOM_LOGS.load(Ordering::Relaxed) < 8)
                 {
@@ -3231,38 +3351,47 @@ impl MachHub {
                     None
                 };
                 let mut patched_inline = false;
-                if let Some(patch) =
-                    crate::darwin::wifi::status_bar::maybe_patch_system_status_time_override_xpc_inline(
-                        &mut bytes,
-                        &snap,
-                    )
-                {
-                    patched_inline = true;
-                    if SS_TIME_INLINE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
-                        let prev = pre_dom_detail
-                            .as_ref()
-                            .map(|(_, _, d)| d.as_str())
-                            .unwrap_or("-");
-                        crate::darwin::xpc::console_line(
-                            sender,
-                            format_args!(
-                                "SimSystemStatusTimePatch(inline): pid={}->{} time={} str={} len={}->{} prev=[{}]",
-                                sender.pid,
-                                dest_pid,
-                                patch.patched_time,
-                                snap.short_time_string,
-                                pre_len,
-                                bytes.len(),
-                                prev,
-                            ),
-                        );
+                if is_time_override_inline {
+                    let snap = cached_snap
+                        .get_or_insert_with(crate::darwin::wifi::status_bar::current_snapshot);
+                    if let Some(patch) =
+                        crate::darwin::wifi::status_bar::maybe_patch_system_status_time_override_xpc_inline(
+                            &mut bytes,
+                            snap,
+                        )
+                    {
+                        patched_inline = true;
+                        if SS_TIME_INLINE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                            let prev = pre_dom_detail
+                                .as_ref()
+                                .map(|(_, _, d)| d.as_str())
+                                .unwrap_or("-");
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!(
+                                    "SimSystemStatusTimePatch(inline): pid={}->{} time={} str={} len={}->{} prev=[{}]",
+                                    sender.pid,
+                                    dest_pid,
+                                    patch.patched_time,
+                                    snap.short_time_string,
+                                    pre_len,
+                                    bytes.len(),
+                                    prev,
+                                ),
+                            );
+                        }
                     }
                 }
                 for seg in &mut ool_segments {
+                    if !seg.data.starts_with(b"bplist17") {
+                        continue;
+                    }
+                    let snap = cached_snap
+                        .get_or_insert_with(crate::darwin::wifi::status_bar::current_snapshot);
                     if let Some((new_bplist, patch)) =
                         crate::darwin::wifi::status_bar::patch_system_status_time_override_bplist17(
                             &seg.data,
-                            &snap,
+                            snap,
                         )
                     {
                         seg.data = new_bplist;
@@ -3604,42 +3733,29 @@ impl MachHub {
                 );
             }
         }
-        if !bytes.is_empty() {
+        let secd_log_snapshot = if !bytes.is_empty()
+            && (sender_role & ROLE_SECURITYD) != 0
+            && (dest_role & ROLE_MOBILEACTIVATIOND) != 0
+        {
             static SECD_REPLY_LOG_COUNT: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
             if SECD_REPLY_LOG_COUNT.load(Ordering::Relaxed) < 8
                 && bytes.windows(b"error".len()).any(|w| w == b"error")
+                && SECD_REPLY_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8
             {
-                let sender_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
-                let dest_exe = crate::darwin::vpm_proc::executable_of(dest_pid);
-                if sender_exe.ends_with("/securityd")
-                    && dest_exe.ends_with("/mobileactivationd")
-                    && SECD_REPLY_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8
-                {
-                    let msg_id = read_u32(&bytes, 20);
-                    let start = bytes
-                        .windows(b"NSDescription".len())
-                        .position(|w| w == b"NSDescription")
-                        .unwrap_or_else(|| bytes.len().min(24));
-                    let end = bytes.len().min(start + 180);
-                    let mut ascii = String::with_capacity(end.saturating_sub(start));
-                    for &b in &bytes[start..end] {
-                        ascii.push(if (0x20..=0x7e).contains(&b) {
-                            b as char
-                        } else {
-                            '.'
-                        });
-                    }
-                    crate::darwin::xpc::console_line(
-                        sender,
-                        format_args!(
-                            "SimSecdReply: pid={} -> pid={} id=0x{:x} len={} tail={}",
-                            sender.pid, dest_pid, msg_id, bytes.len(), ascii
-                        ),
-                    );
-                }
+                let msg_id = read_u32(&bytes, 20);
+                let start = bytes
+                    .windows(b"NSDescription".len())
+                    .position(|w| w == b"NSDescription")
+                    .unwrap_or_else(|| bytes.len().min(24));
+                let end = bytes.len().min(start + 180);
+                Some((msg_id, bytes.len(), bytes[start..end].to_vec()))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let delivered = DeliveredMessage {
             dest_port: dest_local_port,
             bytes,
@@ -3657,6 +3773,23 @@ impl MachHub {
         receiver.workqueue.dispatch_manager_message_arrived();
         receiver.xpc.notify();
         drop(state);
+        if let Some((msg_id, total_len, tail_bytes)) = secd_log_snapshot {
+            let mut ascii = String::with_capacity(tail_bytes.len());
+            for b in tail_bytes {
+                ascii.push(if (0x20..=0x7e).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                });
+            }
+            crate::darwin::xpc::console_line(
+                sender,
+                format_args!(
+                    "SimSecdReply: pid={} -> pid={} id=0x{:x} len={} tail={}",
+                    sender.pid, dest_pid, msg_id, total_len, ascii
+                ),
+            );
+        }
         Self::dealloc_sender_ool(sender, &sender_deallocs);
         Some(0)
     }
@@ -5234,6 +5367,15 @@ mod tests {
 
     #[test]
     fn native_tier1_services_route_end_to_end_without_waking_launchd() {
+        struct Tier1Guard(bool);
+        impl Drop for Tier1Guard {
+            fn drop(&mut self) {
+                NATIVE_TIER1_INTERCEPTION_ENABLED.store(self.0, Ordering::Release);
+            }
+        }
+        let _tier1_guard =
+            Tier1Guard(NATIVE_TIER1_INTERCEPTION_ENABLED.swap(true, Ordering::AcqRel));
+
         let hub = Arc::new(MachHub::new());
         let mut launchd_vm = FakeVm::new();
         let mut sb_vm = FakeVm::new();

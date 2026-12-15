@@ -199,8 +199,9 @@ fn push_tlv(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-fn build_satisfied_wifi_result() -> Vec<u8> {
-    build_wifi_result(true)
+fn build_current_wifi_result() -> Vec<u8> {
+    let info = wifi::current_info();
+    build_wifi_result(info.online)
 }
 
 fn build_wifi_result(online: bool) -> Vec<u8> {
@@ -413,7 +414,7 @@ pub(crate) fn client_action(process: &Process, frame: &mut TrapFrame) -> bool {
                 }
                 *unread = false;
             }
-            let result = build_satisfied_wifi_result();
+            let result = build_current_wifi_result();
             if buffer_addr == 0 || buffer_size < result.len() {
                 return process.complete_bsd_errno(frame, Errno::Einval);
             }
@@ -676,7 +677,7 @@ mod tests {
 
     #[test]
     fn satisfied_wifi_result_encodes_expected_tlvs() {
-        let bytes = build_satisfied_wifi_result();
+        let bytes = build_wifi_result(true);
         // TLV 1: POLICY_RESULT = PASS (1)
         assert_eq!(bytes[0], NECP_CLIENT_RESULT_POLICY_RESULT);
         assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), 4);

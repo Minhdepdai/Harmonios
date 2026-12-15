@@ -1,7 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_XPC_ARRAY_PREALLOC: usize = 4096;
+const MAX_BATCH_ITEMS: u32 = 1024;
+const MAX_BATCH_RECURSION_DEPTH: u32 = 8;
 
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
@@ -24,7 +29,7 @@ pub struct NativeCfprefsdEngine {
     /// Optional explicit root override (primarily for unit tests); when `None`,
     /// resolves dynamically from `crate::darwin::vpm_proc::ios_root()`.
     root_override: Option<PathBuf>,
-    cache: Mutex<HashMap<PathBuf, plist::Dictionary>>,
+    cache: Mutex<HashMap<PathBuf, Arc<plist::Dictionary>>>,
 }
 
 impl NativeCfprefsdEngine {
@@ -117,34 +122,38 @@ impl NativeCfprefsdEngine {
         Some(mobile_path)
     }
 
-    fn load_dict_locked(
-        cache: &mut HashMap<PathBuf, plist::Dictionary>,
-        path: &Path,
-    ) -> plist::Dictionary {
-        if let Some(existing) = cache.get(path) {
-            return existing.clone();
-        }
-        let dict = if path.is_file() {
+    fn read_dict_from_disk(path: &Path) -> plist::Dictionary {
+        if path.is_file() {
             plist::Value::from_file(path)
                 .ok()
                 .and_then(|v| v.into_dictionary())
                 .unwrap_or_default()
         } else {
             plist::Dictionary::new()
-        };
-        cache.insert(path.to_path_buf(), dict.clone());
-        dict
+        }
+    }
+
+    fn get_or_load_dict(&self, path: &Path) -> Arc<plist::Dictionary> {
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cache.get(path) {
+                return Arc::clone(existing);
+            }
+        }
+        // Perform synchronous disk read outside the global cache lock.
+        let loaded = Arc::new(Self::read_dict_from_disk(path));
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(cache.entry(path.to_path_buf()).or_insert(loaded))
     }
 
     fn persist_dict(path: &Path, dict: &plist::Dictionary) {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("plist.tmp");
-        if plist::Value::Dictionary(dict.clone())
-            .to_file_binary(&tmp)
-            .is_ok()
-        {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("plist.{seq}.tmp"));
+        if plist::to_file_binary(&tmp, dict).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         } else {
             let _ = std::fs::remove_file(&tmp);
@@ -174,7 +183,8 @@ impl NativeCfprefsdEngine {
                 Some(plist::Value::Date(plist::Date::from(st)))
             }
             XPC_TYPE_ARRAY => {
-                let mut arr = Vec::with_capacity(value.count as usize);
+                let mut arr =
+                    Vec::with_capacity((value.count as usize).min(MAX_XPC_ARRAY_PREALLOC));
                 let mut cursor = 0usize;
                 let mut budget = 1024u32;
                 for _ in 0..value.count {
@@ -330,14 +340,8 @@ impl NativeCfprefsdEngine {
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
     }
 
-    fn apply_mutations(
-        &self,
-        req: Value<'_>,
-        path: &Path,
-        cache: &mut HashMap<PathBuf, plist::Dictionary>,
-    ) -> bool {
-        let mut mutated = false;
-        let mut dict = Self::load_dict_locked(cache, path);
+    fn parse_mutations(req: Value<'_>) -> Vec<(String, Option<plist::Value>)> {
+        let mut mutations = Vec::new();
 
         // Single key/value write (`CFPreferencesKey` + optional `CFPreferencesValue`).
         if let Some(key_str) = XpcDecoder::dictionary_get(req, b"CFPreferencesKey")
@@ -346,11 +350,10 @@ impl NativeCfprefsdEngine {
         {
             if let Some(val) = XpcDecoder::dictionary_get(req, b"CFPreferencesValue") {
                 if val.kind == XPC_TYPE_NULL {
-                    dict.remove(&key_str);
+                    mutations.push((key_str, None));
                 } else if let Some(pv) = Self::xpc_to_plist(val, 0) {
-                    dict.insert(key_str, pv);
+                    mutations.push((key_str, Some(pv)));
                 }
-                mutated = true;
             }
         }
 
@@ -360,7 +363,7 @@ impl NativeCfprefsdEngine {
             XpcDecoder::dictionary_get(req, b"CFPreferencesValues"),
         ) {
             if keys_val.kind == XPC_TYPE_ARRAY && vals_val.kind == XPC_TYPE_ARRAY {
-                let n = keys_val.count.min(vals_val.count);
+                let n = keys_val.count.min(vals_val.count).min(MAX_BATCH_ITEMS);
                 let mut kc = 0usize;
                 let mut vc = 0usize;
                 let mut kb = 512u32;
@@ -377,24 +380,53 @@ impl NativeCfprefsdEngine {
                     if let Some(ks) = XpcDecoder::string(k_item) {
                         let key_str = ks.trim_end_matches('\0').to_string();
                         if v_item.kind == XPC_TYPE_NULL {
-                            dict.remove(&key_str);
+                            mutations.push((key_str, None));
                         } else if let Some(pv) = Self::xpc_to_plist(v_item, 0) {
-                            dict.insert(key_str, pv);
+                            mutations.push((key_str, Some(pv)));
                         }
-                        mutated = true;
                     }
                 }
             }
         }
 
-        if mutated {
-            cache.insert(path.to_path_buf(), dict.clone());
-            Self::persist_dict(path, &dict);
-        }
-        mutated
+        mutations
     }
 
-    fn execute_single_op(&self, req: Value<'_>, out: &mut Vec<u8>) {
+    fn apply_mutations(&self, req: Value<'_>, path: &Path) -> Option<Arc<plist::Dictionary>> {
+        let mutations = Self::parse_mutations(req);
+        if mutations.is_empty() {
+            return None;
+        }
+        // Load base dictionary outside the global lock on cache miss.
+        let base = self.get_or_load_dict(path);
+        let snapshot = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = cache
+                .entry(path.to_path_buf())
+                .or_insert_with(|| Arc::clone(&base));
+            let dict = Arc::make_mut(entry);
+            for (k, v) in mutations {
+                match v {
+                    Some(pv) => {
+                        dict.insert(k, pv);
+                    }
+                    None => {
+                        dict.remove(&k);
+                    }
+                }
+            }
+            Arc::clone(entry)
+        };
+        // Persist serialized plist to disk outside the global lock.
+        Self::persist_dict(path, &snapshot);
+        Some(snapshot)
+    }
+
+    fn execute_single_op(&self, req: Value<'_>, out: &mut Vec<u8>, depth: u32) {
+        if depth > MAX_BATCH_RECURSION_DEPTH {
+            Self::encode_empty_xpc_dict(out);
+            return;
+        }
         if req.kind == XPC_TYPE_NULL {
             Self::push_u32(out, XPC_TYPE_NULL);
             return;
@@ -415,22 +447,22 @@ impl NativeCfprefsdEngine {
 
         match op {
             1 | 7 => {
-                let dict = if let Some(path) =
+                if let Some(path) =
                     domain.and_then(|d| self.resolve_plist_path(d, user, container))
                 {
-                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    self.apply_mutations(req, &path, &mut cache);
-                    Self::load_dict_locked(&mut cache, &path)
+                    let dict = self
+                        .apply_mutations(req, &path)
+                        .unwrap_or_else(|| self.get_or_load_dict(&path));
+                    Self::encode_read_reply_dict(out, &dict);
                 } else {
-                    plist::Dictionary::new()
-                };
-                Self::encode_read_reply_dict(out, &dict);
+                    let empty = plist::Dictionary::new();
+                    Self::encode_read_reply_dict(out, &empty);
+                }
             }
             2 => {
                 if let Some(path) = domain.and_then(|d| self.resolve_plist_path(d, user, container))
                 {
-                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    self.apply_mutations(req, &path, &mut cache);
+                    let _ = self.apply_mutations(req, &path);
                 }
                 Self::encode_empty_xpc_dict(out);
             }
@@ -464,38 +496,42 @@ impl NativeCfprefsdEngine {
             }
             5 => {
                 // Batch of sub-requests in `CFPreferencesMessages`.
-                if let Some(batch) = XpcDecoder::dictionary_get(req, b"CFPreferencesMessages") {
-                    if batch.kind == XPC_TYPE_ARRAY {
-                        Self::push_u32(out, XPC_TYPE_DICTIONARY);
-                        let outer_len_pos = out.len();
-                        Self::push_u32(out, 0);
-                        let outer_start = out.len();
-                        Self::push_u32(out, 1);
-                        Self::push_key(out, b"CFPreferencesMessages");
+                if depth < MAX_BATCH_RECURSION_DEPTH {
+                    if let Some(batch) = XpcDecoder::dictionary_get(req, b"CFPreferencesMessages") {
+                        if batch.kind == XPC_TYPE_ARRAY {
+                            let count = batch.count.min(MAX_BATCH_ITEMS);
+                            Self::push_u32(out, XPC_TYPE_DICTIONARY);
+                            let outer_len_pos = out.len();
+                            Self::push_u32(out, 0);
+                            let outer_start = out.len();
+                            Self::push_u32(out, 1);
+                            Self::push_key(out, b"CFPreferencesMessages");
 
-                        Self::push_u32(out, XPC_TYPE_ARRAY);
-                        let arr_len_pos = out.len();
-                        Self::push_u32(out, 0);
-                        let arr_start = out.len();
-                        Self::push_u32(out, batch.count);
+                            Self::push_u32(out, XPC_TYPE_ARRAY);
+                            let arr_len_pos = out.len();
+                            Self::push_u32(out, 0);
+                            let arr_start = out.len();
+                            Self::push_u32(out, count);
 
-                        let mut cursor = 0usize;
-                        let mut budget = 1024u32;
-                        for _ in 0..batch.count {
-                            if let Some(sub) =
-                                XpcDecoder::parse_value(batch.body, &mut cursor, 0, &mut budget)
-                            {
-                                self.execute_single_op(sub, out);
-                            } else {
-                                Self::push_u32(out, XPC_TYPE_NULL);
+                            let mut cursor = 0usize;
+                            let mut budget = 1024u32;
+                            for _ in 0..count {
+                                if let Some(sub) =
+                                    XpcDecoder::parse_value(batch.body, &mut cursor, 0, &mut budget)
+                                {
+                                    self.execute_single_op(sub, out, depth + 1);
+                                } else {
+                                    Self::push_u32(out, XPC_TYPE_NULL);
+                                }
                             }
+                            let arr_len = (out.len() - arr_start) as u32;
+                            out[arr_len_pos..arr_len_pos + 4]
+                                .copy_from_slice(&arr_len.to_le_bytes());
+                            let outer_len = (out.len() - outer_start) as u32;
+                            out[outer_len_pos..outer_len_pos + 4]
+                                .copy_from_slice(&outer_len.to_le_bytes());
+                            return;
                         }
-                        let arr_len = (out.len() - arr_start) as u32;
-                        out[arr_len_pos..arr_len_pos + 4].copy_from_slice(&arr_len.to_le_bytes());
-                        let outer_len = (out.len() - outer_start) as u32;
-                        out[outer_len_pos..outer_len_pos + 4]
-                            .copy_from_slice(&outer_len.to_le_bytes());
-                        return;
                     }
                 }
                 Self::encode_empty_xpc_dict(out);
@@ -514,7 +550,7 @@ impl NativeCfprefsdEngine {
             // Even fire-and-forget writes should be applied to the cache/disk.
             if let Some(r) = root {
                 let mut discard = Vec::new();
-                self.execute_single_op(r, &mut discard);
+                self.execute_single_op(r, &mut discard, 0);
             }
             return None;
         }
@@ -532,7 +568,7 @@ impl NativeCfprefsdEngine {
         Self::push_u32(&mut msg, XPC_VERSION);
 
         if let Some(r) = root {
-            self.execute_single_op(r, &mut msg);
+            self.execute_single_op(r, &mut msg, 0);
         } else {
             Self::encode_empty_xpc_dict(&mut msg);
         }
@@ -675,5 +711,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_xpc_array_count_does_not_oom() {
+        let malformed = Value {
+            kind: XPC_TYPE_ARRAY,
+            count: u32::MAX,
+            body: &[],
+        };
+        assert!(NativeCfprefsdEngine::xpc_to_plist(malformed, 0).is_none());
+    }
+
+    #[test]
+    fn deeply_nested_op5_batch_is_bounded() {
+        let engine = NativeCfprefsdEngine::new();
+        // Build a nested op=5 batch deeper than MAX_BATCH_RECURSION_DEPTH.
+        let mut inner = Vec::new();
+        NativeCfprefsdEngine::encode_empty_xpc_dict(&mut inner);
+        for _ in 0..12 {
+            let mut next = Vec::new();
+            NativeCfprefsdEngine::push_u32(&mut next, XPC_TYPE_DICTIONARY);
+            let outer_len_pos = next.len();
+            NativeCfprefsdEngine::push_u32(&mut next, 0);
+            let outer_start = next.len();
+            NativeCfprefsdEngine::push_u32(&mut next, 2);
+
+            NativeCfprefsdEngine::push_key(&mut next, b"CFPreferencesOperation");
+            NativeCfprefsdEngine::push_u32(&mut next, XPC_TYPE_INT64);
+            NativeCfprefsdEngine::push_u64(&mut next, 5);
+
+            NativeCfprefsdEngine::push_key(&mut next, b"CFPreferencesMessages");
+            NativeCfprefsdEngine::push_u32(&mut next, XPC_TYPE_ARRAY);
+            let arr_len_pos = next.len();
+            NativeCfprefsdEngine::push_u32(&mut next, 0);
+            let arr_start = next.len();
+            NativeCfprefsdEngine::push_u32(&mut next, 1);
+            next.extend_from_slice(&inner);
+            let arr_len = (next.len() - arr_start) as u32;
+            next[arr_len_pos..arr_len_pos + 4].copy_from_slice(&arr_len.to_le_bytes());
+
+            let outer_len = (next.len() - outer_start) as u32;
+            next[outer_len_pos..outer_len_pos + 4].copy_from_slice(&outer_len.to_le_bytes());
+            inner = next;
+        }
+        let mut payload = Vec::new();
+        NativeCfprefsdEngine::push_u32(&mut payload, XPC_MAGIC);
+        NativeCfprefsdEngine::push_u32(&mut payload, XPC_VERSION);
+        payload.extend_from_slice(&inner);
+
+        let reply = engine
+            .handle_message(Some(&payload), 0x103)
+            .expect("bounded batch reply");
+        assert!(XpcDecoder::parse_root(&reply[24..]).is_some());
     }
 }

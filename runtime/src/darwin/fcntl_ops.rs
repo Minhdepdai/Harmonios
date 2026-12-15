@@ -12,9 +12,10 @@ use super::abi::{
 use super::{files, network, vpm_proc, Process, TrapFrame};
 use crate::vfs::DescriptorKind;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 const MAX_PATH: usize = 1024;
 const STAT64_SIZE: usize = 144;
@@ -177,7 +178,10 @@ type AttributionTagMap = HashMap<Vec<u8>, HashMap<String, [u8; 32]>>;
 pub(crate) struct State {
     fds: Mutex<HashMap<u32, FdMeta>>,
     locks: Mutex<HashMap<Vec<u8>, Vec<ByteRangeLock>>>,
+    lock_cv: Condvar,
+    active_lock_files: AtomicUsize,
     leases: Mutex<HashMap<Vec<u8>, Vec<FileLease>>>,
+    active_lease_files: AtomicUsize,
     attribution_tags: Mutex<AttributionTagMap>,
     fs_frozen: AtomicBool,
     umask: AtomicU32,
@@ -195,7 +199,10 @@ impl State {
         Self {
             fds: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            lock_cv: Condvar::new(),
+            active_lock_files: AtomicUsize::new(0),
             leases: Mutex::new(HashMap::new()),
+            active_lease_files: AtomicUsize::new(0),
             attribution_tags: Mutex::new(HashMap::new()),
             fs_frozen: AtomicBool::new(false),
             umask: AtomicU32::new(0o022),
@@ -226,9 +233,11 @@ impl State {
             .map(|m| (m.last_path.clone(), m.owner_process_pid))
             .unwrap_or((None, 0));
 
-        {
+        if self.active_lock_files.load(Ordering::Acquire) > 0 {
             let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut released_any = false;
             locks.retain(|path, entries| {
+                let before = entries.len();
                 entries.retain_mut(|lock| {
                     if !lock.is_ofd {
                         // POSIX semantics: closing any fd for this file in the owning
@@ -245,11 +254,18 @@ impl State {
                     lock.owner_fds.retain(|&f| f != fd);
                     !lock.owner_fds.is_empty()
                 });
+                if entries.len() != before {
+                    released_any = true;
+                }
                 !entries.is_empty()
             });
+            self.active_lock_files.store(locks.len(), Ordering::Release);
+            if released_any {
+                self.lock_cv.notify_all();
+            }
         }
 
-        {
+        if self.active_lease_files.load(Ordering::Acquire) > 0 {
             let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             leases.retain(|_, entries| {
                 entries.retain_mut(|lease| {
@@ -258,6 +274,7 @@ impl State {
                 });
                 !entries.is_empty()
             });
+            self.active_lease_files.store(leases.len(), Ordering::Release);
         }
     }
 
@@ -273,7 +290,7 @@ impl State {
             let mut fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
             fds.insert(dst_fd, cloned);
         }
-        {
+        if self.active_lock_files.load(Ordering::Acquire) > 0 {
             let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             for entries in locks.values_mut() {
                 for lock in entries.iter_mut() {
@@ -286,7 +303,7 @@ impl State {
                 }
             }
         }
-        {
+        if self.active_lease_files.load(Ordering::Acquire) > 0 {
             let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             for entries in leases.values_mut() {
                 for lease in entries.iter_mut() {
@@ -562,7 +579,7 @@ fn handle_record_lock(
     }
 
     let mut raw_flock = [0u8; 24];
-    if has_timeout {
+    let timeout_dur = if has_timeout {
         let mut raw_ft = [0u8; 40];
         copy_in_bytes(process, arg_ptr, &mut raw_ft)?;
         raw_flock.copy_from_slice(&raw_ft[0..24]);
@@ -571,9 +588,11 @@ fn handle_record_lock(
         if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
             return Err(Errno::Einval.code());
         }
+        Some(Duration::new(tv_sec as u64, tv_nsec as u32))
     } else {
         copy_in_bytes(process, arg_ptr, &mut raw_flock)?;
-    }
+        None
+    };
 
     let (l_start, l_len, l_pid, l_type, l_whence) = parse_flock(&raw_flock);
     // Accept 0 alongside F_RDLCK(1)/F_UNLCK(2)/F_WRLCK(3) for compatibility with
@@ -633,23 +652,82 @@ fn handle_record_lock(
         if entries.is_empty() {
             locks.remove(&path_key);
         }
+        state.active_lock_files.store(locks.len(), Ordering::Release);
+        state.lock_cv.notify_all();
         return Ok(0);
     }
 
-    // Check conflicts before mutating existing locks.
-    let conflicting = entries
-        .iter()
-        .find(|lock| lock.overlaps(start, end) && lock.conflicts_with(is_ofd, pid, ofd_id, eff_type));
-    if let Some(c) = conflicting {
-        if has_timeout {
-            return Err(Errno::Etimedout.code());
+    // Check conflicts before mutating existing locks; block/retry for `F_SETLKW`
+    // and `F_SETLKWTIMEOUT` / `F_OFD_SETLKW*` until the conflicting lock clears.
+    struct LockWaitGuard<'a> {
+        process: &'a Process,
+        left: bool,
+    }
+    impl Drop for LockWaitGuard<'_> {
+        fn drop(&mut self) {
+            if self.left {
+                if let Some(enter) = self.process.wait_enter {
+                    unsafe { enter() };
+                }
+            }
         }
-        if blocking && c.pid == pid && !is_ofd {
+    }
+    let deadline = timeout_dur.and_then(|d| Instant::now().checked_add(d));
+    let mut wait_guard = LockWaitGuard {
+        process,
+        left: false,
+    };
+    loop {
+        let conflicting = locks.get(&path_key).and_then(|list| {
+            list.iter()
+                .find(|lock| {
+                    lock.overlaps(start, end)
+                        && lock.conflicts_with(is_ofd, pid, ofd_id, eff_type)
+                })
+                .map(|c| (c.pid, c.is_ofd))
+        });
+        let Some((conflict_pid, _)) = conflicting else {
+            break;
+        };
+        if !blocking && !has_timeout {
+            return Err(Errno::Eagain.code());
+        }
+        if blocking && conflict_pid == pid && !is_ofd {
             return Err(Errno::Edeadlk.code());
         }
-        return Err(Errno::Eagain.code());
+        if process.stopping.load(Ordering::Acquire) {
+            return Err(Errno::Eintr.code());
+        }
+        let wait_for = if has_timeout {
+            match deadline {
+                Some(end) => {
+                    let now = Instant::now();
+                    if now >= end {
+                        return Err(Errno::Etimedout.code());
+                    }
+                    end.saturating_duration_since(now)
+                        .min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            }
+        } else {
+            Duration::from_millis(50)
+        };
+        if !wait_guard.left {
+            if let Some((leave, _)) = process.wait_leave.zip(process.wait_enter) {
+                unsafe { leave() };
+                wait_guard.left = true;
+            }
+        }
+        locks = state
+            .lock_cv
+            .wait_timeout(locks, wait_for)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
+    drop(wait_guard);
 
+    let entries = locks.entry(path_key).or_default();
     subtract_owner_range(entries, is_ofd, pid, ofd_id, start, end);
     entries.push(ByteRangeLock {
         start,
@@ -661,6 +739,7 @@ fn handle_record_lock(
         owner_fds: vec![guest_fd],
     });
     coalesce_locks(entries);
+    state.active_lock_files.store(locks.len(), Ordering::Release);
     Ok(0)
 }
 
@@ -698,6 +777,9 @@ fn handle_lease(
         if list.is_empty() {
             leases.remove(&path_key);
         }
+        state
+            .active_lease_files
+            .store(leases.len(), Ordering::Release);
         return Ok(0);
     }
 
@@ -719,6 +801,9 @@ fn handle_lease(
             owner_fds: vec![guest_fd],
         });
     }
+    state
+        .active_lease_files
+        .store(leases.len(), Ordering::Release);
     Ok(0)
 }
 
@@ -934,15 +1019,19 @@ fn handle_move_data_extents(
         if nread == 0 {
             break;
         }
+        if nread > chunk.len() {
+            return Err(Errno::Eio.code());
+        }
         let mut written_total = 0usize;
         while written_total < nread {
             let mut nwritten = 0usize;
+            let remaining = nread - written_total;
             let werr = unsafe {
                 write_cb(
                     process.host_context,
                     dst_lease.host(),
                     chunk[written_total..].as_ptr(),
-                    nread - written_total,
+                    remaining,
                     (offset + written_total as u64) as i64,
                     &mut nwritten,
                 )
@@ -950,7 +1039,7 @@ fn handle_move_data_extents(
             if werr != 0 {
                 return Err(werr);
             }
-            if nwritten == 0 {
+            if nwritten == 0 || nwritten > remaining {
                 return Err(Errno::Eio.code());
             }
             written_total += nwritten;
@@ -1833,33 +1922,46 @@ pub(crate) fn dispatch_pwritev(process: &Process, frame: &mut TrapFrame) -> bool
         if len == 0 {
             continue;
         }
-        let mut sub = *frame;
-        sub.number = Syscall::Pwrite.raw() as i64;
-        sub.arguments[0] = fd;
-        sub.arguments[1] = base;
-        sub.arguments[2] = len;
-        sub.arguments[3] = cur_offset as u64;
-        match files::write(process, &sub, true) {
-            Some(Ok(n)) => {
-                total += n;
-                cur_offset = cur_offset.saturating_add(n as i64);
-                if n < len {
-                    break;
+        let mut written_in_iov = 0u64;
+        while written_in_iov < len {
+            let Some(chunk_addr) = base.checked_add(written_in_iov) else {
+                return if total > 0 {
+                    process.complete_bsd_ok(frame, total)
+                } else {
+                    process.complete_bsd_errno(frame, Errno::Efault)
+                };
+            };
+            let remaining = len - written_in_iov;
+            let mut sub = *frame;
+            sub.number = Syscall::Pwrite.raw() as i64;
+            sub.arguments[0] = fd;
+            sub.arguments[1] = chunk_addr;
+            sub.arguments[2] = remaining;
+            sub.arguments[3] = cur_offset as u64;
+            match files::write(process, &sub, true) {
+                Some(Ok(0)) => {
+                    return process.complete_bsd_ok(frame, total);
                 }
-            }
-            Some(Err(e)) => {
-                return if total > 0 {
-                    process.complete_bsd_ok(frame, total)
-                } else {
-                    process.complete_bsd_err(frame, e)
-                };
-            }
-            None => {
-                return if total > 0 {
-                    process.complete_bsd_ok(frame, total)
-                } else {
-                    process.complete_bsd_errno(frame, Errno::Enosys)
-                };
+                Some(Ok(n)) => {
+                    let step = n.min(remaining);
+                    total += step;
+                    written_in_iov += step;
+                    cur_offset = cur_offset.saturating_add(step as i64);
+                }
+                Some(Err(e)) => {
+                    return if total > 0 {
+                        process.complete_bsd_ok(frame, total)
+                    } else {
+                        process.complete_bsd_err(frame, e)
+                    };
+                }
+                None => {
+                    return if total > 0 {
+                        process.complete_bsd_ok(frame, total)
+                    } else {
+                        process.complete_bsd_errno(frame, Errno::Enosys)
+                    };
+                }
             }
         }
     }
@@ -2126,9 +2228,13 @@ pub(crate) fn dispatch_getdirentries(process: &Process, frame: &mut TrapFrame) -
     let Ok(guest_fd) = u32::try_from(frame.arguments[0]) else {
         return process.complete_bsd_errno(frame, Errno::Ebadf);
     };
-    let Some(host_fd) = process.files.host(guest_fd) else {
+    let Some(lease) = process
+        .files
+        .lease(guest_fd, process.host_context, process.close)
+    else {
         return process.complete_bsd_errno(frame, Errno::Ebadf);
     };
+    let host_fd = lease.host();
     let out_ptr = frame.arguments[1];
     let nbytes_i32 = frame.arguments[2] as i32;
     let basep = frame.arguments[3];
@@ -2428,9 +2534,13 @@ pub(crate) fn dispatch_pthread_fchdir(
     let Ok(guest_fd) = u32::try_from(raw_fd) else {
         return process.complete_bsd_errno(frame, Errno::Ebadf);
     };
-    let Some(host_fd) = process.files.host(guest_fd) else {
+    let Some(lease) = process
+        .files
+        .lease(guest_fd, process.host_context, process.close)
+    else {
         return process.complete_bsd_errno(frame, Errno::Ebadf);
     };
+    let host_fd = lease.host();
     if let Some(stat_cb) = process.file_stat {
         let mut st = [0u8; STAT64_SIZE];
         let err = unsafe {

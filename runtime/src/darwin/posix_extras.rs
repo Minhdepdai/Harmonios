@@ -2663,6 +2663,13 @@ fn exec_pread_range(
         if got == 0 {
             break;
         }
+        if got > want {
+            return if total > 0 {
+                (0, total)
+            } else {
+                (Errno::Eio.code(), 0)
+            };
+        }
         if let Err(e) = copy_out_bytes(
             process,
             dst_addr.wrapping_add(total as u64),
@@ -2719,8 +2726,15 @@ fn exec_pwrite_range(
         if rc != 0 {
             return if total > 0 { (0, total) } else { (rc, 0) };
         }
+        if wrote > want {
+            return if total > 0 {
+                (0, total)
+            } else {
+                (Errno::Eio.code(), 0)
+            };
+        }
         total += wrote;
-        if wrote < want {
+        if wrote == 0 || wrote < want {
             break;
         }
     }

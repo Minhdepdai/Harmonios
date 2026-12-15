@@ -750,7 +750,7 @@ fn cv_wait(
     if let Some((leave, _)) = hooks {
         unsafe { leave() };
     }
-    let deadline = timeout.map(|dur| Instant::now() + dur);
+    let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
     let mut timed_out = false;
     let mut result = slot.result.lock().unwrap_or_else(|e| e.into_inner());
     while result.is_none() && !stopping.load(Ordering::Acquire) {
@@ -761,7 +761,8 @@ fn cv_wait(
                     timed_out = true;
                     break;
                 }
-                (end - now).min(Duration::from_millis(100))
+                end.saturating_duration_since(now)
+                    .min(Duration::from_millis(100))
             }
             None => Duration::from_millis(100),
         };

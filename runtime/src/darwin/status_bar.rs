@@ -340,7 +340,9 @@ pub fn locate_status_bar_data_in_ool(buf: &[u8]) -> Option<usize> {
 /// Enrich an in-place 4,184-byte `UIStatusBarData` buffer with missing time, Wi-Fi,
 /// and cellular signal indicators while preserving battery and all other fields.
 pub fn patch_status_bar_data(data: &mut [u8], snap: &StatusBarSnapshot) -> PatchSummary {
-    debug_assert_eq!(data.len(), UI_STATUS_BAR_DATA_SIZE);
+    if data.len() != UI_STATUS_BAR_DATA_SIZE {
+        return PatchSummary::default();
+    }
     let mut summary = PatchSummary::default();
 
     // 1. Top-left StatusBar Time & Date
@@ -675,9 +677,18 @@ fn read_bplist17_uint(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
     }
 }
 
+const MAX_BPLIST17_BACKREF_HOPS: u8 = 32;
+
 /// Read a NUL-terminated `bplist17` C-string (`0x70..=0x7f`) or backreference (`0x81`/`0x82`/`0x84`/`0x88`),
 /// returning `(str_without_nul, next_pos)`.
 fn read_bplist17_cstr(buf: &[u8], pos: usize) -> Option<(&str, usize)> {
+    read_bplist17_cstr_depth(buf, pos, 0)
+}
+
+fn read_bplist17_cstr_depth(buf: &[u8], pos: usize, depth: u8) -> Option<(&str, usize)> {
+    if depth >= MAX_BPLIST17_BACKREF_HOPS {
+        return None;
+    }
     let tag = *buf.get(pos)?;
     if (0x80..=0x8f).contains(&tag) {
         let (target, next) = match tag {
@@ -696,7 +707,7 @@ fn read_bplist17_cstr(buf: &[u8], pos: usize) -> Option<(&str, usize)> {
         if target >= pos {
             return None;
         }
-        let (s, _) = read_bplist17_cstr(buf, target)?;
+        let (s, _) = read_bplist17_cstr_depth(buf, target, depth + 1)?;
         return Some((s, next));
     }
     if !(0x70..=0x7f).contains(&tag) {
@@ -1555,27 +1566,43 @@ where
     let mut containers = Vec::new();
     let (data_off, old_len, old_padded) =
         find_xpc_bplist_data(bytes, root_off, &mut containers, 0)?;
-    let (new_bplist, summary) = rewriter(&bytes[data_off + 8..data_off + 8 + old_len])?;
+    let splice_start = data_off.checked_add(8)?;
+    let old_data_end = splice_start.checked_add(old_len)?;
+    let splice_end = splice_start.checked_add(old_padded)?;
+    if old_data_end > bytes.len() || splice_end > bytes.len() {
+        return None;
+    }
+    let (new_bplist, summary) = rewriter(&bytes[splice_start..old_data_end])?;
 
     let new_len = new_bplist.len();
     let new_padded = align4(new_len);
     let delta = new_padded as isize - old_padded as isize;
+
+    // Validate all container lengths before mutating `bytes` so a malformed
+    // payload never leaves partially-updated headers or panics on splice.
+    let mut updated_containers = Vec::with_capacity(containers.len());
+    for len_off in containers {
+        if len_off.checked_add(4)? > bytes.len() {
+            return None;
+        }
+        let old_clen = read_u32_le(bytes, len_off) as isize;
+        let new_clen = old_clen.checked_add(delta)?;
+        if new_clen < 0 || new_clen > u32::MAX as isize {
+            return None;
+        }
+        updated_containers.push((len_off, new_clen as u32));
+    }
 
     let mut replacement = Vec::with_capacity(new_padded);
     replacement.extend_from_slice(&new_bplist);
     replacement.resize(new_padded, 0);
 
     // Update container length fields before splicing.
-    for len_off in containers {
-        let old_clen = read_u32_le(bytes, len_off) as isize;
-        let new_clen = old_clen.checked_add(delta)?;
-        if new_clen < 0 {
-            return None;
-        }
-        write_u32_le(bytes, len_off, new_clen as u32);
+    for (len_off, new_clen) in updated_containers {
+        write_u32_le(bytes, len_off, new_clen);
     }
     write_u32_le(bytes, data_off + 4, new_len as u32);
-    bytes.splice(data_off + 8..data_off + 8 + old_padded, replacement);
+    bytes.splice(splice_start..splice_end, replacement);
     let new_msgh_size = bytes.len() as u32;
     write_u32_le(bytes, 4, new_msgh_size);
     Some(summary)

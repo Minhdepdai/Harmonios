@@ -23,13 +23,29 @@ struct SocketFcntlState {
     status_flags: u64,
 }
 
+static SOCKET_FCNTL_MAP: OnceLock<Mutex<HashMap<(usize, u32), SocketFcntlState>>> = OnceLock::new();
+
 fn socket_fcntl_map() -> &'static Mutex<HashMap<(usize, u32), SocketFcntlState>> {
-    static MAP: OnceLock<Mutex<HashMap<(usize, u32), SocketFcntlState>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    SOCKET_FCNTL_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn process_key(process: &Process) -> usize {
     Arc::as_ptr(&process.vpm_inbox) as usize
+}
+
+pub(crate) fn on_close_fd(process: &Process, guest: u32) {
+    if let Some(map) = SOCKET_FCNTL_MAP.get() {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&(process_key(process), guest));
+    }
+}
+
+pub(crate) fn on_process_exit(process: &Process) {
+    if let Some(map) = SOCKET_FCNTL_MAP.get() {
+        let key = process_key(process);
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|&(proc_key, _), _| proc_key != key);
+    }
 }
 
 fn reset_socket_fcntl_state(process: &Process, guest: u32, host_fd: i32) {
@@ -550,7 +566,10 @@ fn host_sockaddr_to_darwin(host_addr: &[u8], out: &mut [u8; 28]) -> usize {
         out.fill(0);
         out[0] = 16;
         out[1] = 2; // Darwin AF_INET
-        out[2..8].copy_from_slice(&host_addr[2..8]);
+        let avail = host_addr.len().min(8);
+        if avail > 2 {
+            out[2..avail].copy_from_slice(&host_addr[2..avail]);
+        }
         16
     }
 }
@@ -641,7 +660,8 @@ fn accept_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     reset_socket_fcntl_state(process, guest, accepted);
     if addr_ptr != 0 && len_ptr != 0 {
         let mut darwin_sa = [0u8; 28];
-        let sa_len = host_sockaddr_to_darwin(&host_addr[..host_len as usize], &mut darwin_sa);
+        let clamped_len = (host_len as usize).min(host_addr.len());
+        let sa_len = host_sockaddr_to_darwin(&host_addr[..clamped_len], &mut darwin_sa);
         let write_len = guest_cap.min(sa_len);
         copy_out(process, addr_ptr, &darwin_sa[..write_len])?;
         copy_out(process, len_ptr, &(sa_len as u32).to_le_bytes())?;
@@ -731,7 +751,8 @@ fn sock_endpoint_name(process: &Process, frame: &TrapFrame, peer: bool) -> Resul
         return Err(57); // ENOTCONN
     }
     let mut darwin_sa = [0u8; 28];
-    let sa_len = host_sockaddr_to_darwin(&host_addr[..host_len as usize], &mut darwin_sa);
+    let clamped_len = (host_len as usize).min(host_addr.len());
+    let sa_len = host_sockaddr_to_darwin(&host_addr[..clamped_len], &mut darwin_sa);
     let write_len = guest_cap.min(sa_len);
     copy_out(process, addr_ptr, &darwin_sa[..write_len])?;
     copy_out(process, len_ptr, &(sa_len as u32).to_le_bytes())?;

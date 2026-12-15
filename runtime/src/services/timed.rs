@@ -48,14 +48,43 @@ impl NativeTimedEngine {
         (unix_secs - APPLE_REFERENCE_EPOCH_OFFSET_SECS) + offset_secs
     }
 
+    fn extract_zoneinfo_name(path: &str) -> Option<String> {
+        let (_, tz) = path.rsplit_once("zoneinfo/")?;
+        let tz = tz.trim().trim_start_matches('/');
+        if !tz.is_empty() && !tz.contains("..") {
+            Some(tz.to_string())
+        } else {
+            None
+        }
+    }
+
     fn current_timezone_name() -> String {
         if let Ok(tz) = std::env::var("TZ") {
             let trimmed = tz.trim().trim_start_matches(':');
+            if let Some(zone) = Self::extract_zoneinfo_name(trimmed) {
+                return zone;
+            }
             if !trimmed.is_empty() {
                 return trimmed.to_string();
             }
         }
-        "Asia/Shanghai".to_string()
+        if let Ok(target) = std::fs::read_link("/etc/localtime") {
+            if let Some(zone) = target.to_str().and_then(Self::extract_zoneinfo_name) {
+                return zone;
+            }
+        }
+        if let Ok(canonical) = std::fs::canonicalize("/etc/localtime") {
+            if let Some(zone) = canonical.to_str().and_then(Self::extract_zoneinfo_name) {
+                return zone;
+            }
+        }
+        if let Ok(contents) = std::fs::read_to_string("/etc/timezone") {
+            let trimmed = contents.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        "UTC".to_string()
     }
 
     /// Handle an XPC message sent to `com.apple.timed.xpc`.
@@ -243,5 +272,22 @@ mod tests {
             ),
             Some(false)
         );
+    }
+
+    #[test]
+    fn extract_zoneinfo_parses_standard_localtime_targets() {
+        assert_eq!(
+            NativeTimedEngine::extract_zoneinfo_name("/var/db/timezone/zoneinfo/America/Los_Angeles"),
+            Some("America/Los_Angeles".to_string())
+        );
+        assert_eq!(
+            NativeTimedEngine::extract_zoneinfo_name("../usr/share/zoneinfo/Europe/Berlin"),
+            Some("Europe/Berlin".to_string())
+        );
+        assert_eq!(
+            NativeTimedEngine::extract_zoneinfo_name("/etc/localtime"),
+            None
+        );
+        assert!(!NativeTimedEngine::current_timezone_name().is_empty());
     }
 }

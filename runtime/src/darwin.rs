@@ -1925,6 +1925,7 @@ impl Process {
                 if let (Some(_open), Some(close)) = (self.open, self.close) {
                     let close_fd = frame.arguments[0] as u32;
                     self.fcntl_state.on_close(close_fd);
+                    network::on_close_fd(self, close_fd);
                     pty::on_close(self, close_fd);
                     #[cfg(unix)]
                     if let Some(hfd) = self.files.host(close_fd) {
@@ -2179,12 +2180,14 @@ impl Process {
                             if err != 0 { err } else { Errno::Ebadf.code() },
                         );
                     }
+                    let old_ofd_id = self.files.ofd_id(old_fd).unwrap_or(0);
                     if unsafe {
-                        self.files.insert_at(
+                        self.files.insert_at_with_ofd(
                             new_fd,
                             cloned,
                             path_slice,
                             lease.kind(),
+                            old_ofd_id,
                             self.host_context,
                             Some(close),
                         )
@@ -3478,8 +3481,11 @@ impl Drop for Process {
             files::cleanup_process(self.pid);
             self.posix_extras.apply_sysv_sem_undo_for_pid(self.pid);
         }
+        network::on_process_exit(self);
         if let Some(close) = self.close {
             self.files.drain(|fd| unsafe {
+                #[cfg(unix)]
+                sim_socket::on_close_host_fd(fd);
                 close(self.host_context, fd);
             });
         }

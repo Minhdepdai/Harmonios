@@ -470,11 +470,21 @@ impl Objects {
             {
                 let result = process.ports.deallocate(port);
                 if result != KernReturn::Success.code() {
-                    slot.store(value, Ordering::Release);
+                    let _ = slot.compare_exchange(
+                        port | Self::TERMINATED,
+                        value,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
                     return result;
                 }
                 if !process.ports.has_send(port) {
-                    slot.store(0, Ordering::Release);
+                    let _ = slot.compare_exchange(
+                        port | Self::TERMINATED,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                 }
                 self.clear_extended(port);
                 return KernReturn::Success.code();
@@ -547,18 +557,33 @@ impl Objects {
         if port == 0 || value & (Self::RUNNING | Self::ATTACHED) == 0 {
             return;
         }
+        if slot
+            .compare_exchange(
+                value,
+                port | Self::TERMINATED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
         if let Some(current) = get(process) {
             if current.port == port {
                 CURRENT.set(Current::default());
             }
         }
-        slot.store(port | Self::TERMINATED, Ordering::Release);
         self.clear_extended(port);
         if value & Self::SELF_REF != 0 {
             process.ports.deallocate(port);
         }
         if !process.ports.has_send(port) {
-            slot.store(0, Ordering::Release);
+            let _ = slot.compare_exchange(
+                port | Self::TERMINATED,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 }

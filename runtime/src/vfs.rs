@@ -9,6 +9,7 @@ use std::sync::Mutex;
 const FREE: i32 = -1;
 const INSERTING: i32 = -2;
 const CLOSING: i32 = -3;
+const TAKING: i32 = -4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -165,6 +166,21 @@ impl Files {
         context: *const c_void,
         close_cb: Option<CloseDescriptor>,
     ) -> bool {
+        self.insert_at_with_ofd(guest, host, path, kind, 0, context, close_cb)
+    }
+    /// # Safety
+    /// If `close_cb` is `Some`, `context` must be valid to pass to `close_cb`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn insert_at_with_ofd(
+        &self,
+        guest: u32,
+        host: i32,
+        path: &[u8],
+        kind: DescriptorKind,
+        ofd_id: u64,
+        context: *const c_void,
+        close_cb: Option<CloseDescriptor>,
+    ) -> bool {
         if host < 0 || path.len() >= 1024 || path.contains(&0) {
             return false;
         }
@@ -181,15 +197,18 @@ impl Files {
         {
             return false;
         }
+        let assigned_ofd = if ofd_id == 0 {
+            self.next_ofd_id.fetch_add(1, Ordering::Relaxed)
+        } else {
+            ofd_id
+        };
         self.paths
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(guest as usize, path.to_vec().into_boxed_slice());
         entry.kind.store(kind as u8, Ordering::Relaxed);
         entry.synthetic_dir_emitted.store(0, Ordering::Relaxed);
-        entry
-            .ofd_id
-            .store(self.next_ofd_id.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        entry.ofd_id.store(assigned_ofd, Ordering::Relaxed);
         entry.descriptor.store(host, Ordering::Release);
         true
     }
@@ -244,6 +263,10 @@ impl Files {
         let entry = self.entries.get(guest as usize)?;
         loop {
             let host = entry.descriptor.load(Ordering::Acquire);
+            if host == TAKING {
+                std::hint::spin_loop();
+                continue;
+            }
             if host < 0 {
                 return None;
             }
@@ -316,11 +339,11 @@ impl Files {
             }
             entry
                 .descriptor
-                .compare_exchange(host, CLOSING, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(host, TAKING, Ordering::AcqRel, Ordering::Acquire)
                 .ok()?;
             if entry.operations.load(Ordering::Acquire) != 0 {
                 let _ = entry.descriptor.compare_exchange(
-                    CLOSING,
+                    TAKING,
                     host,
                     Ordering::Release,
                     Ordering::Relaxed,
@@ -329,7 +352,7 @@ impl Files {
             }
             entry
                 .descriptor
-                .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(TAKING, FREE, Ordering::AcqRel, Ordering::Acquire)
                 .ok()?;
             self.paths
                 .lock()

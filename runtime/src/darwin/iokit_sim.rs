@@ -910,11 +910,24 @@ fn shared_event_sync() -> &'static (Mutex<SharedEventTable>, Condvar) {
     SHARED_EVENT_TABLE.get_or_init(|| (Mutex::new(SharedEventTable::default()), Condvar::new()))
 }
 
+const MAX_SHARED_EVENTS: usize = 4096;
+
 /// Register a shared event for `(pid, port)`. When `port == 0`, allocates a
 /// non-zero fallback port (`0x7f00_0000 | id`). Returns `(event_id, final_port)`.
 pub fn register_shared_event(pid: u32, port: u32) -> (u64, u32) {
     let (mtx, _) = shared_event_sync();
     let mut table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    if table.values.len() >= MAX_SHARED_EVENTS {
+        let mut ids: Vec<u64> = table.values.keys().copied().collect();
+        ids.sort_unstable();
+        let evict_count = ids.len() / 2;
+        for stale_id in ids.into_iter().take(evict_count) {
+            table.values.remove(&stale_id);
+            table.refcounts.remove(&stale_id);
+            table.pid_port_to_id.retain(|_, v| *v != stale_id);
+            table.port_to_id.retain(|_, v| *v != stale_id);
+        }
+    }
     let id = table.next_id;
     table.next_id = table.next_id.wrapping_add(1).max(1);
     let final_port = if port != 0 {
@@ -927,6 +940,40 @@ pub fn register_shared_event(pid: u32, port: u32) -> (u64, u32) {
     table.pid_port_to_id.insert((pid, final_port), id);
     table.port_to_id.insert(final_port, id);
     (id, final_port)
+}
+
+fn cleanup_shared_events_for_pid(pid: u32) {
+    let (mtx, cvar) = shared_event_sync();
+    let mut table = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let removed_ids: Vec<u64> = table
+        .pid_port_to_id
+        .iter()
+        .filter_map(|(&(p, _), &id)| (p == pid).then_some(id))
+        .collect();
+    if removed_ids.is_empty() {
+        return;
+    }
+    table.pid_port_to_id.retain(|&(p, _), _| p != pid);
+    let mut dropped_any = false;
+    for event_id in removed_ids {
+        let remove_all = match table.refcounts.get_mut(&event_id) {
+            Some(rc) if *rc > 1 => {
+                *rc -= 1;
+                false
+            }
+            _ => true,
+        };
+        if remove_all {
+            table.refcounts.remove(&event_id);
+            table.values.remove(&event_id);
+            table.pid_port_to_id.retain(|_, v| *v != event_id);
+            table.port_to_id.retain(|_, v| *v != event_id);
+            dropped_any = true;
+        }
+    }
+    if dropped_any {
+        cvar.notify_all();
+    }
 }
 
 /// Look up a shared event ID by `(pid, port)`, falling back to global `port`
@@ -1356,6 +1403,7 @@ pub fn cleanup_process(pid: u32) {
             }
         }
     }
+    cleanup_shared_events_for_pid(pid);
     detach_app_window(pid);
 }
 
@@ -3164,18 +3212,14 @@ fn ensure_hid_service_locked<'a>(
     hid.services.last_mut().unwrap()
 }
 
-fn hid_enqueue_bytes(svc: &mut HidServiceBinding, data: &[u8]) {
+fn hid_enqueue_bytes(svc: &mut HidServiceBinding, data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if svc.host_queue.is_null() || svc.notify_port == 0 || svc.owner_pid == 0 {
-        return;
+        return None;
     }
-    let Some(size) = u32::try_from(data.len()).ok() else {
-        return;
-    };
-    let Some(entry) = size.checked_add(4) else {
-        return;
-    };
+    let size = u32::try_from(data.len()).ok()?;
+    let entry = size.checked_add(4)?;
     if entry == 0 || entry >= HID_QUEUE_SIZE {
-        return;
+        return None;
     }
     unsafe {
         let head_atom = &*(svc.host_queue.add(1) as *const AtomicU32);
@@ -3183,7 +3227,7 @@ fn hid_enqueue_bytes(svc: &mut HidServiceBinding, data: &[u8]) {
         let head = head_atom.load(Ordering::Acquire);
         let tail = tail_atom.load(Ordering::Acquire);
         if head > HID_QUEUE_SIZE || tail > HID_QUEUE_SIZE {
-            return;
+            return None;
         }
         let entries_base = svc.host_queue.add(3) as *mut u8;
 
@@ -3212,7 +3256,7 @@ fn hid_enqueue_bytes(svc: &mut HidServiceBinding, data: &[u8]) {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), entries_base.add(4), data.len());
                 entry
             } else {
-                return;
+                return None;
             }
         } else if head - tail > entry {
             std::ptr::copy_nonoverlapping(
@@ -3227,24 +3271,22 @@ fn hid_enqueue_bytes(svc: &mut HidServiceBinding, data: &[u8]) {
             );
             tail + entry
         } else {
-            return;
+            return None;
         };
 
         tail_atom.store(new_tail, Ordering::Release);
         if tail == head_atom.load(Ordering::Acquire) {
-            // Queue transitioned empty -> non-empty: deliver a 24-byte Mach notification
-            // to `backboardd`'s `IOSharedDataQueue` notification receive port!
+            // Queue transitioned empty -> non-empty: return a 24-byte Mach notification
+            // to deliver AFTER `REGISTRY` and `HID_RUNTIME` locks are released so we
+            // never nest `MachHub::inner` inside `iokit_sim` locks.
             let mut msg = vec![0u8; 24];
             msg[0..4].copy_from_slice(&0x1100u32.to_le_bytes()); // MOVE_SEND local
             msg[4..8].copy_from_slice(&24u32.to_le_bytes());
             msg[12..16].copy_from_slice(&svc.notify_port.to_le_bytes());
-            let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
-                svc.owner_pid,
-                svc.notify_port,
-                msg,
-            );
+            return Some((svc.owner_pid, svc.notify_port, msg));
         }
     }
+    None
 }
 
 /// Inject a multi-touch contact (`finger` 0..4, `phase` 0=Down, 1=Move, 2=Up, 3=Cancel,
@@ -3254,7 +3296,7 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         return;
     }
     ensure_registry_loaded();
-    let sender_id = {
+    let pending_notify = {
         let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
         let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
         let Some(svc_idx) = hid
@@ -3401,67 +3443,81 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
                 cy
             );
         }
-        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes);
-        node_id
+        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes)
     };
-    let _ = sender_id;
+    if let Some((owner_pid, notify_port, msg)) = pending_notify {
+        let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
+            owner_pid,
+            notify_port,
+            msg,
+        );
+    }
 }
 
 /// Inject a hardware button event (e.g. `usage_page=0x0C, usage=0x40` for Home,
 /// `0x30` for Lock/Power, `0xE9`/`0xEA` for Volume Up/Down).
 pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) {
     ensure_registry_loaded();
-    let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
-    let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
-        RINGER_ON.store(down, Ordering::Release);
+    let pending_notify = {
+        let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
+        let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
+            RINGER_ON.store(down, Ordering::Release);
+        }
+        let target_pair = if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
+            (USAGE_PAGE_TELEPHONY, USAGE_TELEPHONY_PHONE)
+        } else {
+            (USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL)
+        };
+        let Some(svc_idx) = hid
+            .services
+            .iter()
+            .position(|s| (s.usage_page, s.usage) == target_pair)
+        else {
+            return;
+        };
+        let node_id = reg
+            .nodes
+            .get(hid.services[svc_idx].node)
+            .map(|n| n.id)
+            .unwrap_or(0x1_0000_0109);
+        let ts = mach_time_of(&mut hid.services[svc_idx].input_time_ns, time_ns);
+        let elem = HidKeyboardElement {
+            h: HidEventHeader {
+                timestamp: ts,
+                sender: node_id,
+                options: 1,
+                attribute_length: 0,
+                event_count: 1,
+            },
+            e: HidKeyboardEventData {
+                size: std::mem::size_of::<HidKeyboardEventData>() as u32,
+                event_type: 3, // kIOHIDEventTypeKeyboard
+                options: 1,
+                depth: 0,
+                reserved: [0; 3],
+                usage_page: usage_page as u16,
+                usage: usage as u16,
+                down: u32::from(down),
+                flags: 0,
+                press_count: 1,
+            },
+        };
+        let raw_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&elem as *const HidKeyboardElement).cast::<u8>(),
+                std::mem::size_of::<HidKeyboardElement>(),
+            )
+        };
+        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes)
+    };
+    if let Some((owner_pid, notify_port, msg)) = pending_notify {
+        let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
+            owner_pid,
+            notify_port,
+            msg,
+        );
     }
-    let target_pair = if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
-        (USAGE_PAGE_TELEPHONY, USAGE_TELEPHONY_PHONE)
-    } else {
-        (USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL)
-    };
-    let Some(svc_idx) = hid
-        .services
-        .iter()
-        .position(|s| (s.usage_page, s.usage) == target_pair)
-    else {
-        return;
-    };
-    let node_id = reg
-        .nodes
-        .get(hid.services[svc_idx].node)
-        .map(|n| n.id)
-        .unwrap_or(0x1_0000_0109);
-    let ts = mach_time_of(&mut hid.services[svc_idx].input_time_ns, time_ns);
-    let elem = HidKeyboardElement {
-        h: HidEventHeader {
-            timestamp: ts,
-            sender: node_id,
-            options: 1,
-            attribute_length: 0,
-            event_count: 1,
-        },
-        e: HidKeyboardEventData {
-            size: std::mem::size_of::<HidKeyboardEventData>() as u32,
-            event_type: 3, // kIOHIDEventTypeKeyboard
-            options: 1,
-            depth: 0,
-            reserved: [0; 3],
-            usage_page: usage_page as u16,
-            usage: usage as u16,
-            down: u32::from(down),
-            flags: 0,
-            press_count: 1,
-        },
-    };
-    let raw_bytes = unsafe {
-        std::slice::from_raw_parts(
-            (&elem as *const HidKeyboardElement).cast::<u8>(),
-            std::mem::size_of::<HidKeyboardElement>(),
-        )
-    };
-    hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes);
 }
 
 // ---- MIG Request & Reply Wire Helpers ----
