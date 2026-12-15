@@ -127,7 +127,7 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     }
     std::string error;
     if (!wxCacheLoaded) {
-        error=hm_map_signed_guest_view(cacheAnchor,cacheView,0,{8ULL<<30,1024,true});
+        error=hm_map_signed_guest_view(cacheAnchor,cacheView,0,{8ULL<<30,1024,true,foregroundPriority});
         if(!error.empty())return "private-cache-"+error;
     }
     error=hm_map_signed_guest_view(boot->dyldImage,runtimeView,0,{256ULL<<20,1024});

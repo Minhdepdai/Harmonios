@@ -11,6 +11,7 @@ struct HmGuestSessionOwner {
     HmSignedGuestView cacheView,runtimeView,targetView;
     HmTargetDescriptor descriptor {};
     std::string executable,sysroot;
+    bool foregroundPriority = false;
     std::atomic<bool> executionActive {false};
     HmCacheImage cache;
     hm::probe::GuestSessionState session;

@@ -444,6 +444,7 @@ uint64_t HmDataPager::CurrentMemAvailMb() {
 }
 
 void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
+    const uint64_t vmSizeGb = ParseProcKb("/proc/self/status", "VmSize:") / (1024 * 1024);
     const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
     const uint64_t rssAnonMb = ParseProcKb("/proc/self/status", "RssAnon:") / 1024;
     const uint64_t rssFileMb = ParseProcKb("/proc/self/status", "RssFile:") / 1024;
@@ -463,9 +464,10 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
     const auto cfg = GetGlobalConfig();
 
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-        "SimMemStats#%{public}d procs=%{public}zu thr=%{public}llu VmRSS=%{public}lluMB(anon=%{public}llu file=%{public}llu shmem=%{public}llu) PSS=%{public}lluMB VmSwap=%{public}lluMB(SwapPss=%{public}lluMB) MemAvail=%{public}lluMB SwapFree=%{public}lluMB vmas=%{public}zu pager(clean=%{public}lluMB rebased=%{public}lluMB anon=%{public}lluMB bgReclaimed=%{public}lluMB/%{public}llu mode=%{public}s/%{public}s/%{public}lluKB)",
+        "SimMemStats#%{public}d procs=%{public}zu thr=%{public}llu VmSize=%{public}lluGB VmRSS=%{public}lluMB(anon=%{public}llu file=%{public}llu shmem=%{public}llu) PSS=%{public}lluMB VmSwap=%{public}lluMB(SwapPss=%{public}lluMB) MemAvail=%{public}lluMB SwapFree=%{public}lluMB vmas=%{public}zu pager(clean=%{public}lluMB rebased=%{public}lluMB anon=%{public}lluMB bgReclaimed=%{public}lluMB/%{public}llu mode=%{public}s/%{public}s/%{public}lluKB)",
         round, liveProcs,
         static_cast<unsigned long long>(threads),
+        static_cast<unsigned long long>(vmSizeGb),
         static_cast<unsigned long long>(vmRssMb),
         static_cast<unsigned long long>(rssAnonMb),
         static_cast<unsigned long long>(rssFileMb),

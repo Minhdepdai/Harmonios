@@ -12,6 +12,7 @@ struct HmLazyExecSegment {
 struct HmSignedGuestView {
     void *base = reinterpret_cast<void *>(-1);
     size_t size = 0;
+    int arenaSlot = -1;
     void *entry = nullptr;
     void *originalEntry = nullptr;
     struct Range { uintptr_t start, end; uint32_t flags; };
@@ -34,6 +35,7 @@ struct HmSignedGuestLimits {
     uint64_t maxSpan = 64ULL * 1024 * 1024;
     uint16_t maxSegments = 64;
     bool lazyExec = false;
+    bool foregroundPriority = false;
 };
 std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &,
     uint64_t anchorAddend=0,HmSignedGuestLimits limits={});

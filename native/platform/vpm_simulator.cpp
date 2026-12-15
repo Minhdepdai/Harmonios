@@ -1491,6 +1491,19 @@ void RunVirtualProcessThread(SpawnJob job)
             ++s_prepInFlight;
         }
         auto owner = std::make_unique<HmGuestSessionOwner>();
+        const std::string arg1 = job.argv.size() > 1 ? job.argv[1] : std::string();
+        owner->foregroundPriority =
+            (job.pid == 1) ||
+            (job.guestExecutable.find("/launchd") != std::string::npos) ||
+            (job.guestExecutable.find("SpringBoard") != std::string::npos) ||
+            (job.guestExecutable.find("backboardd") != std::string::npos) ||
+            (job.guestExecutable.find("runningboardd") != std::string::npos) ||
+            (job.guestExecutable.find("splashboard") != std::string::npos) ||
+            (arg1.find("UIKitApplication:") != std::string::npos) ||
+            (arg1.find("splashboard") != std::string::npos) ||
+            ((job.guestExecutable.find(".app/") != std::string::npos) &&
+             (job.guestExecutable.find(".appex/") == std::string::npos) &&
+             (job.guestExecutable.find("PosterBoard") == std::string::npos));
         const std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
         {
             std::lock_guard<std::mutex> pLock(s_prepGateMutex);

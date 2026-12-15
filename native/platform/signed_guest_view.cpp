@@ -14,9 +14,123 @@
 #include <vector>
 
 #include "signed_guest_view.h"
+#include "hm_log.h"
 
 namespace {
 constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
+constexpr size_t kArenaMinSpan = 1ULL << 30; // 1 GiB+ views (dyld_shared_cache)
+constexpr size_t kArenaTargetSlots = 56;   // 56 * 6 GiB = 336 GiB, leaving ~65+ GiB VA for heaps/stacks/Vulkan/targetViews
+constexpr size_t kArenaForegroundReserve = 8;
+
+struct VaSlotArena {
+    std::mutex mutex;
+    bool initialized = false;
+    size_t slotStride = 0;
+    std::vector<uintptr_t> slotBases;
+    std::vector<bool> used;
+};
+
+VaSlotArena &Arena() {
+    static VaSlotArena arena;
+    return arena;
+}
+
+void *ReserveAbovePageZero(size_t length) noexcept;
+
+enum class ArenaAcquireStatus {
+    Ok,
+    ReservedForForeground,
+    Unavailable,
+};
+
+ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregroundPriority,
+                                    void *&outAddr, int &outSlot) noexcept {
+    outAddr = nullptr;
+    outSlot = -1;
+    if (span < kArenaMinSpan) return ArenaAcquireStatus::Unavailable;
+    auto &a = Arena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    const size_t stride = (span + alignment - 1) & ~(alignment - 1);
+    if (!a.initialized) {
+        a.initialized = true;
+        a.slotStride = stride;
+        // Reserve up to kArenaTargetSlots in descending chunk sizes (16, 8, 4, 2, 1)
+        // so fragmented 39-bit VA spaces still pack all available 6 GiB slots
+        // cleanly without requiring one single 384 GiB contiguous hole.
+        static constexpr size_t kChunkSizes[] = {16, 8, 4, 2, 1};
+        for (size_t chunk : kChunkSizes) {
+            while (a.slotBases.size() + chunk <= kArenaTargetSlots) {
+                const size_t totalBytes = chunk * stride + alignment;
+                void *raw = ReserveAbovePageZero(totalBytes);
+                if (raw == MAP_FAILED) break;
+                const auto rawAddr = reinterpret_cast<uintptr_t>(raw);
+                const auto aligned = (rawAddr + alignment - 1) & ~(alignment - 1);
+                const auto prefix = aligned - rawAddr;
+                const auto suffix = totalBytes - prefix - chunk * stride;
+                if (prefix) munmap(raw, prefix);
+                if (suffix) munmap(reinterpret_cast<void *>(aligned + chunk * stride), suffix);
+                constexpr uintptr_t kDarwinCommpageStart = 0x0000000FFFFF0000ULL;
+                constexpr uintptr_t kDarwinCommpageEnd   = 0x0000001000010000ULL;
+                for (size_t k = 0; k < chunk; ++k) {
+                    const uintptr_t sBase = aligned + k * stride;
+                    if (sBase < kDarwinCommpageEnd && sBase + stride > kDarwinCommpageStart) {
+                        // Never occupy the fixed Darwin commpage VA (0x0FFFFFC000).
+                        munmap(reinterpret_cast<void *>(sBase), stride);
+                        continue;
+                    }
+                    a.slotBases.push_back(sBase);
+                    a.used.push_back(false);
+                }
+            }
+        }
+        // Keep ~16 GiB (2-3 slots) unreserved for dynamic heaps/stacks/Vulkan
+        // if we packed near the entire 39-bit VA ceiling.
+        const size_t keepHeadroom = a.slotBases.size() > 54 ? 2 : 0;
+        for (size_t k = 0; k < keepHeadroom && !a.slotBases.empty(); ++k) {
+            munmap(reinterpret_cast<void *>(a.slotBases.back()), stride);
+            a.slotBases.pop_back();
+            a.used.pop_back();
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+            "CacheVaArena reserved slots=%{public}zu (fgReserve=%{public}zu) stride=%{public}zuMB total=%{public}zuGB",
+            a.slotBases.size(), kArenaForegroundReserve, stride >> 20,
+            (a.slotBases.size() * stride) >> 30);
+    }
+    if (a.slotBases.empty() || span > a.slotStride) {
+        return ArenaAcquireStatus::Unavailable;
+    }
+    size_t freeCount = 0;
+    int firstFree = -1;
+    for (size_t i = 0; i < a.slotBases.size(); ++i) {
+        if (!a.used[i] && (a.slotBases[i] % alignment) == 0) {
+            if (firstFree < 0) firstFree = static_cast<int>(i);
+            ++freeCount;
+        }
+    }
+    if (firstFree < 0) return ArenaAcquireStatus::Unavailable;
+    if (!foregroundPriority && freeCount <= kArenaForegroundReserve) {
+        return ArenaAcquireStatus::ReservedForForeground;
+    }
+    a.used[static_cast<size_t>(firstFree)] = true;
+    outSlot = firstFree;
+    outAddr = reinterpret_cast<void *>(a.slotBases[static_cast<size_t>(firstFree)]);
+    return ArenaAcquireStatus::Ok;
+}
+
+void ReleaseArenaSlot(int slot) noexcept {
+    if (slot < 0) return;
+    auto &a = Arena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    const auto idx = static_cast<size_t>(slot);
+    if (idx < a.used.size()) {
+        // Re-park the slot as PROT_NONE | MAP_NORESERVE instead of munmap so
+        // small allocations (stacks/heaps/Vulkan) never fragment the 6 GiB hole.
+        void *slotBase = reinterpret_cast<void *>(a.slotBases[idx]);
+        (void)mmap(slotBase, a.slotStride, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        a.used[idx] = false;
+    }
+}
 
 int AcquireSharedReadOnlyFd(const char *path) noexcept {
     if (!path || !path[0]) return -1;
@@ -69,8 +183,14 @@ void *ReserveAbovePageZero(size_t length) noexcept {
 } // namespace
 
 void HmSignedGuestView::Clear() noexcept {
-    if(base!=MAP_FAILED) munmap(base,size);
-    base=MAP_FAILED;size=0;entry=originalEntry=originalBase=nullptr;ranges.clear();lazyExecSegments.clear();
+    if (arenaSlot >= 0) {
+        ReleaseArenaSlot(arenaSlot);
+        arenaSlot = -1;
+    } else if (base != MAP_FAILED) {
+        munmap(base, size);
+    }
+    base = MAP_FAILED; size = 0; entry = originalEntry = originalBase = nullptr;
+    ranges.clear(); lazyExecSegments.clear();
 }
 HmSignedGuestView::~HmSignedGuestView() { Clear(); }
 uint8_t *HmSignedGuestView::Alias(const void *original,size_t count,uint32_t flags) const noexcept {
@@ -141,14 +261,26 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     bool complete=false;
     struct Rollback { HmSignedGuestView &view;bool &complete;~Rollback(){if(!complete)view.Clear();} } rollback{alias,complete};
     alias.size = span;
-    void *reservation=ReserveAbovePageZero(span+alignment);
-    if (reservation==MAP_FAILED) { alias.base=MAP_FAILED;return error("reserve-alias"); }
-    const auto raw=reinterpret_cast<uintptr_t>(reservation);
-    const auto aligned=(raw+alignment-1)&~(alignment-1);
-    const auto prefix=aligned-raw,suffix=span+alignment-prefix-span;
-    if (prefix) munmap(reservation,prefix);
-    if (suffix) munmap(reinterpret_cast<void *>(aligned+span),suffix);
-    alias.base=reinterpret_cast<void *>(aligned);
+    int slot = -1;
+    void *arenaAddr = nullptr;
+    const auto arenaSt = AcquireArenaSlot(span, alignment, limits.foregroundPriority, arenaAddr, slot);
+    if (arenaSt == ArenaAcquireStatus::Ok && arenaAddr) {
+        alias.base = arenaAddr;
+        alias.arenaSlot = slot;
+    } else if (arenaSt == ArenaAcquireStatus::ReservedForForeground) {
+        alias.base = MAP_FAILED;
+        return error("reserve-alias-fg-reserved");
+    } else {
+        void *reservation = ReserveAbovePageZero(span + alignment);
+        if (reservation == MAP_FAILED) { alias.base = MAP_FAILED; return error("reserve-alias"); }
+        const auto raw = reinterpret_cast<uintptr_t>(reservation);
+        const auto aligned = (raw + alignment - 1) & ~(alignment - 1);
+        const auto prefix = aligned - raw, suffix = span + alignment - prefix - span;
+        if (prefix) munmap(reservation, prefix);
+        if (suffix) munmap(reinterpret_cast<void *>(aligned + span), suffix);
+        alias.base = reinterpret_cast<void *>(aligned);
+        alias.arenaSlot = -1;
+    }
     const int sharedFd = limits.lazyExec ? AcquireSharedReadOnlyFd(info.dli_fname) : -1;
     for (const auto &segment : segments) {
         if (segment.p_type != PT_LOAD || !segment.p_memsz) continue;

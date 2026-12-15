@@ -11,7 +11,7 @@
    - **自适应后台低优先级回收线程（`nice +15`）**：全量游标轮询冷守护进程，按 `MemAvailable`/`PSS`/`majFlt/s` 动态调整回收预算并保护 `SpringBoard`/`backboardd`/`launchd`/`runningboardd`/前台 App，彻底移除 `PROT_NONE`/`PUNCH_HOLE` 活跃数据回收路径。
 3. **MRT-AL10 真机对照实测（对比基线 `sim_361`）**：
    - **基线 A（`sim_361`，`memfd` 256 KiB）**：47 进程触顶 `vmas = 65,535`（`errno=12`、`dasd` `VPM fault`），`MemAvailable` 跌至 `3,204 MB`。
-   - **最终方案（`vCode 1000366`，`tmpfile` + 2 MiB + 首触整段 RO + 自适应 `MADV_PAGEOUT`）**：**56–58 进程稳定运行**，总 VMA 降至 **`37,635`**（`pack` VMA 从 13,471 降至 `319`，每新增进程 ~576 VMA，理论可撑 104+ 虚拟进程），`MemAvailable` 维持 **`4,963–5,193 MB`**（净省 ~1.8 GiB），`VmRSS` `6,354 → 5,395 MB` / `PSS` `2,835 → 2,513 MB` 平稳回落，`VmSwap` 仅 `166 MB`；完整进入 iOS 27 桌面且点击 `Settings` 正常拉起 `com.apple.Preferences`；0 `VPM fault` / 0 `ENOMEM` / 0 `SIGBUS` / 0 `40601000` / 0 GPU Reset / `com.ohos.sceneboard` 全程零重启；宿主机 `runtime` 单测 **536 passed, 0 failed, 5 ignored**。
+   - **最终方案（`vCode 1000370`，`tmpfile` + 2 MiB + 首触整段 RO + 自适应 `MADV_PAGEOUT` + 分块 `CacheVaArena` 54 槽位 / 8 前台专用槽位）**：解决 39-bit VA（512 GiB）碎片导致 56–60 进程后 `private-cache-reserve-alias` 阻塞前台 App 启动的问题（跳过固定 Darwin Commpage `0x0FFFFFC000`）；总 VMA 降至 **`32,830–34,496`**（`pack` VMA 降至 `277`），`MemAvailable` 维持 **`4,824–5,201 MB`**（净省 ~1.8 GiB），`VmSwap` 仅 `164 MB`；实测完整进入 iOS 27 桌面后点击 `Settings` **秒开原生设置主界面**（截图核验通过）；0 `VPM fault` / 0 `ENOMEM` / 0 `SIGBUS` / 0 `40601000` / 0 GPU Reset / `com.ohos.sceneboard` 全程零重启；宿主机 `runtime` 单测 **536 passed, 0 failed, 5 ignored**。
    - **未验证边界**：30 分钟长时烤机、100+ 并发压测与帧时间 P95/P99 专项采样待后续补测。
 
 ### 2026-12-15 第一梯队 iOS 守护进程原生 Rust 替换（`logd` / `notifyd` / `cfprefsd` / `timed`，宿主机单测通过，待真机实测）
