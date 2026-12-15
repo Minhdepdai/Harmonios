@@ -1451,6 +1451,14 @@ napi_value DispatchIosSimulatorTouch(napi_env env, napi_callback_info info)
         std::isfinite(timeNsD) && timeNsD > 0) {
         timeNs = static_cast<uint64_t>(timeNsD);
     }
+    if (phase == 0 || phase == 2) {
+        static std::atomic<uint32_t> sTouchLogs {0};
+        if (sTouchLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "DispatchIosSimulatorTouch finger=%{public}u phase=%{public}u x=%{public}.3f y=%{public}.3f",
+                finger, phase, normX, normY);
+        }
+    }
     hm_ios_simulator_touch(finger, phase, static_cast<float>(normX), static_cast<float>(normY), timeNs);
     napi_value result;
     napi_get_boolean(env, true, &result);

@@ -27,13 +27,19 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <signal.h>
 #include <sstream>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+namespace hm::probe {
+void InstallSampleSignalHandler();
+}
 
 extern "C" {
 using HmCFullSpawnCallback = int32_t (*)(
@@ -1159,7 +1165,7 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     }
     auto &sim = Sim();
     const uint64_t count = sim.presentedFrames.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (count == 8) NotifyBootHomeScreenReady();
+    if (count == 14) NotifyBootHomeScreenReady();
     sim.frontSurfaceId.store(baseSurfaceId, std::memory_order_relaxed);
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
@@ -1192,7 +1198,7 @@ void OnSimulatorPresentSurface(
     hm_guest_clock(nullptr, 0, &nowNs);
     sim.lastPresentNs.store(nowNs, std::memory_order_relaxed);
     const uint64_t frameNo = sim.presentedFrames.fetch_add(1, std::memory_order_release) + 1;
-    if (frameNo == 8) NotifyBootHomeScreenReady();
+    if (frameNo == 14) NotifyBootHomeScreenReady();
     hm::probe::GuestSessionScope legacyScope(hm::probe::LegacySession());
     const auto res = hm_harmony_surface_present_bgra(pixels, len, width, height, bytesPerRow);
     if (frameNo <= 10 || (frameNo % 300) == 0) {
@@ -1307,6 +1313,75 @@ void RunVirtualProcessThread(SpawnJob job)
             }
         }
 
+        const bool isAppex = job.guestExecutable.find(".appex/") != std::string::npos;
+        const bool isWallpaperPosterAppex =
+            job.guestExecutable.find("CollectionsPoster.appex/") != std::string::npos ||
+            job.guestExecutable.find("MercuryPosterExtension.appex/") != std::string::npos ||
+            job.guestExecutable.find("LegacyPoster.appex/") != std::string::npos ||
+            job.guestExecutable.find("LoadingPoster.appex/") != std::string::npos ||
+            job.guestExecutable.find("NullPoster.appex/") != std::string::npos;
+        const bool isControlCenter =
+            job.guestExecutable.find("ControlCenter") != std::string::npos ||
+            job.guestExecutable.find("ToggleAirplaneModeExtension") != std::string::npos ||
+            job.guestExecutable.find("ToggleCellularDataModeExtension") != std::string::npos ||
+            job.guestExecutable.find("PersonalHotspotControlExtension") != std::string::npos ||
+            job.guestExecutable.find("WiFiSettingsControlsExtension") != std::string::npos ||
+            job.guestExecutable.find("WirelessModemSettingsControlsExtension") != std::string::npos ||
+            job.guestExecutable.find("DisplayAndBrightnessSettingsExtension") != std::string::npos ||
+            job.guestExecutable.find("SoundAndHapticsControls") != std::string::npos ||
+            job.guestExecutable.find("LauncherControlExtension") != std::string::npos ||
+            job.guestExecutable.find("CalculatorWidget") != std::string::npos ||
+            job.guestExecutable.find("WorldClockWidget") != std::string::npos;
+        // Skip background Home Screen widget extensions and non-essential enterprise/SSO
+        // background daemons that aren't needed for Wallpaper/ControlCenter/Settings/Apps:
+        // each process maps private dyld_shared_cache data and spawning waves of widgets
+        // or background daemons pushed RSS past 5.2 GB and triggered HarmonyOS LMK /
+        // sceneboard resets. Wallpaper, Control Center controls, and WidgetRenderer_Default
+        // (required by chronod to render iOS 18/26/27 Control Center ControlWidgets) stay active.
+        const bool isSkippedWidgetAppex =
+            isAppex && !isWallpaperPosterAppex && !isControlCenter &&
+            (job.guestExecutable.find("Widget") != std::string::npos ||
+             job.guestExecutable.find("NewsTag.appex/") != std::string::npos ||
+             job.guestExecutable.find("NewsToday2.appex/") != std::string::npos);
+        const bool isSkippedBackgroundDaemon =
+            job.guestExecutable.find("WidgetRenderer_Snapshots") != std::string::npos ||
+            job.guestExecutable.find("WidgetRenderer_StandBy") != std::string::npos ||
+            job.guestExecutable.find("WidgetRenderer_CarPlay") != std::string::npos ||
+            job.guestExecutable.find("WidgetRenderer_WatchFaces") != std::string::npos ||
+            job.guestExecutable.find("AppSSODaemon") != std::string::npos ||
+            job.guestExecutable.find("GSSCred") != std::string::npos;
+        const bool isControlCenterXpcProxy =
+            job.argv.size() >= 2 &&
+            (job.argv[1].find("WidgetRenderer-Default") != std::string::npos ||
+             job.argv[1].find("ControlCenter") != std::string::npos ||
+             job.argv[1].find("LauncherControl") != std::string::npos ||
+             job.argv[1].find("CalculatorWidget") != std::string::npos ||
+             job.argv[1].find("WorldClockWidget") != std::string::npos ||
+             job.argv[1].find("ToggleAirplaneMode") != std::string::npos ||
+             job.argv[1].find("ToggleCellularDataMode") != std::string::npos ||
+             job.argv[1].find("PersonalHotspotControl") != std::string::npos ||
+             job.argv[1].find("WiFiSettingsControls") != std::string::npos ||
+             job.argv[1].find("WirelessModemSettingsControls") != std::string::npos ||
+             job.argv[1].find("DisplayAndBrightnessSettings") != std::string::npos ||
+             job.argv[1].find("SoundAndHapticsControls") != std::string::npos);
+        const bool isSkippedWidgetXpcProxy =
+            job.guestExecutable.find("xpcproxy") != std::string::npos &&
+            job.argv.size() >= 2 &&
+            !isControlCenterXpcProxy &&
+            (job.argv[1].find("Widget") != std::string::npos ||
+             job.argv[1].find("com.apple.news.tag") != std::string::npos ||
+             job.argv[1].find("NewsToday") != std::string::npos);
+        if (isSkippedWidgetAppex || isSkippedBackgroundDaemon || isSkippedWidgetXpcProxy) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "VPM skip background %{public}s pid=%{public}u exe=%{public}s",
+                isSkippedWidgetAppex ? "widget appex" : "daemon",
+                job.pid, job.guestExecutable.c_str());
+            hm_vpm_mark_process_exited(job.pid, 0);
+            std::lock_guard<std::mutex> lock(sim.mutex);
+            sim.liveProcs.erase(job.pid);
+            return;
+        }
+
         const HmTargetDescriptor *desc = OpenBundleDescriptor(job.targetSoname, RTLD_NOW | RTLD_LOCAL);
         if (!desc) {
             const char *dlErr = dlerror();
@@ -1378,22 +1453,26 @@ void RunVirtualProcessThread(SpawnJob job)
             return;
         }
         // Defer heavy ExtensionKit `.appex` startup (gallery posters, ControlCenter
-        // controls, widgets) until SpringBoard renders the Home Screen (frame >= 4),
-        // preventing 7-15 concurrent UIKit `.appex`es from starving SpringBoard CPU
-        // and flooding launchd during the White Apple boot phase.
-        const bool isAppex = job.guestExecutable.find(".appex/") != std::string::npos;
-        if (isAppex && Sim().presentedFrames.load(std::memory_order_acquire) < 8) {
+        // controls) until SpringBoard renders the Home Screen (frame >= 14),
+        // preventing concurrent UIKit `.appex`es from starving SpringBoard CPU
+        // and flooding launchd during the White Apple boot phase. Exempt the default
+        // wallpaper poster providers (`CollectionsPoster` / `MercuryPosterExtension`)
+        // so PosterBoard is never stalled while building the Home Screen wallpaper.
+        if (isAppex && !isWallpaperPosterAppex &&
+            Sim().presentedFrames.load(std::memory_order_acquire) < 14) {
             std::unique_lock<std::mutex> gateLock(g_bootGateMutex);
-            g_bootGateCv.wait_for(gateLock, std::chrono::seconds(25), [&]() {
-                return !Sim().running || Sim().presentedFrames.load(std::memory_order_acquire) >= 8;
+            g_bootGateCv.wait_for(gateLock, std::chrono::seconds(35), [&]() {
+                return !Sim().running || Sim().presentedFrames.load(std::memory_order_acquire) >= 14;
             });
             if (!Sim().running) return;
         }
         const bool isXpcProxy = job.guestExecutable.find("xpcproxy") != std::string::npos;
+        const bool isSpringBoard = job.guestExecutable.find("SpringBoard") != std::string::npos;
+        const bool isBackboard = job.guestExecutable.find("backboardd") != std::string::npos;
         const bool isCriticalBoot =
             job.guestExecutable.find("/launchd") != std::string::npos ||
-            job.guestExecutable.find("backboardd") != std::string::npos ||
-            job.guestExecutable.find("SpringBoard") != std::string::npos ||
+            isBackboard ||
+            isSpringBoard ||
             job.guestExecutable.find("runningboardd") != std::string::npos ||
             job.guestExecutable.find("/lsd") != std::string::npos ||
             job.guestExecutable.find("iconservicesagent") != std::string::npos ||
@@ -1402,21 +1481,32 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("coreservicesd") != std::string::npos ||
             job.guestExecutable.find("/profiled") != std::string::npos ||
             job.guestExecutable.find("/mobileactivationd") != std::string::npos;
+        const bool isWallpaperService =
+            isWallpaperPosterAppex ||
+            job.guestExecutable.find("PosterBoard") != std::string::npos ||
+            job.guestExecutable.find("extensionkitservice") != std::string::npos ||
+            job.guestExecutable.find("SBRendererService") != std::string::npos;
         const bool isHeavyDaemon =
             isCriticalBoot ||
+            isWallpaperPosterAppex ||
             job.guestExecutable.find("/installd") != std::string::npos ||
             job.guestExecutable.find("/securityd") != std::string::npos ||
             job.guestExecutable.find("PosterBoard") != std::string::npos ||
             job.guestExecutable.find("chronod") != std::string::npos ||
             job.guestExecutable.find(".app/") != std::string::npos;
-        if (isCriticalBoot) {
-            (void)setpriority(PRIO_PROCESS, 0, -10);
+        // Never raise guest threads above nice 0: out-prioritizing HarmonyOS
+        // `com.ohos.sceneboard` / `render_service` under heavy boot load can starve
+        // system watchdogs and trigger a SystemUI soft-reset back to the lock screen.
+        if (isCriticalBoot || isWallpaperService) {
+            (void)setpriority(PRIO_PROCESS, 0, 0);
         } else if (!isXpcProxy) {
             (void)setpriority(PRIO_PROCESS, 0, 10);
         }
-        // Keep 64/32-page clusters to minimize Linux VMA fragmentation; Level-2
-        // anonymous mprotect fallback in HmDataPager handles any tmpfs ENOSPC.
-        hm_cache_set_data_cluster_pages(owner->cache, isHeavyDaemon ? 64 : 32);
+        // Use 16-page (256 KiB) clusters: the verified sweet spot between VMA count
+        // (~12k-20k VMAs across 50 daemons, well below Linux max_map_count=65535;
+        // 2-page clusters hit 65535 VMAs) and memfd RSS (~2.3-2.6 GB, leaving >4 GB
+        // MemAvailable; 64-page 1 MiB clusters hit >3.7 GB RSS and triggered LMK).
+        hm_cache_set_data_cluster_pages(owner->cache, 16);
 
         uint64_t prepDoneNs = 0;
         hm_guest_clock(nullptr, 0, &prepDoneNs);
@@ -1453,15 +1543,17 @@ void RunVirtualProcessThread(SpawnJob job)
              job.guestExecutable.find("coreservicesd") != std::string::npos)) {
             owner->session.customEnvp.push_back("OS_ACTIVITY_DT_MODE=1");
         }
-        if (job.guestExecutable.find("backboardd") != std::string::npos ||
-            job.guestExecutable.find("SpringBoard") != std::string::npos ||
-            job.guestExecutable.find(".app/") != std::string::npos) {
+        const bool isIconServices =
+            job.guestExecutable.find("iconservicesagent") != std::string::npos;
+        if (isBackboard || isSpringBoard || isIconServices ||
+            job.guestExecutable.find(".app/") != std::string::npos ||
+            isWallpaperPosterAppex ||
+            isControlCenter ||
+            job.guestExecutable.find("SBRendererService") != std::string::npos) {
             owner->session.simNeedsMetalDevice.store(true, std::memory_order_release);
         }
-        const bool isSpringBoard = job.guestExecutable.find("SpringBoard") != std::string::npos;
-        const bool isBackboard = job.guestExecutable.find("backboardd") != std::string::npos;
         owner->session.workqueueWorkerCount.store(
-            isXpcProxy ? 1 : ((isSpringBoard || isBackboard) ? 64 : (isHeavyDaemon ? 24 : 12)),
+            isXpcProxy ? 1 : ((isSpringBoard || isBackboard) ? 64 : (isIconServices ? 24 : ((isHeavyDaemon || isWallpaperService) ? 16 : 12))),
             std::memory_order_release);
         owner->session.rootTid.store(static_cast<uint64_t>(gettid()), std::memory_order_release);
         {
@@ -1816,7 +1908,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         sim.totalSpawns.store(1, std::memory_order_relaxed);
         std::thread(RunVirtualProcessThread, std::move(launchdJob)).detach();
         std::thread([]() {
-            for (int round = 1; round <= 12; ++round) {
+            hm::probe::InstallSampleSignalHandler();
+            for (int round = 1; round <= 20; ++round) {
                 std::this_thread::sleep_for(std::chrono::seconds(8));
                 auto &s = Sim();
                 std::lock_guard<std::mutex> lock(s.mutex);
@@ -1879,6 +1972,12 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         fmtOff(pc).c_str(), fmtOff(lr).c_str(),
                         (unsigned long long)a0, (unsigned long long)a1,
                         (unsigned long long)gateTid, bt.c_str());
+                    if (rec.executable.find("SpringBoard") != std::string::npos && round >= 6 && sys == 0) {
+                        const uint64_t rtid = sess.rootTid.load(std::memory_order_acquire);
+                        if (rtid > 0) {
+                            (void)syscall(SYS_tgkill, getpid(), static_cast<pid_t>(rtid), SIGUSR2);
+                        }
+                    }
                     if ((round >= 1 && (rec.executable.find("/launchd") != std::string::npos ||
                                         rec.executable.find("SpringBoard") != std::string::npos)) ||
                         (round >= 2 && (rec.executable.find("backboardd") != std::string::npos ||

@@ -19,11 +19,13 @@ use std::path::{Path, PathBuf};
 pub const COMMON_SYSTEM_RESOURCE_FILES: &[&str] = &[
     // Core CJK, UI, Monospace & Emoji fonts
     "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+    "System/Library/Fonts/Core/ADTNumeric.ttc",
     "System/Library/Fonts/Core/SFUI.ttf",
     "System/Library/Fonts/Core/SFUIItalic.ttf",
     "System/Library/Fonts/Core/SFUIMono.ttf",
     "System/Library/Fonts/Core/SFUIMonoItalic.ttf",
     "System/Library/Fonts/Core/SFUISymbols-Regular.otf",
+    "System/Library/Fonts/AppFonts/LockClock.ttf",
     "System/Library/Fonts/Core/SFCompact.ttf",
     "System/Library/Fonts/Core/SFCompactItalic.ttf",
     "System/Library/Fonts/Core/SFCompactRounded.ttf",

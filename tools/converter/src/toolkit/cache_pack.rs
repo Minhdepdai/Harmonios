@@ -11,6 +11,181 @@ use std::{
     process::Command,
 };
 const PAGE: u64 = 0x4000;
+const FAST_SVC_MAX_BRANCH_DIST: u64 = 120 * 1024 * 1024;
+const FAST_SVC_COMMON_TRAMPOLINE: [u32; 6] = [
+    0xa9bf_47f0, // stp  x16, x17, [sp, #-16]!
+    0xd299_fe10, // movz x16, #0xcff0
+    0xf2bf_fff0, // movk x16, #0xffff, lsl #16
+    0xf2c0_01f0, // movk x16, #0x000f, lsl #32
+    0xf940_0210, // ldr  x16, [x16]
+    0xd61f_0200, // br   x16
+];
+
+fn encode_arm64_b(from_off: u64, to_off: u64) -> Option<u32> {
+    let delta = (to_off as i128) - (from_off as i128);
+    if delta & 3 != 0 || !(-(128 * 1024 * 1024)..=(128 * 1024 * 1024 - 4)).contains(&delta) {
+        return None;
+    }
+    let imm26 = ((delta >> 2) as u32) & 0x03ff_ffff;
+    Some(0x1400_0000 | imm26)
+}
+
+fn encode_arm64_adrp_x17(pc_off: u64, target_off: u64) -> Option<u32> {
+    let pc_page = (pc_off & !0xfff) as i128;
+    let target_page = (target_off & !0xfff) as i128;
+    let page_delta = (target_page - pc_page) >> 12;
+    if !(-(1i128 << 20)..(1i128 << 20)).contains(&page_delta) {
+        return None;
+    }
+    let immlo = (page_delta & 0x3) as u32;
+    let immhi = ((page_delta >> 2) & 0x7ffff) as u32;
+    Some(0x9000_0000 | (immlo << 29) | (immhi << 5) | 17)
+}
+
+fn encode_arm64_add_x17_lo12(target_off: u64) -> u32 {
+    let lo12 = (target_off & 0xfff) as u32;
+    0x9100_0000 | (lo12 << 10) | (17 << 5) | 17
+}
+
+struct FastSvcStubPage {
+    offset: u64,
+    bytes: Vec<u8>,
+    next_slot: usize,
+}
+
+impl FastSvcStubPage {
+    fn new(offset: u64) -> Self {
+        let mut bytes = vec![0u8; PAGE as usize];
+        // Fill unused tail with NOP (0xd503201f) for clean disassembly.
+        for chunk in bytes.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&0xd503_201fu32.to_le_bytes());
+        }
+        for (i, &insn) in FAST_SVC_COMMON_TRAMPOLINE.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&insn.to_le_bytes());
+        }
+        Self {
+            offset,
+            bytes,
+            next_slot: FAST_SVC_COMMON_TRAMPOLINE.len() * 4,
+        }
+    }
+}
+
+struct FastSvcStubPool {
+    free_gaps: Vec<(u64, u64)>,
+    pages: Vec<FastSvcStubPage>,
+    rewritten_sites: usize,
+    max_pages: usize,
+}
+
+impl FastSvcStubPool {
+    fn new(c: &CacheSet, ranges: &[Range], max_pages: usize) -> Self {
+        let limit = round(c.region_size).saturating_sub(PAGE);
+        let mut occupied: Vec<(u64, u64)> = Vec::new();
+        for r in ranges {
+            occupied.push((r.offset & !(PAGE - 1), round(r.offset + r.size)));
+        }
+        for f in &c.files {
+            for m in &f.mappings {
+                if m.address >= c.preferred_base {
+                    let s = (m.address - c.preferred_base) & !(PAGE - 1);
+                    let e = round((m.address - c.preferred_base).saturating_add(m.size));
+                    if e > s {
+                        occupied.push((s, e));
+                    }
+                }
+            }
+        }
+        occupied.sort();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (s, e) in occupied {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        let mut free_gaps = Vec::new();
+        let mut cursor = PAGE;
+        for (s, e) in merged {
+            if s > cursor && s <= limit {
+                let gap_end = s.min(limit);
+                if gap_end - cursor >= PAGE {
+                    free_gaps.push((cursor, gap_end));
+                }
+            }
+            if e > cursor {
+                cursor = e;
+            }
+        }
+        if limit > cursor && limit - cursor >= PAGE {
+            free_gaps.push((cursor, limit));
+        }
+        Self {
+            free_gaps,
+            pages: Vec::new(),
+            rewritten_sites: 0,
+            max_pages,
+        }
+    }
+
+    fn alloc_stub(&mut self, site_off: u64) -> Option<(u32, u64)> {
+        let ret_off = site_off.checked_add(4)?;
+        // First try an existing stub page within +-120 MiB that has space for a 12-byte stub.
+        let mut page_idx = self.pages.iter().position(|p| {
+            p.next_slot + 12 <= PAGE as usize
+                && p.offset.abs_diff(site_off) <= FAST_SVC_MAX_BRANCH_DIST
+        });
+        if page_idx.is_none() && self.pages.len() < self.max_pages {
+            // Carve a new 16 KiB stub page from the closest free gap within +-120 MiB.
+            let mut best: Option<(usize, u64, u64)> = None;
+            for (i, &(gs, ge)) in self.free_gaps.iter().enumerate() {
+                if ge - gs < PAGE {
+                    continue;
+                }
+                let cand = if site_off < gs {
+                    gs
+                } else if site_off >= ge {
+                    ge - PAGE
+                } else {
+                    (site_off & !(PAGE - 1)).clamp(gs, ge - PAGE)
+                };
+                let dist = cand.abs_diff(site_off);
+                if dist <= FAST_SVC_MAX_BRANCH_DIST
+                    && best.is_none_or(|(_, _, best_dist)| dist < best_dist)
+                {
+                    best = Some((i, cand, dist));
+                }
+            }
+            if let Some((gap_i, page_off, _)) = best {
+                let (gs, ge) = self.free_gaps.remove(gap_i);
+                if page_off > gs {
+                    self.free_gaps.push((gs, page_off));
+                }
+                if page_off + PAGE < ge {
+                    self.free_gaps.push((page_off + PAGE, ge));
+                }
+                self.pages.push(FastSvcStubPage::new(page_off));
+                page_idx = Some(self.pages.len() - 1);
+            }
+        }
+        let page = &mut self.pages[page_idx?];
+        let stub_off = page.offset + page.next_slot as u64;
+        let site_b = encode_arm64_b(site_off, stub_off)?;
+        let adrp = encode_arm64_adrp_x17(stub_off, ret_off)?;
+        let add = encode_arm64_add_x17_lo12(ret_off);
+        let to_common = encode_arm64_b(stub_off + 8, page.offset)?;
+        let slot = page.next_slot;
+        page.bytes[slot..slot + 4].copy_from_slice(&adrp.to_le_bytes());
+        page.bytes[slot + 4..slot + 8].copy_from_slice(&add.to_le_bytes());
+        page.bytes[slot + 8..slot + 12].copy_from_slice(&to_common.to_le_bytes());
+        page.next_slot += 12;
+        self.rewritten_sites += 1;
+        Some((site_b, stub_off))
+    }
+}
 fn valid_cache_soname(name: &str) -> bool {
     name.starts_with("lib")
         && name.ends_with(".so")
@@ -740,7 +915,7 @@ pub fn pack(
     let pure_rust_writer = clang.as_os_str().is_empty()
         || clang == Path::new("pure-rust")
         || !clang.is_file();
-    let fixed_headers: u64 = if pure_rust_writer { 7 } else { 4 };
+    let fixed_headers: u64 = if pure_rust_writer { 11 } else { 8 };
     if let Some(n) = limit {
         if !(4096..=65536).contains(&n) {
             return Err("invalid ELF program-header limit".into());
@@ -829,39 +1004,6 @@ pub fn pack(
             .map(|r| [r.start, r.end])
             .collect::<Vec<_>>(),
     )?;
-    let version = if lazy { 3u64 } else { 2 };
-    let mut descriptor = vec![];
-    for w in [
-        u64::from_le_bytes(*b"HMCACHE1"),
-        version,
-        c.preferred_base,
-        c.region_size,
-        c.dyld_header_address - c.preferred_base,
-        c.dyld_entry_address - c.preferred_base,
-        ranges.len() as u64,
-        locations,
-    ] {
-        descriptor.extend(w.to_le_bytes())
-    }
-    for r in &ranges {
-        for w in [
-            r.offset,
-            r.size,
-            r.protection as u64,
-            r.data_offset.unwrap_or(u64::MAX),
-        ] {
-            descriptor.extend(w.to_le_bytes())
-        }
-    }
-    descriptor.extend(records);
-    let desc = out.join("descriptor.bin");
-    write(&desc, &descriptor)?;
-    let mut asm=format!(".section .rodata.hm_cache_descriptor,\"a\",%progbits\n.p2align 3\n.global hm_ios_cache_descriptor\nhm_ios_cache_descriptor:\n.incbin \"{}\"\n.global hm_ios_cache_descriptor_end\nhm_ios_cache_descriptor_end:\n.section .rodata.hm_cache_data,\"a\",%progbits\n.p2align 14\n.global hm_ios_cache_data\nhm_ios_cache_data:\n",desc.display());
-    writeln!(asm, ".section .rodata.hm_cache_pac,\"a\",%progbits\n.p2align 3\n.global hm_ios_cache_pac_mode\nhm_ios_cache_pac_mode:\n.quad {}", u64::from(pac_mode == pacstrip::PacMode::Strip)).unwrap();
-    let mut ph = String::from(
-        "PHDRS { metadata PT_LOAD FLAGS(4) FILEHDR PHDRS; dynamic PT_DYNAMIC FLAGS(4);\n",
-    );
-    let mut layout=String::from(".hash : { *(.hash) } :metadata\n.gnu.hash : { *(.gnu.hash) } :metadata\n.dynsym : { *(.dynsym) } :metadata\n.dynstr : { *(.dynstr) } :metadata\n.dynamic : { *(.dynamic) } :metadata :dynamic\n.rodata : { *(.rodata*) } :metadata\n");
     let mut patches = vec![];
     let mut custom = BTreeMap::new();
     for item in demand["instructionPatches"]
@@ -899,6 +1041,12 @@ pub fn pack(
         }
         breaks.insert(c.preferred_base + o, im as u32);
     }
+    let exec_range_count = ranges.iter().filter(|r| r.data_offset.is_none()).count();
+    let max_fast_svc_pages = limit
+        .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(exec_range_count + 7))
+        .unwrap_or(16);
+    let mut fast_svc_pool = FastSvcStubPool::new(&c, &ranges, max_fast_svc_pages);
+    let mut piece_paths: Vec<PathBuf> = Vec::with_capacity(ranges.len() + 4);
     for (i, r) in ranges.iter_mut().enumerate() {
         let mut b = cache::vm(&c, r.address, r.size as usize).or_else(|_| {
             let mut f = File::open(&r.path).map_err(|e| e.to_string())?;
@@ -955,7 +1103,17 @@ pub fn pack(
                         if matches!(at - c.preferred_base, 0x2eb28e60 | 0x2eb28eb0 | 0x2eb28edc) {
                             Some((0xd65f03c0, "dispatch-void-stub-brk".into(), "ret".into()))
                         } else if w == 0xd4001001 {
-                            Some((0xd42909a0, "svc #0x80".into(), "brk #0x484d".into()))
+                            if let Some((branch_insn, stub_off)) =
+                                fast_svc_pool.alloc_stub(at - c.preferred_base)
+                            {
+                                Some((
+                                    branch_insn,
+                                    "svc #0x80".into(),
+                                    format!("b fast_svc@{stub_off:#x}"),
+                                ))
+                            } else {
+                                Some((0xd42909a0, "svc #0x80".into(), "brk #0x484d".into()))
+                            }
                         } else if w & !31 == 0xd53bd060 {
                             let reg = w & 31;
                             Some((
@@ -1007,6 +1165,72 @@ pub fn pack(
         r.packed_sha256 = hash(&b);
         let piece = out.join(format!("pages-{i:03}.bin"));
         write(&piece, b)?;
+        piece_paths.push(piece);
+    }
+    if used.len() != custom.len() {
+        return Err("instruction patch outside selected code".into());
+    }
+    // Emit fast_svc RX trampoline stub pages and merge into `ranges` sorted by
+    // cache offset so ELF PT_LOAD segments stay in ascending vaddr order.
+    let mut range_pieces: Vec<(Range, PathBuf)> =
+        ranges.into_iter().zip(piece_paths).collect();
+    for (k, stub_page) in fast_svc_pool.pages.into_iter().enumerate() {
+        let sha = hash(&stub_page.bytes);
+        let piece = out.join(format!("pages-fastsvc-{k:02}.bin"));
+        write(&piece, &stub_page.bytes)?;
+        range_pieces.push((
+            Range {
+                address: c.preferred_base + stub_page.offset,
+                offset: stub_page.offset,
+                size: PAGE,
+                path: PathBuf::from("<fast-svc-trampoline>"),
+                file_offset: 0,
+                protection: 5,
+                initial_protection: 5,
+                data_offset: None,
+                original_sha256: sha.clone(),
+                packed_sha256: sha,
+            },
+            piece,
+        ));
+    }
+    range_pieces.sort_by_key(|(r, _)| r.offset);
+    let (ranges, piece_paths): (Vec<Range>, Vec<PathBuf>) = range_pieces.into_iter().unzip();
+
+    let version = if lazy { 3u64 } else { 2 };
+    let mut descriptor = vec![];
+    for w in [
+        u64::from_le_bytes(*b"HMCACHE1"),
+        version,
+        c.preferred_base,
+        c.region_size,
+        c.dyld_header_address - c.preferred_base,
+        c.dyld_entry_address - c.preferred_base,
+        ranges.len() as u64,
+        locations,
+    ] {
+        descriptor.extend(w.to_le_bytes())
+    }
+    for r in &ranges {
+        for w in [
+            r.offset,
+            r.size,
+            r.protection as u64,
+            r.data_offset.unwrap_or(u64::MAX),
+        ] {
+            descriptor.extend(w.to_le_bytes())
+        }
+    }
+    descriptor.extend(records);
+    let desc = out.join("descriptor.bin");
+    write(&desc, &descriptor)?;
+    let mut asm=format!(".section .rodata.hm_cache_descriptor,\"a\",%progbits\n.p2align 3\n.global hm_ios_cache_descriptor\nhm_ios_cache_descriptor:\n.incbin \"{}\"\n.global hm_ios_cache_descriptor_end\nhm_ios_cache_descriptor_end:\n.section .rodata.hm_cache_data,\"a\",%progbits\n.p2align 14\n.global hm_ios_cache_data\nhm_ios_cache_data:\n",desc.display());
+    writeln!(asm, ".section .rodata.hm_cache_pac,\"a\",%progbits\n.p2align 3\n.global hm_ios_cache_pac_mode\nhm_ios_cache_pac_mode:\n.quad {}", u64::from(pac_mode == pacstrip::PacMode::Strip)).unwrap();
+    let mut ph = String::from(
+        "PHDRS { metadata PT_LOAD FLAGS(4) FILEHDR PHDRS; dynamic PT_DYNAMIC FLAGS(4);\n",
+    );
+    let mut layout=String::from(".hash : { *(.hash) } :metadata\n.gnu.hash : { *(.gnu.hash) } :metadata\n.dynsym : { *(.dynsym) } :metadata\n.dynstr : { *(.dynstr) } :metadata\n.dynamic : { *(.dynamic) } :metadata :dynamic\n.rodata : { *(.rodata*) } :metadata\n");
+    for (i, (r, piece)) in ranges.iter().zip(piece_paths.iter()).enumerate() {
         if r.data_offset.is_some() {
             writeln!(
                 asm,
@@ -1046,9 +1270,6 @@ pub fn pack(
         )
         .unwrap();
     }
-    if used.len() != custom.len() {
-        return Err("instruction patch outside selected code".into());
-    }
     let tail = round(c.region_size) - PAGE;
     if ranges.iter().map(|r| r.offset + r.size).max().unwrap_or(0) <= tail {
         writeln!(
@@ -1072,17 +1293,16 @@ pub fn pack(
     if use_pure_rust {
         let mut data_blob = Vec::with_capacity(data_size as usize);
         let mut exec_pieces = Vec::new();
-        for (i, r) in ranges.iter().enumerate() {
-            let piece = out.join(format!("pages-{i:03}.bin"));
+        for (r, piece) in ranges.iter().zip(piece_paths.iter()) {
             if r.data_offset.is_some() {
-                let bytes = std::fs::read(&piece).map_err(|e| e.to_string())?;
+                let bytes = std::fs::read(piece).map_err(|e| e.to_string())?;
                 data_blob.extend_from_slice(&bytes);
             } else {
                 exec_pieces.push(super::elf_builder::CacheElfPiece {
                     cache_offset: r.offset,
                     size: r.size,
                     protection: u64::from(r.protection),
-                    path: piece,
+                    path: piece.clone(),
                 });
             }
         }
@@ -1898,5 +2118,42 @@ mod tests {
         )
         .unwrap();
         assert!(coalesce(&c, ranges, 1).is_err());
+    }
+
+    #[test]
+    fn fast_svc_stub_encodings_roundtrip() {
+        // Test forward and backward branches and ADRP+ADD page/lo12 reconstruction.
+        let mut pool = FastSvcStubPool {
+            free_gaps: vec![(0x0af7d8000, 0x0afb48000)],
+            pages: Vec::new(),
+            rewritten_sites: 0,
+            max_pages: 4,
+        };
+        let site_off: u64 = 0x0b4012344;
+        let (branch_insn, stub_off) = pool.alloc_stub(site_off).expect("alloc stub");
+        assert_eq!(pool.rewritten_sites, 1);
+        assert_eq!(pool.pages.len(), 1);
+        let page = &pool.pages[0];
+        // Decode `b` at site_off -> stub_off
+        assert_eq!(branch_insn & 0xfc00_0000, 0x1400_0000);
+        let imm26 = (((branch_insn & 0x03ff_ffff) as i32) << 6) >> 6;
+        let decoded_target = (site_off as i64) + (imm26 as i64) * 4;
+        assert_eq!(decoded_target as u64, stub_off);
+        // Decode `adrp x17` + `add x17, x17, #lo12` at stub_off -> site_off + 4
+        let slot = (stub_off - page.offset) as usize;
+        let adrp = u32::from_le_bytes(page.bytes[slot..slot + 4].try_into().unwrap());
+        let add = u32::from_le_bytes(page.bytes[slot + 4..slot + 8].try_into().unwrap());
+        let to_common = u32::from_le_bytes(page.bytes[slot + 8..slot + 12].try_into().unwrap());
+        assert_eq!(adrp & 0x9f00_001f, 0x9000_0011);
+        let immlo = ((adrp >> 29) & 0x3) as i64;
+        let immhi = (((((adrp >> 5) & 0x7ffff) as i32) << 13) >> 13) as i64;
+        let page_delta = (immhi << 2) | immlo;
+        let adrp_base = ((stub_off & !0xfff) as i64 + (page_delta << 12)) as u64;
+        assert_eq!(add & 0xffc0_03ff, 0x9100_0231);
+        let lo12 = ((add >> 10) & 0xfff) as u64;
+        assert_eq!(adrp_base + lo12, site_off + 4);
+        // Decode `b common_trampoline` at stub_off + 8 -> page.offset
+        let imm26_c = (((to_common & 0x03ff_ffff) as i32) << 6) >> 6;
+        assert_eq!(((stub_off + 8) as i64 + (imm26_c as i64) * 4) as u64, page.offset);
     }
 }

@@ -142,6 +142,7 @@ if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     list(APPEND HM_NATIVE_SOURCES "${HM_ROOT}/native/abi/pac_sign.S")
     list(APPEND HM_NATIVE_SOURCES "${HM_ROOT}/native/abi/scene_trampoline.S")
     list(APPEND HM_NATIVE_SOURCES "${HM_ROOT}/native/abi/direct_call_stub.S")
+    list(APPEND HM_NATIVE_SOURCES "${HM_ROOT}/native/abi/fast_svc_entry.S")
     get_filename_component(HM_LLVM_DIR "${CMAKE_ASM_COMPILER}" DIRECTORY)
     set(HM_BOOTSTRAP_DIR "${CMAKE_CURRENT_BINARY_DIR}/bootstrap")
     add_custom_command(OUTPUT "${HM_BOOTSTRAP_DIR}/bootstrap.macho"

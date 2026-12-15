@@ -19,6 +19,7 @@ struct HmDataIndex {
     uint64_t preferred = 0;
     const uint8_t *mapped = nullptr;
     size_t mappedSize = 0;
+    int packFd = -1;
     ~HmDataIndex();
 };
 
@@ -48,6 +49,9 @@ public:
     bool Access(uint64_t address, uint64_t size, uint8_t protection);
     uint32_t Protect(uint64_t address, uint64_t size, uint32_t protection);
     uint64_t Pages() const { return pages_; }
+    uint64_t SharedCleanClusters() const { return sharedCleanClusters_; }
+    uint64_t RebasedMemfdClusters() const { return rebasedMemfdClusters_; }
+    uint64_t AnonFallbackClusters() const { return anonFallbackClusters_; }
     const char *Error() const { return error_; }
 private:
     struct Mapping {
@@ -62,6 +66,7 @@ private:
     uint64_t memfdSize_ = 0;
     uint8_t *base_ = nullptr;
     uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 16;
+    uint64_t sharedCleanClusters_ = 0, rebasedMemfdClusters_ = 0, anonFallbackClusters_ = 0;
     Signer signer_ = nullptr;
     std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";

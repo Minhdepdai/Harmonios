@@ -2939,11 +2939,14 @@ impl MachHub {
             if is_status_bar_port || is_status_bar_mig {
                 let mut matched_sb = false;
                 for seg in &mut ool_segments {
-                    if seg.data.len() == crate::darwin::wifi::status_bar::UI_STATUS_BAR_DATA_SIZE {
+                    if let Some(off) =
+                        crate::darwin::wifi::status_bar::locate_status_bar_data_in_ool(&seg.data)
+                    {
                         matched_sb = true;
                         let snap = crate::darwin::wifi::status_bar::current_snapshot();
+                        let end = off + crate::darwin::wifi::status_bar::UI_STATUS_BAR_DATA_SIZE;
                         let patch = crate::darwin::wifi::status_bar::patch_status_bar_data(
-                            &mut seg.data,
+                            &mut seg.data[off..end],
                             &snap,
                         );
                         static SB_OOL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -2951,11 +2954,12 @@ impl MachHub {
                             crate::darwin::xpc::console_line(
                                 sender,
                                 format_args!(
-                                    "SimStatusBarPatch(ool): pid={}->{} id=0x{:x} oolLen={} time={} wifi={} cell={}",
+                                    "SimStatusBarPatch(ool): pid={}->{} id=0x{:x} oolLen={} off={} time={} wifi={} cell={}",
                                     sender.pid,
                                     dest_pid,
                                     sb_msg_id,
                                     seg.data.len(),
+                                    off,
                                     patch.patched_time,
                                     patch.patched_wifi,
                                     patch.patched_cellular,
@@ -2989,16 +2993,51 @@ impl MachHub {
                 if !matched_sb && is_status_bar_mig {
                     static SB_MISS_LOGS: AtomicU64 = AtomicU64::new(0);
                     if SB_MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        let ool0_len = ool_segments.first().map(|s| s.data.len()).unwrap_or(0);
+                        let ool0_head: u64 = ool_segments
+                            .first()
+                            .and_then(|s| s.data.get(..8))
+                            .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                            .unwrap_or(0);
+                        let mut ool_tokens = String::new();
+                        if let Some(seg0) = ool_segments.first() {
+                            let mut cur = String::new();
+                            for &b in &seg0.data {
+                                if b.is_ascii_graphic() {
+                                    cur.push(b as char);
+                                } else {
+                                    if cur.len() >= 4 {
+                                        if !ool_tokens.is_empty() {
+                                            ool_tokens.push(',');
+                                        }
+                                        ool_tokens.push_str(&cur);
+                                        if ool_tokens.len() >= 180 {
+                                            break;
+                                        }
+                                    }
+                                    cur.clear();
+                                }
+                            }
+                            if cur.len() >= 4 && ool_tokens.len() < 180 {
+                                if !ool_tokens.is_empty() {
+                                    ool_tokens.push(',');
+                                }
+                                ool_tokens.push_str(&cur);
+                            }
+                        }
                         crate::darwin::xpc::console_line(
                             sender,
                             format_args!(
-                                "SimStatusBarMiss: pid={}->{} id=0x{:x} bits=0x{:x} len={} ool={}",
+                                "SimStatusBarMiss: pid={}->{} id=0x{:x} bits=0x{:x} len={} ool={} ool0Len={} ool0Head=0x{:016x} tok=[{}]",
                                 sender.pid,
                                 dest_pid,
                                 sb_msg_id,
                                 read_u32(&bytes, 0),
                                 bytes.len(),
                                 ool_segments.len(),
+                                ool0_len,
+                                ool0_head,
+                                ool_tokens,
                             ),
                         );
                     }
@@ -3060,14 +3099,107 @@ impl MachHub {
                     pb_pid = dest_pid;
                 }
             }
-            // Note: sim_upd116/117 confirmed that rewriting `systemstatusd -> SpringBoard`
-            // `bplist17` messages in-flight during `applicationDidFinishLaunching` triggers
-            // an NSAssert at `SpringBoard +0x9c8e90` 650ms later; keep gated until that
-            // assertion is resolved while preserving all unit-tested encoders/decoders.
+            let involves_ss =
+                is_ss_svc || (ss_pid != 0 && (sender.pid == ss_pid || dest_pid == ss_pid));
+            if involves_ss {
+                // Live StatusBar Time injection via `ST_DOMAIN_STATUS_BAR_OVERRIDES` (domain 14).
+                // Unlike Wi-Fi (12) and Telephony (10), domain 14 is consumed solely by
+                // `STUIStatusBarDataBroadcaster` as a pure UI overlay (`customOverrides`),
+                // preserving live Battery while displaying the top-left clock without
+                // triggering `SpringBoard`'s `applicationDidFinishLaunching` assertions.
+                let snap = crate::darwin::wifi::status_bar::current_snapshot();
+                static SS_TIME_INLINE_LOGS: AtomicU64 = AtomicU64::new(0);
+                static SS_DOM_LOGS: AtomicU64 = AtomicU64::new(0);
+                let is_ss_to_sb =
+                    ss_pid != 0 && sb_pid != 0 && sender.pid == ss_pid && dest_pid == sb_pid;
+                let pre_len = bytes.len();
+                let pre_dom_detail = if is_ss_to_sb
+                    && (SS_TIME_INLINE_LOGS.load(Ordering::Relaxed) < 8
+                        || SS_DOM_LOGS.load(Ordering::Relaxed) < 8)
+                {
+                    crate::darwin::wifi::status_bar::inspect_xpc_observe_domain_detail(&bytes)
+                } else {
+                    None
+                };
+                let mut patched_inline = false;
+                if let Some(patch) =
+                    crate::darwin::wifi::status_bar::maybe_patch_system_status_time_override_xpc_inline(
+                        &mut bytes,
+                        &snap,
+                    )
+                {
+                    patched_inline = true;
+                    if SS_TIME_INLINE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        let prev = pre_dom_detail
+                            .as_ref()
+                            .map(|(_, _, d)| d.as_str())
+                            .unwrap_or("-");
+                        crate::darwin::xpc::console_line(
+                            sender,
+                            format_args!(
+                                "SimSystemStatusTimePatch(inline): pid={}->{} time={} str={} len={}->{} prev=[{}]",
+                                sender.pid,
+                                dest_pid,
+                                patch.patched_time,
+                                snap.short_time_string,
+                                pre_len,
+                                bytes.len(),
+                                prev,
+                            ),
+                        );
+                    }
+                }
+                for seg in &mut ool_segments {
+                    if let Some((new_bplist, patch)) =
+                        crate::darwin::wifi::status_bar::patch_system_status_time_override_bplist17(
+                            &seg.data,
+                            &snap,
+                        )
+                    {
+                        seg.data = new_bplist;
+                        static SS_TIME_OOL_LOGS: AtomicU64 = AtomicU64::new(0);
+                        if SS_TIME_OOL_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!(
+                                    "SimSystemStatusTimePatch(ool): pid={}->{} time={} str={}",
+                                    sender.pid, dest_pid, patch.patched_time, snap.short_time_string,
+                                ),
+                            );
+                        }
+                    }
+                }
+                // Bounded diagnostic for `systemstatusd -> SpringBoard` status-bar domains (13/14).
+                if !patched_inline {
+                    if let Some((dom, is_nil, detail)) = pre_dom_detail {
+                        if dom == crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_DATA_ADDITIONS
+                            || dom
+                                == crate::darwin::wifi::status_bar::ST_DOMAIN_STATUS_BAR_OVERRIDES
+                        {
+                            if SS_DOM_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                                crate::darwin::xpc::console_line(
+                                    sender,
+                                    format_args!(
+                                        "SimSystemStatusDomain(unpatched): pid={}->{} dom={} nil={} len={} detail=[{}]",
+                                        sender.pid,
+                                        dest_pid,
+                                        dom,
+                                        is_nil,
+                                        bytes.len(),
+                                        detail,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Note: sim_upd116/117 rewrote `systemstatusd -> SpringBoard`
+            // `bplist17` messages under the old off-by-one IDs (9=Stewie, 11=VoiceControl),
+            // which triggered an NSAssert at `SpringBoard +0x9c8e90` 650ms later; keep
+            // Wi-Fi (12) / Telephony (10) gated until verified separately.
             const ENABLE_LIVE_SYSTEMSTATUS_BPLIST17_REWRITE: bool = false;
-            if ENABLE_LIVE_SYSTEMSTATUS_BPLIST17_REWRITE
-                && (is_ss_svc || (ss_pid != 0 && (sender.pid == ss_pid || dest_pid == ss_pid)))
-            {
+            if ENABLE_LIVE_SYSTEMSTATUS_BPLIST17_REWRITE && involves_ss {
                 let snap = crate::darwin::wifi::status_bar::current_snapshot();
                 if let Some(patch) =
                     crate::darwin::wifi::status_bar::maybe_patch_system_status_xpc_inline(

@@ -177,7 +177,11 @@ pub fn audit(primary: &Path, package: &Path, out: &Path) -> Result<Value> {
                     0xd65f03c0
                 } else if w == 0xd4001001 {
                     svcs += 1;
-                    0xd42909a0
+                    if (got & 0xfc00_0000) == 0x1400_0000 {
+                        got
+                    } else {
+                        0xd42909a0
+                    }
                 } else if w & !31 == 0xd53bd060 {
                     tls += 1;
                     let reg = w & 31;

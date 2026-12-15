@@ -2950,10 +2950,11 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         let pw = PANEL_WIDTH.load(Ordering::Acquire).max(1) as f32;
         let ph = PANEL_HEIGHT.load(Ordering::Acquire).max(1) as f32;
         let ppi = PANEL_PPI.load(Ordering::Acquire).max(227) as f32;
-        // 2.5 mm rim threshold so bottom-edge Home swipe & top-right Control Center swipe
-        // reliably set `kIOHIDDigitizerEventFromEdgeTip` across HarmonyOS curved/bezel screens!
-        let rim_x = (2.5 / 25.4) * ppi / pw;
-        let rim_y = (2.5 / 25.4) * ppi / ph;
+        // Edge-tip rim threshold so top-right Control Center swipe (~50pt status bar)
+        // and bottom-edge Home swipe reliably set `kIOHIDDigitizerEventFromEdgeTip`
+        // even when starting slightly below HarmonyOS's own `SCBGestureTopBar`.
+        let rim_x = ((2.5 / 25.4) * ppi / pw).max(0.035);
+        let rim_y = ((2.5 / 25.4) * ppi / ph).max(0.06);
         if phase == 0 {
             hid.fingers[f_idx].from_edge =
                 cx < rim_x || cx > 1.0 - rim_x || cy < rim_y || cy > 1.0 - rim_y;
@@ -3586,7 +3587,13 @@ fn handle_home_button_method(
     }
 }
 
-fn present_iosurface_layers(swap_id: u32, layers: &[u32], panel_w: u32, panel_h: u32) {
+fn present_iosurface_layers(
+    process: &Process,
+    swap_id: u32,
+    layers: &[u32],
+    panel_w: u32,
+    panel_h: u32,
+) {
     let Some(mode) = decide_scanout_mode(
         layers,
         SYSTEM_OVERLAY_COUNT.load(Ordering::Acquire),
@@ -3606,17 +3613,26 @@ fn present_iosurface_layers(swap_id: u32, layers: &[u32], panel_w: u32, panel_h:
     FRONT_SURFACE_ID.store(base_surface_id, Ordering::Release);
 
     static SCANOUT_MODE_LOGS: AtomicU32 = AtomicU32::new(0);
-    if SCANOUT_MODE_LOGS.fetch_add(1, Ordering::Relaxed) < 5 {
+    static LAST_SCANOUT_MODE_KIND: AtomicU32 = AtomicU32::new(0);
+    let mode_kind = match mode {
+        ScanoutMode::DirectScanout { .. } => 1,
+        ScanoutMode::GpuComposite { .. } => 2,
+        ScanoutMode::LegacyCpuFallback { .. } => 3,
+    };
+    let prev_kind = LAST_SCANOUT_MODE_KIND.swap(mode_kind, Ordering::AcqRel);
+    if prev_kind != mode_kind || SCANOUT_MODE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
         let tag = match mode {
             ScanoutMode::DirectScanout { .. } => "DirectScanout",
             ScanoutMode::GpuComposite { .. } => "GpuComposite",
             ScanoutMode::LegacyCpuFallback { .. } => "LegacyCpuFallback",
         };
-        let msg = format!(
-            "SimScanoutMode: swap={swap_id} mode={tag} base_sid={base_surface_id} layers={layers:?} gpu_cb={}\n",
-            PRESENT_GPU_CALLBACK.load(Ordering::Relaxed) != 0
+        super::xpc::console_line(
+            process,
+            format_args!(
+                "SimFB ScanoutMode: swap={swap_id} mode={tag} base_sid={base_surface_id} layers={layers:?} gpu_cb={}",
+                PRESENT_GPU_CALLBACK.load(Ordering::Relaxed) != 0
+            ),
         );
-        eprint!("{msg}");
     }
 
     let direct_scanout = matches!(mode, ScanoutMode::DirectScanout { .. });
@@ -5177,7 +5193,7 @@ fn serve_iokit_request(
                                 ),
                             );
                         }
-                        present_iosurface_layers(swap_id, &layers, pw, ph);
+                        present_iosurface_layers(process, swap_id, &layers, pw, ph);
                     } else if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
                         super::xpc::console_line(
                             process,

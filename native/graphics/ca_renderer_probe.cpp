@@ -1025,13 +1025,22 @@ void NoteUnimplemented(void *receiver, void *selector)
             Renderer().unimplementedSelectors.push_back(key);
     }
     Log("INFO", key + ": unimplemented selector; forwarding a zero return");
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> unimplLogs {0};
+    if (unimplLogs.fetch_add(1, std::memory_order_relaxed) < 64) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTL unimplemented pid=%{public}llu %{public}s",
+            static_cast<unsigned long long>(hm::probe::CurrentSession().logicalPid),
+            key.c_str());
+    }
+#endif
 }
 
 constexpr const char *kFacadeProtocols[kFacadeCount][3] = {
     {"MTLDeviceSPI", "MTLDevice", nullptr},
     {"MTLTexture", "MTLTextureImplementation", "MTLResource"},
-    {"MTLCommandQueue", nullptr, nullptr},
-    {"MTLCommandBuffer", nullptr, nullptr},
+    {"MTLCommandQueueSPI", "MTLCommandQueue", nullptr},
+    {"MTLCommandBufferSPI", "MTLCommandBuffer", nullptr},
     {"MTLLibrary", nullptr, nullptr},
     {"MTLFunction", nullptr, nullptr},
     {"MTLRenderPipelineState", nullptr, nullptr},
@@ -1192,6 +1201,7 @@ uint64_t TakeHandle(void *object, FacadeKind expected, uint64_t *snapshot = null
     }
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
+    if (entry.iosurface) CallVoid(entry.iosurface, "release");
     for (void *drawable : entry.presentDrawables) {
         if (drawable) CallVoid(drawable, "release");
     }
@@ -1240,6 +1250,29 @@ void ReleaseRustHandle(FacadeKind kind, uint64_t handle)
     }
 }
 
+struct QueueDispatchQueues {
+    void *submissionQueue = nullptr;
+    void *completionQueue = nullptr;
+};
+std::mutex g_queueDispatchMutex;
+std::unordered_map<void *, QueueDispatchQueues> g_queueDispatchMap;
+
+struct SharedEventWaiter {
+    uint64_t value = 0;
+    void *block = nullptr; // copied ObjC block
+};
+struct SharedEventState {
+    void *device = nullptr;
+    void *label = nullptr;
+    uint64_t signaledValue = 0;
+    std::vector<SharedEventWaiter> waiters {};
+};
+std::mutex g_sharedEventMutex;
+std::unordered_map<void *, SharedEventState> g_sharedEventMap;
+
+std::mutex g_cbSignalEventsMutex;
+std::unordered_map<void *, std::vector<std::pair<void *, uint64_t>>> g_cbSignalEventsMap;
+
 void Dealloc(void *self, void *)
 {
     HandleEntry entry {FacadeKind::Count, 0};
@@ -1282,8 +1315,38 @@ void Dealloc(void *self, void *)
 #endif
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
+    if (entry.iosurface) CallVoid(entry.iosurface, "release");
     for (void *drawable : entry.presentDrawables) {
         if (drawable) CallVoid(drawable, "release");
+    }
+    if (entry.kind == FacadeKind::Queue) {
+        void *subQ = nullptr;
+        void *compQ = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_queueDispatchMutex);
+            auto it = g_queueDispatchMap.find(self);
+            if (it != g_queueDispatchMap.end()) {
+                subQ = it->second.submissionQueue;
+                compQ = it->second.completionQueue;
+                g_queueDispatchMap.erase(it);
+            }
+        }
+        if (subQ) CallVoid(subQ, "release");
+        if (compQ) CallVoid(compQ, "release");
+    }
+    if (entry.kind == FacadeKind::CommandBuffer) {
+        std::vector<std::pair<void *, uint64_t>> orphaned;
+        {
+            std::lock_guard<std::mutex> lock(g_cbSignalEventsMutex);
+            auto it = g_cbSignalEventsMap.find(self);
+            if (it != g_cbSignalEventsMap.end()) {
+                orphaned.swap(it->second);
+                g_cbSignalEventsMap.erase(it);
+            }
+        }
+        for (const auto &ev : orphaned) {
+            if (ev.first) CallVoid(ev.first, "release");
+        }
     }
 }
 
@@ -1325,24 +1388,65 @@ void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent = nullptr);
 
 void *DeviceNewTexture(void *self, void *, void *descriptor);
 void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *ioSurface, uint64_t plane);
+void *DeviceNewTextureIOSurfaceSlice(void *self, void *, void *descriptor, void *ioSurface, uint64_t plane, uint64_t slice);
+void *DeviceNewTextureIOSurfaceOptions(void *self, void *, void *descriptor, void *ioSurface, uint64_t plane, uint64_t options);
+void *DeviceNewTextureIOSurfaceSliceOptions(void *self, void *, void *descriptor, void *ioSurface, uint64_t plane, uint64_t slice, uint64_t options);
 void *DeviceNewQueue(void *self, void *);
+void *DeviceNewQueueMaxCount(void *self, void *, uint64_t maxCommandBufferCount);
 void *DeviceNewQueueDescriptor(void *self, void *, void *);
 void *DeviceName(void *self, void *);
 uint64_t DeviceRegistryID(void *self, void *);
-uint64_t DeviceFeatureProfile(void *, void *) { return 1; }
+// iOS 27.x A15 (AGXMetalG14) featureProfile = 9 (see iDroid reims-vgpu patch 0007).
+// Returning 1 (A7/Apple1) causes QuartzCore/MetalPerformanceShaders to reject the
+// Metal device or fall back to CPU software compositing.
+uint64_t DeviceFeatureProfile(void *, void *) { return 9; }
 uint64_t DeviceMaxBufferLength(void *self, void *);
 uint64_t DevicePrivateCount(void *self, void *selector);
 uint64_t DeviceMaxColorAttachments(void *self, void *);
+void CommandBufferCommit(void *self, void *);
+bool CommandBufferCommitAndWaitUntilSubmitted(void *self, void *);
+void CommandBufferEncodeSignalEvent(void *self, void *, void *event, uint64_t value);
+void CommandBufferEncodeWaitForEvent(void *self, void *, void *event, uint64_t value);
+void *DeviceNewSharedEvent(void *self, void *);
+void *DeviceNewSharedEventWithOptions(void *self, void *, uint64_t options);
+void *DeviceNewSharedEventWithHandle(void *self, void *, void *handle);
+void *DeviceNewSharedEventWithMachPort(void *self, void *, uint32_t port);
+void *SharedEventDevice(void *self, void *);
+void *SharedEventLabel(void *self, void *);
+void SharedEventSetLabel(void *self, void *, void *label);
+uint64_t SharedEventSignaledValue(void *self, void *);
+void SharedEventSetSignaledValue(void *self, void *, uint64_t value);
+bool SharedEventWaitUntilSignaledValue(void *self, void *, uint64_t value, uint64_t timeoutMs);
+void SharedEventNotifyListener(void *self, void *, void *listener, uint64_t value, void *block);
+void *SharedEventNewHandle(void *self, void *);
+uint32_t SharedEventPort(void *, void *) { return 0; }
+void SharedEventDealloc(void *self, void *);
+uint64_t DeviceMinConstantBufferAlignmentBytes(void *, void *) { return 256; }
+bool DeviceReturnTrue(void *, void *) { return true; }
+bool DeviceReturnFalse(void *, void *) { return false; }
+void *DeviceNewTextureLayout(void *, void *, void *, bool) { return nullptr; }
 bool DeviceSupportsVertexAmplification(void *, void *, uint64_t) { return false; }
 bool DeviceSupportsTextureSampleCount(void *, void *, uint64_t sampleCount) { return sampleCount == 1; }
 bool DeviceSupportsFamily(void *self, void *, int64_t family)
 {
-    const bool ok = (family == 1001 || family == 1002 || family == 3001)
-        ? true
-        : hm_metal_objc_device_supports_family(Handle(self), family);
+    bool ok = false;
+    if (family >= 1001 && family <= 1008) {
+        // Apple GPU families 1..8 (A7..A15): required by iOS 27 QuartzCore
+        // (CA::OGL::MetalContext queries Apple7=1007) and MetalPerformanceShaders.
+        ok = true;
+    } else if ((family >= 1009 && family <= 1999) ||
+               (family >= 2001 && family <= 2999) ||
+               (family >= 4001 && family <= 4999)) {
+        // Apple9+, Mac, and Mac Catalyst families are not exposed on A15 iOS.
+        ok = false;
+    } else if (family == 3001) {
+        ok = true;
+    } else {
+        ok = hm_metal_objc_device_supports_family(Handle(self), family);
+    }
 #if HM_CA_HAS_HILOG
     static std::atomic<unsigned> logs {0};
-    if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 16) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
             "MTLDevice supportsFamily:%{public}lld -> %{public}d", (long long)family, int(ok));
     }
@@ -1351,7 +1455,8 @@ bool DeviceSupportsFamily(void *self, void *, int64_t family)
 }
 bool DeviceSupportsFeatureSet(void *, void *, uint64_t featureSet)
 {
-    const bool ok = featureSet <= 5;
+    // A15 iOS supports all iOS feature sets (0..=16) and no macOS/tvOS sets (>= 10000).
+    const bool ok = featureSet <= 16;
 #if HM_CA_HAS_HILOG
     static std::atomic<unsigned> logs {0};
     if (logs.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -1460,6 +1565,8 @@ uint64_t TextureResourceOptions(void *self, void *);
 bool TextureAllowOptimized(void *self, void *);
 bool TextureFramebufferOnly(void *, void *) { return false; }
 uint64_t TextureProtectionOptions(void *self, void *);
+void *TextureIOSurface(void *self, void *);
+uint64_t TextureIOSurfacePlane(void *self, void *);
 uint64_t ResourceSizeAudit(void *self, void *selector);
 void TextureGetBytes(void *self, void *, void *bytes, uint64_t bytesPerRow,
     MTLRegion region, uint64_t level);
@@ -1472,6 +1579,19 @@ void TextureReplaceRegionSlice(void *self, void *, MTLRegion region, uint64_t le
 void *QueueDevice(void *self, void *);
 void *QueueCommandBuffer(void *self, void *);
 void *QueueCommandBufferDescriptor(void *self, void *, void *);
+void QueueSetLabel(void *self, void *, void *label);
+void *QueueLabel(void *self, void *);
+void QueueSetSubmissionQueue(void *self, void *, void *queue);
+void *QueueSubmissionQueue(void *self, void *);
+void QueueSetCompletionQueue(void *self, void *, void *queue);
+void *QueueCompletionQueue(void *self, void *);
+uint64_t QueueMaxCommandBufferCount(void *, void *) { return 64; }
+uint64_t QueueQosLevel(void *, void *) { return 2; }
+void *QueueCommitQueue(void *, void *) { return nullptr; }
+void QueueNoopVoid(void *, void *) {}
+void QueueNoopBool(void *, void *, bool) {}
+bool QueueReturnFalse(void *, void *) { return false; }
+bool QueueReturnTrue(void *, void *) { return true; }
 uint64_t QueueGetGPUPriority(void *, void *) { return 2; } // MTLGPUPriorityNormal
 bool QueueSetGPUPriority(void *, void *, uint64_t) { return true; }
 bool QueueSetGPUPriorityOffset(void *, void *, uint64_t, uint16_t) { return true; }
@@ -1561,7 +1681,11 @@ bool EnsureFacades()
     const MethodSpec deviceMethods[] = {
         {"newTextureWithDescriptor:", reinterpret_cast<void *>(&DeviceNewTexture), "@24@0:8@16"},
         {"newTextureWithDescriptor:iosurface:plane:", reinterpret_cast<void *>(&DeviceNewTextureIOSurface), "@40@0:8@16^{__IOSurface=}24Q32"},
+        {"newTextureWithDescriptor:iosurface:plane:slice:", reinterpret_cast<void *>(&DeviceNewTextureIOSurfaceSlice), "@48@0:8@16^{__IOSurface=}24Q32Q40"},
+        {"newTextureWithDescriptor:iosurface:plane:options:", reinterpret_cast<void *>(&DeviceNewTextureIOSurfaceOptions), "@48@0:8@16^{__IOSurface=}24Q32Q40"},
+        {"newTextureWithDescriptor:iosurface:plane:slice:options:", reinterpret_cast<void *>(&DeviceNewTextureIOSurfaceSliceOptions), "@56@0:8@16^{__IOSurface=}24Q32Q40Q48"},
         {"newCommandQueue", reinterpret_cast<void *>(&DeviceNewQueue), "@16@0:8"},
+        {"newCommandQueueWithMaxCommandBufferCount:", reinterpret_cast<void *>(&DeviceNewQueueMaxCount), "@24@0:8Q16"},
         {"newCommandQueueWithDescriptor:", reinterpret_cast<void *>(&DeviceNewQueueDescriptor), "@24@0:8@16"},
         {"name", reinterpret_cast<void *>(&DeviceName), "@16@0:8"},
         {"registryID", reinterpret_cast<void *>(&DeviceRegistryID), "Q16@0:8"},
@@ -1601,6 +1725,23 @@ bool EnsureFacades()
         {"supportsTextureSampleCount:", reinterpret_cast<void *>(&DeviceSupportsTextureSampleCount), "B24@0:8Q16"},
         {"supportsFamily:", reinterpret_cast<void *>(&DeviceSupportsFamily), "B24@0:8q16"},
         {"supportsFeatureSet:", reinterpret_cast<void *>(&DeviceSupportsFeatureSet), "B24@0:8Q16"},
+        {"minConstantBufferAlignmentBytes", reinterpret_cast<void *>(&DeviceMinConstantBufferAlignmentBytes), "Q16@0:8"},
+        {"supportsMemorylessRenderTargets", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"supportsNativeHardwareFP16", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsTileShaders", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"supportsRasterOrderGroups", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"supportsSIMDGroup", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsSIMDShuffleAndFill", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsSIMDReduction", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsCorrectTextureUsageBits", reinterpret_cast<void *>(&DeviceReturnTrue), "B16@0:8"},
+        {"supportsYCBCRFormats12", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"supportsYCBCRPackedFormats12", reinterpret_cast<void *>(&DeviceReturnFalse), "B16@0:8"},
+        {"newTextureLayoutWithDescriptor:isHeapOrBufferBacked:", reinterpret_cast<void *>(&DeviceNewTextureLayout), "@28@0:8@16B24"},
+        {"newSharedEvent", reinterpret_cast<void *>(&DeviceNewSharedEvent), "@16@0:8"},
+        {"newSharedEventWithOptions:", reinterpret_cast<void *>(&DeviceNewSharedEventWithOptions), "@24@0:8Q16"},
+        {"newSharedEventWithHandle:", reinterpret_cast<void *>(&DeviceNewSharedEventWithHandle), "@24@0:8@16"},
+        {"newSharedEventWithMachPort:", reinterpret_cast<void *>(&DeviceNewSharedEventWithMachPort), "@20@0:8I16"},
+        {"newEvent", reinterpret_cast<void *>(&DeviceNewSharedEvent), "@16@0:8"},
         {"newLibraryWithURL:error:", reinterpret_cast<void *>(&DeviceNewLibraryURL), "@32@0:8@16^@24"},
         {"newLibraryWithURL:options:error:", reinterpret_cast<void *>(&DeviceNewLibraryURLOptions), "@40@0:8@16@24^@32"},
         {"newLibraryWithFile:error:", reinterpret_cast<void *>(&DeviceNewLibraryURL), "@32@0:8@16^@24"},
@@ -1660,6 +1801,8 @@ bool EnsureFacades()
         {"allowGPUOptimizedContents", reinterpret_cast<void *>(&TextureAllowOptimized), "B16@0:8"},
         {"isFramebufferOnly", reinterpret_cast<void *>(&TextureFramebufferOnly), "B16@0:8"},
         {"protectionOptions", reinterpret_cast<void *>(&TextureProtectionOptions), "Q16@0:8"},
+        {"iosurface", reinterpret_cast<void *>(&TextureIOSurface), "^{__IOSurface=}16@0:8"},
+        {"iosurfacePlane", reinterpret_cast<void *>(&TextureIOSurfacePlane), "Q16@0:8"},
         {"getBytes:bytesPerRow:fromRegion:mipmapLevel:", reinterpret_cast<void *>(&TextureGetBytes),
             "v88@0:8^v16Q24{?={?=QQQ}{?=QQQ}}32Q80"},
         {"getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:",
@@ -1674,8 +1817,28 @@ bool EnsureFacades()
     };
     const MethodSpec queueMethods[] = {
         {"device", reinterpret_cast<void *>(&QueueDevice), "@16@0:8"},
+        {"setLabel:", reinterpret_cast<void *>(&QueueSetLabel), "v24@0:8@16"},
+        {"label", reinterpret_cast<void *>(&QueueLabel), "@16@0:8"},
         {"commandBuffer", reinterpret_cast<void *>(&QueueCommandBuffer), "@16@0:8"},
+        {"commandBufferWithUnretainedReferences", reinterpret_cast<void *>(&QueueCommandBuffer), "@16@0:8"},
         {"commandBufferWithDescriptor:", reinterpret_cast<void *>(&QueueCommandBufferDescriptor), "@24@0:8@16"},
+        {"setSubmissionQueue:", reinterpret_cast<void *>(&QueueSetSubmissionQueue), "v24@0:8@16"},
+        {"submissionQueue", reinterpret_cast<void *>(&QueueSubmissionQueue), "@16@0:8"},
+        {"setCompletionQueue:", reinterpret_cast<void *>(&QueueSetCompletionQueue), "v24@0:8@16"},
+        {"completionQueue", reinterpret_cast<void *>(&QueueCompletionQueue), "@16@0:8"},
+        {"commitQueue", reinterpret_cast<void *>(&QueueCommitQueue), "@16@0:8"},
+        {"maxCommandBufferCount", reinterpret_cast<void *>(&QueueMaxCommandBufferCount), "Q16@0:8"},
+        {"qosLevel", reinterpret_cast<void *>(&QueueQosLevel), "Q16@0:8"},
+        {"finish", reinterpret_cast<void *>(&QueueNoopVoid), "v16@0:8"},
+        {"insertDebugCaptureBoundary", reinterpret_cast<void *>(&QueueNoopVoid), "v16@0:8"},
+        {"isStatEnabled", reinterpret_cast<void *>(&QueueReturnFalse), "B16@0:8"},
+        {"setStatEnabled:", reinterpret_cast<void *>(&QueueNoopBool), "v20@0:8B16"},
+        {"skipRender", reinterpret_cast<void *>(&QueueReturnFalse), "B16@0:8"},
+        {"setSkipRender:", reinterpret_cast<void *>(&QueueNoopBool), "v20@0:8B16"},
+        {"executionEnabled", reinterpret_cast<void *>(&QueueReturnTrue), "B16@0:8"},
+        {"setExecutionEnabled:", reinterpret_cast<void *>(&QueueNoopBool), "v20@0:8B16"},
+        {"isProfilingEnabled", reinterpret_cast<void *>(&QueueReturnFalse), "B16@0:8"},
+        {"setProfilingEnabled:", reinterpret_cast<void *>(&QueueNoopBool), "v20@0:8B16"},
         {"getGPUPriority", reinterpret_cast<void *>(&QueueGetGPUPriority), "Q16@0:8"},
         {"getBackgroundGPUPriority", reinterpret_cast<void *>(&QueueGetGPUPriority), "Q16@0:8"},
         {"setGPUPriority:", reinterpret_cast<void *>(&QueueSetGPUPriority), "B24@0:8Q16"},
@@ -1687,9 +1850,13 @@ bool EnsureFacades()
     const MethodSpec bufferMethods[] = {
         {"device", reinterpret_cast<void *>(&CommandBufferDevice), "@16@0:8"},
         {"commit", reinterpret_cast<void *>(&CommandBufferCommit), "v16@0:8"},
+        {"commitAndWaitUntilSubmitted", reinterpret_cast<void *>(&CommandBufferCommitAndWaitUntilSubmitted), "B16@0:8"},
+        {"encodeSignalEvent:value:", reinterpret_cast<void *>(&CommandBufferEncodeSignalEvent), "v32@0:8@16Q24"},
+        {"encodeWaitForEvent:value:", reinterpret_cast<void *>(&CommandBufferEncodeWaitForEvent), "v32@0:8@16Q24"},
         {"addCompletedHandler:", reinterpret_cast<void *>(&CommandBufferAddHandler), "v24@0:8@?16"},
         {"addScheduledHandler:", reinterpret_cast<void *>(&CommandBufferAddHandler), "v24@0:8@?16"},
         {"waitUntilCompleted", reinterpret_cast<void *>(&CommandBufferWait), "v16@0:8"},
+        {"waitUntilComplete", reinterpret_cast<void *>(&CommandBufferWait), "v16@0:8"},
         {"waitUntilScheduled", reinterpret_cast<void *>(&CommandBufferWaitScheduled), "v16@0:8"},
         {"status", reinterpret_cast<void *>(&CommandBufferStatus), "Q16@0:8"},
         {"retainedReferences", reinterpret_cast<void *>(&CommandBufferRetainedReferences), "B16@0:8"},
@@ -1837,8 +2004,8 @@ bool EnsureFacades()
     const char *protocols[kFacadeCount][3] = {
         {"MTLDeviceSPI", "MTLDevice", nullptr},
         {"MTLTexture", "MTLTextureImplementation", nullptr},
-        {"MTLCommandQueue", nullptr, nullptr},
-        {"MTLCommandBuffer", nullptr, nullptr},
+        {"MTLCommandQueueSPI", "MTLCommandQueue", nullptr},
+        {"MTLCommandBufferSPI", "MTLCommandBuffer", nullptr},
         {"MTLLibrary", nullptr, nullptr},
         {"MTLFunction", nullptr, nullptr},
         {"MTLRenderPipelineState", nullptr, nullptr},
@@ -1920,6 +2087,31 @@ bool EnsureFacades()
             return false;
         }
         AddProtocol(cls, "MTLDepthStencilState");
+        Renderer().runtime.objc_registerClassPair(cls);
+    }
+    if (!GetClass("HarmoniosMetalSharedEvent")) {
+        void *cls = Renderer().runtime.objc_allocateClassPair(nsobject, "HarmoniosMetalSharedEvent", 0);
+        const MethodSpec sharedEventMethods[] = {
+            {"device", reinterpret_cast<void *>(&SharedEventDevice), "@16@0:8"},
+            {"label", reinterpret_cast<void *>(&SharedEventLabel), "@16@0:8"},
+            {"setLabel:", reinterpret_cast<void *>(&SharedEventSetLabel), "v24@0:8@16"},
+            {"signaledValue", reinterpret_cast<void *>(&SharedEventSignaledValue), "Q16@0:8"},
+            {"setSignaledValue:", reinterpret_cast<void *>(&SharedEventSetSignaledValue), "v24@0:8Q16"},
+            {"waitUntilSignaledValue:timeoutMS:", reinterpret_cast<void *>(&SharedEventWaitUntilSignaledValue), "B32@0:8Q16Q24"},
+            {"notifyListener:atValue:block:", reinterpret_cast<void *>(&SharedEventNotifyListener), "v40@0:8@16Q24@?32"},
+            {"newSharedEventHandle", reinterpret_cast<void *>(&SharedEventNewHandle), "@16@0:8"},
+            {"eventPort", reinterpret_cast<void *>(&SharedEventPort), "I16@0:8"},
+            {"dealloc", reinterpret_cast<void *>(&SharedEventDealloc), "v16@0:8"},
+        };
+        // Skip fallbackMethods[0] ("dealloc") because sharedEventMethods already
+        // registers SharedEventDealloc; duplicate class_addMethod("dealloc") fails.
+        if (!cls || !AddMethods(cls, sharedEventMethods, std::size(sharedEventMethods)) ||
+            !AddMethods(cls, fallbackMethods + 1, std::size(fallbackMethods) - 1)) {
+            Renderer().runtimeError = "shared-event class registration failed";
+            return false;
+        }
+        AddProtocol(cls, "MTLSharedEvent");
+        AddProtocol(cls, "MTLEvent");
         Renderer().runtime.objc_registerClassPair(cls);
     }
     ready = true;
@@ -2541,6 +2733,18 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
     const uint64_t width = privateValues ? privateValues->width : CallUint(descriptor, "width");
     const uint64_t height = privateValues ? privateValues->height : CallUint(descriptor, "height");
     const uint64_t usage = privateValues ? privateValues->usage : CallUint(descriptor, "usage");
+#if HM_CA_HAS_HILOG
+    if (width >= 540 && hm::probe::CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed)) {
+        static std::atomic<uint32_t> sSimLargeTexLogs {0};
+        if (sSimLargeTexLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+                "DeviceNewTexture pid=%{public}llu %{public}llux%{public}llu fmt=%{public}llu usage=0x%{public}llx",
+                (unsigned long long)hm::probe::CurrentSession().logicalPid,
+                (unsigned long long)width, (unsigned long long)height,
+                (unsigned long long)pixelFormat, (unsigned long long)usage);
+        }
+    }
+#endif
     if (usage > std::numeric_limits<uint32_t>::max()) {
         t_facadeError = "texture usage exceeds the Metal bitset";
         return nullptr;
@@ -2591,21 +2795,10 @@ uint32_t ResolveGuestIOSurfaceID(void *ioSurface)
     return static_cast<uint32_t>(CallUint(ioSurface, "surfaceID"));
 }
 
-void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *ioSurface, uint64_t /*plane*/)
+void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *ioSurface, uint64_t plane)
 {
     if (!descriptor) return nullptr;
     const uint32_t surfaceId = ResolveGuestIOSurfaceID(ioSurface);
-#if HM_CA_HAS_HILOG
-    static std::atomic<uint32_t> sIosTexLogs {0};
-    if (sIosTexLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
-            "DeviceNewTextureIOSurface pid=%{public}llu ioSurface=%{public}p sid=%{public}u",
-            (unsigned long long)hm::probe::CurrentSession().logicalPid, ioSurface, surfaceId);
-    }
-#endif
-    if (surfaceId == 0) {
-        return DeviceNewTexture(self, nullptr, descriptor);
-    }
     const uint64_t pixelFormat = CallUint(descriptor, "pixelFormat");
     const uint64_t storageMode = CallUint(descriptor, "storageMode");
     void *privateDescriptor = CallObject(descriptor, "descriptorPrivate");
@@ -2613,7 +2806,16 @@ void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *ioSu
     const uint64_t width = privateValues ? privateValues->width : CallUint(descriptor, "width");
     const uint64_t height = privateValues ? privateValues->height : CallUint(descriptor, "height");
     const uint64_t usage = privateValues ? privateValues->usage : CallUint(descriptor, "usage");
-    if (!width || !height || usage > std::numeric_limits<uint32_t>::max()) {
+    if (surfaceId == 0 || !width || !height || usage > std::numeric_limits<uint32_t>::max()) {
+#if HM_CA_HAS_HILOG
+        static std::atomic<uint32_t> sIosFallbackLogs {0};
+        if (sIosFallbackLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "DeviceNewTextureIOSurface fallback pid=%{public}llu ioSurface=%{public}p sid=%{public}u %{public}llux%{public}llu",
+                (unsigned long long)hm::probe::CurrentSession().logicalPid, ioSurface, surfaceId,
+                (unsigned long long)width, (unsigned long long)height);
+        }
+#endif
         return DeviceNewTexture(self, nullptr, descriptor);
     }
     const uint32_t ownerPid = hm::probe::CurrentSession().logicalPid;
@@ -2621,18 +2823,63 @@ void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *ioSu
         Handle(self), surfaceId, width, height, pixelFormat,
         static_cast<uint32_t>(usage), storageMode, ownerPid);
     hm::probe::SyncCurrentGuestX18();
+#if HM_CA_HAS_HILOG
+    static std::atomic<uint32_t> sIosTexLogs {0};
+    if (sIosTexLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "DeviceNewTextureIOSurface pid=%{public}u sid=%{public}u %{public}llux%{public}llu fmt=%{public}llu usage=0x%{public}llx sm=%{public}llu plane=%{public}llu tex=%{public}llu",
+            ownerPid, surfaceId, (unsigned long long)width, (unsigned long long)height,
+            (unsigned long long)pixelFormat, (unsigned long long)usage,
+            (unsigned long long)storageMode, (unsigned long long)plane,
+            (unsigned long long)texture);
+    }
+#endif
     if (!texture) {
         return DeviceNewTexture(self, nullptr, descriptor);
     }
     void *facade = MakeFacade(FacadeKind::Texture, texture, descriptor);
     if (facade) {
+        void *retainedSurface = ioSurface ? CallObject(ioSurface, "retain") : nullptr;
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto it = Renderer().handles.find(facade);
         if (it != Renderer().handles.end()) {
             it->second.iosurfaceId = surfaceId;
+            it->second.iosurface = retainedSurface;
+            it->second.iosurfacePlane = plane;
+        } else if (retainedSurface) {
+            CallVoid(retainedSurface, "release");
         }
     }
     return facade;
+}
+
+void *DeviceNewTextureIOSurfaceSlice(void *self, void *cmd, void *descriptor, void *ioSurface, uint64_t plane, uint64_t /*slice*/)
+{
+    return DeviceNewTextureIOSurface(self, cmd, descriptor, ioSurface, plane);
+}
+
+void *DeviceNewTextureIOSurfaceOptions(void *self, void *cmd, void *descriptor, void *ioSurface, uint64_t plane, uint64_t /*options*/)
+{
+    return DeviceNewTextureIOSurface(self, cmd, descriptor, ioSurface, plane);
+}
+
+void *DeviceNewTextureIOSurfaceSliceOptions(void *self, void *cmd, void *descriptor, void *ioSurface, uint64_t plane, uint64_t /*slice*/, uint64_t /*options*/)
+{
+    return DeviceNewTextureIOSurface(self, cmd, descriptor, ioSurface, plane);
+}
+
+void *TextureIOSurface(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) ? it->second.iosurface : nullptr;
+}
+
+uint64_t TextureIOSurfacePlane(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto it = Renderer().handles.find(self);
+    return (it != Renderer().handles.end()) ? it->second.iosurfacePlane : 0;
 }
 
 void *DepthLabel(void *, void *)
@@ -2692,6 +2939,17 @@ void *DeviceNewQueue(void *self, void *)
 {
     const uint64_t devHandle = Handle(self);
     uint64_t queue = hm_metal_objc_device_new_command_queue(devHandle);
+#if HM_CA_HAS_HILOG
+    if (hm::probe::CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed)) {
+        static std::atomic<uint32_t> sQueueLogs {0};
+        if (sQueueLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+                "DeviceNewQueue pid=%{public}llu dev=%{public}llu q=%{public}llu",
+                (unsigned long long)hm::probe::CurrentSession().logicalPid,
+                (unsigned long long)devHandle, (unsigned long long)queue);
+        }
+    }
+#endif
     if (!queue) {
         t_facadeError = BridgeError();
         Log("ERROR", "newCommandQueue: " + t_facadeError);
@@ -2699,6 +2957,11 @@ void *DeviceNewQueue(void *self, void *)
     }
     hm_harmony_surface_set_shared_device(devHandle, queue);
     return MakeFacade(FacadeKind::Queue, queue, self);
+}
+
+void *DeviceNewQueueMaxCount(void *self, void *, uint64_t)
+{
+    return DeviceNewQueue(self, nullptr);
 }
 
 void *DeviceNewQueueDescriptor(void *self, void *, void *)
@@ -2832,7 +3095,7 @@ void *DeviceNewLibraryURL(void *self, void *, void *url, void **outError)
         "DeviceNewLibraryURL loaded path=%{public}s bytes=%{public}zu handle=%{public}llu",
         path, bytes.size(), static_cast<unsigned long long>(library));
 #endif
-    return MakeFacade(FacadeKind::Library, library);
+    return MakeFacade(FacadeKind::Library, library, self);
 }
 
 void *DeviceNewLibraryURLOptions(void *self, void *sel, void *url, void *, void **outError)
@@ -2900,7 +3163,7 @@ void *DeviceNewLibraryData(void *self, void *, void *data, void **outError)
         return nullptr;
     }
     Log("INFO", "DeviceNewLibraryData loaded len=" + std::to_string(length));
-    return MakeFacade(FacadeKind::Library, library);
+    return MakeFacade(FacadeKind::Library, library, self);
 }
 
 void *DeviceNewDefaultLibrary(void *self, void *)
@@ -3743,7 +4006,7 @@ void *DeviceNewLibrarySource(void *self, void *, void *source, void *, void **er
 #endif
     }
     Log("INFO", "MSL source library compiled len=" + std::to_string(len));
-    return MakeFacade(FacadeKind::Library, library);
+    return MakeFacade(FacadeKind::Library, library, self);
 }
 
 void DeviceNewLibrarySourceAsync(void *self, void *, void *source, void *options, void *completionHandler)
@@ -4318,6 +4581,60 @@ void *QueueCommandBufferDescriptor(void *self, void *, void *)
     return QueueCommandBuffer(self, nullptr);
 }
 
+void QueueSetLabel(void *self, void *, void *label)
+{
+    void *retained = label ? CallObject(label, "copy") : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found != Renderer().handles.end() && found->second.kind == FacadeKind::Queue)
+            std::swap(retained, found->second.label);
+    }
+    if (retained) CallVoid(retained, "release");
+}
+
+void *QueueLabel(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    return found != Renderer().handles.end() && found->second.kind == FacadeKind::Queue
+        ? found->second.label : nullptr;
+}
+
+void QueueSetSubmissionQueue(void *self, void *, void *queue)
+{
+    void *retained = queue ? CallObject(queue, "retain") : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_queueDispatchMutex);
+        std::swap(retained, g_queueDispatchMap[self].submissionQueue);
+    }
+    if (retained) CallVoid(retained, "release");
+}
+
+void *QueueSubmissionQueue(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(g_queueDispatchMutex);
+    auto it = g_queueDispatchMap.find(self);
+    return it != g_queueDispatchMap.end() ? it->second.submissionQueue : nullptr;
+}
+
+void QueueSetCompletionQueue(void *self, void *, void *queue)
+{
+    void *retained = queue ? CallObject(queue, "retain") : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_queueDispatchMutex);
+        std::swap(retained, g_queueDispatchMap[self].completionQueue);
+    }
+    if (retained) CallVoid(retained, "release");
+}
+
+void *QueueCompletionQueue(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(g_queueDispatchMutex);
+    auto it = g_queueDispatchMap.find(self);
+    return it != g_queueDispatchMap.end() ? it->second.completionQueue : nullptr;
+}
+
 void *CommandBufferDevice(void *self, void *)
 {
     return Renderer().defaultDevice ? Renderer().defaultDevice :
@@ -4706,6 +5023,34 @@ void CommandBufferCommit(void *self, void *)
     for (uint32_t sid : writtenSurfaces) {
         if (sid != 0) (void)hm_iosurface_mark_gpu_written(sid);
     }
+    {
+        std::vector<std::pair<void *, uint64_t>> toSignal;
+        {
+            std::lock_guard<std::mutex> lock(g_cbSignalEventsMutex);
+            auto it = g_cbSignalEventsMap.find(self);
+            if (it != g_cbSignalEventsMap.end()) {
+                toSignal.swap(it->second);
+                g_cbSignalEventsMap.erase(it);
+            }
+        }
+        for (const auto &ev : toSignal) {
+            if (ev.first) {
+                bool ours = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+                    ours = g_sharedEventMap.find(ev.first) != g_sharedEventMap.end();
+                }
+                if (ours) {
+                    SharedEventSetSignaledValue(ev.first, nullptr, ev.second);
+                } else if (void *imp = Lookup(ev.first, "setSignaledValue:")) {
+                    using SetValFn = void (*)(void *, void *, uint64_t);
+                    CodePointer<SetValFn>(reinterpret_cast<uint64_t>(imp))(
+                        ev.first, Selector("setSignaledValue:"), ev.second);
+                }
+                CallVoid(ev.first, "release");
+            }
+        }
+    }
 #if HM_CA_HAS_HILOG
     static std::atomic<unsigned> commitLogs {0};
     if (commitLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -4722,6 +5067,197 @@ void CommandBufferCommit(void *self, void *)
     Renderer().cbCompleteCv.notify_one();
 #endif
     DrainReadyCommandBuffers();
+}
+
+bool CommandBufferCommitAndWaitUntilSubmitted(void *self, void *)
+{
+    CommandBufferCommit(self, nullptr);
+    return true;
+}
+
+void CommandBufferEncodeSignalEvent(void *self, void *, void *event, uint64_t value)
+{
+    if (!self || !event) return;
+    CallObject(event, "retain");
+    std::lock_guard<std::mutex> lock(g_cbSignalEventsMutex);
+    g_cbSignalEventsMap[self].emplace_back(event, value);
+}
+
+void CommandBufferEncodeWaitForEvent(void *, void *, void *, uint64_t)
+{
+    // Vulkan FIFO queue submission already serializes prior command buffers.
+}
+
+void *DeviceNewSharedEvent(void *self, void *)
+{
+    void *cls = GetClass("HarmoniosMetalSharedEvent");
+    if (!cls) return nullptr;
+    void *obj = CallObject(CallObject(cls, "alloc"), "init");
+    if (!obj) return nullptr;
+    void *retainedDevice = self ? CallObject(self, "retain") : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto &st = g_sharedEventMap[obj];
+        st.device = retainedDevice;
+        st.label = nullptr;
+        st.signaledValue = 0;
+    }
+#if HM_CA_HAS_HILOG
+    static std::atomic<uint32_t> sEvLogs {0};
+    if (sEvLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "DeviceNewSharedEvent pid=%{public}llu ev=%{public}p",
+            static_cast<unsigned long long>(hm::probe::CurrentSession().logicalPid), obj);
+    }
+#endif
+    return obj;
+}
+
+void *DeviceNewSharedEventWithOptions(void *self, void *cmd, uint64_t)
+{
+    return DeviceNewSharedEvent(self, cmd);
+}
+
+void *DeviceNewSharedEventWithHandle(void *self, void *cmd, void *handle)
+{
+    if (handle) {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        if (g_sharedEventMap.find(handle) != g_sharedEventMap.end()) {
+            return CallObject(handle, "retain");
+        }
+    }
+    return DeviceNewSharedEvent(self, cmd);
+}
+
+void *DeviceNewSharedEventWithMachPort(void *self, void *cmd, uint32_t)
+{
+    return DeviceNewSharedEvent(self, cmd);
+}
+
+void *SharedEventDevice(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+    auto it = g_sharedEventMap.find(self);
+    return it != g_sharedEventMap.end() ? it->second.device : nullptr;
+}
+
+void *SharedEventLabel(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+    auto it = g_sharedEventMap.find(self);
+    return it != g_sharedEventMap.end() ? it->second.label : nullptr;
+}
+
+void SharedEventSetLabel(void *self, void *, void *label)
+{
+    void *copied = label ? CallObject(label, "copy") : nullptr;
+    void *old = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto it = g_sharedEventMap.find(self);
+        if (it != g_sharedEventMap.end()) {
+            old = it->second.label;
+            it->second.label = copied;
+            copied = nullptr;
+        }
+    }
+    if (old) CallVoid(old, "release");
+    if (copied) CallVoid(copied, "release");
+}
+
+uint64_t SharedEventSignaledValue(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+    auto it = g_sharedEventMap.find(self);
+    return it != g_sharedEventMap.end() ? it->second.signaledValue : 0;
+}
+
+void SharedEventSetSignaledValue(void *self, void *, uint64_t value)
+{
+    std::vector<SharedEventWaiter> ready;
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto it = g_sharedEventMap.find(self);
+        if (it == g_sharedEventMap.end()) return;
+        if (value > it->second.signaledValue) {
+            it->second.signaledValue = value;
+        }
+        const uint64_t cur = it->second.signaledValue;
+        auto &waiters = it->second.waiters;
+        for (auto wit = waiters.begin(); wit != waiters.end(); ) {
+            if (cur >= wit->value) {
+                ready.push_back(*wit);
+                wit = waiters.erase(wit);
+            } else {
+                ++wit;
+            }
+        }
+    }
+    for (const auto &w : ready) {
+        if (w.block) {
+            InvokeMetalBlock2(w.block, self, reinterpret_cast<void *>(static_cast<uintptr_t>(w.value)));
+            CallVoid(w.block, "release");
+        }
+    }
+}
+
+bool SharedEventWaitUntilSignaledValue(void *self, void *, uint64_t value, uint64_t)
+{
+    std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+    auto it = g_sharedEventMap.find(self);
+    if (it == g_sharedEventMap.end()) return true;
+    return it->second.signaledValue >= value;
+}
+
+void SharedEventNotifyListener(void *self, void *, void *, uint64_t value, void *block)
+{
+    if (!self || !block) return;
+    bool alreadyReady = false;
+    void *copied = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto it = g_sharedEventMap.find(self);
+        if (it == g_sharedEventMap.end() || it->second.signaledValue >= value) {
+            alreadyReady = true;
+        } else {
+            copied = CallObject(block, "copy");
+            it->second.waiters.push_back({value, copied});
+        }
+    }
+    if (alreadyReady) {
+        InvokeMetalBlock2(block, self, reinterpret_cast<void *>(static_cast<uintptr_t>(value)));
+    }
+}
+
+void *SharedEventNewHandle(void *self, void *)
+{
+    return self ? CallObject(self, "retain") : nullptr;
+}
+
+void SharedEventDealloc(void *self, void *)
+{
+    SharedEventState st {};
+    {
+        std::lock_guard<std::mutex> lock(g_sharedEventMutex);
+        auto it = g_sharedEventMap.find(self);
+        if (it != g_sharedEventMap.end()) {
+            st = std::move(it->second);
+            g_sharedEventMap.erase(it);
+        }
+    }
+    for (const auto &w : st.waiters) {
+        if (w.block) CallVoid(w.block, "release");
+    }
+    if (st.label) CallVoid(st.label, "release");
+    if (st.device) CallVoid(st.device, "release");
+    void *nsobject = GetClass("NSObject");
+    void *dealloc = nsobject ? Renderer().runtime.class_getMethodImplementation(nsobject, Selector("dealloc")) : nullptr;
+    if (dealloc) {
+        using Dispose = void (*)(void *, void *);
+        CodePointer<Dispose>(reinterpret_cast<uint64_t>(dealloc))(self, Selector("dealloc"));
+    } else {
+        Renderer().runtime.object_dispose(self);
+    }
 }
 
 void CommandBufferWait(void *self, void *)

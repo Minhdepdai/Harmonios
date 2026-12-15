@@ -923,10 +923,15 @@ static SHARED_DEVICE: Mutex<Option<Device>> = Mutex::new(None);
 static SHARED_QUEUE: Mutex<Option<CommandQueue>> = Mutex::new(None);
 static SHARED_PIPELINE_CACHE: Mutex<Option<SharedPipelineCacheState>> = Mutex::new(None);
 static IOSURFACE_TEXTURES: OnceLock<Mutex<HashMap<u32, Texture>>> = OnceLock::new();
+static IOSURFACE_CPU_SEEDS: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
 static IOSURFACE_RELEASE_HOOK_ONCE: Once = Once::new();
 
 fn iosurface_textures() -> &'static Mutex<HashMap<u32, Texture>> {
     IOSURFACE_TEXTURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn iosurface_cpu_seeds() -> &'static Mutex<HashMap<u32, u32>> {
+    IOSURFACE_CPU_SEEDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 extern "C" fn iosurface_gpu_release_cb(
@@ -939,7 +944,63 @@ extern "C" fn iosurface_gpu_release_cb(
             .unwrap_or_else(|e| e.into_inner());
         map.remove(&surface_id)
     };
+    iosurface_cpu_seeds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&surface_id);
     drop(removed);
+}
+
+/// If `surface_id` has never been written by a GPU command buffer (`last_write_generation == 0`)
+/// and its CPU `IOSurface` seed advanced (`seed > 1`, meaning CPU `IOSurfaceUnlock` wrote pixels
+/// into the shared memory buffer — e.g. `CGContext`-rendered app/SpringBoard layers), upload the
+/// latest CPU pixels into the shared Vulkan `Texture` so the Metal compositor samples real pixels.
+/// GPU-written surfaces (`last_write_generation > 0`) bypass this completely (zero CPU copies).
+fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture) {
+    if texture.storage_mode() == StorageMode::Private {
+        return;
+    }
+    if let Some(gpu) = crate::iosurface::table().lookup_gpu_image(surface_id) {
+        if gpu.last_write_generation > 0 {
+            return;
+        }
+    }
+    let seed = crate::iosurface::table().surface_seed(surface_id);
+    if seed <= 1 {
+        return;
+    }
+    {
+        let seeds = iosurface_cpu_seeds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seeds.get(&surface_id).copied().unwrap_or(0) >= seed {
+            return;
+        }
+    }
+    let uploaded = crate::iosurface::table()
+        .with_surface_pixels(surface_id, |props, pixels| {
+            if props.width != texture.width()
+                || props.height != texture.height()
+                || props.bytes_per_row == 0
+            {
+                return false;
+            }
+            let needed = (props.bytes_per_row as usize).saturating_mul(props.height as usize);
+            if pixels.len() < needed {
+                return false;
+            }
+            let region = Region::new_2d(0, 0, props.width, props.height);
+            texture
+                .replace_region(region, 0, 0, &pixels[..needed], props.bytes_per_row, 0)
+                .is_ok()
+        })
+        .unwrap_or(false);
+    if uploaded {
+        iosurface_cpu_seeds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(surface_id, seed);
+    }
 }
 
 fn ensure_iosurface_release_hook() {
@@ -1291,6 +1352,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         // Fast path: reuse the existing shared VkImage-backed Texture if already registered.
         if let Some(existing) = lookup_iosurface_texture(surface_id) {
             if existing.width() == width && existing.height() == height {
+                maybe_sync_cpu_iosurface_to_texture(surface_id, &existing);
                 return Ok(owned_handle(existing));
             }
         }
@@ -1311,15 +1373,14 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         let mut descriptor = TextureDescriptor::texture_2d(pf, width, height, false);
         let parsed_usage = TextureUsage::try_from(usage).unwrap_or(TextureUsage::empty());
         descriptor.usage = parsed_usage | TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
-        // Prefer StorageMode::Private (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, AFBC-ready)
-        // for zero-copy GPU IOSurfaces unless caller explicitly demands Shared.
-        static FORCE_SHARED: OnceLock<bool> = OnceLock::new();
-        let force_shared = *FORCE_SHARED
-            .get_or_init(|| std::env::var_os("HM_IOSURFACE_FORCE_SHARED").is_some());
-        let sm = if storage_mode == 0 && force_shared {
-            StorageMode::Shared
-        } else {
+        // Respect MTLStorageModePrivate (2) for pure GPU render-target IOSurfaces
+        // (AFBC-ready, zero CPU overhead), and keep MTLStorageModeShared (0) as Shared
+        // so CPU-written IOSurfaces (e.g. CGContext icon/text layers) can sync via
+        // replace_region without hitting CpuAccessPrivate.
+        let sm = if storage_mode == 2 {
             StorageMode::Private
+        } else {
+            StorageMode::Shared
         };
         descriptor.resource_options = ResourceOptions::new(
             sm,
@@ -1396,6 +1457,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             return Err(format!("IOSurface {surface_id} released before GPU registration"));
         }
 
+        maybe_sync_cpu_iosurface_to_texture(surface_id, &texture);
         Ok(owned_handle(texture))
     })
 }
@@ -1576,11 +1638,23 @@ pub unsafe extern "C" fn hm_metal_objc_device_private_count(
             .into_iter()
             .find(|property| property.selector() == name)
             .ok_or_else(|| format!("unknown private device property {name}"))?;
-        unsafe { handle_ref::<Device>(device, "device")? }
+        if let Some(value) = unsafe { handle_ref::<Device>(device, "device")? }
             .private_properties()
             .count(property)
             .value()
-            .ok_or_else(|| format!("no device-backed answer for private device property {name}"))
+        {
+            return Ok(value);
+        }
+        // Provide A15/Vulkan-compatible defaults for Apple-private counts that
+        // Vulkan does not expose directly, preventing MetalPerformanceShaders
+        // and CoreImage from logging unimplemented selectors or falling back.
+        match name {
+            "gpuCoreCount" => Ok(5),
+            "maxComputeThreadgroupMemory" => Ok(32 * 1024),
+            _ => Err(format!(
+                "no device-backed answer for private device property {name}"
+            )),
+        }
     })
 }
 

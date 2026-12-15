@@ -1236,6 +1236,19 @@ impl IoSurfaceTable {
         st.surfaces.get(&id).map(|s| s.props)
     }
 
+    /// Read the current atomic seed counter from an `IOSurface`'s shared state page.
+    pub fn surface_seed(&self, id: u32) -> u32 {
+        let host_ptr = {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.surfaces.get(&id).map(|s| s.host_ptr).unwrap_or(0)
+        };
+        if host_ptr == 0 {
+            return 0;
+        }
+        let seed_atom = unsafe { &*((host_ptr + ST_SEED) as *const AtomicU32) };
+        seed_atom.load(Ordering::Acquire)
+    }
+
     /// Batch-snapshot GPU backing and properties for up to 4 layer IDs in one lock acquisition.
     pub fn snapshot_layers(
         &self,

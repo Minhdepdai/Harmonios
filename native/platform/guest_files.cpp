@@ -876,6 +876,13 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
     bool followFinalSymlink, SimResolvedPath &out)
 {
     if (root.empty()) return 2;
+    // Hide stripped AccessibilityBundles (.axbundle) whose binaries live in stripped
+    // dyld_shared_cache subcaches: loading them in SpringBoard causes 131+ subcache
+    // faults followed by an infinite objc_msgSend loop in UIAccessibility.framework+0xd158
+    // that permanently freezes SpringBoard's main thread. assistivetouchd still runs.
+    if (guestPath.find(".axbundle") != std::string_view::npos) {
+        return 2; // ENOENT
+    }
     while (root.size() > 1 && root.back() == '/') root.pop_back();
 
     out = SimResolvedPath {};

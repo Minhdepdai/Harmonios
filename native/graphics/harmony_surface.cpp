@@ -600,6 +600,7 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
         }
         destroyLocked();
         if (!hm_metal_objc_swapchain_supported(device)) {
+            logGpuFail("swapchain-unsupported");
             surface.swapchainFailed = true;
             surface.swapchainWindow = retainedWindow;
             surface.releaseSwapchainWindow = &hm_harmony_surface_release_native_window;
@@ -611,6 +612,7 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
         const uint64_t sc = hm_metal_objc_swapchain_create(
             device, queue, retainedWindow, scWidth, scHeight, info, sizeof(info));
         if (!sc) {
+            logGpuFail("swapchain-create-failed");
             surface.swapchainFailed = true;
             surface.swapchainWindow = retainedWindow;
             surface.releaseSwapchainWindow = &hm_harmony_surface_release_native_window;
@@ -649,6 +651,7 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
         }
     }
     if (res < 0 || res == 2) {
+        logGpuFail("swapchain-present-failed");
         destroyLocked();
         return false;
     }

@@ -1267,6 +1267,10 @@ extern "C" bool hm_guest_range_writable(const void *context, uint64_t address, u
 #endif
 }
 
+#if defined(__aarch64__)
+extern "C" void hm_fast_svc_entry();
+#endif
+
 std::string hm_prepare_commpage()
 {
 #if defined(__aarch64__)
@@ -1314,6 +1318,11 @@ std::string hm_prepare_commpage()
             const uint64_t bootUs = realUs > monoUs ? (realUs - monoUs) : 0ULL;
             std::memcpy(page + 0xA0, &bootUs, 8);
         }
+        // Populate fixed commpage slot 0x0000_000F_FFFF_CFF0 (offset 0xFF0) with
+        // &hm_fast_svc_entry so AOT-rewritten `svc #0x80` trampolines in
+        // libhm_ioscache.so can jump directly into userspace without SIGTRAP.
+        const uint64_t fastSvcEntry = reinterpret_cast<uintptr_t>(&hm_fast_svc_entry);
+        std::memcpy(page + 0xFF0, &fastSvcEntry, 8);
     }
     for (auto *page : allocations) if (mprotect(page, 0x4000, PROT_READ)) {
         for (auto *allocation : allocations) munmap(allocation, 0x4000);

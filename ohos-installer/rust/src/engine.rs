@@ -18,8 +18,9 @@ use harmonios_converter::toolkit::hap_repack::{
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
 use harmonios_converter::toolkit::ios_system_prep::{
     build_unified_environment_from_ipsw, extract_incremental_rootfs_from_ipsw,
-    pack_directory_with_symlinks_tar, ROOTFS_EXTRACT_STAMP_REL, ROOTFS_EXTRACT_VERSION,
+    sync_directory_sharded_tars, ROOTFS_EXTRACT_STAMP_REL, ROOTFS_EXTRACT_VERSION,
 };
+use harmonios_converter::toolkit::import_ipsw_to_sysroot;
 use harmonios_converter::toolkit::macho::build_iosboot_so;
 use harmonios_converter::toolkit::{set_cancel_flag, set_progress_hook, CANCELLED_ERR};
 use serde::{Deserialize, Serialize};
@@ -943,7 +944,7 @@ impl OhosInstallerEngine {
             bundled_vc
         };
 
-        let need_boot_ioscache = !sysroot.join(".ioscache_has_boot_v2").is_file();
+        let need_boot_ioscache = !sysroot.join(".ioscache_has_fast_svc_v1").is_file();
         let mut install_queue: Vec<(u8, &str, PathBuf)> = Vec::new();
         if !dev.has_ioscache || need_boot_ioscache {
             let cache_so = sysroot.join("libhm_ioscache.so");
@@ -1011,7 +1012,7 @@ impl OhosInstallerEngine {
                 return Err(format!("更新 {label} 失败: {}", out.trim()));
             }
             if label == "ioscache.hsp" {
-                let _ = fs::write(sysroot.join(".ioscache_has_boot_v2"), b"1");
+                let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
             }
         }
         let _ = fs::remove_file(work.join("ioscache-signed.hsp"));
@@ -1070,6 +1071,82 @@ impl OhosInstallerEngine {
         let _ = fs::remove_dir_all(&sim_work);
         fs::create_dir_all(&sim_work).map_err(|e| e.to_string())?;
 
+        // Fast path when ios-root + iossystm are ALREADY up to date on the device
+        // (`full-blacklist-v7` + ExtensionKit targets), and ONLY `libhm_ioscache.so`
+        // needs rebuilding (e.g. `.ioscache_overrides_v3_fast_svc` upgrade):
+        // skip the 9.5 GB RootFS decrypt/extract/sync and rebuild only `ioscache.hsp`.
+        if dev_version_code > 0
+            && !sysroot.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
+        {
+            let device_stamp = self
+                .run_hdc(
+                    Some(addr),
+                    &[
+                        "shell",
+                        "-b",
+                        &bundle,
+                        &format!(
+                            "cat 'data/storage/el2/base/files/ios-root/{ROOTFS_EXTRACT_STAMP_REL}' 2>/dev/null || echo 'MISS'"
+                        ),
+                    ],
+                )
+                .unwrap_or_default();
+            if device_stamp.trim() == ROOTFS_EXTRACT_VERSION.trim() {
+                self.push_log(
+                    "fast ioscache-only rebuild: device ios-root already matches current stamp -> rebuilding libhm_ioscache.so with fast_svc",
+                );
+                self.set_progress(5, "检测到 RootFS 已是最新，正在快速重建 fast_svc 系统缓存 (ioscache.hsp)...");
+                let engine_for_cb = Arc::clone(self);
+                set_progress_hook(Some(Arc::new(move |pct, msg| {
+                    let mapped = 5u8.saturating_add(((pct.min(100) * 65) / 100) as u8);
+                    engine_for_cb.set_progress(mapped, msg);
+                })));
+                let cache_res = import_ipsw_to_sysroot(ipsw_path, &sysroot);
+                set_progress_hook(None);
+                if ipsw_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("cli-"))
+                {
+                    let _ = fs::remove_file(ipsw_path);
+                }
+                cache_res.inspect_err(|_| {
+                    let _ = fs::remove_dir_all(&sim_work);
+                })?;
+                let cache_so = sysroot.join("libhm_ioscache.so");
+                let boot_so = self.ensure_iosboot_so(Some(addr))?;
+                let work = self.work_dir().join("env");
+                fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+                let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
+                let ioscache_signed = work.join("ioscache-signed.hsp");
+                self.set_progress(75, "正在打包并签名新版 fast_svc ioscache.hsp...");
+                repack_ioscache_hsp_with_boot(
+                    &tmpl_ioscache,
+                    &cache_so,
+                    Some(&boot_so),
+                    &bundle,
+                    target_version_code,
+                    &ioscache_unsigned,
+                )?;
+                sign_hap_native(&signing, &ioscache_unsigned, &ioscache_signed)?;
+                let _ = fs::remove_file(&ioscache_unsigned);
+                self.force_stop_target_bundle(addr);
+                self.set_progress(88, "正在安装新版 fast_svc ioscache.hsp...");
+                let pstr = ioscache_signed.to_string_lossy().to_string();
+                let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
+                let _ = fs::remove_file(&ioscache_signed);
+                let _ = fs::remove_dir_all(&sim_work);
+                if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                    return Err(format!("安装 ioscache.hsp 失败: {}", out.trim()));
+                }
+                let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
+                let _ = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot);
+                let msg = "已快速重建并安装 fast_svc 版 ioscache.hsp（跳过重复 RootFS 解压与拷贝），可直接启动模拟器。".to_string();
+                self.set_progress(100, msg.clone());
+                return Ok(msg);
+            }
+        }
+
         // Fast incremental RootFS update path: if the target device already has
         // Harmonios + ios-root installed and local sysroot cache artifacts exist,
         // extract ONLY newly added/unblocked files from the IPSW and overlay them
@@ -1077,6 +1154,7 @@ impl OhosInstallerEngine {
         if dev_version_code > 0
             && sysroot.join("libhm_ioscache.so").is_file()
             && sysroot.join("cache-data.pack").is_file()
+            && sysroot.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
         {
             let device_stamp = self
                 .run_hdc(
@@ -1159,56 +1237,28 @@ impl OhosInstallerEngine {
                     }
                 };
                 self.check_job_cancelled()?;
-                self.set_progress(85, "正在打包增量 RootFS 补丁...");
+                self.force_stop_target_bundle(addr);
+                self.set_progress(85, "正在分片直写增量 RootFS 至果易通沙箱（零大包落盘）...");
                 let ios_root_dir = sim_work.join("ios-root");
-                let ios_root_tar = sim_work.join("ios-root.tar");
-                let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)
-                    .inspect_err(|_| {
-                        let _ = fs::remove_dir_all(&sim_work);
-                    })?;
-                let _ = fs::remove_dir_all(&ios_root_dir);
-                self.check_job_cancelled().inspect_err(|_| {
-                    let _ = fs::remove_dir_all(&sim_work);
-                })?;
-                let tar_bytes = fs::metadata(&ios_root_tar).map(|m| m.len()).unwrap_or(0);
+                let shard_dir = sim_work.join("shards");
+                let sync_res = self.sync_ios_root_sharded(
+                    addr,
+                    &bundle,
+                    &ios_root_dir,
+                    &shard_dir,
+                    85,
+                    98,
+                );
+                let _ = fs::remove_dir_all(&sim_work);
+                let (entry_count, total_bytes) = sync_res?;
                 self.push_log(format!(
-                    "packed incremental ios-root.tar ({entry_count} entries, {tar_bytes} bytes; {} files, {} symlinks, manifest={})",
+                    "stream-unpacked incremental ios-root ({entry_count} entries, {total_bytes} bytes; {} files, {} symlinks, manifest={})",
                     inc.files, inc.symlinks, inc.manifest_entries
                 ));
-
-                self.force_stop_target_bundle(addr);
-                self.set_progress(90, "正在推送增量 RootFS 至果易通沙箱（保留既有数据与 .csstore）...");
-                let _ = self.run_hdc(
-                    Some(addr),
-                    &[
-                        "shell",
-                        "-b",
-                        &bundle,
-                        "mkdir -p data/storage/el2/base/files && rm -f data/storage/el2/base/files/ios-root.tar",
-                    ],
-                );
-                let remote_tar = "data/storage/el2/base/files/ios-root.tar";
-                let tar_str = ios_root_tar.to_string_lossy().to_string();
-                let send_out = self.run_hdc(
-                    Some(addr),
-                    &["file", "send", "-b", &bundle, &tar_str, remote_tar],
-                )?;
-                let _ = fs::remove_dir_all(&sim_work);
-                if send_out.contains("[Fail]") {
-                    return Err(format!("推送增量 ios-root.tar 失败: {}", send_out.trim()));
-                }
-                let remote_sz = self
-                    .remote_file_size(addr, &bundle, remote_tar)
-                    .unwrap_or(0);
-                if tar_bytes == 0 || remote_sz != tar_bytes {
-                    return Err(format!(
-                        "推送增量 ios-root.tar 大小不匹配（预期 {tar_bytes}，实际 {remote_sz}）"
-                    ));
-                }
                 self.refresh_disk_status();
                 let mb = inc.bytes as f64 / (1024.0 * 1024.0);
                 let msg = format!(
-                    "RootFS 增量更新完成：新增/更新 {} 个文件（{:.1} MB），已保留既有系统数据与 .csstore，可直接启动模拟器。",
+                    "RootFS 增量更新完成：新增/更新 {} 个文件（{:.1} MB），已直接写入 ios-root 无需首启解压。",
                     inc.files + inc.symlinks,
                     mb
                 );
@@ -1345,63 +1395,31 @@ impl OhosInstallerEngine {
                 return Err(format!("安装 {label} 失败: {}", out.trim()));
             }
             if label == "ioscache.hsp" {
-                let _ = fs::write(sysroot.join(".ioscache_has_boot_v2"), b"1");
+                let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
             }
         }
 
         self.check_job_cancelled().inspect_err(|_| {
             let _ = fs::remove_dir_all(&sim_work);
         })?;
-        // Pack ios-root.tar, wake sandbox once, then push sysroot + ios-root.tar
-        self.set_progress(80, "正在打包完整 iOS 27 根文件系统...");
-        let ios_root_dir = sim_work.join("ios-root");
-        let ios_root_tar = sim_work.join("ios-root.tar");
-        let entry_count = pack_directory_with_symlinks_tar(&ios_root_dir, &ios_root_tar)
-            .inspect_err(|_| {
-                let _ = fs::remove_dir_all(&sim_work);
-            })?;
-        let _ = fs::remove_dir_all(&ios_root_dir);
-        self.check_job_cancelled().inspect_err(|_| {
-            let _ = fs::remove_dir_all(&sim_work);
-        })?;
-        let tar_bytes = fs::metadata(&ios_root_tar).map(|m| m.len()).unwrap_or(0);
-        self.push_log(format!(
-            "packed unified ios-root.tar ({entry_count} entries, {tar_bytes} bytes)"
-        ));
-
-        self.set_progress(82, "正在初始化运行环境沙箱...");
+        self.set_progress(80, "正在初始化运行环境沙箱...");
         self.ensure_target_sandbox_dir(addr, &bundle);
 
         self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot)?;
 
-        self.set_progress(85, "正在同步 iOS 27 根文件系统至果易通沙箱...");
-        let _ = self.run_hdc(
-            Some(addr),
-            &[
-                "shell",
-                "-b",
-                &bundle,
-                "mkdir -p data/storage/el2/base/files && rm -f data/storage/el2/base/files/ios-root.tar",
-            ],
-        );
-        let remote_tar = "data/storage/el2/base/files/ios-root.tar";
-        let tar_str = ios_root_tar.to_string_lossy().to_string();
-        let send_out = self.run_hdc(
-            Some(addr),
-            &["file", "send", "-b", &bundle, &tar_str, remote_tar],
-        )?;
+        // Stream-unpack ios-root in 128 MiB shards directly into
+        // `data/storage/el2/base/files/ios-root` via `/bin/tar -xf` so we never
+        // create a multi-GB `ios-root.tar` on disk or block first boot for ~100s.
+        self.set_progress(84, "正在分片直写 iOS 27 根文件系统至果易通沙箱（零大包落盘）...");
+        let ios_root_dir = sim_work.join("ios-root");
+        let shard_dir = sim_work.join("shards");
+        let sync_res =
+            self.sync_ios_root_sharded(addr, &bundle, &ios_root_dir, &shard_dir, 84, 99);
         let _ = fs::remove_dir_all(&sim_work);
-        if send_out.contains("[Fail]") {
-            return Err(format!("推送 ios-root.tar 失败: {}", send_out.trim()));
-        }
-        let remote_sz = self
-            .remote_file_size(addr, &bundle, remote_tar)
-            .unwrap_or(0);
-        if tar_bytes == 0 || remote_sz != tar_bytes {
-            return Err(format!(
-                "推送 ios-root.tar 大小不匹配（预期 {tar_bytes}，实际 {remote_sz}）"
-            ));
-        }
+        let (entry_count, total_bytes) = sync_res?;
+        self.push_log(format!(
+            "stream-unpacked unified ios-root ({entry_count} entries, {total_bytes} bytes directly into ios-root)"
+        ));
 
         if let Ok(mut p) = self.persisted.lock() {
             p.installed_runtime_fingerprint = bundled_fp;
@@ -1517,6 +1535,76 @@ impl OhosInstallerEngine {
             }
         }
         None
+    }
+
+    /// Stream-sync `ios_root_dir` into `fun.oboard.harmonios`'s `data/storage/el2/base/files/ios-root`
+    /// in 128 MiB tar shards (unpacking and deleting each shard immediately via `/bin/tar -xf`),
+    /// avoiding any multi-GB `ios-root.tar` on disk and eliminating the ~100s first-boot unpack.
+    fn sync_ios_root_sharded(
+        &self,
+        addr: &str,
+        bundle: &str,
+        ios_root_dir: &Path,
+        shard_dir: &Path,
+        pct_start: u8,
+        pct_end: u8,
+    ) -> Result<(u64, u64), String> {
+        let _ = self.run_hdc(
+            Some(addr),
+            &[
+                "shell",
+                "-b",
+                bundle,
+                "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/ios-root.tar data/storage/el2/base/files/.ios-root-shard.tar",
+            ],
+        );
+        let remote_shard = "data/storage/el2/base/files/.ios-root-shard.tar";
+        const SHARD_BYTES: u64 = 128 * 1024 * 1024;
+        sync_directory_sharded_tars(
+            ios_root_dir,
+            shard_dir,
+            SHARD_BYTES,
+            |shard_path, shard_idx, shard_bytes, total_entries| {
+                self.check_job_cancelled()?;
+                let span = pct_end.saturating_sub(pct_start).max(1) as u64;
+                let pct = pct_start.saturating_add(
+                    ((shard_idx as u64).min(45) * span / 45).min(span) as u8,
+                );
+                self.set_progress(
+                    pct,
+                    format!(
+                        "正在分片直写 RootFS 第 {shard_idx} 片 ({:.1} MB，累计 {total_entries} 项)...",
+                        shard_bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                );
+                let shard_str = shard_path.to_string_lossy().to_string();
+                let send_out = self.run_hdc(
+                    Some(addr),
+                    &["file", "send", "-b", bundle, &shard_str, remote_shard],
+                )?;
+                if send_out.contains("[Fail]") {
+                    return Err(format!("推送 RootFS 分片 #{shard_idx} 失败: {}", send_out.trim()));
+                }
+                let unpack_out = self.run_hdc(
+                    Some(addr),
+                    &[
+                        "shell",
+                        "-b",
+                        bundle,
+                        &format!(
+                            "tar -xf '{remote_shard}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_shard}'"
+                        ),
+                    ],
+                )?;
+                if unpack_out.contains("[Fail]") {
+                    return Err(format!(
+                        "解压 RootFS 分片 #{shard_idx} 失败: {}",
+                        unpack_out.trim()
+                    ));
+                }
+                Ok(())
+            },
+        )
     }
 
     fn sync_sysroot_to_sandbox(&self, addr: &str, bundle: &str, sysroot: &Path) -> Result<(), String> {

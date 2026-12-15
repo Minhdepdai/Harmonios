@@ -3034,6 +3034,7 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
                 "com.apple.nanoregistrylaunchd",
                 "com.apple.pluginkit.pkd",
                 "com.apple.extensionkitservice",
+                "com.apple.springboard.SBRendererService",
                 "com.apple.assistivetouchd",
                 "com.apple.PosterBoard",
                 "com.apple.systemstatusd",
@@ -3169,6 +3170,7 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
                     let ext_dir = ver.path().join("Extensions");
                     if ext_dir.join("com.apple.WallpaperKit.CollectionsPoster").is_dir()
                         || ext_dir.join("com.apple.MercuryPoster").is_dir()
+                        || ext_dir.join("com.apple.PaperBoard.LegacyPoster").is_dir()
                     {
                         has_system_poster_ext = true;
                         break;
@@ -3181,6 +3183,30 @@ fn seed_simulator_boot_preferences(ios_root: &std::path::Path) {
                     var_dir.join("mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist"),
                 );
             }
+        }
+    }
+
+    // 9. Heal an empty Control Center `ControlsIconState.plist` persisted from an
+    // earlier boot when `WidgetRenderer_Default` or Control Center extensions were
+    // skipped/pruned: if `iconLists` is missing or contains 0 total tiles across all
+    // pages, remove the stale icon-state plists so `CCUIControlsIconModelLoader`
+    // cleanly regenerates the default Control Center layout on boot.
+    let cc_dir = var_dir.join("mobile/Library/ControlCenter");
+    let cc_icon_state = cc_dir.join("ControlsIconState.plist");
+    if cc_icon_state.is_file() {
+        let has_tiles = plist::Value::from_file(&cc_icon_state)
+            .ok()
+            .and_then(|v| v.into_dictionary())
+            .and_then(|d| d.get("iconLists").and_then(plist::Value::as_array).cloned())
+            .map(|pages| {
+                pages.iter().any(|page| {
+                    page.as_array().is_some_and(|icons| !icons.is_empty())
+                })
+            })
+            .unwrap_or(false);
+        if !has_tiles {
+            let _ = std::fs::remove_file(&cc_icon_state);
+            let _ = std::fs::remove_file(cc_dir.join("ControlsDesiredIconState.plist"));
         }
     }
 }
@@ -3255,7 +3281,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v31");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v35");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={}\n",
@@ -3297,6 +3323,8 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.datamigratorhelper",
         "com.apple.biometrickitd.pearl",
         "com.apple.biometrickitd",
+        "com.apple.videocodecd",
+        "com.apple.misagent",
         "com.apple.manageddeviced",
         "com.apple.sleepd",
         "com.apple.WirelessRadioManager",
@@ -3354,6 +3382,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ];
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
         "com.apple.iconservices.iconservicesagent",
+        "com.apple.pluginkit.pkd",
     ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
@@ -3497,6 +3526,20 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     // (`cache-data-page-map-failed`) and adds 15-20s of CPU starvation on the
     // White Apple boot screen. Keep `CollectionsPoster.appex` and
     // `MercuryPosterExtension.appex` for the default iOS 27 wallpaper.
+    // Keep PosterBoard's fallback/placeholder posters (`LegacyPoster`, `LoadingPoster`,
+    // `NullPoster`) alongside `CollectionsPoster` / `MercuryPosterExtension`:
+    // `PBFInitialPosterHelper` falls back to `LegacyPoster.appex` during first-boot
+    // LockScreen setup before `CollectionsPoster` descriptors finish reloading, and
+    // pruning it leaves `switcherConfiguration == nil` (triggering `brk #0` in
+    // `-[PBFPosterExtensionDataStoreXPCServiceGlue posterExtensionDataStore:didInitializeWithSwitcherConfiguration:withChanges:]`).
+    // Also keep the Control Center parity ControlWidget extensions (`CalculatorWidget`,
+    // `WorldClockWidget`, `LauncherControlExtension`) listed in
+    // `ControlCenterUI.framework/ModuleParityControlMigrationList.plist`.
+    const KEPT_CONTROL_CENTER_APPEX_SUBSTRINGS: &[&str] = &[
+        "CalculatorWidget.appex",
+        "WorldClockWidget.appex",
+        "LauncherControlExtension.appex",
+    ];
     const PRUNED_BOOT_APPEX_SUBSTRINGS: &[&str] = &[
         "UnityPosterApp.app/Extensions/",
         "GradientPoster.app/Extensions/",
@@ -3513,13 +3556,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "GradientBackgroundPosterExtension.appex",
         "PSECollectionExtension.appex",
         "MonogramPosterExtension.appex",
-        "LegacyPoster.appex",
-        "LoadingPoster.appex",
-        "NullPoster.appex",
-        "ToggleCellularDataModeExtension.appex",
-        "ControlCenterControlsExtension.appex",
-        "ToggleAirplaneModeExtension.appex",
-        "PersonalHotspotControlExtension.appex",
+        "Widget.appex",
+        "Widgets.appex",
+        "WidgetsExtension.appex",
+        "WidgetExtension.appex",
+        "WidgetPeople.appex",
+        "NewsTag.appex",
     ];
     for ext_section in ["AppExtensions", "AppRemovalServices"] {
         if let Some(exts) = doc
@@ -3528,9 +3570,13 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         {
             let keys: Vec<String> = exts.keys().cloned().collect();
             for key in keys {
-                if PRUNED_BOOT_APPEX_SUBSTRINGS
+                let kept_cc = KEPT_CONTROL_CENTER_APPEX_SUBSTRINGS
                     .iter()
-                    .any(|pat| key.contains(pat))
+                    .any(|pat| key.contains(pat));
+                if !kept_cc
+                    && PRUNED_BOOT_APPEX_SUBSTRINGS
+                        .iter()
+                        .any(|pat| key.contains(pat))
                 {
                     exts.remove(&key);
                     removed += 1;

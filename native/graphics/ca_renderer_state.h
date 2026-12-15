@@ -89,6 +89,8 @@ struct HandleEntry {
     bool auditPositions = false;
     uint8_t glassId = 0;
     uint32_t iosurfaceId = 0;
+    void *iosurface = nullptr;
+    uint64_t iosurfacePlane = 0;
     std::vector<uint32_t> writtenIosurfaceIds {};
 };
 

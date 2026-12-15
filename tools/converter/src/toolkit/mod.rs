@@ -600,7 +600,7 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
     let cache_ready = sysroot_dir.join("libhm_ioscache.so").is_file()
         && sysroot_dir.join("cache-data.pack").is_file()
         && sysroot_dir.join("cache-info.json").is_file()
-        && sysroot_dir.join(".ioscache_overrides_v2").is_file();
+        && sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k").is_file();
     if cache_ready {
         return Ok(());
     }
@@ -617,7 +617,7 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
     emit_progress(76, "Writing cache-info.json...");
     let info = harmonios_format::cache::read(primary)?;
     write_json(&sysroot_dir.join("cache-info.json"), &info)?;
-    let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v2"), b"2");
+    let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k"), b"4");
     Ok(())
 }
 
@@ -648,7 +648,7 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
     let cache_ready = sysroot_dir.join("libhm_ioscache.so").is_file()
         && sysroot_dir.join("cache-data.pack").is_file()
         && sysroot_dir.join("cache-info.json").is_file()
-        && sysroot_dir.join(".ioscache_overrides_v2").is_file();
+        && sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k").is_file();
 
     if !cache_ready {
         emit_progress(8, &format!("Extracting & decrypting SystemOS from {ver_label}..."));

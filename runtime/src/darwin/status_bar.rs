@@ -308,6 +308,35 @@ pub fn locate_status_bar_data_offset(msg: &[u8], is_status_bar_port: bool) -> Op
     Some(candidate_off)
 }
 
+/// Locate a `UIStatusBarData` struct inside an out-of-line (OOL) Mach MIG segment
+/// returned by `UIStatusBarServer` (e.g. `GetStatusBarData` reply `0x30daa` / `200106`).
+///
+/// Supports:
+/// - Exact `UI_STATUS_BAR_DATA_SIZE` (4,184 bytes) at offset `0`.
+/// - Page-aligned OOL `UIStatusBarData` (`len % 4096 == 0`, e.g. 8,192 or 16,384 bytes)
+///   allocated via `vm_allocate` / `mig_allocate`, at offset `0`.
+/// - `UIStatusBarOverrideData` (`BOOL overrideItemIsEnabled[46]` + 2-byte pad +
+///   `UIStatusBarData`, 4,232..=4,248 bytes) with `UIStatusBarData` at offset `48`.
+pub fn locate_status_bar_data_in_ool(buf: &[u8]) -> Option<usize> {
+    if buf.len() < UI_STATUS_BAR_DATA_SIZE {
+        return None;
+    }
+    if buf.len() == UI_STATUS_BAR_DATA_SIZE {
+        return buf[..ITEM_COUNT].iter().all(|&b| b <= 1).then_some(0);
+    }
+    if buf.len() % 4096 == 0 {
+        return buf[..ITEM_COUNT].iter().all(|&b| b <= 1).then_some(0);
+    }
+    if (UI_STATUS_BAR_DATA_SIZE + 48..=UI_STATUS_BAR_DATA_SIZE + 64).contains(&buf.len()) {
+        let head_ok = buf[..ITEM_COUNT].iter().all(|&b| b <= 1);
+        let data_ok = buf[48..48 + ITEM_COUNT].iter().all(|&b| b <= 1);
+        if head_ok && data_ok {
+            return Some(48);
+        }
+    }
+    None
+}
+
 /// Enrich an in-place 4,184-byte `UIStatusBarData` buffer with missing time, Wi-Fi,
 /// and cellular signal indicators while preserving battery and all other fields.
 pub fn patch_status_bar_data(data: &mut [u8], snap: &StatusBarSnapshot) -> PatchSummary {
@@ -399,16 +428,17 @@ pub fn maybe_patch_mach_message(
     Some(summary)
 }
 
-/// Summary of `NSKeyedArchiver` domain data patched inside a `systemstatusd` XPC message.
+/// Summary of `NSKeyedArchiver` / `NSXPCEncoder` domain data patched inside a `systemstatusd` XPC message.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SystemStatusPatchSummary {
+    pub patched_time: bool,
     pub patched_wifi: bool,
     pub patched_cellular: bool,
 }
 
 impl SystemStatusPatchSummary {
     pub fn any_patched(self) -> bool {
-        self.patched_wifi || self.patched_cellular
+        self.patched_time || self.patched_wifi || self.patched_cellular
     }
 }
 
@@ -598,8 +628,9 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// Exact iOS 27 (`24A434`) `STSystemStatusDomain` integer values verified from
-/// `SystemStatus.framework` (`_STSystemStatusDescriptionForDomain`).
+/// Exact iOS 27 (`24A434`) `STSystemStatusDomain` integer values verified by
+/// ARM64 disassembly of `+[ST*StatusDomain statusDomainName]` in
+/// `SystemStatus.framework` (`_STSystemStatusDescriptionForDomain` covers `0..=15`).
 pub const ST_DOMAIN_AIRPLAY: u64 = 0;
 pub const ST_DOMAIN_BACKGROUND_ACTIVITIES: u64 = 1;
 pub const ST_DOMAIN_BATTERY: u64 = 2;
@@ -609,12 +640,13 @@ pub const ST_DOMAIN_FOCUS: u64 = 5;
 pub const ST_DOMAIN_LOCATION: u64 = 6;
 pub const ST_DOMAIN_MEDIA: u64 = 7;
 pub const ST_DOMAIN_PLAYGROUNDS: u64 = 8;
-pub const ST_DOMAIN_TELEPHONY: u64 = 9;
-pub const ST_DOMAIN_VOICE_CONTROL: u64 = 10;
-pub const ST_DOMAIN_WIFI: u64 = 11;
-pub const ST_DOMAIN_STATUS_BAR_DATA_ADDITIONS: u64 = 12;
-pub const ST_DOMAIN_STATUS_BAR_OVERRIDES: u64 = 13;
-pub const ST_DOMAIN_STATUS_ITEMS: u64 = 14;
+pub const ST_DOMAIN_STEWIE: u64 = 9;
+pub const ST_DOMAIN_TELEPHONY: u64 = 10;
+pub const ST_DOMAIN_VOICE_CONTROL: u64 = 11;
+pub const ST_DOMAIN_WIFI: u64 = 12;
+pub const ST_DOMAIN_STATUS_BAR_DATA_ADDITIONS: u64 = 13;
+pub const ST_DOMAIN_STATUS_BAR_OVERRIDES: u64 = 14;
+pub const ST_DOMAIN_STATUS_ITEMS: u64 = 15;
 
 const OBSERVE_DATA_SELECTOR: &str = "observeData:forDomain:withChangeContext:reply:";
 
@@ -736,8 +768,78 @@ fn skip_bplist17_value(buf: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
+/// Resolve `bplist17` backreferences (`0x81`/`0x82`/`0x84`/`0x88`) up to 8 hops,
+/// ensuring each hop points strictly backward to prevent cycles.
+fn resolve_bplist17_ref(buf: &[u8], mut pos: usize) -> Option<usize> {
+    for _ in 0..8 {
+        let tag = *buf.get(pos)?;
+        let target = match tag {
+            0x81 => *buf.get(pos + 1)? as usize,
+            0x82 => {
+                let b = buf.get(pos + 1..pos + 3)?;
+                u16::from_le_bytes([b[0], b[1]]) as usize
+            }
+            0x84 => {
+                let b = buf.get(pos + 1..pos + 5)?;
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+            }
+            0x88 => read_u64_le(buf, pos + 1)? as usize,
+            _ => return Some(pos),
+        };
+        if target >= pos || target >= buf.len() {
+            return None;
+        }
+        pos = target;
+    }
+    None
+}
+
+/// Read a `bplist17` string value (`0x50..=0x5f` ASCII, `0x60..=0x6f` UTF-16LE,
+/// `0x70..=0x7f` NUL-terminated C-string, or backreference) as a `String`.
+fn read_bplist17_string(buf: &[u8], pos: usize) -> Option<String> {
+    let pos = resolve_bplist17_ref(buf, pos)?;
+    let tag = *buf.get(pos)?;
+    match tag {
+        0x50..=0x5f => {
+            let low = tag & 0x0f;
+            let (len, start) = if low == 0x0f {
+                let (n, next) = read_bplist17_uint(buf, pos + 1)?;
+                (n as usize, next)
+            } else {
+                (low as usize, pos + 1)
+            };
+            let end = start.checked_add(len)?;
+            let raw = buf.get(start..end)?;
+            std::str::from_utf8(raw).ok().map(ToOwned::to_owned)
+        }
+        0x60..=0x6f => {
+            let low = tag & 0x0f;
+            let (units, start) = if low == 0x0f {
+                let (n, next) = read_bplist17_uint(buf, pos + 1)?;
+                (n as usize, next)
+            } else {
+                (low as usize, pos + 1)
+            };
+            let byte_len = units.checked_mul(2)?;
+            let end = start.checked_add(byte_len)?;
+            let raw = buf.get(start..end)?;
+            let code_units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&code_units).ok()
+        }
+        0x70..=0x7f => {
+            let (s, _) = read_bplist17_cstr(buf, pos)?;
+            Some(s.to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Look up a top-level key's value offset inside a `bplist17` dictionary at `dict_pos`.
 fn bplist17_dict_get(buf: &[u8], dict_pos: usize, wanted_key: &str) -> Option<usize> {
+    let dict_pos = resolve_bplist17_ref(buf, dict_pos)?;
     if *buf.get(dict_pos)? != 0xd0 {
         return None;
     }
@@ -850,6 +952,71 @@ fn bplist17_telephony_needs_patch(bplist: &[u8], arg0_pos: usize) -> bool {
     }
 }
 
+/// Returns true if `arg0` in a `bplist17` `STStatusBarOverridesStatusDomainData`
+/// delivery (`domain == 14`) needs patching so both `timeEntry` and `shortTimeEntry`
+/// are explicitly enabled (`0xb0`) with live non-empty `stringValue` matching `snap`.
+fn bplist17_overrides_needs_patch(
+    bplist: &[u8],
+    arg0_pos: usize,
+    snap: &StatusBarSnapshot,
+) -> bool {
+    // Patch domain 14 (STStatusBarOverridesStatusDomain) whenever arg0 is nil
+    // (0xe0), an unexpected/indirect non-dict value, missing `customOverrides`,
+    // or missing either `timeEntry` or `shortTimeEntry` with `enabled == true`
+    // (0xb0) and a non-empty `stringValue` matching the live snapshot.
+    // systemstatusd sends a follow-up non-nil dom=14 payload (len=728) ~777ms
+    // after boot that previously bypassed this check (e.g. via backreference,
+    // empty stringValue, or only one of timeEntry/shortTimeEntry enabled).
+    let Some(pos) = resolve_bplist17_ref(bplist, arg0_pos) else {
+        return true;
+    };
+    match bplist.get(pos) {
+        Some(0xe0) => true,
+        Some(0xd0) => {
+            let Some(overrides_pos) = bplist17_dict_get(bplist, pos, "customOverrides")
+                .and_then(|p| resolve_bplist17_ref(bplist, p))
+            else {
+                return true;
+            };
+            if bplist.get(overrides_pos) != Some(&0xd0) {
+                return true;
+            }
+            let entry_matches = |key: &str, expected: &str| -> bool {
+                let Some(entry_pos) = bplist17_dict_get(bplist, overrides_pos, key)
+                    .and_then(|p| resolve_bplist17_ref(bplist, p))
+                else {
+                    return false;
+                };
+                if bplist.get(entry_pos) != Some(&0xd0) {
+                    return false;
+                }
+                let enabled = bplist17_dict_get(bplist, entry_pos, "enabled")
+                    .and_then(|p| resolve_bplist17_ref(bplist, p))
+                    .and_then(|p| bplist.get(p))
+                    == Some(&0xb0);
+                if !enabled {
+                    return false;
+                }
+                let Some(str_pos) = bplist17_dict_get(bplist, entry_pos, "stringValue") else {
+                    return false;
+                };
+                let Some(val) = read_bplist17_string(bplist, str_pos) else {
+                    return false;
+                };
+                !val.is_empty() && val == expected
+            };
+            let expected_short = if snap.short_time_string.is_empty() {
+                snap.time_string.as_str()
+            } else {
+                snap.short_time_string.as_str()
+            };
+            !entry_matches("timeEntry", &snap.time_string)
+                || !entry_matches("shortTimeEntry", expected_short)
+        }
+        _ => true,
+    }
+}
+
 /// Minimal `Foundation` `NSXPCEncoder` (`bplist17`) writer verified against macOS 27 / iOS 27
 /// `NSXPCDecoder`.
 struct Bplist17Writer {
@@ -951,9 +1118,86 @@ impl Bplist17Writer {
         self.write_utf16_string(val);
     }
 
+    fn write_status_bar_string_entry(&mut self, key: &str, val: &str) {
+        self.write_cstr(key);
+        let entry = self.begin_dict();
+        self.write_cstr("$class");
+        self.write_cstr("STStatusBarDataStringEntry");
+        self.write_kv_bool("enabled", true);
+        self.write_kv_string("stringValue", val);
+        self.end_container(entry);
+    }
+
+    fn write_empty_nsarray(&mut self, key: &str) {
+        self.write_cstr(key);
+        let arr_dict = self.begin_dict();
+        self.write_cstr("$class");
+        self.write_cstr("NSArray");
+        self.write_cstr("NS.objects");
+        let arr = self.begin_array();
+        self.end_container(arr);
+        self.end_container(arr_dict);
+    }
+
     fn finish(self) -> Vec<u8> {
         self.buf
     }
+}
+
+/// Build a complete `bplist17` `observeData:forDomain:withChangeContext:reply:`
+/// payload carrying a valid `STStatusBarOverridesStatusDomainData` (`domain == 14`)
+/// with `customOverrides` (`STStatusBarData` containing `timeEntry`, `shortTimeEntry`,
+/// and `dateEntry`) and an empty `STListData` for `suppressedBackgroundActivityIdentifierListData`.
+///
+/// Consumed by `STUIStatusBarDataBroadcaster` (`SystemStatusUI.framework`), which
+/// merges `customOverrides` on top of `_broadcastData` via `applyUpdate:` so live
+/// Battery and all other entries are preserved while the top-left Status Bar clock
+/// renders even when `SpringBoard` cloaks or skips `SBStatusBarStateAggregator` time.
+pub fn encode_bplist17_observe_status_bar_overrides(
+    signature: &str,
+    snap: &StatusBarSnapshot,
+) -> Vec<u8> {
+    let mut w = Bplist17Writer::new(512);
+    let outer = w.begin_array();
+    w.write_cstr(OBSERVE_DATA_SELECTOR);
+    w.write_cstr(signature);
+    let args = w.begin_array();
+
+    let data = w.begin_dict();
+    w.write_cstr("$class");
+    w.write_cstr("STStatusBarOverridesStatusDomainData");
+
+    w.write_cstr("customOverrides");
+    let sb = w.begin_dict();
+    w.write_cstr("$class");
+    w.write_cstr("STStatusBarData");
+    w.write_status_bar_string_entry("timeEntry", &snap.time_string);
+    let short_time = if snap.short_time_string.is_empty() {
+        &snap.time_string
+    } else {
+        &snap.short_time_string
+    };
+    w.write_status_bar_string_entry("shortTimeEntry", short_time);
+    if !snap.date_string.is_empty() {
+        w.write_status_bar_string_entry("dateEntry", &snap.date_string);
+    }
+    w.end_container(sb);
+
+    w.write_cstr("suppressedBackgroundActivityIdentifierListData");
+    let list = w.begin_dict();
+    w.write_cstr("$class");
+    w.write_cstr("STListData");
+    w.write_empty_nsarray("objects");
+    w.end_container(list);
+
+    w.end_container(data);
+
+    w.write_uint(ST_DOMAIN_STATUS_BAR_OVERRIDES);
+    w.write_null(); // changeContext
+    w.write_null(); // reply block
+    w.end_container(args);
+    w.end_container(outer);
+    w.finish()
 }
 
 /// Build a complete `bplist17` `observeData:forDomain:withChangeContext:reply:`
@@ -1040,14 +1284,62 @@ pub fn encode_bplist17_observe_telephony(
 }
 
 /// Inspect an `NSXPCConnection` `bplist17` payload from `systemstatusd`
+/// (`observeData:forDomain:withChangeContext:reply:`) and rewrite `nil`/empty
+/// `STStatusBarOverridesStatusDomainData` (`domain == 14`) payloads with live
+/// Status Bar time entries (`timeEntry`, `shortTimeEntry`, `dateEntry`).
+///
+/// Unlike Wi-Fi (`domain == 12`) and Telephony (`domain == 10`), `domain == 14`
+/// is consumed solely by `STUIStatusBarDataBroadcaster` as a pure UI overlay,
+/// avoiding `SpringBoard` `applicationDidFinishLaunching` assertions.
+pub fn patch_system_status_time_override_bplist17(
+    bplist: &[u8],
+    snap: &StatusBarSnapshot,
+) -> Option<(Vec<u8>, SystemStatusPatchSummary)> {
+    if snap.time_string.is_empty() {
+        return None;
+    }
+    let call = parse_bplist17_observe_data(bplist)?;
+    if call.domain != ST_DOMAIN_STATUS_BAR_OVERRIDES {
+        return None;
+    }
+    if !bplist17_overrides_needs_patch(bplist, call.arg0_pos, snap) {
+        return None;
+    }
+    let out = encode_bplist17_observe_status_bar_overrides(call.signature, snap);
+    Some((
+        out,
+        SystemStatusPatchSummary {
+            patched_time: true,
+            patched_wifi: false,
+            patched_cellular: false,
+        },
+    ))
+}
+
+/// Inspect an `NSXPCConnection` `bplist17` payload from `systemstatusd`
 /// (`observeData:forDomain:withChangeContext:reply:`) and rewrite `nil`/inactive
-/// Wifi (`domain == 11`) or Telephony (`domain == 9`) payloads with live status data.
+/// Wifi (`domain == 12`), Telephony (`domain == 10`), or StatusBar Overrides
+/// (`domain == 14`) payloads with live status data.
 pub fn patch_system_status_bplist17(
     bplist: &[u8],
     snap: &StatusBarSnapshot,
 ) -> Option<(Vec<u8>, SystemStatusPatchSummary)> {
     let call = parse_bplist17_observe_data(bplist)?;
     match call.domain {
+        ST_DOMAIN_STATUS_BAR_OVERRIDES if !snap.time_string.is_empty() => {
+            if !bplist17_overrides_needs_patch(bplist, call.arg0_pos) {
+                return None;
+            }
+            let out = encode_bplist17_observe_status_bar_overrides(call.signature, snap);
+            Some((
+                out,
+                SystemStatusPatchSummary {
+                    patched_time: true,
+                    patched_wifi: false,
+                    patched_cellular: false,
+                },
+            ))
+        }
         ST_DOMAIN_WIFI if snap.wifi_active => {
             if !bplist17_wifi_needs_patch(bplist, call.arg0_pos) {
                 return None;
@@ -1056,6 +1348,7 @@ pub fn patch_system_status_bplist17(
             Some((
                 out,
                 SystemStatusPatchSummary {
+                    patched_time: false,
                     patched_wifi: true,
                     patched_cellular: false,
                 },
@@ -1074,6 +1367,7 @@ pub fn patch_system_status_bplist17(
             Some((
                 out,
                 SystemStatusPatchSummary {
+                    patched_time: false,
                     patched_wifi: false,
                     patched_cellular: true,
                 },
@@ -1243,13 +1537,13 @@ pub fn patch_system_status_bplist_any(
     }
 }
 
-/// Inspect an inline `systemstatusd` XPC Mach message and patch any embedded
-/// `bplist17` (`NSXPCEncoder` `observeData:forDomain:withChangeContext:reply:`)
-/// or legacy `bplist00` (`NSKeyedArchiver`) carrying Wi-Fi or Telephony domain data.
-pub fn maybe_patch_system_status_xpc_inline(
+fn maybe_patch_system_status_xpc_inline_with<F>(
     bytes: &mut Vec<u8>,
-    snap: &StatusBarSnapshot,
-) -> Option<SystemStatusPatchSummary> {
+    rewriter: F,
+) -> Option<SystemStatusPatchSummary>
+where
+    F: FnOnce(&[u8]) -> Option<(Vec<u8>, SystemStatusPatchSummary)>,
+{
     let payload_off = mach_xpc_payload_offset(bytes)?;
     if payload_off + 12 > bytes.len() {
         return None;
@@ -1261,8 +1555,7 @@ pub fn maybe_patch_system_status_xpc_inline(
     let mut containers = Vec::new();
     let (data_off, old_len, old_padded) =
         find_xpc_bplist_data(bytes, root_off, &mut containers, 0)?;
-    let (new_bplist, summary) =
-        patch_system_status_bplist_any(&bytes[data_off + 8..data_off + 8 + old_len], snap)?;
+    let (new_bplist, summary) = rewriter(&bytes[data_off + 8..data_off + 8 + old_len])?;
 
     let new_len = new_bplist.len();
     let new_padded = align4(new_len);
@@ -1288,6 +1581,31 @@ pub fn maybe_patch_system_status_xpc_inline(
     Some(summary)
 }
 
+/// Inspect an inline `systemstatusd` XPC Mach message and patch any embedded
+/// `bplist17` (`NSXPCEncoder` `observeData:forDomain:withChangeContext:reply:`)
+/// or legacy `bplist00` (`NSKeyedArchiver`) carrying Wi-Fi, Telephony, or
+/// StatusBar Overrides domain data.
+pub fn maybe_patch_system_status_xpc_inline(
+    bytes: &mut Vec<u8>,
+    snap: &StatusBarSnapshot,
+) -> Option<SystemStatusPatchSummary> {
+    maybe_patch_system_status_xpc_inline_with(bytes, |blob| {
+        patch_system_status_bplist_any(blob, snap)
+    })
+}
+
+/// Inspect an inline `systemstatusd` XPC Mach message and patch ONLY
+/// `STStatusBarOverridesStatusDomainData` (`domain == 14`) `bplist17` deliveries
+/// with live Status Bar time entries (`timeEntry`, `shortTimeEntry`, `dateEntry`).
+pub fn maybe_patch_system_status_time_override_xpc_inline(
+    bytes: &mut Vec<u8>,
+    snap: &StatusBarSnapshot,
+) -> Option<SystemStatusPatchSummary> {
+    maybe_patch_system_status_xpc_inline_with(bytes, |blob| {
+        patch_system_status_time_override_bplist17(blob, snap)
+    })
+}
+
 /// Extract `(domain, arg0_is_nil)` if `bytes` contains an inline `bplist17`
 /// `observeData:forDomain:withChangeContext:reply:` call (for diagnostics).
 pub fn inspect_xpc_observe_domain(bytes: &[u8]) -> Option<(u64, bool)> {
@@ -1300,8 +1618,77 @@ pub fn inspect_xpc_observe_domain(bytes: &[u8]) -> Option<(u64, bool)> {
         find_xpc_bplist_data(bytes, payload_off + 8, &mut containers, 0)?;
     let bplist = &bytes[data_off + 8..data_off + 8 + data_len];
     let call = parse_bplist17_observe_data(bplist)?;
-    let is_nil = bplist.get(call.arg0_pos) == Some(&0xe0);
+    let is_nil = resolve_bplist17_ref(bplist, call.arg0_pos)
+        .and_then(|p| bplist.get(p))
+        == Some(&0xe0);
     Some((call.domain, is_nil))
+}
+
+/// Extract `(domain, arg0_is_nil, detail)` for concise diagnostics on
+/// `systemstatusd -> SpringBoard` `observeData:forDomain:withChangeContext:reply:`
+/// payloads (especially domain 14 `STStatusBarOverridesStatusDomainData`).
+pub fn inspect_xpc_observe_domain_detail(bytes: &[u8]) -> Option<(u64, bool, String)> {
+    let payload_off = mach_xpc_payload_offset(bytes)?;
+    if payload_off + 12 > bytes.len() || read_u32_le(bytes, payload_off) != XPC_MAGIC {
+        return None;
+    }
+    let mut containers = Vec::new();
+    let (data_off, data_len, _) =
+        find_xpc_bplist_data(bytes, payload_off + 8, &mut containers, 0)?;
+    let bplist = &bytes[data_off + 8..data_off + 8 + data_len];
+    let call = parse_bplist17_observe_data(bplist)?;
+    let raw_tag = bplist.get(call.arg0_pos).copied().unwrap_or(0);
+    let resolved = resolve_bplist17_ref(bplist, call.arg0_pos);
+    let resolved_tag = resolved.and_then(|p| bplist.get(p).copied()).unwrap_or(0);
+    let is_nil = resolved_tag == 0xe0;
+    let detail = if is_nil {
+        format!("tag=0x{raw_tag:02x}(nil)")
+    } else if resolved_tag == 0xd0 {
+        let pos = resolved.unwrap_or(call.arg0_pos);
+        let cls = bplist17_dict_get(bplist, pos, "$class")
+            .and_then(|p| read_bplist17_string(bplist, p))
+            .unwrap_or_else(|| "?".to_string());
+        let ov_summary = match bplist17_dict_get(bplist, pos, "customOverrides")
+            .and_then(|p| resolve_bplist17_ref(bplist, p))
+        {
+            Some(ov_pos) if bplist.get(ov_pos) == Some(&0xd0) => {
+                let describe_entry = |key: &str| -> String {
+                    let Some(ep) = bplist17_dict_get(bplist, ov_pos, key)
+                        .and_then(|p| resolve_bplist17_ref(bplist, p))
+                    else {
+                        return "none".to_string();
+                    };
+                    let etag = bplist.get(ep).copied().unwrap_or(0);
+                    if etag != 0xd0 {
+                        return format!("tag=0x{etag:02x}");
+                    }
+                    let en = match bplist17_dict_get(bplist, ep, "enabled")
+                        .and_then(|p| resolve_bplist17_ref(bplist, p))
+                        .and_then(|p| bplist.get(p))
+                    {
+                        Some(0xb0) => "1",
+                        Some(0xc0) => "0",
+                        _ => "?",
+                    };
+                    let sv = bplist17_dict_get(bplist, ep, "stringValue")
+                        .and_then(|p| read_bplist17_string(bplist, p))
+                        .unwrap_or_else(|| "<nil>".to_string());
+                    format!("{en}:'{sv}'")
+                };
+                format!(
+                    "ov=dict time={} short={}",
+                    describe_entry("timeEntry"),
+                    describe_entry("shortTimeEntry")
+                )
+            }
+            Some(ov_pos) => format!("ov=0x{:02x}", bplist.get(ov_pos).copied().unwrap_or(0)),
+            None => "ov=none".to_string(),
+        };
+        format!("tag=0x{raw_tag:02x} cls={cls} {ov_summary}")
+    } else {
+        format!("tag=0x{raw_tag:02x}->0x{resolved_tag:02x}")
+    };
+    Some((call.domain, is_nil, detail))
 }
 
 fn detect_bplist_magic(buf: &[u8]) -> Option<&'static str> {
@@ -1749,7 +2136,7 @@ mod tests {
     #[test]
     fn bplist17_wifi_encoding_matches_apple_nsxpcencoder_byte_for_byte() {
         // Exact 211-byte output captured from macOS 27 / iOS 27 Foundation NSXPCEncoder
-        // for observeData:<STWifiStatusDomainData wifiActive=YES bars=3 hotspot=NO> forDomain:11.
+        // for observeData:<STWifiStatusDomainData wifiActive=YES bars=3 hotspot=NO> forDomain:12.
         let encoded = encode_bplist17_observe_wifi("v48@0:8@16Q24@32@?40", 3);
         assert_eq!(encoded.len(), 211);
         assert_eq!(&encoded[..8], b"bplist17");
@@ -1766,7 +2153,7 @@ mod tests {
     fn patch_system_status_bplist17_rewrites_nil_wifi_and_telephony_in_complex_xpc() {
         let snap_online = sample_snapshot(true);
 
-        // 1. Wifi nil delivery (domain == 11) inside a complex Mach XPC message
+        // 1. Wifi nil delivery (domain == 12) inside a complex Mach XPC message
         let wifi_nil = build_bplist17_observe_nil(ST_DOMAIN_WIFI);
         assert_eq!(wifi_nil.len(), 105);
         let mut wifi_msg = wrap_bplist_in_complex_xpc_mach_msg(&wifi_nil);
@@ -1781,7 +2168,7 @@ mod tests {
         // Idempotent: second pass is a no-op because wifiActive=true & bars=3
         assert!(maybe_patch_system_status_xpc_inline(&mut wifi_msg, &snap_online).is_none());
 
-        // 2. Telephony nil delivery (domain == 9) on Wi-Fi (dataNetworkType == 0)
+        // 2. Telephony nil delivery (domain == 10) on Wi-Fi (dataNetworkType == 0)
         let tel_nil = build_bplist17_observe_nil(ST_DOMAIN_TELEPHONY);
         let mut tel_msg = wrap_bplist_in_complex_xpc_mach_msg(&tel_nil);
         assert_eq!(inspect_xpc_observe_domain(&tel_msg), Some((ST_DOMAIN_TELEPHONY, true)));
@@ -1825,5 +2212,289 @@ mod tests {
         assert!(summary.contains("bplist=bplist17"), "{summary}");
         assert!(summary.contains("serverDataForDomains:preferredLocalizations:reply:"), "{summary}");
         assert!(summary.contains("STBatteryStatusDomainData"), "{summary}");
+    }
+
+    #[test]
+    fn encode_bplist17_observe_status_bar_overrides_encodes_time_and_empty_list() {
+        let snap = sample_snapshot(true);
+        let encoded = encode_bplist17_observe_status_bar_overrides("v48@0:8@16Q24@32@?40", &snap);
+        assert_eq!(&encoded[..8], b"bplist17");
+        assert_eq!(encoded[8], 0xa0);
+        assert_eq!(read_u64_le(&encoded, 9), Some((encoded.len() - 1) as u64));
+
+        let call = parse_bplist17_observe_data(&encoded).expect("must parse back");
+        assert_eq!(call.domain, ST_DOMAIN_STATUS_BAR_OVERRIDES);
+        assert_eq!(call.signature, "v48@0:8@16Q24@32@?40");
+        assert!(!bplist17_overrides_needs_patch(&encoded, call.arg0_pos, &snap));
+
+        let cls_pos = bplist17_dict_get(&encoded, call.arg0_pos, "$class").unwrap();
+        assert_eq!(
+            read_bplist17_cstr(&encoded, cls_pos).map(|(s, _)| s),
+            Some("STStatusBarOverridesStatusDomainData")
+        );
+
+        let ov_pos = bplist17_dict_get(&encoded, call.arg0_pos, "customOverrides").unwrap();
+        let ov_cls = bplist17_dict_get(&encoded, ov_pos, "$class").unwrap();
+        assert_eq!(
+            read_bplist17_cstr(&encoded, ov_cls).map(|(s, _)| s),
+            Some("STStatusBarData")
+        );
+        for key in ["timeEntry", "shortTimeEntry", "dateEntry"] {
+            let entry_pos = bplist17_dict_get(&encoded, ov_pos, key).expect(key);
+            let e_cls = bplist17_dict_get(&encoded, entry_pos, "$class").unwrap();
+            assert_eq!(
+                read_bplist17_cstr(&encoded, e_cls).map(|(s, _)| s),
+                Some("STStatusBarDataStringEntry")
+            );
+            let en_pos = bplist17_dict_get(&encoded, entry_pos, "enabled").unwrap();
+            assert_eq!(encoded.get(en_pos), Some(&0xb0));
+            assert!(bplist17_dict_get(&encoded, entry_pos, "stringValue").is_some());
+        }
+
+        let list_pos = bplist17_dict_get(
+            &encoded,
+            call.arg0_pos,
+            "suppressedBackgroundActivityIdentifierListData",
+        )
+        .unwrap();
+        let list_cls = bplist17_dict_get(&encoded, list_pos, "$class").unwrap();
+        assert_eq!(
+            read_bplist17_cstr(&encoded, list_cls).map(|(s, _)| s),
+            Some("STListData")
+        );
+        let objs_pos = bplist17_dict_get(&encoded, list_pos, "objects").unwrap();
+        let arr_cls = bplist17_dict_get(&encoded, objs_pos, "$class").unwrap();
+        assert_eq!(
+            read_bplist17_cstr(&encoded, arr_cls).map(|(s, _)| s),
+            Some("NSArray")
+        );
+        let ns_objs_pos = bplist17_dict_get(&encoded, objs_pos, "NS.objects").unwrap();
+        assert_eq!(encoded.get(ns_objs_pos), Some(&0xa0));
+        assert_eq!(read_u64_le(&encoded, ns_objs_pos + 1), Some((ns_objs_pos + 8) as u64));
+    }
+
+    #[test]
+    fn patch_system_status_time_override_only_rewrites_domain_14_in_complex_xpc() {
+        let snap = sample_snapshot(true);
+
+        // Verify exact iOS 27 domain numbering (including Stewie = 9).
+        assert_eq!(ST_DOMAIN_STEWIE, 9);
+        assert_eq!(ST_DOMAIN_TELEPHONY, 10);
+        assert_eq!(ST_DOMAIN_VOICE_CONTROL, 11);
+        assert_eq!(ST_DOMAIN_WIFI, 12);
+        assert_eq!(ST_DOMAIN_STATUS_BAR_DATA_ADDITIONS, 13);
+        assert_eq!(ST_DOMAIN_STATUS_BAR_OVERRIDES, 14);
+        assert_eq!(ST_DOMAIN_STATUS_ITEMS, 15);
+
+        // Domain 14 (ST_DOMAIN_STATUS_BAR_OVERRIDES) with nil arg0 is patched.
+        let ov_nil = build_bplist17_observe_nil(ST_DOMAIN_STATUS_BAR_OVERRIDES);
+        let mut ov_msg = wrap_bplist_in_complex_xpc_mach_msg(&ov_nil);
+        assert_eq!(
+            inspect_xpc_observe_domain(&ov_msg),
+            Some((ST_DOMAIN_STATUS_BAR_OVERRIDES, true))
+        );
+
+        let sum = maybe_patch_system_status_time_override_xpc_inline(&mut ov_msg, &snap)
+            .expect("must rewrite nil domain 14 bplist17");
+        assert!(sum.patched_time);
+        assert!(!sum.patched_wifi);
+        assert!(!sum.patched_cellular);
+        assert_eq!(read_u32_le(&ov_msg, 4) as usize, ov_msg.len());
+        assert_eq!(
+            inspect_xpc_observe_domain(&ov_msg),
+            Some((ST_DOMAIN_STATUS_BAR_OVERRIDES, false))
+        );
+        // Idempotent on second pass.
+        assert!(maybe_patch_system_status_time_override_xpc_inline(&mut ov_msg, &snap).is_none());
+
+        // Domain 12 (Wi-Fi), Domain 10 (Telephony), and Domain 13 (Additions) are NOT touched.
+        for other_dom in [
+            ST_DOMAIN_STEWIE,
+            ST_DOMAIN_TELEPHONY,
+            ST_DOMAIN_WIFI,
+            ST_DOMAIN_STATUS_BAR_DATA_ADDITIONS,
+        ] {
+            let other_nil = build_bplist17_observe_nil(other_dom);
+            let mut other_msg = wrap_bplist_in_complex_xpc_mach_msg(&other_nil);
+            assert!(
+                maybe_patch_system_status_time_override_xpc_inline(&mut other_msg, &snap).is_none(),
+                "domain {other_dom} must not be rewritten by time override helper"
+            );
+        }
+    }
+
+    #[test]
+    fn locate_status_bar_data_in_ool_handles_exact_page_aligned_and_override_structs() {
+        let exact = vec![0u8; UI_STATUS_BAR_DATA_SIZE];
+        assert_eq!(locate_status_bar_data_in_ool(&exact), Some(0));
+
+        let page_aligned = vec![0u8; 16384];
+        assert_eq!(locate_status_bar_data_in_ool(&page_aligned), Some(0));
+
+        let override_data = vec![0u8; UI_STATUS_BAR_DATA_SIZE + 48];
+        assert_eq!(locate_status_bar_data_in_ool(&override_data), Some(48));
+
+        let too_small = vec![0u8; UI_STATUS_BAR_DATA_SIZE - 1];
+        assert_eq!(locate_status_bar_data_in_ool(&too_small), None);
+
+        let mut invalid_flags = vec![0u8; 16384];
+        invalid_flags[0] = 2;
+        assert_eq!(locate_status_bar_data_in_ool(&invalid_flags), None);
+    }
+
+    fn build_bplist17_custom_overrides_dom14(
+        time_entry: Option<(bool, Option<&str>)>,
+        short_time_entry: Option<(bool, Option<&str>)>,
+    ) -> Vec<u8> {
+        let mut w = Bplist17Writer::new(384);
+        let outer = w.begin_array();
+        w.write_cstr(OBSERVE_DATA_SELECTOR);
+        w.write_cstr("v48@0:8@16Q24@32@?40");
+        let args = w.begin_array();
+
+        let data = w.begin_dict();
+        w.write_cstr("$class");
+        w.write_cstr("STStatusBarOverridesStatusDomainData");
+        w.write_cstr("customOverrides");
+        let sb = w.begin_dict();
+        w.write_cstr("$class");
+        w.write_cstr("STStatusBarData");
+        for (key, spec) in [
+            ("timeEntry", time_entry),
+            ("shortTimeEntry", short_time_entry),
+        ] {
+            if let Some((enabled, sv)) = spec {
+                w.write_cstr(key);
+                let entry = w.begin_dict();
+                w.write_cstr("$class");
+                w.write_cstr("STStatusBarDataStringEntry");
+                w.write_kv_bool("enabled", enabled);
+                match sv {
+                    Some(s) => w.write_kv_string("stringValue", s),
+                    None => w.write_kv_null("stringValue"),
+                }
+                w.end_container(entry);
+            }
+        }
+        w.end_container(sb);
+        w.end_container(data);
+
+        w.write_uint(ST_DOMAIN_STATUS_BAR_OVERRIDES);
+        w.write_null();
+        w.write_null();
+        w.end_container(args);
+        w.end_container(outer);
+        w.finish()
+    }
+
+    #[test]
+    fn patch_system_status_time_override_catches_non_nil_bypass_cases() {
+        let snap = sample_snapshot(true); // time_string = "20:18", short_time_string = "20:18"
+
+        // Case 1: enabled=true (0xb0) with empty stringValue ("")
+        let empty_str = build_bplist17_custom_overrides_dom14(
+            Some((true, Some(""))),
+            Some((true, Some(""))),
+        );
+        let mut msg1 = wrap_bplist_in_complex_xpc_mach_msg(&empty_str);
+        let (dom, is_nil, detail) = inspect_xpc_observe_domain_detail(&msg1).unwrap();
+        assert_eq!(dom, ST_DOMAIN_STATUS_BAR_OVERRIDES);
+        assert!(!is_nil);
+        assert!(detail.contains("time=1:''"), "{detail}");
+        let sum1 = maybe_patch_system_status_time_override_xpc_inline(&mut msg1, &snap)
+            .expect("must patch enabled=true with empty stringValue");
+        assert!(sum1.patched_time);
+        assert!(maybe_patch_system_status_time_override_xpc_inline(&mut msg1, &snap).is_none());
+
+        // Case 2: enabled=true with nil stringValue
+        let nil_str = build_bplist17_custom_overrides_dom14(
+            Some((true, None)),
+            Some((true, None)),
+        );
+        let mut msg2 = wrap_bplist_in_complex_xpc_mach_msg(&nil_str);
+        assert!(maybe_patch_system_status_time_override_xpc_inline(&mut msg2, &snap).is_some());
+
+        // Case 3: timeEntry valid, but shortTimeEntry missing or disabled
+        let partial = build_bplist17_custom_overrides_dom14(
+            Some((true, Some("20:18"))),
+            Some((false, Some(""))),
+        );
+        let mut msg3 = wrap_bplist_in_complex_xpc_mach_msg(&partial);
+        assert!(
+            maybe_patch_system_status_time_override_xpc_inline(&mut msg3, &snap).is_some(),
+            "must patch when shortTimeEntry is disabled even if timeEntry is enabled"
+        );
+        assert!(maybe_patch_system_status_time_override_xpc_inline(&mut msg3, &snap).is_none());
+
+        // Case 4: stale/placeholder stringValue ("9:41") when live clock is "20:18"
+        let stale = build_bplist17_custom_overrides_dom14(
+            Some((true, Some("9:41"))),
+            Some((true, Some("9:41"))),
+        );
+        let mut msg4 = wrap_bplist_in_complex_xpc_mach_msg(&stale);
+        assert!(
+            maybe_patch_system_status_time_override_xpc_inline(&mut msg4, &snap).is_some(),
+            "must patch stale 9:41 override to live clock"
+        );
+        assert!(maybe_patch_system_status_time_override_xpc_inline(&mut msg4, &snap).is_none());
+
+        // Case 5: unexpected non-dict arg0 (e.g. raw data 0x42) must still be patched
+        let mut w = Bplist17Writer::new(128);
+        let outer = w.begin_array();
+        w.write_cstr(OBSERVE_DATA_SELECTOR);
+        w.write_cstr("v48@0:8@16Q24@32@?40");
+        let args = w.begin_array();
+        w.buf.push(0x42); // 2-byte data blob instead of dict
+        w.buf.extend_from_slice(&[0xaa, 0xbb]);
+        w.write_uint(ST_DOMAIN_STATUS_BAR_OVERRIDES);
+        w.write_null();
+        w.write_null();
+        w.end_container(args);
+        w.end_container(outer);
+        let mut msg5 = wrap_bplist_in_complex_xpc_mach_msg(&w.finish());
+        let (_, _, d5) = inspect_xpc_observe_domain_detail(&msg5).unwrap();
+        assert!(d5.contains("tag=0x42"), "{d5}");
+        assert!(
+            maybe_patch_system_status_time_override_xpc_inline(&mut msg5, &snap).is_some(),
+            "must patch non-dict arg0 on domain 14"
+        );
+
+        // Case 6: backreferenced timeEntry & stringValue matching live snap -> no patch needed
+        let mut w = Bplist17Writer::new(384);
+        let outer = w.begin_array();
+        w.write_cstr(OBSERVE_DATA_SELECTOR);
+        w.write_cstr("v48@0:8@16Q24@32@?40");
+        let args = w.begin_array();
+        let data = w.begin_dict();
+        w.write_cstr("$class");
+        w.write_cstr("STStatusBarOverridesStatusDomainData");
+        w.write_cstr("customOverrides");
+        let sb = w.begin_dict();
+        w.write_cstr("$class");
+        w.write_cstr("STStatusBarData");
+        w.write_cstr("timeEntry");
+        let time_entry_off = w.buf.len();
+        let te = w.begin_dict();
+        w.write_cstr("$class");
+        w.write_cstr("STStatusBarDataStringEntry");
+        w.write_kv_bool("enabled", true);
+        w.write_kv_string("stringValue", "20:18");
+        w.end_container(te);
+        // shortTimeEntry is a 2-byte backreference (0x82) pointing to timeEntry!
+        w.write_cstr("shortTimeEntry");
+        w.buf.push(0x82);
+        w.buf.extend_from_slice(&(time_entry_off as u16).to_le_bytes());
+        w.end_container(sb);
+        w.end_container(data);
+        w.write_uint(ST_DOMAIN_STATUS_BAR_OVERRIDES);
+        w.write_null();
+        w.write_null();
+        w.end_container(args);
+        w.end_container(outer);
+        let mut msg6 = wrap_bplist_in_complex_xpc_mach_msg(&w.finish());
+        assert!(
+            maybe_patch_system_status_time_override_xpc_inline(&mut msg6, &snap).is_none(),
+            "backreferenced matching timeEntry/shortTimeEntry should be recognized as already patched"
+        );
     }
 }

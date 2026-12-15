@@ -328,7 +328,7 @@ const SIMULATOR_ROOT_FILES: &[&str] = &[
     "System/Library/CoreServices/SystemVersion.plist",
 ];
 
-pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v6\n";
+pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v8\n";
 pub const ROOTFS_MANIFEST_FILE: &str = ".rootfs_manifest.tsv";
 pub const ROOTFS_EXTRACT_STAMP_REL: &str = "System/Library/Caches/idroid/.rootfs_extract_version";
 pub const ROOTFS_FULL_UPGRADE_TOKEN: &str = "__FULL_ROOTFS__";
@@ -475,12 +475,16 @@ fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
         "usr",
         "bin",
         "Applications",
+        "private/var/staged_system_apps",
+        "var/staged_system_apps",
+        "System/Applications",
         "Library/Wallpaper",
         "System/Library/CoreServices",
         "System/Library/ExtensionKit/Extensions",
         "System/Library/HIDPlugins",
         "System/Library/DuetActivityScheduler",
         "System/Library/PrivateFrameworks/PlugInKitDaemon.framework",
+        "System/Library/PrivateFrameworks/SFSymbols.framework",
         "private/etc",
     ];
     if UNLIMITED_PREFIXES
@@ -3629,6 +3633,193 @@ pub fn pack_directory_with_symlinks_tar(src_dir: &Path, out_tar: &Path) -> Resul
         .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
     Ok(count)
+}
+
+/// Pack `src_dir` into bounded-size `.tar` shards (default e.g. 128 MiB each)
+/// keeping HarmonyOS virtual-symlink files as plain regular files (no TAR
+/// `SYMTYPE`, since OHOS SELinux blocks `symlink()` in `/bin/tar -xf`), and
+/// invoke `on_shard(shard_path, shard_index, shard_bytes, total_entries)` for
+/// each shard so callers can stream-unpack directly into the target sandbox
+/// without ever materializing a multi-GB `ios-root.tar` on disk.
+pub fn sync_directory_sharded_tars<F>(
+    src_dir: &Path,
+    shard_dir: &Path,
+    max_shard_bytes: u64,
+    mut on_shard: F,
+) -> Result<(u64, u64)>
+where
+    F: FnMut(&Path, usize, u64, u64) -> Result<()>,
+{
+    fs::create_dir_all(shard_dir).map_err(|e| e.to_string())?;
+    let max_bytes = max_shard_bytes.max(4 * 1024 * 1024);
+    let mut buf = vec![0u8; 512 * 1024];
+    let shard_path = shard_dir.join("ios-root-shard.tar");
+
+    struct ShardState {
+        writer: std::io::BufWriter<File>,
+        shard_bytes: u64,
+        shard_entries: u64,
+        shard_index: usize,
+        total_entries: u64,
+        total_bytes: u64,
+    }
+
+    let open_shard = |path: &Path| -> Result<std::io::BufWriter<File>> {
+        let f = File::create(path).map_err(|e| e.to_string())?;
+        Ok(std::io::BufWriter::with_capacity(1024 * 1024, f))
+    };
+
+    let mut state = ShardState {
+        writer: open_shard(&shard_path)?,
+        shard_bytes: 0,
+        shard_entries: 0,
+        shard_index: 0,
+        total_entries: 0,
+        total_bytes: 0,
+    };
+
+    let flush_shard = |st: &mut ShardState,
+                       shard_path: &Path,
+                       on_shard: &mut F,
+                       reopen: bool|
+     -> Result<()> {
+        if st.shard_entries == 0 {
+            return Ok(());
+        }
+        st.writer
+            .write_all(&[0u8; 1024])
+            .map_err(|e| e.to_string())?;
+        st.writer.flush().map_err(|e| e.to_string())?;
+        let actual_bytes = fs::metadata(shard_path).map(|m| m.len()).unwrap_or(st.shard_bytes);
+        st.shard_index += 1;
+        st.total_bytes += actual_bytes;
+        on_shard(shard_path, st.shard_index, actual_bytes, st.total_entries)?;
+        let _ = fs::remove_file(shard_path);
+        st.shard_bytes = 0;
+        st.shard_entries = 0;
+        if reopen {
+            st.writer = open_shard(shard_path)?;
+        }
+        Ok(())
+    };
+
+    fn walk_sharded<F: FnMut(&Path, usize, u64, u64) -> Result<()>>(
+        base: &Path,
+        dir: &Path,
+        shard_path: &Path,
+        max_bytes: u64,
+        buf: &mut [u8],
+        st: &mut ShardState,
+        on_shard: &mut F,
+        flush_shard: &dyn Fn(&mut ShardState, &Path, &mut F, bool) -> Result<()>,
+    ) -> Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let path = ent.path();
+            let rel = path.strip_prefix(base).map_err(|e| e.to_string())?;
+            let rel_str = rel.to_string_lossy();
+            let rel_bytes = rel_str.as_bytes();
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                if rel_bytes.len() > 100 {
+                    write_gnu_long_record(&mut st.writer, b'L', rel_bytes)?;
+                    st.shard_bytes += 1024;
+                }
+                write_tar_header(&mut st.writer, rel_bytes, 0o755, 0, b'5', b"")?;
+                st.shard_bytes += 512;
+                st.shard_entries += 1;
+                st.total_entries += 1;
+                walk_sharded(base, &path, shard_path, max_bytes, buf, st, on_shard, flush_shard)?;
+            } else if ft.is_symlink() {
+                // Convert host symlink into Harmonios virtual symlink regular file so
+                // HarmonyOS `/bin/tar -xf` extracts it cleanly without `symlink()` EPERM.
+                let target = fs::read_link(&path).map_err(|e| e.to_string())?;
+                let target_str = target.to_string_lossy();
+                let mut payload =
+                    Vec::with_capacity(ipsw_fs::HM_VIRTUAL_SYMLINK_MAGIC.len() + target_str.len());
+                payload.extend_from_slice(ipsw_fs::HM_VIRTUAL_SYMLINK_MAGIC);
+                payload.extend_from_slice(target_str.as_bytes());
+                let size = payload.len() as u64;
+                if rel_bytes.len() > 100 {
+                    write_gnu_long_record(&mut st.writer, b'L', rel_bytes)?;
+                    st.shard_bytes += 1024;
+                }
+                write_tar_header(&mut st.writer, rel_bytes, 0o644, size, b'0', b"")?;
+                st.writer.write_all(&payload).map_err(|e| e.to_string())?;
+                let pad = ((512 - (size % 512)) % 512) as usize;
+                if pad > 0 {
+                    st.writer.write_all(&[0u8; 512][..pad]).map_err(|e| e.to_string())?;
+                }
+                st.shard_bytes += 512 + size + pad as u64;
+                st.shard_entries += 1;
+                st.total_entries += 1;
+            } else if ft.is_file() {
+                let size = meta.len();
+                if st.shard_entries > 0 && st.shard_bytes + size + 1024 > max_bytes {
+                    flush_shard(st, shard_path, on_shard, true)?;
+                }
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    if (meta.permissions().mode() & 0o111) != 0 {
+                        0o755
+                    } else {
+                        0o644
+                    }
+                };
+                #[cfg(not(unix))]
+                let mode = 0o755;
+
+                if rel_bytes.len() > 100 {
+                    write_gnu_long_record(&mut st.writer, b'L', rel_bytes)?;
+                    st.shard_bytes += 1024;
+                }
+                write_tar_header(&mut st.writer, rel_bytes, mode, size, b'0', b"")?;
+                let mut f = File::open(&path).map_err(|e| e.to_string())?;
+                let mut written = 0u64;
+                while written < size {
+                    let want = ((size - written) as usize).min(buf.len());
+                    let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err(format!("unexpected EOF packing {}", path.display()));
+                    }
+                    st.writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    written += n as u64;
+                }
+                let pad = ((512 - (size % 512)) % 512) as usize;
+                if pad > 0 {
+                    st.writer
+                        .write_all(&[0u8; 512][..pad])
+                        .map_err(|e| e.to_string())?;
+                }
+                st.shard_bytes += 512 + size + pad as u64;
+                st.shard_entries += 1;
+                st.total_entries += 1;
+            }
+            if st.shard_bytes >= max_bytes {
+                flush_shard(st, shard_path, on_shard, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    walk_sharded(
+        src_dir,
+        src_dir,
+        &shard_path,
+        max_bytes,
+        &mut buf,
+        &mut state,
+        &mut on_shard,
+        &flush_shard,
+    )?;
+    flush_shard(&mut state, &shard_path, &mut on_shard, false)?;
+    Ok((state.total_entries, state.total_bytes))
 }
 
 #[cfg(test)]
