@@ -1,3 +1,27 @@
+### 2026-12-15 Rust-First GPU 渲染器彻底重写：删除 10,504 行 `ca_renderer_probe.cpp` 与 7 份 SPIR-V 遗留头、重建 `runtime/src/gpu/` + 极简 ObjC ABI 桥与 `harmony_surface.cpp`（`vCode 1000374`–`1000395`）
+
+详尽数据与 Maleoon 920C 真机 Vulkan 1.3.309 能力画像见：[vpm-memory-swap-2026-12-15.md](file:///Users/oboard/Development/Harmonios/docs/vpm-memory-swap-2026-12-15.md) 与 [vk_probe_report.txt](file:///Users/oboard/Development/Harmonios/runtime/vk_probe_report.txt)。
+
+1. **彻底删除旧 C++ 渲染器并重写为 Rust-First 架构（净删 ~14,000 行旧 C++）**：
+   - **删除**：彻底删除 [ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)（10,504 行）及 7 个遗留 SPIR-V 头文件（`navigation-*.h`、`push-snapshot.h`、`transition-secondary-snapshot.h`，共 3,535 行）。
+   - **新建模块化 Rust GPU 核心（`runtime/src/gpu/`）**：
+     - [mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/gpu/mod.rs)：真机 Vulkan 能力缓存 + 256 帧环形 P50/P95/P99 present 耗时 / draws / passes / glass 遥测（`hm_gpu_telemetry_snapshot`）。
+     - [glass_registry.rs](file:///Users/oboard/Development/Harmonios/runtime/src/gpu/glass_registry.rs)：按 VPM PID 隔离的毛玻璃/Liquid Glass 描述符与遮挡器注册表（`hm_gpu_glass_*`）。
+     - [encoder_state.rs](file:///Users/oboard/Development/Harmonios/runtime/src/gpu/encoder_state.rs)：零堆分配全量 `RenderEncoderState` 状态追踪与无损重放（含 `depthStencil`/`stencilRef`/`cullMode`/`frontFace`/`triangleFill`/`depthClip`/`blendColor` 及全部 32 槽位）。
+     - [bridge.rs](file:///Users/oboard/Development/Harmonios/runtime/src/gpu/bridge.rs)：权威 `TextureMeta`（`iosurface_id`/`glass_id`/尺寸，`newTextureView*` 自动继承）、O(1) 按 PID 待完成命令缓冲队列（`hm_gpu_cb_drain_completed`）与 Rust 托管的 pass 中断玻璃批渲染及无损重放（`hm_gpu_encoder_*`）。
+     - [vk_probe.rs](file:///Users/oboard/Development/Harmonios/runtime/src/vk_probe.rs)：启动时采集 `MRT-AL10`（Maleoon 920C, Vulkan 1.3.309, 98 项扩展, 11.26 GiB UMA, 支持 `VK_EXT_shader_tile_image` 与 `VK_HUAWEI_subpass_shading`）真实能力。
+   - **新建极简 C++ ObjC ABI 桥**：[metal_objc_ffi.h](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_ffi.h)（252 行）+ [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)（~1,000 行，较旧版缩减 ~90%）；无全局自旋锁、无 O(N) 句柄扫描、无 C++ 玻璃状态、无离线探针；采用按 PID 隔离的 `MTLFunctionConstantValues` 公开 API hook 精准传递函数常量。
+   - **彻底重写 [harmony_surface.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/harmony_surface.cpp)**（1,240 → 640 行）：消除自死锁、消除瞬态 `-1` 销毁重建 swapchain 抖动、删除 14.5 MB `lastPixels` 拷贝与死代码。
+   - **CoreImage 与跨进程 GPU 同步修复**：
+     - [mtlb.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-air/src/container/mtlb.rs) + [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs) 支持 `FILE_TYPE_CORE_IMAGE = 1` 与 Universal/Fat `MTLB` 切片解包；`HMRealMetalLibrary` 覆写 `functionNames`/`installName`/`libraryData` 修复 `iconservicesagent` 加载 `ci_stdlib.metallib` 后在 `_MTLLibrary` 空指针 `+0x48` 的 `SIGSEGV`（真机确认全部 6 个 CoreImage `.metallib` 均成功加载且 0 崩溃）。
+     - `metal_objc.rs` 统一 `SHARED_QUEUE` 保证全 VPM 严格 FIFO 队列顺序，并在 `setFragmentTexture` 与 `SwapEnd` 接入 O(1) CPU→GPU `IOSurface` 种子同步。
+2. **MRT-AL10 真机验证（`vCode 1000378`–`1000395`）与宿主机单测**：
+   - **宿主机**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --lib -q` **540 passed, 0 failed, 5 ignored**，0 警告。
+   - **真机实测（`vCode 1000395`）**：全彩 iOS 27 桌面正常点亮（`p50 = 1.05 ms`, `p95 = 3.41 ms`, `p99 = 4.55 ms`）；`MobileNotes`（备忘录）全彩文字、SF Symbols 图标与状态栏渲染清晰（`vCode 1000378` 截图核验）；`iconservicesagent` 成功加载全部 6 个 CoreImage `.metallib`；0 GPU Reset / 0 `40601000` / 0 `com.ohos.sceneboard` 重启。
+   - **未验证/待解决项**：
+     1. `Settings`（`Preferences`）进入前台后仍呈纯黑（`57,907` 字节），上滑返回桌面可恢复，待定位 `Preferences` 首帧未提交或 `CARenderServer` 合成黑屏原因。
+     2. `VpmGlassAndCornerBeforeWaiting` 的 2x2 玻璃哨兵纹理尚未被 `backboardd` 命中（`glass=0`），桌面小组件真内容绘制后圆角裁剪（`CALayerHost`）及毛玻璃/Liquid Glass 尚待打通。
+
 ### 2026-12-15 单进程 VPM 内存优化：鸿蒙原生 Swap/Pageout 实测、TempFile 替换 `memfd` 与 VMA 减半（`vCode 1000362`–`1000366`）
 
 详尽数据见当日实验记录：[vpm-memory-swap-2026-12-15.md](file:///Users/oboard/Development/Harmonios/docs/vpm-memory-swap-2026-12-15.md)。

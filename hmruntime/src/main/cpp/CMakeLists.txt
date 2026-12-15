@@ -124,7 +124,7 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/graphics/harmony_surface.cpp"
     "${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
     "${HM_ROOT}/native/graphics/ca_context_registry.cpp"
-    "${HM_ROOT}/native/graphics/ca_renderer_probe.cpp")
+    "${HM_ROOT}/native/graphics/metal_objc_bridge.cpp")
 
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     set(HM_PACKED_PROBE "${CMAKE_CURRENT_BINARY_DIR}/packed_probe.S")

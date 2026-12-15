@@ -1213,6 +1213,20 @@ void NotifyBootHomeScreenReady() {
 }
 } // namespace
 
+extern "C" {
+struct HmGpuTelemetry {
+    uint32_t p50_us;
+    uint32_t p95_us;
+    uint32_t p99_us;
+    uint32_t _pad;
+    uint64_t total_draws;
+    uint64_t total_passes;
+    uint64_t total_glass_batches;
+};
+void hm_gpu_telemetry_snapshot(HmGpuTelemetry *out);
+void hm_gpu_glass_clear_pid(uint32_t pid);
+}
+
 extern "C" bool OnSimulatorPresentSurfaceGpu(
     uint32_t swapId, uint32_t baseSurfaceId,
     const uint32_t *overlaySurfaceIds, size_t overlayCount,
@@ -1230,11 +1244,20 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
     sim.lastPresentNs.store(nowNs, std::memory_order_relaxed);
-    if (count <= 5 || (count % 120) == 0) {
+    if (count <= 5 || (count % 30) == 0) {
+        HmGpuTelemetry tel {};
+        hm_gpu_telemetry_snapshot(&tel);
+        static uint64_t s_prevDraws = 0, s_prevPasses = 0;
+        const uint64_t dDraws = tel.total_draws - s_prevDraws;
+        const uint64_t dPasses = tel.total_passes - s_prevPasses;
+        s_prevDraws = tel.total_draws;
+        s_prevPasses = tel.total_passes;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "Presented GPU zero-copy frame #%{public}llu swap=%{public}u surface=%{public}u overlays=%{public}zu direct=%{public}d",
+            "Presented GPU zero-copy frame #%{public}llu swap=%{public}u surface=%{public}u overlays=%{public}zu direct=%{public}d draws=+%{public}llu passes=+%{public}llu presentUs(p50=%{public}u p95=%{public}u p99=%{public}u) glass=%{public}llu",
             static_cast<unsigned long long>(count), swapId, baseSurfaceId, overlayCount,
-            directScanout ? 1 : 0);
+            directScanout ? 1 : 0, static_cast<unsigned long long>(dDraws),
+            static_cast<unsigned long long>(dPasses), tel.p50_us, tel.p95_us, tel.p99_us,
+            static_cast<unsigned long long>(tel.total_glass_batches));
     }
     return true;
 }
@@ -1479,6 +1502,19 @@ void RunVirtualProcessThread(SpawnJob job)
             }
         }
 
+        // Defer heavy ExtensionKit `.appex` startup (gallery posters, ControlCenter
+        // controls) until SpringBoard renders the Home Screen (frame >= 14),
+        // BEFORE acquiring a 6 GiB CacheVaArena slot in Prepare(), so deferred
+        // widgets never hold VA slots or starve SpringBoard/fontservicesd during boot.
+        if (isAppex && !isWallpaperPosterAppex &&
+            Sim().presentedFrames.load(std::memory_order_acquire) < 14) {
+            std::unique_lock<std::mutex> gateLock(g_bootGateMutex);
+            g_bootGateCv.wait_for(gateLock, std::chrono::seconds(35), [&]() {
+                return !Sim().running || Sim().presentedFrames.load(std::memory_order_acquire) >= 14;
+            });
+            if (!Sim().running) return;
+        }
+
         // Stagger concurrent Prepare() calls (max 4 at a time) so launching 50+
         // daemons at boot never spikes host mmap_lock/CPU and starves HarmonyOS
         // com.ohos.sceneboard (THREAD_BLOCK_6S), without skipping any service.
@@ -1494,13 +1530,26 @@ void RunVirtualProcessThread(SpawnJob job)
         const std::string arg1 = job.argv.size() > 1 ? job.argv[1] : std::string();
         owner->foregroundPriority =
             (job.pid == 1) ||
+            isWallpaperPosterAppex ||
             (job.guestExecutable.find("/launchd") != std::string::npos) ||
             (job.guestExecutable.find("SpringBoard") != std::string::npos) ||
             (job.guestExecutable.find("backboardd") != std::string::npos) ||
             (job.guestExecutable.find("runningboardd") != std::string::npos) ||
             (job.guestExecutable.find("splashboard") != std::string::npos) ||
+            (job.guestExecutable.find("fontservicesd") != std::string::npos) ||
+            (job.guestExecutable.find("iconservicesagent") != std::string::npos) ||
+            (job.guestExecutable.find("calaccessd") != std::string::npos) ||
+            (job.guestExecutable.find("coreauthd") != std::string::npos) ||
+            (job.guestExecutable.find("AppSSODaemon") != std::string::npos) ||
             (arg1.find("UIKitApplication:") != std::string::npos) ||
             (arg1.find("splashboard") != std::string::npos) ||
+            (arg1.find("fontservicesd") != std::string::npos) ||
+            (arg1.find("iconservices") != std::string::npos) ||
+            (arg1.find("calaccessd") != std::string::npos) ||
+            (arg1.find("CoreAuthentication") != std::string::npos) ||
+            (arg1.find("AppSSO") != std::string::npos) ||
+            (arg1.find("CollectionsPoster") != std::string::npos) ||
+            (arg1.find("MercuryPoster") != std::string::npos) ||
             ((job.guestExecutable.find(".app/") != std::string::npos) &&
              (job.guestExecutable.find(".appex/") == std::string::npos) &&
              (job.guestExecutable.find("PosterBoard") == std::string::npos));
@@ -1522,20 +1571,6 @@ void RunVirtualProcessThread(SpawnJob job)
             sim.recentExits.push_back({job.pid, job.guestExecutable, prepErr, 0, 0});
             if (sim.recentExits.size() > 24) sim.recentExits.pop_front();
             return;
-        }
-        // Defer heavy ExtensionKit `.appex` startup (gallery posters, ControlCenter
-        // controls) until SpringBoard renders the Home Screen (frame >= 14),
-        // preventing concurrent UIKit `.appex`es from starving SpringBoard CPU
-        // and flooding launchd during the White Apple boot phase. Exempt the default
-        // wallpaper poster providers (`CollectionsPoster` / `MercuryPosterExtension`)
-        // so PosterBoard is never stalled while building the Home Screen wallpaper.
-        if (isAppex && !isWallpaperPosterAppex &&
-            Sim().presentedFrames.load(std::memory_order_acquire) < 14) {
-            std::unique_lock<std::mutex> gateLock(g_bootGateMutex);
-            g_bootGateCv.wait_for(gateLock, std::chrono::seconds(35), [&]() {
-                return !Sim().running || Sim().presentedFrames.load(std::memory_order_acquire) >= 14;
-            });
-            if (!Sim().running) return;
         }
         const bool isXpcProxy = job.guestExecutable.find("xpcproxy") != std::string::npos;
         const bool isSpringBoard = job.guestExecutable.find("SpringBoard") != std::string::npos;

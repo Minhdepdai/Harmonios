@@ -14,11 +14,15 @@ pub mod msl_compiler;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod glass_renderer;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
+pub mod gpu;
+#[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod metal_objc;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod metal_probe;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod ohos_swapchain;
+#[cfg(all(feature = "metal-renderer", not(windows)))]
+pub mod vk_probe;
 pub mod mig;
 pub mod present_queue;
 pub mod presenter;

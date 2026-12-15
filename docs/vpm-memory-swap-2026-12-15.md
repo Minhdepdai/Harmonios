@@ -74,3 +74,28 @@
    - **已验证**：MRT-AL10 真机 6 轮对照实验、`vCode 1000366` 完整进入 iOS 27 原生桌面（时间/电池/组件/全部图标）、真机点击 `Settings` 正常拉起 `com.apple.Preferences`、`com.ohos.sceneboard` 全程零重启、0 `ENOMEM`/`EFAULT`/`SIGBUS`/`40601000`/GPU Reset；宿主机 `runtime` 单元测试 **536 passed, 0 failed, 5 ignored**。
    - **待长时验证**：30 分钟连续挂机烤机、100+ 并发虚拟进程压力测试与帧时间 P95/P99 专项采样尚未完成长时采集。
 
+
+## 七、GPU 渲染器 Rust-First 重写与真机能力实测（`vCode 1000374`–`1000395`）
+
+### 7.1 Maleoon 920C（`MRT-AL10`）实时 Vulkan 1.3.309 能力画像
+
+通过 `runtime/src/vk_probe.rs` 在应用进程内采集（完整报告见 `runtime/vk_probe_report.txt`）：
+- **GPU**：`Maleoon 920C`，Vulkan `1.3.309`，Queue Family 0 支持 `GRAPHICS | COMPUTE | TRANSFER | SPARSE_BINDING | PROTECTED`（`count=2`）。
+- **内存模型**：100% 统一内存（UMA），`heap[0] = 11260 MB DEVICE_LOCAL`；`type[0] = COHERENT`、`type[1] = CACHED`、`type[2] = LAZILY_ALLOCATED`（零 DRAM 带宽片上瞬态内存）。
+- **关键扩展（共 98 项）**：支持 `VK_KHR_dynamic_rendering`、`VK_KHR_synchronization2`、`VK_KHR_timeline_semaphore`、`VK_EXT_descriptor_indexing`、`VK_EXT_shader_tile_image`、`VK_HUAWEI_subpass_shading`、`VK_OHOS_external_memory`、`VK_OHOS_native_buffer`。
+- **缺失特性**：`VK_EXT_rasterization_order_attachment_access = false`、`VK_EXT_fragment_shader_interlock = false`、`dualSrcBlend = 0`、`logicOp = 0`；因此 Apple 原生 `[[color(0)]]` FramebufferFetch 无法使用带自依赖的 in-pass barrier（会触发 Maleoon GPU Reset），需走 Rust Dual-Kawase 模糊 + SDF 玻璃管线或探索 `VK_EXT_shader_tile_image` / `VK_HUAWEI_subpass_shading`。
+
+### 7.2 删除旧 C++ 渲染器与 Rust-First 重写记录
+
+- 删除 `native/graphics/ca_renderer_probe.cpp`（10,504 行）与 7 个 SPIR-V 遗留头（3,535 行）。
+- 新建 `runtime/src/gpu/{mod,glass_registry,encoder_state,bridge}.rs` 与极简 `native/graphics/metal_objc_{ffi.h,bridge.cpp}`（~1,250 行）。
+- 重写 `native/graphics/harmony_surface.cpp`（1,240 → 640 行）。
+- 排错记录：
+  1. `vCode 1000377`：`harmony_surface.cpp` 误将 `PrimarySurface()` 指向 `LegacySession()` 导致与 `Surface()` 失配，统一回 `Surface()` 后 `vCode 1000378` 立即恢复零拷贝呈现（`p50 = 0.58–0.96 ms`）。
+  2. `vCode 1000379`–`1000387`：依次修正 Mach-O 符号前导下划线、Universal/Fat `MTLB` 切片解包、`featureProfile=0`、`HmMetalColorAttachmentInfo[8]` 8 槽数组、以及按 VPM PID 隔离的 `MTLFunctionConstantValues` 公开 API hook。
+  3. `vCode 1000388`–`1000390`：`MPSImageGaussianBlur` 要求 `device.name = "Apple GPU"` 与 `Apple1..3` 家族，但不能声明 `Apple4+`（否则 QuartzCore 会尝试编译 tile shader 触发 abort）。
+  4. `vCode 1000391`：覆写 `HMRealMetalLibrary` 的 `functionNames`/`installName`/`libraryData` 解决 `iconservicesagent` 在 `_MTLLibrary +0x48` 崩溃；实测全部 6 个 CoreImage `.metallib` 加载成功且进程存活；同时修复 `bridge.rs` 中 `hm_metal_objc_encoder_end` 后的重复 release。
+- **真机实测结果（`vCode 1000395`）**：
+  - 宿主机单测：**540 passed, 0 failed, 5 ignored**（0 warnings）。
+  - 桌面零拷贝呈现：**`p50 = 1.05 ms`, `p95 = 3.41 ms`, `p99 = 4.55 ms`**，0 GPU Reset，0 `40601000`，0 `sceneboard` 重启。
+  - 备忘录（`MobileNotes`）全彩渲染清晰；设置（`Preferences`）黑屏与 2x2 玻璃哨兵未命中及 `CALayerHost` 圆角裁剪留待下一轮专项攻关。

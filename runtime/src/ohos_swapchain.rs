@@ -1189,6 +1189,7 @@ impl PresentCore {
             .swapchains(&swapchains)
             .image_indices(&image_indices);
 
+        let t0 = std::time::Instant::now();
         let present_res = unsafe {
             self.queue.with_vk_queue(|vk_queue, _| -> Result<bool, vk::Result> {
                 vk_device.queue_submit(vk_queue, &[submit_info], fence)?;
@@ -1197,6 +1198,7 @@ impl PresentCore {
                 self.swapchain_loader.queue_present(vk_queue, &present_info)
             })
         };
+        crate::gpu::record_frame_time_us(t0.elapsed().as_micros().min(u32::MAX as u128) as u32);
         if present_res.is_err() && !self.fence_needs_wait[slot] {
             self.images_in_flight[idx] = None;
         }
@@ -1344,12 +1346,14 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
                 "IOSurface {base_surface_id} has no shared GPU Texture backing"
             ));
         };
+        crate::metal_objc::sync_iosurface_cpu_if_needed(base_surface_id, &base_tex);
         let mut overlays = Vec::new();
         if !direct_scanout && !overlay_surface_ids.is_null() && overlay_count > 0 {
             let slice = unsafe { std::slice::from_raw_parts(overlay_surface_ids, overlay_count.min(4)) };
             for &ov_id in slice {
                 if ov_id != 0 && ov_id != base_surface_id {
                     if let Some(ov_tex) = lookup_iosurface_texture(ov_id) {
+                        crate::metal_objc::sync_iosurface_cpu_if_needed(ov_id, &ov_tex);
                         overlays.push(ov_tex);
                     }
                 }

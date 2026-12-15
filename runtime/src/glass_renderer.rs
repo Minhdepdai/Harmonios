@@ -1520,7 +1520,7 @@ impl GlassVkState {
             }
             unsafe { self.vk_device.reset_fences(&[slot.fence]) }
                 .map_err(|e| format!("glass reset fence: {e:?}"))?;
-            slot.in_use = true;
+            slot.in_use = false;
             (slot.cmd, slot.pre_sem, slot.post_sem, slot.fence)
         };
 
@@ -1934,6 +1934,8 @@ impl GlassVkState {
                 self.vk_device.queue_submit(vk_queue, &submit, fence)
             });
             submit_res.map_err(|e| format!("glass queue_submit: {e:?}"))?;
+            self.ring[slot_idx].in_use = true;
+            crate::gpu::record_glass_batch();
 
             // Chain Metal's next_cmd to wait on post_sem (100% GPU-side, zero CPU stall!)
             next_cmd

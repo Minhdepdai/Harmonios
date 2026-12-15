@@ -1007,7 +1007,36 @@ extern "C" fn iosurface_gpu_release_cb(
 /// into the shared memory buffer — e.g. `CGContext`-rendered app/SpringBoard layers), upload the
 /// latest CPU pixels into the shared Vulkan `Texture` so the Metal compositor samples real pixels.
 /// GPU-written surfaces (`last_write_generation > 0`) bypass this completely (zero CPU copies).
-fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture) {
+pub(crate) fn sync_iosurface_cpu_if_needed(surface_id: u32, texture: &Texture) {
+    maybe_sync_cpu_iosurface_to_texture(surface_id, texture, 0);
+}
+
+fn detect_glass_sentinel_2x2(pixels: &[u8], bpr: usize) -> u8 {
+    if bpr < 8 || pixels.len() < bpr + 8 {
+        return 0;
+    }
+    let px = [
+        &pixels[0..4],
+        &pixels[4..8],
+        &pixels[bpr..bpr + 4],
+        &pixels[bpr + 4..bpr + 8],
+    ];
+    if px[0][0] == 0x48 && px[0][1] == 0x4D && px[0][3] == 0xFF && px[0][2] >= 1 && px[0][2] <= 254 {
+        let id = px[0][2];
+        if px[1..].iter().all(|p| p[0] == 0x48 && p[1] == 0x4D && p[2] == id && p[3] == 0xFF) {
+            return id;
+        }
+    }
+    if px[0][2] == 0x48 && px[0][1] == 0x4D && px[0][3] == 0xFF && px[0][0] >= 1 && px[0][0] <= 254 {
+        let id = px[0][0];
+        if px[1..].iter().all(|p| p[0] == id && p[1] == 0x4D && p[2] == 0x48 && p[3] == 0xFF) {
+            return id;
+        }
+    }
+    0
+}
+
+fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_handle: u64) {
     if texture.storage_mode() == StorageMode::Private {
         return;
     }
@@ -1028,6 +1057,7 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture) {
             return;
         }
     }
+    let mut detected_glass: u8 = 0;
     let uploaded = crate::iosurface::table()
         .with_surface_pixels(surface_id, |props, pixels| {
             if props.width != texture.width()
@@ -1040,12 +1070,18 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture) {
             if pixels.len() < needed {
                 return false;
             }
+            if props.width == 2 && props.height == 2 {
+                detected_glass = detect_glass_sentinel_2x2(pixels, props.bytes_per_row as usize);
+            }
             let region = Region::new_2d(0, 0, props.width, props.height);
             texture
                 .replace_region(region, 0, 0, &pixels[..needed], props.bytes_per_row, 0)
                 .is_ok()
         })
         .unwrap_or(false);
+    if detected_glass != 0 && tex_handle != 0 {
+        crate::gpu::bridge::hm_gpu_texture_set_glass_id(tex_handle, detected_glass);
+    }
     if uploaded {
         iosurface_cpu_seeds()
             .lock()
@@ -1265,6 +1301,15 @@ fn get_or_create_shared_device() -> Result<Device, String> {
         Err(_) => Device::system_default_with(&device_options(false))
             .map_err(|e| e.to_string())?,
     };
+    {
+        let raw = unsafe { device.raw() };
+        let out_path = resolve_vulkan_cache_dir()
+            .and_then(|d| d.parent().map(|p| p.join("vk_probe_report.txt")))
+            .unwrap_or_else(|| std::path::PathBuf::from("vk_probe_report.txt"));
+        unsafe {
+            crate::vk_probe::run_once(raw.instance, raw.physical_device, &out_path);
+        }
+    }
     init_shared_pipeline_cache_for_device(&device);
     *slot = Some(device.clone());
     Ok(device)
@@ -1391,7 +1436,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         // Fast path: reuse the existing shared VkImage-backed Texture if already registered.
         if let Some(existing) = lookup_iosurface_texture(surface_id) {
             if existing.width() == width && existing.height() == height {
-                maybe_sync_cpu_iosurface_to_texture(surface_id, &existing);
+                maybe_sync_cpu_iosurface_to_texture(surface_id, &existing, 0);
                 return Ok(owned_handle(existing));
             }
         }
@@ -1419,7 +1464,8 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         // without hitting CpuAccessPrivate.
         let has_cpu_pixels = crate::iosurface::table().surface_seed(surface_id) > 1;
         let requested_rt = parsed_usage.contains(TextureUsage::RENDER_TARGET);
-        let sm = if storage_mode == 2 && (!has_cpu_pixels || requested_rt) {
+        let is_fullscreen_rt = requested_rt && width >= 800 && height >= 800;
+        let sm = if storage_mode == 2 && is_fullscreen_rt && !has_cpu_pixels {
             StorageMode::Private
         } else {
             StorageMode::Shared
@@ -1506,7 +1552,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             return Err(format!("IOSurface {surface_id} released before GPU registration"));
         }
 
-        maybe_sync_cpu_iosurface_to_texture(surface_id, &texture);
+        maybe_sync_cpu_iosurface_to_texture(surface_id, &texture, 0);
         Ok(owned_handle(texture))
     })
 }
@@ -1825,16 +1871,22 @@ fn new_shaped_texture(
     Ok(owned_handle(texture))
 }
 
-/// Create a real command queue. Returns zero on failure.
+/// Return a unified shared command queue so all VPM processes (`backboardd`,
+/// `SpringBoard`, foreground apps) and `OhosSwapchain` submit in strict FIFO
+/// order on the same Vulkan queue (eliminating cross-queue black-frame races).
 ///
 /// # Safety
 /// `device` must be a live device handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_command_queue(device: u64) -> u64 {
     protect(0, || {
-        let queue = unsafe { handle_ref::<Device>(device, "device")? }
-            .new_command_queue()
-            .map_err(|e| e.to_string())?;
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        let mut qslot = SHARED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = qslot.as_ref() {
+            return Ok(owned_handle(existing.clone()));
+        }
+        let queue = dev.new_command_queue().map_err(|e| e.to_string())?;
+        *qslot = Some(queue.clone());
         Ok(owned_handle(queue))
     })
 }
@@ -2491,7 +2543,15 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
         if data.is_null() || data_len == 0 {
             return Err("library data is empty".into());
         }
-        let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
+        let raw_bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
+        let bytes = if raw_bytes.starts_with(b"MTLB") {
+            raw_bytes
+        } else if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"MTLB") {
+            &raw_bytes[pos..]
+        } else {
+            let hdr: Vec<u8> = raw_bytes.iter().take(16).copied().collect();
+            return Err(format!("library data missing MTLB magic (len={data_len} hdr={hdr:02x?})"));
+        };
         let dev = unsafe { handle_ref::<Device>(device, "device")? };
         // Normalize Metal 1.x/2.x MTLB containers (such as Flutter Impeller's
         // prebuilt shaders): insert missing empty ENDT sentinel if needed, and
@@ -3349,7 +3409,12 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_fragment_texture(
         let texture = if texture == 0 {
             None
         } else {
-            Some(unsafe { handle_ref::<Texture>(texture, "texture")? })
+            let t = unsafe { handle_ref::<Texture>(texture, "texture")? };
+            let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(texture);
+            if sid != 0 {
+                maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
+            }
+            Some(t)
         };
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
@@ -4104,7 +4169,12 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_vertex_texture(
         let texture = if texture == 0 {
             None
         } else {
-            Some(unsafe { handle_ref::<Texture>(texture, "texture")? })
+            let t = unsafe { handle_ref::<Texture>(texture, "texture")? };
+            let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(texture);
+            if sid != 0 {
+                maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
+            }
+            Some(t)
         };
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
