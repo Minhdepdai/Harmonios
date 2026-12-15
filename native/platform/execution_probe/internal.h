@@ -318,6 +318,7 @@ void MarkSamplerProgress();
 uint64_t GuestObjcRuntimeSymbol(const char *name);
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 void RestoreExceptionObserver();
+void InstallVpmGlassAndCornerObserver();
 #endif
 #if defined(__aarch64__)
 extern "C" void GuestWaitLeave();

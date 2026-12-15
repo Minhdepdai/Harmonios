@@ -13,12 +13,20 @@
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
+#include <time.h>
 #include <mutex>
 #include <string>
 
+#ifndef FALLOC_FL_KEEP_SIZE
+#define FALLOC_FL_KEEP_SIZE 0x01
+#endif
+#ifndef FALLOC_FL_PUNCH_HOLE
+#define FALLOC_FL_PUNCH_HOLE 0x02
+#endif
+
 namespace {
 constexpr uint64_t PAGE = 0x4000;
-constexpr uint64_t kDataPagerDefaultClusterPages = 4;
+constexpr uint64_t kDataPagerDefaultClusterPages = 16;
 
 bool VerifyDataPageCrcEnabled() {
     static const bool enabled = []() {
@@ -152,6 +160,14 @@ std::atomic<uint64_t> gRebasedMemfdClusters {0};
 std::atomic<uint64_t> gRebasedMemfdPages {0};
 std::atomic<uint64_t> gAnonFallbackClusters {0};
 std::atomic<uint64_t> gAnonFallbackPages {0};
+std::mutex gPagersMutex;
+std::vector<HmDataPager *> gActivePagers;
+
+uint64_t MonotonicSec() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec);
+}
 
 void RecordClusterStats(bool sharedClean, bool memfd, uint64_t clusterPages) {
     if (sharedClean) {
@@ -194,6 +210,11 @@ HmDataIndex::~HmDataIndex() {
 }
 
 HmDataPager::~HmDataPager() {
+    if (registered_) {
+        std::lock_guard<std::mutex> lock(gPagersMutex);
+        gActivePagers.erase(std::remove(gActivePagers.begin(), gActivePagers.end(), this), gActivePagers.end());
+        registered_ = false;
+    }
     if (fd_ >= 0) close(fd_);
     if (memfd_ >= 0) close(memfd_);
 }
@@ -222,6 +243,7 @@ uint64_t HmDataPager::CurrentMemAvailMb() {
 }
 
 void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
+    ReclaimGlobalIfNeeded(36000, 1800);
     const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
     const uint64_t rssAnonMb = ParseProcKb("/proc/self/status", "RssAnon:") / 1024;
     const uint64_t rssFileMb = ParseProcKb("/proc/self/status", "RssFile:") / 1024;
@@ -255,7 +277,122 @@ void HmDataPager::SetClusterPages(uint64_t pages) {
     }
 }
 
+void HmDataPager::SetForeground(bool foreground) {
+    isForeground_.store(foreground, std::memory_order_relaxed);
+}
+
+size_t HmDataPager::ReclaimColdReadOnly() {
+    while (lock_.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+    struct Unlock {
+        std::atomic_flag &flag;
+        ~Unlock() { flag.clear(std::memory_order_release); }
+    } unlock {lock_};
+    if (!base_ || mappings_.empty()) return 0;
+
+    size_t reclaimedPages = 0;
+    for (auto &m : mappings_) {
+        bool allReadOnly = true;
+        bool anyLoaded = false;
+        for (size_t i = 0; i < m.loaded.size(); ++i) {
+            if ((m.permissions[i] & PROT_WRITE) != 0 || m.loaded[i] == 3) {
+                allReadOnly = false;
+                break;
+            }
+            if (m.loaded[i] == 2) anyLoaded = true;
+        }
+        if (!allReadOnly || !anyLoaded) continue;
+
+        auto *addr = base_ + m.start;
+        if (m.slidePage == 0) {
+            // Zero-rebase read-only mapping: keep its single VMA intact and
+            // drop duplicate RssFile accounting back to the page cache.
+            // 100% safe for concurrent kernel syscalls (never causes EFAULT).
+            (void)madvise(addr, static_cast<size_t>(m.size), MADV_DONTNEED);
+            ++reclaimedPages;
+            continue;
+        }
+        // Only collapse rebased mappings to PROT_NONE under severe VMA pressure
+        // (checked by caller) so active kernel syscalls never observe EFAULT.
+        if (!reclaimRebased_) continue;
+        if (mmap(addr, static_cast<size_t>(m.size), PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED) {
+#ifdef __NR_fallocate
+            if (memfd_ >= 0 && memfdSparse_) {
+                (void)syscall(__NR_fallocate, memfd_,
+                    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                    static_cast<off_t>(m.start), static_cast<off_t>(m.size));
+            }
+#endif
+            for (size_t i = 0; i < m.loaded.size(); ++i) {
+                if (m.loaded[i] == 2) {
+                    m.loaded[i] = 0;
+                    ++reclaimedPages;
+                }
+            }
+        }
+    }
+    return reclaimedPages;
+}
+
+void HmDataPager::ReclaimGlobalIfNeeded(size_t targetVmaLimit, uint64_t targetVmRssMb) {
+    static std::atomic<uint64_t> sLastReclaimSec {0};
+    const uint64_t nowSec = MonotonicSec();
+    const uint64_t prevSec = sLastReclaimSec.load(std::memory_order_relaxed);
+    if (prevSec > 0 && nowSec >= prevSec && (nowSec - prevSec) < 4) return;
+    const size_t startVmas = CountSelfVmas();
+    const uint64_t startRss = CurrentVmRssMb();
+    if (startVmas < targetVmaLimit && startRss < targetVmRssMb) return;
+    if (!sLastReclaimSec.compare_exchange_strong(
+            const_cast<uint64_t &>(prevSec), nowSec, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    // Never re-arm PROT_NONE on live processes (kernel syscalls reading
+    // __DATA_CONST pointers return -EFAULT instead of delivering SIGSEGV).
+    // Only use 100% kernel-safe madvise(MADV_DONTNEED) on slidePage==0 RO maps.
+    const bool allowRebasedEvict = false;
+    size_t reclaimedProcs = 0;
+    size_t reclaimedPages = 0;
+    {
+        std::lock_guard<std::mutex> lock(gPagersMutex);
+        for (HmDataPager *pager : gActivePagers) {
+            if (!pager || pager->isForeground_.load(std::memory_order_relaxed)) continue;
+            const uint64_t lastSec = pager->lastFaultSec_.load(std::memory_order_relaxed);
+            const uint64_t idleSec = (lastSec > 0 && nowSec >= lastSec) ? (nowSec - lastSec) : 0;
+            if (idleSec < (allowRebasedEvict ? 15 : 3)) continue;
+            pager->reclaimRebased_ = allowRebasedEvict;
+            const size_t pages = pager->ReclaimColdReadOnly();
+            pager->reclaimRebased_ = false;
+            if (pages > 0) {
+                ++reclaimedProcs;
+                reclaimedPages += pages;
+            }
+        }
+    }
+    if (reclaimedProcs > 0) {
+        const size_t endVmas = CountSelfVmas();
+        const uint64_t endRss = CurrentVmRssMb();
+        const uint64_t availMb = CurrentMemAvailMb();
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+            "PagerReclaim: procs=%{public}zu pages=%{public}zu(%{public}zuMB) vmas=%{public}zu->%{public}zu VmRSS=%{public}llu->%{public}lluMB MemAvail=%{public}lluMB",
+            reclaimedProcs, reclaimedPages, (reclaimedPages * PAGE) >> 20,
+            startVmas, endVmas,
+            static_cast<unsigned long long>(startRss),
+            static_cast<unsigned long long>(endRss),
+            static_cast<unsigned long long>(availMb));
+    }
+}
+
 void HmDataPager::Reset() {
+    if (registered_) {
+        std::lock_guard<std::mutex> lock(gPagersMutex);
+        gActivePagers.erase(std::remove(gActivePagers.begin(), gActivePagers.end(), this), gActivePagers.end());
+        registered_ = false;
+    }
     for (const auto &mapping : mappings_) {
         const size_t total = mapping.loaded.size();
         size_t i = 0;
@@ -433,6 +570,12 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
         }
     }
 #endif
+    lastFaultSec_.store(MonotonicSec(), std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(gPagersMutex);
+        gActivePagers.push_back(this);
+        registered_ = true;
+    }
     return true;
 }
 
@@ -490,6 +633,30 @@ void HmDataPager::MarkLoaded(uint64_t offset, uint64_t size, uint8_t protection)
 bool HmDataPager::ReserveUnloaded(bool legacy) {
     if (!base_) return false;
     size_t runs = 0;
+    // Map zero-rebase read-only mappings (e.g. __LINKEDIT, const metadata tables)
+    // in a single contiguous MAP_PRIVATE VMA directly from `packFd`. This avoids
+    // hundreds of fragmented clean VMAs and SIGSEGV faults per VPM process while
+    // demand-paging only touched 4 KiB pages from the shared kernel page cache.
+    const int packFd = (index_ && index_->packFd >= 0) ? index_->packFd : fd_;
+    if (packFd >= 0 && !VerifyDataPageCrcEnabled()) {
+        for (auto &m : mappings_) {
+            if (m.slidePage != 0 || m.loaded.empty()) continue;
+            bool eligible = true;
+            for (size_t i = 0; i < m.loaded.size(); ++i) {
+                if (m.loaded[i] != 0 || m.permissions[i] != PROT_READ) {
+                    eligible = false;
+                    break;
+                }
+            }
+            if (!eligible) continue;
+            void *mappedAddr = mmap(base_ + m.start, static_cast<size_t>(m.size),
+                PROT_READ, MAP_PRIVATE | MAP_FIXED, packFd, static_cast<off_t>(m.dataOffset));
+            if (mappedAddr != MAP_FAILED) {
+                std::fill(m.loaded.begin(), m.loaded.end(), 2);
+                ++sharedCleanClusters_;
+            }
+        }
+    }
     // Private guest views (`!legacy`) already start from a single contiguous
     // `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE` reservation in
     // `hm_map_signed_guest_view` with only executable PT_LOADs overlaid. Calling
@@ -873,6 +1040,7 @@ bool HmDataPager::Fault(uint64_t address) {
         return false;
     }
     lastConcurrentRetryPage = 0;
+    lastFaultSec_.store(MonotonicSec(), std::memory_order_relaxed);
     return Load(*m, index);
 }
 

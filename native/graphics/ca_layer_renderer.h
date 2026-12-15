@@ -29,3 +29,4 @@ extern "C" uint8_t hm_ca_glass_alloc_or_update(uint8_t existingId, const HmGlass
 extern "C" bool hm_ca_glass_has_any(void);
 extern "C" void hm_ca_glass_set_occluder_top_y(float topY);
 extern "C" bool hm_ca_glass_take_dirty();
+extern "C" void hm_ca_glass_get_target_size(uint32_t *outW, uint32_t *outH);

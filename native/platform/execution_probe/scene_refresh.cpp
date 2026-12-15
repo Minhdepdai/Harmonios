@@ -574,12 +574,31 @@ bool ComputeLayerWindowRectPx(GuestSceneCalls &calls, void *layer, hm::graphics:
     if (!std::isfinite(b.size.width) || !std::isfinite(b.size.height) || b.size.width <= 0.5 || b.size.height <= 0.5)
         return false;
     const auto winRect = convRect(srcLayer, calls.selector("convertRect:toLayer:"), b, dstRoot);
-    const double scale = hm_process_display_scale(CurrentSession().g_activeProcess);
-    if (!std::isfinite(scale) || scale <= 0.0) return false;
-    outScale = scale;
+    double scaleX = hm_process_display_scale(CurrentSession().g_activeProcess);
+    double scaleY = scaleX;
+    uint32_t fbW = 0, fbH = 0;
+    hm_ca_glass_get_target_size(&fbW, &fbH);
+    const auto rootBounds = getBounds(dstRoot, calls.selector("bounds"));
+    if (fbW >= 300 && fbH >= 300 &&
+        std::isfinite(rootBounds.size.width) && std::isfinite(rootBounds.size.height) &&
+        rootBounds.size.width > 100.0 && rootBounds.size.height > 100.0) {
+        scaleX = static_cast<double>(fbW) / rootBounds.size.width;
+        scaleY = static_cast<double>(fbH) / rootBounds.size.height;
+    } else if (!std::isfinite(scaleX) || scaleX <= 1.01) {
+        using GetDouble = double (*)(void *, void *);
+        if (const auto getCS = reinterpret_cast<GetDouble>(calls.lookup(dstRoot, "contentsScale"))) {
+            const double cs = getCS(dstRoot, calls.selector("contentsScale"));
+            if (std::isfinite(cs) && cs > 1.0) {
+                scaleX = cs;
+                scaleY = cs;
+            }
+        }
+    }
+    if (!std::isfinite(scaleX) || scaleX <= 0.0) return false;
+    outScale = 0.5 * (scaleX + scaleY);
     outRectPx = {
-        {winRect.origin.x * scale, winRect.origin.y * scale},
-        {winRect.size.width * scale, winRect.size.height * scale},
+        {winRect.origin.x * scaleX, winRect.origin.y * scaleY},
+        {winRect.size.width * scaleX, winRect.size.height * scaleY},
     };
     return std::isfinite(outRectPx.origin.x) && std::isfinite(outRectPx.origin.y) &&
            outRectPx.size.width > 1.0 && outRectPx.size.height > 1.0;
@@ -6127,6 +6146,287 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         (unsigned long long)hm_process_timer_delivery_count(session.g_activeProcess),
         (unsigned long long)paints, frame.c_str());
     return true;
+}
+
+namespace {
+
+void RunVpmGlassAndCornerWalk(GuestSceneCalls &calls, void *rootLayer,
+    void *&cachedContinuousCurve, float &sheetOccluderTopY,
+    uint32_t &glassTouched, uint32_t &cornersPropagated)
+{
+    if (!rootLayer) return;
+    using GetRect = hm::graphics::CGRect (*)(void *, void *);
+    using GetFloat = float (*)(void *, void *);
+    using GetDouble = double (*)(void *, void *);
+    using SetDouble = void (*)(void *, void *, double);
+    using SetUInt = void (*)(void *, void *, unsigned long);
+
+    void *const selSublayers = calls.selector("sublayers");
+    void *const selCount = calls.selector("count");
+    void *const selHidden = calls.selector("isHidden");
+    void *const selOpacity = calls.selector("opacity");
+    void *const selDelegate = calls.selector("delegate");
+    void *const selBounds = calls.selector("bounds");
+    void *const selCornerRadius = calls.selector("cornerRadius");
+    void *const selMasksToBounds = calls.selector("masksToBounds");
+    void *const selMaskedCorners = calls.selector("maskedCorners");
+    void *const selSetCornerRadius = calls.selector("setCornerRadius:");
+    void *const selSetMaskedCorners = calls.selector("setMaskedCorners:");
+    void *const selSetCornerCurve = calls.selector("setCornerCurve:");
+    void *const selSetMasksToBounds = calls.selector("setMasksToBounds:");
+
+    const auto applyCorner = [&](void *targetLayer, double rad, unsigned long maskBits, bool forceClip) {
+        if (!targetLayer || rad < 0.5) return;
+        const auto getR = reinterpret_cast<GetDouble>(calls.lookup(targetLayer, "cornerRadius"));
+        const double curR = getR ? getR(targetLayer, selCornerRadius) : 0.0;
+        const auto curM = calls.callCount(targetLayer, "maskedCorners");
+        const auto curClip = calls.callCount(targetLayer, "masksToBounds");
+        if (std::fabs(curR - rad) < 0.25 && curM == maskBits && (!forceClip || curClip)) return;
+        if (!cachedContinuousCurve && calls.lookup(targetLayer, "setCornerCurve:")) {
+            cachedContinuousCurve = calls.callObjects(calls.getClass("NSString"),
+                "stringWithUTF8String:", const_cast<char *>("continuous"));
+        }
+        WithoutLayerActions actions(calls);
+        if (const auto setCR = reinterpret_cast<SetDouble>(calls.lookup(targetLayer, "setCornerRadius:")))
+            setCR(targetLayer, selSetCornerRadius, rad);
+        if (const auto setMC = reinterpret_cast<SetUInt>(calls.lookup(targetLayer, "setMaskedCorners:")))
+            setMC(targetLayer, selSetMaskedCorners, maskBits);
+        if (cachedContinuousCurve && calls.lookup(targetLayer, "setCornerCurve:"))
+            calls.callObjects(targetLayer, "setCornerCurve:", cachedContinuousCurve);
+        if (forceClip && !curClip)
+            calls.callObjects(targetLayer, "setMasksToBounds:", reinterpret_cast<void *>(1));
+        ++cornersPropagated;
+    };
+
+    struct Frame { void *layer; int depth; };
+    std::vector<Frame> stack;
+    stack.reserve(128);
+    stack.push_back({rootLayer, 0});
+    uint32_t visited = 0;
+
+    while (!stack.empty() && visited < 1200) {
+        const Frame cur = stack.back();
+        stack.pop_back();
+        void *layer = cur.layer;
+        if (!layer || cur.depth > 28) continue;
+        ++visited;
+
+        void *layerCls = calls.getObjectClass(layer);
+        if (!layerCls) continue;
+        if (calls.callCountFast(layer, layerCls, selHidden)) continue;
+        const auto getOp = reinterpret_cast<GetFloat>(calls.lookupClassSelector(layerCls, selOpacity));
+        const float op = getOp ? getOp(layer, selOpacity) : 1.0f;
+        if (op <= 0.01f) continue;
+
+        const char *layerClass = calls.getClassName(layerCls);
+        void *del = calls.callObjectFast(layer, layerCls, selDelegate);
+        const char *delegateClass = del ? calls.getClassName(calls.getObjectClass(del)) : nullptr;
+
+        // 1. GPU Dual-Kawase Blur / Liquid Glass Sentinel interception for
+        //    CABackdropLayer, SwiftUI.SDFLayer, and CASDFLayer.
+        if (layerClass &&
+            (std::strcmp(layerClass, "CABackdropLayer") == 0 ||
+             std::strcmp(layerClass, "CASDFLayer") == 0 ||
+             std::strstr(layerClass, "SDFLayer") != nullptr)) {
+            PrepareCompatibleLayer(calls, layer, layerClass, delegateClass);
+            ++glassTouched;
+        }
+
+        // 2. Rounded-corner repair & propagation:
+        //    (a) Fix iOS 26/27 UICornerConfiguration cornerRadius=0 on Cells & Sheets.
+        //    (b) Propagate cornerRadius + maskedCorners + masksToBounds from any
+        //        clipping container (including Home Screen Weather/Calendar Widgets
+        //        and CALayerHost wrappers) to matching full-size child layers so
+        //        CARenderer clips leaf fills/hosts cleanly without 90-degree corners.
+        const auto mtb = calls.callCountFast(layer, layerCls, selMasksToBounds);
+        if (mtb) {
+            const auto getB = reinterpret_cast<GetRect>(calls.lookupClassSelector(layerCls, selBounds));
+            const auto b = getB ? getB(layer, selBounds) : hm::graphics::CGRect{};
+            const double pw = b.size.width, ph = b.size.height;
+            if (std::isfinite(pw) && std::isfinite(ph) && pw > 20.0 && ph > 20.0) {
+                const auto getCR = reinterpret_cast<GetDouble>(calls.lookupClassSelector(layerCls, selCornerRadius));
+                double cr = getCR ? getCR(layer, selCornerRadius) : 0.0;
+                unsigned long mc = calls.callCountFast(layer, layerCls, selMaskedCorners);
+                const bool isSheet = delegateClass && std::strcmp(delegateClass, "_UIDropShadowClippingView") == 0;
+                const bool isCell = delegateClass && std::strstr(delegateClass, "CollectionViewCell") != nullptr;
+                if ((isSheet || isCell) && mc != 0 && cr < 0.5) {
+                    cr = isSheet ? 38.0 : std::min(26.0, ph * 0.5);
+                    if (isSheet) mc = 0x3UL;
+                    applyCorner(layer, cr, mc, isSheet);
+                }
+                if (isSheet && pw > 240.0 && ph > 240.0 && op > 0.90f) {
+                    hm::graphics::CGRect rpx {};
+                    double sc = 1.0;
+                    if (ComputeLayerWindowRectPx(calls, layer, rpx, sc)) {
+                        const float topPx = static_cast<float>(rpx.origin.y);
+                        if (sheetOccluderTopY <= 0.0f || topPx < sheetOccluderTopY) {
+                            sheetOccluderTopY = topPx;
+                        }
+                    }
+                }
+                if (cr >= 4.0 && mc != 0) {
+                    const int maxPropDepth = isSheet ? 8 : 4;
+                    const auto propagate = [&](auto &selfProp, void *parent, int pDepth) -> void {
+                        if (!parent || pDepth > maxPropDepth) return;
+                        void *pSubs = calls.callObject(parent, "sublayers");
+                        const unsigned long pn = pSubs ? calls.callCount(pSubs, "count") : 0;
+                        for (unsigned long i = 0; i < pn && i < 16; ++i) {
+                            void *ch = calls.callObjects(pSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                            if (!ch || calls.callCount(ch, "isHidden")) continue;
+                            void *chCls = calls.getObjectClass(ch);
+                            const auto getCB = reinterpret_cast<GetRect>(calls.lookupClassSelector(chCls, selBounds));
+                            const auto cb = getCB ? getCB(ch, selBounds) : hm::graphics::CGRect{};
+                            const bool fullMatch = std::fabs(cb.size.width - pw) <= 6.0 &&
+                                                   std::fabs(cb.size.height - ph) <= 6.0;
+                            const char *chName = chCls ? calls.getClassName(chCls) : nullptr;
+                            const bool isHost = chName && std::strcmp(chName, "CALayerHost") == 0;
+                            if (fullMatch) {
+                                const bool hasBgOrContent = isHost ||
+                                    calls.callObject(ch, "backgroundColor") != nullptr ||
+                                    calls.callObject(ch, "contents") != nullptr;
+                                if (hasBgOrContent) {
+                                    applyCorner(ch, cr, mc, true);
+                                }
+                                selfProp(selfProp, ch, pDepth + 1);
+                            }
+                        }
+                    };
+                    propagate(propagate, layer, 1);
+                }
+            }
+        }
+
+        void *subs = calls.callObjectFast(layer, layerCls, selSublayers);
+        const unsigned long n = subs ? calls.callCountFast(subs, calls.getObjectClass(subs), selCount) : 0;
+        for (unsigned long i = n; i > 0; --i) {
+            void *ch = calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i - 1));
+            if (ch) stack.push_back({ch, cur.depth + 1});
+        }
+    }
+}
+
+void VpmGlassAndCornerBeforeWaiting(void *, uint64_t, void *)
+{
+    GuestX18Guard x18Guard;
+    static thread_local uint64_t lastRunNs = 0;
+    uint64_t nowNs = 0;
+    hm_guest_clock(nullptr, 0, &nowNs);
+    if (lastRunNs != 0 && nowNs > lastRunNs && (nowNs - lastRunNs) < 33000000ULL) {
+        return;
+    }
+    lastRunNs = nowNs;
+
+    auto *previousProbe = activeProbe;
+    const bool previousInspecting = inspectingUiSnapshot;
+    sigjmp_buf jump;
+    if (sigsetjmp(jump, 1) == 0) {
+        activeProbe = &jump;
+        inspectingUiSnapshot = true;
+
+        GuestSceneCalls calls {};
+        void *uiAppCls = calls.getClass("UIApplication");
+        void *app = uiAppCls ? calls.callObject(uiAppCls, "sharedApplication") : nullptr;
+        if (!app) {
+            activeProbe = previousProbe;
+            inspectingUiSnapshot = previousInspecting;
+            return;
+        }
+
+        static thread_local void *cachedContinuousCurve = nullptr;
+        static thread_local uint64_t cachedGuestBegin = 0;
+        if (cachedGuestBegin != CurrentSession().g_guestBegin) {
+            cachedGuestBegin = CurrentSession().g_guestBegin;
+            cachedContinuousCurve = nullptr;
+        }
+
+        float sheetOccluderTopY = 0.0f;
+        uint32_t glassTouched = 0;
+        uint32_t cornersPropagated = 0;
+        uint32_t windowsWalked = 0;
+
+        auto walkWindowArray = [&](void *wins) {
+            if (!wins) return;
+            const unsigned long wc = calls.callCount(wins, "count");
+            for (unsigned long i = 0; i < wc && i < 16; ++i) {
+                void *win = calls.callObjects(wins, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                if (!win || calls.callCount(win, "isHidden")) continue;
+                void *rootLayer = calls.callObject(win, "layer");
+                if (!rootLayer) continue;
+                ++windowsWalked;
+                RunVpmGlassAndCornerWalk(calls, rootLayer, cachedContinuousCurve,
+                    sheetOccluderTopY, glassTouched, cornersPropagated);
+            }
+        };
+
+        void *wins = calls.callObject(app, "windows");
+        walkWindowArray(wins);
+        if (windowsWalked == 0) {
+            if (void *scenes = calls.callObject(app, "connectedScenes")) {
+                if (void *sceneArr = calls.callObject(scenes, "allObjects")) {
+                    const unsigned long sc = calls.callCount(sceneArr, "count");
+                    for (unsigned long si = 0; si < sc && si < 8; ++si) {
+                        void *scene = calls.callObjects(sceneArr, "objectAtIndexedSubscript:", reinterpret_cast<void *>(si));
+                        if (!scene) continue;
+                        if (calls.lookup(scene, "windows")) {
+                            walkWindowArray(calls.callObject(scene, "windows"));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (sheetOccluderTopY > 0.0f) {
+            hm_ca_glass_set_occluder_top_y(sheetOccluderTopY);
+        } else {
+            hm_ca_glass_set_occluder_top_y(0.0f);
+        }
+
+        static std::atomic<uint32_t> s_passLogs {0};
+        if ((glassTouched > 0 || cornersPropagated > 0) && s_passLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
+                "VPM glass/corner pass pid=%{public}llu wins=%{public}u glass=%{public}u corners=%{public}u",
+                static_cast<unsigned long long>(CurrentSession().logicalPid),
+                windowsWalked, glassTouched, cornersPropagated);
+        }
+    }
+    activeProbe = previousProbe;
+    inspectingUiSnapshot = previousInspecting;
+}
+
+} // namespace
+
+void InstallVpmGlassAndCornerObserver()
+{
+    using GetMainLoop = void *(*)();
+    using ObserverCallback = void (*)(void *, uint64_t, void *);
+    using CreateObserver = void *(*)(void *, uint64_t, uint8_t, int64_t, ObserverCallback, void *);
+    using AddObserver = void (*)(void *, void *, void *);
+
+    const auto getMainLoop = reinterpret_cast<GetMainLoop>(SceneGraphicsSymbol("CFRunLoopGetMain"));
+    const auto createObserver = reinterpret_cast<CreateObserver>(SceneGraphicsSymbol("CFRunLoopObserverCreate"));
+    const auto addObserver = reinterpret_cast<AddObserver>(SceneGraphicsSymbol("CFRunLoopAddObserver"));
+    auto *commonModes = reinterpret_cast<void **>(SceneGraphicsSymbol("kCFRunLoopCommonModes"));
+    if (!getMainLoop || !createObserver || !addObserver || !commonModes || !*commonModes) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGlass",
+            "VPM glass/corner observer skipped (missing CFRunLoop symbols) pid=%{public}llu",
+            static_cast<unsigned long long>(CurrentSession().logicalPid));
+        return;
+    }
+    SyncCurrentGuestX18();
+    void *loop = getMainLoop();
+    if (!loop) return;
+    const auto cb = reinterpret_cast<ObserverCallback>(hm_pac_sign_pointer(
+        reinterpret_cast<uint64_t>(&VpmGlassAndCornerBeforeWaiting), 0, 0));
+    // Run at kCFRunLoopBeforeWaiting (1 << 5) with order 1999900 — immediately
+    // before CATransaction commits at order 2000000.
+    SyncCurrentGuestX18();
+    void *obs = createObserver(nullptr, (1ULL << 5), 1, 1999900, cb, nullptr);
+    if (!obs) return;
+    SyncCurrentGuestX18();
+    addObserver(loop, obs, *commonModes);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
+        "Installed VPM glass/corner BeforeWaiting observer pid=%{public}llu",
+        static_cast<unsigned long long>(CurrentSession().logicalPid));
 }
 } // namespace hm::probe
 #endif

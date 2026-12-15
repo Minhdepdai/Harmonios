@@ -399,6 +399,7 @@ struct GuestSessionState {
     std::atomic<bool> simNeedsMetalDevice {false};
     std::atomic<bool> simMetalDeviceRegistered {false};
     std::atomic<bool> simDisableIconGlass {false};
+    std::atomic<bool> simEnableGlassAndCorners {false};
     std::atomic<bool> simExceptionObserverAttempted {false};
     std::atomic<uint64_t> appleHidDeliveryManager {0};
     std::atomic<uint64_t> appleHidObserverServer {0};

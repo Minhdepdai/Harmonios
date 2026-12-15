@@ -84,6 +84,9 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     "Disabled IconServices EnhancedGlass/Solarium/CoreImage for pid=%{public}llu swizzled=%{public}d",
                     static_cast<unsigned long long>(CurrentSession().logicalPid), swizzled);
             }
+            if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {
+                InstallVpmGlassAndCornerObserver();
+            }
         } else {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
                 "Shared Vulkan MTLDevice registration faulted for pid=%{public}llu",

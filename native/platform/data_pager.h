@@ -38,11 +38,14 @@ public:
     HmDataPager(const HmDataPager &) = delete;
     HmDataPager &operator=(const HmDataPager &) = delete;
     static constexpr uint64_t kMaxClusterPages = 64;
-    static constexpr uint64_t kRebasedSubClusterPages = 1;
+    static constexpr uint64_t kRebasedSubClusterPages = 16;
     static void LogGlobalMemStats(int round, size_t liveProcs);
     static uint64_t CurrentVmRssMb();
     static uint64_t CurrentMemAvailMb();
+    static void ReclaimGlobalIfNeeded(size_t targetVmaLimit = 36000, uint64_t targetVmRssMb = 1800);
     void SetClusterPages(uint64_t pages);
+    void SetForeground(bool foreground);
+    size_t ReclaimColdReadOnly();
     bool Open(const char *path, uint8_t *base, uint64_t span, const uint8_t *uuid, Signer signer,
         uint64_t expectedPreferred = 0);
     void Reset();
@@ -76,5 +79,9 @@ private:
     const char *error_ = "";
     std::vector<Mapping> mappings_;
     std::unique_ptr<uint8_t[]> stagingBuf_;
+    std::atomic<bool> isForeground_ {false};
+    std::atomic<uint64_t> lastFaultSec_ {0};
+    bool registered_ = false;
+    bool reclaimRebased_ = false;
     std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
 };

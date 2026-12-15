@@ -958,6 +958,13 @@ void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages)
     }
 }
 
+void hm_cache_set_data_foreground(HmCacheImage &image, bool foreground)
+{
+    if (image.memory) {
+        image.memory->dataPager.SetForeground(foreground);
+    }
+}
+
 std::string hm_prepare_cache_data(HmCacheImage &image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)

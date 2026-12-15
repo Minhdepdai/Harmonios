@@ -477,6 +477,8 @@ std::atomic<uint64_t> gGlassFrameEpoch {1};
 std::atomic<float> gGlassOccluderTopY {0.0f};
 std::atomic<bool> gGlassDirtyThisWalk {false};
 std::atomic<bool> gGlassAnyRegistered {false};
+std::atomic<uint32_t> gGlassTargetWidth {0};
+std::atomic<uint32_t> gGlassTargetHeight {0};
 
 static uint8_t DetectGlassSentinelId(const uint8_t *b, size_t len, uint64_t w, uint64_t h, uint64_t bytesPerRow)
 {
@@ -6483,19 +6485,26 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
         FastSpinGuard guard;
         g_encCache.reset(facade);
     }
-    if (gGlassAnyRegistered.load(std::memory_order_relaxed) && facade && firstTexture && info.colors[0].base.texture) {
+    if (facade && firstTexture && info.colors[0].base.texture) {
         HmMetalTextureInfo tinfo {};
-        if (GetTextureInfo(firstTexture, tinfo) && tinfo.pixel_format == 80 && tinfo.sample_count == 1) {
-            std::lock_guard<std::mutex> glock(gGlassMutex);
-            GlassEncoderState st {};
-            st.passInfo = info;
-            st.passInfo.colors[0].base.load_action = 1; // MTLLoadActionLoad on resume
-            if (st.passInfo.depth.texture) st.passInfo.depth.load_action = 1;
-            if (st.passInfo.stencil.texture) st.passInfo.stencil.load_action = 1;
-            st.cmdBufFacade = self;
-            st.targetTexture = info.colors[0].base.texture;
-            gGlassEncoders[facade] = std::move(st);
-            gGlassFrameEpoch.fetch_add(1, std::memory_order_relaxed);
+        const bool isScreenTarget = GetTextureInfo(firstTexture, tinfo) &&
+            (tinfo.pixel_format == 80 || tinfo.pixel_format == 81) &&
+            tinfo.sample_count == 1 && tinfo.width >= 300 && tinfo.height >= 300;
+        if (isScreenTarget) {
+            gGlassTargetWidth.store(static_cast<uint32_t>(tinfo.width), std::memory_order_relaxed);
+            gGlassTargetHeight.store(static_cast<uint32_t>(tinfo.height), std::memory_order_relaxed);
+            if (gGlassAnyRegistered.load(std::memory_order_relaxed)) {
+                std::lock_guard<std::mutex> glock(gGlassMutex);
+                GlassEncoderState st {};
+                st.passInfo = info;
+                st.passInfo.colors[0].base.load_action = 1; // MTLLoadActionLoad on resume
+                if (st.passInfo.depth.texture) st.passInfo.depth.load_action = 1;
+                if (st.passInfo.stencil.texture) st.passInfo.stencil.load_action = 1;
+                st.cmdBufFacade = self;
+                st.targetTexture = info.colors[0].base.texture;
+                gGlassEncoders[facade] = std::move(st);
+                gGlassFrameEpoch.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     return Autorelease(facade);
@@ -10486,4 +10495,10 @@ extern "C" void hm_ca_glass_set_occluder_top_y(float topY)
 extern "C" bool hm_ca_glass_take_dirty()
 {
     return gGlassDirtyThisWalk.exchange(false, std::memory_order_relaxed);
+}
+
+extern "C" void hm_ca_glass_get_target_size(uint32_t *outW, uint32_t *outH)
+{
+    if (outW) *outW = gGlassTargetWidth.load(std::memory_order_relaxed);
+    if (outH) *outH = gGlassTargetHeight.load(std::memory_order_relaxed);
 }

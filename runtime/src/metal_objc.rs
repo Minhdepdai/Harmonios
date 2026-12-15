@@ -4766,7 +4766,15 @@ pub unsafe extern "C" fn hm_metal_objc_device_supports_family(device: u64, famil
 pub unsafe extern "C" fn hm_metal_objc_device_supports_framebuffer_fetch(device: u64) -> bool {
     protect(false, || {
         let _dev = unsafe { handle_ref::<Device>(device, "device")? };
-        Ok(true)
+        // On Maleoon 920C, in-pass DRAWS_SELF_DEPENDENCY input_barrier is
+        // disabled to avoid hardware GPU resets, so use Harmonios's Vulkan
+        // Dual-Kawase blur + analytic SDF glass renderer unless explicitly
+        // overridden for testing.
+        let enabled = std::env::var("HM_NATIVE_FRAMEBUFFER_FETCH")
+            .ok()
+            .as_deref()
+            == Some("1");
+        Ok(enabled)
     })
 }
 
