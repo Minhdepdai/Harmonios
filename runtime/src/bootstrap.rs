@@ -405,6 +405,8 @@ pub fn build_stack_full(
         ("CA_DISABLE_ASYNCHRONOUS", "1"),
         ("CA_DISABLE_PRECOMPILED_PIPELINES", "1"),
         ("CA_DISABLE_COMPRESSED_CG_IMAGES", "1"),
+        ("CA_DISABLE_COMPUTE_BLUR", "1"),
+        ("CA_DISABLE_BACKDROP_COMPUTE", "1"),
         ("RB_DISABLE_GPU", "1"),
         ("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
     ] {

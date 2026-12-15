@@ -62,6 +62,7 @@ constexpr const char *kFacadeNames[kFacadeCount] = {
 
 RendererSessionState &R() { return *hm::probe::CurrentSession().renderer; }
 uint32_t CurrentPid() { return static_cast<uint32_t>(hm::probe::CurrentSession().logicalPid); }
+static std::atomic<uint32_t> g_backboardPid {0};
 
 std::string LastRustError() {
     const char *e = hm_metal_objc_last_error();
@@ -392,13 +393,26 @@ MTLSize DeviceMaxThreadsPerTG(void *self, void *) {
 }
 bool DeviceSupportsFamily(void *self, void *, int64_t fam) {
     // Apple1..3 (1001..1003) + Common1..2 (3001..3002) satisfy MPSDevice without
-    // claiming Apple4+ (1004+) tile shaders which QuartzCore otherwise requires.
+    // triggering Apple4+ (1004+) tile/heap assertions in QuartzCore.
     if ((fam >= 1001 && fam <= 1003) || (fam >= 3001 && fam <= 3002)) return true;
     if (fam >= 1004 && fam <= 1010) return false;
     return hm_metal_objc_device_supports_family(HandleOf(self), fam);
 }
 bool DeviceSupportsFeatureSet(void *, void *, uint64_t fs) { return fs <= 15; }
 bool DeviceSupportsTextureSampleCount(void *, void *, uint64_t c) { return c == 1 || c == 2 || c == 4; }
+uint64_t DevicePrivateCount(void *self, void *sel) {
+    const char *name = (sel && R().runtime.sel_getName) ? R().runtime.sel_getName(sel) : nullptr;
+    return name ? hm_metal_objc_device_private_count(HandleOf(self), name) : 0;
+}
+uint64_t DeviceReturn64(void *, void *) { return 64; }
+uint64_t DeviceReturn256(void *, void *) { return 256; }
+uint64_t DeviceReturn16384(void *, void *) { return 16384; }
+uint64_t DeviceReturn2048(void *, void *) { return 2048; }
+uint64_t DeviceReturn31(void *, void *) { return 31; }
+uint64_t DeviceReturn32(void *, void *) { return 32; }
+uint64_t DeviceReturn124(void *, void *) { return 124; }
+uint64_t DeviceReturn65536(void *, void *) { return 65536; }
+uint64_t DeviceReturn2(void *, void *) { return 2; }
 uint64_t DeviceMaxTextureWidth2D(void *, void *) { return 16384; }
 uint64_t DeviceMaxTextureHeight2D(void *, void *) { return 16384; }
 uint64_t DeviceMaxTextureDepth3D(void *, void *) { return 2048; }
@@ -488,6 +502,16 @@ void *DeviceNewTextureWithIOSurface(void *self, void *, void *desc, void *surfac
     return obj;
 }
 
+void *DeviceNewTextureWithIOSurfaceSlice(void *self, void *cmd, void *desc, void *surface, uint64_t plane, uint64_t) {
+    return DeviceNewTextureWithIOSurface(self, cmd, desc, surface, plane);
+}
+void *DeviceNewTextureWithIOSurfaceOptions(void *self, void *cmd, void *desc, void *surface, uint64_t plane, uint64_t) {
+    return DeviceNewTextureWithIOSurface(self, cmd, desc, surface, plane);
+}
+void *DeviceNewTextureWithIOSurfaceSliceOptions(void *self, void *cmd, void *desc, void *surface, uint64_t plane, uint64_t, uint64_t) {
+    return DeviceNewTextureWithIOSurface(self, cmd, desc, surface, plane);
+}
+
 void *DeviceNewBufferLen(void *self, void *, uint64_t len, uint64_t opts) {
     return MakeFacade(FacadeKind::Buffer, hm_metal_objc_device_new_buffer(HandleOf(self), nullptr, len, opts), self);
 }
@@ -521,6 +545,14 @@ void *DeviceNewLibraryWithURL(void *self, void *, void *url, void **errorOut) {
     if (!url) return nullptr;
     void *pathNs = Msg<void *>(url, "path");
     const std::string path = FromNsString(pathNs);
+    // CoreImage's `ci_*.metallib` (MTLLibraryTypeCoreImage) expects Apple's private
+    // `_MTLLibrary` C++ internals and faults at +0x28 inside CoreImage when handed a
+    // facade library, killing `iconservicesagent` workers and blocking SpringBoard/Settings.
+    // Returning NSError lets CoreImage cleanly fall back to its CPU kernel path.
+    if (path.find("CoreImage.framework/") != std::string::npos) {
+        if (errorOut) *errorOut = MakeNSError("CoreImage Metal library uses CPU fallback");
+        return nullptr;
+    }
     void *nsDataCls = Cls("NSData");
     void *data = nsDataCls ? Msg<void *>(nsDataCls, "dataWithContentsOfURL:options:error:", url, 0ULL, errorOut) : nullptr;
     if (!data && nsDataCls && pathNs) {
@@ -533,6 +565,9 @@ void *DeviceNewLibraryWithURL(void *self, void *, void *url, void **errorOut) {
     }
     void *lib = LoadLibraryFromNSData(self, data, errorOut);
     if (lib) {
+        if (path.find("QuartzCore.framework/default.metallib") != std::string::npos) {
+            g_backboardPid.store(CurrentPid(), std::memory_order_relaxed);
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
             "DeviceNewLibraryURL loaded path=%{public}s handle=%{public}llu",
             path.c_str(), (unsigned long long)HandleOf(lib));
@@ -715,6 +750,13 @@ void *DeviceNewComputePipelineFn(void *self, void *, void *fn, void **errorOut) 
 void *DeviceNewComputePipelineDesc(void *self, void *, void *desc, uint64_t, void **reflOut, void **errOut) {
     if (reflOut) *reflOut = nullptr;
     void *fn = desc ? Msg<void *>(desc, "computeFunction") : nullptr;
+    return DeviceNewComputePipelineFn(self, nullptr, fn, errOut);
+}
+void *DeviceNewComputePipelineDescErr(void *self, void *, void *desc, void **errOut) {
+    return DeviceNewComputePipelineDesc(self, nullptr, desc, 0, nullptr, errOut);
+}
+void *DeviceNewComputePipelineFnOpts(void *self, void *, void *fn, uint64_t, void **reflOut, void **errOut) {
+    if (reflOut) *reflOut = nullptr;
     return DeviceNewComputePipelineFn(self, nullptr, fn, errOut);
 }
 
@@ -976,6 +1018,14 @@ void CheckBufferGlassSentinel(uint64_t bufHandle, uint64_t texHandle, uint64_t w
                 "Detected 2x2 glass sentinel id=%{public}u via BufferNewTexture tex=%{public}llu pid=%{public}u",
                 (unsigned)gid, (unsigned long long)texHandle, CurrentPid());
         }
+    } else {
+        static std::atomic<uint32_t> s_rawBuf2x2 {0};
+        if (s_rawBuf2x2.fetch_add(1, std::memory_order_relaxed) < 6) {
+            const uint8_t *b = base + offset;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
+                "Raw 2x2 BufferNewTex pid=%{public}u bpr=%{public}llu px0=%{public}02x%{public}02x%{public}02x%{public}02x",
+                CurrentPid(), (unsigned long long)bpr, b[0], b[1], b[2], b[3]);
+        }
     }
 }
 
@@ -1041,6 +1091,33 @@ uint64_t TexIOSurfacePlane(void *self, void *) {
     std::lock_guard<std::mutex> lock(R().handleMutex);
     auto it = R().handles.find(self);
     return it != R().handles.end() ? it->second.iosurfacePlane : 0;
+}
+void *TexParentTexture(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() ? it->second.parentTexture : nullptr;
+}
+void *TexBuffer(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() ? it->second.parentBuffer : nullptr;
+}
+uint64_t TexBufferOffset(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() ? it->second.bufferOffset : 0;
+}
+uint64_t TexBufferBytesPerRow(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() ? it->second.bufferBytesPerRow : 0;
+}
+void *TexRootResource(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    if (it == R().handles.end()) return nullptr;
+    if (it->second.parentTexture) return it->second.parentTexture;
+    return it->second.parentBuffer;
 }
 MTLTextureSwizzleChannels TexSwizzle(void *self, void *) {
     const uint32_t s = hm_metal_objc_texture_swizzle(HandleOf(self));
@@ -1126,6 +1203,7 @@ void TexGetBytes(void *self, void *, void *out, uint64_t bpr, MTLRegion r, uint6
 // MTLCommandQueue & MTLCommandBuffer (O(1) Rust Pending CB Queue!)
 // ============================================================================
 void *QueueCommandBuffer(void *self, void *) {
+    DrainReadyCommandBuffers();
     return Autorelease(MakeFacade(FacadeKind::CommandBuffer, hm_metal_objc_queue_command_buffer(HandleOf(self)), self));
 }
 void *QueueCommandBufferDesc(void *self, void *, void *) { return QueueCommandBuffer(self, nullptr); }
@@ -1146,7 +1224,21 @@ void CBCommit(void *self, void *) {
     MsgVoid(self, "retain");
     hm_metal_objc_command_buffer_commit(h);
     hm_gpu_cb_enqueue_pending(CurrentPid(), h, reinterpret_cast<uintptr_t>(self));
+    // Non-backboardd processes (CoreImage in iconservicesagent, MPS in SpringBoard/apps)
+    // attach `addCompletedHandler:` and immediately block in `dispatch_semaphore_wait`
+    // without calling `waitUntilCompleted` or committing another CB. Wait for GPU
+    // completion here so their completion handler fires immediately instead of deadlocking.
+    const uint32_t pid = CurrentPid();
+    const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
+    if (bbPid == 0 || pid != bbPid) {
+        hm_metal_objc_command_buffer_wait(h, 5000);
+    }
     DrainReadyCommandBuffers();
+}
+
+bool CBCommitAndWaitUntilSubmitted(void *self, void *) {
+    CBCommit(self, nullptr);
+    return true;
 }
 
 void CBWait(void *self, void *) {
@@ -1226,6 +1318,12 @@ bool DrainReadyCommandBuffers() {
 // ============================================================================
 void ApplyEncoderSwap(void *encFacade, const HmGpuDrawAction &act) {
     if (!act.swapped) return;
+    static std::atomic<uint32_t> s_swapLogs {0};
+    if (s_swapLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
+            "GlassBatch swapped enc=%{public}llu cmd=%{public}llu pid=%{public}u",
+            (unsigned long long)act.new_enc_handle, (unsigned long long)act.new_cmd_handle, CurrentPid());
+    }
     std::lock_guard<std::mutex> lock(R().handleMutex);
     auto ef = R().handles.find(encFacade);
     if (ef != R().handles.end()) {
@@ -1239,6 +1337,8 @@ void ApplyEncoderSwap(void *encFacade, const HmGpuDrawAction &act) {
     }
     InvalidateHandleCache();
 }
+
+// ---- Render pass encoder ----
 
 void *CBRenderEncoder(void *self, void *, void *desc) {
     if (!desc) return nullptr;
@@ -1553,6 +1653,21 @@ void BlitTexWhole(void *s, void *, void *src, void *dst) {
     BlitTexToTex(s, nullptr, src, 0, 0, {0, 0, 0}, {info.width, info.height, std::max<uint64_t>(1, info.depth)},
         dst, 0, 0, {0, 0, 0});
 }
+void BlitTexSlices(void *s, void *, void *src, uint64_t srcSlice, uint64_t srcLevel,
+    void *dst, uint64_t dstSlice, uint64_t dstLevel, uint64_t sliceCount, uint64_t levelCount)
+{
+    HmMetalTextureInfo info {};
+    if (!GetTexInfo(src, info)) return;
+    for (uint64_t l = 0; l < levelCount; ++l) {
+        const uint64_t w = std::max<uint64_t>(1, info.width >> (srcLevel + l));
+        const uint64_t h = std::max<uint64_t>(1, info.height >> (srcLevel + l));
+        const uint64_t d = std::max<uint64_t>(1, info.depth >> (srcLevel + l));
+        for (uint64_t sl = 0; sl < sliceCount; ++sl) {
+            BlitTexToTex(s, nullptr, src, srcSlice + sl, srcLevel + l, {0, 0, 0}, {w, h, d},
+                dst, dstSlice + sl, dstLevel + l, {0, 0, 0});
+        }
+    }
+}
 void BlitFillBuf(void *s, void *, void *buf, NSRange r, uint8_t val) {
     hm_metal_objc_blit_fill_buffer(HandleOf(s), HandleOf(buf), r.location, r.length, val);
 }
@@ -1818,7 +1933,110 @@ bool EnsureFacades() {
         {"newCommandQueueWithMaxCommandBufferCount:", (void *)&DeviceNewCommandQueueMax, "@24@0:8Q16"},
         {"newCommandQueueWithDescriptor:", (void *)&DeviceNewCommandQueueDesc, "@24@0:8@16"},
         {"newTextureWithDescriptor:", (void *)&DeviceNewTexture, "@24@0:8@16"},
+        {"newSharedTextureWithDescriptor:", (void *)&DeviceNewTexture, "@24@0:8@16"},
         {"newTextureWithDescriptor:iosurface:plane:", (void *)&DeviceNewTextureWithIOSurface, "@40@0:8@16^{__IOSurface=}24Q32"},
+        {"newTextureWithDescriptor:iosurface:plane:slice:", (void *)&DeviceNewTextureWithIOSurfaceSlice, "@48@0:8@16^{__IOSurface=}24Q32Q40"},
+        {"newTextureWithDescriptor:iosurface:plane:options:", (void *)&DeviceNewTextureWithIOSurfaceOptions, "@48@0:8@16^{__IOSurface=}24Q32Q40"},
+        {"newTextureWithDescriptor:iosurface:plane:slice:options:", (void *)&DeviceNewTextureWithIOSurfaceSliceOptions, "@56@0:8@16^{__IOSurface=}24Q32Q40Q48"},
+        {"gpuCoreCount", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxVertexAmplificationCount", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"deviceLinearTextureAlignmentBytes", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"linearTextureAlignmentBytes", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"iosurfaceTextureAlignmentBytes", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"iosurfaceReadOnlyTextureAlignmentBytes", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxVertexBuffers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxFragmentBuffers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxComputeBuffers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxTileBuffers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxVertexTextures", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxFragmentTextures", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxComputeTextures", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxTileTextures", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxVertexSamplers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxFragmentSamplers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxComputeSamplers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxTileSamplers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxComputeLocalMemorySizes", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxComputeThreadgroupMemory", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxComputeThreadgroupMemoryAlignmentBytes", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxPredicatedNestingDepth", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxRasterizationRateLayerCount", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxTextureLayers", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxTotalComputeThreadsPerThreadgroup", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"maxViewportCount", (void *)&DevicePrivateCount, "Q16@0:8"},
+        {"minConstantBufferAlignmentBytes", (void *)&DeviceReturn256, "Q16@0:8"},
+        {"minLinearTextureAlignmentForPixelFormat:", (void *)&DeviceMinLinearTexAlign, "Q24@0:8Q16"},
+        {"linearTextureArrayAlignmentBytes", (void *)&DeviceReturn64, "Q16@0:8"},
+        {"linearTextureArrayAlignmentSlice", (void *)&DeviceReturn64, "Q16@0:8"},
+        {"deviceLinearReadOnlyTextureAlignmentBytes", (void *)&DeviceReturn64, "Q16@0:8"},
+        {"maxTextureWidth1D", (void *)&DeviceReturn16384, "Q16@0:8"},
+        {"maxTextureWidth3D", (void *)&DeviceReturn2048, "Q16@0:8"},
+        {"maxTextureHeight3D", (void *)&DeviceReturn2048, "Q16@0:8"},
+        {"maxTextureDimensionCube", (void *)&DeviceReturn16384, "Q16@0:8"},
+        {"maxTextureBufferWidth", (void *)&DeviceReturn16384, "Q16@0:8"},
+        {"maxVertexAttributes", (void *)&DeviceReturn31, "Q16@0:8"},
+        {"maxInterpolants", (void *)&DeviceReturn32, "Q16@0:8"},
+        {"maxInterpolatedComponents", (void *)&DeviceReturn124, "Q16@0:8"},
+        {"maxFramebufferStorageBits", (void *)&DeviceReturn256, "Q16@0:8"},
+        {"maxFunctionConstantIndices", (void *)&DeviceReturn65536, "Q16@0:8"},
+        {"maxConstantBufferArguments", (void *)&DeviceReturn31, "Q16@0:8"},
+        {"readWriteTextureSupport", (void *)&DeviceReturn2, "Q16@0:8"},
+        {"argumentBuffersSupport", (void *)&RetOneU64, "Q16@0:8"},
+        {"supportsSharedStorageTextures", (void *)&RetTrue, "B16@0:8"},
+        {"supportsBufferWithIOSurface", (void *)&RetTrue, "B16@0:8"},
+        {"supportsSharedTextureHandles", (void *)&RetTrue, "B16@0:8"},
+        {"supportsRenderToLinearTextures", (void *)&RetTrue, "B16@0:8"},
+        {"supportsLinearTextureFromSharedBuffer", (void *)&RetTrue, "B16@0:8"},
+        {"supportsNonPrivateDepthStencilTextures", (void *)&RetTrue, "B16@0:8"},
+        {"supportsSRGBwrites", (void *)&RetTrue, "B16@0:8"},
+        {"supportsTextureSwizzle", (void *)&RetTrue, "B16@0:8"},
+        {"supportsBGR10A2", (void *)&RetTrue, "B16@0:8"},
+        {"supportsRGBA10A2Gamma", (void *)&RetTrue, "B16@0:8"},
+        {"supports32BitFloatFiltering", (void *)&RetTrue, "B16@0:8"},
+        {"supportsRenderTextureWrites", (void *)&RetTrue, "B16@0:8"},
+        {"supportsRelaxedTextureViewRequirements", (void *)&RetTrue, "B16@0:8"},
+        {"supportsSeparateDepthStencil", (void *)&RetTrue, "B16@0:8"},
+        {"supportsRenderTargetTextureRotation", (void *)&RetTrue, "B16@0:8"},
+        {"supportsFragmentOnlyEncoders", (void *)&RetTrue, "B16@0:8"},
+        {"supportsLargeFramebufferConfigs", (void *)&RetTrue, "B16@0:8"},
+        {"supportsASTCTextureCompression", (void *)&RetTrue, "B16@0:8"},
+        {"supportsFastMathInfNaNPropagation", (void *)&RetTrue, "B16@0:8"},
+        {"supportsInvariantVertexPosition", (void *)&RetTrue, "B16@0:8"},
+        {"supportsComputeMemoryBarrier", (void *)&RetTrue, "B16@0:8"},
+        {"supportsRenderMemoryBarrier", (void *)&RetTrue, "B16@0:8"},
+        {"supportsPartialRenderMemoryBarrier", (void *)&RetTrue, "B16@0:8"},
+        {"supportsDepthClipMode", (void *)&RetTrue, "B16@0:8"},
+        {"supportsBaseVertexInstanceDrawing", (void *)&RetTrue, "B16@0:8"},
+        {"supportsSamplerCompareFunction", (void *)&RetTrue, "B16@0:8"},
+        {"supportsArrayOfTextures", (void *)&RetTrue, "B16@0:8"},
+        {"supportsArrayOfSamplers", (void *)&RetTrue, "B16@0:8"},
+        {"supportsFragmentBufferWrites", (void *)&RetTrue, "B16@0:8"},
+        {"supportsRenderPassWithoutRenderTarget", (void *)&RetTrue, "B16@0:8"},
+        {"supportsTextureOutOfBoundsReads", (void *)&RetTrue, "B16@0:8"},
+        {"supportsQuadGroup", (void *)&RetTrue, "B16@0:8"},
+        {"supportsQuadShufflesAndBroadcast", (void *)&RetTrue, "B16@0:8"},
+        {"supportsNonUniformThreadgroupSize", (void *)&RetTrue, "B16@0:8"},
+        {"supportsMipLevelsSmallerThanBlockSize", (void *)&RetTrue, "B16@0:8"},
+        {"supportsConcurrentComputeDispatch", (void *)&RetTrue, "B16@0:8"},
+        {"supportsReadWriteBufferArguments", (void *)&RetTrue, "B16@0:8"},
+        {"supportsReadWriteTextureArguments", (void *)&RetTrue, "B16@0:8"},
+        {"supportsExtendedYUVFormats", (void *)&RetTrue, "B16@0:8"},
+        {"supportsLimitedYUVFormats", (void *)&RetTrue, "B16@0:8"},
+        {"supportsPublicXR10Formats", (void *)&RetTrue, "B16@0:8"},
+        {"supportsExtendedXR10Formats", (void *)&RetTrue, "B16@0:8"},
+        {"supportsDynamicAttributeStride", (void *)&RetTrue, "B16@0:8"},
+        {"supportsLinearTexture2DArray", (void *)&RetTrue, "B16@0:8"},
+        {"supportsNativeHardwareFP16", (void *)&RetTrue, "B16@0:8"},
+        {"supportsSIMDGroup", (void *)&RetTrue, "B16@0:8"},
+        {"supportsSIMDShuffleAndFill", (void *)&RetTrue, "B16@0:8"},
+        {"supportsSIMDReduction", (void *)&RetTrue, "B16@0:8"},
+        {"supportsCorrectTextureUsageBits", (void *)&RetTrue, "B16@0:8"},
+        {"supportsMemorylessRenderTargets", (void *)&RetFalse, "B16@0:8"},
+        {"supportsTileShaders", (void *)&RetFalse, "B16@0:8"},
+        {"supportsRasterOrderGroups", (void *)&RetFalse, "B16@0:8"},
+        {"supportsYCBCRFormats12", (void *)&RetFalse, "B16@0:8"},
+        {"supportsYCBCRPackedFormats12", (void *)&RetFalse, "B16@0:8"},
+        {"supportsVertexAmplificationCount:", (void *)&RetFalse, "B24@0:8Q16"},
         {"newBufferWithLength:options:", (void *)&DeviceNewBufferLen, "@32@0:8Q16Q24"},
         {"newBufferWithBytes:length:options:", (void *)&DeviceNewBufferBytes, "@40@0:8r^v16Q24Q32"},
         {"newBufferWithBytesNoCopy:length:options:deallocator:", (void *)&DeviceNewBufferNoCopy, "@48@0:8^v16Q24Q32@?40"},
@@ -1835,9 +2053,16 @@ bool EnsureFacades() {
         {"newRenderPipelineStateWithDescriptor:error:", (void *)&DeviceNewRenderPipeline, "@32@0:8@16^@24"},
         {"newRenderPipelineStateWithDescriptor:options:reflection:error:", (void *)&DeviceNewRenderPipelineOpts, "@48@0:8@16Q24^@32^@40"},
         {"newComputePipelineStateWithFunction:error:", (void *)&DeviceNewComputePipelineFn, "@32@0:8@16^@24"},
+        {"newComputePipelineStateWithFunction:options:reflection:error:", (void *)&DeviceNewComputePipelineFnOpts, "@48@0:8@16Q24^@32^@40"},
+        {"newComputePipelineStateWithDescriptor:error:", (void *)&DeviceNewComputePipelineDescErr, "@32@0:8@16^@24"},
         {"newComputePipelineStateWithDescriptor:options:reflection:error:", (void *)&DeviceNewComputePipelineDesc, "@48@0:8@16Q24^@32^@40"},
         {"newSharedEvent", (void *)&DeviceNewSharedEvent, "@16@0:8"},
         {"newEvent", (void *)&DeviceNewSharedEvent, "@16@0:8"},
+        {"supportsDynamicLibraries", (void *)&RetFalse, "B16@0:8"},
+        {"supportsRenderDynamicLibraries", (void *)&RetFalse, "B16@0:8"},
+        {"supportsFunctionPointers", (void *)&RetFalse, "B16@0:8"},
+        {"supportsFunctionPointersFromRender", (void *)&RetFalse, "B16@0:8"},
+        {"supportsPrimitiveMotionBlur", (void *)&RetFalse, "B16@0:8"},
     };
     const MethodEntry texM[] = {
         {"device", (void *)&CommonParent, "@16@0:8"},
@@ -1860,6 +2085,15 @@ bool EnsureFacades() {
         {"setResponsibleProcess:", (void *)&NoOpU64, "v20@0:8i16"},
         {"iosurface", (void *)&TexIOSurface, "^{__IOSurface=}16@0:8"},
         {"iosurfacePlane", (void *)&TexIOSurfacePlane, "Q16@0:8"},
+        {"parentTexture", (void *)&TexParentTexture, "@16@0:8"},
+        {"rootResource", (void *)&TexRootResource, "@16@0:8"},
+        {"buffer", (void *)&TexBuffer, "@16@0:8"},
+        {"bufferOffset", (void *)&TexBufferOffset, "Q16@0:8"},
+        {"bufferBytesPerRow", (void *)&TexBufferBytesPerRow, "Q16@0:8"},
+        {"parentRelativeLevel", (void *)&RetZeroU64, "Q16@0:8"},
+        {"parentRelativeSlice", (void *)&RetZeroU64, "Q16@0:8"},
+        {"isFramebufferOnly", (void *)&RetFalse, "B16@0:8"},
+        {"isShareable", (void *)&RetTrue, "B16@0:8"},
         {"swizzle", (void *)&TexSwizzle, "{?=CCCC}16@0:8"},
         {"newTextureViewWithPixelFormat:", (void *)&TexNewViewFmt, "@24@0:8Q16"},
         {"newTextureViewWithPixelFormat:textureType:levels:slices:", (void *)&TexNewViewRange, "@64@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48"},
@@ -1889,6 +2123,7 @@ bool EnsureFacades() {
         {"label", (void *)&CommonLabel, "@16@0:8"},
         {"setLabel:", (void *)&CommonSetLabel, "v24@0:8@16"},
         {"commit", (void *)&CBCommit, "v16@0:8"},
+        {"commitAndWaitUntilSubmitted", (void *)&CBCommitAndWaitUntilSubmitted, "B16@0:8"},
         {"enqueue", (void *)&NoOpVoid, "v16@0:8"},
         {"waitUntilCompleted", (void *)&CBWait, "v16@0:8"},
         {"waitUntilComplete", (void *)&CBWait, "v16@0:8"},
@@ -2024,6 +2259,7 @@ bool EnsureFacades() {
         {"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:", (void *)&BlitTexToBufOpts, "v128@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104Q112Q120"},
         {"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:", (void *)&BlitTexToTex, "v136@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104{?=QQQ}112"},
         {"copyFromTexture:toTexture:", (void *)&BlitTexWhole, "v32@0:8@16@24"},
+        {"copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:", (void *)&BlitTexSlices, "v80@0:8@16Q24Q32@40Q48Q56Q64Q72"},
         {"fillBuffer:range:value:", (void *)&BlitFillBuf, "v40@0:8@16{_NSRange=QQ}24C36"},
         {"generateMipmapsForTexture:", (void *)&BlitGenMips, "v24@0:8@16"},
         {"synchronizeResource:", (void *)&NoOpObj, "v24@0:8@16"},
@@ -2032,6 +2268,10 @@ bool EnsureFacades() {
     const MethodEntry dsM[] = {
         {"device", (void *)&CommonParent, "@16@0:8"},
         {"label", (void *)&CommonLabel, "@16@0:8"},
+        {"readsDepth", (void *)&RetFalse, "B16@0:8"},
+        {"readsStencil", (void *)&RetFalse, "B16@0:8"},
+        {"writesDepth", (void *)&RetTrue, "B16@0:8"},
+        {"writesStencil", (void *)&RetFalse, "B16@0:8"},
     };
     const MethodEntry cpM[] = {
         {"device", (void *)&CommonParent, "@16@0:8"},

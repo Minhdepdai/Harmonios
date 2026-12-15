@@ -1036,7 +1036,23 @@ fn detect_glass_sentinel_2x2(pixels: &[u8], bpr: usize) -> u8 {
     0
 }
 
+fn iosurface_glass_ids() -> &'static Mutex<HashMap<u32, u8>> {
+    static MAP: OnceLock<Mutex<HashMap<u32, u8>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_handle: u64) {
+    if tex_handle != 0 {
+        if let Some(&gid) = iosurface_glass_ids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&surface_id)
+        {
+            if gid != 0 {
+                crate::gpu::bridge::hm_gpu_texture_set_glass_id(tex_handle, gid);
+            }
+        }
+    }
     if texture.storage_mode() == StorageMode::Private {
         return;
     }
@@ -1079,8 +1095,14 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_h
                 .is_ok()
         })
         .unwrap_or(false);
-    if detected_glass != 0 && tex_handle != 0 {
-        crate::gpu::bridge::hm_gpu_texture_set_glass_id(tex_handle, detected_glass);
+    if detected_glass != 0 {
+        iosurface_glass_ids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(surface_id, detected_glass);
+        if tex_handle != 0 {
+            crate::gpu::bridge::hm_gpu_texture_set_glass_id(tex_handle, detected_glass);
+        }
     }
     if uploaded {
         iosurface_cpu_seeds()
@@ -1436,8 +1458,9 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         // Fast path: reuse the existing shared VkImage-backed Texture if already registered.
         if let Some(existing) = lookup_iosurface_texture(surface_id) {
             if existing.width() == width && existing.height() == height {
-                maybe_sync_cpu_iosurface_to_texture(surface_id, &existing, 0);
-                return Ok(owned_handle(existing));
+                let h = owned_handle(existing.clone());
+                maybe_sync_cpu_iosurface_to_texture(surface_id, &existing, h);
+                return Ok(h);
             }
         }
 

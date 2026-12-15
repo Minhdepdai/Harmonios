@@ -2026,6 +2026,9 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         "CA_DISABLE_ASYNCHRONOUS=1",
         "CA_DISABLE_PRECOMPILED_PIPELINES=1",
         "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
+        "CA_DISABLE_COMPUTE_BLUR=1",
+        "CA_DISABLE_BACKDROP_COMPUTE=1",
+        "RB_DISABLE_GPU=1",
     ] {
         let key = required.split('=').next().unwrap_or(required);
         let prefix = format!("{key}=");

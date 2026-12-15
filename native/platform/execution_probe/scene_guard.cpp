@@ -74,15 +74,21 @@ extern "C" uint64_t hm_scene_probe_from_guest()
         if (sigsetjmp(mtlJump, 1) == 0) {
             activeProbe = &mtlJump;
             inspectingUiSnapshot = true;
-            const bool ok = hm_ca_renderer_register_default_metal_device();
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d",
-                static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0);
-            if (CurrentSession().simDisableIconGlass.exchange(false, std::memory_order_acq_rel)) {
+            const bool disableIconGlass =
+                CurrentSession().simDisableIconGlass.exchange(false, std::memory_order_acq_rel);
+            if (disableIconGlass) {
+                // Keep iconservicesagent on pure CoreGraphics/CPU CoreImage: handing it
+                // our Metal facade triggers a CoreImage internal SIGSEGV at +0x28 across
+                // all workqueue workers, stalling SpringBoard & Settings icon queries.
                 const int swizzled = DisableIconServicesGlassInGuest();
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                    "Disabled IconServices EnhancedGlass/Solarium/CoreImage for pid=%{public}llu swizzled=%{public}d",
+                    "Disabled IconServices EnhancedGlass/Solarium/CoreImage for pid=%{public}llu swizzled=%{public}d (CPU icon path)",
                     static_cast<unsigned long long>(CurrentSession().logicalPid), swizzled);
+            } else {
+                const bool ok = hm_ca_renderer_register_default_metal_device();
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                    "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d",
+                    static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0);
             }
             if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {
                 InstallVpmGlassAndCornerObserver();

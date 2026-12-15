@@ -72,6 +72,7 @@ impl BufferSlot {
 
 /// Complete render-encoder state snapshot used for redundant-bind elision and
 /// lossless mid-pass encoder resumption after glass/blur flushes.
+#[derive(Clone)]
 pub struct RenderEncoderState {
     pub pipeline: u64,
     pub viewport: Option<[f64; 6]>,

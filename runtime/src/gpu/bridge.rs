@@ -632,9 +632,15 @@ unsafe fn flush_glass_batch_internal(
     let new_enc_h = if reopen_encoder {
         let h = unsafe { hm_metal_objc_command_buffer_render_encoder_ex(new_cmd_h, &pass_info) };
         if h != 0 {
-            let st = state().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(enc) = st.encoders.get(&objc_ptr) {
-                unsafe { enc.state.replay_onto(h) };
+            // Clone encoder state under the lock and DROP the lock before replaying!
+            // `replay_onto` calls `hm_metal_objc_encoder_set_fragment_texture`, which
+            // calls back into `hm_gpu_texture_get_iosurface_id` -> `state().lock()`.
+            let snapshot = {
+                let st = state().lock().unwrap_or_else(|e| e.into_inner());
+                st.encoders.get(&objc_ptr).map(|enc| enc.state.clone())
+            };
+            if let Some(enc_state) = snapshot {
+                unsafe { enc_state.replay_onto(h) };
             }
         }
         h

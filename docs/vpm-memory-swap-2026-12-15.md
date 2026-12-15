@@ -99,3 +99,17 @@
   - 宿主机单测：**540 passed, 0 failed, 5 ignored**（0 warnings）。
   - 桌面零拷贝呈现：**`p50 = 1.05 ms`, `p95 = 3.41 ms`, `p99 = 4.55 ms`**，0 GPU Reset，0 `40601000`，0 `sceneboard` 重启。
   - 备忘录（`MobileNotes`）全彩渲染清晰；设置（`Preferences`）黑屏与 2x2 玻璃哨兵未命中及 `CALayerHost` 圆角裁剪留待下一轮专项攻关。
+
+
+## 八、高帧率 MVP、`scene_refresh.cpp` 删除重写与 iDroid 对齐（`vCode 1000398`–`1000411`）
+
+1. **删除并重写 `scene_refresh.cpp`（6,482 → 245 行）**：
+   - 先验证打通了 Rust Dual-Kawase + SDF 玻璃哨兵链路（修复 `GetGlassSentinelImage` 栈 UAF、`metal_objc.rs` IOSurface `glass_id` 传播、`bridge.rs` `replay_onto` 的 `STATE.lock()` 自死锁，实测 `glass=16..20`）；随后按用户高帧率 MVP 方向切换为轻量 **80% 半透明材质**（关闭 `CABackdropLayer`/`CASDFLayer` 昂贵模糊滤镜，零额外模糊 pass 与 encoder 拆分），同时保留 `CALayerHost` / `WidgetWindow` 连续圆角裁剪。
+2. **对齐 iDroid GPU 配置与 Metal/Vulkan 修复**：
+   - `runtime/src/darwin/vpm_proc.rs` 与 `runtime/src/bootstrap.rs` 补齐 `RB_DISABLE_GPU=1`、`CA_DISABLE_COMPUTE_BLUR=1`、`CA_DISABLE_BACKDROP_COMPUTE=1`。
+   - `external_refs/metal2vulkan` 保留 `subpassLoad` framebuffer-fetch、`DONT_CARE → CLEAR`，并在 `render.rs`/`render_target.rs` 为无 `VK_EXT_rasterization_order_attachment_access` 的设备补充 in-pass `BY_REGION` 屏障。
+   - `native/platform/execution_probe/scene_guard.cpp` 保持 `iconservicesagent` 走 CPU 图标路径，消除 CoreImage `SIGSEGV address=0x28` 与 `SpringBoard` XPC 阻塞。
+   - `native/graphics/metal_objc_bridge.cpp` 恢复 `MTLDeviceSPI` 能力查询、`DevicePrivateCount`、`newTextureWithDescriptor:iosurface:plane:slice:`、`commitAndWaitUntilSubmitted`、`BlitTexSlices` 等选择器，同时保持 `Apple1..3` 安全家族避免 QuartzCore `SIGTRAP`。
+3. **验证证据（`MRT-AL10`，`vCode 1000411`）**：
+   - 宿主机：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --lib -q` **540 passed, 0 failed, 5 ignored**（0 warnings）。
+   - 真机：`MRT-AL10` 桌面零拷贝呈现 `p50 = 1.22–1.37 ms`，备忘录（`MobileNotes`）全彩渲染清晰，0 GPU Reset，0 `40601000`，0 `sceneboard` 重启；用户卸载重装干净环境后验证 `Settings` 可正常打开。

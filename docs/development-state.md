@@ -1,3 +1,21 @@
+### 2026-12-15 高帧率 MVP：删除重写 `scene_refresh.cpp`（6,482 → 245 行）、对齐 iDroid GPU 环境与 80% 半透明材质、`iconservicesagent` 崩溃根治（`vCode 1000398`–`1000411`）
+
+详尽数据见当日实验记录：[vpm-memory-swap-2026-12-15.md](file:///Users/oboard/Development/Harmonios/docs/vpm-memory-swap-2026-12-15.md)。
+
+1. **彻底删除并重写 [scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)（6,482 → 245 行，-96.2%）**：
+   - 按高帧率 MVP 方向，关闭昂贵的 `CABackdropLayer`/`CASDFLayer` 多 pass 模糊滤镜，改用 80% 半透明材质（亮色 `(0.94, 0.94, 0.96, 0.80)` / 暗色 `(0.16, 0.16, 0.18, 0.80)`），零额外模糊 pass 与 mid-pass encoder 拆分，保持单 pass 高帧率。
+   - 保留 `CALayerHost` / `WidgetWindow` 连续圆角裁剪，排除 `_UILumaTrackingBackdropView`、`MTLumaDodgePillView`、`Widget` 等图层避免误遮挡。
+2. **对齐 iDroid GPU 环境变量与 Metal/Vulkan 同步补丁**：
+   - [bootstrap.rs](file:///Users/oboard/Development/Harmonios/runtime/src/bootstrap.rs) 与 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 补齐 `RB_DISABLE_GPU=1`（原 `vpm_proc.rs` 缺失导致 SwiftUI RenderBox 走 GPU）、`CA_DISABLE_COMPUTE_BLUR=1`、`CA_DISABLE_BACKDROP_COMPUTE=1`。
+   - `external_refs/metal2vulkan` 保留 `subpassLoad` framebuffer-fetch、`DONT_CARE → CLEAR` 零清屏，并在无 `VK_EXT_rasterization_order_attachment_access` 时于 `between_storage_draws` 发出 `BY_REGION` `COLOR_ATTACHMENT_WRITE → INPUT_ATTACHMENT_READ` 屏障。
+   - [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) 补齐 `MTLDeviceSPI` 能力查询、`DevicePrivateCount`、`newTextureWithDescriptor:iosurface:plane:slice:`、`commitAndWaitUntilSubmitted`、`BlitTexSlices` 与非 `backboardd` 进程的 `CBCommit` 同步等待，并修复 `runtime/src/gpu/bridge.rs` 中 `replay_onto` 导致的 `STATE.lock()` 自死锁。
+3. **根治 `iconservicesagent` CoreImage `SIGSEGV address=0x28` 与桌面卡死**：
+   - [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 在 `simDisableIconGlass`（`iconservicesagent`）时跳过 `hm_ca_renderer_register_default_metal_device()`，走 CPU 图标路径（`swizzled=8`），并在 `DeviceNewLibraryWithURL` 对 `CoreImage.framework/` 返回 CPU 回退错误，彻底消除 `iconservicesagent` workqueue 崩溃与 `SimXpcWait` 卡死。
+4. **真机与单测验证（`MRT-AL10`，`vCode 1000411`）**：
+   - **宿主机**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --lib -q` **540 passed, 0 failed, 5 ignored**（0 warnings）。
+   - **真机**：全彩 iOS 27 桌面正常点亮（`p50 = 1.22–1.37 ms`，0 GPU Reset，0 `40601000`，0 `sceneboard` 重启）；`MobileNotes`（备忘录）启动与界面渲染清晰；用户反馈卸载重装干净环境后 `Settings`（设置）可正常打开（历史损坏容器数据导致旧环境 `Preferences` 黑屏）。
+   - **后续待优化**：真机 `Settings` 在模拟器内复测与更高性能真模糊（如 `VK_EXT_shader_tile_image` / `VK_HUAWEI_subpass_shading`）留待下一阶段迭代。
+
 ### 2026-12-15 Rust-First GPU 渲染器彻底重写：删除 10,504 行 `ca_renderer_probe.cpp` 与 7 份 SPIR-V 遗留头、重建 `runtime/src/gpu/` + 极简 ObjC ABI 桥与 `harmony_surface.cpp`（`vCode 1000374`–`1000395`）
 
 详尽数据与 Maleoon 920C 真机 Vulkan 1.3.309 能力画像见：[vpm-memory-swap-2026-12-15.md](file:///Users/oboard/Development/Harmonios/docs/vpm-memory-swap-2026-12-15.md) 与 [vk_probe_report.txt](file:///Users/oboard/Development/Harmonios/runtime/vk_probe_report.txt)。
