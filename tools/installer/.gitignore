@@ -1,7 +1,0 @@
-.nsh/
-target/
-dist/
-resources/templates/
-resources/toolchains/
-*.log
-.DS_Store
