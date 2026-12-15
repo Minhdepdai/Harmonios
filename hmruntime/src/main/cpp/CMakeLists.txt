@@ -118,6 +118,7 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp"
     "${HM_ROOT}/native/platform/data_pager.cpp"
+    "${HM_ROOT}/native/platform/mem_probe.cpp"
     "${HM_ROOT}/native/platform/ios_boot_loader.cpp"
     "${HM_ROOT}/native/platform/target_image.cpp"
     "${HM_ROOT}/native/graphics/harmony_surface.cpp"

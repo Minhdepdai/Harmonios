@@ -9,6 +9,7 @@
 #include "harmonios.h"
 #include "harmony_surface.h"
 #include "hm_log.h"
+#include "mem_probe.h"
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
 #include <algorithm>
@@ -1950,6 +1951,35 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         const std::string shmDir = (cfg.hostFilesDir.empty() ? cfg.iosRoot : cfg.hostFilesDir) + "/sim-shm";
         EnsureDirRecursive(shmDir);
         hm_set_shared_fd_dir(shmDir.c_str());
+
+        const std::string probeDir = cfg.hostFilesDir.empty() ? cfg.iosRoot : cfg.hostFilesDir;
+        const std::string probeTrigger = probeDir + "/run_mem_probe";
+        if (access(probeTrigger.c_str(), F_OK) == 0) {
+            std::string mode;
+            {
+                std::ifstream pf(probeTrigger);
+                if (pf.is_open()) {
+                    std::getline(pf, mode);
+                }
+            }
+            unlink(probeTrigger.c_str());
+            size_t probeMb = 64;
+            if (auto pos = mode.find("mb="); pos != std::string::npos) {
+                const unsigned long parsed = std::strtoul(mode.c_str() + pos + 3, nullptr, 10);
+                if (parsed >= 16 && parsed <= 128) probeMb = parsed;
+            }
+            const bool probeOnly = (mode.find("only") != std::string::npos);
+            const std::string reportPath = probeDir + "/mem_probe_report.txt";
+            std::thread([shmDir, reportPath, probeMb]() {
+                hm::RunNativeMemoryProbe(shmDir, reportPath, probeMb);
+            }).detach();
+            if (probeOnly) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                    "Native Memory Probe triggered (probe-only mode, %{public}zuMB); skipping launchd boot",
+                    probeMb);
+                return;
+            }
+        }
 
         const std::string vkCacheDir = (cfg.hostFilesDir.empty() ? cfg.iosRoot : cfg.hostFilesDir) + "/vk_cache";
         EnsureDirRecursive(vkCacheDir);
