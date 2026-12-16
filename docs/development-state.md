@@ -155,6 +155,15 @@
      - 安装器签名阶段由 4 线程并行改为**顺序逐个签名并立即删除未签名中间包**，消除 4× 几百 MB 大包同时签名的峰值运存。
    - **防锁屏冻结（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：长任务运行期间自动 `setWindowKeepScreenOn(true)`，空闲或离页恢复 `false`。
    - **验证边界**：`tools/converter` 88/88、`ohos-installer/rust` 2/2 单测通过，`aarch64-unknown-linux-ohos` 交叉编译与 ArkTS 打包签装至 MRT-AL10；尚未在 8 GB / 12 GB 机型上用 11 GB IPSW 实测完整 0%→100% 峰值 RSS 曲线。
+6. **落地 RootFS/SystemOS 三段流式并发管道（边解密、边解压、边直写果易通沙箱）**：
+   - **按需随机解密 AEA（零 6 GB DMG 落盘）**：
+     - 在 [aea_decrypt.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/aea_decrypt.rs) 新增 `AeaRandomAccess`（扫描 cluster header 建逻辑偏移索引表 + 24 MiB 字节上限 LRU segment 缓存 + 零压缩块 `is_zero` 零内存直填 + 每 64 MiB `posix_fadvise(DONTNEED)`）；同步修复 [reader.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/aea-tools/src/reader.rs) `get_segment` 二次读取零长度压缩段时误走 AES-GCM 解密的隐患。
+     - 在 [ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs) 为 `DiskImage` 新增 `SubFile` 与 `Aea` 后端，并以 `Arc<Mutex<DiskImage>>` 跨卷共享；新增 `ApfsReader::open_ipsw_member`，对 ZIP `Stored` 成员直接挂载 `.ipsw` 内的 `.dmg.aea`/`.dmg`，彻底免去 5–6 GB 临时 DMG 落盘（Deflated 成员保留自动回退）。
+   - **OID 批排序 APFS 流式解压 + 128 MiB tar 分片后台并发直写沙箱（零本地 25 万小文件）**：
+     - 在 [ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs) 新增 `ApfsReader::extract_volume_streaming`：以 4,096 文件为窗口按 APFS inode `oid` 排序以贴合顺序 AEA segment 访问；使用 4 MiB 复用缓冲（单文件超 4 MiB 自动溢出至单临时文件），避免百万次堆分配。
+     - 在 [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs) 新增 `needs_local_ios_root_stage`、`StreamingTarShardWriter` 与 `build_unified_environment_from_ipsw_streaming`：仅在本地暂存 Pass 2/3 所需可执行文件与 `Info.plist`/LaunchDaemons，其余约 24 万资源文件直接流式打入 128 MiB ustar 分片并边写 `.rootfs_manifest.tsv`；Pass 3 结束后再将归一化 Mach-O 与配置覆盖层打入尾片。
+     - 在 [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) 中：当设备已安装 `fun.oboard.harmonios` 时，启动 `sync_channel(1)` 后台线程，每完成一个 128 MiB 分片立即并行 `hdc file send -b` + `tar -xf -C ios-root && rm` 并删除本地分片；全新设备尚未安装主程序时先暂存 ~18 个顺序 128 MiB 分片，装完 `harmonios.hap` 后顺序推入并逐片删除。
+   - **验证边界**：`tools/converter` 90/90（含新增 `needs_local_stage` 与 `streaming_tar_shard_writer` 单测）、`ohos-installer/rust` 2/2 通过；`aarch64-unknown-linux-ohos` 交叉编译并签装至 MRT-AL10；本机无 11 GB `.ipsw` 实件，尚未执行真实 11 GB IPSW 0%→100% 端到端导入实测。
 
 ### 2026-12-15 高帧率 MVP：删除重写 `scene_refresh.cpp`（6,482 → 245 行）、对齐 iDroid GPU 环境与 80% 半透明材质、`iconservicesagent` 崩溃根治（`vCode 1000398`–`1000411`）
 
