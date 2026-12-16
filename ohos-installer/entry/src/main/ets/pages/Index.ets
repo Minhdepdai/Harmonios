@@ -120,6 +120,8 @@ struct Index {
   private activeQueueJobSubmitted: boolean = false;
   private queueAdvancing: boolean = false;
   private keepScreenOnActive: boolean = false;
+  private lastPageHideAtMs: number = 0;
+  private resumeVerifyInFlight: boolean = false;
 
   private syncKeepScreenOn(shouldKeepOn: boolean): void {
     if (this.keepScreenOnActive === shouldKeepOn) {
@@ -146,11 +148,16 @@ struct Index {
     this.pageVisible = true;
     if (this.engineReady) {
       this.refreshSnapshotNow();
+      const hiddenMs = this.lastPageHideAtMs > 0 ? Date.now() - this.lastPageHideAtMs : 0;
+      if (hiddenMs >= 1500) {
+        this.verifyConnectionOnResume();
+      }
     }
   }
 
   onPageHide(): void {
     this.pageVisible = false;
+    this.lastPageHideAtMs = Date.now();
     this.stopPolling();
   }
 
@@ -206,6 +213,10 @@ struct Index {
     }
   }
 
+  private isConnected(): boolean {
+    return this.snapshot?.device.connected ?? false;
+  }
+
   private isEnvironmentReady(snap: InstallerSnapshot): boolean {
     return snap.device.connected
       && snap.signingReady
@@ -229,6 +240,88 @@ struct Index {
     return 3;
   }
 
+  private canEnterStep(targetStep: number): boolean {
+    if (targetStep <= 0) {
+      return true;
+    }
+    const snap = this.snapshot;
+    if (!snap || !snap.device.connected) {
+      return false;
+    }
+    if (targetStep === 1) {
+      return true;
+    }
+    if (!snap.signingReady) {
+      return false;
+    }
+    if (targetStep === 2) {
+      return true;
+    }
+    return this.isEnvironmentReady(snap);
+  }
+
+  private tryNavigateToStep(targetStep: number): void {
+    if (this.isStep3InstallLocked()) {
+      return;
+    }
+    if (targetStep <= 0) {
+      this.step = 0;
+      return;
+    }
+    const snap = this.snapshot;
+    if (!snap || !snap.device.connected) {
+      this.step = 0;
+      this.showToast('请先连接无线调试');
+      return;
+    }
+    if (targetStep >= 2 && !snap.signingReady) {
+      this.step = 1;
+      this.showToast('请先完成签名配置');
+      return;
+    }
+    if (targetStep >= 3 && !this.isEnvironmentReady(snap)) {
+      this.step = 2;
+      if (snap.device.hasIoscache && !snap.ioscacheSoReady) {
+        this.showToast('共享缓存版本过旧，请先更新 ioscache');
+      } else {
+        this.showToast('请先完成运行环境安装');
+      }
+      return;
+    }
+    this.step = targetStep;
+  }
+
+  private async verifyConnectionOnResume(): Promise<void> {
+    if (this.resumeVerifyInFlight || this.connecting || !this.engineReady) {
+      return;
+    }
+    const snap = this.snapshot;
+    if (!snap || snap.job.running || this.hasActiveInstallQueue()) {
+      return;
+    }
+    const addr = snap.device.addr.trim();
+    if (!addr) {
+      return;
+    }
+    this.resumeVerifyInFlight = true;
+    try {
+      await connectHdc(addr);
+      const updated = await this.refreshSnapshotNow();
+      if (updated && updated.device.connected) {
+        if (!this.canEnterStep(this.step)) {
+          this.step = this.recommendedStep(updated);
+        }
+      }
+    } catch (_) {
+      await this.refreshSnapshotNow();
+      if (!this.isConnected()) {
+        this.step = 0;
+      }
+    } finally {
+      this.resumeVerifyInFlight = false;
+    }
+  }
+
   private async bootstrap(): Promise<void> {
     try {
       try {
@@ -249,13 +342,8 @@ struct Index {
       if (snap.device.addr && snap.device.addr.length > 0) {
         this.hdcAddrInput = snap.device.addr;
       }
-      // Returning user with signing + sysroot already prepared: land on step 4 immediately
-      // while auto-reconnecting wireless debugging in the background.
-      if (snap.signingReady && snap.ioscacheSoReady && snap.device.addr && snap.device.addr.length > 0) {
-        this.step = 3;
-      } else if (snap.device.connected) {
-        this.step = this.recommendedStep(snap);
-      }
+      // Always stay on Step 1 until wireless debugging is confirmed connected.
+      this.step = snap.device.connected ? this.recommendedStep(snap) : 0;
       this.scheduleNextPoll();
 
       if (snap.device.addr && snap.device.addr.length > 0 && !snap.device.connected) {
@@ -267,7 +355,7 @@ struct Index {
             this.step = this.recommendedStep(updated);
           }
         } catch (_) {
-          // Port may have changed after reboot; guide user to step 1 to update port.
+          // Port may have changed after reboot; stay on Step 1 to update port.
           await this.refreshSnapshotNow();
           this.step = 0;
         } finally {
@@ -541,13 +629,24 @@ struct Index {
       this.wasIpswJobRunning = false;
       this.step3Cancelling = false;
       if (snap.job.done && snap.job.ok) {
-        if (snap.job.kind === 'ipsw-env') {
+        if (this.isEnvironmentReady(snap) && (snap.job.kind === 'ipsw-env' || snap.job.kind === 'update-ioscache')) {
           this.step = 3;
+          this.showToast(snap.job.stage || '运行环境已就绪');
+        } else if (snap.device.hasIoscache && !snap.ioscacheSoReady) {
+          this.step = 2;
+          this.showToast('请继续点击「更新 ioscache」升级共享缓存');
         } else {
           this.showToast(snap.job.stage || '组件更新完成');
         }
       } else if (snap.job.done && snap.job.cancelled) {
         this.showToast('已取消当前安装任务');
+      }
+    }
+    if (!snap.job.running && !this.connecting) {
+      if (!snap.device.connected && this.step !== 0) {
+        this.step = 0;
+      } else if (snap.device.connected && !this.canEnterStep(this.step)) {
+        this.step = this.recommendedStep(snap);
       }
     }
     if (!snap.job.running && this.activeIpswFile) {
@@ -1232,6 +1331,10 @@ struct Index {
       const outDir = `${context.cacheDir}/exported-logs`;
       this.showToast('正在采集最近日志...');
       const info = await exportRecentLogs(outDir);
+      if (!info.hdcConnected) {
+        await this.refreshSnapshotNow();
+        this.showToast('无线调试未连接，已导出本地日志；获取完整崩溃日志请先重连无线调试');
+      }
       hilog.info(
         DOMAIN,
         'HmInstaller',
@@ -1828,6 +1931,59 @@ struct Index {
           .width('100%')
       }
       .width('100%')
+
+      if (this.snapshot && this.snapshot.device.hasIoscache && !this.snapshot.ioscacheSoReady && !this.shouldShowStep3ProgressCard()) {
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+              .fontSize(18)
+              .fontColor([$r('app.color.status_warning')])
+            Text('共享缓存需要更新')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            Text('必选')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.status_warning'))
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .backgroundColor($r('app.color.inset_background'))
+              .borderRadius(6)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Text('检测到当前共享缓存为旧版（缺少新版系统与桌面框架），直接启动果易通会无法进入桌面。请选择 iOS 27 固件 (.ipsw) 快速重建共享缓存。')
+            .fontSize(12.5)
+            .fontColor($r('app.color.text_secondary'))
+            .lineHeight(18)
+            .width('100%')
+
+          Button() {
+            Row({ space: 7 }) {
+              SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                .fontSize(15)
+                .fontColor(['#FFFFFF'])
+              Text('选择 .ipsw 立即更新共享缓存 (ioscache)')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+            }
+          }
+            .width('100%')
+            .height(44)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.status_warning'))
+            .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+            .onClick(() => this.onPickIpswAndUpdateComponent('ioscache'))
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(16)
+        .border({ width: 1.2, color: $r('app.color.status_warning') })
+      }
 
       Column({ space: 12 }) {
         Column({ space: 3 }) {
@@ -2579,32 +2735,31 @@ struct Index {
         }
         .width('100%')
 
-        Row({ space: 6 }) {
-          ForEach(['1 连接', '2 签名', '3 固件', '4 应用'], (label: string, idx: number) => {
-            Text(label)
-              .fontSize(12.5)
-              .fontWeight(this.step === idx ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.step === idx
-                ? $r('sys.color.ohos_id_color_text_primary_contrary')
-                : $r('app.color.text_secondary'))
-              .textAlign(TextAlign.Center)
-              .layoutWeight(1)
-              .height(32)
-              .backgroundColor(this.step === idx
-                ? $r('sys.color.ohos_id_color_emphasize')
-                : $r('app.color.inset_background'))
-              .borderRadius(16)
-              .enabled(!this.isStep3InstallLocked())
-              .opacity(this.isStep3InstallLocked() && this.step !== idx ? 0.45 : 1)
-              .onClick(() => {
-                if (this.isStep3InstallLocked()) {
-                  return;
-                }
-                this.step = idx;
-              })
-          }, (label: string) => label)
+        if (this.isConnected()) {
+          Row({ space: 6 }) {
+            ForEach(['1 连接', '2 签名', '3 固件', '4 应用'], (label: string, idx: number) => {
+              Text(label)
+                .fontSize(12.5)
+                .fontWeight(this.step === idx ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.step === idx
+                  ? $r('sys.color.ohos_id_color_text_primary_contrary')
+                  : $r('app.color.text_secondary'))
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .height(32)
+                .backgroundColor(this.step === idx
+                  ? $r('sys.color.ohos_id_color_emphasize')
+                  : $r('app.color.inset_background'))
+                .borderRadius(16)
+                .enabled(!this.isStep3InstallLocked())
+                .opacity((this.isStep3InstallLocked() && this.step !== idx) || !this.canEnterStep(idx) ? 0.45 : 1)
+                .onClick(() => {
+                  this.tryNavigateToStep(idx);
+                })
+            }, (label: string) => label)
+          }
+          .width('100%')
         }
-        .width('100%')
       }
       .width('100%')
       .padding({ left: 20, right: 20, top: this.safeTop + 12, bottom: 10 })
@@ -2619,7 +2774,7 @@ struct Index {
 
       Scroll() {
         Column({ space: 16 }) {
-          if (this.step === 0) {
+          if (!this.isConnected() || this.step === 0) {
             this.step1WirelessHdc()
           } else if (this.step === 1) {
             this.step2Signing()
@@ -2629,20 +2784,20 @@ struct Index {
             this.step4InstallIpa()
           }
 
-          if (this.step !== 2 && this.step !== 3) {
+          if (this.isConnected() && this.step !== 2 && this.step !== 3) {
             this.jobProgressCard()
           }
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: 8, bottom: this.step < 3 ? 20 : Math.max(24, this.safeBottom + 16) })
+        .padding({ left: 20, right: 20, top: 8, bottom: (!this.isConnected() || this.step >= 3) ? Math.max(24, this.safeBottom + 16) : 20 })
       }
       .width('100%')
       .layoutWeight(1)
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
 
-      // Bottom wizard navigation bar (hidden on Step 4 where top tabs suffice)
-      if (this.step < 3) {
+      // Bottom wizard navigation bar (only shown when connected and before Step 4)
+      if (this.isConnected() && this.step < 3) {
         Row({ space: 12 }) {
           if (this.step > 0) {
             Button('上一步')
@@ -2664,13 +2819,10 @@ struct Index {
             .layoutWeight(1)
             .height(44)
             .borderRadius(12)
-            .enabled(!this.isStep3InstallLocked())
-            .opacity(this.isStep3InstallLocked() ? 0.45 : 1)
+            .enabled(!this.isStep3InstallLocked() && this.canEnterStep(Math.min(3, this.step + 1)))
+            .opacity(this.isStep3InstallLocked() || !this.canEnterStep(Math.min(3, this.step + 1)) ? 0.45 : 1)
             .onClick(() => {
-              if (this.isStep3InstallLocked()) {
-                return;
-              }
-              this.step = Math.min(3, this.step + 1);
+              this.tryNavigateToStep(Math.min(3, this.step + 1));
             })
         }
         .width('100%')

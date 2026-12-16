@@ -1732,14 +1732,13 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("appprotectiond") != std::string::npos;
         const bool inEarlyBoot = (launchStartNs >= bootNs) &&
             ((launchStartNs - bootNs) < 22ULL * 1000000000ULL);
-        if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd ||
-            (inEarlyBoot && (isXpcProxy || isRunningboard || isLsd || isCfprefs || isBootXpcDep))) {
+        if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
 #if defined(__linux__) || defined(__OHOS__)
-            // Pin backboardd/SpringBoard/foreground app/launchd (and early-boot
-            // XPC/xpcproxy helpers) onto mid+prime performance cores (CPUs 4..N-1)
-            // so HarmonyOS EAS never demotes 120Hz compositing or boot spawns to
-            // little efficiency cores.
+            // Pin ONLY backboardd/SpringBoard/foreground app/launchd onto
+            // mid+prime performance cores (CPUs 4..N-1) so 120Hz compositing
+            // and interactive UI never get demoted to little cores or crowded
+            // out by 25+ boot daemons.
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
             if (ncpus >= 8) {
                 cpu_set_t cpuset;
@@ -1750,6 +1749,11 @@ void RunVirtualProcessThread(SpawnJob job)
                 (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
             }
 #endif
+        } else if (inEarlyBoot && (isXpcProxy || isRunningboard || isLsd || isCfprefs || isBootXpcDep)) {
+            // During early boot, let boot-critical XPC daemons run across ALL
+            // 12 cores at nice +4 (below backboardd/SpringBoard's nice +2, but
+            // far above nice +15/+19 so XPC replies never hit priority inversion).
+            (void)setpriority(PRIO_PROCESS, 0, 4);
         } else if (isRunningboard || isLsd || isCfprefs || isBootXpcDep) {
             (void)setpriority(PRIO_PROCESS, 0, 6);
         } else if (isHeavyBg) {

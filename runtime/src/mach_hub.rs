@@ -585,6 +585,13 @@ impl MachHub {
             && state.last_reply_context.contains_key(&(pid, local_port))
     }
 
+    /// Returns true when `(pid, local_port)` has never been bound into
+    /// `MachHub` (no cross-process peer holds a send/send-once right to it).
+    pub fn is_local_only_port(&self, pid: u32, local_port: u32) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !state.bindings.contains_key(&(pid, local_port))
+    }
+
     /// Describe who owns or holds send/send-once rights to `(pid, local_port)` for
     /// non-intrusive Simulator IPC wait diagnostics.
     pub fn describe_port_target(&self, pid: u32, local_port: u32) -> String {

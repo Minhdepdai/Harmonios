@@ -315,6 +315,9 @@ impl OhosInstallerEngine {
             || lower.contains("no any connected target")
             || lower.contains("target not found")
             || lower.contains("device not found")
+            || lower.contains("is not connected")
+            || lower.contains("not connected")
+            || lower.contains("connection refused")
             || lower.contains("send to daemon failed")
             || lower.contains("broken pipe")
             || lower.contains("connection reset")
@@ -4237,6 +4240,7 @@ impl OhosInstallerEngine {
             }
         }
 
+        let mut device_alive = hdc_connected;
         if hdc_connected {
             report.push_str("\n=== 3. DEVICE SYSTEM & PACKAGE INFO ===\n");
             let sys_cmd = format!(
@@ -4247,9 +4251,13 @@ impl OhosInstallerEngine {
                     report.push_str(out.trim_end());
                     report.push('\n');
                 }
-                Err(e) => report.push_str(&format!("[collect failed: {e}]\n")),
+                Err(e) => {
+                    report.push_str(&format!("[collect failed: {e}]\n"));
+                    device_alive = self.device.lock().map(|d| d.connected).unwrap_or(false);
+                }
             }
-
+        }
+        if device_alive {
             report.push_str("\n=== 4. HARMONIOS SANDBOX & GPU/CRASH REPORTS ===\n");
             let sandbox_cmd = concat!(
                 "ls -la data/storage/el2/base/files/ 2>/dev/null; ",
@@ -4258,7 +4266,7 @@ impl OhosInstallerEngine {
                 "echo -n 'STAGED_APPS='; ls data/storage/el2/base/files/ios-root/private/var/staged_system_apps 2>/dev/null | wc -l; ",
                 "if [ -f data/storage/el2/base/files/vk_probe_report.txt ]; then echo '---VK_PROBE_REPORT---'; head -c 32768 data/storage/el2/base/files/vk_probe_report.txt; echo ''; fi; ",
                 "if [ -d data/storage/el2/base/files/crash-logs ]; then echo '---CRASH_LOGS---'; ls -lt data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 5); do echo \"*** crash-logs/$f ***\"; tail -n 200 \"data/storage/el2/base/files/crash-logs/$f\" 2>/dev/null; done; fi; ",
-                "if [ -d data/storage/el2/log/hiappevent ]; then echo '---HIAPPEVENT_LOGS---'; ls -lt data/storage/el2/log/hiappevent 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/log/hiappevent 2>/dev/null | head -n 3); do echo \"*** hiappevent/$f ***\"; head -n 220 \"data/storage/el2/log/hiappevent/$f\" 2>/dev/null; done; fi; ",
+                "for hd in data/storage/el2/log/hiappevent data/storage/el2/base/files/hiappevent; do if [ -d \"$hd\" ]; then echo \"---HIAPPEVENT_LOGS ($hd)---\"; ls -ltR \"$hd\" 2>/dev/null | head -n 30; for f in $(find \"$hd\" -type f \\( -name '*.txt' -o -name '*.log' -o -name '*.json' -o -name '*CRASH*' -o -name '*crash*' \\) 2>/dev/null | head -n 4); do echo \"*** $f ***\"; head -c 16384 \"$f\" 2>/dev/null; echo ''; done; fi; done; ",
                 "if [ -d data/storage/el2/base/files/ios-root/private/var/log ]; then echo '---IOS_VAR_LOG---'; ls -lt data/storage/el2/base/files/ios-root/private/var/log 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/base/files/ios-root/private/var/log/*.log* 2>/dev/null | head -n 3); do echo \"*** $f ***\"; tail -n 120 \"$f\" 2>/dev/null; done; fi"
             );
             match self.run_hdc(Some(&dev_addr), &["shell", "-b", &bundle, sandbox_cmd]) {
@@ -4311,7 +4319,7 @@ impl OhosInstallerEngine {
                 Err(e) => report.push_str(&format!("[hilog app tail failed: {e}]\n")),
             }
         } else {
-            report.push_str("\n[无线调试 HDC 未连接，仅导出安装器本地状态与会话日志。连接无线调试后导出可包含设备 hilog 与果易通崩溃/GPU 报告。]\n");
+            report.push_str("\n[无线调试 HDC 未连接或已断开，仅导出安装器本地状态与会话日志。请先在第 1 步重新连接无线调试后再导出，以包含设备 hilog 与果易通崩溃/GPU 报告。]\n");
         }
 
         // Cap total log bundle to ~4 MiB (keeping header + tail) so ShareKit/IM apps accept it smoothly.
@@ -4338,7 +4346,7 @@ impl OhosInstallerEngine {
             file_name,
             size_bytes,
             line_count,
-            hdc_connected,
+            hdc_connected: device_alive,
         })
     }
 }

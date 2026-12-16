@@ -1939,6 +1939,28 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         {
             return Some(0x1000_4006);
         }
+        // Unconnected synchronous XPC waits (e.g. BiometricKitXPCClient ->
+        // com.apple.biometrickitd, which is disabled in the simulator) allocate a
+        // private special reply port (`local-only`, never bound in MachHub,
+        // `self_so == 0`, `local_n == 0`) and block forever in libdispatch's
+        // `_dispatch_mach_send_and_wait_for_reply` (`opts = 0x40700020e`,
+        // `a6 = 0x4000`) while holding `@synchronized(self)`. That leaks 10-17
+        // SpringBoard workers onto `objc_sync_enter` and eventually deadlocks
+        // SpringBoard's main thread on the Apple logo. Unblock after 1500ms with
+        // MACH_RCV_PORT_CHANGED (0x10004006) so libdispatch returns
+        // XPC_ERROR_CONNECTION_INTERRUPTED and BiometricKit releases its lock.
+        if should_unblock_local_only_sync_reply_wait(
+            process,
+            port,
+            &a,
+            is_port_set,
+            _is_scene_port,
+            timed_wait,
+            vector,
+            started.elapsed(),
+        ) {
+            return Some(0x1000_4006);
+        }
         if !is_port_set
             && !logged_sim_wait
             && started.elapsed() >= Duration::from_secs(3)
@@ -2226,6 +2248,37 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         buffers.remove_reply(index);
         Some(0)
     })?
+}
+
+fn should_unblock_local_only_sync_reply_wait(
+    process: &Process,
+    port: u32,
+    a: &[u64; 8],
+    is_port_set: bool,
+    is_scene_port: bool,
+    timed_wait: bool,
+    vector: bool,
+    elapsed: Duration,
+) -> bool {
+    const SYNC_XPC_REPLY_OPTS_MASK: u64 = 0x4_0700_020e;
+    if is_port_set
+        || is_scene_port
+        || timed_wait
+        || vector
+        || elapsed < Duration::from_millis(1500)
+        || (a[1] & 0x4000) != 0
+        || (a[1] & SYNC_XPC_REPLY_OPTS_MASK) != SYNC_XPC_REPLY_OPTS_MASK
+        || a[6] != 0x4000
+    {
+        return false;
+    }
+    if process.ports.self_send_once_refs(port) != 0 {
+        return false;
+    }
+    if process.xpc.with(|b| b.local_message_count).unwrap_or(1) != 0 {
+        return false;
+    }
+    crate::mach_hub::MachHub::global().is_local_only_port(process.pid, port)
 }
 
 #[cfg(test)]
@@ -3745,5 +3798,108 @@ mod tests {
         );
         assert_eq!(receive_local_once(&process, &rx_frame), Some(0));
         assert_eq!(word(&memory[2048..], 20), Some(71));
+    }
+
+    #[test]
+    fn local_only_sync_xpc_reply_wait_unblocks_only_matching_biometrickit_shape() {
+        let process = Process::new(91042, 1, 1);
+        let port = process.ports.construct(0x10).unwrap();
+        let sync_reply_args = [
+            0x7f00_1000,
+            0x4_0700_020e,
+            0,
+            0,
+            0,
+            u64::from(port) << 32,
+            0x4000,
+            0,
+        ];
+        // Too early (< 1500ms) -> keep waiting.
+        assert!(!should_unblock_local_only_sync_reply_wait(
+            &process,
+            port,
+            &sync_reply_args,
+            false,
+            false,
+            false,
+            false,
+            Duration::from_millis(1499),
+        ));
+        // Exact `_dispatch_mach_send_and_wait_for_reply` local-only shape >= 1500ms -> unblock.
+        assert!(should_unblock_local_only_sync_reply_wait(
+            &process,
+            port,
+            &sync_reply_args,
+            false,
+            false,
+            false,
+            false,
+            Duration::from_millis(1500),
+        ));
+        // Port set / scene port / timed wait / vector / wrong rcv_size -> never unblock.
+        assert!(!should_unblock_local_only_sync_reply_wait(
+            &process,
+            port,
+            &sync_reply_args,
+            true,
+            false,
+            false,
+            false,
+            Duration::from_secs(5),
+        ));
+        assert!(!should_unblock_local_only_sync_reply_wait(
+            &process,
+            port,
+            &sync_reply_args,
+            false,
+            true,
+            false,
+            false,
+            Duration::from_secs(5),
+        ));
+        assert!(!should_unblock_local_only_sync_reply_wait(
+            &process,
+            port,
+            &sync_reply_args,
+            false,
+            false,
+            true,
+            false,
+            Duration::from_secs(5),
+        ));
+        assert!(!should_unblock_local_only_sync_reply_wait(
+            &process,
+            port,
+            &sync_reply_args,
+            false,
+            false,
+            false,
+            true,
+            Duration::from_secs(5),
+        ));
+        let mut wrong_size = sync_reply_args;
+        wrong_size[6] = 0x1000;
+        assert!(!should_unblock_local_only_sync_reply_wait(
+            &process,
+            port,
+            &wrong_size,
+            false,
+            false,
+            false,
+            false,
+            Duration::from_secs(5),
+        ));
+        // If the port has a local send-once right, a local sender can still reply -> do not unblock.
+        assert_eq!(process.ports.insert_send_once(port), 0);
+        assert!(!should_unblock_local_only_sync_reply_wait(
+            &process,
+            port,
+            &sync_reply_args,
+            false,
+            false,
+            false,
+            false,
+            Duration::from_secs(5),
+        ));
     }
 }
