@@ -1,3 +1,17 @@
+### 2026-12-16 鸿蒙 NAPI 主线程锁竞争消除与硬件触控时间戳：`25.25s` 冷启（`vCode 1000541`–`1000544`）
+
+1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000544`，目视核验 `home_544.jpeg`）**：
+   - **消除 `SimulatorRunner.ets` 每 80ms 在 ArkTS UI 主线程同步锁 `Sim().mutex` 的 NAPI 瓶颈（[napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp#L1495-L1515)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets#L298-L330)）**：
+     - 此前 `hwSyncTimer` 每 `80ms` 在 ArkTS UI/触控主线程同步调用 `getIosSimulatorStatus()`（锁全局 `Sim().mutex` + 拼接 60+ 虚拟进程大 JSON + `JSON.parse()`），既拖慢启动期并发 spawn，又阻塞 `.onTouch()` 派发导致实测 `TouchToPresentMs` 飙升至 `81–122 ms`；
+     - 新增无锁 NAPI 接口 `getIosSimulatorBrightness()` 直接原子读取 `hm_vpm_hw_get_brightness(&seq)`（零锁、零 JSON 序列化/解析），轮询周期放宽至 `250ms`；
+     - `DispatchIosSimulatorTouch` 改为标准无分配返回 `napi_get_undefined`，并在 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets#L468) + [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L2363-L2380) 透传硬件 `TouchEvent.timestamp`（经 ±5s `CLOCK_MONOTONIC` 校验，避免速度估算抖动）。
+   - **A/B 真机实测对比（`MRT-AL10`, `vCode 1000544`）**：
+     - **冷启进入桌面时间**：首次编译 `vk_cache` 为 **`33.2s`**（`home_544.jpeg` 完整目视核验），**`vk_cache` 就绪后的常规冷启动直降至 `25.25s`**（`backboardd` 首帧 **`4.65s`**，`WidgetRenderer_Default` **`18.61s`**，`MercuryPosterExtension` **`21.70s`**，Home Screen Fade-in **`25.25s` @ `119.7 FPS` (`dtUs p50 = 8.355 ms`)**，较 `vCode 1000540` `40.1s` **大幅缩短 `-14.85s`（快 37%）**）；
+     - 触控响应 `TouchToPresentMs` 实测低至 **`15.8 ms`**；0 `VPM fault` / 0 `SIGBUS` / 0 `VK_ERROR` / 0 `40601000`。
+2. **鸿蒙 `OH_QoS_SetThreadQoS` 真机证伪记录（`vCode 1000541`–`1000543`，已完全回退）**：
+   - **`QOS_BACKGROUND (0)` 导致 XPC 优先级反转死锁（`vCode 1000541`–`1000542`）**：鸿蒙 `QOS_BACKGROUND (0)` 会在任意 `QOS_USER_INTERACTIVE (5)` 线程就绪时强力压制 CPU 带宽，导致 `lsd`/`containermanagerd`/`coreservicesd` 在启动期被饿死；
+   - **对 30+ 访客线程设置 `QOS_USER_INTERACTIVE (5)` 饿死华为 BiSheng 着色器编译器（`vCode 1000543`）**：即使仅对 `backboardd` + `SpringBoard` root 及 `GuestWorkers` 线程启用 `QOS_USER_INTERACTIVE (5)`，仍会将 `HW_GPU_CPL`（`bisheng_graphic_pipeline_compilation`）从正常数十毫秒拖慢至 `1.1s/管线`（总计 `40+s` 阻塞），且滑动反跌至 `7 FPS`；保留仅 `hm-swap-worker` 单线程 `QOS_USER_INTERACTIVE` 即可，切勿批量给访客线程池开 `QOS_USER_INTERACTIVE`。
+
 ### 2026-12-16 锁外 `launchd` 缺失服务探测退避：`40.1s` 冷启与 `109.8–121.6 FPS` 滑动（`vCode 1000538`–`1000540`）
 
 1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000540`，目视核验 `home_540.jpeg`）**：

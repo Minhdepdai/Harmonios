@@ -1463,9 +1463,9 @@ napi_value DispatchIosSimulatorTouch(napi_env env, napi_callback_info info)
         }
     }
     hm_ios_simulator_touch(finger, phase, static_cast<float>(normX), static_cast<float>(normY), timeNs);
-    napi_value result;
-    napi_get_boolean(env, true, &result);
-    return result;
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
 }
 
 napi_value DispatchIosSimulatorButton(napi_env env, napi_callback_info info)
@@ -1497,6 +1497,20 @@ napi_value DispatchIosSimulatorButton(napi_env env, napi_callback_info info)
 napi_value GetIosSimulatorStatus(napi_env env, napi_callback_info)
 {
     return Text(env, hm_ios_simulator_status_json());
+}
+
+napi_value GetIosSimulatorBrightness(napi_env env, napi_callback_info)
+{
+    uint64_t seq = 0;
+    const float brightness = hm_vpm_hw_get_brightness(&seq);
+    napi_value out;
+    napi_create_object(env, &out);
+    napi_value brVal, seqVal;
+    napi_create_double(env, static_cast<double>(brightness), &brVal);
+    napi_create_double(env, static_cast<double>(seq), &seqVal);
+    napi_set_named_property(env, out, "brightness", brVal);
+    napi_set_named_property(env, out, "seq", seqVal);
+    return out;
 }
 
 napi_value SetIosSimulatorMicPermission(napi_env env, napi_callback_info info)
@@ -1695,6 +1709,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"dispatchIosSimulatorTouch",nullptr,DispatchIosSimulatorTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorButton",nullptr,DispatchIosSimulatorButton,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getIosSimulatorBrightness",nullptr,GetIosSimulatorBrightness,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorMicPermission",nullptr,SetIosSimulatorMicPermission,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorBluetoothState",nullptr,SetIosSimulatorBluetoothState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"attachIosSimulatorAppWindow",nullptr,AttachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},

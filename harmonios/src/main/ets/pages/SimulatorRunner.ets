@@ -24,9 +24,15 @@ interface SimulatorExitInfo {
   syscall: number;
 }
 
+interface SimulatorBrightnessPayload {
+  brightness: number;
+  seq: number;
+}
+
 interface SimulatorHwRuntimeExports extends RuntimeExports {
   setIosSimulatorMicPermission?: (granted: boolean) => boolean;
   setIosSimulatorBluetoothState?: (cbState: number, poweredOn: boolean) => boolean;
+  getIosSimulatorBrightness?: () => SimulatorBrightnessPayload;
 }
 
 interface SimulatorStatusPayload {
@@ -300,18 +306,31 @@ struct SimulatorRunner {
       return;
     }
     this.hwSyncTimer = setInterval(() => {
-      const statusFn = this.runtime?.getIosSimulatorStatus;
-      if (!statusFn) {
+      const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+      if (!rt) {
         return;
       }
       try {
+        if (rt.getIosSimulatorBrightness) {
+          // Lock-free NAPI getter: zero Sim().mutex contention, zero JSON
+          // serialization/parsing on the ArkTS UI/touch main thread.
+          const br = rt.getIosSimulatorBrightness();
+          if (br && br.seq > 0) {
+            simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
+          }
+          return;
+        }
+        const statusFn = rt.getIosSimulatorStatus;
+        if (!statusFn) {
+          return;
+        }
         const snap = JSON.parse(statusFn()) as SimulatorStatusPayload;
         if (typeof snap.displayBrightness === 'number' && typeof snap.displayBrightnessSeq === 'number' &&
           snap.displayBrightnessSeq > 0) {
           simulatorHardwareBridge.applyGuestBrightness(snap.displayBrightness, snap.displayBrightnessSeq);
         }
       } catch (_) {}
-    }, 80);
+    }, 250);
   }
 
   private stopHardwareSyncPoller(): void {
@@ -446,6 +465,7 @@ struct SimulatorRunner {
     }
     const wVp = this.surfaceWidthVp > 1 ? this.surfaceWidthVp : (this.surfaceWidthPx / this.pixelRatio);
     const hVp = this.surfaceHeightVp > 1 ? this.surfaceHeightVp : (this.surfaceHeightPx / this.pixelRatio);
+    const eventTimeNs = (typeof event.timestamp === 'number' && event.timestamp > 0) ? event.timestamp : 0;
 
     for (let i = 0; i < event.changedTouches.length; i++) {
       const t = event.changedTouches[i];
@@ -466,7 +486,7 @@ struct SimulatorRunner {
       }
       const normX = Math.max(0.0, Math.min(1.0, t.x / wVp));
       const normY = Math.max(0.0, Math.min(1.0, t.y / hVp));
-      touchFn(slot, phase, normX, normY, 0);
+      touchFn(slot, phase, normX, normY, eventTimeNs);
       if (phase === 2 || phase === 3) {
         this.releaseFingerSlot(slot);
       }

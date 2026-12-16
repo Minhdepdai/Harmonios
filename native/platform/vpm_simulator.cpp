@@ -2362,12 +2362,20 @@ void hm_ios_simulator_stop()
 
 void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float normY, uint64_t timeNs)
 {
-    uint64_t ts = timeNs;
-    if (ts == 0) {
-        hm_guest_clock(nullptr, 0, &ts);
+    uint64_t nowNs = 0;
+    hm_guest_clock(nullptr, 0, &nowNs);
+    uint64_t ts = nowNs;
+    // Use the real HarmonyOS hardware touch timestamp (`TouchEvent.timestamp`,
+    // CLOCK_MONOTONIC ns) when it is within 5s of `hm_guest_clock` so iOS
+    // velocity estimation and scroll prediction stay jitter-free.
+    if (timeNs != 0) {
+        const uint64_t diff = timeNs > nowNs ? (timeNs - nowNs) : (nowNs - timeNs);
+        if (diff < 5000000000ULL) {
+            ts = timeNs;
+        }
     }
     if (phase == 0) {
-        g_pendingTouchDownNs.store(ts, std::memory_order_release);
+        g_pendingTouchDownNs.store(nowNs, std::memory_order_release);
     }
     const float clampedX = std::max(0.0f, std::min(1.0f, normX));
     const float clampedY = std::max(0.0f, std::min(1.0f, normY));
