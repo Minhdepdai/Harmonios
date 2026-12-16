@@ -59,22 +59,20 @@ fn consume_event(process: &Process) -> bool {
 /// release the execution gate and block until a signal notification or process
 /// stop arrives instead of busy-spinning at 37k traps/sec.
 pub(super) fn suspend(process: &Process, _frame: &TrapFrame) -> Option<u32> {
-    if super::vpm_proc::is_simulator_mode() {
-        if let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) {
-            loop {
-                if consume_signal(process) || process.stopping.load(Ordering::Acquire) {
-                    return Some(EINTR);
-                }
-                let observed = process.xpc.notification_epoch();
-                if consume_signal(process) || process.stopping.load(Ordering::Acquire) {
-                    return Some(EINTR);
-                }
-                unsafe { leave() };
-                process
-                    .xpc
-                    .wait_for_notification(observed, Some(Duration::from_millis(200)));
-                unsafe { enter() };
+    if let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) {
+        loop {
+            if consume_signal(process) || process.stopping.load(Ordering::Acquire) {
+                return Some(EINTR);
             }
+            let observed = process.xpc.notification_epoch();
+            if consume_signal(process) || process.stopping.load(Ordering::Acquire) {
+                return Some(EINTR);
+            }
+            unsafe { leave() };
+            process
+                .xpc
+                .wait_for_notification(observed, Some(Duration::from_millis(200)));
+            unsafe { enter() };
         }
     }
     consume_signal(process);
@@ -160,7 +158,7 @@ pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Some(duration)
     };
     if let Some(deadline) = deadline {
-        if super::vpm_proc::is_simulator_mode() && deadline.saturating_sub(now) >= 3_000_000_000 {
+        if deadline.saturating_sub(now) >= 3_000_000_000 {
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
                 eprintln!(

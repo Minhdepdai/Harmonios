@@ -3,7 +3,7 @@
 //! Transfers between different names and EXC_GUARD delivery remain explicit
 //! unsupported boundaries; successful calls update actual process-owned rights.
 use super::abi::{IdentityPort, KernReturn, MachPortRight, Syscall};
-use super::{vpm_proc, xpc, Process, TrapFrame};
+use super::{xpc, Process, TrapFrame};
 use crate::mig::ids::{MachPortFlavor, NotifyRoutine};
 use crate::mig::PortDisposition;
 use std::mem::size_of;
@@ -51,92 +51,83 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             let name = frame.arguments[1] as u32;
             let raw_right = frame.arguments[2] as u32;
             let delta = frame.arguments[3] as i32;
-            if vpm_proc::is_simulator_mode() {
-                let Some(right) = MachPortRight::from_raw(raw_right) else {
-                    return Some(KernReturn::InvalidValue.code());
-                };
-                if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
-                    return Some(
-                        if matches!(right, MachPortRight::Send | MachPortRight::SendOnce) {
-                            KernReturn::Success.code()
-                        } else {
-                            KernReturn::InvalidName.code()
-                        },
-                    );
-                }
-                if matches!(
-                    name,
-                    x if x == IdentityPort::Task.raw()
-                        || x == IdentityPort::Thread.raw()
-                        || x == IdentityPort::Host.raw()
-                ) && right == MachPortRight::Send
-                    && delta < 0
-                {
-                    let _ = process.ports.modify_send_refs(name, delta);
-                    if !process.ports.has_send(name) {
-                        let _ = process.ports.acquire_send(name);
-                    }
-                    return Some(KernReturn::Success.code());
-                }
-                return Some(match right {
-                    MachPortRight::Send => {
-                        let res = process.ports.modify_send_refs(name, delta);
-                        if res == KernReturn::InvalidRight.code() {
-                            let dead_res = process.ports.modify_dead_name_refs(name, delta);
-                            if dead_res == KernReturn::Success.code() {
-                                return Some(KernReturn::Success.code());
-                            }
-                        }
-                        if !process.ports.has_send(name) && !process.ports.has_receive(name) {
-                            super::iokit_sim::remove_port(process.pid, name);
-                            process.mach_hub.unbind_deallocated_port(process.pid, name);
-                        }
-                        process.iokit.reap(process);
-                        res
-                    }
-                    MachPortRight::Receive => {
-                        if delta < 0 {
-                            if !process.ports.has_receive(name) {
-                                KernReturn::InvalidRight.code()
-                            } else {
-                                let keep_send = process.ports.has_send(name);
-                                let rescued = process
-                                    .mach_hub
-                                    .notify_receive_port_destroyed(process.pid, name, keep_send);
-                                let r = if rescued {
-                                    process.ports.destruct_relaxed_with_rescue(name, 0, true)
-                                } else {
-                                    process.ports.destruct_relaxed_with_rescue(name, 0, false)
-                                };
-                                process.xpc.notify();
-                                r
-                            }
-                        } else if delta == 0 && process.ports.has_receive(name) {
-                            KernReturn::Success.code()
-                        } else {
-                            KernReturn::InvalidRight.code()
-                        }
-                    }
-                    MachPortRight::SendOnce => {
-                        if delta < 0 {
-                            for _ in 0..delta.saturating_neg() {
-                                let _ = xpc::drop_send_once(process, name);
-                            }
-                        }
-                        KernReturn::Success.code()
-                    }
-                    MachPortRight::PortSet => process.ports.modify_port_set_refs(name, delta),
-                    MachPortRight::DeadName => process.ports.modify_dead_name_refs(name, delta),
-                    MachPortRight::LabelH => KernReturn::InvalidValue.code(),
-                });
-            }
-            return match MachPortRight::from_raw(raw_right) {
-                Some(MachPortRight::Receive) => Some(process.ports.modify_send_refs(name, delta)),
-                Some(MachPortRight::PortSet) => {
-                    Some(process.ports.modify_port_set_refs(name, delta))
-                }
-                _ => None, // Only MACH_PORT_RIGHT_RECEIVE and MACH_PORT_RIGHT_PORT_SET are modeled here.
+            let Some(right) = MachPortRight::from_raw(raw_right) else {
+                return Some(KernReturn::InvalidValue.code());
             };
+            if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+                return Some(
+                    if matches!(right, MachPortRight::Send | MachPortRight::SendOnce) {
+                        KernReturn::Success.code()
+                    } else {
+                        KernReturn::InvalidName.code()
+                    },
+                );
+            }
+            if matches!(
+                name,
+                x if x == IdentityPort::Task.raw()
+                    || x == IdentityPort::Thread.raw()
+                    || x == IdentityPort::Host.raw()
+            ) && right == MachPortRight::Send
+                && delta < 0
+            {
+                let _ = process.ports.modify_send_refs(name, delta);
+                if !process.ports.has_send(name) {
+                    let _ = process.ports.acquire_send(name);
+                }
+                return Some(KernReturn::Success.code());
+            }
+            return Some(match right {
+                MachPortRight::Send => {
+                    let res = process.ports.modify_send_refs(name, delta);
+                    if res == KernReturn::InvalidRight.code() {
+                        let dead_res = process.ports.modify_dead_name_refs(name, delta);
+                        if dead_res == KernReturn::Success.code() {
+                            return Some(KernReturn::Success.code());
+                        }
+                    }
+                    if !process.ports.has_send(name) && !process.ports.has_receive(name) {
+                        super::iokit_sim::remove_port(process.pid, name);
+                        process.mach_hub.unbind_deallocated_port(process.pid, name);
+                    }
+                    process.iokit.reap(process);
+                    res
+                }
+                MachPortRight::Receive => {
+                    if delta < 0 {
+                        if !process.ports.has_receive(name) {
+                            KernReturn::InvalidRight.code()
+                        } else {
+                            let keep_send = process.ports.has_send(name);
+                            let rescued = process
+                                .mach_hub
+                                .notify_receive_port_destroyed(process.pid, name, keep_send);
+                            let r = if rescued {
+                                process.ports.destruct_relaxed_with_rescue(name, 0, true)
+                            } else {
+                                process.ports.destruct_relaxed_with_rescue(name, 0, false)
+                            };
+                            process.xpc.notify();
+                            r
+                        }
+                    } else if delta == 0 && process.ports.has_receive(name) {
+                        KernReturn::Success.code()
+                    } else {
+                        KernReturn::InvalidRight.code()
+                    }
+                }
+                MachPortRight::SendOnce => {
+                    if delta < 0 {
+                        for _ in 0..delta.saturating_neg() {
+                            let _ = xpc::drop_send_once(process, name);
+                        }
+                    }
+                    KernReturn::Success.code()
+                }
+                MachPortRight::PortSet => process.ports.modify_port_set_refs(name, delta),
+                MachPortRight::DeadName => process.ports.modify_dead_name_refs(name, delta),
+                MachPortRight::LabelH => KernReturn::InvalidValue.code(),
+            });
         }
         Syscall::MkTimerCreate => {
             return Some(process.ports.construct_timer().unwrap_or(MACH_PORT_NULL));
@@ -205,42 +196,26 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
     match trap {
         Syscall::MachPortDestruct => {
             let delta = frame.arguments[2] as u32 as i32;
-            let guard = frame.arguments[3];
-            if vpm_proc::is_simulator_mode() {
-                if !process.ports.has_receive(name) {
-                    if let Some(res) = xpc::drop_alias_or_external_send_once(process, name) {
-                        return Some(res);
-                    }
+            let _guard = frame.arguments[3];
+            if !process.ports.has_receive(name) {
+                if let Some(res) = xpc::drop_alias_or_external_send_once(process, name) {
+                    return Some(res);
                 }
-                let mut rescued = false;
-                if process.ports.has_receive(name) && delta <= 0 {
-                    let keep_send = process.ports.remaining_send_after_delta(name, delta) > 0;
-                    rescued = process
-                        .mach_hub
-                        .notify_receive_port_destroyed(process.pid, name, keep_send);
-                }
-                let r = process.ports.destruct_relaxed_with_rescue(name, delta, rescued);
-                process.xpc.notify();
-                if !process.ports.has_send(name) && !process.ports.has_receive(name) {
-                    super::iokit_sim::remove_port(process.pid, name);
-                    process.mach_hub.unbind_deallocated_port(process.pid, name);
-                }
-                return Some(r);
             }
-            let mut error = process.ports.destruct(name, delta, guard);
-            if KernReturn::from_raw(error) == Some(KernReturn::NotSupported) {
-                // libxpc registers MACH_NOTIFY_PORT_DESTROYED (69) on every
-                // connection port; clear it on teardown so worker threads do
-                // not trap on normal XPC connection close.
-                let _ = process.ports.request_notification(name, 69, 0, 21);
-                error = process.ports.destruct(name, delta, guard);
+            let mut rescued = false;
+            if process.ports.has_receive(name) && delta <= 0 {
+                let keep_send = process.ports.remaining_send_after_delta(name, delta) > 0;
+                rescued = process
+                    .mach_hub
+                    .notify_receive_port_destroyed(process.pid, name, keep_send);
             }
-            // Guard violations require EXC_GUARD delivery. Keep the attempt
-            // terminal while that exception transport remains unavailable.
-            match KernReturn::from_raw(error) {
-                Some(KernReturn::InvalidArgument | KernReturn::NotSupported) => None,
-                _ => Some(error),
+            let r = process.ports.destruct_relaxed_with_rescue(name, delta, rescued);
+            process.xpc.notify();
+            if !process.ports.has_send(name) && !process.ports.has_receive(name) {
+                super::iokit_sim::remove_port(process.pid, name);
+                process.mach_hub.unbind_deallocated_port(process.pid, name);
             }
+            Some(r)
         }
         Syscall::MachPortGetAttributes => {
             let (Some(read), Some(write)) = (process.copy_in, process.copy_out) else {
@@ -262,7 +237,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             let Some(flavor) = MachPortFlavor::from_raw(frame.arguments[2] as u32) else {
                 return Some(KernReturn::InvalidArgument.code());
             };
-            if vpm_proc::is_simulator_mode() && flavor != MachPortFlavor::Limits {
+            if flavor != MachPortFlavor::Limits {
                 if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
                     return Some(KernReturn::InvalidName.code());
                 }
@@ -394,7 +369,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     .ports
                     .allocate_port_set()
                     .ok_or(KernReturn::ResourceShortage.code()),
-                MachPortRight::DeadName if vpm_proc::is_simulator_mode() => process
+                MachPortRight::DeadName => process
                     .ports
                     .allocate_dead_name()
                     .ok_or(KernReturn::ResourceShortage.code()),
@@ -413,7 +388,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Syscall::MachPortInsertMember => {
             let pset = frame.arguments[2] as u32;
             let res = process.ports.insert_member(name, pset);
-            if res != 0 && vpm_proc::is_simulator_mode() {
+            if res != 0 {
                 let mraw = process.ports.debug_slot_raw(name);
                 let sraw = process.ports.debug_slot_raw(pset);
                 xpc::console_line(
@@ -446,66 +421,35 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         ),
         Syscall::MachPortInsertRight => {
             let disposition = PortDisposition::from_raw(frame.arguments[3] as u32)?;
-            if vpm_proc::is_simulator_mode() {
-                if name != frame.arguments[2] as u32 || name == MACH_PORT_DEAD {
-                    return Some(KernReturn::InvalidArgument.code());
-                }
-                return Some(match disposition {
-                    PortDisposition::MakeSend => process.ports.insert_send(name, true),
-                    PortDisposition::CopySend => process.ports.insert_send(name, false),
-                    PortDisposition::MoveSend => {
-                        if process.ports.has_send(name) {
-                            KernReturn::Success.code()
-                        } else {
-                            KernReturn::InvalidRight.code()
-                        }
-                    }
-                    PortDisposition::MakeSendOnce => process.ports.insert_send_once(name),
-                    _ => KernReturn::InvalidArgument.code(),
-                });
-            }
-            if !matches!(
-                disposition,
-                PortDisposition::CopySend | PortDisposition::MakeSend
-            ) {
-                return None;
-            }
             if name != frame.arguments[2] as u32 || name == MACH_PORT_DEAD {
-                return None;
+                return Some(KernReturn::InvalidArgument.code());
             }
-            Some(
-                process
-                    .ports
-                    .insert_send(name, disposition == PortDisposition::MakeSend),
-            )
+            Some(match disposition {
+                PortDisposition::MakeSend => process.ports.insert_send(name, true),
+                PortDisposition::CopySend => process.ports.insert_send(name, false),
+                PortDisposition::MoveSend => {
+                    if process.ports.has_send(name) {
+                        KernReturn::Success.code()
+                    } else {
+                        KernReturn::InvalidRight.code()
+                    }
+                }
+                PortDisposition::MakeSendOnce => process.ports.insert_send_once(name),
+                _ => KernReturn::InvalidArgument.code(),
+            })
         }
         Syscall::MachPortGuard | Syscall::MachPortUnguard => {
-            if vpm_proc::is_simulator_mode() {
-                return Some(if trap == Syscall::MachPortGuard {
-                    let _ = process.ports.remove_guard(name, process.ports.guard(name).unwrap_or(0));
-                    process
-                        .ports
-                        .apply_guard(name, frame.arguments[2], frame.arguments[3] as u32 != 0)
-                } else {
-                    let g = process.ports.guard(name).unwrap_or(frame.arguments[2]);
-                    let _ = process.ports.remove_guard(name, g);
-                    let _ = process.ports.set_context(name, 0);
-                    KernReturn::Success.code()
-                });
-            }
-            // Invalid calls can raise EXC_GUARD in XNU. Stop explicitly until
-            // guest exception delivery exists, leaving the guard untouched.
-            if !process.ports.has_receive(name) {
-                return None;
-            }
-            let error = if trap == Syscall::MachPortGuard {
+            Some(if trap == Syscall::MachPortGuard {
+                let _ = process.ports.remove_guard(name, process.ports.guard(name).unwrap_or(0));
                 process
                     .ports
                     .apply_guard(name, frame.arguments[2], frame.arguments[3] as u32 != 0)
             } else {
-                process.ports.remove_guard(name, frame.arguments[2])
-            };
-            (error == KernReturn::Success.code()).then_some(KernReturn::Success.code())
+                let g = process.ports.guard(name).unwrap_or(frame.arguments[2]);
+                let _ = process.ports.remove_guard(name, g);
+                let _ = process.ports.set_context(name, 0);
+                KernReturn::Success.code()
+            })
         }
         _ => None,
     }

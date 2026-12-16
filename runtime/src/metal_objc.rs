@@ -1126,6 +1126,7 @@ pub(crate) fn lookup_iosurface_texture(surface_id: u32) -> Option<Texture> {
     map.get(&surface_id).cloned()
 }
 
+#[allow(dead_code)]
 pub(crate) fn shared_vk_pipeline_cache() -> vk::PipelineCache {
     SHARED_PIPELINE_CACHE
         .lock()

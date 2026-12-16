@@ -1,4 +1,4 @@
-//! Pure-Rust Darwin POSIX shared memory (`shm_open` 266, `shm_unlink` 267)
+//! Darwin POSIX shared memory (`shm_open` 266, `shm_unlink` 267)
 //! and POSIX named semaphores (`sem_open` 268, `sem_close` 269, `sem_unlink` 270,
 //! `sem_wait` 271 / `sem_wait_nocancel` 420, `sem_trywait` 272, `sem_post` 273).
 //!

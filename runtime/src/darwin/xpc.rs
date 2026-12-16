@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Bounded local XPC transport for Darwin compatibility.
 //! No allocation or blocking host locks on the synchronous trap path.
 //! System services are resolved through `BootstrapNamespace` and `SystemService`.
@@ -5,7 +6,7 @@
 use super::{Process, TrapFrame};
 #[cfg(test)]
 use crate::services::runningboard::RbsRequestKind;
-use crate::services::system_service::{MachOutOfLine, MachServiceResult};
+use crate::services::system_service::MachOutOfLine;
 #[cfg(test)]
 use crate::services::CfprefsdService;
 #[cfg(test)]
@@ -13,8 +14,7 @@ use crate::services::RunningBoardService;
 #[cfg(test)]
 use crate::xpc::Value;
 use crate::mig::ids::MiscMachRoutine;
-use crate::mig::{MachMessage, MigDecoder};
-use crate::xpc::{XpcDecoder, XpcEncoder, XpcReplyBuilder};
+use crate::xpc::{XpcDecoder, XpcEncoder};
 use std::cell::UnsafeCell;
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -531,775 +531,24 @@ pub(super) fn send_unrouted(
     if !(24..=1_048_576).contains(&size) {
         return None;
     }
-    if super::vpm_proc::is_simulator_mode() {
-        let remote = frame.arguments[3] as u32;
-        if remote != 0 && process.ports.has_receive(remote) {
-            return None;
-        }
-        // In Full Simulator Mode, `/sbin/launchd`, `backboardd`, and all daemons are real:
-        // never intercept sends with standalone mock services.
-        let id = (frame.arguments[4] >> 32) as u32;
-        if id == 0x7730_3074 || id == 0x7749_4e74 {
-            let info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, remote);
-            console_line(
-                process,
-                format_args!(
-                    "SimSendFail(xpc-unrouted): pid={} id=0x{id:x} remote=0x{remote:x} ({info})",
-                    process.pid
-                ),
-            );
-        }
-        return Some(SEND_INVALID_DEST);
-    }
-    if size > 4096 {
-        let read = process.copy_in?;
-        let mut header = [0u8; 24];
-        if unsafe {
-            read(
-                process.host_context,
-                address,
-                header.as_mut_ptr(),
-                header.len(),
-            )
-        } != 0
-        {
-            return Some(INVALID_DATA);
-        }
-        let remote_dest = word(&header, 8)?;
-        let reply_port = word(&header, 12)?;
-        if remote_dest != 0 && !process.ports.has_receive(remote_dest) {
-            let result = process.xpc.with(|buffers| {
-                let is_cfprefsd = buffers.connections.contains(&remote_dest);
-                if reply_port != 0 && process.ports.has_receive(reply_port) {
-                    let queued = buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
-                        if is_cfprefsd {
-                            XpcEncoder::build_preferences_unavailable_reply(reply, reply_port)
-                        } else {
-                            console_line(
-                                process,
-                                format_args!(
-                                    "VPM large non-vpm send: pid={} remote=0x{:x} reply=0x{:x} size={} -> invalid",
-                                    process.pid, remote_dest, reply_port, size
-                                ),
-                            );
-                            XpcEncoder::build_connection_invalid_reply(reply, reply_port)
-                        }
-                    });
-                    if !queued {
-                        return Some(SEND_TIMED_OUT);
-                    }
-                    process.workqueue.machport_message_arrived(reply_port);
-                    process.workqueue.dispatch_manager_message_arrived();
-                    process.xpc.notify();
-                    return Some(0);
-                }
-                if is_cfprefsd {
-                    return Some(0);
-                }
-                Some(SEND_INVALID_DEST)
-            })?;
-            if result == Some(0) {
-                process.xpc.notify();
-            }
-            return result;
-        }
+    let remote = frame.arguments[3] as u32;
+    if remote != 0 && process.ports.has_receive(remote) {
         return None;
     }
-    let read = process.copy_in?;
-    struct DeferredBootstrapLookup {
-        name: [u8; 192],
-        name_len: usize,
-        reply_port: u32,
-        is_pipe_reply: bool,
+    // `/sbin/launchd`, `backboardd`, and all daemons are real: never intercept sends with mock services.
+    let id = (frame.arguments[4] >> 32) as u32;
+    if id == 0x7730_3074 || id == 0x7749_4e74 {
+        let info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, remote);
+        console_line(
+            process,
+            format_args!(
+                "SimSendFail(xpc-unrouted): pid={} id=0x{id:x} remote=0x{remote:x} ({info})",
+                process.pid
+            ),
+        );
     }
-    let mut deferred_lookup: Option<DeferredBootstrapLookup> = None;
-    let result = process.xpc.with(|buffers| {
-        if unsafe {
-            read(
-                process.host_context,
-                address,
-                buffers.request.as_mut_ptr(),
-                size,
-            )
-        } != 0
-        {
-            return Some(INVALID_DATA);
-        }
-        let request = &mut buffers.request[..size];
-        let header_size = word(request, 4)?;
-        if word(request, 0)? != frame.arguments[2] as u32
-            || (header_size != 0 && header_size != size as u32)
-            || word(request, 8)? != frame.arguments[3] as u32
-            || word(request, 12)? != (frame.arguments[3] >> 32) as u32
-            || word(request, 16)? != frame.arguments[4] as u32
-            || word(request, 20)? != (frame.arguments[4] >> 32) as u32
-        {
-            return Some(INVALID_DATA);
-        }
-        // Scalar MIG stubs can leave msgh_size zero. The kernel takes the
-        // length from the send arguments and presents a populated header
-        // to the receiver. Normalize only our private copy.
-        put(request, 4, size as u32);
-        let id = word(request, 20)?;
-        if let Some(console) = process.console {
-            let mut writer = FixedWriter::<512>::new();
-            let _ = write!(
-                writer,
-                "xpc send: id=0x{:x} size={} remote=0x{:x}",
-                id, size, frame.arguments[3] as u32
-            );
-            let _ = write!(writer, " hex:");
-            for byte in request.iter().take(size.min(64)) {
-                let _ = write!(writer, "{:02x}", byte);
-            }
-            if size >= 40 {
-                let payload = &request[24..];
-                if word(payload, 0) == Some(0x4058_5043) {
-                    let mut cursor = 8;
-                    if let Some(root) = XpcDecoder::parse_value(payload, &mut cursor, 0, &mut 256) {
-                        if root.kind == 0xf000 {
-                            let mut k_cur = 0;
-                            let mut budget = 256;
-                            for _ in 0..root.count.min(8) {
-                                if let Some(k) = XpcDecoder::key(root.body, &mut k_cur) {
-                                    if let Some(v) = XpcDecoder::parse_value(
-                                        root.body,
-                                        &mut k_cur,
-                                        0,
-                                        &mut budget,
-                                    ) {
-                                        let k_str = std::str::from_utf8(k).unwrap_or("");
-                                        let _ = write!(writer, " k={}", k_str);
-                                        if v.kind == 0x9000 {
-                                            let s = std::str::from_utf8(
-                                                v.body.strip_suffix(b"\0").unwrap_or(v.body),
-                                            )
-                                            .unwrap_or("");
-                                            let _ = write!(writer, ":{}", s);
-                                        }
-                                    }
-                                }
-                            }
-                            let _ = writeln!(writer);
-                        }
-                    }
-                }
-            }
-            unsafe {
-                console(
-                    process.host_context,
-                    2,
-                    writer.as_bytes().as_ptr(),
-                    writer.as_bytes().len(),
-                );
-            }
-        }
-        if id == 0x7730_3074 {
-            // Ground-truth dump of the pipe-registration message (full wire
-            // bytes) before validation, for the native reference capture.
-            if let Some(console) = process.console {
-                let mut writer = FixedWriter::<192>::new();
-                let _ = write!(writer, "pipe reg msg:");
-                for byte in request.iter().take(52) {
-                    let _ = write!(writer, "{:02x}", byte);
-                }
-                let _ = writeln!(writer);
-                unsafe {
-                    console(
-                        process.host_context,
-                        2,
-                        writer.as_bytes().as_ptr(),
-                        writer.as_bytes().len(),
-                    );
-                }
-            }
-            if size != 52 || word(request, 0)? & 0x8000_ffff != 0x8000_0013 {
-                return None;
-            }
-            // Descriptor layout per XNU osfmk/mach/message.h (LP64 userspace
-            // keeps pad1, so a port descriptor is 12 bytes):
-            //   name u32 @+0, pad1 u32 @+4, pad2 u16 @+8, disposition u8 @+10,
-            //   type u8 @+11. With count==2 and 24 bytes of descriptor space,
-            //   both descriptors are 12-byte slots. disposition 20 =
-            //   MACH_MSG_TYPE_MAKE_SEND (a port-RIGHT transfer, NOT a fileport).
-            let receive = word(request, 28)?;
-            let aux = word(request, 40)?;
-            let tail1 = word(request, 36)?;
-            let tail2 = word(request, 48)?;
-            let disp1 = tail1 >> 16 & 0xff; // byte 38
-            let type1 = tail1 >> 24 & 0xff; // byte 39
-            let disp2 = tail2 >> 16 & 0xff; // byte 50
-            let type2 = tail2 >> 24 & 0xff; // byte 51
-            if let Some(console) = process.console {
-                let mut writer = FixedWriter::<160>::new();
-                let _ = writeln!(
-                    writer,
-                    "pipe reg parsed: d1 name=0x{:x} pad2=0x{:x} disp={} type={} | d2 name=0x{:x} disp={} type={}",
-                    receive,
-                    tail1 & 0xffff,
-                    disp1,
-                    type1,
-                    aux,
-                    disp2,
-                    type2
-                );
-                unsafe {
-                    console(
-                        process.host_context,
-                        2,
-                        writer.as_bytes().as_ptr(),
-                        writer.as_bytes().len(),
-                    );
-                }
-            }
-            // Only the proven port-descriptor shape is accepted; anything else
-            // is an explicit protocol error, not a silent drop.
-            if type1 != 0 || type2 != 0 {
-                if let Some(console) = process.console {
-                    let mut writer = FixedWriter::<96>::new();
-                    let _ = writeln!(
-                        writer,
-                        "pipe reg REJECTED: non-port descriptor type {}/{}",
-                        type1, type2
-                    );
-                    unsafe {
-                        console(
-                            process.host_context,
-                            2,
-                            writer.as_bytes().as_ptr(),
-                            writer.as_bytes().len(),
-                        );
-                    }
-                }
-                return None;
-            }
-            if !process.ports.has_receive(receive) {
-                return None;
-            }
-            if buffers.connections.contains(&receive) {
-                return Some(0);
-            }
-            let Some(slot) = buffers.connections.iter_mut().find(|slot| **slot == 0) else {
-                return Some(0);
-            };
-            *slot = receive;
-            // Establish the pipe. Descriptor semantics (wire-verified):
-            //   d1 = MOVE_RECEIVE(16) of `receive` (0x2503) - the launchd-side
-            //        request port: the client SENDS pipe requests here.
-            //   d2 = MAKE_SEND(20) of `client_recv` (0x2403) - the client's
-            //        receive port: launchd SENDS the pipe endpoint here.
-            // Until the client receives the endpoint, its connection keeps a
-            // token in the send field and every modern lookup fails locally
-            // with EPIPE(32). The first experiment queued the endpoint to d1;
-            // the delivery witness proved the guest never receives there.
-            let client_recv = aux;
-            let is_bootstrap_w00t =
-                (frame.arguments[3] as u32) == process.bootstrap_port.load(Ordering::Acquire);
-            if (buffers.pipe_port == 0 || is_bootstrap_w00t)
-                && process.ports.has_receive(client_recv)
-            {
-                let pipe_opt = if buffers.pipe_port != 0 {
-                    process.ports.acquire_send(buffers.pipe_port);
-                    Some(buffers.pipe_port)
-                } else {
-                    process
-                        .ports
-                        .construct(0x10)
-                        .ok()
-                        .inspect(|&p| buffers.pipe_port = p)
-                };
-                if let Some(pipe) = pipe_opt {
-                    let mut msg = [0u8; 44];
-                    put(&mut msg, 0, 0x8000_1200);
-                    put(&mut msg, 4, 44);
-                    put(&mut msg, 8, client_recv);
-                    put(&mut msg, 20, 0x7730_3074);
-                    put(&mut msg, 24, 1); // one port descriptor
-                    put(&mut msg, 28, pipe);
-                    put(&mut msg, 36, 17 << 16); // MOVE_SEND
-                    if let Some(m) = buffers.local_push_slot() {
-                        m.bytes[..44].copy_from_slice(&msg);
-                        m.length = 44;
-                        m.port = client_recv;
-                        buffers.local_message_count += 1;
-                        if let Some(console) = process.console {
-                            let mut writer = FixedWriter::<96>::new();
-                            let _ = writeln!(
-                                writer,
-                                "pipe established: endpoint=0x{:x} -> client_recv=0x{:x}",
-                                pipe, client_recv
-                            );
-                            unsafe {
-                                console(
-                                    process.host_context,
-                                    2,
-                                    writer.as_bytes().as_ptr(),
-                                    writer.as_bytes().len(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            return Some(0);
-        }
-        let reply_port = word(request, 12)?;
-        if reply_port != 0 && !process.ports.has_receive(reply_port) {
-            return None;
-        }
-        let payload = request.get(24..)?;
-        let bits_hdr = word(request, 0)?;
-        let bootstrap_payload: &[u8] = if bits_hdr & 0x8000_0000 == 0 {
-            payload
-        } else {
-            MachMessage::parse(request)
-                .and_then(|msg| MigDecoder::body_end_offset(&msg))
-                .filter(|&off| word(request, off) == Some(crate::xpc::XPC_MAGIC))
-                .and_then(|off| request.get(off..))
-                .unwrap_or(payload)
-        };
-        let remote_dest = frame.arguments[3] as u32;
-        let bootstrap_endpoint = remote_dest != 0
-            && (remote_dest == process.bootstrap_port.load(Ordering::Acquire)
-                || remote_dest == buffers.pipe_port);
-        if id == BOOTSTRAP_USER_SESSIONS_REQUEST && bootstrap_endpoint {
-            if reply_port == 0
-                || word(request, 0)? & 0x8000_ffff != 0x1513
-                || !XpcDecoder::parse_root(bootstrap_payload).is_some_and(|root| root.count == 0)
-            {
-                return Some(INVALID_DATA);
-            }
-            if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                let mut reply_builder = XpcReplyBuilder::new_simple(reply, reply_port).unwrap();
-                // No launchd-managed user sessions exist inside a guest.
-                reply_builder.put_bool(b"enabled", false).unwrap();
-                let length = reply_builder.finish().unwrap();
-                put(reply, 20, XPC_PIPE_REPLY);
-                length
-            }) {
-                return Some(SEND_TIMED_OUT);
-            }
-            process.workqueue.machport_message_arrived(reply_port);
-            process.workqueue.dispatch_manager_message_arrived();
-            process.xpc.notify();
-            return Some(0);
-        }
-        if let Some(name) = bootstrap_lookup_name(bootstrap_payload) {
-            let is_pipe_msg = bootstrap_endpoint && (id & 0x4000_0000 != 0);
-            let routine = xpc_routine_field(bootstrap_payload);
-            let is_checkin = bootstrap_endpoint
-                && (id == BOOTSTRAP_CHECK_IN_PIPE_REQUEST
-                    || id == DOMAIN_CHECK_IN_PIPE_REQUEST
-                    || matches!(routine, Some(206 | 805)));
-            let is_pipe_lookup = (id == BOOTSTRAP_LOOKUP_PIPE_REQUEST
-                || id == DOMAIN_LOOKUP_PIPE_REQUEST
-                || id == DOMAIN_LOOKUP_ENDPOINT_PIPE_REQUEST
-                || id == BOOTSTRAP_REGISTER_PIPE_REQUEST)
-                && bootstrap_endpoint;
-            let name_str =
-                std::str::from_utf8(name.strip_suffix(b"\0").unwrap_or(name)).unwrap_or("");
-            if is_checkin {
-                console_line(
-                    process,
-                    format_args!(
-                        "VPM bootstrap check_in: pid={} id=0x{:x} routine={:?} service={}",
-                        process.pid, id, routine, name_str
-                    ),
-                );
-                match process.mach_hub.check_in_service(process, name_str) {
-                    Ok(recv_port) => {
-                        if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                            let length = bootstrap_checkin_reply(
-                                reply,
-                                reply_port,
-                                recv_port,
-                                process.pid,
-                                process.thread_id as u32,
-                            );
-                            if is_pipe_msg {
-                                put(reply, 20, XPC_PIPE_REPLY);
-                            }
-                            length
-                        }) {
-                            return Some(SEND_TIMED_OUT);
-                        }
-                    }
-                    Err(_) => {
-                        if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                            let length = bootstrap_lookup_error(reply, reply_port, process);
-                            if is_pipe_msg {
-                                put(reply, 20, XPC_PIPE_REPLY);
-                            }
-                            length
-                        }) {
-                            return Some(SEND_TIMED_OUT);
-                        }
-                    }
-                }
-                process.workqueue.machport_message_arrived(reply_port);
-                process.workqueue.dispatch_manager_message_arrived();
-                process.xpc.notify();
-                return Some(0);
-            }
-            // Defer MachHub/namespace lookup outside `process.xpc.with(...)` so
-            // on-demand daemon activation (which can block up to 3.5s) never
-            // starves sibling threads' XPC sends/receives or breaks libxpc's
-            // bootstrap pipe.
-            let mut name_buf = [0u8; 192];
-            let name_len = name_str.len().min(name_buf.len());
-            name_buf[..name_len].copy_from_slice(&name_str.as_bytes()[..name_len]);
-            deferred_lookup = Some(DeferredBootstrapLookup {
-                name: name_buf,
-                name_len,
-                reply_port,
-                is_pipe_reply: is_pipe_lookup || is_pipe_msg,
-            });
-            return Some(0);
-        }
-        // Any other launchd xpc_pipe_routine request on bootstrap_port/pipe_port
-        // must receive an XPC_PIPE_REPLY (msgh_id=0x20000000) rather than an
-        // error/drop, otherwise libxpc permanently marks xpc_bootstrap_pipe
-        // broken (state=2 -> EPIPE 32 for all future bootstrap_look_up calls).
-        if bootstrap_endpoint && (id & 0x4000_0000 != 0) && reply_port != 0 {
-            console_line(
-                process,
-                format_args!(
-                    "VPM bootstrap fallback: pid={} id=0x{:x} bits=0x{:x} remote=0x{:x} reply=0x{:x} size={}",
-                    process.pid, id, bits_hdr, remote_dest, reply_port, size
-                ),
-            );
-            if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                let length = bootstrap_lookup_error(reply, reply_port, process);
-                put(reply, 20, XPC_PIPE_REPLY);
-                length
-            }) {
-                return Some(SEND_TIMED_OUT);
-            }
-            process.workqueue.machport_message_arrived(reply_port);
-            process.workqueue.dispatch_manager_message_arrived();
-            process.xpc.notify();
-            return Some(0);
-        }
-        if bootstrap_endpoint {
-            console_line(
-                process,
-                format_args!(
-                    "VPM bootstrap unmatched: pid={} id=0x{:x} bits=0x{:x} remote=0x{:x} reply=0x{:x} size={}",
-                    process.pid, id, bits_hdr, remote_dest, reply_port, size
-                ),
-            );
-        }
-
-        for service in process.bootstrap_namespace.all_services() {
-            let mut temp_reply = [0u8; MACH_SERVICE_REPLY_CAPACITY];
-            let (reply_len, out_of_line) = match service.handle_mach(
-                request,
-                remote_dest,
-                process,
-                &mut temp_reply,
-            ) {
-                Some(MachServiceResult::Accepted) => return Some(0),
-                Some(MachServiceResult::Reply(length)) => (length, None),
-                Some(MachServiceResult::ReplyWithOutOfLine(length, payload)) => {
-                    if length < 44
-                        || !payload.is_valid_for(length, GUEST_PAGE_SIZE as usize)
-                        || !process.ports.has_receive(reply_port)
-                    {
-                        return Some(INVALID_DATA);
-                    }
-                    (length, Some(payload))
-                }
-                None => continue,
-            };
-            if reply_len > temp_reply.len() {
-                return Some(INVALID_DATA);
-            }
-            if !buffers.push_mach_reply(
-                reply_port,
-                ReplySender::LocalProcess,
-                out_of_line,
-                |reply| {
-                    reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
-                    reply_len
-                },
-            ) {
-                return Some(SEND_TIMED_OUT);
-            }
-            service.mach_reply_queued(id);
-            process.workqueue.machport_message_arrived(reply_port);
-            process.workqueue.dispatch_manager_message_arrived();
-            process.xpc.notify();
-            return Some(0);
-        }
-        let is_xpc_req_id = id == MiscMachRoutine::XpcMessage.raw()
-            || id == MiscMachRoutine::XpcConnectionRequest.raw()
-            || id == MiscMachRoutine::XpcPipeReply.raw()
-            || id == MiscMachRoutine::BootstrapLookUp.raw();
-        let bits = word(request, 0)?;
-        let remote_disp = bits & 0xff;
-        let local_disp = (bits >> 8) & 0xff;
-        let is_complex_req = bits & 0x8000_0000 != 0;
-        let valid_xpc_bits = matches!(remote_disp, 0x11 | 0x13 | 0x14)
-            && matches!(local_disp, 0x00 | 0x12 | 0x13 | 0x14 | 0x15);
-        if !is_xpc_req_id || !valid_xpc_bits {
-            if buffers.connections.contains(&remote_dest) {
-                console_line(
-                    process,
-                    format_args!(
-                        "VPM unmatched conn send: pid={} id=0x{:x} bits=0x{:x} size={} remote=0x{:x} reply=0x{:x}",
-                        process.pid, id, bits, size, remote_dest, reply_port
-                    ),
-                );
-            }
-            return None;
-        }
-        let xpc_payload: Option<&[u8]> = if !is_complex_req {
-            Some(payload)
-        } else {
-            let parsed_end = MachMessage::parse(request)
-                .and_then(|msg| MigDecoder::body_end_offset(&msg))
-                .filter(|&off| word(request, off) == Some(crate::xpc::XPC_MAGIC))
-                .and_then(|off| request.get(off..));
-            parsed_end.or_else(|| {
-                let mut off = 28usize;
-                let limit = request.len().min(28 + 16 * 16 + 16);
-                while off + 4 <= limit {
-                    if word(request, off) == Some(crate::xpc::XPC_MAGIC) {
-                        return request.get(off..);
-                    }
-                    off += 4;
-                }
-                None
-            })
-        };
-
-        if let Some(xpc_payload) = xpc_payload {
-            for service in process.bootstrap_namespace.all_services() {
-                if service.can_handle_xpc(xpc_payload, remote_dest, process, &buffers.connections) {
-                    let mut temp_reply = [0u8; MACH_SERVICE_REPLY_CAPACITY];
-                    let reply_len = service
-                        .handle_xpc(xpc_payload, reply_port, remote_dest, process, &mut temp_reply)
-                        .unwrap_or(0);
-                    if service.name() != "com.apple.cfprefsd.daemon" {
-                        console_line(
-                            process,
-                            format_args!(
-                                "[local-xpc] svc={} id=0x{:x} bits=0x{:x} remote=0x{:x} reply=0x{:x} len={} reply_id=0x{:x}",
-                                service.name(),
-                                id,
-                                bits,
-                                remote_dest,
-                                reply_port,
-                                reply_len,
-                                word(&temp_reply, 20).unwrap_or(0),
-                            ),
-                        );
-                    }
-                    if reply_len > temp_reply.len() {
-                        return Some(INVALID_DATA);
-                    }
-                    if !buffers.push_mach_reply(
-                        reply_port,
-                        ReplySender::LocalProcess,
-                        None,
-                        |reply| {
-                            reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
-                            reply_len
-                        },
-                    ) {
-                        return Some(SEND_TIMED_OUT);
-                    }
-                    process.workqueue.machport_message_arrived(reply_port);
-                    process.workqueue.dispatch_manager_message_arrived();
-                    process.xpc.notify();
-                    if let Some(console) = process.console {
-                        let mut writer = FixedWriter::<128>::new();
-                        let _ = writeln!(writer, "local XPC: {} request -> reply", service.name());
-                        unsafe {
-                            console(
-                                process.host_context,
-                                2,
-                                writer.as_bytes().as_ptr(),
-                                writer.as_bytes().len(),
-                            );
-                        }
-                    }
-                    return Some(0);
-                }
-            }
-        }
-
-        if let Some(console) = process.console {
-            static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
-                let mut writer = FixedWriter::<256>::new();
-                let mut preview = [b'.'; 64];
-                let plen = payload.len().min(preview.len());
-                for i in 0..plen {
-                    let b = payload[i];
-                    preview[i] = if (0x20..=0x7e).contains(&b) { b } else { b'.' };
-                }
-                let _ = writeln!(
-                    writer,
-                    "xpc send dropped unhandled: id=0x{:x} size={} remote=0x{:x} bits=0x{:x} body={}",
-                    id,
-                    size,
-                    remote_dest,
-                    word(request, 0).unwrap_or(0),
-                    std::str::from_utf8(&preview[..plen]).unwrap_or("")
-                );
-                unsafe {
-                    console(
-                        process.host_context,
-                        2,
-                        writer.as_bytes().as_ptr(),
-                        writer.as_bytes().len(),
-                    );
-                }
-            }
-        }
-
-        let is_cfprefsd = buffers.connections.contains(&remote_dest);
-        if reply_port != 0 {
-            if !buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
-                if is_cfprefsd {
-                    XpcEncoder::build_preferences_unavailable_reply(reply, reply_port)
-                } else {
-                    XpcEncoder::build_connection_invalid_reply(reply, reply_port)
-                }
-            }) {
-                return Some(SEND_TIMED_OUT);
-            }
-            process.workqueue.machport_message_arrived(reply_port);
-            process.workqueue.dispatch_manager_message_arrived();
-            process.xpc.notify();
-            return Some(0);
-        }
-
-        if is_cfprefsd {
-            return Some(0);
-        }
-
-        None
-    })?;
-    if let Some(lookup) = deferred_lookup {
-        let name_str = std::str::from_utf8(&lookup.name[..lookup.name_len]).unwrap_or("");
-        if let Some(console) = process.console {
-            let mut writer = FixedWriter::<128>::new();
-            let _ = writeln!(writer, "bootstrap lookup request: {}", name_str);
-            unsafe {
-                console(
-                    process.host_context,
-                    2,
-                    writer.as_bytes().as_ptr(),
-                    writer.as_bytes().len(),
-                );
-            }
-        }
-        // Prefer real checked-in virtual daemon services in MachHub before
-        // falling back to local Rust mock SystemServices.
-        let hub_port = process.mach_hub.lookup_service(process, name_str);
-        let local_port = if hub_port.is_none() && process.bootstrap_namespace.is_registered(name_str)
-        {
-            process
-                .bootstrap_namespace
-                .get_service_by_name(name_str)
-                .and_then(|svc| {
-                    let p = svc.bootstrap_port(process)?;
-                    let _ = process.ports.acquire_send(p);
-                    Some((p, svc.name()))
-                })
-        } else {
-            None
-        };
-        let reply_status = process.xpc.with(|buffers| {
-            let queued = if let Some(service_port) = hub_port {
-                buffers.push_reply(lookup.reply_port, ReplySender::Bootstrap, |reply| {
-                    let length = bootstrap_service_reply(
-                        reply,
-                        lookup.reply_port,
-                        service_port,
-                        process.pid,
-                        process.thread_id as u32,
-                    );
-                    if lookup.is_pipe_reply {
-                        put(reply, 20, XPC_PIPE_REPLY);
-                    }
-                    length
-                })
-            } else if let Some((service_port, _)) = local_port {
-                buffers.push_reply(lookup.reply_port, ReplySender::Bootstrap, |reply| {
-                    let length = bootstrap_service_reply(
-                        reply,
-                        lookup.reply_port,
-                        service_port,
-                        process.pid,
-                        process.thread_id as u32,
-                    );
-                    if lookup.is_pipe_reply {
-                        put(reply, 20, XPC_PIPE_REPLY);
-                    }
-                    length
-                })
-            } else {
-                buffers.push_reply(lookup.reply_port, ReplySender::Bootstrap, |reply| {
-                    let length = bootstrap_lookup_error(reply, lookup.reply_port, process);
-                    if lookup.is_pipe_reply {
-                        put(reply, 20, XPC_PIPE_REPLY);
-                    }
-                    length
-                })
-            };
-            if queued {
-                Some(0)
-            } else {
-                Some(SEND_TIMED_OUT)
-            }
-        })?;
-        if reply_status == Some(0) {
-            process.workqueue.machport_message_arrived(lookup.reply_port);
-            process.workqueue.dispatch_manager_message_arrived();
-            process.xpc.notify();
-            if let Some(service_port) = hub_port {
-                console_line(
-                    process,
-                    format_args!(
-                        "VPM bootstrap lookup: pid={} service={} -> send_port=0x{:x}",
-                        process.pid, name_str, service_port
-                    ),
-                );
-            } else if let Some((_, svc_name)) = local_port {
-                if let Some(console) = process.console {
-                    let mut writer = FixedWriter::<128>::new();
-                    let _ = writeln!(writer, "local XPC: {} lookup -> local port", svc_name);
-                    unsafe {
-                        console(
-                            process.host_context,
-                            2,
-                            writer.as_bytes().as_ptr(),
-                            writer.as_bytes().len(),
-                        );
-                    }
-                }
-            } else if let Some(console) = process.console {
-                let mut writer = FixedWriter::<128>::new();
-                let _ = writeln!(writer, "bootstrap lookup unregistered service: {}", name_str);
-                unsafe {
-                    console(
-                        process.host_context,
-                        2,
-                        writer.as_bytes().as_ptr(),
-                        writer.as_bytes().len(),
-                    );
-                }
-            }
-        }
-        return reply_status;
-    }
-    if result == Some(0) {
-        process.xpc.notify();
-    }
-    result
+    let _ = address;
+    return Some(SEND_INVALID_DEST);
 }
 
 pub(super) fn local_message_waiting(process: &Process, port: u32) -> bool {
@@ -1732,7 +981,7 @@ pub(super) fn send_local_unrouted_with_auxiliary(
             *slot = LocalMessage::default();
             return SEND_INVALID_DEST;
         }
-        if crate::darwin::vpm_proc::is_simulator_mode() {
+        {
             if let Some(patch) = crate::darwin::wifi::status_bar::maybe_patch_mach_message(
                 &mut slot.bytes[..message_size],
                 false,
@@ -1830,44 +1079,21 @@ pub(crate) fn enqueue_kernel_notification(
         raw[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
         put(&mut raw, 32, val);
     }
-    if super::vpm_proc::is_simulator_mode() {
-        let ok = process.vpm_inbox.push(crate::mach_hub::DeliveredMessage {
-            dest_port: target,
-            bytes: raw,
-            ool_segments: Vec::new(),
-            auxiliary: Vec::new(),
-            sender_pid: 0,
-            sender_uid: 0,
-            sender_tid: 0,
-        });
-        if ok {
-            process.workqueue.machport_message_arrived(target);
-            process.workqueue.dispatch_manager_message_arrived();
-            process.xpc.notify();
-        }
-        return ok;
-    }
-    let pushed = process
-        .xpc
-        .with(|buffers| {
-            let Some(slot) = buffers.local_push_slot() else {
-                return false;
-            };
-            *slot = LocalMessage::default();
-            slot.port = target;
-            slot.length = size;
-            slot.sender = ReplySender::Kernel;
-            slot.bytes[..size].copy_from_slice(&raw);
-            buffers.local_message_count += 1;
-            true
-        })
-        .unwrap_or(false);
-    if pushed {
+    let ok = process.vpm_inbox.push(crate::mach_hub::DeliveredMessage {
+        dest_port: target,
+        bytes: raw,
+        ool_segments: Vec::new(),
+        auxiliary: Vec::new(),
+        sender_pid: 0,
+        sender_uid: 0,
+        sender_tid: 0,
+    });
+    if ok {
         process.workqueue.machport_message_arrived(target);
         process.workqueue.dispatch_manager_message_arrived();
         process.xpc.notify();
     }
-    pushed
+    ok
 }
 
 pub(crate) fn drop_alias_or_external_send_once(process: &Process, name: u32) -> Option<u32> {
@@ -1878,35 +1104,11 @@ pub(crate) fn drop_alias_or_external_send_once(process: &Process, name: u32) -> 
     if !process.ports.has_receive(target) {
         return Some(if process.ports.discard_send_once(name) { 0 } else { 15 });
     }
-    if super::vpm_proc::is_simulator_mode() {
-        if !process.ports.consume_send_once(name, target) {
-            return Some(15);
-        }
-        let _ = enqueue_kernel_notification(process, target, 71, None);
-        return Some(0);
+    if !process.ports.consume_send_once(name, target) {
+        return Some(15);
     }
-    let result = process.xpc.with(|buffers| {
-        let Some(slot) = buffers.local_push_slot() else { return 6; };
-        *slot = LocalMessage::default();
-        slot.port = target;
-        slot.length = 24;
-        slot.sender = ReplySender::Kernel;
-        for (index, value) in [18 << 8, 24, 0, target, 0, 71].into_iter().enumerate() {
-            put(&mut slot.bytes, index * 4, value);
-        }
-        if !process.ports.consume_send_once(name, target) {
-            *slot = LocalMessage::default();
-            return 15;
-        }
-        buffers.local_message_count += 1;
-        0
-    }).unwrap_or(6);
-    if result == 0 {
-        process.workqueue.machport_message_arrived(target);
-        process.workqueue.dispatch_manager_message_arrived();
-        process.xpc.notify();
-    }
-    Some(result)
+    let _ = enqueue_kernel_notification(process, target, 71, None);
+    Some(0)
 }
 
 pub(crate) fn drop_self_send_once(process: &Process, name: u32) -> Option<u32> {
@@ -2104,29 +1306,19 @@ fn encode_trailer(
     }
     if trailer >= 20 {
         let (uid, pid) = match sender {
-            ReplySender::LocalProcess => {
-                let u = if super::vpm_proc::is_simulator_mode() {
-                    super::vpm_proc::effective_uid(process)
-                } else {
-                    501
-                };
-                (u, process.pid)
-            }
+            ReplySender::LocalProcess => (super::vpm_proc::effective_uid(process), process.pid),
             ReplySender::Bootstrap => (0, 1),
             ReplySender::Kernel => (0, 0), // returned above
         };
         put(bytes, length + 12, uid);
         put(bytes, length + 16, uid);
         if trailer >= 52 {
-            let (euid, egid, ruid, rgid, asid, pidver) = if super::vpm_proc::is_simulator_mode() {
+            let (euid, egid, ruid, rgid, asid, pidver) =
                 if let Some((_, euid, egid, ruid, rgid, asid)) = super::vpm_proc::cred_of_pid(pid) {
                     (euid, egid, ruid, rgid, asid, 1u32)
                 } else {
                     (uid, uid, uid, uid, 100_000, 1)
-                }
-            } else {
-                (uid, uid, uid, uid, 100, process.thread_id as u32)
-            };
+                };
             put(bytes, length + 12, euid);
             put(bytes, length + 16, egid);
             for (field, value) in [u32::MAX, euid, egid, ruid, rgid, pid, asid, pidver]
@@ -2472,15 +1664,13 @@ fn encode_trailer_explicit(
         put(bytes, length + 12, uid);
         put(bytes, length + 16, uid);
         if trailer >= 52 {
-            let (euid, egid, ruid, rgid, asid, pidver) = if super::vpm_proc::is_simulator_mode() {
+            let (euid, egid, ruid, rgid, asid, pidver) =
                 if let Some((_, euid, egid, ruid, rgid, asid)) = super::vpm_proc::cred_of_pid(pid) {
                     (euid, egid, ruid, rgid, asid, 1u32)
                 } else {
                     (uid, uid, uid, uid, 100_000, 1)
-                }
-            } else {
-                (uid, uid, uid, uid, 100, tid)
-            };
+                };
+            let _ = tid;
             put(bytes, length + 12, euid);
             put(bytes, length + 16, egid);
             for (field, value) in [u32::MAX, euid, egid, ruid, rgid, pid, asid, pidver]
@@ -2707,7 +1897,7 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         None
     };
     let is_port_set = process.ports.has_port_set(port);
-    let is_scene_port = port != 0 && port == process.xpc.scene_port.load(Ordering::Acquire);
+    let _is_scene_port = port != 0 && port == process.xpc.scene_port.load(Ordering::Acquire);
     let mut logged_sim_wait = false;
     let mut waited = false;
     loop {
@@ -2727,7 +1917,7 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(0x10004003);
         }
         if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
-            return Some(if super::vpm_proc::is_simulator_mode() && waited {
+            return Some(if waited {
                 0x1000_4009 // MACH_RCV_PORT_DIED
             } else {
                 0x10004002 // MACH_RCV_INVALID_NAME
@@ -2741,8 +1931,7 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // (XPC_ERROR_CONNECTION_INTERRUPTED), whereas delivering a synthetic
         // MACH_NOTIFY_SEND_ONCE with kr == 0 traps at cache+0x2eb2a924 ("Reply received on
         // unexpected port") whenever dmr->dmr_reply_port == 0.
-        if super::vpm_proc::is_simulator_mode()
-            && !is_port_set
+        if !is_port_set
             && !logged_sim_wait
             && started.elapsed() >= Duration::from_secs(3)
         {
@@ -2817,21 +2006,6 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 }
             }
         }
-        if !super::vpm_proc::is_simulator_mode()
-            && !is_port_set
-            && !is_scene_port
-            && started.elapsed() >= Duration::from_millis(500)
-        {
-            console_line(
-                process,
-                format_args!(
-                    "XpcReceive reply timeout pid={} port=0x{port:x} elapsedMs={} -> MACH_RCV_PORT_DIED",
-                    process.pid,
-                    started.elapsed().as_millis()
-                ),
-            );
-            return Some(0x1000_4006);
-        }
         let epoch = process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
         if *epoch != observed {
             continue;
@@ -2839,8 +2013,7 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // Wake near the earliest armed Mach timer on this port/set instead of
         // polling at a fixed 20ms quantum, while avoiding idle 50Hz wake storms
         // across dormant simulator daemon threads.
-        let idle_fallback =
-            if super::vpm_proc::is_simulator_mode() && !is_port_set && !logged_sim_wait {
+        let idle_fallback = if !is_port_set && !logged_sim_wait {
                 Duration::from_secs(3)
                     .saturating_sub(started.elapsed())
                     .clamp(Duration::from_millis(20), Duration::from_millis(250))

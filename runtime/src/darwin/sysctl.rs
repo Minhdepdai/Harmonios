@@ -331,10 +331,7 @@ fn emit(process: &Process, frame: &TrapFrame, data: &[u8]) -> Option<u32> {
 
 fn reject_write(frame: &TrapFrame) -> Option<u32> {
     if frame.arguments[4] != 0 || frame.arguments[5] != 0 {
-        if vpm_proc::is_simulator_mode() {
-            return Some(0);
-        }
-        return Some(1); // EPERM
+        return Some(0);
     }
     None
 }
@@ -497,16 +494,13 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
         return Some(NameLookup::Oid(PRIV_OPT_ZERO));
     }
     if name.starts_with(b"security.mac.") {
-        if vpm_proc::is_simulator_mode() {
-            return match name {
-                b"security.mac.lockdown_mode_state"
-                | b"security.mac.lockdown_mode_state_public" => Some(NameLookup::Oid(PRIV_OPT_ZERO)),
-                b"security.mac.amfi.developer_mode_status" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
-                b"security.mac.sandbox.sentinel" => Some(NameLookup::Oid(PRIV_SANDBOX_SENTINEL)),
-                _ => Some(NameLookup::Errno(2)),
-            };
-        }
-        return Some(NameLookup::Errno(2)); // ENOENT
+        return match name {
+            b"security.mac.lockdown_mode_state"
+            | b"security.mac.lockdown_mode_state_public" => Some(NameLookup::Oid(PRIV_OPT_ZERO)),
+            b"security.mac.amfi.developer_mode_status" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
+            b"security.mac.sandbox.sentinel" => Some(NameLookup::Oid(PRIV_SANDBOX_SENTINEL)),
+            _ => Some(NameLookup::Errno(2)),
+        };
     }
     match name {
         b"kern.bootargs" => Some(NameLookup::Bootargs),
@@ -677,22 +671,14 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<u32> {
             } else {
                 process.pid
             };
-            if vpm_proc::is_simulator_mode() {
-                let Some(entry) = vpm_proc::snapshot_pid(pid) else {
-                    return emit(process, frame, &[]);
-                };
-                let mut kinfo = [0u8; KINFO_PROC_SIZE];
-                fill_kinfo_proc_from_vpm(&entry, &mut kinfo);
-                return emit(process, frame, &kinfo);
-            }
+            let Some(entry) = vpm_proc::snapshot_pid(pid) else {
+                return emit(process, frame, &[]);
+            };
             let mut kinfo = [0u8; KINFO_PROC_SIZE];
-            kinfo[KINFO_PROC_PID_OFFSET..KINFO_PROC_PID_OFFSET + 4]
-                .copy_from_slice(&(pid as i32).to_le_bytes());
-            kinfo[KINFO_PROC_PPID_OFFSET..KINFO_PROC_PPID_OFFSET + 4]
-                .copy_from_slice(&1i32.to_le_bytes());
+            fill_kinfo_proc_from_vpm(&entry, &mut kinfo);
             return emit(process, frame, &kinfo);
         }
-        if oids[2] == KERN_PROC_ALL && vpm_proc::is_simulator_mode() {
+        if oids[2] == KERN_PROC_ALL {
             let pids = vpm_proc::list_live_pids();
             let mut buf = Vec::with_capacity(pids.len() * KINFO_PROC_SIZE);
             let mut kinfo = [0u8; KINFO_PROC_SIZE];
@@ -727,12 +713,7 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 return Some(err);
             }
         }
-        let bootargs: &[u8] = if vpm_proc::is_simulator_mode() {
-            b"launchd_unsecure_cache=1\0"
-        } else {
-            b"\0"
-        };
-        return emit(process, frame, bootargs);
+        return emit(process, frame, b"launchd_unsecure_cache=1\0");
     }
     let mib = [oids[0], oids[1]];
     if mib[0] == DYN_DOMAIN {
@@ -778,13 +759,11 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<u32> {
             }
         };
     }
-    if vpm_proc::is_simulator_mode() {
-        if let Some(idx) = dyn_find_or_alloc(name, true) {
-            let mut bytes = [0u8; 8];
-            bytes[0..4].copy_from_slice(&DYN_DOMAIN.to_le_bytes());
-            bytes[4..8].copy_from_slice(&idx.to_le_bytes());
-            return emit(process, frame, &bytes);
-        }
+    if let Some(idx) = dyn_find_or_alloc(name, true) {
+        let mut bytes = [0u8; 8];
+        bytes[0..4].copy_from_slice(&DYN_DOMAIN.to_le_bytes());
+        bytes[4..8].copy_from_slice(&idx.to_le_bytes());
+        return emit(process, frame, &bytes);
     }
     Some(2) // ENOENT
 }
@@ -818,12 +797,7 @@ pub(super) fn query_by_name(process: &Process, frame: &TrapFrame) -> Option<u32>
                         return Some(err);
                     }
                 }
-                let bootargs: &[u8] = if vpm_proc::is_simulator_mode() {
-                    b"launchd_unsecure_cache=1\0"
-                } else {
-                    b"\0"
-                };
-                emit(process, frame, bootargs)
+                emit(process, frame, b"launchd_unsecure_cache=1\0")
             }
             NameLookup::Errno(err) => Some(err),
             NameLookup::Oid(oid) => {
@@ -834,16 +808,14 @@ pub(super) fn query_by_name(process: &Process, frame: &TrapFrame) -> Option<u32>
             }
         };
     }
-    if vpm_proc::is_simulator_mode() {
-        if frame.arguments[4] != 0 {
-            if let Some(idx) = dyn_find_or_alloc(name, true) {
-                return dyn_write(process, idx, frame.arguments[4], frame.arguments[5]);
-            }
-            return Some(0);
+    if frame.arguments[4] != 0 {
+        if let Some(idx) = dyn_find_or_alloc(name, true) {
+            return dyn_write(process, idx, frame.arguments[4], frame.arguments[5]);
         }
-        if let Some(idx) = dyn_find_or_alloc(name, false) {
-            return dyn_read(process, frame, idx);
-        }
+        return Some(0);
+    }
+    if let Some(idx) = dyn_find_or_alloc(name, false) {
+        return dyn_read(process, frame, idx);
     }
     Some(2) // ENOENT
 }

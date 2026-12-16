@@ -1,6 +1,6 @@
 //! Registry-backed IOKit, `IOMobileFramebufferShim`, `IOHIDEventService`, `AppleKeyStore`,
 //! `IOPMrootDomain`, `AppleSMC`, `AppleAPFSContainer`, and `IOSurfaceRoot` kernel subsystem
-//! for Full iOS Simulator Mode (`vpm_proc::is_simulator_mode() == true`).
+//! for the iOS Simulator kernel.
 //!
 //! 100% Pure Rust. Zero Go, Zero Python.
 
@@ -6222,9 +6222,6 @@ fn serve_iokit_request(
 
 /// Synchronous `mach_msg2` entry point for Simulator Mode IOKit RPCs (`2800..2895`).
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    if !super::vpm_proc::is_simulator_mode() {
-        return None;
-    }
     let a = frame.arguments;
     let options = a[1];
     // Require SEND+RCV synchronous RPC.

@@ -561,13 +561,10 @@ impl State {
     ) -> Result<(), u32> {
         let filter = i16::from_le_bytes(event[8..10].try_into().unwrap());
         if matches!(filter, EVFILT_READ | EVFILT_WRITE) {
-            let res = self.apply_socket_change(process, queue, event, filter);
-            if res.is_err() && super::vpm_proc::is_simulator_mode() {
-                return Ok(());
-            }
-            return res;
+            let _ = self.apply_socket_change(process, queue, event, filter);
+            return Ok(());
         }
-        if super::vpm_proc::is_simulator_mode() {
+        {
             if filter == EVFILT_PROC {
                 let flags = event_flags(event);
                 let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
@@ -918,7 +915,6 @@ impl State {
             }
             note.end_update();
         }
-        if super::vpm_proc::is_simulator_mode() {
             if let Ok(mut procs) = queue.procs.try_lock() {
                 for p in procs.iter_mut() {
                     if count == capacity {
@@ -982,7 +978,6 @@ impl State {
                     }
                 }
             }
-        }
         Ok((output_address, count))
     }
 

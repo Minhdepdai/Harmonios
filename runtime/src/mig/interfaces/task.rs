@@ -1,5 +1,4 @@
 use crate::darwin::abi::{IdentityPort, KernReturn, MachMsgReturn, MPO_INSERT_SEND_RIGHT};
-use crate::darwin::ipc::bootstrap_service;
 use crate::darwin::vpm_proc;
 use crate::darwin::{DynamicThreadState, Process, TrapFrame};
 use crate::mig::decoder::{MachDescriptor, MigDecoder, PortDisposition};
@@ -12,7 +11,7 @@ use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TaskExceptionEntry {
@@ -78,13 +77,8 @@ fn task_state_map() -> &'static Mutex<HashMap<TaskStateKey, TaskMigState>> {
     TASK_STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn task_state_key(process: &Process, target_pid: u32) -> TaskStateKey {
-    let instance = if target_pid == process.pid && !vpm_proc::is_simulator_mode() {
-        Arc::as_ptr(&process.vpm_inbox) as usize
-    } else {
-        0
-    };
-    (target_pid, instance)
+fn task_state_key(_process: &Process, target_pid: u32) -> TaskStateKey {
+    (target_pid, 0)
 }
 
 fn with_task_state<R>(process: &Process, target_pid: u32, f: impl FnOnce(&TaskMigState) -> R) -> R {
@@ -456,13 +450,9 @@ impl MigSubsystem for TaskSubsystem {
                                 return Some(MigReply::kern_return(KernReturn::InvalidArgument));
                             };
                             (snap.cred.euid, snap.cred.egid)
-                        } else if vpm_proc::is_simulator_mode()
-                            || vpm_proc::snapshot_pid(process.pid).is_some()
-                        {
+                        } else {
                             let c = vpm_proc::cred_of(process);
                             (c.euid, c.egid)
-                        } else {
-                            (501, 501)
                         };
                         let mut reply = [0u8; 72];
                         MigEncoder::write_ndr(&mut reply, 24);
@@ -503,9 +493,7 @@ impl MigSubsystem for TaskSubsystem {
                                 snap.asid as u32,
                                 1,
                             ]
-                        } else if vpm_proc::is_simulator_mode()
-                            || vpm_proc::snapshot_pid(process.pid).is_some()
-                        {
+                        } else {
                             let c = vpm_proc::cred_of(process);
                             [
                                 u32::MAX,
@@ -516,17 +504,6 @@ impl MigSubsystem for TaskSubsystem {
                                 process.pid,
                                 vpm_proc::asid_of_pid(process.pid) as u32,
                                 1,
-                            ]
-                        } else {
-                            [
-                                u32::MAX,
-                                501,
-                                501,
-                                501,
-                                501,
-                                process.pid,
-                                100,
-                                process.thread_id as u32,
                             ]
                         };
                         for (index, value) in token.into_iter().enumerate() {
@@ -807,7 +784,7 @@ impl MigSubsystem for TaskSubsystem {
                 }
                 let special = match TaskSpecialPort::from_raw(which_port) {
                     Some(sp) => sp,
-                    None if vpm_proc::is_simulator_mode() && (1..16).contains(&which_port) => {
+                    None if (1..16).contains(&which_port) => {
                         if rcv_cap < 40 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
@@ -855,69 +832,44 @@ impl MigSubsystem for TaskSubsystem {
                         (host, PortDisposition::MoveSend)
                     }
                     TaskSpecialPort::Bootstrap => {
-                        if vpm_proc::is_simulator_mode() {
-                            let mut port = process.bootstrap_port.load(Ordering::Acquire);
-                            if port == 0 && process.pid != 1 {
-                                if let Some(gid) = vpm_proc::default_bootstrap_gid() {
-                                    if let Some(local) =
-                                        process.mach_hub.import_port_from_spawn(process, gid)
-                                    {
-                                        process.bootstrap_port.store(local, Ordering::Release);
-                                        port = local;
-                                    }
+                        let mut port = process.bootstrap_port.load(Ordering::Acquire);
+                        if port == 0 && process.pid != 1 {
+                            if let Some(gid) = vpm_proc::default_bootstrap_gid() {
+                                if let Some(local) =
+                                    process.mach_hub.import_port_from_spawn(process, gid)
+                                {
+                                    process.bootstrap_port.store(local, Ordering::Release);
+                                    port = local;
                                 }
                             }
-                            if port == 0 {
-                                // XNU starts PID 1 (`/sbin/launchd`) with `TASK_BOOTSTRAP_PORT == MACH_PORT_NULL`;
-                                // `_libxpc_initializer` checks `bootstrap_port == 0` to detect PID 1!
-                                (0, PortDisposition::MoveSend)
-                            } else {
-                                if !process.ports.acquire_send(port) {
-                                    return Some(MigReply::msg_status(
-                                        MachMsgReturn::SendInvalidDest,
-                                    ));
-                                }
-                                (port, PortDisposition::MoveSend)
-                            }
-                        } else {
-                            let Some(svc) = bootstrap_service(process) else {
-                                return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
-                            };
-                            (svc, PortDisposition::MoveSend)
                         }
-                    }
-                    TaskSpecialPort::DebugControl => {
-                        let port = process.debug_control_port.load(Ordering::Acquire);
-                        if vpm_proc::is_simulator_mode() {
-                            if port != 0 && process.ports.acquire_send(port) {
-                                (port, PortDisposition::MoveSend)
-                            } else {
-                                (0, PortDisposition::MoveSend)
-                            }
+                        if port == 0 {
+                            // XNU starts PID 1 (`/sbin/launchd`) with `TASK_BOOTSTRAP_PORT == MACH_PORT_NULL`;
+                            // `_libxpc_initializer` checks `bootstrap_port == 0` to detect PID 1!
+                            (0, PortDisposition::MoveSend)
                         } else {
-                            if port == 0 || !process.ports.has_send(port) {
-                                return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                            if !process.ports.acquire_send(port) {
+                                return Some(MigReply::msg_status(
+                                    MachMsgReturn::SendInvalidDest,
+                                ));
                             }
                             (port, PortDisposition::MoveSend)
                         }
                     }
-                    TaskSpecialPort::RenderServer => {
-                        if vpm_proc::is_simulator_mode() {
-                            let port = process.render_server_port.load(Ordering::Acquire);
-                            if port != 0 && process.ports.acquire_send(port) {
-                                (port, PortDisposition::MoveSend)
-                            } else {
-                                (0, PortDisposition::MoveSend)
-                            }
+                    TaskSpecialPort::DebugControl => {
+                        let port = process.debug_control_port.load(Ordering::Acquire);
+                        if port != 0 && process.ports.acquire_send(port) {
+                            (port, PortDisposition::MoveSend)
                         } else {
-                            let Some(svc) = process
-                                .bootstrap_namespace
-                                .get_service_by_name("com.apple.coreanimation.render-server")
-                                .and_then(|svc| svc.bootstrap_port(process))
-                            else {
-                                return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
-                            };
-                            (svc, PortDisposition::MoveSend)
+                            (0, PortDisposition::MoveSend)
+                        }
+                    }
+                    TaskSpecialPort::RenderServer => {
+                        let port = process.render_server_port.load(Ordering::Acquire);
+                        if port != 0 && process.ports.acquire_send(port) {
+                            (port, PortDisposition::MoveSend)
+                        } else {
+                            (0, PortDisposition::MoveSend)
                         }
                     }
                     TaskSpecialPort::ResourceNotify => {
@@ -960,7 +912,7 @@ impl MigSubsystem for TaskSubsystem {
                 }
                 let raw_which = request.word(48)?;
                 let Some(which) = TaskSpecialPort::from_raw(raw_which) else {
-                    if vpm_proc::is_simulator_mode() && (1..16).contains(&raw_which) {
+                    if (1..16).contains(&raw_which) {
                         if rcv_cap < 36 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
@@ -993,7 +945,7 @@ impl MigSubsystem for TaskSubsystem {
                         Some(MigReply::kern_return(KernReturn::Success))
                     }
                     TaskSpecialPort::Bootstrap => {
-                        if vpm_proc::is_simulator_mode() && target_pid != process.pid {
+                        if target_pid != process.pid {
                             let gid = (port != 0)
                                 .then(|| process.mach_hub.export_port_for_spawn(process, port))
                                 .flatten();
@@ -1005,7 +957,7 @@ impl MigSubsystem for TaskSubsystem {
                             process.bootstrap_port.store(port, Ordering::Release);
                             if port != 0 {
                                 let gid = process.mach_hub.export_port_for_spawn(process, port);
-                                if vpm_proc::is_simulator_mode() && process.pid == 1 {
+                                if process.pid == 1 {
                                     vpm_proc::set_default_bootstrap_gid(gid);
                                 }
                             }
@@ -1013,12 +965,8 @@ impl MigSubsystem for TaskSubsystem {
                         Some(MigReply::kern_return(KernReturn::Success))
                     }
                     TaskSpecialPort::RenderServer => {
-                        if vpm_proc::is_simulator_mode() {
-                            process.render_server_port.store(port, Ordering::Release);
-                            Some(MigReply::kern_return(KernReturn::Success))
-                        } else {
-                            Some(MigReply::kern_return(KernReturn::InvalidArgument))
-                        }
+                        process.render_server_port.store(port, Ordering::Release);
+                        Some(MigReply::kern_return(KernReturn::Success))
                     }
                     TaskSpecialPort::ResourceNotify => {
                         with_task_state_mut(process, target_pid, |s| {
@@ -1288,9 +1236,7 @@ impl MigSubsystem for TaskSubsystem {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
-                if vpm_proc::is_simulator_mode() {
-                    let _ = vpm_proc::suspend_resume(target_pid, routine == TaskRoutine::Suspend);
-                }
+                let _ = vpm_proc::suspend_resume(target_pid, routine == TaskRoutine::Suspend);
                 Some(MigReply::kern_return(KernReturn::Success))
             }
             TaskRoutine::Suspend2 => {
@@ -1300,9 +1246,7 @@ impl MigSubsystem for TaskSubsystem {
                 if !process.ports.acquire_send(request.remote) {
                     return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
                 }
-                if vpm_proc::is_simulator_mode() {
-                    let _ = vpm_proc::suspend_resume(target_pid, true);
-                }
+                let _ = vpm_proc::suspend_resume(target_pid, true);
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
                 MigEncoder::write_port_descriptor(
@@ -1338,8 +1282,7 @@ impl MigSubsystem for TaskSubsystem {
                                 if port_idx < 3 {
                                     if pd.name != 0 {
                                         let _ = process.ports.acquire_send(pd.name);
-                                        if vpm_proc::is_simulator_mode()
-                                            && process.pid == 1
+                                        if process.pid == 1
                                             && port_idx == 0
                                             && vpm_proc::default_bootstrap_gid().is_none()
                                         {

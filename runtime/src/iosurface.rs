@@ -1,4 +1,4 @@
-//! Pure-Rust cross-VPM `IOSurface` kernel backing store (`IOSurfaceRootUserClient`).
+//! cross-VPM `IOSurface` kernel backing store (`IOSurfaceRootUserClient`).
 //!
 //! Each `IOSurface` owns:
 //! 1. An anonymous shared file descriptor (`0x4000` shared state page + `alloc_size`

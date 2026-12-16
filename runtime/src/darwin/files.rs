@@ -65,28 +65,17 @@ pub(super) fn fstatat_path(
         return Ok((rooted, path.len()));
     }
     if descriptor == AT_FDCWD {
-        if super::vpm_proc::is_simulator_mode() {
-            let cwd = super::vpm_proc::cwd_of(process.pid);
-            let base = cwd.trim_end_matches('/');
-            let size = base
-                .len()
-                .checked_add(1 + path.len())
-                .filter(|size| *size < MAX_PATH)
-                .ok_or(ENAMETOOLONG)?;
-            let mut rooted = [0u8; MAX_PATH];
-            rooted[..base.len()].copy_from_slice(base.as_bytes());
-            rooted[base.len()] = b'/';
-            rooted[base.len() + 1..size].copy_from_slice(path);
-            return Ok((rooted, size));
-        }
-        let size = path
+        let cwd = super::vpm_proc::cwd_of(process.pid);
+        let base = cwd.trim_end_matches('/');
+        let size = base
             .len()
-            .checked_add(1)
+            .checked_add(1 + path.len())
             .filter(|size| *size < MAX_PATH)
             .ok_or(ENAMETOOLONG)?;
         let mut rooted = [0u8; MAX_PATH];
-        rooted[0] = b'/';
-        rooted[1..size].copy_from_slice(path);
+        rooted[..base.len()].copy_from_slice(base.as_bytes());
+        rooted[base.len()] = b'/';
+        rooted[base.len() + 1..size].copy_from_slice(path);
         return Ok((rooted, size));
     }
     if descriptor < 0 {
@@ -107,7 +96,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
                 Ok(size) => size,
                 Err(error) => return Some(error),
             };
-            if super::vpm_proc::is_simulator_mode() && path[0] != b'/' {
+            if path[0] != b'/' {
                 match fstatat_path(process, AT_FDCWD, &path[..size]) {
                     Ok((resolved, rsize)) => {
                         path = resolved;
@@ -116,9 +105,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
                     Err(error) => return Some(error),
                 }
             }
-            let stat_flags = if super::vpm_proc::is_simulator_mode()
-                && matches!(number, 190 | 280 | 340 | 342)
-            {
+            let stat_flags = if matches!(number, 190 | 280 | 340 | 342) {
                 1
             } else {
                 0
@@ -141,12 +128,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
             // The data backend already opens every path component with
             // O_NOFOLLOW. Both Darwin no-follow variants are satisfied for
             // the regular files and directories exposed by that mount.
-            let sim_mode = super::vpm_proc::is_simulator_mode();
-            let supported = if process.file_mutate.is_some() || sim_mode {
-                0x820
-            } else {
-                0
-            };
+            let supported = 0x820;
             if flags & !supported != 0 {
                 return Some(EINVAL);
             }
@@ -155,7 +137,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
                 Ok(size) => size,
                 Err(error) => return Some(error),
             };
-            let stat_flags = if sim_mode && (flags & 0x820) != 0 { 1 } else { 0 };
+            let stat_flags = if (flags & 0x820) != 0 { 1 } else { 0 };
             match fstatat_path(process, frame.arguments[0] as i32, &path[..size]) {
                 Ok((path, size)) => (-1, Some((path, size)), stat_flags, frame.arguments[2]),
                 Err(error) => return Some(error),
@@ -196,7 +178,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     if error != 0 {
         return Some(error);
     }
-    if vpm_proc::is_simulator_mode() {
+    {
         let mut fd_path_buf = [0u8; MAX_PATH];
         let guest_path_slice: Option<&[u8]> = if let Some((ref p, size)) = path {
             Some(&p[..size])
@@ -320,10 +302,7 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     } else {
         (path, size)
     };
-    let access_stat_flags = if number == 466
-        && super::vpm_proc::is_simulator_mode()
-        && (frame.arguments[3] & 0x20) != 0
-    {
+    let access_stat_flags = if number == 466 && (frame.arguments[3] & 0x20) != 0 {
         1
     } else {
         0
@@ -546,7 +525,8 @@ fn pack_attrlist_record(
     if u16::from_le_bytes(list[..2].try_into().unwrap()) != 5 {
         return Err(EINVAL);
     }
-    let sim = vpm_proc::is_simulator_mode() || is_bulk;
+    let sim = true;
+    let _ = is_bulk;
     let in_data_home = [
         crate::bootstrap::GUEST_DATA_HOME.as_bytes(),
         b"/var/mobile",
@@ -1251,11 +1231,7 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(EINVAL);
     }
     let mut metadata = [0; STAT64_SIZE];
-    let getattr_stat_flags = if vpm_proc::is_simulator_mode() && (flags & 1) != 0 {
-        1
-    } else {
-        0
-    };
+    let getattr_stat_flags = if (flags & 1) != 0 { 1 } else { 0 };
     let error = unsafe {
         stat(
             process.host_context,
@@ -1507,9 +1483,6 @@ pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Re
     while dir_guest.len() > 1 && dir_guest.ends_with(b"/") {
         dir_guest = &dir_guest[..dir_guest.len() - 1];
     }
-    let is_mp = dir_guest
-        .windows(b"MercuryPoster".len())
-        .any(|w| w == b"MercuryPoster");
 
     let mut pending = bulk_dir_cache()
         .lock()
@@ -1645,27 +1618,6 @@ pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Re
             map.insert((process.pid, host_fd), pending);
         }
     }
-    if is_mp {
-        let req_cmn = u32::from_le_bytes(list[4..8].try_into().unwrap());
-        let req_vol = u32::from_le_bytes(list[8..12].try_into().unwrap());
-        let req_dir = u32::from_le_bytes(list[12..16].try_into().unwrap());
-        let req_file = u32::from_le_bytes(list[16..20].try_into().unwrap());
-        super::xpc::console_line(
-            process,
-            format_args!(
-                "SimMPBulk: dir={} flags=0x{:x} req=({:x},{:x},{:x},{:x}) count={} used={}/{}",
-                String::from_utf8_lossy(dir_guest),
-                flags,
-                req_cmn,
-                req_vol,
-                req_dir,
-                req_file,
-                count,
-                out_used,
-                cap
-            ),
-        );
-    }
     Some(Ok(count))
 }
 
@@ -1714,57 +1666,6 @@ pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u
     if count > size {
         return Some(Err(5));
     }
-    // Inject synthetic mount-point directory entries in standalone per-app mode
-    // so file managers browsing `/` or `/var` can navigate into `/var` and `/var/mobile`.
-    // In full simulator mode, `ios-root/` already contains real `/var` and `/private/var/mobile`.
-    let mut vpath_buf = [0u8; 1024];
-    if !super::vpm_proc::is_simulator_mode() {
-        if let Some(vlen) = process.files.path(guest, &mut vpath_buf) {
-            let mut vpath = &vpath_buf[..vlen];
-            while vpath.last() == Some(&0) {
-                vpath = &vpath[..vpath.len() - 1];
-            }
-            while vpath.len() > 1 && vpath.ends_with(b"/") {
-                vpath = &vpath[..vpath.len() - 1];
-            }
-            let synthetic: Option<(&[u8], u64)> = match vpath {
-                b"/" | b"/." => Some((b"var", 0x7661_7200)),
-                b"/var" | b"/private/var" => Some((b"mobile", 0x6d6f_6200)),
-                _ => None,
-            };
-            if let Some((name, ino)) = synthetic {
-                let mut present = false;
-                let mut at = 0usize;
-                while at + 21 <= count {
-                    let reclen = u16::from_le_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
-                    let namlen = u16::from_le_bytes([bytes[at + 18], bytes[at + 19]]) as usize;
-                    if reclen < 21 || at + reclen > count {
-                        break;
-                    }
-                    if at + 21 + namlen <= count && &bytes[at + 21..at + 21 + namlen] == name {
-                        present = true;
-                        break;
-                    }
-                    at += reclen;
-                }
-                let rec_len = (25 + name.len() + 7) & !7;
-                if !present
-                    && count + rec_len <= size
-                    && process.files.mark_synthetic_dir_emitted(guest)
-                {
-                    let entry = &mut bytes[count..count + rec_len];
-                    entry.fill(0);
-                    entry[0..8].copy_from_slice(&ino.to_le_bytes());
-                    entry[8..16].copy_from_slice(&0x7fff_fff0i64.to_le_bytes());
-                    entry[16..18].copy_from_slice(&(rec_len as u16).to_le_bytes());
-                    entry[18..20].copy_from_slice(&(name.len() as u16).to_le_bytes());
-                    entry[20] = 4; // DT_DIR
-                    entry[21..21 + name.len()].copy_from_slice(name);
-                    count += rec_len;
-                }
-            }
-        }
-    }
     if count != 0
         && unsafe {
             copy_out(
@@ -1800,20 +1701,6 @@ pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u
         } != 0
         {
             return Some(Err(EFAULT));
-        }
-    }
-    if let Some(vlen) = process.files.path(guest, &mut vpath_buf) {
-        let vp = &vpath_buf[..vlen.saturating_sub(1)];
-        if vp.windows(b"MercuryPoster".len()).any(|w| w == b"MercuryPoster") {
-            super::xpc::console_line(
-                process,
-                format_args!(
-                    "SimMPDir: dir={} count={} cap={}",
-                    String::from_utf8_lossy(vp),
-                    count,
-                    capacity
-                ),
-            );
         }
     }
     Some(Ok(count as u64))

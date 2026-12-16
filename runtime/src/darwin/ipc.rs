@@ -194,7 +194,7 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 && (process.ports.send_once_target(remote).is_some()
                     || process.mach_hub.is_remote_port(process.pid, remote))))
     {
-        if super::vpm_proc::is_simulator_mode() && (id == 0x7730_3074 || id == 0x7749_4e74) {
+        if id == 0x7730_3074 || id == 0x7749_4e74 {
             super::xpc::console_line(
                 process,
                 format_args!(
@@ -405,21 +405,11 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
 
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
-    let sim_mode = super::vpm_proc::is_simulator_mode();
     if let Some(result) = super::xpc::receive(process, frame) {
         return Some(result);
     }
-    if sim_mode {
-        if let Some(result) = super::iokit_sim::message2(process, frame) {
-            return Some(result);
-        }
-    } else {
-        if let Some(result) = super::display::message2(process, frame) {
-            return Some(result);
-        }
-        if let Some(result) = super::iokit::message2(process, frame) {
-            return Some(result);
-        }
+    if let Some(result) = super::iokit_sim::message2(process, frame) {
+        return Some(result);
     }
     if let Some(result) = send_vector(process, frame) {
         return Some(result);
@@ -429,7 +419,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     // first plausible value so both ABIs reach the local FIFO.
     let hi = (a[2] >> 32) as usize;
     let lo = (a[2] & 0xffff_ffff) as usize;
-    let max_inline = if sim_mode { 1_048_576 } else { 65536 };
+    let max_inline = 1_048_576;
     let request_size = if (24..=max_inline).contains(&hi) {
         hi
     } else {
@@ -555,7 +545,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let dest_ok = process.ports.has_send(remote) || process.ports.has_receive(remote);
         if !dest_ok {
             let msg_id = word(&header, 20);
-            if sim_mode && (msg_id == 0x7730_3074 || msg_id == 0x7749_4e74) {
+            if msg_id == 0x7730_3074 || msg_id == 0x7749_4e74 {
                 super::xpc::console_line(
                     process,
                     format_args!(
@@ -647,34 +637,12 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     // the 0x40000000 flag and an attached voucher. Report the destination as
     // unavailable so libxpc can take its normal optional-service fallback
     // instead of treating the Darwin trap itself as an implementation failure.
-    let bootstrap = process
-        .bootstrap_port
-        .load(std::sync::atomic::Ordering::Acquire);
-    if !sim_mode && bootstrap != 0 && a[3] as u32 == bootstrap && id & 0x4000_0000 != 0 {
-        return None;
-    }
-    let bootstrap_lookup = !sim_mode
-        && (a[3] as u32 == host_port || (bootstrap != 0 && a[3] as u32 == bootstrap))
-        && id == MiscMachRoutine::BootstrapLookUp.raw()
-        && (28..=256).contains(&request_size)
-        && request_size.is_multiple_of(4);
-    let max_mig_size = if sim_mode { 4096 } else { 1064 };
+    let bootstrap_lookup = false;
+    let max_mig_size = 4096;
     if !(24..=max_mig_size).contains(&request_size) || !request_size.is_multiple_of(4) {
         return None;
     }
-    if !sim_mode {
-        if a[1] != 0x2_0000_0003
-            || (a[2] as u32 & 0x7fff_ffff != 0x1513
-                && !(ThreadActRoutine::from_raw(id) == Some(ThreadActRoutine::Terminate)
-                    && a[2] as u32 & 0x7fff_ffff == 0x1511))
-            || a[4] as u32 != 0
-            || a[5] as u32 > 1
-            || a[6] >> 32 != 0
-            || a[7] != 0
-        {
-            return None;
-        }
-    } else {
+    {
         let bits_low = a[2] as u32 & 0xffff;
         let remote_disp = bits_low & 0x1f;
         let local_disp = (bits_low >> 8) & 0x1f;
@@ -734,21 +702,20 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     .is_ok_and(|(ktype, _)| ktype == 28 || ktype == 29)))
         || deferred_reclamation
         || bootstrap_lookup;
-    let sim_kobject_fallback = sim_mode
-        && ((a[1] & MACH64_SEND_KOBJECT_CALL) != 0
-            || matches!(
-                remote,
-                x if x == host_port
-                    || x == task_port
-                    || x == IdentityPort::Thread.raw()
-                    || (known_clock != 0 && x == known_clock)
-                    || process.thread_objects.contains(x)
-                    || process.is_known_thread_port(x)
-                    || process.mach_hub.pid_for_task_port(process.pid, x).is_some()
-                    || process.mach_hub.lookup_memory_entry(process.pid, x).is_some()
-            ));
+    let sim_kobject_fallback = (a[1] & MACH64_SEND_KOBJECT_CALL) != 0
+        || matches!(
+            remote,
+            x if x == host_port
+                || x == task_port
+                || x == IdentityPort::Thread.raw()
+                || (known_clock != 0 && x == known_clock)
+                || process.thread_objects.contains(x)
+                || process.is_known_thread_port(x)
+                || process.mach_hub.pid_for_task_port(process.pid, x).is_some()
+                || process.mach_hub.lookup_memory_entry(process.pid, x).is_some()
+        );
     if !valid_destination && !sim_kobject_fallback {
-        return if sim_mode && (a[1] & MACH_SEND_MSG) != 0 {
+        return if (a[1] & MACH_SEND_MSG) != 0 {
             Some(MachMsgReturn::SendInvalidDest.code())
         } else {
             None
@@ -779,13 +746,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
     let has_rcv = (a[1] & MACH_RCV_MSG) != 0;
     if has_rcv {
-        let valid_local = if sim_mode {
-            local != 0
-                && local == (a[5] >> 32) as u32
-                && (process.ports.has_receive(local) || process.ports.is_reply(local))
-        } else {
-            local == (a[5] >> 32) as u32 && process.ports.is_reply(local)
-        };
+        let valid_local = local != 0
+            && local == (a[5] >> 32) as u32
+            && (process.ports.has_receive(local) || process.ports.is_reply(local));
         if !valid_local {
             return Some(MachMsgReturn::RcvInvalidName.code());
         }
@@ -806,7 +769,6 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || word(&request, 4) != request_size as u32
         || word(&request, 8) != remote
         || word(&request, 12) != local
-        || (!sim_mode && word(&request, 16) != 0)
         || word(&request, 20) != id
     {
         return Some(MachMsgReturn::SendInvalidHeader.code());
@@ -910,9 +872,6 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 (ReplyStorage::Heap(bytes), size, complex)
             }
             None => {
-                if !sim_mode {
-                    return None;
-                }
                 super::xpc::console_line(
                     process,
                     format_args!(

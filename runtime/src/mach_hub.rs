@@ -2443,7 +2443,7 @@ impl MachHub {
             msg_size,
             auxiliary,
             header_override,
-            crate::darwin::vpm_proc::is_simulator_mode(),
+            true,
         )
     }
 
@@ -3182,11 +3182,9 @@ impl MachHub {
                 ),
             );
         }
-        let mut sender_role = 0u8;
-        let mut dest_role = 0u8;
-        if crate::darwin::vpm_proc::is_simulator_mode() {
-            sender_role = Self::cached_process_role_locked(&mut state, sender.pid);
-            dest_role = Self::cached_process_role_locked(&mut state, dest_pid);
+        let sender_role = Self::cached_process_role_locked(&mut state, sender.pid);
+        let dest_role = Self::cached_process_role_locked(&mut state, dest_pid);
+        {
             let port_svc = state
                 .port_lookup_names
                 .get(&remote_binding.global_id)
@@ -3752,16 +3750,6 @@ impl MachHub {
                     );
                 }
             }
-        } else if first_translated_rx_port != 0 && !state.port_lookup_names.is_empty() {
-            let msg_id = read_u32(&bytes, 20);
-            if msg_id == 0x7730_3074 || msg_id == 0x7749_4e74 {
-                Self::propagate_conn_service_name_locked(
-                    &mut state,
-                    remote_binding.global_id,
-                    dest_pid,
-                    first_translated_rx_port,
-                );
-            }
         }
         let secd_log_snapshot = if !bytes.is_empty()
             && (sender_role & ROLE_SECURITYD) != 0
@@ -4191,20 +4179,18 @@ impl MachHub {
             _ => Err(MACH_SEND_INVALID_RIGHT),
         };
         if let Err(err) = res {
-            if crate::darwin::vpm_proc::is_simulator_mode() {
-                crate::darwin::xpc::console_line(
-                    sender,
-                    format_args!(
-                        "SimMachRightErr: pid={} -> pid={} port=0x{:x} disp={} ptype={:?} err=0x{:x}",
-                        sender.pid,
-                        receiver.pid,
-                        sender_port,
-                        disposition,
-                        sender.ports.port_type(sender_port),
-                        err
-                    ),
-                );
-            }
+            crate::darwin::xpc::console_line(
+                sender,
+                format_args!(
+                    "SimMachRightErr: pid={} -> pid={} port=0x{:x} disp={} ptype={:?} err=0x{:x}",
+                    sender.pid,
+                    receiver.pid,
+                    sender_port,
+                    disposition,
+                    sender.ports.port_type(sender_port),
+                    err
+                ),
+            );
         }
         res
     }

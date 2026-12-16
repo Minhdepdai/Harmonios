@@ -659,12 +659,7 @@ impl State {
             });
         if note.flags & EV_DELETE != 0 {
             let Some(index) = existing else {
-                if super::vpm_proc::is_simulator_mode()
-                    || note.flags & (EV_DISPATCH | EV_ONESHOT) != 0
-                {
-                    return Ok(());
-                }
-                return Err(ENOENT);
+                return Ok(());
             };
             let registration = &self.machports[index];
             let reg_flags = registration.flags.load(Ordering::Acquire);
@@ -1108,7 +1103,7 @@ impl State {
                         defer_delete: false,
                     });
                 }
-            } else if note.filter == EVFILT_PROC && super::vpm_proc::is_simulator_mode() {
+            } else if note.filter == EVFILT_PROC {
                 let target_pid = note.ident as u32;
                 let mut regs = self.proc_watches.lock().unwrap_or_else(|e| e.into_inner());
                 if note.flags & EV_DELETE != 0 {
@@ -1403,16 +1398,6 @@ fn dispatch_changes(
         };
         let apply = || {
             if note.filter == EVFILT_MACHPORT {
-                if !workloop && !super::vpm_proc::is_simulator_mode() {
-                    super::xpc::console_line(
-                        process,
-                        format_args!(
-                            "VPM kevent machport ERR(!wl): pid={} port=0x{:x} flags=0x{:x}",
-                            process.pid, note.ident, note.flags
-                        ),
-                    );
-                    return Err(ENOTSUP);
-                }
                 let wl_id = if workloop {
                     frame.arguments[0]
                 } else {

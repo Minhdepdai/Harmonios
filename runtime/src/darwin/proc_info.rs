@@ -12,10 +12,6 @@ const PROC_INFO_CALL_DIRTYCONTROL: u64 = 8;
 const PROC_INFO_CALL_PIDRUSAGE: u64 = 9;
 const PROC_INFO_CALL_UDATA_INFO: u64 = 14;
 const PROC_INFO_CALL_SET_DYLD_IMAGES: u64 = 15;
-const PROC_SELFSET_PCONTROL: u64 = 1;
-const PROC_SELFSET_THREADNAME: u64 = 2;
-const PROC_SELFSET_VMRSRCOWNER: u64 = 3;
-const PROC_SELFSET_DELAYIDLESLEEP: u64 = 4;
 const PROC_PIDPATHINFO_LEGACY: u64 = 2;
 const PROC_PIDTBSDINFO: u64 = 3;
 const PROC_PIDTASKINFO: u64 = 4;
@@ -190,58 +186,34 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
     let buffer = frame.arguments[4];
     let size = frame.arguments[5];
     if call == PROC_INFO_CALL_LISTPIDS {
-        if vpm_proc::is_simulator_mode() {
-            let mut pids = vpm_proc::list_live_pids();
-            if !pids.contains(&process.pid) {
-                pids.push(process.pid);
-            }
-            if buffer == 0 {
-                return Some((0, (pids.len() * 4) as u64));
-            }
-            let Some(copy_out) = process.copy_out else {
-                return Some((EFAULT, 0));
-            };
-            let max_entries = (size as usize) / 4;
-            let write_count = pids.len().min(max_entries);
-            let mut out = Vec::with_capacity(write_count * 4);
-            for p in pids.iter().take(write_count) {
-                out.extend_from_slice(&p.to_le_bytes());
-            }
-            if !out.is_empty()
-                && unsafe { copy_out(process.host_context, buffer, out.as_ptr(), out.len()) } != 0
-            {
-                return Some((EFAULT, 0));
-            }
-            return Some((0, (write_count * 4) as u64));
+        let mut pids = vpm_proc::list_live_pids();
+        if !pids.contains(&process.pid) {
+            pids.push(process.pid);
         }
         if buffer == 0 {
-            return Some((0, 4));
-        }
-        if size < 4 {
-            return Some((ENOMEM, 0));
+            return Some((0, (pids.len() * 4) as u64));
         }
         let Some(copy_out) = process.copy_out else {
             return Some((EFAULT, 0));
         };
-        let pid_bytes = process.pid.to_le_bytes();
-        let error =
-            unsafe { copy_out(process.host_context, buffer, pid_bytes.as_ptr(), pid_bytes.len()) };
-        return Some(if error == 0 { (0, 4) } else { (EFAULT, 0) });
+        let max_entries = (size as usize) / 4;
+        let write_count = pids.len().min(max_entries);
+        let mut out = Vec::with_capacity(write_count * 4);
+        for p in pids.iter().take(write_count) {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
+        if !out.is_empty()
+            && unsafe { copy_out(process.host_context, buffer, out.as_ptr(), out.len()) } != 0
+        {
+            return Some((EFAULT, 0));
+        }
+        return Some((0, (write_count * 4) as u64));
     }
     if call == PROC_INFO_CALL_SETCONTROL {
         if pid != process.pid && pid != 0 {
             return Some((ESRCH, 0));
         }
-        if vpm_proc::is_simulator_mode() {
-            return Some((0, 0));
-        }
-        return match flavor {
-            PROC_SELFSET_PCONTROL
-            | PROC_SELFSET_THREADNAME
-            | PROC_SELFSET_VMRSRCOWNER
-            | PROC_SELFSET_DELAYIDLESLEEP => Some((0, 0)),
-            _ => Some((EINVAL, 0)),
-        };
+        return Some((0, 0));
     }
     if matches!(
         call,
@@ -266,9 +238,7 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
             return Some((EINVAL, 0));
         };
         let target_pid = if pid == 0 { process.pid } else { pid };
-        if target_pid != process.pid
-            && (!vpm_proc::is_simulator_mode() || vpm_proc::snapshot_pid(target_pid).is_none())
-        {
+        if target_pid != process.pid && vpm_proc::snapshot_pid(target_pid).is_none() {
             return Some((ESRCH, 0));
         }
         let Some(copy_out) = process.copy_out else {
@@ -285,11 +255,7 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
         return Some((EINVAL, 0));
     }
     let target_pid = if pid == 0 { process.pid } else { pid };
-    let vpm_entry = if target_pid != process.pid || vpm_proc::is_simulator_mode() {
-        vpm_proc::snapshot_pid(target_pid)
-    } else {
-        None
-    };
+    let vpm_entry = vpm_proc::snapshot_pid(target_pid);
     if target_pid != process.pid && vpm_entry.is_none() {
         return Some((ESRCH, 0));
     }

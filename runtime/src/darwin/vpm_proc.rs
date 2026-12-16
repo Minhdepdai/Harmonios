@@ -1,4 +1,4 @@
-//! Pure-Rust XNU Virtual Process Model (VPM) process table, credentials,
+//! XNU Virtual Process Model (VPM) process table, credentials,
 //! personas (`persona(494)`), audit sessions, coalitions, `posix_spawn`
 //! (`POSIX_SPAWN_SETEXEC` / `POSIX_SPAWN_START_SUSPENDED` / port & file actions),
 //! `wait4` / `EVFILT_PROC` (`NOTE_EXIT` / `NOTE_EXEC` / `NOTE_FORK`), and APFS mount table.
@@ -309,7 +309,6 @@ impl Default for ProcTableState {
 }
 
 pub struct VpmKernel {
-    simulator_mode: AtomicBool,
     next_coalition: AtomicU64,
     next_sandbox_ext: AtomicU64,
     proc_epoch: AtomicU64,
@@ -323,7 +322,6 @@ static GLOBAL_VPM: OnceLock<VpmKernel> = OnceLock::new();
 
 pub fn kernel() -> &'static VpmKernel {
     GLOBAL_VPM.get_or_init(|| VpmKernel {
-        simulator_mode: AtomicBool::new(false),
         next_coalition: AtomicU64::new(100),
         next_sandbox_ext: AtomicU64::new(1),
         proc_epoch: AtomicU64::new(1),
@@ -332,10 +330,6 @@ pub fn kernel() -> &'static VpmKernel {
         personas: Mutex::new(PersonaState::default()),
         audits: Mutex::new(AuditState::default()),
     })
-}
-
-pub fn is_simulator_mode() -> bool {
-    kernel().simulator_mode.load(Ordering::Acquire)
 }
 
 pub fn executable_of(pid: u32) -> String {
@@ -366,16 +360,13 @@ pub fn ios_root() -> String {
     super::iokit_sim::current_ios_root()
 }
 
-pub fn set_simulator_mode(enabled: bool) {
-    let was = kernel().simulator_mode.swap(enabled, Ordering::AcqRel);
-    if enabled && !was {
+pub fn reset_for_boot() {
+    static BOOT_RESET_ONCE: AtomicBool = AtomicBool::new(false);
+    if !BOOT_RESET_ONCE.swap(true, Ordering::AcqRel) {
         super::posix_shm::reset_for_boot();
         super::sysctl::reset_for_boot();
         #[cfg(unix)]
         super::sim_socket::reset_for_boot(&ios_root());
-    }
-    if !enabled {
-        set_default_bootstrap_gid(None);
     }
 }
 
@@ -820,7 +811,7 @@ pub fn apply_pending_spawn_ports(process: &mut Process) {
             }
         }
     }
-    if is_simulator_mode() && process.pid != 1 {
+    if process.pid != 1 {
         let exe_path = snapshot_pid(process.pid)
             .map(|e| e.executable)
             .unwrap_or_default();
@@ -976,14 +967,10 @@ pub fn cred_of(process: &Process) -> VpmCred {
     if let Some(entry) = t.procs.get(&process.pid) {
         return entry.cred;
     }
-    if is_simulator_mode() {
-        if process.pid == 1 {
-            VpmCred::root()
-        } else {
-            VpmCred::mobile()
-        }
+    if process.pid == 1 {
+        VpmCred::root()
     } else {
-        VpmCred::standalone_sandbox()
+        VpmCred::mobile()
     }
 }
 
@@ -1000,11 +987,7 @@ pub fn effective_uid(process: &Process) -> u32 {
     if let Some(entry) = t.procs.get(&process.pid) {
         return entry.cred.euid;
     }
-    if is_simulator_mode() && process.pid == 1 {
-        0
-    } else {
-        501
-    }
+    if process.pid == 1 { 0 } else { 501 }
 }
 
 pub fn asid_of_pid(pid: u32) -> i32 {
@@ -1269,12 +1252,10 @@ pub fn dispatch_setcred(process: &Process, frame: &mut TrapFrame, syscall_num: i
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let entry = t.procs.entry(process.pid).or_insert_with(|| {
-        let init = if is_simulator_mode() && process.pid == 1 {
+        let init = if process.pid == 1 {
             VpmCred::root()
-        } else if is_simulator_mode() {
-            VpmCred::mobile()
         } else {
-            VpmCred::standalone_sandbox()
+            VpmCred::mobile()
         };
         VpmProcEntry::new(process.pid, process.parent_pid, init, "guest")
     });
@@ -1340,14 +1321,14 @@ pub fn dispatch_settid(process: &Process, frame: &mut TrapFrame, with_pid: bool)
             .get(&process.pid)
             .map(|e| e.cred)
             .unwrap_or_else(|| {
-                if is_simulator_mode() && process.pid == 1 {
+                if process.pid == 1 {
                     VpmCred::root()
                 } else {
-                    VpmCred::standalone_sandbox()
+                    VpmCred::mobile()
                 }
             })
     };
-    if my_cred.euid != 0 && is_simulator_mode() {
+    if my_cred.euid != 0 {
         return process.complete_bsd_errno(frame, Errno::Eperm);
     }
     let (uid, gid) = if with_pid {
@@ -1956,7 +1937,7 @@ pub fn dispatch_terminate_with_payload(
             return process.complete_bsd_ok(frame, 0);
         }
     }
-    if is_abort && is_simulator_mode() {
+    if is_abort {
         let ns = frame.arguments[0];
         let code = frame.arguments[1];
         let str_ptr = frame.arguments[4];
@@ -2752,13 +2733,8 @@ pub fn fill_statfs64_record(m: &IosMountSpec, out: &mut [u8; 2168]) {
 // ============================================================================
 
 #[no_mangle]
-pub extern "C" fn hm_vpm_set_simulator_mode(enabled: bool) {
-    set_simulator_mode(enabled);
-}
-
-#[no_mangle]
-pub extern "C" fn hm_vpm_is_simulator_mode() -> bool {
-    is_simulator_mode()
+pub extern "C" fn hm_vpm_reset_for_boot() {
+    reset_for_boot();
 }
 
 #[path = "vpm_seed.rs"]

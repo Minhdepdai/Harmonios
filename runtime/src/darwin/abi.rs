@@ -32,10 +32,13 @@ pub(crate) const MPO_CONTEXT_AS_GUARD: u32 = 0x01;
 pub(crate) const MPO_QLIMIT: u32 = 0x02;
 pub(crate) const MPO_INSERT_SEND_RIGHT: u32 = 0x10;
 pub(crate) const MPO_STRICT: u32 = 0x20;
+#[allow(dead_code)]
 pub(crate) const MPO_SERVICE_PORT: u32 = 0x0400;
+#[allow(dead_code)]
 pub(crate) const MPO_CONNECTION_PORT: u32 = 0x0800;
 pub(crate) const MPO_REPLY_PORT: u32 = 0x1000;
 pub(crate) const MPO_PORT_TYPE_MASK: u32 = 0x1c00;
+#[allow(dead_code)]
 pub(crate) const MPO_OPTIONS_MASK: u32 = 0x23ff;
 
 /// `bsdthread_register` feature bitmasks returned to `libpthread` / `libdispatch`.
@@ -70,7 +73,9 @@ pub(crate) const MAX_VOUCHER_RECIPE_SIZE: i32 = 5120;
 
 /// Darwin `struct statfs64` layout constants reported for the local APFS root.
 pub(crate) const STATFS64_SIZE: usize = 2168;
+#[allow(dead_code)]
 pub(crate) const APFS_FS_TYPE: u32 = 0x19;
+#[allow(dead_code)]
 pub(crate) const MNT_LOCAL: u32 = 0x0000_1000;
 
 /// Per-process fixed Mach identity port names (index in high bits, generation 3).

@@ -1,4 +1,4 @@
-//! Pure-Rust LLVM Bitcode v2 (AIR v28) writer for runtime MSL compilation.
+//! LLVM Bitcode v2 (AIR v28) writer for runtime MSL compilation.
 //!
 //! Emits standard LLVM Bitcode v2 streams (`BC 0xC0DE` + `IDENTIFICATION_BLOCK` +
 //! `MODULE_BLOCK` + `STRTAB_BLOCK`) using opaque pointers (`ptr addrspace(n)`) and

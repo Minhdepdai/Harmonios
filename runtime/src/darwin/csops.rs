@@ -2,7 +2,7 @@
 //!
 //! In standalone per-app mode, preserves the minimal `CS_OPS_STATUS` (`CS_VALID | CS_SIGNED`)
 //! semantics for `pid == 0` or `pid == process.pid`.
-//! In Full iOS Simulator Mode (`vpm_proc::is_simulator_mode()`), parses and caches
+//! Parses and caches real Mach-O LC_CODE_SIGNATURE blobs.
 //! embedded Mach-O `LC_CODE_SIGNATURE` superblobs (`0xfade0cc0`), XML entitlements
 //! (`0xfade7171`), DER entitlements (`0xfade7172`), signing identity, team ID, and
 //! SHA-256 `CodeDirectory` CDHash across all live VPM virtual processes so `launchd`,
@@ -12,7 +12,6 @@
 use super::abi::Errno;
 use super::{vpm_proc, Process, TrapFrame};
 use std::collections::HashMap;
-use std::mem::size_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const CS_OPS_STATUS: u64 = 0;
@@ -25,7 +24,9 @@ const CS_OPS_TEAMID: u64 = 14;
 const CS_OPS_DER_ENTITLEMENTS_BLOB: u64 = 16;
 const CS_OPS_VALIDATION_CATEGORY: u64 = 17;
 
+#[cfg(test)]
 const CS_VALID: u32 = 0x0000_0001;
+#[cfg(test)]
 const CS_SIGNED: u32 = 0x2000_0000;
 const CS_SIMULATOR_PLATFORM_FLAGS: u32 = 0x0000_0001 // CS_VALID
     | 0x0000_0100 // CS_HARD
@@ -66,7 +67,7 @@ fn le32(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 for `CS_OPS_CDHASH` computation over `CodeDirectory`.
+/// FIPS 180-4 SHA-256 for `CS_OPS_CDHASH` computation over `CodeDirectory`.
 fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -583,26 +584,7 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
 }
 
 pub(super) fn csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    if vpm_proc::is_simulator_mode() {
-        return simulator_csops(process, frame);
-    }
-    let [pid, operation, address, size, ..] = frame.arguments;
-    let Ok(pid) = u32::try_from(pid) else {
-        return Some(Errno::Esrch.code());
-    };
-    if pid != 0 && pid != process.pid {
-        return Some(Errno::Esrch.code());
-    }
-    if operation != CS_OPS_STATUS {
-        return None;
-    }
-    if size < size_of::<u32>() as u64 {
-        return Some(Errno::Einval.code());
-    }
-    let write = process.copy_out?;
-    let status = (CS_VALID | CS_SIGNED).to_le_bytes();
-    let error = unsafe { write(process.host_context, address, status.as_ptr(), status.len()) };
-    Some(if error == 0 { 0 } else { Errno::Efault.code() })
+    simulator_csops(process, frame)
 }
 
 #[cfg(test)]

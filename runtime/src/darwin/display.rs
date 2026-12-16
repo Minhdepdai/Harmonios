@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Local replies for the private display service queried by BackBoardServices.
 //!
 //! The observed `BKSDisplayGetMainScreenInfo` request is a 24-byte scalar Mach

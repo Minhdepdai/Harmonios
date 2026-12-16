@@ -1,5 +1,4 @@
 use crate::darwin::abi::{ClockKind, IdentityPort, KernReturn, MachMsgReturn};
-use crate::darwin::vpm_proc;
 use crate::darwin::{Process, TrapFrame};
 use crate::mig::decoder::PortDisposition;
 use crate::mig::encoder::MigEncoder;
@@ -10,7 +9,7 @@ use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 const PRIORITIES: [u32; 8] = [80, 80, 64, 31, 0, 0, 0, 79];
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -40,12 +39,8 @@ fn host_state_map() -> &'static Mutex<HashMap<usize, HostMigState>> {
     HOST_STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn host_state_key(process: &Process) -> usize {
-    if vpm_proc::is_simulator_mode() {
-        0
-    } else {
-        Arc::as_ptr(&process.vpm_inbox) as usize
-    }
+fn host_state_key(_process: &Process) -> usize {
+    0
 }
 
 fn with_host_state<R>(process: &Process, f: impl FnOnce(&HostMigState) -> R) -> R {
@@ -689,10 +684,8 @@ impl MigSubsystem for HostSubsystem {
                         if let Some(p) = process.mach_hub.get_host_special_port(process, raw_which)
                         {
                             (p, PortDisposition::MoveSend)
-                        } else if crate::darwin::vpm_proc::is_simulator_mode() {
-                            (0, PortDisposition::MoveSend)
                         } else {
-                            return Some(MigReply::kern_return(KernReturn::Failure));
+                            (0, PortDisposition::MoveSend)
                         }
                     }
                 };

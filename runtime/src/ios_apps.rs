@@ -336,7 +336,7 @@ impl HuffTable {
     }
 }
 
-/// Pure-Rust RFC 1951 raw DEFLATE decompressor (used for Apple CgBI PNG IDAT streams).
+/// RFC 1951 raw DEFLATE decompressor (used for Apple CgBI PNG IDAT streams).
 fn inflate_raw_deflate(input: &[u8], max_output: usize) -> Option<Vec<u8>> {
     const LEN_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,

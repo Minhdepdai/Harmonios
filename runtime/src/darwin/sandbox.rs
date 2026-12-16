@@ -29,8 +29,6 @@ const QTN_PROC_APPLY_TO_SELF: u64 = 87;
 const AMFI_CHECK_DYLD_POLICY_SELF: u64 = 90;
 const AMFI_LAUNCH_CONSTRAINT_MATCHES: u64 = 102;
 const ROOTLESS_SET_STORAGE_CLASS: u64 = 0x105;
-// AMFI_DYLD_OUTPUT_ALLOW_AT_PATH (0x1) | AMFI_DYLD_OUTPUT_ALLOW_FALLBACK_PATHS (0x8)
-const AMFI_DYLD_ALLOW_AT_AND_FALLBACK: u64 = 0x9;
 const AMFI_DYLD_ALLOW_ALL_SIMULATOR: u64 = 0x3ff;
 const GUEST_ROOT: &[u8] = b"/\0";
 
@@ -71,11 +69,7 @@ fn get_container_expected(process: &Process, arguments: u64) -> u32 {
     if first == 0 || second == 0 {
         return EFAULT;
     }
-    let expected = if vpm_proc::is_simulator_mode() {
-        u64::from(vpm_proc::container_of(process.pid).is_some())
-    } else {
-        1
-    };
+    let expected = u64::from(vpm_proc::container_of(process.pid).is_some());
     if let Some(error) = write_u64(process, copy_out, first, expected) {
         return error;
     }
@@ -149,11 +143,7 @@ fn amfi_check_dyld_policy(process: &Process, policy_ptr: u64, arguments: u64) ->
     if output_ptr == 0 {
         return Some(EFAULT);
     }
-    let policy_flags = if vpm_proc::is_simulator_mode() {
-        AMFI_DYLD_ALLOW_ALL_SIMULATOR
-    } else {
-        AMFI_DYLD_ALLOW_AT_AND_FALLBACK
-    };
+    let policy_flags = AMFI_DYLD_ALLOW_ALL_SIMULATOR;
     if let Some(error) = write_u64(process, copy_out, output_ptr, policy_flags) {
         return Some(error);
     }
@@ -387,20 +377,12 @@ pub(super) fn sandbox_ms(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if is_sandbox_policy(process, policy_ptr) {
         return Some(match op {
             SANDBOX_APPLY_BYTECODE | SANDBOX_INIT_WITH_PARAMS | SANDBOX_INIT_FROM_PID => {
-                if vpm_proc::is_simulator_mode() {
-                    vpm_proc::set_sandboxed(process.pid);
-                }
+                vpm_proc::set_sandboxed(process.pid);
                 0
             }
             SANDBOX_CHECK => sandbox_check(process, args_ptr),
             SANDBOX_CHECK_AUDIT_TOKEN | SANDBOX_RELEASE_EXTENSION => 0,
-            GET_CONTAINER_PATH => {
-                if vpm_proc::is_simulator_mode() {
-                    simulator_get_container_path(process, args_ptr)
-                } else {
-                    get_container_path(process, args_ptr)
-                }
-            }
+            GET_CONTAINER_PATH => simulator_get_container_path(process, args_ptr),
             SANDBOX_EXTENSION_ISSUE => sandbox_extension_issue(process, args_ptr),
             SANDBOX_EXTENSION_CONSUME => sandbox_extension_consume(process, args_ptr),
             SET_CONTAINER_FOR_AUDIT_TOKEN => sandbox_set_container(process, args_ptr),

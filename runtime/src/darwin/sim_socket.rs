@@ -1,4 +1,4 @@
-//! Pure-Rust Darwin local (`AF_UNIX = 1`), routing (`PF_ROUTE = 17`), and kernel
+//! Darwin local (`AF_UNIX = 1`), routing (`PF_ROUTE = 17`), and kernel
 //! system (`PF_SYSTEM = 32`) socket subsystem for Full iOS Simulator Mode, plus
 //! `sendmsg` (`28`/`402`), `recvmsg` (`27`/`401`), `connectx` (`447`), and `SCM_RIGHTS`
 //! descriptor passing.
