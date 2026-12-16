@@ -278,6 +278,7 @@ struct AeaSegmentIndex {
     logical_len: u32,
     cluster_idx: u32,
     seg_idx: u32,
+    is_zero: bool,
 }
 
 const AEA_RANDOM_LRU_MAX_BYTES: usize = 24 * 1024 * 1024; // 24 MiB bounded segment LRU
@@ -329,6 +330,7 @@ impl AeaRandomAccess {
                     logical_len: si.decompressed_size,
                     cluster_idx,
                     seg_idx: seg_idx as u32,
+                    is_zero: si.compressed_size == 0,
                 });
                 logical_cursor = logical_cursor.saturating_add(si.decompressed_size as u64);
             }
@@ -385,6 +387,13 @@ impl AeaRandomAccess {
                 return Err(format!("AEA zero-length segment span at {cur:#x}"));
             }
             let step = remaining.min(avail);
+            if seg_meta.is_zero {
+                out[dst_pos..dst_pos + step].fill(0);
+                cur += step as u64;
+                dst_pos += step;
+                remaining -= step;
+                continue;
+            }
             let key = (seg_meta.cluster_idx, seg_meta.seg_idx);
 
             if let Some(pos) = self.lru.iter().position(|(k, _)| *k == key) {

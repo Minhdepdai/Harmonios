@@ -312,7 +312,7 @@ echo "    [3/4] finished in $(fmt_elapsed "$T_STEP" "$(now_s)")"
 
 T_STEP="$(now_s)"
 if [ "$DO_SIGN" -eq 1 ]; then
-  echo "==> [4/4] Signing HAP via pure-Rust hapsigner..."
+  echo "==> [4/4] Signing HAP via hapsigner..."
   SIGNER_BIN="$ROOT_DIR/tools/installer/ext/harmonios-installer-native/target/debug/examples/sign_ohos_installer"
   if is_newer_than "$SIGNER_BIN" \
     "$ROOT_DIR/tools/installer/ext/harmonios-installer-native/src" \

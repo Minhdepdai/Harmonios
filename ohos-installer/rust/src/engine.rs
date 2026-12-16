@@ -18,7 +18,7 @@ use harmonios_converter::toolkit::hap_repack::{
 };
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
 use harmonios_converter::toolkit::ios_system_prep::{
-    build_unified_environment_from_ipsw, extract_incremental_rootfs_from_ipsw,
+    build_unified_environment_from_ipsw_streaming, extract_incremental_rootfs_from_ipsw,
     sync_directory_sharded_tars, ROOTFS_EXTRACT_STAMP_REL, ROOTFS_EXTRACT_VERSION,
 };
 use harmonios_converter::toolkit::import_ipsw_to_sysroot;
@@ -1651,22 +1651,126 @@ impl OhosInstallerEngine {
             }
         }
 
-        self.set_progress(2, "正在单遍解析 IPSW 并一键构建完整环境...");
+        let shard_dir = sim_work.join("shards");
+        let _ = fs::remove_dir_all(&shard_dir);
+        fs::create_dir_all(&shard_dir).map_err(|e| e.to_string())?;
+
+        // If `fun.oboard.harmonios` is already installed on device, stream every
+        // 128 MiB tar shard straight into its `ios-root` sandbox concurrently in
+        // a capacity=1 background thread WHILE AEA decrypts & APFS extracts!
+        // On a brand-new device without `harmonios` yet, still pack straight into
+        // 128 MiB tar shards (zero 6 GB DMG, zero 250k tiny local files) and push
+        // those ready-made shards right after `harmonios.hap` installs.
+        let mut live_sandbox_stream = false;
+        let has_launcher = self
+            .device
+            .lock()
+            .map(|d| d.has_launcher)
+            .unwrap_or(dev_version_code > 0);
+        if has_launcher {
+            self.ensure_target_sandbox_dir(addr, &bundle);
+            let mk = self.run_hdc(
+                Some(addr),
+                &[
+                    "shell",
+                    "-b",
+                    &bundle,
+                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard.tar",
+                ],
+            );
+            if mk.is_ok() {
+                live_sandbox_stream = true;
+            }
+        }
+
+        let pending_shards: Arc<Mutex<Vec<(usize, PathBuf, u64, u64)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mut pusher_handle: Option<std::thread::JoinHandle<Result<usize, String>>> = None;
+
+        self.set_progress(
+            2,
+            if live_sandbox_stream {
+                "正在启动三段流式管道（边解密、边解压、边直写果易通沙箱）..."
+            } else {
+                "正在直连挂载 IPSW（零 6 GB DMG、零 25 万本地小文件）..."
+            },
+        );
         let engine_for_cb = Arc::clone(self);
         set_progress_hook(Some(Arc::new(move |pct, msg| {
-            // Map build_unified_environment_from_ipsw 0..=100 into 2..=66
+            // Map build_unified_environment_from_ipsw_streaming 0..=100 into 2..=66
             let mapped = 2u8.saturating_add(((pct.min(100) * 64) / 100) as u8);
             engine_for_cb.set_progress(mapped, msg);
         })));
-        let build_res = build_unified_environment_from_ipsw(
-            ipsw_path,
-            &sysroot,
-            &sim_work,
-            &tmpl_ioscache,
-            &bundle,
-            target_version_code,
-        );
+
+        let build_res = if live_sandbox_stream {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, PathBuf, u64, u64)>(1);
+            let push_engine = Arc::clone(self);
+            let push_addr = addr.to_string();
+            let push_bundle = bundle.clone();
+            pusher_handle = Some(std::thread::spawn(move || -> Result<usize, String> {
+                let mut count = 0usize;
+                for (shard_idx, shard_path, entries, bytes) in rx {
+                    let res = push_engine.push_one_ios_root_shard(
+                        &push_addr,
+                        &push_bundle,
+                        shard_idx,
+                        &shard_path,
+                    );
+                    let _ = fs::remove_file(&shard_path);
+                    res?;
+                    count += 1;
+                    push_engine.push_log(format!(
+                        "streamed ios-root shard #{shard_idx} -> sandbox ({entries} entries, {:.1} MB)",
+                        bytes as f64 / (1024.0 * 1024.0)
+                    ));
+                }
+                Ok(count)
+            }));
+            let res = build_unified_environment_from_ipsw_streaming(
+                ipsw_path,
+                &sysroot,
+                &sim_work,
+                &tmpl_ioscache,
+                &bundle,
+                target_version_code,
+                Some((
+                    &shard_dir,
+                    Box::new(move |idx, path, entries, bytes| {
+                        tx.send((idx, path, entries, bytes))
+                            .map_err(|_| "后台沙箱写入线程异常终止".to_string())
+                    }),
+                )),
+            );
+            res
+        } else {
+            let pending_ref = Arc::clone(&pending_shards);
+            build_unified_environment_from_ipsw_streaming(
+                ipsw_path,
+                &sysroot,
+                &sim_work,
+                &tmpl_ioscache,
+                &bundle,
+                target_version_code,
+                Some((
+                    &shard_dir,
+                    Box::new(move |idx, path, entries, bytes| {
+                        if let Ok(mut guard) = pending_ref.lock() {
+                            guard.push((idx, path, entries, bytes));
+                        }
+                        Ok(())
+                    }),
+                )),
+            )
+        };
         set_progress_hook(None);
+        let pusher_res = if let Some(h) = pusher_handle {
+            match h.join() {
+                Ok(r) => Some(r),
+                Err(_) => Some(Err("后台沙箱写入线程发生 panic".to_string())),
+            }
+        } else {
+            None
+        };
         if ipsw_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1674,9 +1778,13 @@ impl OhosInstallerEngine {
         {
             let _ = fs::remove_file(ipsw_path);
         }
-        let built = match build_res {
-            Ok(b) => b,
-            Err(e) => {
+        let built = match (build_res, pusher_res) {
+            (Ok(b), None) | (Ok(b), Some(Ok(_))) => b,
+            (_, Some(Err(pe))) => {
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(pe);
+            }
+            (Err(e), _) => {
                 let _ = fs::remove_dir_all(&sim_work);
                 return Err(e);
             }
@@ -1795,19 +1903,63 @@ impl OhosInstallerEngine {
 
         self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot)?;
 
-        // Stream-unpack ios-root in 128 MiB shards directly into
-        // `data/storage/el2/base/files/ios-root` via `/bin/tar -xf` so we never
-        // create a multi-GB `ios-root.tar` on disk or block first boot for ~100s.
-        self.set_progress(84, "正在分片直写 iOS 27 根文件系统至果易通沙箱（零大包落盘）...");
-        let ios_root_dir = sim_work.join("ios-root");
-        let shard_dir = sim_work.join("shards");
-        let sync_res =
-            self.sync_ios_root_sharded(addr, &bundle, &ios_root_dir, &shard_dir, 84, 99);
-        let _ = fs::remove_dir_all(&sim_work);
-        let (entry_count, total_bytes) = sync_res?;
-        self.push_log(format!(
-            "stream-unpacked unified ios-root ({entry_count} entries, {total_bytes} bytes directly into ios-root)"
-        ));
+        if live_sandbox_stream && built.streamed_shards {
+            self.set_progress(95, "iOS 27 根文件系统已随解密解压同步写入完成");
+            self.push_log(format!(
+                "concurrently streamed unified ios-root ({} entries, {} bytes directly into ios-root)",
+                built.streamed_entries, built.streamed_bytes
+            ));
+            let _ = fs::remove_dir_all(&sim_work);
+        } else if built.streamed_shards {
+            // Brand-new device: push the pre-packed 128 MiB shards now that `harmonios` sandbox exists.
+            let _ = self.run_hdc(
+                Some(addr),
+                &[
+                    "shell",
+                    "-b",
+                    &bundle,
+                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard.tar",
+                ],
+            );
+            let shards = pending_shards
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            let total_shards = shards.len().max(1);
+            for (i, (shard_idx, shard_path, entries, bytes)) in shards.into_iter().enumerate() {
+                self.check_job_cancelled().inspect_err(|_| {
+                    let _ = fs::remove_dir_all(&sim_work);
+                })?;
+                let pct = 84u8.saturating_add((((i + 1) * 14) / total_shards) as u8).min(98);
+                self.set_progress(
+                    pct,
+                    format!(
+                        "正在直写 RootFS 分片 #{shard_idx}/{total_shards}（{entries} 项 · {:.1} MB）...",
+                        bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                );
+                let res = self.push_one_ios_root_shard(addr, &bundle, shard_idx, &shard_path);
+                let _ = fs::remove_file(&shard_path);
+                res.inspect_err(|_| {
+                    let _ = fs::remove_dir_all(&sim_work);
+                })?;
+            }
+            let _ = fs::remove_dir_all(&sim_work);
+            self.push_log(format!(
+                "stream-unpacked unified ios-root ({} entries, {} bytes directly into ios-root)",
+                built.streamed_entries, built.streamed_bytes
+            ));
+        } else {
+            self.set_progress(84, "正在分片直写 iOS 27 根文件系统至果易通沙箱（零大包落盘）...");
+            let ios_root_dir = sim_work.join("ios-root");
+            let sync_res =
+                self.sync_ios_root_sharded(addr, &bundle, &ios_root_dir, &shard_dir, 84, 99);
+            let _ = fs::remove_dir_all(&sim_work);
+            let (entry_count, total_bytes) = sync_res?;
+            self.push_log(format!(
+                "stream-unpacked unified ios-root ({entry_count} entries, {total_bytes} bytes directly into ios-root)"
+            ));
+        }
 
         if let Ok(mut p) = self.persisted.lock() {
             p.installed_runtime_fingerprint = bundled_fp;
@@ -1928,6 +2080,45 @@ impl OhosInstallerEngine {
     /// Stream-sync `ios_root_dir` into `fun.oboard.harmonios`'s `data/storage/el2/base/files/ios-root`
     /// in 128 MiB tar shards (unpacking and deleting each shard immediately via `/bin/tar -xf`),
     /// avoiding any multi-GB `ios-root.tar` on disk and eliminating the ~100s first-boot unpack.
+    fn push_one_ios_root_shard(
+        &self,
+        addr: &str,
+        bundle: &str,
+        shard_idx: usize,
+        shard_path: &Path,
+    ) -> Result<(), String> {
+        let remote_shard = "data/storage/el2/base/files/.ios-root-shard.tar";
+        let shard_str = shard_path.to_string_lossy().to_string();
+        let send_out = self.run_hdc(
+            Some(addr),
+            &["file", "send", "-b", bundle, &shard_str, remote_shard],
+        )?;
+        if send_out.contains("[Fail]") {
+            return Err(format!(
+                "推送 RootFS 分片 #{shard_idx} 失败: {}",
+                send_out.trim()
+            ));
+        }
+        let unpack_out = self.run_hdc(
+            Some(addr),
+            &[
+                "shell",
+                "-b",
+                bundle,
+                &format!(
+                    "tar -xf '{remote_shard}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_shard}'"
+                ),
+            ],
+        )?;
+        if unpack_out.contains("[Fail]") {
+            return Err(format!(
+                "解压 RootFS 分片 #{shard_idx} 失败: {}",
+                unpack_out.trim()
+            ));
+        }
+        Ok(())
+    }
+
     fn sync_ios_root_sharded(
         &self,
         addr: &str,

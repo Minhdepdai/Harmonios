@@ -651,7 +651,7 @@ struct Index {
         return;
       }
       this.closeActiveIpswFd();
-      // Open read-only FD and pass /proc/self/fd/<fd> directly to pure-Rust importer (zero 8GB copy!)
+      // Open read-only FD and pass /proc/self/fd/<fd> directly to importer (zero 8GB copy!)
       const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
       this.activeIpswFile = opened;
       const fdPath = `/proc/self/fd/${opened.fd}`;

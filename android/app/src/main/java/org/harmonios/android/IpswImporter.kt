@@ -20,7 +20,7 @@ object IpswImporter {
         "https://updates.cdn-apple.com/2026FallFCS/5a9846a4-a676-4a3a-baa3-e8aa88bbe6bc/iPhone14,8_27.0_24A437_Restore.ipsw"
 
     /**
-     * Runs our bundled pure-Rust `libhm_converter_cli.so import-ipsw` directly against
+     * Runs our bundled `libhm_converter_cli.so import-ipsw` directly against
      * the user-selected SAF `.ipsw` file descriptor (zero 8 GB copy!) to generate:
      * - `files/guest/sysroot/libhm_ioscache.so`
      * - `files/guest/sysroot/cache-data.pack`

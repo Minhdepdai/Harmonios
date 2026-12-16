@@ -93,7 +93,7 @@ object IpaInstaller {
         }
         File(targetDir, "manifest.json").writeText(manifest.toString(2))
 
-        // On-device pure-Rust AOT ELF generation (no PC, no clang, no signing required).
+        // On-device AOT ELF generation (no PC, no clang, no signing required).
         val aotElfFile = File(targetDir, "aot_target.so")
         val aotError = buildTargetElfOnDevice(context, execFile, "libhm_target_$appId.so", aotElfFile)
         val hasAot = aotError == null && aotElfFile.exists() && aotElfFile.length() > 0

@@ -1,4 +1,4 @@
-//! Pure-Rust IOKit `OSSerializeBinary` / `OSSerialize` XML codec, Apple flattened
+//! IOKit `OSSerializeBinary` / `OSSerialize` XML codec, Apple flattened
 //! DeviceTree (`IM4P` / raw) parser, and `registry.bin` builder & loader.
 //!
 //! Shared between:

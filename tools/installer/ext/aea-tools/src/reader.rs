@@ -209,6 +209,16 @@ where
             .get(&(cluster_index, segment_index))
             .cloned()
         {
+            if length == 0 {
+                let decompressed_size = self
+                    .runtime_data
+                    .cluster_headers
+                    .get(&cluster_index)
+                    .and_then(|ch| ch.segment_info.get(segment_index as usize))
+                    .map(|si| si.decompressed_size as usize)
+                    .unwrap_or(0);
+                return Ok(vec![0u8; decompressed_size]);
+            }
             self.stream.seek(std::io::SeekFrom::Start(offset))?;
             let mut encrypted_segment_data = vec![0u8; length as usize];
             self.stream.read_exact(&mut encrypted_segment_data)?;
