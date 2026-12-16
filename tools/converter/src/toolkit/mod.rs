@@ -597,7 +597,16 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
     primary: &Path,
     sysroot_dir: &Path,
 ) -> Result<()> {
-    let cache_ready = sysroot_dir.join("libhm_ioscache.so").is_file()
+    build_ioscache_and_data_pack_from_primary_inner(primary, sysroot_dir, false)
+}
+
+fn build_ioscache_and_data_pack_from_primary_inner(
+    primary: &Path,
+    sysroot_dir: &Path,
+    force: bool,
+) -> Result<()> {
+    let cache_ready = !force
+        && sysroot_dir.join("libhm_ioscache.so").is_file()
         && sysroot_dir.join("cache-data.pack").is_file()
         && sysroot_dir.join("cache-info.json").is_file()
         && sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k").is_file();
@@ -619,6 +628,128 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
     write_json(&sysroot_dir.join("cache-info.json"), &info)?;
     let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k"), b"4");
     Ok(())
+}
+
+/// Stream-rebuild ONLY `libhm_ioscache.so`, `cache-data.pack`, `cache-info.json`,
+/// and `libhm_iosboot.so` directly from an `.ipsw` using on-demand AEA mounting
+/// (zero 6 GB temporary DMG on flash, skips full RootFS extraction).
+pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
+    let work_dir = sysroot_dir.join(".ipsw_ioscache_work");
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let fcs_cache = sysroot_dir.join(".fcs_keys");
+
+    let run = (|| -> Result<()> {
+        check_cancelled()?;
+        emit_progress(3, "正在读取 IPSW 固件清单...");
+        let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+        let sys_member = summary
+            .system_os_member
+            .clone()
+            .or_else(|| summary.rootfs_member.clone())
+            .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
+
+        emit_progress(8, "正在直连挂载 SystemOS（零 6 GB 临时镜像）...");
+        let (mut sys_reader, sys_tmp_dmg) = ipsw_fs::ApfsReader::open_ipsw_member(
+            ipsw_path,
+            &sys_member,
+            &fcs_cache,
+            &work_dir,
+            |w, total| {
+                if let Some(scaled) = w.saturating_mul(18).checked_div(total) {
+                    emit_progress(
+                        8 + scaled.min(18) as u32,
+                        &format!(
+                            "解密 SystemOS ({:.1}/{:.1} GB)...",
+                            w as f64 / 1e9,
+                            total as f64 / 1e9
+                        ),
+                    );
+                }
+            },
+        )?;
+
+        let cache_dir = work_dir.join("extracted_cache");
+        emit_progress(18, "正在流式提取 dyld 共享缓存...");
+        let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
+        let primary = extracted_cache
+            .get("dyld_shared_cache_arm64e")
+            .cloned()
+            .or_else(|| extracted_cache.values().next().cloned())
+            .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
+
+        for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+            let dst = sysroot_dir.join(rel);
+            let src = cache_dir.join(rel);
+            if !dst.is_file() && src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+        drop(sys_reader);
+        if let Some(tmp) = sys_tmp_dmg {
+            let _ = std::fs::remove_file(tmp);
+        }
+
+        check_cancelled()?;
+        // Force-rebuild libhm_ioscache.so + cache-data.pack + cache-info.json
+        build_ioscache_and_data_pack_from_primary_inner(&primary, sysroot_dir, true)?;
+        cache::clear_memo();
+        ipsw_fs::drop_path_page_cache(&sysroot_dir.join("libhm_ioscache.so"));
+        ipsw_fs::drop_path_page_cache(&sysroot_dir.join("cache-data.pack"));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        // If dyld / libobjc-trampolines.dylib are still missing locally, pull only those
+        // two small files on-demand from RootFS (takes <1s, zero 6 GB DMG).
+        let need_boot_inputs = !sysroot_dir.join("usr/lib/dyld").is_file()
+            || !sysroot_dir.join("usr/lib/libobjc-trampolines.dylib").is_file();
+        if need_boot_inputs {
+            if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
+                if rootfs_member != sys_member {
+                    emit_progress(84, "正在按需提取 dyld 与 libobjc-trampolines.dylib...");
+                    if let Ok((mut rf_reader, rf_tmp)) = ipsw_fs::ApfsReader::open_ipsw_member(
+                        ipsw_path,
+                        rootfs_member,
+                        &fcs_cache,
+                        &work_dir,
+                        |_, _| {},
+                    ) {
+                        for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+                            let dst = sysroot_dir.join(rel);
+                            if !dst.is_file() {
+                                for vol_idx in 0..rf_reader.volumes().len() {
+                                    if rf_reader.extract_file_to_path(vol_idx, rel, &dst).unwrap_or(false) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        drop(rf_reader);
+                        if let Some(tmp) = rf_tmp {
+                            let _ = std::fs::remove_file(tmp);
+                        }
+                    }
+                }
+            }
+        }
+
+        let dyld_bin = sysroot_dir.join("usr/lib/dyld");
+        let objc_bin = sysroot_dir.join("usr/lib/libobjc-trampolines.dylib");
+        if dyld_bin.is_file() && objc_bin.is_file() {
+            emit_progress(92, "正在重建系统引导库 libhm_iosboot.so...");
+            let boot_so = sysroot_dir.join("libhm_iosboot.so");
+            macho::build_iosboot_so(&dyld_bin, &objc_bin, &boot_so, true, 8)?;
+            let _ = std::fs::write(sysroot_dir.join(".iosboot_v2"), b"1");
+        }
+        emit_progress(100, "iOS 共享缓存重建完成");
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    run
 }
 
 /// end-to-end IPSW import for on-device Android (and desktop) setup:

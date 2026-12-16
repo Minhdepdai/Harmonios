@@ -25,8 +25,10 @@ import {
   startHuaweiSign,
   startImportIpsw,
   startInstallIpa,
+  startUpdateComponent,
   startUpdateRuntime,
-  uninstallApp
+  uninstallApp,
+  UpdateComponentKind
 } from '../model/InstallerBridge';
 
 const DOMAIN = 0x484d;
@@ -163,15 +165,23 @@ struct Index {
     return false;
   }
 
+  private isStep3JobKind(kind: string): boolean {
+    return kind === 'ipsw-env'
+      || kind === 'update-ioscache'
+      || kind === 'update-rootfs'
+      || kind === 'update-runtime'
+      || kind === 'update-app';
+  }
+
   private isStep3InstallLocked(): boolean {
     return this.step === 2
       && this.snapshot !== undefined
       && this.snapshot.job.running
-      && this.snapshot.job.kind === 'ipsw-env';
+      && this.isStep3JobKind(this.snapshot.job.kind);
   }
 
   private shouldShowStep3ProgressCard(): boolean {
-    if (!this.snapshot || this.snapshot.job.kind !== 'ipsw-env') {
+    if (!this.snapshot || !this.isStep3JobKind(this.snapshot.job.kind)) {
       return false;
     }
     if (this.snapshot.job.running) {
@@ -327,8 +337,12 @@ struct Index {
     const uninstallContainerUuid = AppStorage.get<string>('incomingUninstallContainerUuid') ?? '';
     const hasUninstallTarget = cliAction === 'uninstall' &&
       (pkgPath.length > 0 || uninstallBundleId.length > 0 || uninstallContainerUuid.length > 0);
+    const isNoPkgCliAction = cliAction === 'updateRuntime'
+      || cliAction === 'updateRuntimeOnly'
+      || cliAction === 'updateApp'
+      || cliAction === 'factoryReset';
     if (seq === 0 || seq === this.handledIncomingSeq ||
-        (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'factoryReset' && !hasUninstallTarget)) {
+        (pkgPath.length === 0 && !isNoPkgCliAction && !hasUninstallTarget)) {
       return;
     }
     this.handledIncomingSeq = seq;
@@ -425,6 +439,29 @@ struct Index {
       return;
     }
 
+    if (cliAction === 'updateApp' || cliAction === 'updateRuntimeOnly' ||
+        cliAction === 'updateIoscache' || cliAction === 'updateRootfs') {
+      const compMap: Record<string, UpdateComponentKind> = {
+        'updateApp': 'app',
+        'updateRuntimeOnly': 'runtime',
+        'updateIoscache': 'ioscache',
+        'updateRootfs': 'rootfs'
+      };
+      const comp: UpdateComponentKind = compMap[cliAction];
+      this.step = 2;
+      try {
+        this.stageCliJobId(cliJobId);
+        startUpdateComponent(comp, pkgPath);
+        await this.refreshSnapshotNow();
+        this.showToast(`正在单独更新 ${comp}...`);
+      } catch (err) {
+        const msg = `更新 ${comp} 失败: ${String(err)}`;
+        this.writeCliPreconditionError(cliJobId, `update-${comp}`, msg);
+        this.showToast(msg);
+      }
+      return;
+    }
+
     if (cliAction === 'importIpsw') {
       this.step = 2;
       try {
@@ -493,16 +530,20 @@ struct Index {
       this.authSheetVisible = false;
       this.authUrl = '';
     }
-    if (snap.job.kind === 'ipsw-env' && snap.job.running) {
+    if (this.isStep3JobKind(snap.job.kind) && snap.job.running) {
       this.wasIpswJobRunning = true;
       this.step3JobDismissed = false;
-    } else if (this.wasIpswJobRunning && snap.job.kind === 'ipsw-env' && !snap.job.running) {
+    } else if (this.wasIpswJobRunning && this.isStep3JobKind(snap.job.kind) && !snap.job.running) {
       this.wasIpswJobRunning = false;
       this.step3Cancelling = false;
       if (snap.job.done && snap.job.ok) {
-        this.step = 3;
+        if (snap.job.kind === 'ipsw-env') {
+          this.step = 3;
+        } else {
+          this.showToast(snap.job.stage || '组件更新完成');
+        }
       } else if (snap.job.done && snap.job.cancelled) {
-        this.showToast('已取消环境安装');
+        this.showToast('已取消当前安装任务');
       }
     }
     if (!snap.job.running && this.activeIpswFile) {
@@ -685,6 +726,47 @@ struct Index {
       await this.refreshSnapshotNow();
     } catch (err) {
       this.showToast(String(err));
+    }
+  }
+
+  private async onUpdateSingleComponent(comp: UpdateComponentKind): Promise<void> {
+    if (!this.snapshot || !this.snapshot.device.connected || !this.snapshot.signingReady || this.snapshot.job.running) {
+      return;
+    }
+    try {
+      this.step3Cancelling = false;
+      this.step3JobDismissed = false;
+      startUpdateComponent(comp, '');
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.showToast(`更新失败: ${String(err)}`);
+    }
+  }
+
+  private async onPickIpswAndUpdateComponent(comp: UpdateComponentKind): Promise<void> {
+    if (!this.snapshot || !this.snapshot.device.connected || !this.snapshot.signingReady || this.snapshot.job.running) {
+      return;
+    }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const options = new picker.DocumentSelectOptions();
+      options.fileSuffixFilters = ['iOS Firmware|.ipsw'];
+      options.maxSelectNumber = 1;
+      const uris = await new picker.DocumentViewPicker(context).select(options);
+      if (uris.length === 0) {
+        return;
+      }
+      this.closeActiveIpswFd();
+      const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+      this.activeIpswFile = opened;
+      const fdPath = `/proc/self/fd/${opened.fd}`;
+      this.step3Cancelling = false;
+      this.step3JobDismissed = false;
+      startUpdateComponent(comp, fdPath);
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.closeActiveIpswFd();
+      this.showToast(`更新 ${comp} 失败: ${String(err)}`);
     }
   }
 
@@ -1270,10 +1352,10 @@ struct Index {
       return kind === 'huawei-sign';
     }
     if (this.step === 2) {
-      return kind === 'ipsw-env';
+      return this.isStep3JobKind(kind);
     }
     if (this.step === 3) {
-      return kind === 'install-ipa' || kind === 'update-runtime' || kind === 'ipsw-env';
+      return kind === 'install-ipa' || this.isStep3JobKind(kind);
     }
     return false;
   }
@@ -1719,7 +1801,14 @@ struct Index {
   }
 
   @Builder
-  private envStatusGridCell(title: string, detail: string, ok: boolean) {
+  private envStatusGridCell(
+    title: string,
+    detail: string,
+    ok: boolean,
+    actionLabel: string,
+    canUpdate: boolean,
+    onUpdate: () => void
+  ) {
     Column({ space: 6 }) {
       Row({ space: 6 }) {
         SymbolGlyph(ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
@@ -1742,6 +1831,20 @@ struct Index {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
+
+      Button(actionLabel)
+        .width('100%')
+        .height(28)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(canUpdate ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(8)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        .enabled(canUpdate)
+        .opacity(canUpdate ? 1 : 0.45)
+        .margin({ top: 2 })
+        .onClick(() => onUpdate())
     }
     .alignItems(HorizontalAlign.Start)
     .layoutWeight(1)
@@ -1754,32 +1857,57 @@ struct Index {
   private step3StatusGridCard() {
     if (this.snapshot) {
       Column({ space: 10 }) {
+        Row() {
+          Text('组件状态')
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+          Blank()
+          Text('可单独更新任一项')
+            .fontSize(11.5)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .width('100%')
+        .padding({ left: 2, right: 2 })
+
         Row({ space: 10 }) {
           this.envStatusGridCell(
             '果易通',
-            this.snapshot.device.hasLauncher ? `已安装 · v${this.snapshot.device.versionCode}` : '未安装',
-            this.snapshot.device.hasLauncher
+            this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : 'app · 未安装',
+            this.snapshot.device.hasLauncher,
+            '更新 app',
+            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            () => this.onUpdateSingleComponent('app')
           )
           this.envStatusGridCell(
             '运行库',
-            this.snapshot.device.hasRuntime ? `已安装 · v${this.snapshot.device.versionCode}` : '未安装',
-            this.snapshot.device.hasRuntime
+            this.snapshot.device.hasRuntime ? `runtime · v${this.snapshot.device.versionCode}` : 'runtime · 未安装',
+            this.snapshot.device.hasRuntime,
+            '更新 runtime',
+            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            () => this.onUpdateSingleComponent('runtime')
           )
         }
         .width('100%')
 
         Row({ space: 10 }) {
           this.envStatusGridCell(
-            'iOS 共享缓存',
+            '共享缓存',
             (this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
-              ? `已安装 · v${this.snapshot.device.versionCode}`
-              : (this.snapshot.device.hasIoscache ? '本地缓存待同步' : '未安装'),
-            this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady
+              ? `ioscache · v${this.snapshot.device.versionCode}`
+              : (this.snapshot.device.hasIoscache ? 'ioscache · 待同步' : 'ioscache · 未安装'),
+            this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
+            '更新 ioscache',
+            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            () => this.onPickIpswAndUpdateComponent('ioscache')
           )
           this.envStatusGridCell(
-            '完整 iOS 模拟器',
-            this.snapshot.device.hasIossystm ? '已安装 (含系统应用)' : '未安装',
-            this.snapshot.device.hasIossystm === true
+            '系统镜像',
+            this.snapshot.device.hasIossystm ? 'rootfs · 已安装' : 'rootfs · 未安装',
+            this.snapshot.device.hasIossystm === true,
+            '更新 rootfs',
+            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            () => this.onPickIpswAndUpdateComponent('rootfs')
           )
         }
         .width('100%')
@@ -1807,6 +1935,31 @@ struct Index {
     }
   }
 
+  private step3JobTitle(): string {
+    if (!this.snapshot) {
+      return '正在安装运行环境';
+    }
+    const kind = this.snapshot.job.kind;
+    if (!this.snapshot.job.running) {
+      return kind === 'ipsw-env' ? '安装失败' : '更新失败';
+    }
+    if (this.step3Cancelling) {
+      return '正在取消';
+    }
+    switch (kind) {
+      case 'update-app':
+        return '正在更新果易通';
+      case 'update-runtime':
+        return '正在更新运行库';
+      case 'update-ioscache':
+        return '正在更新共享缓存';
+      case 'update-rootfs':
+        return '正在更新系统镜像';
+      default:
+        return '正在安装运行环境';
+    }
+  }
+
   @Builder
   private step3ProgressCard() {
     if (this.snapshot) {
@@ -1822,9 +1975,7 @@ struct Index {
               .fontSize(16)
               .fontColor([$r('app.color.status_danger')])
           }
-          Text(this.snapshot.job.running
-            ? (this.step3Cancelling ? '正在取消安装' : '正在安装运行环境')
-            : '安装失败')
+          Text(this.step3JobTitle())
             .fontSize(14.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.snapshot.job.running

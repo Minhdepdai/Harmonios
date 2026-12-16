@@ -15,6 +15,7 @@ char *hm_ohos_inst_cancel_huawei_sign();
 char *hm_ohos_inst_cancel_job();
 char *hm_ohos_inst_start_import_ipsw(const char *ipsw_path);
 char *hm_ohos_inst_start_update_runtime();
+char *hm_ohos_inst_start_update_component(const char *component, const char *ipsw_path);
 char *hm_ohos_inst_start_factory_reset();
 char *hm_ohos_inst_start_install_ipa(const char *ipa_path, bool launch);
 char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name, const char *bundle_id);
@@ -140,6 +141,15 @@ napi_value NapiStartUpdateRuntime(napi_env env, napi_callback_info) {
     return TakeRustString(env, hm_ohos_inst_start_update_runtime());
 }
 
+napi_value NapiStartUpdateComponent(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string comp = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    std::string ipswPath = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
+    return TakeRustString(env, hm_ohos_inst_start_update_component(comp.c_str(), ipswPath.c_str()));
+}
+
 napi_value NapiStartFactoryReset(napi_env env, napi_callback_info) {
     return TakeRustString(env, hm_ohos_inst_start_factory_reset());
 }
@@ -190,6 +200,7 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"cancelJob", nullptr, NapiCancelJob, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startImportIpsw", nullptr, NapiStartImportIpsw, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startUpdateRuntime", nullptr, NapiStartUpdateRuntime, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startUpdateComponent", nullptr, NapiStartUpdateComponent, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startFactoryReset", nullptr, NapiStartFactoryReset, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startInstallIpa", nullptr, NapiStartInstallIpa, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"launchApp", nullptr, NapiLaunchApp, nullptr, nullptr, nullptr, napi_default, nullptr},

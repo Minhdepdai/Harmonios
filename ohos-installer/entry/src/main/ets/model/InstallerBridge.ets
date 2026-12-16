@@ -189,8 +189,14 @@ export function startImportIpsw(ipswPath: string): void {
   parseEnvelope<Object>(native.startImportIpsw(ipswPath));
 }
 
+export type UpdateComponentKind = 'ioscache' | 'rootfs' | 'runtime' | 'app';
+
 export function startUpdateRuntime(): void {
   parseEnvelope<Object>(native.startUpdateRuntime());
+}
+
+export function startUpdateComponent(component: UpdateComponentKind, ipswPath: string = ''): void {
+  parseEnvelope<Object>(native.startUpdateComponent(component, ipswPath));
 }
 
 export function startFactoryReset(): void {

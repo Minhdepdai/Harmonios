@@ -3579,7 +3579,7 @@ pub fn build_unified_environment_from_ipsw(
 
 /// Streaming variant of [`build_unified_environment_from_ipsw`] that simultaneously:
 /// 1. Decrypts `.dmg.aea` segments on-demand straight from `.ipsw` (no 6 GB temp DMG),
-/// 2. Extracts APFS files in `oid`-sorted batches, and
+/// 2. Extracts APFS files in globally `oid`-sorted order, and
 /// 3. Streams ~240k+ non-overlay files straight into 128 MiB ustar tar shards handed
 ///    off immediately to `shard_pipeline` (`(shard_dir, on_shard)`).
 pub fn build_unified_environment_from_ipsw_streaming<'a>(
@@ -3590,6 +3590,56 @@ pub fn build_unified_environment_from_ipsw_streaming<'a>(
     host_bundle_name: &str,
     version_code: u32,
     shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
+) -> Result<UnifiedEnvBuildResult> {
+    build_unified_environment_from_ipsw_streaming_impl(
+        ipsw_path,
+        sysroot_dir,
+        sim_out_dir,
+        template_ioscache_hsp,
+        host_bundle_name,
+        version_code,
+        shard_pipeline,
+        false,
+    )
+}
+
+/// RootFS-only streaming variant: reuses the existing local `sysroot/libhm_ioscache.so`
+/// (skipping `libhm_ioscache.so` + `cache-data.pack` rebuild), streams SystemOS + RootFS
+/// directly into `shard_pipeline`, and builds `iossystm-unsigned.hsp`.
+pub fn build_rootfs_only_from_ipsw_streaming<'a>(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    sim_out_dir: &Path,
+    template_ioscache_hsp: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
+) -> Result<UnifiedEnvBuildResult> {
+    if !sysroot_dir.join("libhm_ioscache.so").is_file() {
+        return Err("本地缺少 libhm_ioscache.so，请先单独更新「iOS 共享缓存」或执行完整安装".into());
+    }
+    build_unified_environment_from_ipsw_streaming_impl(
+        ipsw_path,
+        sysroot_dir,
+        sim_out_dir,
+        template_ioscache_hsp,
+        host_bundle_name,
+        version_code,
+        shard_pipeline,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_unified_environment_from_ipsw_streaming_impl<'a>(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    sim_out_dir: &Path,
+    template_ioscache_hsp: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
+    skip_ioscache_build: bool,
 ) -> Result<UnifiedEnvBuildResult> {
     fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(sim_out_dir).map_err(|e| e.to_string())?;
@@ -3726,11 +3776,14 @@ pub fn build_unified_environment_from_ipsw_streaming<'a>(
     }
 
     super::check_cancelled()?;
-    // Build sysroot/libhm_ioscache.so + cache-data.pack + cache-info.json before RootFS.
-    // Note: `libhm_iosboot.so` requires `/usr/lib/dyld` and `/usr/lib/libobjc-trampolines.dylib`,
-    // which live in RootFS (Pass 2) on iOS 17–27 IPSWs, so it is built right after Pass 2.
-    super::emit_progress(33, "正在构建系统共享缓存与数据包...");
-    super::build_ioscache_and_data_pack_from_primary(&primary_cache, sysroot_dir)?;
+    // Build sysroot/libhm_ioscache.so + cache-data.pack + cache-info.json before RootFS
+    // (skipped in RootFS-only update mode where existing libhm_ioscache.so is reused).
+    if skip_ioscache_build {
+        super::emit_progress(33, "复用现有系统共享缓存 (libhm_ioscache.so)，跳过重建...");
+    } else {
+        super::emit_progress(33, "正在构建系统共享缓存与数据包...");
+        super::build_ioscache_and_data_pack_from_primary(&primary_cache, sysroot_dir)?;
+    }
     // Release Pass 1 global `dyld_shared_cache` memo + page cache before entering
     // Pass 2 (RootFS on-demand decrypt & streaming extraction) so phone RAM stays bounded.
     super::cache::clear_memo();
@@ -3847,7 +3900,7 @@ pub fn build_unified_environment_from_ipsw_streaming<'a>(
             }
         }
     }
-    {
+    if !skip_ioscache_build || !sysroot_dir.join("libhm_iosboot.so").is_file() {
         super::emit_progress(74, "正在构建系统引导库 libhm_iosboot.so...");
         let boot_so = sysroot_dir.join("libhm_iosboot.so");
         let dyld_bin = sysroot_dir.join("usr/lib/dyld");

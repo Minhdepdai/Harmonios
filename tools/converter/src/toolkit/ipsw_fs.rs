@@ -634,6 +634,82 @@ const APFS_GPT_GUID: [u8; 16] = [
     0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
 ];
 
+/// Bounded 8 MiB (2,048 × 4 KiB) second-chance (clock) block cache inside
+/// `ContainerSlice` dedicated to exact 4 KiB aligned APFS metadata/B-tree reads.
+/// Keeps APFS OMAP + Catalog + Fext internal B-tree nodes permanently hot in RAM
+/// without polluting or evicting bulk file-data segments in `AeaRandomAccess`.
+const APFS_BLOCK_CACHE_SLOTS: usize = 2048;
+
+struct ApfsBlockSlot {
+    offset: u64,
+    data: Box<[u8; 4096]>,
+    referenced: bool,
+}
+
+struct ApfsBlockCache {
+    index: std::collections::HashMap<u64, usize>,
+    slots: Vec<ApfsBlockSlot>,
+    hand: usize,
+}
+
+impl ApfsBlockCache {
+    fn new() -> Self {
+        Self {
+            index: std::collections::HashMap::with_capacity(APFS_BLOCK_CACHE_SLOTS),
+            slots: Vec::new(),
+            hand: 0,
+        }
+    }
+
+    fn get(&mut self, offset: u64, out: &mut [u8]) -> bool {
+        if let Some(&slot_idx) = self.index.get(&offset) {
+            let slot = &mut self.slots[slot_idx];
+            slot.referenced = true;
+            out.copy_from_slice(&slot.data[..]);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(&mut self, offset: u64, data: &[u8]) {
+        if data.len() != 4096 {
+            return;
+        }
+        if let Some(&slot_idx) = self.index.get(&offset) {
+            self.slots[slot_idx].referenced = true;
+            return;
+        }
+        if self.slots.len() < APFS_BLOCK_CACHE_SLOTS {
+            let mut boxed = Box::new([0u8; 4096]);
+            boxed.copy_from_slice(data);
+            let slot_idx = self.slots.len();
+            self.slots.push(ApfsBlockSlot {
+                offset,
+                data: boxed,
+                referenced: true,
+            });
+            self.index.insert(offset, slot_idx);
+            return;
+        }
+        loop {
+            let slot_idx = self.hand;
+            self.hand = (self.hand + 1) % APFS_BLOCK_CACHE_SLOTS;
+            if self.slots[slot_idx].referenced {
+                self.slots[slot_idx].referenced = false;
+            } else {
+                let old_off = self.slots[slot_idx].offset;
+                self.index.remove(&old_off);
+                self.slots[slot_idx].offset = offset;
+                self.slots[slot_idx].data.copy_from_slice(data);
+                self.slots[slot_idx].referenced = true;
+                self.index.insert(offset, slot_idx);
+                return;
+            }
+        }
+    }
+}
+
 /// `Read + Seek` adapter exposing an APFS container slice inside a `DiskImage`
 /// (raw partition, GPT disk image, or UDIF compressed `.dmg`) at `base_offset`.
 struct ContainerSlice {
@@ -641,6 +717,7 @@ struct ContainerSlice {
     base_offset: u64,
     len: u64,
     pos: u64,
+    block_cache: ApfsBlockCache,
 }
 
 impl ContainerSlice {
@@ -651,6 +728,7 @@ impl ContainerSlice {
             base_offset,
             len,
             pos: 0,
+            block_cache: ApfsBlockCache::new(),
         }
     }
 }
@@ -661,6 +739,11 @@ impl Read for ContainerSlice {
             return Ok(0);
         }
         let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let is_4k_block = avail == 4096 && (self.pos & 4095) == 0;
+        if is_4k_block && self.block_cache.get(self.pos, &mut buf[..4096]) {
+            self.pos += 4096;
+            return Ok(4096);
+        }
         let mut guard = self
             .image
             .lock()
@@ -668,6 +751,10 @@ impl Read for ContainerSlice {
         guard
             .read_into(self.base_offset + self.pos, &mut buf[..avail])
             .map_err(std::io::Error::other)?;
+        drop(guard);
+        if is_4k_block {
+            self.block_cache.insert(self.pos, &buf[..4096]);
+        }
         self.pos += avail as u64;
         Ok(avail)
     }
@@ -1343,11 +1430,13 @@ impl ApfsReader {
         Ok(stats)
     }
 
-    /// Stream an APFS volume with `oid`-sorted batch reads (ideal for on-demand
-    /// random-access AEA DMGs): files matching `should_stage_local` are written
-    /// to `local_root` for local Pass-3 compilation, while all other ~240k+ files
-    /// and symlinks are handed straight to `on_stream_file` / `on_stream_symlink`
-    /// without ever creating 250k tiny files on local flash.
+    /// Stream an APFS volume in a single globally `oid`-sorted sweep (ideal for
+    /// on-demand random-access AEA DMGs):
+    /// 1. Walk the APFS directory tree once (B-tree stays hot in `ContainerSlice`'s
+    ///    8 MiB block cache) collecting all symlinks and regular files (~18 MB for 250k entries).
+    /// 2. Sort all symlinks and files globally by inode OID so both Catalog B-tree
+    ///    leaves and 1 MiB AEA data segments are read in ONE monotonic sweep with
+    ///    multi-core sequential prefetch — eliminating cross-batch LRU thrashing.
     #[allow(clippy::too_many_arguments)]
     pub fn extract_volume_streaming<F, L, S, SE, P>(
         &mut self,
@@ -1368,7 +1457,6 @@ impl ApfsReader {
         SE: FnMut(&str, StreamedPayload<'_>) -> Result<()>,
         P: FnMut(&FullExtractStats),
     {
-        const OID_BATCH_SIZE: usize = 4096;
         const INLINE_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
 
         let mut stats = FullExtractStats::default();
@@ -1381,235 +1469,12 @@ impl ApfsReader {
         };
         let mut stack = vec![(root_oid, String::new())];
         let mut symlinks_supported = true;
-        let mut pending_files: Vec<(u64, String, String)> = Vec::with_capacity(OID_BATCH_SIZE);
+        let mut all_symlinks: Vec<(u64, String, String)> = Vec::new();
+        let mut all_files: Vec<(u64, String, String)> = Vec::new();
         let mut reusable_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
-        let flush_batch = |volumes: &mut [apfs::ApfsVolume<ContainerSlice>],
-                           pending: &mut Vec<(u64, String, String)>,
-                           buf: &mut Vec<u8>,
-                           stats: &mut FullExtractStats,
-                           max_bytes_for: &mut L,
-                           should_stage_local: &mut S,
-                           on_stream_entry: &mut SE,
-                           on_progress: &mut P|
-         -> Result<()> {
-            if pending.is_empty() {
-                return Ok(());
-            }
-            // Sort by APFS inode OID so extent reads sweep nearly monotonically across AEA segments.
-            pending.sort_unstable_by_key(|(oid, _, _)| *oid);
-            for (oid, guest_rel, name) in pending.drain(..) {
-                if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(64) {
-                    super::check_cancelled()?;
-                }
-                let max_bytes = max_bytes_for(&guest_rel, &name);
-                if should_stage_local(&guest_rel, &name) {
-                    let dest = local_root.join(&guest_rel);
-                    let existing_meta = std::fs::symlink_metadata(&dest);
-                    if !overwrite_local && existing_meta.is_ok() {
-                        continue;
-                    }
-                    if existing_meta.as_ref().is_ok_and(|m| m.is_dir()) {
-                        continue;
-                    }
-                    if overwrite_local
-                        && existing_meta
-                            .as_ref()
-                            .is_ok_and(|m| m.file_type().is_symlink())
-                    {
-                        let _ = std::fs::remove_file(&dest);
-                    }
-                    struct LazyLocalWriter<'a> {
-                        dest: &'a Path,
-                        writer: Option<std::io::BufWriter<File>>,
-                    }
-                    impl std::io::Write for LazyLocalWriter<'_> {
-                        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                            if self.writer.is_none() {
-                                if let Some(parent) = self.dest.parent() {
-                                    std::fs::create_dir_all(parent)?;
-                                }
-                                self.writer =
-                                    Some(std::io::BufWriter::new(File::create(self.dest)?));
-                            }
-                            self.writer.as_mut().unwrap().write(data)
-                        }
-                        fn flush(&mut self) -> std::io::Result<()> {
-                            if let Some(w) = self.writer.as_mut() {
-                                w.flush()
-                            } else {
-                                Ok(())
-                            }
-                        }
-                    }
-                    let mut out = LazyLocalWriter {
-                        dest: &dest,
-                        writer: None,
-                    };
-                    let res = {
-                        let vol = volumes
-                            .get_mut(vol_idx)
-                            .ok_or("APFS volume index out of range")?;
-                        vol.read_file_to_by_inode_limited(oid, &mut out, max_bytes)
-                    };
-                    let wrote_empty = out.writer.is_none();
-                    let created_path = !wrote_empty;
-                    if let Some(mut bw) = out.writer.take() {
-                        let _ = std::io::Write::flush(&mut bw);
-                        if res.as_ref().is_ok_and(|&w| w >= 256 * 1024) {
-                            drop_file_page_cache(bw.get_ref());
-                        }
-                    }
-                    drop(out);
-                    match res {
-                        Ok(written) => {
-                            if wrote_empty {
-                                if let Some(parent) = dest.parent() {
-                                    std::fs::create_dir_all(parent).map_err(|e| {
-                                        format!("mkdir {}: {e}", parent.display())
-                                    })?;
-                                }
-                                File::create(&dest).map_err(|e| {
-                                    format!("create {}: {e}", dest.display())
-                                })?;
-                            }
-                            stats.files += 1;
-                            stats.bytes += written;
-                            if (stats.files + stats.symlinks).is_multiple_of(256) {
-                                on_progress(stats);
-                            }
-                        }
-                        Err(apfs::ApfsError::OutputTooLarge { .. }) => {
-                            if created_path {
-                                let _ = std::fs::remove_file(&dest);
-                            }
-                            stats.skipped_entries += 1;
-                        }
-                        Err(apfs::ApfsError::FileNotFound(_))
-                        | Err(apfs::ApfsError::NotADirectory(_)) => {
-                            if created_path {
-                                let _ = std::fs::remove_file(&dest);
-                            }
-                        }
-                        Err(e) => {
-                            if created_path {
-                                let _ = std::fs::remove_file(&dest);
-                            }
-                            return Err(format!("APFS extract '{guest_rel}': {e}"));
-                        }
-                    }
-                } else {
-                    // Stream directly into reusable memory buffer (<= 4 MiB) or spill file
-                    buf.clear();
-                    struct HybridWriter<'a> {
-                        buf: &'a mut Vec<u8>,
-                        spill_path: &'a Path,
-                        spill: Option<std::io::BufWriter<File>>,
-                        written: u64,
-                    }
-                    impl std::io::Write for HybridWriter<'_> {
-                        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                            if self.spill.is_none()
-                                && self.buf.len().saturating_add(data.len()) <= INLINE_BUFFER_LIMIT
-                            {
-                                self.buf.extend_from_slice(data);
-                                self.written += data.len() as u64;
-                                return Ok(data.len());
-                            }
-                            if self.spill.is_none() {
-                                if let Some(parent) = self.spill_path.parent() {
-                                    std::fs::create_dir_all(parent)?;
-                                }
-                                let mut bw = std::io::BufWriter::with_capacity(
-                                    256 * 1024,
-                                    File::create(self.spill_path)?,
-                                );
-                                if !self.buf.is_empty() {
-                                    std::io::Write::write_all(&mut bw, self.buf)?;
-                                    self.buf.clear();
-                                }
-                                self.spill = Some(bw);
-                            }
-                            let n = self.spill.as_mut().unwrap().write(data)?;
-                            self.written += n as u64;
-                            Ok(n)
-                        }
-                        fn flush(&mut self) -> std::io::Result<()> {
-                            if let Some(w) = self.spill.as_mut() {
-                                w.flush()
-                            } else {
-                                Ok(())
-                            }
-                        }
-                    }
-
-                    let mut hw = HybridWriter {
-                        buf,
-                        spill_path,
-                        spill: None,
-                        written: 0,
-                    };
-                    let res = {
-                        let vol = volumes
-                            .get_mut(vol_idx)
-                            .ok_or("APFS volume index out of range")?;
-                        vol.read_file_to_by_inode_limited(oid, &mut hw, max_bytes)
-                    };
-                    let used_spill = hw.spill.is_some();
-                    if let Some(mut bw) = hw.spill.take() {
-                        let _ = std::io::Write::flush(&mut bw);
-                        drop_file_page_cache(bw.get_ref());
-                    }
-                    let written_len = hw.written;
-                    drop(hw);
-                    // Shrink reusable buffer if a one-off ~4 MiB file expanded it unnecessarily.
-                    match res {
-                        Ok(written) => {
-                            let emit_res = if used_spill {
-                                let r = on_stream_entry(
-                                    &guest_rel,
-                                    StreamedPayload::SpillFile(spill_path, written_len),
-                                );
-                                let _ = std::fs::remove_file(spill_path);
-                                r
-                            } else {
-                                on_stream_entry(&guest_rel, StreamedPayload::Bytes(buf.as_slice()))
-                            };
-                            if buf.capacity() > 1024 * 1024 {
-                                buf.clear();
-                                buf.shrink_to(256 * 1024);
-                            }
-                            emit_res?;
-                            stats.files += 1;
-                            stats.bytes += written;
-                            if (stats.files + stats.symlinks).is_multiple_of(256) {
-                                on_progress(stats);
-                            }
-                        }
-                        Err(apfs::ApfsError::OutputTooLarge { .. }) => {
-                            if used_spill {
-                                let _ = std::fs::remove_file(spill_path);
-                            }
-                            stats.skipped_entries += 1;
-                        }
-                        Err(apfs::ApfsError::FileNotFound(_))
-                        | Err(apfs::ApfsError::NotADirectory(_)) => {
-                            if used_spill {
-                                let _ = std::fs::remove_file(spill_path);
-                            }
-                        }
-                        Err(e) => {
-                            if used_spill {
-                                let _ = std::fs::remove_file(spill_path);
-                            }
-                            return Err(format!("APFS extract '{guest_rel}': {e}"));
-                        }
-                    }
-                }
-            }
-            Ok(())
-        };
-
+        // Phase 1: Single metadata-only directory walk (touches only APFS Catalog/OMAP B-tree).
+        let mut walked_entries = 0usize;
         while let Some((dir_oid, cur_rel)) = stack.pop() {
             super::check_cancelled()?;
             let entries = {
@@ -1625,7 +1490,8 @@ impl ApfsReader {
                 }
             };
             for entry in entries {
-                if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(64) {
+                walked_entries += 1;
+                if walked_entries.is_multiple_of(256) {
                     super::check_cancelled()?;
                 }
                 if entry.name == "."
@@ -1658,79 +1524,277 @@ impl ApfsReader {
                         stack.push((entry.oid, raw_rel));
                     }
                     apfs::EntryKind::Symlink => {
-                        let target_opt = {
-                            let vol = self
-                                .volumes
-                                .get_mut(vol_idx)
-                                .ok_or("APFS volume index out of range")?;
-                            match vol.read_symlink_by_inode(entry.oid) {
-                                Ok(t) => t,
-                                Err(apfs::ApfsError::FileNotFound(_))
-                                | Err(apfs::ApfsError::NotADirectory(_)) => None,
-                                Err(e) => {
-                                    return Err(format!("APFS symlink '{guest_rel}': {e}"))
-                                }
-                            }
-                        };
-                        if let Some(target) = target_opt.filter(|t| !t.is_empty()) {
-                            if should_stage_local(guest_rel, &entry.name) {
-                                let dest = local_root.join(guest_rel);
-                                let existing_meta = std::fs::symlink_metadata(&dest);
-                                let existing = existing_meta.is_ok();
-                                if overwrite_local || !existing {
-                                    if existing {
-                                        if existing_meta.is_ok_and(|m| m.is_dir()) {
-                                            continue;
-                                        }
-                                        let _ = std::fs::remove_file(&dest);
-                                    }
-                                    if let Some(parent) = dest.parent() {
-                                        std::fs::create_dir_all(parent)
-                                            .map_err(|e| e.to_string())?;
-                                    }
-                                    write_symlink_or_virtual(
-                                        &target,
-                                        &dest,
-                                        &mut symlinks_supported,
-                                    )?;
-                                }
-                            } else {
-                                on_stream_entry(guest_rel, StreamedPayload::Symlink(&target))?;
-                            }
-                            stats.symlinks += 1;
-                            if (stats.files + stats.symlinks).is_multiple_of(256) {
-                                on_progress(&stats);
-                            }
-                        }
+                        all_symlinks.push((entry.oid, guest_rel.to_string(), entry.name));
                     }
                     apfs::EntryKind::File => {
-                        pending_files.push((entry.oid, guest_rel.to_string(), entry.name));
-                        if pending_files.len() >= OID_BATCH_SIZE {
-                            flush_batch(
-                                &mut self.volumes,
-                                &mut pending_files,
-                                &mut reusable_buf,
-                                &mut stats,
-                                &mut max_bytes_for,
-                                &mut should_stage_local,
-                                &mut on_stream_entry,
-                                &mut on_progress,
-                            )?;
-                        }
+                        all_files.push((entry.oid, guest_rel.to_string(), entry.name));
                     }
                 }
             }
         }
-        flush_batch(
-            &mut self.volumes,
-            &mut pending_files,
-            &mut reusable_buf,
-            &mut stats,
-            &mut max_bytes_for,
-            &mut should_stage_local,
-            &mut on_stream_entry,
-            &mut on_progress,
-        )?;
+        drop(stack);
+
+        // Phase 2: Globally sort symlinks by OID so symlink xattr reads sweep Catalog B-tree once.
+        all_symlinks.sort_unstable_by_key(|(oid, _, _)| *oid);
+        for (oid, guest_rel, name) in all_symlinks {
+            if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(128) {
+                super::check_cancelled()?;
+            }
+            let target_opt = {
+                let vol = self
+                    .volumes
+                    .get_mut(vol_idx)
+                    .ok_or("APFS volume index out of range")?;
+                match vol.read_symlink_by_inode(oid) {
+                    Ok(t) => t,
+                    Err(apfs::ApfsError::FileNotFound(_))
+                    | Err(apfs::ApfsError::NotADirectory(_)) => None,
+                    Err(e) => return Err(format!("APFS symlink '{guest_rel}': {e}")),
+                }
+            };
+            if let Some(target) = target_opt.filter(|t| !t.is_empty()) {
+                if should_stage_local(&guest_rel, &name) {
+                    let dest = local_root.join(&guest_rel);
+                    let existing_meta = std::fs::symlink_metadata(&dest);
+                    let existing = existing_meta.is_ok();
+                    if overwrite_local || !existing {
+                        if existing {
+                            if existing_meta.is_ok_and(|m| m.is_dir()) {
+                                continue;
+                            }
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        write_symlink_or_virtual(&target, &dest, &mut symlinks_supported)?;
+                    }
+                } else {
+                    on_stream_entry(&guest_rel, StreamedPayload::Symlink(&target))?;
+                }
+                stats.symlinks += 1;
+                if (stats.files + stats.symlinks).is_multiple_of(512) {
+                    on_progress(&stats);
+                }
+            }
+        }
+
+        // Phase 3: Globally sort ALL files by APFS inode OID so Catalog leaves & 1 MiB AEA
+        // segments are swept monotonically in ONE pass (activating parallel read-ahead prefetch).
+        all_files.sort_unstable_by_key(|(oid, _, _)| *oid);
+        for (oid, guest_rel, name) in all_files {
+            if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(64) {
+                super::check_cancelled()?;
+            }
+            let max_bytes = max_bytes_for(&guest_rel, &name);
+            if should_stage_local(&guest_rel, &name) {
+                let dest = local_root.join(&guest_rel);
+                let existing_meta = std::fs::symlink_metadata(&dest);
+                if !overwrite_local && existing_meta.is_ok() {
+                    continue;
+                }
+                if existing_meta.as_ref().is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                if overwrite_local
+                    && existing_meta
+                        .as_ref()
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                struct LazyLocalWriter<'a> {
+                    dest: &'a Path,
+                    writer: Option<std::io::BufWriter<File>>,
+                }
+                impl std::io::Write for LazyLocalWriter<'_> {
+                    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                        if self.writer.is_none() {
+                            if let Some(parent) = self.dest.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            self.writer =
+                                Some(std::io::BufWriter::new(File::create(self.dest)?));
+                        }
+                        self.writer.as_mut().unwrap().write(data)
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        if let Some(w) = self.writer.as_mut() {
+                            w.flush()
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+                let mut out = LazyLocalWriter {
+                    dest: &dest,
+                    writer: None,
+                };
+                let res = {
+                    let vol = self
+                        .volumes
+                        .get_mut(vol_idx)
+                        .ok_or("APFS volume index out of range")?;
+                    vol.read_file_to_by_inode_limited(oid, &mut out, max_bytes)
+                };
+                let wrote_empty = out.writer.is_none();
+                let created_path = !wrote_empty;
+                if let Some(mut bw) = out.writer.take() {
+                    let _ = std::io::Write::flush(&mut bw);
+                    if res.as_ref().is_ok_and(|&w| w >= 256 * 1024) {
+                        drop_file_page_cache(bw.get_ref());
+                    }
+                }
+                drop(out);
+                match res {
+                    Ok(written) => {
+                        if wrote_empty {
+                            if let Some(parent) = dest.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    format!("mkdir {}: {e}", parent.display())
+                                })?;
+                            }
+                            File::create(&dest).map_err(|e| {
+                                format!("create {}: {e}", dest.display())
+                            })?;
+                        }
+                        stats.files += 1;
+                        stats.bytes += written;
+                        if (stats.files + stats.symlinks).is_multiple_of(256) {
+                            on_progress(&stats);
+                        }
+                    }
+                    Err(apfs::ApfsError::OutputTooLarge { .. }) => {
+                        if created_path {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        stats.skipped_entries += 1;
+                    }
+                    Err(apfs::ApfsError::FileNotFound(_))
+                    | Err(apfs::ApfsError::NotADirectory(_)) => {
+                        if created_path {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                    }
+                    Err(e) => {
+                        if created_path {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        return Err(format!("APFS extract '{guest_rel}': {e}"));
+                    }
+                }
+            } else {
+                // Stream directly into reusable memory buffer (<= 4 MiB) or spill file
+                reusable_buf.clear();
+                struct HybridWriter<'a> {
+                    buf: &'a mut Vec<u8>,
+                    spill_path: &'a Path,
+                    spill: Option<std::io::BufWriter<File>>,
+                    written: u64,
+                }
+                impl std::io::Write for HybridWriter<'_> {
+                    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                        if self.spill.is_none()
+                            && self.buf.len().saturating_add(data.len()) <= INLINE_BUFFER_LIMIT
+                        {
+                            self.buf.extend_from_slice(data);
+                            self.written += data.len() as u64;
+                            return Ok(data.len());
+                        }
+                        if self.spill.is_none() {
+                            if let Some(parent) = self.spill_path.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            let mut bw = std::io::BufWriter::with_capacity(
+                                256 * 1024,
+                                File::create(self.spill_path)?,
+                            );
+                            if !self.buf.is_empty() {
+                                std::io::Write::write_all(&mut bw, self.buf)?;
+                                self.buf.clear();
+                            }
+                            self.spill = Some(bw);
+                        }
+                        let n = self.spill.as_mut().unwrap().write(data)?;
+                        self.written += n as u64;
+                        Ok(n)
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        if let Some(w) = self.spill.as_mut() {
+                            w.flush()
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+
+                let mut hw = HybridWriter {
+                    buf: &mut reusable_buf,
+                    spill_path,
+                    spill: None,
+                    written: 0,
+                };
+                let res = {
+                    let vol = self
+                        .volumes
+                        .get_mut(vol_idx)
+                        .ok_or("APFS volume index out of range")?;
+                    vol.read_file_to_by_inode_limited(oid, &mut hw, max_bytes)
+                };
+                let used_spill = hw.spill.is_some();
+                if let Some(mut bw) = hw.spill.take() {
+                    let _ = std::io::Write::flush(&mut bw);
+                    drop_file_page_cache(bw.get_ref());
+                }
+                let written_len = hw.written;
+                drop(hw);
+                match res {
+                    Ok(written) => {
+                        let emit_res = if used_spill {
+                            let r = on_stream_entry(
+                                &guest_rel,
+                                StreamedPayload::SpillFile(spill_path, written_len),
+                            );
+                            let _ = std::fs::remove_file(spill_path);
+                            r
+                        } else {
+                            on_stream_entry(
+                                &guest_rel,
+                                StreamedPayload::Bytes(reusable_buf.as_slice()),
+                            )
+                        };
+                        if reusable_buf.capacity() > 1024 * 1024 {
+                            reusable_buf.clear();
+                            reusable_buf.shrink_to(256 * 1024);
+                        }
+                        emit_res?;
+                        stats.files += 1;
+                        stats.bytes += written;
+                        if (stats.files + stats.symlinks).is_multiple_of(256) {
+                            on_progress(&stats);
+                        }
+                    }
+                    Err(apfs::ApfsError::OutputTooLarge { .. }) => {
+                        if used_spill {
+                            let _ = std::fs::remove_file(spill_path);
+                        }
+                        stats.skipped_entries += 1;
+                    }
+                    Err(apfs::ApfsError::FileNotFound(_))
+                    | Err(apfs::ApfsError::NotADirectory(_)) => {
+                        if used_spill {
+                            let _ = std::fs::remove_file(spill_path);
+                        }
+                    }
+                    Err(e) => {
+                        if used_spill {
+                            let _ = std::fs::remove_file(spill_path);
+                        }
+                        return Err(format!("APFS extract '{guest_rel}': {e}"));
+                    }
+                }
+            }
+        }
         on_progress(&stats);
         Ok(stats)
     }

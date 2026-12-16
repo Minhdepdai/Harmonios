@@ -1,3 +1,19 @@
+### 2026-12-16 提速流式 RootFS 解密解压（多核 AEA 预取 + APFS B-tree 块缓存 + 全局单趟排序）并支持单独更新 `ioscache / rootfs / runtime / app`
+
+1. **流式 RootFS 提速改造（保留零 6 GB 临时 DMG + ~250–300 MB 低 RSS）**：
+   - **定位真机瓶颈（`MRT-AL10`，PID `22764`）**：首版三段流式管道内存极稳（`VmRSS = 244–268 MB`），但真机实测推送 128 MB 分片间隔 10.5–19.4s（平均 ~7–12 MB/s），单线程 `TID 24234` 吃满 1 核。根因：① `AeaRandomAccess::read_into` 单线程调用 `AeaReader::get_segment()`；② 4,096 文件小批次 + 24 MiB 混合 LRU 导致 APFS B-tree 元数据读与跨目录文件读取互相挤占，同一个 1 MiB AEA 分段被反复重复 AES-GCM 解密 + LZFSE 解压。
+   - **三项协同加速**：
+     1. **[reader.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/aea-tools/src/reader.rs)**：新增 `AeaReader::get_segments_parallel(&mut self, keys)`，串行批量读密文后用 `rayon` 多核并行做 AES-256-GCM + LZFSE + SHA-256 校验；`get_segment` 预分配 `Vec::with_capacity(expected_size)`。
+     2. **[aea_decrypt.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/aea_decrypt.rs)**：`AeaRandomAccess` 分段缓存提升至 48 MiB，新增自适应顺序预取（顺序扫盘或多段读取触发最多 8 段 `get_segments_parallel` 并行解码；孤立随机 seek 仍只解 1 段不浪费 CPU）。
+     3. **[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)**：`ContainerSlice` 新增独立 8 MiB（2,048 × 4 KiB）Clock 块缓存专供 4 KiB 对齐的 APFS B-tree/OMAP/Fext 元数据读取，避免冲刷 AEA 数据缓存；`ApfsReader::extract_volume_streaming` 升级为全卷先扫目录索引 → 全局按 `oid` 排序 → 单趟顺序流式提取，彻底消除跨批重复解密。
+2. **支持单独更新 `ioscache` / `rootfs` / `runtime` / `app`**：
+   - **[mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)**：新增 `rebuild_ioscache_from_ipsw()`（直连 AEA 按需挂载，零 6 GB DMG，强制重建 `libhm_ioscache.so`、`cache-data.pack`、`cache-info.json` 及 `libhm_iosboot.so`）。
+   - **[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)**：新增 `build_rootfs_only_from_ipsw_streaming()`（复用本地 `libhm_ioscache.so`，跳过缓存重建，仅流式直写 RootFS 分片并构建 `iossystm-unsigned.hsp`）。
+   - **[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)**：新增 `startUpdateComponent(component, ipswPath)` 全链路接口与第 3 步「组件状态」2×2 卡片内独立按钮（`更新 app` / `更新 runtime` 无需选 IPSW；`更新 ioscache` / `更新 rootfs` 通过零拷贝 `/proc/self/fd/<fd>` 选 IPSW 单独更新），并支持 `cliAction` (`updateApp` / `updateRuntimeOnly` / `updateIoscache` / `updateRootfs`)。
+3. **验证证据**：
+   - 宿主机单测：`tools/converter` lib **90 passed, 0 failed**；`ohos-installer/rust` **2 passed, 0 failed**。
+   - 真机构建与实测：`./ohos-installer/scripts/package_installer.sh --install 10.0.0.140:37269` 成功编译签名并安装至 `MRT-AL10`（`vCode 1000472`）；真机截屏确认第 3 步 4 个组件卡片（`果易通 / 更新 app`、`运行库 / 更新 runtime`、`共享缓存 / 更新 ioscache`、`系统镜像 / 更新 rootfs`）排版完整无截断；真机点击「更新 app」实测 ~3s 单独完成 `harmonios.hap` 签名与 BMS 原地更新（`PACKAGE_CHANGED fun.oboard.harmonios`），未触碰其余 3 个组件。
+
 ### 2026-12-16 修复状态栏 Wi-Fi / 蓝牙实时显示与宿主蓝牙状态同步（`vCode 1000450`–`1000451`）
 
 1. **根因与修复**：

@@ -123,6 +123,19 @@ pub extern "C" fn hm_ohos_inst_start_update_runtime() -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn hm_ohos_inst_start_update_component(
+    component: *const c_char,
+    ipsw_path: *const c_char,
+) -> *mut c_char {
+    let comp = cstr(component);
+    let path = cstr(ipsw_path);
+    match OhosInstallerEngine::get().and_then(|eng| eng.start_update_component(comp, path)) {
+        Ok(()) => ok_json(json!({ "started": true })),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn hm_ohos_inst_start_factory_reset() -> *mut c_char {
     match OhosInstallerEngine::get().and_then(|eng| eng.start_factory_reset()) {
         Ok(()) => ok_json(json!({ "started": true })),

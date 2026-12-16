@@ -281,12 +281,16 @@ struct AeaSegmentIndex {
     is_zero: bool,
 }
 
-const AEA_RANDOM_LRU_MAX_BYTES: usize = 24 * 1024 * 1024; // 24 MiB bounded segment LRU
+const AEA_RANDOM_LRU_MAX_BYTES: usize = 48 * 1024 * 1024; // 48 MiB bounded segment LRU
+const AEA_RANDOM_PREFETCH_BATCH: usize = 8; // Decode up to 8 consecutive 1 MiB segments in parallel
 const AEA_RANDOM_FADVISE_INTERVAL: u64 = 64 * 1024 * 1024;
 
 /// On-demand random-access decryptor over an Apple Encrypted Archive (`.dmg.aea`),
 /// backed directly by a ZIP-Stored `SubFile` inside `.ipsw` so 5–6 GB DMGs never
 /// need to be decrypted onto flash before APFS extraction.
+/// Uses adaptive multi-core sequential prefetch (`get_segments_parallel`) when
+/// sweeping monotonically across segments, while keeping isolated random seeks
+/// single-segment so metadata jumps never waste CPU.
 pub struct AeaRandomAccess {
     reader: AeaReader<SubFile>,
     segments: Vec<AeaSegmentIndex>,
@@ -294,6 +298,8 @@ pub struct AeaRandomAccess {
     lru: std::collections::VecDeque<((u32, u32), Vec<u8>)>,
     lru_bytes: usize,
     bytes_read_since_advise: u64,
+    last_miss_idx: Option<usize>,
+    prefetch_end_idx: usize,
 }
 
 impl AeaRandomAccess {
@@ -339,10 +345,33 @@ impl AeaRandomAccess {
             reader,
             segments,
             total_len: logical_cursor,
-            lru: std::collections::VecDeque::with_capacity(32),
+            lru: std::collections::VecDeque::with_capacity(64),
             lru_bytes: 0,
             bytes_read_since_advise: 0,
+            last_miss_idx: None,
+            prefetch_end_idx: 0,
         })
+    }
+
+    fn insert_lru(&mut self, key: (u32, u32), data: Vec<u8>) {
+        let seg_len = data.len();
+        if seg_len > AEA_RANDOM_LRU_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.lru.iter().position(|(k, _)| *k == key) {
+            if let Some((_, old)) = self.lru.remove(pos) {
+                self.lru_bytes = self.lru_bytes.saturating_sub(old.len());
+            }
+        }
+        while self.lru_bytes.saturating_add(seg_len) > AEA_RANDOM_LRU_MAX_BYTES
+            && !self.lru.is_empty()
+        {
+            if let Some((_, evicted)) = self.lru.pop_back() {
+                self.lru_bytes = self.lru_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.lru_bytes = self.lru_bytes.saturating_add(seg_len);
+        self.lru.push_front((key, data));
     }
 
     pub fn len(&self) -> u64 {
@@ -414,37 +443,72 @@ impl AeaRandomAccess {
                 }
                 out[dst_pos..dst_pos + step].copy_from_slice(&data[in_seg..in_seg + step]);
             } else {
-                let data = self
-                    .reader
-                    .get_segment(key.0, key.1)
-                    .map_err(|e| format!("AEA decrypt segment ({},{}): {e}", key.0, key.1))?;
-                self.bytes_read_since_advise =
-                    self.bytes_read_since_advise.saturating_add(data.len() as u64);
-                if self.bytes_read_since_advise >= AEA_RANDOM_FADVISE_INTERVAL {
-                    self.bytes_read_since_advise = 0;
-                    super::ipsw_fs::drop_file_page_cache(self.reader.stream_ref().inner_file());
+                // Trigger multi-core batch prefetch when sweeping forward or when a single
+                // read spans multiple segments; keep isolated random seeks single-segment.
+                let is_sequential = self.last_miss_idx.is_some_and(|prev| {
+                    idx > prev && idx <= self.prefetch_end_idx.saturating_add(8)
+                });
+                let multi_seg_read = remaining > step;
+                let mut batch_keys: Vec<(u32, u32)> = Vec::with_capacity(AEA_RANDOM_PREFETCH_BATCH);
+                batch_keys.push(key);
+                let mut batch_end_idx = idx;
+                if is_sequential || multi_seg_read {
+                    let mut scan = idx + 1;
+                    let max_scan = (idx + AEA_RANDOM_PREFETCH_BATCH * 2).min(self.segments.len());
+                    while scan < max_scan && batch_keys.len() < AEA_RANDOM_PREFETCH_BATCH {
+                        let cand = self.segments[scan];
+                        if !cand.is_zero {
+                            let ckey = (cand.cluster_idx, cand.seg_idx);
+                            if !self.lru.iter().any(|(k, _)| *k == ckey)
+                                && !batch_keys.contains(&ckey)
+                            {
+                                batch_keys.push(ckey);
+                                batch_end_idx = scan;
+                            }
+                        }
+                        scan += 1;
+                    }
                 }
-                if in_seg + step > data.len() {
+
+                let mut fetched = if batch_keys.len() > 1 {
+                    self.reader
+                        .get_segments_parallel(&batch_keys)
+                        .map_err(|e| format!("AEA parallel decrypt @seg({},{})x{}: {e}", key.0, key.1, batch_keys.len()))?
+                } else {
+                    let data = self
+                        .reader
+                        .get_segment(key.0, key.1)
+                        .map_err(|e| format!("AEA decrypt segment ({},{}): {e}", key.0, key.1))?;
+                    vec![(key, data)]
+                };
+
+                self.last_miss_idx = Some(idx);
+                self.prefetch_end_idx = batch_end_idx;
+
+                let mut total_fetched_bytes = 0u64;
+                // Copy requested segment bytes out first, then insert prefetched segments
+                // back-to-front so the requested segment ends up hottest at LRU front.
+                let (_, first_data) = &fetched[0];
+                if in_seg + step > first_data.len() {
                     return Err(format!(
                         "AEA segment ({},{}) shorter than header ({} < {})",
                         key.0,
                         key.1,
-                        data.len(),
+                        first_data.len(),
                         in_seg + step
                     ));
                 }
-                out[dst_pos..dst_pos + step].copy_from_slice(&data[in_seg..in_seg + step]);
-                let seg_len = data.len();
-                if seg_len <= AEA_RANDOM_LRU_MAX_BYTES {
-                    while self.lru_bytes.saturating_add(seg_len) > AEA_RANDOM_LRU_MAX_BYTES
-                        && !self.lru.is_empty()
-                    {
-                        if let Some((_, evicted)) = self.lru.pop_back() {
-                            self.lru_bytes = self.lru_bytes.saturating_sub(evicted.len());
-                        }
-                    }
-                    self.lru_bytes = self.lru_bytes.saturating_add(seg_len);
-                    self.lru.push_front((key, data));
+                out[dst_pos..dst_pos + step].copy_from_slice(&first_data[in_seg..in_seg + step]);
+                for (fkey, fdata) in fetched.drain(..).rev() {
+                    total_fetched_bytes = total_fetched_bytes.saturating_add(fdata.len() as u64);
+                    self.insert_lru(fkey, fdata);
+                }
+
+                self.bytes_read_since_advise =
+                    self.bytes_read_since_advise.saturating_add(total_fetched_bytes);
+                if self.bytes_read_since_advise >= AEA_RANDOM_FADVISE_INTERVAL {
+                    self.bytes_read_since_advise = 0;
+                    super::ipsw_fs::drop_file_page_cache(self.reader.stream_ref().inner_file());
                 }
             }
 
