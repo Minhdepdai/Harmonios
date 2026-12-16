@@ -1584,6 +1584,11 @@ void RunVirtualProcessThread(SpawnJob job)
             (arg1.find("PhotosPoster") != std::string::npos) ||
             (arg1.find("LoadingPoster") != std::string::npos) ||
             (arg1.find("NullPoster") != std::string::npos) ||
+            (arg1.find("weather.widget") != std::string::npos) ||
+            (arg1.find("WeatherWidget") != std::string::npos) ||
+            (arg1.find("CalendarWidgetExtension") != std::string::npos) ||
+            (job.guestExecutable.find("WeatherWidget.appex/") != std::string::npos) ||
+            (job.guestExecutable.find("CalendarWidgetExtension.appex/") != std::string::npos) ||
             ((job.guestExecutable.find(".app/") != std::string::npos) &&
              (job.guestExecutable.find(".appex/") == std::string::npos));
 

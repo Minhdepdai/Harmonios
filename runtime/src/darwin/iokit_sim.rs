@@ -596,16 +596,17 @@ pub fn compute_scaled_framebuffer_dims(
     }
 }
 
-/// Smart default scale factor for the host panel: target 1206 px short side
-/// (`402 pt @3x`, exact `iPhone17,1` logical width) on >= 3K panels so
-/// `STUIStatusBarVisualProvider_DynamicSplit` never squeezes below `375 pt`
-/// and hides the top-left status bar clock, while Vulkan GPU compositing
-/// sustains 60–120 FPS and linearly upscales via `vkCmdBlitImage`.
+/// Smart default scale factor for the host panel: target 804 px short side
+/// (`402 pt @2x`, exact `iPhone17,1` logical width >= `375 pt`) on >= 2.8M px
+/// panels so `STUIStatusBarVisualProvider_DynamicSplit` keeps the top-left
+/// status bar clock and widgets intact while cutting pixel fillrate by 2.25x
+/// vs `@3x` (pushing Maleoon 920C 20-pass Liquid Glass swipes into the 120Hz
+/// frame budget) and linearly upscaling via `vkCmdBlitImage`.
 pub fn default_render_scale_for_panel(native_w: u32, native_h: u32) -> f32 {
     let pixels = u64::from(native_w) * u64::from(native_h);
     let short_side = native_w.min(native_h);
-    if pixels >= 2_800_000 && short_side > 1206 {
-        (1206.0 / short_side as f32).clamp(0.50, 1.0)
+    if pixels >= 2_800_000 && short_side > 804 {
+        (804.0 / short_side as f32).clamp(0.50, 1.0)
     } else {
         1.0
     }
@@ -4346,8 +4347,15 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
                         }
                         guard.pop_front().unwrap()
                     };
-                    for (ev_id, wait_val) in &item.waits {
-                        let _ = wait_shared_event(*ev_id, *wait_val, 1000);
+                    // On the unified FIFO Vulkan queue (`SHARED_QUEUE`), `OhosSwapchain`
+                    // encodes a GPU-side copy(target -> staging[slot]) strictly ordered
+                    // after `backboardd`'s render CB before returning, so CPU-waiting in
+                    // `wait_shared_event` creates an unnecessary GPU->CPU->GPU pipeline
+                    // bubble. Only wait on CPU when using the legacy CPU fallback path.
+                    if PRESENT_GPU_CALLBACK.load(Ordering::Acquire) == 0 {
+                        for (ev_id, wait_val) in &item.waits {
+                            let _ = wait_shared_event(*ev_id, *wait_val, 1000);
+                        }
                     }
                     present_iosurface_layers(
                         None,
@@ -7163,13 +7171,13 @@ mod tests {
 
     #[test]
     fn render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb() {
-        // MRT-AL10 3K panel (~1260x2800 @ 460ppi) targets 1206px (402pt @3x)
+        // MRT-AL10 3K panel (~1260x2800 @ 460ppi) targets 804px (402pt @2x)
         let default_scale = default_render_scale_for_panel(1260, 2800);
-        assert!(default_scale < 0.98 && default_scale > 0.93);
+        assert!(default_scale < 0.66 && default_scale > 0.62);
         let balanced = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
-        assert_eq!(balanced.render_width, 1206);
-        assert_eq!(balanced.render_height, 2680);
-        assert_eq!(balanced.display_scale, 3);
+        assert_eq!(balanced.render_width, 804);
+        assert_eq!(balanced.render_height, 1786);
+        assert_eq!(balanced.display_scale, 2);
         assert_eq!(balanced.render_width % 2, 0);
         assert_eq!(balanced.render_height % 2, 0);
         // Sub-1125px widths must drop to @2x so logical width never squeezes < 375pt

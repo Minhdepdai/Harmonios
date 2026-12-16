@@ -1189,6 +1189,82 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
         }
     }
 
+    // 7d. Move non-Home-Screen background widget `.appex`es out of
+    // `/Applications/*.app/PlugIns` into `/private/var/staged_system_apps/.pruned_widgets`
+    // so `chronod` does not trigger a 46-widget 20s retry storm against the
+    // single-process VPM 48-slot VA limit during boot. Keep Home Screen widgets
+    // (`WeatherWidget`, `CalendarWidgetExtension`), Control Center controls, and
+    // wallpaper poster extensions intact.
+    let pruned_widgets_dir = var_dir.join("staged_system_apps/.pruned_widgets");
+    let mut pruned_any_widget = false;
+    const KEPT_APP_PLUGINS: &[&str] = &[
+        "WeatherWidget.appex",
+        "CalendarWidgetExtension.appex",
+        "CalculatorWidget.appex",
+        "WorldClockWidget.appex",
+        "LauncherControlExtension.appex",
+        "BarcodeScannerWidgetExtension.appex",
+    ];
+    for app_root in [apps_dir.clone(), ios_root.join("System/Applications")] {
+        let Ok(app_entries) = std::fs::read_dir(&app_root) else {
+            continue;
+        };
+        for app_entry in app_entries.flatten() {
+            let app_path = app_entry.path();
+            if app_path.extension().and_then(|e| e.to_str()) != Some("app") {
+                continue;
+            }
+            let plugins_dir = app_path.join("PlugIns");
+            let Ok(plugin_entries) = std::fs::read_dir(&plugins_dir) else {
+                continue;
+            };
+            let app_name = app_entry.file_name().to_string_lossy().into_owned();
+            for p_entry in plugin_entries.flatten() {
+                let p_name = p_entry.file_name().to_string_lossy().into_owned();
+                if !p_name.ends_with(".appex") {
+                    continue;
+                }
+                if KEPT_APP_PLUGINS.iter().any(|k| *k == p_name)
+                    || p_name.contains("Poster")
+                    || (p_name.contains("Control") && !p_name.contains("AdaptiveMusic"))
+                    || p_name.contains("Toggle")
+                {
+                    continue;
+                }
+                let lower = p_name.to_ascii_lowercase();
+                let is_bg_widget = lower.contains("widget")
+                    || lower.contains("tipsswift")
+                    || lower.contains("newstag")
+                    || lower.contains("newstoday")
+                    || lower.contains("adaptivemusic")
+                    || lower.contains("incallactivities")
+                    || lower.contains("findmy");
+                if !is_bg_widget {
+                    continue;
+                }
+                let _ = std::fs::create_dir_all(&pruned_widgets_dir);
+                let dst = pruned_widgets_dir.join(format!("{app_name}__{p_name}"));
+                if dst.exists() {
+                    let _ = std::fs::remove_dir_all(&dst);
+                }
+                if std::fs::rename(p_entry.path(), &dst).is_ok() {
+                    pruned_any_widget = true;
+                }
+            }
+        }
+    }
+    if pruned_any_widget {
+        let lsd_caches = var_dir.join("mobile/Library/Caches");
+        if let Ok(entries) = std::fs::read_dir(&lsd_caches) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("com.apple.LaunchServices") && name.ends_with(".csstore") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
     // 8. Heal broken/accumulated PosterBoard `PRBPosterExtensionDataStore`.
     heal_poster_extension_data_store(ios_root, &var_dir, has_poster_appex_on_disk);
 
@@ -1198,14 +1274,25 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     // 9. Heal or seed Control Center `ModuleConfiguration.plist` and `ControlsIconState.plist`.
     seed_control_center(&var_dir);
 
-    // 10. Force-regenerate `com.apple.MobileGestalt.plist` once (`.mg_cache_v4`).
+    // 10. Automatically invalidate `com.apple.MobileGestalt.plist` whenever the
+    // active virtual display geometry or `@2x`/`@3x` backing scale changes
+    // (matching iDroid's `kernel/main.cpp:219-251`), so SpringBoard/UIKit never
+    // reads stale `@3x` cached metrics on an `@2x` framebuffer.
     let mg_cache_path = var_dir.join(
         "containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
     );
-    let mg_stamp = var_dir.join(".mg_cache_v4");
-    if mg_cache_path.is_file() && !mg_stamp.is_file() {
-        let _ = std::fs::remove_file(&mg_cache_path);
-        let _ = std::fs::write(&mg_stamp, b"v3\n");
+    let dm = crate::darwin::iokit_sim::render_display_metrics();
+    let expected_mode = format!(
+        "{}x{}@{}x:{}\n",
+        dm.render_width, dm.render_height, dm.display_scale, dm.effective_ppi
+    );
+    let mg_mode_stamp = var_dir.join(".mg_cache_mode_v1");
+    let prev_mode = std::fs::read_to_string(&mg_mode_stamp).unwrap_or_default();
+    if prev_mode != expected_mode {
+        if mg_cache_path.is_file() {
+            let _ = std::fs::remove_file(&mg_cache_path);
+        }
+        let _ = std::fs::write(&mg_mode_stamp, expected_mode.as_bytes());
     }
 }
 

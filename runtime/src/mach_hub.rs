@@ -567,6 +567,24 @@ impl MachHub {
         }
     }
 
+    /// Returns true when `(pid, local_port)` is a private reply port previously
+    /// sent to a peer (`last_reply_context` present) whose peer has already
+    /// consumed/destroyed its send-once right (`send_holders.is_empty()`),
+    /// meaning no peer can ever deliver a reply on this port.
+    pub fn is_orphaned_reply_port(&self, pid: u32, local_port: u32) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(binding) = state.bindings.get(&(pid, local_port)) else {
+            return false;
+        };
+        let Some(obj) = state.ports.get(&binding.global_id) else {
+            return false;
+        };
+        obj.owner_pid == pid
+            && obj.owner_port == local_port
+            && obj.send_holders.is_empty()
+            && state.last_reply_context.contains_key(&(pid, local_port))
+    }
+
     /// Describe who owns or holds send/send-once rights to `(pid, local_port)` for
     /// non-intrusive Simulator IPC wait diagnostics.
     pub fn describe_port_target(&self, pid: u32, local_port: u32) -> String {

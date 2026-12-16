@@ -1924,13 +1924,21 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             });
         }
         // Synchronous XPC/MIG waits (e.g. NSXPCConnection -> com.apple.lsd.advertisingidentifiers
-        // or MobileGestalt) block on a single private reply port, never a RunLoop port set or
-        // scene port. If no peer replies within 500ms, return MACH_RCV_PORT_DIED (0x10004006):
-        // iOS 27 libdispatch's _dispatch_mach_send_and_wait_for_reply explicitly checks
-        // w23 == 0x10004006 to dispose the special reply port and return NULL
-        // (XPC_ERROR_CONNECTION_INTERRUPTED), whereas delivering a synthetic
-        // MACH_NOTIFY_SEND_ONCE with kr == 0 traps at cache+0x2eb2a924 ("Reply received on
-        // unexpected port") whenever dmr->dmr_reply_port == 0.
+        // or launchd 0x40000324 lookup for a disabled service) block on a single private reply
+        // port, never a RunLoop port set or scene port. If the peer already destroyed its
+        // send-once right (`holders=[]`, `self_so=0`) and no reply arrived within 500ms, return
+        // MACH_RCV_PORT_DIED (0x10004006): iOS 27 libdispatch's
+        // `_dispatch_mach_send_and_wait_for_reply` explicitly checks `w23 == 0x10004006` to
+        // dispose the special reply port and return NULL (`XPC_ERROR_CONNECTION_INTERRUPTED`).
+        if !is_port_set
+            && !_is_scene_port
+            && !timed_wait
+            && started.elapsed() >= Duration::from_millis(500)
+            && process.ports.self_send_once_refs(port) == 0
+            && crate::mach_hub::MachHub::global().is_orphaned_reply_port(process.pid, port)
+        {
+            return Some(0x1000_4006);
+        }
         if !is_port_set
             && !logged_sim_wait
             && started.elapsed() >= Duration::from_secs(3)

@@ -18,6 +18,23 @@
    - `ohos-installer/rust` 单测 2/2 通过；
    - `MRT-AL10` 真机（`vCode 1000519`–`1000521`）全量构建安装并通过模拟器真机验屏（完整 iOS 27 桌面 + Celosia 壁纸 + Liquid Glass Dock + AssistiveTouch），导出日志 `harmonios-logs-20261216-215004.log` 成功输出 `cpu.cores: 8 AT_HWCAP=0xffffffff AT_HWCAP2=0x800af381` 与完整 `cpu.isa` 字段，`GRALLOC` 噪音 0 条。
 
+### 2026-12-16 `@2x` + `MobileGestalt` 自动刷新、异步 GPU 流水线 `SwapEnd`、孤立 `0x40000324` 解除与后台 Widget 裁剪（`vCode 1000523`–`1000526`）
+
+1. **已验证落地的核心突破（`MRT-AL10` 真机 `vCode 1000523`–`1000526`，目视核验 `home_523.jpeg` & `home_525b.jpeg`）**：
+   - **`@2x`（`804×1808`, `402×904 pt`, `display_scale=2`）+ `MobileGestalt.plist` 显示模式变更自动失效**（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)、[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)）：
+     - 定位并根治此前 `v1000507` 切 `@2x` 时时钟消失与 Weather 空白的根因：`.mg_cache_v4` 未随 `display_scale` 变化失效，导致 `SpringBoard` 将旧 `@3x` 缓存用于 `804px` 画面（`804/3=268pt < 375pt`）。改为按 `.mg_cache_mode_v1`（`{w}x{h}@{scale}x:{ppi}`）自动删除重建 `com.apple.MobileGestalt.plist`（对齐 `iDroid` `kernel/main.cpp:219-251`）；
+     - 真机目视核验 `home_523.jpeg` / `home_525b.jpeg`：左上角时钟（`21:59`/`22:07`）、Wi-Fi、电池、Weather、**Calendar 小组件（首次正常渲染日程骨架）**、Celosia 动态壁纸、Liquid Glass Dock 与 AssistiveTouch 全部正常；
+     - 像素填充量降至 `1/2.25`，Maleoon 920C 20-Pass 滑动 GPU 围栏等待由 **`21.88 ms` 暴降至 `0.005–0.04 ms`（降幅 >500×）**。
+   - **消除 `hm-swap-worker` 同步 CPU `wait_shared_event` 流水线气泡**（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L4350-L4360)）：
+     - 在统一 FIFO Vulkan `SHARED_QUEUE` 路径下，`OhosSwapchain` 已在 GPU 侧严格顺序编码 `copy(target -> staging)`，无需 `hm-swap-worker` 先 CPU 阻塞等 GPU 完成再提交；快速甩动实测 **`dtUs(p50 = 8.757 ms)`（`114.2 FPS` 中位数）**，0 撕裂、0 黑帧。
+   - **根治 `launchd` `0x40000324` 孤立 reply port 永久卡死（`SimXpcWaitEmpty` 归零）**（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L570-L586)、[xpc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc.rs#L1926-L1944)）：
+     - 新增 `MachHub::is_orphaned_reply_port()`（校验 `send_holders.is_empty()` 且存在 `last_reply_context`），在 500ms 后安全返回 `MACH_RCV_PORT_DIED (0x10004006)`，彻底消除 `keybagd`/`nanoregistryd`/`chronod` 的 `SimXpcWaitEmpty` 永久挂死。
+   - **裁剪 40+ 非桌面后台 Widget `.appex` 并放行 `WeatherWidget`/`CalendarWidgetExtension` 前台槽位**（[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：
+     - 将非桌面应用的后台 Widget `.appex` 移至 `.pruned_widgets/`（完整保留 Weather/Calendar、控制中心控件与壁纸扩展），消除 46 个 Widget 的 `fg-reserved` 刷屏风暴。
+2. **仍存在的两个硬指标差距（持续记录）**：
+   - **28-Pass 极重度跨页 Liquid Glass 拖动**：`bbMs` CPU 在 28 Pass / 100 Draw 帧仍需 `~16 ms/f`（`EncDraw` `50–73 µs/draw` + `CBRenderEncoder`/`EncEnd` `~290 µs/pass`），轻/中载水平甩动已达 **`90.3–114.2 FPS`**；
+   - **冷启动进入桌面时间（当前 ~39–46s vs 目标 `<= 10s`）**：`0→15s` 为串行 `xpcproxy` 启动链，`15→46s` 为 `chronod` ↔ `CalendarWidgetExtension`/`calaccessd` ↔ `PosterBoard` 同步 XPC 链路。
+
 ### 2026-12-16 120fps 桌面滑动与 10s 开机攻坚：ThinLTO、64 KiB `xpcproxy` 簇、`renderArea` 验证与 GPU 围栏精确拆解（`vCode 1000509`–`1000522`）
 
 1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000522`，目视核验 `home_522.jpeg`）**：
