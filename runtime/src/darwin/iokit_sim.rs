@@ -1192,6 +1192,7 @@ enum IoHandle {
 
 struct HidServiceBinding {
     node: usize,
+    node_id: u64,
     usage_page: u32,
     usage: u32,
     shared_fd: i32,
@@ -3258,8 +3259,10 @@ fn ensure_hid_service_locked<'a>(
         .get("PrimaryUsage")
         .and_then(|v| v.integer())
         .unwrap_or(0) as u32;
+    let node_id = reg.nodes[node].id;
     hid.services.push(HidServiceBinding {
         node,
+        node_id,
         usage_page,
         usage,
         shared_fd: -1,
@@ -3272,7 +3275,11 @@ fn ensure_hid_service_locked<'a>(
     hid.services.last_mut().unwrap()
 }
 
-fn hid_enqueue_bytes(svc: &mut HidServiceBinding, data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+fn hid_enqueue_bytes(
+    svc: &mut HidServiceBinding,
+    data: &[u8],
+    force_notify: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     if svc.host_queue.is_null() || svc.notify_port == 0 || svc.owner_pid == 0 {
         return None;
     }
@@ -3334,11 +3341,11 @@ fn hid_enqueue_bytes(svc: &mut HidServiceBinding, data: &[u8]) -> Option<(u32, u
             return None;
         };
 
-        tail_atom.store(new_tail, Ordering::Release);
-        if tail == head_atom.load(Ordering::Acquire) {
-            // Queue transitioned empty -> non-empty: return a 24-byte Mach notification
-            // to deliver AFTER `REGISTRY` and `HID_RUNTIME` locks are released so we
-            // never nest `MachHub::inner` inside `iokit_sim` locks.
+        tail_atom.store(new_tail, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if force_notify || tail == head_atom.load(Ordering::SeqCst) {
+            // Queue transitioned empty -> non-empty (or forced for Down/Up/Cancel so
+            // an interactive touch can never be stranded by an ARM64 store/load race).
             let mut msg = vec![0u8; 24];
             msg[0..4].copy_from_slice(&0x1100u32.to_le_bytes()); // MOVE_SEND local
             msg[4..8].copy_from_slice(&24u32.to_le_bytes());
@@ -3357,7 +3364,6 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
     }
     ensure_registry_loaded();
     let pending_notify = {
-        let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
         let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
         let Some(svc_idx) = hid
             .services
@@ -3366,11 +3372,7 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         else {
             return;
         };
-        let node_id = reg
-            .nodes
-            .get(hid.services[svc_idx].node)
-            .map(|n| n.id)
-            .unwrap_or(0x1_0000_0108);
+        let node_id = hid.services[svc_idx].node_id;
 
         let f_idx = finger as usize;
         // Synthesize lift/cancel if duplicate Down, or ignore orphan Move/Up.
@@ -3503,7 +3505,7 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
                 cy
             );
         }
-        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes)
+        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, phase != 1)
     };
     if let Some((owner_pid, notify_port, msg)) = pending_notify {
         let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
@@ -3569,7 +3571,7 @@ pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) 
                 std::mem::size_of::<HidKeyboardElement>(),
             )
         };
-        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes)
+        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, true)
     };
     if let Some((owner_pid, notify_port, msg)) = pending_notify {
         let _ = crate::mach_hub::MachHub::global().send_kernel_notification(

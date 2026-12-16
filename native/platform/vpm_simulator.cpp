@@ -1228,6 +1228,8 @@ void hm_gpu_glass_clear_pid(uint32_t pid);
 uint64_t hm_harmony_vsync_get_period_ns();
 }
 
+static std::atomic<uint64_t> g_pendingTouchDownNs {0};
+
 extern "C" bool OnSimulatorPresentSurfaceGpu(
     uint32_t swapId, uint32_t baseSurfaceId,
     const uint32_t *overlaySurfaceIds, size_t overlayCount,
@@ -1245,6 +1247,18 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
     const uint64_t prevNs = sim.lastPresentNs.exchange(nowNs, std::memory_order_relaxed);
+    {
+        const uint64_t downNs = g_pendingTouchDownNs.exchange(0, std::memory_order_acq_rel);
+        if (downNs != 0 && nowNs > downNs) {
+            const uint64_t latUs = (nowNs - downNs) / 1000ULL;
+            if (latUs < 5000000ULL) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                    "TouchToPresentMs=%{public}.1f (%{public}llu us)",
+                    static_cast<double>(latUs) / 1000.0,
+                    static_cast<unsigned long long>(latUs));
+            }
+        }
+    }
 
     // 1-second FPS + frame interval P50/P95/P99 telemetry for 120fps scroll profiling
     {
@@ -1572,20 +1586,8 @@ void RunVirtualProcessThread(SpawnJob job)
             if (!Sim().running) return;
         }
 
-        // Stagger concurrent Prepare() calls (max 4 at a time) so launching 50+
-        // daemons at boot never spikes host mmap_lock/CPU and starves HarmonyOS
-        // com.ohos.sceneboard (THREAD_BLOCK_6S), without skipping any service.
-        static std::mutex s_prepGateMutex;
-        static std::condition_variable s_prepGateCv;
-        static int s_prepInFlight = 0;
-        {
-            std::unique_lock<std::mutex> pLock(s_prepGateMutex);
-            s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 4; });
-            ++s_prepInFlight;
-        }
-        auto owner = std::make_unique<HmGuestSessionOwner>();
         const std::string arg1 = job.argv.size() > 1 ? job.argv[1] : std::string();
-        owner->foregroundPriority =
+        const bool isForegroundPriority =
             (job.pid == 1) ||
             isWallpaperPosterAppex ||
             (job.guestExecutable.find("/launchd") != std::string::npos) ||
@@ -1616,8 +1618,22 @@ void RunVirtualProcessThread(SpawnJob job)
             (arg1.find("NullPoster") != std::string::npos) ||
             ((job.guestExecutable.find(".app/") != std::string::npos) &&
              (job.guestExecutable.find(".appex/") == std::string::npos));
+
+        // Stagger concurrent Prepare() calls for background daemons (max 4 at a time),
+        // while letting foreground UI apps bypass the gate immediately so app launch
+        // never waits behind background widget spawns.
+        static std::mutex s_prepGateMutex;
+        static std::condition_variable s_prepGateCv;
+        static int s_prepInFlight = 0;
+        if (!isForegroundPriority) {
+            std::unique_lock<std::mutex> pLock(s_prepGateMutex);
+            s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 4; });
+            ++s_prepInFlight;
+        }
+        auto owner = std::make_unique<HmGuestSessionOwner>();
+        owner->foregroundPriority = isForegroundPriority;
         const std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
-        {
+        if (!isForegroundPriority) {
             std::lock_guard<std::mutex> pLock(s_prepGateMutex);
             --s_prepInFlight;
             s_prepGateCv.notify_one();
@@ -1665,10 +1681,17 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find(".app/") != std::string::npos;
         const bool isChronod =
             job.guestExecutable.find("/chronod") != std::string::npos;
+        const bool isForegroundApp =
+            (job.guestExecutable.find(".app/") != std::string::npos) &&
+            (job.guestExecutable.find(".appex/") == std::string::npos) &&
+            (job.guestExecutable.find("PosterBoard") == std::string::npos);
+        const bool isInteractiveUserApp =
+            isForegroundApp &&
+            (job.guestExecutable.find("Spotlight.app/") == std::string::npos);
         // Never raise guest threads to nice 0: out-prioritizing HarmonyOS
         // `com.ohos.sceneboard` / `render_service` under heavy boot load starves
         // system watchdogs (THREAD_BLOCK_6S) and triggers a SystemUI soft-reset.
-        if (isCriticalBoot || isWallpaperService) {
+        if (isCriticalBoot || isWallpaperService || isInteractiveUserApp) {
             (void)setpriority(PRIO_PROCESS, 0, 4);
         } else if (!isXpcProxy) {
             (void)setpriority(PRIO_PROCESS, 0, 15);
@@ -1681,10 +1704,6 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("/launchd") != std::string::npos);
         const bool isRunningboard =
             job.guestExecutable.find("runningboardd") != std::string::npos;
-        const bool isForegroundApp =
-            (job.guestExecutable.find(".app/") != std::string::npos) &&
-            (job.guestExecutable.find(".appex/") == std::string::npos) &&
-            (job.guestExecutable.find("PosterBoard") == std::string::npos);
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_foreground(owner->cache,
             isSpringBoard || isBackboard || isLaunchd || isRunningboard || isForegroundApp);
@@ -2299,6 +2318,9 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
     uint64_t ts = timeNs;
     if (ts == 0) {
         hm_guest_clock(nullptr, 0, &ts);
+    }
+    if (phase == 0) {
+        g_pendingTouchDownNs.store(ts, std::memory_order_release);
     }
     const float clampedX = std::max(0.0f, std::min(1.0f, normX));
     const float clampedY = std::max(0.0f, std::min(1.0f, normY));

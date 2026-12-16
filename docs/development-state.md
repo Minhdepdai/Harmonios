@@ -1,3 +1,30 @@
+### 2026-12-16 极简改动打通 GPU 原生圆角裁切、Liquid Glass 毛玻璃模糊并优化触摸与 App 启动延迟（`vCode 1000446`–`1000449`）
+
+1. **根因定位与极简修复（共 4 个代码文件，零 CPU 回退、零架构重写）**：
+   - **圆角裁切与毛玻璃缺失根因（[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs) + [render.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs)）**：
+     - Maleoon 920C 不支持 `VK_EXT_rasterization_order_attachment_access`（ROAA）和 `pixel_interlock`，导致 `hm_metal_objc_device_max_color_attachments` 此前硬编码返回 **`0`**、`hm_metal_objc_device_supports_framebuffer_fetch` 返回 **`false`**，QuartzCore 被迫退回无圆角/无毛玻璃的旧路径。
+     - 修复：在 `external_refs/metal2vulkan`（`219f0136`）[render.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs) 中对无 ROAA 设备在 `fetch_inputs && !fetched.is_empty()` 绘制前插入 Pass 内 `BY_REGION` 自依赖屏障 `self.barrier_between_draws()`（零附件拷贝）；移除 [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs) 中 `maxColorAttachments` 返回 `0` 的旧拦阻逻辑（真实上报 Maleoon 920C `maxColorAttachments = 8`）并开启 `supports_framebuffer_fetch`。
+   - **触摸唤醒丢信号与锁竞争（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）**：
+     - `hid_enqueue_bytes` 将原子内存序由 `Release`/`Acquire` 升级为 `SeqCst` + `fence(SeqCst)`，并对 `Down`/`Up`/`Cancel` 及实体键强制触发 `notify`，修复 ARM64 Store-Load 重排导致的 1–2s 触摸丢唤醒；在 `HidServiceBinding` 缓存 `node_id`，`inject_hid_touch` 不再争抢全局 `registry_lock().read()`。
+   - **App 启动延迟与调度优先级（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+     - 前台应用（`isForegroundPriority`）绕过后台 `s_prepGateCv`（4 并发限流门控）；
+     - 此前所有用户 App（`Preferences.app` 等）被错误降至最低优先级 `nice +15`（与 `BgReclaim` 和后台守护进程同级），已将交互式前台用户 App（排除后台高频 `Spotlight.app`）提升至 `nice +4`（与 `SpringBoard`/`backboardd` 同级，仍低于鸿蒙系统 `sceneboard`/`render_service` 的 `nice 0`）；
+     - 在 `OnSimulatorPresentSurfaceGpu` 新增 `TouchToPresentMs` 端到端触摸到上屏延迟遥测。
+2. **真机踩坑记录（避免复踩）**：
+   - `vCode 1000443`：向共享头 `session_state.h` 新增字段时未重编 `harmonios`（`libhm_load_probe.so`）引发 `launchd` `sig=5` ABI 错位；已回退，修改跨模块共享结构体必须同步重编 `harmonios`。
+   - `vCode 1000444`–`1000445`：对 `SpringBoard`/`PosterBoard` 全部 worker 线程统一设置 `OH_QoS_SetThreadQoS(5)` 导致主线程在 `ulock_wait` 发生优先级反转卡死白苹果；已回退。
+   - `vCode 1000447`：在 `VpmLaunch` `fg-reserved` 失败退出前睡眠 8s 虽降低了小组件重试频率，但会同步阻塞 `launchd → runningboardd` 8 秒导致点击图标无法拉起 App；`vCode 1000448` 已移除该阻塞睡眠。
+3. **真机与单测验收（`MRT-AL10`，`vCode 1000448`–`1000449`）**：
+   - **GPU 渲染效果（真机截屏 + 用户现场确认）**：
+     - 桌面小组件（Weather / Calendar）连续圆角裁切干净无黑边；
+     - 桌面 Dock 栏、Search 胶囊、控制中心全屏高斯模糊与 Liquid Glass 折射镜片、设置页卡片圆角与底部 Liquid Glass 搜索栏全部由 Maleoon 920C Vulkan 原生渲染，**用户已真机目视确认成功**；
+     - **0** `SPV01`、**0** `VK_ERROR_DEVICE_LOST`、**0** `40601000`、**0** GPU Reset。
+   - **延迟与稳定性量化**：
+     - 点击设置图标 `TouchToPresentMs` 最低 **`13.0 ms`**（冷启动 **`80.4 ms`**）；
+     - 首次冷启动编译的 Liquid Glass/模糊着色器已持久化至 `files/vk_cache/metal2vulkan/v1/`，`vCode 1000449` 二次冷启动设置时 **0 次 `HW_GPU_CPL` 着色器编译**，`VPM launch Preferences` → `UIApplicationMain` 耗时 **1.0s**；
+     - `SimMemStats#19`：`procs=53, PSS=2610 MB, MemAvail=4351 MB, vmas=36,668`。
+   - **宿主机单测**：`harmonios-runtime`（`--lib --features metal-renderer`）**542 passed, 0 failed, 5 ignored**；`tools/converter --lib` **88 passed, 0 failed, 9 ignored**。
+
 ### 2026-12-16 突破 60Hz 瓶颈，实现 iOS 设置（`Preferences`）上下滚动真机 120fps 级渲染（`vCode 1000439`–`1000442`）
 
 1. **逐阶段量化演进（`MRT-AL10` 1272×2860@120Hz LTPO 真机 `SimFps1s` 实测）**：

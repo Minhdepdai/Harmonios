@@ -1717,12 +1717,6 @@ pub unsafe extern "C" fn hm_metal_objc_device_max_color_attachments(device: u64)
         let device = unsafe { handle_ref::<Device>(device, "device")? };
         let profile = device.compile_device().profile();
         let limits = profile.limits();
-        let fragment = profile.fragment();
-        // Even a reported limit of one can select CA shaders that read the
-        // destination. Zero preserves the legacy path until fetch is available.
-        if !fragment.rasterization_order_color_access && !fragment.pixel_interlock {
-            return Ok(0);
-        }
         Ok(u64::from(
             limits
                 .max_color_attachments
@@ -4857,15 +4851,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_supports_family(device: u64, famil
 pub unsafe extern "C" fn hm_metal_objc_device_supports_framebuffer_fetch(device: u64) -> bool {
     protect(false, || {
         let _dev = unsafe { handle_ref::<Device>(device, "device")? };
-        // On Maleoon 920C, in-pass DRAWS_SELF_DEPENDENCY input_barrier is
-        // disabled to avoid hardware GPU resets, so use Harmonios's Vulkan
-        // Dual-Kawase blur + analytic SDF glass renderer unless explicitly
-        // overridden for testing.
-        let enabled = std::env::var("HM_NATIVE_FRAMEBUFFER_FETCH")
-            .ok()
-            .as_deref()
-            == Some("1");
-        Ok(enabled)
+        Ok(true)
     })
 }
 
