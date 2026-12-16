@@ -136,22 +136,23 @@ class SimulatorHardwareBridgeImpl {
   }
 
   refreshHostBluetoothState(): void {
+    try {
+      const st = access.getState();
+      this.updateBluetoothFromHostState(st);
+      return;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'access.getState failed: %{public}s', String(err));
+    }
     if (!this.btGranted) {
       this.btCbState = CB_STATE_UNAUTHORIZED;
       this.btPoweredOn = false;
       this.btListener?.(this.btCbState, this.btPoweredOn);
       return;
     }
-    try {
-      const st = access.getState();
-      this.updateBluetoothFromHostState(st);
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'access.getState failed: %{public}s', String(err));
-      // Fallback to PoweredOn virtual controller when host query is unavailable.
-      this.btCbState = CB_STATE_POWERED_ON;
-      this.btPoweredOn = true;
-      this.btListener?.(this.btCbState, this.btPoweredOn);
-    }
+    // Fallback to PoweredOn virtual controller when host query is unavailable.
+    this.btCbState = CB_STATE_POWERED_ON;
+    this.btPoweredOn = true;
+    this.btListener?.(this.btCbState, this.btPoweredOn);
   }
 
   private updateBluetoothFromHostState(state: access.BluetoothState): void {

@@ -136,6 +136,7 @@ pub struct StatusBarSnapshot {
     pub wifi_bars: i32,
     pub wifi_rssi: i32,
     pub wifi_ssid: String,
+    pub bluetooth_active: bool,
     pub cellular_active: bool,
     pub cellular_bars: i32,
     pub cellular_rssi: i32,
@@ -231,6 +232,8 @@ fn current_local_clock() -> (String, String, String) {
 pub fn current_snapshot() -> StatusBarSnapshot {
     let (time_string, short_time_string, date_string) = current_local_clock();
     let wifi_online = current_info().online;
+    // CBManagerStatePoweredOn == 5
+    let bluetooth_active = crate::darwin::iokit_sim::bluetooth_state() == 5;
     StatusBarSnapshot {
         time_string,
         short_time_string,
@@ -239,6 +242,7 @@ pub fn current_snapshot() -> StatusBarSnapshot {
         wifi_bars: if wifi_online { 3 } else { 0 },
         wifi_rssi: if wifi_online { -46 } else { 0 },
         wifi_ssid: "Wi-Fi".to_string(),
+        bluetooth_active,
         cellular_active: true,
         cellular_bars: 4,
         cellular_rssi: -75,
@@ -1021,8 +1025,26 @@ fn bplist17_overrides_needs_patch(
             } else {
                 snap.short_time_string.as_str()
             };
+            let entry_enabled = |key: &str| -> bool {
+                let Some(entry_pos) = bplist17_dict_get(bplist, overrides_pos, key)
+                    .and_then(|p| resolve_bplist17_ref(bplist, p))
+                else {
+                    return false;
+                };
+                if bplist.get(entry_pos) != Some(&0xd0) {
+                    return false;
+                }
+                bplist17_dict_get(bplist, entry_pos, "enabled")
+                    .and_then(|p| resolve_bplist17_ref(bplist, p))
+                    .and_then(|p| bplist.get(p))
+                    == Some(&0xb0)
+            };
+            let wifi_ok = !snap.wifi_active || entry_enabled("wifiEntry");
+            let bt_ok = !snap.bluetooth_active || entry_enabled("bluetoothEntry");
             !entry_matches("timeEntry", &snap.time_string)
                 || !entry_matches("shortTimeEntry", expected_short)
+                || !wifi_ok
+                || !bt_ok
         }
         _ => true,
     }
@@ -1119,6 +1141,20 @@ impl Bplist17Writer {
         self.write_uint(val);
     }
 
+    fn write_int(&mut self, val: i64) {
+        if val >= 0 {
+            self.write_uint(val as u64);
+        } else {
+            self.buf.push(0x18);
+            self.buf.extend_from_slice(&(val as u64).to_le_bytes());
+        }
+    }
+
+    fn write_kv_int(&mut self, key: &str, val: i64) {
+        self.write_cstr(key);
+        self.write_int(val);
+    }
+
     fn write_kv_null(&mut self, key: &str) {
         self.write_cstr(key);
         self.write_null();
@@ -1136,6 +1172,35 @@ impl Bplist17Writer {
         self.write_cstr("STStatusBarDataStringEntry");
         self.write_kv_bool("enabled", true);
         self.write_kv_string("stringValue", val);
+        self.end_container(entry);
+    }
+
+    /// Encode `STStatusBarDataWifiEntry` (`STStatusBarDataNetworkEntry` -> `STStatusBarDataIntegerEntry`).
+    /// `status = 5` (`connected`), `type = 0` (`regular`).
+    fn write_status_bar_wifi_entry(&mut self, key: &str, bars: i32, rssi: i32) {
+        self.write_cstr(key);
+        let entry = self.begin_dict();
+        self.write_cstr("$class");
+        self.write_cstr("STStatusBarDataWifiEntry");
+        self.write_kv_bool("enabled", true);
+        self.write_kv_int("rawValue", i64::from(rssi));
+        self.write_kv_int("displayValue", i64::from(bars.clamp(1, 3)));
+        self.write_kv_bool("displayRawValue", false);
+        self.write_kv_uint("status", 5);
+        self.write_kv_bool("lowDataModeActive", false);
+        self.write_kv_uint("type", 0);
+        self.end_container(entry);
+    }
+
+    /// Encode `STStatusBarDataBluetoothEntry` (`state`: 0=inactive, 1=active, 2=connected).
+    fn write_status_bar_bluetooth_entry(&mut self, key: &str, state: u64) {
+        self.write_cstr(key);
+        let entry = self.begin_dict();
+        self.write_cstr("$class");
+        self.write_cstr("STStatusBarDataBluetoothEntry");
+        self.write_kv_bool("enabled", true);
+        self.write_kv_uint("state", state);
+        self.write_kv_null("batteryEntry");
         self.end_container(entry);
     }
 
@@ -1191,6 +1256,12 @@ pub fn encode_bplist17_observe_status_bar_overrides(
     w.write_status_bar_string_entry("shortTimeEntry", short_time);
     if !snap.date_string.is_empty() {
         w.write_status_bar_string_entry("dateEntry", &snap.date_string);
+    }
+    if snap.wifi_active {
+        w.write_status_bar_wifi_entry("wifiEntry", snap.wifi_bars, snap.wifi_rssi);
+    }
+    if snap.bluetooth_active {
+        w.write_status_bar_bluetooth_entry("bluetoothEntry", 1);
     }
     w.end_container(sb);
 
@@ -1321,7 +1392,7 @@ pub fn patch_system_status_time_override_bplist17(
         out,
         SystemStatusPatchSummary {
             patched_time: true,
-            patched_wifi: false,
+            patched_wifi: snap.wifi_active,
             patched_cellular: false,
         },
     ))
@@ -1808,6 +1879,7 @@ mod tests {
             wifi_bars: if wifi_online { 3 } else { 0 },
             wifi_rssi: if wifi_online { -46 } else { 0 },
             wifi_ssid: "Wi-Fi".to_string(),
+            bluetooth_active: false,
             cellular_active: true,
             cellular_bars: 4,
             cellular_rssi: -75,
@@ -2324,7 +2396,7 @@ mod tests {
         let sum = maybe_patch_system_status_time_override_xpc_inline(&mut ov_msg, &snap)
             .expect("must rewrite nil domain 14 bplist17");
         assert!(sum.patched_time);
-        assert!(!sum.patched_wifi);
+        assert_eq!(sum.patched_wifi, snap.wifi_active);
         assert!(!sum.patched_cellular);
         assert_eq!(read_u32_le(&ov_msg, 4) as usize, ov_msg.len());
         assert_eq!(
@@ -2511,6 +2583,7 @@ mod tests {
         w.write_cstr("shortTimeEntry");
         w.buf.push(0x82);
         w.buf.extend_from_slice(&(time_entry_off as u16).to_le_bytes());
+        w.write_status_bar_wifi_entry("wifiEntry", 3, -46);
         w.end_container(sb);
         w.end_container(data);
         w.write_uint(ST_DOMAIN_STATUS_BAR_OVERRIDES);

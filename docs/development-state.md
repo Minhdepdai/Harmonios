@@ -1,3 +1,16 @@
+### 2026-12-16 修复状态栏 Wi-Fi / 蓝牙实时显示与宿主蓝牙状态同步（`vCode 1000450`–`1000451`）
+
+1. **根因与修复**：
+   - **宿主蓝牙真实状态同步（[SimulatorHardwareBridge.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/model/SimulatorHardwareBridge.ets#L138-L157) + [bluetooth_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/bluetooth/bluetooth_kit.cpp#L1-L26)）**：
+     - `SimulatorHardwareBridge.refreshHostBluetoothState()` 此前在未获 `ACCESS_BLUETOOTH` 动态授权前直接跳过 `access.getState()` 并上报 `cbState=3 (Unauthorized), poweredOn=0`；改为优先读取真实宿主 `access.getState()`，真机启动即正确同步 `cbState=5 (PoweredOn), poweredOn=1`。
+     - `bluetooth_kit.cpp` 将 `CBCentralManager.state` 从硬编码 `2 (Unsupported)` 改为读取实时 `hm_iokit_get_bluetooth_state()`。
+   - **状态栏 Wi-Fi & 蓝牙实时注入（[status_bar.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/status_bar.rs#L1140-L1220) + [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2191-L2218)）**：
+     - 定位并修复 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2198-L2201) `cached_process_role_locked` 隐蔽 Bug：`systemstatusd`/`SpringBoard` 均经 `/usr/libexec/xpcproxy` 启动，旧代码在 `xpcproxy` 阶段即永久缓存了空角色，导致 `execve` 后 `ROLE_SYSTEM_STATUS` 与 `system_status_pid` 永不生效、`ST_DOMAIN_STATUS_BAR_OVERRIDES` 拦截从未触发；现跳过 `xpcproxy` 阶段缓存，待 `execve` 后精准识别真实进程角色。
+     - 在 [status_bar.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/status_bar.rs) 的 `STStatusBarOverridesStatusDomainData` (`domain == 14`) `bplist17` 编码器中，新增 `STStatusBarDataWifiEntry`（`wifiEntry`，`status=5 (connected)`, `type=0 (regular)`，由实时 `wifi::current_info().online` 驱动）与 `STStatusBarDataBluetoothEntry`（`bluetoothEntry`，由实时 `iokit_sim::bluetooth_state() == 5` 驱动），与宿主手机真实 Wi-Fi/蓝牙状态保持一致。
+2. **真机验收（`MRT-AL10`，`vCode 1000451`）**：
+   - 日志确认：`Bluetooth state updated cbState=5 poweredOn=1`、`SimSystemStatusTimePatch(inline): pid=51->25 time=true str=10:35 len=260->1060`；
+   - 真机桌面截屏确认：左上角实时时间 `10:35`，右上角原生 3 格 Wi-Fi 信号图标 + 电池图标正常显示，与宿主手机状态一致，0 报错。
+
 ### 2026-12-16 极简改动打通 GPU 原生圆角裁切、Liquid Glass 毛玻璃模糊并优化触摸与 App 启动延迟（`vCode 1000446`–`1000449`）
 
 1. **根因定位与极简修复（共 4 个代码文件，零 CPU 回退、零架构重写）**：

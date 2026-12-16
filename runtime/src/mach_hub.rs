@@ -2196,6 +2196,9 @@ impl MachHub {
             return role;
         }
         let exe = crate::darwin::vpm_proc::executable_of(pid);
+        if exe.is_empty() || exe.ends_with("/xpcproxy") {
+            return 0;
+        }
         let mut role = ROLE_CHECKED;
         if exe.ends_with("/systemstatusd") {
             role |= ROLE_SYSTEM_STATUS;
