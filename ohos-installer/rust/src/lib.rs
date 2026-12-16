@@ -1,6 +1,7 @@
 //! C ABI exports for the HarmonyOS on-device Installer native NAPI bridge.
 
 pub mod engine;
+pub mod ios_root_apps;
 
 use engine::OhosInstallerEngine;
 use serde_json::json;
@@ -122,6 +123,14 @@ pub extern "C" fn hm_ohos_inst_start_update_runtime() -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn hm_ohos_inst_start_factory_reset() -> *mut c_char {
+    match OhosInstallerEngine::get().and_then(|eng| eng.start_factory_reset()) {
+        Ok(()) => ok_json(json!({ "started": true })),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn hm_ohos_inst_start_install_ipa(
     ipa_path: *const c_char,
     launch: bool,
@@ -137,19 +146,27 @@ pub extern "C" fn hm_ohos_inst_start_install_ipa(
 pub extern "C" fn hm_ohos_inst_launch_app(
     module_name: *const c_char,
     ability_name: *const c_char,
+    bundle_id: *const c_char,
 ) -> *mut c_char {
     let m = cstr(module_name);
     let a = cstr(ability_name);
-    match OhosInstallerEngine::get().and_then(|eng| eng.launch_app(&m, &a)) {
+    let b = cstr(bundle_id);
+    match OhosInstallerEngine::get().and_then(|eng| eng.launch_app(&m, &a, &b)) {
         Ok(out) => ok_json(json!({ "output": out })),
         Err(e) => err_json(e),
     }
 }
 
 #[no_mangle]
-pub extern "C" fn hm_ohos_inst_uninstall_app(module_name: *const c_char) -> *mut c_char {
+pub extern "C" fn hm_ohos_inst_uninstall_app(
+    module_name: *const c_char,
+    bundle_id: *const c_char,
+    container_uuid: *const c_char,
+) -> *mut c_char {
     let m = cstr(module_name);
-    match OhosInstallerEngine::get().and_then(|eng| eng.uninstall_app(&m)) {
+    let b = cstr(bundle_id);
+    let u = cstr(container_uuid);
+    match OhosInstallerEngine::get().and_then(|eng| eng.uninstall_app(&m, &b, &u)) {
         Ok(out) => ok_json(json!({ "output": out })),
         Err(e) => err_json(e),
     }

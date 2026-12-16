@@ -11,7 +11,67 @@ use std::{
 const HOST_BUNDLE: &str = "fun.oboard.harmonios";
 const INSTALLER_BUNDLE: &str = "fun.oboard.harmonios.installer";
 const INSTALLER_ABILITY: &str = "InstallerAbility";
-const HELP: &str = "harmonios install <App.ipa|App.tipa|App.deb|App.app> [--device ID] [--launch] [--via-installer|--local]\nharmonios install --selected-ipa <bundle-id> [--device ID] [--launch]\nharmonios installer <status|update-runtime|deploy> [--device ID] [--timeout SECONDS]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --via-installer / --installer: delegate installation to on-device fun.oboard.harmonios.installer (auto when installed)\n         --local: force legacy desktop hvigor/DevEco guest HAP build & sign\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+
+/// POSIX sh script executed inside `hdc shell -b <host-bundle>` to reset mutable
+/// iOS user data, installed user app containers, preferences, launchd/lsd caches,
+/// and runtime scratch/Vulkan caches while preserving `sysroot/` and read-only OS trees.
+pub const FACTORY_RESET_SANDBOX_SCRIPT: &str = r#"F=data/storage/el2/base/files
+if [ ! -d "$F/ios-root" ]; then
+  echo FACTORY_RESET_NO_IOS_ROOT
+  exit 1
+fi
+V=$F/ios-root/private/var
+for p in \
+  $V/mobile \
+  $V/containers/Data \
+  $V/containers/Bundle/Application \
+  $V/containers/Shared \
+  $V/Keychains \
+  $V/keybags \
+  $V/tmp \
+  $V/log \
+  $V/logs \
+  $V/Caches \
+  $V/Application?Support \
+  $V/OOPJit \
+  $V/.fseventsd \
+  $V/.guest_apps_stamp \
+  $V/.mg_cache_v4 \
+  $V/db/launchd.db \
+  $V/db/com.apple.xpc.launchd \
+  $V/db/lsd \
+  $F/guest-data \
+  $F/guest-icons \
+  $F/crash-logs \
+  $F/sim-shm \
+  $F/vk_cache
+do
+  rm -rf "$p" 2>/dev/null || true
+done
+rm -rf $V/run/* 2>/dev/null || true
+rm -f $V/db/.launchd.compiled_only_* $F/.iosroot-ctr-* $F/.vpm-stage-* 2>/dev/null || true
+set -e
+mkdir -p \
+  $V/mobile/Library/Preferences \
+  $V/mobile/Library/Caches \
+  $V/mobile/Documents \
+  $V/mobile/Containers/Data/Application \
+  $V/mobile/Containers/Shared/AppGroup \
+  $V/containers/Bundle/Application \
+  $V/containers/Data/Application \
+  $V/containers/Data/System \
+  $V/containers/Data/InternalDaemon \
+  $V/containers/Data/Temp \
+  $V/containers/Shared/SystemGroup \
+  $V/Keychains \
+  $V/keybags \
+  $V/tmp \
+  $V/log \
+  $V/run \
+  $V/Caches
+echo FACTORY_RESET_OK"#;
+
+const HELP: &str = "harmonios install <App.ipa|App.tipa|App.deb|App.app> [--device ID] [--launch] [--via-installer|--local]\nharmonios install --selected-ipa <bundle-id> [--device ID] [--launch]\nharmonios installer <status|update-runtime|factory-reset|deploy> [--device ID] [--timeout SECONDS]\nharmonios factory-reset [--device ID] [--bundle HOST_ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --via-installer / --installer: delegate installation to on-device fun.oboard.harmonios.installer (auto when installed)\n         --local: force legacy desktop hvigor/DevEco guest HAP build & sign\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install/reset and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -704,6 +764,11 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         };
         let o = Options::parse(opt_slice)?;
         return run_installer_command(sub, extra_arg, &o);
+    }
+    if command == "factory-reset" {
+        let opt_slice = if args.len() > 1 { &args[1..] } else { &[] };
+        let o = Options::parse(opt_slice)?;
+        return run_factory_reset(&o);
     }
     let selected_ipa = if command == "install"
         && args.get(1).is_some_and(|argument| argument == "--selected-ipa")
@@ -1497,10 +1562,107 @@ fn run_installer_command(sub: &str, extra_arg: Option<&str>, o: &Options) -> Res
             );
             Ok(())
         }
+        "factory-reset" => {
+            if !is_on_device_installer_present(hdc, &device) {
+                return Err(format!(
+                    "{INSTALLER_BUNDLE} is not installed on {device}; run 'harmonios installer deploy --device {device}' first (or use 'harmonios factory-reset --device {device}' directly)"
+                ));
+            }
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let job_id = format!("cli-{ts}");
+            let timeout = o
+                .timeout
+                .as_deref()
+                .map(|v| {
+                    v.parse::<f64>()
+                        .map(Duration::from_secs_f64)
+                        .map_err(|_| "invalid --timeout".to_string())
+                })
+                .transpose()?
+                .unwrap_or_else(|| Duration::from_secs(120));
+            println!(
+                "==> triggering factory reset via {INSTALLER_BUNDLE} on {device} (job {job_id})..."
+            );
+            super::run(Command::new(hdc).args([
+                "-t",
+                &device,
+                "shell",
+                "aa",
+                "start",
+                "-a",
+                INSTALLER_ABILITY,
+                "-b",
+                INSTALLER_BUNDLE,
+                "--ps",
+                "cliAction",
+                "factoryReset",
+                "--ps",
+                "cliJobId",
+                &job_id,
+            ]))
+            .map_err(|e| format!("failed to launch {INSTALLER_BUNDLE}: {e}"))?;
+            let status = poll_installer_cli_job(hdc, &device, &job_id, timeout)?;
+            println!(
+                "==> factory reset finished on {device}: {}",
+                status["stage"].as_str().unwrap_or("ok")
+            );
+            Ok(())
+        }
         _ => Err(format!(
-            "unknown installer subcommand: {sub} (expected status, update-runtime, import-ipsw, install-env, or deploy)\n{HELP}"
+            "unknown installer subcommand: {sub} (expected status, update-runtime, factory-reset, import-ipsw, install-env, or deploy)\n{HELP}"
         )),
     }
+}
+
+fn run_factory_reset(o: &Options) -> Result<()> {
+    let device_mgr = crate::device::DeviceManager::new()?;
+    let device = device_mgr.resolve_deployment_device(o.device.as_deref())?;
+    let hdc = &device_mgr.hdc_path;
+    let host = o.host.as_deref().unwrap_or(HOST_BUNDLE);
+
+    println!("==> stopping {host} on {device}...");
+    let _ = Command::new(hdc)
+        .args(["-t", &device, "shell", "aa", "force-stop", host])
+        .output();
+    std::thread::sleep(Duration::from_millis(400));
+
+    println!("==> resetting iOS mutable data & caches in {host} sandbox on {device}...");
+    let out = super::run(Command::new(hdc).args([
+        "-t",
+        &device,
+        "shell",
+        "-b",
+        host,
+        FACTORY_RESET_SANDBOX_SCRIPT,
+    ]))?;
+    if out.contains("FACTORY_RESET_NO_IOS_ROOT") {
+        return Err(format!(
+            "ios-root not found in {host} sandbox on {device}; install the iOS environment first"
+        ));
+    }
+    if !out.contains("FACTORY_RESET_OK") {
+        return Err(format!("factory reset failed on {device}: {}", out.trim()));
+    }
+    println!("==> factory reset completed on {device} (sysroot and OS firmware preserved).");
+
+    if o.launch {
+        println!("==> launching HarmoniosSimulatorAbility on {device}...");
+        super::run(Command::new(hdc).args([
+            "-t",
+            &device,
+            "shell",
+            "aa",
+            "start",
+            "-a",
+            "HarmoniosSimulatorAbility",
+            "-b",
+            host,
+        ]))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1528,6 +1690,21 @@ mod tests {
 
     fn options(s: &[&str]) -> Result<Options> {
         Options::parse(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn factory_reset_script_preserves_sysroot_and_wipes_mutable_state() {
+        assert!(!FACTORY_RESET_SANDBOX_SCRIPT.contains("sysroot"));
+        assert!(!FACTORY_RESET_SANDBOX_SCRIPT.contains("ios-root/System"));
+        assert!(!FACTORY_RESET_SANDBOX_SCRIPT.contains("Application Support"));
+        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$V/mobile"));
+        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$V/containers/Data"));
+        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$V/containers/Bundle/Application"));
+        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$F/vk_cache"));
+        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("FACTORY_RESET_OK"));
+        let parsed = options(&["--device", "10.0.0.140:37269", "--launch"]).unwrap();
+        assert_eq!(parsed.device.as_deref(), Some("10.0.0.140:37269"));
+        assert!(parsed.launch);
     }
     #[test]
     fn managed_debug_rejects_foreign_or_stale_identity_and_preserves_faults() {

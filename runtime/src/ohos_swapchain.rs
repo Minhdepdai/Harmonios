@@ -9,9 +9,9 @@ use crate::metal_objc::{
     take_handle,
 };
 use ash::vk;
-use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
+use metal2vulkan::metal::{PixelFormat, TextureUsage};
 use metal2vulkan_runtime::{
-    CommandBuffer, CommandQueue, Device, StorageMode, Texture, TextureDescriptor, TexturePlace,
+    CommandBuffer, CommandQueue, Device, Origin, ResourceOptions, Size, Texture, TextureDescriptor,
 };
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
@@ -259,11 +259,11 @@ impl OhosSwapchain {
         if native_window.is_null() || width == 0 || height == 0 {
             return Err("invalid native window or surface extent".to_owned());
         }
-        if !device.extensions().iter().any(|e| e.as_c_str() == c"VK_KHR_swapchain") {
+        if !device.enables_extension(c"VK_KHR_swapchain") {
             return Err("VK_KHR_swapchain is not enabled on this Vulkan device".to_owned());
         }
 
-        let handles = device.raw();
+        let handles = unsafe { device.raw() };
         let vk_instance = handles.instance.handle();
         let vk_device = handles.device;
         let physical = handles.physical_device;
@@ -303,7 +303,7 @@ impl OhosSwapchain {
             Err(msg)
         };
 
-        let queue_family = handles.queue_family_index;
+        let queue_family = unsafe { queue.with_vk_queue(|_, family| family) };
         let supported = unsafe {
             surface_loader.get_physical_device_surface_support(physical, queue_family, surface)
         }
@@ -375,7 +375,8 @@ impl OhosSwapchain {
         let image_usage = vk::ImageUsageFlags::TRANSFER_DST
             | (caps.supported_usage_flags & vk::ImageUsageFlags::COLOR_ATTACHMENT);
 
-        let swapchain_loader = ash::khr::swapchain::Device::new(handles.instance, vk_device);
+        let swapchain_loader = device
+            .with_loader_word(|| ash::khr::swapchain::Device::new(handles.instance, vk_device));
         let create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(image_count)
@@ -390,7 +391,9 @@ impl OhosSwapchain {
             .present_mode(present_mode)
             .clipped(true);
 
-        let swapchain = match unsafe { swapchain_loader.create_swapchain(&create_info, None) } {
+        let swapchain = match device
+            .with_loader_word(|| unsafe { swapchain_loader.create_swapchain(&create_info, None) })
+        {
             Ok(sc) => sc,
             Err(e) => return cleanup_surface(format!("vkCreateSwapchainKHR failed: {e:?}")),
         };
@@ -431,7 +434,9 @@ impl OhosSwapchain {
             .command_pool(command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(MAX_IN_FLIGHT as u32);
-        let allocated_cmds = match unsafe { vk_device.allocate_command_buffers(&alloc_info) } {
+        let allocated_cmds = match device
+            .with_loader_word(|| unsafe { vk_device.allocate_command_buffers(&alloc_info) })
+        {
             Ok(cmds) if cmds.len() == MAX_IN_FLIGHT => cmds,
             Ok(_) => {
                 unsafe {
@@ -622,8 +627,8 @@ impl OhosSwapchain {
         texture: &Texture,
         overlay_textures: &[Texture],
     ) -> Result<i32, String> {
-        let src_width = texture.descriptor().width;
-        let src_height = texture.descriptor().height;
+        let src_width = u32::try_from(texture.width()).map_err(|_| "texture width overflow")?;
+        let src_height = u32::try_from(texture.height()).map_err(|_| "texture height overflow")?;
         if src_width == 0 || src_height == 0 {
             return Err("render target texture has zero extent".to_owned());
         }
@@ -664,33 +669,32 @@ impl OhosSwapchain {
         }
 
         if self.staging_textures[slot].is_none() {
-            let mut desc = TextureDescriptor::new(
-                TextureType::Type2D,
+            let mut desc = TextureDescriptor::texture_2d(
                 PixelFormat::BGRA8Unorm,
-                src_width,
-                src_height,
+                u64::from(src_width),
+                u64::from(src_height),
+                false,
             );
             desc.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
-            desc.storage_mode = StorageMode::Private;
-            let tex = self.device.new_texture(&desc, None).map_err(|e| e.to_string())?;
+            desc.resource_options = ResourceOptions::private();
+            let tex = self.device.new_texture(&desc).map_err(|e| e.to_string())?;
             self.staging_textures[slot] = Some(tex);
         }
         let staging = self.staging_textures[slot]
             .as_ref()
             .expect("staging texture initialized")
             .clone();
-        let src_image = staging
-            .vk_image()
+        let src_image = unsafe { staging.vk_image() }
             .ok_or_else(|| "staging texture has no raw VkImage".to_owned())?;
 
         let mut overlays = Vec::with_capacity(overlay_textures.len());
         for ov in overlay_textures {
-            let ow = ov.descriptor().width;
-            let oh = ov.descriptor().height;
+            let ow = u32::try_from(ov.width()).unwrap_or(0);
+            let oh = u32::try_from(ov.height()).unwrap_or(0);
             if ow == 0 || oh == 0 {
                 continue;
             }
-            if let Some(ov_img) = ov.vk_image() {
+            if let Some(ov_img) = unsafe { ov.vk_image() } {
                 overlays.push(OverlayLayer {
                     src_image: ov_img,
                     src_width: ow,
@@ -700,21 +704,30 @@ impl OhosSwapchain {
             }
         }
 
-        // Encode GPU-side copy(target -> staging[slot]) on the same FIFO queue right
-        // after CARenderer's render command buffer.
+        // Encode GPU-side copy(target -> staging[slot]) + binary semaphore signal on
+        // the same FIFO queue right after CARenderer's render command buffer.
+        // Because `staging[slot]` is exclusive to `slot` for 4 frames, the main thread
+        // never needs to wait_until_scheduled or wait for swapchain acquire/blit/present.
         let sync_cmd = queue.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut blit = sync_cmd.blit_command_encoder().map_err(|e| e.to_string())?;
-            blit.copy_from_texture(
+            blit.copy_from_texture_to_texture(
                 texture,
-                TexturePlace { slice: 0, level: 0, origin: [0, 0, 0] },
-                [src_width, src_height, 1],
+                0,
+                0,
+                Origin::new(0, 0, 0),
+                Size::new(u64::from(src_width), u64::from(src_height), 1),
                 &staging,
-                TexturePlace { slice: 0, level: 0, origin: [0, 0, 0] },
+                0,
+                0,
+                Origin::new(0, 0, 0),
             )
             .map_err(|e| e.to_string())?;
-            blit.end_encoding();
+            blit.end_encoding().map_err(|e| e.to_string())?;
         }
+        #[cfg(not(target_os = "android"))]
+        unsafe { sync_cmd.encode_signal_vk_semaphore(self.src_ready_semaphores[slot]) }
+            .map_err(|e| e.to_string())?;
         sync_cmd.commit().map_err(|e| e.to_string())?;
 
         let status = {
@@ -746,13 +759,12 @@ impl OhosSwapchain {
         queue: &CommandQueue,
         texture: &Texture,
     ) -> Result<i32, String> {
-        let src_width = texture.descriptor().width;
-        let src_height = texture.descriptor().height;
+        let src_width = u32::try_from(texture.width()).map_err(|_| "texture width overflow")?;
+        let src_height = u32::try_from(texture.height()).map_err(|_| "texture height overflow")?;
         if src_width == 0 || src_height == 0 {
             return Err("render target texture has zero extent".to_owned());
         }
-        let src_image = texture
-            .vk_image()
+        let src_image = unsafe { texture.vk_image() }
             .ok_or_else(|| "IOSurface texture has no raw VkImage".to_owned())?;
 
         let slot = self.frame_slot;
@@ -777,6 +789,9 @@ impl OhosSwapchain {
         }
 
         let sync_cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "android"))]
+        unsafe { sync_cmd.encode_signal_vk_semaphore(self.src_ready_semaphores[slot]) }
+            .map_err(|e| e.to_string())?;
         sync_cmd.commit().map_err(|e| e.to_string())?;
 
         let status = {
@@ -833,7 +848,7 @@ impl PresentCore {
             _staging_keepalive,
         } = job;
 
-        let handles = self.device.raw();
+        let handles = unsafe { self.device.raw() };
         let vk_device = handles.device;
         let fence = self.in_flight_fences[slot];
 
@@ -852,6 +867,8 @@ impl PresentCore {
         // compile or GPU work is still queued.
         #[cfg(target_os = "android")]
         sync_cmd.wait_until_completed().map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "android"))]
+        let src_ready_sem = self.src_ready_semaphores[slot];
         #[cfg(not(target_os = "android"))]
         sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
 
@@ -1146,8 +1163,17 @@ impl PresentCore {
         self.fence_needs_wait[slot] = false;
 
         let present_sem = self.present_semaphores[idx];
+        #[cfg(target_os = "android")]
         let wait_sems = [acquire_sem];
+        #[cfg(target_os = "android")]
         let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+        #[cfg(not(target_os = "android"))]
+        let wait_sems = [src_ready_sem, acquire_sem];
+        #[cfg(not(target_os = "android"))]
+        let wait_stages = [
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        ];
         let cmds = [cmd];
         let signal_sems = [present_sem];
         let submit_info = vk::SubmitInfo::default()
@@ -1164,14 +1190,14 @@ impl PresentCore {
             .image_indices(&image_indices);
 
         let t0 = std::time::Instant::now();
-        let present_res = self.device.with_present_queue(|vk_queue| -> Result<bool, vk::Result> {
-            unsafe {
+        let present_res = unsafe {
+            self.queue.with_vk_queue(|vk_queue, _| -> Result<bool, vk::Result> {
                 vk_device.queue_submit(vk_queue, &[submit_info], fence)?;
                 self.fence_needs_wait[slot] = true;
                 self.images_in_flight[idx] = Some(fence);
                 self.swapchain_loader.queue_present(vk_queue, &present_info)
-            }
-        });
+            })
+        };
         crate::gpu::record_frame_time_us(t0.elapsed().as_micros().min(u32::MAX as u128) as u32);
         if present_res.is_err() && !self.fence_needs_wait[slot] {
             self.images_in_flight[idx] = None;
@@ -1204,7 +1230,7 @@ impl PresentCore {
             if !live_fences.is_empty() {
                 let _ = vk_device.wait_for_fences(&live_fences, true, FENCE_TIMEOUT_NS);
             }
-            self.device.with_present_queue(|vk_queue| {
+            self.queue.with_vk_queue(|vk_queue, _| {
                 let _ = vk_device.queue_wait_idle(vk_queue);
             });
             for s in self.acquire_semaphores {
@@ -1254,7 +1280,7 @@ impl Drop for OhosSwapchain {
 pub unsafe extern "C" fn hm_metal_objc_swapchain_supported(device: u64) -> bool {
     protect(false, || {
         let device = unsafe { handle_ref::<Device>(device, "device")? };
-        Ok(device.extensions().iter().any(|e| e.as_c_str() == c"VK_KHR_swapchain"))
+        Ok(device.enables_extension(c"VK_KHR_swapchain"))
     })
 }
 

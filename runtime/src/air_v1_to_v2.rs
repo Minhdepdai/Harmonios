@@ -906,8 +906,11 @@ mod tests {
         let desc = metal2vulkan::device::DeviceDescription::new(
             metal2vulkan::vk::ApiVersion::V1_3,
         );
-        let dev = metal2vulkan::device::Device::from_queries(desc)
-            .expect("create compile device");
+        let dev = metal2vulkan::device::Device::new(
+            desc,
+            metal2vulkan::device::DevicePolicy::UNTRUSTED,
+        )
+        .expect("create compile device");
         let mut ok = 0usize;
         let mut errs = Vec::new();
         for info in lib.functions() {

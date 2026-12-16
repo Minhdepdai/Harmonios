@@ -78,10 +78,11 @@ export default class InstallerAbility extends UIAbility {
       const appName = (want.parameters?.['appName'] as string | undefined) ?? '';
       const targetWant: Want = {
         bundleName: targetBundle,
-        moduleName: launchModule,
+        moduleName: launchModule.length > 0 ? launchModule : 'harmonios',
         abilityName: launchAbility,
         parameters: {
           'bundleId': bundleId,
+          'targetBundleId': bundleId,
           'appName': appName
         }
       };
@@ -100,8 +101,12 @@ export default class InstallerAbility extends UIAbility {
     if (cliAction.length > 0) {
       if (cliAction === 'uninstall') {
         const mod = (want.parameters?.['uninstallModule'] as string | undefined) ?? '';
+        const bundleId = (want.parameters?.['uninstallBundleId'] as string | undefined) ?? '';
+        const containerUuid = (want.parameters?.['uninstallContainerUuid'] as string | undefined) ?? '';
         const appName = (want.parameters?.['uninstallAppName'] as string | undefined) ?? '';
         AppStorage.setOrCreate('incomingUninstallAppName', appName);
+        AppStorage.setOrCreate('incomingUninstallBundleId', bundleId);
+        AppStorage.setOrCreate('incomingUninstallContainerUuid', containerUuid);
         this.publishIncomingTask(mod, false, cliJobId, cliAction);
         return;
       }

@@ -22,6 +22,9 @@ bool hm_urlsession_post_response(
     const uint8_t *body, size_t bodyLen, int32_t errorCode, const char *errorMsg);
 bool hm_gles_attach_surface(uint64_t handle, const char *surfaceId, uint32_t width, uint32_t height);
 void hm_gles_detach_surface(uint64_t handle);
+char *hm_scan_ios_root_apps(const char *ios_root, const char *icon_cache_dir);
+int32_t hm_start_ios_app_bridge_server(const char *ios_root, const char *icon_cache_dir);
+void hm_ios_apps_free_str(char *ptr);
 }
 #include <hilog/log.h>
 #include <memory>
@@ -1609,6 +1612,48 @@ napi_value DestroyProjectedWindow(napi_env env, napi_callback_info info)
     return result;
 }
 
+napi_value ScanIosRootApps(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value args[2] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string iosRoot, iconCacheDir;
+    if (argc < 1 || !ReadString(env, args[0], iosRoot)) {
+        napi_throw_type_error(env, nullptr, "Expected iosRoot path");
+        return nullptr;
+    }
+    if (argc >= 2) {
+        ReadString(env, args[1], iconCacheDir);
+    }
+    char *raw = hm_scan_ios_root_apps(
+        iosRoot.c_str(),
+        iconCacheDir.empty() ? nullptr : iconCacheDir.c_str());
+    std::string out = raw ? std::string(raw) : "[]";
+    hm_ios_apps_free_str(raw);
+    return Text(env, out);
+}
+
+napi_value StartIosAppBridgeServer(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value args[2] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string iosRoot, iconCacheDir;
+    if (argc < 1 || !ReadString(env, args[0], iosRoot)) {
+        napi_throw_type_error(env, nullptr, "Expected iosRoot path");
+        return nullptr;
+    }
+    if (argc >= 2) {
+        ReadString(env, args[1], iconCacheDir);
+    }
+    const bool ok = hm_start_ios_app_bridge_server(
+        iosRoot.c_str(),
+        iconCacheDir.empty() ? nullptr : iconCacheDir.c_str()) != 0;
+    napi_value result;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
@@ -1656,6 +1701,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"detachIosSimulatorAppWindow",nullptr,DetachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"createProjectedWindow",nullptr,CreateProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"destroyProjectedWindow",nullptr,DestroyProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"scanIosRootApps",nullptr,ScanIosRootApps,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"startIosAppBridgeServer",nullptr,StartIosAppBridgeServer,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},

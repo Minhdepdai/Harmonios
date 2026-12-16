@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -155,24 +156,27 @@ struct FastSlot {
     FacadeKind kind = FacadeKind::Count;
     uint64_t gen = 0;
 };
-constexpr size_t kFastCacheSize = 16;
+constexpr size_t kFastCacheSize = 256;
 std::atomic<uint64_t> gHandleCacheGen {1};
 thread_local std::array<FastSlot, kFastCacheSize> t_fastCache {};
-thread_local uint32_t t_fastCacheCursor = 0;
 
 void InvalidateHandleCache() {
     gHandleCacheGen.fetch_add(1, std::memory_order_release);
 }
 
+inline size_t FastCacheSlot(void *obj) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(obj);
+    return ((p >> 4) ^ (p >> 12)) & (kFastCacheSize - 1);
+}
+
 bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind) {
     if (!obj) { outHandle = 0; outKind = FacadeKind::Count; return false; }
     const uint64_t gen = gHandleCacheGen.load(std::memory_order_acquire);
-    for (const auto &s : t_fastCache) {
-        if (s.obj == obj && s.gen == gen) {
-            outHandle = s.handle;
-            outKind = s.kind;
-            return true;
-        }
+    FastSlot &slot = t_fastCache[FastCacheSlot(obj)];
+    if (slot.obj == obj && slot.gen == gen) {
+        outHandle = slot.handle;
+        outKind = slot.kind;
+        return true;
     }
     {
         std::lock_guard<std::mutex> lock(R().handleMutex);
@@ -185,7 +189,7 @@ bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind) {
         outHandle = it->second.handle;
         outKind = it->second.kind;
     }
-    t_fastCache[t_fastCacheCursor++ & (kFastCacheSize - 1)] = {obj, outHandle, outKind, gen};
+    slot = {obj, outHandle, outKind, gen};
     return true;
 }
 
@@ -487,7 +491,17 @@ void *DeviceNewTextureWithIOSurface(void *self, void *, void *desc, void *surfac
     const uint64_t handle = sid
         ? hm_metal_objc_iosurface_ensure_texture(HandleOf(self), sid, w, h, fmt, usage, storage, CurrentPid())
         : hm_metal_objc_device_new_texture_ex2(HandleOf(self), w, h, d, mips, arr, samples, type, usage, fmt, storage, swizzle);
-    if (!handle) return nullptr;
+    if (!handle) {
+        static std::atomic<uint32_t> s_iosurfTexFails {0};
+        if (s_iosurfTexFails.fetch_add(1, std::memory_order_relaxed) < 16) {
+            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "DeviceNewTextureWithIOSurface FAILED pid=%{public}u sid=%{public}u %{public}llux%{public}llu fmt=%{public}llu usage=0x%{public}x storage=%{public}llu err=%{public}s",
+                CurrentPid(), sid, (unsigned long long)w, (unsigned long long)h,
+                (unsigned long long)fmt, usage, (unsigned long long)storage, err);
+        }
+        return nullptr;
+    }
     hm_gpu_texture_register(handle, sid, static_cast<uint32_t>(w), static_cast<uint32_t>(h), fmt);
     void *obj = MakeFacade(FacadeKind::Texture, handle, self);
     if (obj && surface) {
@@ -1208,10 +1222,44 @@ void *QueueCommandBuffer(void *self, void *) {
 }
 void *QueueCommandBufferDesc(void *self, void *, void *) { return QueueCommandBuffer(self, nullptr); }
 
+void CBAddCompletedHandler(void *self, void *cmd, void *block) {
+    if (block) {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        if (auto it = R().handles.find(self); it != R().handles.end()) {
+            it->second.hasCompletionHandler = true;
+        }
+    }
+    if (R().entries.addCompletedHandler) {
+        hm::probe::SyncCurrentGuestX18();
+        R().entries.addCompletedHandler(self, cmd, block);
+        hm::probe::SyncCurrentGuestX18();
+    }
+}
+
+void BoostCurrentThreadQoS() {
+#if defined(__OHOS__)
+    thread_local bool s_boosted = false;
+    if (s_boosted) return;
+    s_boosted = true;
+    using SetQosFn = int (*)(int);
+    static SetQosFn s_setQos = []() -> SetQosFn {
+        if (void *lib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+            return reinterpret_cast<SetQosFn>(dlsym(lib, "OH_QoS_SetThreadQoS"));
+        }
+        return nullptr;
+    }();
+    if (s_setQos) {
+        (void)s_setQos(5); // QOS_USER_INTERACTIVE
+    }
+#endif
+}
+
 void CBCommit(void *self, void *) {
+    BoostCurrentThreadQoS();
     const uint64_t h = HandleOf(self);
     if (!h) return;
     hm_gpu_cb_flush_iosurface_writes(h);
+    bool hasCompHandler = false;
     {
         std::lock_guard<std::mutex> lock(R().handleMutex);
         auto it = R().handles.find(self);
@@ -1219,18 +1267,27 @@ void CBCommit(void *self, void *) {
             if (it->second.committed) return;
             it->second.committed = true;
             it->second.completionRetain = true;
+            hasCompHandler = it->second.hasCompletionHandler;
         }
     }
     MsgVoid(self, "retain");
-    hm_metal_objc_command_buffer_commit(h);
+    if (hm_metal_objc_command_buffer_commit(h) != 0) {
+        static std::atomic<uint32_t> s_commitFails {0};
+        if (s_commitFails.fetch_add(1, std::memory_order_relaxed) < 16) {
+            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "CBCommit FAILED pid=%{public}u cb=%{public}llu err=%{public}s",
+                CurrentPid(), (unsigned long long)h, err);
+        }
+    }
     hm_gpu_cb_enqueue_pending(CurrentPid(), h, reinterpret_cast<uintptr_t>(self));
     // Non-backboardd processes (CoreImage in iconservicesagent, MPS in SpringBoard/apps)
-    // attach `addCompletedHandler:` and immediately block in `dispatch_semaphore_wait`
-    // without calling `waitUntilCompleted` or committing another CB. Wait for GPU
-    // completion here so their completion handler fires immediately instead of deadlocking.
+    // may attach `addCompletedHandler:` and immediately block in `dispatch_semaphore_wait`
+    // without calling `waitUntilCompleted`. Only block synchronously when a completion
+    // handler was actually attached so normal UIKit/CA commits never stall the UI thread.
     const uint32_t pid = CurrentPid();
     const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
-    if (bbPid == 0 || pid != bbPid) {
+    if (hasCompHandler && (bbPid == 0 || pid != bbPid)) {
         hm_metal_objc_command_buffer_wait(h, 5000);
     }
     DrainReadyCommandBuffers();
@@ -1406,7 +1463,16 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
     info.default_raster_sample_count = Msg<uint64_t>(desc, "defaultRasterSampleCount");
 
     const uint64_t encH = hm_metal_objc_command_buffer_render_encoder_ex(cbHandle, &info);
-    if (!encH) return nullptr;
+    if (!encH) {
+        static std::atomic<uint32_t> s_encFails {0};
+        if (s_encFails.fetch_add(1, std::memory_order_relaxed) < 16) {
+            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "CBRenderEncoder FAILED pid=%{public}u color0=%{public}llu err=%{public}s",
+                CurrentPid(), (unsigned long long)info.colors[0].base.texture, err);
+        }
+        return nullptr;
+    }
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encH, self);
     if (facade && info.colors[0].base.texture) {
         void *qFacade = CommonParent(self, nullptr);
@@ -1418,143 +1484,115 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
 }
 
 void EncSetPipeline(void *self, void *, void *pipe) {
-    const uint64_t ph = HandleOf(pipe);
-    if (hm_metal_objc_encoder_set_pipeline(HandleOf(self), ph) == 0) {
-        hm_gpu_encoder_set_pipeline(reinterpret_cast<uintptr_t>(self), ph);
-    }
+    hm_metal_objc_encoder_set_pipeline(HandleOf(self), HandleOf(pipe));
 }
 void EncSetViewport(void *self, void *, MTLViewport v) {
-    if (hm_metal_objc_encoder_set_viewport(HandleOf(self), v.originX, v.originY, v.width, v.height, v.znear, v.zfar) == 0) {
-        hm_gpu_encoder_set_viewport(reinterpret_cast<uintptr_t>(self), v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
-    }
+    hm_metal_objc_encoder_set_viewport(HandleOf(self), v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
 }
 void EncSetScissor(void *self, void *, MTLScissorRect r) {
-    if (hm_metal_objc_encoder_set_scissor(HandleOf(self), r.x, r.y, r.width, r.height) == 0) {
-        hm_gpu_encoder_set_scissor(reinterpret_cast<uintptr_t>(self), r.x, r.y, r.width, r.height);
-    }
+    hm_metal_objc_encoder_set_scissor(HandleOf(self), r.x, r.y, r.width, r.height);
 }
 void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
-    const uint64_t bh = HandleOf(buf);
-    if (hm_metal_objc_encoder_set_buffer(HandleOf(self), bh, off, idx, 0) == 0) {
-        hm_gpu_encoder_set_buffer(reinterpret_cast<uintptr_t>(self), 0, idx, bh, off);
-    }
+    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOf(buf), off, idx, 0);
 }
 void EncSetFragmentBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
-    const uint64_t bh = HandleOf(buf);
-    if (hm_metal_objc_encoder_set_buffer(HandleOf(self), bh, off, idx, 1) == 0) {
-        hm_gpu_encoder_set_buffer(reinterpret_cast<uintptr_t>(self), 1, idx, bh, off);
-    }
+    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOf(buf), off, idx, 1);
 }
 void EncSetVertexBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
+    const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        EncSetVertexBuffer(self, nullptr, bufs ? bufs[i] : nullptr, offs ? offs[i] : 0, r.location + i);
+        hm_metal_objc_encoder_set_buffer(eh, HandleOf(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 0);
 }
 void EncSetFragmentBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
+    const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        EncSetFragmentBuffer(self, nullptr, bufs ? bufs[i] : nullptr, offs ? offs[i] : 0, r.location + i);
+        hm_metal_objc_encoder_set_buffer(eh, HandleOf(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 1);
 }
 void EncSetVertexBufOff(void *self, void *, uint64_t off, uint64_t idx) {
-    if (hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 0) == 0) {
-        hm_gpu_encoder_set_buffer_offset(reinterpret_cast<uintptr_t>(self), 0, idx, off);
-    }
+    hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 0);
 }
 void EncSetFragmentBufOff(void *self, void *, uint64_t off, uint64_t idx) {
-    if (hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 1) == 0) {
-        hm_gpu_encoder_set_buffer_offset(reinterpret_cast<uintptr_t>(self), 1, idx, off);
-    }
+    hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 1);
 }
 void EncSetVertexBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
-    const auto *p = reinterpret_cast<const uint8_t *>(bytes);
-    if (hm_metal_objc_encoder_set_bytes(HandleOf(self), p, len, idx, 0) == 0) {
-        hm_gpu_encoder_set_bytes(reinterpret_cast<uintptr_t>(self), 0, idx, p, len);
-    }
+    hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 0);
 }
 void EncSetFragmentBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
-    const auto *p = reinterpret_cast<const uint8_t *>(bytes);
-    if (hm_metal_objc_encoder_set_bytes(HandleOf(self), p, len, idx, 1) == 0) {
-        hm_gpu_encoder_set_bytes(reinterpret_cast<uintptr_t>(self), 1, idx, p, len);
-    }
+    hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 1);
 }
 void EncSetVertexTex(void *self, void *, void *tex, uint64_t idx) {
-    const uint64_t th = HandleOf(tex);
-    if (hm_metal_objc_encoder_set_vertex_texture(HandleOf(self), th, idx) == 0) {
-        hm_gpu_encoder_set_texture(reinterpret_cast<uintptr_t>(self), 0, idx, th);
-    }
+    hm_metal_objc_encoder_set_vertex_texture(HandleOf(self), HandleOf(tex), idx);
 }
 void EncSetFragmentTex(void *self, void *, void *tex, uint64_t idx) {
-    const uint64_t th = HandleOf(tex);
-    if (hm_metal_objc_encoder_set_fragment_texture(HandleOf(self), th, idx) == 0) {
-        hm_gpu_encoder_set_texture(reinterpret_cast<uintptr_t>(self), 1, idx, th);
-    }
+    hm_metal_objc_encoder_set_fragment_texture(HandleOf(self), HandleOf(tex), idx);
 }
 void EncSetVertexTexs(void *self, void *, void **texs, NSRange r) {
-    for (uint64_t i = 0; i < r.length; ++i) EncSetVertexTex(self, nullptr, texs ? texs[i] : nullptr, r.location + i);
+    const uint64_t eh = HandleOf(self);
+    for (uint64_t i = 0; i < r.length; ++i)
+        hm_metal_objc_encoder_set_vertex_texture(eh, HandleOf(texs ? texs[i] : nullptr), r.location + i);
 }
 void EncSetFragmentTexs(void *self, void *, void **texs, NSRange r) {
-    for (uint64_t i = 0; i < r.length; ++i) EncSetFragmentTex(self, nullptr, texs ? texs[i] : nullptr, r.location + i);
+    const uint64_t eh = HandleOf(self);
+    for (uint64_t i = 0; i < r.length; ++i)
+        hm_metal_objc_encoder_set_fragment_texture(eh, HandleOf(texs ? texs[i] : nullptr), r.location + i);
 }
 void EncSetVertexSamp(void *self, void *, void *samp, uint64_t idx) {
-    const uint64_t sh = HandleOf(samp);
-    if (hm_metal_objc_encoder_set_vertex_sampler(HandleOf(self), sh, idx) == 0) {
-        hm_gpu_encoder_set_sampler(reinterpret_cast<uintptr_t>(self), 0, idx, sh);
-    }
+    hm_metal_objc_encoder_set_vertex_sampler(HandleOf(self), HandleOf(samp), idx);
 }
 void EncSetFragmentSamp(void *self, void *, void *samp, uint64_t idx) {
-    const uint64_t sh = HandleOf(samp);
-    if (hm_metal_objc_encoder_set_fragment_sampler(HandleOf(self), sh, idx) == 0) {
-        hm_gpu_encoder_set_sampler(reinterpret_cast<uintptr_t>(self), 1, idx, sh);
-    }
+    hm_metal_objc_encoder_set_fragment_sampler(HandleOf(self), HandleOf(samp), idx);
 }
 void EncSetVertexSamps(void *self, void *, void **samps, NSRange r) {
-    for (uint64_t i = 0; i < r.length; ++i) EncSetVertexSamp(self, nullptr, samps ? samps[i] : nullptr, r.location + i);
+    const uint64_t eh = HandleOf(self);
+    for (uint64_t i = 0; i < r.length; ++i)
+        hm_metal_objc_encoder_set_vertex_sampler(eh, HandleOf(samps ? samps[i] : nullptr), r.location + i);
 }
 void EncSetFragmentSamps(void *self, void *, void **samps, NSRange r) {
-    for (uint64_t i = 0; i < r.length; ++i) EncSetFragmentSamp(self, nullptr, samps ? samps[i] : nullptr, r.location + i);
+    const uint64_t eh = HandleOf(self);
+    for (uint64_t i = 0; i < r.length; ++i)
+        hm_metal_objc_encoder_set_fragment_sampler(eh, HandleOf(samps ? samps[i] : nullptr), r.location + i);
 }
 void EncSetVertexSampLod(void *s, void *, void *samp, float, float, uint64_t idx) { EncSetVertexSamp(s, nullptr, samp, idx); }
 void EncSetFragmentSampLod(void *s, void *, void *samp, float, float, uint64_t idx) { EncSetFragmentSamp(s, nullptr, samp, idx); }
 void EncSetDepthStencil(void *self, void *, void *ds) {
-    const uint64_t h = HandleOf(ds);
-    hm_metal_objc_encoder_set_depth_stencil_state(HandleOf(self), h);
-    hm_gpu_encoder_set_depth_stencil(reinterpret_cast<uintptr_t>(self), h);
+    hm_metal_objc_encoder_set_depth_stencil_state(HandleOf(self), HandleOf(ds));
 }
 void EncSetStencilRef(void *self, void *, uint32_t v) {
     hm_metal_objc_encoder_set_stencil_reference_value(HandleOf(self), v);
-    hm_gpu_encoder_set_stencil_ref(reinterpret_cast<uintptr_t>(self), v, v);
 }
 void EncSetStencilRefFB(void *self, void *, uint32_t f, uint32_t b) {
     hm_metal_objc_encoder_set_stencil_reference_values(HandleOf(self), f, b);
-    hm_gpu_encoder_set_stencil_ref(reinterpret_cast<uintptr_t>(self), f, b);
 }
 void EncSetCullMode(void *self, void *, uint64_t m) {
     hm_metal_objc_encoder_set_cull_mode(HandleOf(self), m);
-    hm_gpu_encoder_set_cull_mode(reinterpret_cast<uintptr_t>(self), m);
 }
 void EncSetFrontFace(void *self, void *, uint64_t w) {
     hm_metal_objc_encoder_set_front_facing_winding(HandleOf(self), w);
-    hm_gpu_encoder_set_front_face(reinterpret_cast<uintptr_t>(self), w);
 }
 void EncSetTriFill(void *self, void *, uint64_t m) {
     hm_metal_objc_encoder_set_triangle_fill_mode(HandleOf(self), m);
-    hm_gpu_encoder_set_triangle_fill(reinterpret_cast<uintptr_t>(self), m);
 }
 void EncSetDepthClip(void *self, void *, uint64_t m) {
     hm_metal_objc_encoder_set_depth_clip_mode(HandleOf(self), m);
-    hm_gpu_encoder_set_depth_clip(reinterpret_cast<uintptr_t>(self), m);
 }
 void EncSetBlendColor(void *self, void *, float r, float g, float b, float a) {
     hm_metal_objc_encoder_set_blend_color(HandleOf(self), r, g, b, a);
-    hm_gpu_encoder_set_blend_color(reinterpret_cast<uintptr_t>(self), r, g, b, a);
 }
 void EncSetColorStore(void *self, void *, uint64_t a, uint64_t i) { hm_metal_objc_encoder_set_color_store_action(HandleOf(self), a, i); }
 void EncSetDepthStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_set_depth_store_action(HandleOf(self), a); }
 void EncSetStencilStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_set_stencil_store_action(HandleOf(self), a); }
 
 void EncDrawBaseInst(void *self, void *, uint64_t prim, uint64_t start, uint64_t count, uint64_t inst, uint64_t baseInst) {
-    const HmGpuDrawAction act = hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), HandleOf(self));
-    ApplyEncoderSwap(self, act);
-    if (act.skip_draw) return;
-    hm_metal_objc_encoder_draw(HandleOf(self), prim, start, count, inst, baseInst);
+    const uint64_t eh = HandleOf(self);
+    (void)hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), eh);
+    if (hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst) != 0) {
+        static std::atomic<uint32_t> s_drawFails {0};
+        if (s_drawFails.fetch_add(1, std::memory_order_relaxed) < 16) {
+            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "EncDraw FAILED pid=%{public}u err=%{public}s", CurrentPid(), err);
+        }
+    }
 }
 void EncDrawInst(void *s, void *, uint64_t p, uint64_t st, uint64_t c, uint64_t i) { EncDrawBaseInst(s, nullptr, p, st, c, i, 0); }
 void EncDraw(void *s, void *, uint64_t p, uint64_t st, uint64_t c) { EncDrawBaseInst(s, nullptr, p, st, c, 1, 0); }
@@ -1562,12 +1600,18 @@ void EncDraw(void *s, void *, uint64_t p, uint64_t st, uint64_t c) { EncDrawBase
 void EncDrawIdxBase(void *self, void *, uint64_t prim, uint64_t count, uint64_t idxType,
     void *idxBuf, uint64_t idxOff, uint64_t inst, int64_t baseVtx, uint64_t baseInst)
 {
-    const HmGpuDrawAction act = hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), HandleOf(self));
-    ApplyEncoderSwap(self, act);
-    if (act.skip_draw) return;
+    const uint64_t eh = HandleOf(self);
+    (void)hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), eh);
     const uint64_t ib = HandleOf(idxBuf);
     if (!ib) return;
-    hm_metal_objc_encoder_draw_indexed(HandleOf(self), prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst);
+    if (hm_metal_objc_encoder_draw_indexed(eh, prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst) != 0) {
+        static std::atomic<uint32_t> s_drawIdxFails {0};
+        if (s_drawIdxFails.fetch_add(1, std::memory_order_relaxed) < 16) {
+            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "EncDrawIndexed FAILED pid=%{public}u err=%{public}s", CurrentPid(), err);
+        }
+    }
 }
 void EncDrawIdxInst(void *s, void *, uint64_t p, uint64_t c, uint64_t t, void *b, uint64_t o, uint64_t i) {
     EncDrawIdxBase(s, nullptr, p, c, t, b, o, i, 0, 0);
@@ -1577,12 +1621,6 @@ void EncDrawIdx(void *s, void *, uint64_t p, uint64_t c, uint64_t t, void *b, ui
 }
 
 void EncEnd(void *self, void *) {
-    const uint64_t encH = HandleOf(self);
-    const HmGpuDrawAction act = hm_gpu_encoder_end(reinterpret_cast<uintptr_t>(self), encH);
-    if (act.swapped) {
-        ApplyEncoderSwap(self, act);
-        return;
-    }
     const uint64_t h = TakeHandle(self, FacadeKind::RenderEncoder);
     if (h) hm_metal_objc_encoder_end(h);
 }
@@ -1898,6 +1936,8 @@ bool EnsureFacades() {
             r.runtime.class_getMethodImplementation(cbBase, Sel("didScheduleWithStartTime:endTime:error:")));
         r.entries.notifyCompleted = reinterpret_cast<decltype(r.entries.notifyCompleted)>(
             r.runtime.class_getMethodImplementation(cbBase, Sel("didCompleteWithStartTime:endTime:error:")));
+        r.entries.addCompletedHandler = reinterpret_cast<decltype(r.entries.addCompletedHandler)>(
+            r.runtime.class_getMethodImplementation(cbBase, Sel("addCompletedHandler:")));
     }
 
     const MethodEntry devM[] = {
@@ -2128,6 +2168,7 @@ bool EnsureFacades() {
         {"waitUntilCompleted", (void *)&CBWait, "v16@0:8"},
         {"waitUntilComplete", (void *)&CBWait, "v16@0:8"},
         {"waitUntilScheduled", (void *)&CBWaitScheduled, "v16@0:8"},
+        {"addCompletedHandler:", (void *)&CBAddCompletedHandler, "v24@0:8@?16"},
         {"status", (void *)&CBStatus, "Q16@0:8"},
         {"retainedReferences", (void *)&RetTrue, "B16@0:8"},
         {"setProtectionOptions:", (void *)&CBSetProtectionOptions, "v24@0:8Q16"},

@@ -291,6 +291,9 @@ pub unsafe extern "C" fn hm_gpu_encoder_begin(
         return;
     }
     crate::gpu::record_render_pass();
+    if !glass_registry::has_any() {
+        return;
+    }
     let mut info = unsafe { *pass_info };
     // Reopened continuation passes MUST use MTLLoadActionLoad (1) so prior draws & glass survive.
     for color in &mut info.colors {

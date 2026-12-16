@@ -12,6 +12,10 @@ export interface InstalledGuestItem {
   abilityName: string;
   version: string;
   iconPath?: string;
+  category?: string;
+  appPath?: string;
+  containerUuid?: string;
+  removable?: boolean;
 }
 
 export interface DeviceStatus {
@@ -189,17 +193,25 @@ export function startUpdateRuntime(): void {
   parseEnvelope<Object>(native.startUpdateRuntime());
 }
 
+export function startFactoryReset(): void {
+  parseEnvelope<Object>(native.startFactoryReset());
+}
+
 export function startInstallIpa(ipaPath: string, launch: boolean): void {
   parseEnvelope<Object>(native.startInstallIpa(ipaPath, launch));
 }
 
-export async function launchApp(moduleName: string, abilityName: string): Promise<void> {
-  const raw = await native.launchApp(moduleName, abilityName);
+export async function launchApp(moduleName: string, abilityName: string, bundleId: string = ''): Promise<void> {
+  const raw = await native.launchApp(moduleName, abilityName, bundleId);
   parseEnvelope<Object>(raw);
 }
 
-export async function uninstallApp(moduleName: string): Promise<void> {
-  const raw = await native.uninstallApp(moduleName);
+export async function uninstallApp(
+  moduleName: string,
+  bundleId: string = '',
+  containerUuid: string = ''
+): Promise<void> {
+  const raw = await native.uninstallApp(moduleName, bundleId, containerUuid);
   parseEnvelope<Object>(raw);
 }
 

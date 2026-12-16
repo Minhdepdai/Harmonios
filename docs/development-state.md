@@ -1,3 +1,65 @@
+### 2026-12-16 突破 60Hz 瓶颈，实现 iOS 设置（`Preferences`）上下滚动真机 120fps 级渲染（`vCode 1000439`–`1000442`）
+
+1. **逐阶段量化演进（`MRT-AL10` 1272×2860@120Hz LTPO 真机 `SimFps1s` 实测）**：
+   | 阶段 (`vCode`) | 核心优化 | 面板 VSync | 设置滚动 1s FPS | 帧间隔 `dtUs` P50 / P95 | GPU `presentUs` P50 / P95 / P99 |
+   | --- | --- | --- | --- | --- | --- |
+   | Phase 1 (`1000439`) | `OH_NativeVSync` + ArkGraphics2D `displaySync` 锁 120Hz、非 `backboardd` 仅在挂 `addCompletedHandler:` 时同步等待、新增 `SimFps1s` 遥测 | 120 Hz (`8.31 ms`) | **59.2 fps** | `16.71 ms` / `20.02 ms` | `0.79 ms` / `2.36 ms` / `5.18 ms` |
+   | Phase 1.5 (`1000440`) | 参考 `external_refs/iDroid/kernel/main.cpp`，向 `launchd` 及全部 VPM 进程注入 `CA_HEARTBEAT_RATE=120`，补齐 `IOMobileFramebufferShim` `TimingElements` `SyncRate`/`PreciseSyncRate` | 120 Hz (`8.31 ms`) | **87.1 fps** | `9.45–10.10 ms` / `14.26 ms` | `0.88–0.96 ms` / `2.19–6.45 ms` / `7.23–8.22 ms` |
+   | Phase 2A (`1000441`) | 参考 `iDroid/kernel/iokit.cpp` (`show_swaps`) 与 `docs/gpu/powervr.md`：`SwapEnd` 改为异步 `hm-swap-worker` 线程；为 `metal2vulkan` (`scheduler`/`queue-wait`/`lowering`)、`hm-swap-worker`、`backboardd`/App Metal 线程启用鸿蒙 `OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE=5)`；跳过已删除 `glass_renderer` 的 `hm_gpu_encoder_begin` 锁 | 120 Hz (`8.31 ms`) | **117.1 fps**（峰值 118 帧/s） | **`8.28–8.31 ms`** / **`9.78 ms`** | `0.67 ms` / `1.50 ms` / `7.67 ms` |
+   | Phase 2B (`1000442`) | 移植 `iDroid/gpu/patches/metal2vulkan` 全尺寸 `CLEAR → VK_IMAGE_LAYOUT_UNDEFINED`（Maleoon 920C 跳过旧 tile/AFBC 加载）；[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) 升级 256 项 O(1) 直接映射句柄缓存并移除 19 个已废弃 `hm_gpu_encoder_*` 热路径镜像 FFI 调用 | 120 Hz (`8.31 ms`) | **112.2–117.1 fps**（持续拖动中位帧间隔 120.0 Hz） | **`8.12–8.39 ms`** / **`10.39–10.91 ms`** | **`0.71–0.79 ms`** / **`1.03–1.24 ms`** / **`1.28–1.55 ms`** |
+2. **关键改动文件**：
+   - [harmony_surface.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/harmony_surface.cpp)：`OH_NativeVSync_SetExpectedFrameRateRange` 由 `{60, 120, 120}` 改为 `{120, 120, 120}`，避免 LTPO 面板在空闲时回落 60Hz。
+   - [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：接入 `@kit.ArkGraphics2D` `displaySync.create()` 锁定 `{ expected: 120, min: 120, max: 120 }`。
+   - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：向 `launchd` 与所有 VPM 进程注入 `CA_HEARTBEAT_RATE=120`；在 `OnSimulatorPresentSurfaceGpu` 新增 `SimFps1s` 1 秒帧率与 `dtUs`/`presentUs` P50/P95/P99 遥测。
+   - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：`on_vsync_tick` 禁止瞬时 60Hz tick 降级 `PANEL_REFRESH_HZ`；`sync_display_timing` 确保 `TimingElements` 携带 `120 << 16` `SyncRate`/`PreciseSyncRate`；新增异步 `hm-swap-worker` 线程（`QOS_USER_INTERACTIVE`）承接 `SwapEnd` present，消除 `backboardd` 渲染线程 1–6.5 ms 阻塞。
+   - [ca_renderer_state.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_state.h) & [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)：拦截 `addCompletedHandler:`，仅当命令缓冲区挂载了完成回调时对非 `backboardd` 进程同步等待；为提交线程启用 `OH_QoS_SetThreadQoS(5)`；将 `t_fastCache` 升级为 256 项 O(1) 直接映射缓存并移除热路径 19 个已废弃 `hm_gpu_encoder_*` FFI 调用。
+   - [bridge.rs](file:///Users/oboard/Development/Harmonios/runtime/src/gpu/bridge.rs)：`hm_gpu_encoder_begin` 在 `!glass_registry::has_any()` 时无锁早退。
+   - `external_refs/metal2vulkan`（`219f0136`）：[exit_guard.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/exit_guard.rs) 在 `target_env = "ohos"` 的 `run_at_user_interactive()` 中调用 `OH_QoS_SetThreadQoS(5)`；[render_target.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render_target.rs) 对全尺寸 `CLEAR` 颜色附件使用 `VK_IMAGE_LAYOUT_UNDEFINED` 初始布局。
+3. **稳定性与单测验证**：
+   - 真机 `MRT-AL10`（`vCode 1000442`）设置页面上下滚动画面清晰无伪影、**0** `SPV01`、**0** `VK_ERROR_DEVICE_LOST`、**0** `40601000`、**0** GPU Reset。
+   - 宿主机单测：`harmonios-runtime`（`--lib --features metal-renderer`）**542 passed, 0 failed, 5 ignored**；`tools/converter --lib` **88 passed, 0 failed**。
+
+### 2026-12-16 根治 `metal2vulkan 910b1df4` 在 Maleoon 920C 上因 `OpCapability Int64` 全黑的问题，固定 `219f0136` + 原生 `subpassLoad` 模糊与零清屏（`vCode 1000438`）
+
+1. **硬件根因实证（`MRT-AL10` Maleoon 920C）**：
+   - `metal2vulkan` 在 `31d8a874`（删除 `BufferAccess::Floor`）与 `fa5d051b`（删除 `wide.rs` 双字 64 位整数模拟，共删 5,022 行）后，所有着色器强制发射 `OpCapability Int64`（SPIR-V capability 11）；`910b1df4` 官方文档（`crates/metal2vulkan/src/device/mod.rs`）明确要求 `bufferDeviceAddress + shaderInt64`。
+   - 华为 Maleoon 920C 硬件不支持 `shaderInt64`，驱动 `HW_GPU_CPL` 拒绝全部图形管线：`Multiple shaders compile fails: 0:1: SPV01: Unsupported capability (11)`（`vkCreateGraphicsPipelines failed: A host memory allocation has failed`），导致白苹果与桌面全黑。
+2. **修复方案（`external_refs/metal2vulkan` 固定 `219f0136`，保持 `glass_renderer.rs` 删除）**：
+   - `render_target.rs`：`DONT_CARE → CLEAR` 并将清屏色显式清零为 `uint32: [0; 4]`（修复图标白边）；仅在设备支持 `ROAA` 时设置 `RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT`。
+   - `lower/fragment/color.rs`、`pipeline/compile/api.rs`、`pipeline/graphics.rs`、`framebuffer_fetch.rs`（`through_inputs`）：在无 `ROAA` / 无 `pixel_interlock` 的 Maleoon 920C 上启用原生 `subpassLoad` framebuffer-fetch。
+   - [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)：为 `DeviceNewTextureWithIOSurface`、`CBRenderEncoder`、`CBCommit`、`EncDraw`、`EncDrawIndexed` 补齐限流错误日志。
+3. **真机验收（`MRT-AL10`，`vCode 1000438`）**：
+   - `Vulkan HWC Direct-Scanout swapchain active`（`R8G8B8A8_UNORM`, `MAILBOX`, `1272x2860`）；
+   - `Presented GPU zero-copy frame #1..#90` 稳定输出（`presentUs: p50=1.23 ms, p95=3.66 ms, p99=4.81 ms`）；
+   - `SimMemStats#2`：`procs=39, PSS=1729 MB, MemAvail=5637 MB, vmas=26,254`；
+   - **0** `SPV01: Unsupported capability (11)`、**0** `DeviceNewRenderPipeline FAILED`、**0** `EncDrawIndexed FAILED`、**0** `CBCommit FAILED`、**0** `VK_ERROR_DEVICE_LOST`、**0** `40601000`。
+
+### 2026-12-16 新增一键「恢复出厂设置」（安装器 UI + CLI）并修复图标白边与壁纸配置误清（`vCode 1000427`–`1000432`）
+
+1. **安装器与命令行一键「恢复出厂设置」（保留固件与共享缓存，仅清可变数据）**：
+   - **共享安全清理脚本（[apps.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/apps.rs) `FACTORY_RESET_SANDBOX_SCRIPT`）**：
+     - 仅清理 `fun.oboard.harmonios` 沙盒内的可变 iOS 运行与用户状态（`private/var/mobile`、`private/var/containers/{Data,Bundle/Application,Shared}`、`Keychains`、`keybags`、`tmp`、`log`/`logs`、`run/*`、`Caches`、`Application?Support`、`OOPJit`、`db/{launchd.db,com.apple.xpc.launchd,lsd,.launchd.compiled_only_*}`、`guest-data`、`guest-icons`、`crash-logs`、`sim-shm`、`vk_cache`），并重建干净的空目录骨架；**完整保留 `sysroot/` 与 `ios-root/{System,Applications,usr,Library,...}`**，无需重新导入 8GB IPSW。
+     - **真机踩坑与修复**：
+       1. 鸿蒙 `sharefs`（`hdc shell -b`）拒绝删除 `private/var/run/` 下的 Unix domain socket 文件（`syslog`/`mDNSResponder`/`lockdown.sock`/`vpncontrol.sock`，报 `Permission denied`），原 `set -e` 导致中止；已改为单目录容错删除并保留 `mkdir -p` 阶段 `set -e` 强校验。
+       2. `muka-hdc` 的 `shell -b` 会拆分含空格路径参数（`Application Support` 被拆成 `mkdir Support` 报 `Permission denied`）；已将脚本路径全部改为无空格写法并用 `Application?Support` 通配清理。
+   - **鸿蒙安装器（[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[Index.d.ts](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/types/libhm_installer/Index.d.ts)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+     - 在主操作卡片「打开果易通」旁新增红色警示按钮「恢复出厂设置」及 `showAlertDialog` 二次确认弹窗；不依赖华为账号签名状态，仅需连接无线调试即可执行。
+     - 支持 `InstallerAbility` Want 参数 `cliAction=factoryReset` + `cliJobId`，执行完成后自动刷新设备与应用列表。
+     - 顺手修复 [package_installer.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/package_installer.sh) `copy_first` 在外部缓存清理后可回退复用 `rawfile/templates/` 中已有模板。
+   - **命令行工具（[main.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/main.rs)、[apps.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/apps.rs)）**：
+     - `harmonios factory-reset [--device <id>] [--bundle <host_id>] [--launch]`：通过 `hdc` 直接停进程并重置沙盒（可选 `--launch` 立即启动模拟器）。
+     - `harmonios installer factory-reset [--device <id>] [--timeout <sec>]`：通过真机安装器 `InstallerAbility` 触发并实时轮询进度。
+2. **修复黑屏根因（`IndexClass::Texture` 索引缺失）及图标白边、`DeviceNewRenderPipeline FAILED` 与壁纸库误清（`vCode 1000434`）**：
+   - [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)：`metal2vulkan 910b1df4` 要求所有着色器读写或颜色渲染目标纹理必须分配 `IndexClass::Texture` 索引，此前仅授权 `IndexClass::Sampler` 并对 7 处 `new_texture`/`new_texture_view` 传 `None`，导致 `backboardd` 创建 `IOSurface` 纹理全部失败并回退 `LegacyCpuFallback` 全黑；已补齐 `IndexClass::Texture` 授权与 `texture_index_for()` 索引分配，并在 [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) 为 `DeviceNewTextureWithIOSurface` 失败补齐错误日志。
+   - `external_refs/metal2vulkan`：`pass.rs` 在 `DONT_CARE → CLEAR` 时将 `clear` 同步清零为 `uint32: [0; 4]`（消除 Metal 默认 `alpha=1.0` 清屏色在图标/图层边缘渗白）；`render.rs` 在启用 `BufferDeviceAddress` 时豁免 `VkFeature::ShaderInt64` 校验（对齐 `check.rs`），真机 6 处 `DeviceNewRenderPipeline FAILED ... DeviceFeature` 降至 **0**。
+   - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：`heal_poster_extension_data_store` 的 `mercury_config_count` 阈值从 `> 4` 放宽至 `> 32`（iOS 27 `MercuryPosterExtension` 正常生成 7–8 个默认配置，旧阈值导致每次开机误删合法 `PRBPosterExtensionDataStore`）。
+3. **真机与单测验证（`MRT-AL10`，`vCode 1000432`）**：
+   - **宿主机单测**：`runtime`（`--lib --features metal-renderer`）**537 passed, 0 failed, 2 ignored**；`tools/converter` `factory_reset` 单测通过；`ohos-installer/rust` 编译 0 警告。
+   - **真机实测**：
+     - `harmonios installer factory-reset --device 10.0.0.140:37269` 全程回传 `[15%] -> [45%] -> [85%] -> [100%]` 成功；
+     - `harmonios factory-reset --device 10.0.0.140:37269 --launch` 重置并自动拉起 `HarmoniosSimulatorAbility` 成功；
+     - 重置后核验 `sysroot` 与 `ios-root/System` 完整保留、`private/var/mobile/Library/Preferences` 全新重建；首次启动 `SpringBoard` (`pid=25`)、`backboardd` (`pid=31`)、`PosterBoard` (`pid=49`) 全部 `Registered shared Vulkan MTLDevice ok=1`，`SimMemStats#2`：`procs=37, PSS=1522 MB, MemAvail=5820 MB, vmas=24,940`，**0 `DeviceNewRenderPipeline FAILED`、0 `VK_ERROR_DEVICE_LOST`、0 `40601000`**。
+
 ### 2026-12-16 升级 `metal2vulkan` 至最新 `910b1df4`、删除 `glass_renderer.rs` 并重写极简 `metal_objc.rs`（5,585 → 1,180 行）、打通原生毛玻璃/小组件圆角与壁纸扩展拉起（`vCode 1000422`–`1000425`）
 
 1. **升级 `external_refs/metal2vulkan` 至 `master` (`910b1df4`) 并适配 Maleoon 920C 最小补丁**：
@@ -36,6 +98,10 @@
      - 果易通更新至 `vCode 1000421` 启动后 `127.0.0.1:48491` 正常监听，`/v1/ping` 与 `/v1/apps` 实时返回 `ok: true`；
      - 通过安装器安装 `Calculator_UI.ipa` 后立即在 `ios-root/private/var/containers/Bundle/Application/E8EA8CA0-5E42-50BE-BC3E-364CE65E1ED9/` 生成容器与 `HMHOSTLINK`，主程序 IPC 与安装器回退路径均一致返回 **`用户应用 (1)` + `系统应用 (44)`**；
      - 通过安装器执行卸载后，`ios-root` 对应容器目录彻底删除，界面恢复 **`用户应用 (0)` + `系统应用 (44)`**（截图与 `ls` 核验通过）。
+3. **补齐 Apple CgBI PNG 图标解码（`vCode 1000426`，44/44 全量渲染）**：
+   - **根因**：`ios-root/Applications/*.app` 下 44 个可见系统应用的图标 PNG 均为 Apple 私有 CgBI 格式（`CgBI` + `iDOT` + 裸 DEFLATE + 预乘 BGRA），此前 [ios_apps.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ios_apps.rs) 直接跳过 CgBI 且 `score_icon_filename` 误过滤了 `Settings60x60@2x.png`，同时安装器离线回退未直接从 `ios-root` 提取图标。
+   - **修复**：在 [ios_apps.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ios_apps.rs) 内置零外部依赖的纯 Rust RFC 1951 裸 DEFLATE 解压 + PNG 反滤波 + BGRA→RGBA 反预乘转码器（`normalize_png_bytes_if_cgbi`）并支持 `CFBundleIcons~iphone` / `Settings60x60@2x.png`；在 [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) 与 [ios_root_apps.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/ios_root_apps.rs) 补充离线批量 `tar -cf - <app>/*.png | base64` 抓取与 `harmonios_converter::unpacker::normalize_png_bytes_if_cgbi` 转码。
+   - **真机验收**：`MRT-AL10`（`vCode 1000426`）果易通 IPC 返回 **`Bridge total=44, with_icon=44, without_icon=0`**，`GET /v1/icon?bundleId=com.apple.AppStore` 返回 `HTTP 200`（57,861 字节标准 PNG）；安装器滚动列表真机截图核验 App Store、Apple Vision Pro、AppleTV、Books、Calculator、Compass、Contacts、FaceTime、Files、FindMy、Fitness、Freeform、Games、Health、Home、iTunes Store、Journal 等全部图标清晰无偏色。
 
 ### 2026-12-15 高帧率 MVP：删除重写 `scene_refresh.cpp`（6,482 → 245 行）、对齐 iDroid GPU 环境与 80% 半透明材质、`iconservicesagent` 崩溃根治（`vCode 1000398`–`1000411`）
 
@@ -3525,6 +3591,12 @@ DeepSeek 菜单图标保持可见。先确认了两种多义：依赖是「完�
   真机返回 `available=true`，连接按钮不再被误禁用。
 - 用户用截图指出「虚假的灵动岛和小白条」：真机 JPEG 自带挖孔屏和手势条，
   CSS 伪元素再叠一层纯属装饰且遮挡真实画面，已删除这两条 `::before/::after`。
+- 用户要求「手机边框自适应画面比例、去掉阴影」：边框宽度用常量 `BEZEL`
+  与 CSS 对齐，尺寸计算改为先定**内容区**（宽 = min(可用宽-2*边框,
+  (可用高-2*边框)/比例)）再回加边框，这样内容区严格等于设备比例，
+  `object-fit:contain` 不再留黑边。真机 1272x2860 下内区比例
+  2.246~2.250，误差在取整范围内。同时删掉全部 `box-shadow`
+  （浮窗、手机边框、控制条、抽屉），页面里已无残留。
 
 ### 验证与恢复
 

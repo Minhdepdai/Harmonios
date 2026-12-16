@@ -641,9 +641,12 @@ pub fn on_vsync_tick(timestamp_ns: u64, period_ns: u64, seq: u64, hardware_backe
     VSYNC_LAST_TIMESTAMP_NS.store(ts, Ordering::Release);
     if (2_000_000..=50_000_000).contains(&period_ns) {
         VSYNC_PERIOD_NS.store(period_ns, Ordering::Release);
-        let hz = (1_000_000_000u64 + period_ns / 2) / period_ns;
-        if (30..=240).contains(&hz) {
-            PANEL_REFRESH_HZ.store(hz as u32, Ordering::Release);
+        // Never downgrade PANEL_REFRESH_HZ below the configured target (e.g. 120Hz)
+        // due to transient LTPO idle ticks during boot before DisplaySync locks 120Hz.
+        let hz = ((1_000_000_000u64 + period_ns / 2) / period_ns) as u32;
+        let cur = PANEL_REFRESH_HZ.load(Ordering::Acquire);
+        if (30..=240).contains(&hz) && hz > cur {
+            PANEL_REFRESH_HZ.store(hz, Ordering::Release);
         }
     }
     VSYNC_HARDWARE_BACKED.store(hardware_backed, Ordering::Release);
@@ -1677,6 +1680,8 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
                         OsValue::dict(vec![
                             ("Active", OsValue::num32(w)),
                             ("Total", OsValue::num32(w + 80)),
+                            ("SyncRate", OsValue::num32(120u32 << 16)),
+                            ("PreciseSyncRate", OsValue::num32(120u32 << 16)),
                         ]),
                     ),
                     (
@@ -1684,6 +1689,8 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
                         OsValue::dict(vec![
                             ("Active", OsValue::num32(h)),
                             ("Total", OsValue::num32(h + 60)),
+                            ("SyncRate", OsValue::num32(120u32 << 16)),
+                            ("PreciseSyncRate", OsValue::num32(120u32 << 16)),
                         ]),
                     ),
                 ])]),
@@ -2000,8 +2007,10 @@ fn sync_display_timing(reg: &mut SimRegistry) {
         if hz > 0 {
             dict_set(props, "IOMFBDisplayRefresh", OsValue::num32(hz));
         }
+        let mut has_timing_elements = false;
         for (k, v) in props.iter_mut() {
             if k == "TimingElements" {
+                has_timing_elements = true;
                 if let OsValue::Array(arr) = v {
                     if let Some(OsValue::Dict(elem)) = arr.first_mut() {
                         let rate16 = (hz as u64) << 16;
@@ -2070,6 +2079,57 @@ fn sync_display_timing(reg: &mut SimRegistry) {
                     }
                 }
             }
+        }
+        if !has_timing_elements {
+            let rate16 = ((if hz > 0 { hz } else { 120 }) as u64) << 16;
+            dict_set(
+                props,
+                "TimingElements",
+                OsValue::Array(vec![OsValue::dict(vec![
+                    (
+                        "HorizontalAttributes",
+                        OsValue::dict(vec![
+                            ("Active", OsValue::num32(w)),
+                            ("Total", OsValue::num32(w + 80)),
+                            (
+                                "SyncRate",
+                                OsValue::Number {
+                                    bits: 32,
+                                    raw: rate16,
+                                },
+                            ),
+                            (
+                                "PreciseSyncRate",
+                                OsValue::Number {
+                                    bits: 32,
+                                    raw: rate16,
+                                },
+                            ),
+                        ]),
+                    ),
+                    (
+                        "VerticalAttributes",
+                        OsValue::dict(vec![
+                            ("Active", OsValue::num32(h)),
+                            ("Total", OsValue::num32(h + 60)),
+                            (
+                                "SyncRate",
+                                OsValue::Number {
+                                    bits: 32,
+                                    raw: rate16,
+                                },
+                            ),
+                            (
+                                "PreciseSyncRate",
+                                OsValue::Number {
+                                    bits: 32,
+                                    raw: rate16,
+                                },
+                            ),
+                        ]),
+                    ),
+                ])]),
+            );
         }
     }
 }
@@ -3993,8 +4053,116 @@ fn handle_home_button_method(
     }
 }
 
+fn boost_thread_qos_interactive() {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn dlopen(filename: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut std::ffi::c_void;
+            fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        }
+        thread_local! {
+            static BOOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        BOOSTED.with(|b| {
+            if b.get() {
+                return;
+            }
+            b.set(true);
+            type SetQosFn = unsafe extern "C" fn(i32) -> i32;
+            static QOS_FN: OnceLock<Option<SetQosFn>> = OnceLock::new();
+            let func = *QOS_FN.get_or_init(|| unsafe {
+                let lib = dlopen(
+                    b"libqos.so\0".as_ptr() as *const std::ffi::c_char,
+                    2, // RTLD_NOW | RTLD_LOCAL
+                );
+                if lib.is_null() {
+                    return None;
+                }
+                let sym = dlsym(
+                    lib,
+                    b"OH_QoS_SetThreadQoS\0".as_ptr() as *const std::ffi::c_char,
+                );
+                if sym.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut std::ffi::c_void, SetQosFn>(sym))
+                }
+            });
+            if let Some(set_qos) = func {
+                unsafe {
+                    let _ = set_qos(5); // QOS_USER_INTERACTIVE
+                }
+            }
+        });
+    }
+}
+
+struct PendingAsyncSwap {
+    swap_id: u32,
+    layers: [u32; 4],
+    waits: Vec<(u64, u64)>,
+    signals: Vec<(u64, u64)>,
+    panel_w: u32,
+    panel_h: u32,
+}
+
+static ASYNC_SWAP_QUEUE: OnceLock<(Mutex<std::collections::VecDeque<PendingAsyncSwap>>, Condvar)> = OnceLock::new();
+
+fn enqueue_async_swap(swap: PendingAsyncSwap) {
+    let pair = ASYNC_SWAP_QUEUE.get_or_init(|| {
+        let q = (
+            Mutex::new(std::collections::VecDeque::<PendingAsyncSwap>::with_capacity(4)),
+            Condvar::new(),
+        );
+        let _ = std::thread::Builder::new()
+            .name("hm-swap-worker".to_string())
+            .spawn(|| {
+                boost_thread_qos_interactive();
+                let (lock, cv) = ASYNC_SWAP_QUEUE.get().expect("swap queue initialized");
+                loop {
+                    let item = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.pop_front().unwrap()
+                    };
+                    for (ev_id, wait_val) in &item.waits {
+                        let _ = wait_shared_event(*ev_id, *wait_val, 1000);
+                    }
+                    present_iosurface_layers(
+                        None,
+                        item.swap_id,
+                        &item.layers,
+                        item.panel_w,
+                        item.panel_h,
+                    );
+                    for (ev_id, sig_val) in &item.signals {
+                        let _ = signal_shared_event(*ev_id, *sig_val);
+                    }
+                }
+            });
+        q
+    });
+    let (lock, cv) = pair;
+    let mut dropped_signals: Vec<(u64, u64)> = Vec::new();
+    {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= 3 {
+            if let Some(old) = guard.pop_front() {
+                dropped_signals.extend(old.signals);
+            }
+        }
+        guard.push_back(swap);
+        cv.notify_one();
+    }
+    for (ev_id, sig_val) in dropped_signals {
+        let _ = signal_shared_event(ev_id, sig_val);
+    }
+}
+
 fn present_iosurface_layers(
-    process: &Process,
+    process: Option<&Process>,
     swap_id: u32,
     layers: &[u32],
     panel_w: u32,
@@ -4032,13 +4200,15 @@ fn present_iosurface_layers(
             ScanoutMode::GpuComposite { .. } => "GpuComposite",
             ScanoutMode::LegacyCpuFallback { .. } => "LegacyCpuFallback",
         };
-        super::xpc::console_line(
-            process,
-            format_args!(
-                "SimFB ScanoutMode: swap={swap_id} mode={tag} base_sid={base_surface_id} layers={layers:?} gpu_cb={}",
-                PRESENT_GPU_CALLBACK.load(Ordering::Relaxed) != 0
-            ),
-        );
+        if let Some(proc_ref) = process {
+            super::xpc::console_line(
+                proc_ref,
+                format_args!(
+                    "SimFB ScanoutMode: swap={swap_id} mode={tag} base_sid={base_surface_id} layers={layers:?} gpu_cb={}",
+                    PRESENT_GPU_CALLBACK.load(Ordering::Relaxed) != 0
+                ),
+            );
+        }
     }
 
     let direct_scanout = matches!(mode, ScanoutMode::DirectScanout { .. });
@@ -5602,12 +5772,24 @@ fn serve_iokit_request(
                                 ),
                             );
                         }
-                        for (ev_id, wait_val) in waits {
-                            let _ = wait_shared_event(ev_id, wait_val, 1000);
-                        }
-                        present_iosurface_layers(process, swap_id, &layers, pw, ph);
-                        for (ev_id, sig_val) in signals {
-                            let _ = signal_shared_event(ev_id, sig_val);
+                        boost_thread_qos_interactive();
+                        if PRESENT_GPU_CALLBACK.load(Ordering::Acquire) != 0 {
+                            enqueue_async_swap(PendingAsyncSwap {
+                                swap_id,
+                                layers,
+                                waits,
+                                signals,
+                                panel_w: pw,
+                                panel_h: ph,
+                            });
+                        } else {
+                            for (ev_id, wait_val) in waits {
+                                let _ = wait_shared_event(ev_id, wait_val, 1000);
+                            }
+                            present_iosurface_layers(Some(process), swap_id, &layers, pw, ph);
+                            for (ev_id, sig_val) in signals {
+                                let _ = signal_shared_event(ev_id, sig_val);
+                            }
                         }
                     } else if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
                         super::xpc::console_line(

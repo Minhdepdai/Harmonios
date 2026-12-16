@@ -209,6 +209,10 @@ copy_first() {
       return 0
     fi
   done
+  if [ -f "$TMPL_DST/$dst_name" ]; then
+    echo "    $dst_name <- (existing in $TMPL_DST)"
+    return 0
+  fi
   echo "ERROR: missing required template $dst_name" >&2
   exit 1
 }

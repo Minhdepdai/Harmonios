@@ -614,7 +614,7 @@ bool hm_harmony_vsync_start(uint32_t target_hz, HmVsyncTickCallback cb, void *us
                 drv.vsyncHandle = vs;
                 if (drv.setRangeFn) {
                     HarmonyVsyncDriver::OhosVSyncRange range {
-                        static_cast<int32_t>(std::min<uint32_t>(60u, clampedHz)),
+                        static_cast<int32_t>(clampedHz),
                         static_cast<int32_t>(clampedHz),
                         static_cast<int32_t>(clampedHz),
                     };
@@ -680,7 +680,7 @@ void hm_harmony_vsync_set_target_hz(uint32_t target_hz) {
     std::lock_guard<std::mutex> lock(drv.mutex);
     if (drv.vsyncHandle && drv.setRangeFn) {
         HarmonyVsyncDriver::OhosVSyncRange range {
-            static_cast<int32_t>(std::min<uint32_t>(60u, clampedHz)),
+            static_cast<int32_t>(clampedHz),
             static_cast<int32_t>(clampedHz),
             static_cast<int32_t>(clampedHz),
         };

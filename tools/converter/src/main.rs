@@ -8,7 +8,8 @@ fn print_usage() {
 
 Usage:
     harmonios install <App.ipa|App.tipa|App.deb|App.app> [--device <id>] [--launch] [--via-installer|--local]
-    harmonios installer <status|update-runtime|deploy> [--device <id>] [--timeout <sec>]
+    harmonios installer <status|update-runtime|factory-reset|deploy> [--device <id>] [--timeout <sec>]
+    harmonios factory-reset [--device <id>] [--bundle <host_id>] [--launch]
     harmonios setup runtime|ioscache [--device <id>] [--force]
     harmonios run <bundle-id> [--device <id>] [--fast]
     harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
@@ -185,7 +186,7 @@ fn main() {
             }
             cmd_convert(Path::new(&args[2]), out)
         }
-        "install" | "installer" | "run" | "debug" | "setup" | "apps" => {
+        "install" | "installer" | "factory-reset" | "run" | "debug" | "setup" | "apps" => {
             toolkit::app_command(&args[1..])
         }
         "performance" => {

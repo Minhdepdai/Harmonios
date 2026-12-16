@@ -66,6 +66,19 @@ interface SpringBoardAppRecord {
   iconFile: string;
 }
 
+interface ScannedIosRootApp {
+  name: string;
+  bundleId: string;
+  version: string;
+  category: string;
+  appPath: string;
+  containerUuid: string;
+  moduleName: string;
+  abilityName: string;
+  iconPath: string;
+  removable: boolean;
+}
+
 interface AppItem {
   id: string;
   name: string;
@@ -75,6 +88,10 @@ interface AppItem {
   icon: ResourceStr;
   version: string;
   subtitle: string;
+  category: 'user' | 'system';
+  appPath: string;
+  containerUuid: string;
+  removable: boolean;
   isRunnable: boolean;
 }
 
@@ -685,60 +702,70 @@ struct Index {
     }
   }
 
+  private resolveIosRootDir(): string {
+    try {
+      const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      const filesDir = hostContext?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+      const candidates: string[] = [
+        `${filesDir}/ios-root`,
+        '/data/storage/el2/base/files/ios-root'
+      ];
+      for (const dir of candidates) {
+        try {
+          if (fs.accessSync(`${dir}/sbin/launchd`) || fs.accessSync(`${dir}/Applications`)) {
+            return dir;
+          }
+        } catch (_) {}
+      }
+      return `${filesDir}/ios-root`;
+    } catch (_) {
+      return '/data/storage/el2/base/files/ios-root';
+    }
+  }
+
   private async loadInstalledApps(): Promise<void> {
-    const byBundle = new Map<string, AppItem>();
-    let hostContext: common.UIAbilityContext | undefined;
+    let filesDir = '/data/storage/el2/base/files';
     try {
-      hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      filesDir = hostContext.getApplicationContext().filesDir;
     } catch (_) {}
+    const iosRoot = this.resolveIosRootDir();
+    const iconCacheDir = `${filesDir}/guest-icons`;
+    const items: AppItem[] = [];
     try {
-      const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_ABILITY |
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_METADATA;
-      const bundleInfo = bundleManager.getBundleInfoForSelfSync(flags);
-      const modules = bundleInfo.hapModulesInfo || [];
-      for (const moduleInfo of modules) {
-        const metadataEntries = moduleInfo.metadata || [];
-        for (const metadata of metadataEntries) {
-          if (metadata.name !== 'harmonios.guest') {
-            continue;
-          }
-          try {
-            const guest = JSON.parse(metadata.value) as GuestMetadata;
-            if (!guest.name || !guest.bundleId || !guest.moduleName || !guest.abilityName) {
-              hilog.warn(0x484d, 'Harmonios', 'Ignoring incomplete guest metadata in %{public}s', moduleInfo.name);
-              continue;
-            }
-            if (this.isBackgroundSystemDaemon(guest.bundleId)) {
-              if (hostContext) {
-                await this.stageBackgroundDaemonBundle(hostContext, guest.moduleName, guest.bundleId);
-              }
-              continue;
-            }
-            const version = guest.version || '1.0';
-            const subtitle = guest.size ? `${guest.bundleId} · ${guest.size}` : guest.bundleId;
-            byBundle.set(guest.bundleId, {
-              id: guest.bundleId,
-              name: guest.name,
-              bundleId: guest.bundleId,
-              moduleName: guest.moduleName,
-              abilityName: guest.abilityName,
-              icon: await this.resolveGuestIcon(hostContext, guest),
-              version: version,
-              subtitle: subtitle,
-              isRunnable: true
-            });
-          } catch (error) {
-            hilog.warn(0x484d, 'Harmonios', 'Failed to parse guest metadata in %{public}s: %{public}s',
-              moduleInfo.name, String(error));
-          }
+      const rt = this.ensureRuntime();
+      rt.startIosAppBridgeServer?.(iosRoot, iconCacheDir);
+      const raw = rt.scanIosRootApps?.(iosRoot, iconCacheDir) ?? '[]';
+      const scanned = JSON.parse(raw) as ScannedIosRootApp[];
+      for (const entry of scanned) {
+        if (!entry.bundleId || this.isBackgroundSystemDaemon(entry.bundleId)) {
+          continue;
         }
+        const category: 'user' | 'system' = entry.category === 'user' ? 'user' : 'system';
+        const hasStandalone = entry.moduleName.length > 0 && entry.abilityName.length > 0;
+        const icon: ResourceStr = entry.iconPath && entry.iconPath.length > 0
+          ? `file://${entry.iconPath}`
+          : $r('app.media.startIcon');
+        items.push({
+          id: entry.bundleId,
+          name: entry.name || entry.bundleId,
+          bundleId: entry.bundleId,
+          moduleName: entry.moduleName || '',
+          abilityName: entry.abilityName || '',
+          icon: icon,
+          version: entry.version || '1.0',
+          subtitle: entry.bundleId,
+          category: category,
+          appPath: entry.appPath || '',
+          containerUuid: entry.containerUuid || '',
+          removable: entry.removable === true,
+          isRunnable: hasStandalone || this.isSimulatorReady()
+        });
       }
     } catch (error) {
-      hilog.warn(0x484d, 'Harmonios', 'Failed to enumerate installed guest modules: %{public}s', String(error));
+      hilog.warn(0x484d, 'Harmonios', 'Failed to scan ios-root apps: %{public}s', String(error));
     }
-    this.appsList = Array.from(byBundle.values());
-    this.syncSpringBoardHomeCatalog();
+    this.appsList = items;
   }
 
   private normalizeSpringBoardDisplayName(app: AppItem): string {
@@ -844,41 +871,7 @@ struct Index {
   }
 
   private syncSpringBoardHomeCatalog(): void {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const sbDir = this.springBoardDir(context);
-      const iconsDir = `${sbDir}/icons`;
-      if (!fs.accessSync(iconsDir)) {
-        fs.mkdirSync(iconsDir, true);
-      }
-      const catalog: SpringBoardAppRecord[] = [];
-      for (const app of this.appsList) {
-        if (app.bundleId === 'fun.oboard.harmonios.home' || this.isBackgroundSystemDaemon(app.bundleId)) {
-          continue;
-        }
-        let iconFile = '';
-        if (typeof app.icon === 'string' && app.icon.startsWith('file://')) {
-          const srcPath = app.icon.substring('file://'.length);
-          if (fs.accessSync(srcPath)) {
-            const safeName = `${app.bundleId.replace(/[^A-Za-z0-9._-]/g, '_')}.png`;
-            const dstPath = `${iconsDir}/${safeName}`;
-            try {
-              fs.copyFileSync(srcPath, dstPath);
-              iconFile = safeName;
-            } catch (_) {}
-          }
-        }
-        catalog.push({
-          name: this.normalizeSpringBoardDisplayName(app),
-          bundleId: app.bundleId,
-          iconFile: iconFile
-        });
-      }
-      this.write(`${sbDir}/apps.json`, JSON.stringify(catalog));
-      hilog.info(0x484d, 'Harmonios', 'Synced %{public}d apps to real SpringBoardHome catalog', catalog.length);
-    } catch (error) {
-      hilog.warn(0x484d, 'Harmonios', 'syncSpringBoardHomeCatalog failed: %{public}s', String(error));
-    }
+    // Legacy SpringBoardHome apps.json catalog retired; apps are now read live from ios-root.
   }
 
   private isHiddenInternalModule(bundleId: string): boolean {
@@ -890,7 +883,12 @@ struct Index {
   }
 
   private isSimulatorReady(): boolean {
-    return this.appsList.some((app: AppItem) => app.bundleId === 'fun.oboard.harmonios.home');
+    try {
+      const iosRoot = this.resolveIosRootDir();
+      return fs.accessSync(`${iosRoot}/sbin/launchd`);
+    } catch (_) {
+      return false;
+    }
   }
 
   private async enterSimulator(targetBundleId: string = ''): Promise<void> {
@@ -1344,6 +1342,8 @@ struct Index {
         parameters: {
           'cliAction': 'uninstall',
           'uninstallModule': app.moduleName,
+          'uninstallBundleId': app.bundleId,
+          'uninstallContainerUuid': app.containerUuid,
           'uninstallAppName': app.name
         }
       };
@@ -1356,6 +1356,14 @@ struct Index {
       });
     } catch (err) {
       hilog.warn(0x484d, 'Harmonios', 'requestUninstallViaInstaller error: %{public}s', String(err));
+    }
+  }
+
+  private openAppDefault(app: AppItem): void {
+    if (app.moduleName.length > 0 && app.abilityName.length > 0) {
+      this.openInstalledApp(app);
+    } else if (this.isSimulatorReady()) {
+      this.enterSimulator(app.bundleId);
     }
   }
 
@@ -1382,18 +1390,20 @@ struct Index {
   @Builder
   private appActionMenu(app: AppItem) {
     Menu() {
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.play_circle'))
-          .fontSize(18)
-          .fontColor([$r('app.color.text_primary')]),
-        content: '独立模式打开'
-      })
-        .enabled(app.isRunnable)
-        .onClick(() => {
-          if (app.isRunnable) {
-            this.openInstalledApp(app);
-          }
+      if (app.moduleName.length > 0 && app.abilityName.length > 0) {
+        MenuItem({
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.play_circle'))
+            .fontSize(18)
+            .fontColor([$r('app.color.text_primary')]),
+          content: '独立模式打开'
         })
+          .enabled(app.isRunnable)
+          .onClick(() => {
+            if (app.isRunnable) {
+              this.openInstalledApp(app);
+            }
+          })
+      }
 
       MenuItem({
         symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.rectangle_portrait_rotate'))
@@ -1401,34 +1411,36 @@ struct Index {
           .fontColor([$r('app.color.text_primary')]),
         content: '在模拟器中打开'
       })
-        .enabled(app.isRunnable && this.isSimulatorReady())
+        .enabled(this.isSimulatorReady())
         .onClick(() => {
-          if (app.isRunnable) {
-            this.enterSimulator(app.bundleId);
-          }
+          this.enterSimulator(app.bundleId);
         })
 
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.house'))
-          .fontSize(18)
-          .fontColor([$r('app.color.text_primary')]),
-        content: '添加到桌面'
-      })
-        .enabled(app.isRunnable && this.shortcutBusyId.length === 0)
-        .onClick(() => {
-          this.addAppToHomeScreen(app);
+      if (app.moduleName.length > 0 && app.abilityName.length > 0) {
+        MenuItem({
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.house'))
+            .fontSize(18)
+            .fontColor([$r('app.color.text_primary')]),
+          content: '添加到桌面'
         })
+          .enabled(app.isRunnable && this.shortcutBusyId.length === 0)
+          .onClick(() => {
+            this.addAppToHomeScreen(app);
+          })
+      }
 
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
-          .fontSize(18)
-          .fontColor(['#E53935']),
-        content: '卸载'
-      })
-        .contentFontColor('#E53935')
-        .onClick(() => {
-          this.confirmUninstallApp(app);
+      if (app.removable) {
+        MenuItem({
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
+            .fontSize(18)
+            .fontColor(['#E53935']),
+          content: '卸载'
         })
+          .contentFontColor('#E53935')
+          .onClick(() => {
+            this.confirmUninstallApp(app);
+          })
+      }
     }
   }
 
@@ -1615,7 +1627,7 @@ struct Index {
                 .alignItems(VerticalAlign.Center)
                 .onClick(() => {
                   if (app.isRunnable) {
-                    this.openInstalledApp(app);
+                    this.openAppDefault(app);
                   }
                 })
 

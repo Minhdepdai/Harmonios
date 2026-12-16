@@ -10,6 +10,7 @@
 
 use harmonios_installer_core::huawei_sign::{self, HuaweiAuthStatus, HuaweiEndpoints};
 use harmonios_installer_core::native_sign::{generate_keystore_and_csr, sign_hap_native};
+use harmonios_converter::toolkit::apps::FACTORY_RESET_SANDBOX_SCRIPT;
 use harmonios_converter::toolkit::hap_repack::{
     fast_file_fingerprint, inspect_p7b_profile, read_guest_hap_identity,
     read_package_version_code, repack_base_hap_or_hsp, repack_guest_hap,
@@ -64,6 +65,14 @@ pub struct InstalledGuestItem {
     pub version: String,
     #[serde(default)]
     pub icon_path: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub app_path: String,
+    #[serde(default)]
+    pub container_uuid: String,
+    #[serde(default)]
+    pub removable: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -547,9 +556,12 @@ impl OhosInstallerEngine {
             has_runtime,
             has_ioscache,
             has_iossystm,
-            mut installed_apps,
         ) = parse_bm_dump(&dump);
-        self.sync_installed_app_icons(addr, &bundle, &mut installed_apps);
+        let installed_apps = if has_launcher {
+            self.discover_ios_root_apps(addr, &bundle)
+        } else {
+            Vec::new()
+        };
 
         let status = DeviceStatus {
             connected: true,
@@ -571,6 +583,136 @@ impl OhosInstallerEngine {
         Ok(status)
     }
 
+    /// Discover installed iOS apps live from `ios-root`:
+    /// 1. Query `fun.oboard.harmonios`'s loopback IPC bridge (`127.0.0.1:48491`)
+    ///    when Harmonios is running.
+    /// 2. Fall back to reading `ios-root/private/var/containers/Bundle/Application`
+    ///    (user apps) and `ios-root/Applications` (system apps) directly via
+    ///    `hdc shell -b fun.oboard.harmonios` when Harmonios is not running.
+    fn discover_ios_root_apps(&self, addr: &str, bundle: &str) -> Vec<InstalledGuestItem> {
+        let icons_dir = self.files_dir.join("guest-icons");
+        let _ = fs::create_dir_all(&icons_dir);
+
+        // Primary path: communicate directly with Harmonios main app over localhost IPC.
+        if let Some(apps) = crate::ios_root_apps::query_harmonios_bridge_apps(&icons_dir) {
+            return apps;
+        }
+
+        // Fallback path: scan Harmonios's `ios-root` directly via `hdc shell -b`.
+        let mut apps: Vec<InstalledGuestItem> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        // 1. User apps: `ios-root/private/var/containers/Bundle/Application/<UUID>/*.app`
+        // Note: HarmonyOS sandbox toybox does not ship `tr`, so emit line-delimited
+        // blocks and let `decode_base64_loose` strip whitespace directly in Rust.
+        let user_script = concat!(
+            "sh -c '",
+            "BASE=data/storage/el2/base/files/ios-root/private/var/containers/Bundle/Application; ",
+            "for udir in \"$BASE\"/*; do ",
+            "  [ -d \"$udir\" ] || continue; ",
+            "  uuid=${udir##*/}; ",
+            "  for ap in \"$udir\"/*.app; do ",
+            "    [ -e \"$ap\" ] || continue; ",
+            "    aname=${ap##*/}; ",
+            "    [ \"$aname\" = \"HarmoniosHome.app\" ] && continue; ",
+            "    target=\"\"; real=\"$ap\"; ",
+            "    if [ -f \"$ap\" ]; then ",
+            "      target=$(tail -n +2 \"$ap\" 2>/dev/null | head -n 1); ",
+            "      case \"$target\" in /data/storage/el2/base/*) real=${target#/} ;; *) real=\"$target\" ;; esac; ",
+            "    fi; ",
+            "    plist=\"$real/Info.plist\"; ",
+            "    [ -f \"$plist\" ] || continue; ",
+            "    echo \"===HMUSER===\"; ",
+            "    echo \"$uuid\"; ",
+            "    echo \"$aname\"; ",
+            "    echo \"$target\"; ",
+            "    base64 \"$plist\" 2>/dev/null; ",
+            "    echo \"===HMEND===\"; ",
+            "  done; ",
+            "done'"
+        );
+        if let Ok(out) = self.run_hdc(Some(addr), &["shell", "-b", bundle, user_script]) {
+            let mut lines = out.lines();
+            while let Some(line) = lines.next() {
+                if line.trim() != "===HMUSER===" {
+                    continue;
+                }
+                let uuid = lines.next().unwrap_or("").trim();
+                let app_name = lines.next().unwrap_or("").trim();
+                let target = lines.next().unwrap_or("").trim();
+                let mut b64 = String::new();
+                for bl in lines.by_ref() {
+                    if bl.trim() == "===HMEND===" {
+                        break;
+                    }
+                    b64.push_str(bl.trim());
+                }
+                if uuid.is_empty() || app_name.is_empty() || b64.is_empty() {
+                    continue;
+                }
+                let plist_bytes = decode_base64_loose(&b64);
+                let module_name = crate::ios_root_apps::extract_guest_module_from_host_path(target)
+                    .unwrap_or_default();
+                let guest_path =
+                    format!("/private/var/containers/Bundle/Application/{uuid}/{app_name}");
+                if let Some(app) = crate::ios_root_apps::parse_plist_app(
+                    &plist_bytes,
+                    app_name,
+                    guest_path,
+                    "user",
+                    uuid.to_string(),
+                    module_name,
+                ) {
+                    if seen.insert(app.bundle_id.clone()) {
+                        apps.push(app);
+                    }
+                }
+            }
+        }
+
+        // 2. System apps: `ios-root/Applications/*.app`
+        let sys_script =
+            "sh -c 'cd data/storage/el2/base/files/ios-root && tar -cf - Applications/*.app/Info.plist 2>/dev/null | base64'";
+        if let Ok(b64) = self.run_hdc(Some(addr), &["shell", "-b", bundle, sys_script]) {
+            let tar_bytes = decode_base64_loose(&b64);
+            for (rel_path, plist_bytes) in crate::ios_root_apps::iter_ustar_entries(&tar_bytes) {
+                let trimmed = rel_path.trim_start_matches("./");
+                let mut parts = trimmed.split('/');
+                if parts.next() != Some("Applications") {
+                    continue;
+                }
+                let Some(app_name) = parts.next() else {
+                    continue;
+                };
+                if !app_name.ends_with(".app") || app_name == "HarmoniosHome.app" {
+                    continue;
+                }
+                let guest_path = format!("/Applications/{app_name}");
+                if let Some(app) = crate::ios_root_apps::parse_plist_app(
+                    &plist_bytes,
+                    app_name,
+                    guest_path,
+                    "system",
+                    String::new(),
+                    String::new(),
+                ) {
+                    if seen.insert(app.bundle_id.clone()) {
+                        apps.push(app);
+                    }
+                }
+            }
+        }
+
+        self.sync_installed_app_icons(addr, bundle, &mut apps);
+        apps.sort_by(|a, b| {
+            let cat_ord = (a.category != "user").cmp(&(b.category != "user"));
+            cat_ord
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.bundle_id.cmp(&b.bundle_id))
+        });
+        apps
+    }
+
     fn sync_installed_app_icons(
         &self,
         addr: &str,
@@ -584,44 +726,243 @@ impl OhosInstallerEngine {
         let _ = fs::create_dir_all(&icons_dir);
         let mut need_remote = false;
         for app in apps.iter_mut() {
-            let local = icons_dir.join(format!("{}.png", app.module_name));
-            if fs::metadata(&local).map(|m| m.len() > 0).unwrap_or(false) {
-                app.icon_path = local.to_string_lossy().into_owned();
-            } else {
-                need_remote = true;
+            let by_bid = icons_dir.join(crate::ios_root_apps::sanitize_icon_filename(&app.bundle_id));
+            if let Ok(existing) = fs::read(&by_bid) {
+                if crate::ios_root_apps::is_valid_standard_png(&existing) {
+                    app.icon_path = by_bid.to_string_lossy().into_owned();
+                    continue;
+                }
+                if let Some(norm) = harmonios_converter::unpacker::normalize_png_bytes_if_cgbi(&existing) {
+                    if crate::ios_root_apps::is_valid_standard_png(&norm) && fs::write(&by_bid, &norm).is_ok() {
+                        app.icon_path = by_bid.to_string_lossy().into_owned();
+                        continue;
+                    }
+                }
+                let _ = fs::remove_file(&by_bid);
             }
+            if !app.module_name.is_empty() {
+                let by_mod = icons_dir.join(format!("{}.png", app.module_name));
+                if let Ok(existing) = fs::read(&by_mod) {
+                    if crate::ios_root_apps::is_valid_standard_png(&existing) {
+                        app.icon_path = by_mod.to_string_lossy().into_owned();
+                        continue;
+                    }
+                }
+            }
+            need_remote = true;
         }
         if !need_remote {
             return;
         }
-        let remote_dir = "data/storage/el2/base/haps/harmonios/files/guest-icons";
-        let listing = match self.run_hdc(Some(addr), &["shell", "-b", bundle, &format!("ls {remote_dir}")]) {
-            Ok(out) => out,
-            Err(_) => return,
-        };
-        let remote_files: Vec<&str> = listing
-            .split_whitespace()
-            .filter(|f| f.ends_with(".png"))
-            .collect();
-        if remote_files.is_empty() {
-            return;
-        }
-        for app in apps.iter_mut() {
-            if !app.icon_path.is_empty() {
+        // 1. Check Harmonios's shared icon cache (`files/guest-icons/<bundleId>.png`) first.
+        for remote_dir in [
+            "data/storage/el2/base/files/guest-icons",
+            "data/storage/el2/base/haps/harmonios/files/guest-icons",
+        ] {
+            let listing = match self.run_hdc(
+                Some(addr),
+                &["shell", "-b", bundle, &format!("ls {remote_dir} 2>/dev/null")],
+            ) {
+                Ok(out) => out,
+                Err(_) => continue,
+            };
+            let remote_files: Vec<&str> = listing
+                .split_whitespace()
+                .filter(|f| f.ends_with(".png"))
+                .collect();
+            if remote_files.is_empty() {
                 continue;
             }
-            let prefix = format!("{}_", app.module_name);
-            if let Some(fname) = remote_files.iter().find(|f| f.starts_with(&prefix)) {
-                let remote = format!("{remote_dir}/{fname}");
-                let local = icons_dir.join(format!("{}.png", app.module_name));
-                if let Ok(b64) = self.run_hdc(Some(addr), &["shell", "-b", bundle, &format!("base64 {remote}")]) {
-                    let bytes = decode_base64_loose(&b64);
-                    if bytes.len() > 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-                        if fs::write(&local, &bytes).is_ok() {
-                            app.icon_path = local.to_string_lossy().into_owned();
+            for app in apps.iter_mut() {
+                if !app.icon_path.is_empty() {
+                    continue;
+                }
+                let bid_fname = crate::ios_root_apps::sanitize_icon_filename(&app.bundle_id);
+                let mod_prefix = if app.module_name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}_", app.module_name)
+                };
+                let matched = remote_files
+                    .iter()
+                    .find(|&&f| f == bid_fname)
+                    .or_else(|| {
+                        if mod_prefix.is_empty() {
+                            None
+                        } else {
+                            remote_files.iter().find(|f| f.starts_with(&mod_prefix))
                         }
-                    } else {
-                        let _ = fs::remove_file(&local);
+                    });
+                if let Some(&fname) = matched {
+                    let remote = format!("{remote_dir}/{fname}");
+                    let local = icons_dir.join(&bid_fname);
+                    if let Ok(b64) = self.run_hdc(
+                        Some(addr),
+                        &["shell", "-b", bundle, &format!("base64 {remote}")],
+                    ) {
+                        let raw = decode_base64_loose(&b64);
+                        if let Some(norm) =
+                            harmonios_converter::unpacker::normalize_png_bytes_if_cgbi(&raw)
+                        {
+                            if crate::ios_root_apps::is_valid_standard_png(&norm)
+                                && fs::write(&local, &norm).is_ok()
+                            {
+                                app.icon_path = local.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Batch-extract and CgBI-decode icons directly from `ios-root/Applications/*.app`
+        //    for any system app that isn't cached yet (one fast `tar | base64` round-trip).
+        let missing_sys_dirs: Vec<String> = apps
+            .iter()
+            .filter(|a| a.icon_path.is_empty() && a.app_path.starts_with("/Applications/"))
+            .filter_map(|a| {
+                let rel = a.app_path.trim_start_matches('/');
+                if rel.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+')
+                }) {
+                    Some(rel.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !missing_sys_dirs.is_empty() {
+            // Pick the highest-priority icon PNG per `Applications/<App>.app`, batched
+            // in chunks of 20 so the shell line stays compact and fast.
+            let mut best_by_app: std::collections::HashMap<String, (i32, Vec<u8>)> =
+                std::collections::HashMap::new();
+            for chunk in missing_sys_dirs.chunks(20) {
+                let globs = chunk
+                    .iter()
+                    .map(|rel| format!("{rel}/*.png"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let script = format!(
+                    "sh -c 'cd data/storage/el2/base/files/ios-root && tar -cf - {globs} 2>/dev/null | base64'"
+                );
+                if let Ok(b64) = self.run_hdc(Some(addr), &["shell", "-b", bundle, &script]) {
+                    let tar_bytes = decode_base64_loose(&b64);
+                    for (rel_path, raw) in crate::ios_root_apps::iter_ustar_entries(&tar_bytes) {
+                        let trimmed = rel_path.trim_start_matches("./");
+                        let Some((app_dir, fname)) = trimmed.rsplit_once('/') else {
+                            continue;
+                        };
+                        let sc = crate::ios_root_apps::score_icon_filename(fname);
+                        if sc < 0 {
+                            continue;
+                        }
+                        let replace = best_by_app
+                            .get(app_dir)
+                            .map(|(old_sc, _)| sc > *old_sc)
+                            .unwrap_or(true);
+                        if replace {
+                            best_by_app.insert(app_dir.to_string(), (sc, raw));
+                        }
+                    }
+                }
+            }
+            for app in apps.iter_mut() {
+                if !app.icon_path.is_empty() || !app.app_path.starts_with("/Applications/") {
+                    continue;
+                }
+                let key = app.app_path.trim_start_matches('/');
+                if let Some((_, raw)) = best_by_app.get(key) {
+                    if let Some(norm) =
+                        harmonios_converter::unpacker::normalize_png_bytes_if_cgbi(raw)
+                    {
+                        if crate::ios_root_apps::is_valid_standard_png(&norm) {
+                            let local = icons_dir
+                                .join(crate::ios_root_apps::sanitize_icon_filename(&app.bundle_id));
+                            if fs::write(&local, &norm).is_ok() {
+                                app.icon_path = local.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Extract and CgBI-decode icons directly from user app bundles inside `ios-root`
+        //    (resolving HMHOSTLINK virtual host-binds) for any remaining user apps.
+        let need_user = apps
+            .iter()
+            .any(|a| a.icon_path.is_empty() && a.category == "user" && !a.container_uuid.is_empty());
+        if need_user {
+            let user_icon_script = concat!(
+                "sh -c '",
+                "BASE=data/storage/el2/base/files/ios-root/private/var/containers/Bundle/Application; ",
+                "for udir in \"$BASE\"/*; do ",
+                "  [ -d \"$udir\" ] || continue; ",
+                "  uuid=${udir##*/}; ",
+                "  for ap in \"$udir\"/*.app; do ",
+                "    [ -e \"$ap\" ] || continue; ",
+                "    real=\"$ap\"; ",
+                "    if [ -f \"$ap\" ]; then ",
+                "      target=$(tail -n +2 \"$ap\" 2>/dev/null | head -n 1); ",
+                "      case \"$target\" in /data/storage/el2/base/*) real=${target#/} ;; *) real=\"$target\" ;; esac; ",
+                "    fi; ",
+                "    for p in \"$real\"/*.png; do ",
+                "      [ -f \"$p\" ] || continue; ",
+                "      fname=${p##*/}; ",
+                "      echo \"===HMUICON===\"; ",
+                "      echo \"$uuid\"; ",
+                "      echo \"$fname\"; ",
+                "      base64 \"$p\" 2>/dev/null; ",
+                "      echo \"===HMEND===\"; ",
+                "    done; ",
+                "  done; ",
+                "done'"
+            );
+            if let Ok(out) = self.run_hdc(Some(addr), &["shell", "-b", bundle, user_icon_script]) {
+                let mut best_by_uuid: std::collections::HashMap<String, (i32, Vec<u8>)> =
+                    std::collections::HashMap::new();
+                let mut lines = out.lines();
+                while let Some(line) = lines.next() {
+                    if line.trim() != "===HMUICON===" {
+                        continue;
+                    }
+                    let uuid = lines.next().unwrap_or("").trim().to_string();
+                    let fname = lines.next().unwrap_or("").trim().to_string();
+                    let mut b64 = String::new();
+                    for bl in lines.by_ref() {
+                        if bl.trim() == "===HMEND===" {
+                            break;
+                        }
+                        b64.push_str(bl.trim());
+                    }
+                    let sc = crate::ios_root_apps::score_icon_filename(&fname);
+                    if sc < 0 || uuid.is_empty() || b64.is_empty() {
+                        continue;
+                    }
+                    let replace = best_by_uuid
+                        .get(&uuid)
+                        .map(|(old_sc, _)| sc > *old_sc)
+                        .unwrap_or(true);
+                    if replace {
+                        best_by_uuid.insert(uuid, (sc, decode_base64_loose(&b64)));
+                    }
+                }
+                for app in apps.iter_mut() {
+                    if !app.icon_path.is_empty() || app.container_uuid.is_empty() {
+                        continue;
+                    }
+                    if let Some((_, raw)) = best_by_uuid.get(&app.container_uuid) {
+                        if let Some(norm) =
+                            harmonios_converter::unpacker::normalize_png_bytes_if_cgbi(raw)
+                        {
+                            if crate::ios_root_apps::is_valid_standard_png(&norm) {
+                                let local = icons_dir
+                                    .join(crate::ios_root_apps::sanitize_icon_filename(&app.bundle_id));
+                                if fs::write(&local, &norm).is_ok() {
+                                    app.icon_path = local.to_string_lossy().into_owned();
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -870,6 +1211,49 @@ impl OhosInstallerEngine {
             engine.finish_job(res);
         });
         Ok(())
+    }
+
+    pub fn start_factory_reset(self: &Arc<Self>) -> Result<(), String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("请先连接无线调试".into());
+        }
+        self.begin_job("factory-reset", "正在准备恢复出厂设置...")?;
+
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = engine.factory_reset_inner(&dev);
+            engine.refresh_disk_status();
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    fn factory_reset_inner(&self, dev: &DeviceStatus) -> Result<String, String> {
+        let bundle = self.target_bundle();
+        self.set_progress(15, "正在停止果易通进程...");
+        self.force_stop_target_bundle(&dev.addr);
+        std::thread::sleep(Duration::from_millis(400));
+
+        self.set_progress(45, "正在清理 iOS 用户数据、应用容器与系统缓存...");
+        let out = self.run_hdc(
+            Some(&dev.addr),
+            &["shell", "-b", &bundle, FACTORY_RESET_SANDBOX_SCRIPT],
+        )?;
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            self.push_log(format!("factory-reset: {trimmed}"));
+        }
+        if trimmed.contains("FACTORY_RESET_NO_IOS_ROOT") {
+            return Err("未找到 iOS 运行环境目录 (ios-root)，请先安装完整运行环境".into());
+        }
+        if !trimmed.contains("FACTORY_RESET_OK") {
+            return Err(format!("恢复出厂设置失败: {trimmed}"));
+        }
+
+        self.set_progress(85, "正在刷新设备状态与应用列表...");
+        let _ = self.refresh_device(&dev.addr);
+        Ok("已恢复出厂设置（已保留系统固件与缓存，下次打开果易通将重新初始化 iOS）".into())
     }
 
     fn force_stop_target_bundle(&self, addr: &str) {
@@ -2238,14 +2622,15 @@ impl OhosInstallerEngine {
         }
 
         // Stage the unpacked .app bundle + manifest.json into the host sandbox
-        // (`haps/<modName>/files/apps/<App>.app`) so the VPM simulator discovers
-        // the newly installed app immediately on boot, and cache its icon locally.
+        // AND register its Bundle/Data containers directly inside `ios-root` so
+        // both Harmonios and ohos-installer discover the new user app immediately.
         if !repacked.bundle_directory.is_empty() {
-            self.set_progress(90, format!("正在注册 {} 到 VPM 模拟环境...", repacked.app_name));
+            self.set_progress(90, format!("正在注册 {} 到 iOS 根目录...", repacked.app_name));
             if let Err(e) = self.stage_guest_hap_for_vpm(
                 addr,
                 &bundle,
                 &signed_hap,
+                &repacked.bundle_id,
                 &repacked.module_name,
                 &repacked.bundle_directory,
                 &work,
@@ -2295,6 +2680,7 @@ impl OhosInstallerEngine {
         addr: &str,
         host_bundle: &str,
         hap_path: &Path,
+        bundle_id: &str,
         module_name: &str,
         bundle_directory: &str,
         work_dir: &Path,
@@ -2325,6 +2711,17 @@ impl OhosInstallerEngine {
                     let icons_dir = self.files_dir.join("guest-icons");
                     let _ = fs::create_dir_all(&icons_dir);
                     let _ = fs::write(icons_dir.join(format!("{module_name}.png")), &icon_bytes);
+                    if !bundle_id.is_empty() {
+                        let _ = fs::write(
+                            icons_dir.join(crate::ios_root_apps::sanitize_icon_filename(bundle_id)),
+                            &icon_bytes,
+                        );
+                    }
+                    // Also include icon.png inside staged bundle so Harmonios can read it too.
+                    let icon_dst = stage_root.join("icon.png");
+                    if fs::write(&icon_dst, &icon_bytes).is_ok() {
+                        files_to_tar.push((icon_dst, "icon.png".to_string()));
+                    }
                 }
                 continue;
             }
@@ -2379,6 +2776,73 @@ impl OhosInstallerEngine {
             return Err(format!("unpack VPM stage tar failed: {}", unpack_out.trim()));
         }
         self.push_log(format!("staged VPM bundle -> {remote_dir}"));
+
+        // Register immediately in `ios-root/private/var/containers/Bundle/Application/<UUID>/`
+        // + Data container so `ios-root` reflects the newly installed user app right away.
+        if !bundle_id.is_empty() && bundle_directory != "HarmoniosHome.app" {
+            let uuid = crate::ios_root_apps::deterministic_bundle_uuid(bundle_id);
+            let mcm_stage = work_dir.join(format!("iosroot-ctr-{module_name}"));
+            let _ = fs::remove_dir_all(&mcm_stage);
+            let b_rel = format!("private/var/containers/Bundle/Application/{uuid}");
+            let d_rel = format!("private/var/mobile/Containers/Data/Application/{uuid}");
+            let b_dir = mcm_stage.join(&b_rel);
+            let d_dir = mcm_stage.join(&d_rel);
+            fs::create_dir_all(&b_dir).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&d_dir).map_err(|e| e.to_string())?;
+
+            let mut link_bytes = Vec::from(crate::ios_root_apps::HM_HOST_LINK_MAGIC);
+            link_bytes.extend_from_slice(
+                format!("/data/storage/el2/base/haps/{module_name}/files/apps/{bundle_directory}")
+                    .as_bytes(),
+            );
+            let link_file = b_dir.join(bundle_directory);
+            fs::write(&link_file, &link_bytes).map_err(|e| e.to_string())?;
+            let b_meta_bytes =
+                crate::ios_root_apps::build_mcm_metadata_plist_bytes(1, bundle_id, &uuid)?;
+            let b_meta_file = b_dir.join(".com.apple.mobile_container_manager.metadata.plist");
+            fs::write(&b_meta_file, &b_meta_bytes).map_err(|e| e.to_string())?;
+            let d_meta_bytes =
+                crate::ios_root_apps::build_mcm_metadata_plist_bytes(2, bundle_id, &uuid)?;
+            let d_meta_file = d_dir.join(".com.apple.mobile_container_manager.metadata.plist");
+            fs::write(&d_meta_file, &d_meta_bytes).map_err(|e| e.to_string())?;
+
+            let ctr_files = vec![
+                (link_file, format!("{b_rel}/{bundle_directory}")),
+                (
+                    b_meta_file,
+                    format!("{b_rel}/.com.apple.mobile_container_manager.metadata.plist"),
+                ),
+                (
+                    d_meta_file,
+                    format!("{d_rel}/.com.apple.mobile_container_manager.metadata.plist"),
+                ),
+            ];
+            let ctr_tar = work_dir.join(format!("iosroot-ctr-{module_name}.tar"));
+            let ctr_res = write_uncompressed_ustar(&ctr_tar, &ctr_files);
+            let _ = fs::remove_dir_all(&mcm_stage);
+            if ctr_res.is_ok() {
+                let remote_ctr_tar = format!("data/storage/el2/base/files/.iosroot-ctr-{module_name}.tar");
+                let lctr = ctr_tar.to_string_lossy().to_string();
+                let send_ctr = self.run_hdc(
+                    Some(addr),
+                    &["file", "send", "-b", host_bundle, &lctr, &remote_ctr_tar],
+                );
+                let _ = fs::remove_file(&ctr_tar);
+                if let Ok(out) = send_ctr {
+                    if !out.contains("[Fail]") {
+                        let cmd = format!(
+                            "mkdir -p 'data/storage/el2/base/files/ios-root/{b_rel}' 'data/storage/el2/base/files/ios-root/{d_rel}/Documents' 'data/storage/el2/base/files/ios-root/{d_rel}/Library/Caches' 'data/storage/el2/base/files/ios-root/{d_rel}/Library/Preferences' 'data/storage/el2/base/files/ios-root/{d_rel}/tmp' && tar -xf '{remote_ctr_tar}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_ctr_tar}' data/storage/el2/base/files/ios-root/private/var/mobile/Library/Caches/*.csstore data/storage/el2/base/files/ios-root/private/var/db/lsd/*.csstore"
+                        );
+                        let _ = self.run_hdc(Some(addr), &["shell", "-b", host_bundle, &cmd]);
+                        self.push_log(format!(
+                            "registered ios-root user container -> {b_rel}/{bundle_directory}"
+                        ));
+                    }
+                }
+            } else {
+                let _ = fs::remove_file(&ctr_tar);
+            }
+        }
         Ok(())
     }
 
@@ -2386,53 +2850,139 @@ impl OhosInstallerEngine {
         &self,
         module_name: &str,
         ability_name: &str,
+        bundle_id: &str,
     ) -> Result<String, String> {
         let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
         if !dev.connected {
             return Err("无线调试未连接".into());
         }
         let bundle = self.target_bundle();
-        let mut args = vec!["shell", "aa", "start", "-b", &bundle];
-        if !module_name.is_empty() {
-            args.push("-m");
-            args.push(module_name);
+        if !module_name.is_empty() && !ability_name.is_empty() {
+            let args = vec![
+                "shell",
+                "aa",
+                "start",
+                "-b",
+                &bundle,
+                "-m",
+                module_name,
+                "-a",
+                ability_name,
+            ];
+            return self.run_hdc(Some(&dev.addr), &args);
         }
-        args.push("-a");
-        args.push(if ability_name.is_empty() {
-            "HarmoniosAbility"
-        } else {
-            ability_name
-        });
+        // System app from `/Applications` or simulator-managed app -> open via Harmonios.
+        let mut args = vec!["shell", "aa", "start", "-b", &bundle, "-a", "HarmoniosAbility"];
+        if !bundle_id.is_empty() {
+            args.push("--ps");
+            args.push("targetBundleId");
+            args.push(bundle_id);
+        }
         self.run_hdc(Some(&dev.addr), &args)
     }
 
-    pub fn uninstall_app(&self, module_name: &str) -> Result<String, String> {
+    pub fn uninstall_app(
+        &self,
+        module_name: &str,
+        bundle_id: &str,
+        container_uuid: &str,
+    ) -> Result<String, String> {
         let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
         if !dev.connected {
             return Err("无线调试未连接".into());
         }
-        if !module_name.starts_with("guest_") {
-            return Err("仅支持卸载已安装的 iOS 应用".into());
+        let mut resolved_mod = module_name.trim().to_string();
+        let mut resolved_bid = bundle_id.trim().to_string();
+        let mut resolved_uuid = container_uuid.trim().to_string();
+
+        if let Some(found) = dev.installed_apps.iter().find(|a| {
+            (!resolved_bid.is_empty() && a.bundle_id == resolved_bid)
+                || (!resolved_mod.is_empty() && a.module_name == resolved_mod)
+                || (!resolved_uuid.is_empty() && a.container_uuid == resolved_uuid)
+        }) {
+            if !found.removable || found.category == "system" {
+                return Err("系统应用不可卸载".into());
+            }
+            if resolved_mod.is_empty() {
+                resolved_mod = found.module_name.clone();
+            }
+            if resolved_bid.is_empty() {
+                resolved_bid = found.bundle_id.clone();
+            }
+            if resolved_uuid.is_empty() {
+                resolved_uuid = found.container_uuid.clone();
+            }
         }
+
+        if resolved_uuid.is_empty() && !resolved_bid.is_empty() {
+            resolved_uuid = crate::ios_root_apps::deterministic_bundle_uuid(&resolved_bid);
+        }
+        if resolved_mod.is_empty() && resolved_uuid.is_empty() {
+            return Err("仅支持卸载用户安装的 iOS 应用".into());
+        }
+
         let bundle = self.target_bundle();
-        let out = self.run_hdc(
-            Some(&dev.addr),
-            &["shell", "bm", "uninstall", "-n", &bundle, "-m", module_name],
-        )?;
-        let low = out.to_ascii_lowercase();
-        if low.contains("error:") || low.contains("failed") || low.contains("[fail]") {
-            return Err(format!("卸载失败: {}", out.trim()));
+        let mut out = String::new();
+
+        // 1. Uninstall HarmonyOS guest_* module if backed by one (or matching bundleId in bm dump).
+        let mut mods_to_remove: Vec<String> = Vec::new();
+        if resolved_mod.starts_with("guest_") {
+            mods_to_remove.push(resolved_mod.clone());
+        } else if !resolved_bid.is_empty() {
+            if let Ok(dump) = self.run_hdc(Some(&dev.addr), &["shell", "bm", "dump", "-n", &bundle]) {
+                for (m, bid) in parse_all_guest_bundle_modules(&dump) {
+                    if bid == resolved_bid && m.starts_with("guest_") && !mods_to_remove.contains(&m) {
+                        mods_to_remove.push(m);
+                    }
+                }
+            }
         }
-        let _ = fs::remove_file(self.files_dir.join("guest-icons").join(format!("{module_name}.png")));
-        let _ = self.run_hdc(
-            Some(&dev.addr),
-            &[
-                "shell",
-                "-b",
-                &bundle,
-                &format!("rm -rf 'data/storage/el2/base/haps/{module_name}/files/apps'"),
-            ],
-        );
+        for mod_name in &mods_to_remove {
+            let res = self.run_hdc(
+                Some(&dev.addr),
+                &["shell", "bm", "uninstall", "-n", &bundle, "-m", mod_name],
+            )?;
+            let low = res.to_ascii_lowercase();
+            if low.contains("error:") || low.contains("failed") || low.contains("[fail]") {
+                return Err(format!("卸载失败: {}", res.trim()));
+            }
+            out = res;
+            let _ = fs::remove_file(self.files_dir.join("guest-icons").join(format!("{mod_name}.png")));
+            let _ = self.run_hdc(
+                Some(&dev.addr),
+                &[
+                    "shell",
+                    "-b",
+                    &bundle,
+                    &format!("rm -rf 'data/storage/el2/base/haps/{mod_name}/files/apps'"),
+                ],
+            );
+        }
+
+        // 2. Remove the user app's container under `ios-root/private/var/containers/Bundle/Application/<UUID>`
+        //    and clear LaunchServices `.csstore` caches so iOS SpringBoard updates immediately.
+        if !resolved_uuid.is_empty()
+            && !resolved_uuid.contains('/')
+            && !resolved_uuid.contains("..")
+        {
+            let rm_cmd = format!(
+                "rm -rf 'data/storage/el2/base/files/ios-root/private/var/containers/Bundle/Application/{resolved_uuid}' && rm -f data/storage/el2/base/files/ios-root/private/var/mobile/Library/Caches/*.csstore data/storage/el2/base/files/ios-root/private/var/db/lsd/*.csstore"
+            );
+            let _ = self.run_hdc(Some(&dev.addr), &["shell", "-b", &bundle, &rm_cmd]);
+        }
+        if !resolved_bid.is_empty() {
+            let icon_file = crate::ios_root_apps::sanitize_icon_filename(&resolved_bid);
+            let _ = fs::remove_file(self.files_dir.join("guest-icons").join(&icon_file));
+            let _ = self.run_hdc(
+                Some(&dev.addr),
+                &[
+                    "shell",
+                    "-b",
+                    &bundle,
+                    &format!("rm -f 'data/storage/el2/base/files/guest-icons/{icon_file}'"),
+                ],
+            );
+        }
         let _ = self.refresh_device(&dev.addr);
         Ok(out.trim().to_string())
     }
@@ -2584,13 +3134,13 @@ fn parse_all_guest_bundle_modules(dump: &str) -> Vec<(String, String)> {
     out
 }
 
-fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool, Vec<InstalledGuestItem>) {
+fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool) {
     let start = match dump.find('{') {
         Some(idx) => idx,
-        None => return (0, false, false, false, false, Vec::new()),
+        None => return (0, false, false, false, false),
     };
     let Ok(root) = serde_json::from_str::<Value>(&dump[start..]) else {
-        return (0, false, false, false, false, Vec::new());
+        return (0, false, false, false, false);
     };
     let version_code = root
         .get("versionCode")
@@ -2605,7 +3155,6 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool, Vec<InstalledGuest
     let mut has_runtime = false;
     let mut has_ioscache = false;
     let mut has_iossystm = false;
-    let mut apps = Vec::new();
 
     if let Some(modules) = root.get("hapModuleInfos").and_then(|v| v.as_array()) {
         for m in modules {
@@ -2617,39 +3166,6 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool, Vec<InstalledGuest
                 "iossystm" => has_iossystm = true,
                 _ => {}
             }
-            if let Some(metas) = m.get("metadata").and_then(|v| v.as_array()) {
-                for meta in metas {
-                    if meta.get("name").and_then(|v| v.as_str()) == Some("harmonios.guest") {
-                        if let Some(val_str) = meta.get("value").and_then(|v| v.as_str()) {
-                            if let Ok(g) = serde_json::from_str::<Value>(val_str) {
-                                let bid = g["bundleId"].as_str().unwrap_or("");
-                                if matches!(
-                                    bid,
-                                    "com.apple.DragUI.druid"
-                                        | "com.apple.pluginkit.pkd"
-                                        | "com.apple.lsd"
-                                        | "com.apple.runningboardd"
-                                        | "com.apple.chronod"
-                                        | "com.apple.containermanagerd"
-                                ) || bid.ends_with(".appex")
-                                    || bid.ends_with("Widget")
-                                    || bid.ends_with("WidgetExtension")
-                                {
-                                    continue;
-                                }
-                                apps.push(InstalledGuestItem {
-                                    name: g["name"].as_str().unwrap_or(name).to_string(),
-                                    bundle_id: bid.to_string(),
-                                    module_name: g["moduleName"].as_str().unwrap_or(name).to_string(),
-                                    ability_name: g["abilityName"].as_str().unwrap_or("").to_string(),
-                                    version: g["version"].as_str().unwrap_or("1.0").to_string(),
-                                    icon_path: String::new(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
     (
@@ -2658,6 +3174,5 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool, Vec<InstalledGuest
         has_runtime,
         has_ioscache,
         has_iossystm,
-        apps,
     )
 }

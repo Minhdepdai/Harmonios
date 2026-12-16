@@ -2,17 +2,17 @@
 //! No guest framework or application pixels are synthesized: the only output is
 //! the command buffer's real readback and a per-texel comparison.
 
-use metal2vulkan::metal::{PixelFormat, PrimitiveType, TextureType, TextureUsage};
+use metal2vulkan::metal::{PixelFormat, PrimitiveType, TextureUsage};
 use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource};
 use metal2vulkan_runtime::{
-    BlitOption, BufferLayout, ClearColor, CommandBufferStatus, Device, DeviceOptions, Instance,
-    LoadAction, MemoryClass, RenderPassDescriptor, StorageMode, StoreAction, TextureDescriptor,
-    TexturePlace,
+    BlitOption, ClearColor, CommandBufferStatus, Device, DeviceOptions, LoadAction, Origin,
+    PipelineOptions, RenderPassDescriptor, ResourceOptions, Size, StoreAction, TextureDescriptor,
 };
 use serde::Serialize;
 use std::error::Error;
 use std::os::raw::c_char;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const SIDE: u64 = 8;
 const DRAWN: [f32; 4] = [1.0, 0.2, 0.0, 1.0];
@@ -59,49 +59,27 @@ struct ProbeReport {
 }
 
 fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
-    let loader = PathBuf::from("/system/lib64/libvulkan.so");
-    let instance = if loader.exists() {
-        unsafe { Instance::with_drivers(Some(loader.as_path()), &[], &[])? }
-    } else {
-        Instance::new(&[])?
-    };
-    let physical = instance
-        .physical_devices()?
-        .into_iter()
-        .next()
-        .ok_or("no Vulkan physical device")?;
-    let name = {
-        let (_entry, vk_inst) = instance.raw();
-        let props = unsafe { vk_inst.get_physical_device_properties(physical.raw()) };
-        unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    let device = Device::new(&physical, DeviceOptions::default())?;
-    let range = metal2vulkan_runtime::IndexClass::Sampler.range();
-    let _ = device.grant_indices(
-        metal2vulkan_runtime::IndexClass::Sampler,
-        range.start,
-        (range.end - range.start).min(1024),
-    );
+    let mut options = DeviceOptions::default();
+    if PathBuf::from("/system/lib64/libvulkan.so").exists() {
+        options.loader = Some(PathBuf::from("/system/lib64/libvulkan.so"));
+    }
+    let device = Device::system_default_with(&options)?;
+    let name = device.name();
     let library = metal2vulkan::library::Library::from_air(FIXTURE_AIR)?;
-    let vertex = metal2vulkan_runtime::FunctionDescriptor::new(library.function("colored_vertex")?);
-    let fragment = metal2vulkan_runtime::FunctionDescriptor::new(library.function("colored_fragment")?);
+    let library = device.new_library_with_compile_library(library);
+    let vertex = library.new_function_with_name("colored_vertex")?;
+    let fragment = library.new_function_with_name("colored_fragment")?;
 
-    let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vertex));
-    descriptor.fragment = Some(StageSource::Function(fragment));
+    let mut descriptor =
+        RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
+    descriptor.fragment = Some(StageSource::Function(fragment.function_descriptor()));
     descriptor.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-    let state = device.new_render_pipeline_state(&descriptor, |_| Ok(Vec::new()))?;
+    let state = device.new_render_pipeline_state(&descriptor, &PipelineOptions::default())?;
 
-    let mut texture = TextureDescriptor::new(
-        TextureType::Type2D,
-        PixelFormat::RGBA8Unorm,
-        SIDE as u32,
-        SIDE as u32,
-    );
+    let mut texture = TextureDescriptor::texture_2d(PixelFormat::RGBA8Unorm, SIDE, SIDE, false);
     texture.usage = TextureUsage::RENDER_TARGET;
-    texture.storage_mode = StorageMode::Private;
-    let target = device.new_texture(&texture, None)?;
+    texture.resource_options = ResourceOptions::private();
+    let target = device.new_texture(&texture)?;
 
     let positions: [[f32; 2]; 6] = [
         [-1.0, 1.0],
@@ -111,27 +89,19 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
         [0.0, 0.0],
         [-1.0, 0.0],
     ];
-    let positions_bytes: Vec<u8> = positions
+    let positions: Vec<u8> = positions
         .iter()
         .flatten()
         .flat_map(|value| value.to_le_bytes())
         .collect();
-    let colors_bytes: Vec<u8> = (0..6)
+    let colors: Vec<u8> = (0..6)
         .flat_map(|_| DRAWN)
         .flat_map(|value| value.to_le_bytes())
         .collect();
-    let pos_block = device.take_block(MemoryClass::Shared, positions_bytes.len() as u64)?;
-    let positions = device.new_buffer(pos_block.id, 0, positions_bytes.len() as u64, None)?;
-    if let Some(ptr) = positions.contents() {
-        unsafe { std::ptr::copy_nonoverlapping(positions_bytes.as_ptr(), ptr.as_ptr(), positions_bytes.len()) };
-    }
-    let col_block = device.take_block(MemoryClass::Shared, colors_bytes.len() as u64)?;
-    let colors = device.new_buffer(col_block.id, 0, colors_bytes.len() as u64, None)?;
-    if let Some(ptr) = colors.contents() {
-        unsafe { std::ptr::copy_nonoverlapping(colors_bytes.as_ptr(), ptr.as_ptr(), colors_bytes.len()) };
-    }
+    let positions = device.new_buffer_with_bytes(&positions, ResourceOptions::shared())?;
+    let colors = device.new_buffer_with_bytes(&colors, ResourceOptions::shared())?;
 
-    let mut pass = RenderPassDescriptor::default();
+    let mut pass = RenderPassDescriptor::new();
     let color = &mut pass.color_attachments[0];
     color.texture = Some(target.clone());
     color.load_action = LoadAction::Clear;
@@ -139,28 +109,33 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
     color.clear_color = ClearColor::new(0.0, 0.0, 1.0, 1.0);
 
     let row = SIDE * 4;
-    let rb_block = device.take_block(MemoryClass::Shared, row * SIDE)?;
-    let readback = device.new_buffer(rb_block.id, 0, row * SIDE, None)?;
-    let queue = device.new_command_queue(16)?;
+    let readback = device.new_buffer(row * SIDE, ResourceOptions::shared())?;
+    let queue = device.new_command_queue()?;
     let command_buffer = queue.command_buffer()?;
     let mut encoder = command_buffer.render_command_encoder(&pass)?;
     encoder.set_render_pipeline_state(&state)?;
     encoder.set_vertex_buffer(Some(&positions), 0, 0)?;
     encoder.set_vertex_buffer(Some(&colors), 0, 1)?;
     encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)?;
-    encoder.end_encoding();
+    encoder.end_encoding()?;
     let mut blit = command_buffer.blit_command_encoder()?;
-    blit.copy_from_texture_to_buffer_with_options(
+    blit.copy_from_texture_to_buffer(
         &target,
-        TexturePlace { slice: 0, level: 0, origin: [0, 0, 0] },
-        [SIDE as u32, SIDE as u32, 1],
+        0,
+        0,
+        Origin::new(0, 0, 0),
+        Size::new(SIDE, SIDE, 1),
         &readback,
-        BufferLayout { offset: 0, bytes_per_row: row, bytes_per_image: row * SIDE },
+        0,
+        row,
+        row * SIDE,
         BlitOption::None,
     )?;
-    blit.end_encoding();
+    blit.end_encoding()?;
     command_buffer.commit()?;
-    command_buffer.wait_until_completed()?;
+    command_buffer
+        .wait_until_completed_for(Duration::from_secs(60))
+        .map_err(|_| "command buffer did not complete within 60 seconds")?;
     if command_buffer.status() != CommandBufferStatus::Completed {
         return Err(format!(
             "command buffer ended {:?}: {:?}",
@@ -200,43 +175,50 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
     let (msl_correct, msl_readback_fnv1a64, msl_error) = match (|| -> Result<(bool, String), Box<dyn Error>> {
         let msl_air = crate::msl_compiler::compile_msl_to_air(PROBE_MSL_SOURCE)?;
         let msl_lib = metal2vulkan::library::Library::from_air(&msl_air)?;
-        let msl_v = metal2vulkan_runtime::FunctionDescriptor::new(msl_lib.function("colored_vertex")?);
-        let msl_f = metal2vulkan_runtime::FunctionDescriptor::new(msl_lib.function("colored_fragment")?);
-        let mut msl_desc = RenderPipelineDescriptor::new(StageSource::Function(msl_v));
-        msl_desc.fragment = Some(StageSource::Function(msl_f));
+        let msl_lib = device.new_library_with_compile_library(msl_lib);
+        let msl_v = msl_lib.new_function_with_name("colored_vertex")?;
+        let msl_f = msl_lib.new_function_with_name("colored_fragment")?;
+        let mut msl_desc =
+            RenderPipelineDescriptor::new(StageSource::Function(msl_v.function_descriptor()));
+        msl_desc.fragment = Some(StageSource::Function(msl_f.function_descriptor()));
         msl_desc.color_attachments[0] =
             Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        let msl_state = device.new_render_pipeline_state(&msl_desc, |_| Ok(Vec::new()))?;
+        let msl_state = device.new_render_pipeline_state(&msl_desc, &PipelineOptions::default())?;
 
-        let msl_target = device.new_texture(&texture, None)?;
-        let mut msl_pass = RenderPassDescriptor::default();
+        let msl_target = device.new_texture(&texture)?;
+        let mut msl_pass = RenderPassDescriptor::new();
         let msl_color = &mut msl_pass.color_attachments[0];
         msl_color.texture = Some(msl_target.clone());
         msl_color.load_action = LoadAction::Clear;
         msl_color.store_action = StoreAction::Store;
         msl_color.clear_color = ClearColor::new(0.0, 0.0, 1.0, 1.0);
 
-        let msl_rb_block = device.take_block(MemoryClass::Shared, row * SIDE)?;
-        let msl_readback = device.new_buffer(msl_rb_block.id, 0, row * SIDE, None)?;
+        let msl_readback = device.new_buffer(row * SIDE, ResourceOptions::shared())?;
         let msl_cb = queue.command_buffer()?;
         let mut msl_enc = msl_cb.render_command_encoder(&msl_pass)?;
         msl_enc.set_render_pipeline_state(&msl_state)?;
         msl_enc.set_vertex_buffer(Some(&positions), 0, 0)?;
         msl_enc.set_vertex_buffer(Some(&colors), 0, 1)?;
         msl_enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)?;
-        msl_enc.end_encoding();
+        msl_enc.end_encoding()?;
         let mut msl_blit = msl_cb.blit_command_encoder()?;
-        msl_blit.copy_from_texture_to_buffer_with_options(
+        msl_blit.copy_from_texture_to_buffer(
             &msl_target,
-            TexturePlace { slice: 0, level: 0, origin: [0, 0, 0] },
-            [SIDE as u32, SIDE as u32, 1],
+            0,
+            0,
+            Origin::new(0, 0, 0),
+            Size::new(SIDE, SIDE, 1),
             &msl_readback,
-            BufferLayout { offset: 0, bytes_per_row: row, bytes_per_image: row * SIDE },
+            0,
+            row,
+            row * SIDE,
             BlitOption::None,
         )?;
-        msl_blit.end_encoding();
+        msl_blit.end_encoding()?;
         msl_cb.commit()?;
-        msl_cb.wait_until_completed()?;
+        msl_cb
+            .wait_until_completed_for(Duration::from_secs(60))
+            .map_err(|_| "MSL probe command buffer timed out")?;
         if msl_cb.status() != CommandBufferStatus::Completed {
             return Err(format!("MSL probe ended {:?}: {:?}", msl_cb.status(), msl_cb.error()).into());
         }

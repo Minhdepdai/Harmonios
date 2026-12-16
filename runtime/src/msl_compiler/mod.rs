@@ -118,14 +118,11 @@ fragment FragmentOutputs fragmentMain(
             dev_desc.formats.formats.insert(fmt, props);
         }
         dev_desc.limits.max_push_constants_size = 128;
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::BufferDeviceAddress);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::ShaderInt64);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::RuntimeDescriptorArray);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::ShaderSampledImageArrayDynamicIndexing);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::ShaderSampledImageArrayNonUniformIndexing);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::DescriptorBindingPartiallyBound);
-        let device = metal2vulkan::device::Device::from_queries(dev_desc)
-            .expect("baseline metal2vulkan device");
+        let device = metal2vulkan::device::Device::new(
+            dev_desc,
+            metal2vulkan::device::DevicePolicy::default(),
+        )
+        .expect("baseline metal2vulkan device");
         let vfn = lib.function("vertexMain").expect("vertexMain");
         let ffn = lib.function("fragmentMain").expect("fragmentMain");
         let mut desc = metal2vulkan::pipeline::RenderPipelineDescriptor::new(
@@ -260,14 +257,11 @@ fragment float4 colored_fragment(VertexOut in [[stage_in]]) {
             .formats
             .formats
             .insert(metal2vulkan::vk::Format::R8G8B8A8_UNORM, props);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::BufferDeviceAddress);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::ShaderInt64);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::RuntimeDescriptorArray);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::ShaderSampledImageArrayDynamicIndexing);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::ShaderSampledImageArrayNonUniformIndexing);
-        dev_desc.features.insert(metal2vulkan::device::VkFeature::DescriptorBindingPartiallyBound);
-        let device = metal2vulkan::device::Device::from_queries(dev_desc)
-            .expect("baseline device");
+        let device = metal2vulkan::device::Device::new(
+            dev_desc,
+            metal2vulkan::device::DevicePolicy::default(),
+        )
+        .expect("baseline device");
         let mut desc = metal2vulkan::pipeline::RenderPipelineDescriptor::new(
             metal2vulkan::pipeline::StageSource::Function(
                 metal2vulkan::pipeline::FunctionDescriptor::new(

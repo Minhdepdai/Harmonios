@@ -1225,6 +1225,7 @@ struct HmGpuTelemetry {
 };
 void hm_gpu_telemetry_snapshot(HmGpuTelemetry *out);
 void hm_gpu_glass_clear_pid(uint32_t pid);
+uint64_t hm_harmony_vsync_get_period_ns();
 }
 
 extern "C" bool OnSimulatorPresentSurfaceGpu(
@@ -1243,8 +1244,61 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     sim.frontSurfaceId.store(baseSurfaceId, std::memory_order_relaxed);
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
-    sim.lastPresentNs.store(nowNs, std::memory_order_relaxed);
-    if (count <= 5 || (count % 30) == 0) {
+    const uint64_t prevNs = sim.lastPresentNs.exchange(nowNs, std::memory_order_relaxed);
+
+    // 1-second FPS + frame interval P50/P95/P99 telemetry for 120fps scroll profiling
+    {
+        static std::mutex s_fpsMu;
+        static uint64_t s_winStartNs = 0;
+        static uint32_t s_winFrames = 0;
+        static uint64_t s_winPrevDraws = 0, s_winPrevPasses = 0;
+        static std::vector<uint32_t> s_dtUs;
+        std::lock_guard<std::mutex> lock(s_fpsMu);
+        if (s_winStartNs == 0) {
+            s_winStartNs = nowNs;
+            s_dtUs.reserve(256);
+        }
+        if (prevNs != 0 && nowNs > prevNs) {
+            const uint64_t dtUs = (nowNs - prevNs) / 1000ULL;
+            if (dtUs < 5000000ULL) {
+                s_dtUs.push_back(static_cast<uint32_t>(dtUs));
+            }
+        }
+        ++s_winFrames;
+        const uint64_t elapsedNs = (nowNs > s_winStartNs) ? (nowNs - s_winStartNs) : 0;
+        if (elapsedNs >= 1000000000ULL) {
+            const double fps = (static_cast<double>(s_winFrames) * 1e9) / static_cast<double>(elapsedNs);
+            uint32_t dtP50 = 0, dtP95 = 0, dtP99 = 0;
+            if (!s_dtUs.empty()) {
+                std::sort(s_dtUs.begin(), s_dtUs.end());
+                const size_t n = s_dtUs.size();
+                dtP50 = s_dtUs[n / 2];
+                dtP95 = s_dtUs[(n * 95) / 100];
+                dtP99 = s_dtUs[(n * 99) / 100];
+            }
+            HmGpuTelemetry tel {};
+            hm_gpu_telemetry_snapshot(&tel);
+            const uint64_t dDraws = tel.total_draws - s_winPrevDraws;
+            const uint64_t dPasses = tel.total_passes - s_winPrevPasses;
+            s_winPrevDraws = tel.total_draws;
+            s_winPrevPasses = tel.total_passes;
+            const uint64_t vsyncPeriodNs = hm_harmony_vsync_get_period_ns();
+            const uint32_t vsyncHz = vsyncPeriodNs ? static_cast<uint32_t>((1000000000ULL + vsyncPeriodNs / 2) / vsyncPeriodNs) : 0;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "SimFps1s frames=%{public}u fps=%{public}.1f vsyncHz=%{public}u vsyncPeriodUs=%{public}llu dtUs(p50=%{public}u p95=%{public}u p99=%{public}u) presentUs(p50=%{public}u p95=%{public}u p99=%{public}u) draws=+%{public}llu passes=+%{public}llu",
+                s_winFrames, fps, vsyncHz,
+                static_cast<unsigned long long>(vsyncPeriodNs / 1000ULL),
+                dtP50, dtP95, dtP99,
+                tel.p50_us, tel.p95_us, tel.p99_us,
+                static_cast<unsigned long long>(dDraws),
+                static_cast<unsigned long long>(dPasses));
+            s_winStartNs = nowNs;
+            s_winFrames = 0;
+            s_dtUs.clear();
+        }
+    }
+
+    if (count <= 5 || (count % 120) == 0) {
         HmGpuTelemetry tel {};
         hm_gpu_telemetry_snapshot(&tel);
         static uint64_t s_prevDraws = 0, s_prevPasses = 0;
@@ -1839,6 +1893,19 @@ extern "C" int32_t OnVpmFullSpawn(
     job.startSuspended = startSuspended;
     job.argv = ParseJsonStringArray(argvJson);
     job.envp = ParseJsonStringArray(envpJson);
+    {
+        bool hasHeartbeat = false;
+        for (const auto &e : job.envp) {
+            if (e.rfind("CA_HEARTBEAT_RATE=", 0) == 0) {
+                hasHeartbeat = true;
+                break;
+            }
+        }
+        if (!hasHeartbeat) {
+            const uint32_t hz = sim.config.refreshHz ? sim.config.refreshHz : 120u;
+            job.envp.push_back("CA_HEARTBEAT_RATE=" + std::to_string(hz));
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(sim.mutex);
@@ -2083,11 +2150,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         launchdJob.uid = 0;
         launchdJob.gid = 0;
         launchdJob.argv = {"/sbin/launchd"};
+        const uint32_t heartbeatHz = sim.config.refreshHz ? sim.config.refreshHz : 120u;
         launchdJob.envp = {
             "PATH=/usr/sbin:/sbin:/usr/bin:/bin",
             "HOME=/var/root",
             "USER=root",
             "LOGNAME=root",
+            "CA_HEARTBEAT_RATE=" + std::to_string(heartbeatHz),
         };
         hm_vpm_register_process(1, 0, 0, 0, "/sbin/launchd");
         sim.totalSpawns.store(1, std::memory_order_relaxed);

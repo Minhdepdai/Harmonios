@@ -15,9 +15,10 @@ char *hm_ohos_inst_cancel_huawei_sign();
 char *hm_ohos_inst_cancel_job();
 char *hm_ohos_inst_start_import_ipsw(const char *ipsw_path);
 char *hm_ohos_inst_start_update_runtime();
+char *hm_ohos_inst_start_factory_reset();
 char *hm_ohos_inst_start_install_ipa(const char *ipa_path, bool launch);
-char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name);
-char *hm_ohos_inst_uninstall_app(const char *module_name);
+char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name, const char *bundle_id);
+char *hm_ohos_inst_uninstall_app(const char *module_name, const char *bundle_id, const char *container_uuid);
 }
 
 namespace {
@@ -139,6 +140,10 @@ napi_value NapiStartUpdateRuntime(napi_env env, napi_callback_info) {
     return TakeRustString(env, hm_ohos_inst_start_update_runtime());
 }
 
+napi_value NapiStartFactoryReset(napi_env env, napi_callback_info) {
+    return TakeRustString(env, hm_ohos_inst_start_factory_reset());
+}
+
 napi_value NapiStartInstallIpa(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2] = {nullptr, nullptr};
@@ -152,23 +157,26 @@ napi_value NapiStartInstallIpa(napi_env env, napi_callback_info info) {
 }
 
 napi_value NapiLaunchApp(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     std::string mod = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
     std::string abil = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
-    return QueueAsyncRustString(env, "hm_inst_launch_app", [mod, abil]() {
-        return hm_ohos_inst_launch_app(mod.c_str(), abil.c_str());
+    std::string bundleId = argc >= 3 ? ReadStringArg(env, argv[2]) : "";
+    return QueueAsyncRustString(env, "hm_inst_launch_app", [mod, abil, bundleId]() {
+        return hm_ohos_inst_launch_app(mod.c_str(), abil.c_str(), bundleId.c_str());
     });
 }
 
 napi_value NapiUninstallApp(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value argv[1] = {nullptr};
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     std::string mod = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
-    return QueueAsyncRustString(env, "hm_inst_uninstall_app", [mod]() {
-        return hm_ohos_inst_uninstall_app(mod.c_str());
+    std::string bundleId = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
+    std::string containerUuid = argc >= 3 ? ReadStringArg(env, argv[2]) : "";
+    return QueueAsyncRustString(env, "hm_inst_uninstall_app", [mod, bundleId, containerUuid]() {
+        return hm_ohos_inst_uninstall_app(mod.c_str(), bundleId.c_str(), containerUuid.c_str());
     });
 }
 
@@ -182,6 +190,7 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"cancelJob", nullptr, NapiCancelJob, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startImportIpsw", nullptr, NapiStartImportIpsw, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startUpdateRuntime", nullptr, NapiStartUpdateRuntime, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startFactoryReset", nullptr, NapiStartFactoryReset, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startInstallIpa", nullptr, NapiStartInstallIpa, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"launchApp", nullptr, NapiLaunchApp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"uninstallApp", nullptr, NapiUninstallApp, nullptr, nullptr, nullptr, napi_default, nullptr},

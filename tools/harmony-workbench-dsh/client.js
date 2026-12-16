@@ -228,7 +228,7 @@ window.__ModuleLoader__.load({
 .hmos-notice-copy{flex:1;min-width:0;overflow-wrap:anywhere}
 .hmos-loading{height:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:24px;color:var(--dsw-alias-label-secondary);font-size:12px;text-align:center}
 .hmos-spinner{width:13px;height:13px;border-radius:50%;border:2px solid var(--dsw-alias-border-l2);border-top-color:var(--dsw-alias-brand-primary);animation:hmos-spin .75s linear infinite;flex:none}
-.hmos-float-shell{position:fixed;z-index:900;display:flex;flex-direction:column;border:1px solid var(--dsw-alias-border-l2);border-radius:14px;overflow:hidden;background:var(--dsw-alias-bg-base);box-shadow:0 18px 60px rgba(0,0,0,.35)}
+.hmos-float-shell{position:fixed;z-index:900;display:flex;flex-direction:column;border:1px solid var(--dsw-alias-border-l2);border-radius:14px;overflow:hidden;background:var(--dsw-alias-bg-base)}
 .hmos-float-shell .hmos-root{border-radius:13px}
 .hmos-float-close{margin-left:2px}
 .hmos-sim-header{min-height:44px;padding:6px 12px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);flex:none}
@@ -239,14 +239,14 @@ window.__ModuleLoader__.load({
 .hmos-sim-select{height:28px;max-width:180px;min-width:120px;padding:0 24px 0 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:11px;outline:none}
 .hmos-sim-body{flex:1;min-height:0;display:flex;position:relative}
 .hmos-sim-stage{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:18px;background:radial-gradient(ellipse at 50% -10%,var(--dsw-alias-bg-layer-1),var(--dsw-alias-bg-layer-2) 72%)}
-.hmos-sim-stage .hmos-screen-wrap,.hmos-sim-stage .hmos-sim-frame{flex:none;position:relative;box-sizing:border-box;border:10px solid #1a1a1e;border-radius:38px;background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.10),0 20px 50px rgba(0,0,0,.45);overflow:hidden}
-.hmos-sim-stage .hmos-controls{width:min(100%,420px);flex:none;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:16px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.hmos-sim-stage .hmos-screen-wrap,.hmos-sim-stage .hmos-sim-frame{flex:none;position:relative;box-sizing:border-box;border:10px solid #1a1a1e;border-radius:30px;background:#000;overflow:hidden}
+.hmos-sim-stage .hmos-controls{width:min(100%,420px);flex:none;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:16px;background:var(--dsw-alias-bg-layer-1)}
 .hmos-sim-stage .hmos-control-line .hmos-btn{min-width:0;padding:0 7px;height:30px;font-size:11px}
 .hmos-sim-stage .hmos-control-caption{margin-bottom:6px}
 .hmos-sim-stage .hmos-input-line{margin-top:7px}
 .hmos-sim-stage .hmos-stream-status{margin-top:5px}
 .hmos-sim-stage .hmos-sim-frame{padding:24px;gap:8px}
-.hmos-sim-drawer{width:290px;flex:none;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);box-shadow:10px 0 30px rgba(0,0,0,.25);z-index:2}
+.hmos-sim-drawer{width:290px;flex:none;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);z-index:2}
 .hmos-sim-drawer .hmos-details{max-height:170px}
 .hmos-resize{position:absolute;z-index:5;touch-action:none}
 .hmos-resize-n,.hmos-resize-s{left:12px;right:12px;height:8px;cursor:ns-resize}
@@ -522,6 +522,8 @@ window.__ModuleLoader__.load({
       const [aspect, setAspect] = React.useState(19.5 / 9);
       const stageRef = React.useRef(null);
       const controlsRef = React.useRef(null);
+      // Must match the bezel border width in the CSS above.
+      const BEZEL = 10;
       React.useEffect(() => {
         const stage = stageRef.current;
         if (!stage) return;
@@ -532,9 +534,13 @@ window.__ModuleLoader__.load({
           const availableH = Math.max(240, sr.height - chrome);
           const availableW = Math.max(180, sr.width - 32);
           const ratio = aspect;
-          const h = Math.min(availableH, availableW * ratio);
-          const w = h / ratio;
-          setFrame({ w: Math.round(w), h: Math.round(h) });
+          // The border is part of the box (border-box), so the visible screen
+          // area is the frame minus the bezel on both sides. Size that inner
+          // area to the device ratio, otherwise the picture is letterboxed
+          // inside a mismatched frame.
+          const innerW = Math.max(120, Math.min(availableW - BEZEL * 2, (availableH - BEZEL * 2) / ratio));
+          const innerH = innerW * ratio;
+          setFrame({ w: Math.round(innerW + BEZEL * 2), h: Math.round(innerH + BEZEL * 2) });
         }
         measure();
         if (typeof ResizeObserver !== 'undefined') {

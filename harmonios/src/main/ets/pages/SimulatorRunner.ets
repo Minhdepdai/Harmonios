@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display } from '@kit.ArkUI';
+import { displaySync } from '@kit.ArkGraphics2D';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 import { simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
@@ -87,6 +88,7 @@ struct SimulatorRunner {
   private hwSyncTimer: number = -1;
   private simulatorStarted: boolean = false;
   private iosRootDir: string = '';
+  private highRefreshDisplaySync: displaySync.DisplaySync | undefined = undefined;
 
   // Map HarmonyOS touch pointer IDs onto 0..4 IOHID multi-touch finger slots.
   private fingerSlots: Array<number | undefined> = [undefined, undefined, undefined, undefined, undefined];
@@ -99,15 +101,41 @@ struct SimulatorRunner {
   aboutToAppear(): void {
     this.bootStartedMs = Date.now();
     this.readHostDisplayMetrics();
+    this.startHighRefreshDisplaySync();
     this.startBootStatusPoller();
   }
 
   aboutToDisappear(): void {
+    this.stopHighRefreshDisplaySync();
     this.stopBootStatusPoller();
     this.stopHardwareSyncPoller();
     simulatorHardwareBridge.stopBluetoothObserver();
     try {
       this.runtime?.detachRenderSurface();
+    } catch (_) {}
+  }
+
+  private startHighRefreshDisplaySync(): void {
+    if (this.highRefreshDisplaySync) return;
+    try {
+      const ds = displaySync.create();
+      ds.setExpectedFrameRateRange({ expected: 120, min: 120, max: 120 });
+      ds.on('frame', (_info: displaySync.IntervalInfo) => {});
+      ds.start();
+      this.highRefreshDisplaySync = ds;
+      hilog.info(DOMAIN, TAG, 'ArkGraphics2D DisplaySync locked to 120Hz (min=120 max=120 expected=120)');
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'DisplaySync 120Hz lock failed: %{public}s', String(err));
+    }
+  }
+
+  private stopHighRefreshDisplaySync(): void {
+    const ds = this.highRefreshDisplaySync;
+    if (!ds) return;
+    this.highRefreshDisplaySync = undefined;
+    try {
+      ds.stop();
+      ds.off('frame');
     } catch (_) {}
   }
 
@@ -220,6 +248,9 @@ struct SimulatorRunner {
     const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
     const iosRoot = this.resolveIosRootDir(filesDir);
     this.iosRootDir = iosRoot;
+    try {
+      this.runtime.startIosAppBridgeServer?.(iosRoot, `${filesDir}/guest-icons`);
+    } catch (_) {}
     const res = startFn(
       iosRoot,
       filesDir,

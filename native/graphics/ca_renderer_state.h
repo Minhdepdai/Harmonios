@@ -73,6 +73,7 @@ struct HandleEntry {
     RenderGeometry geometry {};
     uint64_t commitSequence = 0;
     bool committed = false, completionRetain = false;
+    bool hasCompletionHandler = false;
     bool scheduledNotified = false, completedNotified = false;
     std::vector<void *> presentDrawables {};
     // Keep layout identical in every translation unit that owns a facade.
@@ -135,6 +136,7 @@ struct EntryPoints {
     void *(*bitmapContextCreateImage)(void *) = nullptr;
     void (*notifyScheduled)(void *, void *, uint64_t, uint64_t, void *) = nullptr;
     void (*notifyCompleted)(void *, void *, uint64_t, uint64_t, void *) = nullptr;
+    void (*addCompletedHandler)(void *, void *, void *) = nullptr;
 };
 
 // Used only on the guest render thread; atomics below expose read-only counters

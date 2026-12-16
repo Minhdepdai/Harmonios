@@ -21,6 +21,7 @@ import {
   RECOMMENDED_IPSW_FILENAME,
   RECOMMENDED_IPSW_TITLE,
   RECOMMENDED_IPSW_URL,
+  startFactoryReset,
   startHuaweiSign,
   startImportIpsw,
   startInstallIpa,
@@ -304,7 +305,12 @@ struct Index {
     const cliAction = AppStorage.get<string>('incomingCliAction') ?? 'install';
     const autoLaunch = AppStorage.get<boolean>('incomingPkgLaunch') ?? false;
     const uninstallAppName = AppStorage.get<string>('incomingUninstallAppName') ?? '';
-    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime')) {
+    const uninstallBundleId = AppStorage.get<string>('incomingUninstallBundleId') ?? '';
+    const uninstallContainerUuid = AppStorage.get<string>('incomingUninstallContainerUuid') ?? '';
+    const hasUninstallTarget = cliAction === 'uninstall' &&
+      (pkgPath.length > 0 || uninstallBundleId.length > 0 || uninstallContainerUuid.length > 0);
+    if (seq === 0 || seq === this.handledIncomingSeq ||
+        (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'factoryReset' && !hasUninstallTarget)) {
       return;
     }
     this.handledIncomingSeq = seq;
@@ -313,6 +319,8 @@ struct Index {
     AppStorage.setOrCreate('incomingCliAction', '');
     AppStorage.setOrCreate('incomingPkgLaunch', false);
     AppStorage.setOrCreate('incomingUninstallAppName', '');
+    AppStorage.setOrCreate('incomingUninstallBundleId', '');
+    AppStorage.setOrCreate('incomingUninstallContainerUuid', '');
 
     let snap = await this.refreshSnapshotNow() ?? await getSnapshot();
     if (!snap.device.connected && snap.device.addr && snap.device.addr.length > 0 && !this.connecting) {
@@ -335,14 +343,36 @@ struct Index {
     }
     if (cliAction === 'uninstall') {
       this.step = 3;
-      const label = uninstallAppName.length > 0 ? uninstallAppName : pkgPath;
+      const label = uninstallAppName.length > 0
+        ? uninstallAppName
+        : (uninstallBundleId.length > 0 ? uninstallBundleId : pkgPath);
       try {
-        await uninstallApp(pkgPath);
+        await uninstallApp(pkgPath, uninstallBundleId, uninstallContainerUuid);
         await this.refreshSnapshotNow();
         this.showToast(`已卸载 ${label}`);
       } catch (err) {
         const msg = `卸载失败: ${String(err)}`;
         this.writeCliPreconditionError(cliJobId, 'uninstall', msg);
+        this.showToast(msg);
+      }
+      return;
+    }
+    if (cliAction === 'factoryReset') {
+      this.step = 3;
+      if (snap.job.running) {
+        const msg = '当前有任务正在执行，请稍后再试';
+        this.writeCliPreconditionError(cliJobId, 'factory-reset', msg);
+        this.showToast(msg);
+        return;
+      }
+      try {
+        this.stageCliJobId(cliJobId);
+        startFactoryReset();
+        await this.refreshSnapshotNow();
+        this.showToast('正在恢复出厂设置...');
+      } catch (err) {
+        const msg = `恢复出厂设置失败: ${String(err)}`;
+        this.writeCliPreconditionError(cliJobId, 'factory-reset', msg);
         this.showToast(msg);
       }
       return;
@@ -639,6 +669,44 @@ struct Index {
     }
   }
 
+  private onConfirmFactoryReset(): void {
+    if (!this.snapshot || !this.snapshot.device.connected) {
+      this.showToast('请先连接无线调试');
+      return;
+    }
+    if (this.snapshot.job.running) {
+      this.showToast('当前有任务正在执行，请稍后再试');
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '恢复出厂设置',
+      message: '将清空 iOS 用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。下次打开果易通时将重新初始化 iOS 环境，确定继续吗？',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '恢复出厂设置',
+        fontColor: $r('app.color.status_danger'),
+        action: () => {
+          this.onFactoryReset();
+        }
+      }
+    });
+  }
+
+  private async onFactoryReset(): Promise<void> {
+    try {
+      startFactoryReset();
+      await this.refreshSnapshotNow();
+      this.showToast('正在恢复出厂设置...');
+    } catch (err) {
+      this.showToast(`恢复出厂设置失败: ${String(err)}`);
+    }
+  }
+
   private hasActiveInstallQueue(): boolean {
     return this.installQueue.some((item: QueuedInstallItem) =>
       item.status === 'pending' || item.status === 'copying' || item.status === 'installing');
@@ -825,13 +893,17 @@ struct Index {
 
   private async onLaunchGuest(app: InstalledGuestItem): Promise<void> {
     try {
-      await launchApp(app.moduleName, app.abilityName);
+      await launchApp(app.moduleName, app.abilityName, app.bundleId);
     } catch (err) {
       this.showToast(`启动失败: ${String(err)}`);
     }
   }
 
   private onConfirmUninstallGuest(app: InstalledGuestItem): void {
+    if (!this.isAppRemovable(app)) {
+      this.showToast('系统应用不可卸载');
+      return;
+    }
     this.getUIContext().showAlertDialog({
       title: `卸载「${app.name}」`,
       message: `确定要卸载 ${app.name} (${app.bundleId}) 吗？`,
@@ -853,7 +925,7 @@ struct Index {
 
   private async performUninstallGuest(app: InstalledGuestItem): Promise<void> {
     try {
-      await uninstallApp(app.moduleName);
+      await uninstallApp(app.moduleName, app.bundleId, app.containerUuid ?? '');
       await this.refreshSnapshotNow();
       this.showToast(`已卸载 ${app.name}`);
     } catch (err) {
@@ -918,22 +990,29 @@ struct Index {
     return `无法添加「${appName}」到主屏幕 (${code})`;
   }
 
+  private appKey(app: InstalledGuestItem): string {
+    return `${app.category ?? 'user'}:${app.bundleId || app.moduleName}:${app.containerUuid ?? ''}`;
+  }
+
   private async addAppToHomeScreen(app: InstalledGuestItem): Promise<void> {
     if (this.shortcutBusyId.length > 0) {
       return;
     }
-    this.shortcutBusyId = app.moduleName;
+    this.shortcutBusyId = this.appKey(app);
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const iconPath = await this.resolveShortcutIcon(app, context);
       const shortcutId = this.shortcutIdFor(app);
       const targetBundle = this.snapshot?.targetBundle || 'fun.oboard.harmonios';
+      const launchModule = app.moduleName.length > 0 ? app.moduleName : 'harmonios';
+      const launchAbility = app.abilityName.length > 0 ? app.abilityName : 'HarmoniosAbility';
       const directWant: Want = {
         bundleName: targetBundle,
-        moduleName: app.moduleName,
-        abilityName: app.abilityName,
+        moduleName: launchModule,
+        abilityName: launchAbility,
         parameters: {
           'bundleId': app.bundleId,
+          'targetBundleId': app.bundleId,
           'appName': app.name
         }
       };
@@ -944,8 +1023,8 @@ struct Index {
         parameters: {
           'shortcutLaunch': true,
           'targetBundle': targetBundle,
-          'launchModule': app.moduleName,
-          'launchAbility': app.abilityName,
+          'launchModule': launchModule,
+          'launchAbility': launchAbility,
           'bundleId': app.bundleId,
           'appName': app.name
         }
@@ -1019,19 +1098,18 @@ struct Index {
           this.addAppToHomeScreen(app);
         })
 
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
-          .fontSize(18)
-          .fontColor([this.isSystemApp(app) ? $r('app.color.text_secondary') : $r('app.color.status_danger')]),
-        content: this.isSystemApp(app) ? '卸载（系统应用不可卸载）' : '卸载'
-      })
-        .enabled(!this.isSystemApp(app))
-        .contentFontColor(this.isSystemApp(app) ? $r('app.color.text_secondary') : $r('app.color.status_danger'))
-        .onClick(() => {
-          if (!this.isSystemApp(app)) {
-            this.onConfirmUninstallGuest(app);
-          }
+      if (this.isAppRemovable(app)) {
+        MenuItem({
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
+            .fontSize(18)
+            .fontColor([$r('app.color.status_danger')]),
+          content: '卸载'
         })
+          .contentFontColor($r('app.color.status_danger'))
+          .onClick(() => {
+            this.onConfirmUninstallGuest(app);
+          })
+      }
     }
   }
 
@@ -1806,8 +1884,21 @@ struct Index {
   }
 
   private isSystemApp(app: InstalledGuestItem): boolean {
+    if (app.category === 'system') {
+      return true;
+    }
+    if (app.category === 'user') {
+      return false;
+    }
     const bid = (app.bundleId || '').toLowerCase();
     return bid.startsWith('com.apple.') || bid === 'fun.oboard.harmonios.home';
+  }
+
+  private isAppRemovable(app: InstalledGuestItem): boolean {
+    if (app.removable !== undefined) {
+      return app.removable;
+    }
+    return !this.isSystemApp(app);
   }
 
   private syncAppLists(snap: InstallerSnapshot): void {
@@ -1879,7 +1970,7 @@ struct Index {
       .onClick(() => this.onLaunchGuest(app))
 
       Button({ type: ButtonType.Circle, stateEffect: true }) {
-        if (this.shortcutBusyId === app.moduleName) {
+        if (this.shortcutBusyId.length > 0 && this.shortcutBusyId === this.appKey(app)) {
           LoadingProgress()
             .width(16)
             .height(16)
@@ -1965,21 +2056,41 @@ struct Index {
           .onClick(() => this.onPickAndInstallIpa())
 
         if (this.snapshot && this.snapshot.device.hasLauncher) {
-          Button() {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.play_circle'))
-                .fontSize(15)
-                .fontColor([$r('app.color.text_primary')])
-              Text('打开果易通')
-                .fontSize(13.5)
-                .fontColor($r('app.color.text_primary'))
+          Row({ space: 8 }) {
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.play_circle'))
+                  .fontSize(15)
+                  .fontColor([$r('app.color.text_primary')])
+                Text('打开果易通')
+                  .fontSize(13.5)
+                  .fontColor($r('app.color.text_primary'))
+              }
             }
+              .layoutWeight(1)
+              .height(38)
+              .borderRadius(10)
+              .backgroundColor($r('app.color.inset_background'))
+              .onClick(() => this.onOpenHarmonios())
+
+            Button() {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.arrow_counterclockwise'))
+                  .fontSize(15)
+                  .fontColor([$r('app.color.status_danger')])
+                Text('恢复出厂设置')
+                  .fontSize(13.5)
+                  .fontColor($r('app.color.status_danger'))
+              }
+            }
+              .layoutWeight(1)
+              .height(38)
+              .borderRadius(10)
+              .backgroundColor($r('app.color.inset_background'))
+              .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
+              .onClick(() => this.onConfirmFactoryReset())
           }
-            .width('100%')
-            .height(38)
-            .borderRadius(10)
-            .backgroundColor($r('app.color.inset_background'))
-            .onClick(() => this.onOpenHarmonios())
+          .width('100%')
         }
       }
       .width('100%')
@@ -2056,7 +2167,7 @@ struct Index {
                       Divider().color($r('app.color.border_subtle'))
                     }
                     this.installedAppRow(app)
-                  }, (app: InstalledGuestItem) => `${app.moduleName}_${app.iconPath ?? ''}`)
+                  }, (app: InstalledGuestItem) => `${app.category ?? 'user'}_${app.bundleId}_${app.containerUuid ?? ''}_${app.moduleName}_${app.iconPath ?? ''}`)
                 }
                 .width('100%')
                 .padding({ left: 14, right: 14 })
@@ -2094,7 +2205,7 @@ struct Index {
                         Divider().color($r('app.color.border_subtle'))
                       }
                       this.installedAppRow(app)
-                    }, (app: InstalledGuestItem) => `${app.moduleName}_${app.iconPath ?? ''}`)
+                    }, (app: InstalledGuestItem) => `${app.category ?? 'user'}_${app.bundleId}_${app.containerUuid ?? ''}_${app.moduleName}_${app.iconPath ?? ''}`)
                   }
                   .width('100%')
                   .padding({ left: 14, right: 14 })

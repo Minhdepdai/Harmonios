@@ -801,6 +801,7 @@ dependencies = [
  "harmonios-converter",
  "harmonios-installer-core",
  "hdc",
+ "plist",
  "serde",
  "serde_json",
  "zip 0.6.6",

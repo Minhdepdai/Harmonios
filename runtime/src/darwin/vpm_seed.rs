@@ -642,7 +642,7 @@ fn heal_poster_extension_data_store(ios_root: &Path, var_dir: &Path, has_poster_
     if !has_system_poster_ext
         || !has_committed_config
         || !has_sqlite_db
-        || mercury_config_count > 4
+        || mercury_config_count > 32
     {
         let _ = std::fs::remove_dir_all(&prb_store);
         let _ = std::fs::remove_file(
