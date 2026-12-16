@@ -1,3 +1,16 @@
+### 2026-12-17 VSync+帧呈现对齐触控合并（`TouchToPresentMs` 降 `25×`）与完整 QWERTY 键盘真机核验（`vCode 1000556`–`1000559`）
+
+1. **完整 iOS 27 Liquid Glass QWERTY 键盘真机验证通过（`vCode 1000557` + `full-blacklist-v9`）**：
+   - 手机端安装器完成 `full-blacklist-v9` RootFS 更新后，点击桌面搜索弹出完整 4 行 QWERTY 键盘（`search_557_qwerty.jpeg` 目视核验通过，0 卡死）。
+2. **VSync + Frame-Present 对齐触控 `MOVE` 合并（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)，`vCode 1000559`）**：
+   - 根治 240–300Hz 触控屏连续 `MOVE` 塞爆 `IOHID` 环形队列导致的“先右滑再左滑、松手后慢动作回放”延迟：
+     - `DOWN` 零延迟直通；`MOVE` 仅保留每指最新 `(x, y, ts)`，严格对齐 VSync 周期与 `OnSimulatorPresentSurfaceGpu` 帧呈现完成时机（最多 1 个在途 `MOVE`，并带 33ms 静态兜底）；`UP`/`CANCEL` 先冲刷 1 个最新 `MOVE` 保证松手初速度准确再立即投递。
+   - **A/B 实测对比（`MRT-AL10` 连续 4 次 300ms 往复左右横滑）**：
+     - 改造前（`vCode 1000557`）：`TouchToPresentMs = 373.7 / 203.0 / 260.3 / 199.7 / 80.1 ms`；
+     - 改造后（`vCode 1000559`）：**`TouchToPresentMs = 18.9 / 4.5 / 14.0 ms`（延迟直降 15×–25×）**，`SimFps1s` 稳态 `dtUs p50 = 10.85 ms`（`92.1 FPS` 中位数），0 `VPM fault`。
+3. **启动大核拥挤修复（`vCode 1000558`）**：
+   - A/B 实测发现将 25+ 个启动依赖守护进程全部以 `nice +2` 绑到大核（4..11）虽将 `PosterBoard` 提前至 `12.75s`，但与 `backboardd`/`SpringBoard` 抢大核拖慢首帧；改为仅 `backboardd`/`SpringBoard`/`launchd`/前台 App 独占大核 `nice +2`，其余启动依赖守护进程在全 12 核以 `nice +4` 并行，并保留 `profiled` 前台 VA 槽位优先与 8 路并发 `Prepare()`。
+
 ### 2026-12-17 零 NAPI 原生触控/120Hz（`23.79s` 冷启）与键盘卡死/无键位根因修复（`vCode 1000546`–`1000555`）
 
 1. **零 NAPI `OH_NativeXComponent` 触控直通与原生 120Hz 帧率（`MRT-AL10` 真机 `vCode 1000546`，目视核验 `home_546.jpeg`）**：

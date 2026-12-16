@@ -1239,6 +1239,52 @@ uint64_t hm_harmony_vsync_get_period_ns();
 
 static std::atomic<uint64_t> g_pendingTouchDownNs {0};
 
+namespace {
+struct PendingTouchMove {
+    bool pending = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    uint64_t ts = 0;
+};
+std::mutex g_touchCoalesceMutex;
+PendingTouchMove g_pendingMoves[5] {};
+uint64_t g_lastMoveFlushNs = 0;
+uint32_t g_movesSincePresent = 0;
+
+void FlushCoalescedTouchMovesOnPresent(uint64_t nowNs)
+{
+    PendingTouchMove batch[5] {};
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
+        g_movesSincePresent = 0;
+        const uint64_t vsyncNs = hm_harmony_vsync_get_period_ns();
+        const uint64_t minGapNs = ((vsyncNs ? vsyncNs : 8333333ULL) * 75ULL) / 100ULL;
+        const uint64_t elapsedNs = nowNs > g_lastMoveFlushNs ? (nowNs - g_lastMoveFlushNs) : 0;
+        if (elapsedNs >= minGapNs) {
+            for (uint32_t f = 0; f < 5; ++f) {
+                if (g_pendingMoves[f].pending) {
+                    batch[f] = g_pendingMoves[f];
+                    g_pendingMoves[f].pending = false;
+                    any = true;
+                }
+            }
+            if (any) {
+                g_lastMoveFlushNs = nowNs;
+                g_movesSincePresent = 1;
+            }
+        }
+    }
+    if (any) {
+        for (uint32_t f = 0; f < 5; ++f) {
+            if (batch[f].pending) {
+                hm_iokit_hid_touch(f, 1, batch[f].x, batch[f].y, batch[f].ts);
+            }
+        }
+    }
+}
+} // namespace
+
 extern "C" bool OnSimulatorPresentSurfaceGpu(
     uint32_t swapId, uint32_t baseSurfaceId,
     const uint32_t *overlaySurfaceIds, size_t overlayCount,
@@ -1256,6 +1302,7 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
     const uint64_t prevNs = sim.lastPresentNs.exchange(nowNs, std::memory_order_relaxed);
+    FlushCoalescedTouchMovesOnPresent(nowNs);
     {
         const uint64_t downNs = g_pendingTouchDownNs.exchange(0, std::memory_order_acq_rel);
         if (downNs != 0 && nowNs > downNs) {
@@ -2416,6 +2463,72 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
     }
     const float clampedX = std::max(0.0f, std::min(1.0f, normX));
     const float clampedY = std::max(0.0f, std::min(1.0f, normY));
+    if (finger >= 5) {
+        hm_iokit_hid_touch(finger, phase, clampedX, clampedY, ts);
+        return;
+    }
+    if (phase == 0) {
+        {
+            std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
+            g_pendingMoves[finger].pending = false;
+            g_movesSincePresent = 0;
+            g_lastMoveFlushNs = nowNs;
+        }
+        hm_iokit_hid_touch(finger, 0, clampedX, clampedY, ts);
+        return;
+    }
+    if (phase == 1) {
+        PendingTouchMove batch[5] {};
+        bool doFlush = false;
+        {
+            std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
+            g_pendingMoves[finger] = PendingTouchMove {true, clampedX, clampedY, ts};
+            const uint64_t vsyncNs = hm_harmony_vsync_get_period_ns();
+            const uint64_t minGapNs = ((vsyncNs ? vsyncNs : 8333333ULL) * 80ULL) / 100ULL;
+            const uint64_t elapsedNs = nowNs > g_lastMoveFlushNs ? (nowNs - g_lastMoveFlushNs) : 0;
+            // Align MOVE delivery to display refresh / frame present:
+            // inject at most 1 MOVE per VSync and at most 1 unpresented MOVE in flight,
+            // with a 33ms fallback for static screens that don't repaint on move.
+            if ((g_movesSincePresent == 0 && elapsedNs >= minGapNs) ||
+                elapsedNs >= 33000000ULL) {
+                for (uint32_t f = 0; f < 5; ++f) {
+                    if (g_pendingMoves[f].pending) {
+                        batch[f] = g_pendingMoves[f];
+                        g_pendingMoves[f].pending = false;
+                        doFlush = true;
+                    }
+                }
+                if (doFlush) {
+                    g_lastMoveFlushNs = nowNs;
+                    g_movesSincePresent = 1;
+                }
+            }
+        }
+        if (doFlush) {
+            for (uint32_t f = 0; f < 5; ++f) {
+                if (batch[f].pending) {
+                    hm_iokit_hid_touch(f, 1, batch[f].x, batch[f].y, batch[f].ts);
+                }
+            }
+        }
+        return;
+    }
+    // phase == 2 (UP) or 3 (CANCEL): flush the latest coalesced MOVE first so
+    // UIScrollView / UIPanGestureRecognizer sees the exact pre-lift velocity,
+    // then deliver UP/CANCEL immediately with zero backlog.
+    PendingTouchMove finalMove {};
+    {
+        std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
+        finalMove = g_pendingMoves[finger];
+        g_pendingMoves[finger].pending = false;
+        g_movesSincePresent = 0;
+    }
+    if (finalMove.pending &&
+        (std::fabs(finalMove.x - clampedX) > 1e-4f ||
+         std::fabs(finalMove.y - clampedY) > 1e-4f ||
+         finalMove.ts < ts)) {
+        hm_iokit_hid_touch(finger, 1, finalMove.x, finalMove.y, finalMove.ts);
+    }
     hm_iokit_hid_touch(finger, phase, clampedX, clampedY, ts);
 }
 
