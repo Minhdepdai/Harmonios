@@ -751,7 +751,33 @@ fn seed_control_center(var_dir: &Path) {
                             });
                         is_seeded_id && has_only_control_elem
                     });
-                !all_degraded_control_stubs
+                let has_core_cc_modules = page0.iter().any(|item| {
+                    item.as_dictionary()
+                        .and_then(|d| d.get("elements"))
+                        .and_then(|e| e.as_array())
+                        .is_some_and(|elems| {
+                            elems.iter().any(|el| {
+                                el.as_dictionary()
+                                    .and_then(|d| d.get("moduleIdentifier"))
+                                    .and_then(|m| m.as_string())
+                                    == Some("com.apple.control-center.ConnectivityModule")
+                            })
+                        })
+                });
+                let has_broken_focus = page0.iter().any(|item| {
+                    item.as_dictionary()
+                        .and_then(|d| d.get("elements"))
+                        .and_then(|e| e.as_array())
+                        .is_some_and(|elems| {
+                            elems.iter().any(|el| {
+                                el.as_dictionary()
+                                    .and_then(|d| d.get("moduleIdentifier"))
+                                    .and_then(|m| m.as_string())
+                                    == Some("com.apple.FocusUIModule")
+                            })
+                        })
+                });
+                !all_degraded_control_stubs && has_core_cc_modules && !has_broken_focus
             });
 
     if page0_is_healthy {
@@ -801,38 +827,6 @@ fn seed_control_center(var_dir: &Path) {
         );
         make_cc_item(display_id, grid_size, elem)
     };
-    let make_cc_control = |display_id: &str,
-                           source_id: &str,
-                           container_bid: &str,
-                           extension_bid: &str,
-                           control_kind: &str,
-                           control_type: &str,
-                           grid_size: &str|
-     -> plist::Value {
-        let mut elem = plist::Dictionary::new();
-        elem.insert(
-            "containerBundleIdentifier".into(),
-            plist::Value::String(container_bid.into()),
-        );
-        elem.insert(
-            "controlKind".into(),
-            plist::Value::String(control_kind.into()),
-        );
-        elem.insert(
-            "controlType".into(),
-            plist::Value::String(control_type.into()),
-        );
-        elem.insert(
-            "dataSourceUniqueIdentifier".into(),
-            plist::Value::String(source_id.into()),
-        );
-        elem.insert("elementType".into(), plist::Value::String("control".into()));
-        elem.insert(
-            "extensionBundleIdentifier".into(),
-            plist::Value::String(extension_bid.into()),
-        );
-        make_cc_item(display_id, grid_size, elem)
-    };
 
     let page0 = plist::Value::Array(vec![
         make_cc_module(
@@ -876,78 +870,6 @@ fn seed_control_center(var_dir: &Path) {
             "com.apple.springboard",
             "com.apple.mediaremote.controlcenter.audio",
             "smallTall",
-        ),
-        make_cc_module(
-            "CC010007-0000-4000-8000-000000000007",
-            "CC010007-0000-4000-8000-000000000107",
-            "com.apple.springboard",
-            "com.apple.FocusUIModule",
-            "smallWide",
-        ),
-        // Real iOS 27 ControlWidgets verified in `chronod/chrono.sql` (never
-        // pruned by `CCUIControlsIconModelLoader.checkInvalidModules()`):
-        make_cc_control(
-            "CC020001-0000-4000-8000-000000000001",
-            "CC020001-0000-4000-8000-000000000101",
-            "com.apple.Preferences",
-            "com.apple.coretelephony.ToggleAirplaneMode",
-            "com.apple.coretelephony.ToggleAirplaneMode",
-            "Toggle",
-            "small",
-        ),
-        make_cc_control(
-            "CC020002-0000-4000-8000-000000000002",
-            "CC020002-0000-4000-8000-000000000102",
-            "com.apple.Preferences",
-            "com.apple.coretelephony.ToggleCellularData",
-            "com.apple.coretelephony.ToggleCellularData",
-            "Toggle",
-            "small",
-        ),
-        make_cc_control(
-            "CC020003-0000-4000-8000-000000000003",
-            "CC020003-0000-4000-8000-000000000103",
-            "com.apple.Preferences",
-            "com.apple.WiFiKit.PersonalHotspotControl",
-            "PersonalHotspotControl",
-            "Toggle",
-            "small",
-        ),
-        make_cc_control(
-            "CC020004-0000-4000-8000-000000000004",
-            "CC020004-0000-4000-8000-000000000104",
-            "com.apple.springboard",
-            "com.apple.ControlCenter.ControlCenterControlsExtension",
-            "com.apple.ControlCenter.ControlCenterControlsExtension.appearance",
-            "Toggle",
-            "small",
-        ),
-        make_cc_control(
-            "CC020005-0000-4000-8000-000000000005",
-            "CC020005-0000-4000-8000-000000000105",
-            "com.apple.springboard",
-            "com.apple.ControlCenter.ControlCenterControlsExtension",
-            "com.apple.ControlCenter.ControlCenterControlsExtension.flashlight",
-            "Toggle",
-            "small",
-        ),
-        make_cc_control(
-            "CC020006-0000-4000-8000-000000000006",
-            "CC020006-0000-4000-8000-000000000106",
-            "com.apple.springboard",
-            "com.apple.ControlCenter.ControlCenterControlsExtension",
-            "com.apple.ControlCenter.ControlCenterControlsExtension.silentMode",
-            "Toggle",
-            "small",
-        ),
-        make_cc_control(
-            "CC020007-0000-4000-8000-000000000007",
-            "CC020007-0000-4000-8000-000000000107",
-            "com.apple.camera",
-            "com.apple.camera.LauncherControlExtension",
-            "com.apple.camera.deeplink.button",
-            "Button",
-            "small",
         ),
     ]);
     let page1 = plist::Value::Array(vec![make_cc_module(

@@ -228,11 +228,14 @@ fn current_local_clock() -> (String, String, String) {
     ("9:41".to_string(), "9:41".to_string(), "Mon Dec 14".to_string())
 }
 
-/// Build a live `StatusBarSnapshot` from host wall-clock time and `wifi::current_info()`.
+/// Build a live `StatusBarSnapshot` from host wall-clock time, `wifi::current_info()`,
+/// and the virtual Control Center radio switches in `iokit_sim`.
 pub fn current_snapshot() -> StatusBarSnapshot {
     let (time_string, short_time_string, date_string) = current_local_clock();
-    let wifi_online = current_info().online;
-    // CBManagerStatePoweredOn == 5
+    let wifi_online =
+        current_info().online && crate::darwin::iokit_sim::wifi_effective_enabled();
+    let cellular_online = crate::darwin::iokit_sim::cellular_effective_enabled();
+    // CBManagerStatePoweredOn == 5 (already respects BT_USER_ENABLED & AIRPLANE_MODE_ENABLED)
     let bluetooth_active = crate::darwin::iokit_sim::bluetooth_state() == 5;
     StatusBarSnapshot {
         time_string,
@@ -243,14 +246,16 @@ pub fn current_snapshot() -> StatusBarSnapshot {
         wifi_rssi: if wifi_online { -46 } else { 0 },
         wifi_ssid: "Wi-Fi".to_string(),
         bluetooth_active,
-        cellular_active: true,
-        cellular_bars: 4,
-        cellular_rssi: -75,
+        cellular_active: cellular_online,
+        cellular_bars: if cellular_online { 4 } else { 0 },
+        cellular_rssi: if cellular_online { -75 } else { 0 },
         cellular_carrier: "Harmonios".to_string(),
         cellular_data_type: if wifi_online {
             DATA_NETWORK_TYPE_WIFI
-        } else {
+        } else if cellular_online {
             DATA_NETWORK_TYPE_5G
+        } else {
+            DATA_NETWORK_TYPE_WIFI
         },
     }
 }

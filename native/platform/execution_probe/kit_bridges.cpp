@@ -4,6 +4,7 @@
 #include "kits/audio/audio_kit.h"
 #include "kits/avcodec/avcodec_kit.h"
 #include "kits/bluetooth/bluetooth_kit.h"
+#include "kits/control_center/control_center_kit.h"
 #include "kits/cloudkit/cloudkit_kit.h"
 #include "kits/document_picker/document_picker_kit.h"
 #include "kits/drag/drag_kit.h"
@@ -47,6 +48,7 @@ void CleanupSessionKitBridges()
     kits::ResetLocalAuthKit();
     kits::ResetStoreKit();
     kits::ResetBluetoothKit();
+    kits::ResetControlCenterKit();
     kits::ResetFoundationKit();
     kits::ResetOpenGLESKit();
     kits::ResetLoggingKit();
@@ -78,6 +80,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallLocalAuthKit(calls) ? 1 : 0;
     installedNow += kits::InstallStoreKit(calls) ? 1 : 0;
     installedNow += kits::InstallBluetoothKit(calls) ? 1 : 0;
+    installedNow += kits::InstallControlCenterKit(calls) ? 1 : 0;
     installedNow += kits::InstallOpenGLESKit(calls) ? 1 : 0;
     installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
     installedNow += kits::InstallDocumentPickerKit(calls) ? 1 : 0;

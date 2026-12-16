@@ -311,7 +311,7 @@ struct SimulatorRunner {
           simulatorHardwareBridge.applyGuestBrightness(snap.displayBrightness, snap.displayBrightnessSeq);
         }
       } catch (_) {}
-    }, 250);
+    }, 80);
   }
 
   private stopHardwareSyncPoller(): void {

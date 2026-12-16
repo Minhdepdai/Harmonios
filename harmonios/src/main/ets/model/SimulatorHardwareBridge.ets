@@ -77,7 +77,7 @@ class SimulatorHardwareBridgeImpl {
     this.lastAppliedBrightness = clamped;
     this.lastAppliedBrightnessSeq = seq;
     win.setWindowBrightness(clamped).then(() => {
-      hilog.info(DOMAIN, TAG, 'Applied guest brightness %{public}.3f (seq=%{public}d)', clamped, seq);
+      hilog.info(DOMAIN, TAG, 'Applied guest brightness %{public}f (seq=%{public}d)', clamped, seq);
     }).catch((err: Error) => {
       hilog.warn(DOMAIN, TAG, 'setWindowBrightness failed: %{public}s', err?.message ?? String(err));
     });

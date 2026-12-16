@@ -1,5 +1,7 @@
 #include "internal.h"
 #include "scene.h"
+#include "kits/bluetooth/bluetooth_kit.h"
+#include "kits/control_center/control_center_kit.h"
 #include "ca_layer_renderer.h"
 
 extern "C" const char *hm_metal_objc_last_error();
@@ -93,6 +95,14 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d err=%{public}s",
                     static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0,
                     err ? err : "");
+                GuestSceneCalls ccCalls;
+                const bool btOk = hm::probe::kits::InstallBluetoothKit(ccCalls);
+                const bool ccOk = hm::probe::kits::InstallControlCenterKit(ccCalls);
+                if (btOk || ccOk) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCC",
+                        "Installed ControlCenter/Bluetooth IOKit bridge hooks for pid=%{public}llu",
+                        static_cast<unsigned long long>(CurrentSession().logicalPid));
+                }
             }
             if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {
                 InstallVpmGlassAndCornerObserver();

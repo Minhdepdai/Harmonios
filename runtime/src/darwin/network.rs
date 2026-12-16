@@ -290,6 +290,14 @@ fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     Err(EMFILE)
 }
 
+fn is_loopback_address(addr: &HmNetAddress) -> bool {
+    match addr.family {
+        2 => addr.address[0] == 127,
+        30 => addr.address[..15].iter().all(|&b| b == 0) && addr.address[15] == 1,
+        _ => true,
+    }
+}
+
 fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     #[cfg(unix)]
     if let Some(res) = super::sim_socket::try_connect(process, frame) {
@@ -323,6 +331,9 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
             return Err(error);
         }
     };
+    if !is_loopback_address(&address) && !super::iokit_sim::external_network_allowed() {
+        return Err(51); // Darwin ENETUNREACH (simulator external network switched off)
+    }
     process
         .net_connect_stage
         .store(3, std::sync::atomic::Ordering::Release);
@@ -374,6 +385,11 @@ fn send(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, 
     } else {
         0
     };
+    if let Some(ref dest) = address {
+        if !is_loopback_address(dest) && !super::iokit_sim::external_network_allowed() {
+            return Err(51); // Darwin ENETUNREACH (simulator external network switched off)
+        }
+    }
     let callback = process.net_send.ok_or(ENOSYS)?;
     let mut count = 0usize;
     let _gate = HostGate::new(process);
@@ -766,6 +782,11 @@ fn send_once_to_socket(
     flags: u32,
     address: Option<&HmNetAddress>,
 ) -> Result<usize, u32> {
+    if let Some(ref dest) = address {
+        if !is_loopback_address(dest) && !super::iokit_sim::external_network_allowed() {
+            return Err(51); // Darwin ENETUNREACH (simulator external network switched off)
+        }
+    }
     let callback = process.net_send.ok_or(ENOSYS)?;
     let mut count = 0usize;
     let _gate = HostGate::new(process);

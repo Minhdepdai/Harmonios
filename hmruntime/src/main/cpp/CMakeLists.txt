@@ -90,6 +90,7 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/kits/localauth/localauth_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/storekit/storekit_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/bluetooth/bluetooth_kit.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/kits/control_center/control_center_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/foundation/foundation_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/opengles/opengles_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/logging/logging_kit.cpp"
