@@ -3769,6 +3769,34 @@ impl MachHub {
                 }
             }
         }
+        let absent_storm_sleep_ms: u64 = if dest_pid == 1
+            && bytes.len() >= 48
+            && read_u32(&bytes, 20) == 0x4000_0324
+        {
+            let tail = &bytes[48..bytes.len().min(256)];
+            let is_absent_storm_svc = tail.windows(16).any(|w| w == b"com.apple.cloudd")
+                || tail.windows(24).any(|w| w == b"com.apple.manageddeviced")
+                || tail.windows(16).any(|w| w == b"com.apple.pearld")
+                || tail
+                    .windows(27)
+                    .any(|w| w == b"com.apple.biome.access.user");
+            if is_absent_storm_svc {
+                let sender_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
+                if sender_exe.ends_with("/securityd")
+                    || sender_exe.ends_with("/appprotectiond")
+                    || sender_exe.ends_with("/profiled")
+                    || sender_exe.ends_with("/mobiletimerd")
+                {
+                    20
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let secd_log_snapshot = if !bytes.is_empty()
             && (sender_role & ROLE_SECURITYD) != 0
             && (dest_role & ROLE_MOBILEACTIVATIOND) != 0
@@ -3809,6 +3837,9 @@ impl MachHub {
         receiver.workqueue.dispatch_manager_message_arrived();
         receiver.xpc.notify();
         drop(state);
+        if absent_storm_sleep_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(absent_storm_sleep_ms));
+        }
         if let Some((msg_id, total_len, tail_bytes)) = secd_log_snapshot {
             let mut ascii = String::with_capacity(tail_bytes.len());
             for b in tail_bytes {

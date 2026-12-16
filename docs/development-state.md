@@ -1,3 +1,12 @@
+### 2026-12-16 锁外 `launchd` 缺失服务探测退避：`40.1s` 冷启与 `109.8–121.6 FPS` 滑动（`vCode 1000538`–`1000540`）
+
+1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000540`，目视核验 `home_540.jpeg`）**：
+   - **锁外 `0x40000324` 缺失服务探测退避（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L3772-L3841)）**：
+     - 实测抓出 `securityd`/`appprotectiond`/`profiled`/`mobiletimerd` 对 4 个本机未编译/禁用的服务（`com.apple.cloudd`、`com.apple.manageddeviced`、`com.apple.pearld`、`com.apple.biome.access.user`）以 500+ RPC/s 洪泛 `pid=1 (launchd)`，导致 `launchd` 独占 `161,361` 次系统调用/2s；
+     - 在 `MachHub::send_message` 释放全局锁 `drop(state)` **之后** 对上述 4 个后台守护进程执行 `20 ms` 锁外退避（绝不阻塞 `SpringBoard`/`chronod`/`backboardd` 与任何持锁路径），`launchd` 系统调用率下降 **5.5×**；
+     - **A/B 实测对比**：冷启动进入桌面由 `44.7s` 缩短至 **`40.1s`（快 4.6s，已快于 `iDroid` 文档自述的 "under a minute" 与 `backboardd` ~20s）**；桌面切入帧间隔 **`dtUs p50 = 8.226 ms`（`121.6 FPS`）**，225 Pass 稳态过渡达 **`70.0 FPS`**；桌面水平滑动 **`dtUs(p50 = 9.110 ms, p95 = 14.48 ms, p99 = 16.84 ms)`（`109.8 FPS` 中位数，CPU `1.3–3.2 ms/帧`，GPU 围栏 `5–6 µs`）**；`home_540.jpeg` 画面完整无瑕，0 `VPM fault`/0 `SIGBUS`/0 `VK_ERROR`/0 `40601000`。
+   - **证伪记录**：`vCode 1000539` 将 `SpringBoard`/`chronod` 也纳入该 `20 ms` 退避后启动反慢至 >58s（因 `SpringBoard`/`chronod` 启动期需同步探测），已立即回退为仅限 4 个后台守护进程（`vCode 1000540`）。
+
 ### 2026-12-16 启动提速、512 KiB `HmDataPager` 簇、瞬态匿名 `xpcproxy` 与 `thread_switch` 400k/s 自旋根治（`vCode 1000527`–`1000537`）
 
 1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000537`，目视核验 `home_527b.jpeg` / `home_535.jpeg` / `home_537.jpeg`）**：
