@@ -19,6 +19,19 @@
      - **0** `VPM fault`、**0** `VK_ERROR`、**0** `SPV01`、**0** `40601000`、**0** `DeviceNew* FAILED`、**0** `CBCommit FAILED`、**0** `0x10000002`。
    - **构建与单测**：`harmonios-runtime` (`cargo check --lib --features metal-renderer`) **0 warnings**；`tools/converter` (`cargo test --lib`) **90 passed, 0 failed, 9 ignored**。
 
+### 2026-12-16 修复长耗时构建期间无线调试断连报 `[Fail]Session not found`
+
+1. **现象与根因**：
+   - 多名用户在更新系统镜像 / 安装完整运行环境跑完 Pass 3（`78% 统一系统构建完成` 或 `88% 正在安装 iossystm.hsp`）时触发 `[Fail]Session not found` 导致整次安装失败。
+   - 根因两处叠加：
+     1. Pass 3 编译守护进程与打包签名耗时 1–3 分钟且期间无 HDC 业务流量，鸿蒙 `hdcd` / 无线调试 TCP 会话断开后，[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs#L307-L370) `run_hdc()` 从未尝试自动 `tconn` 重连，直接把后续 `file send` / `install -r` 判为失败。
+     2. [server.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/muka_rust_hdc/hdc/src/server.rs#L62-L78) `ConnectMap::remove(&connect_key)` 不校验 `session_id`，旧会话退出时的异步读循环会误删新重连上的会话，且 `start_tcp_daemon_session` 覆盖旧会话时未主动清理旧 `session_id`。
+2. **修复**：
+   - [server.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/muka_rust_hdc/hdc/src/server.rs)：新增 `ConnectMap::remove_if_session(key, session_id)` 防止旧读循环误删新会话；`start_tcp_daemon_session` 开启 `TCP_NODELAY` 并在覆盖同地址会话时立即终止旧会话。
+   - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：`run_hdc()` 检测 `Session not found` / `ConnectKey not found` / `Send to daemon failed` / `broken pipe` / `connection reset` / `eof` 等会话中断错误后，通过 `hdc_reconnect_lock` 串行执行最多 3 次退避自动 `tconn` 重连并无缝重试原命令；若全部重连失败再提示清晰的中文排障指引。
+3. **验证**：
+   - `ohos-installer/rust` 单测 2/2 通过、`muka_rust_hdc` 单测 10/10 通过；已重新签名安装至 `MRT-AL10`。
+
 ### 2026-12-16 提速流式 RootFS 解密解压（多核 AEA 预取 + APFS B-tree 块缓存 + 全局单趟排序）并支持单独更新 `ioscache / rootfs / runtime / app`
 
 1. **流式 RootFS 提速改造（保留零 6 GB 临时 DMG + ~250–300 MB 低 RSS）**：

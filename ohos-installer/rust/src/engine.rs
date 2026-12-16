@@ -175,6 +175,7 @@ pub struct OhosInstallerEngine {
     disk_status: Mutex<CachedDiskStatus>,
     job: Mutex<JobInner>,
     pending_auth_url: Mutex<String>,
+    hdc_reconnect_lock: Mutex<()>,
     huawei_cancel: Arc<AtomicBool>,
     job_cancel: Arc<AtomicBool>,
 }
@@ -216,6 +217,7 @@ impl OhosInstallerEngine {
             disk_status: Mutex::new(CachedDiskStatus::default()),
             job: Mutex::new(JobInner::default()),
             pending_auth_url: Mutex::new(String::new()),
+            hdc_reconnect_lock: Mutex::new(()),
             huawei_cancel: Arc::new(AtomicBool::new(false)),
             job_cancel: Arc::new(AtomicBool::new(false)),
         });
@@ -304,14 +306,94 @@ impl OhosInstallerEngine {
         })
     }
 
-    fn run_hdc(&self, target: Option<&str>, args: &[&str]) -> Result<String, String> {
-        let hdc = muka_hdc::EmbeddedHdc::global(Some(self.files_dir.join(".harmony")))?;
+    fn is_hdc_session_dropped(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("session not found")
+            || lower.contains("connectkey not found")
+            || lower.contains("no any connected target")
+            || lower.contains("target not found")
+            || lower.contains("device not found")
+            || lower.contains("send to daemon failed")
+            || lower.contains("broken pipe")
+            || lower.contains("connection reset")
+            || lower.contains("unexpected eof")
+            || lower.contains("early eof")
+            || lower.contains("channel closed")
+    }
+
+    fn run_hdc_once(
+        hdc: &muka_hdc::EmbeddedHdc,
+        target: Option<&str>,
+        args: &[&str],
+    ) -> Result<String, String> {
         let out = hdc.run(target, args)?;
         let trimmed = out.trim();
         if trimmed.starts_with("[Fail]") {
             return Err(trimmed.to_string());
         }
         Ok(out)
+    }
+
+    fn run_hdc(&self, target: Option<&str>, args: &[&str]) -> Result<String, String> {
+        let hdc = muka_hdc::EmbeddedHdc::global(Some(self.files_dir.join(".harmony")))?;
+        match Self::run_hdc_once(&hdc, target, args) {
+            Ok(out) => Ok(out),
+            Err(first_err) => {
+                let Some(addr) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(first_err);
+                };
+                if args.first().copied() == Some("tconn")
+                    || !Self::is_hdc_session_dropped(&first_err)
+                {
+                    return Err(first_err);
+                }
+
+                // Wireless debugging TCP sessions can idle-timeout or drop during long
+                // CPU-heavy compilation/signing phases (e.g. Pass 3 iossystm.hsp build).
+                // Serialize reconnect attempts and transparently retry the command once.
+                let _reconn_guard = self.hdc_reconnect_lock.lock().ok();
+                // Another concurrent thread may have already reconnected while we waited.
+                if let Ok(out) = Self::run_hdc_once(&hdc, Some(addr), args) {
+                    return Ok(out);
+                }
+
+                self.push_log(format!(
+                    "[HDC] 无线调试会话断开 ({first_err})，正在自动重连 {addr}..."
+                ));
+                let backoffs_ms = [300u64, 800, 1500];
+                let mut reconnected = false;
+                let mut last_reconn_err = String::new();
+                for (attempt, delay_ms) in backoffs_ms.iter().enumerate() {
+                    if self.job_cancel.load(Ordering::Relaxed) {
+                        return Err(CANCELLED_ERR.to_string());
+                    }
+                    match Self::run_hdc_once(&hdc, None, &["tconn", addr]) {
+                        Ok(_) => {
+                            reconnected = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_reconn_err = e;
+                            if attempt + 1 < backoffs_ms.len() {
+                                std::thread::sleep(Duration::from_millis(*delay_ms));
+                            }
+                        }
+                    }
+                }
+                if !reconnected {
+                    if let Ok(mut d) = self.device.lock() {
+                        d.connected = false;
+                        d.last_error = format!("无线调试会话断开且自动重连失败: {last_reconn_err}");
+                    }
+                    return Err(format!(
+                        "无线调试会话断开（{first_err}），自动重连 {addr} 失败（{last_reconn_err}），请检查系统「无线调试」开关与端口后重试"
+                    ));
+                }
+
+                self.push_log(format!("[HDC] 自动重连 {addr} 成功，继续执行..."));
+                Self::run_hdc_once(&hdc, Some(addr), args)
+            }
+        }
     }
 
     fn push_log(&self, line: impl Into<String>) {

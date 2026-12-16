@@ -54,14 +54,27 @@ impl ConnectMap {
         }
     }
 
-    pub async fn put(&self, connect_key: String, info: DaemonInfo) {
+    pub async fn put(&self, connect_key: String, info: DaemonInfo) -> Option<DaemonInfo> {
         let mut guard = self.inner.write().await;
-        guard.map.insert(connect_key, info);
+        guard.map.insert(connect_key, info)
     }
 
     pub async fn remove(&self, connect_key: &str) {
         let mut guard = self.inner.write().await;
         guard.map.remove(connect_key);
+    }
+
+    /// Remove `connect_key` only if it still maps to `session_id`, preventing a
+    /// closing stale reader task from wiping out a freshly reconnected session.
+    pub async fn remove_if_session(&self, connect_key: &str, session_id: u32) {
+        let mut guard = self.inner.write().await;
+        if guard
+            .map
+            .get(connect_key)
+            .is_some_and(|info| info.session_id == session_id)
+        {
+            guard.map.remove(connect_key);
+        }
     }
 
     pub async fn contains_key(&self, connect_key: &str) -> bool {
@@ -1907,6 +1920,7 @@ async fn start_tcp_daemon_session(
         _ => return Err(Error::new(ErrorKind::InvalidInput, "Port range incorrect")),
     }
     let stream = TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
     let session_id = rand::random::<u32>();
     let (mut rd, wr) = stream.into_split();
     tcp_map.start_session(session_id, wr).await;
@@ -2116,7 +2130,7 @@ async fn start_tcp_daemon_session(
         let tlv_map = parse_tlv(&last_daemon_buf);
         tlv_map.get("devname").cloned().unwrap_or_default()
     };
-    connect_map
+    if let Some(prev) = connect_map
         .put(
             connect_key.clone(),
             DaemonInfo {
@@ -2127,7 +2141,14 @@ async fn start_tcp_daemon_session(
                 version: String::new(),
             },
         )
-        .await;
+        .await
+    {
+        if prev.session_id != 0 && prev.session_id != session_id {
+            tcp_map.end_session(prev.session_id).await;
+            usb_map.end_session_with_cleanup(prev.session_id).await;
+            tcp_map.close_session_channels(prev.session_id).await;
+        }
+    }
 
     // Start heartbeat task
     let heartbeat_disabled = std::env::var(ENV_SERVER_HEARTBEAT).ok() == Some("1".to_string());
@@ -2166,7 +2187,9 @@ async fn start_tcp_daemon_session(
                 Ok(f) => f,
                 Err(e) => {
                     warn!("daemon read error: {e}");
-                    connect_map_clone.remove(&connect_key).await;
+                    connect_map_clone
+                        .remove_if_session(&connect_key, session_id)
+                        .await;
                     let _ = tcp_map_clone.end_session(session_id).await;
                     usb_map_clone.end_session_with_cleanup(session_id).await;
                     tcp_map_clone.close_session_channels(session_id).await;
