@@ -35,3 +35,8 @@ plist = "1.10"
 ash = { version = "0.38", default-features = false, features = ["std", "debug"], optional = true }
 metal2vulkan = { path = "../external_refs/metal2vulkan/crates/metal2vulkan", optional = true }
 metal2vulkan-runtime = { path = "../external_refs/metal2vulkan/crates/metal2vulkan-runtime", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

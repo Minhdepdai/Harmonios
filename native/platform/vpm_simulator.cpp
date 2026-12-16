@@ -1251,7 +1251,7 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     }
     auto &sim = Sim();
     const uint64_t count = sim.presentedFrames.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (count == 14) NotifyBootHomeScreenReady();
+    if (count == 95) NotifyBootHomeScreenReady();
     sim.frontSurfaceId.store(baseSurfaceId, std::memory_order_relaxed);
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
@@ -1307,7 +1307,7 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
             s_winPrevPasses = tel.total_passes;
             const uint64_t vsyncPeriodNs = hm_harmony_vsync_get_period_ns();
             const uint32_t vsyncHz = vsyncPeriodNs ? static_cast<uint32_t>((1000000000ULL + vsyncPeriodNs / 2) / vsyncPeriodNs) : 0;
-            char topGpu[160] {};
+            char topGpu[256] {};
             hm_metal_objc_gpu_pid_stats_delta(topGpu, sizeof(topGpu));
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                 "SimFps1s frames=%{public}u fps=%{public}.1f vsyncHz=%{public}u vsyncPeriodUs=%{public}llu dtUs(p50=%{public}u p95=%{public}u p99=%{public}u) presentUs(p50=%{public}u p95=%{public}u p99=%{public}u) draws=+%{public}llu passes=+%{public}llu topGpu=[%{public}s]",
@@ -1466,53 +1466,8 @@ void RunVirtualProcessThread(SpawnJob job)
             job.targetSoname.c_str(), job.argv.size(),
             job.argv.size() >= 2 ? job.argv[1].c_str() : "");
 
-        // Wait briefly for backboardd/WindowServer before starting chronod:
-        // launching chronod before backboardd registers CARenderServer can hit
-        // QuartzCore's 5s query_displays retry budget. Cap at 1.5s (or as soon
-        // as Frame #1 is presented) so chronod starts in parallel with early boot.
-        if (job.guestExecutable.find("/chronod") != std::string::npos &&
-            sim.presentedFrames.load(std::memory_order_acquire) == 0) {
-            uint64_t waitStartNs = 0;
-            hm_guest_clock(nullptr, 0, &waitStartNs);
-            bool simRunning = true;
-            uint64_t frames = 0;
-            for (int i = 0; i < 60; ++i) {
-                frames = sim.presentedFrames.load(std::memory_order_acquire);
-                if (frames >= 1) {
-                    break;
-                }
-                {
-                    std::lock_guard<std::mutex> lock(sim.mutex);
-                    simRunning = sim.running;
-                }
-                if (!simRunning) {
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
-                frames = sim.presentedFrames.load(std::memory_order_acquire);
-                if (frames >= 1) {
-                    break;
-                }
-            }
-            uint64_t waitEndNs = waitStartNs;
-            hm_guest_clock(nullptr, 0, &waitEndNs);
-            const uint64_t waitedMs = (waitEndNs >= waitStartNs)
-                ? ((waitEndNs - waitStartNs) / 1000000ULL)
-                : 0;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                "VPM chronod display-gate wait pid=%{public}u waitedMs=%{public}llu frames=%{public}llu",
-                job.pid, (unsigned long long)waitedMs, (unsigned long long)frames);
-            {
-                std::lock_guard<std::mutex> lock(sim.mutex);
-                simRunning = sim.running;
-            }
-            if (!simRunning) {
-                hm_vpm_mark_process_exited(job.pid, 0);
-                std::lock_guard<std::mutex> lock(sim.mutex);
-                sim.liveProcs.erase(job.pid);
-                return;
-            }
-        }
+        // Start chronod immediately in parallel with backboardd/SpringBoard
+        // (matching iDroid's eager chronod policy) without an artificial display-gate sleep.
 
         const bool isAppex = job.guestExecutable.find(".appex/") != std::string::npos;
         const bool isWallpaperPosterAppex =
@@ -1594,20 +1549,11 @@ void RunVirtualProcessThread(SpawnJob job)
             }
         }
 
-        // Defer heavy ExtensionKit `.appex` startup (gallery posters, ControlCenter
-        // controls) until SpringBoard renders the Home Screen (frame >= 14),
-        // BEFORE acquiring a 6 GiB CacheVaArena slot in Prepare(), so deferred
-        // widgets never hold VA slots or starve SpringBoard/fontservicesd during boot.
-        if (isAppex && !isWallpaperPosterAppex &&
-            Sim().presentedFrames.load(std::memory_order_acquire) < 14) {
-            std::unique_lock<std::mutex> gateLock(g_bootGateMutex);
-            g_bootGateCv.wait_for(gateLock, std::chrono::seconds(35), [&]() {
-                return !Sim().running || Sim().presentedFrames.load(std::memory_order_acquire) >= 14;
-            });
-            if (!Sim().running) return;
-        }
-
         const std::string arg1 = job.argv.size() > 1 ? job.argv[1] : std::string();
+        // Never sleep-gate runningboardd-launched .appex/xpcproxy processes here:
+        // runningboardd holds its launch queue lock waiting for launchd to report
+        // spawn completion, so sleeping here stalls SpringBoard and PosterBoard.
+        const bool isXpcProxy = job.guestExecutable.find("xpcproxy") != std::string::npos;
         const bool isForegroundPriority =
             (job.pid == 1) ||
             isWallpaperPosterAppex ||
@@ -1647,7 +1593,8 @@ void RunVirtualProcessThread(SpawnJob job)
         static std::mutex s_prepGateMutex;
         static std::condition_variable s_prepGateCv;
         static int s_prepInFlight = 0;
-        if (!isForegroundPriority) {
+        const bool bypassPrepGate = isForegroundPriority || isXpcProxy;
+        if (!bypassPrepGate) {
             std::unique_lock<std::mutex> pLock(s_prepGateMutex);
             s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 4; });
             ++s_prepInFlight;
@@ -1655,7 +1602,7 @@ void RunVirtualProcessThread(SpawnJob job)
         auto owner = std::make_unique<HmGuestSessionOwner>();
         owner->foregroundPriority = isForegroundPriority;
         const std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
-        if (!isForegroundPriority) {
+        if (!bypassPrepGate) {
             std::lock_guard<std::mutex> pLock(s_prepGateMutex);
             --s_prepInFlight;
             s_prepGateCv.notify_one();
@@ -1682,7 +1629,6 @@ void RunVirtualProcessThread(SpawnJob job)
             if (sim.recentExits.size() > 24) sim.recentExits.pop_front();
             return;
         }
-        const bool isXpcProxy = job.guestExecutable.find("xpcproxy") != std::string::npos;
         const bool isSpringBoard = job.guestExecutable.find("SpringBoard") != std::string::npos;
         const bool isBackboard = job.guestExecutable.find("backboardd") != std::string::npos;
         const bool isCriticalBoot =
@@ -1771,10 +1717,18 @@ void RunVirtualProcessThread(SpawnJob job)
         } else if (!isXpcProxy) {
             (void)setpriority(PRIO_PROCESS, 0, 15);
         }
-        // Use configurable cluster size (default 64 pages = 1 MiB) decoupled from
-        // cold-page reclaim; background low-priority thread reclaims cold pages
-        // via TempFile + MADV_PAGEOUT without PROT_NONE or PUNCH_HOLE.
-        const uint64_t cfgClusterPages = HmDataPager::GetGlobalConfig().clusterPages;
+        // Use configurable cluster size (default 128 pages = 2 MiB) for long-lived
+        // processes to keep VMA count low, but use small 4-page (64 KiB) clusters
+        // for transient xpcproxy / one-shot boot init helpers so they don't rebase
+        // 60+ MiB of __DATA only to immediately execve/exit.
+        const bool isTransientHelper = isXpcProxy ||
+            job.guestExecutable.find("mobile_obliterator") != std::string::npos ||
+            job.guestExecutable.find("launchd_cache_loader") != std::string::npos ||
+            job.guestExecutable.find("xpcroleaccountd") != std::string::npos ||
+            (job.argv.size() >= 2 && job.argv[1] == "--init");
+        const uint64_t cfgClusterPages = isTransientHelper
+            ? 4ULL
+            : HmDataPager::GetGlobalConfig().clusterPages;
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_foreground(owner->cache,
             isSpringBoard || isBackboard || isLaunchd || isRunningboard || isForegroundApp);

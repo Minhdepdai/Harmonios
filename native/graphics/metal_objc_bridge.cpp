@@ -2685,11 +2685,20 @@ void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap) {
     const uint64_t setMs = g_bbSetUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t resMs = g_bbResUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     if ((encMs || drawMs || endMs || comMs || setMs || resMs) && pos + 1 < cap) {
-        std::snprintf(buf + pos, cap - pos, "%sbbMs(e=%llu d=%llu n=%llu c=%llu s=%llu r=%llu)",
+        const int w = std::snprintf(buf + pos, cap - pos, "%sbbMs(e=%llu d=%llu n=%llu c=%llu s=%llu r=%llu)",
             pos ? " " : "",
             (unsigned long long)encMs, (unsigned long long)drawMs,
             (unsigned long long)endMs, (unsigned long long)comMs,
             (unsigned long long)setMs, (unsigned long long)resMs);
+        if (w > 0) pos = std::min(cap - 1, pos + static_cast<size_t>(w));
+    }
+    extern void hm_swapchain_timing_delta(uint64_t *out_fence_us, uint64_t *out_sched_us, uint64_t *out_acq_us, uint64_t *out_count);
+    uint64_t swF = 0, swS = 0, swA = 0, swCnt = 0;
+    hm_swapchain_timing_delta(&swF, &swS, &swA, &swCnt);
+    if (swCnt && pos + 1 < cap) {
+        std::snprintf(buf + pos, cap - pos, "%ssw=%llu/%llu/%llu",
+            pos ? " " : "",
+            (unsigned long long)swF, (unsigned long long)swS, (unsigned long long)swA);
     }
 }
 

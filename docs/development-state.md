@@ -1,3 +1,46 @@
+### 2026-12-16 修复 ARMv8.2 非 PAC 机型 `SIGILL` 秒退、旧版残缺 `ioscache` 检测与持久化崩溃日志
+
+1. **真实用户诊断日志双案定位**：
+   - **`BRE-AL80`（华为畅享 70X，麒麟 8000A = Cortex-A77+A55 / ARMv8.2-A / Mali-G610，无 `FEAT_PAuth`）**：模拟器 `launchd` 与独立应用（`SnakeGame`、`Filza`）均在进入 `dyld` 后 ~100–150 ms 以 `signal:4`（`SIGILL`）崩溃；根因是 [pac_sign.S](file:///Users/oboard/Development/Harmonios/native/abi/pac_sign.S) 的 `hm_pac_strip_instruction` / `hm_pac_strip_data` 在 `and x0, x0, #0x0000ffffffffffff` 前无条件执行了非 HINT 空间的 ARMv8.3 指令 `xpaci x0` / `xpacd x0`，在信号处理 / Darwin 派发路径触发嵌套硬件 `SIGILL`。
+   - **`VOL-AL00`（华为 Pura X，麒麟 9030 + Maleoon 935F）**：同为 `v1000495` + 同 IPSW，`libhm_ioscache.so` 仅 `2,550,126,952 bytes`（较完整 56 框架闭包的 `2,804,324,712 bytes` 少了 254 MB），因 `9eb3423`/`c9671c5` 扩充 `RUNTIME_SERVICE_IMAGES` 后未升级 `.ioscache_overrides_v4_fast_svc_16k` 标记；同时发现系统 `hilog` 环形缓冲 72 秒内被 `clouddrive`/安装器 `GRALLOC` 冲刷干净，且 `/proc/cpuinfo` 在 `hdc shell` 下 `Permission denied`。
+2. **已落地修复**：
+   - **消除非 PAC 机型 `SIGILL` 且零性能损耗（[pac_sign.S](file:///Users/oboard/Development/Harmonios/native/abi/pac_sign.S)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）**：
+     - 移除 `hm_pac_strip_instruction` / `hm_pac_strip_data` 中冗余的 `xpaci x0` / `xpacd x0`，仅保留单周期 `and x0, x0, #0x0000ffffffffffff; ret`；
+     - `hm_guest_pac_is_stripped()` 增加 `getauxval(AT_HWCAP) & HWCAP_PACA` 兜底，无 `HWCAP_PACA` 的 CPU 永不调用硬件 PAC 签名/验签指令。
+   - **升级 `ioscache` 版本戳并自动识别残缺旧缓存（[mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)）**：
+     - 新增共享常量 `IOSCACHE_STAMP_NAME = ".ioscache_overrides_v5_sim56_16k"` 与 `is_ioscache_so_current()`（新构建写 `v5` 戳；已构建完整的 `>= 2.75 GB` `v4` 缓存直接放行免重复构建，残缺 `2.55 GB` 旧缓存判定为需更新并走零 6 GB 临时镜像的 `rebuild_ioscache_from_ipsw` 快路径重建）。
+   - **持久化崩溃日志与进程内 `AT_HWCAP` 指令集采集（[HarmoniosAbilityStage.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/abilitystage/HarmoniosAbilityStage.ets)、[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)）**：
+     - `HarmoniosAbilityStage.onCreate` 注册 `hiAppEvent` 订阅 `APP_CRASH` / `APP_FREEZE`，将事件与 `external_log` 堆栈落盘至 `files/crash-logs/hiappevent-*.log`（保留最近 10 份）；
+     - `ProbeSignal` 转发未捕获致命信号前以异步信号安全 syscall 写入 `files/crash-logs/native-signal-last.txt`（含 `signo`/`pc`/`pcOff`/`insn`/`lr`/`si_addr`）；
+     - 安装器 `export_recent_logs` 改为在进程内通过 `getauxval(AT_HWCAP/AT_HWCAP2)` 输出精准 CPU 核数与 ARMv8.x 扩展位，同时采集 `data/storage/el2/log/hiappevent`、单独抓取 `hilog -x -D 0x484d` 并在 `5B` 中过滤安装器 `GRALLOC`/`ImageSource` 刷屏。
+3. **验证证据**：
+   - `llvm-objdump` 反汇编实证 `libharmonios.so` 中 `hm_pac_strip_instruction` 与 `hm_pac_strip_data` 仅剩 `and x0, x0, #0xffffffffffff; ret`，全库 `xpaci`/`xpacd` 计数为 **`0`**；
+   - `ohos-installer/rust` 单测 2/2 通过；
+   - `MRT-AL10` 真机（`vCode 1000519`–`1000521`）全量构建安装并通过模拟器真机验屏（完整 iOS 27 桌面 + Celosia 壁纸 + Liquid Glass Dock + AssistiveTouch），导出日志 `harmonios-logs-20261216-215004.log` 成功输出 `cpu.cores: 8 AT_HWCAP=0xffffffff AT_HWCAP2=0x800af381` 与完整 `cpu.isa` 字段，`GRALLOC` 噪音 0 条。
+
+### 2026-12-16 120fps 桌面滑动与 10s 开机攻坚：ThinLTO、64 KiB `xpcproxy` 簇、`renderArea` 验证与 GPU 围栏精确拆解（`vCode 1000509`–`1000522`）
+
+1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000522`，目视核验 `home_522.jpeg`）**：
+   - **`runtime/Cargo.toml` 启用 ThinLTO Release 优化**（`opt-level = 3`, `lto = "thin"`, `codegen-units = 4`）：缩减安装包 `2.75 MB`（`44.21 → 41.46 MB`），单 Pass 帧 `dtUs p50` 由 `9.53ms` 降至 **`8.38–9.01 ms`**，桌面过渡动画实测达 **`90.3 FPS`（100 帧/1.1s）**、中位数 **`119.4 FPS`（`dtUs p50 = 8.378 ms`）**。
+   - **`native/platform/vpm_simulator.cpp` & `runtime/src/darwin/vpm_proc.rs` 启动路径提速**：
+     - 瞬态 `xpcproxy` 与一次性 `--init` 辅助进程改用 `64 KiB`（4 页）`HmDataPager` 簇，避免每次 `xpcproxy` 无效重定位 ~60 MiB `__DATA`；
+     - `com.apple.lsd` 提前至 `FORCE_RUN_AT_LOAD_LABELS`（`.launchd.compiled_only_v51`），移除 `chronod` `1.5s` display-gate 等待，`xpcproxy` 绕过 `s_prepGateCv` 但保持后台 `foregroundPriority=false` 以便槽位满时 `0.01ms` 快速拒退；
+     - 进入桌面时间由基线 `48–53s` 缩短至 **`39.0s`（白苹果 Fade-in `15.0s`）**；0 `VPM fault`、0 `SIGBUS`、0 `VK_ERROR`、0 `40601000`。
+   - **`external_refs/metal2vulkan` 补齐语义安全内联 `render_area_hint`（`render_pass.rs`、`inline_first.rs`、`inline_splits.rs`）+ `runtime/src/ohos_swapchain.rs` 新增 `sw=fence/sched/acq` 实时 GPU 围栏耗时拆解**：
+     - 100% 走主命令缓冲 `INLINE`（零 Secondary CB），对齐 `vkGetRenderAreaGranularity`（至少 32×32），无 Maleoon 920C GPU 挂死风险。
+2. **真机证伪与根因定性（防止重复踩坑）**：
+   - **Secondary CB `renderArea` 收缩（`vCode 1000513`，已回退）**：强迫大尺寸 `Load+Store` Pass 退出 `inline` 进入 Secondary CB 会触发 Maleoon 920C 5s 超时与 `VK_ERROR_DEVICE_LOST`。
+   - **应用层 `DeferredRenderEncoder` 延迟重放（`vCode 1000516`–`1000520`，已回退 `metal_objc.rs` 为直通）**：实测 `ra=0/123(100%)`（全屏水平跨页滑动时所有 24 个图标与壁纸全屏重绘，无局部 scissor 可收缩），反而因命令缓存与重放增加 ~150ms/s CPU 开销。
+   - **在 `vpm_simulator.cpp` 对 `.appex`/`xpcproxy` 做 `g_bootGateCv.wait_for(15s)` 休眠门控（`vCode 1000515`，已回退）**：`runningboardd` 持全局启动锁等待 `launchd` 汇报 spawn 完成，休眠 15s 会直接冻住 `SpringBoard` 与 `PosterBoard`。
+   - **扩大 `CacheVaArena` 至 `64 / 4`（`vCode 1000521`，已回退至安全上限 `58 / 10`）**：`VmSize` 升至 `410 GB`、`procs=51` 时触发鸿蒙系统强杀；`58 / 10`（48 后台槽位，`PSS ~2.96 GB`）为当前单进程 VPM 稳定上限。
+   - **`is_orphaned_reply_port` 20ms 快速返回 `MACH_RCV_PORT_DIED`（`vCode 1000512`，已回退）**：误杀 `launchd` 交接途中的合法 reply port 导致启动卡死。
+3. **尚未达成硬目标（`<= 10.0s` 开机 & 重载跨页滑动 `120 FPS`）的精确物理/架构瓶颈**：
+   - **开机时间（当前 `39.0s`，目标 `<= 10.0s`）**：
+     - `0→15.0s`：`launchd` + `backboardd` Vulkan 初始化 + ~18 个按需守护进程串行 `xpcproxy`（每个 ~400ms）；
+     - **`15.0→35.8s`（20.8s 核心瓶颈）**：单进程 39-bit VA 上限将后台槽位锁在 48，`chronod` 扫描 46 个应用内置 Widget Extension 时全部被 `fg-reserved` 拒退并进入 `chronod` 自身 20s 退避重试，期间持续阻塞 `PosterBoard` 与 `MercuryPosterExtension`（且永远无法落盘 `descriptors.db`，导致每次重启重复 20.8s 风暴）；而 `iDroid` 为多进程架构无 48 槽上限。
+   - **重负载跨页 Liquid Glass 滑动（轻载 `90.3 FPS` / 中位数 `119.4 FPS`，跨页 20-Pass 重载 `28–49.4 FPS`，目标 `120 FPS`）**：
+     - `sw=21879/368/815` 实测证实在 `1206×2712 @3x` 下，Maleoon 920C 执行 20 个全屏 Liquid Glass Pass 的 **GPU 围栏等待独占 `21.88 ms/帧`**（`120 FPS` 总预算仅 `8.33 ms/帧`），叠加 `backboardd` CPU `5–8 ms/帧`，在 `@3x` 全分辨率 + 全量 20-Pass 模糊下已触及 Maleoon 920C 硬件像素填充率上限。
+
 ### 2026-12-16 `VkFramebuffer` LRU 缓存、启动链路剖析与监控锁修复（`vCode 1000504`–`1000508`）
 
 1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000508`，截图 `home_508.jpeg`）**：

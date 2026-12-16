@@ -2810,7 +2810,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v49");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v51");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={};assistive=1\n",
@@ -3077,6 +3077,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ];
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
         "com.apple.cfprefsd.xpc.daemon",
+        "com.apple.lsd",
         "com.apple.chronod",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",

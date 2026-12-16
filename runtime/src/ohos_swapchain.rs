@@ -836,6 +836,38 @@ impl OhosSwapchain {
     }
 }
 
+static SWAP_TIMING_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWAP_TIMING_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWAP_TIMING_SCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWAP_TIMING_ACQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_swapchain_timing_delta(
+    out_fence_us: *mut u64,
+    out_sched_us: *mut u64,
+    out_acq_us: *mut u64,
+    out_count: *mut u64,
+) {
+    use std::sync::atomic::Ordering;
+    let n = SWAP_TIMING_N.swap(0, Ordering::Relaxed);
+    let sf = SWAP_TIMING_FENCE.swap(0, Ordering::Relaxed);
+    let ss = SWAP_TIMING_SCHED.swap(0, Ordering::Relaxed);
+    let sa = SWAP_TIMING_ACQ.swap(0, Ordering::Relaxed);
+    let d = n.max(1);
+    if !out_fence_us.is_null() {
+        *out_fence_us = sf / d;
+    }
+    if !out_sched_us.is_null() {
+        *out_sched_us = ss / d;
+    }
+    if !out_acq_us.is_null() {
+        *out_acq_us = sa / d;
+    }
+    if !out_count.is_null() {
+        *out_count = n;
+    }
+}
+
 impl PresentCore {
     unsafe fn execute_present(&mut self, job: PresentJob) -> Result<i32, String> {
         let PresentJob {
@@ -852,6 +884,7 @@ impl PresentCore {
         let vk_device = handles.device;
         let fence = self.in_flight_fences[slot];
 
+        let t_enter = std::time::Instant::now();
         // Wait for the previous use of this slot (2 frames ago) so its
         // acquire semaphore, src_ready semaphore, and command buffer are idle.
         // Keeping MAX_IN_FLIGHT=2 against HarmonyOS's 4-buffer BufferQueue
@@ -861,17 +894,21 @@ impl PresentCore {
             unsafe { vk_device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS) }
                 .map_err(|e| format!("vkWaitForFences(slot) failed: {e:?}"))?;
         }
+        let fence_us = t_enter.elapsed().as_micros() as u64;
 
         // Wait until `sync_cmd` is scheduled/completed BEFORE acquiring a
         // swapchain image so we never hold a BufferQueue slot while shaders
         // compile or GPU work is still queued.
+        let t_sched = std::time::Instant::now();
         #[cfg(target_os = "android")]
         sync_cmd.wait_until_completed().map_err(|e| e.to_string())?;
         #[cfg(not(target_os = "android"))]
         let src_ready_sem = self.src_ready_semaphores[slot];
         #[cfg(not(target_os = "android"))]
         sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
+        let sched_us = t_sched.elapsed().as_micros() as u64;
 
+        let t_acq = std::time::Instant::now();
         let acquire_sem = self.acquire_semaphores[slot];
         let mut acquire_result = Err(vk::Result::TIMEOUT);
         for attempt in 0..8 {
@@ -892,6 +929,14 @@ impl PresentCore {
                 }
                 Err(_) => break,
             }
+        }
+        let acq_us = t_acq.elapsed().as_micros() as u64;
+        {
+            use std::sync::atomic::Ordering;
+            SWAP_TIMING_FENCE.fetch_add(fence_us, Ordering::Relaxed);
+            SWAP_TIMING_SCHED.fetch_add(sched_us, Ordering::Relaxed);
+            SWAP_TIMING_ACQ.fetch_add(acq_us, Ordering::Relaxed);
+            SWAP_TIMING_N.fetch_add(1, Ordering::Relaxed);
         }
         let (image_index, acquire_suboptimal) = match acquire_result {
             Ok(pair) => pair,
