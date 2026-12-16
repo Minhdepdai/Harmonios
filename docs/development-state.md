@@ -1,3 +1,22 @@
+### 2026-12-17 VPM 2.0 第一阶段：`xpcproxy` 视图复用、动态 XPC 槽位提升、`NativeTimedEngine` 与 16 路并行预热（`vCode 1000560`–`1000562`）
+
+1. **已验证落地的架构优化（`MRT-AL10` 真机 `vCode 1000562`，目视核验 `home_561b.jpeg` & `home_562_warm.jpeg`）**：
+   - **`xpcproxy -> target` `setexec` `cacheView` 零重映射复用**（[signed_guest_view.h](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.h)、[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)、[guest_session_owner.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_session_owner.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：
+     - 为 `HmSignedGuestView` 增加移动语义与 `hm_reset_signed_guest_view_writable_segments`，在 `execReplaced` 时先释放 `owner->cache`（由 `HmDataPager::Reset()` 将已加载 `__DATA` 页还原为 `PROT_NONE`），随后将 6.1 GiB VA 槽位与只读/可执行共享缓存段直接移交目标进程，彻底消除 35+ 次 `xpcproxy -> target` 启动中的 3.8 GiB `munmap`/`mmap` 与 VA 槽位抖动；真机实证 `xpcproxy` 与 exec 目标 `cacheBase` 100% 一致，`prepMs` 稳定在 **`4–20 ms`**。
+   - **P0 动态 XPC 依赖感知 VA 槽位提升**（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：
+     - 在 `MachHub::send_message` 锁外解析 `SpringBoard`/`backboardd`/`PosterBoard`/`InputUI`/`Spotlight`/前台 `.app/` 发出的 `0x4000_0324`/`0x4000_00cf` 服务查找请求，通过 `hm_vpm_is_service_promoted` 为对应被依赖服务自动授予 20s 前台 VA 槽位优先级，杜绝前台同步 XPC 因 `fg-reserved` 死锁；实测全启动 0 次 `fg-reserved` 拒退。
+   - **P1 零槽位 `NativeTimedEngine` 进程内启用**（[timed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/timed.rs)、[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）：
+     - 将 `TMMachTime` 对齐至 `CLOCK_MONOTONIC` 秒级时基并无条件接管 `com.apple.timed.xpc`，同时裁剪 `com.apple.timed`（`.launchd.compiled_only_v58`），立省 1 个 6.1 GiB VA 槽位与 1 次 `xpcproxy` 启动；真机桌面状态栏时钟与 Calendar 小组件（`THURSDAY 17`）正常显示。
+   - **16 路必启 `SpringBoard` 同步 XPC 依赖并行预热**（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)，`.launchd.compiled_only_v59`）：
+     - 将启动期必触发的 16 个同步依赖守护进程（`PosterBoard`/`profiled`/`coreservicesd`/`dasd`/`securityd`/`tccd`/`mobileactivationd`/`systemstatusd`/`usernotificationsd`/`accountsd`/`distnoted`/`configd`/`powerd`/`mobilegestalt`/`localizationswitcherd`/`nehelper`）加入 `FORCE_RUN_AT_LOAD_LABELS`，在 12 核上于 `t = 1.8s` 并行初始化而非串行阻塞 `SpringBoard`（零新增 VA 槽位与内存）。
+     - **A/B 实测对比（`MRT-AL10`, `vCode 1000561` → `1000562`）**：
+       - `PosterBoard` 就绪：`19.92s` → **`12.30s`（刷新纪录，快 `7.62s`）**；
+       - `WidgetRenderer_Default` 就绪：`32.47s` → **`19.39s`（快 `13.08s`）**；
+       - `MercuryPosterExtension` 就绪：`36.48s` → **`23.21s`（快 `13.27s`）**；
+       - 桌面切入帧间隔 `dtUs p50 = 8.178 ms`（`122.3 FPS`），常规滑动中位数 `dtUs p50 = 8.89–9.16 ms`（`109–112 FPS`）；0 `VPM fault` / 0 `fg-reserved` / 0 `VK_ERROR` / 0 `40601000`。
+2. **真机证伪记录（`vCode 1000560`，已回退）**：
+   - 无条件启用 `NativeNotifydEngine`（裁剪 `com.apple.notifyd`）会导致 `SpringBoard (pid=25)` 在启动期卡在 `sys=375 (ulock_wait)` 等待 Darwin 通知回调（卡白苹果）；保持 `com.apple.system.notification_center` 仍受 `NATIVE_TIER1_INTERCEPTION_ENABLED` 门控并由原生 `notifyd` 服务，待补齐 `notify_register_dispatch` / common-port 协议差异后再验证。
+
 ### 2026-12-17 VSync+帧呈现对齐触控合并（`TouchToPresentMs` 降 `25×`）与完整 QWERTY 键盘真机核验（`vCode 1000556`–`1000559`）
 
 1. **完整 iOS 27 Liquid Glass QWERTY 键盘真机验证通过（`vCode 1000557` + `full-blacklist-v9`）**：

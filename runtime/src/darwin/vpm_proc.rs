@@ -2810,7 +2810,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v56");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v59");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={};assistive=1\n",
@@ -3047,6 +3047,9 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.symptomsd",
         "com.apple.pfd",
         "com.apple.mediaanalysisd",
+        // Served in-process by slotless Rust engine in MachHub (`NativeTimedEngine`),
+        // reclaiming 1 full 6.1 GiB VA slot and cutting a boot spawn.
+        "com.apple.timed",
         // Spotlight / Accessibility / Background indexers.
         "com.apple.searchd",
         "com.apple.AccessibilityUIServer",
@@ -3077,6 +3080,25 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
         "com.apple.assistivetouchd",
+        // Guaranteed-every-boot SpringBoard sync-XPC dependencies: launch in
+        // parallel at t=1.8s across all 12 cores instead of serially blocking
+        // SpringBoard for ~15s (zero extra VA slots or RAM).
+        "com.apple.PosterBoard",
+        "com.apple.distnoted.xpc.daemon",
+        "com.apple.powerd",
+        "com.apple.configd",
+        "com.apple.mobilegestalt.xpc",
+        "com.apple.nehelper",
+        "com.apple.localizationswitcherd",
+        "com.apple.systemstatusd",
+        "com.apple.mobileactivationd",
+        "com.apple.accountsd",
+        "com.apple.tccd",
+        "com.apple.securityd",
+        "com.apple.usernotificationsd",
+        "com.apple.managedconfiguration.profiled",
+        "com.apple.dasd",
+        "com.apple.coreservicesd",
     ];
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
         "com.apple.cfprefsd.xpc.daemon",
@@ -3085,6 +3107,22 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
         "com.apple.assistivetouchd",
+        "com.apple.PosterBoard",
+        "com.apple.distnoted.xpc.daemon",
+        "com.apple.powerd",
+        "com.apple.configd",
+        "com.apple.mobilegestalt.xpc",
+        "com.apple.nehelper",
+        "com.apple.localizationswitcherd",
+        "com.apple.systemstatusd",
+        "com.apple.mobileactivationd",
+        "com.apple.accountsd",
+        "com.apple.tccd",
+        "com.apple.securityd",
+        "com.apple.usernotificationsd",
+        "com.apple.managedconfiguration.profiled",
+        "com.apple.dasd",
+        "com.apple.coreservicesd",
     ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
@@ -3665,7 +3703,7 @@ mod tests {
 
         let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
         let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 2);
 
         let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
             .unwrap()
@@ -3783,7 +3821,7 @@ mod tests {
 
         let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
         let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
-        assert_eq!(removed, 0);
+        assert_eq!(removed, 1);
 
         let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
             .unwrap()
@@ -3792,10 +3830,12 @@ mod tests {
         let lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
         // `com.apple.logd` stays enabled for libdispatch Firehose (`0x2d51`).
         assert!(lds.contains_key("com.apple.logd"));
+        // `com.apple.notifyd` stays enabled until libnotify dispatch/common-port parity is verified.
         assert!(lds.contains_key("com.apple.notifyd"));
         // `com.apple.cfprefsd.*` stays enabled until shmem caching is implemented.
         assert!(lds.contains_key("com.apple.cfprefsd.xpc.daemon.system"));
-        assert!(lds.contains_key("com.apple.timed"));
+        // `com.apple.timed` is served in-process by `NativeTimedEngine`.
+        assert!(!lds.contains_key("com.apple.timed"));
         assert!(lds.contains_key("com.apple.lsd"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4005,7 +4045,7 @@ mod tests {
 
         let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
         let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
-        assert_eq!(removed, 2);
+        assert_eq!(removed, 1);
 
         let pruned = plist::Value::from_file(xpc_dir.join("launchd.plist"))
             .unwrap()

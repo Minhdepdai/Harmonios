@@ -128,7 +128,16 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     }
     std::string error;
     if (!wxCacheLoaded) {
-        error=hm_map_signed_guest_view(cacheAnchor,cacheView,0,{8ULL<<30,1024,true,foregroundPriority});
+        if (cacheView.entry != nullptr && cacheView.originalEntry == cacheAnchor) {
+            error = hm_reset_signed_guest_view_writable_segments(cacheAnchor, cacheView, 0);
+            if (!error.empty()) {
+                // Fallback to full map if incremental reset fails for any reason.
+                cacheView.Clear();
+                error = hm_map_signed_guest_view(cacheAnchor, cacheView, 0, {8ULL << 30, 1024, true, foregroundPriority});
+            }
+        } else {
+            error = hm_map_signed_guest_view(cacheAnchor, cacheView, 0, {8ULL << 30, 1024, true, foregroundPriority});
+        }
         if(!error.empty())return "private-cache-"+error;
         // Detect whether ControlCenter/Bundles (e.g. AirPlayMirroringModule at
         // cache+0xc303cd54) are compiled into the loaded ioscache.

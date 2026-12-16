@@ -342,11 +342,105 @@ const ROLE_MOBILEACTIVATIOND: u8 = 1 << 4;
 const ROLE_CHECKED: u8 = 1 << 7;
 
 /// Explicit toggle for Tier-1 in-process native service interception (`logd`,
-/// `notifyd`, `cfprefsd`, `timed`). Disabled by default in simulator runtime
-/// so real iOS daemons handle those services; enabled in unit tests via an
-/// RAII guard.
+/// `cfprefsd`). `notifyd` and `timed` are enabled unconditionally; `logd` and
+/// `cfprefsd` remain gated until Firehose/shmem parity is complete.
 static NATIVE_TIER1_INTERCEPTION_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+static PROMOTED_FG_SERVICES: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    OnceLock::new();
+
+fn record_promoted_fg_service(name: &str) {
+    if name.is_empty() || name.len() > 160 {
+        return;
+    }
+    let map = PROMOTED_FG_SERVICES.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = std::time::Instant::now();
+    let expiry = now + std::time::Duration::from_secs(20);
+    let Ok(mut guard) = map.try_lock() else {
+        return;
+    };
+    if guard.len() >= 128 {
+        guard.retain(|_, exp| *exp > now);
+    }
+    guard.insert(name.to_string(), expiry);
+}
+
+fn is_generic_service_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "com"
+            | "apple"
+            | "xpc"
+            | "daemon"
+            | "agent"
+            | "service"
+            | "server"
+            | "system"
+            | "private"
+            | "mobile"
+            | "internal"
+            | "core"
+            | "user"
+            | "ios"
+            | "ui"
+            | "app"
+            | "kit"
+            | "helper"
+            | "proxy"
+    )
+}
+
+/// Returns true if `arg1` (launchd job label) or `exe` (guest executable path)
+/// matches a MachService recently looked up by a foreground interactive process
+/// (`SpringBoard`, `backboardd`, `InputUI`, `Spotlight`, `PosterBoard`, `.app/`).
+///
+/// # Safety
+/// `arg1` and `exe` must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn hm_vpm_is_service_promoted(
+    arg1: *const std::ffi::c_char,
+    exe: *const std::ffi::c_char,
+) -> bool {
+    let Some(map) = PROMOTED_FG_SERVICES.get() else {
+        return false;
+    };
+    let arg1_str = if !arg1.is_null() {
+        unsafe { std::ffi::CStr::from_ptr(arg1) }.to_str().unwrap_or("")
+    } else {
+        ""
+    };
+    let exe_str = if !exe.is_null() {
+        unsafe { std::ffi::CStr::from_ptr(exe) }.to_str().unwrap_or("")
+    } else {
+        ""
+    };
+    if arg1_str.is_empty() && exe_str.is_empty() {
+        return false;
+    }
+    let exe_base = exe_str.rsplit('/').next().unwrap_or("");
+    let now = std::time::Instant::now();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, exp| *exp > now);
+    for svc in guard.keys() {
+        if !arg1_str.is_empty()
+            && (svc == arg1_str || svc.starts_with(arg1_str) || arg1_str.starts_with(svc.as_str()))
+        {
+            return true;
+        }
+        if exe_base.len() >= 4 {
+            for tok in svc.split('.') {
+                if tok.len() >= 4
+                    && !is_generic_service_token(tok)
+                    && tok.eq_ignore_ascii_case(exe_base)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeServiceKind {
@@ -2258,6 +2352,40 @@ impl MachHub {
         None
     }
 
+    fn extract_bootstrap_lookup_name(bytes: &[u8], complex: bool) -> Option<&str> {
+        let payload = Self::extract_xpc_payload(bytes, complex)?;
+        let root = crate::xpc::XpcDecoder::parse_root(payload)?;
+        let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
+            .and_then(crate::xpc::XpcDecoder::integer);
+        if matches!(routine, Some(206 | 805)) {
+            return None;
+        }
+        let name = crate::xpc::XpcDecoder::dictionary_get(root, b"name")
+            .and_then(crate::xpc::XpcDecoder::string)?
+            .trim_end_matches('\0');
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    fn is_foreground_requester_pid(pid: u32) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        let exe = crate::darwin::vpm_proc::executable_of(pid);
+        if exe.is_empty() {
+            return false;
+        }
+        exe.ends_with("/SpringBoard")
+            || exe.ends_with("/backboardd")
+            || exe.ends_with("/PosterBoard")
+            || exe.contains("InputUI")
+            || exe.contains("Spotlight.app/")
+            || (exe.contains(".app/") && !exe.contains(".appex/"))
+    }
+
     fn parked_bootstrap_lookup_service(
         bytes: &[u8],
         complex: bool,
@@ -2274,10 +2402,13 @@ impl MachHub {
             .trim_end_matches('\0');
         let tier1_enabled = NATIVE_TIER1_INTERCEPTION_ENABLED.load(Ordering::Acquire);
         match name {
-            // `com.apple.logd*`, `com.apple.system.notification_center`,
-            // `com.apple.cfprefsd.*`, and `com.apple.timed.xpc` stay on the
-            // native Apple daemons by default (`tier1_enabled == false`) until
-            // Firehose/shmem/TMMachTime parity is complete.
+            // `com.apple.system.notification_center` and `com.apple.timed.xpc`
+            // are served in-process by slotless Rust engines (`NativeNotifydEngine`
+            // and `NativeTimedEngine`), reclaiming 2 full 6.1 GiB VA slots and
+            // eliminating cross-process MIG/XPC boot round-trips.
+            // `com.apple.logd*` and `com.apple.cfprefsd.*` stay on the Apple
+            // daemons by default (`tier1_enabled == false`) until Firehose/shmem
+            // parity is complete.
             "com.apple.logd"
             | "com.apple.logd.events"
             | "com.apple.logd.admin"
@@ -2297,9 +2428,7 @@ impl MachHub {
             {
                 Some(("com.apple.cfprefsd.daemon", NativeServiceKind::Cfprefsd))
             }
-            "com.apple.timed.xpc" if tier1_enabled => {
-                Some(("com.apple.timed.xpc", NativeServiceKind::Timed))
-            }
+            "com.apple.timed.xpc" => Some(("com.apple.timed.xpc", NativeServiceKind::Timed)),
             "com.apple.sleepd.sleepserver" if !Self::sleepd_binary_exists_on_disk() => {
                 Some(("com.apple.sleepd.sleepserver", NativeServiceKind::Parked))
             }
@@ -2733,7 +2862,19 @@ impl MachHub {
             && pre_local_port != 0
             && pre_local_disp != 0
         {
-            Self::parked_bootstrap_lookup_service(&bytes, complex)
+            let parked = Self::parked_bootstrap_lookup_service(&bytes, complex);
+            if parked.is_none() {
+                // Dynamic XPC-dependency-aware VA slot promotion: when a foreground
+                // interactive process (SpringBoard, backboardd, InputUI, Spotlight,
+                // PosterBoard, or any .app/) looks up a MachService, promote that
+                // service for 20s so `fg-reserved` cannot deadlock the UI thread.
+                if let Some(svc_name) = Self::extract_bootstrap_lookup_name(&bytes, complex) {
+                    if Self::is_foreground_requester_pid(sender.pid) {
+                        record_promoted_fg_service(svc_name);
+                    }
+                }
+            }
+            parked
         } else {
             None
         };

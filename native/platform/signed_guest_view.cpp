@@ -323,3 +323,95 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     alias.originalEntry=original;alias.originalBase=info.dli_fbase;
     complete=true;return {};
 }
+
+HmSignedGuestView::HmSignedGuestView(HmSignedGuestView &&other) noexcept
+    : base(other.base),
+      size(other.size),
+      arenaSlot(other.arenaSlot),
+      entry(other.entry),
+      originalEntry(other.originalEntry),
+      ranges(std::move(other.ranges)),
+      lazyExecSegments(std::move(other.lazyExecSegments)),
+      originalBase(other.originalBase) {
+    other.base = reinterpret_cast<void *>(-1);
+    other.size = 0;
+    other.arenaSlot = -1;
+    other.entry = nullptr;
+    other.originalEntry = nullptr;
+    other.originalBase = nullptr;
+}
+
+HmSignedGuestView &HmSignedGuestView::operator=(HmSignedGuestView &&other) noexcept {
+    if (this == &other) return *this;
+    Clear();
+    base = other.base;
+    size = other.size;
+    arenaSlot = other.arenaSlot;
+    entry = other.entry;
+    originalEntry = other.originalEntry;
+    ranges = std::move(other.ranges);
+    lazyExecSegments = std::move(other.lazyExecSegments);
+    originalBase = other.originalBase;
+    other.base = reinterpret_cast<void *>(-1);
+    other.size = 0;
+    other.arenaSlot = -1;
+    other.entry = nullptr;
+    other.originalEntry = nullptr;
+    other.originalBase = nullptr;
+    return *this;
+}
+
+std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
+    HmSignedGuestView &alias, uint64_t anchorAddend) {
+    if (!anchor || alias.base == MAP_FAILED || !alias.entry || !alias.size) {
+        return "reuse-invalid-view";
+    }
+    auto original = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(anchor) + anchorAddend);
+    if (alias.originalEntry != original) {
+        return "reuse-anchor-mismatch";
+    }
+    Dl_info info {};
+    if (!dladdr(original, &info) || !info.dli_fname || !info.dli_fbase) {
+        return "reuse-locate-guest-image";
+    }
+    const int fd = open(info.dli_fname, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "reuse-open-signed-guest-image";
+    struct Close { int fd; ~Close() { close(fd); } } closer {fd};
+    Elf64_Ehdr header {};
+    if (pread(fd, &header, sizeof(header), 0) != sizeof(header) ||
+        std::memcmp(header.e_ident, ELFMAG, SELFMAG) || header.e_phnum == 0) {
+        return "reuse-read-elf-header";
+    }
+    std::vector<Elf64_Phdr> segments(header.e_phnum);
+    const auto bytes = segments.size() * sizeof(Elf64_Phdr);
+    if (pread(fd, segments.data(), bytes, header.e_phoff) != static_cast<ssize_t>(bytes)) {
+        return "reuse-read-segments";
+    }
+    const uint64_t page = sysconf(_SC_PAGESIZE);
+    if (!page || (page & (page - 1))) return "reuse-page-size";
+    const auto down = [page](uint64_t n) { return n & ~(page - 1); };
+    const auto up = [page](uint64_t n) { return (n + page - 1) & ~(page - 1); };
+    for (const auto &segment : segments) {
+        if (segment.p_type != PT_LOAD || !segment.p_memsz || !(segment.p_flags & PF_W)) {
+            continue;
+        }
+        const int protection = ((segment.p_flags & PF_R) ? PROT_READ : 0) | PROT_WRITE;
+        const auto start = down(segment.p_vaddr);
+        const auto fileEnd = up(segment.p_vaddr + segment.p_filesz);
+        const auto memoryEnd = up(segment.p_vaddr + segment.p_memsz);
+        if (segment.p_filesz && mmap(static_cast<char *>(alias.base) + start, fileEnd - start,
+            protection, MAP_PRIVATE | MAP_FIXED, fd, down(segment.p_offset)) == MAP_FAILED) {
+            return "reuse-map-writable-segment";
+        }
+        if (memoryEnd > fileEnd && mmap(static_cast<char *>(alias.base) + fileEnd, memoryEnd - fileEnd,
+            protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            return "reuse-map-private-bss";
+        }
+        if (segment.p_memsz > segment.p_filesz) {
+            const auto end = std::min<uint64_t>(fileEnd, segment.p_vaddr + segment.p_memsz);
+            std::memset(static_cast<char *>(alias.base) + segment.p_vaddr + segment.p_filesz, 0,
+                end - segment.p_vaddr - segment.p_filesz);
+        }
+    }
+    return {};
+}

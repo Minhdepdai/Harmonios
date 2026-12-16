@@ -39,6 +39,32 @@ impl NativeTimedEngine {
         }
     }
 
+    fn current_mach_time_secs(&self) -> f64 {
+        #[cfg(unix)]
+        {
+            #[repr(C)]
+            struct Timespec {
+                tv_sec: i64,
+                tv_nsec: i64,
+            }
+            unsafe extern "C" {
+                fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+            }
+            #[cfg(target_os = "macos")]
+            const CLOCK_MONOTONIC: i32 = 6;
+            #[cfg(not(target_os = "macos"))]
+            const CLOCK_MONOTONIC: i32 = 1;
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } == 0 {
+                return (ts.tv_sec as f64) + (ts.tv_nsec as f64) * 1e-9;
+            }
+        }
+        self.boot_instant.elapsed().as_secs_f64()
+    }
+
     fn current_apple_reference_time(&self) -> f64 {
         let unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -142,7 +168,7 @@ impl NativeTimedEngine {
         match cmd {
             Some("TMGetReferenceTime" | "TMGetCurrentTime" | "TMFetchNTP") => {
                 let now_cf = self.current_apple_reference_time();
-                let mach_time = self.boot_instant.elapsed().as_secs_f64();
+                let mach_time = self.current_mach_time_secs();
                 b.put_double(b"TMCurrentTime", now_cf)?;
                 b.put_double(b"TMTimeError", 0.001)?;
                 b.put_double(b"TMMachTime", mach_time)?;

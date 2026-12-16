@@ -26,6 +26,8 @@ struct HmSignedGuestView {
     HmSignedGuestView() = default;
     HmSignedGuestView(const HmSignedGuestView &) = delete;
     HmSignedGuestView &operator=(const HmSignedGuestView &) = delete;
+    HmSignedGuestView(HmSignedGuestView &&other) noexcept;
+    HmSignedGuestView &operator=(HmSignedGuestView &&other) noexcept;
 };
 // Owns file-backed PT_LOAD aliases of an already-loaded, platform-signed ELF.
 // Only offline-packed Apple code may execute in a view: native ELF relocations,
@@ -39,3 +41,8 @@ struct HmSignedGuestLimits {
 };
 std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &,
     uint64_t anchorAddend=0,HmSignedGuestLimits limits={});
+// Reuses an existing mapped view across `xpcproxy -> target` setexec by keeping
+// its VA arena slot and read-only/executable segments intact while resetting
+// any writable PT_LOAD segments back to clean file-backed MAP_PRIVATE pages.
+std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
+    HmSignedGuestView &alias, uint64_t anchorAddend = 0);

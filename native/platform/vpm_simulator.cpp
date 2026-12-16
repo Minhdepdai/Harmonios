@@ -83,6 +83,7 @@ int32_t hm_pac_strip_macho_bytes(uint8_t *data, size_t len);
 uint32_t hm_vpm_prune_uncompiled_launchd_jobs(const char *iosRoot);
 void hm_vpm_register_process(uint32_t pid, uint32_t ppid, uint32_t uid, uint32_t gid, const char *executable);
 void hm_vpm_mark_process_exited(uint32_t pid, int32_t status);
+bool hm_vpm_is_service_promoted(const char *arg1, const char *exe);
 void hm_vpm_set_c_full_spawner(HmCFullSpawnCallback cb);
 void hm_vpm_set_c_kill_handler(HmCKillCallback cb);
 bool hm_vpm_attach_app_window(
@@ -1495,6 +1496,7 @@ void RunVirtualProcessThread(SpawnJob job)
         };
     }
 
+    HmSignedGuestView reusedCacheView;
     for (;;) {
 #if defined(__linux__) || defined(__OHOS__)
         {
@@ -1655,7 +1657,8 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("WeatherWidget.appex/") != std::string::npos) ||
             (job.guestExecutable.find("CalendarWidgetExtension.appex/") != std::string::npos) ||
             ((job.guestExecutable.find(".app/") != std::string::npos) &&
-             (job.guestExecutable.find(".appex/") == std::string::npos));
+             (job.guestExecutable.find(".appex/") == std::string::npos)) ||
+            hm_vpm_is_service_promoted(arg1.c_str(), job.guestExecutable.c_str());
 
         // Stagger concurrent Prepare() calls for background daemons (max 4 at a time),
         // while letting foreground UI apps bypass the gate immediately so app launch
@@ -1663,7 +1666,8 @@ void RunVirtualProcessThread(SpawnJob job)
         static std::mutex s_prepGateMutex;
         static std::condition_variable s_prepGateCv;
         static int s_prepInFlight = 0;
-        const bool bypassPrepGate = isForegroundPriority || isXpcProxy;
+        const bool hasReusedCache = (reusedCacheView.entry != nullptr);
+        const bool bypassPrepGate = isForegroundPriority || isXpcProxy || hasReusedCache;
         if (!bypassPrepGate) {
             std::unique_lock<std::mutex> pLock(s_prepGateMutex);
             s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 8; });
@@ -1671,6 +1675,9 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         auto owner = std::make_unique<HmGuestSessionOwner>();
         owner->foregroundPriority = isForegroundPriority;
+        if (hasReusedCache) {
+            owner->cacheView = std::move(reusedCacheView);
+        }
         const std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
         if (!bypassPrepGate) {
             std::lock_guard<std::mutex> pLock(s_prepGateMutex);
@@ -1931,9 +1938,15 @@ void RunVirtualProcessThread(SpawnJob job)
             // `launchd` waking from `PORT_DESTROYED`/`DEAD_NAME` sees `exited=true`.
             hm_vpm_mark_process_exited(job.pid, waitStatus);
         }
-        // Immediately unmap ~3.8 GiB cacheView before either exec handoff or thread exit.
-        // Keep `soHandle` resident in `OpenBundleSharedLibrary` so concurrent virtual
-        // processes loading the same `.so` never race against musl `dlclose`.
+        // When `execReplaced` (e.g. `xpcproxy -> target`), keep `cacheView` alive
+        // across setexec! First destroy `owner->cache` so `HmDataPager::Reset()`
+        // restores every loaded __DATA page back to PROT_NONE while `cacheView`
+        // is still mapped, then hand the 6.1 GiB VA slot + read-only/exec
+        // cache segments directly to the exec'd target without 3.8 GiB unmap/remap.
+        if (execReplaced && owner->cacheView.entry != nullptr) {
+            owner->cache = HmCacheImage{};
+            reusedCacheView = std::move(owner->cacheView);
+        }
         owner.reset();
 
         if (execReplaced) {
