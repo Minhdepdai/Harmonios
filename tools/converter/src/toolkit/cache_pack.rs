@@ -909,7 +909,7 @@ pub fn pack(
     }
     let mut ranges = merge(&c, &spans, lazy)?;
     let limit = demand["maxProgramHeaderBytes"].as_u64();
-    // The streaming pure-Rust ELF writer emits up to 7 non-range program headers
+    // The streaming ELF writer emits up to 7 non-range program headers
     // (metadata, dynamic, data, GNU stack, GNU relro, note, reserve) vs. 4 for the
     // clang/ld.lld linker script; reserve accordingly so the table fits the limit.
     let pure_rust_writer = clang.as_os_str().is_empty()

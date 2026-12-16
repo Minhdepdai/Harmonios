@@ -3,7 +3,7 @@ name = "harmonios-installer-core"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Shared pure-Rust HarmonyOS signing, Huawei AGC OAuth, and Apple AEA decryption core for desktop and on-device HarmonyOS installers"
+description = "Shared HarmonyOS signing, Huawei AGC OAuth, and Apple AEA decryption core for desktop and on-device HarmonyOS installers"
 
 [features]
 default = ["native-tls"]

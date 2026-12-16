@@ -42,6 +42,10 @@ where
         })
     }
 
+    pub fn stream_ref(&self) -> &S {
+        &self.stream
+    }
+
     fn ensure_prologue_loaded(&mut self) -> Result<()> {
         if self.runtime_data.prologue.is_some() {
             return Ok(());

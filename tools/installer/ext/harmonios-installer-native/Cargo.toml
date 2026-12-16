@@ -10,7 +10,7 @@ publish = false
 nsh-core = "0.8.1"
 harmonios-converter = { path = "../../../converter" }
 harmonios-installer-core = { path = "../../../installer-core" }
-# Pure-Rust HarmonyOS Device Connector (MIT, https://github.com/Attect/muka_rust_hdc)
+# HarmonyOS Device Connector (MIT, https://github.com/Attect/muka_rust_hdc)
 muka-hdc = { package = "hdc", path = "../muka_rust_hdc/hdc", default-features = false, features = ["usb"] }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }

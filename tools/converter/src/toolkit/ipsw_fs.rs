@@ -248,9 +248,50 @@ pub(crate) fn drop_path_page_cache(path: &Path) {
     }
 }
 
-/// Random-access block image over either a raw filesystem/GPT image or a UDIF `.dmg`.
+enum ImageBacking {
+    File(File),
+    SubFile(super::aea_decrypt::SubFile),
+    Aea(super::aea_decrypt::AeaRandomAccess),
+}
+
+impl ImageBacking {
+    fn len(&self) -> u64 {
+        match self {
+            ImageBacking::File(f) => f.metadata().map(|m| m.len()).unwrap_or(0),
+            ImageBacking::SubFile(s) => s.len(),
+            ImageBacking::Aea(a) => a.len(),
+        }
+    }
+
+    fn read_exact_at(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
+        match self {
+            ImageBacking::File(f) => {
+                f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                f.read_exact(out)
+                    .map_err(|e| format!("raw image read at {offset:#x}: {e}"))
+            }
+            ImageBacking::SubFile(s) => {
+                s.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                s.read_exact(out)
+                    .map_err(|e| format!("subfile image read at {offset:#x}: {e}"))
+            }
+            ImageBacking::Aea(a) => a.read_into(offset, out),
+        }
+    }
+
+    fn drop_page_cache(&self) {
+        match self {
+            ImageBacking::File(f) => drop_file_page_cache(f),
+            ImageBacking::SubFile(s) => drop_file_page_cache(s.inner_file()),
+            ImageBacking::Aea(_) => {}
+        }
+    }
+}
+
+/// Random-access block image over a raw filesystem/GPT image, UDIF `.dmg`,
+/// ZIP-Stored `.dmg` subfile, or on-demand decrypted `.dmg.aea` inside `.ipsw`.
 pub struct DiskImage {
-    file: File,
+    backing: ImageBacking,
     file_len: u64,
     data_fork_offset: u64,
     partitions: Vec<BlkxPartition>,
@@ -271,14 +312,11 @@ const ZLIB_CACHE_SINGLE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DMG_FADVISE_INTERVAL_BYTES: u64 = 64 * 1024 * 1024; // Drop DMG page cache every 64 MiB read
 
 impl DiskImage {
-    pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    fn from_backing(mut backing: ImageBacking) -> Result<Self> {
+        let file_len = backing.len();
         if file_len >= 512 {
-            file.seek(SeekFrom::Start(file_len - 512))
-                .map_err(|e| e.to_string())?;
             let mut koly = [0u8; 512];
-            file.read_exact(&mut koly).map_err(|e| e.to_string())?;
+            backing.read_exact_at(file_len - 512, &mut koly)?;
             if &koly[0..4] == b"koly" {
                 let data_fork_offset = u64be(&koly, 24)?;
                 let xml_offset = u64be(&koly, 216)?;
@@ -286,13 +324,11 @@ impl DiskImage {
                 if xml_length == 0 || xml_offset + xml_length > file_len {
                     return Err("invalid UDIF koly XML plist bounds".into());
                 }
-                file.seek(SeekFrom::Start(xml_offset))
-                    .map_err(|e| e.to_string())?;
                 let mut xml_bytes = vec![0u8; xml_length as usize];
-                file.read_exact(&mut xml_bytes).map_err(|e| e.to_string())?;
+                backing.read_exact_at(xml_offset, &mut xml_bytes)?;
                 let partitions = parse_udif_blkx(&xml_bytes)?;
                 return Ok(Self {
-                    file,
+                    backing,
                     file_len,
                     data_fork_offset,
                     partitions,
@@ -305,7 +341,7 @@ impl DiskImage {
             }
         }
         Ok(Self {
-            file,
+            backing,
             file_len,
             data_fork_offset: 0,
             partitions: Vec::new(),
@@ -315,6 +351,34 @@ impl DiskImage {
             zlib_cache_bytes: 0,
             bytes_read_since_advise: 0,
         })
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        Self::from_backing(ImageBacking::File(file))
+    }
+
+    pub fn open_subfile(path: &Path, data_start: u64, len: u64) -> Result<Self> {
+        let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let sub = super::aea_decrypt::SubFile::new(file, data_start, len)?;
+        Self::from_backing(ImageBacking::SubFile(sub))
+    }
+
+    pub fn open_ipsw_stored_aea(
+        ipsw_path: &Path,
+        data_start: u64,
+        len: u64,
+        fcs_cache: &Path,
+    ) -> Result<Self> {
+        let file = File::open(ipsw_path)
+            .map_err(|e| format!("open IPSW {}: {e}", ipsw_path.display()))?;
+        let aea = super::aea_decrypt::AeaRandomAccess::open_subfile(
+            file,
+            data_start,
+            len,
+            fcs_cache,
+        )?;
+        Self::from_backing(ImageBacking::Aea(aea))
     }
 
     pub fn is_udif(&self) -> bool {
@@ -336,7 +400,7 @@ impl DiskImage {
         self.bytes_read_since_advise = self.bytes_read_since_advise.saturating_add(n as u64);
         if self.bytes_read_since_advise >= DMG_FADVISE_INTERVAL_BYTES {
             self.bytes_read_since_advise = 0;
-            drop_file_page_cache(&self.file);
+            self.backing.drop_page_cache();
         }
     }
 
@@ -362,23 +426,14 @@ impl DiskImage {
                     out.copy_from_slice(&self.raw_page_cache[slot].1);
                     return Ok(());
                 }
-                self.file
-                    .seek(SeekFrom::Start(offset))
-                    .map_err(|e| e.to_string())?;
-                self.file
-                    .read_exact(&mut self.raw_page_cache[slot].1)
-                    .map_err(|e| format!("raw image read at {offset:#x}: {e}"))?;
+                self.backing
+                    .read_exact_at(offset, &mut self.raw_page_cache[slot].1)?;
                 self.raw_page_cache[slot].0 = page_no;
                 out.copy_from_slice(&self.raw_page_cache[slot].1);
                 self.note_disk_read(4096);
                 return Ok(());
             }
-            self.file
-                .seek(SeekFrom::Start(offset))
-                .map_err(|e| e.to_string())?;
-            self.file
-                .read_exact(out)
-                .map_err(|e| format!("raw image read at {offset:#x}: {e}"))?;
+            self.backing.read_exact_at(offset, out)?;
             self.note_disk_read(len);
             return Ok(());
         }
@@ -433,11 +488,8 @@ impl DiskImage {
                 0x0000_0001 => {
                     let foff =
                         self.data_fork_offset + chunk.comp_offset + chunk_byte_offset as u64;
-                    self.file
-                        .seek(SeekFrom::Start(foff))
-                        .map_err(|e| e.to_string())?;
-                    self.file
-                        .read_exact(&mut out[dst_pos..dst_pos + step])
+                    self.backing
+                        .read_exact_at(foff, &mut out[dst_pos..dst_pos + step])
                         .map_err(|e| format!("UDIF raw chunk read: {e}"))?;
                     self.note_disk_read(step);
                 }
@@ -459,13 +511,10 @@ impl DiskImage {
                             &decompressed[chunk_byte_offset..chunk_byte_offset + step],
                         );
                     } else {
-                        self.file
-                            .seek(SeekFrom::Start(foff))
-                            .map_err(|e| e.to_string())?;
                         let comp_len = chunk.comp_length as usize;
                         let mut compressed = vec![0u8; comp_len];
-                        self.file
-                            .read_exact(&mut compressed)
+                        self.backing
+                            .read_exact_at(foff, &mut compressed)
                             .map_err(|e| format!("UDIF zlib chunk read: {e}"))?;
                         self.note_disk_read(comp_len);
                         let mut decoder = ZlibDecoder::new(&compressed[..]);
@@ -574,7 +623,7 @@ fn parse_udif_blkx(xml_bytes: &[u8]) -> Result<Vec<BlkxPartition>> {
 }
 
 // ============================================================================
-// 2. Pure-Rust Read-Only APFS Container & Volume Reader (Zero `hdiutil`/`mount`)
+// 2. Read-Only APFS Container & Volume Reader (Zero `hdiutil`/`mount`)
 //    Backed by our vendored `apfs` crate with Sealed Volume (BTNODE_NOHEADER +
 //    root-relative child OID + physical FEXT tree) and `decmpfs` support.
 // ============================================================================
@@ -588,15 +637,15 @@ const APFS_GPT_GUID: [u8; 16] = [
 /// `Read + Seek` adapter exposing an APFS container slice inside a `DiskImage`
 /// (raw partition, GPT disk image, or UDIF compressed `.dmg`) at `base_offset`.
 struct ContainerSlice {
-    image: DiskImage,
+    image: std::sync::Arc<std::sync::Mutex<DiskImage>>,
     base_offset: u64,
     len: u64,
     pos: u64,
 }
 
 impl ContainerSlice {
-    fn new(image: DiskImage, base_offset: u64) -> Self {
-        let len = image.logical_size().saturating_sub(base_offset);
+    fn new(image: std::sync::Arc<std::sync::Mutex<DiskImage>>, base_offset: u64, logical_size: u64) -> Self {
+        let len = logical_size.saturating_sub(base_offset);
         Self {
             image,
             base_offset,
@@ -612,7 +661,11 @@ impl Read for ContainerSlice {
             return Ok(0);
         }
         let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
-        self.image
+        let mut guard = self
+            .image
+            .lock()
+            .map_err(|_| std::io::Error::other("DiskImage mutex poisoned"))?;
+        guard
             .read_into(self.base_offset + self.pos, &mut buf[..avail])
             .map_err(std::io::Error::other)?;
         self.pos += avail as u64;
@@ -752,6 +805,15 @@ pub(crate) fn write_symlink_or_virtual(
         .map_err(|e| format!("virtual symlink {} -> {target}: {e}", dest.display()))
 }
 
+/// Payload emitted by [`ApfsReader::extract_volume_streaming`] for each
+/// non-locally-staged file: inline slice for files <= 4 MiB, or temporary
+/// spill file on disk for rare large files (> 4 MiB).
+pub enum StreamedPayload<'a> {
+    Bytes(&'a [u8]),
+    SpillFile(&'a Path, u64),
+    Symlink(&'a str),
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FullExtractStats {
     pub files: usize,
@@ -789,16 +851,15 @@ fn to_abs_apfs_path(rel_path: &str) -> String {
 }
 
 impl ApfsReader {
-    /// Open an APFS container inside a raw partition, GPT disk image, or UDIF `.dmg`.
-    pub fn open(path: &Path) -> Result<Self> {
-        let mut probe = DiskImage::open(path)?;
-        let container_offset = find_apfs_container_offset(&mut probe)?;
+    fn from_disk_image(mut image: DiskImage, label: &str) -> Result<Self> {
+        let container_offset = find_apfs_container_offset(&mut image)?;
+        let logical_size = image.logical_size();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(image));
 
         let mut volumes = Vec::new();
         let mut volume_infos = Vec::new();
         for vol_idx in 0..100usize {
-            let img = DiskImage::open(path)?;
-            let slice = ContainerSlice::new(img, container_offset);
+            let slice = ContainerSlice::new(std::sync::Arc::clone(&shared), container_offset, logical_size);
             match apfs::ApfsVolume::open_volume(slice, vol_idx) {
                 Ok(vol) => {
                     volume_infos.push(ApfsVolumeInfo {
@@ -809,7 +870,7 @@ impl ApfsReader {
                 }
                 Err(apfs::ApfsError::NoVolume) => break,
                 Err(e) if vol_idx == 0 => {
-                    return Err(format!("open APFS volume 0 in {}: {e}", path.display()));
+                    return Err(format!("open APFS volume 0 in {label}: {e}"));
                 }
                 Err(_) => break,
             }
@@ -822,6 +883,69 @@ impl ApfsReader {
             volumes,
             volume_infos,
         })
+    }
+
+    /// Open an APFS container inside a raw partition, GPT disk image, or UDIF `.dmg`.
+    pub fn open(path: &Path) -> Result<Self> {
+        let image = DiskImage::open(path)?;
+        Self::from_disk_image(image, &path.display().to_string())
+    }
+
+    /// Open an APFS container directly from a `.dmg.aea` or `.dmg` member inside
+    /// a local `.ipsw` ZIP file with zero 5–6 GB temporary DMG written to disk
+    /// (on-demand random-access AEA segment decryption with 24 MiB LRU cache).
+    /// Falls back to decrypting/extracting into `fallback_work_dir` only if the
+    /// IPSW member is ZIP-deflated instead of Stored.
+    pub fn open_ipsw_member<F>(
+        ipsw_path: &Path,
+        member: &str,
+        fcs_cache: &Path,
+        fallback_work_dir: &Path,
+        on_fallback_progress: F,
+    ) -> Result<(Self, Option<PathBuf>)>
+    where
+        F: FnMut(u64, u64),
+    {
+        let stored_span = {
+            let file = File::open(ipsw_path)
+                .map_err(|e| format!("open IPSW {}: {e}", ipsw_path.display()))?;
+            let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("invalid IPSW zip: {e}"))?;
+            let entry = zip
+                .by_name(member)
+                .map_err(|e| format!("member '{member}' missing in IPSW: {e}"))?;
+            if entry.compression() == zip::CompressionMethod::Stored {
+                Some((entry.data_start(), entry.size()))
+            } else {
+                None
+            }
+        };
+
+        if let Some((data_start, total_size)) = stored_span {
+            let image = if member.ends_with(".aea") {
+                DiskImage::open_ipsw_stored_aea(ipsw_path, data_start, total_size, fcs_cache)?
+            } else {
+                DiskImage::open_subfile(ipsw_path, data_start, total_size)?
+            };
+            let reader = Self::from_disk_image(image, member)?;
+            return Ok((reader, None));
+        }
+
+        // Deflated member fallback (rare for iOS IPSW DMGs): materialize to temp file
+        let leaf = Path::new(member)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("payload.dmg.aea");
+        let tmp_dmg = fallback_work_dir.join(leaf.trim_end_matches(".aea"));
+        super::aea_decrypt::decrypt_aea_from_ipsw_member(
+            ipsw_path,
+            member,
+            &tmp_dmg,
+            fcs_cache,
+            on_fallback_progress,
+        )?;
+        drop_path_page_cache(&tmp_dmg);
+        let reader = Self::open(&tmp_dmg)?;
+        Ok((reader, Some(tmp_dmg)))
     }
 
     pub fn volumes(&self) -> &[ApfsVolumeInfo] {
@@ -1215,6 +1339,398 @@ impl ApfsReader {
                 }
             }
         }
+        on_progress(&stats);
+        Ok(stats)
+    }
+
+    /// Stream an APFS volume with `oid`-sorted batch reads (ideal for on-demand
+    /// random-access AEA DMGs): files matching `should_stage_local` are written
+    /// to `local_root` for local Pass-3 compilation, while all other ~240k+ files
+    /// and symlinks are handed straight to `on_stream_file` / `on_stream_symlink`
+    /// without ever creating 250k tiny files on local flash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_volume_streaming<F, L, S, SE, P>(
+        &mut self,
+        vol_idx: usize,
+        local_root: &Path,
+        spill_path: &Path,
+        overwrite_local: bool,
+        mut should_skip: F,
+        mut max_bytes_for: L,
+        mut should_stage_local: S,
+        mut on_stream_entry: SE,
+        mut on_progress: P,
+    ) -> Result<FullExtractStats>
+    where
+        F: FnMut(&str, &str, bool) -> bool,
+        L: FnMut(&str, &str) -> Option<u64>,
+        S: FnMut(&str, &str) -> bool,
+        SE: FnMut(&str, StreamedPayload<'_>) -> Result<()>,
+        P: FnMut(&FullExtractStats),
+    {
+        const OID_BATCH_SIZE: usize = 4096;
+        const INLINE_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
+
+        let mut stats = FullExtractStats::default();
+        let root_oid = {
+            let vol = self
+                .volumes
+                .get_mut(vol_idx)
+                .ok_or("APFS volume index out of range")?;
+            vol.root_inode()
+        };
+        let mut stack = vec![(root_oid, String::new())];
+        let mut symlinks_supported = true;
+        let mut pending_files: Vec<(u64, String, String)> = Vec::with_capacity(OID_BATCH_SIZE);
+        let mut reusable_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+
+        let flush_batch = |volumes: &mut [apfs::ApfsVolume<ContainerSlice>],
+                           pending: &mut Vec<(u64, String, String)>,
+                           buf: &mut Vec<u8>,
+                           stats: &mut FullExtractStats,
+                           max_bytes_for: &mut L,
+                           should_stage_local: &mut S,
+                           on_stream_entry: &mut SE,
+                           on_progress: &mut P|
+         -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            // Sort by APFS inode OID so extent reads sweep nearly monotonically across AEA segments.
+            pending.sort_unstable_by_key(|(oid, _, _)| *oid);
+            for (oid, guest_rel, name) in pending.drain(..) {
+                if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(64) {
+                    super::check_cancelled()?;
+                }
+                let max_bytes = max_bytes_for(&guest_rel, &name);
+                if should_stage_local(&guest_rel, &name) {
+                    let dest = local_root.join(&guest_rel);
+                    let existing_meta = std::fs::symlink_metadata(&dest);
+                    if !overwrite_local && existing_meta.is_ok() {
+                        continue;
+                    }
+                    if existing_meta.as_ref().is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    if overwrite_local
+                        && existing_meta
+                            .as_ref()
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        let _ = std::fs::remove_file(&dest);
+                    }
+                    struct LazyLocalWriter<'a> {
+                        dest: &'a Path,
+                        writer: Option<std::io::BufWriter<File>>,
+                    }
+                    impl std::io::Write for LazyLocalWriter<'_> {
+                        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                            if self.writer.is_none() {
+                                if let Some(parent) = self.dest.parent() {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                                self.writer =
+                                    Some(std::io::BufWriter::new(File::create(self.dest)?));
+                            }
+                            self.writer.as_mut().unwrap().write(data)
+                        }
+                        fn flush(&mut self) -> std::io::Result<()> {
+                            if let Some(w) = self.writer.as_mut() {
+                                w.flush()
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    }
+                    let mut out = LazyLocalWriter {
+                        dest: &dest,
+                        writer: None,
+                    };
+                    let res = {
+                        let vol = volumes
+                            .get_mut(vol_idx)
+                            .ok_or("APFS volume index out of range")?;
+                        vol.read_file_to_by_inode_limited(oid, &mut out, max_bytes)
+                    };
+                    let wrote_empty = out.writer.is_none();
+                    let created_path = !wrote_empty;
+                    if let Some(mut bw) = out.writer.take() {
+                        let _ = std::io::Write::flush(&mut bw);
+                        if res.as_ref().is_ok_and(|&w| w >= 256 * 1024) {
+                            drop_file_page_cache(bw.get_ref());
+                        }
+                    }
+                    drop(out);
+                    match res {
+                        Ok(written) => {
+                            if wrote_empty {
+                                if let Some(parent) = dest.parent() {
+                                    std::fs::create_dir_all(parent).map_err(|e| {
+                                        format!("mkdir {}: {e}", parent.display())
+                                    })?;
+                                }
+                                File::create(&dest).map_err(|e| {
+                                    format!("create {}: {e}", dest.display())
+                                })?;
+                            }
+                            stats.files += 1;
+                            stats.bytes += written;
+                            if (stats.files + stats.symlinks).is_multiple_of(256) {
+                                on_progress(stats);
+                            }
+                        }
+                        Err(apfs::ApfsError::OutputTooLarge { .. }) => {
+                            if created_path {
+                                let _ = std::fs::remove_file(&dest);
+                            }
+                            stats.skipped_entries += 1;
+                        }
+                        Err(apfs::ApfsError::FileNotFound(_))
+                        | Err(apfs::ApfsError::NotADirectory(_)) => {
+                            if created_path {
+                                let _ = std::fs::remove_file(&dest);
+                            }
+                        }
+                        Err(e) => {
+                            if created_path {
+                                let _ = std::fs::remove_file(&dest);
+                            }
+                            return Err(format!("APFS extract '{guest_rel}': {e}"));
+                        }
+                    }
+                } else {
+                    // Stream directly into reusable memory buffer (<= 4 MiB) or spill file
+                    buf.clear();
+                    struct HybridWriter<'a> {
+                        buf: &'a mut Vec<u8>,
+                        spill_path: &'a Path,
+                        spill: Option<std::io::BufWriter<File>>,
+                        written: u64,
+                    }
+                    impl std::io::Write for HybridWriter<'_> {
+                        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                            if self.spill.is_none()
+                                && self.buf.len().saturating_add(data.len()) <= INLINE_BUFFER_LIMIT
+                            {
+                                self.buf.extend_from_slice(data);
+                                self.written += data.len() as u64;
+                                return Ok(data.len());
+                            }
+                            if self.spill.is_none() {
+                                if let Some(parent) = self.spill_path.parent() {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                                let mut bw = std::io::BufWriter::with_capacity(
+                                    256 * 1024,
+                                    File::create(self.spill_path)?,
+                                );
+                                if !self.buf.is_empty() {
+                                    std::io::Write::write_all(&mut bw, self.buf)?;
+                                    self.buf.clear();
+                                }
+                                self.spill = Some(bw);
+                            }
+                            let n = self.spill.as_mut().unwrap().write(data)?;
+                            self.written += n as u64;
+                            Ok(n)
+                        }
+                        fn flush(&mut self) -> std::io::Result<()> {
+                            if let Some(w) = self.spill.as_mut() {
+                                w.flush()
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    }
+
+                    let mut hw = HybridWriter {
+                        buf,
+                        spill_path,
+                        spill: None,
+                        written: 0,
+                    };
+                    let res = {
+                        let vol = volumes
+                            .get_mut(vol_idx)
+                            .ok_or("APFS volume index out of range")?;
+                        vol.read_file_to_by_inode_limited(oid, &mut hw, max_bytes)
+                    };
+                    let used_spill = hw.spill.is_some();
+                    if let Some(mut bw) = hw.spill.take() {
+                        let _ = std::io::Write::flush(&mut bw);
+                        drop_file_page_cache(bw.get_ref());
+                    }
+                    let written_len = hw.written;
+                    drop(hw);
+                    // Shrink reusable buffer if a one-off ~4 MiB file expanded it unnecessarily.
+                    match res {
+                        Ok(written) => {
+                            let emit_res = if used_spill {
+                                let r = on_stream_entry(
+                                    &guest_rel,
+                                    StreamedPayload::SpillFile(spill_path, written_len),
+                                );
+                                let _ = std::fs::remove_file(spill_path);
+                                r
+                            } else {
+                                on_stream_entry(&guest_rel, StreamedPayload::Bytes(buf.as_slice()))
+                            };
+                            if buf.capacity() > 1024 * 1024 {
+                                buf.clear();
+                                buf.shrink_to(256 * 1024);
+                            }
+                            emit_res?;
+                            stats.files += 1;
+                            stats.bytes += written;
+                            if (stats.files + stats.symlinks).is_multiple_of(256) {
+                                on_progress(stats);
+                            }
+                        }
+                        Err(apfs::ApfsError::OutputTooLarge { .. }) => {
+                            if used_spill {
+                                let _ = std::fs::remove_file(spill_path);
+                            }
+                            stats.skipped_entries += 1;
+                        }
+                        Err(apfs::ApfsError::FileNotFound(_))
+                        | Err(apfs::ApfsError::NotADirectory(_)) => {
+                            if used_spill {
+                                let _ = std::fs::remove_file(spill_path);
+                            }
+                        }
+                        Err(e) => {
+                            if used_spill {
+                                let _ = std::fs::remove_file(spill_path);
+                            }
+                            return Err(format!("APFS extract '{guest_rel}': {e}"));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        while let Some((dir_oid, cur_rel)) = stack.pop() {
+            super::check_cancelled()?;
+            let entries = {
+                let vol = self
+                    .volumes
+                    .get_mut(vol_idx)
+                    .ok_or("APFS volume index out of range")?;
+                match vol.list_directory_raw_by_inode(dir_oid) {
+                    Ok(v) => v,
+                    Err(apfs::ApfsError::FileNotFound(_))
+                    | Err(apfs::ApfsError::NotADirectory(_)) => continue,
+                    Err(e) => return Err(format!("APFS list_dir oid={dir_oid}: {e}")),
+                }
+            };
+            for entry in entries {
+                if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(64) {
+                    super::check_cancelled()?;
+                }
+                if entry.name == "."
+                    || entry.name == ".."
+                    || entry.name.is_empty()
+                    || entry.name.contains('/')
+                    || entry.name.contains("..")
+                {
+                    continue;
+                }
+                let raw_rel = if cur_rel.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{cur_rel}/{}", entry.name)
+                };
+                if entry.kind == apfs::EntryKind::Directory && raw_rel == "System/Cryptexes/OS" {
+                    stack.push((entry.oid, String::new()));
+                    continue;
+                }
+                let guest_rel = raw_rel
+                    .strip_prefix("System/Cryptexes/OS/")
+                    .unwrap_or(&raw_rel);
+                let is_dir = entry.kind == apfs::EntryKind::Directory;
+                if should_skip(guest_rel, &entry.name, is_dir) {
+                    stats.skipped_entries += 1;
+                    continue;
+                }
+                match entry.kind {
+                    apfs::EntryKind::Directory => {
+                        stack.push((entry.oid, raw_rel));
+                    }
+                    apfs::EntryKind::Symlink => {
+                        let target_opt = {
+                            let vol = self
+                                .volumes
+                                .get_mut(vol_idx)
+                                .ok_or("APFS volume index out of range")?;
+                            match vol.read_symlink_by_inode(entry.oid) {
+                                Ok(t) => t,
+                                Err(apfs::ApfsError::FileNotFound(_))
+                                | Err(apfs::ApfsError::NotADirectory(_)) => None,
+                                Err(e) => {
+                                    return Err(format!("APFS symlink '{guest_rel}': {e}"))
+                                }
+                            }
+                        };
+                        if let Some(target) = target_opt.filter(|t| !t.is_empty()) {
+                            if should_stage_local(guest_rel, &entry.name) {
+                                let dest = local_root.join(guest_rel);
+                                let existing_meta = std::fs::symlink_metadata(&dest);
+                                let existing = existing_meta.is_ok();
+                                if overwrite_local || !existing {
+                                    if existing {
+                                        if existing_meta.is_ok_and(|m| m.is_dir()) {
+                                            continue;
+                                        }
+                                        let _ = std::fs::remove_file(&dest);
+                                    }
+                                    if let Some(parent) = dest.parent() {
+                                        std::fs::create_dir_all(parent)
+                                            .map_err(|e| e.to_string())?;
+                                    }
+                                    write_symlink_or_virtual(
+                                        &target,
+                                        &dest,
+                                        &mut symlinks_supported,
+                                    )?;
+                                }
+                            } else {
+                                on_stream_entry(guest_rel, StreamedPayload::Symlink(&target))?;
+                            }
+                            stats.symlinks += 1;
+                            if (stats.files + stats.symlinks).is_multiple_of(256) {
+                                on_progress(&stats);
+                            }
+                        }
+                    }
+                    apfs::EntryKind::File => {
+                        pending_files.push((entry.oid, guest_rel.to_string(), entry.name));
+                        if pending_files.len() >= OID_BATCH_SIZE {
+                            flush_batch(
+                                &mut self.volumes,
+                                &mut pending_files,
+                                &mut reusable_buf,
+                                &mut stats,
+                                &mut max_bytes_for,
+                                &mut should_stage_local,
+                                &mut on_stream_entry,
+                                &mut on_progress,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        flush_batch(
+            &mut self.volumes,
+            &mut pending_files,
+            &mut reusable_buf,
+            &mut stats,
+            &mut max_bytes_for,
+            &mut should_stage_local,
+            &mut on_stream_entry,
+            &mut on_progress,
+        )?;
         on_progress(&stats);
         Ok(stats)
     }
@@ -1994,7 +2510,7 @@ pub fn read_system_version(plist_path: &Path) -> Result<(String, String)> {
 }
 
 /// Extract required iOS system resources into `output_dir` using dual sources:
-/// - `ipsw_dmg`: optional decrypted IPSW RootFS/SystemOS `.dmg` (read via pure-Rust APFS, zero `hdiutil`)
+/// - `ipsw_dmg`: optional decrypted IPSW RootFS/SystemOS `.dmg` (read via APFS, zero `hdiutil`)
 /// - `local_firmware_dir`: optional already-extracted firmware directory
 /// - `simulator_root`: optional Xcode Simulator RuntimeRoot (accelerated source for common resources,
 ///   and build-locked resources ONLY if `sim_build == target_build`).
@@ -2363,7 +2879,7 @@ pub fn extract_cache_from_apfs_reader(
 
 /// Extract `dyld_shared_cache_arm64e*`, `/usr/lib/dyld`, and
 /// `/usr/lib/libobjc-trampolines.dylib` from a decrypted `.dmg` directly via
-/// our pure-Rust APFS reader (zero `hdiutil`!).
+/// our APFS reader (zero `hdiutil`!).
 pub fn extract_cache_from_dmg_no_hdiutil(dmg: &Path, out_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let mut reader = ApfsReader::open(dmg)?;
     extract_cache_from_apfs_reader(&mut reader, out_dir)

@@ -2574,7 +2574,7 @@ pub fn build_arm64e_system_target_elf_bytes(
 }
 
 /// Directly compile a Mach-O ARM64 executable into a HarmonyOS AArch64 ELF64
-/// shared library (`libhm_target_<module>.so`) using the pure-Rust ELF builder
+/// shared library (`libhm_target_<module>.so`) using the ELF builder
 /// — zero `clang`, zero `ld.lld`, zero intermediate `.S`/`.h`/`.ld` files.
 pub fn build_target_elf_file(
     input: &Path,

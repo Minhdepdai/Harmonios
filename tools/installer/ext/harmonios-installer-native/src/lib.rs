@@ -6,10 +6,10 @@
 //! - Full host & device environment health check (`.p7b` UDID verification,
 //!   templates, runtime/ioscache/data-pack/resources status)
 //! - One-click base environment setup & IPSW/Simulator dual-source extraction
-//!   (pure-Rust UDIF DMG + APFS, zero `hdiutil`)
+//!   (UDIF DMG + APFS, zero `hdiutil`)
 //! - Drag-and-drop `.ipa` / `.app` inspection (real CgBI-decoded icon,
 //!   encryption & platform checks) and zero-`hvigorw`/zero-`clang` install
-//!   (pure-Rust ELF64 generator + template HAP repacker + `hap-sign-tool`)
+//!   (ELF64 generator + template HAP repacker + `hap-sign-tool`)
 
 pub use harmonios_installer_core::{aea_decrypt, hapsigner, huawei_sign, native_sign};
 

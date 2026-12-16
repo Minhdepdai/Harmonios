@@ -1,4 +1,4 @@
-//! Pure-Rust Apple Encrypted Archive (`.dmg.aea`) decryptor.
+//! Apple Encrypted Archive (`.dmg.aea`) decryptor.
 //!
 //! Fetches the public FCS EC P-256 private key from `com.apple.wkms.fcs-key-url`
 //! (cached locally), unwraps `com.apple.wkms.fcs-response` via RFC 9180 HPKE
@@ -261,6 +261,189 @@ impl SubFile {
             len,
             pos: 0,
         })
+    }
+
+    pub(crate) fn inner_file(&self) -> &File {
+        &self.file
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AeaSegmentIndex {
+    logical_start: u64,
+    logical_len: u32,
+    cluster_idx: u32,
+    seg_idx: u32,
+}
+
+const AEA_RANDOM_LRU_MAX_BYTES: usize = 24 * 1024 * 1024; // 24 MiB bounded segment LRU
+const AEA_RANDOM_FADVISE_INTERVAL: u64 = 64 * 1024 * 1024;
+
+/// On-demand random-access decryptor over an Apple Encrypted Archive (`.dmg.aea`),
+/// backed directly by a ZIP-Stored `SubFile` inside `.ipsw` so 5–6 GB DMGs never
+/// need to be decrypted onto flash before APFS extraction.
+pub struct AeaRandomAccess {
+    reader: AeaReader<SubFile>,
+    segments: Vec<AeaSegmentIndex>,
+    total_len: u64,
+    lru: std::collections::VecDeque<((u32, u32), Vec<u8>)>,
+    lru_bytes: usize,
+    bytes_read_since_advise: u64,
+}
+
+impl AeaRandomAccess {
+    pub fn open_subfile(
+        file: File,
+        start: u64,
+        len: u64,
+        cache_dir: &Path,
+    ) -> Result<Self, String> {
+        let mut sub = SubFile::new(file, start, len)?;
+        let auth_data = parse_aea_auth_data(&mut sub)?;
+        let sym_key = resolve_aea_symmetric_key(&auth_data, cache_dir)?;
+        sub.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+
+        let mut reader = AeaReader::new(&sym_key, sub)
+            .map_err(|e| format!("Failed to initialize random-access AEA reader: {e}"))?;
+        let cluster_count = reader
+            .cluster_count()
+            .map_err(|e| format!("Failed to read AEA cluster count: {e}"))?;
+
+        let mut segments = Vec::with_capacity((cluster_count as usize).saturating_mul(256));
+        let mut logical_cursor: u64 = 0;
+        for cluster_idx in 0..cluster_count {
+            super::check_cancelled()?;
+            let ch = reader
+                .get_cluster_header(cluster_idx)
+                .map_err(|e| format!("Failed to read AEA cluster header #{cluster_idx}: {e}"))?;
+            for (seg_idx, si) in ch.segment_info.iter().enumerate() {
+                if si.decompressed_size == 0 {
+                    continue;
+                }
+                segments.push(AeaSegmentIndex {
+                    logical_start: logical_cursor,
+                    logical_len: si.decompressed_size,
+                    cluster_idx,
+                    seg_idx: seg_idx as u32,
+                });
+                logical_cursor = logical_cursor.saturating_add(si.decompressed_size as u64);
+            }
+        }
+        Ok(Self {
+            reader,
+            segments,
+            total_len: logical_cursor,
+            lru: std::collections::VecDeque::with_capacity(32),
+            lru_bytes: 0,
+            bytes_read_since_advise: 0,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.total_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_len == 0
+    }
+
+    pub fn read_into(&mut self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(out.len() as u64)
+            .ok_or("AEA read offset overflow")?;
+        if end > self.total_len {
+            return Err(format!(
+                "AEA read out of bounds: {offset:#x}+{} > {:#x}",
+                out.len(),
+                self.total_len
+            ));
+        }
+
+        let mut cur = offset;
+        let mut dst_pos = 0usize;
+        let mut remaining = out.len();
+
+        while remaining > 0 {
+            let idx = self
+                .segments
+                .partition_point(|s| s.logical_start + s.logical_len as u64 <= cur);
+            let seg_meta = self
+                .segments
+                .get(idx)
+                .copied()
+                .ok_or_else(|| format!("AEA segment index missing for offset {cur:#x}"))?;
+            let in_seg = (cur - seg_meta.logical_start) as usize;
+            let avail = (seg_meta.logical_len as usize).saturating_sub(in_seg);
+            if avail == 0 {
+                return Err(format!("AEA zero-length segment span at {cur:#x}"));
+            }
+            let step = remaining.min(avail);
+            let key = (seg_meta.cluster_idx, seg_meta.seg_idx);
+
+            if let Some(pos) = self.lru.iter().position(|(k, _)| *k == key) {
+                if pos != 0 {
+                    if let Some(item) = self.lru.remove(pos) {
+                        self.lru.push_front(item);
+                    }
+                }
+                let data = &self.lru[0].1;
+                if in_seg + step > data.len() {
+                    return Err(format!(
+                        "AEA segment ({},{}) shorter than header ({} < {})",
+                        key.0,
+                        key.1,
+                        data.len(),
+                        in_seg + step
+                    ));
+                }
+                out[dst_pos..dst_pos + step].copy_from_slice(&data[in_seg..in_seg + step]);
+            } else {
+                let data = self
+                    .reader
+                    .get_segment(key.0, key.1)
+                    .map_err(|e| format!("AEA decrypt segment ({},{}): {e}", key.0, key.1))?;
+                self.bytes_read_since_advise =
+                    self.bytes_read_since_advise.saturating_add(data.len() as u64);
+                if self.bytes_read_since_advise >= AEA_RANDOM_FADVISE_INTERVAL {
+                    self.bytes_read_since_advise = 0;
+                    super::ipsw_fs::drop_file_page_cache(self.reader.stream_ref().inner_file());
+                }
+                if in_seg + step > data.len() {
+                    return Err(format!(
+                        "AEA segment ({},{}) shorter than header ({} < {})",
+                        key.0,
+                        key.1,
+                        data.len(),
+                        in_seg + step
+                    ));
+                }
+                out[dst_pos..dst_pos + step].copy_from_slice(&data[in_seg..in_seg + step]);
+                let seg_len = data.len();
+                if seg_len <= AEA_RANDOM_LRU_MAX_BYTES {
+                    while self.lru_bytes.saturating_add(seg_len) > AEA_RANDOM_LRU_MAX_BYTES
+                        && !self.lru.is_empty()
+                    {
+                        if let Some((_, evicted)) = self.lru.pop_back() {
+                            self.lru_bytes = self.lru_bytes.saturating_sub(evicted.len());
+                        }
+                    }
+                    self.lru_bytes = self.lru_bytes.saturating_add(seg_len);
+                    self.lru.push_front((key, data));
+                }
+            }
+
+            cur += step as u64;
+            dst_pos += step;
+            remaining -= step;
+        }
+        Ok(())
     }
 }
 

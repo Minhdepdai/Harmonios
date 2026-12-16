@@ -19,7 +19,7 @@ Parse APFS volumes from raw disk images on any platform — no kernel drivers or
 
 ## Why apfs?
 
-**apfs is a standalone pure-Rust library for reading APFS filesystems with full B-tree traversal and object map resolution.**
+**apfs is a standalone library for reading APFS filesystems with full B-tree traversal and object map resolution.**
 
 | Feature | **apfs** | fal-backend-apfs | apfs-fuse | libfsapfs |
 |---------|:--------:|:----------------:|:---------:|:---------:|

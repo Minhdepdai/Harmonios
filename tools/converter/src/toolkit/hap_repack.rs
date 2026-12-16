@@ -910,7 +910,7 @@ fn copy_bundle_dir_into_zip<W: Write + std::io::Seek>(
 }
 
 /// Repack a precompiled unsigned/signed guest template `.hap` for ANY new `.ipa` or `.app`
-/// using our pure-Rust ELF64 generator (`macho::build_target_elf_file`) — completely
+/// using our ELF64 generator (`macho::build_target_elf_file`) — completely
 /// eliminating `hvigorw`, `clang`, `ld.lld`, `CMake`, `es2abc`, and `restool`.
 pub fn repack_guest_hap(
     template_hap: &Path,
@@ -968,7 +968,7 @@ pub fn repack_guest_hap(
     )?;
     let new_ability = make_ability_name(&inspected.bundle_id);
 
-    // 2. Stage unpacked app bundle in temp workdir & build pure-Rust target ELF
+    // 2. Stage unpacked app bundle in temp workdir & build target ELF
     super::emit_progress(
         24,
         &format!("正在提取 {} 核心二进制与框架...", inspected.name),
@@ -1180,7 +1180,7 @@ pub fn repack_guest_hap(
         }
     }
 
-    // 4. Write pure-Rust libhm_target_<new_module>.so (Stored uncompressed!)
+    // 4. Write libhm_target_<new_module>.so (Stored uncompressed!)
     let target_zip_path = format!("libs/arm64-v8a/{target_soname}");
     out_zip
         .start_file(
@@ -2711,7 +2711,7 @@ mod tests {
         assert!(res.target_so_bytes > 100_000);
         assert_eq!(res.module_name.len(), 27);
 
-        // Verify the repacked HAP contents: patched ABC checksum, pure-Rust target .so, patched load_probe .so, RestoolV2 resources.index
+        // Verify the repacked HAP contents: patched ABC checksum, target .so, patched load_probe .so, RestoolV2 resources.index
         let mut z = ZipArchive::new(File::open(&out_hap).unwrap()).unwrap();
         let mut abc = Vec::new();
         z.by_name("ets/modules.abc").unwrap().read_to_end(&mut abc).unwrap();
@@ -2727,7 +2727,7 @@ mod tests {
         z.by_name(&probe_so_entry).unwrap().read_to_end(&mut probe_so).unwrap();
         assert!(probe_so.windows(27).any(|w| w == res.module_name.as_bytes()));
 
-        // Dump the pure-Rust .so to a known path if requested by env var for llvm-readelf audit
+        // Dump the .so to a known path if requested by env var for llvm-readelf audit
         if let Ok(dump) = std::env::var("HM_DUMP_PURE_RUST_SO") {
             fs::write(dump, &target_so).unwrap();
         }

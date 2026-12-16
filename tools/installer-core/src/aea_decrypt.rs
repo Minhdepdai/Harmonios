@@ -1,4 +1,4 @@
-//! Pure-Rust Apple Encrypted Archive (`.dmg.aea`) decryptor.
+//! Apple Encrypted Archive (`.dmg.aea`) decryptor.
 //!
 //! Fetches the public FCS EC P-256 private key from `com.apple.wkms.fcs-key-url`
 //! (cached locally), unwraps `com.apple.wkms.fcs-response` via RFC 9180 HPKE

@@ -1,4 +1,4 @@
-//! Pure-Rust serialization/deserialization for HDC protocol structures.
+//! serialization/deserialization for HDC protocol structures.
 //!
 //! Replaces the C FFI based serialization with a Rust-native implementation.
 //!

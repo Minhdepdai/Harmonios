@@ -621,7 +621,7 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
     Ok(())
 }
 
-/// Pure-Rust end-to-end IPSW import for on-device Android (and desktop) setup:
+/// end-to-end IPSW import for on-device Android (and desktop) setup:
 /// extracts SystemOS + RootFS, decrypts `.dmg.aea` via Apple public FCS keys,
 /// extracts `dyld_shared_cache_arm64e*`, builds `libhm_ioscache.so`, packs
 /// `cache-data.pack` + `cache-info.json`, and extracts Fonts + Metal shaders.

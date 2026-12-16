@@ -1,6 +1,6 @@
 //! HDC Protocol Library
 //!
-//! Pure-Rust implementation of the HarmonyOS Device Connector (HDC) protocol.
+//! implementation of the HarmonyOS Device Connector (HDC) protocol.
 //! Provides serialization, deserialization, and protocol constants.
 
 pub mod config;

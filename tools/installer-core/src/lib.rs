@@ -1,4 +1,4 @@
-//! Shared pure-Rust installer core used by both the desktop installer
+//! Shared installer core used by both the desktop installer
 //! (`tools/installer`) and the standalone on-device HarmonyOS installer (`ohos-installer`).
 
 pub use hapsigner;

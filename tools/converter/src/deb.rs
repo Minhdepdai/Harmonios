@@ -425,7 +425,7 @@ fn unpack_tar_reader_safe<R: Read>(reader: R, data_dir: &Path) -> Result<(), Str
     Ok(())
 }
 
-/// Pure-Rust extraction of Debian `data.tar*` members supporting uncompressed `.tar`,
+/// extraction of Debian `data.tar*` members supporting uncompressed `.tar`,
 /// `.tar.gz`, `.tar.xz`, `.tar.lzma`, `.tar.zst` (plus external `tar` fallback for `.tar.bz2`).
 fn extract_data_tar_member(
     data_tar_name: &str,

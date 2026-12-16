@@ -1,4 +1,4 @@
-//! Pure-Rust AArch64 ELF64 (`ET_DYN`) shared library generator for HarmonyOS.
+//! AArch64 ELF64 (`ET_DYN`) shared library generator for HarmonyOS.
 //!
 //! Replaces `clang` + `ld.lld` + `llvm-nm` for both:
 //! 1. Per-application AOT target libraries (`libhm_target_<module>.so`) exporting

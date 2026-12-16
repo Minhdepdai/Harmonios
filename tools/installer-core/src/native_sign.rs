@@ -1,7 +1,7 @@
 //! Java-free HarmonyOS signing for the desktop installer.
 //!
 //! Replaces every former `java -jar hap-sign-tool.jar` / `keytool` call with the
-//! MIT-licensed pure-Rust [`hapsigner`](https://github.com/harmony-contrib/hapsigner-rs)
+//! MIT-licensed [`hapsigner`](https://github.com/harmony-contrib/hapsigner-rs)
 //! library (HAP signing block V2/V3, CMS/PKCS#7, fs-verity code signing for
 //! `.abc` / `.so`, PKCS#12 + JKS keystores):
 //! - `generate-keypair` + `generate-csr`  -> [`generate_keystore_and_csr`]

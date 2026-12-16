@@ -1,6 +1,6 @@
 //! Core Rust backend for Harmonios Installer.
 //!
-//! Orchestrates `hdc`, `hap-sign-tool.jar`, pure-Rust ELF64 target/cache generation,
+//! Orchestrates `hdc`, `hap-sign-tool.jar`, ELF64 target/cache generation,
 //! zero-`hvigorw` HAP/HSP template repacking, and zero-`hdiutil` IPSW/APFS +
 //! optional Xcode Simulator extraction.
 
@@ -604,7 +604,7 @@ impl InstallerBackend {
             label: "Built-in HDC Bridge".into(),
             ok: true,
             status: "ok".into(),
-            detail: "muka_rust_hdc (pure-Rust HDC 3.2.0f, USB + Wi-Fi)".into(),
+            detail: "muka_rust_hdc (HDC 3.2.0f, USB + Wi-Fi)".into(),
         });
         host_checks.push(CheckItem {
             id: "signer".into(),
@@ -1570,7 +1570,7 @@ impl InstallerBackend {
         let env = self.check_environment(target);
         let version_code = env.version_code.unwrap_or(DEFAULT_VERSION_CODE);
 
-        // 1. Pure-Rust ELF64 generation + zero-hvigor HAP template repacking
+        // 1. ELF64 generation + zero-hvigor HAP template repacking
         self.update_job("Compiling Mach-O to ELF64 & repacking guest HAP", 35);
         let out_dir = installer_work_dir().join("repacked");
         let unsigned_hap = out_dir.join(format!("{}-unsigned.hap", inspected.bundle_id));
@@ -1587,12 +1587,12 @@ impl InstallerBackend {
         self.push_log(
             "info",
             format!(
-                "Pure-Rust ELF64 ({} bytes) + zero-hvigor HAP repacked: module={} ability={}",
+                "ELF64 ({} bytes) + zero-hvigor HAP repacked: module={} ability={}",
                 repacked.target_so_bytes, repacked.module_name, repacked.ability_name
             ),
         );
 
-        // 2. Sign with the built-in pure-Rust signer
+        // 2. Sign with the built-in signer
         self.update_job("正在签名应用", 60);
         if sig.keystore_file.is_empty()
             || sig.app_cert_file.is_empty()
@@ -1719,11 +1719,11 @@ impl InstallerBackend {
         let mut cache_files = 0usize;
         if extract_cache {
             if let Some(ref dmg) = dmg_opt {
-                self.update_job("Extracting dyld_shared_cache via pure-Rust APFS", 30);
+                self.update_job("Extracting dyld_shared_cache via APFS", 30);
                 self.push_log("info", format!("Reading APFS image {} without hdiutil", dmg.display()));
                 let extracted = extract_cache_from_dmg_no_hdiutil(dmg, &out_dir)?;
                 cache_files = extracted.len();
-                self.push_log("info", format!("Extracted {cache_files} cache/dyld files via pure-Rust APFS"));
+                self.push_log("info", format!("Extracted {cache_files} cache/dyld files via APFS"));
             }
         }
 
