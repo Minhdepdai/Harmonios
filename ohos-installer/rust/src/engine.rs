@@ -450,15 +450,34 @@ impl OhosInstallerEngine {
         }
     }
 
+    fn is_repetitive_progress_line(line: &str) -> bool {
+        line.contains("流式解密解压写入 RootFS (")
+            || line.contains("流式解密解压 SystemOS (")
+            || line.contains("解密 SystemOS (")
+            || line.contains("解密 RootFS (")
+    }
+
     fn set_progress(&self, progress: u8, stage: impl Into<String>) {
         let s = stage.into();
         let cli_payload = if let Ok(mut job) = self.job.lock() {
             job.progress = progress.min(100);
             job.stage = s.clone();
-            if job.logs.len() >= MAX_LOGS {
-                job.logs.pop_front();
+            let entry = format!("[{progress}%] {s}");
+            if Self::is_repetitive_progress_line(&entry)
+                && job
+                    .logs
+                    .back()
+                    .is_some_and(|prev| Self::is_repetitive_progress_line(prev))
+            {
+                if let Some(last) = job.logs.back_mut() {
+                    *last = entry;
+                }
+            } else {
+                if job.logs.len() >= MAX_LOGS {
+                    job.logs.pop_front();
+                }
+                job.logs.push_back(entry);
             }
-            job.logs.push_back(format!("[{progress}%] {s}"));
             Self::capture_cli_status(&job)
         } else {
             None
@@ -1811,16 +1830,7 @@ impl OhosInstallerEngine {
         let mut live_sandbox_stream = false;
         if dev.has_launcher || dev.version_code > 0 {
             self.ensure_target_sandbox_dir(&dev.addr, &bundle);
-            let mk = self.run_hdc(
-                Some(&dev.addr),
-                &[
-                    "shell",
-                    "-b",
-                    &bundle,
-                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard*.tar",
-                ],
-            );
-            if mk.is_ok() {
+            if self.prepare_clean_ios_root_for_full_stream(&dev.addr, &bundle).is_ok() {
                 live_sandbox_stream = true;
             }
         }
@@ -1897,11 +1907,17 @@ impl OhosInstallerEngine {
         let built = match build_res {
             Ok(b) => b,
             Err(e) => {
-                if let Some(h) = pusher_handle.take() {
-                    let _ = h.join();
-                }
+                let real_err = if let Some(h) = pusher_handle.take() {
+                    match h.join() {
+                        Ok(Err(pe)) => pe,
+                        Err(_) => "后台沙箱写入线程发生 panic".to_string(),
+                        _ => e,
+                    }
+                } else {
+                    e
+                };
                 let _ = fs::remove_dir_all(&sim_work);
-                return Err(e);
+                return Err(real_err);
             }
         };
         if let Err(e) = self.check_job_cancelled() {
@@ -2357,16 +2373,7 @@ impl OhosInstallerEngine {
 
         if has_launcher || bootstrapped_runtime_and_app {
             self.ensure_target_sandbox_dir(addr, &bundle);
-            let mk = self.run_hdc(
-                Some(addr),
-                &[
-                    "shell",
-                    "-b",
-                    &bundle,
-                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard*.tar",
-                ],
-            );
-            if mk.is_ok() {
+            if self.prepare_clean_ios_root_for_full_stream(addr, &bundle).is_ok() {
                 live_sandbox_stream = true;
             }
         }
@@ -2439,11 +2446,17 @@ impl OhosInstallerEngine {
         let built = match build_res {
             Ok(b) => b,
             Err(e) => {
-                if let Some(h) = pusher_handle.take() {
-                    let _ = h.join();
-                }
+                let real_err = if let Some(h) = pusher_handle.take() {
+                    match h.join() {
+                        Ok(Err(pe)) => pe,
+                        Err(_) => "后台沙箱写入线程发生 panic".to_string(),
+                        _ => e,
+                    }
+                } else {
+                    e
+                };
                 let _ = fs::remove_dir_all(&sim_work);
-                return Err(e);
+                return Err(real_err);
             }
         };
         self.refresh_disk_status();
@@ -2820,6 +2833,38 @@ impl OhosInstallerEngine {
         None
     }
 
+    /// Prepare `ios-root` for a full RootFS stream by removing stale read-only system
+    /// trees and top-level symlink paths (`var`/`tmp`/`etc`) from older installs while
+    /// preserving all user apps and user data under `ios-root/private/var/` (except
+    /// legacy `private/var/staged_system_apps`). Prevents toybox `tar -xmof` from
+    /// hitting `EISDIR`/`ENOTDIR` against leftover files/dirs from older versions.
+    fn prepare_clean_ios_root_for_full_stream(
+        &self,
+        addr: &str,
+        bundle: &str,
+    ) -> Result<(), String> {
+        self.set_progress(1, "正在清理旧系统镜像残留目录（保留用户应用与数据）...");
+        let cmd = concat!(
+            "mkdir -p data/storage/el2/base/files/ios-root && ",
+            "rm -rf ",
+            "data/storage/el2/base/files/ios-root/System ",
+            "data/storage/el2/base/files/ios-root/Applications ",
+            "data/storage/el2/base/files/ios-root/usr ",
+            "data/storage/el2/base/files/ios-root/Library ",
+            "data/storage/el2/base/files/ios-root/bin ",
+            "data/storage/el2/base/files/ios-root/sbin ",
+            "data/storage/el2/base/files/ios-root/Developer ",
+            "data/storage/el2/base/files/ios-root/var ",
+            "data/storage/el2/base/files/ios-root/tmp ",
+            "data/storage/el2/base/files/ios-root/etc ",
+            "data/storage/el2/base/files/ios-root/private/var/staged_system_apps ",
+            "data/storage/el2/base/files/.ios-root-shard*.tar ",
+            "2>/dev/null; true"
+        );
+        self.run_hdc(Some(addr), &["shell", "-b", bundle, cmd])
+            .map(|_| ())
+    }
+
     /// Double-buffered background shard pipeline: overlaps `hdc file send` of shard
     /// `N+1` into an alternating remote slot (`.ios-root-shard-{0,1}.tar`) while
     /// `tar -xmof` unpacks shard `N`, gated by a 2-token slot semaphore so two uploads
@@ -2874,21 +2919,25 @@ impl OhosInstallerEngine {
                             ));
                         }
                         Ok(out) => {
-                            let _ = unpack_engine.run_hdc(
-                                Some(&unpack_addr),
-                                &["shell", "-b", &unpack_bundle, &format!("rm -f '{remote}'")],
-                            );
-                            return Err(format!(
+                            let err = format!(
                                 "解压 RootFS 分片 #{shard_idx} 失败: {}",
                                 out.trim()
-                            ));
-                        }
-                        Err(e) => {
+                            );
+                            unpack_engine.push_log(format!("[ERROR] {err}"));
                             let _ = unpack_engine.run_hdc(
                                 Some(&unpack_addr),
-                                &["shell", "-b", &unpack_bundle, &format!("rm -f '{remote}'")],
+                                &["shell", "-b", &unpack_bundle, "rm -f data/storage/el2/base/files/.ios-root-shard*.tar"],
                             );
-                            return Err(format!("解压 RootFS 分片 #{shard_idx} 失败: {e}"));
+                            return Err(err);
+                        }
+                        Err(e) => {
+                            let err = format!("解压 RootFS 分片 #{shard_idx} 失败: {e}");
+                            unpack_engine.push_log(format!("[ERROR] {err}"));
+                            let _ = unpack_engine.run_hdc(
+                                Some(&unpack_addr),
+                                &["shell", "-b", &unpack_bundle, "rm -f data/storage/el2/base/files/.ios-root-shard*.tar"],
+                            );
+                            return Err(err);
                         }
                     }
                 }
@@ -2915,17 +2964,25 @@ impl OhosInstallerEngine {
                 match send_res {
                     Ok(out) if !out.contains("[Fail]") => {
                         if unpack_tx.send((slot, shard_idx, entries, bytes)).is_err() {
+                            let _ = engine.run_hdc(
+                                Some(&addr_owned),
+                                &["shell", "-b", &bundle_owned, &format!("rm -f '{remote}'")],
+                            );
                             break;
                         }
                     }
                     Ok(out) => {
-                        upload_err = Some(format!(
+                        let err = format!(
                             "推送 RootFS 分片 #{shard_idx} 失败: {}",
                             out.trim()
-                        ));
+                        );
+                        engine.push_log(format!("[ERROR] {err}"));
+                        upload_err = Some(err);
                     }
                     Err(e) => {
-                        upload_err = Some(format!("推送 RootFS 分片 #{shard_idx} 失败: {e}"));
+                        let err = format!("推送 RootFS 分片 #{shard_idx} 失败: {e}");
+                        engine.push_log(format!("[ERROR] {err}"));
+                        upload_err = Some(err);
                     }
                 }
             }

@@ -1,3 +1,16 @@
+### 2026-12-16 依据用户导出日志根治升级覆盖 `ios-root` 报「后台沙箱写入线程异常终止」
+
+1. **用户现场日志诊断（`KLE-AL00U`，`harmonios-logs-20261216-192409.log`）**：
+   - 用户旧版 `v1000488`（`IOS_ROOT_APPS=193`）覆盖安装新版 IPSW，在 `44%`（`100,871 文件 / 34.5 MB`，即小文件/软链分片 #10–#11）失败并仅报通用错误「后台沙箱写入线程异常终止」，沙盒残留 `.ios-root-shard-1.tar`（21 MB），且 300 条高频进度行把真实日志挤出 `job.logs`。
+   - 定位 3 个叠加缺陷：
+     1. **真实错误被吞掉**：[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) 在 `build_res` 返回 `Err("后台沙箱写入线程异常终止")` 时仅执行 `let _ = h.join(); return Err(e);`，丢弃了 `pusher_handle.join()` 返回的真实 `tar -xmof` / `hdc file send` 错误。
+     2. **旧版 `ios-root` 脏目录与新 tar 软链/文件冲突**：旧版已运行过的 `ios-root/` 中残留旧 `System`/`Applications`/`usr`/`Library`/`var`/`tmp`/`etc`/`private/var/staged_system_apps` 目录或文件，覆盖解压时 toybox `tar -xmof` 对目录覆文件或文件覆目录直接报 `EISDIR`/`ENOTDIR` 中止。
+     3. **高频进度行刷爆 `job.logs`（`MAX_LOGS=300`）**：连续数百条 `[44%] 流式解密解压写入 RootFS (...)` 将真正有价值的 `streamed shard`、`[HDC]` 与 `[ERROR]` 诊断挤出环形缓冲。
+2. **修复（[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)）**：
+   - 新增 `prepare_clean_ios_root_for_full_stream()`：全量覆盖 RootFS 前先清理旧只读系统目录及顶层软链路径（`System`/`Applications`/`usr`/`Library`/`bin`/`sbin`/`Developer`/`var`/`tmp`/`etc`/`private/var/staged_system_apps`），**完整保留 `ios-root/private/var/` 下的用户 IPA 应用与用户数据**；
+   - `build_res` 失败时优先回传 `pusher_handle.join()` 的真实错误，且 `spawn_double_buffered_shard_pusher` 在上传/解压出错时立即写入 `[ERROR]` 日志并清理全部 `.ios-root-shard*.tar`；
+   - `set_progress()` 对连续的高频流式进度行原地折叠更新，避免冲刷 `job.logs`。
+
 ### 2026-12-16 安装器新增一键采集与系统分享诊断日志（`.log`）
 
 1. **功能实现**：
