@@ -213,6 +213,41 @@ struct BlkxPartition {
     chunks: Vec<BlkxChunk>,
 }
 
+/// Hint the OS kernel (Linux / HarmonyOS) to drop page-cache pages for `file`
+/// so multi-GB DMG reads and 100k+ extracted RootFS writes do not bloat RSS /
+/// cgroup memory during on-device IPSW import.
+pub(crate) fn drop_file_page_cache(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+    }
+}
+
+/// Hint the OS kernel to drop page cache for a file path if readable.
+pub(crate) fn drop_path_page_cache(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(f) = File::open(path) {
+            drop_file_page_cache(&f);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+    }
+}
+
 /// Random-access block image over either a raw filesystem/GPT image or a UDIF `.dmg`.
 pub struct DiskImage {
     file: File,
@@ -222,12 +257,18 @@ pub struct DiskImage {
     is_udif: bool,
     // Small direct-mapped 4 KiB page cache for raw APFS B-tree node reads
     raw_page_cache: Vec<(u64, [u8; 4096])>,
-    // Small LRU cache for inflated UDIF zlib chunks (key = data_fork_offset + comp_offset)
+    // Byte-bounded LRU cache for inflated UDIF zlib chunks (key = data_fork_offset + comp_offset)
     zlib_chunk_cache: std::collections::VecDeque<(u64, Vec<u8>)>,
+    zlib_cache_bytes: usize,
+    // Periodic read counter to evict kernel page cache on huge sequential/random DMG scans
+    bytes_read_since_advise: u64,
 }
 
 const RAW_CACHE_SLOTS: usize = 512; // 2 MiB of hot APFS omap/B-tree blocks
 const ZLIB_CACHE_SLOTS: usize = 32;
+const ZLIB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024; // Hard 16 MiB RAM cap for UDIF chunk cache
+const ZLIB_CACHE_SINGLE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const DMG_FADVISE_INTERVAL_BYTES: u64 = 64 * 1024 * 1024; // Drop DMG page cache every 64 MiB read
 
 impl DiskImage {
     pub fn open(path: &Path) -> Result<Self> {
@@ -258,6 +299,8 @@ impl DiskImage {
                     is_udif: true,
                     raw_page_cache: Vec::new(),
                     zlib_chunk_cache: std::collections::VecDeque::with_capacity(ZLIB_CACHE_SLOTS),
+                    zlib_cache_bytes: 0,
+                    bytes_read_since_advise: 0,
                 });
             }
         }
@@ -269,6 +312,8 @@ impl DiskImage {
             is_udif: false,
             raw_page_cache: vec![(u64::MAX, [0u8; 4096]); RAW_CACHE_SLOTS],
             zlib_chunk_cache: std::collections::VecDeque::new(),
+            zlib_cache_bytes: 0,
+            bytes_read_since_advise: 0,
         })
     }
 
@@ -287,14 +332,35 @@ impl DiskImage {
             .unwrap_or(0)
     }
 
+    fn note_disk_read(&mut self, n: usize) {
+        self.bytes_read_since_advise = self.bytes_read_since_advise.saturating_add(n as u64);
+        if self.bytes_read_since_advise >= DMG_FADVISE_INTERVAL_BYTES {
+            self.bytes_read_since_advise = 0;
+            drop_file_page_cache(&self.file);
+        }
+    }
+
     pub fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        self.read_into(offset, &mut out)?;
+        Ok(out)
+    }
+
+    /// Zero-allocation read directly into caller's buffer (avoids millions of
+    /// 4 KiB `Vec<u8>` allocations during 100k+ file APFS tree walks).
+    pub fn read_into(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
+        let len = out.len();
+        if len == 0 {
+            return Ok(());
+        }
         if !self.is_udif {
             // Fast path for single 4 KiB APFS B-tree / omap block reads
             if len == 4096 && (offset & 0xfff) == 0 && !self.raw_page_cache.is_empty() {
                 let page_no = offset >> 12;
                 let slot = (page_no as usize) & (RAW_CACHE_SLOTS - 1);
                 if self.raw_page_cache[slot].0 == page_no {
-                    return Ok(self.raw_page_cache[slot].1.to_vec());
+                    out.copy_from_slice(&self.raw_page_cache[slot].1);
+                    return Ok(());
                 }
                 self.file
                     .seek(SeekFrom::Start(offset))
@@ -303,19 +369,21 @@ impl DiskImage {
                     .read_exact(&mut self.raw_page_cache[slot].1)
                     .map_err(|e| format!("raw image read at {offset:#x}: {e}"))?;
                 self.raw_page_cache[slot].0 = page_no;
-                return Ok(self.raw_page_cache[slot].1.to_vec());
+                out.copy_from_slice(&self.raw_page_cache[slot].1);
+                self.note_disk_read(4096);
+                return Ok(());
             }
-            let mut out = vec![0u8; len];
             self.file
                 .seek(SeekFrom::Start(offset))
                 .map_err(|e| e.to_string())?;
             self.file
-                .read_exact(&mut out)
+                .read_exact(out)
                 .map_err(|e| format!("raw image read at {offset:#x}: {e}"))?;
-            return Ok(out);
+            self.note_disk_read(len);
+            return Ok(());
         }
 
-        let mut out = vec![0u8; len];
+        out.fill(0);
         let mut remaining = len;
         let mut dst_pos = 0usize;
         let mut cur_off = offset;
@@ -371,42 +439,62 @@ impl DiskImage {
                     self.file
                         .read_exact(&mut out[dst_pos..dst_pos + step])
                         .map_err(|e| format!("UDIF raw chunk read: {e}"))?;
+                    self.note_disk_read(step);
                 }
-                // Zlib compressed chunk (with LRU cache so repeated B-tree reads avoid re-inflating)
+                // Zlib compressed chunk (byte-bounded LRU cache <= 16 MiB)
                 0x8000_0005 => {
                     let foff = self.data_fork_offset + chunk.comp_offset;
                     let cached_pos = self.zlib_chunk_cache.iter().position(|(k, _)| *k == foff);
-                    let decompressed: &[u8] = if let Some(pos) = cached_pos {
+                    if let Some(pos) = cached_pos {
                         if pos != 0 {
                             if let Some(item) = self.zlib_chunk_cache.remove(pos) {
                                 self.zlib_chunk_cache.push_front(item);
                             }
                         }
-                        &self.zlib_chunk_cache[0].1
+                        let decompressed = &self.zlib_chunk_cache[0].1;
+                        if chunk_byte_offset + step > decompressed.len() {
+                            return Err("UDIF zlib chunk shorter than sector count".into());
+                        }
+                        out[dst_pos..dst_pos + step].copy_from_slice(
+                            &decompressed[chunk_byte_offset..chunk_byte_offset + step],
+                        );
                     } else {
                         self.file
                             .seek(SeekFrom::Start(foff))
                             .map_err(|e| e.to_string())?;
-                        let mut compressed = vec![0u8; chunk.comp_length as usize];
+                        let comp_len = chunk.comp_length as usize;
+                        let mut compressed = vec![0u8; comp_len];
                         self.file
                             .read_exact(&mut compressed)
                             .map_err(|e| format!("UDIF zlib chunk read: {e}"))?;
+                        self.note_disk_read(comp_len);
                         let mut decoder = ZlibDecoder::new(&compressed[..]);
                         let mut buf = Vec::with_capacity(chunk_total_bytes);
                         decoder
                             .read_to_end(&mut buf)
                             .map_err(|e| format!("UDIF zlib inflate: {e}"))?;
-                        if self.zlib_chunk_cache.len() >= ZLIB_CACHE_SLOTS {
-                            self.zlib_chunk_cache.pop_back();
+                        drop(compressed);
+                        if chunk_byte_offset + step > buf.len() {
+                            return Err("UDIF zlib chunk shorter than sector count".into());
                         }
-                        self.zlib_chunk_cache.push_front((foff, buf));
-                        &self.zlib_chunk_cache[0].1
-                    };
-                    if chunk_byte_offset + step > decompressed.len() {
-                        return Err("UDIF zlib chunk shorter than sector count".into());
+                        out[dst_pos..dst_pos + step]
+                            .copy_from_slice(&buf[chunk_byte_offset..chunk_byte_offset + step]);
+                        let buf_len = buf.len();
+                        if buf_len <= ZLIB_CACHE_SINGLE_MAX_BYTES {
+                            while self.zlib_chunk_cache.len() >= ZLIB_CACHE_SLOTS
+                                || (self.zlib_cache_bytes.saturating_add(buf_len)
+                                    > ZLIB_CACHE_MAX_BYTES
+                                    && !self.zlib_chunk_cache.is_empty())
+                            {
+                                if let Some((_, evicted)) = self.zlib_chunk_cache.pop_back() {
+                                    self.zlib_cache_bytes =
+                                        self.zlib_cache_bytes.saturating_sub(evicted.len());
+                                }
+                            }
+                            self.zlib_cache_bytes = self.zlib_cache_bytes.saturating_add(buf_len);
+                            self.zlib_chunk_cache.push_front((foff, buf));
+                        }
                     }
-                    out[dst_pos..dst_pos + step]
-                        .copy_from_slice(&decompressed[chunk_byte_offset..chunk_byte_offset + step]);
                 }
                 other => {
                     return Err(format!(
@@ -419,7 +507,7 @@ impl DiskImage {
             dst_pos += step;
             remaining -= step;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -524,14 +612,11 @@ impl Read for ContainerSlice {
             return Ok(0);
         }
         let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
-        let bytes = self
-            .image
-            .read_at(self.base_offset + self.pos, avail)
+        self.image
+            .read_into(self.base_offset + self.pos, &mut buf[..avail])
             .map_err(std::io::Error::other)?;
-        let n = bytes.len().min(buf.len());
-        buf[..n].copy_from_slice(&bytes[..n]);
-        self.pos += n as u64;
-        Ok(n)
+        self.pos += avail as u64;
+        Ok(avail)
     }
 }
 
@@ -828,7 +913,13 @@ impl ApfsReader {
             File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?,
         );
         match vol.read_file_to(&abs, &mut out) {
-            Ok(_) => Ok(true),
+            Ok(written) => {
+                let _ = std::io::Write::flush(&mut out);
+                if written >= 256 * 1024 {
+                    drop_file_page_cache(out.get_ref());
+                }
+                Ok(true)
+            }
             Err(apfs::ApfsError::FileNotFound(_)) | Err(apfs::ApfsError::NotADirectory(_)) => {
                 drop(out);
                 let _ = std::fs::remove_file(dest);
@@ -1078,6 +1169,12 @@ impl ApfsReader {
                         };
                         let wrote_empty = out.writer.is_none();
                         let created_path = !wrote_empty;
+                        if let Some(mut bw) = out.writer.take() {
+                            let _ = std::io::Write::flush(&mut bw);
+                            if res.as_ref().is_ok_and(|&w| w >= 256 * 1024) {
+                                drop_file_page_cache(bw.get_ref());
+                            }
+                        }
                         drop(out);
                         match res {
                             Ok(written) => {
@@ -1281,6 +1378,12 @@ impl ApfsReader {
                         };
                         let wrote_empty = out.writer.is_none();
                         let created_path = !wrote_empty;
+                        if let Some(mut bw) = out.writer.take() {
+                            let _ = std::io::Write::flush(&mut bw);
+                            if res.as_ref().is_ok_and(|&w| w >= 256 * 1024) {
+                                drop_file_page_cache(bw.get_ref());
+                            }
+                        }
                         drop(out);
                         match res {
                             Ok(written) => {
@@ -1944,11 +2047,7 @@ pub fn extract_sysroot_resources_with_reader(
             return Ok(false);
         };
         for vol_idx in 0..reader.volumes().len() {
-            if let Some(bytes) = reader.read_file(vol_idx, rel)? {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(dest, bytes).map_err(|e| e.to_string())?;
+            if reader.extract_file_to_path(vol_idx, rel, dest)? {
                 return Ok(true);
             }
         }

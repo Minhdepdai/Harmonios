@@ -1609,6 +1609,7 @@ void RunVirtualProcessThread(SpawnJob job)
             (arg1.find("CoreAuthentication") != std::string::npos) ||
             (arg1.find("AppSSO") != std::string::npos) ||
             (arg1.find("com.apple.dasd") != std::string::npos) ||
+            (arg1.find("assistivetouchd") != std::string::npos) ||
             (arg1.find("PosterBoard") != std::string::npos) ||
             (arg1.find("CollectionsPoster") != std::string::npos) ||
             (arg1.find("MercuryPoster") != std::string::npos) ||
@@ -1741,6 +1742,11 @@ void RunVirtualProcessThread(SpawnJob job)
              job.guestExecutable.find("/lsd") != std::string::npos ||
              job.guestExecutable.find("/installd") != std::string::npos ||
              job.guestExecutable.find("coreservicesd") != std::string::npos)) {
+            owner->session.customEnvp.push_back("OS_ACTIVITY_DT_MODE=1");
+        } else if (job.guestExecutable.find("PosterBoard") != std::string::npos ||
+                   job.guestExecutable.find("MercuryPoster") != std::string::npos ||
+                   job.guestExecutable.find("CollectionsPoster") != std::string::npos ||
+                   job.guestExecutable.find("InfographPoster") != std::string::npos) {
             owner->session.customEnvp.push_back("OS_ACTIVITY_DT_MODE=1");
         }
         const bool isIconServices =

@@ -110,6 +110,19 @@ pub type FileStat =
     unsafe extern "C" fn(*const c_void, i32, *const u8, usize, u32, *mut u8, usize) -> u32;
 pub type CodeSignatureBlob = unsafe extern "C" fn(*const c_void, u32, u64, u64) -> u32;
 pub type ResolveFileId = unsafe extern "C" fn(*const c_void, u64, u64, *mut u8, *mut usize) -> u32;
+pub type Xattr = unsafe extern "C" fn(
+    *const c_void,
+    u32,
+    i32,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    *mut u8,
+    usize,
+    u32,
+    *mut usize,
+) -> u32;
 pub type ValidateDynamicThread = unsafe extern "C" fn(*const c_void, u64, u64, u32) -> u32;
 pub use network::{
     HmNetAddress, HmNetPollFd, NetConnect, NetFcntl, NetPoll, NetReceive, NetSend, NetShutdown,
@@ -238,6 +251,7 @@ pub struct Process {
     pub(crate) duplicate: Option<Duplicate>,
     pub(crate) file_stat: Option<FileStat>,
     pub(crate) read_directory: Option<ReadDirectory>,
+    pub(crate) xattr: Option<Xattr>,
     pub(crate) file_read: Option<FileRead>,
     pub(crate) file_read_into: Option<FileReadInto>,
     pub(crate) file_write: Option<FileWrite>,
@@ -443,6 +457,7 @@ impl Process {
             duplicate: None,
             file_stat: None,
             read_directory: None,
+            xattr: None,
             file_read: None,
             file_read_into: None,
             file_write: None,
@@ -2120,15 +2135,37 @@ impl Process {
                 }
             }
 
-            Syscall::Getxattr | Syscall::Fgetxattr => {
-                self.complete_bsd_errno(frame, Errno::Enoattr)
-            }
-            Syscall::Setxattr
-            | Syscall::Fsetxattr
-            | Syscall::Removexattr
-            | Syscall::Fremovexattr
-            | Syscall::Listxattr
-            | Syscall::Flistxattr => self.complete_bsd_ok(frame, 0),
+            Syscall::Getxattr => match files::xattr(self, frame, 0) {
+                Some(Ok(n)) => self.complete_bsd_ok(frame, n),
+                Some(Err(err)) => self.complete_bsd_status(frame, err),
+                None => self.complete_bsd_errno(frame, Errno::Enoattr),
+            },
+            Syscall::Fgetxattr => match files::xattr(self, frame, 1) {
+                Some(Ok(n)) => self.complete_bsd_ok(frame, n),
+                Some(Err(err)) => self.complete_bsd_status(frame, err),
+                None => self.complete_bsd_errno(frame, Errno::Enoattr),
+            },
+            Syscall::Setxattr => match files::xattr(self, frame, 2) {
+                Some(Ok(n)) => self.complete_bsd_ok(frame, n),
+                Some(Err(err)) => self.complete_bsd_status(frame, err),
+                None => self.complete_bsd_ok(frame, 0),
+            },
+            Syscall::Fsetxattr => match files::xattr(self, frame, 3) {
+                Some(Ok(n)) => self.complete_bsd_ok(frame, n),
+                Some(Err(err)) => self.complete_bsd_status(frame, err),
+                None => self.complete_bsd_ok(frame, 0),
+            },
+            Syscall::Removexattr => match files::xattr(self, frame, 4) {
+                Some(Ok(n)) => self.complete_bsd_ok(frame, n),
+                Some(Err(err)) => self.complete_bsd_status(frame, err),
+                None => self.complete_bsd_ok(frame, 0),
+            },
+            Syscall::Fremovexattr => match files::xattr(self, frame, 5) {
+                Some(Ok(n)) => self.complete_bsd_ok(frame, n),
+                Some(Err(err)) => self.complete_bsd_status(frame, err),
+                None => self.complete_bsd_ok(frame, 0),
+            },
+            Syscall::Listxattr | Syscall::Flistxattr => self.complete_bsd_ok(frame, 0),
 
             Syscall::Statfs | Syscall::Statfs64 => self.dispatch_statfs(frame, false),
             Syscall::Fstatfs | Syscall::Fstatfs64 => self.dispatch_statfs(frame, true),
@@ -4221,6 +4258,16 @@ pub unsafe extern "C" fn hm_process_set_directory_reader(
 ) {
     if let Some(process) = process.as_mut() {
         process.read_directory = read;
+    }
+}
+
+/// # Safety
+/// Configure before guest execution; callback performs extended attribute
+/// queries and updates against resolved simulator paths or open host fds.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_xattr(process: *mut Process, callback: Option<Xattr>) {
+    if let Some(process) = process.as_mut() {
+        process.xattr = callback;
     }
 }
 

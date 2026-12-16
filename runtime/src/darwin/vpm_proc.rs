@@ -2838,7 +2838,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     let stamp_path = xpc_dir.join(".launchd.compiled_only_v47");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready)
@@ -3096,11 +3096,13 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.chronod",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
+        "com.apple.assistivetouchd",
     ];
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
         "com.apple.chronod",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
+        "com.apple.assistivetouchd",
     ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
@@ -3389,7 +3391,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={}\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1\n",
             targets_arr.len(),
             new_cache_len,
             u8::from(pkd_daemon_ready)

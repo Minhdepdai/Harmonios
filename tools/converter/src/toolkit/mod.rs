@@ -769,6 +769,18 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
         }
     }
 
+    // Build `libhm_iosboot.so` now if Pass 1 didn't have `/usr/lib/dyld` or
+    // `/usr/lib/libobjc-trampolines.dylib` yet (they live in RootFS on iOS 17–27).
+    let boot_so = sysroot_dir.join("libhm_iosboot.so");
+    if !boot_so.is_file() {
+        let dyld_bin = sysroot_dir.join("usr/lib/dyld");
+        let objc_bin = sysroot_dir.join("usr/lib/libobjc-trampolines.dylib");
+        if dyld_bin.is_file() && objc_bin.is_file() {
+            macho::build_iosboot_so(&dyld_bin, &objc_bin, &boot_so, true, 8)?;
+            let _ = std::fs::write(sysroot_dir.join(".iosboot_v2"), b"1");
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&work_dir);
     emit_progress(100, &format!("Ready ({ver_label})"));
     Ok(())

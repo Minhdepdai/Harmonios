@@ -3563,7 +3563,34 @@ impl MachHub {
                                     .unwrap_or(0);
                                 let mut i = start_off;
                                 while i < slice.len() && out.len() < 540 {
-                                    if (0x20..=0x7e).contains(&slice[i]) {
+                                    // Detect UTF-16LE ASCII runs (bplist17 NSString payload)
+                                    if i + 5 < slice.len()
+                                        && (0x20..=0x7e).contains(&slice[i])
+                                        && slice[i + 1] == 0
+                                        && (0x20..=0x7e).contains(&slice[i + 2])
+                                        && slice[i + 3] == 0
+                                        && (0x20..=0x7e).contains(&slice[i + 4])
+                                        && slice[i + 5] == 0
+                                    {
+                                        let mut u16_str = String::new();
+                                        while i + 1 < slice.len()
+                                            && (0x20..=0x7e).contains(&slice[i])
+                                            && slice[i + 1] == 0
+                                        {
+                                            u16_str.push(slice[i] as char);
+                                            i += 2;
+                                        }
+                                        let trimmed = u16_str.trim();
+                                        if trimmed.len() >= 3 {
+                                            if !out.is_empty() {
+                                                out.push_str(" | ");
+                                            }
+                                            let take = trimmed
+                                                .len()
+                                                .min(540usize.saturating_sub(out.len()));
+                                            out.push_str(&trimmed[..take]);
+                                        }
+                                    } else if (0x20..=0x7e).contains(&slice[i]) {
                                         let start = i;
                                         while i < slice.len() && (0x20..=0x7e).contains(&slice[i]) {
                                             i += 1;

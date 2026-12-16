@@ -88,6 +88,9 @@ typedef uint32_t (*HmDuplicate)(const void *, int32_t, int32_t *);
 void hm_process_set_files(HmProcess *process, HmOpen open, HmClose close, HmDuplicate duplicate);
 typedef uint32_t (*HmReadDirectory)(const void *, int32_t, uint8_t *, size_t, size_t *, int64_t *);
 void hm_process_set_directory_reader(HmProcess *process, HmReadDirectory read);
+typedef uint32_t (*HmXattr)(const void *, uint32_t, int32_t, const uint8_t *, size_t,
+    const uint8_t *, size_t, uint8_t *, size_t, uint32_t, size_t *);
+void hm_process_set_xattr(HmProcess *process, HmXattr callback);
 // C ABI network address. Port is in host byte order; IPv4 address[0..3]
 // contains network-order bytes. family is Darwin AF_INET=2 or AF_INET6=30.
 typedef struct {

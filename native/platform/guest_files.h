@@ -19,6 +19,9 @@ extern "C" uint32_t hm_guest_file_seek(const void *context, int32_t descriptor,
     int64_t offset, uint32_t whence, int64_t *position);
 extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descriptor,
     uint8_t *output, size_t size, size_t *count, int64_t *position);
+extern "C" uint32_t hm_guest_xattr(const void *context, uint32_t op, int32_t descriptor,
+    const uint8_t *path, size_t pathSize, const uint8_t *name, size_t nameSize,
+    uint8_t *value, size_t valueSize, uint32_t options, size_t *outSize);
 extern "C" uint32_t hm_convert_linux_dirents(const uint8_t *input, size_t inputSize,
     uint8_t *output, size_t capacity, size_t *count, int64_t *cookie);
 extern "C" uint32_t hm_guest_file_write(const void *, int32_t descriptor,

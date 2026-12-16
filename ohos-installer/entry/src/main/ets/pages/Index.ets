@@ -2,7 +2,7 @@ import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { productViewManager } from '@kit.AppGalleryKit';
-import { SymbolGlyphModifier } from '@kit.ArkUI';
+import { SymbolGlyphModifier, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -113,6 +113,23 @@ struct Index {
   private activeQueueItemId: number = 0;
   private activeQueueJobSubmitted: boolean = false;
   private queueAdvancing: boolean = false;
+  private keepScreenOnActive: boolean = false;
+
+  private syncKeepScreenOn(shouldKeepOn: boolean): void {
+    if (this.keepScreenOnActive === shouldKeepOn) {
+      return;
+    }
+    this.keepScreenOnActive = shouldKeepOn;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (!context) {
+        return;
+      }
+      window.getLastWindow(context).then((win: window.Window) => {
+        win.setWindowKeepScreenOn(shouldKeepOn).catch(() => {});
+      }).catch(() => {});
+    } catch (_) {}
+  }
 
   aboutToAppear(): void {
     this.pageVisible = true;
@@ -134,6 +151,7 @@ struct Index {
   aboutToDisappear(): void {
     this.pageVisible = false;
     this.stopPolling();
+    this.syncKeepScreenOn(false);
     this.closeActiveIpswFd();
   }
 
@@ -467,6 +485,7 @@ struct Index {
     this.lastSnapshotRaw = raw;
     this.snapshot = snap;
     this.syncAppLists(snap);
+    this.syncKeepScreenOn(snap.job.running || this.hasActiveInstallQueue());
     if (snap.pendingAuthUrl && snap.pendingAuthUrl.length > 0 && snap.pendingAuthUrl !== this.authUrl) {
       this.authUrl = snap.pendingAuthUrl;
       this.authSheetVisible = true;

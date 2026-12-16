@@ -1723,29 +1723,33 @@ impl OhosInstallerEngine {
         let runtime_signed = work.join("hmruntime-signed.hsp");
         let entry_signed = work.join("harmonios-signed.hap");
 
+        // Sign sequentially on device and delete each unsigned artifact immediately
+        // so peak RSS never multiplies 4x across 250-400 MB HSP packages.
         let sign_jobs = [
-            (ioscache_unsigned.as_path(), ioscache_signed.as_path()),
-            (iossystm_unsigned.as_path(), iossystm_signed.as_path()),
-            (runtime_src, runtime_signed.as_path()),
-            (entry_src, entry_signed.as_path()),
+            ("ioscache.hsp", ioscache_unsigned.as_path(), ioscache_signed.as_path(), true),
+            ("iossystm.hsp", iossystm_unsigned.as_path(), iossystm_signed.as_path(), true),
+            ("hmruntime.hsp", runtime_src, runtime_signed.as_path(), target_version_code != bundled_version_code),
+            ("harmonios.hap", entry_src, entry_signed.as_path(), target_version_code != bundled_version_code),
         ];
-        std::thread::scope(|s| -> Result<(), String> {
-            let handles: Vec<_> = sign_jobs
-                .iter()
-                .map(|&(src, dst)| {
-                    let signing_ref = &signing;
-                    s.spawn(move || sign_hap_native(signing_ref, src, dst))
-                })
-                .collect();
-            for h in handles {
-                h.join().map_err(|_| "并行签名线程异常终止".to_string())??;
+        for (idx, &(label, src, dst, remove_src)) in sign_jobs.iter().enumerate() {
+            self.check_job_cancelled().inspect_err(|_| {
+                let _ = fs::remove_dir_all(&sim_work);
+                let _ = fs::remove_file(&ioscache_unsigned);
+                let _ = fs::remove_file(&iossystm_unsigned);
+                let _ = fs::remove_file(&runtime_unsigned);
+                let _ = fs::remove_file(&entry_unsigned);
+                let _ = fs::remove_file(&ioscache_signed);
+                let _ = fs::remove_file(&iossystm_signed);
+                let _ = fs::remove_file(&runtime_signed);
+                let _ = fs::remove_file(&entry_signed);
+            })?;
+            self.set_progress(67 + idx as u8, format!("正在签名 {label}..."));
+            sign_hap_native(&signing, src, dst)?;
+            if remove_src {
+                let _ = fs::remove_file(src);
             }
-            Ok(())
-        })?;
-        let _ = fs::remove_file(&ioscache_unsigned);
-        let _ = fs::remove_file(&iossystm_unsigned);
-        let _ = fs::remove_file(&runtime_unsigned);
-        let _ = fs::remove_file(&entry_unsigned);
+        }
+        harmonios_converter::toolkit::cache::clear_memo();
 
         self.check_job_cancelled().inspect_err(|_| {
             let _ = fs::remove_dir_all(&sim_work);
@@ -2570,6 +2574,7 @@ impl OhosInstallerEngine {
         );
         harmonios_converter::toolkit::set_progress_hook(None);
         let repacked = repacked_res?;
+        harmonios_converter::toolkit::cache::clear_memo();
         if let Ok(mut job) = self.job.lock() {
             job.bundle_id = repacked.bundle_id.clone();
             job.app_name = repacked.app_name.clone();

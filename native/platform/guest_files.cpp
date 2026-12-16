@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <dirent.h>
 #include <deque>
 #include <sys/file.h>
@@ -1190,6 +1191,17 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (fd < 0) {
             const int err = errno;
             const uint32_t dErr = (err == ELOOP && (flags & 0x0100U)) ? 62U : DarwinError(err);
+#if defined(__OHOS__)
+            if (resolved.canonicalGuest.find("MercuryPoster") != std::string::npos) {
+                static std::atomic<int> s_mpOpenErrLogs{0};
+                const int n = s_mpOpenErrLogs.fetch_add(1, std::memory_order_relaxed);
+                if (n < 40) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMP",
+                        "[mp-open-err#%d] err=%u flags=0x%x path=%{public}s",
+                        n, dErr, flags, resolved.canonicalGuest.c_str());
+                }
+            }
+#endif
             logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), dErr);
             return dErr;
         }
@@ -1205,6 +1217,17 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
             }
         }
         logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), 0);
+#if defined(__OHOS__)
+        if (resolved.canonicalGuest.find("MercuryPoster") != std::string::npos) {
+            static std::atomic<int> s_mpOpenLogs{0};
+            const int n = s_mpOpenLogs.fetch_add(1, std::memory_order_relaxed);
+            if (n < 80) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMP",
+                    "[mp-open#%{public}d] fd=%{public}d flags=0x%{public}x path=%{public}s",
+                    n, fd, flags, resolved.canonicalGuest.c_str());
+            }
+        }
+#endif
         *descriptor = fd;
         return 0;
     }
@@ -1808,8 +1831,178 @@ extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descrip
         }
     }
     *position = base;
+#if defined(__OHOS__)
+    if (isSim) {
+        char fdLink[64];
+        char fdTarget[512];
+        std::snprintf(fdLink, sizeof(fdLink), "/proc/self/fd/%d", descriptor);
+        const ssize_t flen = readlink(fdLink, fdTarget, sizeof(fdTarget) - 1);
+        if (flen > 0) {
+            fdTarget[flen] = '\0';
+            if (std::strstr(fdTarget, "MercuryPoster") != nullptr) {
+                static std::atomic<int> s_mpDirLogs{0};
+                const int n = s_mpDirLogs.fetch_add(1, std::memory_order_relaxed);
+                if (n < 60) {
+                    std::string names;
+                    for (size_t off = 0; off + 21 <= *count;) {
+                        uint16_t rl = 0, nl = 0;
+                        std::memcpy(&rl, output + off + 16, 2);
+                        std::memcpy(&nl, output + off + 18, 2);
+                        if (rl < 21 || off + rl > *count) break;
+                        if (!names.empty()) names.push_back(',');
+                        names.append(reinterpret_cast<const char *>(output + off + 21), nl);
+                        off += rl;
+                    }
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMP",
+                        "[mp-dir#%d] fd=%d err=%u bytes=%zu size=%zu path=%{public}s entries=[%{public}s]",
+                        n, descriptor, error, *count, size, fdTarget, names.c_str());
+                }
+            }
+        }
+    }
+#endif
     return error;
 #endif
+}
+
+extern "C" uint32_t hm_guest_xattr(const void *context, uint32_t op, int32_t descriptor,
+    const uint8_t *path, size_t pathSize, const uint8_t *name, size_t nameSize,
+    uint8_t *value, size_t valueSize, uint32_t options, size_t *outSize)
+{
+    if (outSize) *outSize = 0;
+    const auto *image = static_cast<const HmCacheImage *>(context);
+    const bool isPathOp = (op == 0 || op == 2 || op == 4);
+    const bool isFdOp = (op == 1 || op == 3 || op == 5);
+    if (!isPathOp && !isFdOp) return 22; // EINVAL
+    if (!name || nameSize == 0 || nameSize > 240) return 22; // EINVAL
+    if (isPathOp && (!path || pathSize == 0)) return 22;
+    if (isFdOp && descriptor < 0) return 9; // EBADF
+
+    std::string hostPath;
+    if (isPathOp) {
+        if (!image || !image->fullSimulatorRoot) {
+            return (op == 2) ? 0 : 93; // ENOATTR on get/remove, ok on set outside sim
+        }
+        SimResolvedPath resolved {};
+        const bool followSymlinks = (options & 1U) == 0;
+        if (const uint32_t rErr = ResolveSimPath(
+                image,
+                std::string_view(reinterpret_cast<const char *>(path), pathSize),
+                followSymlinks,
+                resolved)) {
+            return rErr;
+        }
+        if ((op == 2 || op == 4) && resolved.kind == SimResolvedPath::Kind::Normal &&
+            IsSimReadOnlyGuestPath(resolved.canonicalGuest)) {
+            return 30; // EROFS
+        }
+        hostPath = std::move(resolved.hostPath);
+    }
+
+    char attrName[256];
+#if defined(__APPLE__)
+    if (nameSize >= sizeof(attrName)) return 63; // ENAMETOOLONG
+    std::memcpy(attrName, name, nameSize);
+    attrName[nameSize] = '\0';
+#else
+    if (5 + nameSize >= sizeof(attrName)) return 63; // ENAMETOOLONG
+    std::memcpy(attrName, "user.", 5);
+    std::memcpy(attrName + 5, name, nameSize);
+    attrName[5 + nameSize] = '\0';
+#endif
+
+    const bool noFollow = (options & 1U) != 0;
+    if (op == 0 || op == 1) {
+        // getxattr / fgetxattr
+        void *dst = valueSize > 0 ? static_cast<void *>(value) : nullptr;
+        size_t cap = valueSize > 0 ? valueSize : 0;
+        ssize_t r = -1;
+#if defined(__APPLE__)
+        const int appleOpts = noFollow ? XATTR_NOFOLLOW : 0;
+        r = (op == 1)
+            ? fgetxattr(descriptor, attrName, dst, cap, 0, appleOpts)
+            : getxattr(hostPath.c_str(), attrName, dst, cap, 0, appleOpts);
+#else
+        r = (op == 1)
+            ? fgetxattr(descriptor, attrName, dst, cap)
+            : (noFollow ? lgetxattr(hostPath.c_str(), attrName, dst, cap)
+                        : getxattr(hostPath.c_str(), attrName, dst, cap));
+#endif
+        if (r < 0) {
+            const int err = errno;
+            if (err == ENODATA || err == ENOTSUP || err == EOPNOTSUPP
+#if defined(ENOATTR)
+                || err == ENOATTR
+#endif
+            ) {
+                return 93; // Darwin ENOATTR
+            }
+            return DarwinError(err);
+        }
+        if (outSize) *outSize = static_cast<size_t>(r);
+        return 0;
+    }
+
+    if (op == 2 || op == 3) {
+        // setxattr / fsetxattr
+        int setFlags = 0;
+        if (options & 2U) setFlags |= XATTR_CREATE;
+        if (options & 4U) setFlags |= XATTR_REPLACE;
+        int r = -1;
+#if defined(__APPLE__)
+        if (noFollow) setFlags |= XATTR_NOFOLLOW;
+        r = (op == 3)
+            ? fsetxattr(descriptor, attrName, value, valueSize, 0, setFlags)
+            : setxattr(hostPath.c_str(), attrName, value, valueSize, 0, setFlags);
+#else
+        r = (op == 3)
+            ? fsetxattr(descriptor, attrName, value, valueSize, setFlags)
+            : (noFollow ? lsetxattr(hostPath.c_str(), attrName, value, valueSize, setFlags)
+                        : setxattr(hostPath.c_str(), attrName, value, valueSize, setFlags));
+#endif
+        if (r < 0) {
+            const int err = errno;
+            if (err == ENOTSUP || err == EOPNOTSUPP) {
+#if defined(__OHOS__)
+                static std::atomic<int> s_notsupLogs{0};
+                if (s_notsupLogs.fetch_add(1, std::memory_order_relaxed) < 5) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
+                        "[xattr-notsup] op=%{public}u name=%{public}s path=%{public}s errno=%{public}d",
+                        op, attrName, hostPath.c_str(), err);
+                }
+#endif
+                return 0;
+            }
+            return DarwinError(err);
+        }
+        return 0;
+    }
+
+    // op == 4 || op == 5: removexattr / fremovexattr
+    int r = -1;
+#if defined(__APPLE__)
+    const int appleOpts = noFollow ? XATTR_NOFOLLOW : 0;
+    r = (op == 5)
+        ? fremovexattr(descriptor, attrName, appleOpts)
+        : removexattr(hostPath.c_str(), attrName, appleOpts);
+#else
+    r = (op == 5)
+        ? fremovexattr(descriptor, attrName)
+        : (noFollow ? lremovexattr(hostPath.c_str(), attrName)
+                    : removexattr(hostPath.c_str(), attrName));
+#endif
+    if (r < 0) {
+        const int err = errno;
+        if (err == ENODATA || err == ENOTSUP || err == EOPNOTSUPP
+#if defined(ENOATTR)
+            || err == ENOATTR
+#endif
+        ) {
+            return 93; // Darwin ENOATTR
+        }
+        return DarwinError(err);
+    }
+    return 0;
 }
 
 extern "C" uint32_t hm_guest_code_signature_blob(const void *context, uint32_t type,

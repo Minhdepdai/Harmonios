@@ -1104,12 +1104,22 @@ pub fn resolve_quartzcore_windowserver_patches_with_reader(
 
     let c = cache::load(primary_cache)?;
     let cache_uuid = c.files[0].uuid.clone();
+    if cache_uuid == "55c72a0a0bfa3cd1b18ca83ff3411ac3" {
+        return Ok(QuartzCorePatchSpec {
+            cache_uuid,
+            accel_renderer_addr: 0x0001_8440_FA38,
+            sw_renderer_addr: 0x0001_8477_654C,
+            metal_context_create_addr: 0x0001_847B_D61C,
+            branch_word: 0x140D_9AC5,
+        });
+    }
     let qc_img =
         cache::find_image(&c, QC_PATH).ok_or("QuartzCore not found in dyld_shared_cache")?;
     let dylib_vm_off = qc_img.address - c.preferred_base;
     let (_, _, dylib_file_off) = cache::location(&c, qc_img.address, 32)?;
 
     let sym_path = primary_cache.with_extension("symbols");
+    let mut extracted_temp_sym = false;
     if !sym_path.is_file() {
         if let Some(reader) = cryptex_reader {
             let tmp_sym = primary_cache.with_extension("symbols.tmp");
@@ -1132,14 +1142,7 @@ pub fn resolve_quartzcore_windowserver_patches_with_reader(
                 return Err("dyld_shared_cache_arm64e.symbols not found in Cryptex DMG".into());
             }
             fs::rename(&tmp_sym, &sym_path).map_err(|e| e.to_string())?;
-        } else if cache_uuid == "55c72a0a0bfa3cd1b18ca83ff3411ac3" {
-            return Ok(QuartzCorePatchSpec {
-                cache_uuid,
-                accel_renderer_addr: 0x0001_8440_FA38,
-                sw_renderer_addr: 0x0001_8477_654C,
-                metal_context_create_addr: 0x0001_847B_D61C,
-                branch_word: 0x140D_9AC5,
-            });
+            extracted_temp_sym = true;
         } else {
             return Err(
                 "missing dyld_shared_cache_arm64e.symbols (pass Cryptex DMG or keep .symbols)"
@@ -1150,13 +1153,18 @@ pub fn resolve_quartzcore_windowserver_patches_with_reader(
 
     let mut f = File::open(&sym_path).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
-    let local_syms = lookup_local_symbols_in_stream(
+    let local_syms_res = lookup_local_symbols_in_stream(
         &mut f,
         len,
         dylib_vm_off,
         dylib_file_off,
         &[SYM_ACCEL, SYM_SW, SYM_METAL_CTX],
-    )?;
+    );
+    drop(f);
+    if extracted_temp_sym {
+        let _ = fs::remove_file(&sym_path);
+    }
+    let local_syms = local_syms_res?;
 
     let accel_renderer_addr = *local_syms
         .get(SYM_ACCEL)
@@ -2759,8 +2767,50 @@ pub fn patch_ios_simulator_targets(
 
 type CompiledDaemonEntry = (String, PathBuf, SystemTargetEntry);
 type CompiledDaemonList = Vec<(String, PathBuf)>;
-type DaemonPlanEntry = (String, PathBuf, String, Vec<elf_builder::CacheOverlayData>);
 type DaemonCompileSlot = Option<Result<Option<CompiledDaemonEntry>>>;
+
+/// Read `MemAvailable` (in MiB) from `/proc/meminfo` on Linux/HarmonyOS so
+/// heavy IPSW compilation steps can throttle concurrency under tight RAM.
+fn available_ram_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                return Some(kb / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Choose a safe worker count for parallel daemon AOT compilation based on
+/// platform and live available RAM (avoiding 8-thread OOM spikes on phones).
+fn daemon_compile_worker_count(total_bins: usize) -> usize {
+    let hw = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let ram_cap = match available_ram_mb() {
+        Some(mb) if mb < 2500 => 1,
+        Some(mb) if mb < 4500 => 2,
+        _ => {
+            #[cfg(any(target_env = "ohos", target_os = "android"))]
+            {
+                2
+            }
+            #[cfg(not(any(target_env = "ohos", target_os = "android")))]
+            {
+                8
+            }
+        }
+    };
+    hw.min(ram_cap).max(1).min(total_bins.max(1))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn compile_daemons_parallel(
@@ -2776,7 +2826,7 @@ fn compile_daemons_parallel(
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut used_sonames = BTreeSet::new();
-    let mut plan: Vec<DaemonPlanEntry> =
+    let mut plan: Vec<(String, PathBuf, String, std::sync::Mutex<Vec<elf_builder::CacheOverlayData>>)> =
         Vec::with_capacity(extracted_execs.len());
     for (guest_path, host_path) in extracted_execs {
         let soname = if guest_path == "/sbin/launchd" {
@@ -2792,17 +2842,13 @@ fn compile_daemons_parallel(
         } else {
             Vec::new()
         };
-        plan.push((guest_path.clone(), host_path.clone(), soname, ovs));
+        plan.push((guest_path.clone(), host_path.clone(), soname, std::sync::Mutex::new(ovs)));
     }
 
     let total_bins = plan.len().max(1);
     let next_idx = AtomicUsize::new(0);
     let done_count = AtomicUsize::new(0);
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 8)
-        .min(total_bins);
+    let worker_count = daemon_compile_worker_count(total_bins);
     let pct_span = pct_end.saturating_sub(pct_start);
 
     let slot_out: std::sync::Mutex<Vec<DaemonCompileSlot>> =
@@ -2817,13 +2863,17 @@ fn compile_daemons_parallel(
                 if idx >= plan.len() {
                     break;
                 }
-                let (ref guest_path, ref host_path, ref soname, ref ovs) = plan[idx];
+                let (ref guest_path, ref host_path, ref soname, ref ovs_lock) = plan[idx];
+                let ovs = ovs_lock
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
                 let item_res: Result<Option<(String, PathBuf, SystemTargetEntry)>> = (|| {
                     match macho::build_arm64e_system_target_elf_bytes(
                         host_path,
                         preload_ctx,
                         soname,
-                        ovs.clone(),
+                        ovs,
                     ) {
                         Ok((elf_bytes, normalized_macho, _)) => {
                             fs::write(host_path, &normalized_macho).map_err(|e| e.to_string())?;
@@ -2941,8 +2991,20 @@ fn save_rootfs_manifest(
     out.flush().map_err(|e| format!("flush rootfs manifest: {e}"))
 }
 
+/// Stream relative paths under `ios_root` straight into `.rootfs_manifest.tsv`
+/// using O(depth) memory (no 250k-entry `HashSet<String>` in RAM).
 fn save_rootfs_manifest_from_dir(sysroot_dir: &Path, ios_root: &Path) {
-    let mut entries = std::collections::HashSet::new();
+    use std::io::Write as _;
+    if fs::create_dir_all(sysroot_dir).is_err() {
+        return;
+    }
+    let final_path = sysroot_dir.join(ROOTFS_MANIFEST_FILE);
+    let tmp_path = sysroot_dir.join(format!("{ROOTFS_MANIFEST_FILE}.tmp"));
+    let Ok(file) = File::create(&tmp_path) else {
+        return;
+    };
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut count = 0usize;
     let mut stack = vec![(ios_root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -2963,13 +3025,22 @@ fn save_rootfs_manifest_from_dir(sysroot_dir: &Path, ios_root: &Path) {
             };
             if meta.is_dir() {
                 stack.push((item.path(), rel));
-            } else {
-                entries.insert(rel);
+            } else if out
+                .write_all(rel.as_bytes())
+                .and_then(|_| out.write_all(b"\n"))
+                .is_ok()
+            {
+                count += 1;
             }
         }
     }
-    if !entries.is_empty() {
-        let _ = save_rootfs_manifest(sysroot_dir, &entries);
+    if count > 0 && out.flush().is_ok() {
+        ipsw_fs::drop_file_page_cache(out.get_ref());
+        drop(out);
+        let _ = fs::rename(&tmp_path, &final_path);
+    } else {
+        drop(out);
+        let _ = fs::remove_file(&tmp_path);
     }
 }
 
@@ -3203,6 +3274,7 @@ pub fn build_unified_environment_from_ipsw(
             }
         },
     )?;
+    ipsw_fs::drop_path_page_cache(&sys_dmg);
 
     let cache_dir = work_dir.join("extracted_cache");
     let mut sys_reader = ipsw_fs::ApfsReader::open(&sys_dmg)?;
@@ -3255,24 +3327,18 @@ pub fn build_unified_environment_from_ipsw(
     let _ = fs::remove_file(&sys_dmg);
 
     super::check_cancelled()?;
-    // Build sysroot/libhm_ioscache.so + libhm_iosboot.so + cache-data.pack + cache-info.json before RootFS
-    super::emit_progress(33, "正在构建系统缓存、引导库与数据包...");
+    // Build sysroot/libhm_ioscache.so + cache-data.pack + cache-info.json before RootFS.
+    // Note: `libhm_iosboot.so` requires `/usr/lib/dyld` and `/usr/lib/libobjc-trampolines.dylib`,
+    // which live in RootFS (Pass 2) on iOS 17–27 IPSWs, so it is built right after Pass 2.
+    super::emit_progress(33, "正在构建系统共享缓存与数据包...");
     super::build_ioscache_and_data_pack_from_primary(&primary_cache, sysroot_dir)?;
+    // Release Pass 1 global `dyld_shared_cache` memo + page cache before entering
+    // Pass 2 (RootFS decrypt & 100k+ file extraction) so phone RAM stays bounded.
+    super::cache::clear_memo();
+    ipsw_fs::drop_path_page_cache(&sysroot_dir.join("libhm_ioscache.so"));
+    ipsw_fs::drop_path_page_cache(&sysroot_dir.join("cache-data.pack"));
     super::check_cancelled()?;
     let ioscache_so = sysroot_dir.join("libhm_ioscache.so");
-    {
-        let boot_so = sysroot_dir.join("libhm_iosboot.so");
-        let dyld_bin = sysroot_dir.join("usr/lib/dyld");
-        let objc_bin = sysroot_dir.join("usr/lib/libobjc-trampolines.dylib");
-        if !dyld_bin.is_file() || !objc_bin.is_file() {
-            return Err(format!(
-                "缺少构建 libhm_iosboot.so 所需文件: dyld={} objc={}",
-                dyld_bin.display(),
-                objc_bin.display()
-            ));
-        }
-        macho::build_iosboot_so(&dyld_bin, &objc_bin, &boot_so, true, 8)?;
-    }
 
     // ------------------------------------------------------------------------
     // Pass 2: Stream-decrypt RootFS DMG ONCE -> open APFS ONCE -> reclaim DMG
@@ -3308,6 +3374,7 @@ pub fn build_unified_environment_from_ipsw(
                 }
             },
         )?;
+        ipsw_fs::drop_path_page_cache(&rf_dmg);
         let mut rf_reader = ipsw_fs::ApfsReader::open(&rf_dmg)?;
         super::emit_progress(68, "正在提取字体、Metal 着色器与全部 iOS 系统应用...");
         let _ = ipsw_fs::extract_sysroot_resources_with_reader(
@@ -3336,6 +3403,39 @@ pub fn build_unified_environment_from_ipsw(
         if try_extract_from_readers(&ios_root, &mut rf_readers, rel)?.is_none() {
             return Err(format!("required boot file '{rel}' not found in firmware APFS"));
         }
+    }
+    // Ensure `/usr/lib/dyld` and `/usr/lib/libobjc-trampolines.dylib` are staged in
+    // `sysroot_dir` (falling back to the freshly extracted `ios_root` or `cache_dir`)
+    // and build `libhm_iosboot.so` now that both SystemOS and RootFS have been extracted.
+    for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+        let dst = sysroot_dir.join(rel);
+        let dst_ok = fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false);
+        if !dst_ok {
+            for cand in [ios_root.join(rel), cache_dir.join(rel)] {
+                if fs::metadata(&cand).map(|m| m.len() > 0).unwrap_or(false) {
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::copy(&cand, &dst);
+                    break;
+                }
+            }
+        }
+    }
+    {
+        super::emit_progress(74, "正在构建系统引导库 libhm_iosboot.so...");
+        let boot_so = sysroot_dir.join("libhm_iosboot.so");
+        let dyld_bin = sysroot_dir.join("usr/lib/dyld");
+        let objc_bin = sysroot_dir.join("usr/lib/libobjc-trampolines.dylib");
+        if !dyld_bin.is_file() || !objc_bin.is_file() {
+            return Err(format!(
+                "缺少构建 libhm_iosboot.so 所需文件: dyld={} objc={}",
+                dyld_bin.display(),
+                objc_bin.display()
+            ));
+        }
+        macho::build_iosboot_so(&dyld_bin, &objc_bin, &boot_so, true, 8)?;
+        let _ = fs::write(sysroot_dir.join(".iosboot_v2"), b"1");
     }
     pac_strip_simulator_standalone_plugins(&ios_root);
     write_rootfs_extract_stamp(&ios_root)?;
@@ -3412,11 +3512,18 @@ pub fn build_unified_environment_from_ipsw(
         83,
         96,
     )?;
+    let cache_uuid_hex = preload_ctx.cache_uuid_hex.clone();
+    drop(shared_overlays);
+    drop(backboardd_patch_overlays);
+    drop(preload_ctx);
+    super::cache::clear_memo();
+    // Reclaim ~4 GB extracted dyld_shared_cache before packing iossystm.hsp.
+    let _ = fs::remove_dir_all(&cache_dir);
 
     let manifest = PreparedIosSystemManifest {
         build_version: summary.build_version,
         product_version: summary.product_version,
-        cache_uuid: preload_ctx.cache_uuid_hex,
+        cache_uuid: cache_uuid_hex,
         overlay_soname,
         overlay_blocks,
         overlay_bytes,

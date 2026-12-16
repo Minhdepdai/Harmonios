@@ -18,6 +18,21 @@ struct CacheMemo {
 
 static CACHE_MEMO: OnceLock<Mutex<CacheMemo>> = OnceLock::new();
 
+/// Clear all process-wide cached `dyld_shared_cache` file descriptors, parsed
+/// image metadata, and export tries so RAM is returned between IPSW phases.
+pub fn clear_memo() {
+    if let Some(lock) = CACHE_MEMO.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.uuid.clear();
+        guard.files.clear();
+        guard.images.clear();
+        guard.export_tries.clear();
+        guard.files.shrink_to_fit();
+        guard.images.shrink_to_fit();
+        guard.export_tries.shrink_to_fit();
+    }
+}
+
 fn cache_uuid(c: &CacheSet) -> &str {
     c.files.first().map(|f| f.uuid.as_str()).unwrap_or("")
 }

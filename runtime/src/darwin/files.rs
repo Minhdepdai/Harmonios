@@ -196,6 +196,29 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     if error != 0 {
         return Some(error);
     }
+    if vpm_proc::is_simulator_mode() {
+        let mut fd_path_buf = [0u8; MAX_PATH];
+        let guest_path_slice: Option<&[u8]> = if let Some((ref p, size)) = path {
+            Some(&p[..size])
+        } else if matches!(number, 189 | 281 | 339 | 343) {
+            u32::try_from(frame.arguments[0])
+                .ok()
+                .and_then(|g| process.files.path(g, &mut fd_path_buf))
+                .map(|n| &fd_path_buf[..n.saturating_sub(1)])
+        } else {
+            None
+        };
+        if let Some(gp) = guest_path_slice {
+            let gp_str = String::from_utf8_lossy(gp);
+            let mnt = vpm_proc::mount_for_guest_path(&gp_str);
+            bytes[0..4].copy_from_slice(&(mnt.fsid as u32).to_le_bytes());
+            let trimmed = gp_str.trim_end_matches('/');
+            let is_vol_root = trimmed.is_empty() || trimmed == mnt.on || trimmed == "/var";
+            if is_vol_root {
+                bytes[8..16].copy_from_slice(&2u64.to_le_bytes());
+            }
+        }
+    }
     let error = unsafe { copy_out(process.host_context, output, bytes.as_ptr(), bytes.len()) };
     if error != 0 {
         return Some(EFAULT);
@@ -1039,7 +1062,66 @@ fn pack_attrlist_record(
             put_u32(out, &mut used, links)?;
         }
         if returned_dir & DIR_ENTRYCOUNT != 0 {
-            put_u32(out, &mut used, links.saturating_sub(2))?;
+            let mut entry_count = links.saturating_sub(2);
+            if let (Some(open_cb), Some(read_dir_cb), Some(close_cb)) =
+                (process.open, process.read_directory, process.close)
+            {
+                let mut host_dir = -1i32;
+                let oerr = unsafe {
+                    open_cb(
+                        process.host_context,
+                        -1,
+                        guest_path.as_ptr(),
+                        guest_path.len(),
+                        0x0010_0000, // O_RDONLY | O_DIRECTORY (Darwin)
+                        0,
+                        &mut host_dir,
+                    )
+                };
+                if oerr == 0 && host_dir >= 0 {
+                    let mut total = 0u32;
+                    let mut dir_buf = [0u8; 4096];
+                    loop {
+                        let mut nbytes = 0usize;
+                        let mut pos = 0i64;
+                        let rerr = unsafe {
+                            read_dir_cb(
+                                process.host_context,
+                                host_dir,
+                                dir_buf.as_mut_ptr(),
+                                dir_buf.len(),
+                                &mut nbytes,
+                                &mut pos,
+                            )
+                        };
+                        if rerr != 0 || nbytes == 0 {
+                            break;
+                        }
+                        let mut at = 0usize;
+                        while at + 21 <= nbytes {
+                            let reclen =
+                                u16::from_le_bytes([dir_buf[at + 16], dir_buf[at + 17]]) as usize;
+                            let namlen =
+                                u16::from_le_bytes([dir_buf[at + 18], dir_buf[at + 19]]) as usize;
+                            if reclen < 21 || at + reclen > nbytes {
+                                break;
+                            }
+                            if at + 21 + namlen <= nbytes {
+                                let name = &dir_buf[at + 21..at + 21 + namlen];
+                                if !name.is_empty() && name != b"." && name != b".." {
+                                    total = total.saturating_add(1);
+                                }
+                            }
+                            at += reclen;
+                        }
+                    }
+                    unsafe {
+                        close_cb(process.host_context, host_dir);
+                    }
+                    entry_count = total;
+                }
+            }
+            put_u32(out, &mut used, entry_count)?;
         }
         if returned_dir & DIR_MOUNTSTATUS != 0 {
             put_u32(out, &mut used, u32::from(is_vol_root))?;
@@ -1425,6 +1507,9 @@ pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Re
     while dir_guest.len() > 1 && dir_guest.ends_with(b"/") {
         dir_guest = &dir_guest[..dir_guest.len() - 1];
     }
+    let is_mp = dir_guest
+        .windows(b"MercuryPoster".len())
+        .any(|w| w == b"MercuryPoster");
 
     let mut pending = bulk_dir_cache()
         .lock()
@@ -1559,6 +1644,27 @@ pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Re
         if let Ok(mut map) = bulk_dir_cache().lock() {
             map.insert((process.pid, host_fd), pending);
         }
+    }
+    if is_mp {
+        let req_cmn = u32::from_le_bytes(list[4..8].try_into().unwrap());
+        let req_vol = u32::from_le_bytes(list[8..12].try_into().unwrap());
+        let req_dir = u32::from_le_bytes(list[12..16].try_into().unwrap());
+        let req_file = u32::from_le_bytes(list[16..20].try_into().unwrap());
+        super::xpc::console_line(
+            process,
+            format_args!(
+                "SimMPBulk: dir={} flags=0x{:x} req=({:x},{:x},{:x},{:x}) count={} used={}/{}",
+                String::from_utf8_lossy(dir_guest),
+                flags,
+                req_cmn,
+                req_vol,
+                req_dir,
+                req_file,
+                count,
+                out_used,
+                cap
+            ),
+        );
     }
     Some(Ok(count))
 }
@@ -1696,7 +1802,178 @@ pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u
             return Some(Err(EFAULT));
         }
     }
+    if let Some(vlen) = process.files.path(guest, &mut vpath_buf) {
+        let vp = &vpath_buf[..vlen.saturating_sub(1)];
+        if vp.windows(b"MercuryPoster".len()).any(|w| w == b"MercuryPoster") {
+            super::xpc::console_line(
+                process,
+                format_args!(
+                    "SimMPDir: dir={} count={} cap={}",
+                    String::from_utf8_lossy(vp),
+                    count,
+                    capacity
+                ),
+            );
+        }
+    }
     Some(Ok(count as u64))
+}
+
+/// Extended attribute syscalls (`getxattr`/`fgetxattr`/`setxattr`/`fsetxattr`/
+/// `removexattr`/`fremovexattr`).
+/// `op`: 0=get, 1=fget, 2=set, 3=fset, 4=remove, 5=fremove.
+pub(super) fn xattr(process: &Process, frame: &TrapFrame, op: u32) -> Option<Result<u64, u32>> {
+    let callback = process.xattr?;
+    let copy_in = process.copy_in?;
+    let copy_out = process.copy_out?;
+    let is_fd = (op & 1) != 0;
+    let is_remove = op >= 4;
+
+    let mut resolved_path = [0u8; MAX_PATH];
+    let mut path_len = 0usize;
+    let mut host_fd = -1i32;
+
+    if is_fd {
+        let Ok(guest_fd) = u32::try_from(frame.arguments[0]) else {
+            return Some(Err(EBADF));
+        };
+        let Some(hfd) = process.files.host(guest_fd) else {
+            return Some(Err(EBADF));
+        };
+        host_fd = hfd;
+    } else {
+        let mut raw_path = [0u8; MAX_PATH];
+        let raw_len = match read_path(process, frame.arguments[0], &mut raw_path) {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+        let (path, size) = match fstatat_path(process, -2, &raw_path[..raw_len]) {
+            Ok(res) => res,
+            Err(e) => return Some(Err(e)),
+        };
+        resolved_path[..size].copy_from_slice(&path[..size]);
+        path_len = size;
+    }
+
+    let mut name_buf = [0u8; MAX_PATH];
+    let name_len = match read_path(process, frame.arguments[1], &mut name_buf) {
+        Ok(n) if n > 0 && n <= 240 => n,
+        Ok(_) => return Some(Err(EINVAL)),
+        Err(e) => return Some(Err(e)),
+    };
+
+    let options = if is_remove {
+        frame.arguments[2] as u32
+    } else {
+        frame.arguments[5] as u32
+    };
+
+    let path_ptr = if is_fd {
+        std::ptr::null()
+    } else {
+        resolved_path.as_ptr()
+    };
+
+    if is_remove {
+        let mut out_size = 0usize;
+        let err = unsafe {
+            callback(
+                process.host_context,
+                op,
+                host_fd,
+                path_ptr,
+                path_len,
+                name_buf.as_ptr(),
+                name_len,
+                std::ptr::null_mut(),
+                0,
+                options,
+                &mut out_size,
+            )
+        };
+        return Some(if err == 0 { Ok(0) } else { Err(err) });
+    }
+
+    let value_ptr = frame.arguments[2];
+    let value_size = frame.arguments[3];
+    if value_size > 65536 {
+        return Some(Err(EINVAL));
+    }
+    let val_len = value_size as usize;
+
+    if op == 0 || op == 1 {
+        // getxattr / fgetxattr
+        let mut buf = if value_ptr != 0 && val_len > 0 {
+            vec![0u8; val_len]
+        } else {
+            Vec::new()
+        };
+        let mut out_size = 0usize;
+        let err = unsafe {
+            callback(
+                process.host_context,
+                op,
+                host_fd,
+                path_ptr,
+                path_len,
+                name_buf.as_ptr(),
+                name_len,
+                if buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr()
+                },
+                buf.len(),
+                options,
+                &mut out_size,
+            )
+        };
+        if err != 0 {
+            return Some(Err(err));
+        }
+        if !buf.is_empty() && out_size > 0 {
+            let to_copy = out_size.min(buf.len());
+            if unsafe { copy_out(process.host_context, value_ptr, buf.as_ptr(), to_copy) } != 0 {
+                return Some(Err(EFAULT));
+            }
+        }
+        return Some(Ok(out_size as u64));
+    }
+
+    // setxattr / fsetxattr
+    let mut buf = if val_len > 0 {
+        if value_ptr == 0 {
+            return Some(Err(EFAULT));
+        }
+        let mut v = vec![0u8; val_len];
+        if unsafe { copy_in(process.host_context, value_ptr, v.as_mut_ptr(), val_len) } != 0 {
+            return Some(Err(EFAULT));
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let mut out_size = 0usize;
+    let err = unsafe {
+        callback(
+            process.host_context,
+            op,
+            host_fd,
+            path_ptr,
+            path_len,
+            name_buf.as_ptr(),
+            name_len,
+            if buf.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                buf.as_mut_ptr()
+            },
+            buf.len(),
+            options,
+            &mut out_size,
+        )
+    };
+    Some(if err == 0 { Ok(0) } else { Err(err) })
 }
 
 // Partial reads are legal BSD results. Bound trap-stack use without allocating
