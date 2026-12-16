@@ -3259,6 +3259,7 @@ fn needs_local_ios_root_stage(guest_rel: &str, name: &str) -> bool {
     // Keep Info.plist + extensionless Mach-O executables inside app/extension/daemon bundles
     // so Pass 3 AOT compilation discovers 100% of apps, appex, xpc, and Support daemons.
     let in_bundle_area = rel_matches_prefix(rel, "Applications")
+        || rel_matches_prefix(rel, "System/Applications")
         || rel_matches_prefix(rel, "System/Library/CoreServices")
         || rel_matches_prefix(rel, "System/Library/ExtensionKit/Extensions")
         || rel.contains("/PlugIns/")
@@ -3271,10 +3272,27 @@ fn needs_local_ios_root_stage(guest_rel: &str, name: &str) -> bool {
     false
 }
 
+/// Compact 128-bit path digest (`FNV-1a` + rotated second lane) used by
+/// [`StreamingTarShardWriter`] to track all emitted directories and files across
+/// Pass 1 (`SystemOS`), Pass 2 (`RootFS`), and Pass 3 (`pack_local_dir`) in ~4 MB RAM
+/// so `tar -xmof` never encounters file-over-dir (`EISDIR`) or dir-over-file (`ENOTDIR`).
+fn path_digest128(rel: &str) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x9e3779b97f4a7c15;
+    for &b in rel.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_add(0x517cc1b727220a95);
+        h2 = h2.rotate_left(13).wrapping_mul(0x94d049bb133111eb);
+    }
+    (h1, h2)
+}
+
 /// Streaming 128 MiB ustar shard writer that accepts APFS entries directly from
 /// [`ipsw_fs::ApfsReader::extract_volume_streaming`], records every extracted path
-/// into `.rootfs_manifest.tsv.tmp` in O(1) RAM, and hands off each completed shard
-/// immediately to `on_shard` (e.g. a background `hdc` sandbox pusher).
+/// into `.rootfs_manifest.tsv.tmp` in O(1) RAM, deduplicates cross-volume
+/// file-vs-directory collisions, and hands off each completed shard immediately
+/// to `on_shard` (e.g. a background `hdc` sandbox pusher).
 struct StreamingTarShardWriter<'a> {
     shard_dir: PathBuf,
     max_shard_bytes: u64,
@@ -3285,6 +3303,9 @@ struct StreamingTarShardWriter<'a> {
     cur_entries: u64,
     total_entries: u64,
     total_bytes: u64,
+    skipped_conflicts: u64,
+    seen_dirs: std::collections::HashSet<(u64, u64)>,
+    seen_files: std::collections::HashSet<(u64, u64)>,
     manifest_tmp: PathBuf,
     manifest_final: PathBuf,
     manifest_out: Option<std::io::BufWriter<File>>,
@@ -3317,6 +3338,9 @@ impl<'a> StreamingTarShardWriter<'a> {
             cur_entries: 0,
             total_entries: 0,
             total_bytes: 0,
+            skipped_conflicts: 0,
+            seen_dirs: std::collections::HashSet::with_capacity(32_768),
+            seen_files: std::collections::HashSet::with_capacity(131_072),
             manifest_tmp,
             manifest_final,
             manifest_out,
@@ -3324,6 +3348,67 @@ impl<'a> StreamingTarShardWriter<'a> {
             copy_buf: vec![0u8; 256 * 1024],
             on_shard,
         })
+    }
+
+    /// Check whether writing a regular file or virtual symlink at `guest_rel` is
+    /// conflict-free with all previously emitted directories and files.
+    /// Returns `false` if `guest_rel` is already a directory (`EISDIR`) or has an
+    /// ancestor that was already emitted as a file/virtual-symlink (`ENOTDIR`).
+    fn claim_file_path(&mut self, guest_rel: &str) -> bool {
+        let rel = guest_rel.trim_matches('/');
+        if rel.is_empty() {
+            return false;
+        }
+        let self_key = path_digest128(rel);
+        if self.seen_dirs.contains(&self_key) {
+            self.skipped_conflicts += 1;
+            return false;
+        }
+        for (idx, b) in rel.bytes().enumerate() {
+            if b == b'/' && idx > 0 {
+                let anc_key = path_digest128(&rel[..idx]);
+                if self.seen_files.contains(&anc_key) {
+                    self.skipped_conflicts += 1;
+                    return false;
+                }
+            }
+        }
+        for (idx, b) in rel.bytes().enumerate() {
+            if b == b'/' && idx > 0 {
+                self.seen_dirs.insert(path_digest128(&rel[..idx]));
+            }
+        }
+        self.seen_files.insert(self_key);
+        true
+    }
+
+    /// Check whether emitting an empty directory at `guest_rel` is conflict-free.
+    fn claim_dir_path(&mut self, guest_rel: &str) -> bool {
+        let rel = guest_rel.trim_matches('/');
+        if rel.is_empty() {
+            return false;
+        }
+        let self_key = path_digest128(rel);
+        if self.seen_files.contains(&self_key) {
+            self.skipped_conflicts += 1;
+            return false;
+        }
+        for (idx, b) in rel.bytes().enumerate() {
+            if b == b'/' && idx > 0 {
+                let anc_key = path_digest128(&rel[..idx]);
+                if self.seen_files.contains(&anc_key) {
+                    self.skipped_conflicts += 1;
+                    return false;
+                }
+            }
+        }
+        for (idx, b) in rel.bytes().enumerate() {
+            if b == b'/' && idx > 0 {
+                self.seen_dirs.insert(path_digest128(&rel[..idx]));
+            }
+        }
+        self.seen_dirs.insert(self_key);
+        true
     }
 
     fn record_manifest(&mut self, guest_rel: &str) {
@@ -3377,6 +3462,9 @@ impl<'a> StreamingTarShardWriter<'a> {
     }
 
     fn write_tar_bytes(&mut self, guest_rel: &str, mode: u32, data: &[u8]) -> Result<()> {
+        if !self.claim_file_path(guest_rel) {
+            return Ok(());
+        }
         let size = data.len() as u64;
         if self.cur_entries > 0 && self.cur_bytes.saturating_add(size) > self.max_shard_bytes {
             self.flush_shard()?;
@@ -3407,6 +3495,9 @@ impl<'a> StreamingTarShardWriter<'a> {
     }
 
     fn write_tar_spill_file(&mut self, guest_rel: &str, mode: u32, path: &Path, size: u64) -> Result<()> {
+        if !self.claim_file_path(guest_rel) {
+            return Ok(());
+        }
         if self.cur_entries > 0 && self.cur_bytes.saturating_add(size) > self.max_shard_bytes {
             self.flush_shard()?;
         }
@@ -3508,6 +3599,9 @@ impl<'a> StreamingTarShardWriter<'a> {
                         .map(|mut rd| rd.next().is_none())
                         .unwrap_or(false);
                     if is_empty {
+                        if !self.claim_dir_path(&rel) {
+                            continue;
+                        }
                         self.ensure_open()?;
                         let w = self.cur_writer.as_mut().unwrap();
                         let dir_rel = format!("{rel}/");
@@ -3889,13 +3983,33 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
         let dst = sysroot_dir.join(rel);
         let dst_ok = fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false);
         if !dst_ok {
-            for cand in [ios_root.join(rel), cache_dir.join(rel)] {
+            let mut copied = false;
+            let resolved_ios = ipsw_fs::resolve_virtual_file(&ios_root, &ios_root.join(rel));
+            let cands = [
+                resolved_ios,
+                Some(ios_root.join(rel)),
+                Some(cache_dir.join(rel)),
+            ];
+            for cand in cands.into_iter().flatten() {
+                if ipsw_fs::read_virtual_symlink(&cand).is_some() {
+                    continue;
+                }
                 if fs::metadata(&cand).map(|m| m.len() > 0).unwrap_or(false) {
                     if let Some(parent) = dst.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    let _ = fs::copy(&cand, &dst);
-                    break;
+                    if fs::copy(&cand, &dst).is_ok() {
+                        copied = true;
+                        break;
+                    }
+                }
+            }
+            if !copied {
+                if let Ok(Some(extracted)) = try_extract_from_readers(&ios_root, &mut rf_readers, rel) {
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::copy(&extracted, &dst);
                 }
             }
         }
@@ -4872,6 +4986,268 @@ mod tests {
         assert!(manifest_text.contains(&long_path));
         assert!(manifest_text.contains("sbin/launchd"));
         assert!(manifest_text.contains("var"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streaming_tar_shard_writer_skips_cross_volume_dir_file_conflicts_and_cryptex_self_symlinks() {
+        assert_eq!(
+            ipsw_fs::normalize_cryptex_symlink_target(
+                "System/Library/Accounts/DataclassOwners/Bookmarks.bundle",
+                "/System/Cryptexes/OS/System/Library/Accounts/DataclassOwners/Bookmarks.bundle",
+            ),
+            None
+        );
+        assert_eq!(
+            ipsw_fs::normalize_cryptex_symlink_target(
+                "System/Library/Accounts/DataclassOwners/Bookmarks.bundle",
+                "../../../../System/Cryptexes/OS/System/Library/Accounts/DataclassOwners/Bookmarks.bundle",
+            ),
+            None
+        );
+        assert_eq!(
+            ipsw_fs::normalize_cryptex_symlink_target(
+                "System/Library/Foo",
+                "/System/Cryptexes/OS/System/Library/Bar",
+            )
+            .as_deref(),
+            Some("/System/Library/Bar")
+        );
+        assert_eq!(
+            ipsw_fs::normalize_cryptex_symlink_target("var", "private/var").as_deref(),
+            Some("private/var")
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "hm_stream_conflict_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let sysroot = base.join("sysroot");
+        let shards_dir = base.join("shards");
+        let unpack_dir = base.join("unpacked");
+        let local_overlay = base.join("local");
+        fs::create_dir_all(&unpack_dir).unwrap();
+        fs::create_dir_all(local_overlay.join("var/db")).unwrap();
+        fs::write(local_overlay.join("var/db/bad.txt"), b"should-skip").unwrap();
+        fs::create_dir_all(
+            local_overlay.join("System/Library/Accounts/DataclassOwners/Bookmarks.bundle"),
+        )
+        .unwrap();
+        fs::write(
+            local_overlay
+                .join("System/Library/Accounts/DataclassOwners/Bookmarks.bundle/Info.plist"),
+            b"<plist/>",
+        )
+        .unwrap();
+
+        let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+        let emitted_cb = emitted.clone();
+        let mut sw = StreamingTarShardWriter::new(
+            &sysroot,
+            &shards_dir,
+            16 * 1024 * 1024,
+            Box::new(move |_idx, path, _entries, _bytes| {
+                emitted_cb.borrow_mut().push(path);
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+        sw.write_streamed_payload(
+            "System/Library/Accounts/DataclassOwners/Bookmarks.bundle/Data.bin",
+            ipsw_fs::StreamedPayload::Bytes(b"real-cryptex-data"),
+        )
+        .unwrap();
+        sw.write_streamed_payload(
+            "System/Library/Accounts/DataclassOwners/Bookmarks.bundle",
+            ipsw_fs::StreamedPayload::Symlink("/some/other/target"),
+        )
+        .unwrap();
+        sw.write_streamed_payload("var", ipsw_fs::StreamedPayload::Symlink("private/var"))
+            .unwrap();
+        sw.write_streamed_payload(
+            "var/sub/conflict.txt",
+            ipsw_fs::StreamedPayload::Bytes(b"x"),
+        )
+        .unwrap();
+        sw.pack_local_dir(&local_overlay).unwrap();
+        let skipped = sw.skipped_conflicts;
+        let _ = sw.finish().unwrap();
+        assert!(skipped >= 3, "expected at least 3 skipped conflicts, got {skipped}");
+
+        for shard in emitted.borrow().iter() {
+            let status = std::process::Command::new("tar")
+                .args(["-xmof"])
+                .arg(shard)
+                .arg("-C")
+                .arg(&unpack_dir)
+                .output()
+                .expect("spawn tar");
+            assert!(
+                status.status.success(),
+                "tar -xmof failed on {}: stdout={} stderr={}",
+                shard.display(),
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        assert!(unpack_dir
+            .join("System/Library/Accounts/DataclassOwners/Bookmarks.bundle/Data.bin")
+            .is_file());
+        assert!(unpack_dir
+            .join("System/Library/Accounts/DataclassOwners/Bookmarks.bundle/Info.plist")
+            .is_file());
+        assert!(unpack_dir.join("var").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore = "requires local 11.2 GB iOS 27 IPSW at ~/.harmonios-installer/downloads/iPhone14,8_27.0_24A437_Restore.ipsw"]
+    fn real_ipsw_streaming_tar_shards_unpack_cleanly_with_zero_conflicts() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let ipsw = PathBuf::from(&home)
+            .join(".harmonios-installer/downloads/iPhone14,8_27.0_24A437_Restore.ipsw");
+        assert!(ipsw.is_file(), "missing real IPSW at {}", ipsw.display());
+
+        let base =
+            std::env::temp_dir().join(format!("hm_real_ipsw_stream_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sysroot = base.join("sysroot");
+        let shards_dir = base.join("shards");
+        let local_root = base.join("local_ios_root");
+        let unpack_dir = base.join("unpacked_ios_root");
+        let work_dir = base.join("work");
+        let fcs_cache = PathBuf::from(&home).join(".harmonios-installer/fcs_keys");
+        fs::create_dir_all(&sysroot).unwrap();
+        fs::create_dir_all(&shards_dir).unwrap();
+        fs::create_dir_all(&local_root).unwrap();
+        fs::create_dir_all(&unpack_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        let spill_path = work_dir.join(".spill.tmp");
+
+        let t0 = std::time::Instant::now();
+        let summary = ipsw_fs::inspect_ipsw(&ipsw).unwrap();
+        let sys_member = summary.system_os_member.as_deref().unwrap();
+        let rf_member = summary.rootfs_member.as_deref().unwrap();
+
+        let unpack_dir_cb = unpack_dir.clone();
+        let shard_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let shard_count_cb = shard_count.clone();
+        let mut sw = StreamingTarShardWriter::new(
+            &sysroot,
+            &shards_dir,
+            128 * 1024 * 1024,
+            Box::new(move |idx, shard_path, entries, bytes| {
+                let out = std::process::Command::new("tar")
+                    .args(["-xmof"])
+                    .arg(&shard_path)
+                    .arg("-C")
+                    .arg(&unpack_dir_cb)
+                    .output()
+                    .map_err(|e| format!("spawn tar: {e}"))?;
+                let _ = fs::remove_file(&shard_path);
+                if !out.status.success() {
+                    return Err(format!(
+                        "shard #{idx} ({entries} entries, {bytes} B) tar -xmof FAILED: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+                shard_count_cb.set(shard_count_cb.get() + 1);
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+        let (mut sys_reader, _) = ipsw_fs::ApfsReader::open_ipsw_member(
+            &ipsw,
+            sys_member,
+            &fcs_cache,
+            &work_dir,
+            |_, _| {},
+        )
+        .unwrap();
+        for vol_idx in 0..sys_reader.volumes().len() {
+            sys_reader
+                .extract_volume_streaming(
+                    vol_idx,
+                    &local_root,
+                    &spill_path,
+                    true,
+                    should_skip_rootfs_entry,
+                    max_bytes_for_rootfs_entry,
+                    needs_local_ios_root_stage,
+                    |rel, payload| sw.write_streamed_payload(rel, payload),
+                    |_| {},
+                )
+                .unwrap();
+        }
+        drop(sys_reader);
+
+        let t_rf = std::time::Instant::now();
+        let (mut rf_reader, _) = ipsw_fs::ApfsReader::open_ipsw_member(
+            &ipsw,
+            rf_member,
+            &fcs_cache,
+            &work_dir,
+            |_, _| {},
+        )
+        .unwrap();
+        let mut rf_bytes = 0u64;
+        for vol_idx in 0..rf_reader.volumes().len() {
+            let st = rf_reader
+                .extract_volume_streaming(
+                    vol_idx,
+                    &local_root,
+                    &spill_path,
+                    true,
+                    should_skip_rootfs_entry,
+                    max_bytes_for_rootfs_entry,
+                    needs_local_ios_root_stage,
+                    |rel, payload| sw.write_streamed_payload(rel, payload),
+                    |_| {},
+                )
+                .unwrap();
+            rf_bytes += st.bytes;
+        }
+        drop(rf_reader);
+        let rf_secs = t_rf.elapsed().as_secs_f64();
+
+        sw.pack_local_dir(&local_root).unwrap();
+        let skipped_conflicts = sw.skipped_conflicts;
+        let (total_entries, total_bytes) = sw.finish().unwrap();
+        let total_secs = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "REAL IPSW STREAM TEST OK: shards={}, entries={}, bytes={:.1} MB, conflicts_skipped={}, rootfs_rate={:.1} MB/s ({:.1}s), total={:.1}s",
+            shard_count.get(),
+            total_entries,
+            total_bytes as f64 / (1024.0 * 1024.0),
+            skipped_conflicts,
+            (rf_bytes as f64 / (1024.0 * 1024.0)) / rf_secs.max(0.1),
+            rf_secs,
+            total_secs
+        );
+
+        assert!(
+            unpack_dir
+                .join("System/Library/Accounts/DataclassOwners/Bookmarks.bundle")
+                .is_dir(),
+            "Bookmarks.bundle must remain a real directory"
+        );
+        for app in [
+            "Applications/Preferences.app/Info.plist",
+            "Applications/Calculator.app/Info.plist",
+            "Applications/AppStore.app/Info.plist",
+            "Applications/Weather.app/Info.plist",
+            "Applications/MobileNotes.app/Info.plist",
+            "Applications/Photos.app/Info.plist",
+            "Applications/EmojiPoster.app/Info.plist",
+        ] {
+            assert!(
+                unpack_dir.join(app).is_file(),
+                "expected system app missing after streaming unpack: {app}"
+            );
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

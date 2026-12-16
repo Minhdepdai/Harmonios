@@ -1724,10 +1724,18 @@ async fn dispatch_task(
                 tcp_map.associate_channel_with_session(channel_id, session_id).await;
                 // Stream daemon responses to the client until KernelChannelClose or idle.
                 // The response channel is registered before the command is sent, so early
-                // KernelEcho frames cannot be lost to a routing race. The idle timeout also
-                // ends sessions whose daemon never sends KernelChannelClose (dead session),
-                // so the client gets a closed connection instead of hanging forever.
-                let idle = tokio::time::Duration::from_secs(5);
+                // KernelEcho frames cannot be lost to a routing race. Shell commands
+                // (`UnityExecute` / `UnityExecuteEx`, e.g. `tar -xmof` unpacking large
+                // RootFS shards) can legitimately stay silent for tens of seconds before
+                // exiting, and `hdcd` always sends `KernelChannelClose` when the process
+                // terminates (while session drops close `rx`), so give shell commands a
+                // generous 300s idle window instead of cutting them off at 5s.
+                let idle = match wire_cmd {
+                    HdcCommand::UnityExecute | HdcCommand::UnityExecuteEx => {
+                        tokio::time::Duration::from_secs(300)
+                    }
+                    _ => tokio::time::Duration::from_secs(30),
+                };
                 loop {
                     match tokio::time::timeout(idle, rx.recv()).await {
                         Ok(Some(task)) => {

@@ -634,11 +634,11 @@ const APFS_GPT_GUID: [u8; 16] = [
     0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
 ];
 
-/// Bounded 8 MiB (2,048 × 4 KiB) second-chance (clock) block cache inside
+/// Bounded 16 MiB (4,096 × 4 KiB) second-chance (clock) block cache inside
 /// `ContainerSlice` dedicated to exact 4 KiB aligned APFS metadata/B-tree reads.
 /// Keeps APFS OMAP + Catalog + Fext internal B-tree nodes permanently hot in RAM
 /// without polluting or evicting bulk file-data segments in `AeaRandomAccess`.
-const APFS_BLOCK_CACHE_SLOTS: usize = 2048;
+const APFS_BLOCK_CACHE_SLOTS: usize = 4096;
 
 struct ApfsBlockSlot {
     offset: u64,
@@ -890,6 +890,56 @@ pub(crate) fn write_symlink_or_virtual(
     payload.extend_from_slice(target.as_bytes());
     std::fs::write(dest, payload)
         .map_err(|e| format!("virtual symlink {} -> {target}: {e}", dest.display()))
+}
+
+/// Normalize a symlink target against `guest_rel` inside our flattened `ios-root`
+/// (where `System/Cryptexes/OS/<X>` is merged directly at `<X>`).
+/// Returns:
+/// - `None` if this symlink is a Cryptex self-mount (`<X> -> /System/Cryptexes/OS/<X>`),
+///   which would either fail with `EISDIR` over the Pass-1 directory or clobber a Pass-1 file.
+/// - `Some(rewritten_target)` otherwise (rewriting `/System/Cryptexes/OS/<Y>` -> `/<Y>`).
+pub(crate) fn normalize_cryptex_symlink_target(guest_rel: &str, target: &str) -> Option<String> {
+    let rel_clean = guest_rel.trim_start_matches('/');
+    let mut parts: Vec<&str> = Vec::new();
+    if target.starts_with('/') {
+        for seg in target.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+    } else {
+        if let Some((parent, _)) = rel_clean.rsplit_once('/') {
+            for seg in parent.split('/') {
+                if !seg.is_empty() && seg != "." {
+                    parts.push(seg);
+                }
+            }
+        }
+        for seg in target.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+    }
+    let resolved = parts.join("/");
+    if let Some(cryptex_inner) = resolved.strip_prefix("System/Cryptexes/OS/") {
+        if cryptex_inner == rel_clean {
+            return None;
+        }
+        return Some(format!("/{cryptex_inner}"));
+    }
+    if resolved == "System/Cryptexes/OS" {
+        return None;
+    }
+    Some(target.to_string())
 }
 
 /// Payload emitted by [`ApfsReader::extract_volume_streaming`] for each
@@ -1272,6 +1322,16 @@ impl ApfsReader {
                     stack.push((entry.oid, String::new()));
                     continue;
                 }
+                if entry.kind == apfs::EntryKind::Directory
+                    && (raw_rel == "private/var/staged_system_apps"
+                        || raw_rel == "var/staged_system_apps")
+                {
+                    // Stage all removable system apps (`AppStore.app`, `Calculator.app`,
+                    // `Weather.app`, `Photos.app`, `EmojiPoster.app`, etc.) directly into
+                    // `/Applications` so streaming shards match `stage_system_apps()`.
+                    stack.push((entry.oid, "Applications".to_string()));
+                    continue;
+                }
                 let guest_rel = raw_rel
                     .strip_prefix("System/Cryptexes/OS/")
                     .unwrap_or(&raw_rel);
@@ -1467,15 +1527,20 @@ impl ApfsReader {
                 .ok_or("APFS volume index out of range")?;
             vol.root_inode()
         };
-        let mut stack = vec![(root_oid, String::new())];
+        // Use a min-heap ordered by `dir_oid` instead of a LIFO stack so Phase 1 sweeps
+        // the APFS Catalog B-tree monotonically from low OID to high OID (eliminating
+        // random B-tree jumps that thrash the AEA segment LRU across ~25k directories).
+        let mut dir_heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>> =
+            std::collections::BinaryHeap::new();
+        dir_heap.push(std::cmp::Reverse((root_oid, String::new())));
         let mut symlinks_supported = true;
         let mut all_symlinks: Vec<(u64, String, String)> = Vec::new();
         let mut all_files: Vec<(u64, String, String)> = Vec::new();
         let mut reusable_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
-        // Phase 1: Single metadata-only directory walk (touches only APFS Catalog/OMAP B-tree).
+        // Phase 1: Single monotonic metadata-only directory walk (sweeps APFS Catalog B-tree once).
         let mut walked_entries = 0usize;
-        while let Some((dir_oid, cur_rel)) = stack.pop() {
+        while let Some(std::cmp::Reverse((dir_oid, cur_rel))) = dir_heap.pop() {
             super::check_cancelled()?;
             let entries = {
                 let vol = self
@@ -1508,7 +1573,17 @@ impl ApfsReader {
                     format!("{cur_rel}/{}", entry.name)
                 };
                 if entry.kind == apfs::EntryKind::Directory && raw_rel == "System/Cryptexes/OS" {
-                    stack.push((entry.oid, String::new()));
+                    dir_heap.push(std::cmp::Reverse((entry.oid, String::new())));
+                    continue;
+                }
+                if entry.kind == apfs::EntryKind::Directory
+                    && (raw_rel == "private/var/staged_system_apps"
+                        || raw_rel == "var/staged_system_apps")
+                {
+                    // Stage all removable system apps (`AppStore.app`, `Calculator.app`,
+                    // `Weather.app`, `Photos.app`, `EmojiPoster.app`, etc.) directly into
+                    // `/Applications` so streaming shards match `stage_system_apps()`.
+                    dir_heap.push(std::cmp::Reverse((entry.oid, "Applications".to_string())));
                     continue;
                 }
                 let guest_rel = raw_rel
@@ -1521,7 +1596,7 @@ impl ApfsReader {
                 }
                 match entry.kind {
                     apfs::EntryKind::Directory => {
-                        stack.push((entry.oid, raw_rel));
+                        dir_heap.push(std::cmp::Reverse((entry.oid, raw_rel)));
                     }
                     apfs::EntryKind::Symlink => {
                         all_symlinks.push((entry.oid, guest_rel.to_string(), entry.name));
@@ -1532,7 +1607,7 @@ impl ApfsReader {
                 }
             }
         }
-        drop(stack);
+        drop(dir_heap);
 
         // Phase 2: Globally sort symlinks by OID so symlink xattr reads sweep Catalog B-tree once.
         all_symlinks.sort_unstable_by_key(|(oid, _, _)| *oid);
@@ -1552,7 +1627,18 @@ impl ApfsReader {
                     Err(e) => return Err(format!("APFS symlink '{guest_rel}': {e}")),
                 }
             };
-            if let Some(target) = target_opt.filter(|t| !t.is_empty()) {
+            if let Some(raw_target) = target_opt.filter(|t| !t.is_empty()) {
+                let Some(target) = normalize_cryptex_symlink_target(&guest_rel, &raw_target) else {
+                    stats.skipped_entries += 1;
+                    continue;
+                };
+                // Never overwrite an already-extracted directory in `local_root` with a symlink.
+                if std::fs::symlink_metadata(local_root.join(&guest_rel))
+                    .is_ok_and(|m| m.is_dir())
+                {
+                    stats.skipped_entries += 1;
+                    continue;
+                }
                 if should_stage_local(&guest_rel, &name) {
                     let dest = local_root.join(&guest_rel);
                     let existing_meta = std::fs::symlink_metadata(&dest);
@@ -1864,6 +1950,16 @@ impl ApfsReader {
                 };
                 if entry.kind == apfs::EntryKind::Directory && raw_rel == "System/Cryptexes/OS" {
                     stack.push((entry.oid, String::new()));
+                    continue;
+                }
+                if entry.kind == apfs::EntryKind::Directory
+                    && (raw_rel == "private/var/staged_system_apps"
+                        || raw_rel == "var/staged_system_apps")
+                {
+                    // Stage all removable system apps (`AppStore.app`, `Calculator.app`,
+                    // `Weather.app`, `Photos.app`, `EmojiPoster.app`, etc.) directly into
+                    // `/Applications` so streaming shards match `stage_system_apps()`.
+                    stack.push((entry.oid, "Applications".to_string()));
                     continue;
                 }
                 let guest_rel = raw_rel

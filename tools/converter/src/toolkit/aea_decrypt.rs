@@ -281,16 +281,17 @@ struct AeaSegmentIndex {
     is_zero: bool,
 }
 
-const AEA_RANDOM_LRU_MAX_BYTES: usize = 48 * 1024 * 1024; // 48 MiB bounded segment LRU
+const AEA_RANDOM_LRU_MAX_BYTES: usize = 96 * 1024 * 1024; // 96 MiB bounded segment LRU
 const AEA_RANDOM_PREFETCH_BATCH: usize = 8; // Decode up to 8 consecutive 1 MiB segments in parallel
+const AEA_RANDOM_STREAM_SLOTS: usize = 4; // Track independent metadata + data sequential streams
 const AEA_RANDOM_FADVISE_INTERVAL: u64 = 64 * 1024 * 1024;
 
 /// On-demand random-access decryptor over an Apple Encrypted Archive (`.dmg.aea`),
 /// backed directly by a ZIP-Stored `SubFile` inside `.ipsw` so 5–6 GB DMGs never
 /// need to be decrypted onto flash before APFS extraction.
-/// Uses adaptive multi-core sequential prefetch (`get_segments_parallel`) when
-/// sweeping monotonically across segments, while keeping isolated random seeks
-/// single-segment so metadata jumps never waste CPU.
+/// Uses adaptive multi-core sequential prefetch (`get_segments_parallel`) across up
+/// to 4 concurrent streams (so interleaved APFS B-tree metadata sweeps and file
+/// extent data sweeps never clobber each other's sequential detector).
 pub struct AeaRandomAccess {
     reader: AeaReader<SubFile>,
     segments: Vec<AeaSegmentIndex>,
@@ -298,8 +299,8 @@ pub struct AeaRandomAccess {
     lru: std::collections::VecDeque<((u32, u32), Vec<u8>)>,
     lru_bytes: usize,
     bytes_read_since_advise: u64,
-    last_miss_idx: Option<usize>,
-    prefetch_end_idx: usize,
+    recent_streams: [Option<(usize, usize)>; AEA_RANDOM_STREAM_SLOTS],
+    next_stream_slot: usize,
 }
 
 impl AeaRandomAccess {
@@ -345,11 +346,11 @@ impl AeaRandomAccess {
             reader,
             segments,
             total_len: logical_cursor,
-            lru: std::collections::VecDeque::with_capacity(64),
+            lru: std::collections::VecDeque::with_capacity(112),
             lru_bytes: 0,
             bytes_read_since_advise: 0,
-            last_miss_idx: None,
-            prefetch_end_idx: 0,
+            recent_streams: [None; AEA_RANDOM_STREAM_SLOTS],
+            next_stream_slot: 0,
         })
     }
 
@@ -443,11 +444,13 @@ impl AeaRandomAccess {
                 }
                 out[dst_pos..dst_pos + step].copy_from_slice(&data[in_seg..in_seg + step]);
             } else {
-                // Trigger multi-core batch prefetch when sweeping forward or when a single
-                // read spans multiple segments; keep isolated random seeks single-segment.
-                let is_sequential = self.last_miss_idx.is_some_and(|prev| {
-                    idx > prev && idx <= self.prefetch_end_idx.saturating_add(8)
+                // Trigger multi-core batch prefetch when sweeping forward on ANY of the
+                // tracked sequential streams (e.g. APFS Catalog B-tree stream + file data
+                // extent stream running interleaved) or when a read spans multiple segments.
+                let matched_stream = self.recent_streams.iter().position(|slot| {
+                    slot.is_some_and(|(prev, end)| idx > prev && idx <= end.saturating_add(16))
                 });
+                let is_sequential = matched_stream.is_some();
                 let multi_seg_read = remaining > step;
                 let mut batch_keys: Vec<(u32, u32)> = Vec::with_capacity(AEA_RANDOM_PREFETCH_BATCH);
                 batch_keys.push(key);
@@ -482,8 +485,13 @@ impl AeaRandomAccess {
                     vec![(key, data)]
                 };
 
-                self.last_miss_idx = Some(idx);
-                self.prefetch_end_idx = batch_end_idx;
+                if let Some(slot_idx) = matched_stream {
+                    self.recent_streams[slot_idx] = Some((idx, batch_end_idx));
+                } else {
+                    let slot_idx = self.next_stream_slot;
+                    self.recent_streams[slot_idx] = Some((idx, batch_end_idx));
+                    self.next_stream_slot = (slot_idx + 1) % AEA_RANDOM_STREAM_SLOTS;
+                }
 
                 let mut total_fetched_bytes = 0u64;
                 // Copy requested segment bytes out first, then insert prefetched segments

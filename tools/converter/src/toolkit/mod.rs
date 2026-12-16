@@ -704,8 +704,12 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
 
         // If dyld / libobjc-trampolines.dylib are still missing locally, pull only those
         // two small files on-demand from RootFS (takes <1s, zero 6 GB DMG).
-        let need_boot_inputs = !sysroot_dir.join("usr/lib/dyld").is_file()
-            || !sysroot_dir.join("usr/lib/libobjc-trampolines.dylib").is_file();
+        let need_boot_inputs = !std::fs::metadata(sysroot_dir.join("usr/lib/dyld"))
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+            || !std::fs::metadata(sysroot_dir.join("usr/lib/libobjc-trampolines.dylib"))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
         if need_boot_inputs {
             if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
                 if rootfs_member != sys_member {
@@ -719,10 +723,16 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
                     ) {
                         for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
                             let dst = sysroot_dir.join(rel);
-                            if !dst.is_file() {
-                                for vol_idx in 0..rf_reader.volumes().len() {
-                                    if rf_reader.extract_file_to_path(vol_idx, rel, &dst).unwrap_or(false) {
-                                        break;
+                            let ok = std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false);
+                            if !ok {
+                                let cryptex_rel = format!("System/Cryptexes/OS/{rel}");
+                                'vol_loop: for vol_idx in 0..rf_reader.volumes().len() {
+                                    for cand in [rel, cryptex_rel.as_str()] {
+                                        if rf_reader.extract_file_to_path(vol_idx, cand, &dst).unwrap_or(false)
+                                            && std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false)
+                                        {
+                                            break 'vol_loop;
+                                        }
                                     }
                                 }
                             }

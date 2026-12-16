@@ -1,3 +1,35 @@
+### 2026-12-16 真机全新 IPSW 全流程测时、定位 `muka_rust_hdc` 5s Shell 超时断片与 RootFS 两处隐性瓶颈
+
+1. **全新设备实测分阶段耗时（`MRT-AL10`，iOS 27.0 `24A437` 11.2 GB IPSW，零预存缓存从 `17:18:16` 跑至 `17:29:22`）**：
+   - `17:18:16` → `17:19:18` (**1m 02s**)：直连挂载 SystemOS + 提取 `dyld_shared_cache` + SystemOS 小文件；
+   - `17:19:18` → `17:20:35` (**1m 17s**)：280 页共享缓存 AOT 编译 (40s) + 打包 2.80 GB `libhm_ioscache.so` (5s) + 打包 2.33 GB `cache-data.pack` (20s) + 元数据 (12s)；
+   - `17:20:35` → `17:21:00` (**25s**)：Pass 2 前置随机提取字体/Framework/系统应用；
+   - `17:21:00` → `17:22:52` (**1m 52s**)：⚠️ **RootFS Phase 1 目录树遍历**（原 `stack` 按随机 DFS 顺序遍历 ~2.5 万目录，反复跳跃访问 ~100 MB APFS Catalog B-tree，打穿 48 MiB AEA LRU 造成重复解密）；
+   - `17:22:52` → `17:26:00` (**3m 08s**)：⚠️ **RootFS Phase 2/3 流式解密解压写分片**（~4.4 GB，约 23.5 MB/s；根因：`AeaRandomAccess` 单槽 `last_miss_idx` 在 Catalog B-tree 元数据缺页与文件数据缺页交替时互相覆盖，导致 8 核并行预取反复失效退化为单段解密）；
+   - `17:26:00` → `17:26:36` (**36s**)：Pass 3 守护进程 AOT 编译 (25s) + 余下分片 #35–#45 (3s) + 打包 2.38 GB `iossystm-unsigned.hsp` (8s)；
+   - `17:26:36` → `17:28:55` (**2m 19s**)：4 包本地签名 (~1m 30s) + `hdc install -r` 安装 4 包 (~50s)；
+   - `17:28:55` → `17:29:11` (**16s**)：同步 2.33 GB `cache-data.pack` 与 `sysroot` (~145 MB/s)；
+   - `17:29:11` → `17:29:22` ❌：**分片 #1–#2（含原报错目录 `Bookmarks.bundle`）全部零报错解压通过**，但在分片 #3（193 MB，含数千小文件）`tar -xmof` 静默解压刚好满 **5.005s**（`17:29:16.878` → `17:29:21.883`）时触发 `muka_rust_hdc` 超时返回空串，被 `HM_TAR_OK` 校验精准拦截。
+2. **三项根治修复**：
+   - **修复 `muka_rust_hdc` Shell 5 秒静默超时截断（[server.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/muka_rust_hdc/hdc/src/server.rs#L1725-L1740) & [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs#L2700)）**：
+     - 此前 `dispatch_task` 对所有命令写死 `idle = 5s`，任意静默执行超过 5s 的 `hdc shell`（如 `tar -xmof` 解压大分片）都会被强行断流并返回空输出；旧版无 `HM_TAR_OK` 校验时会误判成功并在上一个 `tar` 仍在解压时直接覆盖 `.ios-root-shard.tar`，是此前部分用户解压残缺/空白桌面的重要元凶。
+     - 修复：将 `UnityExecute` / `UnityExecuteEx` 静默超时放宽至 **300s**（其余 `Unity*` 命令 30s；`hdcd` 进程退出必定发送 `KernelChannelClose`，断线则会立即关闭通道），并在 [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) 为 `tar -xmof` 追加 `2>&1` 以完整捕获 stderr。
+   - **消除 RootFS Phase 1 1m52s 随机 B-tree 抖动（[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs#L641) & `#L1530-L1605`）**：
+     - 将 `extract_volume_streaming` Phase 1 的 LIFO `stack` 改为按 `dir_oid` 升序的最小堆 `BinaryHeap<Reverse<(u64, String)>>`，单趟顺扫 APFS Catalog B-tree；并将 `ContainerSlice` 专用 APFS 元数据块缓存从 8 MiB 提升至 **16 MiB**（4,096 × 4 KiB）。
+   - **修复多流交替打断 AEA 8 核并行预取（[aea_decrypt.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/aea_decrypt.rs#L284-L495)）**：
+     - 将单槽 `last_miss_idx` 升级为 **4 路独立顺序流检测器**（`recent_streams: [Option<(usize, usize)>; 4]`），使 APFS 元数据 B-tree 扫描流与文件数据扩展流各自独立触发 8 核 `get_segments_parallel()`；同时将分段 LRU 上限从 48 MiB 提升至 **96 MiB**。
+3. **全新设备 0%→100% 实测验收（`MRT-AL10`，`17:42:18` → `17:57:05`，总耗时 **14m 47s**）**：
+   - 宿主机单测：`muka_rust_hdc` 20/20 通过、`toolkit::aea_decrypt` 1/1 通过、`streaming_tar_shard_writer` 2/2 通过；
+   - 真机全新从零全流程 0 报错跑通 100%（`1582 个守护进程`、`45/45` 分片全部 `HM_TAR_OK` 解压并清理、`ios-root/Applications` 共 **266** 个应用、`private/var/staged_system_apps` 残留 **0**、第 4 步列表即刻展示 **46 个可见系统应用及全彩图标**）；
+   - 逐阶段耗时对比：
+     - Pass 1 共享缓存：`17:42:18` → `17:44:39`（**2m 21s**）；
+     - Pass 2 前置提取：`17:44:39` → `17:45:05`（**26s**）；
+     - Pass 2 RootFS Phase 1 目录遍历：`17:45:05` → `17:46:27`（**1m 22s**，较上轮 1m52s 提速 30s）；
+     - Pass 2 RootFS Phase 2/3 流式写 34 分片：`17:46:27` → `17:49:40`（**3m 13s**，大文件分片峰值 71–780 MB/s，小文件区受限于 `ext/apfs` 百万次 B-tree 下降与 Fletcher-64 校验）；
+     - Pass 3 编译守护进程 + 打包 `iossystm.hsp`：`17:49:40` → `17:50:18`（**38s**）；
+     - 4 包本地签名 + `hdc install -r` 安装 + 同步 `sysroot`：`17:50:18` → `17:52:51`（**2m 33s**）；
+     - 推送并解压全部 45 个 RootFS 分片（6.08 GB）：`17:52:51` → `17:57:04`（**4m 13s**，均速 ~24 MB/s，0 超时、0 tar 报错）。
+
 ### 2026-12-16 完整打通原生 iOS 27 动态壁纸（`PosterBoard` + `MercuryPosterExtension` Celosia GPU 渲染，`vCode 1000475`–`1000484`）
 
 1. **端到端根因定位与 6 项核心修复（零假图、零 CPU 回退、纯原生 Metal→Vulkan→IOSurface→CAImageQueue 链路）**：
@@ -18,6 +50,28 @@
      - iOS 27 原生 Celosia 动态 Metal 壁纸在桌面全分辨率清晰呈现，Dock 栏与 Search 胶囊 Liquid Glass 毛玻璃正确折射模糊背后壁纸，AssistiveTouch 悬浮球默认可见，状态栏 Wi-Fi 与电池正常；
      - **0** `VPM fault`、**0** `VK_ERROR`、**0** `SPV01`、**0** `40601000`、**0** `DeviceNew* FAILED`、**0** `CBCommit FAILED`、**0** `0x10000002`。
    - **构建与单测**：`harmonios-runtime` (`cargo check --lib --features metal-renderer`) **0 warnings**；`tools/converter` (`cargo test --lib`) **90 passed, 0 failed, 9 ignored**。
+
+### 2026-12-16 修复「共享缓存待同步卡死」与流式 RootFS 漏搬运 53 个系统应用及 `tar` 解压静音校验
+
+1. **问题定位**：
+   - **共享缓存永远显示黄色「待同步」**：[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs#L1084-L1086) `refresh_disk_status()` 仍在检查已废弃标记 `.ioscache_overrides_v2`，而当前构建（[mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs#L629)）写入的是 `.ioscache_overrides_v4_fast_svc_16k`，导致所有新设备上 `ioscache_so_ready` 恒为 `false`（即便刚更新完 `ioscache` 仍卡在「待同步」并拦阻 IPA 安装）。
+   - **流式安装后 iOS 桌面空白 / 缺应用与壁纸扩展**：[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs#L1510-L1525) `extract_volume_streaming` 未将 `private/var/staged_system_apps/*.app`（含 `AppStore`、`Photos`、`Camera`、`Calculator`、`Weather`、`Notes`、`Files`、`EmojiPoster`、`GradientPoster` 等 53 个系统应用及壁纸扩展）重映射到 `/Applications/`，导致流式模式下 `stage_system_apps()` 读不到这些应用，全数滞留在 `private/var/staged_system_apps/` 中未被 `lsd` 扫描与 Pass 3 AOT 编译。
+   - **Toybox `tar -xf` 权限噪音与静默失败**：真机实测鸿蒙 `sharefs` 上 `tar -xf` 会对每个文件报 `tar: settime 0 ...: Operation not permitted`（25 万条错误且残留 474 MB `sysroot-files.tar`），且未校验 `tar` 退出码。
+2. **修复**：
+   - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：`ioscache_so_ready` 改为识别 `.ioscache_overrides_v4_fast_svc_16k`（兼容旧 `.ioscache_overrides_v2`）；全部 5 处 `tar -xf` 升级为 `tar -xmof` 并校验 `HM_TAR_OK`；新增 `invalidate_device_lsd_and_legacy_staged_apps()` 在全量/RootFS 更新后清理过期 `.csstore`、`LastBuildInfo.plist` 及遗留 `private/var/staged_system_apps/*.app`。
+   - [ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)：APFS 遍历直接将 `private/var/staged_system_apps` / `var/staged_system_apps` 重映射至 `Applications`，流式提取与本地 Pass 3 编译自动覆盖全部 53 个可卸载系统应用与壁纸扩展。
+   - [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs) & [mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)：`needs_local_ios_root_stage` 补全 `System/Applications`，加固 `usr/lib/dyld` 与 `libobjc-trampolines.dylib` 非零大小、虚拟软链与 `System/Cryptexes/OS/` 回退。
+
+### 2026-12-16 避免更新运行时卸载 `harmonios` 主模块导致桌面图标移位
+
+1. **排查与真机验证**：
+   - 真机（`MRT-AL10`）实测手机端 `ohos-installer` 执行 `updateRuntimeOnly` / `updateRuntime`：全程走 `hdc install -r`，`com.ohos.sceneboard/HOME` 仅触发 `PACKAGE_CHANGED`（`isModuleUpdate: true`），`fun.oboard.harmonios` 桌面坐标稳定留在 `2_2_2` 未移动。
+   - 排查全仓库发现两处会先卸载主模块导致鸿蒙桌面删图标再重排的代码：
+     1. [native_install.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/native_install.rs#L1046-L1052)：`launcher_refresh` 时将 `"harmonios"` 放入 `replace_modules`，执行 `bm uninstall -n fun.oboard.harmonios -m harmonios -k`。
+     2. [backend.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/harmonios-installer-native/src/backend.rs#L1122-L1200)：`reinstallClean` 无条件执行 `hdc uninstall fun.oboard.harmonios`，即便签名证书未变化也会整包卸载重装。
+2. **修复**：
+   - [native_install.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/native_install.rs)：移除 `"harmonios"` 预卸载，改为直接由 `bm install -r -d` 原地覆盖更新。
+   - [backend.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/harmonios-installer-native/src/backend.rs)：仅当 `reinstall_clean && report.signature_mismatch`（签名证书确实变化导致 BMS 拒绝覆盖安装）时才执行 `hdc uninstall`；同签名场景统一走 `hdc install -r` 原地替换，保留桌面图标位置。
 
 ### 2026-12-16 修复长耗时构建期间无线调试断连报 `[Fail]Session not found`
 

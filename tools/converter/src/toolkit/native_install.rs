@@ -1043,12 +1043,11 @@ pub fn install(
         )?;
         packages.push((root().join(CACHE_HSP), "cache"));
     }
-    let mut replace_modules = vec![module.clone()];
-    if launcher_refresh {
-        // The launcher is a HAP module: per-module uninstall forces native
-        // re-extraction on same-version replacement, same as guests.
-        replace_modules.push("harmonios".to_string());
-    }
+    // Never uninstall the `harmonios` entry launcher module during updates:
+    // removing the entry module causes HarmonyOS sceneboard to delete and
+    // re-place the desktop icon at the end of the home screen. `bm install -r -d`
+    // already replaces `harmonios` in-place via PACKAGE_CHANGED.
+    let replace_modules = vec![module.clone()];
     install_packages(device, packages, &replace_modules, output)?;
     if runtime_refresh {
         if let Some(parent) = stamp.parent() {

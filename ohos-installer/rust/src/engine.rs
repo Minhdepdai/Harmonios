@@ -2697,7 +2697,7 @@ impl OhosInstallerEngine {
                 "-b",
                 bundle,
                 &format!(
-                    "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_shard}' && echo HM_TAR_OK"
+                    "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root 2>&1 && rm -f '{remote_shard}' && echo HM_TAR_OK"
                 ),
             ],
         )?;
@@ -2783,7 +2783,7 @@ impl OhosInstallerEngine {
                         "-b",
                         bundle,
                         &format!(
-                            "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_shard}' && echo HM_TAR_OK"
+                            "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root 2>&1 && rm -f '{remote_shard}' && echo HM_TAR_OK"
                         ),
                     ],
                 )?;
@@ -2918,7 +2918,7 @@ impl OhosInstallerEngine {
                                 "shell",
                                 "-b",
                                 bundle,
-                                "tar -xmof data/storage/el2/base/files/sysroot/sysroot-files.tar -C data/storage/el2/base/files/sysroot && rm -f data/storage/el2/base/files/sysroot/sysroot-files.tar && echo HM_TAR_OK",
+                                "tar -xmof data/storage/el2/base/files/sysroot/sysroot-files.tar -C data/storage/el2/base/files/sysroot 2>&1 && rm -f data/storage/el2/base/files/sysroot/sysroot-files.tar && echo HM_TAR_OK",
                             ],
                         );
                         if let Ok(u) = untar {

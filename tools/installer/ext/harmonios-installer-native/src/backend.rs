@@ -1119,7 +1119,8 @@ impl InstallerBackend {
             .bundled_version_code
             .or(report.launcher_version.bundled_version_code)
             .unwrap_or(DEFAULT_VERSION_CODE);
-        let target_version_code = if reinstall_clean {
+        let need_uninstall_for_sig = reinstall_clean && report.signature_mismatch;
+        let target_version_code = if need_uninstall_for_sig {
             bundled_vc
         } else {
             report.version_code.unwrap_or(bundled_vc).max(bundled_vc)
@@ -1182,14 +1183,22 @@ impl InstallerBackend {
             }
         }
 
-        if reinstall_clean {
-            self.update_job("正在卸载手机上的旧签名环境...", 10);
-            self.push_log("info", format!("Uninstalling previous {bundle} before clean reinstall"));
+        if need_uninstall_for_sig {
+            self.update_job("检测到签名变化，正在卸载旧签名环境...", 10);
+            self.push_log(
+                "info",
+                format!("Uninstalling previous {bundle} due to signature mismatch before reinstall"),
+            );
             let _ = self.run_hdc(Some(target), &["shell", "aa", "force-stop", &bundle]);
             match self.run_hdc(Some(target), &["uninstall", &bundle]) {
                 Ok(out) => self.push_log("info", format!("hdc uninstall: {}", out.trim())),
                 Err(e) => self.push_log("warn", format!("hdc uninstall note: {e}")),
             }
+        } else if reinstall_clean {
+            self.push_log(
+                "info",
+                format!("Signature matches existing {bundle}; replacing in-place via hdc install -r to preserve launcher icon position"),
+            );
         }
 
         if need_runtime_pkgs || need_ioscache_pkg {
