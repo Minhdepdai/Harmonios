@@ -1372,7 +1372,7 @@ pub fn pack(
 /// This list belongs to the toolchain, not to a hand-edited JSON demand file:
 /// every entry is a private framework whose mach service UIKit looks up during
 /// scene connection.
-const RUNTIME_SERVICE_IMAGES: [&str; 50] = [
+const RUNTIME_SERVICE_IMAGES: [&str; 56] = [
     // SFSymbols resolves UIImage(systemName:) for every SwiftUI icon; without
     // it mapped the resolve path returns nil and SwiftUICore asserts (BRK #1).
     "/System/Library/PrivateFrameworks/SFSymbols.framework/SFSymbols",
@@ -1411,6 +1411,12 @@ const RUNTIME_SERVICE_IMAGES: [&str; 50] = [
     "/System/Library/PrivateFrameworks/MediaControls.framework/MediaControls",
     "/System/Library/PrivateFrameworks/AXCoreUtilities.framework/AXCoreUtilities",
     "/System/Library/PrivateFrameworks/AccessibilityUI.framework/AccessibilityUI",
+    "/System/Library/PrivateFrameworks/AccessibilityPhysicalInteraction.framework/AccessibilityPhysicalInteraction",
+    "/System/Library/PrivateFrameworks/AssistiveTouchUI.framework/AssistiveTouchUI",
+    "/System/Library/AccessibilityBundles/BackBoard.axbundle/BackBoard",
+    "/System/Library/HIDPlugins/IOHIDEventProcessorFilter.plugin/IOHIDEventProcessorFilter",
+    "/System/Library/HIDPlugins/IOHIDKeyboardFilter.plugin/IOHIDKeyboardFilter",
+    "/System/Library/HIDPlugins/IOHIDPointerScrollFilter.plugin/IOHIDPointerScrollFilter",
     "/System/Library/PrivateFrameworks/VFX.framework/VFX",
     "/usr/lib/usd/libusd_ms.dylib",
     "/System/Library/PrivateFrameworks/DragUI.framework/DragUI",

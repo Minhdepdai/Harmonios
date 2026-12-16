@@ -1082,7 +1082,8 @@ impl OhosInstallerEngine {
         let huawei_auth = huawei_sign::auth_status_from_cache(&self.token_cache_path());
         let sysroot = self.sysroot_dir();
         let ioscache_so_ready = sysroot.join("libhm_ioscache.so").is_file()
-            && sysroot.join(".ioscache_overrides_v2").is_file();
+            && (sysroot.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
+                || sysroot.join(".ioscache_overrides_v2").is_file());
         let templates_ready = self.templates_dir.join("harmonios-unsigned.hap").is_file()
             && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
             && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
@@ -1680,6 +1681,37 @@ impl OhosInstallerEngine {
             bundled_vc
         };
 
+        let work = self.work_dir().join("env");
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let ioscache_unsigned = work.join("ioscache-only-unsigned.hsp");
+        let ioscache_signed = work.join("ioscache-only-signed.hsp");
+
+        if ipsw_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("hsp"))
+        {
+            self.set_progress(75, "正在使用本机证书签名预构建 ioscache.hsp...");
+            let _ = fs::remove_file(&ioscache_signed);
+            sign_hap_native(&signing, ipsw_path, &ioscache_signed)?;
+            self.check_job_cancelled().inspect_err(|_| {
+                let _ = fs::remove_file(&ioscache_signed);
+            })?;
+            self.force_stop_target_bundle(&dev.addr);
+            self.set_progress(88, "正在安装 ioscache.hsp...");
+            let pstr = ioscache_signed.to_string_lossy().to_string();
+            let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
+            let _ = fs::remove_file(&ioscache_signed);
+            self.push_log(format!("install ioscache.hsp (prebuilt): {}", out.trim()));
+            if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                return Err(format!("安装 ioscache.hsp 失败: {}", out.trim()));
+            }
+            let _ = self.refresh_device(&dev.addr);
+            let msg = "已更新预构建 iOS 共享缓存 (ioscache.hsp)".to_string();
+            self.set_progress(100, msg.clone());
+            return Ok(msg);
+        }
+
         self.set_progress(3, "正在从 IPSW 流式重建 iOS 共享缓存（跳过 RootFS 与其他组件）...");
         let engine_for_cb = Arc::clone(self);
         set_progress_hook(Some(Arc::new(move |pct, msg| {
@@ -1700,10 +1732,6 @@ impl OhosInstallerEngine {
 
         let cache_so = sysroot.join("libhm_ioscache.so");
         let boot_so = self.ensure_iosboot_so(Some(&dev.addr))?;
-        let work = self.work_dir().join("env");
-        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-        let ioscache_unsigned = work.join("ioscache-only-unsigned.hsp");
-        let ioscache_signed = work.join("ioscache-only-signed.hsp");
 
         self.set_progress(73, "正在打包 ioscache.hsp...");
         repack_ioscache_hsp_with_boot(
@@ -1960,6 +1988,7 @@ impl OhosInstallerEngine {
             }
         }
         let _ = fs::remove_dir_all(&sim_work);
+        self.invalidate_device_lsd_and_legacy_staged_apps(&dev.addr, &bundle);
         let _ = self.refresh_device(&dev.addr);
         let msg = format!(
             "已单独更新 RootFS 与系统模拟器（{} 个目标 + {} 个系统应用）",
@@ -2521,6 +2550,8 @@ impl OhosInstallerEngine {
             ));
         }
 
+        self.invalidate_device_lsd_and_legacy_staged_apps(addr, &bundle);
+
         if let Ok(mut p) = self.persisted.lock() {
             p.installed_runtime_fingerprint = bundled_fp;
             p.installed_runtime_version_code = bundled_version_code;
@@ -2666,17 +2697,38 @@ impl OhosInstallerEngine {
                 "-b",
                 bundle,
                 &format!(
-                    "tar -xf '{remote_shard}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_shard}'"
+                    "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_shard}' && echo HM_TAR_OK"
                 ),
             ],
         )?;
-        if unpack_out.contains("[Fail]") {
+        if unpack_out.contains("[Fail]") || !unpack_out.contains("HM_TAR_OK") {
+            let _ = self.run_hdc(
+                Some(addr),
+                &["shell", "-b", bundle, &format!("rm -f '{remote_shard}'")],
+            );
             return Err(format!(
                 "解压 RootFS 分片 #{shard_idx} 失败: {}",
                 unpack_out.trim()
             ));
         }
         Ok(())
+    }
+
+    /// Clear stale LaunchServices `.csstore` caches and any legacy stranded
+    /// `private/var/staged_system_apps/*.app` after a full/rootfs-only update so
+    /// `lsd` rebuilds a complete index of all `/Applications/*.app` on next boot.
+    fn invalidate_device_lsd_and_legacy_staged_apps(&self, addr: &str, bundle: &str) {
+        let cmd = concat!(
+            "rm -f ",
+            "data/storage/el2/base/files/ios-root/private/var/mobile/Library/Caches/*.csstore ",
+            "data/storage/el2/base/files/ios-root/private/var/db/lsd/*.csstore ",
+            "data/storage/el2/base/files/ios-root/private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore ",
+            "data/storage/el2/base/files/ios-root/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist ",
+            "2>/dev/null; ",
+            "rm -rf data/storage/el2/base/files/ios-root/private/var/staged_system_apps/*.app 2>/dev/null; ",
+            "true"
+        );
+        let _ = self.run_hdc(Some(addr), &["shell", "-b", bundle, cmd]);
     }
 
     fn sync_ios_root_sharded(
@@ -2731,7 +2783,7 @@ impl OhosInstallerEngine {
                         "-b",
                         bundle,
                         &format!(
-                            "tar -xf '{remote_shard}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_shard}'"
+                            "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_shard}' && echo HM_TAR_OK"
                         ),
                     ],
                 )?;
@@ -2866,11 +2918,19 @@ impl OhosInstallerEngine {
                                 "shell",
                                 "-b",
                                 bundle,
-                                "tar -xf data/storage/el2/base/files/sysroot/sysroot-files.tar -C data/storage/el2/base/files/sysroot && rm -f data/storage/el2/base/files/sysroot/sysroot-files.tar",
+                                "tar -xmof data/storage/el2/base/files/sysroot/sysroot-files.tar -C data/storage/el2/base/files/sysroot && rm -f data/storage/el2/base/files/sysroot/sysroot-files.tar && echo HM_TAR_OK",
                             ],
                         );
-                        if untar.is_ok() {
-                            extracted = true;
+                        if let Ok(u) = untar {
+                            if !u.contains("[Fail]") && u.contains("HM_TAR_OK") {
+                                extracted = true;
+                            }
+                        }
+                        if !extracted {
+                            let _ = self.run_hdc(
+                                Some(addr),
+                                &["shell", "-b", bundle, "rm -f data/storage/el2/base/files/sysroot/sysroot-files.tar"],
+                            );
                         }
                     }
                 }
@@ -3525,7 +3585,7 @@ impl OhosInstallerEngine {
         }
 
         let unpack_cmd = format!(
-            "mkdir -p '{remote_dir}' && tar -xf '{remote_tar}' -C '{remote_dir}' && rm -f '{remote_tar}'"
+            "mkdir -p '{remote_dir}' && tar -xmof '{remote_tar}' -C '{remote_dir}' && rm -f '{remote_tar}'"
         );
         let unpack_out = self.run_hdc(Some(addr), &["shell", "-b", host_bundle, &unpack_cmd])?;
         if unpack_out.contains("[Fail]") {
@@ -3587,7 +3647,7 @@ impl OhosInstallerEngine {
                 if let Ok(out) = send_ctr {
                     if !out.contains("[Fail]") {
                         let cmd = format!(
-                            "mkdir -p 'data/storage/el2/base/files/ios-root/{b_rel}' 'data/storage/el2/base/files/ios-root/{d_rel}/Documents' 'data/storage/el2/base/files/ios-root/{d_rel}/Library/Caches' 'data/storage/el2/base/files/ios-root/{d_rel}/Library/Preferences' 'data/storage/el2/base/files/ios-root/{d_rel}/tmp' && tar -xf '{remote_ctr_tar}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_ctr_tar}' data/storage/el2/base/files/ios-root/private/var/mobile/Library/Caches/*.csstore data/storage/el2/base/files/ios-root/private/var/db/lsd/*.csstore"
+                            "mkdir -p 'data/storage/el2/base/files/ios-root/{b_rel}' 'data/storage/el2/base/files/ios-root/{d_rel}/Documents' 'data/storage/el2/base/files/ios-root/{d_rel}/Library/Caches' 'data/storage/el2/base/files/ios-root/{d_rel}/Library/Preferences' 'data/storage/el2/base/files/ios-root/{d_rel}/tmp' && tar -xmof '{remote_ctr_tar}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_ctr_tar}' data/storage/el2/base/files/ios-root/private/var/mobile/Library/Caches/*.csstore data/storage/el2/base/files/ios-root/private/var/db/lsd/*.csstore"
                         );
                         let _ = self.run_hdc(Some(addr), &["shell", "-b", host_bundle, &cmd]);
                         self.push_log(format!(

@@ -76,6 +76,8 @@ const USAGE_RINGER: u32 = 0x2E;
 
 const USAGE_PAGE_APPLE_VENDOR_MOTION: u32 = 0xFF0C;
 const USAGE_DEVICE_MOTION: u32 = 0x05;
+const USAGE_PAGE_SENSOR: u32 = 0x20;
+const USAGE_DEVICE_ORIENTATION: u32 = 0x8A;
 
 /// Legacy CPU-pixel host frame presentation callback invoked on `IOMobileFramebuffer` `SwapEnd`
 /// when a surface has no shared Vulkan `VkImage` backing yet.
@@ -200,6 +202,8 @@ static PANEL_PPI: AtomicU32 = AtomicU32::new(458);
 static PANEL_REFRESH_HZ: AtomicU32 = AtomicU32::new(120);
 static PANEL_ON: AtomicBool = AtomicBool::new(true);
 static RINGER_ON: AtomicBool = AtomicBool::new(true);
+static CURRENT_ORIENTATION: AtomicU32 = AtomicU32::new(1); // UIDeviceOrientationPortrait
+static FIRST_ORIENTATION_SENT: AtomicBool = AtomicBool::new(false);
 static SWAP_COUNTER: AtomicU32 = AtomicU32::new(0);
 static FRONT_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -222,7 +226,8 @@ static DISPLAY_BRIGHTNESS_SEQ: AtomicU64 = AtomicU64::new(0);
 static BRIGHTNESS_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 
 // Audio Output & Microphone Input bridge state (`IOAudioEngine` <-> HarmonyOS OHAudio)
-static AUDIO_OUTPUT_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+static AUDIO_OUTPUT_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3f00_0000); // 0.5f32
+static AUDIO_OUTPUT_VOLUME_SEQ: AtomicU64 = AtomicU64::new(0);
 static AUDIO_OUTPUT_RUNNING: AtomicBool = AtomicBool::new(false);
 static AUDIO_INPUT_RUNNING: AtomicBool = AtomicBool::new(false);
 static AUDIO_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
@@ -234,10 +239,14 @@ static AUDIO_OUT_WRITE_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 static AUDIO_IN_CTRL_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 static AUDIO_IN_READ_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 
-// Bluetooth bridge state (`IOBluetoothHCIController` / `CoreBluetooth` <-> HarmonyOS Bluetooth)
+// Bluetooth & Virtual Radio Cutoff bridge state (`ConnectivityModule` / `CoreBluetooth` / `sim_socket`)
 static BT_STATE: AtomicU32 = AtomicU32::new(CB_MANAGER_STATE_POWERED_ON);
 static BT_POWERED_ON: AtomicBool = AtomicBool::new(true);
 static BT_SCANNING: AtomicBool = AtomicBool::new(false);
+static BT_USER_ENABLED: AtomicBool = AtomicBool::new(true);
+static WIFI_USER_ENABLED: AtomicBool = AtomicBool::new(true);
+static CELLULAR_USER_ENABLED: AtomicBool = AtomicBool::new(true);
+static AIRPLANE_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_brightness_callback(cb: Option<SetBrightnessCallback>) {
     BRIGHTNESS_CALLBACK.store(cb.map(|f| f as usize).unwrap_or(0), Ordering::Release);
@@ -304,9 +313,14 @@ pub fn set_audio_volume(volume: f32) {
     let clamped = if volume.is_finite() {
         volume.clamp(0.0, 1.0)
     } else {
-        1.0
+        0.5
     };
     AUDIO_OUTPUT_VOLUME_BITS.store(clamped.to_bits(), Ordering::Release);
+    AUDIO_OUTPUT_VOLUME_SEQ.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn audio_volume_seq() -> u64 {
+    AUDIO_OUTPUT_VOLUME_SEQ.load(Ordering::Acquire)
 }
 
 pub fn audio_volume() -> f32 {
@@ -412,11 +426,74 @@ pub fn set_bluetooth_state(cb_state: u32, powered_on: bool) {
 }
 
 pub fn bluetooth_state() -> u32 {
+    if !bluetooth_effective_enabled() {
+        return CB_MANAGER_STATE_POWERED_OFF;
+    }
     BT_STATE.load(Ordering::Acquire)
 }
 
 pub fn bluetooth_powered_on() -> bool {
-    BT_POWERED_ON.load(Ordering::Acquire)
+    bluetooth_effective_enabled()
+}
+
+pub fn wifi_user_enabled() -> bool {
+    WIFI_USER_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_wifi_user_enabled(enabled: bool) {
+    WIFI_USER_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn cellular_user_enabled() -> bool {
+    CELLULAR_USER_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_cellular_user_enabled(enabled: bool) {
+    CELLULAR_USER_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn bt_user_enabled() -> bool {
+    BT_USER_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_bt_user_enabled(enabled: bool) {
+    BT_USER_ENABLED.store(enabled, Ordering::Release);
+    if let Ok(mut reg) = registry_lock().try_write() {
+        if reg.loaded {
+            sync_bluetooth_properties(&mut reg, bluetooth_effective_enabled());
+        }
+    }
+}
+
+pub fn airplane_mode_enabled() -> bool {
+    AIRPLANE_MODE_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_airplane_mode_enabled(enabled: bool) {
+    AIRPLANE_MODE_ENABLED.store(enabled, Ordering::Release);
+    if let Ok(mut reg) = registry_lock().try_write() {
+        if reg.loaded {
+            sync_bluetooth_properties(&mut reg, bluetooth_effective_enabled());
+        }
+    }
+}
+
+pub fn wifi_effective_enabled() -> bool {
+    !AIRPLANE_MODE_ENABLED.load(Ordering::Acquire) && WIFI_USER_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn cellular_effective_enabled() -> bool {
+    !AIRPLANE_MODE_ENABLED.load(Ordering::Acquire) && CELLULAR_USER_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn bluetooth_effective_enabled() -> bool {
+    !AIRPLANE_MODE_ENABLED.load(Ordering::Acquire)
+        && BT_USER_ENABLED.load(Ordering::Acquire)
+        && BT_POWERED_ON.load(Ordering::Acquire)
+}
+
+pub fn external_network_allowed() -> bool {
+    wifi_effective_enabled() || cellular_effective_enabled()
 }
 
 // Real 120Hz OH_NativeVSync pacing state (zero lock contention on read path)
@@ -1748,6 +1825,15 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         USAGE_CONSUMER_CONTROL,
         false,
     );
+    let orientation = make_hid_event_service_node(
+        0x1_0000_010d,
+        1,
+        "orientation",
+        "DeviceOrientation",
+        USAGE_PAGE_SENSOR,
+        USAGE_DEVICE_ORIENTATION,
+        false,
+    );
     let mut chosen_props = vec![(
         "display-scale".to_string(),
         OsValue::data(3u32.to_le_bytes().to_vec()),
@@ -1814,8 +1900,10 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
     reg.dt_root = Some(2);
     reg.nodes = vec![
         root, arm_pe, dt_root, io_res, surf_root, disp0, aks, pm, touch, buttons, chosen, product,
-        arm_io,
+        arm_io, orientation,
     ];
+    let orient_idx = reg.nodes.len() - 1;
+    reg.nodes[1].children.push(orient_idx);
 }
 
 fn add_node_recursive(reg: &mut SimRegistry, v: &OsValue, parent: Option<usize>) -> usize {
@@ -2265,6 +2353,20 @@ fn add_virtual_services(reg: &mut SimRegistry) {
             "Buttons",
             USAGE_PAGE_CONSUMER,
             USAGE_CONSUMER_CONTROL,
+            false,
+        ));
+        reg.nodes[platform].children.push(idx);
+    }
+    if !has_hid_usage(reg, USAGE_PAGE_SENSOR, USAGE_DEVICE_ORIENTATION) {
+        top += 1;
+        let idx = reg.nodes.len();
+        reg.nodes.push(make_hid_event_service_node(
+            top,
+            platform,
+            "orientation",
+            "DeviceOrientation",
+            USAGE_PAGE_SENSOR,
+            USAGE_DEVICE_ORIENTATION,
             false,
         ));
         reg.nodes[platform].children.push(idx);
@@ -3236,11 +3338,51 @@ struct HidKeyboardElement {
     e: HidKeyboardEventData,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidOrientationEventData {
+    size: u32,
+    event_type: u32,
+    options: u32,
+    depth: u8,
+    reserved: [u8; 3],
+    usage: u32,
+    unused: [u32; 3],
+    orientation_type: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct HidOrientationElement {
+    h: HidEventHeader,
+    e: HidOrientationEventData,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct HidOrientationHostPacket {
+    h: HidEventHeader,
+    e: HidOrientationEventData,
+    child_h: HidEventHeader,
+    size: u32,
+    event_type: u32,
+    options: u32,
+    depth: u8,
+    reserved: [u8; 3],
+    usage_page: u16,
+    usage: u16,
+    version: u32,
+    length: u32,
+    time: u64,
+}
+
 const _: [(); 28] = [(); std::mem::size_of::<HidEventHeader>()];
 const _: [(); 160] = [(); std::mem::size_of::<HidDigitizerEventData>()];
 const _: [(); 188] = [(); std::mem::size_of::<HidDigitizerElement>()];
 const _: [(); 32] = [(); std::mem::size_of::<HidKeyboardEventData>()];
 const _: [(); 60] = [(); std::mem::size_of::<HidKeyboardElement>()];
+const _: [(); 36] = [(); std::mem::size_of::<HidOrientationEventData>()];
+const _: [(); 64] = [(); std::mem::size_of::<HidOrientationElement>()];
 
 fn ensure_hid_service_locked<'a>(
     hid: &'a mut HidRuntime,
@@ -3363,13 +3505,78 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         return;
     }
     ensure_registry_loaded();
-    let pending_notify = {
+    let (pending_notify, orient_notify) = {
         let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let orient_notify = if phase == 0 && !FIRST_ORIENTATION_SENT.swap(true, Ordering::AcqRel) {
+            if let Some(o_idx) = hid.services.iter().position(|s| {
+                s.usage_page == USAGE_PAGE_SENSOR && s.usage == USAGE_DEVICE_ORIENTATION
+            }) {
+                let orient = CURRENT_ORIENTATION.load(Ordering::Acquire).clamp(1, 6);
+                let o_node_id = hid.services[o_idx].node_id;
+                let o_ts = mach_time_of(&mut hid.services[o_idx].input_time_ns, time_ns);
+                let hdr = HidEventHeader {
+                    timestamp: o_ts,
+                    sender: o_node_id,
+                    options: 0,
+                    attribute_length: 0,
+                    event_count: 2,
+                };
+                let child_hdr = HidEventHeader {
+                    event_count: 1,
+                    ..hdr
+                };
+                let pkt = HidOrientationHostPacket {
+                    h: hdr,
+                    e: HidOrientationEventData {
+                        size: std::mem::size_of::<HidOrientationEventData>() as u32,
+                        event_type: 10, // kIOHIDEventTypeOrientation
+                        options: 0,
+                        depth: 0,
+                        reserved: [0; 3],
+                        usage: 100 + orient,
+                        unused: [0; 3],
+                        orientation_type: 1,
+                    },
+                    child_h: child_hdr,
+                    size: (std::mem::size_of::<HidOrientationHostPacket>()
+                        - std::mem::size_of::<HidOrientationElement>()
+                        - std::mem::size_of::<HidEventHeader>()) as u32,
+                    event_type: 1, // kIOHIDEventTypeVendorDefined
+                    options: 0,
+                    depth: 1,
+                    reserved: [0; 3],
+                    usage_page: 0xFF15,
+                    usage: 2,
+                    version: 0,
+                    length: std::mem::size_of::<u64>() as u32,
+                    time: o_ts,
+                };
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        (&pkt as *const HidOrientationHostPacket).cast::<u8>(),
+                        std::mem::size_of::<HidOrientationHostPacket>(),
+                    )
+                };
+                hid_enqueue_bytes(&mut hid.services[o_idx], raw, true)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let Some(svc_idx) = hid
             .services
             .iter()
             .position(|s| s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN)
         else {
+            if let Some((owner_pid, notify_port, msg)) = orient_notify {
+                drop(hid);
+                let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
+                    owner_pid,
+                    notify_port,
+                    msg,
+                );
+            }
             return;
         };
         let node_id = hid.services[svc_idx].node_id;
@@ -3505,8 +3712,18 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
                 cy
             );
         }
-        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, phase != 1)
+        (
+            hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, phase != 1),
+            orient_notify,
+        )
     };
+    if let Some((owner_pid, notify_port, msg)) = orient_notify {
+        let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
+            owner_pid,
+            notify_port,
+            msg,
+        );
+    }
     if let Some((owner_pid, notify_port, msg)) = pending_notify {
         let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
             owner_pid,
@@ -6097,6 +6314,67 @@ fn serve_iokit_request(
                 oscal[0] = 1;
             } else if conforms_hid_ev {
                 if selector == 2 {
+                    if primary_page == USAGE_PAGE_SENSOR
+                        && primary_usage == USAGE_DEVICE_ORIENTATION
+                        && scalars.first().copied() == Some(10)
+                    {
+                        let orient = CURRENT_ORIENTATION.load(Ordering::Acquire).clamp(1, 6);
+                        let oelem = HidOrientationElement {
+                            h: HidEventHeader {
+                                timestamp: monotonic_now_ns(),
+                                sender: node_id,
+                                options: 1,
+                                attribute_length: 0,
+                                event_count: 1,
+                            },
+                            e: HidOrientationEventData {
+                                size: std::mem::size_of::<HidOrientationEventData>() as u32,
+                                event_type: 10, // kIOHIDEventTypeOrientation
+                                options: 0,
+                                depth: 0,
+                                reserved: [0; 3],
+                                usage: 100 + orient,
+                                unused: [0; 3],
+                                orientation_type: 1,
+                            },
+                        };
+                        let elem_size = std::mem::size_of::<HidOrientationElement>();
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(
+                                (&oelem as *const HidOrientationElement).cast::<u8>(),
+                                elem_size,
+                            )
+                        };
+                        if ool_out_addr != 0 && ool_out_cap > 0 {
+                            if ool_out_cap < elem_size as u64 {
+                                out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                                return Some(out);
+                            }
+                            let write_cb = process.copy_out?;
+                            if unsafe {
+                                write_cb(
+                                    process.host_context,
+                                    ool_out_addr,
+                                    raw.as_ptr(),
+                                    elem_size,
+                                )
+                            } != 0
+                            {
+                                out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                                return Some(out);
+                            }
+                            ool_written = elem_size as u64;
+                            inband_out = 0;
+                            obytes.clear();
+                        } else {
+                            if inband_out < elem_size {
+                                out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                                return Some(out);
+                            }
+                            inband_out = elem_size;
+                            obytes.set_from_slice(raw);
+                        }
+                    } else {
                     let elem_size = std::mem::size_of::<HidKeyboardElement>();
                     let mut match_ev = HidKeyboardEventData::default();
                     if inband.len() >= elem_size {
@@ -6167,6 +6445,7 @@ fn serve_iokit_request(
                         }
                         inband_out = elem_size;
                         obytes.set_from_slice(raw);
+                    }
                     }
                 } else if selector > 1 {
                     out.ret = K_IO_RETURN_UNSUPPORTED;
@@ -6577,7 +6856,7 @@ pub extern "C" fn hm_iokit_set_brightness_callback(cb: Option<SetBrightnessCallb
 
 #[no_mangle]
 pub extern "C" fn hm_iokit_set_display_brightness(brightness: f32) {
-    set_display_brightness(brightness, false);
+    set_display_brightness(brightness, true);
 }
 
 #[no_mangle]
@@ -6618,6 +6897,56 @@ pub extern "C" fn hm_iokit_set_audio_volume(volume: f32) {
 #[no_mangle]
 pub extern "C" fn hm_iokit_get_audio_volume() -> f32 {
     audio_volume()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_audio_volume_seq() -> u64 {
+    audio_volume_seq()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_wifi_enabled() -> bool {
+    wifi_effective_enabled()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_wifi_enabled(enabled: bool) {
+    set_wifi_user_enabled(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_cellular_enabled() -> bool {
+    cellular_effective_enabled()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_cellular_enabled(enabled: bool) {
+    set_cellular_user_enabled(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_bt_user_enabled() -> bool {
+    bluetooth_effective_enabled()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_bt_user_enabled(enabled: bool) {
+    set_bt_user_enabled(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_airplane_mode() -> bool {
+    airplane_mode_enabled()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_airplane_mode(enabled: bool) {
+    set_airplane_mode_enabled(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_external_network_allowed() -> bool {
+    external_network_allowed()
 }
 
 /// # Safety

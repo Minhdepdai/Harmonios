@@ -881,8 +881,11 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
     // Hide stripped AccessibilityBundles (.axbundle) whose binaries live in stripped
     // dyld_shared_cache subcaches: loading them in SpringBoard causes 131+ subcache
     // faults followed by an infinite objc_msgSend loop in UIAccessibility.framework+0xd158
-    // that permanently freezes SpringBoard's main thread. assistivetouchd still runs.
-    if (guestPath.find(".axbundle") != std::string_view::npos) {
+    // that permanently freezes SpringBoard's main thread. Keep BackBoard.axbundle visible
+    // (included in ioscache) so backboardd loads AXBackBoardServer / AXEventTapManager
+    // and delivers taps/drags to assistivetouchd.
+    if (guestPath.find(".axbundle") != std::string_view::npos &&
+        guestPath.find("BackBoard.axbundle") == std::string_view::npos) {
         return 2; // ENOENT
     }
     while (root.size() > 1 && root.back() == '/') root.pop_back();
