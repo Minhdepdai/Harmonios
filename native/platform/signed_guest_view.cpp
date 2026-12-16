@@ -19,7 +19,7 @@
 namespace {
 constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
 constexpr size_t kArenaMinSpan = 1ULL << 30; // 1 GiB+ views (dyld_shared_cache)
-constexpr size_t kArenaTargetSlots = 58;   // 58 * 6 GiB = 348 GiB, leaving ~140+ GiB VA for heaps/stacks/Vulkan/targetViews
+constexpr size_t kArenaTargetSlots = 68;   // 68 * 6 GiB = 408 GiB, leaving ~100 GiB VA for heaps/stacks/Vulkan/targetViews
 constexpr size_t kArenaForegroundReserve = 6;
 
 struct VaSlotArena {
@@ -85,7 +85,7 @@ ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregrou
         }
         // Keep ~16 GiB (2-3 slots) unreserved for dynamic heaps/stacks/Vulkan
         // if we packed near the entire 39-bit VA ceiling.
-        const size_t keepHeadroom = a.slotBases.size() > 54 ? 2 : 0;
+        const size_t keepHeadroom = a.slotBases.size() > 70 ? 2 : 0;
         for (size_t k = 0; k < keepHeadroom && !a.slotBases.empty(); ++k) {
             munmap(reinterpret_cast<void *>(a.slotBases.back()), stride);
             a.slotBases.pop_back();

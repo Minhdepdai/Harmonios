@@ -48,7 +48,7 @@ pub(crate) const NOTE_ABSOLUTE: u32 = 0x8;
 const NOTE_CRITICAL: u32 = 0x10;
 const NOTE_BACKGROUND: u32 = 0x20;
 const NOTE_LEEWAY: u32 = 0x40;
-const NOTE_MACH_CONTINUOUS_TIME: u32 = 0x80;
+pub(crate) const NOTE_MACH_CONTINUOUS_TIME: u32 = 0x80;
 pub(crate) const NOTE_MACHTIME: u32 = 0x100;
 const TIMER_FFLAGS: u32 = NOTE_SECONDS
     | NOTE_USECONDS
@@ -656,8 +656,15 @@ impl State {
         }
         let ident = u64::from_le_bytes(event[..8].try_into().unwrap());
         let data = i64::from_le_bytes(event[16..24].try_into().unwrap());
-        let wall_absolute = fflags & NOTE_ABSOLUTE != 0 && fflags & NOTE_MACHTIME == 0;
         let interval = scale_interval(data, fflags & !NOTE_ABSOLUTE)?;
+        // On Darwin XNU, NOTE_ABSOLUTE with NOTE_MACHTIME is always a Mach monotonic
+        // timestamp; NOTE_ABSOLUTE with NOTE_MACH_CONTINUOUS_TIME and a monotonic
+        // nanosecond value (< 1e18, i.e. before 2001-09-09) is a mach_continuous_time
+        // timestamp rather than Unix epoch wall-clock time.
+        const WALL_EPOCH_MIN_NS: u64 = 1_000_000_000_000_000_000;
+        let is_mach_clock = (fflags & NOTE_MACHTIME != 0)
+            || (fflags & NOTE_MACH_CONTINUOUS_TIME != 0 && interval < WALL_EPOCH_MIN_NS);
+        let wall_absolute = fflags & NOTE_ABSOLUTE != 0 && !is_mach_clock;
         let existing = queue.timers.iter().position(|timer| {
             let snapshot = timer.snapshot();
             snapshot.state & USED != 0 && snapshot.ident == ident
@@ -1002,7 +1009,9 @@ pub(crate) fn scale_interval(data: i64, fflags: u32) -> Result<u64, u32> {
     if data < 0 {
         return Err(EINVAL);
     }
-    let multiplier = if fflags & NOTE_MACHTIME != 0 {
+    let multiplier = if fflags & NOTE_MACHTIME != 0
+        || (fflags & NOTE_MACH_CONTINUOUS_TIME != 0 && (fflags & 0x7) == 0)
+    {
         1u128
     } else {
         match fflags & 0xf {

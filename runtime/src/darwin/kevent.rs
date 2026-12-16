@@ -7,6 +7,7 @@
 
 use super::ordinary_kqueue::{
     clock_now, next_repeating_deadline, scale_interval, NOTE_ABSOLUTE, NOTE_MACHTIME,
+    NOTE_MACH_CONTINUOUS_TIME,
 };
 use super::{threads, workloop_sync, CopyIn, CopyOut, Process, TrapFrame};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -435,7 +436,6 @@ impl State {
 
     fn apply_timer(&self, process: &Process, event: &[u8; KEVENT_QOS_SIZE]) -> Result<(), u32> {
         let note = UserNote::from_bytes(event).ok_or(ENOTSUP)?;
-        let wall_absolute = note.fflags & NOTE_ABSOLUTE != 0 && note.fflags & NOTE_MACHTIME == 0;
         let timer_hwm = self.timer_hwm.load(Ordering::Acquire).min(TIMER_CAPACITY);
         let existing = self.timers[..timer_hwm].iter().position(|timer| {
             timer.state.load(Ordering::Acquire) & TIMER_USED != 0
@@ -465,6 +465,10 @@ impl State {
             return Err(EINVAL);
         }
         let interval = scale_interval(note.data as i64, note.fflags & !NOTE_ABSOLUTE)?;
+        const WALL_EPOCH_MIN_NS: u64 = 1_000_000_000_000_000_000;
+        let is_mach_clock = (note.fflags & NOTE_MACHTIME != 0)
+            || (note.fflags & NOTE_MACH_CONTINUOUS_TIME != 0 && interval < WALL_EPOCH_MIN_NS);
+        let wall_absolute = note.fflags & NOTE_ABSOLUTE != 0 && !is_mach_clock;
         let now = clock_now(process)?;
         let deadline = if wall_absolute {
             let wall_now_ns = std::time::SystemTime::now()

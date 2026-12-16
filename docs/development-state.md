@@ -1,3 +1,30 @@
+### 2026-12-17 真机微剖析（`vCode 1000573`–`1000578`）：`metal2vulkan` 逐阶段耗时、`Preferences` Swift Concurrency 自旋定位与全进程 `memfd` + 68 槽位升级
+
+1. **已验证的真机剖析数据（`MRT-AL10`, `vCode 1000573`–`1000577`）**：
+   - **`splashboardd` 预热（`vCode 1000573`）**：将 `com.apple.splashboard` 加入 `EAGER_CORE_BOOT_LABELS` + `FORCE_RUN_AT_LOAD_LABELS`（`v60`），`Clock`（`MobileTimer`）点击到首帧缩短至 **`2.08s`**（目视完整 Liquid Glass 秒表界面）。
+   - **Shader 缓存命中率核验（`vCode 1000574`）**：`M2VShaderCacheStats#20` 实测 `function_hits: 36/36`、`compute_pipeline_hits: 6/6`、`driver_pipeline_hits: 20/20`（Maleoon `VkPipelineCache` 与 SPIR-V 磁盘缓存均 100% 命中，仅 `Sources::linked_render` 在 `functions_held == true` 时按设计跳过重复落盘）。
+   - **`draw_resident` 与 `end_pass` 全链路微剖析（`vCode 1000575`–`1000577`）**：
+     - 实测 `M2VDrawProf`（稳态横滑）：`pre=2.1µs`, `smi=8.3µs`, `mid2=7.2µs`, `bind=2.1µs`, `set0=6.1µs`, `rec=14.0µs`（其中 `rch=2.5µs`, `ilb=5.7µs`, `vkr=11.5µs`, `ret=1.6µs`），`push0=0/2000`（Maleoon 920C 不支持 `VK_KHR_push_descriptor`）；
+     - 实测 `M2VEndProf`：`inline=327–381/400`（82%–95% inline），`end_pass=68–156µs/pass`，`end_replay=6–11µs/pass`；单 Pass 横滑 `dtUs p50=8.77ms`（`114 FPS` 中位数），重度 25-Pass 跨页拖动 `42–53 FPS`（`bbMs=5–7ms/frame`）。
+   - **`Calendar`（`MobileCal`）目视渲染验证（`vCode 1000577`, `cal_p2.jpeg`）**：成功渲染完整 Liquid Glass 日历界面与通知权限弹窗；首次启动耗时 ~10s 的根因是 56 槽位耗尽触发 `fg-reserved` 拒退 `contactsd`/`remindd` 等依赖服务。
+   - **`Preferences`（设置）黑屏根因精确定位（`vCode 1000575`–`1000576`）**：
+     - 主线程已正常进入 `_UIApplicationMain -> _GSEventRunModal -> __CFRunLoopRun`；
+     - 但 8 个 Swift Concurrency 工作线程在 `AsyncAlgorithmsInternal -> _swift_get_time (_clock_gettime -> _clock_gettime_nsec_np -> _mach_continuous_time -> -3)` 与 `libswift_Concurrency -> _dispatch_after_f -> _mach_continuous_time` 之间以 **~200,000 traps/s** + `__workq_kernreturn (368)` 13,000/2s 死循环自旋，且 `VPM timer past` 0 次触发，说明 `_dispatch_after_f` 在用户态即判定 `when <= now` 而直接派发（未进 `kevent_qos`），饿死整个 SwiftUI 首帧构建。
+2. **已真机验证落地的优化（`MRT-AL10`, `vCode 1000578`，目视核验 `home_578.jpeg` & `cal_578b_now.jpeg`）**：
+   - **全进程 `memfd_create` + `128 KiB` 簇**（[data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h)）：消除启动期 30 路守护进程并发写 `/data/storage/el2` 闪存 `tmpfile`（~3.3 GB `pwrite`）造成的 10s 惊群停顿；
+   - **VA 槽位池扩至 `68` 槽**（[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)）：实测 `CacheVaArena reserved slots=68 (fgReserve=6) stride=6099MB total=405GB`（`+12` 槽位），`Calendar` 启动 `pid=74/75/76` 全程 0 `fg-reserved`；
+   - **`EVFILT_TIMER` `NOTE_MACH_CONTINUOUS_TIME` 绝对时间戳修复**（[ordinary_kqueue.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ordinary_kqueue.rs)、[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs)）：18/18 `ordinary_kqueue` 单元测试通过；
+   - **真机冷启刷新全链路纪录（`vCode 1000577` → `1000578`）**：
+     - `PosterBoard` 就绪：`18.96s` → **`12.07s`（`-6.89s`）**；
+     - `WidgetRenderer_Default` 就绪：`31.37s` → **`17.98s`（`-13.39s`）**；
+     - `MercuryPosterExtension` 就绪：`34.97s` → **`21.62s`（`-13.35s`，刷新全纪录）**；
+     - 0 `VPM fault` / 0 `fg-reserved` / 0 `VK_ERROR`，`PSS=2293MB`，`MemAvail=3868MB`，桌面淡入与轻中载横滑 `dtUs p50 = 8.54–8.86ms`（`113–117 FPS` 中位数）。
+   - 已清理全部临时性能打点代码。
+3. **下一步攻坚（围绕 3 项 `/goal` 硬指标）**：
+   - **冷启 `< 10s`**：分析 `SpringBoard` `1.87s -> 12.07s`（10s）与 `PosterBoard` `12.07s -> 21.62s`（9.5s）的剩余串行瓶颈，并消除桌面淡入 `r = 864 + 690 ms` 管线创建耗时；
+   - **重度跨页横滑锁定 `120 FPS`**：为 `metal2vulkan-runtime` 增加单实例 inline `end_pass` 快路径（目标 `68–135µs -> ~10µs`）并削减 `draw_resident` `set0/smi/mid2` 开销；
+   - **全部桌面 App `< 2s` 显示内容**：根治 `Preferences`/`MobileNotes` 的 `AsyncAlgorithmsInternal` Swift Concurrency `200k traps/s` 自旋黑屏，并逐一验证桌面全部 App 启动耗时。
+
 ### 2026-12-17 VPM 2.0 第一阶段：`xpcproxy` 视图复用、动态 XPC 槽位提升、`NativeTimedEngine` 与 16 路并行预热（`vCode 1000560`–`1000562`）
 
 1. **已验证落地的架构优化（`MRT-AL10` 真机 `vCode 1000562`，目视核验 `home_561b.jpeg` & `home_562_warm.jpeg`）**：

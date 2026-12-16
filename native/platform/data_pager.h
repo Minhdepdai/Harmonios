@@ -36,9 +36,9 @@ enum class HmPagerReclaimMode : uint8_t {
 };
 
 struct HmPagerGlobalConfig {
-    HmPagerBackingMode backingMode = HmPagerBackingMode::TempFile;
+    HmPagerBackingMode backingMode = HmPagerBackingMode::Memfd;
     HmPagerReclaimMode reclaimMode = HmPagerReclaimMode::Adaptive;
-    uint64_t clusterPages = 32; // 32 * 16 KiB = 512 KiB (4x less rebase/pwrite during boot)
+    uint64_t clusterPages = 8; // 8 * 16 KiB = 128 KiB (fast rebase, zero flash pwrite, low VMA)
     uint64_t reclaimBudgetMb = 128;
     uint64_t coldIdleSec = 4;
 };
