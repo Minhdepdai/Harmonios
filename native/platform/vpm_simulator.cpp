@@ -1570,6 +1570,7 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("WidgetRenderer_Default") != std::string::npos) ||
             (job.guestExecutable.find("coreauthd") != std::string::npos) ||
             (job.guestExecutable.find("AppSSODaemon") != std::string::npos) ||
+            (job.guestExecutable.find("/profiled") != std::string::npos) ||
             (job.guestExecutable.find("/dasd") != std::string::npos) ||
             (job.guestExecutable.find("InputUI") != std::string::npos) ||
             (job.guestExecutable.find("/TextInput/") != std::string::npos) ||
@@ -1577,6 +1578,7 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("Spotlight.app/") != std::string::npos) ||
             (job.guestExecutable.find("/assistantd") != std::string::npos) ||
             (arg1.find("UIKitApplication:") != std::string::npos) ||
+            (arg1.find("profiled") != std::string::npos) ||
             (arg1.find("InputUI") != std::string::npos) ||
             (arg1.find("TextInput") != std::string::npos) ||
             (arg1.find("pasteboard") != std::string::npos) ||
@@ -1617,7 +1619,7 @@ void RunVirtualProcessThread(SpawnJob job)
         const bool bypassPrepGate = isForegroundPriority || isXpcProxy;
         if (!bypassPrepGate) {
             std::unique_lock<std::mutex> pLock(s_prepGateMutex);
-            s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 4; });
+            s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 8; });
             ++s_prepInFlight;
         }
         auto owner = std::make_unique<HmGuestSessionOwner>();
@@ -1705,11 +1707,31 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("/dasd") != std::string::npos ||
             job.guestExecutable.find("/mobileactivationd") != std::string::npos ||
             job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
-            job.guestExecutable.find("PosterBoard") != std::string::npos;
+            job.guestExecutable.find("/profiled") != std::string::npos ||
+            job.guestExecutable.find("/containermanagerd") != std::string::npos ||
+            job.guestExecutable.find("/tccd") != std::string::npos ||
+            job.guestExecutable.find("/securityd") != std::string::npos ||
+            job.guestExecutable.find("/usernotificationsd") != std::string::npos ||
+            job.guestExecutable.find("/iconservicesagent") != std::string::npos ||
+            job.guestExecutable.find("/coreservicesd") != std::string::npos ||
+            job.guestExecutable.find("/systemstatusd") != std::string::npos ||
+            job.guestExecutable.find("/localizationswitcherd") != std::string::npos ||
+            job.guestExecutable.find("/distnoted") != std::string::npos ||
+            job.guestExecutable.find("/notifyd") != std::string::npos ||
+            job.guestExecutable.find("/powerd") != std::string::npos ||
+            job.guestExecutable.find("/configd") != std::string::npos ||
+            job.guestExecutable.find("/nanoregistryd") != std::string::npos ||
+            job.guestExecutable.find("/nanoregistrylaunchd") != std::string::npos ||
+            job.guestExecutable.find("/MobileGestaltHelper") != std::string::npos ||
+            job.guestExecutable.find("PosterBoard") != std::string::npos ||
+            job.guestExecutable.find("MercuryPosterExtension") != std::string::npos ||
+            job.guestExecutable.find("WidgetRenderer_Default") != std::string::npos;
         const bool isHeavyBg =
-            job.guestExecutable.find("Widget") != std::string::npos ||
+            (job.guestExecutable.find("Widget") != std::string::npos &&
+             job.guestExecutable.find("WidgetRenderer_Default") == std::string::npos) ||
             job.guestExecutable.find("appprotectiond") != std::string::npos;
-        const bool inEarlyBoot = (sim.presentedFrames.load(std::memory_order_acquire) < 100);
+        const bool inEarlyBoot = (launchStartNs >= bootNs) &&
+            ((launchStartNs - bootNs) < 22ULL * 1000000000ULL);
         if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd ||
             (inEarlyBoot && (isXpcProxy || isRunningboard || isLsd || isCfprefs || isBootXpcDep))) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
