@@ -74,8 +74,7 @@ typedef bool (*HmPresentProjectedSurfaceCallback)(
     uint32_t surfaceId,
     bool directScanout);
 
-void hm_vpm_set_simulator_mode(bool enabled);
-bool hm_vpm_is_simulator_mode();
+void hm_vpm_reset_for_boot();
 uint32_t hm_vpm_prune_uncompiled_launchd_jobs(const char *iosRoot);
 void hm_vpm_register_process(uint32_t pid, uint32_t ppid, uint32_t uid, uint32_t gid, const char *executable);
 void hm_vpm_mark_process_exited(uint32_t pid, int32_t status);
@@ -2156,7 +2155,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         const uint32_t panelPpi = cfg.ppi ? cfg.ppi : 458;
         const uint32_t panelHz = cfg.refreshHz ? cfg.refreshHz : 120;
 
-        hm_vpm_set_simulator_mode(true);
+        hm_vpm_reset_for_boot();
         hm_iokit_set_root_and_panel(
             cfg.iosRoot.c_str(),
             cfg.iosRoot.size(),
@@ -2320,7 +2319,6 @@ void hm_ios_simulator_stop()
 
 void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float normY, uint64_t timeNs)
 {
-    if (!hm_vpm_is_simulator_mode()) return;
     uint64_t ts = timeNs;
     if (ts == 0) {
         hm_guest_clock(nullptr, 0, &ts);
@@ -2335,7 +2333,6 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
 
 void hm_ios_simulator_button(uint32_t usagePage, uint32_t usage, bool down, uint64_t timeNs)
 {
-    if (!hm_vpm_is_simulator_mode()) return;
     uint64_t ts = timeNs;
     if (ts == 0) {
         hm_guest_clock(nullptr, 0, &ts);

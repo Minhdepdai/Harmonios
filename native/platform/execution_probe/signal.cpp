@@ -706,6 +706,11 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 case 0x148007780ULL: sel = session.cachedSelValueWithBytesObjCType.load(std::memory_order_acquire); break;
                 case 0x148004e20ULL: sel = session.cachedSelObjCType.load(std::memory_order_acquire); break;
                 case 0x148007770ULL: sel = session.cachedSelGetValueSize.load(std::memory_order_acquire); break;
+                // libusd_ms.dylib (MercuryPosterExtension / Celosia 3D wallpaper):
+                //   0x14800b570 -> -[NSURL URLByResolvingSymlinksInPath]
+                //   0x14800b5e0 -> -[NSString UTF8String]
+                case 0x14800b570ULL: sel = gBase + 0x762f5e1fULL; break;
+                case 0x14800b5e0ULL: sel = gBase + 0x755efdc8ULL; break;
                 default: break;
             }
             // Generic decoder for non-executable subCache33 `objc_msgSend$` stubs:

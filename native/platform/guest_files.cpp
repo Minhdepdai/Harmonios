@@ -1191,17 +1191,6 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (fd < 0) {
             const int err = errno;
             const uint32_t dErr = (err == ELOOP && (flags & 0x0100U)) ? 62U : DarwinError(err);
-#if defined(__OHOS__)
-            if (resolved.canonicalGuest.find("MercuryPoster") != std::string::npos) {
-                static std::atomic<int> s_mpOpenErrLogs{0};
-                const int n = s_mpOpenErrLogs.fetch_add(1, std::memory_order_relaxed);
-                if (n < 40) {
-                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMP",
-                        "[mp-open-err#%d] err=%u flags=0x%x path=%{public}s",
-                        n, dErr, flags, resolved.canonicalGuest.c_str());
-                }
-            }
-#endif
             logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), dErr);
             return dErr;
         }
@@ -1217,17 +1206,6 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
             }
         }
         logKeychain(0, resolved.canonicalGuest.c_str(), resolved.hostPath.c_str(), 0);
-#if defined(__OHOS__)
-        if (resolved.canonicalGuest.find("MercuryPoster") != std::string::npos) {
-            static std::atomic<int> s_mpOpenLogs{0};
-            const int n = s_mpOpenLogs.fetch_add(1, std::memory_order_relaxed);
-            if (n < 80) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMP",
-                    "[mp-open#%{public}d] fd=%{public}d flags=0x%{public}x path=%{public}s",
-                    n, fd, flags, resolved.canonicalGuest.c_str());
-            }
-        }
-#endif
         *descriptor = fd;
         return 0;
     }
@@ -1831,36 +1809,6 @@ extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descrip
         }
     }
     *position = base;
-#if defined(__OHOS__)
-    if (isSim) {
-        char fdLink[64];
-        char fdTarget[512];
-        std::snprintf(fdLink, sizeof(fdLink), "/proc/self/fd/%d", descriptor);
-        const ssize_t flen = readlink(fdLink, fdTarget, sizeof(fdTarget) - 1);
-        if (flen > 0) {
-            fdTarget[flen] = '\0';
-            if (std::strstr(fdTarget, "MercuryPoster") != nullptr) {
-                static std::atomic<int> s_mpDirLogs{0};
-                const int n = s_mpDirLogs.fetch_add(1, std::memory_order_relaxed);
-                if (n < 60) {
-                    std::string names;
-                    for (size_t off = 0; off + 21 <= *count;) {
-                        uint16_t rl = 0, nl = 0;
-                        std::memcpy(&rl, output + off + 16, 2);
-                        std::memcpy(&nl, output + off + 18, 2);
-                        if (rl < 21 || off + rl > *count) break;
-                        if (!names.empty()) names.push_back(',');
-                        names.append(reinterpret_cast<const char *>(output + off + 21), nl);
-                        off += rl;
-                    }
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMP",
-                        "[mp-dir#%d] fd=%d err=%u bytes=%zu size=%zu path=%{public}s entries=[%{public}s]",
-                        n, descriptor, error, *count, size, fdTarget, names.c_str());
-                }
-            }
-        }
-    }
-#endif
     return error;
 #endif
 }

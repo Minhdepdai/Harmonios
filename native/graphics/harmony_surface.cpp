@@ -31,7 +31,6 @@
 #include <unistd.h>
 
 extern "C" {
-bool hm_vpm_is_simulator_mode();
 bool hm_metal_objc_swapchain_supported(uint64_t device);
 uint64_t hm_metal_objc_swapchain_create(uint64_t device, uint64_t queue,
     void *native_window, uint32_t width, uint32_t height, char *info_out, size_t info_len);
@@ -99,8 +98,7 @@ HmRenderSurfaceResult SubmitCpuLocked(hm::graphics::GuestSurfaceState &surface,
     OHNativeWindow *win = WindowOf(surface);
     if (!win) return {false, "surface-not-attached"};
     if (width != surface.width || height != surface.height) {
-        if (hm_vpm_is_simulator_mode() &&
-            OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
+        if (OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
                 static_cast<int32_t>(width), static_cast<int32_t>(height)) == 0) {
             surface.clearMappedBuffers();
             surface.width = width;
