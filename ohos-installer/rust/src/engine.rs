@@ -4077,6 +4077,251 @@ impl OhosInstallerEngine {
         let _ = self.refresh_device(&dev.addr);
         Ok(out.trim().to_string())
     }
+
+    /// Collect recent diagnostics, installer session logs, `fun.oboard.harmonios`
+    /// sandbox GPU/crash logs, and device `hilog` into a single timestamped `.log`
+    /// file inside `out_dir` ready for HarmonyOS ShareKit sharing.
+    pub fn export_recent_logs(&self, out_dir: &Path) -> Result<ExportedLogInfo, String> {
+        let target_dir = if out_dir.as_os_str().is_empty() {
+            self.files_dir.join("exported-logs")
+        } else {
+            out_dir.to_path_buf()
+        };
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("创建日志导出目录失败: {e}"))?;
+
+        // Clean up older exported logs in this directory so storage never accumulates.
+        if let Ok(rd) = fs::read_dir(&target_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("harmonios-logs-") && n.ends_with(".log"))
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+
+        let snap = self.get_snapshot();
+        let bundle = self.target_bundle();
+        let dev_addr = snap.device.addr.trim().to_string();
+        let hdc_connected = snap.device.connected && !dev_addr.is_empty();
+
+        let stamp = format_local_like_timestamp();
+        let file_name = format!("harmonios-logs-{stamp}.log");
+        let file_path = target_dir.join(&file_name);
+
+        let mut report = String::with_capacity(256 * 1024);
+        report.push_str("============================================================\n");
+        report.push_str("Harmonios (果易通) Diagnostic Log Bundle\n");
+        report.push_str(&format!("Generated (UTC+8): {stamp}\n"));
+        report.push_str("============================================================\n\n");
+
+        report.push_str("=== 1. INSTALLER & COMPONENT SUMMARY ===\n");
+        report.push_str(&format!(
+            "targetBundle: {}\nbundledVersionCode: {}\ndevice.connected: {}\ndevice.addr: {}\ndevice.model: {}\ndevice.versionCode: {}\nhasLauncher: {}  hasRuntime: {}  hasIoscache: {}  hasIossystm: {}\nioscacheSoReady: {}  templatesReady: {}  signingReady: {} ({})\nfreeBytes: {}  installedApps: {}\nlastError: {}\n",
+            snap.target_bundle,
+            snap.bundled_version_code,
+            snap.device.connected,
+            snap.device.addr,
+            snap.device.model,
+            snap.device.version_code,
+            snap.device.has_launcher,
+            snap.device.has_runtime,
+            snap.device.has_ioscache,
+            snap.device.has_iossystm,
+            snap.ioscache_so_ready,
+            snap.templates_ready,
+            snap.signing_ready,
+            snap.signing_summary,
+            snap.device.free_bytes,
+            snap.device.installed_apps.len(),
+            snap.device.last_error
+        ));
+
+        report.push_str("\n--- Local Installer sysroot/ markers & key files ---\n");
+        let sysroot = self.sysroot_dir();
+        for name in [
+            "libhm_ioscache.so",
+            "libhm_iosboot.so",
+            "cache-data.pack",
+            "cache-info.json",
+            ".ioscache_overrides_v4_fast_svc_16k",
+            ".ioscache_overrides_v2",
+            ".ioscache_has_fast_svc_v1",
+            ".iosboot_v2",
+            ".rootfs_manifest.tsv",
+        ] {
+            let p = sysroot.join(name);
+            if let Ok(meta) = fs::metadata(&p) {
+                report.push_str(&format!("  [OK] {name} ({} bytes)\n", meta.len()));
+            } else {
+                report.push_str(&format!("  [--] {name} (missing)\n"));
+            }
+        }
+
+        report.push_str("\n=== 2. INSTALLER SESSION LOGS ===\n");
+        report.push_str(&format!(
+            "job: kind={} running={} done={} ok={} progress={}% stage={} error={}\n",
+            snap.job.kind,
+            snap.job.running,
+            snap.job.done,
+            snap.job.ok,
+            snap.job.progress,
+            snap.job.stage,
+            snap.job.error
+        ));
+        if snap.job.logs.is_empty() {
+            report.push_str("(no installer job logs in current session)\n");
+        } else {
+            for line in &snap.job.logs {
+                report.push_str(line);
+                report.push('\n');
+            }
+        }
+
+        if hdc_connected {
+            report.push_str("\n=== 3. DEVICE SYSTEM & PACKAGE INFO ===\n");
+            let sys_cmd = format!(
+                "date; echo \"MODEL=$(param get const.product.model 2>/dev/null)\"; echo \"OS=$(param get const.product.software.version 2>/dev/null)\"; echo \"API=$(param get const.ohos.apiversion 2>/dev/null)\"; df -h /data 2>/dev/null; grep -E 'MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree' /proc/meminfo 2>/dev/null; echo '---PS---'; ps -ef 2>/dev/null | grep -i harmonios | grep -v grep; echo '---BM---'; bm dump -n '{bundle}' 2>&1 | grep -E 'versionCode|versionName|moduleName|bundleName' | head -n 60"
+            );
+            match self.run_hdc(Some(&dev_addr), &["shell", &sys_cmd]) {
+                Ok(out) => {
+                    report.push_str(out.trim_end());
+                    report.push('\n');
+                }
+                Err(e) => report.push_str(&format!("[collect failed: {e}]\n")),
+            }
+
+            report.push_str("\n=== 4. HARMONIOS SANDBOX & GPU/CRASH REPORTS ===\n");
+            let sandbox_cmd = concat!(
+                "ls -la data/storage/el2/base/files/ 2>/dev/null; ",
+                "echo '---SYSROOT---'; ls -la data/storage/el2/base/files/sysroot/ 2>/dev/null | head -n 40; ",
+                "echo -n 'IOS_ROOT_APPS='; ls data/storage/el2/base/files/ios-root/Applications 2>/dev/null | wc -l; ",
+                "echo -n 'STAGED_APPS='; ls data/storage/el2/base/files/ios-root/private/var/staged_system_apps 2>/dev/null | wc -l; ",
+                "if [ -f data/storage/el2/base/files/vk_probe_report.txt ]; then echo '---VK_PROBE_REPORT---'; head -c 32768 data/storage/el2/base/files/vk_probe_report.txt; echo ''; fi; ",
+                "if [ -d data/storage/el2/base/files/crash-logs ]; then echo '---CRASH_LOGS---'; ls -lt data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 10; for f in $(ls -t data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 3); do echo \"*** crash-logs/$f ***\"; tail -n 150 \"data/storage/el2/base/files/crash-logs/$f\" 2>/dev/null; done; fi; ",
+                "if [ -d data/storage/el2/base/files/ios-root/private/var/log ]; then echo '---IOS_VAR_LOG---'; ls -lt data/storage/el2/base/files/ios-root/private/var/log 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/base/files/ios-root/private/var/log/*.log* 2>/dev/null | head -n 3); do echo \"*** $f ***\"; tail -n 120 \"$f\" 2>/dev/null; done; fi"
+            );
+            match self.run_hdc(Some(&dev_addr), &["shell", "-b", &bundle, sandbox_cmd]) {
+                Ok(out) => {
+                    report.push_str(out.trim_end());
+                    report.push('\n');
+                }
+                Err(e) => report.push_str(&format!("[sandbox collect failed: {e}]\n")),
+            }
+
+            report.push_str("\n=== 5. HILOG (HARMONIOS, GPU, VPM & CRASHES — LAST 3000 LINES) ===\n");
+            let hilog_filtered_cmd = concat!(
+                "hilog -x 2>/dev/null | grep -iE ",
+                "'harmonios|HmSim|HmInstaller|Vpm|SpringBoard|backboardd|PosterBoard|metal2vulkan|Vulkan|VK_ERROR|SPV01|40601000|MUSL-LDSO|DfxFaultLogger|cppcrash|jscrash|appfreeze|SIGSEGV|SIGABRT|SIGTRAP|SIGBUS|SIGILL|Fatal|FaultLog|oom|lowmemory|484d|libhm_' ",
+                "| tail -n 3000"
+            );
+            match self.run_hdc(Some(&dev_addr), &["shell", hilog_filtered_cmd]) {
+                Ok(out) if !out.trim().is_empty() => {
+                    report.push_str(out.trim_end());
+                    report.push('\n');
+                }
+                Ok(_) => report.push_str("(no matching hilog lines found)\n"),
+                Err(e) => report.push_str(&format!("[hilog filtered failed: {e}]\n")),
+            }
+
+            report.push_str("\n=== 6. HILOG (APP DOMAIN TAIL — LAST 800 LINES) ===\n");
+            match self.run_hdc(
+                Some(&dev_addr),
+                &["shell", "hilog -x -t app 2>/dev/null | tail -n 800"],
+            ) {
+                Ok(out) if !out.trim().is_empty() => {
+                    report.push_str(out.trim_end());
+                    report.push('\n');
+                }
+                Ok(_) => report.push_str("(no app-domain hilog lines)\n"),
+                Err(e) => report.push_str(&format!("[hilog app tail failed: {e}]\n")),
+            }
+        } else {
+            report.push_str("\n[无线调试 HDC 未连接，仅导出安装器本地状态与会话日志。连接无线调试后导出可包含设备 hilog 与果易通崩溃/GPU 报告。]\n");
+        }
+
+        // Cap total log bundle to ~4 MiB (keeping header + tail) so ShareKit/IM apps accept it smoothly.
+        const MAX_EXPORT_BYTES: usize = 4 * 1024 * 1024;
+        if report.len() > MAX_EXPORT_BYTES {
+            let head_keep = 64 * 1024;
+            let tail_keep = MAX_EXPORT_BYTES - head_keep - 128;
+            let head_end = floor_char_boundary(&report, head_keep);
+            let tail_start = ceil_char_boundary(&report, report.len().saturating_sub(tail_keep));
+            let mut trimmed = String::with_capacity(MAX_EXPORT_BYTES);
+            trimmed.push_str(&report[..head_end]);
+            trimmed.push_str("\n\n... [middle truncated to stay within 4 MB share limit] ...\n\n");
+            trimmed.push_str(&report[tail_start..]);
+            report = trimmed;
+        }
+
+        fs::write(&file_path, report.as_bytes())
+            .map_err(|e| format!("写入日志文件失败: {e}"))?;
+        let line_count = report.lines().count();
+        let size_bytes = report.len() as u64;
+
+        Ok(ExportedLogInfo {
+            path: file_path.to_string_lossy().into_owned(),
+            file_name,
+            size_bytes,
+            line_count,
+            hdc_connected,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedLogInfo {
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub line_count: usize,
+    pub hdc_connected: bool,
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Format current time in UTC+8 (`YYYYMMDD-HHMMSS`) without external date crates.
+fn format_local_like_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_add(8 * 3600);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
 fn collect_rel_files_recursive(dir: &Path, sysroot: &Path, out: &mut Vec<(PathBuf, String)>) {

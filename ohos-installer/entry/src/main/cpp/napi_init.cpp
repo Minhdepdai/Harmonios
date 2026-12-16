@@ -20,6 +20,7 @@ char *hm_ohos_inst_start_factory_reset();
 char *hm_ohos_inst_start_install_ipa(const char *ipa_path, bool launch);
 char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name, const char *bundle_id);
 char *hm_ohos_inst_uninstall_app(const char *module_name, const char *bundle_id, const char *container_uuid);
+char *hm_ohos_inst_export_recent_logs(const char *out_dir);
 }
 
 namespace {
@@ -190,6 +191,16 @@ napi_value NapiUninstallApp(napi_env env, napi_callback_info info) {
     });
 }
 
+napi_value NapiExportRecentLogs(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string outDir = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    return QueueAsyncRustString(env, "hm_inst_export_logs", [outDir]() {
+        return hm_ohos_inst_export_recent_logs(outDir.c_str());
+    });
+}
+
 napi_value RegisterModule(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"init", nullptr, NapiInit, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -205,6 +216,7 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"startInstallIpa", nullptr, NapiStartInstallIpa, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"launchApp", nullptr, NapiLaunchApp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"uninstallApp", nullptr, NapiUninstallApp, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"exportRecentLogs", nullptr, NapiExportRecentLogs, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

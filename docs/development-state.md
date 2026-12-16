@@ -1,3 +1,21 @@
+### 2026-12-16 安装器新增一键采集与系统分享诊断日志（`.log`）
+
+1. **功能实现**：
+   - **Rust 端日志采集引擎（[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs#L4081-L4305) & [lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs#L188-L194)）**：新增 `export_recent_logs(out_dir)`，将 6 类诊断信息打包为带时间戳的 `harmonios-logs-YYYYMMDD-HHMMSS.log`（上限 4 MB，自动清理旧导出文件；未连无线调试时也能导出本地安装器日志）：
+     1. 安装器状态、组件版本与本地 `sysroot/` 标记文件；
+     2. 当前会话任务日志（`job.logs`）；
+     3. 设备型号 / 系统版本 / API 版本 / 内存 / 磁盘空间 / `ps` / `bm dump`；
+     4. 果易通沙盒文件、`ios-root/Applications` 计数、**`vk_probe_report.txt` Vulkan GPU 能力报告**、以及 `crash-logs/` 与 `ios-root/private/var/log/` 最近日志；
+     5. 最近 3,000 行关键词过滤 `hilog`（覆盖 `Harmonios`、`HmSim`、`Vpm`、`SpringBoard`、`backboardd`、`metal2vulkan`、`Vulkan`、`VK_ERROR`、`SPV01`、`MUSL-LDSO`、`DfxFaultLogger`、`cppcrash`、`SIGSEGV`/`SIGABRT`/`SIGTRAP`、`OOM` 等）；
+     6. 最近 800 行 `hilog -x -t app` 应用域尾部日志。
+   - **异步 NAPI 与 ArkTS 分享面板（[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp#L193-L220)、[Index.d.ts](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/types/libhm_installer/Index.d.ts)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+     - 经 `QueueAsyncRustString` 后台异步采集不阻塞 UI；
+     - 在顶部栏（`已连接` 与 `关于` 之间，全步骤 1 点可达且安装中不锁死）新增「日志」按钮，并在「关于」弹窗新增「导出最近日志并分享 (.log)」按钮；
+     - 接入 `@kit.ShareKit`（`systemShare.SharedData` + `ShareController`）+ `@kit.CoreFileKit`（`fileUri.getUriFromPath`）直接拉起鸿蒙原生系统分享面板（失败自动回退 `DocumentViewPicker.save`）。
+2. **真机与单测验收（`MRT-AL10`）**：
+   - `ohos-installer/rust` 单测 2/2 通过；重新签名安装至 `MRT-AL10`；
+   - 真机实测点击顶部「日志」按钮，约 5 秒后台生成 `harmonios-logs-20261216-191333.log`（**647 KB / 4,121 行**，6 段内容与 `vk_probe_report.txt` 完整），并成功弹出鸿蒙原生分享面板（华为分享 / 微信 / QQ / 备忘录 / 另存为，卡片正确显示文件名、行数与大小）。
+
 ### 2026-12-16 全流程三大核心提速改造（APFS 单趟物理排序扫描 + 全新设备预置沙箱/双缓冲管道 + 消除重复前置提取）
 
 1. **改造内容**：

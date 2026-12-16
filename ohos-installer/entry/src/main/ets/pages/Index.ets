@@ -1,7 +1,9 @@
 import { bundleManager, common, Want } from '@kit.AbilityKit';
-import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { productViewManager } from '@kit.AppGalleryKit';
+import { systemShare } from '@kit.ShareKit';
+import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { SymbolGlyphModifier, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -10,6 +12,7 @@ import {
   cancelJob,
   connectHdc,
   ensureTemplatesExtracted,
+  exportRecentLogs,
   formatBytes,
   getSnapshot,
   getSnapshotRaw,
@@ -100,6 +103,7 @@ struct Index {
   @State shortcutBusyId: string = '';
   @State step3Cancelling: boolean = false;
   @State step3JobDismissed: boolean = false;
+  @State exportingLogs: boolean = false;
   private wasIpswJobRunning: boolean = false;
 
   private pollTimer: number = -1;
@@ -1214,6 +1218,81 @@ struct Index {
     }
   }
 
+  private async onExportAndShareLogs(): Promise<void> {
+    if (this.exportingLogs) {
+      return;
+    }
+    this.exportingLogs = true;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (!context) {
+        this.showToast('无法获取应用上下文');
+        return;
+      }
+      const outDir = `${context.cacheDir}/exported-logs`;
+      this.showToast('正在采集最近日志...');
+      const info = await exportRecentLogs(outDir);
+      hilog.info(
+        DOMAIN,
+        'HmInstaller',
+        'Exported recent logs -> %{public}s (%{public}d bytes, %{public}d lines, hdc=%{public}s)',
+        info.path,
+        info.sizeBytes,
+        info.lineCount,
+        String(info.hdcConnected)
+      );
+
+      const logUtd = utd.getUniformDataTypeByFilenameExtension('.log', utd.UniformDataType.PLAIN_TEXT)
+        || utd.UniformDataType.PLAIN_TEXT;
+      const uri = fileUri.getUriFromPath(info.path);
+      const desc = info.hdcConnected
+        ? `果易通诊断日志（${info.lineCount} 行 · ${formatBytes(info.sizeBytes)}）`
+        : `安装器本地日志（未连无线调试 · ${info.lineCount} 行 · ${formatBytes(info.sizeBytes)}）`;
+
+      try {
+        const shareData = new systemShare.SharedData({
+          utd: logUtd,
+          uri: uri,
+          title: info.fileName,
+          description: desc,
+          label: 'FILE'
+        });
+        const controller = new systemShare.ShareController(shareData);
+        await controller.show(context, {
+          selectionMode: systemShare.SelectionMode.SINGLE,
+          previewMode: systemShare.SharePreviewMode.DETAIL
+        });
+      } catch (shareErr) {
+        hilog.warn(DOMAIN, 'HmInstaller', 'systemShare failed, falling back to DocumentViewPicker.save: %{public}s',
+          String(shareErr));
+        const savePicker = new picker.DocumentViewPicker(context);
+        const saveOpts = new picker.DocumentSaveOptions();
+        saveOpts.newFileNames = [info.fileName];
+        const savedUris = await savePicker.save(saveOpts);
+        if (savedUris && savedUris.length > 0) {
+          const srcFile = fs.openSync(info.path, fs.OpenMode.READ_ONLY);
+          const dstFile = fs.openSync(savedUris[0], fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            const st = fs.statSync(srcFile.fd);
+            const buf = new ArrayBuffer(st.size);
+            fs.readSync(srcFile.fd, buf);
+            fs.writeSync(dstFile.fd, buf);
+          } finally {
+            fs.closeSync(srcFile);
+            fs.closeSync(dstFile);
+          }
+          this.showToast(`日志已保存：${info.fileName}`);
+        }
+      }
+    } catch (err) {
+      const msg = (err as Error)?.message || String(err);
+      hilog.error(DOMAIN, 'HmInstaller', 'Export recent logs failed: %{public}s', msg);
+      this.showToast(`导出日志失败: ${msg}`);
+    } finally {
+      this.exportingLogs = false;
+    }
+  }
+
   @Builder
   private aboutSheet() {
     Column({ space: 16 }) {
@@ -1297,6 +1376,43 @@ struct Index {
       .backgroundColor($r('app.color.card_background'))
       .borderRadius(16)
       .border({ width: 0.5, color: $r('app.color.border_subtle') })
+
+      Column({ space: 8 }) {
+        Button() {
+          Row({ space: 8 }) {
+            if (this.exportingLogs) {
+              LoadingProgress()
+                .width(16)
+                .height(16)
+                .color($r('sys.color.ohos_id_color_text_primary_contrary'))
+            } else {
+              SymbolGlyph($r('sys.symbol.share'))
+                .fontSize(16)
+                .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
+            }
+            Text(this.exportingLogs ? '正在采集最近日志...' : '导出最近日志并分享 (.log)')
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
+          }
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .height(44)
+        .borderRadius(12)
+        .enabled(!this.exportingLogs)
+        .onClick(() => {
+          this.aboutSheetVisible = false;
+          this.onExportAndShareLogs();
+        })
+
+        Text('采集最近系统 hilog、果易通 GPU/崩溃报告与安装器日志，方便反馈闪退问题。')
+          .fontSize(12)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+      }
+      .width('100%')
     }
     .width('100%')
     .padding({ left: 20, right: 20, top: 16, bottom: Math.max(24, this.safeBottom + 16) })
@@ -2422,6 +2538,27 @@ struct Index {
               return;
             }
             this.step = 0;
+          })
+
+          Row({ space: 4 }) {
+            if (this.exportingLogs) {
+              LoadingProgress()
+                .width(12)
+                .height(12)
+                .color($r('app.color.text_secondary'))
+            }
+            Text(this.exportingLogs ? '采集中' : '日志')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_secondary'))
+          }
+          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+          .backgroundColor($r('app.color.inset_background'))
+          .borderRadius(10)
+          .enabled(!this.exportingLogs)
+          .opacity(this.exportingLogs ? 0.55 : 1)
+          .onClick(() => {
+            this.onExportAndShareLogs();
           })
 
           Text('关于')

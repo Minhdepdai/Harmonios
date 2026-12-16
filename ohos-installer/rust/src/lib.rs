@@ -184,3 +184,12 @@ pub extern "C" fn hm_ohos_inst_uninstall_app(
         Err(e) => err_json(e),
     }
 }
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_export_recent_logs(out_dir: *const c_char) -> *mut c_char {
+    let dir = PathBuf::from(cstr(out_dir));
+    match OhosInstallerEngine::get().and_then(|eng| eng.export_recent_logs(&dir)) {
+        Ok(info) => ok_json(serde_json::to_value(info).unwrap_or_default()),
+        Err(e) => err_json(e),
+    }
+}

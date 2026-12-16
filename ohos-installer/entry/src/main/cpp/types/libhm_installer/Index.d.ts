@@ -11,3 +11,4 @@ export const startFactoryReset: () => string;
 export const startInstallIpa: (ipaPath: string, launch: boolean) => string;
 export const launchApp: (moduleName: string, abilityName: string, bundleId?: string) => Promise<string>;
 export const uninstallApp: (moduleName: string, bundleId?: string, containerUuid?: string) => Promise<string>;
+export const exportRecentLogs: (outDir?: string) => Promise<string>;

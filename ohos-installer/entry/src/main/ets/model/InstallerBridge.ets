@@ -69,6 +69,14 @@ export interface InstallerSnapshot {
   job: JobStatus;
 }
 
+export interface ExportedLogInfo {
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+  lineCount: number;
+  hdcConnected: boolean;
+}
+
 interface NativeEnvelope<T> {
   ok: boolean;
   data?: T;
@@ -221,6 +229,11 @@ export async function uninstallApp(
   parseEnvelope<Object>(raw);
 }
 
+export async function exportRecentLogs(outDir: string = ''): Promise<ExportedLogInfo> {
+  const raw = await native.exportRecentLogs(outDir);
+  return parseEnvelope<ExportedLogInfo>(raw);
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) {
     return '未知';
@@ -230,5 +243,9 @@ export function formatBytes(bytes: number): string {
     return `${gb.toFixed(1)} GB`;
   }
   const mb = bytes / (1024 * 1024);
-  return `${mb.toFixed(0)} MB`;
+  if (mb >= 1) {
+    return `${mb.toFixed(1)} MB`;
+  }
+  const kb = Math.max(1, bytes / 1024);
+  return `${kb.toFixed(0)} KB`;
 }
