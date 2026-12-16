@@ -29,6 +29,30 @@
    - `ohos-installer/rust` 单测 2/2 通过；重新签名安装至 `MRT-AL10`；
    - 真机实测点击顶部「日志」按钮，约 5 秒后台生成 `harmonios-logs-20261216-191333.log`（**647 KB / 4,121 行**，6 段内容与 `vk_probe_report.txt` 完整），并成功弹出鸿蒙原生分享面板（华为分享 / 微信 / QQ / 备忘录 / 另存为，卡片正确显示文件名、行数与大小）。
 
+### 2026-12-16 内存压力、启动耗时与桌面左右滑动 FPS 深度剖析与首轮优化（`vCode 1000495`–`1000502`）
+
+1. **实测定位三大核心瓶颈（`MRT-AL10` 真机）**：
+   - **线程轮询与优先级倒挂**：全部 50+ 虚拟进程的 `RunDynamic()` 每 `5ms`（200 Hz）空转轮询；非核心后台守护进程与 `SpringBoard`/`backboardd` 同处 `nice +4`，空闲时 `nice` CPU 高达 `559%–803%`（`iconservicesagent` 8 线程、`Spotlight`、`appprotectiond`、`launchd` 抢占核心）。
+   - **桌面左右滑动 120fps 瓶颈的精确量化（新增 `SimFps1s` `topGpu` + `bbMs(e/d/n/c/s/r)`）**：
+     - 100% 为 `pid=32 backboardd` 单进程渲染负载；
+     - 单 Pass 帧（`1 pass/f, 24 draws/f`）已达 **`dtUs p50 = 10.1 ms / p95 = 12.4 ms`（~100 FPS）**；
+     - 跨页/Liquid Glass 模糊重负载帧飙升至 **`36–64 passes/f, 122–196 draws/f`**，导致 `metal2vulkan` CPU 端 `24.2 ms/f`（`e=49 d=163 n=79`）+ Maleoon 920C GPU 端 `presentUs p95=34.6ms / p99=45.6ms`，帧率回落至 `11.5–38.5 FPS`。
+     - 验证并证伪 `RenderLoweringPolicy::Worker`：因 `metal2vulkan` `render_command_encoder()` 每次开新 Pass 均调用 `self.settle_end()` 等待前一个 Pass 结束，多 Pass 场景反慢 13%（`707 µs/pass` vs `626 µs/pass`），已切回 `AtCall`。
+   - **内存 PSS 构成精确拆解（新增 `/proc/self/smaps` `SimPssBreakdown`）**：
+     - 基线 `PSS=2,478–2,834 MB` 中，`hmPager=879 MB`（`hm_pager_*.tmp`）与 `cacheData=644 MB`（`cache-data.pack`）占 **61%**；`ioscache=321 MB`、`anon=251–408 MB`、`other=346–495 MB`。
+     - 定位到 `HmDataPager::ReclaimPagesBg` 此前仅在 `dirtySinceSync_` 为真时 `fdatasync`，但可写 `MAP_SHARED` `__DATA` 页在无缺页写入后变脏却未刷盘，导致 `MADV_PAGEOUT` 几乎未释放 `hmPager`（`879 -> 875 MB`）。
+     - **踩坑记录（`vCode 1000501`）**：对活跃后台守护进程改用 `MADV_DONTNEED` 会导致 `cfprefsd` 卡死（停留在白苹果）；已立即回退为安全组合 `fdatasync` + `MADV_PAGEOUT` + `posix_fadvise(POSIX_FADV_DONTNEED)`。
+2. **本轮已落地优化**：
+   - **[threads.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/threads.rs) & [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)**：`RunDynamic()` 200Hz 轮询改为 `Condvar` 阻塞等待（零空转 CPU + <20µs 线程拉起）；后台进程空闲退避放宽至 `50ms`、工作线程数收敛至 `6/8`（保留 `SpringBoard`/`backboardd` 24 线程）；全量宿主线程通过 `prctl(PR_SET_NAME)` 命名（`p/w/d<pid>:<exe>`）。
+   - **[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)**：建立四级 `nice` 优先级（`backboardd`/`SpringBoard`/前台 App `nice +2`，`launchd`/`runningboardd`/`lsd`/`cfprefsd` `nice +6`，普通后台 `nice +15`，`Spotlight`/Widget/`appprotectiond` `nice +19`）。
+   - **[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs) & [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)**：启用 `GuestIsolation::Off` + `ContainmentPolicy::UnsafeOff` 消除非信任着色器越界检查与软件顶点拉取；`Private` 纹理在 `set_fragment_texture` 走零锁快路径；新增 `_objc_msgSend`/`SEL` 零锁 TLS 缓存并消除 `MakeFacade`/`TakeHandle` 反复冲刷句柄缓存（`CBRenderEncoder` 由 `185 µs/pass` 降至 **`64 µs/pass`**，提速 2.9×）；`BoostCurrentThreadQoS` 仅限 `backboardd`/`SpringBoard`。
+   - **[control_center_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/control_center/control_center_kit.cpp)**：将 `NSBundle` 与控制中心 Hook 严格限定于 `SpringBoard` 进程，避免启动期对全部 50+ 守护进程进行全局 `NSBundle` swizzle。
+   - **[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)**：修复 `ReclaimPagesBg` 每次均先 `fdatasync` 再 `MADV_PAGEOUT` + `posix_fadvise(POSIX_FADV_DONTNEED)`，下调自适应高压阈值（`PSS >= 1900 MB` 触发 `192 MB` 回收预算，仍保护前景核心进程）。
+3. **真机量化验收（`MRT-AL10`，`vCode 1000502`，目视核验 `opt_home6.jpeg`）**：
+   - **进入桌面秒数**：启动到首帧 Fade-in（Frame #5）由基线 `~42s` 缩短至 **`12.9–13.4s`**，完整桌面就绪（Frame #120 + 动态壁纸）稳定 **`~44s`**（无 `csstore` 重建）。
+   - **内存压力**：稳态 `SimMemStats#12`（48 procs）`VmRSS` 由 `6,063 MB` 降至 **`3,735 MB`（-38.4%）**，`PSS` 由 `2,824 MB` 降至 **`1,882 MB`（-33.4%）**，`hmPager` 由 `879 MB` 降至 **`583 MB`**，`MemAvail` 升至 **`5,130 MB`**；0 `VPM fault`、0 `SIGBUS`、0 `VK_ERROR`、0 `40601000`。
+   - **桌面滑动 FPS**：轻/中负载滑动 `dtUs p50 = 8.4–11.5 ms`（`28–38.5 FPS` 窗口均值，单 Pass 帧 `~100 FPS`），`CBRenderEncoder` 提速 2.9×；下一阶段重点攻克 36–64 Pass 重型 Liquid Glass 帧的 Pass 合并/分辨率缩放与 `metal2vulkan` 单次 draw 60µs 耗时。
+
 ### 2026-12-16 全流程三大核心提速改造（APFS 单趟物理排序扫描 + 全新设备预置沙箱/双缓冲管道 + 消除重复前置提取）
 
 1. **改造内容**：

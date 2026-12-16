@@ -6,8 +6,50 @@
 #endif
 #endif
 #include "workers.h"
+#if defined(__linux__) || defined(__OHOS__)
+#include <sys/prctl.h>
+#endif
+
+extern "C" void hm_process_wait_dynamic_thread(const HmProcess *process, uint32_t timeout_ms);
 
 namespace hm::probe {
+
+namespace {
+void SetGuestHostThreadName(char prefix, const GuestSessionState *session) {
+#if defined(__linux__) || defined(__OHOS__)
+    if (!session) return;
+    const uint64_t pid = session->logicalPid;
+    const char *base = "guest";
+    if (!session->customArgv.empty() && !session->customArgv[0].empty()) {
+        const std::string &exe = session->customArgv[0];
+        const size_t slash = exe.find_last_of('/');
+        base = (slash != std::string::npos && slash + 1 < exe.size())
+            ? exe.c_str() + slash + 1
+            : exe.c_str();
+    }
+    char name[16] {};
+    std::snprintf(name, sizeof(name), "%c%llu:%s", prefix, (unsigned long long)pid, base);
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+#else
+    (void)prefix;
+    (void)session;
+#endif
+}
+bool IsInteractivePrioritySession(const GuestSessionState *session) {
+    if (!session || session->customArgv.empty()) return true;
+    const std::string &exe = session->customArgv[0];
+    if (exe.find("SpringBoard") != std::string::npos ||
+        exe.find("backboardd") != std::string::npos ||
+        exe.find("/launchd") != std::string::npos ||
+        exe.find("runningboardd") != std::string::npos) {
+        return true;
+    }
+    return exe.find(".app/") != std::string::npos &&
+           exe.find(".appex/") == std::string::npos &&
+           exe.find("PosterBoard") == std::string::npos &&
+           exe.find("Spotlight.app/") == std::string::npos;
+}
+} // namespace
 
 #if defined(__aarch64__)
 uint32_t ValidateDynamicThreadState(const void *context, uint64_t pc, uint64_t sp, uint32_t flags)
@@ -87,6 +129,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             pthread_attr_destroy(&hostAttributes);
         }
         GuestSessionScope sessionScope(*session);
+        SetGuestHostThreadName('w', session);
 #ifdef HM_HAS_AOT_TARGET
         HmTargetScope targetScope(cache->target.get());
 #endif
@@ -194,8 +237,10 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                 GuestWaitLeave();
                 ++idleSpins;
-                const uint32_t sleepMs = idleSpins <= 4 ? 1
-                    : (idleSpins <= 16 ? 2 : (idleSpins <= 64 ? 5 : 20));
+                const bool interactive = IsInteractivePrioritySession(session);
+                const uint32_t sleepMs = interactive
+                    ? (idleSpins <= 4 ? 1 : (idleSpins <= 16 ? 2 : (idleSpins <= 64 ? 5 : 15)))
+                    : (idleSpins <= 2 ? 2 : (idleSpins <= 8 ? 10 : (idleSpins <= 24 ? 25 : 50)));
                 std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
                 continue;
             }
@@ -541,6 +586,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
 
 void GuestWorkers::RunDynamic() {
         GuestSessionScope sessionScope(*session);
+        SetGuestHostThreadName('d', session);
 #ifdef HM_HAS_AOT_TARGET
         HmTargetScope targetScope(cache->target.get());
 #endif
@@ -563,7 +609,7 @@ void GuestWorkers::RunDynamic() {
                 if (hm_process_pop_dynamic_thread(process, slot, &start)) break;
             }
             if (slot == DynamicSlots) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                hm_process_wait_dynamic_thread(process, 100);
                 continue;
             }
             GuestWaitEnter();
@@ -730,9 +776,10 @@ bool GuestWorkers::Start() {
             ? session->workqueueWorkerCount.load(std::memory_order_acquire) : 0;
         if (requestedWorkers > 0) {
             activeWorkerCount = std::min<size_t>(requestedWorkers, std::size(workers));
+        } else if (session && session->headless.load(std::memory_order_acquire)) {
+            activeWorkerCount = IsInteractivePrioritySession(session) ? 8 : 6;
         } else {
-            activeWorkerCount = (session && session->headless.load(std::memory_order_acquire))
-                ? 8 : 24;
+            activeWorkerCount = IsInteractivePrioritySession(session) ? 24 : 8;
         }
         // All mappings are registered before concurrent host threads exist.
         for (size_t i = 0; i < activeWorkerCount; ++i) {
@@ -805,4 +852,18 @@ std::string GuestWorkers::Finish() {
     }
 #endif
 
+bool IsInteractivePrioritySession(const GuestSessionState *session) {
+    if (!session || session->customArgv.empty()) return true;
+    const std::string &exe = session->customArgv[0];
+    if (exe.find("SpringBoard") != std::string::npos ||
+        exe.find("backboardd") != std::string::npos ||
+        exe.find("/launchd") != std::string::npos ||
+        exe.find("runningboardd") != std::string::npos) {
+        return true;
+    }
+    return exe.find(".app/") != std::string::npos &&
+           exe.find(".appex/") == std::string::npos &&
+           exe.find("PosterBoard") == std::string::npos &&
+           exe.find("Spotlight.app/") == std::string::npos;
+}
 } // namespace hm::probe

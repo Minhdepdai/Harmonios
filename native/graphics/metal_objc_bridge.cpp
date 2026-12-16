@@ -64,6 +64,32 @@ constexpr const char *kFacadeNames[kFacadeCount] = {
 RendererSessionState &R() { return *hm::probe::CurrentSession().renderer; }
 uint32_t CurrentPid() { return static_cast<uint32_t>(hm::probe::CurrentSession().logicalPid); }
 static std::atomic<uint32_t> g_backboardPid {0};
+static std::atomic<uint64_t> g_bbEncUs {0};
+static std::atomic<uint64_t> g_bbDrawUs {0};
+static std::atomic<uint64_t> g_bbEndUs {0};
+static std::atomic<uint64_t> g_bbCommitUs {0};
+static std::atomic<uint64_t> g_bbSetUs {0};
+static std::atomic<uint64_t> g_bbResUs {0};
+
+struct ScopedBbTimer {
+    std::atomic<uint64_t> *target = nullptr;
+    std::chrono::steady_clock::time_point t0;
+    ScopedBbTimer(uint32_t pid, std::atomic<uint64_t> &counter) {
+        const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
+        if (bbPid != 0 && pid == bbPid) {
+            target = &counter;
+            t0 = std::chrono::steady_clock::now();
+        }
+    }
+    ~ScopedBbTimer() {
+        if (target) {
+            const auto us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            target->fetch_add(us, std::memory_order_relaxed);
+        }
+    }
+};
 
 std::string LastRustError() {
     const char *e = hm_metal_objc_last_error();
@@ -75,16 +101,48 @@ Fn GuestFn(uint64_t addr) {
     return reinterpret_cast<Fn>(static_cast<uintptr_t>(addr));
 }
 
-// ---- Guest ObjC Messaging (per-session cacheBase!) ----
+// ---- Guest ObjC Messaging (per-session cacheBase, lock-free TLS cache!) ----
 using MsgSendFn = void *(*)(void *, void *, ...);
 
+struct TlsObjcCache {
+    RendererSessionState *session = nullptr;
+    MsgSendFn msgSend = nullptr;
+    struct SelSlot { const char *key = nullptr; void *sel = nullptr; };
+    std::array<SelSlot, 64> sels {};
+};
+thread_local TlsObjcCache t_objcCache {};
+
+inline TlsObjcCache &GetTlsObjcCache(RendererSessionState *sess) {
+    if (__builtin_expect(t_objcCache.session != sess, 0)) {
+        t_objcCache.session = sess;
+        t_objcCache.msgSend = nullptr;
+        t_objcCache.sels.fill({});
+    }
+    return t_objcCache;
+}
+
 MsgSendFn GetMsgSend() {
-    return GuestFn<MsgSendFn>(hm::probe::GuestObjcRuntimeSymbol("_objc_msgSend"));
+    auto &c = GetTlsObjcCache(&R());
+    if (__builtin_expect(!c.msgSend, 0)) {
+        c.msgSend = GuestFn<MsgSendFn>(hm::probe::GuestObjcRuntimeSymbol("_objc_msgSend"));
+    }
+    return c.msgSend;
 }
 
 void *Sel(const char *name) {
-    auto &rt = R().runtime;
-    return rt.sel_registerName ? rt.sel_registerName(name) : nullptr;
+    if (!name) return nullptr;
+    auto *sess = &R();
+    auto &c = GetTlsObjcCache(sess);
+    const size_t idx = (reinterpret_cast<uintptr_t>(name) >> 3) & (c.sels.size() - 1);
+    if (__builtin_expect(c.sels[idx].key == name && c.sels[idx].sel != nullptr, 1)) {
+        return c.sels[idx].sel;
+    }
+    auto &rt = sess->runtime;
+    void *s = rt.sel_registerName ? rt.sel_registerName(name) : nullptr;
+    if (s) {
+        c.sels[idx] = {name, s};
+    }
+    return s;
 }
 
 void *Cls(const char *name) {
@@ -250,7 +308,10 @@ void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent = nullptr) {
         entry.parent = retainedParent;
         R().handles[obj] = std::move(entry);
     }
-    InvalidateHandleCache();
+    // New ObjC object cannot have a stale cache entry (FacadeDealloc already
+    // invalidated any previously freed pointer). Populate TLS cache directly
+    // instead of wiping the entire cache on every encoder/command buffer!
+    t_fastCache[FastCacheSlot(obj)] = {obj, handle, kind, gHandleCacheGen.load(std::memory_order_acquire)};
     return obj;
 }
 
@@ -264,7 +325,18 @@ uint64_t TakeHandle(void *obj, FacadeKind expectedKind) {
             it->second.handle = 0;
         }
     }
-    if (h) InvalidateHandleCache();
+    if (h) {
+        // Encoders are thread-confined; clearing the single TLS slot avoids
+        // thrashing the entire handle cache on every render pass endEncoding!
+        if (expectedKind == FacadeKind::RenderEncoder ||
+            expectedKind == FacadeKind::BlitEncoder ||
+            expectedKind == FacadeKind::ComputeEncoder) {
+            auto &slot = t_fastCache[FastCacheSlot(obj)];
+            if (slot.obj == obj) slot.obj = nullptr;
+        } else {
+            InvalidateHandleCache();
+        }
+    }
     return h;
 }
 
@@ -479,6 +551,7 @@ void ReadTextureDescriptor(void *desc, uint64_t &w, uint64_t &h, uint64_t &d, ui
 }
 
 void *DeviceNewTexture(void *self, void *, void *desc) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
     if (!desc) return nullptr;
     uint64_t w, h, d, mips, arr, samples, type, fmt, storage;
     uint32_t usage, swizzle;
@@ -519,6 +592,7 @@ uint32_t GuestIOSurfaceGetID(void *surface) {
 }
 
 void *DeviceNewTextureWithIOSurface(void *self, void *, void *desc, void *surface, uint64_t plane) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
     if (!desc) return nullptr;
     uint64_t w, h, d, mips, arr, samples, type, fmt, storage;
     uint32_t usage, swizzle;
@@ -563,9 +637,11 @@ void *DeviceNewTextureWithIOSurfaceSliceOptions(void *self, void *cmd, void *des
 }
 
 void *DeviceNewBufferLen(void *self, void *, uint64_t len, uint64_t opts) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
     return MakeFacade(FacadeKind::Buffer, hm_metal_objc_device_new_buffer(HandleOf(self), nullptr, len, opts), self);
 }
 void *DeviceNewBufferBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t opts) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
     return MakeFacade(FacadeKind::Buffer,
         hm_metal_objc_device_new_buffer(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, opts), self);
 }
@@ -712,6 +788,7 @@ void *DeviceNewDepthStencil(void *self, void *, void *desc) {
 }
 
 void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
     if (!desc) return nullptr;
     void *vFn = Msg<void *>(desc, "vertexFunction");
     void *fFn = Msg<void *>(desc, "fragmentFunction");
@@ -1273,8 +1350,53 @@ void CBAddCompletedHandler(void *self, void *cmd, void *block) {
     }
 }
 
-void BoostCurrentThreadQoS() {
+// Lock-free per-PID GPU telemetry for SimFps1s hotspot attribution
+struct GpuPidSlot {
+    std::atomic<uint32_t> pid {0};
+    std::atomic<uint32_t> commits {0};
+    std::atomic<uint32_t> passes {0};
+    std::atomic<uint32_t> draws {0};
+    std::atomic<uint64_t> waitUs {0};
+};
+constexpr size_t kGpuPidSlots = 64;
+GpuPidSlot g_gpuPidSlots[kGpuPidSlots];
+
+GpuPidSlot *SlotForGpuPid(uint32_t pid) {
+    if (pid == 0) return nullptr;
+    const size_t start = (pid * 2654435761U) & (kGpuPidSlots - 1);
+    for (size_t i = 0; i < kGpuPidSlots; ++i) {
+        auto &slot = g_gpuPidSlots[(start + i) & (kGpuPidSlots - 1)];
+        uint32_t cur = slot.pid.load(std::memory_order_relaxed);
+        if (cur == pid) return &slot;
+        if (cur == 0) {
+            if (slot.pid.compare_exchange_strong(cur, pid, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return &slot;
+            }
+            if (cur == pid) return &slot;
+        }
+    }
+    return nullptr;
+}
+
+void RecordGpuPidCommit(uint32_t pid) {
+    if (auto *s = SlotForGpuPid(pid)) s->commits.fetch_add(1, std::memory_order_relaxed);
+}
+void RecordGpuPidPass(uint32_t pid) {
+    if (auto *s = SlotForGpuPid(pid)) s->passes.fetch_add(1, std::memory_order_relaxed);
+}
+void RecordGpuPidDraw(uint32_t pid) {
+    if (auto *s = SlotForGpuPid(pid)) s->draws.fetch_add(1, std::memory_order_relaxed);
+}
+void RecordGpuPidWaitUs(uint32_t pid, uint64_t us) {
+    if (auto *s = SlotForGpuPid(pid)) s->waitUs.fetch_add(us, std::memory_order_relaxed);
+}
+
+void BoostCurrentThreadQoS(uint32_t pid) {
 #if defined(__OHOS__)
+    const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
+    // Only boost backboardd (compositor) and SpringBoard (pid 25) to USER_INTERACTIVE;
+    // do not elevate background wallpaper/widget/Spotlight GPU threads.
+    if (bbPid != 0 && pid != bbPid && pid != 25) return;
     thread_local bool s_boosted = false;
     if (s_boosted) return;
     s_boosted = true;
@@ -1288,11 +1410,16 @@ void BoostCurrentThreadQoS() {
     if (s_setQos) {
         (void)s_setQos(5); // QOS_USER_INTERACTIVE
     }
+#else
+    (void)pid;
 #endif
 }
 
 void CBCommit(void *self, void *) {
-    BoostCurrentThreadQoS();
+    const uint32_t curPid = CurrentPid();
+    ScopedBbTimer bbTimer(curPid, g_bbCommitUs);
+    BoostCurrentThreadQoS(curPid);
+    RecordGpuPidCommit(curPid);
     const uint64_t h = HandleOf(self);
     if (!h) return;
     hm_gpu_cb_flush_iosurface_writes(h);
@@ -1328,7 +1455,12 @@ void CBCommit(void *self, void *) {
     const uint32_t pid = CurrentPid();
     const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
     if ((hasCompHandler || hasPresentDrawables) && (bbPid == 0 || pid != bbPid)) {
+        const auto t0 = std::chrono::steady_clock::now();
         hm_metal_objc_command_buffer_wait(h, 5000);
+        const auto us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        RecordGpuPidWaitUs(pid, us);
     }
     DrainReadyCommandBuffers();
 }
@@ -1340,7 +1472,14 @@ bool CBCommitAndWaitUntilSubmitted(void *self, void *) {
 
 void CBWait(void *self, void *) {
     const uint64_t h = HandleOf(self);
-    if (h) hm_metal_objc_command_buffer_wait(h, 5000);
+    if (h) {
+        const auto t0 = std::chrono::steady_clock::now();
+        hm_metal_objc_command_buffer_wait(h, 5000);
+        const auto us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        RecordGpuPidWaitUs(CurrentPid(), us);
+    }
     DrainReadyCommandBuffers();
 }
 void CBWaitScheduled(void *self, void *) { DrainReadyCommandBuffers(); }
@@ -1441,6 +1580,7 @@ void ApplyEncoderSwap(void *encFacade, const HmGpuDrawAction &act) {
 
 void *CBRenderEncoder(void *self, void *, void *desc) {
     if (!desc) return nullptr;
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbEncUs);
     const uint64_t cbHandle = HandleOf(self);
     if (!cbHandle) return nullptr;
     HmMetalRenderPassInfoEx info {};
@@ -1518,6 +1658,7 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
         }
         return nullptr;
     }
+    RecordGpuPidPass(CurrentPid());
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encH, self);
     if (facade && info.colors[0].base.texture) {
         void *qFacade = CommonParent(self, nullptr);
@@ -1529,6 +1670,7 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
 }
 
 void EncSetPipeline(void *self, void *, void *pipe) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
     hm_metal_objc_encoder_set_pipeline(HandleOf(self), HandleOf(pipe));
 }
 void EncSetViewport(void *self, void *, MTLViewport v) {
@@ -1538,9 +1680,11 @@ void EncSetScissor(void *self, void *, MTLScissorRect r) {
     hm_metal_objc_encoder_set_scissor(HandleOf(self), r.x, r.y, r.width, r.height);
 }
 void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
     hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOf(buf), off, idx, 0);
 }
 void EncSetFragmentBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
     hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOf(buf), off, idx, 1);
 }
 void EncSetVertexBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
@@ -1560,15 +1704,19 @@ void EncSetFragmentBufOff(void *self, void *, uint64_t off, uint64_t idx) {
     hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 1);
 }
 void EncSetVertexBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
     hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 0);
 }
 void EncSetFragmentBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
     hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 1);
 }
 void EncSetVertexTex(void *self, void *, void *tex, uint64_t idx) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
     hm_metal_objc_encoder_set_vertex_texture(HandleOf(self), HandleOf(tex), idx);
 }
 void EncSetFragmentTex(void *self, void *, void *tex, uint64_t idx) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
     hm_metal_objc_encoder_set_fragment_texture(HandleOf(self), HandleOf(tex), idx);
 }
 void EncSetVertexTexs(void *self, void *, void **texs, NSRange r) {
@@ -1628,6 +1776,9 @@ void EncSetDepthStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_se
 void EncSetStencilStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_set_stencil_store_action(HandleOf(self), a); }
 
 void EncDrawBaseInst(void *self, void *, uint64_t prim, uint64_t start, uint64_t count, uint64_t inst, uint64_t baseInst) {
+    const uint32_t curPid = CurrentPid();
+    ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
+    RecordGpuPidDraw(curPid);
     const uint64_t eh = HandleOf(self);
     (void)hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), eh);
     if (hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst) != 0) {
@@ -1645,6 +1796,9 @@ void EncDraw(void *s, void *, uint64_t p, uint64_t st, uint64_t c) { EncDrawBase
 void EncDrawIdxBase(void *self, void *, uint64_t prim, uint64_t count, uint64_t idxType,
     void *idxBuf, uint64_t idxOff, uint64_t inst, int64_t baseVtx, uint64_t baseInst)
 {
+    const uint32_t curPid = CurrentPid();
+    ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
+    RecordGpuPidDraw(curPid);
     const uint64_t eh = HandleOf(self);
     (void)hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), eh);
     const uint64_t ib = HandleOf(idxBuf);
@@ -1666,6 +1820,7 @@ void EncDrawIdx(void *s, void *, uint64_t p, uint64_t c, uint64_t t, void *b, ui
 }
 
 void EncEnd(void *self, void *) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbEndUs);
     const uint64_t h = TakeHandle(self, FacadeKind::RenderEncoder);
     if (h) hm_metal_objc_encoder_end(h);
 }
@@ -2487,6 +2642,55 @@ int hm_ca_renderer_readback_texture_strided(void *tex, uint8_t *out, size_t outL
 }
 void hm_ca_renderer_release_texture(void *tex) {
     if (tex) MsgVoid(tex, "release");
+}
+
+void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    buf[0] = '\0';
+    struct Entry { uint32_t pid, c, p, d; uint64_t wUs; };
+    Entry active[kGpuPidSlots];
+    size_t n = 0;
+    for (size_t i = 0; i < kGpuPidSlots; ++i) {
+        const uint32_t pid = g_gpuPidSlots[i].pid.load(std::memory_order_relaxed);
+        if (!pid) continue;
+        const uint32_t c = g_gpuPidSlots[i].commits.exchange(0, std::memory_order_relaxed);
+        const uint32_t p = g_gpuPidSlots[i].passes.exchange(0, std::memory_order_relaxed);
+        const uint32_t d = g_gpuPidSlots[i].draws.exchange(0, std::memory_order_relaxed);
+        const uint64_t w = g_gpuPidSlots[i].waitUs.exchange(0, std::memory_order_relaxed);
+        if (c || p || d || w) {
+            active[n++] = Entry{pid, c, p, d, w};
+        }
+    }
+    std::sort(active, active + n, [](const Entry &a, const Entry &b) {
+        if (a.p != b.p) return a.p > b.p;
+        if (a.d != b.d) return a.d > b.d;
+        return a.c > b.c;
+    });
+    size_t pos = 0;
+    const size_t limit = n < 4 ? n : 4;
+    for (size_t i = 0; i < limit && pos + 1 < cap; ++i) {
+        const int written = std::snprintf(
+            buf + pos, cap - pos, "%s%u:%u/%u/%u/%llums",
+            i ? " " : "",
+            active[i].pid, active[i].c, active[i].p, active[i].d,
+            (unsigned long long)(active[i].wUs / 1000ULL));
+        if (written <= 0) break;
+        pos += static_cast<size_t>(written);
+        if (pos >= cap) pos = cap - 1;
+    }
+    const uint64_t encMs = g_bbEncUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t drawMs = g_bbDrawUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t endMs = g_bbEndUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t comMs = g_bbCommitUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t setMs = g_bbSetUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t resMs = g_bbResUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    if ((encMs || drawMs || endMs || comMs || setMs || resMs) && pos + 1 < cap) {
+        std::snprintf(buf + pos, cap - pos, "%sbbMs(e=%llu d=%llu n=%llu c=%llu s=%llu r=%llu)",
+            pos ? " " : "",
+            (unsigned long long)encMs, (unsigned long long)drawMs,
+            (unsigned long long)endMs, (unsigned long long)comMs,
+            (unsigned long long)setMs, (unsigned long long)resMs);
+    }
 }
 
 } // extern "C"

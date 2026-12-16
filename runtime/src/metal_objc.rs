@@ -1285,6 +1285,10 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
         let _ = std::fs::create_dir_all(&m2v_dir);
         options.shader_cache = ShaderCacheOptions::in_directory(m2v_dir);
     }
+    // Trusted iOS system/app compositor: disable untrusted-guest in-shader
+    // bounds checks and software vertex pulling for faster SPIR-V & GPU execution.
+    options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
+    options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
     options
 }
 
@@ -3426,9 +3430,13 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_fragment_texture(
             None
         } else {
             let t = unsafe { handle_ref::<Texture>(texture, "texture")? };
-            let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(texture);
-            if sid != 0 {
-                maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
+            // Fast path: Private textures (offscreen blur/backdrop targets) can never
+            // be CPU-written IOSurfaces, so skip 5 mutex lookups per setFragmentTexture!
+            if t.storage_mode() != StorageMode::Private {
+                let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(texture);
+                if sid != 0 {
+                    maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
+                }
             }
             Some(t)
         };
@@ -4186,9 +4194,13 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_vertex_texture(
             None
         } else {
             let t = unsafe { handle_ref::<Texture>(texture, "texture")? };
-            let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(texture);
-            if sid != 0 {
-                maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
+            // Fast path: Private textures (offscreen blur/backdrop targets) can never
+            // be CPU-written IOSurfaces, so skip 5 mutex lookups per setFragmentTexture!
+            if t.storage_mode() != StorageMode::Private {
+                let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(texture);
+                if sid != 0 {
+                    maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
+                }
             }
             Some(t)
         };

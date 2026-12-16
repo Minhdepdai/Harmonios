@@ -33,6 +33,9 @@
 #include <sstream>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#if defined(__linux__) || defined(__OHOS__)
+#include <sys/prctl.h>
+#endif
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
@@ -1228,6 +1231,7 @@ struct HmGpuTelemetry {
     uint64_t total_glass_batches;
 };
 void hm_gpu_telemetry_snapshot(HmGpuTelemetry *out);
+void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap);
 void hm_gpu_glass_clear_pid(uint32_t pid);
 uint64_t hm_harmony_vsync_get_period_ns();
 }
@@ -1302,14 +1306,17 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
             s_winPrevPasses = tel.total_passes;
             const uint64_t vsyncPeriodNs = hm_harmony_vsync_get_period_ns();
             const uint32_t vsyncHz = vsyncPeriodNs ? static_cast<uint32_t>((1000000000ULL + vsyncPeriodNs / 2) / vsyncPeriodNs) : 0;
+            char topGpu[160] {};
+            hm_metal_objc_gpu_pid_stats_delta(topGpu, sizeof(topGpu));
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                "SimFps1s frames=%{public}u fps=%{public}.1f vsyncHz=%{public}u vsyncPeriodUs=%{public}llu dtUs(p50=%{public}u p95=%{public}u p99=%{public}u) presentUs(p50=%{public}u p95=%{public}u p99=%{public}u) draws=+%{public}llu passes=+%{public}llu",
+                "SimFps1s frames=%{public}u fps=%{public}.1f vsyncHz=%{public}u vsyncPeriodUs=%{public}llu dtUs(p50=%{public}u p95=%{public}u p99=%{public}u) presentUs(p50=%{public}u p95=%{public}u p99=%{public}u) draws=+%{public}llu passes=+%{public}llu topGpu=[%{public}s]",
                 s_winFrames, fps, vsyncHz,
                 static_cast<unsigned long long>(vsyncPeriodNs / 1000ULL),
                 dtP50, dtP95, dtP99,
                 tel.p50_us, tel.p95_us, tel.p99_us,
                 static_cast<unsigned long long>(dDraws),
-                static_cast<unsigned long long>(dPasses));
+                static_cast<unsigned long long>(dPasses),
+                topGpu);
             s_winStartNs = nowNs;
             s_winFrames = 0;
             s_dtUs.clear();
@@ -1441,6 +1448,17 @@ void RunVirtualProcessThread(SpawnJob job)
     }
 
     for (;;) {
+#if defined(__linux__) || defined(__OHOS__)
+        {
+            const size_t slash = job.guestExecutable.find_last_of('/');
+            const char *base = (slash != std::string::npos && slash + 1 < job.guestExecutable.size())
+                ? job.guestExecutable.c_str() + slash + 1
+                : job.guestExecutable.c_str();
+            char tname[16] {};
+            std::snprintf(tname, sizeof(tname), "p%u:%s", job.pid, base);
+            prctl(PR_SET_NAME, tname, 0, 0, 0);
+        }
+#endif
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
             "VPM launch pid=%{public}u ppid=%{public}u uid=%{public}u exe=%{public}s so=%{public}s argc=%{public}zu arg1=%{public}s",
             job.pid, job.ppid, job.uid, job.guestExecutable.c_str(),
@@ -1705,8 +1723,27 @@ void RunVirtualProcessThread(SpawnJob job)
         // Never raise guest threads to nice 0: out-prioritizing HarmonyOS
         // `com.ohos.sceneboard` / `render_service` under heavy boot load starves
         // system watchdogs (THREAD_BLOCK_6S) and triggers a SystemUI soft-reset.
-        if (isCriticalBoot || isWallpaperService || isInteractiveUserApp) {
-            (void)setpriority(PRIO_PROCESS, 0, 4);
+        // Strictly prioritize backboardd/SpringBoard/foreground apps (nice +2)
+        // above core boot daemons (nice +6) and background daemons/extensions
+        // (nice +15/+19) so background work never starves 120Hz compositing.
+        const bool isLaunchd = (job.pid == 1) ||
+            (job.guestExecutable.find("/launchd") != std::string::npos);
+        const bool isRunningboard =
+            job.guestExecutable.find("runningboardd") != std::string::npos;
+        const bool isLsd =
+            job.guestExecutable.find("/lsd") != std::string::npos;
+        const bool isCfprefs =
+            job.guestExecutable.find("/cfprefsd") != std::string::npos;
+        const bool isHeavyBg =
+            job.guestExecutable.find("Spotlight.app/") != std::string::npos ||
+            job.guestExecutable.find("Widget") != std::string::npos ||
+            job.guestExecutable.find("appprotectiond") != std::string::npos;
+        if (isBackboard || isSpringBoard || isInteractiveUserApp) {
+            (void)setpriority(PRIO_PROCESS, 0, 2);
+        } else if (isLaunchd || isRunningboard || isLsd || isCfprefs) {
+            (void)setpriority(PRIO_PROCESS, 0, 6);
+        } else if (isHeavyBg) {
+            (void)setpriority(PRIO_PROCESS, 0, 19);
         } else if (!isXpcProxy) {
             (void)setpriority(PRIO_PROCESS, 0, 15);
         }
@@ -1714,10 +1751,6 @@ void RunVirtualProcessThread(SpawnJob job)
         // cold-page reclaim; background low-priority thread reclaims cold pages
         // via TempFile + MADV_PAGEOUT without PROT_NONE or PUNCH_HOLE.
         const uint64_t cfgClusterPages = HmDataPager::GetGlobalConfig().clusterPages;
-        const bool isLaunchd = (job.pid == 1) ||
-            (job.guestExecutable.find("/launchd") != std::string::npos);
-        const bool isRunningboard =
-            job.guestExecutable.find("runningboardd") != std::string::npos;
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_foreground(owner->cache,
             isSpringBoard || isBackboard || isLaunchd || isRunningboard || isForegroundApp);

@@ -489,6 +489,41 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
     if (round == 1 || round == 2 || round == 4) {
         LogSelfVmaBreakdown(round == 1 ? "round1" : (round == 2 ? "round2" : "round4"));
     }
+    if (round == 3 || round == 6) {
+        std::ifstream in("/proc/self/smaps");
+        if (in.is_open()) {
+            uint64_t pssKb[6] {}, rssKb[6] {}, swpKb[6] {};
+            int cur = 5;
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && std::isxdigit(static_cast<unsigned char>(line[0])) &&
+                    line.find('-') != std::string::npos) {
+                    if (line.find("libhm_ioscache") != std::string::npos) cur = 0;
+                    else if (line.find("cache-data") != std::string::npos) cur = 1;
+                    else if (line.find("hm_pager_") != std::string::npos) cur = 2;
+                    else if (line.find("libhm_sys_") != std::string::npos) cur = 3;
+                    else if (line.find('/') == std::string::npos && line.find('[') == std::string::npos) cur = 4;
+                    else cur = 5;
+                } else if (line.compare(0, 4, "Pss:") == 0) {
+                    pssKb[cur] += std::strtoull(line.c_str() + 4, nullptr, 10);
+                } else if (line.compare(0, 4, "Rss:") == 0) {
+                    rssKb[cur] += std::strtoull(line.c_str() + 4, nullptr, 10);
+                } else if (line.compare(0, 8, "SwapPss:") == 0) {
+                    swpKb[cur] += std::strtoull(line.c_str() + 8, nullptr, 10);
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+                "SimPssBreakdown#%{public}d ioscache=%{public}llu/%{public}lluMB cacheData=%{public}llu/%{public}lluMB hmPager=%{public}llu/%{public}lluMB sysSo=%{public}llu/%{public}lluMB anon=%{public}llu/%{public}lluMB(swp=%{public}lluMB) other=%{public}llu/%{public}lluMB",
+                round,
+                (unsigned long long)(pssKb[0] >> 10), (unsigned long long)(rssKb[0] >> 10),
+                (unsigned long long)(pssKb[1] >> 10), (unsigned long long)(rssKb[1] >> 10),
+                (unsigned long long)(pssKb[2] >> 10), (unsigned long long)(rssKb[2] >> 10),
+                (unsigned long long)(pssKb[3] >> 10), (unsigned long long)(rssKb[3] >> 10),
+                (unsigned long long)(pssKb[4] >> 10), (unsigned long long)(rssKb[4] >> 10),
+                (unsigned long long)(swpKb[4] >> 10),
+                (unsigned long long)(pssKb[5] >> 10), (unsigned long long)(rssKb[5] >> 10));
+        }
+    }
 }
 
 void HmDataPager::SetClusterPages(uint64_t pages) {
@@ -575,15 +610,14 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
 
     if (runs.empty()) return 0;
 
-    // For regular temporary file backing, flush dirty pages to disk once before
-    // MADV_PAGEOUT so HongMeng kernel immediately evicts them (mincore -> 0%)
-    // without consuming Swap.
+    // For regular temporary file backing, always flush dirty pages to disk before
+    // MADV_PAGEOUT: writable MAP_SHARED __DATA pages can be dirtied directly by
+    // guest stores without triggering Fault(), and clean file pages evict
+    // immediately without consuming Swap.
     if (allowSync && isTempFileLocal && backingFdLocal >= 0 &&
         !closing_.load(std::memory_order_acquire)) {
-        const bool wasDirty = dirtySinceSync_.exchange(false, std::memory_order_acq_rel);
-        if (wasDirty) {
-            (void)fdatasync(backingFdLocal);
-        }
+        dirtySinceSync_.store(false, std::memory_order_release);
+        (void)fdatasync(backingFdLocal);
     }
 
     size_t advisedBytes = 0;
@@ -605,6 +639,10 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
             off += chunk;
             advisedBytes += chunk;
         }
+    }
+    if (allowSync && isTempFileLocal && backingFdLocal >= 0 && advisedBytes > 0 &&
+        !closing_.load(std::memory_order_acquire)) {
+        (void)posix_fadvise(backingFdLocal, 0, 0, POSIX_FADV_DONTNEED);
     }
     return advisedBytes;
 }
@@ -681,13 +719,13 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     uint64_t budgetMb = cfg.reclaimBudgetMb;
     uint64_t idleThreshold = cfg.coldIdleSec;
     if (cfg.reclaimMode == HmPagerReclaimMode::Adaptive) {
-        if (memAvailMb <= 2200 || effectivePssMb >= 2400) {
+        if (memAvailMb <= 2500 || effectivePssMb >= 1900) {
             pressure = 2;
-            budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb * 2, 128);
+            budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb * 3, 192);
             idleThreshold = 2;
-        } else if (memAvailMb <= 3500 || effectivePssMb >= 1600) {
+        } else if (memAvailMb <= 3800 || effectivePssMb >= 1300) {
             pressure = 1;
-            budgetMb = cfg.reclaimBudgetMb;
+            budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb, 96);
             idleThreshold = cfg.coldIdleSec;
         } else {
             pressure = 0;

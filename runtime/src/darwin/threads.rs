@@ -4,7 +4,8 @@ use super::{Process, TrapFrame};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -90,6 +91,7 @@ pub(crate) struct Objects {
     records: [Mutex<DynamicThreadStart>; 96],
     main_state: Mutex<DynamicThreadState>,
     extended: Mutex<HashMap<u32, ThreadExtendedState>>,
+    dynamic_wait: (Mutex<u64>, Condvar),
 }
 
 impl Default for Objects {
@@ -99,6 +101,7 @@ impl Default for Objects {
             records: std::array::from_fn(|_| Mutex::new(DynamicThreadStart::default())),
             main_state: Mutex::new(DynamicThreadState::default()),
             extended: Mutex::new(HashMap::new()),
+            dynamic_wait: (Mutex::new(0), Condvar::new()),
         }
     }
 }
@@ -389,7 +392,7 @@ impl Objects {
     }
 
     pub(crate) fn publish(&self, port: u32) -> bool {
-        self.ports.iter().any(|slot| {
+        let published = self.ports.iter().any(|slot| {
             slot.compare_exchange(
                 port | Self::INITIALIZING | Self::SELF_REF,
                 port | Self::QUEUED | Self::SELF_REF,
@@ -397,7 +400,31 @@ impl Objects {
                 Ordering::Acquire,
             )
             .is_ok()
-        })
+        });
+        if published {
+            let (lock, cv) = &self.dynamic_wait;
+            let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *gen = gen.wrapping_add(1);
+            cv.notify_all();
+        }
+        published
+    }
+
+    pub(crate) fn wait_dynamic(&self, timeout_ms: u32) {
+        let has_queued = || {
+            self.ports
+                .iter()
+                .any(|slot| slot.load(Ordering::Acquire) & Self::QUEUED != 0)
+        };
+        if has_queued() {
+            return;
+        }
+        let (lock, cv) = &self.dynamic_wait;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if has_queued() {
+            return;
+        }
+        let _ = cv.wait_timeout(guard, Duration::from_millis(u64::from(timeout_ms)));
     }
 
     pub(crate) fn contains(&self, port: u32) -> bool {
@@ -664,6 +691,16 @@ pub unsafe extern "C" fn hm_process_pop_dynamic_thread(
         return false;
     };
     process.thread_objects.pop(slot as usize, out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_wait_dynamic_thread(
+    process: *const Process,
+    timeout_ms: u32,
+) {
+    if let Some(process) = process.as_ref() {
+        process.thread_objects.wait_dynamic(timeout_ms);
+    }
 }
 
 #[no_mangle]

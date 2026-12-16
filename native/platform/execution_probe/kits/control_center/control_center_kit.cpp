@@ -315,8 +315,19 @@ bool HookAvSysCtrlSetVolume(void *, void *, float vol, void *) {
 
 void ResetControlCenterKit() { gCcState.eraseCurrent(); }
 
+bool IsSpringBoardProcess()
+{
+    const auto &argv = CurrentSession().customArgv;
+    if (argv.empty()) return false;
+    const std::string &exe = argv[0];
+    return exe.find("SpringBoard") != std::string::npos;
+}
+
 bool InstallControlCenterKit(GuestSceneCalls &calls)
 {
+    if (!IsSpringBoardProcess()) {
+        return false;
+    }
     auto &st = gCcState.current();
     bool installedAny = false;
 
