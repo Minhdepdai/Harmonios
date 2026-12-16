@@ -132,8 +132,44 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Syscall::MkTimerCreate => {
             return Some(process.ports.construct_timer().unwrap_or(MACH_PORT_NULL));
         }
-        Syscall::SwtchPri | Syscall::Swtch | Syscall::ThreadSwitch => {
+        Syscall::SwtchPri | Syscall::Swtch => {
             std::thread::yield_now();
+            return Some(KernReturn::Success.code());
+        }
+        Syscall::ThreadSwitch => {
+            // Darwin `thread_switch(new_thread, option, option_time_ms)`:
+            // Only back off a thread that calls `thread_switch` > 64 times within 5ms
+            // (e.g. `keybagd`'s 400k/s spin loop). Reset the burst counter whenever
+            // > 5ms elapses between calls so `backboardd` and `SpringBoard` never
+            // incur a 500us timer-slack stall on ordinary lock contention.
+            let option = frame.arguments[1] as u32;
+            let option_time_ms = frame.arguments[2] as u32;
+            thread_local! {
+                static SPIN_STATE: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+            }
+            let now_ms = {
+                static TS_EPOCH: std::sync::OnceLock<std::time::Instant> =
+                    std::sync::OnceLock::new();
+                TS_EPOCH
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_millis() as u64
+            };
+            let burst = SPIN_STATE.with(|s| {
+                let (prev_ms, cnt) = s.get();
+                let next_cnt = if now_ms.saturating_sub(prev_ms) > 5 {
+                    1
+                } else {
+                    cnt.saturating_add(1)
+                };
+                s.set((now_ms, next_cnt));
+                next_cnt
+            });
+            if option != 0 && option_time_ms > 0 && burst > 64 {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            } else {
+                std::thread::yield_now();
+            }
             return Some(KernReturn::Success.code());
         }
         Syscall::MkTimerDestroy => {

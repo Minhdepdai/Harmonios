@@ -537,9 +537,12 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             gBegin + 0x67024000ULL + 4016,
             reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
     }
-    auto recordSyscallPerf = [fromFastSvc](int64_t num, bool isFast, uint64_t a1, uint64_t a3, uint64_t res) {
+    const uint32_t curLogicalPid = CurrentSession().logicalPid;
+    auto recordSyscallPerf = [fromFastSvc, curLogicalPid](int64_t num, bool isFast, uint64_t a1, uint64_t a3, uint64_t res) {
         static constexpr size_t kHistSize = 768; // maps syscall [-128 .. 639] -> [0 .. 767]
+        static constexpr size_t kPidHistSize = 128;
         static std::atomic<uint32_t> sHist[kHistSize] {};
+        static std::atomic<uint32_t> sPidHist[kPidHistSize] {};
         static std::atomic<uint64_t> sTotal {0};
         static std::atomic<uint64_t> sFastSvc {0};
         static std::atomic<uint64_t> sSigtrap {0};
@@ -549,6 +552,9 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         static std::atomic<int64_t> sOorNum {0};
         static std::atomic<uint64_t> s502Act {0}, s502A3 {0}, s502Res {0};
         static std::atomic<uint64_t> sLastFlushNs {0};
+        if (curLogicalPid < kPidHistSize) {
+            sPidHist[curLogicalPid].fetch_add(1, std::memory_order_relaxed);
+        }
         const int64_t idx = num + 128;
         if (idx >= 0 && idx < static_cast<int64_t>(kHistSize)) {
             sHist[idx].fetch_add(1, std::memory_order_relaxed);
@@ -587,6 +593,15 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                         for (int k = 5; k > 0 && top[k].cnt > top[k - 1].cnt; --k) std::swap(top[k], top[k - 1]);
                     }
                 }
+                Entry topPid[4] {};
+                for (size_t p = 0; p < kPidHistSize; ++p) {
+                    const uint32_t c = sPidHist[p].exchange(0, std::memory_order_relaxed);
+                    if (!c) continue;
+                    if (c > topPid[3].cnt) {
+                        topPid[3] = {static_cast<int32_t>(p), c};
+                        for (int k = 3; k > 0 && topPid[k].cnt > topPid[k - 1].cnt; --k) std::swap(topPid[k], topPid[k - 1]);
+                    }
+                }
                 const uint64_t fastSvcCnt = sFastSvc.exchange(0, std::memory_order_relaxed);
                 const uint64_t sigtrapCnt = sSigtrap.exchange(0, std::memory_order_relaxed);
                 const uint64_t fastCnt = sFast.exchange(0, std::memory_order_relaxed);
@@ -596,13 +611,11 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 const double secs = double(nowNs - prev) / 1e9;
                 if (windowTotal + oorCnt >= 2000) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSyscallPerf",
-                        "traps/s=%{public}.0f (fastSvc=%{public}.0f sigtrap=%{public}.0f fast=%{public}.0f slow=%{public}.0f oor=%{public}llu@0x%{public}llx 502[act=%{public}llu,a3=%{public}llu,res=%{public}llu]) top: %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u",
-                        double(windowTotal + oorCnt) / secs, double(fastSvcCnt) / secs, double(sigtrapCnt) / secs,
+                        "traps/s=%{public}.0f (fast=%{public}.0f slow=%{public}.0f) pids=[%{public}d:%{public}u %{public}d:%{public}u %{public}d:%{public}u %{public}d:%{public}u] top: %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u %{public}d=%{public}u",
+                        double(windowTotal + oorCnt) / secs,
                         double(fastCnt) / secs, double(slowCnt) / secs,
-                        (unsigned long long)oorCnt, (unsigned long long)oorNum,
-                        (unsigned long long)s502Act.load(std::memory_order_relaxed),
-                        (unsigned long long)s502A3.load(std::memory_order_relaxed),
-                        (unsigned long long)s502Res.load(std::memory_order_relaxed),
+                        topPid[0].num, topPid[0].cnt, topPid[1].num, topPid[1].cnt,
+                        topPid[2].num, topPid[2].cnt, topPid[3].num, topPid[3].cnt,
                         top[0].num, top[0].cnt, top[1].num, top[1].cnt,
                         top[2].num, top[2].cnt, top[3].num, top[3].cnt,
                         top[4].num, top[4].cnt, top[5].num, top[5].cnt);

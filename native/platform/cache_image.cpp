@@ -978,6 +978,13 @@ void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages)
     }
 }
 
+void hm_cache_set_data_ephemeral_anon(HmCacheImage &image, bool ephemeral)
+{
+    if (image.memory) {
+        image.memory->dataPager.SetEphemeralAnon(ephemeral);
+    }
+}
+
 void hm_cache_set_data_foreground(HmCacheImage &image, bool foreground)
 {
     if (image.memory) {

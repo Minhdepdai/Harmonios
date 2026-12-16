@@ -1,3 +1,26 @@
+### 2026-12-16 启动提速、512 KiB `HmDataPager` 簇、瞬态匿名 `xpcproxy` 与 `thread_switch` 400k/s 自旋根治（`vCode 1000527`–`1000537`）
+
+1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000537`，目视核验 `home_527b.jpeg` / `home_535.jpeg` / `home_537.jpeg`）**：
+   - **修复 `HmDataPager::Attach()` 覆写 `clusterPages_` 的 Bug，并为 `xpcproxy`/瞬态辅助进程启用纯匿名 64 KiB 页（[data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h)、[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[cache_image.h](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.h)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+     - 发现此前 `vpm_simulator.cpp` 设置的 4-page 簇在 `hm_prepare_cache_data -> Attach()` 时被全局 `cfg.clusterPages`（128 页 = 2 MiB）静默覆写，导致 50 个进程在开机 19s 内向 `/data/storage/el2` 写入高达 **`11.4–13.8 GB`** 重定位数据（其中仅 `~964 MB` 实际常驻，写放大超 12×）；
+     - 新增 `clusterPagesOverride_` 与 `ephemeralAnon_`（跳过磁盘 `tmpfile` `open/ftruncate/pwrite/unlink`，直接 `MAP_PRIVATE | MAP_ANONYMOUS` 原地重定位），并将全局默认簇由 `128 (2 MiB)` 下调至 **`32 (512 KiB)`**；
+     - 实测 `xpcproxy` 单次耗时由 **`350–650 ms` 降至 `115–220 ms`（3× 提速）**，`rebased` 磁盘写入由 **`13,803 MB` 降至 `4,323 MB`（3.2× 降幅）**，`PosterBoard` 就绪由 `16.2s` 提前至 **`11.9s`（快 4.3s）**，`vmas = 40,315`（远低于 `65,535` 上限），`PSS = 2,549 MB`（较 `2,958 MB` 降 409 MB）。
+   - **消除 `calaccessd -> remindd` `fg-reserved` 16s 级联卡顿（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)）**：
+     - 将 `remindd`、`chronod`、`WidgetRenderer_Default` 加入 `isForegroundPriority`，并将 `kArenaForegroundReserve` 由 `10` 调至 `6`（后台槽位 `46 → 50`），根治 `calaccessd -> remindd` 拒退导致的 16s 启动级联阻塞。
+   - **根治 `keybagd` `thread_switch (-61)` 410,000 traps/s 死自旋（[ports.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ports.rs)、[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)）**：
+     - 在 `HarmoniosSyscallPerf` 新增 per-PID 采样统计，实测抓出 `keybagd (pid=30)` 触发 `thread_switch(opt=4, timeMs=500)` 每 2 秒 **`746,848` 次**（占满全机慢速系统调用 `383,660/s`）；
+     - 改为基于 5ms 滑动窗口的突发计数（`burst > 64` 才退避 `500 µs`，窗口超时即归零），将 `-61` 降至 ~`3,000/2s`（**250× 降幅**）且零影响 `backboardd`/`SpringBoard` 正常锁竞争。
+   - **真机综合实测（`MRT-AL10`, `vCode 1000537`）**：
+     - 桌面水平甩动实测 **`dtUs(p50 = 8.687 ms)`（`115.1 FPS` 中位数，`p95 = 17.09 ms`）** 与 **`dtUs(p50 = 9.301 ms)`（`107.5 FPS` 中位数，`bbMs = 3.6 ms/帧` CPU，`sw.fence = 6 µs`）**，已对齐 `iDroid` 在 Pixel 11 Pro 的 `101–109 FPS`；
+     - `home_537.jpeg` 目视核验完整无瑕（状态栏时钟 `23:05`、Wi-Fi、电池、Weather、Calendar `WEDNESDAY 16 — No Events Today`、Celosia 动态壁纸、Liquid Glass 搜索栏与 Dock、AssistiveTouch）；0 `VPM fault`、0 `SIGBUS`、0 `EFAULT`、0 `VK_ERROR`、0 `40601000`。
+2. **真机证伪与排坑记录（防止重复踩坑）**：
+   - **`xpc.rs` 孤立 reply port 超时从 `500 ms` 缩短至 `15 ms`（`vCode 1000528`，已回退）**：在 `launchd` 尚未读取收件箱前误杀在途合法 reply port，导致 `SpringBoard` 持锁死锁在 `sys=301`；必须保持 `500 ms`。
+   - **`ports.rs` `ThreadSwitch` 的 `SPIN_COUNT` 未按时间窗清零（`vCode 1000535`，已修复）**：进程生命周期内累计达 16 次后导致 `backboardd`/`SpringBoard` 每次锁竞争都被 `500 µs` 休眠拉慢，滑动掉至 `7–13 FPS`；改为 5ms 窗口重置后立即恢复 `107–115 FPS`。
+   - **在持有全局 `MachHub` 锁的 `send_message` 内对 `0x40000324` 执行 `sleep(15–25ms)`（`vCode 1000533`–`1000536`，已完全移除）**：一方面 `SpringBoard` 启动同步等待 `profiled`/`securityd` 完成数千次 `0x40000324` 探测（`sleep` 会把开机从 44s 拖慢至 85–100s），另一方面持 `MachHub` 锁休眠会阻塞 `SpringBoard -> backboardd` 帧提交 IPC。
+3. **当前与 `/goal` 硬指标的真实状态（不夸大）**：
+   - **桌面水平滑动**：中位数已达 **`107.5–115.1 FPS`**（`dtUs p50 = 8.69–9.30 ms`，CPU `3.6 ms/f`，GPU 围栏 `6 µs`）；`uinput -T -m` 慢速拖拽受鸿蒙合成触控 60 Hz 注入步进限制呈 `16.89 ms`。
+   - **冷启动进入桌面时间**：当前 `~44–48s`（`backboardd` 首帧 `6.2s`、`PosterBoard` 就绪 `11.9s`，余下 `~24s` 为 iOS 27 `SpringBoard`/`profiled`/`chronod` 串行初始化 + `~4s` `MercuryPosterExtension` 渲染；对照 `external_refs/iDroid/README.md:48` 本身同样为 *"under a minute"*、`backboardd` ~20s），距离 `<= 10.0s` 硬指标仍有架构级距离，暂不宣告 `/goal` 完成。
+
 ### 2026-12-16 修复 ARMv8.2 非 PAC 机型 `SIGILL` 秒退、旧版残缺 `ioscache` 检测与持久化崩溃日志
 
 1. **真实用户诊断日志双案定位**：

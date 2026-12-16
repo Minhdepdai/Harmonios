@@ -1565,6 +1565,9 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("fontservicesd") != std::string::npos) ||
             (job.guestExecutable.find("iconservicesagent") != std::string::npos) ||
             (job.guestExecutable.find("calaccessd") != std::string::npos) ||
+            (job.guestExecutable.find("remindd") != std::string::npos) ||
+            (job.guestExecutable.find("/chronod") != std::string::npos) ||
+            (job.guestExecutable.find("WidgetRenderer_Default") != std::string::npos) ||
             (job.guestExecutable.find("coreauthd") != std::string::npos) ||
             (job.guestExecutable.find("AppSSODaemon") != std::string::npos) ||
             (job.guestExecutable.find("/dasd") != std::string::npos) ||
@@ -1573,6 +1576,9 @@ void RunVirtualProcessThread(SpawnJob job)
             (arg1.find("fontservicesd") != std::string::npos) ||
             (arg1.find("iconservices") != std::string::npos) ||
             (arg1.find("calaccessd") != std::string::npos) ||
+            (arg1.find("remindd") != std::string::npos) ||
+            (arg1.find("com.apple.chronod") != std::string::npos) ||
+            (arg1.find("WidgetRenderer") != std::string::npos) ||
             (arg1.find("CoreAuthentication") != std::string::npos) ||
             (arg1.find("AppSSO") != std::string::npos) ||
             (arg1.find("com.apple.dasd") != std::string::npos) ||
@@ -1735,6 +1741,7 @@ void RunVirtualProcessThread(SpawnJob job)
             ? 4ULL
             : HmDataPager::GetGlobalConfig().clusterPages;
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
+        hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper);
         hm_cache_set_data_foreground(owner->cache,
             isSpringBoard || isBackboard || isLaunchd || isRunningboard || isForegroundApp);
 

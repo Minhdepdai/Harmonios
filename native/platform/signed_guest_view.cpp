@@ -20,7 +20,7 @@ namespace {
 constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
 constexpr size_t kArenaMinSpan = 1ULL << 30; // 1 GiB+ views (dyld_shared_cache)
 constexpr size_t kArenaTargetSlots = 58;   // 58 * 6 GiB = 348 GiB, leaving ~140+ GiB VA for heaps/stacks/Vulkan/targetViews
-constexpr size_t kArenaForegroundReserve = 10;
+constexpr size_t kArenaForegroundReserve = 6;
 
 struct VaSlotArena {
     std::mutex mutex;

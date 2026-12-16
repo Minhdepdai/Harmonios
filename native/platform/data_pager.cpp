@@ -530,7 +530,12 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
 }
 
 void HmDataPager::SetClusterPages(uint64_t pages) {
-    clusterPages_ = std::clamp<uint64_t>(pages ? pages : 64, 1, kMaxClusterPages);
+    clusterPagesOverride_ = std::clamp<uint64_t>(pages ? pages : 32, 1, kMaxClusterPages);
+    clusterPages_ = clusterPagesOverride_;
+}
+
+void HmDataPager::SetEphemeralAnon(bool ephemeral) {
+    ephemeralAnon_ = ephemeral;
 }
 
 void HmDataPager::SetForeground(bool foreground) {
@@ -1009,7 +1014,7 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
     mappings_ = std::move(mappings);
 
     const HmPagerGlobalConfig cfg = GetGlobalConfig();
-    clusterPages_ = cfg.clusterPages;
+    clusterPages_ = clusterPagesOverride_ ? clusterPagesOverride_ : cfg.clusterPages;
 
     std::string dirCopy;
     {
@@ -1017,7 +1022,7 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
         dirCopy = gBackingDir;
     }
 
-    if (cfg.backingMode == HmPagerBackingMode::TempFile && !dirCopy.empty()) {
+    if (!ephemeralAnon_ && cfg.backingMode == HmPagerBackingMode::TempFile && !dirCopy.empty()) {
         const uint64_t seq = gBackingFileSeq.fetch_add(1, std::memory_order_relaxed) + 1;
         char nameBuf[96];
         std::snprintf(nameBuf, sizeof(nameBuf), "/hm_pager_%d_%llu.bin",
@@ -1039,7 +1044,7 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
     }
 
 #ifdef __NR_memfd_create
-    if (backingFd_ < 0) {
+    if (!ephemeralAnon_ && backingFd_ < 0) {
         backingFd_ = static_cast<int>(syscall(__NR_memfd_create, "hm_cache_data", 1U /* MFD_CLOEXEC */));
         if (backingFd_ >= 0) {
             backingIsTempFile_ = false;
