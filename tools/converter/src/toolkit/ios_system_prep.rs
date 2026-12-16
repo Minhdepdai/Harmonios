@@ -3465,8 +3465,16 @@ impl<'a> StreamingTarShardWriter<'a> {
         if !self.claim_file_path(guest_rel) {
             return Ok(());
         }
+        const MAX_SHARD_ENTRIES: u64 = 10_000;
         let size = data.len() as u64;
-        if self.cur_entries > 0 && self.cur_bytes.saturating_add(size) > self.max_shard_bytes {
+        // Account for 512-byte ustar header (+ optional GNU LongLink) + 512-byte block
+        // padding so tiny-file-dense shards (e.g. inline decmpfs + symlinks) never bloat
+        // into a 400+ MB / 170k-entry head-of-line blocker for `tar -xmof`.
+        let tar_bytes = size.div_ceil(512) * 512 + if guest_rel.len() > 100 { 1536 } else { 512 };
+        if self.cur_entries > 0
+            && (self.cur_entries >= MAX_SHARD_ENTRIES
+                || self.cur_bytes.saturating_add(tar_bytes) > self.max_shard_bytes)
+        {
             self.flush_shard()?;
         }
         self.ensure_open()?;
@@ -3484,11 +3492,11 @@ impl<'a> StreamingTarShardWriter<'a> {
             }
         }
         self.cur_entries += 1;
-        self.cur_bytes += size;
+        self.cur_bytes += tar_bytes;
         self.total_entries += 1;
         self.total_bytes += size;
         self.record_manifest(guest_rel);
-        if self.cur_bytes >= self.max_shard_bytes {
+        if self.cur_bytes >= self.max_shard_bytes || self.cur_entries >= MAX_SHARD_ENTRIES {
             self.flush_shard()?;
         }
         Ok(())
@@ -3498,7 +3506,12 @@ impl<'a> StreamingTarShardWriter<'a> {
         if !self.claim_file_path(guest_rel) {
             return Ok(());
         }
-        if self.cur_entries > 0 && self.cur_bytes.saturating_add(size) > self.max_shard_bytes {
+        const MAX_SHARD_ENTRIES: u64 = 10_000;
+        let tar_bytes = size.div_ceil(512) * 512 + if guest_rel.len() > 100 { 1536 } else { 512 };
+        if self.cur_entries > 0
+            && (self.cur_entries >= MAX_SHARD_ENTRIES
+                || self.cur_bytes.saturating_add(tar_bytes) > self.max_shard_bytes)
+        {
             self.flush_shard()?;
         }
         self.ensure_open()?;
@@ -3526,11 +3539,11 @@ impl<'a> StreamingTarShardWriter<'a> {
             w.write_all(&[0u8; 512][..pad]).map_err(|e| e.to_string())?;
         }
         self.cur_entries += 1;
-        self.cur_bytes += size;
+        self.cur_bytes += tar_bytes;
         self.total_entries += 1;
         self.total_bytes += size;
         self.record_manifest(guest_rel);
-        if self.cur_bytes >= self.max_shard_bytes {
+        if self.cur_bytes >= self.max_shard_bytes || self.cur_entries >= MAX_SHARD_ENTRIES {
             self.flush_shard()?;
         }
         Ok(())
@@ -3915,15 +3928,17 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
                 }
             },
         )?;
-        super::emit_progress(48, "正在提取字体、Metal 着色器与系统应用...");
-        let _ = ipsw_fs::extract_sysroot_resources_with_reader(
-            &summary.build_version,
-            Some(&mut rf_reader),
-            None,
-            None,
-            false,
-            sysroot_dir,
-        );
+        if shard_writer.is_none() {
+            super::emit_progress(48, "正在提取字体、Metal 着色器与系统应用...");
+            let _ = ipsw_fs::extract_sysroot_resources_with_reader(
+                &summary.build_version,
+                Some(&mut rf_reader),
+                None,
+                None,
+                false,
+                sysroot_dir,
+            );
+        }
         system_apps_extracted =
             ipsw_fs::extract_system_apps_from_reader(&mut rf_reader, &sysroot_dir.join("system_apps"))?;
         rf_readers.push(rf_reader);
@@ -3943,7 +3958,26 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
                     should_skip_rootfs_entry,
                     max_bytes_for_rootfs_entry,
                     needs_local_ios_root_stage,
-                    |rel, payload| sw.write_streamed_payload(rel, payload),
+                    |rel, payload| {
+                        if ipsw_fs::should_mirror_to_sysroot(rel) {
+                            let dst = sysroot_dir.join(rel);
+                            if !dst.is_file() {
+                                if let Some(parent) = dst.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                match payload {
+                                    ipsw_fs::StreamedPayload::Bytes(b) => {
+                                        let _ = fs::write(&dst, b);
+                                    }
+                                    ipsw_fs::StreamedPayload::SpillFile(p, _) => {
+                                        let _ = fs::copy(p, &dst);
+                                    }
+                                    ipsw_fs::StreamedPayload::Symlink(_) => {}
+                                }
+                            }
+                        }
+                        sw.write_streamed_payload(rel, payload)
+                    },
                     |s| {
                         // Spread 50..=73 smoothly over ~120k–250k RootFS entries
                         let pct = (50 + (((s.files + s.symlinks) as u32) / 6000).min(23)).min(73);
@@ -3961,6 +3995,16 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
                 total_bytes += st.bytes;
             }
         }
+        // Mirror any remaining sysroot resource files that were staged into local `ios_root`
+        // (zero APFS/AEA reads — pure local copy from `ios_root`).
+        let _ = ipsw_fs::extract_sysroot_resources_with_reader(
+            &summary.build_version,
+            None,
+            Some(&ios_root),
+            None,
+            false,
+            sysroot_dir,
+        );
     } else {
         let _ = extract_full_rootfs_from_readers(
             &mut rf_readers,

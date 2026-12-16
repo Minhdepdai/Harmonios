@@ -788,5 +788,134 @@ where
     }
 }
 
+/// Visit every key-value pair across ALL leaf nodes of a B-tree in a single
+/// breadth-first pass, sorting child physical block numbers ascending at each
+/// level so leaf reads sweep the underlying disk/AEA image monotonically.
+///
+/// When `omap_map` is `Some`, child OIDs (`child_oid + oid_base`) are resolved
+/// via an O(1) in-memory map (falling back to `omap_lookup` on miss); when
+/// `omap_root` is `None`, child OIDs are already physical block numbers.
+#[allow(clippy::too_many_arguments)]
+pub fn btree_visit_all_leaves_phys_sorted<R: Read + Seek, F>(
+    reader: &mut R,
+    root_block: u64,
+    block_size: u32,
+    fixed_key_size: u32,
+    fixed_val_size: u32,
+    omap_root: Option<u64>,
+    omap_map: Option<&std::collections::HashMap<u64, u64>>,
+    oid_base: u64,
+    mut on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8], &[u8]) -> Result<()>,
+{
+    let root_data = read_btree_block(reader, root_block, block_size)?;
+    let root = BTreeNode::parse(&root_data)?;
+    check_node_level(&root)?;
+
+    let (fks, fvs) = if let Some(ref info) = root.info {
+        (
+            if info.bt_fixed.bt_key_size > 0 {
+                info.bt_fixed.bt_key_size
+            } else {
+                fixed_key_size
+            },
+            if info.bt_fixed.bt_val_size > 0 {
+                info.bt_fixed.bt_val_size
+            } else {
+                fixed_val_size
+            },
+        )
+    } else {
+        (fixed_key_size, fixed_val_size)
+    };
+
+    if root.node_header.is_leaf() {
+        for i in 0..root.node_header.btn_nkeys as usize {
+            let key = root.key(i, fks)?;
+            let val = root.value(i, fvs)?;
+            on_entry(key, val)?;
+        }
+        return Ok(());
+    }
+
+    let mut visited = HashSet::from([root_block]);
+    let mut expected_level = root.node_header.btn_level;
+    let mut next_blocks: Vec<u64> = Vec::with_capacity(root.node_header.btn_nkeys as usize);
+
+    let collect_children = |node: &BTreeNode,
+                            reader: &mut R,
+                            visited: &mut HashSet<u64>,
+                            out: &mut Vec<u64>|
+     -> Result<()> {
+        for i in 0..node.node_header.btn_nkeys as usize {
+            let child_oid = node.child_oid(i)?;
+            let resolved_oid = child_oid.checked_add(oid_base).ok_or_else(|| {
+                ApfsError::InvalidBTree(format!(
+                    "child OID {child_oid} + sealed root base {oid_base} overflows u64"
+                ))
+            })?;
+            let child_block = match omap_root {
+                Some(omap_r) => {
+                    if let Some(&blk) = omap_map.and_then(|m| m.get(&resolved_oid)) {
+                        blk
+                    } else {
+                        omap::omap_lookup(reader, omap_r, block_size, resolved_oid)?
+                    }
+                }
+                None => resolved_oid,
+            };
+            if !visited.insert(child_block) {
+                return Err(ApfsError::InvalidBTree(format!(
+                    "node at block {child_block} is reachable from more than one parent"
+                )));
+            }
+            out.push(child_block);
+        }
+        Ok(())
+    };
+
+    collect_children(&root, reader, &mut visited, &mut next_blocks)?;
+    drop(root);
+    drop(root_data);
+
+    while !next_blocks.is_empty() {
+        if expected_level == 0 {
+            return Err(ApfsError::InvalidBTree(
+                "unexpected children below leaf level 0".into(),
+            ));
+        }
+        expected_level -= 1;
+        // Sort physical block numbers ascending so every level (especially the
+        // thousands of leaf nodes) sweeps the container/AEA image monotonically.
+        next_blocks.sort_unstable();
+
+        let current_blocks = std::mem::take(&mut next_blocks);
+        for blk in current_blocks {
+            let data = read_btree_block(reader, blk, block_size)?;
+            let node = BTreeNode::parse(&data)?;
+            check_node_level(&node)?;
+            if node.node_header.btn_level != expected_level {
+                return Err(ApfsError::InvalidBTree(format!(
+                    "child at block {blk} has level {}, expected {expected_level}",
+                    node.node_header.btn_level
+                )));
+            }
+            if node.node_header.is_leaf() {
+                for i in 0..node.node_header.btn_nkeys as usize {
+                    let key = node.key(i, fks)?;
+                    let val = node.value(i, fvs)?;
+                    on_entry(key, val)?;
+                }
+            } else {
+                collect_children(&node, reader, &mut visited, &mut next_blocks)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

@@ -145,3 +145,50 @@ fn parse_omap_val(val: &[u8]) -> Result<u64> {
     ]);
     Ok(paddr)
 }
+
+/// Load the entire OMAP B-tree into an in-memory `oid -> paddr` map in a single
+/// physical-block-sorted leaf pass (picking the highest `xid` per `oid`).
+pub fn load_omap_map<R: Read + Seek>(
+    reader: &mut R,
+    omap_tree_root: u64,
+    block_size: u32,
+) -> Result<std::collections::HashMap<u64, u64>> {
+    let mut best: std::collections::HashMap<u64, (u64, u64)> = std::collections::HashMap::new();
+    btree::btree_visit_all_leaves_phys_sorted(
+        reader,
+        omap_tree_root,
+        block_size,
+        OMAP_KEY_SIZE,
+        OMAP_VAL_SIZE,
+        None,
+        None,
+        0,
+        |key, val| {
+            if key.len() < 16 || val.len() < 16 {
+                return Ok(());
+            }
+            let oid = u64::from_le_bytes([
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+            ]);
+            let xid = u64::from_le_bytes([
+                key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+            ]);
+            let paddr = parse_omap_val(val)?;
+            if paddr != 0 {
+                match best.get_mut(&oid) {
+                    Some((prev_xid, prev_paddr)) => {
+                        if xid >= *prev_xid {
+                            *prev_xid = xid;
+                            *prev_paddr = paddr;
+                        }
+                    }
+                    None => {
+                        best.insert(oid, (xid, paddr));
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(best.into_iter().map(|(oid, (_, paddr))| (oid, paddr)).collect())
+}

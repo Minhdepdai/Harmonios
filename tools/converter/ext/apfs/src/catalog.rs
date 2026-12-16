@@ -33,7 +33,7 @@ pub const SYMLINK_XATTR_NAME: &str = "com.apple.fs.symlink";
 
 /// Offset of the attribute name within an xattr catalog key: the 8-byte
 /// `obj_id_and_type` followed by the 2-byte `name_len`.
-const XATTR_KEY_NAME_OFFSET: usize = 10;
+pub(crate) const XATTR_KEY_NAME_OFFSET: usize = 10;
 
 // Xattr record flags (j_xattr_flags)
 const XATTR_DATA_STREAM: u16 = 0x0001;
@@ -272,7 +272,7 @@ pub struct FileExtentRecord {
 }
 
 /// Extract `logical_addr` from a file extent record's key.
-fn parse_file_extent_logical_addr(key: &[u8]) -> Result<u64> {
+pub(crate) fn parse_file_extent_logical_addr(key: &[u8]) -> Result<u64> {
     let bytes = key
         .get(FILE_EXTENT_KEY_LOGICAL_ADDR_OFFSET..FILE_EXTENT_KEY_LOGICAL_ADDR_OFFSET + 8)
         .ok_or_else(|| {
@@ -287,7 +287,7 @@ fn parse_file_extent_logical_addr(key: &[u8]) -> Result<u64> {
 }
 
 /// Decode a catalog key: extract obj_id and type from the combined j_key_t.
-fn decode_catalog_key(key_bytes: &[u8]) -> Result<(u64, u8)> {
+pub(crate) fn decode_catalog_key(key_bytes: &[u8]) -> Result<(u64, u8)> {
     if key_bytes.len() < 8 {
         return Err(ApfsError::InvalidBTree("catalog key too short".into()));
     }
@@ -311,7 +311,7 @@ fn decode_catalog_key(key_bytes: &[u8]) -> Result<(u64, u8)> {
 /// Extract the name from a directory record key (j_drec_hashed_key_t or j_drec_key_t).
 /// After the 8-byte obj_id_and_type, there's a 4-byte name_len_and_hash (for hashed keys)
 /// followed by the UTF-8 name.
-fn decode_drec_name(key_bytes: &[u8]) -> Result<String> {
+pub(crate) fn decode_drec_name(key_bytes: &[u8]) -> Result<String> {
     if key_bytes.len() < 12 {
         return Err(ApfsError::InvalidBTree(
             "drec key too short for name".into(),
@@ -382,6 +382,55 @@ pub fn list_directory<R: Read + Seek>(
         block_size,
         parent_oid,
     )
+}
+
+/// Fast raw directory listing that skips per-entry `lookup_inode_in` B-tree
+/// descents (leaving `size`/`create_time`/`modify_time` at 0).
+pub fn list_directory_raw_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: CatalogTree,
+    block_size: u32,
+    parent_oid: u64,
+) -> Result<Vec<DirEntry>> {
+    let compare_fn = catalog_key(parent_oid, J_TYPE_DIR_REC);
+
+    let entries = btree::btree_scan_with_base(
+        reader,
+        tree.root_block,
+        block_size,
+        0,
+        0,
+        &compare_fn,
+        Some(tree.omap_root),
+        tree.oid_base,
+    )?;
+
+    let mut dir_entries = Vec::with_capacity(entries.len());
+    for (key, val) in &entries {
+        let name = match decode_drec_name(key) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let drec = match DrecVal::parse(val) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        let kind = match drec.file_type() {
+            DT_DIR => EntryKind::Directory,
+            DT_LNK => EntryKind::Symlink,
+            _ => EntryKind::File,
+        };
+        dir_entries.push(DirEntry {
+            name,
+            oid: drec.file_id,
+            kind,
+            size: 0,
+            create_time: 0,
+            modify_time: 0,
+        });
+    }
+
+    Ok(dir_entries)
 }
 
 pub fn list_directory_in<R: Read + Seek>(
@@ -725,7 +774,7 @@ pub fn list_xattr_names_in<R: Read + Seek>(
 /// `size u64`, both little-endian (Apple File System Reference, 2020-06-22,
 /// "j_xattr_dstream_t" and "j_dstream_t"; same layout in apfs-fuse
 /// `DiskStruct.h`).
-fn parse_xattr_value(value: &[u8]) -> Result<XattrValue> {
+pub(crate) fn parse_xattr_value(value: &[u8]) -> Result<XattrValue> {
     if value.len() < 4 {
         return Err(ApfsError::CorruptedData(format!(
             "xattr value too short: {} bytes",

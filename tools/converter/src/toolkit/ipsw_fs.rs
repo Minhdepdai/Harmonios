@@ -1527,36 +1527,37 @@ impl ApfsReader {
                 .ok_or("APFS volume index out of range")?;
             vol.root_inode()
         };
-        // Use a min-heap ordered by `dir_oid` instead of a LIFO stack so Phase 1 sweeps
-        // the APFS Catalog B-tree monotonically from low OID to high OID (eliminating
-        // random B-tree jumps that thrash the AEA segment LRU across ~25k directories).
-        let mut dir_heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>> =
-            std::collections::BinaryHeap::new();
-        dir_heap.push(std::cmp::Reverse((root_oid, String::new())));
+        // Phase 1: Single physical-block-sorted pass over OMAP + Catalog + FEXT B-trees.
+        // Replaces ~275,000 individual B-tree/OMAP descents and millions of Fletcher-64
+        // checksums with ONE linear leaf sweep (~2–4s) and gives exact physical block
+        // numbers so Phase 3 reads every file payload in strict monotonic disk order.
+        let mut bulk = {
+            let vol = self
+                .volumes
+                .get_mut(vol_idx)
+                .ok_or("APFS volume index out of range")?;
+            vol.scan_bulk_index()
+                .map_err(|e| format!("APFS bulk catalog scan failed: {e}"))?
+        };
+        super::check_cancelled()?;
+
+        let mut stack: Vec<(u64, String)> = vec![(root_oid, String::new())];
+        let mut visited_dirs: std::collections::HashSet<u64> =
+            std::collections::HashSet::with_capacity(bulk.drecs.len().min(65_536));
+        visited_dirs.insert(root_oid);
         let mut symlinks_supported = true;
         let mut all_symlinks: Vec<(u64, String, String)> = Vec::new();
-        let mut all_files: Vec<(u64, String, String)> = Vec::new();
+        let mut all_files: Vec<(u64, u64, String, String)> = Vec::new();
         let mut reusable_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
-        // Phase 1: Single monotonic metadata-only directory walk (sweeps APFS Catalog B-tree once).
         let mut walked_entries = 0usize;
-        while let Some(std::cmp::Reverse((dir_oid, cur_rel))) = dir_heap.pop() {
-            super::check_cancelled()?;
-            let entries = {
-                let vol = self
-                    .volumes
-                    .get_mut(vol_idx)
-                    .ok_or("APFS volume index out of range")?;
-                match vol.list_directory_raw_by_inode(dir_oid) {
-                    Ok(v) => v,
-                    Err(apfs::ApfsError::FileNotFound(_))
-                    | Err(apfs::ApfsError::NotADirectory(_)) => continue,
-                    Err(e) => return Err(format!("APFS list_dir oid={dir_oid}: {e}")),
-                }
+        while let Some((dir_oid, cur_rel)) = stack.pop() {
+            let Some(entries) = bulk.drecs.remove(&dir_oid) else {
+                continue;
             };
             for entry in entries {
                 walked_entries += 1;
-                if walked_entries.is_multiple_of(256) {
+                if walked_entries.is_multiple_of(4096) {
                     super::check_cancelled()?;
                 }
                 if entry.name == "."
@@ -1573,7 +1574,9 @@ impl ApfsReader {
                     format!("{cur_rel}/{}", entry.name)
                 };
                 if entry.kind == apfs::EntryKind::Directory && raw_rel == "System/Cryptexes/OS" {
-                    dir_heap.push(std::cmp::Reverse((entry.oid, String::new())));
+                    if visited_dirs.insert(entry.oid) {
+                        stack.push((entry.oid, String::new()));
+                    }
                     continue;
                 }
                 if entry.kind == apfs::EntryKind::Directory
@@ -1583,7 +1586,9 @@ impl ApfsReader {
                     // Stage all removable system apps (`AppStore.app`, `Calculator.app`,
                     // `Weather.app`, `Photos.app`, `EmojiPoster.app`, etc.) directly into
                     // `/Applications` so streaming shards match `stage_system_apps()`.
-                    dir_heap.push(std::cmp::Reverse((entry.oid, "Applications".to_string())));
+                    if visited_dirs.insert(entry.oid) {
+                        stack.push((entry.oid, "Applications".to_string()));
+                    }
                     continue;
                 }
                 let guest_rel = raw_rel
@@ -1596,26 +1601,57 @@ impl ApfsReader {
                 }
                 match entry.kind {
                     apfs::EntryKind::Directory => {
-                        dir_heap.push(std::cmp::Reverse((entry.oid, raw_rel)));
+                        if visited_dirs.insert(entry.oid) {
+                            stack.push((entry.oid, raw_rel));
+                        }
                     }
                     apfs::EntryKind::Symlink => {
                         all_symlinks.push((entry.oid, guest_rel.to_string(), entry.name));
                     }
                     apfs::EntryKind::File => {
-                        all_files.push((entry.oid, guest_rel.to_string(), entry.name));
+                        let first_phys_block = if let Some(ino) = bulk.inodes.get(&entry.oid) {
+                            if bulk.compressed_oids.contains(&entry.oid) {
+                                bulk.rsrc_forks
+                                    .get(&entry.oid)
+                                    .and_then(|(rsrc_oid, _)| bulk.extents.get(rsrc_oid))
+                                    .and_then(|exts| exts.first())
+                                    .map(|e| e.value.phys_block_num)
+                                    .unwrap_or(0)
+                            } else {
+                                bulk.extents
+                                    .get(&ino.private_id)
+                                    .and_then(|exts| exts.first())
+                                    .map(|e| e.value.phys_block_num)
+                                    .unwrap_or(0)
+                            }
+                        } else {
+                            u64::MAX
+                        };
+                        all_files.push((
+                            first_phys_block,
+                            entry.oid,
+                            guest_rel.to_string(),
+                            entry.name,
+                        ));
                     }
                 }
             }
         }
-        drop(dir_heap);
+        drop(stack);
+        drop(visited_dirs);
+        bulk.drecs.clear();
+        bulk.drecs.shrink_to_fit();
 
-        // Phase 2: Globally sort symlinks by OID so symlink xattr reads sweep Catalog B-tree once.
+        // Phase 2: Emit all symlinks directly from in-memory bulk xattr map (0 B-tree reads
+        // for embedded symlinks; falls back to `read_symlink_by_inode` only if absent).
         all_symlinks.sort_unstable_by_key(|(oid, _, _)| *oid);
         for (oid, guest_rel, name) in all_symlinks {
-            if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(128) {
+            if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(256) {
                 super::check_cancelled()?;
             }
-            let target_opt = {
+            let target_opt = if let Some(cached) = bulk.symlinks.get(&oid) {
+                Some(cached.clone())
+            } else {
                 let vol = self
                     .volumes
                     .get_mut(vol_idx)
@@ -1664,15 +1700,37 @@ impl ApfsReader {
                 }
             }
         }
+        bulk.symlinks.clear();
+        bulk.symlinks.shrink_to_fit();
 
-        // Phase 3: Globally sort ALL files by APFS inode OID so Catalog leaves & 1 MiB AEA
-        // segments are swept monotonically in ONE pass (activating parallel read-ahead prefetch).
-        all_files.sort_unstable_by_key(|(oid, _, _)| *oid);
-        for (oid, guest_rel, name) in all_files {
+        // Phase 3: Globally sort ALL files by exact physical APFS block number so 1 MiB AEA
+        // segments are swept monotonically in ONE pure sequential pass with 0 B-tree reads.
+        all_files.sort_unstable_by_key(|(phys_blk, oid, _, _)| (*phys_blk, *oid));
+        for (_phys_blk, oid, guest_rel, name) in all_files {
             if (stats.files + stats.symlinks + stats.skipped_entries).is_multiple_of(64) {
                 super::check_cancelled()?;
             }
             let max_bytes = max_bytes_for(&guest_rel, &name);
+            let bulk_ino = bulk.inodes.get(&oid).copied();
+            let is_compressed = bulk.compressed_oids.contains(&oid);
+            let decmpfs_attr = if is_compressed {
+                bulk.inline_decmpfs.get(&oid).map(Vec::as_slice)
+            } else {
+                None
+            };
+            let file_exts = bulk_ino
+                .as_ref()
+                .and_then(|ino| bulk.extents.get(&ino.private_id))
+                .map(Vec::as_slice);
+            let rsrc_fork = if is_compressed {
+                bulk.rsrc_forks.get(&oid).and_then(|&(rsrc_oid, rsrc_size)| {
+                    bulk.extents
+                        .get(&rsrc_oid)
+                        .map(|exts| (exts.as_slice(), rsrc_size))
+                })
+            } else {
+                None
+            };
             if should_stage_local(&guest_rel, &name) {
                 let dest = local_root.join(&guest_rel);
                 let existing_meta = std::fs::symlink_metadata(&dest);
@@ -1721,7 +1779,20 @@ impl ApfsReader {
                         .volumes
                         .get_mut(vol_idx)
                         .ok_or("APFS volume index out of range")?;
-                    vol.read_file_to_by_inode_limited(oid, &mut out, max_bytes)
+                    if let Some(ref ino) = bulk_ino {
+                        vol.read_bulk_file_limited(
+                            oid,
+                            ino,
+                            file_exts,
+                            is_compressed,
+                            decmpfs_attr,
+                            rsrc_fork,
+                            &mut out,
+                            max_bytes,
+                        )
+                    } else {
+                        vol.read_file_to_by_inode_limited(oid, &mut out, max_bytes)
+                    }
                 };
                 let wrote_empty = out.writer.is_none();
                 let created_path = !wrote_empty;
@@ -1825,7 +1896,20 @@ impl ApfsReader {
                         .volumes
                         .get_mut(vol_idx)
                         .ok_or("APFS volume index out of range")?;
-                    vol.read_file_to_by_inode_limited(oid, &mut hw, max_bytes)
+                    if let Some(ref ino) = bulk_ino {
+                        vol.read_bulk_file_limited(
+                            oid,
+                            ino,
+                            file_exts,
+                            is_compressed,
+                            decmpfs_attr,
+                            rsrc_fork,
+                            &mut hw,
+                            max_bytes,
+                        )
+                    } else {
+                        vol.read_file_to_by_inode_limited(oid, &mut hw, max_bytes)
+                    }
                 };
                 let used_spill = hw.spill.is_some();
                 if let Some(mut bw) = hw.spill.take() {
@@ -2694,6 +2778,36 @@ pub fn extract_sysroot_resources(
         prefer_simulator_for_common,
         output_dir,
     )
+}
+
+/// Returns `true` if `guest_rel` (relative to `ios-root`, without leading `/`)
+/// is part of the curated sysroot resource set (`COMMON_SYSTEM_RESOURCE_FILES`,
+/// `BUILD_LOCKED_RESOURCE_FILES`, or `BUILD_LOCKED_RESOURCE_TREES`) so streaming
+/// extractors can mirror it directly into `sysroot_dir` in-flight with zero extra
+/// APFS/AEA reads.
+pub fn should_mirror_to_sysroot(guest_rel: &str) -> bool {
+    let rel = guest_rel.trim_start_matches('/');
+    if COMMON_SYSTEM_RESOURCE_FILES.contains(&rel) || BUILD_LOCKED_RESOURCE_FILES.contains(&rel) {
+        return true;
+    }
+    for &locked in BUILD_LOCKED_RESOURCE_FILES {
+        if let Some(stripped) = locked.strip_prefix("System/Cryptexes/OS/") {
+            if stripped == rel {
+                return true;
+            }
+        }
+    }
+    for &tree in BUILD_LOCKED_RESOURCE_TREES {
+        let prefix = tree.trim_matches('/');
+        if rel == prefix
+            || (rel.len() > prefix.len()
+                && rel.starts_with(prefix)
+                && rel.as_bytes()[prefix.len()] == b'/')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn extract_sysroot_resources_with_reader(

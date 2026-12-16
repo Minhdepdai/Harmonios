@@ -1817,7 +1817,7 @@ impl OhosInstallerEngine {
                     "shell",
                     "-b",
                     &bundle,
-                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard.tar",
+                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard*.tar",
                 ],
             );
             if mk.is_ok() {
@@ -1832,7 +1832,7 @@ impl OhosInstallerEngine {
         self.set_progress(
             2,
             if live_sandbox_stream {
-                "正在流式单独更新 RootFS（边解密、边解压、边直写沙箱）..."
+                "正在流式单独更新 RootFS（双缓冲并发直写沙箱）..."
             } else {
                 "正在直连挂载 IPSW 单独提取 RootFS..."
             },
@@ -1844,29 +1844,13 @@ impl OhosInstallerEngine {
         })));
 
         let build_res = if live_sandbox_stream {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, PathBuf, u64, u64)>(1);
-            let push_engine = Arc::clone(self);
-            let push_addr = dev.addr.clone();
-            let push_bundle = bundle.clone();
-            pusher_handle = Some(std::thread::spawn(move || -> Result<usize, String> {
-                let mut count = 0usize;
-                for (shard_idx, shard_path, entries, bytes) in rx {
-                    let res = push_engine.push_one_ios_root_shard(
-                        &push_addr,
-                        &push_bundle,
-                        shard_idx,
-                        &shard_path,
-                    );
-                    let _ = fs::remove_file(&shard_path);
-                    res?;
-                    count += 1;
-                    push_engine.push_log(format!(
-                        "streamed rootfs-only shard #{shard_idx} -> sandbox ({entries} entries, {:.1} MB)",
-                        bytes as f64 / (1024.0 * 1024.0)
-                    ));
-                }
-                Ok(count)
-            }));
+            let (tx, handle) = self.spawn_double_buffered_shard_pusher(
+                &dev.addr,
+                &bundle,
+                "rootfs-only",
+                6,
+            );
+            pusher_handle = Some(handle);
             build_rootfs_only_from_ipsw_streaming(
                 ipsw_path,
                 &sysroot,
@@ -1903,14 +1887,6 @@ impl OhosInstallerEngine {
             )
         };
         set_progress_hook(None);
-        let pusher_res = if let Some(h) = pusher_handle {
-            match h.join() {
-                Ok(r) => Some(r),
-                Err(_) => Some(Err("后台沙箱写入线程发生 panic".to_string())),
-            }
-        } else {
-            None
-        };
         if ipsw_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1918,38 +1894,70 @@ impl OhosInstallerEngine {
         {
             let _ = fs::remove_file(ipsw_path);
         }
-        let built = match (build_res, pusher_res) {
-            (Ok(b), None) | (Ok(b), Some(Ok(_))) => b,
-            (_, Some(Err(pe))) => {
-                let _ = fs::remove_dir_all(&sim_work);
-                return Err(pe);
-            }
-            (Err(e), _) => {
+        let built = match build_res {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(h) = pusher_handle.take() {
+                    let _ = h.join();
+                }
                 let _ = fs::remove_dir_all(&sim_work);
                 return Err(e);
             }
         };
-        self.check_job_cancelled().inspect_err(|_| {
+        if let Err(e) = self.check_job_cancelled() {
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
             let _ = fs::remove_dir_all(&sim_work);
-        })?;
+            return Err(e);
+        }
 
         let iossystm_unsigned = sim_work.join("iossystm-unsigned.hsp");
         let iossystm_signed = sim_work.join("iossystm-signed.hsp");
         self.set_progress(82, "正在签名系统守护进程包 (iossystm.hsp)...");
-        sign_hap_native(&signing, &iossystm_unsigned, &iossystm_signed).inspect_err(|_| {
+        if let Err(e) = sign_hap_native(&signing, &iossystm_unsigned, &iossystm_signed) {
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
             let _ = fs::remove_dir_all(&sim_work);
-        })?;
+            return Err(e);
+        }
         let _ = fs::remove_file(&iossystm_unsigned);
 
         self.force_stop_target_bundle(&dev.addr);
         self.set_progress(88, "正在安装系统守护进程包 (iossystm.hsp)...");
         let pstr = iossystm_signed.to_string_lossy().to_string();
-        let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
+        let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr]);
         let _ = fs::remove_file(&iossystm_signed);
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                if let Some(h) = pusher_handle.take() {
+                    let _ = h.join();
+                }
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(e);
+            }
+        };
         self.push_log(format!("install iossystm.hsp (only): {}", out.trim()));
         if !out.to_ascii_lowercase().contains("install bundle successfully") {
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
             let _ = fs::remove_dir_all(&sim_work);
             return Err(format!("安装 iossystm.hsp 失败: {}", out.trim()));
+        }
+
+        if let Some(h) = pusher_handle.take() {
+            self.set_progress(95, "正在等待后台 RootFS 分片写入完成...");
+            let pusher_res = match h.join() {
+                Ok(r) => r,
+                Err(_) => Err("后台沙箱写入线程发生 panic".to_string()),
+            };
+            if let Err(pe) = pusher_res {
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(pe);
+            }
         }
 
         if !live_sandbox_stream && built.streamed_shards {
@@ -2244,19 +2252,110 @@ impl OhosInstallerEngine {
         let _ = fs::remove_dir_all(&shard_dir);
         fs::create_dir_all(&shard_dir).map_err(|e| e.to_string())?;
 
-        // If `fun.oboard.harmonios` is already installed on device, stream every
-        // 128 MiB tar shard straight into its `ios-root` sandbox concurrently in
-        // a capacity=1 background thread WHILE AEA decrypts & APFS extracts!
-        // On a brand-new device without `harmonios` yet, still pack straight into
-        // 128 MiB tar shards (zero 6 GB DMG, zero 250k tiny local files) and push
-        // those ready-made shards right after `harmonios.hap` installs.
+        let work = self.work_dir().join("env");
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+
+        // Enable live concurrent sandbox streaming EVEN ON BRAND-NEW DEVICES!
+        // `harmonios.hap` only depends on `ioscache` + `hmruntime` (not `iossystm`),
+        // so on a clean phone we bootstrap the sandbox in ~5s using the tiny 24 KB
+        // `ioscache-shell` + `hmruntime` + `harmonios` templates before Pass 1 starts.
+        // That eliminates writing 6 GB of local shards to flash AND overlaps the entire
+        // ~4 min shard upload/unpack phase with Pass 2, Pass 3, signing, and sysroot sync!
         let mut live_sandbox_stream = false;
+        let mut bootstrapped_runtime_and_app = false;
         let has_launcher = self
             .device
             .lock()
             .map(|d| d.has_launcher)
             .unwrap_or(dev_version_code > 0);
-        if has_launcher {
+        if !has_launcher {
+            self.set_progress(1, "正在预置运行环境沙箱以启用边解压边直写...");
+            let shell_unsigned = work.join("ioscache-shell-boot-unsigned.hsp");
+            let shell_signed = work.join("ioscache-shell-boot-signed.hsp");
+            let rt_unsigned = work.join("hmruntime-boot-unsigned.hsp");
+            let rt_signed = work.join("hmruntime-boot-signed.hsp");
+            let entry_unsigned_boot = work.join("harmonios-boot-unsigned.hap");
+            let entry_signed_boot = work.join("harmonios-boot-signed.hap");
+
+            let boot_res: Result<(), String> = (|| {
+                let shell_src = if target_version_code != bundled_version_code
+                    || bundle != "fun.oboard.harmonios"
+                {
+                    repack_base_hap_or_hsp(
+                        &tmpl_ioscache,
+                        &bundle,
+                        target_version_code,
+                        &shell_unsigned,
+                    )?;
+                    shell_unsigned.as_path()
+                } else {
+                    tmpl_ioscache.as_path()
+                };
+                let rt_src = if target_version_code != bundled_version_code
+                    || bundle != "fun.oboard.harmonios"
+                {
+                    repack_base_hap_or_hsp(
+                        &tmpl_runtime,
+                        &bundle,
+                        target_version_code,
+                        &rt_unsigned,
+                    )?;
+                    rt_unsigned.as_path()
+                } else {
+                    tmpl_runtime.as_path()
+                };
+                let entry_src = if target_version_code != bundled_version_code
+                    || bundle != "fun.oboard.harmonios"
+                {
+                    repack_base_hap_or_hsp(
+                        &tmpl_entry,
+                        &bundle,
+                        target_version_code,
+                        &entry_unsigned_boot,
+                    )?;
+                    entry_unsigned_boot.as_path()
+                } else {
+                    tmpl_entry.as_path()
+                };
+
+                for (label, src, dst) in [
+                    ("ioscache-shell.hsp", shell_src, shell_signed.as_path()),
+                    ("hmruntime.hsp", rt_src, rt_signed.as_path()),
+                    ("harmonios.hap", entry_src, entry_signed_boot.as_path()),
+                ] {
+                    self.check_job_cancelled()?;
+                    sign_hap_native(&signing, src, dst)?;
+                    let pstr = dst.to_string_lossy().to_string();
+                    let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
+                    let _ = fs::remove_file(dst);
+                    self.push_log(format!("bootstrap {label}: {}", out.trim()));
+                    if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                        return Err(format!("预置安装 {label} 失败: {}", out.trim()));
+                    }
+                }
+                Ok(())
+            })();
+
+            let _ = fs::remove_file(&shell_unsigned);
+            let _ = fs::remove_file(&shell_signed);
+            let _ = fs::remove_file(&rt_unsigned);
+            let _ = fs::remove_file(&rt_signed);
+            let _ = fs::remove_file(&entry_unsigned_boot);
+            let _ = fs::remove_file(&entry_signed_boot);
+
+            match boot_res {
+                Ok(()) => {
+                    bootstrapped_runtime_and_app = true;
+                }
+                Err(e) => {
+                    // Non-fatal fallback: if early bootstrap fails for any reason, fall back
+                    // gracefully to offline shard staging + post-install unpack.
+                    self.push_log(format!("预置沙箱跳过，回退至离线分片模式: {e}"));
+                }
+            }
+        }
+
+        if has_launcher || bootstrapped_runtime_and_app {
             self.ensure_target_sandbox_dir(addr, &bundle);
             let mk = self.run_hdc(
                 Some(addr),
@@ -2264,7 +2363,7 @@ impl OhosInstallerEngine {
                     "shell",
                     "-b",
                     &bundle,
-                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard.tar",
+                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard*.tar",
                 ],
             );
             if mk.is_ok() {
@@ -2279,7 +2378,7 @@ impl OhosInstallerEngine {
         self.set_progress(
             2,
             if live_sandbox_stream {
-                "正在启动三段流式管道（边解密、边解压、边直写果易通沙箱）..."
+                "正在启动双缓冲流式管道（边解密、边解压、边直写果易通沙箱）..."
             } else {
                 "正在直连挂载 IPSW（零 6 GB DMG、零 25 万本地小文件）..."
             },
@@ -2292,30 +2391,9 @@ impl OhosInstallerEngine {
         })));
 
         let build_res = if live_sandbox_stream {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, PathBuf, u64, u64)>(1);
-            let push_engine = Arc::clone(self);
-            let push_addr = addr.to_string();
-            let push_bundle = bundle.clone();
-            pusher_handle = Some(std::thread::spawn(move || -> Result<usize, String> {
-                let mut count = 0usize;
-                for (shard_idx, shard_path, entries, bytes) in rx {
-                    let res = push_engine.push_one_ios_root_shard(
-                        &push_addr,
-                        &push_bundle,
-                        shard_idx,
-                        &shard_path,
-                    );
-                    let _ = fs::remove_file(&shard_path);
-                    res?;
-                    count += 1;
-                    push_engine.push_log(format!(
-                        "streamed ios-root shard #{shard_idx} -> sandbox ({entries} entries, {:.1} MB)",
-                        bytes as f64 / (1024.0 * 1024.0)
-                    ));
-                }
-                Ok(count)
-            }));
-            let res = build_unified_environment_from_ipsw_streaming(
+            let (tx, handle) = self.spawn_double_buffered_shard_pusher(addr, &bundle, "ios-root", 6);
+            pusher_handle = Some(handle);
+            build_unified_environment_from_ipsw_streaming(
                 ipsw_path,
                 &sysroot,
                 &sim_work,
@@ -2329,8 +2407,7 @@ impl OhosInstallerEngine {
                             .map_err(|_| "后台沙箱写入线程异常终止".to_string())
                     }),
                 )),
-            );
-            res
+            )
         } else {
             let pending_ref = Arc::clone(&pending_shards);
             build_unified_environment_from_ipsw_streaming(
@@ -2352,14 +2429,6 @@ impl OhosInstallerEngine {
             )
         };
         set_progress_hook(None);
-        let pusher_res = if let Some(h) = pusher_handle {
-            match h.join() {
-                Ok(r) => Some(r),
-                Err(_) => Some(Err("后台沙箱写入线程发生 panic".to_string())),
-            }
-        } else {
-            None
-        };
         if ipsw_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -2367,130 +2436,205 @@ impl OhosInstallerEngine {
         {
             let _ = fs::remove_file(ipsw_path);
         }
-        let built = match (build_res, pusher_res) {
-            (Ok(b), None) | (Ok(b), Some(Ok(_))) => b,
-            (_, Some(Err(pe))) => {
-                let _ = fs::remove_dir_all(&sim_work);
-                return Err(pe);
-            }
-            (Err(e), _) => {
+        let built = match build_res {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(h) = pusher_handle.take() {
+                    let _ = h.join();
+                }
                 let _ = fs::remove_dir_all(&sim_work);
                 return Err(e);
             }
         };
         self.refresh_disk_status();
-        self.check_job_cancelled().inspect_err(|_| {
+        if let Err(e) = self.check_job_cancelled() {
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
             let _ = fs::remove_dir_all(&sim_work);
-        })?;
+            return Err(e);
+        }
 
-        // Repack ioscache (+ hmruntime/harmonios if versionCode adjusted) and sign all 4 in parallel
-        let work = self.work_dir().join("env");
-        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        // Repack ioscache (+ hmruntime/harmonios if not already bootstrapped), sign &
+        // overlap `hdc install -r ioscache-signed.hsp` with `sign(iossystm.hsp)` while
+        // the background double-buffered shard pusher continues draining remaining shards!
         let cache_so = sysroot.join("libhm_ioscache.so");
-        let boot_so = self.ensure_iosboot_so(Some(addr))?;
+        let boot_so = match self.ensure_iosboot_so(Some(addr)) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(h) = pusher_handle.take() {
+                    let _ = h.join();
+                }
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(e);
+            }
+        };
         let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
         let iossystm_unsigned = sim_work.join("iossystm-unsigned.hsp");
         let runtime_unsigned = work.join("hmruntime-unsigned.hsp");
         let entry_unsigned = work.join("harmonios-unsigned.hap");
+        let ioscache_signed = work.join("ioscache-signed.hsp");
+        let iossystm_signed = sim_work.join("iossystm-signed.hsp");
+        let runtime_signed = work.join("hmruntime-signed.hsp");
+        let entry_signed = work.join("harmonios-signed.hap");
 
-        self.set_progress(67, "正在打包并并行签名运行环境与系统守护进程...");
-        repack_ioscache_hsp_with_boot(
+        self.set_progress(67, "正在打包并签名共享缓存 (ioscache.hsp)...");
+        if let Err(e) = repack_ioscache_hsp_with_boot(
             &tmpl_ioscache,
             &cache_so,
             Some(&boot_so),
             &bundle,
             target_version_code,
             &ioscache_unsigned,
-        )?;
-        let runtime_src = if target_version_code != bundled_version_code {
-            repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_version_code, &runtime_unsigned)?;
-            runtime_unsigned.as_path()
-        } else {
-            tmpl_runtime.as_path()
-        };
-        let entry_src = if target_version_code != bundled_version_code {
-            repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_version_code, &entry_unsigned)?;
-            entry_unsigned.as_path()
-        } else {
-            tmpl_entry.as_path()
-        };
-
-        let ioscache_signed = work.join("ioscache-signed.hsp");
-        let iossystm_signed = sim_work.join("iossystm-signed.hsp");
-        let runtime_signed = work.join("hmruntime-signed.hsp");
-        let entry_signed = work.join("harmonios-signed.hap");
-
-        // Sign sequentially on device and delete each unsigned artifact immediately
-        // so peak RSS never multiplies 4x across 250-400 MB HSP packages.
-        let sign_jobs = [
-            ("ioscache.hsp", ioscache_unsigned.as_path(), ioscache_signed.as_path(), true),
-            ("iossystm.hsp", iossystm_unsigned.as_path(), iossystm_signed.as_path(), true),
-            ("hmruntime.hsp", runtime_src, runtime_signed.as_path(), target_version_code != bundled_version_code),
-            ("harmonios.hap", entry_src, entry_signed.as_path(), target_version_code != bundled_version_code),
-        ];
-        for (idx, &(label, src, dst, remove_src)) in sign_jobs.iter().enumerate() {
-            self.check_job_cancelled().inspect_err(|_| {
-                let _ = fs::remove_dir_all(&sim_work);
-                let _ = fs::remove_file(&ioscache_unsigned);
-                let _ = fs::remove_file(&iossystm_unsigned);
-                let _ = fs::remove_file(&runtime_unsigned);
-                let _ = fs::remove_file(&entry_unsigned);
-                let _ = fs::remove_file(&ioscache_signed);
-                let _ = fs::remove_file(&iossystm_signed);
-                let _ = fs::remove_file(&runtime_signed);
-                let _ = fs::remove_file(&entry_signed);
-            })?;
-            self.set_progress(67 + idx as u8, format!("正在签名 {label}..."));
-            sign_hap_native(&signing, src, dst)?;
-            if remove_src {
-                let _ = fs::remove_file(src);
+        ) {
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
             }
+            let _ = fs::remove_dir_all(&sim_work);
+            return Err(e);
+        }
+        if let Err(e) = sign_hap_native(&signing, &ioscache_unsigned, &ioscache_signed) {
+            let _ = fs::remove_file(&ioscache_unsigned);
+            let _ = fs::remove_file(&ioscache_signed);
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_dir_all(&sim_work);
+            return Err(e);
+        }
+        let _ = fs::remove_file(&ioscache_unsigned);
+
+        self.force_stop_target_bundle(addr);
+        // Overlap `hdc install -r ioscache-signed.hsp` (~25s) with `sign(iossystm.hsp)` (~38s)!
+        let inst_engine = Arc::clone(self);
+        let inst_addr = addr.to_string();
+        let inst_cache_path = ioscache_signed.clone();
+        let inst_sysroot = sysroot.clone();
+        let ioscache_install_handle = std::thread::spawn(move || -> Result<(), String> {
+            let pstr = inst_cache_path.to_string_lossy().to_string();
+            let out = inst_engine.run_hdc(Some(&inst_addr), &["install", "-r", &pstr])?;
+            let _ = fs::remove_file(&inst_cache_path);
+            inst_engine.push_log(format!("install ioscache.hsp: {}", out.trim()));
+            if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                return Err(format!("安装 ioscache.hsp 失败: {}", out.trim()));
+            }
+            let _ = fs::write(inst_sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
+            Ok(())
+        });
+
+        self.set_progress(70, "正在签名 iossystm.hsp（后台同步安装 ioscache.hsp）...");
+        let sign_systm_res = sign_hap_native(&signing, &iossystm_unsigned, &iossystm_signed);
+        let _ = fs::remove_file(&iossystm_unsigned);
+        let cache_inst_res = match ioscache_install_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err("安装 ioscache.hsp 线程发生 panic".to_string()),
+        };
+        if let Err(e) = sign_systm_res.and(cache_inst_res) {
+            let _ = fs::remove_file(&ioscache_signed);
+            let _ = fs::remove_file(&iossystm_signed);
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_dir_all(&sim_work);
+            return Err(e);
         }
         harmonios_converter::toolkit::cache::clear_memo();
 
-        self.check_job_cancelled().inspect_err(|_| {
-            let _ = fs::remove_dir_all(&sim_work);
-            let _ = fs::remove_file(&ioscache_signed);
-            let _ = fs::remove_file(&iossystm_signed);
-            let _ = fs::remove_file(&runtime_signed);
-            let _ = fs::remove_file(&entry_signed);
-        })?;
-        // Install ioscache -> iossystm -> hmruntime -> harmonios in dependency order
-        self.force_stop_target_bundle(addr);
-        for (pct, label, path) in [
-            (72u8, "ioscache.hsp", &ioscache_signed),
-            (74u8, "iossystm.hsp", &iossystm_signed),
-            (76u8, "hmruntime.hsp", &runtime_signed),
-            (78u8, "harmonios.hap", &entry_signed),
-        ] {
-            self.check_job_cancelled().inspect_err(|_| {
-                let _ = fs::remove_dir_all(&sim_work);
-                let _ = fs::remove_file(&ioscache_signed);
+        // Install iossystm.hsp (and hmruntime/harmonios if not already bootstrapped)
+        let mut remaining_installs: Vec<(u8, &str, PathBuf)> =
+            vec![(74u8, "iossystm.hsp", iossystm_signed.clone())];
+        if !bootstrapped_runtime_and_app {
+            let runtime_src = if target_version_code != bundled_version_code {
+                repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_version_code, &runtime_unsigned)?;
+                runtime_unsigned.as_path()
+            } else {
+                tmpl_runtime.as_path()
+            };
+            let entry_src = if target_version_code != bundled_version_code {
+                repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_version_code, &entry_unsigned)?;
+                entry_unsigned.as_path()
+            } else {
+                tmpl_entry.as_path()
+            };
+            self.set_progress(72, "正在签名 hmruntime.hsp 与 harmonios.hap...");
+            sign_hap_native(&signing, runtime_src, &runtime_signed)?;
+            sign_hap_native(&signing, entry_src, &entry_signed)?;
+            let _ = fs::remove_file(&runtime_unsigned);
+            let _ = fs::remove_file(&entry_unsigned);
+            remaining_installs.push((76u8, "hmruntime.hsp", runtime_signed.clone()));
+            remaining_installs.push((78u8, "harmonios.hap", entry_signed.clone()));
+        }
+
+        for (pct, label, path) in remaining_installs {
+            if let Err(e) = self.check_job_cancelled() {
                 let _ = fs::remove_file(&iossystm_signed);
                 let _ = fs::remove_file(&runtime_signed);
                 let _ = fs::remove_file(&entry_signed);
-            })?;
+                if let Some(h) = pusher_handle.take() {
+                    let _ = h.join();
+                }
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(e);
+            }
             self.set_progress(pct, format!("正在安装 {label}..."));
             let pstr = path.to_string_lossy().to_string();
-            let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
-            let _ = fs::remove_file(path);
+            let out = self.run_hdc(Some(addr), &["install", "-r", &pstr]);
+            let _ = fs::remove_file(&path);
+            let out = match out {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = fs::remove_file(&iossystm_signed);
+                    let _ = fs::remove_file(&runtime_signed);
+                    let _ = fs::remove_file(&entry_signed);
+                    if let Some(h) = pusher_handle.take() {
+                        let _ = h.join();
+                    }
+                    let _ = fs::remove_dir_all(&sim_work);
+                    return Err(e);
+                }
+            };
             self.push_log(format!("install {label}: {}", out.trim()));
             if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                let _ = fs::remove_file(&iossystm_signed);
+                let _ = fs::remove_file(&runtime_signed);
+                let _ = fs::remove_file(&entry_signed);
+                if let Some(h) = pusher_handle.take() {
+                    let _ = h.join();
+                }
                 let _ = fs::remove_dir_all(&sim_work);
                 return Err(format!("安装 {label} 失败: {}", out.trim()));
             }
-            if label == "ioscache.hsp" {
-                let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
-            }
         }
 
-        self.check_job_cancelled().inspect_err(|_| {
+        if let Err(e) = self.check_job_cancelled() {
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
             let _ = fs::remove_dir_all(&sim_work);
-        })?;
+            return Err(e);
+        }
         self.set_progress(80, "正在初始化运行环境沙箱...");
         self.ensure_target_sandbox_dir(addr, &bundle);
 
-        self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot)?;
+        if let Err(e) = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot) {
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_dir_all(&sim_work);
+            return Err(e);
+        }
+
+        if let Some(h) = pusher_handle.take() {
+            self.set_progress(92, "正在等待后台 RootFS 分片写入完成...");
+            let pusher_res = match h.join() {
+                Ok(r) => r,
+                Err(_) => Err("后台沙箱写入线程发生 panic".to_string()),
+            };
+            if let Err(pe) = pusher_res {
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(pe);
+            }
+        }
 
         if live_sandbox_stream && built.streamed_shards {
             self.set_progress(95, "iOS 27 根文件系统已随解密解压同步写入完成");
@@ -2500,14 +2644,14 @@ impl OhosInstallerEngine {
             ));
             let _ = fs::remove_dir_all(&sim_work);
         } else if built.streamed_shards {
-            // Brand-new device: push the pre-packed 128 MiB shards now that `harmonios` sandbox exists.
+            // Fallback offline shards path (only if early bootstrap failed)
             let _ = self.run_hdc(
                 Some(addr),
                 &[
                     "shell",
                     "-b",
                     &bundle,
-                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard.tar",
+                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard*.tar",
                 ],
             );
             let shards = pending_shards
@@ -2515,25 +2659,33 @@ impl OhosInstallerEngine {
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
             let total_shards = shards.len().max(1);
+            let (tx, handle) = self.spawn_double_buffered_shard_pusher(addr, &bundle, "ios-root", 4);
             for (i, (shard_idx, shard_path, entries, bytes)) in shards.into_iter().enumerate() {
-                self.check_job_cancelled().inspect_err(|_| {
+                if let Err(e) = self.check_job_cancelled() {
+                    drop(tx);
+                    let _ = handle.join();
                     let _ = fs::remove_dir_all(&sim_work);
-                })?;
+                    return Err(e);
+                }
                 let pct = 84u8.saturating_add((((i + 1) * 14) / total_shards) as u8).min(98);
                 self.set_progress(
                     pct,
                     format!(
-                        "正在直写 RootFS 分片 #{shard_idx}/{total_shards}（{entries} 项 · {:.1} MB）...",
+                        "正在双缓冲直写 RootFS 分片 #{shard_idx}/{total_shards}（{entries} 项 · {:.1} MB）...",
                         bytes as f64 / (1024.0 * 1024.0)
                     ),
                 );
-                let res = self.push_one_ios_root_shard(addr, &bundle, shard_idx, &shard_path);
-                let _ = fs::remove_file(&shard_path);
-                res.inspect_err(|_| {
-                    let _ = fs::remove_dir_all(&sim_work);
-                })?;
+                if tx.send((shard_idx, shard_path, entries, bytes)).is_err() {
+                    break;
+                }
             }
+            drop(tx);
+            let pusher_res = match handle.join() {
+                Ok(r) => r,
+                Err(_) => Err("后台沙箱写入线程发生 panic".to_string()),
+            };
             let _ = fs::remove_dir_all(&sim_work);
+            pusher_res?;
             self.push_log(format!(
                 "stream-unpacked unified ios-root ({} entries, {} bytes directly into ios-root)",
                 built.streamed_entries, built.streamed_bytes
@@ -2666,6 +2818,129 @@ impl OhosInstallerEngine {
             }
         }
         None
+    }
+
+    /// Double-buffered background shard pipeline: overlaps `hdc file send` of shard
+    /// `N+1` into an alternating remote slot (`.ios-root-shard-{0,1}.tar`) while
+    /// `tar -xmof` unpacks shard `N`, gated by a 2-token slot semaphore so two uploads
+    /// can never overwrite an active tar unpack.
+    fn spawn_double_buffered_shard_pusher(
+        self: &Arc<Self>,
+        addr: &str,
+        bundle: &str,
+        log_tag: &'static str,
+        queue_cap: usize,
+    ) -> (
+        std::sync::mpsc::SyncSender<(usize, PathBuf, u64, u64)>,
+        std::thread::JoinHandle<Result<usize, String>>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, PathBuf, u64, u64)>(queue_cap.max(2));
+        let engine = Arc::clone(self);
+        let addr_owned = addr.to_string();
+        let bundle_owned = bundle.to_string();
+
+        let handle = std::thread::spawn(move || -> Result<usize, String> {
+            let (slot_tx, slot_rx) = std::sync::mpsc::sync_channel::<u8>(2);
+            let _ = slot_tx.send(0);
+            let _ = slot_tx.send(1);
+            let (unpack_tx, unpack_rx) =
+                std::sync::mpsc::sync_channel::<(u8, usize, u64, u64)>(2);
+
+            let unpack_engine = Arc::clone(&engine);
+            let unpack_addr = addr_owned.clone();
+            let unpack_bundle = bundle_owned.clone();
+            let unpack_handle = std::thread::spawn(move || -> Result<usize, String> {
+                let mut count = 0usize;
+                for (slot, shard_idx, entries, bytes) in unpack_rx {
+                    let remote = format!("data/storage/el2/base/files/.ios-root-shard-{slot}.tar");
+                    let unpack_out = unpack_engine.run_hdc(
+                        Some(&unpack_addr),
+                        &[
+                            "shell",
+                            "-b",
+                            &unpack_bundle,
+                            &format!(
+                                "tar -xmof '{remote}' -C data/storage/el2/base/files/ios-root 2>&1 && rm -f '{remote}' && echo HM_TAR_OK"
+                            ),
+                        ],
+                    );
+                    match unpack_out {
+                        Ok(out) if !out.contains("[Fail]") && out.contains("HM_TAR_OK") => {
+                            let _ = slot_tx.send(slot);
+                            count += 1;
+                            unpack_engine.push_log(format!(
+                                "streamed {log_tag} shard #{shard_idx} -> sandbox ({entries} entries, {:.1} MB)",
+                                bytes as f64 / (1024.0 * 1024.0)
+                            ));
+                        }
+                        Ok(out) => {
+                            let _ = unpack_engine.run_hdc(
+                                Some(&unpack_addr),
+                                &["shell", "-b", &unpack_bundle, &format!("rm -f '{remote}'")],
+                            );
+                            return Err(format!(
+                                "解压 RootFS 分片 #{shard_idx} 失败: {}",
+                                out.trim()
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = unpack_engine.run_hdc(
+                                Some(&unpack_addr),
+                                &["shell", "-b", &unpack_bundle, &format!("rm -f '{remote}'")],
+                            );
+                            return Err(format!("解压 RootFS 分片 #{shard_idx} 失败: {e}"));
+                        }
+                    }
+                }
+                Ok(count)
+            });
+
+            let mut upload_err: Option<String> = None;
+            for (shard_idx, shard_path, entries, bytes) in rx {
+                if upload_err.is_some() {
+                    let _ = fs::remove_file(&shard_path);
+                    continue;
+                }
+                let Ok(slot) = slot_rx.recv() else {
+                    let _ = fs::remove_file(&shard_path);
+                    break;
+                };
+                let remote = format!("data/storage/el2/base/files/.ios-root-shard-{slot}.tar");
+                let shard_str = shard_path.to_string_lossy().to_string();
+                let send_res = engine.run_hdc(
+                    Some(&addr_owned),
+                    &["file", "send", "-b", &bundle_owned, &shard_str, &remote],
+                );
+                let _ = fs::remove_file(&shard_path);
+                match send_res {
+                    Ok(out) if !out.contains("[Fail]") => {
+                        if unpack_tx.send((slot, shard_idx, entries, bytes)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(out) => {
+                        upload_err = Some(format!(
+                            "推送 RootFS 分片 #{shard_idx} 失败: {}",
+                            out.trim()
+                        ));
+                    }
+                    Err(e) => {
+                        upload_err = Some(format!("推送 RootFS 分片 #{shard_idx} 失败: {e}"));
+                    }
+                }
+            }
+            drop(unpack_tx);
+            let unpack_res = match unpack_handle.join() {
+                Ok(r) => r,
+                Err(_) => Err("后台解压线程发生 panic".to_string()),
+            };
+            if let Some(e) = upload_err {
+                return Err(e);
+            }
+            unpack_res
+        });
+
+        (tx, handle)
     }
 
     /// Stream-sync `ios_root_dir` into `fun.oboard.harmonios`'s `data/storage/el2/base/files/ios-root`

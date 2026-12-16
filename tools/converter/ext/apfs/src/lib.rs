@@ -22,7 +22,7 @@ pub use cmpfs::Storage as CompressionStorage;
 /// Whether an extended attribute is user data or compression machinery.
 pub use cmpfs::XattrKind;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, Write};
 
 /// Entry kind in the filesystem
@@ -80,6 +80,33 @@ pub struct XattrEntry {
 pub struct WalkEntry {
     pub path: String,
     pub entry: DirEntry,
+}
+
+/// Compact directory record collected by [`ApfsVolume::scan_bulk_index`].
+#[derive(Debug, Clone)]
+pub struct BulkDirRec {
+    pub name: String,
+    pub oid: u64,
+    pub kind: EntryKind,
+}
+
+/// Compact inode summary collected by [`ApfsVolume::scan_bulk_index`].
+#[derive(Debug, Clone, Copy)]
+pub struct BulkInode {
+    pub private_id: u64,
+    pub size: u64,
+    pub is_symlink: bool,
+}
+
+/// Complete single-pass Catalog + FEXT index produced by [`ApfsVolume::scan_bulk_index`].
+pub struct BulkVolumeIndex {
+    pub drecs: HashMap<u64, Vec<BulkDirRec>>,
+    pub inodes: HashMap<u64, BulkInode>,
+    pub symlinks: HashMap<u64, String>,
+    pub compressed_oids: HashSet<u64>,
+    pub inline_decmpfs: HashMap<u64, Vec<u8>>,
+    pub rsrc_forks: HashMap<u64, (u64, u64)>,
+    pub extents: HashMap<u64, Vec<catalog::FileExtentRecord>>,
 }
 
 /// Volume information
@@ -772,9 +799,309 @@ impl<R: Read + Seek> ApfsVolume<R> {
     }
 
     /// List raw directory entries under `parent_oid` without path lookup or
-    /// per-entry xattr size resolution.
+    /// per-entry inode/xattr size resolution.
     pub fn list_directory_raw_by_inode(&mut self, parent_oid: u64) -> Result<Vec<DirEntry>> {
-        catalog::list_directory_in(&mut self.reader, self.catalog_tree, self.block_size, parent_oid)
+        catalog::list_directory_raw_in(&mut self.reader, self.catalog_tree, self.block_size, parent_oid)
+    }
+
+    /// Scan the entire APFS volume's OMAP, Catalog B-tree, and (if sealed) FEXT
+    /// B-tree in a single physical-block-sorted leaf pass each, returning all
+    /// directory entries, inodes, symlinks, compression metadata, and file extents
+    /// so full-volume extraction can sweep file payloads in strict physical block
+    /// order with zero per-file B-tree lookups.
+    pub fn scan_bulk_index(&mut self) -> Result<BulkVolumeIndex> {
+        const MAX_INLINE_DECMPFS_ENTRY: usize = 8 * 1024;
+        const MAX_INLINE_DECMPFS_TOTAL: usize = 32 * 1024 * 1024;
+
+        let omap_map =
+            omap::load_omap_map(&mut self.reader, self.catalog_tree.omap_root, self.block_size)?;
+
+        let mut drecs: HashMap<u64, Vec<BulkDirRec>> = HashMap::new();
+        let mut inodes: HashMap<u64, BulkInode> = HashMap::new();
+        let mut symlinks: HashMap<u64, String> = HashMap::new();
+        let mut compressed_oids: HashSet<u64> = HashSet::new();
+        let mut inline_decmpfs: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut inline_decmpfs_bytes: usize = 0;
+        let mut rsrc_forks: HashMap<u64, (u64, u64)> = HashMap::new();
+        let mut catalog_extents: HashMap<u64, Vec<catalog::FileExtentRecord>> = HashMap::new();
+
+        btree::btree_visit_all_leaves_phys_sorted(
+            &mut self.reader,
+            self.catalog_tree.root_block,
+            self.block_size,
+            0,
+            0,
+            Some(self.catalog_tree.omap_root),
+            Some(&omap_map),
+            self.catalog_tree.oid_base,
+            |key, val| {
+                let Ok((obj_id, j_type)) = catalog::decode_catalog_key(key) else {
+                    return Ok(());
+                };
+                match j_type {
+                    catalog::J_TYPE_DIR_REC => {
+                        let Ok(name) = catalog::decode_drec_name(key) else {
+                            return Ok(());
+                        };
+                        let Ok(drec) = catalog::DrecVal::parse(val) else {
+                            return Ok(());
+                        };
+                        let kind = match drec.file_type() {
+                            catalog::DT_DIR => EntryKind::Directory,
+                            catalog::DT_LNK => EntryKind::Symlink,
+                            _ => EntryKind::File,
+                        };
+                        drecs.entry(obj_id).or_default().push(BulkDirRec {
+                            name,
+                            oid: drec.file_id,
+                            kind,
+                        });
+                    }
+                    catalog::J_TYPE_INODE => {
+                        if let Ok(inode) = catalog::InodeVal::parse(val) {
+                            inodes.insert(
+                                obj_id,
+                                BulkInode {
+                                    private_id: inode.private_id,
+                                    size: inode.size(),
+                                    is_symlink: inode.kind() == catalog::INODE_SYMLINK_TYPE,
+                                },
+                            );
+                        }
+                    }
+                    catalog::J_TYPE_XATTR => {
+                        let Some(raw_name) = key.get(catalog::XATTR_KEY_NAME_OFFSET..) else {
+                            return Ok(());
+                        };
+                        let name_bytes = raw_name.strip_suffix(&[0]).unwrap_or(raw_name);
+                        if name_bytes == catalog::SYMLINK_XATTR_NAME.as_bytes() {
+                            if let Ok(catalog::XattrValue::Embedded(bytes)) =
+                                catalog::parse_xattr_value(val)
+                            {
+                                let end =
+                                    bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+                                if let Ok(s) = String::from_utf8(bytes[..end].to_vec()) {
+                                    symlinks.insert(obj_id, s);
+                                }
+                            }
+                        } else if name_bytes == cmpfs::XATTR_NAME.as_bytes() {
+                            compressed_oids.insert(obj_id);
+                            if let Ok(catalog::XattrValue::Embedded(bytes)) =
+                                catalog::parse_xattr_value(val)
+                            {
+                                if bytes.len() <= MAX_INLINE_DECMPFS_ENTRY
+                                    && inline_decmpfs_bytes.saturating_add(bytes.len())
+                                        <= MAX_INLINE_DECMPFS_TOTAL
+                                {
+                                    inline_decmpfs_bytes += bytes.len();
+                                    inline_decmpfs.insert(obj_id, bytes);
+                                }
+                            }
+                        } else if name_bytes == cmpfs::RESOURCE_FORK_XATTR_NAME.as_bytes() {
+                            if let Ok(catalog::XattrValue::DataStream {
+                                obj_id: rsrc_oid,
+                                size,
+                            }) = catalog::parse_xattr_value(val)
+                            {
+                                rsrc_forks.insert(obj_id, (rsrc_oid, size));
+                            }
+                        }
+                    }
+                    catalog::J_TYPE_FILE_EXTENT => {
+                        if let (Ok(logical_addr), Ok(value)) = (
+                            catalog::parse_file_extent_logical_addr(key),
+                            catalog::FileExtentVal::parse(val),
+                        ) {
+                            catalog_extents.entry(obj_id).or_default().push(
+                                catalog::FileExtentRecord {
+                                    logical_addr,
+                                    value,
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        )?;
+        drop(omap_map);
+
+        let mut extents = catalog_extents;
+        if self.catalog_tree.fext_root != 0 {
+            let mut fext_map: HashMap<u64, Vec<catalog::FileExtentRecord>> = HashMap::new();
+            btree::btree_visit_all_leaves_phys_sorted(
+                &mut self.reader,
+                self.catalog_tree.fext_root,
+                self.block_size,
+                16,
+                16,
+                None,
+                None,
+                0,
+                |key, val| {
+                    if key.len() < 16 || val.len() < 16 {
+                        return Ok(());
+                    }
+                    let pid = u64::from_le_bytes(key[0..8].try_into().unwrap());
+                    let logical_addr = u64::from_le_bytes(key[8..16].try_into().unwrap());
+                    let flags_and_length = u64::from_le_bytes(val[0..8].try_into().unwrap());
+                    let phys_block_num = u64::from_le_bytes(val[8..16].try_into().unwrap());
+                    fext_map.entry(pid).or_default().push(catalog::FileExtentRecord {
+                        logical_addr,
+                        value: catalog::FileExtentVal {
+                            flags_and_length,
+                            phys_block_num,
+                            crypto_id: 0,
+                        },
+                    });
+                    Ok(())
+                },
+            )?;
+            // FEXT entries take precedence over catalog J_TYPE_FILE_EXTENT, matching
+            // `catalog::lookup_extents_in`.
+            for (pid, recs) in fext_map {
+                extents.insert(pid, recs);
+            }
+        }
+
+        for recs in extents.values_mut() {
+            if recs.len() > 1 {
+                recs.sort_unstable_by_key(|r| r.logical_addr);
+            }
+        }
+
+        Ok(BulkVolumeIndex {
+            drecs,
+            inodes,
+            symlinks,
+            compressed_oids,
+            inline_decmpfs,
+            rsrc_forks,
+            extents,
+        })
+    }
+
+    /// Fast bulk file read using metadata already collected by [`Self::scan_bulk_index`],
+    /// avoiding all per-file Catalog/OMAP/FEXT B-tree descents. Falls back cleanly to
+    /// [`Self::read_file_to_by_inode_limited`] for rare uncached large `decmpfs` attrs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_bulk_file_limited<W: Write>(
+        &mut self,
+        oid: u64,
+        inode: &BulkInode,
+        file_extents: Option<&[catalog::FileExtentRecord]>,
+        is_compressed: bool,
+        decmpfs_attr: Option<&[u8]>,
+        rsrc_fork: Option<(&[catalog::FileExtentRecord], u64)>,
+        writer: &mut W,
+        limit: Option<u64>,
+    ) -> Result<u64> {
+        if inode.is_symlink {
+            return self.read_file_to_by_inode_limited(oid, writer, limit);
+        }
+
+        if !is_compressed {
+            if let Some(lim) = limit
+                && inode.size > lim
+            {
+                return Err(ApfsError::OutputTooLarge {
+                    size: inode.size,
+                    limit: lim,
+                });
+            }
+            if inode.size == 0 {
+                return Ok(0);
+            }
+            let exts = file_extents.unwrap_or(&[]);
+            let mut out = LimitedWriter {
+                inner: writer,
+                limit: limit.unwrap_or(u64::MAX),
+                written: 0,
+                refused: None,
+            };
+            let res = extents::read_file_data(
+                &mut self.reader,
+                self.block_size,
+                exts,
+                inode.size,
+                &mut out,
+            );
+            return match res {
+                Ok(_) => Ok(out.written),
+                Err(_) if out.refused.is_some() => Err(ApfsError::OutputTooLarge {
+                    size: inode.size,
+                    limit: out.refused.unwrap(),
+                }),
+                Err(e) => Err(e),
+            };
+        }
+
+        if let Some(attr) = decmpfs_attr {
+            let header = CompressionHeader::parse(attr)?;
+            let size = header.uncompressed_size;
+            if let Some(lim) = limit
+                && size > lim
+            {
+                return Err(ApfsError::OutputTooLarge { size, limit: lim });
+            }
+            let decoded = if header.compression_type == lzbitmap_decmpfs::LZBITMAP_ATTR {
+                let mut out_buf = Vec::with_capacity(size as usize);
+                lzbitmap_decmpfs::decode_attr(attr, &mut out_buf)
+                    .map_err(|e| ApfsError::CorruptedData(format!("decmpfs type 13: {e}")))?;
+                out_buf
+            } else if header.compression_type == lzbitmap_decmpfs::LZBITMAP_RSRC {
+                let Some((rsrc_exts, rsrc_size)) = rsrc_fork else {
+                    return self.read_file_to_by_inode_limited(oid, writer, limit);
+                };
+                let rsrc_bytes = read_xattr_stream(
+                    &mut self.reader,
+                    self.block_size,
+                    rsrc_exts,
+                    rsrc_size,
+                    self.max_in_memory,
+                )?;
+                let hdr = lzbitmap_decmpfs::Header {
+                    algo: header.compression_type,
+                    size,
+                };
+                let mut out_buf = Vec::with_capacity(size as usize);
+                lzbitmap_decmpfs::decode_rsrc(hdr, std::io::Cursor::new(rsrc_bytes), &mut out_buf)
+                    .map_err(|e| ApfsError::CorruptedData(format!("decmpfs type 14: {e}")))?;
+                out_buf
+            } else if matches!(header.storage(), CompressionStorage::ResourceFork) {
+                let Some((rsrc_exts, rsrc_size)) = rsrc_fork else {
+                    return self.read_file_to_by_inode_limited(oid, writer, limit);
+                };
+                let rsrc_bytes = read_xattr_stream(
+                    &mut self.reader,
+                    self.block_size,
+                    rsrc_exts,
+                    rsrc_size,
+                    self.max_in_memory,
+                )?;
+                cmpfs::decompress(attr, Some(&rsrc_bytes))?
+            } else {
+                cmpfs::decompress(attr, None)?
+            };
+
+            let mut out = LimitedWriter {
+                inner: writer,
+                limit: limit.unwrap_or(u64::MAX),
+                written: 0,
+                refused: None,
+            };
+            return match out.write_all(&decoded) {
+                Ok(()) => Ok(out.written),
+                Err(_) if out.refused.is_some() => Err(ApfsError::OutputTooLarge {
+                    size,
+                    limit: out.refused.unwrap(),
+                }),
+                Err(e) => Err(ApfsError::from(e)),
+            };
+        }
+
+        self.read_file_to_by_inode_limited(oid, writer, limit)
     }
 
     /// Stream a regular file identified by catalog OID directly to `writer`.

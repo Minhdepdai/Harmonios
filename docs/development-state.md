@@ -1,3 +1,25 @@
+### 2026-12-16 全流程三大核心提速改造（APFS 单趟物理排序扫描 + 全新设备预置沙箱/双缓冲管道 + 消除重复前置提取）
+
+1. **改造内容**：
+   - **APFS 单趟物理排序全量扫描与零 B-tree 读路径（[btree.rs](file:///Users/oboard/Development/Harmonios/tools/converter/ext/apfs/src/btree.rs)、[omap.rs](file:///Users/oboard/Development/Harmonios/tools/converter/ext/apfs/src/omap.rs)、[catalog.rs](file:///Users/oboard/Development/Harmonios/tools/converter/ext/apfs/src/catalog.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/tools/converter/ext/apfs/src/lib.rs)、[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)）**：
+     - 修复 `list_directory_raw_by_inode` 此前误调 `list_directory_in` 导致额外 25 万次 `lookup_inode_in` 的问题，新增 `list_directory_raw_in`；
+     - 新增 `btree_visit_all_leaves_phys_sorted`、`omap::load_omap_map` 与 `ApfsVolume::scan_bulk_index()`，以物理块号升序单趟扫完 OMAP + Catalog + FEXT 全部叶子，收集全部目录项、Inode、软链、`decmpfs`/ResourceFork 与物理 Extent；
+     - `extract_volume_streaming` Phase 1/2 全部在纯内存完成，Phase 3 按精确物理块号 `(first_phys_block, oid)` 升序调用 `read_bulk_file_limited` 单趟顺扫文件载荷，彻底消除 25 万小文件区百万次 B-tree 下降与 Fletcher-64 重复校验。
+   - **全新设备预置沙箱 + 双缓冲并发分片管道 + 签名/安装重叠（[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)）**：
+     - 核实 `harmonios.hap` 仅依赖 `ioscache` + `hmruntime`（不依赖 `iossystm`），全新设备首次安装前先用 24 KB `ioscache-shell` + `hmruntime` + `harmonios` 预置建好沙箱，**全新设备即可开启 `live_sandbox_stream = true`**（零 6 GB 本地分片落盘）；
+     - 新增 `spawn_double_buffered_shard_pusher`（2-slot 令牌信号量 + 交替 `.ios-root-shard-{0,1}.tar`），后台双线程并发重叠 `hdc file send`（片 N+1）与 `tar -xmof`（片 N），并将 `pusher_handle.join()` 推迟至签名/安装/同步 `sysroot` 之后以最大化并发重叠；
+     - 签名完成 `ioscache.hsp` 后后台并发执行 `hdc install -r ioscache-signed.hsp`，与 `sign_hap_native(iossystm.hsp)` 完全重叠。
+   - **流式镜像消除 23s 前置重复提取（[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs) & [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)）**：
+     - 新增 `should_mirror_to_sysroot()`，在流式提取 RootFS 回调中直接把字体、CoreEmoji、Metal 着色器与 28 个 Framework 镜像落盘至 `sysroot/`，跳过 Pass 2 前置 23s 随机 APFS 提取（最后仅零 APFS 读取地从本地 `ios_root` 补齐本地暂存项）。
+2. **单测与真机 `更新 rootfs` 实测验收（`MRT-AL10`，`18:44:02` → `18:52:01`）**：
+   - 宿主机单测：`ext/apfs --lib` **65 passed**、`tools/converter --lib` **91 passed**、`ohos-installer/rust` **2 passed**；
+   - 真机「更新 rootfs」100% 0 报错完成（4 张组件卡全绿、`ios-root/Applications` **266** 个应用、峰值 `VmRSS = 489 MB`）：
+     - `18:44:02` → `18:45:00`（**58s**）：SystemOS 挂载提取；
+     - `18:45:00` → `18:45:55`（**55s**）：完整 `scan_bulk_index` + Phase 1/2 + 写出 **175,623 文件 / 1.58 GB**（单分片连续 **40–75 MB/s**，均速 **~59 MB/s**，较旧版 23.5 MB/s 提速 2.5–3x）；
+     - `18:49:09` → `18:50:16`（**67s**）：清除第 1 片后，剩余 **4.5 GB（第 3→34 片）端到端解密+解压+上传+`tar` 均速达 ~67 MB/s（峰值 105 MB/s！）**；
+     - `18:50:16` → `18:52:01`（**1m 45s**）：Pass 3 守护进程 AOT（27s）+ 打包 `iossystm.hsp`（14s，期间 45/45 分片已全部同步解压完成、**0 额外等待**）+ 签名安装 `iossystm.hsp`（1m 04s）；
+   - **顺手根治本次实测发现的第 1 片队头阻塞**：此前 `StreamingTarShardWriter` 未计入 512B tar 头开销且未限条数，导致第 1 片把 ~17 万个纯内联小文件打包成单个 418 MB 分片阻塞队列 ~3m20s；现已补齐 tar 头字节计量与单分片 `10,000` 条目上限（[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs#L3468-L3536)）。
+
 ### 2026-12-16 真机全新 IPSW 全流程测时、定位 `muka_rust_hdc` 5s Shell 超时断片与 RootFS 两处隐性瓶颈
 
 1. **全新设备实测分阶段耗时（`MRT-AL10`，iOS 27.0 `24A437` 11.2 GB IPSW，零预存缓存从 `17:18:16` 跑至 `17:29:22`）**：

@@ -331,3 +331,37 @@ fn lookup_rejects_keys_out_of_order() {
     .expect_err("out-of-order keys must be rejected");
     assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
 }
+
+#[test]
+fn visit_all_leaves_phys_sorted_reads_leaves_in_ascending_block_order() {
+    // Root at block 0 points to leaf A at block 2 (key 10 -> 100) and leaf B at
+    // block 1 (key 20 -> 200), using virtual OIDs + oid_base = 1000 via omap_map.
+    let root = synthetic_node(BTNODE_ROOT, 1, &[(10, 5), (20, 6)]);
+    let leaf_b = synthetic_node(BTNODE_LEAF, 0, &[(20, 200)]);
+    let leaf_a = synthetic_node(BTNODE_LEAF, 0, &[(10, 100)]);
+    let mut omap_map = std::collections::HashMap::new();
+    omap_map.insert(1005, 2);
+    omap_map.insert(1006, 1);
+
+    let mut visited_entries = Vec::new();
+    btree_visit_all_leaves_phys_sorted(
+        &mut disk(&[root, leaf_b, leaf_a]),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        Some(99), // dummy omap_root: omap_map satisfies every lookup
+        Some(&omap_map),
+        1000,
+        |k, v| {
+            let key = u64::from_le_bytes(k.try_into().unwrap());
+            let val = u64::from_le_bytes(v.try_into().unwrap());
+            visited_entries.push((key, val));
+            Ok(())
+        },
+    )
+    .expect("phys-sorted leaf visit should succeed");
+
+    // Block 1 (key 20) MUST be read before block 2 (key 10)!
+    assert_eq!(visited_entries, vec![(20, 200), (10, 100)]);
+}
