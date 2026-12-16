@@ -2,7 +2,6 @@ import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display } from '@kit.ArkUI';
-import { displaySync } from '@kit.ArkGraphics2D';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 import { simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
@@ -94,10 +93,6 @@ struct SimulatorRunner {
   private hwSyncTimer: number = -1;
   private simulatorStarted: boolean = false;
   private iosRootDir: string = '';
-  private highRefreshDisplaySync: displaySync.DisplaySync | undefined = undefined;
-
-  // Map HarmonyOS touch pointer IDs onto 0..4 IOHID multi-touch finger slots.
-  private fingerSlots: Array<number | undefined> = [undefined, undefined, undefined, undefined, undefined];
 
   private readonly xController: SimulatorXComponentController =
     new SimulatorXComponentController((sid: string, rect: SurfaceRect) => {
@@ -107,41 +102,15 @@ struct SimulatorRunner {
   aboutToAppear(): void {
     this.bootStartedMs = Date.now();
     this.readHostDisplayMetrics();
-    this.startHighRefreshDisplaySync();
     this.startBootStatusPoller();
   }
 
   aboutToDisappear(): void {
-    this.stopHighRefreshDisplaySync();
     this.stopBootStatusPoller();
     this.stopHardwareSyncPoller();
     simulatorHardwareBridge.stopBluetoothObserver();
     try {
       this.runtime?.detachRenderSurface();
-    } catch (_) {}
-  }
-
-  private startHighRefreshDisplaySync(): void {
-    if (this.highRefreshDisplaySync) return;
-    try {
-      const ds = displaySync.create();
-      ds.setExpectedFrameRateRange({ expected: 120, min: 120, max: 120 });
-      ds.on('frame', (_info: displaySync.IntervalInfo) => {});
-      ds.start();
-      this.highRefreshDisplaySync = ds;
-      hilog.info(DOMAIN, TAG, 'ArkGraphics2D DisplaySync locked to 120Hz (min=120 max=120 expected=120)');
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'DisplaySync 120Hz lock failed: %{public}s', String(err));
-    }
-  }
-
-  private stopHighRefreshDisplaySync(): void {
-    const ds = this.highRefreshDisplaySync;
-    if (!ds) return;
-    this.highRefreshDisplaySync = undefined;
-    try {
-      ds.stop();
-      ds.off('frame');
     } catch (_) {}
   }
 
@@ -433,70 +402,12 @@ struct SimulatorRunner {
     }
   }
 
-  private allocateFingerSlot(pointerId: number, createIfMissing: boolean): number {
-    for (let i = 0; i < this.fingerSlots.length; i++) {
-      if (this.fingerSlots[i] === pointerId) {
-        return i;
-      }
-    }
-    if (!createIfMissing) {
-      return -1;
-    }
-    for (let i = 0; i < this.fingerSlots.length; i++) {
-      if (this.fingerSlots[i] === undefined) {
-        this.fingerSlots[i] = pointerId;
-        return i;
-      }
-    }
-    this.fingerSlots[0] = pointerId;
-    return 0;
-  }
-
-  private releaseFingerSlot(slot: number): void {
-    if (slot >= 0 && slot < this.fingerSlots.length) {
-      this.fingerSlots[slot] = undefined;
-    }
-  }
-
-  private handleTouchEvent(event: TouchEvent): void {
-    const touchFn = this.runtime?.dispatchIosSimulatorTouch;
-    if (!touchFn) {
-      return;
-    }
-    const wVp = this.surfaceWidthVp > 1 ? this.surfaceWidthVp : (this.surfaceWidthPx / this.pixelRatio);
-    const hVp = this.surfaceHeightVp > 1 ? this.surfaceHeightVp : (this.surfaceHeightPx / this.pixelRatio);
-    const eventTimeNs = (typeof event.timestamp === 'number' && event.timestamp > 0) ? event.timestamp : 0;
-
-    for (let i = 0; i < event.changedTouches.length; i++) {
-      const t = event.changedTouches[i];
-      let phase = 1;
-      if (t.type === TouchType.Down) {
-        phase = 0;
-      } else if (t.type === TouchType.Move) {
-        phase = 1;
-      } else if (t.type === TouchType.Up) {
-        phase = 2;
-      } else {
-        phase = 3;
-      }
-
-      const slot = this.allocateFingerSlot(t.id, phase === 0 || phase === 1);
-      if (slot < 0) {
-        continue;
-      }
-      const normX = Math.max(0.0, Math.min(1.0, t.x / wVp));
-      const normY = Math.max(0.0, Math.min(1.0, t.y / hVp));
-      touchFn(slot, phase, normX, normY, eventTimeNs);
-      if (phase === 2 || phase === 3) {
-        this.releaseFingerSlot(slot);
-      }
-    }
-  }
-
   build() {
     Stack({ alignContent: Alignment.Center }) {
       XComponent({
+        id: 'hm_sim_xc',
         type: XComponentType.SURFACE,
+        libraryname: 'hm_load_probe',
         controller: this.xController,
       })
         .onLoad(() => {
@@ -518,9 +429,6 @@ struct SimulatorRunner {
             this.surfaceWidthVp = w;
             this.surfaceHeightVp = h;
           }
-        })
-        .onTouch((event: TouchEvent) => {
-          this.handleTouchEvent(event);
         })
         .width('100%')
         .height('100%')

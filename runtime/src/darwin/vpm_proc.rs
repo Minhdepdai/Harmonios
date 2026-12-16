@@ -2810,7 +2810,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v51");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v56");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={};assistive=1\n",
@@ -2931,6 +2931,8 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.liveactivitiesd",
         "com.apple.locationd",
         "com.apple.geod",
+        // Disabled until assistantd's libdispatch worker fault (c+0x2eb0c178) is resolved;
+        // enabling assistantd currently deadlocks SpringBoard on com.apple.assistant.settings.
         "com.apple.assistantd",
         "com.apple.videocodecd",
         // OTA / crash reporters / setup buddy / iPad pointer UI.
@@ -3056,6 +3058,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.contacts.postersyncd",
         "com.apple.contacts.donation-agent",
         "com.apple.assetsd.nebulad",
+        "com.apple.uiintelligencesupport.agent",
     ];
     // Strict allowlist of core boot daemons allowed to keep eager RunAtLoad/KeepAlive
     // at second 0. Every other compiled daemon stays on-demand via its MachServices,

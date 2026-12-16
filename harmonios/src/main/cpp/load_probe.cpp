@@ -1,4 +1,7 @@
 #include "napi/native_api.h"
+#include <ace/xcomponent/native_interface_xcomponent.h>
+#include <algorithm>
+#include <atomic>
 #include <dlfcn.h>
 #include <string>
 #include <hilog/log.h>
@@ -31,6 +34,121 @@ namespace {
 void *cacheHandle = nullptr;
 void *targetHandle = nullptr;
 void *runtimeHandle = nullptr;
+
+using SimTouchCFn = void (*)(uint32_t, uint32_t, float, float, uint64_t);
+std::atomic<SimTouchCFn> g_simTouchFn {nullptr};
+std::atomic<uint64_t> g_xcSurfaceW {1272};
+std::atomic<uint64_t> g_xcSurfaceH {2860};
+int32_t g_xcFingerSlots[5] = {-1, -1, -1, -1, -1};
+
+int32_t AllocXcFingerSlot(int32_t pointerId, bool createIfMissing)
+{
+    for (int32_t i = 0; i < 5; ++i) {
+        if (g_xcFingerSlots[i] == pointerId) return i;
+    }
+    if (!createIfMissing) return -1;
+    for (int32_t i = 0; i < 5; ++i) {
+        if (g_xcFingerSlots[i] < 0) {
+            g_xcFingerSlots[i] = pointerId;
+            return i;
+        }
+    }
+    g_xcFingerSlots[0] = pointerId;
+    return 0;
+}
+
+void ReleaseXcFingerSlot(int32_t slot)
+{
+    if (slot >= 0 && slot < 5) {
+        g_xcFingerSlots[slot] = -1;
+    }
+}
+
+uint32_t MapXcTouchPhase(OH_NativeXComponent_TouchEventType t)
+{
+    switch (t) {
+        case OH_NATIVEXCOMPONENT_DOWN: return 0;
+        case OH_NATIVEXCOMPONENT_MOVE: return 1;
+        case OH_NATIVEXCOMPONENT_UP: return 2;
+        default: return 3;
+    }
+}
+
+void OnXcSurfaceCreated(OH_NativeXComponent *component, void *window)
+{
+    if (!component || !window) return;
+    uint64_t w = 0, h = 0;
+    if (OH_NativeXComponent_GetXComponentSize(component, window, &w, &h) == OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+        w > 0 && h > 0) {
+        g_xcSurfaceW.store(w, std::memory_order_release);
+        g_xcSurfaceH.store(h, std::memory_order_release);
+    }
+    OH_NativeXComponent_ExpectedRateRange range {120, 120, 120};
+    (void)OH_NativeXComponent_SetExpectedFrameRateRange(component, &range);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",
+        "OH_NativeXComponent created size=%{public}llux%{public}llu expectedHz=120",
+        static_cast<unsigned long long>(w), static_cast<unsigned long long>(h));
+}
+
+void OnXcSurfaceChanged(OH_NativeXComponent *component, void *window)
+{
+    if (!component || !window) return;
+    uint64_t w = 0, h = 0;
+    if (OH_NativeXComponent_GetXComponentSize(component, window, &w, &h) == OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+        w > 0 && h > 0) {
+        g_xcSurfaceW.store(w, std::memory_order_release);
+        g_xcSurfaceH.store(h, std::memory_order_release);
+    }
+}
+
+void OnXcSurfaceDestroyed(OH_NativeXComponent *, void *)
+{
+    for (int32_t &s : g_xcFingerSlots) s = -1;
+}
+
+void OnXcDispatchTouchEvent(OH_NativeXComponent *component, void *window)
+{
+    SimTouchCFn touchFn = g_simTouchFn.load(std::memory_order_acquire);
+    if (!touchFn || !component || !window) return;
+    OH_NativeXComponent_TouchEvent ev {};
+    if (OH_NativeXComponent_GetTouchEvent(component, window, &ev) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
+        return;
+    }
+    const float w = static_cast<float>(std::max<uint64_t>(1, g_xcSurfaceW.load(std::memory_order_acquire)));
+    const float h = static_cast<float>(std::max<uint64_t>(1, g_xcSurfaceH.load(std::memory_order_acquire)));
+    const uint64_t evTs = ev.timeStamp > 0 ? static_cast<uint64_t>(ev.timeStamp) : 0ULL;
+
+    auto dispatchOne = [&](int32_t id, OH_NativeXComponent_TouchEventType type, float x, float y, uint64_t ts) {
+        if (type == OH_NATIVEXCOMPONENT_UNKNOWN) return;
+        const uint32_t phase = MapXcTouchPhase(type);
+        const int32_t slot = AllocXcFingerSlot(id, phase == 0 || phase == 1);
+        if (slot < 0) return;
+        const float nx = std::max(0.0f, std::min(1.0f, x / w));
+        const float ny = std::max(0.0f, std::min(1.0f, y / h));
+        touchFn(static_cast<uint32_t>(slot), phase, nx, ny, ts);
+        if (phase == 2 || phase == 3) {
+            ReleaseXcFingerSlot(slot);
+        }
+    };
+
+    if (ev.numPoints > 0) {
+        const uint32_t n = std::min<uint32_t>(ev.numPoints, OH_MAX_TOUCH_POINTS_NUMBER);
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto &pt = ev.touchPoints[i];
+            const uint64_t ptTs = pt.timeStamp > 0 ? static_cast<uint64_t>(pt.timeStamp) : evTs;
+            dispatchOne(pt.id, pt.type, pt.x, pt.y, ptTs);
+        }
+    } else {
+        dispatchOne(ev.id, ev.type, ev.x, ev.y, evTs);
+    }
+}
+
+OH_NativeXComponent_Callback g_xcCallback = {
+    OnXcSurfaceCreated,
+    OnXcSurfaceChanged,
+    OnXcSurfaceDestroyed,
+    OnXcDispatchTouchEvent,
+};
 
 #ifdef HM_CACHE_SHARDS_HEADER
 struct ShardPathQuery {
@@ -218,6 +336,9 @@ napi_value Load(napi_env env, napi_callback_info info)
         napi_throw_error(env, nullptr, error ? error : "Runtime dlopen failed after HSP preload");
         return nullptr;
     }
+    if (auto *sym = dlsym(runtimeHandle, "hm_ios_simulator_touch_c")) {
+        g_simTouchFn.store(reinterpret_cast<SimTouchCFn>(sym), std::memory_order_release);
+    }
     napi_value exports;
     if (napi_load_module_with_info(env, HM_RUNTIME_LIBRARY_NAME, HM_RUNTIME_MODULE_PATH, &exports) != napi_ok) {
         napi_throw_error(env, nullptr, "Runtime N-API exports could not be loaded from hmruntime HSP"); return nullptr;
@@ -257,6 +378,17 @@ napi_value Init(napi_env env, napi_value exports)
         {"loadRuntimeSession", nullptr, Load, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)}
     };
     napi_define_properties(env, exports, 3, properties);
+    napi_value xcObj = nullptr;
+    if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &xcObj) == napi_ok && xcObj) {
+        OH_NativeXComponent *nativeXc = nullptr;
+        if (napi_unwrap(env, xcObj, reinterpret_cast<void **>(&nativeXc)) == napi_ok && nativeXc) {
+            OH_NativeXComponent_RegisterCallback(nativeXc, &g_xcCallback);
+            OH_NativeXComponent_ExpectedRateRange range {120, 120, 120};
+            (void)OH_NativeXComponent_SetExpectedFrameRateRange(nativeXc, &range);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",
+                "Registered zero-NAPI OH_NativeXComponent touch + 120Hz callback");
+        }
+    }
     return exports;
 }
 

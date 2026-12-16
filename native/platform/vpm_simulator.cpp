@@ -1571,7 +1571,17 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("coreauthd") != std::string::npos) ||
             (job.guestExecutable.find("AppSSODaemon") != std::string::npos) ||
             (job.guestExecutable.find("/dasd") != std::string::npos) ||
+            (job.guestExecutable.find("InputUI") != std::string::npos) ||
+            (job.guestExecutable.find("/TextInput/") != std::string::npos) ||
+            (job.guestExecutable.find("/pasted") != std::string::npos) ||
+            (job.guestExecutable.find("Spotlight.app/") != std::string::npos) ||
+            (job.guestExecutable.find("/assistantd") != std::string::npos) ||
             (arg1.find("UIKitApplication:") != std::string::npos) ||
+            (arg1.find("InputUI") != std::string::npos) ||
+            (arg1.find("TextInput") != std::string::npos) ||
+            (arg1.find("pasteboard") != std::string::npos) ||
+            (arg1.find("Spotlight") != std::string::npos) ||
+            (arg1.find("assistantd") != std::string::npos) ||
             (arg1.find("splashboard") != std::string::npos) ||
             (arg1.find("fontservicesd") != std::string::npos) ||
             (arg1.find("iconservices") != std::string::npos) ||
@@ -1675,9 +1685,7 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find(".app/") != std::string::npos) &&
             (job.guestExecutable.find(".appex/") == std::string::npos) &&
             (job.guestExecutable.find("PosterBoard") == std::string::npos);
-        const bool isInteractiveUserApp =
-            isForegroundApp &&
-            (job.guestExecutable.find("Spotlight.app/") == std::string::npos);
+        const bool isInteractiveUserApp = isForegroundApp;
         // Never raise guest threads to nice 0: out-prioritizing HarmonyOS
         // `com.ohos.sceneboard` / `render_service` under heavy boot load starves
         // system watchdogs (THREAD_BLOCK_6S) and triggers a SystemUI soft-reset.
@@ -1699,7 +1707,6 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
             job.guestExecutable.find("PosterBoard") != std::string::npos;
         const bool isHeavyBg =
-            job.guestExecutable.find("Spotlight.app/") != std::string::npos ||
             job.guestExecutable.find("Widget") != std::string::npos ||
             job.guestExecutable.find("appprotectiond") != std::string::npos;
         const bool inEarlyBoot = (sim.presentedFrames.load(std::memory_order_acquire) < 100);
@@ -2251,6 +2258,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         rec.executable.find("chronod") != std::string::npos ||
                         rec.executable.find("iconservicesagent") != std::string::npos ||
                         rec.executable.find("runningboardd") != std::string::npos ||
+                        rec.executable.find("InputUI") != std::string::npos ||
+                        rec.executable.find("Spotlight") != std::string::npos ||
                         rec.executable.find("/lsd") != std::string::npos;
                     if (!interesting) continue;
                     auto oit = s.activeOwnersByPid.find(pid);
@@ -2311,6 +2320,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                         rec.executable.find("/configd") != std::string::npos ||
                                         rec.executable.find("/securityd") != std::string::npos ||
                                         rec.executable.find("/assistantd") != std::string::npos ||
+                                        rec.executable.find("InputUI") != std::string::npos ||
+                                        rec.executable.find("Spotlight") != std::string::npos ||
                                         rec.executable.find("PosterBoard") != std::string::npos))) {
                         for (uint32_t wi = 0; wi < std::size(sess.activeWorkers); ++wi) {
                             const int64_t wsys = sess.activeWorkers[wi].syscall.load(std::memory_order_acquire);
@@ -2380,6 +2391,11 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
     const float clampedX = std::max(0.0f, std::min(1.0f, normX));
     const float clampedY = std::max(0.0f, std::min(1.0f, normY));
     hm_iokit_hid_touch(finger, phase, clampedX, clampedY, ts);
+}
+
+extern "C" void hm_ios_simulator_touch_c(uint32_t finger, uint32_t phase, float normX, float normY, uint64_t timeNs)
+{
+    hm_ios_simulator_touch(finger, phase, normX, normY, timeNs);
 }
 
 void hm_ios_simulator_button(uint32_t usagePage, uint32_t usage, bool down, uint64_t timeNs)

@@ -1027,15 +1027,46 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
 
     // 2b. Mobile GlobalPreferences: ensure NSDateFormatter / NSLocale has a valid
     // locale & language on first boot so SBStatusBarStateAggregator._updateTimeItems
-    // never receives an empty locale/date format.
+    // never receives an empty locale/date format, and ensure AppleKeyboards +
+    // AppleKeyboardsExpanded are populated so InputUI renders the software QWERTY
+    // keyboard instead of only the compact emoji bar.
     let mobile_gp_path = mobile_prefs.join(".GlobalPreferences.plist");
-    if !mobile_gp_path.is_file() {
-        let mut mobile_gp = plist::Dictionary::new();
+    let mut mobile_gp = plist::Value::from_file(&mobile_gp_path)
+        .ok()
+        .and_then(|v| v.into_dictionary())
+        .unwrap_or_default();
+    let mut mobile_gp_changed = !mobile_gp_path.is_file();
+    if !mobile_gp.contains_key("AppleLocale") {
         mobile_gp.insert("AppleLocale".into(), plist::Value::String("en_US".into()));
+        mobile_gp_changed = true;
+    }
+    if !mobile_gp.contains_key("AppleLanguages") {
         mobile_gp.insert(
             "AppleLanguages".into(),
             plist::Value::Array(vec![plist::Value::String("en-US".into())]),
         );
+        mobile_gp_changed = true;
+    }
+    let has_keyboards = mobile_gp
+        .get("AppleKeyboards")
+        .and_then(plist::Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if !has_keyboards {
+        mobile_gp.insert(
+            "AppleKeyboards".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("en_US".into()),
+                plist::Value::String("emoji@sw=Emoji".into()),
+            ]),
+        );
+        mobile_gp.insert(
+            "AppleKeyboardsExpanded".into(),
+            plist::Value::Integer(1.into()),
+        );
+        mobile_gp_changed = true;
+    }
+    if mobile_gp_changed {
         let _ = plist::Value::Dictionary(mobile_gp).to_file_binary(&mobile_gp_path);
     }
 

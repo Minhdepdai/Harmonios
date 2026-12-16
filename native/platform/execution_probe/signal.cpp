@@ -501,7 +501,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
 #if defined(__aarch64__)
     if (context && (number == SIGSEGV || number == SIGBUS || number == SIGTRAP)) {
         static thread_local volatile sig_atomic_t sigLogCount = 0;
-        if (sigLogCount++ < 50) {
+        if (sigLogCount++ < 4) {
             auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
             uint32_t insn = 0;
             if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
@@ -1319,10 +1319,22 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             const uint64_t gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
             const uint64_t siAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
             const int siCode = info ? info->si_code : 0;
-            char buf[512];
+            if (!insn && state.pc >= 0x1000 && (state.pc & 3ULL) == 0 && siAddr != state.pc) {
+                std::memcpy(&insn, reinterpret_cast<const void *>(state.pc), sizeof(insn));
+            }
+            char buf[2048];
             size_t len = 0;
             auto appendStr = [&](const char *s) {
+                if (!s) return;
                 while (*s && len + 1 < sizeof(buf)) buf[len++] = *s++;
+            };
+            auto appendBaseName = [&](const char *path) {
+                if (!path || !*path) { appendStr("?"); return; }
+                const char *base = path;
+                for (const char *p = path; *p; ++p) {
+                    if (*p == '/') base = p + 1;
+                }
+                appendStr(*base ? base : path);
             };
             auto appendHex = [&](uint64_t v, int minDigits) {
                 static constexpr char hex[] = "0123456789abcdef";
@@ -1362,12 +1374,58 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             appendStr(" fp=0x"); appendHex(state.regs[29], 1);
             appendStr(" si_addr=0x"); appendHex(siAddr, 1);
             appendStr(" gBase=0x"); appendHex(gBase, 1);
+            appendStr("\nx0..x7=");
+            for (int r = 0; r < 8; ++r) {
+                if (r) appendStr(" ");
+                appendStr("0x"); appendHex(state.regs[r], 1);
+            }
             appendStr("\n");
             mkdir("/data/storage/el2/base/files/crash-logs", 0755);
             const int crashFd = open("/data/storage/el2/base/files/crash-logs/native-signal-last.txt",
                 O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             if (crashFd >= 0) {
+                // Flush core async-signal-safe registers first before dladdr/FP walk.
                 (void)write(crashFd, buf, len);
+                len = 0;
+                auto appendAddrInfo = [&](const char *label, uint64_t rawAddr) {
+                    const uint64_t addr = rawAddr & 0x0000FFFFFFFFFFFFULL;
+                    Dl_info dl {};
+                    const bool ok = addr >= 0x1000 && dladdr(reinterpret_cast<const void *>(addr), &dl) && dl.dli_fbase;
+                    appendStr(label);
+                    appendStr("=");
+                    if (ok) {
+                        appendBaseName(dl.dli_fname);
+                        appendStr("+0x");
+                        appendHex(addr - reinterpret_cast<uintptr_t>(dl.dli_fbase), 1);
+                        if (dl.dli_sname && *dl.dli_sname) {
+                            appendStr(" (");
+                            appendStr(dl.dli_sname);
+                            if (dl.dli_saddr) {
+                                appendStr("+0x");
+                                appendHex(addr - reinterpret_cast<uintptr_t>(dl.dli_saddr), 1);
+                            }
+                            appendStr(")");
+                        }
+                    } else {
+                        appendStr("0x");
+                        appendHex(addr, 1);
+                    }
+                    appendStr("\n");
+                };
+                appendAddrInfo("pcMod", state.pc);
+                appendAddrInfo("lrMod", state.regs[30]);
+                const uint64_t sp = state.sp;
+                uint64_t fp = state.regs[29];
+                for (int frame = 0; frame < 8 && fp > sp && fp < sp + (1ULL << 20) && (fp & 7ULL) == 0; ++frame) {
+                    uint64_t saved[2] {};
+                    std::memcpy(saved, reinterpret_cast<const void *>(fp), sizeof(saved));
+                    if (!saved[1]) break;
+                    char fLabel[4] = { 'f', static_cast<char>('0' + frame), '\0', '\0' };
+                    appendAddrInfo(fLabel, saved[1]);
+                    if (saved[0] <= fp) break;
+                    fp = saved[0];
+                }
+                if (len > 0) (void)write(crashFd, buf, len);
                 close(crashFd);
             }
         }

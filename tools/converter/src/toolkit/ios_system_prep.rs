@@ -303,6 +303,7 @@ const EXTRA_BOOT_DAEMON_PATHS: &[&str] = &[
     "usr/libexec/mediaremoted",
     "usr/sbin/mediaserverd",
     "Applications/InputUI.app/InputUI",
+    "System/Library/TextInput/kbd",
     "usr/libexec/druid",
     "System/Library/PrivateFrameworks/DragUI.framework/Support/druid",
     "System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
@@ -328,7 +329,7 @@ const SIMULATOR_ROOT_FILES: &[&str] = &[
     "System/Library/CoreServices/SystemVersion.plist",
 ];
 
-pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v8\n";
+pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v9\n";
 pub const ROOTFS_MANIFEST_FILE: &str = ".rootfs_manifest.tsv";
 pub const ROOTFS_EXTRACT_STAMP_REL: &str = "System/Library/Caches/harmonios/.rootfs_extract_version";
 pub const ROOTFS_FULL_UPGRADE_TOKEN: &str = "__FULL_ROOTFS__";
@@ -485,6 +486,9 @@ fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
         "System/Library/DuetActivityScheduler",
         "System/Library/PrivateFrameworks/PlugInKitDaemon.framework",
         "System/Library/PrivateFrameworks/SFSymbols.framework",
+        "System/Library/PrivateFrameworks/UIKitCore.framework",
+        "System/Library/PrivateFrameworks/TextInputUI.framework",
+        "System/Library/TextInput",
         "private/etc",
     ];
     if UNLIMITED_PREFIXES
@@ -498,6 +502,8 @@ fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
         ".plist",
         ".loctable",
         ".strings",
+        ".stringsdict",
+        ".xcstrings",
         ".json",
         ".xml",
         ".yaml",
@@ -530,7 +536,10 @@ fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
     {
         return Some(8 * 1024 * 1024);
     }
-    if ends_with_ignore_ascii_case(name, ".metallib") {
+    if ends_with_ignore_ascii_case(name, ".metallib")
+        || ends_with_ignore_ascii_case(name, ".kb")
+        || ends_with_ignore_ascii_case(name, ".artwork")
+    {
         return Some(32 * 1024 * 1024);
     }
     if ends_with_ignore_ascii_case(name, ".car")
@@ -553,6 +562,10 @@ fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
             "System/Library/PrivateFrameworks/CoreMaterial.framework",
             "System/Library/PrivateFrameworks/MaterialKit.framework",
             "System/Library/PrivateFrameworks/CoverSheet.framework",
+            "System/Library/PrivateFrameworks/SpotlightUIInternal.framework",
+            "System/Library/PrivateFrameworks/SearchUI.framework",
+            "System/Library/PrivateFrameworks/EmojiFoundation.framework",
+            "System/Library/PrivateFrameworks/PreferencesUI.framework",
             "System/Library/Frameworks/WidgetKit.framework",
             "System/Library/Frameworks/SwiftUI.framework",
         ]

@@ -1,3 +1,17 @@
+### 2026-12-17 零 NAPI 原生触控/120Hz（`23.79s` 冷启）与键盘卡死/无键位根因修复（`vCode 1000546`–`1000555`）
+
+1. **零 NAPI `OH_NativeXComponent` 触控直通与原生 120Hz 帧率（`MRT-AL10` 真机 `vCode 1000546`，目视核验 `home_546.jpeg`）**：
+   - [CMakeLists.txt](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/CMakeLists.txt)、[load_probe.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/load_probe.cpp)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)：
+     - 启用 `OH_NativeXComponent_RegisterCallback` + `OH_NativeXComponent_SetExpectedFrameRateRange(120, 120, 120)`，触控直接经 C 函数指针 `hm_ios_simulator_touch_c` 注入 `backboardd`（零 ArkTS JS、零 NAPI 跨越，同时移除空转的 120Hz JS `displaySync` 回调与 3 条 ArkTS 告警）；将 `ProbeSignal entry` 在 `SIGSEGV` handler 中的 `OH_LOG_Print` 限频为前 4 次。
+     - **实测结果**：冷启进入桌面刷新纪录至 **`23.79s`**（`backboardd` 首帧 **`4.42s`**），`TouchToPresentMs` 低至 **`4.7 ms` / `8.1 ms`**，`vsyncHz=120 vsyncPeriodUs=8311`，0 编译告警。
+2. **弹出键盘卡死与无 QWERTY 按键根因定位及修复（`vCode 1000547`–`1000555`）**：
+   - **卡死根因（已真机验证消除，`vCode 1000552`）**：任意输入框聚焦弹键盘时，`UIKitCore` / `UIPasteboard` 会在主线程同步 XPC 调用 `com.apple.pasteboard.pasted`；此前 `pasted` 未在 `isForegroundPriority` 白名单中，50 个后台槽位满后被 `fg-reserved` 反复拒退（每 10s 重试一次），导致 `Spotlight` 等前台 App 主线程永久阻塞。将 `/pasted` / `pasteboard` / `InputUI` / `/TextInput/` / `Spotlight.app/` 加入 `isForegroundPriority` 后，实测 `Spotlight` 与设置搜索栏完全不再卡死（`TouchToPresentMs = 3.6–12.3 ms`）。
+   - **无 QWERTY 键位根因（已真机实证并修复安装器，`vCode 1000555`，待重解 RootFS 验证）**：
+     - 真机 `settings_kbd_553.jpeg` 显示顶部三栏候选词条与底部表情栏均已渲染，唯独中间 4 行 QWERTY 键位区域高度为 0；
+     - 真机 `KbdDiag` 实测确认 `/System/Library/PrivateFrameworks/UIKitCore.framework` 仅 22 个文件且 **`kb=0`**（所有 `.kb` / `KBStar` 键位图均超过 `256 KiB`，被 [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs#L565) 默认上限跳过）；
+     - 已在 [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 补齐 `AppleKeyboards = ["en_US", "emoji@sw=Emoji"]` 与 `AppleKeyboardsExpanded = 1`，并在 [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs) 将 `UIKitCore.framework` / `TextInputUI.framework` / `System/Library/TextInput` 加入 `UNLIMITED_PREFIXES`、放开 `.kb`/`.artwork`（32 MiB）与 `.stringsdict`/`.xcstrings`（8 MiB）及 `SpotlightUIInternal`/`SearchUI`/`EmojiFoundation`/`PreferencesUI` 的 `.car`（32 MiB），升级 `ROOTFS_EXTRACT_VERSION` 至 `full-blacklist-v9`（需在手机端安装器用 IPSW 更新一次 RootFS 生效）。
+   - **证伪记录（`vCode 1000549`–`1000550`）**：直接放开 `com.apple.assistantd` 会导致 `assistantd` 启动时其 `libdispatch` worker（`c+0x2eb0c178`）发生 fault 持锁退出，连带阻塞等待 `com.apple.assistant.settings` 的 `SpringBoard` 卡白苹果；已保持 `com.apple.assistantd` 禁用。
+
 ### 2026-12-16 鸿蒙 NAPI 主线程锁竞争消除与硬件触控时间戳：`25.25s` 冷启（`vCode 1000541`–`1000544`）
 
 1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000544`，目视核验 `home_544.jpeg`）**：
