@@ -215,11 +215,28 @@ struct FastSlot {
     uint64_t gen = 0;
 };
 constexpr size_t kFastCacheSize = 256;
-std::atomic<uint64_t> gHandleCacheGen {1};
+std::array<std::atomic<uint64_t>, static_cast<size_t>(FacadeKind::Count)> gKindCacheGen {};
 thread_local std::array<FastSlot, kFastCacheSize> t_fastCache {};
 
-void InvalidateHandleCache() {
-    gHandleCacheGen.fetch_add(1, std::memory_order_release);
+inline void InitKindCacheGensOnce() {
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        for (auto &g : gKindCacheGen) {
+            g.store(1, std::memory_order_relaxed);
+        }
+    });
+}
+
+void InvalidateHandleCache(FacadeKind kind = FacadeKind::Count) {
+    InitKindCacheGensOnce();
+    const size_t idx = static_cast<size_t>(kind);
+    if (idx < gKindCacheGen.size()) {
+        gKindCacheGen[idx].fetch_add(1, std::memory_order_release);
+    } else {
+        for (auto &g : gKindCacheGen) {
+            g.fetch_add(1, std::memory_order_release);
+        }
+    }
 }
 
 inline size_t FastCacheSlot(void *obj) {
@@ -229,12 +246,16 @@ inline size_t FastCacheSlot(void *obj) {
 
 bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind) {
     if (!obj) { outHandle = 0; outKind = FacadeKind::Count; return false; }
-    const uint64_t gen = gHandleCacheGen.load(std::memory_order_acquire);
+    InitKindCacheGensOnce();
     FastSlot &slot = t_fastCache[FastCacheSlot(obj)];
-    if (slot.obj == obj && slot.gen == gen) {
-        outHandle = slot.handle;
-        outKind = slot.kind;
-        return true;
+    if (slot.obj == obj) {
+        const size_t kIdx = static_cast<size_t>(slot.kind);
+        if (kIdx < gKindCacheGen.size() &&
+            slot.gen == gKindCacheGen[kIdx].load(std::memory_order_acquire)) {
+            outHandle = slot.handle;
+            outKind = slot.kind;
+            return true;
+        }
     }
     {
         std::lock_guard<std::mutex> lock(R().handleMutex);
@@ -247,6 +268,10 @@ bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind) {
         outHandle = it->second.handle;
         outKind = it->second.kind;
     }
+    const size_t kIdx = static_cast<size_t>(outKind);
+    const uint64_t gen = (kIdx < gKindCacheGen.size())
+        ? gKindCacheGen[kIdx].load(std::memory_order_acquire)
+        : 0;
     slot = {obj, outHandle, outKind, gen};
     return true;
 }
@@ -311,7 +336,12 @@ void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent = nullptr) {
     // New ObjC object cannot have a stale cache entry (FacadeDealloc already
     // invalidated any previously freed pointer). Populate TLS cache directly
     // instead of wiping the entire cache on every encoder/command buffer!
-    t_fastCache[FastCacheSlot(obj)] = {obj, handle, kind, gHandleCacheGen.load(std::memory_order_acquire)};
+    InitKindCacheGensOnce();
+    const size_t kIdx = static_cast<size_t>(kind);
+    const uint64_t gen = (kIdx < gKindCacheGen.size())
+        ? gKindCacheGen[kIdx].load(std::memory_order_acquire)
+        : 0;
+    t_fastCache[FastCacheSlot(obj)] = {obj, handle, kind, gen};
     return obj;
 }
 
@@ -334,7 +364,7 @@ uint64_t TakeHandle(void *obj, FacadeKind expectedKind) {
             auto &slot = t_fastCache[FastCacheSlot(obj)];
             if (slot.obj == obj) slot.obj = nullptr;
         } else {
-            InvalidateHandleCache();
+            InvalidateHandleCache(expectedKind);
         }
     }
     return h;
@@ -376,7 +406,7 @@ void FacadeDealloc(void *self, void *) {
         }
     }
     if (found) {
-        InvalidateHandleCache();
+        InvalidateHandleCache(entry.kind);
         ReleaseRustHandle(entry.kind, entry.handle);
         if (entry.label) MsgVoid(entry.label, "release");
         if (entry.parent) MsgVoid(entry.parent, "release");
@@ -1578,71 +1608,108 @@ void ApplyEncoderSwap(void *encFacade, const HmGpuDrawAction &act) {
 
 // ---- Render pass encoder ----
 
+template <typename Ret = void *, typename... Args>
+inline Ret MsgFast(MsgSendFn msgSend, void *obj, void *sel, Args... args) {
+    if (!obj || !sel || !msgSend) return Ret{};
+    auto fn = reinterpret_cast<Ret (*)(void *, void *, Args...)>(msgSend);
+    return fn(obj, sel, args...);
+}
+
 void *CBRenderEncoder(void *self, void *, void *desc) {
     if (!desc) return nullptr;
     ScopedBbTimer bbTimer(CurrentPid(), g_bbEncUs);
     const uint64_t cbHandle = HandleOf(self);
     if (!cbHandle) return nullptr;
     HmMetalRenderPassInfoEx info {};
-    if (void *atts = Msg<void *>(desc, "colorAttachments")) {
+    const MsgSendFn msgSend = GetMsgSend();
+    // Batch all guest ObjC descriptor reads under a single x18 sync pair
+    // instead of ~70 SyncCurrentGuestX18() calls per render pass.
+    hm::probe::SyncCurrentGuestX18();
+    void *selColorAttachments = Sel("colorAttachments");
+    void *selDescAtIdx = Sel("_descriptorAtIndex:");
+    void *selObjAtIdx = Sel("objectAtIndexedSubscript:");
+    void *selTexture = Sel("texture");
+    void *selLevel = Sel("level");
+    void *selSlice = Sel("slice");
+    void *selDepthPlane = Sel("depthPlane");
+    void *selLoadAction = Sel("loadAction");
+    void *selStoreAction = Sel("storeAction");
+    void *selClearColor = Sel("clearColor");
+    void *selResolveTexture = Sel("resolveTexture");
+    void *selResolveLevel = Sel("resolveLevel");
+    void *selResolveSlice = Sel("resolveSlice");
+    void *selResolveDepthPlane = Sel("resolveDepthPlane");
+    if (void *atts = MsgFast<void *>(msgSend, desc, selColorAttachments)) {
+        // Use Apple's non-allocating `_descriptorAtIndex:` peek when available
+        // so unused color slots 1..7 return nil without lazily allocating 7 ObjC
+        // MTLRenderPassColorAttachmentDescriptorInternal objects per pass.
+        static thread_local void *t_peekAttsCls = nullptr;
+        static thread_local bool t_peekSupported = false;
+        void *attsCls = MsgFast<void *>(msgSend, atts, Sel("class"));
+        if (__builtin_expect(attsCls != t_peekAttsCls, 0)) {
+            t_peekAttsCls = attsCls;
+            t_peekSupported = MsgFast<bool>(msgSend, atts, Sel("respondsToSelector:"), selDescAtIdx);
+        }
+        void *selAtIdx = t_peekSupported ? selDescAtIdx : selObjAtIdx;
         for (uint64_t i = 0; i < 8; ++i) {
-            void *c = Msg<void *>(atts, "objectAtIndexedSubscript:", i);
+            void *c = MsgFast<void *>(msgSend, atts, selAtIdx, i);
             if (!c) continue;
-            void *tex = Msg<void *>(c, "texture");
+            void *tex = MsgFast<void *>(msgSend, c, selTexture);
             const uint64_t th = HandleOf(tex);
             if (!th) continue;
             info.colors[i].base.texture = th;
-            info.colors[i].base.level = Msg<uint64_t>(c, "level");
-            info.colors[i].base.slice = Msg<uint64_t>(c, "slice");
-            info.colors[i].base.depth_plane = Msg<uint64_t>(c, "depthPlane");
-            info.colors[i].base.load_action = Msg<uint64_t>(c, "loadAction");
-            info.colors[i].base.store_action = Msg<uint64_t>(c, "storeAction");
-            const MTLClearColor cc = Msg<MTLClearColor>(c, "clearColor");
+            info.colors[i].base.level = MsgFast<uint64_t>(msgSend, c, selLevel);
+            info.colors[i].base.slice = MsgFast<uint64_t>(msgSend, c, selSlice);
+            info.colors[i].base.depth_plane = MsgFast<uint64_t>(msgSend, c, selDepthPlane);
+            info.colors[i].base.load_action = MsgFast<uint64_t>(msgSend, c, selLoadAction);
+            info.colors[i].base.store_action = MsgFast<uint64_t>(msgSend, c, selStoreAction);
+            const MTLClearColor cc = MsgFast<MTLClearColor>(msgSend, c, selClearColor);
             info.colors[i].base.clear_red = cc.red;
             info.colors[i].base.clear_green = cc.green;
             info.colors[i].base.clear_blue = cc.blue;
             info.colors[i].base.clear_alpha = cc.alpha;
             hm_gpu_cb_note_texture_write(cbHandle, th);
-            if (void *rt = Msg<void *>(c, "resolveTexture")) {
+            if (void *rt = MsgFast<void *>(msgSend, c, selResolveTexture)) {
                 const uint64_t rth = HandleOf(rt);
                 info.colors[i].resolve_texture = rth;
-                info.colors[i].resolve_level = Msg<uint64_t>(c, "resolveLevel");
-                info.colors[i].resolve_slice = Msg<uint64_t>(c, "resolveSlice");
-                info.colors[i].resolve_depth_plane = Msg<uint64_t>(c, "resolveDepthPlane");
+                info.colors[i].resolve_level = MsgFast<uint64_t>(msgSend, c, selResolveLevel);
+                info.colors[i].resolve_slice = MsgFast<uint64_t>(msgSend, c, selResolveSlice);
+                info.colors[i].resolve_depth_plane = MsgFast<uint64_t>(msgSend, c, selResolveDepthPlane);
                 if (rth) hm_gpu_cb_note_texture_write(cbHandle, rth);
             }
         }
     }
-    if (void *da = Msg<void *>(desc, "depthAttachment")) {
-        if (uint64_t th = HandleOf(Msg<void *>(da, "texture"))) {
+    if (void *da = MsgFast<void *>(msgSend, desc, Sel("depthAttachment"))) {
+        if (uint64_t th = HandleOf(MsgFast<void *>(msgSend, da, selTexture))) {
             info.depth.texture = th;
-            info.depth.level = Msg<uint64_t>(da, "level");
-            info.depth.slice = Msg<uint64_t>(da, "slice");
-            info.depth.load_action = Msg<uint64_t>(da, "loadAction");
-            info.depth.store_action = Msg<uint64_t>(da, "storeAction");
-            info.depth.clear_depth = Msg<double>(da, "clearDepth");
-            if (uint64_t rth = HandleOf(Msg<void *>(da, "resolveTexture"))) {
+            info.depth.level = MsgFast<uint64_t>(msgSend, da, selLevel);
+            info.depth.slice = MsgFast<uint64_t>(msgSend, da, selSlice);
+            info.depth.load_action = MsgFast<uint64_t>(msgSend, da, selLoadAction);
+            info.depth.store_action = MsgFast<uint64_t>(msgSend, da, selStoreAction);
+            info.depth.clear_depth = MsgFast<double>(msgSend, da, Sel("clearDepth"));
+            if (uint64_t rth = HandleOf(MsgFast<void *>(msgSend, da, selResolveTexture))) {
                 info.depth.resolve_texture = rth;
             }
         }
     }
-    if (void *sa = Msg<void *>(desc, "stencilAttachment")) {
-        if (uint64_t th = HandleOf(Msg<void *>(sa, "texture"))) {
+    if (void *sa = MsgFast<void *>(msgSend, desc, Sel("stencilAttachment"))) {
+        if (uint64_t th = HandleOf(MsgFast<void *>(msgSend, sa, selTexture))) {
             info.stencil.texture = th;
-            info.stencil.level = Msg<uint64_t>(sa, "level");
-            info.stencil.slice = Msg<uint64_t>(sa, "slice");
-            info.stencil.load_action = Msg<uint64_t>(sa, "loadAction");
-            info.stencil.store_action = Msg<uint64_t>(sa, "storeAction");
-            info.stencil.clear_stencil = Msg<uint32_t>(sa, "clearStencil");
-            if (uint64_t rth = HandleOf(Msg<void *>(sa, "resolveTexture"))) {
+            info.stencil.level = MsgFast<uint64_t>(msgSend, sa, selLevel);
+            info.stencil.slice = MsgFast<uint64_t>(msgSend, sa, selSlice);
+            info.stencil.load_action = MsgFast<uint64_t>(msgSend, sa, selLoadAction);
+            info.stencil.store_action = MsgFast<uint64_t>(msgSend, sa, selStoreAction);
+            info.stencil.clear_stencil = MsgFast<uint32_t>(msgSend, sa, Sel("clearStencil"));
+            if (uint64_t rth = HandleOf(MsgFast<void *>(msgSend, sa, selResolveTexture))) {
                 info.stencil.resolve_texture = rth;
             }
         }
     }
-    info.render_target_array_length = Msg<uint64_t>(desc, "renderTargetArrayLength");
-    info.render_target_width = Msg<uint64_t>(desc, "renderTargetWidth");
-    info.render_target_height = Msg<uint64_t>(desc, "renderTargetHeight");
-    const uint64_t reqDefSamples = Msg<uint64_t>(desc, "defaultRasterSampleCount");
+    info.render_target_array_length = MsgFast<uint64_t>(msgSend, desc, Sel("renderTargetArrayLength"));
+    info.render_target_width = MsgFast<uint64_t>(msgSend, desc, Sel("renderTargetWidth"));
+    info.render_target_height = MsgFast<uint64_t>(msgSend, desc, Sel("renderTargetHeight"));
+    const uint64_t reqDefSamples = MsgFast<uint64_t>(msgSend, desc, Sel("defaultRasterSampleCount"));
+    hm::probe::SyncCurrentGuestX18();
     info.default_raster_sample_count = reqDefSamples
         ? ResolveEffectiveSampleCount(0, reqDefSamples)
         : 0;
@@ -1660,12 +1727,6 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
     }
     RecordGpuPidPass(CurrentPid());
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encH, self);
-    if (facade && info.colors[0].base.texture) {
-        void *qFacade = CommonParent(self, nullptr);
-        void *dFacade = qFacade ? CommonParent(qFacade, nullptr) : R().defaultDevice;
-        hm_gpu_encoder_begin(reinterpret_cast<uintptr_t>(facade), CurrentPid(),
-            HandleOf(dFacade), HandleOf(qFacade), cbHandle, info.colors[0].base.texture, &info);
-    }
     return Autorelease(facade);
 }
 
@@ -1780,7 +1841,6 @@ void EncDrawBaseInst(void *self, void *, uint64_t prim, uint64_t start, uint64_t
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
     const uint64_t eh = HandleOf(self);
-    (void)hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), eh);
     if (hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst) != 0) {
         static std::atomic<uint32_t> s_drawFails {0};
         if (s_drawFails.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -1800,7 +1860,6 @@ void EncDrawIdxBase(void *self, void *, uint64_t prim, uint64_t count, uint64_t 
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
     const uint64_t eh = HandleOf(self);
-    (void)hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), eh);
     const uint64_t ib = HandleOf(idxBuf);
     if (!ib) return;
     if (hm_metal_objc_encoder_draw_indexed(eh, prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst) != 0) {

@@ -14,6 +14,10 @@
        - `WidgetRenderer_Default` 就绪：`32.47s` → **`19.39s`（快 `13.08s`）**；
        - `MercuryPosterExtension` 就绪：`36.48s` → **`23.21s`（快 `13.27s`）**；
        - 桌面切入帧间隔 `dtUs p50 = 8.178 ms`（`122.3 FPS`），常规滑动中位数 `dtUs p50 = 8.89–9.16 ms`（`109–112 FPS`）；0 `VPM fault` / 0 `fg-reserved` / 0 `VK_ERROR` / 0 `40601000`。
+   - **Metal 桥接热路径零分配优化（[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)，`vCode 1000563`）**：
+     - 将 TLS 句柄缓存由全局单版本号拆分为按 `FacadeKind` 分桶（`gKindCacheGen[FacadeKind::Count]`），避免每 Pass `RenderEncoder` 销毁冲刷 `Pipeline`/`Texture`/`Buffer`/`Sampler` L1 缓存；
+     - `CBRenderEncoder` 改用苹果非分配 `_descriptorAtIndex:` 探测（消除每 Pass 对未用颜色槽 `1..7` 的 7 次 ObjC 对象懒分配）并将 ~70 次 `SyncCurrentGuestX18()` 合并为单对批处理，同时移除已退役的 `hm_gpu_encoder_begin`/`hm_gpu_encoder_before_draw` 锁与 FFI 开销；
+     - 真机 4 次连续横滑实测：`e` 降至 `52 µs/pass`，轻中载滑动 `frames=76 fps=74.1 dtUs(p50=9.38 ms)`（`106.6 FPS` 中位数），并确认重度 9–11 Pass 跨页拖动剩 90% CPU 开销集中在 `metal2vulkan-runtime` 内部 `draw_resident`（`38–47 µs/draw`）与 `end_encoding`（`130–168 µs/pass`）。
 2. **真机证伪记录（`vCode 1000560`，已回退）**：
    - 无条件启用 `NativeNotifydEngine`（裁剪 `com.apple.notifyd`）会导致 `SpringBoard (pid=25)` 在启动期卡在 `sys=375 (ulock_wait)` 等待 Darwin 通知回调（卡白苹果）；保持 `com.apple.system.notification_center` 仍受 `NATIVE_TIER1_INTERCEPTION_ENABLED` 门控并由原生 `notifyd` 服务，待补齐 `notify_register_dispatch` / common-port 协议差异后再验证。
 
