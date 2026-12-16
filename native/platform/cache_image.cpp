@@ -412,6 +412,8 @@ bool Contains(const std::vector<Range> &ranges, uint64_t offset, uint64_t size, 
     return size <= r.size && offset - r.start <= r.size - size &&
         (r.protection & protection) == protection;
 }
+extern "C" bool hm_iosurface_range_accessible(uint64_t address, uint64_t size);
+
 bool CanAccess(const HmCacheImage *cache, uint64_t address, uint64_t size, uint8_t protection) {
     if (!cache || !cache->memory || address > UINT64_MAX - size) return false;
     auto &dataPager = cache->memory->dataPager;
@@ -420,7 +422,12 @@ bool CanAccess(const HmCacheImage *cache, uint64_t address, uint64_t size, uint8
     const auto stack = reinterpret_cast<uintptr_t>(cache->stack);
     if (address >= stack && size <= cache->stackSize && address - stack <= cache->stackSize - size) return (protection & ~3U) == 0;
     const auto view = FindMapping(cache, address, size);
-    if (!view.pages) return false;
+    if (!view.pages) {
+        if ((protection & ~3U) == 0 && hm_iosurface_range_accessible(address, size)) {
+            return true;
+        }
+        return false;
+    }
     if (!size) return true;
     const size_t first = view.offset / 0x4000, last = (view.offset + size - 1) / 0x4000;
     for (size_t i = first; i <= last; ++i) if ((view.pages[i] & protection) != protection) return false;
@@ -1137,8 +1144,15 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
     const auto *cache = static_cast<const HmCacheImage *>(context);
     if (!cache || !cache->memory) return 46;
     auto &dataPager = cache->memory->dataPager;
-    if (protection & ~0x17U || (protection & 6) == 6 || address % 0x4000 || size % 0x4000) return 4;
+    if (protection & ~0x17U || (protection & 6) == 6) return 4;
     if (!size) return 0;
+    if (address > UINT64_MAX - size) return 4;
+    const uint64_t rawEnd = address + size;
+    if (rawEnd > UINT64_MAX - 0x3fffULL) return 4;
+    // Match XNU mach_vm_protect / vm_map_protect: truncate start down and round
+    // end up to the 16 KiB Darwin page boundary (e.g. CoreGraphics copy_read_only).
+    address &= ~0x3fffULL;
+    size = ((rawEnd + 0x3fffULL) & ~0x3fffULL) - address;
     const auto aot = hm_objc_aot_protect(cache, address, size, protection & 7);
     if (aot >= 0) return static_cast<uint32_t>(aot);
     // When setMaximum != 0 (e.g. WTF::permanentlyFreezePages freezing config
@@ -1322,7 +1336,18 @@ std::string hm_prepare_commpage()
         const uint16_t cacheLine = 64;
         std::memcpy(page + 0x26, &cacheLine, 2);
         const auto cpus = static_cast<uint8_t>(std::min<long>(255, std::max<long>(1, sysconf(_SC_NPROCESSORS_ONLN))));
+        // Populate _COMM_PAGE_CPU_CAPABILITIES64 (0x010) and _COMM_PAGE_CPU_CAPABILITIES (0x020).
+        // Critical: bit 5 (0x20 = kCache64) is read by Accelerate/vImageBuffer_Init to compute
+        // cache-line-aligned rowBytes; leaving 0x020 as 0 causes rowBytes=0 -> mmap(0) -> -21771!
+        uint64_t caps = 0x20ULL /*kCache64*/ | 0x80ULL /*FastTLS*/ | 0x100ULL /*AdvSIMD*/
+            | 0x400ULL /*Vfp*/ | 0x800ULL /*UCNormalMemory*/ | 0x1000ULL /*Event*/ | 0x2000ULL /*FMA*/;
+        caps |= static_cast<uint64_t>(cpus) << 16;
+        if (cpus == 1) caps |= 0x8000ULL;
+        const uint32_t caps32 = static_cast<uint32_t>(caps);
+        std::memcpy(page + 0x10, &caps, 8);
+        std::memcpy(page + 0x20, &caps32, 4);
         page[0x22] = page[0x34] = page[0x35] = page[0x36] = cpus;
+        page[0x2f] = 1; // clusters
         const uint64_t memSize = 6ULL * 1024ULL * 1024ULL * 1024ULL;
         std::memcpy(page + 0x38, &memSize, 8);
         const uint32_t cpuFamily = 0xda33d83du; // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)

@@ -1,3 +1,24 @@
+### 2026-12-16 完整打通原生 iOS 27 动态壁纸（`PosterBoard` + `MercuryPosterExtension` Celosia GPU 渲染，`vCode 1000475`–`1000484`）
+
+1. **端到端根因定位与 6 项核心修复（零假图、零 CPU 回退、纯原生 Metal→Vulkan→IOSurface→CAImageQueue 链路）**：
+   - **补齐共享缓存框架闭包与控制中心扩展（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)、[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp)、[guest_session_owner.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_session_owner.cpp)）**：对齐 `external_refs/iDroid` 完整框架列表（50 个壁纸/渲染/系统框架 + 39 个 `ControlCenter/Bundles/*`），补齐 `g_ccBundlesExec` 自动加载（`ioscache v1000475`）。
+   - **修复 `IOSurface` 跨进程内存可见性与 `mach_vm_protect` 16 KiB 页对齐（[iosurface.rs](file:///Users/oboard/Development/Harmonios/runtime/src/iosurface.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/runtime/src/lib.rs)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）**：
+     - 导出 `hm_iosurface_range_accessible` 并在 `CanAccess` 中放行 `IOSurface` 映射区间，打通 `mach_vm_copy` 跨进程读取；
+     - `hm_cache_vm_protect` 对齐 XNU `vm_map_protect` 语义（向下 16 KiB 对齐起址、向上 16 KiB 对齐尾址），彻底消除 `CoreGraphics` `copy_read_only: vm_protect failed: status 4`。
+   - **修复 `_COMM_PAGE_CPU_CAPABILITIES` 缺失导致 `vImageBuffer_Init` 崩溃（[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）**：
+     - 实测 `libCGInterfaces.dylib` 中 `vImageBuffer_Init` 读取 `_COMM_PAGE_CPU_CAPABILITIES` (`0xFFFFFC020`) 并计算 `(caps << 1) & 0xe0` 行对齐；此前 `hm_prepare_commpage()` 将 `0x010`/`0x020` 留零，导致 `rowBytes=0` → `mmap(0)` → `EINVAL` → `kvImageMemoryAllocationError (-21771)` → `MercuryPosterExtension` 每次 `SIGTRAP` 崩溃。
+     - 补齐 `_COMM_PAGE_CPU_CAPABILITIES64` (`0x010`)、`_COMM_PAGE_CPU_CAPABILITIES` (`0x020`，含 `kCache64 = 0x20` 等位) 及 cluster 计数 (`0x02F = 1`) 后，`MercuryPosterExtension` 崩溃归零。
+   - **提升 `MAX_VPM_OOL_BYTES` 上限以承载 13.2 MiB 壁纸 `CATransaction`（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）**：
+     - 原 4 MiB 上限导致 `MercuryPosterExtension` 提交 1206×2712 BGRA8888 壁纸图层时报错 `Failed to commit transaction [0x10000002 (ipc/send) invalid data]`；提升至 64 MiB 后，`0x10000002` 归零，`PosterBoard` 成功捕获全部 levelset 并落盘 `Snapshot.pks`。
+   - **移除遗留 `CAMetalLayer nextDrawable` 劫持，恢复原生 `IOSurface` / `CAImageQueue` 呈现链路（[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)）**：
+     - 根因：`EnsureMetalLayerBridge()` 此前将 `-[CAMetalLayer nextDrawable]` 劫持为单 App 时代的 `MetalLayerNextDrawable()`（分配无 `IOSurface` 的孤立 Vulkan 纹理并在 `present` 时直绘宿主 swapchain），导致 `MercuryPosterExtension` 渲染的 Celosia 动态壁纸从未进入 `CAMetalLayer` 的 `CAImageQueue`，`backboardd`/`CARenderServer` 合成与快照全部读到黑屏。
+     - 修复：删除 `-[CAMetalLayer nextDrawable]` 劫持（保留 `preferredDevice`），在 `DrainReadyCommandBuffers()` 中对真实 Apple `CAMetalDrawable` 调用 `-[drawable present]`，并在 `CBCommit()` 对挂有 `presentDrawable:` 的非 `backboardd` 命令缓冲区等待 GPU 完成后再提交给 `CARenderServer`；同步补齐 Vulkan 真实 MSAA 能力查询（[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)，Maleoon 920C `2x=1 4x=1 promote2xTo4x=0`）与 `hm_pac_strip_macho_bytes`（修复 `accountsd` arm64e 验签）。
+2. **真机与构建验收（`MRT-AL10`，`vCode 1000483`–`1000484`）**：
+   - **真机目视验收（`wp_check11.jpeg` & `wp_final.jpeg`，`PID 9311`）**：
+     - iOS 27 原生 Celosia 动态 Metal 壁纸在桌面全分辨率清晰呈现，Dock 栏与 Search 胶囊 Liquid Glass 毛玻璃正确折射模糊背后壁纸，AssistiveTouch 悬浮球默认可见，状态栏 Wi-Fi 与电池正常；
+     - **0** `VPM fault`、**0** `VK_ERROR`、**0** `SPV01`、**0** `40601000`、**0** `DeviceNew* FAILED`、**0** `CBCommit FAILED`、**0** `0x10000002`。
+   - **构建与单测**：`harmonios-runtime` (`cargo check --lib --features metal-renderer`) **0 warnings**；`tools/converter` (`cargo test --lib`) **90 passed, 0 failed, 9 ignored**。
+
 ### 2026-12-16 提速流式 RootFS 解密解压（多核 AEA 预取 + APFS B-tree 块缓存 + 全局单趟排序）并支持单独更新 `ioscache / rootfs / runtime / app`
 
 1. **流式 RootFS 提速改造（保留零 6 GB 临时 DMG + ~250–300 MB 低 RSS）**：

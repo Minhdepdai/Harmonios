@@ -748,6 +748,7 @@ void FillDarwinStat(const struct stat &info, uint8_t *output)
 
 constexpr char kHmSymlinkMagic[12] = {'\x7f', 'H', 'M', 'S', 'Y', 'M', 'L', 'I', 'N', 'K', '1', '\n'};
 constexpr char kHmHostLinkMagic[12] = {'\x7f', 'H', 'M', 'H', 'O', 'S', 'T', 'L', 'I', 'N', 'K', '\n'};
+std::atomic<bool> g_ccBundlesExec{false};
 
 enum class SimLinkKind {
     None,
@@ -979,6 +980,16 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
     }
 
     out.canonicalGuest = JoinCanonicalGuest(canonical);
+    {
+        constexpr std::string_view kCcPrefix = "/System/Library/ControlCenter/Bundles";
+        if (!g_ccBundlesExec.load(std::memory_order_acquire) &&
+            (out.canonicalGuest == kCcPrefix ||
+             (out.canonicalGuest.size() > kCcPrefix.size() &&
+              out.canonicalGuest.compare(0, kCcPrefix.size(), kCcPrefix) == 0 &&
+              out.canonicalGuest[kCcPrefix.size()] == '/'))) {
+            return 2; // Darwin ENOENT: ControlCenter bundles not compiled into this ioscache
+        }
+    }
     if (MatchSimDevNode(canonical, out)) {
         return 0;
     }
@@ -2025,4 +2036,9 @@ bool hm_sim_resolve_host_path(const char *iosRoot, const char *guestPath, std::s
     if (ResolveSimPathRoot(iosRoot, guestPath, true, resolved) != 0) return false;
     outHostPath = std::move(resolved.hostPath);
     return true;
+}
+
+extern "C" void hm_guest_files_set_cc_bundles_exec(bool executable)
+{
+    g_ccBundlesExec.store(executable, std::memory_order_release);
 }

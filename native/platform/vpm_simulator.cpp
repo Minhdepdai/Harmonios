@@ -75,6 +75,7 @@ typedef bool (*HmPresentProjectedSurfaceCallback)(
     bool directScanout);
 
 void hm_vpm_reset_for_boot();
+int32_t hm_pac_strip_macho_bytes(uint8_t *data, size_t len);
 uint32_t hm_vpm_prune_uncompiled_launchd_jobs(const char *iosRoot);
 void hm_vpm_register_process(uint32_t pid, uint32_t ppid, uint32_t uid, uint32_t gid, const char *executable);
 void hm_vpm_mark_process_exited(uint32_t pid, int32_t status);
@@ -1043,6 +1044,10 @@ std::string ExpectedTargetBytes(const HmTargetDescriptor &d, const std::string &
     if (!input.read(reinterpret_cast<char *>(expected.data()), static_cast<std::streamsize>(expected.size()))) {
         return "sim-original-read:" + hostPath;
     }
+    // Apply the same arm64e PAC stripping that `build_arm64e_system_target_elf_bytes`
+    // applied when compiling `libhm_sys_*.so`, so raw arm64e binaries in RootFS
+    // (such as `accountsd`) match their PAC-stripped AOT `.so` image.
+    (void)hm_pac_strip_macho_bytes(expected.data(), expected.size());
     // Apply the same inline `svc #0x80` -> `brk` and `mrs xN, tpidrro_el0` -> `brk`
     // rewrites that `build_arm64e_system_target_elf_bytes` applied to executable
     // Mach-O sections when emitting `libhm_sys_*.so` (e.g. `/usr/libexec/logd`).
@@ -1640,9 +1645,18 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         expectedBytes.reset();
         if (!prepErr.empty()) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSim",
-                "VPM Prepare failed pid=%{public}u exe=%{public}s err=%{public}s",
-                job.pid, job.guestExecutable.c_str(), prepErr.c_str());
+            if (prepErr == "private-cache-reserve-alias-fg-reserved") {
+                static std::atomic<uint32_t> s_fgReserveLogs {0};
+                if (s_fgReserveLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                        "VPM background spawn deferred (fg-reserved) pid=%{public}u exe=%{public}s",
+                        job.pid, job.guestExecutable.c_str());
+                }
+            } else {
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSim",
+                    "VPM Prepare failed pid=%{public}u exe=%{public}s err=%{public}s",
+                    job.pid, job.guestExecutable.c_str(), prepErr.c_str());
+            }
             owner.reset();
             hm_vpm_mark_process_exited(job.pid, 126 << 8);
             std::lock_guard<std::mutex> lock(sim.mutex);
@@ -1741,11 +1755,6 @@ void RunVirtualProcessThread(SpawnJob job)
              job.guestExecutable.find("/lsd") != std::string::npos ||
              job.guestExecutable.find("/installd") != std::string::npos ||
              job.guestExecutable.find("coreservicesd") != std::string::npos)) {
-            owner->session.customEnvp.push_back("OS_ACTIVITY_DT_MODE=1");
-        } else if (job.guestExecutable.find("PosterBoard") != std::string::npos ||
-                   job.guestExecutable.find("MercuryPoster") != std::string::npos ||
-                   job.guestExecutable.find("CollectionsPoster") != std::string::npos ||
-                   job.guestExecutable.find("InfographPoster") != std::string::npos) {
             owner->session.customEnvp.push_back("OS_ACTIVITY_DT_MODE=1");
         }
         const bool isIconServices =

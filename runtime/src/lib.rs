@@ -87,6 +87,37 @@ pub extern "C" fn hm_runtime_greeting() -> *const c_char {
 }
 
 /// Check that the ELF linker preserved every original segment byte and address delta.
+/// Strips arm64e PAC instructions in-place on a Mach-O buffer identically to
+/// `build_arm64e_system_target_elf_bytes`, clearing `cpu_subtype` to arm64 (0).
+/// Returns 0 if stripped (or already arm64), negative on error.
+///
+/// # Safety
+/// `data` points to `len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hm_pac_strip_macho_bytes(data: *mut u8, len: usize) -> i32 {
+    if data.is_null() || len < 32 || len > 512 * 1024 * 1024 {
+        return -1;
+    }
+    let bytes = std::slice::from_raw_parts_mut(data, len);
+    let Ok(image) = macho::parse(bytes) else {
+        return -2;
+    };
+    if (image.cpu_subtype & 0x00ff_ffff) != 2 {
+        return 0;
+    }
+    let slice_offset = image.slice_offset;
+    let Ok(report) = macho::pacstrip::strip_macho_code(bytes) else {
+        return -3;
+    };
+    if !report.left.is_empty() {
+        return -4;
+    }
+    if slice_offset + 12 <= bytes.len() {
+        bytes[slice_offset + 8..slice_offset + 12].copy_from_slice(&0u32.to_le_bytes());
+    }
+    0
+}
+
 /// This intentionally does not bind or call the iOS executable.
 ///
 /// # Safety
@@ -181,6 +212,11 @@ pub unsafe extern "C" fn hm_inspect_json(
         }
     };
     CString::new(value.to_string()).unwrap().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iosurface_range_accessible(addr: u64, size: u64) -> bool {
+    iosurface::table().contains_range(addr, size)
 }
 
 /// # Safety

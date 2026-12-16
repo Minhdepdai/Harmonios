@@ -1,4 +1,5 @@
 #include "guest_session_owner.h"
+#include "guest_files.h"
 #include "execution_probe.h"
 #include "../graphics/harmony_surface_state.h"
 #include "target_image.h"
@@ -129,6 +130,20 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     if (!wxCacheLoaded) {
         error=hm_map_signed_guest_view(cacheAnchor,cacheView,0,{8ULL<<30,1024,true,foregroundPriority});
         if(!error.empty())return "private-cache-"+error;
+        // Detect whether ControlCenter/Bundles (e.g. AirPlayMirroringModule at
+        // cache+0xc303cd54) are compiled into the loaded ioscache.
+        constexpr uint64_t kCcProbeOff = 0xc303cd54ULL;
+        bool ccExec = false;
+        for (const auto &seg : cacheView.lazyExecSegments) {
+            if (kCcProbeOff >= seg.offset && kCcProbeOff < seg.offset + seg.size) {
+                ccExec = true;
+                break;
+            }
+        }
+        if (!ccExec && cacheView.entry) {
+            ccExec = cacheView.Contains(reinterpret_cast<uintptr_t>(cacheView.entry) + kCcProbeOff, 4, PF_X);
+        }
+        hm_guest_files_set_cc_bundles_exec(ccExec);
     }
     error=hm_map_signed_guest_view(boot->dyldImage,runtimeView,0,{256ULL<<20,1024});
     if(!error.empty())return "private-runtime-"+error;

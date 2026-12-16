@@ -32,6 +32,7 @@ extern "C" uint32_t hm_guest_file_readlink(const void *, const uint8_t *path, si
     uint8_t *output, size_t capacity, size_t *count);
 extern "C" uint32_t hm_guest_file_sync(const void *, int32_t descriptor);
 extern "C" uint32_t hm_guest_file_truncate(const void *, int32_t descriptor, uint64_t length);
+extern "C" void hm_guest_files_set_cc_bundles_exec(bool executable);
 
 #ifdef __cplusplus
 #include <string>

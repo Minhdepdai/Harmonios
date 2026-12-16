@@ -564,7 +564,7 @@ mod tests {
         assert!(process.dispatch(&mut trap));
         assert_eq!(trap.result, [0, 0]);
         assert_eq!(trap.nzcv & super::super::CARRY, 0);
-        assert_eq!(read_u64(&memory.0, 0x100), AMFI_DYLD_ALLOW_AT_AND_FALLBACK);
+        assert_eq!(read_u64(&memory.0, 0x100), AMFI_DYLD_ALLOW_ALL_SIMULATOR);
     }
 
     #[test]

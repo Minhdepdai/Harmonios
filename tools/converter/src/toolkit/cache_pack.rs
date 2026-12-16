@@ -1372,7 +1372,7 @@ pub fn pack(
 /// This list belongs to the toolchain, not to a hand-edited JSON demand file:
 /// every entry is a private framework whose mach service UIKit looks up during
 /// scene connection.
-const RUNTIME_SERVICE_IMAGES: [&str; 29] = [
+const RUNTIME_SERVICE_IMAGES: [&str; 50] = [
     // SFSymbols resolves UIImage(systemName:) for every SwiftUI icon; without
     // it mapped the resolve path returns nil and SwiftUICore asserts (BRK #1).
     "/System/Library/PrivateFrameworks/SFSymbols.framework/SFSymbols",
@@ -1390,8 +1390,29 @@ const RUNTIME_SERVICE_IMAGES: [&str; 29] = [
     // Core iOS system home, VPM daemon, drag-and-drop, WidgetKit/ExtensionKit,
     // and system app frameworks so daemons and system apps share one complete
     // ioscache without per-app cache overlays.
+    "/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard",
     "/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome",
     "/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+    "/System/Library/PrivateFrameworks/CoverSheet.framework/CoverSheet",
+    "/System/Library/PrivateFrameworks/TraitsArbiter.framework/TraitsArbiter",
+    "/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard",
+    "/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard",
+    "/System/Library/PrivateFrameworks/PosterKit.framework/PosterKit",
+    "/System/Library/PrivateFrameworks/PosterUIFoundation.framework/PosterUIFoundation",
+    "/System/Library/PrivateFrameworks/PosterBoardServices.framework/PosterBoardServices",
+    "/System/Library/PrivateFrameworks/PaperBoardUI.framework/PaperBoardUI",
+    "/System/Library/PrivateFrameworks/WallpaperKit.framework/WallpaperKit",
+    "/System/Library/PrivateFrameworks/AmbientUI.framework/AmbientUI",
+    "/System/Library/PrivateFrameworks/ControlCenterUI.framework/ControlCenterUI",
+    "/System/Library/PrivateFrameworks/ControlCenterServices.framework/ControlCenterServices",
+    "/System/Library/PrivateFrameworks/Preferences.framework/Preferences",
+    "/System/Library/PrivateFrameworks/SpotlightUI.framework/SpotlightUI",
+    "/System/Library/Frameworks/UserNotificationsUI.framework/UserNotificationsUI",
+    "/System/Library/PrivateFrameworks/MediaControls.framework/MediaControls",
+    "/System/Library/PrivateFrameworks/AXCoreUtilities.framework/AXCoreUtilities",
+    "/System/Library/PrivateFrameworks/AccessibilityUI.framework/AccessibilityUI",
+    "/System/Library/PrivateFrameworks/VFX.framework/VFX",
+    "/usr/lib/usd/libusd_ms.dylib",
     "/System/Library/PrivateFrameworks/DragUI.framework/DragUI",
     "/System/Library/PrivateFrameworks/ChronoCore.framework/ChronoCore",
     "/System/Library/PrivateFrameworks/ChronoServices.framework/ChronoServices",
@@ -1496,6 +1517,15 @@ pub fn derive_standard_demand(primary: &Path, overrides: Option<&Value>) -> Resu
             }
         } else {
             missing.push((*path).to_string());
+        }
+    }
+    // Include all ControlCenter module bundles (~650 KiB total) so SpringBoard's
+    // ControlCenterUI instantiates real modules without hitting stripped code.
+    for img in &c.images {
+        if img.path.starts_with("/System/Library/ControlCenter/Bundles/")
+            && !images.iter().any(|p| p == &img.path)
+        {
+            images.push(img.path.clone());
         }
     }
     if images.is_empty() {

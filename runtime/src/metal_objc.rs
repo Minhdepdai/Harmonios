@@ -4843,6 +4843,17 @@ pub unsafe extern "C" fn hm_metal_objc_device_supports_family(device: u64, famil
     })
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_supports_sample_count(device: u64, count: u64) -> bool {
+    protect(false, || {
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        Ok(dev
+            .properties()
+            .supports_texture_sample_count(count)
+            .unwrap_or(false))
+    })
+}
+
 /// Returns true when the underlying Vulkan GPU can execute Apple's native
 /// QuartzCore Liquid Glass (`FramebufferFetch` / `[[color(0)]]`) shaders
 /// directly through metal2vulkan (via rasterization-order input attachments,

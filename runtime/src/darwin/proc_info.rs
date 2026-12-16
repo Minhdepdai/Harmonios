@@ -495,6 +495,7 @@ mod tests {
 
     #[test]
     fn setcontrol_threadname_succeeds_for_current_process() {
+        const PROC_SELFSET_THREADNAME: u64 = 2;
         let process = Process::new(1234, 1, 2);
         let mut f = frame(1234, PROC_SELFSET_THREADNAME, 64);
         f.arguments[0] = PROC_INFO_CALL_SETCONTROL;

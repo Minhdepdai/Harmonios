@@ -193,6 +193,7 @@ uint64_t hm_metal_objc_device_max_color_attachments(uint64_t device);
 uint64_t hm_metal_objc_device_max_threadgroup_memory_length(uint64_t device);
 int32_t hm_metal_objc_device_max_threads_per_threadgroup(uint64_t device, uint64_t *w, uint64_t *h, uint64_t *d);
 bool hm_metal_objc_device_supports_family(uint64_t device, int64_t family);
+bool hm_metal_objc_device_supports_sample_count(uint64_t device, uint64_t count);
 bool hm_metal_objc_device_supports_framebuffer_fetch(uint64_t device);
 bool hm_metal_objc_device_dual_source_blend(uint64_t device);
 uint64_t hm_metal_objc_device_private_count(uint64_t device, const char *name);

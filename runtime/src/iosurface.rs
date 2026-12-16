@@ -633,6 +633,36 @@ impl IoSurfaceTable {
         None
     }
 
+    pub fn contains_range(&self, addr: u64, size: u64) -> bool {
+        if addr == 0 || size == 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(size) else {
+            return false;
+        };
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in st.surfaces.values() {
+            if entry.host_ptr == 0 || entry.total_len == 0 {
+                continue;
+            }
+            let base = entry.host_ptr as u64;
+            let limit = base.saturating_add(entry.total_len as u64);
+            if addr >= base && end <= limit {
+                return true;
+            }
+        }
+        for lm in st.local_maps.values() {
+            if lm.addr == 0 || lm.len == 0 {
+                continue;
+            }
+            let limit = lm.addr.saturating_add(lm.len);
+            if addr >= lm.addr && end <= limit {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn retain_global(&self, id: u32) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = st.surfaces.get_mut(&id) {

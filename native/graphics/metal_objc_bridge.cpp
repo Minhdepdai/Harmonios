@@ -288,7 +288,6 @@ static uint8_t DetectGlassSentinelId(const uint8_t *b, size_t len, uint64_t w, u
 
 // Forward declarations
 bool DrainReadyCommandBuffers();
-void PresentMetalDrawable(void *drawable);
 void EnsureMetalLayerBridge();
 
 // ---- Common Fallback & Lifecycle ----
@@ -403,7 +402,30 @@ bool DeviceSupportsFamily(void *self, void *, int64_t fam) {
     return hm_metal_objc_device_supports_family(HandleOf(self), fam);
 }
 bool DeviceSupportsFeatureSet(void *, void *, uint64_t fs) { return fs <= 15; }
-bool DeviceSupportsTextureSampleCount(void *, void *, uint64_t c) { return c == 1 || c == 2 || c == 4; }
+
+uint64_t ResolveEffectiveSampleCount(uint64_t devHandle, uint64_t requested) {
+    const uint64_t c = std::max<uint64_t>(1, requested);
+    if (c != 2) return c;
+    static std::atomic<int> s_promote2x {-1};
+    int mode = s_promote2x.load(std::memory_order_acquire);
+    if (mode < 0 && devHandle) {
+        const bool has2 = hm_metal_objc_device_supports_sample_count(devHandle, 2);
+        const bool has4 = hm_metal_objc_device_supports_sample_count(devHandle, 4);
+        mode = (!has2 && has4) ? 1 : 0;
+        s_promote2x.store(mode, std::memory_order_release);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+            "Vulkan MSAA capabilities: 2x=%{public}d 4x=%{public}d promote2xTo4x=%{public}d",
+            int(has2), int(has4), mode);
+    }
+    return mode == 1 ? 4 : c;
+}
+
+bool DeviceSupportsTextureSampleCount(void *self, void *, uint64_t c) {
+    const uint64_t dev = HandleOf(self);
+    if (!dev) return c == 1 || c == 4;
+    const uint64_t eff = ResolveEffectiveSampleCount(dev, c);
+    return hm_metal_objc_device_supports_sample_count(dev, eff);
+}
 uint64_t DevicePrivateCount(void *self, void *sel) {
     const char *name = (sel && R().runtime.sel_getName) ? R().runtime.sel_getName(sel) : nullptr;
     return name ? hm_metal_objc_device_private_count(HandleOf(self), name) : 0;
@@ -461,9 +483,23 @@ void *DeviceNewTexture(void *self, void *, void *desc) {
     uint64_t w, h, d, mips, arr, samples, type, fmt, storage;
     uint32_t usage, swizzle;
     ReadTextureDescriptor(desc, w, h, d, mips, arr, samples, type, usage, fmt, storage, swizzle);
+    const uint64_t dev = HandleOf(self);
+    const uint64_t effSamples = ResolveEffectiveSampleCount(dev, samples);
     const uint64_t handle = hm_metal_objc_device_new_texture_ex2(
-        HandleOf(self), w, h, d, mips, arr, samples, type, usage, fmt, storage, swizzle);
-    if (!handle) return nullptr;
+        dev, w, h, d, mips, arr, effSamples, type, usage, fmt, storage, swizzle);
+    if (!handle) {
+        static std::atomic<uint32_t> s_texFails {0};
+        if (s_texFails.fetch_add(1, std::memory_order_relaxed) < 32) {
+            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "DeviceNewTexture FAILED pid=%{public}u %{public}llux%{public}llu samples=%{public}llu(eff=%{public}llu) type=%{public}llu fmt=%{public}llu usage=0x%{public}x storage=%{public}llu err=%{public}s",
+                CurrentPid(), (unsigned long long)w, (unsigned long long)h,
+                (unsigned long long)samples, (unsigned long long)effSamples,
+                (unsigned long long)type, (unsigned long long)fmt,
+                usage, (unsigned long long)storage, err);
+        }
+        return nullptr;
+    }
     hm_gpu_texture_register(handle, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h), fmt);
     return MakeFacade(FacadeKind::Texture, handle, self);
 }
@@ -729,7 +765,8 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
     }
     const uint64_t depthFmt = Msg<uint64_t>(desc, "depthAttachmentPixelFormat");
     const uint64_t stencilFmt = Msg<uint64_t>(desc, "stencilAttachmentPixelFormat");
-    const uint64_t samples = std::max<uint64_t>(1, Msg<uint64_t>(desc, "rasterSampleCount"));
+    const uint64_t samples = ResolveEffectiveSampleCount(
+        HandleOf(self), std::max<uint64_t>(1, Msg<uint64_t>(desc, "rasterSampleCount")));
     const uint64_t h = hm_metal_objc_device_new_render_pipeline_ex(
         HandleOf(self), vh, fh, att,
         attrs.data(), attrs.size(), layouts.data(), layouts.size(),
@@ -1260,6 +1297,7 @@ void CBCommit(void *self, void *) {
     if (!h) return;
     hm_gpu_cb_flush_iosurface_writes(h);
     bool hasCompHandler = false;
+    bool hasPresentDrawables = false;
     {
         std::lock_guard<std::mutex> lock(R().handleMutex);
         auto it = R().handles.find(self);
@@ -1268,6 +1306,7 @@ void CBCommit(void *self, void *) {
             it->second.committed = true;
             it->second.completionRetain = true;
             hasCompHandler = it->second.hasCompletionHandler;
+            hasPresentDrawables = !it->second.presentDrawables.empty();
         }
     }
     MsgVoid(self, "retain");
@@ -1281,13 +1320,14 @@ void CBCommit(void *self, void *) {
         }
     }
     hm_gpu_cb_enqueue_pending(CurrentPid(), h, reinterpret_cast<uintptr_t>(self));
-    // Non-backboardd processes (CoreImage in iconservicesagent, MPS in SpringBoard/apps)
-    // may attach `addCompletedHandler:` and immediately block in `dispatch_semaphore_wait`
-    // without calling `waitUntilCompleted`. Only block synchronously when a completion
-    // handler was actually attached so normal UIKit/CA commits never stall the UI thread.
+    // Non-backboardd processes (CoreImage in iconservicesagent, MPS in SpringBoard/apps,
+    // and CAMetalLayer drawables in wallpaper extensions / Metal apps) may attach
+    // `addCompletedHandler:` or `presentDrawable:` without calling `waitUntilCompleted`.
+    // Wait for GPU completion before invoking completion handlers or `-[CAMetalDrawable present]`
+    // so backboardd/CARenderServer always composites finished IOSurface pixels.
     const uint32_t pid = CurrentPid();
     const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
-    if (hasCompHandler && (bbPid == 0 || pid != bbPid)) {
+    if ((hasCompHandler || hasPresentDrawables) && (bbPid == 0 || pid != bbPid)) {
         hm_metal_objc_command_buffer_wait(h, 5000);
     }
     DrainReadyCommandBuffers();
@@ -1358,8 +1398,10 @@ bool DrainReadyCommandBuffers() {
         }
         if (needComp) {
             for (void *d : drawables) {
-                PresentMetalDrawable(d);
-                if (d) MsgVoid(d, "release");
+                if (d) {
+                    MsgVoid(d, "present");
+                    MsgVoid(d, "release");
+                }
             }
             if (R().entries.notifyCompleted) {
                 R().entries.notifyCompleted(cb, Sel("didCompleteWithStartTime:endTime:error:"), 0, 0, nullptr);
@@ -1460,7 +1502,10 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
     info.render_target_array_length = Msg<uint64_t>(desc, "renderTargetArrayLength");
     info.render_target_width = Msg<uint64_t>(desc, "renderTargetWidth");
     info.render_target_height = Msg<uint64_t>(desc, "renderTargetHeight");
-    info.default_raster_sample_count = Msg<uint64_t>(desc, "defaultRasterSampleCount");
+    const uint64_t reqDefSamples = Msg<uint64_t>(desc, "defaultRasterSampleCount");
+    info.default_raster_sample_count = reqDefSamples
+        ? ResolveEffectiveSampleCount(0, reqDefSamples)
+        : 0;
 
     const uint64_t encH = hm_metal_objc_command_buffer_render_encoder_ex(cbHandle, &info);
     if (!encH) {
@@ -1775,110 +1820,15 @@ void EvDealloc(void *s, void *) {
     if (R().runtime.object_dispose) R().runtime.object_dispose(s);
 }
 
-void PresentMetalDrawable(void *drawable) {
-    if (!drawable) return;
-    void *tex = nullptr;
-    uint32_t w = 0, h = 0;
-    {
-        std::lock_guard<std::mutex> lock(R().metalLayerMutex);
-        auto it = R().metalDrawables.find(drawable);
-        if (it == R().metalDrawables.end() || it->second.presented) return;
-        it->second.presented = true;
-        tex = it->second.texture;
-        w = it->second.width;
-        h = it->second.height;
-    }
-    const uint64_t texH = HandleOf(tex);
-    const uint64_t devH = HandleOf(R().defaultDevice);
-    if (!R().metalDirectQueue && devH) R().metalDirectQueue = hm_metal_objc_get_shared_queue();
-    if (texH && devH && R().metalDirectQueue) {
-        hm_harmony_surface_present_vk_texture(devH, R().metalDirectQueue, texH, w, h);
-    }
-}
-
-void *DrawableTexture(void *self, void *) {
-    std::lock_guard<std::mutex> lock(R().metalLayerMutex);
-    auto it = R().metalDrawables.find(self);
-    return it != R().metalDrawables.end() ? it->second.texture : nullptr;
-}
-void *DrawableLayer(void *self, void *) {
-    std::lock_guard<std::mutex> lock(R().metalLayerMutex);
-    auto it = R().metalDrawables.find(self);
-    return it != R().metalDrawables.end() ? it->second.layer : nullptr;
-}
-void DrawablePresent(void *self, void *) { PresentMetalDrawable(self); }
-void DrawablePresentTime(void *self, void *, double) { PresentMetalDrawable(self); }
-void DrawableDealloc(void *self, void *) {
-    void *tex = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(R().metalLayerMutex);
-        auto it = R().metalDrawables.find(self);
-        if (it != R().metalDrawables.end()) {
-            tex = it->second.texture;
-            R().metalDrawables.erase(it);
-        }
-    }
-    if (tex) MsgVoid(tex, "release");
-    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
-}
-
-void *MetalLayerNextDrawable(void *self, void *) {
-    if (!R().defaultDevice || !R().metalDrawableClass) return nullptr;
-    const CGSize sz = Msg<CGSize>(self, "drawableSize");
-    const uint32_t w = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(sz.width)));
-    const uint32_t h = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(sz.height)));
-    uint64_t fmt = Msg<uint64_t>(self, "pixelFormat");
-    if (!fmt) fmt = 80; // BGRA8Unorm
-    const uint64_t texH = hm_metal_objc_device_new_texture_ex2(
-        HandleOf(R().defaultDevice), w, h, 1, 1, 1, 1, 2, 0x05, fmt, 0, 0);
-    if (!texH) return nullptr;
-    hm_gpu_texture_register(texH, 0, w, h, fmt);
-    void *texObj = MakeFacade(FacadeKind::Texture, texH, R().defaultDevice);
-    if (!texObj) return nullptr;
-    void *drw = Msg<void *>(R().metalDrawableClass, "alloc");
-    if (!drw) { MsgVoid(texObj, "release"); return nullptr; }
-    {
-        std::lock_guard<std::mutex> lock(R().metalLayerMutex);
-        auto &e = R().metalDrawables[drw];
-        e.texture = texObj;
-        e.layer = self;
-        e.width = w;
-        e.height = h;
-        e.pixelFormat = fmt;
-        e.drawableId = R().metalDrawableIdSeq.fetch_add(1, std::memory_order_relaxed) + 1;
-    }
-    return Autorelease(drw);
-}
-
 void *MetalLayerDevice(void *, void *) { return R().defaultDevice; }
 
 void EnsureMetalLayerBridge() {
     if (R().metalLayerBridgeReady) return;
-    void *nsobj = Cls("NSObject");
-    if (!nsobj) return;
-    void *dCls = Cls("HMRealMetalDrawable");
-    if (!dCls) {
-        dCls = R().runtime.objc_allocateClassPair(nsobj, "HMRealMetalDrawable", 0);
-        if (dCls) {
-            const MethodEntry ms[] = {
-                {"texture", reinterpret_cast<void *>(&DrawableTexture), "@16@0:8"},
-                {"layer", reinterpret_cast<void *>(&DrawableLayer), "@16@0:8"},
-                {"present", reinterpret_cast<void *>(&DrawablePresent), "v16@0:8"},
-                {"presentAtTime:", reinterpret_cast<void *>(&DrawablePresentTime), "v24@0:8d16"},
-                {"presentAfterMinimumDuration:", reinterpret_cast<void *>(&DrawablePresentTime), "v24@0:8d16"},
-                {"dealloc", reinterpret_cast<void *>(&DrawableDealloc), "v16@0:8"},
-            };
-            for (const auto &m : ms) R().runtime.class_addMethod(dCls, Sel(m.sel), m.imp, m.types);
-            if (void *p = R().runtime.objc_getProtocol("CAMetalDrawable")) R().runtime.class_addProtocol(dCls, p);
-            if (void *p = R().runtime.objc_getProtocol("MTLDrawable")) R().runtime.class_addProtocol(dCls, p);
-            R().runtime.objc_registerClassPair(dCls);
-        }
-    }
-    R().metalDrawableClass = dCls;
+    // Leave QuartzCore's native -[CAMetalLayer nextDrawable] intact so CAMetalLayer
+    // allocates real IOSurface-backed CAImageQueue drawables via
+    // -[MTLDevice newTextureWithDescriptor:iosurface:plane:] and submits them to
+    // backboardd/CARenderServer on -[CAMetalDrawable present].
     if (void *mlCls = Cls("CAMetalLayer")) {
-        if (void *m = R().runtime.class_getInstanceMethod(mlCls, Sel("nextDrawable"))) {
-            R().runtime.method_setImplementation(m, reinterpret_cast<void *>(&MetalLayerNextDrawable));
-        }
         if (void *m = R().runtime.class_getInstanceMethod(mlCls, Sel("preferredDevice"))) {
             R().runtime.method_setImplementation(m, reinterpret_cast<void *>(&MetalLayerDevice));
         }
