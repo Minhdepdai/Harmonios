@@ -2004,7 +2004,6 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         Err(e) => return process.complete_bsd_errno(frame, e),
     };
     for required in [
-        "CA_DISABLE_ASYNCHRONOUS=1",
         "CA_DISABLE_PRECOMPILED_PIPELINES=1",
         "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
         "CA_DISABLE_COMPUTE_BLUR=1",
@@ -2811,7 +2810,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v47");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v49");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={};assistive=1\n",
@@ -2944,6 +2943,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.PointerUI.pointeruid",
         // Pure telemetry, analytics, and diagnostic uploaders.
         "com.apple.osanalytics.osanalyticshelper",
+        "com.apple.GSSCred",
         "com.apple.osanalytics.osanalyticshelper.agent",
         "com.apple.analyticsagent",
         "com.apple.audioanalyticsd",
@@ -3069,12 +3069,14 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.mobile.keybagd",
         "com.apple.mobile.usermanagerd",
         "com.apple.lsd",
+        "com.apple.cfprefsd.xpc.daemon",
         "com.apple.chronod",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
         "com.apple.assistivetouchd",
     ];
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
+        "com.apple.cfprefsd.xpc.daemon",
         "com.apple.chronod",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",

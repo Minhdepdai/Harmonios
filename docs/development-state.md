@@ -1,3 +1,27 @@
+### 2026-12-16 `VkFramebuffer` LRU 缓存、启动链路剖析与监控锁修复（`vCode 1000504`–`1000508`）
+
+1. **已验证落地的优化（`MRT-AL10` 真机 `vCode 1000508`，截图 `home_508.jpeg`）**：
+   - **`metal2vulkan-runtime` 256 项 `VkFramebuffer` LRU 缓存**（[render_target.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render_target.rs)、[device/mod.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/device/mod.rs)、[texture.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs)）：
+     - 参考 `iDroid` 的 `VkFramebuffer` 缓存思路，按 `(vk::RenderPass, width, height, layers, views[..8])` 缓存最多 256 个 `VkFramebuffer`，并在 `ImageObjects::drop` / `Image::drop` 销毁 `VkImageView` 前以及 `DeviceShared::drop` 销毁 `VkRenderPass` 前严格淘汰失效项；
+     - `EncEnd` 耗时下降约 **2×**（多 Pass 场景 `190 → 74–140 µs/pass`），桌面水平甩动（fling）实测 **`58.5 FPS`（`dtUs p50 = 9.88 ms`，约 101 FPS 中位数）**，首页过渡动画达 **`67.4 FPS`（`dtUs p50 = 9.53 ms`，`p95 = 12.55 ms`）**。
+   - **解除 `hm:simmon` / `hm:reclaim` 高优抢占与全局锁阻塞**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)）：
+     - 定位到 `SimMemStats` 监控线程此前继承 `NI=-10`（高于 `SpringBoard` `NI=+2`）并在持有全局 `Sim().mutex` 时读取 `/proc/self/smaps_rollup` 与 `/proc/self/maps`（37k VMA 耗时 ~400ms，占 `45.7%` CPU）；改为 `nice +19`（`hm:simmon`）且释放 `Sim().mutex` 后再读 `/proc`，同时将 `hm:reclaim` 改为 `nice +19`、6s 周期、跳过前 12s 启动期、每 3 轮抽样一次 `smaps_rollup`。
+   - **解除 `dasd`/`runningboardd`/`launchd` 8-worker 饥饿与大核绑定**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）：
+     - 将 `launchd`/`dasd`/`chronod`/`runningboardd` worker 池提升至 16（解决 `dasd` 8-worker 全阻塞自死锁）；
+     - GPU 模式下移除 `CA_DISABLE_ASYNCHRONOUS=1`（与 `iDroid` 对齐）；
+     - 为 `backboardd`/`SpringBoard`/前台 App/`launchd` 及早期启动辅助进程绑定中大核（`CPU 4..N-1`）；`chronod` display-gate 上限由 15s 缩短至 1.5s；禁用每 10s 崩溃重启的 `com.apple.GSSCred`（`.launchd.compiled_only_v49`）。
+2. **真机证伪记录（避免重复踩坑）**：
+   - **`@2x` 渲染缩放（`804×1808`，`vCode 1000507`）**：虽然将 `presentUs p95` 从 `6.8ms` 降至 `1.48ms`，但会导致状态栏左上角时钟消失且 Weather 小组件空白，且重负载拖拽并未因降分辨率突破 25 FPS；已立即回退为 `1206×2712 @3x`（`home_508.jpeg` 验证时钟 `20:40`、Weather 小组件、壁纸与 Liquid Glass 全部正常）。
+   - **把 5 个按需守护进程全部加入 `FORCE_RUN_AT_LOAD_LABELS`（`vCode 1000507`）**：在 `t=1.5s` 引发 `lsd`/`powerd` 并发争用，反将 `backboardd` 首帧延后 2s；已回退为精简集合。
+3. **尚未达标的硬指标与已定位的精确根因**：
+   - **进入桌面时间（当前 ~47s，目标 `<= 10s`）**：
+     - `0→7.9s`：`launchd` → `backboardd` 首帧（Vulkan 初始化 + 首批管线编译）；
+     - `7.9→16.0s`：`SpringBoard` 早期初始化至白苹果动画（`frames=56`）；
+     - **`16.0→47.0s`（31s 核心卡点）**：`SpringBoard`（`CoverSheet → ChronoServices`）同步等待 `chronod`，而 `chronod` 在 VA 槽位到达 `kArenaTargetSlots=58 / kArenaForegroundReserve=10`（48 个后台槽位）后尝试启动 115 个 Widget Extension，全部因 `private-cache-reserve-alias-fg-reserved` 立即 `exit(126)`，导致 `chronod` 无法持久化描述符缓存并在每次重启重复 30s 扫描风暴。
+   - **重负载 Liquid Glass 桌面拖拽（当前 `19.8–58.5 FPS`，目标 `120 FPS`）**：
+     - 轻/中负载甩动已达 `58.5–67.4 FPS`（`dtUs p50 = 9.5–9.9ms`）；
+     - 跨页重负载（34 passes/f, 203 draws/f）仍回落至 `~20 FPS`（`dtUs p50 = 33.3ms`）：`bbMs` CPU 占 `20.1 ms/f`（其中 `EncDraw` `44–62 µs/draw` 占 `11.3 ms/f`），且 `metal2vulkan` 尚无基于 scissor 预扫描的 `VkRenderPassBeginInfo::renderArea` 收缩，导致 Maleoon 920C 对 34 个全屏 Load+Store Pass 产生 `presentUs p99 = 40.6ms`。
+
 ### 2026-12-16 依据用户导出日志根治升级覆盖 `ios-root` 报「后台沙箱写入线程异常终止」
 
 1. **用户现场日志诊断（`KLE-AL00U`，`harmonios-logs-20261216-192409.log`）**：

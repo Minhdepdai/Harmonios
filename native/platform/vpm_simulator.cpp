@@ -34,6 +34,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #if defined(__linux__) || defined(__OHOS__)
+#include <sched.h>
 #include <sys/prctl.h>
 #endif
 #include <sys/syscall.h>
@@ -1465,19 +1466,17 @@ void RunVirtualProcessThread(SpawnJob job)
             job.targetSoname.c_str(), job.argv.size(),
             job.argv.size() >= 2 ? job.argv[1].c_str() : "");
 
-        // Wait for backboardd's first frame before starting chronod: launching
-        // chronod at t=4s before backboardd/WindowServer is ready triggers a
-        // SIGTRAP in chronod (cache+0x5d5290), leaving SpringBoard blocked on
-        // com.apple.chronoservices. With the QuartzCore 30s stall fixed,
-        // frame=1 arrives at ~8.5s, so this gate adds only ~4s and keeps
-        // chronod healthy.
+        // Wait briefly for backboardd/WindowServer before starting chronod:
+        // launching chronod before backboardd registers CARenderServer can hit
+        // QuartzCore's 5s query_displays retry budget. Cap at 1.5s (or as soon
+        // as Frame #1 is presented) so chronod starts in parallel with early boot.
         if (job.guestExecutable.find("/chronod") != std::string::npos &&
             sim.presentedFrames.load(std::memory_order_acquire) == 0) {
             uint64_t waitStartNs = 0;
             hm_guest_clock(nullptr, 0, &waitStartNs);
             bool simRunning = true;
             uint64_t frames = 0;
-            for (int i = 0; i < 600; ++i) {
+            for (int i = 0; i < 60; ++i) {
                 frames = sim.presentedFrames.load(std::memory_order_acquire);
                 if (frames >= 1) {
                     break;
@@ -1713,6 +1712,8 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find(".app/") != std::string::npos;
         const bool isChronod =
             job.guestExecutable.find("/chronod") != std::string::npos;
+        const bool isDasd =
+            job.guestExecutable.find("/dasd") != std::string::npos;
         const bool isForegroundApp =
             (job.guestExecutable.find(".app/") != std::string::npos) &&
             (job.guestExecutable.find(".appex/") == std::string::npos) &&
@@ -1734,13 +1735,36 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("/lsd") != std::string::npos;
         const bool isCfprefs =
             job.guestExecutable.find("/cfprefsd") != std::string::npos;
+        const bool isBootXpcDep =
+            job.guestExecutable.find("/chronod") != std::string::npos ||
+            job.guestExecutable.find("/dasd") != std::string::npos ||
+            job.guestExecutable.find("/mobileactivationd") != std::string::npos ||
+            job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
+            job.guestExecutable.find("PosterBoard") != std::string::npos;
         const bool isHeavyBg =
             job.guestExecutable.find("Spotlight.app/") != std::string::npos ||
             job.guestExecutable.find("Widget") != std::string::npos ||
             job.guestExecutable.find("appprotectiond") != std::string::npos;
-        if (isBackboard || isSpringBoard || isInteractiveUserApp) {
+        const bool inEarlyBoot = (sim.presentedFrames.load(std::memory_order_acquire) < 100);
+        if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd ||
+            (inEarlyBoot && (isXpcProxy || isRunningboard || isLsd || isCfprefs || isBootXpcDep))) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
-        } else if (isLaunchd || isRunningboard || isLsd || isCfprefs) {
+#if defined(__linux__) || defined(__OHOS__)
+            // Pin backboardd/SpringBoard/foreground app/launchd (and early-boot
+            // XPC/xpcproxy helpers) onto mid+prime performance cores (CPUs 4..N-1)
+            // so HarmonyOS EAS never demotes 120Hz compositing or boot spawns to
+            // little efficiency cores.
+            const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpus >= 8) {
+                cpu_set_t cpuset;
+                CPU_ZERO(&cpuset);
+                for (long c = 4; c < ncpus && c < CPU_SETSIZE; ++c) {
+                    CPU_SET(static_cast<int>(c), &cpuset);
+                }
+                (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
+            }
+#endif
+        } else if (isRunningboard || isLsd || isCfprefs || isBootXpcDep) {
             (void)setpriority(PRIO_PROCESS, 0, 6);
         } else if (isHeavyBg) {
             (void)setpriority(PRIO_PROCESS, 0, 19);
@@ -1823,7 +1847,7 @@ void RunVirtualProcessThread(SpawnJob job)
         owner->session.workqueueWorkerCount.store(
             isXpcProxy ? 1
             : (isSpringBoard || isBackboard) ? 24
-            : isChronod ? 14
+            : (isLaunchd || isChronod || isDasd || isRunningboard) ? 16
             : isIconServices ? 8
             : (isHeavyDaemon || isWallpaperService) ? 8
             : 6,
@@ -2228,13 +2252,24 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         sim.totalSpawns.store(1, std::memory_order_relaxed);
         std::thread(RunVirtualProcessThread, std::move(launchdJob)).detach();
         std::thread([]() {
+            (void)setpriority(PRIO_PROCESS, 0, 19);
+#if defined(__linux__) || defined(__OHOS__)
+            prctl(PR_SET_NAME, "hm:simmon", 0, 0, 0);
+#endif
             hm::probe::InstallSampleSignalHandler();
             for (int round = 1; round <= 20; ++round) {
                 std::this_thread::sleep_for(std::chrono::seconds(8));
                 auto &s = Sim();
+                size_t liveCount = 0;
+                {
+                    std::lock_guard<std::mutex> lock(s.mutex);
+                    if (!s.running) return;
+                    liveCount = s.liveProcs.size();
+                }
+                // Never hold Sim().mutex while reading /proc/self/smaps_rollup or /proc/self/maps!
+                HmDataPager::LogGlobalMemStats(round, liveCount);
                 std::lock_guard<std::mutex> lock(s.mutex);
                 if (!s.running) return;
-                HmDataPager::LogGlobalMemStats(round, s.liveProcs.size());
                 for (const auto &[pid, rec] : s.liveProcs) {
                     const bool interesting =
                         rec.executable.find("/launchd") != std::string::npos ||
@@ -2454,4 +2489,9 @@ std::string hm_ios_simulator_status_json()
     }
     out << "]}";
     return out.str();
+}
+
+extern "C" uint64_t hm_vpm_presented_frame_count()
+{
+    return Sim().presentedFrames.load(std::memory_order_acquire);
 }

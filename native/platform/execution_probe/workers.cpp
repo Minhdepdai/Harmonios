@@ -11,6 +11,7 @@
 #endif
 
 extern "C" void hm_process_wait_dynamic_thread(const HmProcess *process, uint32_t timeout_ms);
+extern "C" uint64_t hm_vpm_presented_frame_count();
 
 namespace hm::probe {
 
@@ -48,6 +49,15 @@ bool IsInteractivePrioritySession(const GuestSessionState *session) {
            exe.find(".appex/") == std::string::npos &&
            exe.find("PosterBoard") == std::string::npos &&
            exe.find("Spotlight.app/") == std::string::npos;
+}
+bool NeedsDeepWorkerPool(const GuestSessionState *session) {
+    if (!session || session->customArgv.empty()) return false;
+    const std::string &exe = session->customArgv[0];
+    return exe.find("/dasd") != std::string::npos ||
+           exe.find("/chronod") != std::string::npos ||
+           exe.find("/cfprefsd") != std::string::npos ||
+           exe.find("/lsd") != std::string::npos ||
+           exe.find("PosterBoard") != std::string::npos;
 }
 } // namespace
 
@@ -238,9 +248,12 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 GuestWaitLeave();
                 ++idleSpins;
                 const bool interactive = IsInteractivePrioritySession(session);
-                const uint32_t sleepMs = interactive
-                    ? (idleSpins <= 4 ? 1 : (idleSpins <= 16 ? 2 : (idleSpins <= 64 ? 5 : 15)))
-                    : (idleSpins <= 2 ? 2 : (idleSpins <= 8 ? 10 : (idleSpins <= 24 ? 25 : 50)));
+                const bool inEarlyBoot = (hm_vpm_presented_frame_count() < 100);
+                const uint32_t sleepMs = inEarlyBoot
+                    ? (idleSpins <= 16 ? 1 : (idleSpins <= 48 ? 2 : 5))
+                    : (interactive
+                        ? (idleSpins <= 4 ? 1 : (idleSpins <= 16 ? 2 : (idleSpins <= 64 ? 5 : 15)))
+                        : (idleSpins <= 2 ? 2 : (idleSpins <= 8 ? 10 : (idleSpins <= 24 ? 25 : 50))));
                 std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
                 continue;
             }
@@ -776,6 +789,8 @@ bool GuestWorkers::Start() {
             ? session->workqueueWorkerCount.load(std::memory_order_acquire) : 0;
         if (requestedWorkers > 0) {
             activeWorkerCount = std::min<size_t>(requestedWorkers, std::size(workers));
+        } else if (NeedsDeepWorkerPool(session)) {
+            activeWorkerCount = 16;
         } else if (session && session->headless.load(std::memory_order_acquire)) {
             activeWorkerCount = IsInteractivePrioritySession(session) ? 8 : 6;
         } else {
@@ -865,5 +880,14 @@ bool IsInteractivePrioritySession(const GuestSessionState *session) {
            exe.find(".appex/") == std::string::npos &&
            exe.find("PosterBoard") == std::string::npos &&
            exe.find("Spotlight.app/") == std::string::npos;
+}
+bool NeedsDeepWorkerPool(const GuestSessionState *session) {
+    if (!session || session->customArgv.empty()) return false;
+    const std::string &exe = session->customArgv[0];
+    return exe.find("/dasd") != std::string::npos ||
+           exe.find("/chronod") != std::string::npos ||
+           exe.find("/cfprefsd") != std::string::npos ||
+           exe.find("/lsd") != std::string::npos ||
+           exe.find("PosterBoard") != std::string::npos;
 }
 } // namespace hm::probe

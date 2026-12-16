@@ -14,6 +14,9 @@
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
+#if defined(__linux__) || defined(__OHOS__)
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #if __has_include(<sys/syscall.h>)
@@ -659,7 +662,10 @@ void HmDataPager::StartReclaimThread() {
     gReclaimStop.store(false, std::memory_order_release);
     gReclaimRunning.store(true, std::memory_order_release);
     gReclaimThread = std::thread([]() {
-        (void)setpriority(PRIO_PROCESS, 0, 15);
+        (void)setpriority(PRIO_PROCESS, 0, 19);
+#if defined(__linux__) || defined(__OHOS__)
+        prctl(PR_SET_NAME, "hm:reclaim", 0, 0, 0);
+#endif
         size_t rrCursor = 0;
         int64_t prevMajFlt = 0;
         uint64_t prevTickSec = MonotonicSec();
@@ -667,8 +673,12 @@ void HmDataPager::StartReclaimThread() {
         if (getrusage(RUSAGE_SELF, &ruInit) == 0) {
             prevMajFlt = ruInit.ru_majflt;
         }
+        // Let early boot finish without contending on mmap_lock / fdatasync.
+        for (int i = 0; i < 60 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
         while (!gReclaimStop.load(std::memory_order_acquire)) {
-            for (int i = 0; i < 10 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
+            for (int i = 0; i < 30 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
             if (gReclaimStop.load(std::memory_order_acquire)) break;
@@ -711,8 +721,15 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     prevMajFlt = curMajFlt;
 
     const uint64_t memAvailMb = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
-    const uint64_t pssMb = ParseProcKb("/proc/self/smaps_rollup", "Pss:") / 1024;
     const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
+    static std::atomic<uint64_t> s_cachedPssMb {0};
+    static std::atomic<uint32_t> s_tickCount {0};
+    const uint32_t tick = s_tickCount.fetch_add(1, std::memory_order_relaxed);
+    uint64_t pssMb = s_cachedPssMb.load(std::memory_order_relaxed);
+    if (pssMb == 0 || (tick % 3) == 0) {
+        pssMb = ParseProcKb("/proc/self/smaps_rollup", "Pss:") / 1024;
+        if (pssMb > 0) s_cachedPssMb.store(pssMb, std::memory_order_relaxed);
+    }
     const uint64_t effectivePssMb = pssMb > 0 ? pssMb : vmRssMb;
 
     int pressure = 1; // 0=low, 1=medium, 2=high
