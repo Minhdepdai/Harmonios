@@ -32,9 +32,12 @@ hm_pac_sign_pointer:
 .global hm_pac_strip_instruction
 .hidden hm_pac_strip_instruction
 .type hm_pac_strip_instruction,%function
-// Strip a saved return address for diagnostic symbolication only.
+// Strip a saved return address or code pointer (clears PAC tag bits [63:48]).
+// Must NOT execute non-HINT ARMv8.3 xpaci so ARMv8.2 CPUs without FEAT_PAuth
+// (e.g. Kirin 8000A / Cortex-A77+A55) never take SIGILL inside signal handlers
+// or Darwin dispatch. On 48/39-bit userspace VAs, masking [47:0] is identical
+// and faster than xpaci + and on every CPU.
 hm_pac_strip_instruction:
-    xpaci x0
     and x0, x0, #0x0000ffffffffffff
     ret
 .size hm_pac_strip_instruction,.-hm_pac_strip_instruction
@@ -44,8 +47,8 @@ hm_pac_strip_instruction:
 .global hm_pac_strip_data
 .hidden hm_pac_strip_data
 .type hm_pac_strip_data,%function
+// Strip PAC tag bits [63:48] from a data pointer without non-HINT xpacd.
 hm_pac_strip_data:
-    xpacd x0
     and x0, x0, #0x0000ffffffffffff
     ret
 .size hm_pac_strip_data,.-hm_pac_strip_data

@@ -600,16 +600,40 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
     build_ioscache_and_data_pack_from_primary_inner(primary, sysroot_dir, false)
 }
 
+/// Marker written after `libhm_ioscache.so` is built with the full 56-framework
+/// simulator closure (SpringBoard/PosterBoard/ControlCenter/AssistiveTouch/HID)
+/// and `fast_svc` 16 KiB trampoline overrides.
+pub const IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v5_sim56_16k";
+
+/// Minimum size (bytes) of a v4 `libhm_ioscache.so` that already contains the
+/// expanded 56-framework simulator closure (~2.80 GB vs legacy ~2.55 GB).
+const MIN_COMPLETE_V4_IOSCACHE_BYTES: u64 = 2_750_000_000;
+
+/// Returns `true` if `sysroot_dir` holds an up-to-date `libhm_ioscache.so`
+/// (either stamped with `IOSCACHE_STAMP_NAME`, or a complete 2.80 GB v4 build).
+pub fn is_ioscache_so_current(sysroot_dir: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(sysroot_dir.join("libhm_ioscache.so")) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if sysroot_dir.join(IOSCACHE_STAMP_NAME).is_file() {
+        return true;
+    }
+    sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
+        && meta.len() >= MIN_COMPLETE_V4_IOSCACHE_BYTES
+}
+
 fn build_ioscache_and_data_pack_from_primary_inner(
     primary: &Path,
     sysroot_dir: &Path,
     force: bool,
 ) -> Result<()> {
     let cache_ready = !force
-        && sysroot_dir.join("libhm_ioscache.so").is_file()
+        && is_ioscache_so_current(sysroot_dir)
         && sysroot_dir.join("cache-data.pack").is_file()
-        && sysroot_dir.join("cache-info.json").is_file()
-        && sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k").is_file();
+        && sysroot_dir.join("cache-info.json").is_file();
     if cache_ready {
         return Ok(());
     }
@@ -627,6 +651,7 @@ fn build_ioscache_and_data_pack_from_primary_inner(
     let info = harmonios_format::cache::read(primary)?;
     write_json(&sysroot_dir.join("cache-info.json"), &info)?;
     let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k"), b"4");
+    let _ = std::fs::write(sysroot_dir.join(IOSCACHE_STAMP_NAME), b"5");
     Ok(())
 }
 
@@ -786,10 +811,9 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
         .or_else(|| summary.rootfs_member.clone())
         .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
 
-    let cache_ready = sysroot_dir.join("libhm_ioscache.so").is_file()
+    let cache_ready = is_ioscache_so_current(sysroot_dir)
         && sysroot_dir.join("cache-data.pack").is_file()
-        && sysroot_dir.join("cache-info.json").is_file()
-        && sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k").is_file();
+        && sysroot_dir.join("cache-info.json").is_file();
 
     if !cache_ready {
         emit_progress(8, &format!("Extracting & decrypting SystemOS from {ver_label}..."));

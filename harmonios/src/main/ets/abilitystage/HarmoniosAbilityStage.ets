@@ -1,11 +1,12 @@
 import { AbilityStage, application, Want } from '@kit.AbilityKit';
 import { bundleManager } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hiAppEvent, hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
 
 const TAG = 'HarmoniosAbilityStage';
 const DOMAIN = 0x484d;
+const MAX_PERSISTED_CRASH_LOGS = 10;
 
 interface StageGuestMeta {
   bundleId?: string;
@@ -20,7 +21,94 @@ interface StageTargetManifest {
 
 export default class HarmoniosAbilityStage extends AbilityStage {
   onCreate(): void {
+    this.registerCrashWatcher();
     this.stageInstalledBackgroundDaemons().catch(() => {});
+  }
+
+  private registerCrashWatcher(): void {
+    try {
+      const filesDir = this.context.filesDir;
+      const crashDir = `${filesDir}/crash-logs`;
+      hiAppEvent.addWatcher({
+        name: 'hm_crash_watcher',
+        appEventFilters: [
+          {
+            domain: hiAppEvent.domain.OS,
+            names: [hiAppEvent.event.APP_CRASH, hiAppEvent.event.APP_FREEZE]
+          }
+        ],
+        onReceive: (domain: string, appEventGroups: Array<hiAppEvent.AppEventGroup>) => {
+          this.persistAppEventGroups(crashDir, domain, appEventGroups);
+        }
+      });
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'registerCrashWatcher failed: %{public}s', String(error));
+    }
+  }
+
+  private persistAppEventGroups(
+    crashDir: string,
+    domain: string,
+    appEventGroups: Array<hiAppEvent.AppEventGroup>
+  ): void {
+    try {
+      if (!fs.accessSync(crashDir)) {
+        fs.mkdirSync(crashDir, true);
+      }
+      for (const group of appEventGroups) {
+        const eventName = group.name || 'UNKNOWN';
+        for (const info of group.appEventInfos) {
+          const ts = Date.now();
+          const outPath = `${crashDir}/hiappevent-${eventName}-${ts}.log`;
+          let payload = `domain=${domain}\nname=${eventName}\ntime=${ts}\n`;
+          try {
+            payload += JSON.stringify(info.params, null, 2) + '\n';
+          } catch (_) {
+            payload += '[failed to stringify params]\n';
+          }
+          // Inline head of the first external_log file (contains full cppcrash/jscrash backtrace).
+          try {
+            const extLogs = info.params['external_log'] as Array<string> | undefined;
+            if (Array.isArray(extLogs) && extLogs.length > 0) {
+              for (let i = 0; i < Math.min(extLogs.length, 2); i++) {
+                const logPath = extLogs[i];
+                if (typeof logPath === 'string' && logPath.length > 0 && fs.accessSync(logPath)) {
+                  const text = fs.readTextSync(logPath);
+                  const capped = text.length > 32768 ? text.substring(0, 32768) + '\n... [truncated]\n' : text;
+                  payload += `\n--- external_log[${i}]: ${logPath} ---\n${capped}\n`;
+                }
+              }
+            }
+          } catch (_) {}
+          const f = fs.openSync(outPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            fs.writeSync(f.fd, payload);
+          } finally {
+            fs.closeSync(f);
+          }
+          hilog.info(DOMAIN, TAG, 'Persisted %{public}s report -> %{public}s', eventName, outPath);
+        }
+      }
+      this.pruneOldCrashLogs(crashDir);
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'persistAppEventGroups failed: %{public}s', String(error));
+    }
+  }
+
+  private pruneOldCrashLogs(crashDir: string): void {
+    try {
+      const names = fs.listFileSync(crashDir).filter((n: string) => n.startsWith('hiappevent-'));
+      if (names.length <= MAX_PERSISTED_CRASH_LOGS) {
+        return;
+      }
+      names.sort();
+      const removeCount = names.length - MAX_PERSISTED_CRASH_LOGS;
+      for (let i = 0; i < removeCount; i++) {
+        try {
+          fs.unlinkSync(`${crashDir}/${names[i]}`);
+        } catch (_) {}
+      }
+    } catch (_) {}
   }
 
   private isBackgroundSystemDaemon(bundleId: string): boolean {

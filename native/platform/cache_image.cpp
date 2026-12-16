@@ -25,6 +25,12 @@
 #if defined(__aarch64__)
 #include <dlfcn.h>
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_PACA
+#define HWCAP_PACA (1UL << 30)
+#endif
+#endif
 #if defined(HM_HAS_SWIFTDATA_OVERLAY)
 #include <elf.h>
 extern "C" const uint8_t hm_swiftdata_overlay_begin[];
@@ -38,15 +44,23 @@ bool hm_guest_pac_is_stripped()
     static std::atomic<int8_t> latched {-1};
     auto value = latched.load(std::memory_order_acquire);
     if (value < 0) {
-#if defined(__ANDROID__)
-        HmAndroidIosCacheSymbols syms {};
-        std::string err;
-        value = (hm_android_resolve_ios_cache(syms, err) && syms.pacMode == 1) ? 1 : 0;
-#else
-        HmResolvedIosCache iosCache {};
-        std::string err;
-        value = (hm_resolve_ios_cache(iosCache, err) && iosCache.pacMode == 1) ? 1 : 0;
+#if defined(__linux__)
+        // Never attempt hardware PAC instructions on ARMv8.2 CPUs without FEAT_PAuth.
+        if ((getauxval(AT_HWCAP) & HWCAP_PACA) == 0) {
+            value = 1;
+        } else
 #endif
+        {
+#if defined(__ANDROID__)
+            HmAndroidIosCacheSymbols syms {};
+            std::string err;
+            value = (hm_android_resolve_ios_cache(syms, err) && syms.pacMode == 1) ? 1 : 0;
+#else
+            HmResolvedIosCache iosCache {};
+            std::string err;
+            value = (hm_resolve_ios_cache(iosCache, err) && iosCache.pacMode == 1) ? 1 : 0;
+#endif
+        }
         latched.store(value, std::memory_order_release);
     }
     return value == 1;

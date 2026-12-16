@@ -22,7 +22,9 @@ use harmonios_converter::toolkit::ios_system_prep::{
     extract_incremental_rootfs_from_ipsw, sync_directory_sharded_tars, ROOTFS_EXTRACT_STAMP_REL,
     ROOTFS_EXTRACT_VERSION,
 };
-use harmonios_converter::toolkit::{import_ipsw_to_sysroot, rebuild_ioscache_from_ipsw};
+use harmonios_converter::toolkit::{
+    is_ioscache_so_current, rebuild_ioscache_from_ipsw, IOSCACHE_STAMP_NAME,
+};
 use harmonios_converter::toolkit::macho::build_iosboot_so;
 use harmonios_converter::toolkit::{set_cancel_flag, set_progress_hook, CANCELLED_ERR};
 use serde::{Deserialize, Serialize};
@@ -1100,9 +1102,7 @@ impl OhosInstallerEngine {
         };
         let huawei_auth = huawei_sign::auth_status_from_cache(&self.token_cache_path());
         let sysroot = self.sysroot_dir();
-        let ioscache_so_ready = sysroot.join("libhm_ioscache.so").is_file()
-            && (sysroot.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
-                || sysroot.join(".ioscache_overrides_v2").is_file());
+        let ioscache_so_ready = is_ioscache_so_current(&sysroot);
         let templates_ready = self.templates_dir.join("harmonios-unsigned.hap").is_file()
             && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
             && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
@@ -2070,11 +2070,9 @@ impl OhosInstallerEngine {
 
         // Fast path when ios-root + iossystm are ALREADY up to date on the device
         // (`full-blacklist-v7` + ExtensionKit targets), and ONLY `libhm_ioscache.so`
-        // needs rebuilding (e.g. `.ioscache_overrides_v3_fast_svc` upgrade):
+        // needs rebuilding (e.g. expanded 56-framework simulator closure upgrade):
         // skip the 9.5 GB RootFS decrypt/extract/sync and rebuild only `ioscache.hsp`.
-        if dev_version_code > 0
-            && !sysroot.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
-        {
+        if dev_version_code > 0 && !is_ioscache_so_current(&sysroot) {
             let device_stamp = self
                 .run_hdc(
                     Some(addr),
@@ -2090,15 +2088,15 @@ impl OhosInstallerEngine {
                 .unwrap_or_default();
             if device_stamp.trim() == ROOTFS_EXTRACT_VERSION.trim() {
                 self.push_log(
-                    "fast ioscache-only rebuild: device ios-root already matches current stamp -> rebuilding libhm_ioscache.so with fast_svc",
+                    "fast ioscache-only rebuild: device ios-root already matches current stamp -> streaming rebuild of libhm_ioscache.so",
                 );
-                self.set_progress(5, "检测到 RootFS 已是最新，正在快速重建 fast_svc 系统缓存 (ioscache.hsp)...");
+                self.set_progress(5, "检测到 RootFS 已是最新，正在快速重建新版系统缓存 (ioscache.hsp)...");
                 let engine_for_cb = Arc::clone(self);
                 set_progress_hook(Some(Arc::new(move |pct, msg| {
                     let mapped = 5u8.saturating_add(((pct.min(100) * 65) / 100) as u8);
                     engine_for_cb.set_progress(mapped, msg);
                 })));
-                let cache_res = import_ipsw_to_sysroot(ipsw_path, &sysroot);
+                let cache_res = rebuild_ioscache_from_ipsw(ipsw_path, &sysroot);
                 set_progress_hook(None);
                 if ipsw_path
                     .file_name()
@@ -2149,9 +2147,8 @@ impl OhosInstallerEngine {
         // extract ONLY newly added/unblocked files from the IPSW and overlay them
         // onto the device's existing ios-root (preserving .csstore and user data).
         if dev_version_code > 0
-            && sysroot.join("libhm_ioscache.so").is_file()
+            && is_ioscache_so_current(&sysroot)
             && sysroot.join("cache-data.pack").is_file()
-            && sysroot.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
         {
             let device_stamp = self
                 .run_hdc(
@@ -4177,7 +4174,7 @@ impl OhosInstallerEngine {
 
         report.push_str("=== 1. INSTALLER & COMPONENT SUMMARY ===\n");
         report.push_str(&format!(
-            "targetBundle: {}\nbundledVersionCode: {}\ndevice.connected: {}\ndevice.addr: {}\ndevice.model: {}\ndevice.versionCode: {}\nhasLauncher: {}  hasRuntime: {}  hasIoscache: {}  hasIossystm: {}\nioscacheSoReady: {}  templatesReady: {}  signingReady: {} ({})\nfreeBytes: {}  installedApps: {}\nlastError: {}\n",
+            "targetBundle: {}\nbundledVersionCode: {}\ndevice.connected: {}\ndevice.addr: {}\ndevice.model: {}\ndevice.versionCode: {}\nhasLauncher: {}  hasRuntime: {}  hasIoscache: {}  hasIossystm: {}\nioscacheSoReady: {}  templatesReady: {}  signingReady: {} ({})\nfreeBytes: {}  installedApps: {}\n{}\nlastError: {}\n",
             snap.target_bundle,
             snap.bundled_version_code,
             snap.device.connected,
@@ -4194,6 +4191,7 @@ impl OhosInstallerEngine {
             snap.signing_summary,
             snap.device.free_bytes,
             snap.device.installed_apps.len(),
+            local_cpu_isa_summary(),
             snap.device.last_error
         ));
 
@@ -4204,6 +4202,7 @@ impl OhosInstallerEngine {
             "libhm_iosboot.so",
             "cache-data.pack",
             "cache-info.json",
+            IOSCACHE_STAMP_NAME,
             ".ioscache_overrides_v4_fast_svc_16k",
             ".ioscache_overrides_v2",
             ".ioscache_has_fast_svc_v1",
@@ -4258,7 +4257,8 @@ impl OhosInstallerEngine {
                 "echo -n 'IOS_ROOT_APPS='; ls data/storage/el2/base/files/ios-root/Applications 2>/dev/null | wc -l; ",
                 "echo -n 'STAGED_APPS='; ls data/storage/el2/base/files/ios-root/private/var/staged_system_apps 2>/dev/null | wc -l; ",
                 "if [ -f data/storage/el2/base/files/vk_probe_report.txt ]; then echo '---VK_PROBE_REPORT---'; head -c 32768 data/storage/el2/base/files/vk_probe_report.txt; echo ''; fi; ",
-                "if [ -d data/storage/el2/base/files/crash-logs ]; then echo '---CRASH_LOGS---'; ls -lt data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 10; for f in $(ls -t data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 3); do echo \"*** crash-logs/$f ***\"; tail -n 150 \"data/storage/el2/base/files/crash-logs/$f\" 2>/dev/null; done; fi; ",
+                "if [ -d data/storage/el2/base/files/crash-logs ]; then echo '---CRASH_LOGS---'; ls -lt data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 5); do echo \"*** crash-logs/$f ***\"; tail -n 200 \"data/storage/el2/base/files/crash-logs/$f\" 2>/dev/null; done; fi; ",
+                "if [ -d data/storage/el2/log/hiappevent ]; then echo '---HIAPPEVENT_LOGS---'; ls -lt data/storage/el2/log/hiappevent 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/log/hiappevent 2>/dev/null | head -n 3); do echo \"*** hiappevent/$f ***\"; head -n 220 \"data/storage/el2/log/hiappevent/$f\" 2>/dev/null; done; fi; ",
                 "if [ -d data/storage/el2/base/files/ios-root/private/var/log ]; then echo '---IOS_VAR_LOG---'; ls -lt data/storage/el2/base/files/ios-root/private/var/log 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/base/files/ios-root/private/var/log/*.log* 2>/dev/null | head -n 3); do echo \"*** $f ***\"; tail -n 120 \"$f\" 2>/dev/null; done; fi"
             );
             match self.run_hdc(Some(&dev_addr), &["shell", "-b", &bundle, sandbox_cmd]) {
@@ -4269,11 +4269,25 @@ impl OhosInstallerEngine {
                 Err(e) => report.push_str(&format!("[sandbox collect failed: {e}]\n")),
             }
 
-            report.push_str("\n=== 5. HILOG (HARMONIOS, GPU, VPM & CRASHES — LAST 3000 LINES) ===\n");
+            report.push_str("\n=== 5A. HILOG (HARMONIOS DOMAIN 0x484d — LAST 1500 LINES) ===\n");
+            match self.run_hdc(
+                Some(&dev_addr),
+                &["shell", "hilog -x -D 0x484d 2>/dev/null | tail -n 1500"],
+            ) {
+                Ok(out) if !out.trim().is_empty() => {
+                    report.push_str(out.trim_end());
+                    report.push('\n');
+                }
+                Ok(_) => report.push_str("(no 0x484d domain hilog lines in current ring buffer)\n"),
+                Err(e) => report.push_str(&format!("[hilog 0x484d failed: {e}]\n")),
+            }
+
+            report.push_str("\n=== 5B. HILOG (HARMONIOS, GPU, VPM & CRASHES — LAST 2500 LINES) ===\n");
             let hilog_filtered_cmd = concat!(
                 "hilog -x 2>/dev/null | grep -iE ",
-                "'harmonios|HmSim|HmInstaller|Vpm|SpringBoard|backboardd|PosterBoard|metal2vulkan|Vulkan|VK_ERROR|SPV01|40601000|MUSL-LDSO|DfxFaultLogger|cppcrash|jscrash|appfreeze|SIGSEGV|SIGABRT|SIGTRAP|SIGBUS|SIGILL|Fatal|FaultLog|oom|lowmemory|484d|libhm_' ",
-                "| tail -n 3000"
+                "'harmonios|HmSim|HmInstaller|Vpm|SpringBoard|backboardd|PosterBoard|metal2vulkan|Vulkan|VK_ERROR|SPV01|40601000|MUSL-LDSO|DfxFaultLogger|cppcrash|jscrash|appfreeze|SIGSEGV|SIGABRT|SIGTRAP|SIGBUS|SIGILL|exit with signal|Cpp Crash|Fatal|FaultLog|oom|lowmemory|484d|libhm_' ",
+                "| grep -vE 'fun\\.oboard\\.harmonios\\.installer/(GRALLOC|MAPPER_SRV|DISP_HDI_BUFF|ImageSource|imageUtils|AceTheme)' ",
+                "| tail -n 2500"
             );
             match self.run_hdc(Some(&dev_addr), &["shell", hilog_filtered_cmd]) {
                 Ok(out) if !out.trim().is_empty() => {
@@ -4284,10 +4298,10 @@ impl OhosInstallerEngine {
                 Err(e) => report.push_str(&format!("[hilog filtered failed: {e}]\n")),
             }
 
-            report.push_str("\n=== 6. HILOG (APP DOMAIN TAIL — LAST 800 LINES) ===\n");
+            report.push_str("\n=== 6. HILOG (APP DOMAIN TAIL — LAST 600 LINES) ===\n");
             match self.run_hdc(
                 Some(&dev_addr),
-                &["shell", "hilog -x -t app 2>/dev/null | tail -n 800"],
+                &["shell", "hilog -x -t app 2>/dev/null | tail -n 600"],
             ) {
                 Ok(out) if !out.trim().is_empty() => {
                     report.push_str(out.trim_end());
@@ -4337,6 +4351,46 @@ pub struct ExportedLogInfo {
     pub size_bytes: u64,
     pub line_count: usize,
     pub hdc_connected: bool,
+}
+
+fn local_cpu_isa_summary() -> String {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        extern "C" {
+            fn getauxval(r#type: std::ffi::c_ulong) -> std::ffi::c_ulong;
+        }
+        const AT_HWCAP: std::ffi::c_ulong = 16;
+        const AT_HWCAP2: std::ffi::c_ulong = 26;
+        let hc = unsafe { getauxval(AT_HWCAP) } as u64;
+        let hc2 = unsafe { getauxval(AT_HWCAP2) } as u64;
+        let bit = |v: u64, n: u32| -> u8 { ((v >> n) & 1) as u8 };
+        // Bit positions from <asm/hwcap.h> (aarch64-linux-ohos):
+        // HWCAP:  8=ATOMICS(LSE) 13=JSCVT 14=FCMA 15=LRCPC 20=ASIMDDP 24=DIT 26=ILRCPC 27=FLAGM 30=PACA 31=PACG
+        // HWCAP2: 7=FLAGM2 8=FRINT 17=BTI
+        format!(
+            "cpu.cores: {cores}  AT_HWCAP=0x{hc:x}  AT_HWCAP2=0x{hc2:x}\ncpu.isa: lse={} jscvt={} fcma={} lrcpc={} dotprod={} dit={} lrcpc2={} flagm={} paca={} pacg={} flagm2={} frint={} bti={}",
+            bit(hc, 8),
+            bit(hc, 13),
+            bit(hc, 14),
+            bit(hc, 15),
+            bit(hc, 20),
+            bit(hc, 24),
+            bit(hc, 26),
+            bit(hc, 27),
+            bit(hc, 30),
+            bit(hc, 31),
+            bit(hc2, 7),
+            bit(hc2, 8),
+            bit(hc2, 17),
+        )
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    {
+        format!("cpu.cores: {cores}  arch: {}", std::env::consts::ARCH)
+    }
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

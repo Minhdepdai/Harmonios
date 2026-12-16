@@ -5,6 +5,10 @@
 
 #include <chrono>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
 #include "target_image.h"
@@ -1310,6 +1314,62 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 "ProbeSignal forwarding to previous: signo=%{public}d pc=0x%{public}llx lr=0x%{public}llx insn=0x%{public}08x activeProbe=%{public}p",
                 number, (unsigned long long)state.pc, (unsigned long long)state.regs[30],
                 insn, activeProbe);
+            // Persist an async-signal-safe snapshot into crash-logs/ so log exports
+            // still capture exact PC, instruction word, and si_addr after hilog rollover.
+            const uint64_t gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+            const uint64_t siAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+            const int siCode = info ? info->si_code : 0;
+            char buf[512];
+            size_t len = 0;
+            auto appendStr = [&](const char *s) {
+                while (*s && len + 1 < sizeof(buf)) buf[len++] = *s++;
+            };
+            auto appendHex = [&](uint64_t v, int minDigits) {
+                static constexpr char hex[] = "0123456789abcdef";
+                char tmp[16];
+                int n = 0;
+                do {
+                    tmp[n++] = hex[v & 0xf];
+                    v >>= 4;
+                } while (v || n < minDigits);
+                while (n > 0 && len + 1 < sizeof(buf)) buf[len++] = tmp[--n];
+            };
+            auto appendDec = [&](int64_t v) {
+                if (v < 0) {
+                    if (len + 1 < sizeof(buf)) buf[len++] = '-';
+                    v = -v;
+                }
+                char tmp[24];
+                int n = 0;
+                do {
+                    tmp[n++] = static_cast<char>('0' + (v % 10));
+                    v /= 10;
+                } while (v);
+                while (n > 0 && len + 1 < sizeof(buf)) buf[len++] = tmp[--n];
+            };
+            appendStr("signo="); appendDec(number);
+            appendStr(" si_code="); appendDec(siCode);
+            appendStr(" pid="); appendDec(static_cast<int64_t>(getpid()));
+#if defined(__linux__) && defined(SYS_gettid)
+            appendStr(" tid="); appendDec(static_cast<int64_t>(syscall(SYS_gettid)));
+#endif
+            appendStr("\npc=0x"); appendHex(state.pc, 1);
+            appendStr(" pcOff=0x"); appendHex((gBase && state.pc >= gBase) ? (state.pc - gBase) : 0, 1);
+            appendStr(" insn=0x"); appendHex(insn, 8);
+            appendStr("\nlr=0x"); appendHex(state.regs[30], 1);
+            appendStr(" lrOff=0x"); appendHex((gBase && state.regs[30] >= gBase) ? (state.regs[30] - gBase) : 0, 1);
+            appendStr("\nsp=0x"); appendHex(state.sp, 1);
+            appendStr(" fp=0x"); appendHex(state.regs[29], 1);
+            appendStr(" si_addr=0x"); appendHex(siAddr, 1);
+            appendStr(" gBase=0x"); appendHex(gBase, 1);
+            appendStr("\n");
+            mkdir("/data/storage/el2/base/files/crash-logs", 0755);
+            const int crashFd = open("/data/storage/el2/base/files/crash-logs/native-signal-last.txt",
+                O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (crashFd >= 0) {
+                (void)write(crashFd, buf, len);
+                close(crashFd);
+            }
         }
 #endif
         if (previous.sa_handler == SIG_IGN) { inForwarding = false; return; }
