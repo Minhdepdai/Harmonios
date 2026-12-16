@@ -1824,13 +1824,18 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("launchd_cache_loader") != std::string::npos ||
             job.guestExecutable.find("xpcroleaccountd") != std::string::npos ||
             (job.argv.size() >= 2 && job.argv[1] == "--init");
+        const bool isFastMemfdApp =
+            isSpringBoard || isBackboard || isLaunchd || isRunningboard ||
+            isForegroundApp || isWallpaperPosterAppex ||
+            job.guestExecutable.find("PosterBoard") != std::string::npos ||
+            job.guestExecutable.find("WidgetRenderer") != std::string::npos ||
+            job.guestExecutable.find("splashboardd") != std::string::npos;
         const uint64_t cfgClusterPages = isTransientHelper
             ? 4ULL
-            : HmDataPager::GetGlobalConfig().clusterPages;
+            : (isFastMemfdApp ? 8ULL : HmDataPager::GetGlobalConfig().clusterPages);
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper);
-        hm_cache_set_data_foreground(owner->cache,
-            isSpringBoard || isBackboard || isLaunchd || isRunningboard || isForegroundApp);
+        hm_cache_set_data_foreground(owner->cache, isFastMemfdApp);
 
         uint64_t prepDoneNs = 0;
         hm_guest_clock(nullptr, 0, &prepDoneNs);

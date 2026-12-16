@@ -1022,7 +1022,10 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
         dirCopy = gBackingDir;
     }
 
-    if (!ephemeralAnon_ && cfg.backingMode == HmPagerBackingMode::TempFile && !dirCopy.empty()) {
+    // Foreground & boot-critical processes use atomic in-memory `memfd_create`
+    // (zero flash open/pwrite/unlink I/O, 100% atomic multi-thread PTE swap),
+    // while background daemons stay on disk-backed `tmpfile` for low-RSS reclaim.
+    if (!ephemeralAnon_ && !isForeground_.load(std::memory_order_relaxed) && cfg.backingMode == HmPagerBackingMode::TempFile && !dirCopy.empty()) {
         const uint64_t seq = gBackingFileSeq.fetch_add(1, std::memory_order_relaxed) + 1;
         char nameBuf[96];
         std::snprintf(nameBuf, sizeof(nameBuf), "/hm_pager_%d_%llu.bin",

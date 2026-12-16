@@ -14,6 +14,9 @@
        - `WidgetRenderer_Default` 就绪：`32.47s` → **`19.39s`（快 `13.08s`）**；
        - `MercuryPosterExtension` 就绪：`36.48s` → **`23.21s`（快 `13.27s`）**；
        - 桌面切入帧间隔 `dtUs p50 = 8.178 ms`（`122.3 FPS`），常规滑动中位数 `dtUs p50 = 8.89–9.16 ms`（`109–112 FPS`）；0 `VPM fault` / 0 `fg-reserved` / 0 `VK_ERROR` / 0 `40601000`。
+   - **前台与启动关键进程零闪存 `memfd` + 128 KiB 分页器（[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)，`vCode 1000572`）**：
+     - 证伪记录（`vCode 1000571`）：对多线程 `SpringBoard` 启用 `ephemeralAnon`（`mprotect(RW)` 后再 `memcpy`）存在多线程并发缺页窗口导致读到全零页崩溃；改为在 `data_pager.cpp` 中对 `isForeground_` 进程走原子 `memfd_create` + `mmap(MAP_SHARED | MAP_FIXED)`（零 `/data/storage/el2` 闪存 `open/pwrite/unlink` I/O 且 100% 多线程原子切换），并将簇由 `512 KiB` 降至 `128 KiB`（4× 降重定位放大）。
+     - 真机实测：0 `VPM fault` / 0 `fg-reserved`，启动期 `rebased` 写入由 `4,053 MB` 降至 **`3,364 MB`**，`PSS = 1,845 MB`，桌面淡入 `dtUs p50 = 7.873 ms`（`127 FPS`），`Clock` 启动由 `3.23s` 缩短至 **`2.39s`**（`app_clock2.jpeg` 目视核验完整 Liquid Glass 秒表界面）。
    - **Metal 桥接热路径零分配优化（[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)，`vCode 1000563`）**：
      - 将 TLS 句柄缓存由全局单版本号拆分为按 `FacadeKind` 分桶（`gKindCacheGen[FacadeKind::Count]`），避免每 Pass `RenderEncoder` 销毁冲刷 `Pipeline`/`Texture`/`Buffer`/`Sampler` L1 缓存；
      - `CBRenderEncoder` 改用苹果非分配 `_descriptorAtIndex:` 探测（消除每 Pass 对未用颜色槽 `1..7` 的 7 次 ObjC 对象懒分配）并将 ~70 次 `SyncCurrentGuestX18()` 合并为单对批处理，同时移除已退役的 `hm_gpu_encoder_begin`/`hm_gpu_encoder_before_draw` 锁与 FFI 开销；
