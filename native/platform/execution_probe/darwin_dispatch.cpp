@@ -618,6 +618,10 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         // threads during map/asset loading (madvise, swtch_pri, gettimeofday,
         // __pthread_canceled, and parallel thread-safe VFS file I/O).
         const int64_t fastNum = static_cast<int64_t>(state.regs[16]);
+        thread_local uint32_t t_consecutiveSwtchPri = 0;
+        if (fastNum != -59 && fastNum != -60) {
+            t_consecutiveSwtchPri = 0;
+        }
         if (fastNum == -3 || fastNum == 0xfffffffdLL || fastNum == -4 || fastNum == 0xfffffffcLL) {
             // mach_absolute_time (-3 / 0xfffffffd) & mach_continuous_time (-4 / 0xfffffffc):
             // lock-free monotonic clock without acquiring global guestGate.
@@ -640,8 +644,20 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         }
         if (fastNum == -59 || fastNum == -60) {
             // swtch_pri / swtch: yield without holding guestGate.
+            // On Linux, sched_yield() returns in ~200ns when idle cores exist,
+            // causing Intel TBB worker spin-loops (e.g. MercuryPosterExtension
+            // Celosia) to burn 6+ cores at ~990k traps/s and starve SpringBoard.
+            // Keep zero-latency sched_yield() for short spinlocks, then apply
+            // gentle nanosleep backoff on sustained consecutive spin-waits.
             recordSyscallPerf(fastNum, true, 0, 0, 0);
-            sched_yield();
+            const uint32_t spins = ++t_consecutiveSwtchPri;
+            if (spins <= 16) {
+                sched_yield();
+            } else {
+                struct timespec ts {};
+                ts.tv_nsec = (spins <= 64) ? 50000L : 500000L; // 50us -> 500us
+                nanosleep(&ts, nullptr);
+            }
             state.regs[0] = 0;
             state.pc = pc + 4;
             return true;
