@@ -43,8 +43,7 @@ for p in \
   $F/guest-data \
   $F/guest-icons \
   $F/crash-logs \
-  $F/sim-shm \
-  $F/vk_cache
+  $F/sim-shm
 do
   rm -rf "$p" 2>/dev/null || true
 done
@@ -1721,7 +1720,10 @@ mod tests {
         assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$V/mobile"));
         assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$V/containers/Data"));
         assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$V/containers/Bundle/Application"));
-        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$F/vk_cache"));
+        assert!(
+            !FACTORY_RESET_SANDBOX_SCRIPT.contains("$F/vk_cache"),
+            "factory-reset preserves compiled Vulkan pipeline cache to avoid first-boot shader stalls"
+        );
         assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("FACTORY_RESET_OK"));
         let parsed = options(&["--device", "10.0.0.140:37269", "--launch"]).unwrap();
         assert_eq!(parsed.device.as_deref(), Some("10.0.0.140:37269"));

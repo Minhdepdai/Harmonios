@@ -166,7 +166,14 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 next_cnt
             });
             if option != 0 && option_time_ms > 0 && burst > 64 {
-                std::thread::sleep(std::time::Duration::from_micros(500));
+                let sleep_us = if burst > 512 { 2000 } else { 500 };
+                if let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) {
+                    unsafe { leave() };
+                    std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+                    unsafe { enter() };
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+                }
             } else {
                 std::thread::yield_now();
             }
