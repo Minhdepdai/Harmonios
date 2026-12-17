@@ -2,6 +2,7 @@
 #include "scene.h"
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/control_center/control_center_kit.h"
+#include "kits/iconservices/iconservices_kit.h"
 #include "ca_layer_renderer.h"
 
 extern "C" const char *hm_metal_objc_last_error();
@@ -110,6 +111,12 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCC",
                         "Installed ControlCenter/Bluetooth IOKit bridge hooks for pid=%{public}llu",
                         static_cast<unsigned long long>(CurrentSession().logicalPid));
+                }
+                if (!CurrentSession().customArgv.empty() &&
+                    CurrentSession().customArgv[0].find(".app/") != std::string::npos &&
+                    CurrentSession().customArgv[0].find(".appex/") == std::string::npos &&
+                    CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos) {
+                    (void)hm::probe::kits::InstallIconServicesKit(ccCalls);
                 }
             }
             if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {

@@ -1965,9 +1965,11 @@ void RunVirtualProcessThread(SpawnJob job)
         // daemons/extensions so total VMA count stays far below Linux
         // vm.max_map_count (65530) even with on-demand daemons and many apps.
         const uint64_t cfgClusterPages =
-            (usedPrewarmedSlot || isSpringBoard)
-                ? 8ULL
-                : (isFastMemfdApp ? 32ULL : 64ULL);
+            isTransientHelper
+                ? 4ULL
+                : ((usedPrewarmedSlot || isSpringBoard)
+                       ? 8ULL
+                       : (isFastMemfdApp ? 32ULL : 64ULL));
         if (usedPrewarmedSlot && prewarmedSlot.pager) {
             if (hm_cache_adopt_prewarmed_pager(owner->cache, std::move(prewarmedSlot.pager))) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",

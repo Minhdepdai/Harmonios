@@ -953,6 +953,19 @@ fn seed_control_center(var_dir: &Path) {
 pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     let var_dir = ios_root.join("private/var");
     crate::darwin::sysctl::load_identity_from_ios_root(ios_root);
+    // Clear transient scene/snapshot state left dirty across force-stops so
+    // SpringBoard never restores a stale black FBScene/SplashBoard snapshot on
+    // subsequent boots (preserves all user data, Preferences, Containers, lsd,
+    // and vk_cache).
+    for stale in [
+        var_dir.join("mobile/Library/SplashBoard"),
+        var_dir.join("mobile/Library/FrontBoard"),
+    ] {
+        let _ = std::fs::remove_dir_all(&stale);
+    }
+    if let Some(files_dir) = ios_root.parent() {
+        let _ = std::fs::remove_dir_all(files_dir.join("sim-shm/posix_shm"));
+    }
     let managed = var_dir.join("Managed Preferences/mobile");
     let mobile_prefs = var_dir.join("mobile/Library/Preferences");
     let keybags = var_dir.join("keybags");

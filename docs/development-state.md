@@ -1,3 +1,18 @@
+### 2026-12-17 真机验证（`vCode 1000648`–`1000649`）：根治重启后全 App 黑屏（脏 `SplashBoard`/`FrontBoard`/`sim-shm`）、补齐 `Settings` 全图标与 `hidutil`/`killall`/`uiopen`
+
+1. **核心根因与永久修复（`MRT-AL10`, `vCode 1000649` 已真机验证）**：
+   - **重启后全部 App 变 `59,359` 字节纯黑屏的精确根因（二分法实证）**：
+     - 现象：恢复出厂设置后 `Settings`/`Clock` 均可正常渲染，但只要经过一次 `aa force-stop fun.oboard.harmonios` 重启，后续点击 `Settings`/`Clock`/`Notes`/`Calendar`/`Maps` 全部在 `backboardd` 淡出后卡在 `59,359` 字节纯黑屏（仅剩 AssistiveTouch）。
+     - 二分对照：仅清 `vk_cache` 仍黑屏（排除）；保留全部用户数据（`Preferences`/`Containers/Data`/`Documents`/`lsd`/`vk_cache`）仅清 `private/var/mobile/Library/SplashBoard`、`private/var/mobile/Library/FrontBoard`（含未落盘的 `applicationState.db-wal`/`-shm`）和 `sim-shm/posix_shm` 后，`Settings` 立即恢复完整渲染（`144 KB`）。
+     - 根因：`aa force-stop` 强杀模拟器时，未刷盘的 `FrontBoard/applicationState.db-wal`、`SplashBoard/Snapshots` 与 `sim-shm/posix_shm` 残留脏状态，导致下次冷启时 `SpringBoard` 恢复出损坏的 `FBScene`/黑屏快照。
+     - 修复（[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)）：在 `seed_simulator_boot_preferences()` 开机早期自动清理 `private/var/mobile/Library/SplashBoard`、`private/var/mobile/Library/FrontBoard` 和 `sim-shm/posix_shm`，100% 保留用户数据、偏好设置、App 容器、`lsd` 数据库与 `vk_cache`。
+     - **真机验证（`vCode 1000649`）**：不执行恢复出厂设置直接覆盖部署重启，点击 `Settings` 在 120Hz 动画（`45 frames`, `dtUs p50 = 8,693 µs`, `325 draws`）后完整渲染主界面（`144,185` B，0 黑屏）。
+   - **补齐 `Settings` 缺失的 `com.apple.graphic-icon.*` 图标**（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）：
+     - 在 VPM 模拟器模式下为非 `SpringBoard` 前台 `.app/` 启用 `InstallIconServicesKit()`，进程内直接用 `CoreGlyphs` 渲染 `graphic_icon_table.h` 的 235 个系统图形图标（其他图标原样透传）；
+     - **真机目视验证（`bisect_sb_s3.jpeg` / `settings_649b.jpeg`）**：此前空白的 `Wi-Fi`、`Bluetooth`、`Battery`、`Camera`、`Control Center`、`Home Screen & App Library` 等 14 个图标全部清晰渲染（400 ms 内完成）。
+   - **恢复 `xpcproxy` 64 KiB 瞬态簇配置**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：`isTransientHelper` 重新使用 `4` 页（`64 KiB`）簇，`xpcproxy` 阶段由 `355–534 ms` 降至 **`274 ms`**。
+   - **iOS Shell 新增标准调试命令**（[pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs)）：新增 `hidutil`（`home` 底部上滑手势、`lock`/`volup`/`voldown`、`tap x y`、`swipe x1 y1 x2 y2 [ms]`，直通 `iokit_sim` 不误触鸿蒙底部手势条）、`killall [-9] <name>`、`uiopen [--list | -b <bundle-id>]`，真机均已实测通过。
+
 ### 2026-12-17 真机验证（`vCode 1000637`–`1000647`）：`Settings` 渲染打通、iOS TTY Server + `harmonios shell` CLI 落地与 `setpriority` 单向降权修复
 
 1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000644`–`1000647`）**：

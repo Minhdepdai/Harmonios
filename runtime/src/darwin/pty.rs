@@ -864,10 +864,10 @@ impl ShellState {
             const BUILTINS: &[&str] = &[
                 "basename", "cat", "cd", "clear", "cp", "date", "df", "dirname", "display",
                 "echo", "env", "exit", "export", "false", "file", "find", "grep", "head", "help",
-                "hexdump", "history", "hostname", "id", "kill", "launchctl", "logout", "ls",
-                "mkdir", "mv", "ports", "printf", "ps", "pwd", "reset", "rm", "seq", "stat",
-                "stty", "sw_vers", "sysctl", "tail", "touch", "true", "uname", "unset", "uptime",
-                "vma", "wc", "which", "whoami", "xpc",
+                "hexdump", "hidutil", "history", "hostname", "id", "kill", "killall", "launchctl",
+                "logout", "ls", "mkdir", "mv", "ports", "printf", "ps", "pwd", "reset", "rm",
+                "seq", "stat", "stty", "sw_vers", "sysctl", "tail", "touch", "true", "uiopen",
+                "uname", "unset", "uptime", "vma", "wc", "which", "whoami", "xpc",
             ];
             for &b in BUILTINS {
                 if b.starts_with(token) {
@@ -1570,6 +1570,169 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
                 None => {
                     st.last_status = 1;
                     (true, "usage: kill [-9|-15] <pid>\n".to_string())
+                }
+            }
+        }
+        "killall" => {
+            let mut sig = 15i32;
+            let mut names: Vec<&str> = Vec::new();
+            for a in &args[1..] {
+                if let Some(rest) = a.strip_prefix('-') {
+                    if let Ok(n) = rest.parse::<i32>() {
+                        sig = n;
+                    } else if rest.eq_ignore_ascii_case("KILL") {
+                        sig = 9;
+                    }
+                } else {
+                    names.push(a.as_str());
+                }
+            }
+            if names.is_empty() {
+                st.last_status = 1;
+                (true, "usage: killall [-9] <name>\n".to_string())
+            } else {
+                let procs = super::vpm_proc::snapshot_processes();
+                let mut out = String::new();
+                let mut matched = 0usize;
+                for p in &procs {
+                    if p.exited || p.pid <= 1 {
+                        continue;
+                    }
+                    let leaf = p.executable.rsplit('/').next().unwrap_or(&p.executable);
+                    if names.iter().any(|n| leaf.eq_ignore_ascii_case(n)) {
+                        match super::vpm_proc::kill_guest_process(p.pid, sig) {
+                            Ok(()) => {
+                                matched += 1;
+                                out.push_str(&format!("killed {} (pid {})\n", leaf, p.pid));
+                            }
+                            Err(e) => out.push_str(&format!("killall: {e}\n")),
+                        }
+                    }
+                }
+                if matched == 0 {
+                    st.last_status = 1;
+                    out.push_str(&format!("No matching processes belonging to you were found\n"));
+                }
+                (true, out)
+            }
+        }
+        "hidutil" => {
+            let now_ns = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0)
+            };
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            match sub {
+                "home" => {
+                    // iPhone17,1 uses the FaceID bottom-edge Home indicator swipe.
+                    let steps = 12u64;
+                    super::iokit_sim::inject_hid_touch(1, 0, 0.5, 0.99, now_ns());
+                    for s in 1..steps {
+                        std::thread::sleep(std::time::Duration::from_millis(16));
+                        let t = s as f32 / steps as f32;
+                        super::iokit_sim::inject_hid_touch(1, 1, 0.5, 0.99 - 0.34 * t, now_ns());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    super::iokit_sim::inject_hid_touch(1, 2, 0.5, 0.65, now_ns());
+                    (true, "hidutil: home swipe (0.500,0.990) -> (0.500,0.650)\n".to_string())
+                }
+                "lock" | "power" | "volup" | "voldown" => {
+                    let usage: u32 = match sub {
+                        "lock" | "power" => 0x30,
+                        "volup" => 0xE9,
+                        "voldown" => 0xEA,
+                        _ => 0x40,
+                    };
+                    super::iokit_sim::inject_hid_button(0x0C, usage, true, now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    super::iokit_sim::inject_hid_button(0x0C, usage, false, now_ns());
+                    (true, format!("hidutil: pressed {sub} (0x0c/0x{usage:02x})\n"))
+                }
+                "tap" if args.len() >= 4 => {
+                    let x = args[2].parse::<f32>().unwrap_or(-1.0);
+                    let y = args[3].parse::<f32>().unwrap_or(-1.0);
+                    if x < 0.0 || y < 0.0 {
+                        st.last_status = 1;
+                        (true, "usage: hidutil tap <x> <y> (normalized 0..1 or pixels)\n".to_string())
+                    } else {
+                        let dm = super::iokit_sim::render_display_metrics();
+                        let (w, h) = (dm.native_width, dm.native_height);
+                        let nx = if x > 1.0 { (x / w.max(1) as f32).clamp(0.0, 1.0) } else { x };
+                        let ny = if y > 1.0 { (y / h.max(1) as f32).clamp(0.0, 1.0) } else { y };
+                        super::iokit_sim::inject_hid_touch(1, 0, nx, ny, now_ns());
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        super::iokit_sim::inject_hid_touch(1, 2, nx, ny, now_ns());
+                        (true, format!("hidutil: tap ({nx:.3}, {ny:.3})\n"))
+                    }
+                }
+                "swipe" if args.len() >= 6 => {
+                    let x1 = args[2].parse::<f32>().unwrap_or(0.5);
+                    let y1 = args[3].parse::<f32>().unwrap_or(0.5);
+                    let x2 = args[4].parse::<f32>().unwrap_or(0.5);
+                    let y2 = args[5].parse::<f32>().unwrap_or(0.5);
+                    let dur_ms = args.get(6).and_then(|s| s.parse::<u64>().ok()).unwrap_or(200).clamp(40, 2000);
+                    let dm = super::iokit_sim::render_display_metrics();
+                        let (w, h) = (dm.native_width, dm.native_height);
+                    let norm = |v: f32, max: u32| if v > 1.0 { (v / max.max(1) as f32).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) };
+                    let (nx1, ny1, nx2, ny2) = (norm(x1, w), norm(y1, h), norm(x2, w), norm(y2, h));
+                    let steps = (dur_ms / 16).clamp(3, 60);
+                    super::iokit_sim::inject_hid_touch(1, 0, nx1, ny1, now_ns());
+                    for s in 1..steps {
+                        std::thread::sleep(std::time::Duration::from_millis(dur_ms / steps));
+                        let t = s as f32 / steps as f32;
+                        super::iokit_sim::inject_hid_touch(1, 1, nx1 + (nx2 - nx1) * t, ny1 + (ny2 - ny1) * t, now_ns());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(dur_ms / steps));
+                    super::iokit_sim::inject_hid_touch(1, 2, nx2, ny2, now_ns());
+                    (true, format!("hidutil: swipe ({nx1:.3},{ny1:.3}) -> ({nx2:.3},{ny2:.3}) {dur_ms}ms\n"))
+                }
+                _ => {
+                    st.last_status = 1;
+                    (true, "usage: hidutil <home|lock|volup|voldown|tap x y|swipe x1 y1 x2 y2 [ms]>\n".to_string())
+                }
+            }
+        }
+        "uiopen" => {
+            let list_only = args.iter().any(|a| a == "--list" || a == "-l");
+            if list_only || args.len() < 2 {
+                let root = super::vpm_proc::ios_root();
+                let apps = crate::ios_apps::scan_ios_root_apps(Path::new(&root), None);
+                let mut out = format!("{:<38} {}\n", "BUNDLE_ID", "NAME");
+                for app in &apps {
+                    out.push_str(&format!("{:<38} {}\n", app.bundle_id, app.name));
+                }
+                out.push_str(&format!("Total: {} apps\n", apps.len()));
+                (true, out)
+            } else {
+                let target = args
+                    .iter()
+                    .skip(1)
+                    .find(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if target.is_empty() {
+                    st.last_status = 1;
+                    (true, "usage: uiopen [--list | -b <bundle-id>]\n".to_string())
+                } else {
+                    let root = super::vpm_proc::ios_root();
+                    let apps = crate::ios_apps::scan_ios_root_apps(Path::new(&root), None);
+                    if let Some(app) = apps.iter().find(|a| {
+                        a.bundle_id.eq_ignore_ascii_case(target)
+                            || a.name.eq_ignore_ascii_case(target)
+                    }) {
+                        (
+                            true,
+                            format!(
+                                "uiopen: found {} ({}) at {}\n",
+                                app.bundle_id, app.name, app.app_path
+                            ),
+                        )
+                    } else {
+                        st.last_status = 1;
+                        (true, format!("uiopen: app not found: {target}\n"))
+                    }
                 }
             }
         }
