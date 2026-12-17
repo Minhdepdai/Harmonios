@@ -257,7 +257,7 @@ std::atomic<uint64_t> gBgReclaimLastMs {0};
 // Async-signal-safe ring buffer for recording the first hot __DATA clusters
 // touched by SpringBoard so the background pre-warmer can pre-rebase idle
 // foreground slots ahead of app launch.
-constexpr size_t kMaxRecordedHotClusters = 512;
+constexpr size_t kMaxRecordedHotClusters = 1024;
 HmHotCluster gHotClusterBuf[kMaxRecordedHotClusters] {};
 std::atomic<uint32_t> gHotClusterCount {0};
 
@@ -753,7 +753,11 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
     if (allowSync && isTempFileLocal && backingFdLocal >= 0 &&
         !closing_.load(std::memory_order_acquire)) {
         dirtySinceSync_.store(false, std::memory_order_release);
+#if defined(__APPLE__)
+        (void)fsync(backingFdLocal);
+#else
         (void)fdatasync(backingFdLocal);
+#endif
     }
 
     size_t advisedBytes = 0;
@@ -776,10 +780,12 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
             advisedBytes += chunk;
         }
     }
+#if defined(POSIX_FADV_DONTNEED)
     if (allowSync && isTempFileLocal && backingFdLocal >= 0 && advisedBytes > 0 &&
         !closing_.load(std::memory_order_acquire)) {
         (void)posix_fadvise(backingFdLocal, 0, 0, POSIX_FADV_DONTNEED);
     }
+#endif
     return advisedBytes;
 }
 

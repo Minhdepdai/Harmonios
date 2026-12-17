@@ -1228,7 +1228,7 @@ struct PrewarmedFgSlot {
 };
 
 constexpr size_t kPrewarmPoolTarget = 2;
-constexpr size_t kPrewarmMaxClusters = 768;
+constexpr size_t kPrewarmMaxClusters = 1024;
 
 std::mutex g_prewarmMutex;
 std::condition_variable g_prewarmCv;
@@ -1270,17 +1270,19 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
     prctl(PR_SET_NAME, "hm_slot_prewarm", 0, 0, 0);
 #endif
     bool loweredPriority = false;
-    bool savedToDisk = (HmDataPager::RecordedHotClusterCount() >= 256);
+    size_t savedCount = HmDataPager::RecordedHotClusterCount();
 
     for (;;) {
         if (!loweredPriority && g_prewarmHomeReady.load(std::memory_order_acquire)) {
             setpriority(PRIO_PROCESS, 0, 19);
             loweredPriority = true;
         }
-        if (!savedToDisk && !hotClustersPath.empty() &&
-            HmDataPager::RecordedHotClusterCount() >= 256) {
+        const size_t curRecorded = HmDataPager::RecordedHotClusterCount();
+        if (!hotClustersPath.empty() && curRecorded >= 256 &&
+            (savedCount == 0 || curRecorded >= savedCount + 128 ||
+             (curRecorded == kPrewarmMaxClusters && savedCount < kPrewarmMaxClusters))) {
             if (HmDataPager::SaveHotClustersToDisk(hotClustersPath)) {
-                savedToDisk = true;
+                savedCount = curRecorded;
             }
         }
         {

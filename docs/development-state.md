@@ -6,8 +6,10 @@
 2. **修复 `Settings` 图标上下倒立**（[iconservices_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/iconservices/iconservices_kit.cpp), `vCode 1000652`）：
    - 仅在独立模式（`logicalPid == 0`）执行垂直行翻转，VPM 模拟器模式下直接把 `UIGraphicsGetImageFromCurrentImageContext` 的 `CGImage` 交给真实 `CARenderServer`/`backboardd`；
    - **真机目视验证（`settings_652b.jpeg`）**：`Wi-Fi`、`Bluetooth`、`Battery`、`Accessibility`、`Camera`、`Control Center`、`Home Screen & App Library` 全部正向清晰显示。
-3. **开机关键路径与预热槽优化**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：
-   - 预热槽上限由 `512` 提升至 `768` 簇并同步录制交互 App 热簇；开机关键守护进程（`lsd`/`chronod`/`localizationswitcherd`/`dasd`/`runningboardd`/`PosterBoard`/`WidgetRenderer`）在启动期使用大核 `nice +2` 与 `16` 页簇。
+3. **开机关键路径与预热槽优化**（[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp), `vCode 1000653`）：
+   - 预热槽与热簇录制上限由 `512` 提升至 `1024` 簇，并在 `PrewarmSlotPoolLoop` 中增量重存 `hot_clusters.bin`（每新增 `>= 128` 簇刷新落盘），同时录制交互 App 热簇；
+   - 开机关键守护进程（`lsd`/`chronod`/`localizationswitcherd`/`dasd`/`runningboardd`/`PosterBoard`/`WidgetRenderer`）在启动期使用大核 `nice +2` 与 `16` 页簇；
+   - **真机验证（`vCode 1000653`）**：`hot_clusters.bin` 自动扩充至 `570` 唯一热簇（单槽预热 `317 ms`），`Clock` 的 `xpcproxy` 阶段降至 `182 ms`，`MobileTimer ready -> 首帧呈现 = 1.96s`（`27 frames`, `dtUs p50 = 8,292 µs`）。
 
 ### 2026-12-17 真机验证（`vCode 1000648`–`1000649`）：根治重启后全 App 黑屏（脏 `SplashBoard`/`FrontBoard`/`sim-shm`）、补齐 `Settings` 全图标与 `hidutil`/`killall`/`uiopen`
 
