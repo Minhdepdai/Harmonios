@@ -1365,21 +1365,87 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     // active virtual display geometry or `@2x`/`@3x` backing scale changes
     // (matching iDroid's `kernel/main.cpp:219-251`), so SpringBoard/UIKit never
     // reads stale `@3x` cached metrics on an `@2x` framebuffer.
-    let mg_cache_path = var_dir.join(
-        "containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-    );
     let dm = crate::darwin::iokit_sim::render_display_metrics();
+    let machine = crate::darwin::sysctl::current_machine();
     let expected_mode = format!(
-        "{}x{}@{}x:{}\n",
-        dm.render_width, dm.render_height, dm.display_scale, dm.effective_ppi
+        "{}x{}@{}x:{}:{}:sub2796_v4\n",
+        dm.render_width, dm.render_height, dm.display_scale, dm.effective_ppi, machine
     );
     let mg_mode_stamp = var_dir.join(".mg_cache_mode_v1");
     let prev_mode = std::fs::read_to_string(&mg_mode_stamp).unwrap_or_default();
     if prev_mode != expected_mode {
-        if mg_cache_path.is_file() {
-            let _ = std::fs::remove_file(&mg_cache_path);
+        let mobile_mg = var_dir.join("mobile/Library/Caches/com.apple.MobileGestalt.plist");
+        if mobile_mg.is_file() {
+            let _ = std::fs::remove_file(&mobile_mg);
+        }
+        let sys_groups = var_dir.join("containers/Shared/SystemGroup");
+        if let Ok(entries) = std::fs::read_dir(&sys_groups) {
+            for entry in entries.flatten() {
+                let candidate = entry
+                    .path()
+                    .join("Library/Caches/com.apple.MobileGestalt.plist");
+                if candidate.is_file() {
+                    let _ = std::fs::remove_file(&candidate);
+                }
+            }
         }
         let _ = std::fs::write(&mg_mode_stamp, expected_mode.as_bytes());
+    } else {
+        // Ensure Dynamic Island (ArtworkDeviceSubType = 2796) is set in any rebuilt
+        // MobileGestalt cache plist (matching Nugget/MisakaX's CacheExtra override).
+        let mut mg_files = vec![var_dir.join("mobile/Library/Caches/com.apple.MobileGestalt.plist")];
+        if let Ok(entries) = std::fs::read_dir(var_dir.join("containers/Shared/SystemGroup")) {
+            for entry in entries.flatten() {
+                mg_files.push(
+                    entry
+                        .path()
+                        .join("Library/Caches/com.apple.MobileGestalt.plist"),
+                );
+            }
+        }
+        for path in mg_files {
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(mut root) = plist::Value::from_file(&path) {
+                let mut prev_sub: i64 = -1;
+                let mut changed = false;
+                if let Some(dict) = root.as_dictionary_mut() {
+                    if let Some(extra) = dict
+                        .get_mut("CacheExtra")
+                        .and_then(plist::Value::as_dictionary_mut)
+                    {
+                        if let Some(traits) = extra
+                            .get_mut("oPeik/9e8lQWMszEjbPzng")
+                            .and_then(plist::Value::as_dictionary_mut)
+                        {
+                            prev_sub = traits
+                                .get("ArtworkDeviceSubType")
+                                .and_then(plist::Value::as_signed_integer)
+                                .unwrap_or(-1);
+                            if prev_sub != 2796 {
+                                traits.insert(
+                                    "ArtworkDeviceSubType".to_string(),
+                                    plist::Value::Integer(2796.into()),
+                                );
+                                changed = true;
+                            }
+                        }
+                        if extra.get("YlEtTtHlNesRBMal1CqRaA") != Some(&plist::Value::Boolean(true))
+                        {
+                            extra.insert(
+                                "YlEtTtHlNesRBMal1CqRaA".to_string(),
+                                plist::Value::Boolean(true),
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let _ = root.to_file_binary(&path);
+                }
+            }
+        }
     }
 }
 

@@ -1580,6 +1580,20 @@ fn ensure_chosen_demoted_fuses(props: &mut Vec<(String, OsValue)>) {
     for &(key, val) in CHOSEN_DEMOTED_FUSE_PROPS {
         dict_set(props, key, OsValue::data(val.to_le_bytes().to_vec()));
     }
+    // Empty SysCfg v2 header ('SCfg', size=24, maxSize=24, version=0x00020002,
+    // flags=0, count=0). Without it, MobileGestaltHelper falls back to
+    // IOServiceAddMatchingNotification for AppleDiagnosticDataAccessReadOnly
+    // and blocks SpringBoard when rebuilding com.apple.MobileGestalt.plist.
+    if !props.iter().any(|(k, _)| k == "syscfg-v2-data") {
+        dict_set(
+            props,
+            "syscfg-v2-data",
+            OsValue::data(vec![
+                b'g', b'f', b'C', b'S', 24, 0, 0, 0, 24, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+                0,
+            ]),
+        );
+    }
 }
 
 fn make_hid_event_service_node(
@@ -1859,14 +1873,18 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         props: OsValue::dict(vec![
             ("product-name", OsValue::data(b"iPhone\0".to_vec())),
             ("product-description", OsValue::data(b"iPhone\0".to_vec())),
-            ("marketing-name", OsValue::data(b"iPhone 14 Plus\0".to_vec())),
+            ("marketing-name", OsValue::data(b"iPhone 14 Pro Max\0".to_vec())),
             (
                 "artwork-device-idiom",
                 OsValue::data(b"phone\0".to_vec()),
             ),
             (
                 "artwork-device-subtype",
-                OsValue::data(2778u32.to_le_bytes().to_vec()),
+                OsValue::data(2796u32.to_le_bytes().to_vec()),
+            ),
+            (
+                "island-notch-location",
+                OsValue::data(144u32.to_le_bytes().to_vec()),
             ),
             (
                 "artwork-scale-factor",
@@ -1982,16 +2000,48 @@ fn post_process_registry(reg: &mut SimRegistry) {
                 }
                 ensure_chosen_demoted_fuses(d);
             }
-        } else if n.name == "product" && scale != 3 {
+        } else if n.name == "product" {
             if let Some(d) = n.props.as_dict_mut() {
-                for (k, val) in d.iter_mut() {
-                    if k == "artwork-scale-factor" {
-                        if let OsValue::Data(bytes) = val {
-                            if bytes.len() == 4 {
-                                bytes[0] = scale;
+                if scale != 3 {
+                    for (k, val) in d.iter_mut() {
+                        if k == "artwork-scale-factor" {
+                            if let OsValue::Data(bytes) = val {
+                                if bytes.len() == 4 {
+                                    bytes[0] = scale;
+                                }
                             }
                         }
                     }
+                }
+                // Upgrade notch-only 2778 (iPhone 14 Plus) to 2796 (iPhone 14 Pro Max)
+                // so MobileGestalt/SpringBoard enables Dynamic Island (SystemAperture).
+                if crate::darwin::sysctl::current_machine() == "iPhone15,3" {
+                    dict_set(
+                        d,
+                        "artwork-device-subtype",
+                        OsValue::data(2796u32.to_le_bytes().to_vec()),
+                    );
+                    dict_set(
+                        d,
+                        "island-notch-location",
+                        OsValue::data(144u32.to_le_bytes().to_vec()),
+                    );
+                    dict_set(
+                        d,
+                        "marketing-name",
+                        OsValue::data(b"iPhone 14 Pro Max\0".to_vec()),
+                    );
+                }
+            }
+        } else if n.name == "device-tree" {
+            if let Some(d) = n.props.as_dict_mut() {
+                if crate::darwin::sysctl::current_machine() == "iPhone15,3" {
+                    dict_set(d, "model", OsValue::data(b"iPhone15,3\0".to_vec()));
+                    dict_set(
+                        d,
+                        "compatible",
+                        OsValue::data(b"D74AP\0iPhone15,3\0AppleARM\0".to_vec()),
+                    );
                 }
             }
         }
@@ -2008,11 +2058,11 @@ fn post_process_registry(reg: &mut SimRegistry) {
                 props: OsValue::dict(vec![
                     ("product-name", OsValue::data(b"iPhone\0".to_vec())),
                     ("product-description", OsValue::data(b"iPhone\0".to_vec())),
-                    ("marketing-name", OsValue::data(b"iPhone 14 Plus\0".to_vec())),
+                    ("marketing-name", OsValue::data(b"iPhone 14 Pro Max\0".to_vec())),
                     ("artwork-device-idiom", OsValue::data(b"phone\0".to_vec())),
                     (
                         "artwork-device-subtype",
-                        OsValue::data(2778u32.to_le_bytes().to_vec()),
+                        OsValue::data(2796u32.to_le_bytes().to_vec()),
                     ),
                     (
                         "artwork-scale-factor",

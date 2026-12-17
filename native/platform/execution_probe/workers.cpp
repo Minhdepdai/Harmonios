@@ -304,9 +304,15 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 record.delivery = true;
                 std::memcpy(record.words, event, sizeof(event));
             }
-            const uint32_t qosBits = (priority >> 8) & 0x3fff;
-            const bool isEventManager = anonymousEvent && ((priority & 0x02000000U) != 0 || qosBits == 0);
+            const uint32_t qosBits = (priority >> 8) & 0x3fU;
+            const bool isEventManager = anonymousEvent && ((priority & 0x02000000U) != 0);
             const uint32_t qos = isEventManager ? 0U : (qosBits ? static_cast<uint32_t>(__builtin_ffs(qosBits)) : 4U);
+            if (eventUpcall && !isEventManager && qosBits == 0) {
+                // Ensure kevent_qos_s.qos carries a valid default QoS bit (THREAD_QOS_LEGACY = 0x0800)
+                // so Swift/SessionCore daemons (e.g. liveactivitiesd) never trap on `unknown qos=0`.
+                const uint32_t patchedPrio = priority | 0x0800U;
+                std::memcpy(event + 12, &patchedPrio, 4);
+            }
             uint32_t port = 0;
             if (!attached) {
                 port = hm_process_attach_thread(process, id, self + tsd);

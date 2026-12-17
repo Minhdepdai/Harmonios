@@ -214,6 +214,15 @@ fn cstr_bytes(s: &str) -> Vec<u8> {
 /// (with fallback to `SystemVersion.plist` for `os_build`/`os_version`) so
 /// `MobileGestalt`, `ControlCenterServices`, and `WallpaperKit` (`CollectionsPoster`)
 /// observe a consistent device & build identity matching `registry.bin`.
+pub(crate) fn current_machine() -> String {
+    let guard = identity_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    String::from_utf8_lossy(&guard.machine)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
 pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
     let mut id = DeviceIdentity::default();
     let mut has_os_build = false;
@@ -237,6 +246,14 @@ pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
                 has_os_build = true;
             }
         }
+    }
+    // Promote notch-only iPhone 14 Plus (iPhone14,8 / D28AP) identity to
+    // iPhone 14 Pro Max (iPhone15,3 / D74AP) so MobileGestalt/SpringBoard's
+    // native Dynamic Island (SBUIIsSystemApertureEnabled) activates cleanly.
+    if id.machine == b"iPhone14,8\0" {
+        id.machine = b"iPhone15,3\0".to_vec();
+        id.board = b"D74AP\0".to_vec();
+        id.target_type = b"D74\0".to_vec();
     }
 
     if !has_os_build || !has_os_version {

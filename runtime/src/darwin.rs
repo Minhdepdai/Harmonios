@@ -341,6 +341,24 @@ impl Process {
             {
                 return Err(Errno::Einval);
             }
+            // Populate `main_qos` (offset 16 in `pthread_registration_data`) with
+            // `THREAD_QOS_LEGACY` (`_PTHREAD_PRIORITY_QOS_CLASS_DEFAULT | 0xff`) so
+            // `qos_class_main()` returns `QOS_CLASS_DEFAULT` (0x15) instead of 0
+            // (`QOS_CLASS_UNSPECIFIED`), preventing BoardServices/liveactivitiesd
+            // `unknown qos=0` SIGTRAPs.
+            if len >= 24 {
+                if let Some(write) = self.copy_out {
+                    let main_qos: u64 = (1u64 << (8 + 4 - 1)) | 0xff;
+                    let _ = unsafe {
+                        write(
+                            self.host_context,
+                            frame.arguments[3] + 16,
+                            main_qos.to_le_bytes().as_ptr(),
+                            8,
+                        )
+                    };
+                }
+            }
         }
         self.thread_start
             .store(frame.arguments[0], Ordering::Relaxed);

@@ -2843,7 +2843,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     let stamp_path = xpc_dir.join(".launchd.compiled_only_v73");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities=1\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready)
@@ -2958,7 +2958,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.DiskArbitration.diskarbitrationd",
         "com.apple.diskarbitrationd",
         "com.apple.audiomxd",
-        "com.apple.liveactivitiesd",
         "com.apple.locationd",
         "com.apple.geod",
         // Disabled until assistantd's libdispatch worker fault (c+0x2eb0c178) is resolved;

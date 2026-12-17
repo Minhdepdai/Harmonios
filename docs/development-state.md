@@ -1,3 +1,21 @@
+### 2026-12-18 真机验证（`vCode 1000725`–`1000744`）：原生灵动岛（Dynamic Island）+ 实时秒表数字循环修复 + `liveactivitiesd`
+
+1. **修复 Clock 实时秒表数字卡死循环两帧（`DeviceNewBufferNoCopy` 实时同步）**：
+   - **根因**：`QuartzCore`（`backboardd`）通过 `[MTLDevice newBufferWithBytesNoCopy:length:options:deallocator:]` 包装 `MobileTimer` 秒表大字 `UILabel` 的双缓冲 `CA::Render::Shmem` 共享内存并创建线性纹理（`BufferNewTexture`）。此前 [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) 的 `DeviceNewBufferNoCopy` 仅在创建时拷贝一次像素到 `VkBuffer`，后续重绘直接复用缓存的 `MTLTexture A/B`，导致大字秒表在两帧旧像素之间永久循环，而小字 `Lap 1` 走 `replaceRegion` 正常递增。
+   - **修复**（[ca_renderer_state.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_state.h)、[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)）：在 `HandleEntry` 与 TLS `FastSlot` 记录 `noCopyPtr`/`noCopyBufHandle`/偏移与切片长度（普通纹理零加锁开销），在 `BufferNewTexture`/`BufferNewLinearTexture`/`WrapTexView` 继承元数据，并在 render/blit 编码器绑定时通过 `HandleOfSynced` 将最新 CPU `Shmem` 字节同步写入 `VkBuffer` 映射内存。
+   - **真机验证（`MRT-AL10`, `vCode 1000729` & `1000744`）**：连续截图确认主秒表大字实时平滑递增（`51:49.27 -> 51:51.80 -> 51:53.73`，`1:42:55.33 -> 1:42:57.87`），与 `Lap 1` 完全同步、0 循环。
+2. **打通原生 iOS 灵动岛（Dynamic Island / `SBSystemApertureController`）与 `liveactivitiesd`**：
+   - **启用 `com.apple.liveactivitiesd` 并修复 `BoardServices` `'unknown qos=0'` SIGTRAP**：
+     - [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 从 `DISABLED_HARDWARE_OR_TELEMETRY_LABELS` 移除 `com.apple.liveactivitiesd`；
+     - [darwin.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin.rs) 在 `register_pthread` 写入 `main_qos = (1 << 11) | 0xff`（`0x08ff`）到 `pthread_registration_data + 16`，配合 [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp) 修复 QoS 位掩码与 `THREAD_QOS_LEGACY` 归一化，根治 `liveactivitiesd` 启动时 `unknown qos=0` 陷阱导致 `SpringBoard`/`chronod`/`PosterBoard` 死锁。
+   - **修复 `MobileGestaltHelper` 重建缓存卡死并满足 `SBUIIsSystemApertureEnabled()`**：
+     - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 清理全量 `SystemGroup/*/Library/Caches/com.apple.MobileGestalt.plist` 与 `mobile/Library/Caches/com.apple.MobileGestalt.plist` 并在缓存存在时同步 `CacheExtra`；
+     - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 在 `IODeviceTree:/chosen` 补齐 24 字节空 `syscfg-v2-data`（`'SCfg'`）防止 `MobileGestaltHelper` 重建缓存时在 `IOServiceAddMatchingNotification("AppleDiagnosticDataAccessReadOnly")` 永久阻塞；
+     - [sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs) 与 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 将 `iPhone14,8`（`D28AP`）提升为 `iPhone15,3`（`D74AP`），并在 `IODeviceTree:/product` 注入 `artwork-device-subtype = 2796` 与 `island-notch-location = 144`（`<0x90 0x00 0x00 0x00>`），补齐 `SpringBoard` 查询 `DeviceSupportsDynamicIsland` 的缺失属性。
+   - **真机验证（`MRT-AL10`, `vCode 1000744`）**：`SpringBoard` 实测 `ProductType='iPhone15,3'`, `HWModelStr='D74AP'`, `SBFEffectiveArtworkSubtype=2796`, `DeviceSupportsDynamicIsland=1`, `SBUIIsSystemApertureEnabled=1`, `SBSystemApertureController` 成功初始化；`liveactivitiesd` 与 `ClockAngel.app` 正常运行，`snapshot_display`（`home_744.jpeg`）目视确认桌面状态栏中央清晰显示原生灵动岛胶囊（含橙色秒表图标与实时计时 `1:41:56`）。
+3. **待收尾项**：
+   - HarmonyOS `@kit.LocationKit` + `Weather` 定位桥接代码已就位但本轮重启后日志显示 `loc=false`（需在真机确认定位权限授予并复测 Weather 小组件/App UI）。
+
 ### 2026-12-18 真机验证（`vCode 1000717`–`1000719`）：App 开关动画加速（Iteration 3 & 4：`AtCall` + `DontCare->Clear` 内联主 CB + `Texture` `VkFramebuffer` 缓存 + `hm_slot_prewarm` 静默 + `SpringBoard`/`Spotlight` 调度隔离）
 
 1. **性能诊断与根因**：
