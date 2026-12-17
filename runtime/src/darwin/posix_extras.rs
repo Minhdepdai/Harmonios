@@ -1075,6 +1075,11 @@ pub(crate) fn workq_kernreturn(
                 let count = frame.arguments[2] as u32;
                 let prio = frame.arguments[3] as u32;
                 process.root_threads.request(count, prio)?;
+                if count > 1 {
+                    process.workqueue.wake_all_workers();
+                } else {
+                    process.workqueue.wake_workers();
+                }
                 let mut guard = state.workq.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active_workers = guard.active_workers.saturating_add(count);
                 Ok(0)

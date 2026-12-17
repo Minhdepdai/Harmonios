@@ -11,6 +11,9 @@
 #endif
 
 extern "C" void hm_process_wait_dynamic_thread(const HmProcess *process, uint32_t timeout_ms);
+extern "C" uint64_t hm_process_workqueue_epoch(const HmProcess *process);
+extern "C" void hm_process_wait_workqueue(const HmProcess *process, uint64_t observed_epoch, uint32_t timeout_ms);
+extern "C" void hm_process_wake_workqueue(const HmProcess *process);
 extern "C" uint64_t hm_vpm_presented_frame_count();
 
 namespace hm::probe {
@@ -173,6 +176,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             }
             GuestWaitEnter();
             if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
+            const uint64_t wqEpoch = hm_process_workqueue_epoch(process);
             alignas(8) uint8_t event[72] {};
             uint32_t priority = 0;
             uint64_t workloop = 0;
@@ -250,11 +254,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 const bool interactive = IsInteractivePrioritySession(session);
                 const bool inEarlyBoot = (hm_vpm_presented_frame_count() < 100);
                 const uint32_t sleepMs = inEarlyBoot
-                    ? (idleSpins <= 16 ? 1 : (idleSpins <= 48 ? 2 : 5))
-                    : (interactive
-                        ? (idleSpins <= 4 ? 1 : (idleSpins <= 16 ? 2 : (idleSpins <= 64 ? 5 : 15)))
-                        : (idleSpins <= 2 ? 2 : (idleSpins <= 8 ? 10 : (idleSpins <= 24 ? 25 : 50))));
-                std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+                    ? (idleSpins <= 16 ? 2 : 10)
+                    : (interactive ? 25 : 50);
+                hm_process_wait_workqueue(process, wqEpoch, sleepMs);
                 continue;
             }
             idleSpins = 0;
@@ -834,6 +836,7 @@ bool GuestWorkers::Start() {
 
 std::string GuestWorkers::Finish() {
         Stop();
+        hm_process_wake_workqueue(process);
         { std::lock_guard<std::mutex> lock(timerMutex); timerDone = true; }
         timerCondition.notify_all();
         GuestWaitLeave();

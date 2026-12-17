@@ -61,6 +61,14 @@ constexpr const char *kFacadeNames[kFacadeCount] = {
     "HMRealMetalComputePipeline", "HMRealMetalComputeEncoder"
 };
 
+extern "C" void GuestWaitLeave();
+extern "C" void GuestWaitEnter();
+
+struct ScopedGuestWaitRelease {
+    ScopedGuestWaitRelease() { GuestWaitLeave(); }
+    ~ScopedGuestWaitRelease() { GuestWaitEnter(); }
+};
+
 RendererSessionState &R() { return *hm::probe::CurrentSession().renderer; }
 uint32_t CurrentPid() { return static_cast<uint32_t>(hm::probe::CurrentSession().logicalPid); }
 static std::atomic<uint32_t> g_backboardPid {0};
@@ -874,10 +882,14 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
     const uint64_t stencilFmt = Msg<uint64_t>(desc, "stencilAttachmentPixelFormat");
     const uint64_t samples = ResolveEffectiveSampleCount(
         HandleOf(self), std::max<uint64_t>(1, Msg<uint64_t>(desc, "rasterSampleCount")));
-    const uint64_t h = hm_metal_objc_device_new_render_pipeline_ex(
-        HandleOf(self), vh, fh, att,
-        attrs.data(), attrs.size(), layouts.data(), layouts.size(),
-        depthFmt, stencilFmt, samples);
+    uint64_t h = 0;
+    {
+        ScopedGuestWaitRelease releaseGate;
+        h = hm_metal_objc_device_new_render_pipeline_ex(
+            HandleOf(self), vh, fh, att,
+            attrs.data(), attrs.size(), layouts.data(), layouts.size(),
+            depthFmt, stencilFmt, samples);
+    }
     if (!h) {
         const std::string err = LastRustError();
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosCARenderer",
@@ -897,7 +909,11 @@ void *DeviceNewRenderPipelineOpts(void *self, void *, void *desc, uint64_t, void
 void *DeviceNewComputePipelineFn(void *self, void *, void *fn, void **errorOut) {
     const uint64_t fh = HandleOf(fn);
     if (!fh) return nullptr;
-    const uint64_t h = hm_metal_objc_device_new_compute_pipeline(HandleOf(self), fh);
+    uint64_t h = 0;
+    {
+        ScopedGuestWaitRelease releaseGate;
+        h = hm_metal_objc_device_new_compute_pipeline(HandleOf(self), fh);
+    }
     if (!h) {
         if (errorOut) *errorOut = MakeNSError(LastRustError());
         return nullptr;
@@ -1467,7 +1483,12 @@ void CBCommit(void *self, void *) {
         }
     }
     MsgVoid(self, "retain");
-    if (hm_metal_objc_command_buffer_commit(h) != 0) {
+    int32_t commitRc = 0;
+    {
+        ScopedGuestWaitRelease releaseGate;
+        commitRc = hm_metal_objc_command_buffer_commit(h);
+    }
+    if (commitRc != 0) {
         static std::atomic<uint32_t> s_commitFails {0};
         if (s_commitFails.fetch_add(1, std::memory_order_relaxed) < 16) {
             const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
@@ -1486,7 +1507,10 @@ void CBCommit(void *self, void *) {
     const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
     if ((hasCompHandler || hasPresentDrawables) && (bbPid == 0 || pid != bbPid)) {
         const auto t0 = std::chrono::steady_clock::now();
-        hm_metal_objc_command_buffer_wait(h, 5000);
+        {
+            ScopedGuestWaitRelease releaseGate;
+            hm_metal_objc_command_buffer_wait(h, 5000);
+        }
         const auto us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
@@ -1504,7 +1528,10 @@ void CBWait(void *self, void *) {
     const uint64_t h = HandleOf(self);
     if (h) {
         const auto t0 = std::chrono::steady_clock::now();
-        hm_metal_objc_command_buffer_wait(h, 5000);
+        {
+            ScopedGuestWaitRelease releaseGate;
+            hm_metal_objc_command_buffer_wait(h, 5000);
+        }
         const auto us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
@@ -1714,7 +1741,11 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
         ? ResolveEffectiveSampleCount(0, reqDefSamples)
         : 0;
 
-    const uint64_t encH = hm_metal_objc_command_buffer_render_encoder_ex(cbHandle, &info);
+    uint64_t encH = 0;
+    {
+        ScopedGuestWaitRelease releaseGate;
+        encH = hm_metal_objc_command_buffer_render_encoder_ex(cbHandle, &info);
+    }
     if (!encH) {
         static std::atomic<uint32_t> s_encFails {0};
         if (s_encFails.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -1841,7 +1872,12 @@ void EncDrawBaseInst(void *self, void *, uint64_t prim, uint64_t start, uint64_t
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
     const uint64_t eh = HandleOf(self);
-    if (hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst) != 0) {
+    int32_t drawRc = 0;
+    {
+        ScopedGuestWaitRelease releaseGate;
+        drawRc = hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst);
+    }
+    if (drawRc != 0) {
         static std::atomic<uint32_t> s_drawFails {0};
         if (s_drawFails.fetch_add(1, std::memory_order_relaxed) < 16) {
             const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
@@ -1862,7 +1898,12 @@ void EncDrawIdxBase(void *self, void *, uint64_t prim, uint64_t count, uint64_t 
     const uint64_t eh = HandleOf(self);
     const uint64_t ib = HandleOf(idxBuf);
     if (!ib) return;
-    if (hm_metal_objc_encoder_draw_indexed(eh, prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst) != 0) {
+    int32_t drawRc = 0;
+    {
+        ScopedGuestWaitRelease releaseGate;
+        drawRc = hm_metal_objc_encoder_draw_indexed(eh, prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst);
+    }
+    if (drawRc != 0) {
         static std::atomic<uint32_t> s_drawIdxFails {0};
         if (s_drawIdxFails.fetch_add(1, std::memory_order_relaxed) < 16) {
             const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
@@ -1881,7 +1922,10 @@ void EncDrawIdx(void *s, void *, uint64_t p, uint64_t c, uint64_t t, void *b, ui
 void EncEnd(void *self, void *) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbEndUs);
     const uint64_t h = TakeHandle(self, FacadeKind::RenderEncoder);
-    if (h) hm_metal_objc_encoder_end(h);
+    if (h) {
+        ScopedGuestWaitRelease releaseGate;
+        hm_metal_objc_encoder_end(h);
+    }
 }
 
 // ============================================================================

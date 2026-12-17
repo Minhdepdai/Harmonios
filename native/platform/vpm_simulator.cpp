@@ -1400,12 +1400,23 @@ struct PendingTouchMove {
     float y = 0.0f;
     uint64_t ts = 0;
 };
+extern "C" void hm_iokit_hid_queue_state(uint32_t *out_head, uint32_t *out_tail);
 std::mutex g_touchCoalesceMutex;
 PendingTouchMove g_pendingMoves[5] {};
 uint64_t g_lastMoveFlushNs = 0;
 
+inline uint32_t HidQueueUnreadBytes(uint32_t head, uint32_t tail)
+{
+    constexpr uint32_t kQueueCap = 65536u - 12u - 28u;
+    if (tail >= head) return tail - head;
+    return (kQueueCap - head) + tail;
+}
+
 void FlushCoalescedTouchMovesOnPresent(uint64_t nowNs)
 {
+    uint32_t qh = 0, qt = 0;
+    hm_iokit_hid_queue_state(&qh, &qt);
+    if (HidQueueUnreadBytes(qh, qt) > 380u) return;
     PendingTouchMove batch[5] {};
     bool any = false;
     {
@@ -2848,6 +2859,9 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
     if (phase == 1) {
         PendingTouchMove batch[5] {};
         bool doFlush = false;
+        uint32_t qh = 0, qt = 0;
+        hm_iokit_hid_queue_state(&qh, &qt);
+        const uint32_t unreadBytes = HidQueueUnreadBytes(qh, qt);
         {
             std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
             g_pendingMoves[finger] = PendingTouchMove {true, clampedX, clampedY, ts};
@@ -2856,10 +2870,11 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
             const uint64_t elapsedNs = (g_lastMoveFlushNs == 0 || nowNs <= g_lastMoveFlushNs)
                 ? minGapNs
                 : (nowNs - g_lastMoveFlushNs);
-            // Coalesce high-frequency (240Hz+) host touch samples to display VSync
-            // cadence (~120Hz) without stalling on frame present, so initial pan
-            // recognition before the first scroll repaint never throttles to 30Hz.
-            if (elapsedNs >= minGapNs) {
+            // Coalesce high-frequency host touch samples to display VSync cadence
+            // (~120Hz) AND backpressure on backboardd's IOSharedDataQueue (at most
+            // 1 unread event already in flight) so a slow render frame can never
+            // build up a multi-second backlog of stale MOVE coordinates.
+            if (elapsedNs >= minGapNs && unreadBytes <= 380u) {
                 for (uint32_t f = 0; f < 5; ++f) {
                     if (g_pendingMoves[f].pending) {
                         batch[f] = g_pendingMoves[f];

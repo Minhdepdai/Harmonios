@@ -1617,6 +1617,27 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             }
         }
         "hidutil" => {
+            let send_touch = |finger: u32, phase: u32, x: f32, y: f32| {
+                #[cfg(target_env = "ohos")]
+                {
+                    extern "C" {
+                        fn hm_ios_simulator_touch_c(
+                            finger: u32,
+                            phase: u32,
+                            norm_x: f32,
+                            norm_y: f32,
+                            time_ns: u64,
+                        );
+                    }
+                    unsafe {
+                        hm_ios_simulator_touch_c(finger, phase, x, y, 0);
+                    }
+                }
+                #[cfg(not(target_env = "ohos"))]
+                {
+                    super::iokit_sim::inject_hid_touch(finger, phase, x, y, 0);
+                }
+            };
             let now_ns = || {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1627,15 +1648,15 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             match sub {
                 "home" => {
                     // iPhone17,1 uses the FaceID bottom-edge Home indicator swipe.
-                    let steps = 12u64;
-                    super::iokit_sim::inject_hid_touch(1, 0, 0.5, 0.99, now_ns());
+                    let steps = 18u64;
+                    send_touch(0, 0, 0.5, 0.99);
                     for s in 1..steps {
-                        std::thread::sleep(std::time::Duration::from_millis(16));
+                        std::thread::sleep(std::time::Duration::from_millis(8));
                         let t = s as f32 / steps as f32;
-                        super::iokit_sim::inject_hid_touch(1, 1, 0.5, 0.99 - 0.34 * t, now_ns());
+                        send_touch(0, 1, 0.5, 0.99 - 0.34 * t);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(16));
-                    super::iokit_sim::inject_hid_touch(1, 2, 0.5, 0.65, now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    send_touch(0, 2, 0.5, 0.65);
                     (true, "hidutil: home swipe (0.500,0.990) -> (0.500,0.650)\n".to_string())
                 }
                 "lock" | "power" | "volup" | "voldown" => {
@@ -1661,9 +1682,9 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
                         let (w, h) = (dm.native_width, dm.native_height);
                         let nx = if x > 1.0 { (x / w.max(1) as f32).clamp(0.0, 1.0) } else { x };
                         let ny = if y > 1.0 { (y / h.max(1) as f32).clamp(0.0, 1.0) } else { y };
-                        super::iokit_sim::inject_hid_touch(1, 0, nx, ny, now_ns());
+                        send_touch(0, 0, nx, ny);
                         std::thread::sleep(std::time::Duration::from_millis(50));
-                        super::iokit_sim::inject_hid_touch(1, 2, nx, ny, now_ns());
+                        send_touch(0, 2, nx, ny);
                         (true, format!("hidutil: tap ({nx:.3}, {ny:.3})\n"))
                     }
                 }
@@ -1674,18 +1695,18 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
                     let y2 = args[5].parse::<f32>().unwrap_or(0.5);
                     let dur_ms = args.get(6).and_then(|s| s.parse::<u64>().ok()).unwrap_or(200).clamp(40, 2000);
                     let dm = super::iokit_sim::render_display_metrics();
-                        let (w, h) = (dm.native_width, dm.native_height);
+                    let (w, h) = (dm.native_width, dm.native_height);
                     let norm = |v: f32, max: u32| if v > 1.0 { (v / max.max(1) as f32).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) };
                     let (nx1, ny1, nx2, ny2) = (norm(x1, w), norm(y1, h), norm(x2, w), norm(y2, h));
-                    let steps = (dur_ms / 16).clamp(3, 60);
-                    super::iokit_sim::inject_hid_touch(1, 0, nx1, ny1, now_ns());
+                    let steps = (dur_ms / 8).clamp(4, 150);
+                    send_touch(0, 0, nx1, ny1);
                     for s in 1..steps {
                         std::thread::sleep(std::time::Duration::from_millis(dur_ms / steps));
                         let t = s as f32 / steps as f32;
-                        super::iokit_sim::inject_hid_touch(1, 1, nx1 + (nx2 - nx1) * t, ny1 + (ny2 - ny1) * t, now_ns());
+                        send_touch(0, 1, nx1 + (nx2 - nx1) * t, ny1 + (ny2 - ny1) * t);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(dur_ms / steps));
-                    super::iokit_sim::inject_hid_touch(1, 2, nx2, ny2, now_ns());
+                    send_touch(0, 2, nx2, ny2);
                     (true, format!("hidutil: swipe ({nx1:.3},{ny1:.3}) -> ({nx2:.3},{ny2:.3}) {dur_ms}ms\n"))
                 }
                 _ => {

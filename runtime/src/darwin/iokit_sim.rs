@@ -5954,8 +5954,19 @@ fn serve_iokit_request(
                 } else if selector == 18 && scalar_out >= 1 {
                     oscal[0] = 1;
                 } else if selector == 19 && scalar_out >= 1 {
-                    // Wait/query real 120Hz OH_NativeVSync timestamp (24 MHz Mach ticks)
-                    let (_, ts) = wait_next_vsync(20);
+                    // Wait/query real 120Hz OH_NativeVSync timestamp (24 MHz Mach ticks).
+                    // Release guestGate across the VSync wait so backboardd's HID touch
+                    // thread is never blocked while CARenderServer waits for VSync.
+                    let (_, ts) = if let (Some(leave), Some(enter)) =
+                        (process.wait_leave, process.wait_enter)
+                    {
+                        unsafe { leave() };
+                        let r = wait_next_vsync(20);
+                        unsafe { enter() };
+                        r
+                    } else {
+                        wait_next_vsync(20)
+                    };
                     let ts_ns = if ts != 0 { ts } else { monotonic_now_ns() };
                     oscal[0] = super::ns_to_mach_ticks(ts_ns);
                     if scalar_out >= 2 {
@@ -6657,6 +6668,28 @@ pub unsafe extern "C" fn hm_sim_get_render_geometry(
     }
     if !out_native_height.is_null() {
         unsafe { *out_native_height = m.native_height };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_iokit_hid_queue_state(out_head: *mut u32, out_tail: *mut u32) {
+    let hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (mut h, mut t) = (0u32, 0u32);
+    if let Some(svc) = hid
+        .services
+        .iter()
+        .find(|s| s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN)
+    {
+        if !svc.host_queue.is_null() {
+            h = (*(svc.host_queue.add(1) as *const AtomicU32)).load(Ordering::Acquire);
+            t = (*(svc.host_queue.add(2) as *const AtomicU32)).load(Ordering::Acquire);
+        }
+    }
+    if !out_head.is_null() {
+        *out_head = h;
+    }
+    if !out_tail.is_null() {
+        *out_tail = t;
     }
 }
 

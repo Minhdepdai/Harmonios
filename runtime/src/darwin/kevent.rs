@@ -191,6 +191,38 @@ pub struct StateTables {
 
 pub struct State {
     tables: Box<StateTables>,
+    wake_mu: std::sync::Mutex<u64>,
+    wake_cv: std::sync::Condvar,
+}
+
+impl State {
+    #[inline]
+    pub(crate) fn wake_workers(&self) {
+        let mut epoch = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch = epoch.wrapping_add(1);
+        self.wake_cv.notify_one();
+    }
+
+    #[inline]
+    pub(crate) fn wake_all_workers(&self) {
+        let mut epoch = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch = epoch.wrapping_add(1);
+        self.wake_cv.notify_all();
+    }
+
+    #[inline]
+    pub(crate) fn wake_epoch(&self) -> u64 {
+        *self.wake_mu.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn wait_workers(&self, observed: u64, timeout_ms: u32) {
+        let guard = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != observed {
+            return;
+        }
+        let dur = std::time::Duration::from_millis(u64::from(timeout_ms.max(1)));
+        let _ = self.wake_cv.wait_timeout(guard, dur);
+    }
 }
 
 impl std::ops::Deref for State {
@@ -217,7 +249,11 @@ impl Default for State {
             std::ptr::addr_of_mut!((*ptr).proc_watches).write(std::sync::Mutex::new(Vec::new()));
             Box::from_raw(ptr)
         };
-        Self { tables }
+        Self {
+            tables,
+            wake_mu: std::sync::Mutex::new(0),
+            wake_cv: std::sync::Condvar::new(),
+        }
     }
 }
 
@@ -425,6 +461,7 @@ impl State {
     pub(crate) fn dispatch_manager_message_arrived(&self) {
         if self.present.load(Ordering::Acquire) && self.enabled.load(Ordering::Acquire) {
             self.signal_manager();
+            self.wake_workers();
         }
     }
 
@@ -746,13 +783,18 @@ impl State {
 
     pub(crate) fn machport_message_arrived(&self, port: u32) {
         let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
+        let mut woke = false;
         for registration in &self.machports[..mp_hwm] {
             if registration.workloop.load(Ordering::Acquire) != 0
                 && registration.ident.load(Ordering::Acquire) == port as u64
                 && registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0
             {
                 registration.ready.store(true, Ordering::Release);
+                woke = true;
             }
+        }
+        if woke {
+            self.wake_workers();
         }
     }
 
@@ -1505,11 +1547,37 @@ fn dispatch_changes(
             stored_error = error;
         }
     }
+    if nchanges > 0 && stored_error == 0 {
+        process.workqueue.wake_workers();
+    }
     Some(if stored_error == 0 {
         Ok(output_count as u64)
     } else {
         Err(stored_error)
     })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_workqueue_epoch(process: *const Process) -> u64 {
+    process.as_ref().map(|p| p.workqueue.wake_epoch()).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_wait_workqueue(
+    process: *const Process,
+    observed_epoch: u64,
+    timeout_ms: u32,
+) {
+    if let Some(process) = process.as_ref() {
+        process.workqueue.wait_workers(observed_epoch, timeout_ms);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_wake_workqueue(process: *const Process) {
+    if let Some(process) = process.as_ref() {
+        process.workqueue.wake_all_workers();
+    }
 }
 
 /// # Safety
