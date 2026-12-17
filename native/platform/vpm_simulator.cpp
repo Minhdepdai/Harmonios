@@ -2111,6 +2111,8 @@ void RunVirtualProcessThread(SpawnJob job)
                 job.guestExecutable.find("/chronod") != std::string::npos ||
                 job.guestExecutable.find("/dasd") != std::string::npos ||
                 job.guestExecutable.find("/lsd") != std::string::npos ||
+                job.guestExecutable.find("coreservicesd") != std::string::npos ||
+                job.guestExecutable.find("containermanagerd") != std::string::npos ||
                 job.guestExecutable.find("localizationswitcherd") != std::string::npos ||
                 job.guestExecutable.find("iconservicesagent") != std::string::npos ||
                 job.guestExecutable.find("PosterBoard") != std::string::npos ||
@@ -2121,6 +2123,8 @@ void RunVirtualProcessThread(SpawnJob job)
                     arg1.find("notifyd") != std::string::npos ||
                     arg1.find("chronod") != std::string::npos ||
                     arg1.find("com.apple.lsd") != std::string::npos ||
+                    arg1.find("coreservicesd") != std::string::npos ||
+                    arg1.find("containermanagerd") != std::string::npos ||
                     arg1.find("dasd") != std::string::npos ||
                     arg1.find("localizationswitcherd") != std::string::npos ||
                     arg1.find("iconservices") != std::string::npos ||
@@ -2270,11 +2274,15 @@ void RunVirtualProcessThread(SpawnJob job)
         // PosterBoard fans out concurrent AppStoreDaemon/PosterFoundation tasks
         // alongside its store refresh queue and deadlocks with <= 8 workers.
         const bool isPosterBoard = job.guestExecutable.find("PosterBoard") != std::string::npos;
+        const bool isLsdCore =
+            job.guestExecutable.find("/lsd") != std::string::npos ||
+            job.guestExecutable.find("coreservicesd") != std::string::npos ||
+            job.guestExecutable.find("containermanagerd") != std::string::npos;
         owner->session.workqueueWorkerCount.store(
             isXpcProxy ? 1
             : (isSpringBoard || isBackboard) ? 24
             : (isLaunchd || isChronod || isDasd || isRunningboard || isPosterBoard) ? 16
-            : isForegroundApp ? 12
+            : (isForegroundApp || isLsdCore) ? 12
             : isIconServices ? 8
             : (isHeavyDaemon || isWallpaperService) ? 8
             : 6,

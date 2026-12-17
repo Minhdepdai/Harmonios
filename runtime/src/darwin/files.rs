@@ -394,6 +394,7 @@ const MAX_INODE_CACHE_ENTRIES: usize = 4096;
 #[derive(Default)]
 struct InodePathCache {
     entries: HashMap<(i32, u64), String>,
+    path_to_ino: HashMap<(i32, String), u64>,
     order: VecDeque<(i32, u64)>,
 }
 
@@ -420,18 +421,23 @@ pub(crate) fn record_inode_path(fsid: i32, ino: u64, guest_path: &str) {
     let key = (fsid, ino);
     if let Some(existing) = cache.entries.get_mut(&key) {
         if existing != trimmed {
-            *existing = trimmed.to_string();
+            let old = std::mem::replace(existing, trimmed.to_string());
+            cache.path_to_ino.remove(&(fsid, old));
+            cache.path_to_ino.insert((fsid, trimmed.to_string()), ino);
         }
         return;
     }
     if cache.entries.len() >= MAX_INODE_CACHE_ENTRIES {
         while let Some(evict_key) = cache.order.pop_front() {
-            if cache.entries.remove(&evict_key).is_some() {
+            if let Some(evicted_path) = cache.entries.remove(&evict_key) {
+                cache.path_to_ino.remove(&(evict_key.0, evicted_path));
                 break;
             }
         }
     }
-    cache.entries.insert(key, trimmed.to_string());
+    let owned = trimmed.to_string();
+    cache.path_to_ino.insert((fsid, owned.clone()), ino);
+    cache.entries.insert(key, owned);
     cache.order.push_back(key);
 }
 
@@ -447,6 +453,13 @@ pub(crate) fn lookup_inode_path(fsid: i32, ino: u64) -> Option<String> {
         .and_then(|cache| cache.entries.get(&(fsid, ino)).cloned())
 }
 
+fn lookup_path_inode(fsid: i32, guest_path: &str) -> Option<u64> {
+    inode_path_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.path_to_ino.get(&(fsid, guest_path.to_string())).copied())
+}
+
 fn resolve_parent_inode(process: &Process, fsid: i32, trimmed: &[u8]) -> u64 {
     let parent = match trimmed.iter().rposition(|&b| b == b'/') {
         Some(0) => b"/" as &[u8],
@@ -460,6 +473,11 @@ fn resolve_parent_inode(process: &Process, fsid: i32, trimmed: &[u8]) -> u64 {
         || parent == b"/System/Cryptexes/OS"
     {
         return 2;
+    }
+    if let Ok(parent_str) = std::str::from_utf8(parent) {
+        if let Some(cached_ino) = lookup_path_inode(fsid, parent_str) {
+            return cached_ino;
+        }
     }
     let Some(stat) = process.file_stat else {
         return 2;

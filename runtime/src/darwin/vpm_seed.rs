@@ -546,8 +546,9 @@ fn heal_stale_launchservices_csstore(
 
     let mut stale_lsdb = force_rebuild;
     let mut csstore_paths = Vec::new();
-    for caches in candidate_cache_dirs {
-        let Ok(files) = std::fs::read_dir(&caches) else {
+    let mut backup_paths = Vec::new();
+    for caches in &candidate_cache_dirs {
+        let Ok(files) = std::fs::read_dir(caches) else {
             continue;
         };
         for file in files.flatten() {
@@ -555,6 +556,10 @@ fn heal_stale_launchservices_csstore(
             let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if fname.ends_with(".csstore.known_good") {
+                backup_paths.push(p);
+                continue;
+            }
             if fname.ends_with(".csstore") {
                 csstore_paths.push(p.clone());
                 if !stale_lsdb
@@ -566,13 +571,51 @@ fn heal_stale_launchservices_csstore(
             }
         }
     }
-    if stale_lsdb {
-        for p in csstore_paths {
+    if force_rebuild {
+        for p in csstore_paths.iter().chain(backup_paths.iter()) {
             let _ = std::fs::remove_file(p);
         }
         let _ = std::fs::remove_file(
             var_dir.join("installd/Library/MobileInstallation/LastBuildInfo.plist"),
         );
+    } else if stale_lsdb {
+        for p in &csstore_paths {
+            let _ = std::fs::remove_file(p);
+        }
+        let mut restored = false;
+        for bp in &backup_paths {
+            if let Some(name) = bp.file_name().and_then(|n| n.to_str()) {
+                if let Some(orig_name) = name.strip_suffix(".known_good") {
+                    if file_contains_all_ascii_icase(bp, required_needles) {
+                        let target = bp.with_file_name(orig_name);
+                        if std::fs::copy(bp, &target).is_ok() {
+                            restored = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !restored {
+            let _ = std::fs::remove_file(
+                var_dir.join("installd/Library/MobileInstallation/LastBuildInfo.plist"),
+            );
+        }
+    } else {
+        // Snapshot validated LaunchServices `.csstore` files so a mid-write
+        // `aa force-stop` can restore instantaneously instead of triggering a
+        // full ~120s lsd rebuild.
+        for p in &csstore_paths {
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                if fname.starts_with("com.apple.LaunchServices-") {
+                    let backup = p.with_file_name(format!("{fname}.known_good"));
+                    let src_len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    let dst_len = std::fs::metadata(&backup).map(|m| m.len()).unwrap_or(0);
+                    if src_len > 0 && src_len != dst_len {
+                        let _ = std::fs::copy(p, &backup);
+                    }
+                }
+            }
+        }
     }
 }
 
