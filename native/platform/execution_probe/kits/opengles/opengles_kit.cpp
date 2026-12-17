@@ -218,6 +218,8 @@ std::mutex gEaglMutex;
 std::unordered_map<void *, EaglContextState> gEaglContexts;
 std::unordered_map<void *, GlkViewState> gGlkViews;
 thread_local void *gCurrentEaglContext = nullptr;
+thread_local EGLContext gThreadEglContext = nullptr;
+thread_local EGLSurface gThreadEglSurface = nullptr;
 thread_local GLuint gActiveScreenFbo = 0;
 void *gCachedEaglSharegroup = nullptr;
 EGLContext gSharedEglContext = nullptr;
@@ -236,28 +238,30 @@ struct CgPresentSyms {
     void *(*cgImageCreate)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, bool, uint32_t) = nullptr;
     void *rgbColorSpace = nullptr;
 };
-CgPresentSyms gCgSyms {};
+PerGuestState<CgPresentSyms> gCgSymsByGuest;
 
-void ResolveCgSyms()
+CgPresentSyms &ResolveCgSyms()
 {
-    if (gCgSyms.resolved) return;
-    gCgSyms.resolved = true;
+    CgPresentSyms &syms = gCgSymsByGuest.current();
+    if (syms.resolved) return syms;
+    syms.resolved = true;
     using DlsymFn = void *(*)(void *, const char *);
     const auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"));
-    if (!dlsymFn) return;
+    if (!dlsymFn) return syms;
     void *const rtld = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
     auto sym = [&](const char *name) -> void * {
         void *p = dlsymFn(rtld, name);
         return p ? reinterpret_cast<void *>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(p))) : nullptr;
     };
-    gCgSyms.cfDataCreate = reinterpret_cast<decltype(gCgSyms.cfDataCreate)>(sym("CFDataCreate"));
-    gCgSyms.cfRelease = reinterpret_cast<decltype(gCgSyms.cfRelease)>(sym("CFRelease"));
-    gCgSyms.cgColorSpaceCreateRGB = reinterpret_cast<decltype(gCgSyms.cgColorSpaceCreateRGB)>(sym("CGColorSpaceCreateDeviceRGB"));
-    gCgSyms.cgDataProviderCreateWithCFData = reinterpret_cast<decltype(gCgSyms.cgDataProviderCreateWithCFData)>(sym("CGDataProviderCreateWithCFData"));
-    gCgSyms.cgImageCreate = reinterpret_cast<decltype(gCgSyms.cgImageCreate)>(sym("CGImageCreate"));
-    if (gCgSyms.cgColorSpaceCreateRGB) {
-        gCgSyms.rgbColorSpace = gCgSyms.cgColorSpaceCreateRGB();
+    syms.cfDataCreate = reinterpret_cast<decltype(syms.cfDataCreate)>(sym("CFDataCreate"));
+    syms.cfRelease = reinterpret_cast<decltype(syms.cfRelease)>(sym("CFRelease"));
+    syms.cgColorSpaceCreateRGB = reinterpret_cast<decltype(syms.cgColorSpaceCreateRGB)>(sym("CGColorSpaceCreateDeviceRGB"));
+    syms.cgDataProviderCreateWithCFData = reinterpret_cast<decltype(syms.cgDataProviderCreateWithCFData)>(sym("CGDataProviderCreateWithCFData"));
+    syms.cgImageCreate = reinterpret_cast<decltype(syms.cgImageCreate)>(sym("CGImageCreate"));
+    if (syms.cgColorSpaceCreateRGB) {
+        syms.rgbColorSpace = syms.cgColorSpaceCreateRGB();
     }
+    return syms;
 }
 
 // Host GL function pointers resolved from HarmonyOS libGLESv3.so.
@@ -838,42 +842,44 @@ void PatchAllGuestGlGots()
 void PresentFboToLayer(GuestSceneCalls &calls, void *layer, GLuint fbo, int32_t w, int32_t h, bool flipY = false)
 {
     if (!layer || w <= 0 || h <= 0 || !gHost_glReadPixels || !gHost_glBindFramebuffer) return;
-    ResolveCgSyms();
-    if (!gCgSyms.cfDataCreate || !gCgSyms.cfRelease || !gCgSyms.cgDataProviderCreateWithCFData ||
-        !gCgSyms.cgImageCreate || !gCgSyms.rgbColorSpace) {
+    CgPresentSyms &syms = ResolveCgSyms();
+    if (!syms.cfDataCreate || !syms.cfRelease || !syms.cgDataProviderCreateWithCFData ||
+        !syms.cgImageCreate || !syms.rgbColorSpace) {
         return;
     }
     const size_t rowBytes = static_cast<size_t>(w) * 4;
     const size_t totalBytes = rowBytes * static_cast<size_t>(h);
-    gReadbackRaw.resize(totalBytes);
+    thread_local std::vector<uint8_t> tReadbackRaw;
+    thread_local std::vector<uint8_t> tReadbackFlip;
+    tReadbackRaw.resize(totalBytes);
 
     if (gHost_glPixelStorei) gHost_glPixelStorei(GL_PACK_ALIGNMENT, 4);
     gHost_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    gHost_glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, gReadbackRaw.data());
+    gHost_glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tReadbackRaw.data());
 
-    const uint8_t *pixels = gReadbackRaw.data();
+    const uint8_t *pixels = tReadbackRaw.data();
     if (flipY) {
-        gReadbackFlip.resize(totalBytes);
+        tReadbackFlip.resize(totalBytes);
         for (int32_t row = 0; row < h; ++row) {
             std::memcpy(
-                gReadbackFlip.data() + static_cast<size_t>(row) * rowBytes,
-                gReadbackRaw.data() + static_cast<size_t>(h - 1 - row) * rowBytes,
+                tReadbackFlip.data() + static_cast<size_t>(row) * rowBytes,
+                tReadbackRaw.data() + static_cast<size_t>(h - 1 - row) * rowBytes,
                 rowBytes);
         }
-        pixels = gReadbackFlip.data();
+        pixels = tReadbackFlip.data();
     }
-    void *cfData = gCgSyms.cfDataCreate(nullptr, pixels, static_cast<long>(totalBytes));
+    void *cfData = syms.cfDataCreate(nullptr, pixels, static_cast<long>(totalBytes));
     if (!cfData) return;
-    void *provider = gCgSyms.cgDataProviderCreateWithCFData(cfData);
-    gCgSyms.cfRelease(cfData);
+    void *provider = syms.cgDataProviderCreateWithCFData(cfData);
+    syms.cfRelease(cfData);
     if (!provider) return;
     // kCGBitmapByteOrder32Big (0 << 12) | kCGImageAlphaNoneSkipLast (5) = 5:
     // treats GL_RGBA buffer as opaque RGBX so GLES2 games that leave alpha=0
     // still present crisply without becoming transparent.
-    void *cgImage = gCgSyms.cgImageCreate(
+    void *cgImage = syms.cgImageCreate(
         static_cast<size_t>(w), static_cast<size_t>(h), 8, 32, rowBytes,
-        gCgSyms.rgbColorSpace, 5u, provider, nullptr, false, 0u);
-    gCgSyms.cfRelease(provider);
+        syms.rgbColorSpace, 5u, provider, nullptr, false, 0u);
+    syms.cfRelease(provider);
     if (!cgImage) return;
 
     void *txCls = calls.getClass("CATransaction");
@@ -885,7 +891,7 @@ void PresentFboToLayer(GuestSceneCalls &calls, void *layer, GLuint fbo, int32_t 
     if (txCls) {
         calls.callObject(txCls, "commit");
     }
-    gCgSyms.cfRelease(cgImage);
+    syms.cfRelease(cgImage);
     CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
 }
 
@@ -978,10 +984,10 @@ bool MakeEaglCurrentInternal(void *ctx)
 {
     if (!gEgl.ready) return true;
     if (!ctx) {
-        if (gEgl.currentContext != nullptr || gEgl.currentSurface != nullptr) {
+        if (gThreadEglContext != nullptr || gThreadEglSurface != nullptr) {
             gEgl.makeCurrent(gEgl.display, nullptr, nullptr, nullptr);
-            gEgl.currentSurface = nullptr;
-            gEgl.currentContext = nullptr;
+            gThreadEglSurface = nullptr;
+            gThreadEglContext = nullptr;
         }
         gCurrentEaglContext = nullptr;
         return true;
@@ -994,14 +1000,14 @@ bool MakeEaglCurrentInternal(void *ctx)
     }
     if (!eglCtx) return false;
     EGLSurface surf = gEgl.windowSurface ? gEgl.windowSurface : gEgl.dummySurface;
-    if (gEgl.currentContext == eglCtx && gEgl.currentSurface == surf) {
+    if (gThreadEglContext == eglCtx && gThreadEglSurface == surf) {
         gCurrentEaglContext = ctx;
         return true;
     }
     const EGLBoolean ok = gEgl.makeCurrent(gEgl.display, surf, surf, eglCtx);
     if (ok) {
-        gEgl.currentSurface = surf;
-        gEgl.currentContext = eglCtx;
+        gThreadEglSurface = surf;
+        gThreadEglContext = eglCtx;
         gCurrentEaglContext = ctx;
         if (gEgl.windowSurface && !gEgl.swapIntervalApplied && gEgl.swapInterval) {
             gEgl.swapInterval(gEgl.display, 0);
@@ -1050,12 +1056,21 @@ void *HookEaglInitWithApi(void *self, void *, uint64_t api)
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
                 "GLES driver: vendor=%{public}s renderer=%{public}s version=%{public}s",
                 vendor ? vendor : "?", renderer ? renderer : "?", version ? version : "?");
+            // Release from creator thread so a dedicated render thread can bind it.
+            gEgl.makeCurrent(gEgl.display, nullptr, nullptr, nullptr);
+            gThreadEglContext = nullptr;
+            gThreadEglSurface = nullptr;
         }
     }
     return self;
 }
 
 void *HookEaglInitWithApiSharegroup(void *self, void *, uint64_t api, void *)
+{
+    return HookEaglInitWithApi(self, nullptr, api);
+}
+
+void *HookEaglInitWithApiProperties(void *self, void *, uint64_t api, void *)
 {
     return HookEaglInitWithApi(self, nullptr, api);
 }
@@ -1162,8 +1177,11 @@ bool HookEaglPresentRenderbuffer(void *self, void *, uint64_t)
         }
     }
 
-    SyncDirectEglSurfaceIfNeeded();
-    if (MakeEaglCurrentInternal(self) &&
+    const bool inFullSim = CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire);
+    if (!inFullSim) {
+        SyncDirectEglSurfaceIfNeeded();
+    }
+    if (!inFullSim && MakeEaglCurrentInternal(self) &&
         gEgl.windowSurface != nullptr && gEgl.swapBuffers != nullptr &&
         gEgl.winWidth > 0 && gEgl.winHeight > 0 &&
         w > 0 && h > 0 &&
@@ -1209,13 +1227,26 @@ bool HookEaglPresentRenderbuffer(void *self, void *, uint64_t)
         return true;
     }
 
-    if (layer && w > 0 && h > 0 && gHost_glGetIntegerv) {
+    if (layer && w > 0 && h > 0 && gHost_glGetIntegerv && MakeEaglCurrentInternal(self)) {
         GLint fbo = 0;
         gHost_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
         GuestSceneCalls calls;
-        PresentFboToLayer(calls, layer, static_cast<GLuint>(fbo), w, h, /*flipY=*/false);
+        PresentFboToLayer(calls, layer, static_cast<GLuint>(fbo), w, h, /*flipY=*/inFullSim);
+        static std::atomic<unsigned> presentLogs {0};
+        const unsigned n = presentLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 5 || (n % 300) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
+                "EAGL presentRenderbuffer->layer n=%{public}u size=%{public}dx%{public}d fbo=%{public}d layer=%{public}p",
+                n, w, h, fbo, layer);
+        }
     }
+    PumpAudioUnits();
     return true;
+}
+
+bool HookEaglPresentRenderbufferWithDouble(void *self, void *sel, uint64_t target, double)
+{
+    return HookEaglPresentRenderbuffer(self, sel, target);
 }
 
 bool HookEaglReturnNo(void *, void *)
@@ -1530,8 +1561,10 @@ void HookGlkViewDisplay(void *self, void *)
 
     void *layer = calls.callObject(self, "layer");
     if (layer) {
-        PresentFboToLayer(calls, layer, st.fbo, st.width, st.height);
+        PresentFboToLayer(calls, layer, st.fbo, st.width, st.height,
+            /*flipY=*/CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire));
     }
+    PumpAudioUnits();
     if (st.frameCount <= 3 || (st.frameCount % 300) == 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
             "GLKView display frame=%{public}llu size=%{public}dx%{public}d delegate=%{public}p",
@@ -1575,7 +1608,7 @@ void ResetOpenGLESKit()
     gGlkViews.clear();
     gCachedEaglSharegroup = nullptr;
     gSharedEglContext = nullptr;
-    gCgSyms = {};
+    gCgSymsByGuest.current() = {};
 }
 
 bool IsOpenGLESActive()
@@ -1601,10 +1634,13 @@ bool InstallOpenGLESKit(GuestSceneCalls &calls)
 
     SwizzleInstanceMethod(calls, eaglCls, "initWithAPI:", reinterpret_cast<void *>(HookEaglInitWithApi));
     SwizzleInstanceMethod(calls, eaglCls, "initWithAPI:sharegroup:", reinterpret_cast<void *>(HookEaglInitWithApiSharegroup));
+    SwizzleInstanceMethod(calls, eaglCls, "initWithAPI:properties:", reinterpret_cast<void *>(HookEaglInitWithApiProperties));
     SwizzleInstanceMethod(calls, eaglCls, "API", reinterpret_cast<void *>(HookEaglApi));
     SwizzleInstanceMethod(calls, eaglCls, "sharegroup", reinterpret_cast<void *>(HookEaglSharegroup));
     SwizzleInstanceMethod(calls, eaglCls, "renderbufferStorage:fromDrawable:", reinterpret_cast<void *>(HookEaglRenderbufferStorageFromDrawable));
     SwizzleInstanceMethod(calls, eaglCls, "presentRenderbuffer:", reinterpret_cast<void *>(HookEaglPresentRenderbuffer));
+    SwizzleInstanceMethod(calls, eaglCls, "presentRenderbuffer:atTime:", reinterpret_cast<void *>(HookEaglPresentRenderbufferWithDouble));
+    SwizzleInstanceMethod(calls, eaglCls, "presentRenderbuffer:afterMinimumDuration:", reinterpret_cast<void *>(HookEaglPresentRenderbufferWithDouble));
     SwizzleInstanceMethod(calls, eaglCls, "isMultiThreaded", reinterpret_cast<void *>(HookEaglReturnNo));
     SwizzleInstanceMethod(calls, eaglCls, "setMultiThreaded:", reinterpret_cast<void *>(HookEaglSetBoolNoop));
     SwizzleInstanceMethod(calls, eaglCls, "dealloc", reinterpret_cast<void *>(HookEaglDealloc));

@@ -1,8 +1,10 @@
 #include "internal.h"
 #include "scene.h"
+#include "kits/audio/audio_kit.h"
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/control_center/control_center_kit.h"
 #include "kits/iconservices/iconservices_kit.h"
+#include "kits/opengles/opengles_kit.h"
 #include "ca_layer_renderer.h"
 
 extern "C" const char *hm_metal_objc_last_error();
@@ -117,6 +119,20 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     CurrentSession().customArgv[0].find(".appex/") == std::string::npos &&
                     CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos) {
                     (void)hm::probe::kits::InstallIconServicesKit(ccCalls);
+                    if (hm::probe::kits::InstallOpenGLESKit(ccCalls)) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
+                            "Installed OpenGL ES kit bridge for simulator pid=%{public}llu exe=%{public}s",
+                            static_cast<unsigned long long>(CurrentSession().logicalPid),
+                            CurrentSession().customArgv[0].c_str());
+                    }
+                    const int audioInstalled = hm::probe::kits::InstallAudioKit(ccCalls);
+                    if (audioInstalled > 0) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                            "Installed Audio kit bridge count=%{public}d for simulator pid=%{public}llu exe=%{public}s",
+                            audioInstalled,
+                            static_cast<unsigned long long>(CurrentSession().logicalPid),
+                            CurrentSession().customArgv[0].c_str());
+                    }
                 }
             }
             if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {
