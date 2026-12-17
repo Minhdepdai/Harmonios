@@ -329,7 +329,7 @@ const SIMULATOR_ROOT_FILES: &[&str] = &[
     "System/Library/CoreServices/SystemVersion.plist",
 ];
 
-pub const ROOTFS_EXTRACT_VERSION: &str = "full-blacklist-v9\n";
+pub const ROOTFS_EXTRACT_VERSION: &str = "full-unfiltered-v10\n";
 pub const ROOTFS_MANIFEST_FILE: &str = ".rootfs_manifest.tsv";
 pub const ROOTFS_EXTRACT_STAMP_REL: &str = "System/Library/Caches/harmonios/.rootfs_extract_version";
 pub const ROOTFS_FULL_UPGRADE_TOKEN: &str = "__FULL_ROOTFS__";
@@ -366,215 +366,28 @@ pub fn is_kept_lproj_dir(name: &str) -> bool {
             && matches!(stem.as_bytes()[2], b'_' | b'-'))
 }
 
-/// Default-full APFS extraction filter: extract all RootFS/SystemOS configs,
-/// frameworks, bundles, HIDPlugins, ExtensionKit, Keychains, and system apps,
-/// excluding only large caches/firmware/ML models/voice/non-en-zh localizations.
-pub fn should_skip_rootfs_entry(guest_rel: &str, name: &str, is_dir: bool) -> bool {
+/// Full unfiltered APFS extraction filter: extract every RootFS/SystemOS file
+/// (fonts, frameworks, assets, localizations, keyboards, configs, system apps)
+/// with no size cap or content blacklist, skipping only raw `dyld_shared_cache`
+/// blobs (already compiled into `libhm_ioscache.so` + `cache-data.pack` and
+/// symlinked at runtime) and `private/var/vm`.
+pub fn should_skip_rootfs_entry(guest_rel: &str, _name: &str, _is_dir: bool) -> bool {
     let trimmed = guest_rel.trim_start_matches('/');
     let rel = trimmed
         .strip_prefix("System/Cryptexes/OS/")
         .unwrap_or(trimmed);
-    const EXCLUDED_PATH_PREFIXES: &[&str] = &[
+    const STRUCTURAL_EXCLUDES: &[&str] = &[
         "System/Library/Caches/com.apple.dyld",
-        "System/DriverKit",
-        "usr/standalone/firmware",
-        "usr/share/firmware",
-        "System/Library/AssetsV2",
-        "System/Library/PreinstalledAssetsV2",
-        "System/Library/Fonts",
-        "System/Library/NanoTimeKit",
-        "System/Library/NanoPreferenceBundles",
-        "System/Library/OnBoardingBundles",
-        "System/Library/ProductDocuments",
-        "System/Library/Carrier Bundles",
-        "System/Library/ImagingNetworks",
-        "System/Library/Audio",
-        "System/Library/AppPlaceholders",
-        "System/Library/Speech",
-        "System/Library/VoiceServices",
-        "System/Library/LinguisticData",
-        "System/Library/Assistant/SiriVocabulary",
-        "System/Library/PrivateFrameworks/SiriTTSService.framework",
-        "System/Library/PrivateFrameworks/CoreSpeech.framework",
-        "System/Library/PrivateFrameworks/VoiceTrigger.framework",
-        "Library/Dictionaries",
-        "Library/Audio",
-        "Library/Ringtones",
+        "System/DriverKit/System/Library/dyld",
         "private/var/vm",
-        "Developer",
     ];
-    if EXCLUDED_PATH_PREFIXES
+    STRUCTURAL_EXCLUDES
         .iter()
         .any(|p| rel_matches_prefix(rel, p))
-    {
-        return true;
-    }
-
-    const EXCLUDED_SUFFIXES: &[&str] = &[
-        ".mlmodelc",
-        ".mlmodel",
-        ".mlpackage",
-        ".mlweights",
-        ".espresso.weights",
-        ".espresso.net",
-        ".espresso.shape",
-        ".dictionary",
-        ".mil",
-        ".weights",
-        ".ane",
-        ".caffemodel",
-        ".mov",
-        ".mp4",
-        ".m4v",
-        ".caf",
-        ".aiff",
-        ".m4a",
-        ".ktx",
-        ".astc",
-        ".heic",
-        ".heif",
-        ".tbd",
-    ];
-    if EXCLUDED_SUFFIXES
-        .iter()
-        .any(|suf| ends_with_ignore_ascii_case(name, suf))
-        && !(rel_matches_prefix(rel, "usr/libexec")
-            || rel_matches_prefix(rel, "System/Library/DuetActivityScheduler")
-            || name.eq_ignore_ascii_case("freezer_app_ranking_model.mlmodelc"))
-    {
-        return true;
-    }
-
-    if is_dir {
-        if matches!(
-            name,
-            "SC_Info"
-                | "Watch"
-                | "_CodeSignature"
-                | "Dictionaries"
-                | "LinguisticData"
-                | "VoiceServices"
-                | "Speech"
-        ) || PRUNED_POSTER_APPS.contains(&name)
-        {
-            return true;
-        }
-        if ends_with_ignore_ascii_case(name, ".lproj") && !is_kept_lproj_dir(name) {
-            return true;
-        }
-    }
-    false
 }
 
-fn max_bytes_for_rootfs_entry(guest_rel: &str, name: &str) -> Option<u64> {
-    let trimmed = guest_rel.trim_start_matches('/');
-    let rel = trimmed
-        .strip_prefix("System/Cryptexes/OS/")
-        .unwrap_or(trimmed);
-    const UNLIMITED_PREFIXES: &[&str] = &[
-        "sbin",
-        "usr",
-        "bin",
-        "Applications",
-        "private/var/staged_system_apps",
-        "var/staged_system_apps",
-        "System/Applications",
-        "Library/Wallpaper",
-        "System/Library/CoreServices",
-        "System/Library/ExtensionKit/Extensions",
-        "System/Library/HIDPlugins",
-        "System/Library/DuetActivityScheduler",
-        "System/Library/PrivateFrameworks/PlugInKitDaemon.framework",
-        "System/Library/PrivateFrameworks/SFSymbols.framework",
-        "System/Library/PrivateFrameworks/UIKitCore.framework",
-        "System/Library/PrivateFrameworks/TextInputUI.framework",
-        "System/Library/TextInput",
-        "private/etc",
-    ];
-    if UNLIMITED_PREFIXES
-        .iter()
-        .any(|p| rel_matches_prefix(rel, p))
-        || rel.contains("/Support/")
-    {
-        return None;
-    }
-    const CONFIG_SUFFIXES: &[&str] = &[
-        ".plist",
-        ".loctable",
-        ".strings",
-        ".stringsdict",
-        ".xcstrings",
-        ".json",
-        ".xml",
-        ".yaml",
-        ".yml",
-        ".txt",
-        ".conf",
-        ".cfg",
-        ".sb",
-        ".policy",
-        ".entitlements",
-        ".der",
-        ".pem",
-        ".cer",
-        ".crt",
-        ".p12",
-        ".db",
-        ".sqlite",
-        ".sqlite3",
-        ".sql",
-        ".nib",
-        ".storyboardc",
-        ".mom",
-        ".momd",
-        ".omo",
-        ".csstore",
-    ];
-    if CONFIG_SUFFIXES
-        .iter()
-        .any(|suf| ends_with_ignore_ascii_case(name, suf))
-    {
-        return Some(8 * 1024 * 1024);
-    }
-    if ends_with_ignore_ascii_case(name, ".metallib")
-        || ends_with_ignore_ascii_case(name, ".kb")
-        || ends_with_ignore_ascii_case(name, ".artwork")
-    {
-        return Some(32 * 1024 * 1024);
-    }
-    if ends_with_ignore_ascii_case(name, ".car")
-        && [
-            "System/Library/PrivateFrameworks/CoreUI.framework",
-            "System/Library/PrivateFrameworks/UIKitCore.framework",
-            "System/Library/PrivateFrameworks/SpringBoardServices.framework",
-            "System/Library/PrivateFrameworks/SpringBoardUI.framework",
-            "System/Library/PrivateFrameworks/SpringBoardHome.framework",
-            "System/Library/PrivateFrameworks/PaperBoardUI.framework",
-            "System/Library/PrivateFrameworks/PosterBoard.framework",
-            "System/Library/PrivateFrameworks/PosterKit.framework",
-            "System/Library/PrivateFrameworks/PosterBoardUI.framework",
-            "System/Library/PrivateFrameworks/PosterBoardUIServices.framework",
-            "System/Library/PrivateFrameworks/PosterBoardServices.framework",
-            "System/Library/PrivateFrameworks/PosterFoundation.framework",
-            "System/Library/PrivateFrameworks/IconServices.framework",
-            "System/Library/PrivateFrameworks/ChronoServices.framework",
-            "System/Library/PrivateFrameworks/ChronoUIServices.framework",
-            "System/Library/PrivateFrameworks/CoreMaterial.framework",
-            "System/Library/PrivateFrameworks/MaterialKit.framework",
-            "System/Library/PrivateFrameworks/CoverSheet.framework",
-            "System/Library/PrivateFrameworks/SpotlightUIInternal.framework",
-            "System/Library/PrivateFrameworks/SearchUI.framework",
-            "System/Library/PrivateFrameworks/EmojiFoundation.framework",
-            "System/Library/PrivateFrameworks/PreferencesUI.framework",
-            "System/Library/Frameworks/WidgetKit.framework",
-            "System/Library/Frameworks/SwiftUI.framework",
-        ]
-        .iter()
-        .any(|p| rel_matches_prefix(rel, p))
-    {
-        return Some(32 * 1024 * 1024);
-    }
-    Some(256 * 1024)
+fn max_bytes_for_rootfs_entry(_guest_rel: &str, _name: &str) -> Option<u64> {
+    None
 }
 
 fn write_rootfs_extract_stamp(ios_root: &Path) -> Result<()> {
@@ -3941,17 +3754,20 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
                 }
             },
         )?;
-        if shard_writer.is_none() {
-            super::emit_progress(48, "正在提取字体、Metal 着色器与系统应用...");
-            let _ = ipsw_fs::extract_sysroot_resources_with_reader(
-                &summary.build_version,
-                Some(&mut rf_reader),
-                None,
-                None,
-                false,
-                sysroot_dir,
-            );
-        }
+        // Always extract curated sysroot fonts (`System/Library/Fonts/*`,
+        // `PingFangUI.ttc`, `UnicodeSupport`) directly from `rf_reader`:
+        // `extract_volume_streaming` skips `System/Library/Fonts` and caps
+        // large `.ttc` files, so in-flight mirroring never sees them.
+        // Already-cached files in `sysroot_dir` are skipped in O(1).
+        super::emit_progress(48, "正在提取字体、Metal 着色器与系统应用...");
+        let _ = ipsw_fs::extract_sysroot_resources_with_reader(
+            &summary.build_version,
+            Some(&mut rf_reader),
+            None,
+            None,
+            false,
+            sysroot_dir,
+        );
         system_apps_extracted =
             ipsw_fs::extract_system_apps_from_reader(&mut rf_reader, &sysroot_dir.join("system_apps"))?;
         rf_readers.push(rf_reader);
@@ -4685,9 +4501,8 @@ mod tests {
     }
 
     #[test]
-    fn rootfs_blacklist_excludes_bloat_and_keeps_system_configs() {
-        // Must skip heavy caches, firmware, ML models, Siri/speech/dictionaries,
-        // non-Base/en/zh localizations, poster proxy apps, SC_Info, Watch, _CodeSignature.
+    fn rootfs_full_extraction_only_skips_dyld_cache_and_vm() {
+        // Must only skip raw dyld shared cache blobs (compiled into libhm_ioscache.so) and private/var/vm.
         assert!(should_skip_rootfs_entry(
             "System/Library/Caches/com.apple.dyld",
             "com.apple.dyld",
@@ -4699,183 +4514,64 @@ mod tests {
             false
         ));
         assert!(should_skip_rootfs_entry(
-            "usr/standalone/firmware/sep-firmware.img4",
-            "sep-firmware.img4",
+            "System/DriverKit/System/Library/dyld/dyld_shared_cache_arm64e",
+            "dyld_shared_cache_arm64e",
             false
         ));
         assert!(should_skip_rootfs_entry(
-            "System/Library/PrivateFrameworks/Foo.framework/Model.mlmodelc",
-            "Model.mlmodelc",
-            true
+            "private/var/vm/swapfile0",
+            "swapfile0",
+            false
         ));
-        assert!(should_skip_rootfs_entry(
-            "System/Library/Speech/Voices",
-            "Voices",
-            true
+
+        // Everything else (fonts, frameworks, keyboards, localizations, assets, apps) must be kept with no size cap.
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/Fonts/Core/SFUI.ttf",
+            "SFUI.ttf",
+            false
         ));
-        assert!(should_skip_rootfs_entry(
+        assert!(!should_skip_rootfs_entry(
+            "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+            "PingFangUI.ttc",
+            false
+        ));
+        assert!(!should_skip_rootfs_entry(
             "System/Library/PrivateFrameworks/CoreUI.framework/fr.lproj",
             "fr.lproj",
             true
         ));
         assert!(!should_skip_rootfs_entry(
-            "Library/Wallpaper/Collections/default.heic",
-            "default.plist",
-            false
-        ));
-        assert!(!should_skip_rootfs_entry(
-            "System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
-            "CollectionsPoster",
-            false
-        ));
-        assert!(max_bytes_for_rootfs_entry(
-            "System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
-            "CollectionsPoster",
-        )
-        .is_none());
-        assert!(should_skip_rootfs_entry(
-            "Applications/Calculator.app/SC_Info",
-            "SC_Info",
-            true
-        ));
-        assert!(should_skip_rootfs_entry(
-            "Applications/Health.app/Watch",
-            "Watch",
-            true
-        ));
-        assert!(should_skip_rootfs_entry(
-            "Applications/Preferences.app/_CodeSignature",
-            "_CodeSignature",
-            true
-        ));
-
-        // Must keep Base/en/zh localizations, configs, plists, HIDPlugins, Keychains, apps, daemons.
-        assert!(is_kept_lproj_dir("Base.lproj"));
-        assert!(is_kept_lproj_dir("en.lproj"));
-        assert!(is_kept_lproj_dir("en_US.lproj"));
-        assert!(is_kept_lproj_dir("zh-Hans.lproj"));
-        assert!(is_kept_lproj_dir("zh_CN.lproj"));
-        assert!(!should_skip_rootfs_entry(
-            "System/Library/PrivateFrameworks/CoreUI.framework/zh-Hans.lproj",
-            "zh-Hans.lproj",
+            "System/Library/PrivateFrameworks/Foo.framework/Model.mlmodelc",
+            "Model.mlmodelc",
             true
         ));
         assert!(!should_skip_rootfs_entry(
-            "System/Library/DuetActivityScheduler/Info.plist",
-            "Info.plist",
-            false
-        ));
-        assert!(!should_skip_rootfs_entry(
-            "usr/libexec/freezer_app_ranking_model.mlmodelc",
-            "freezer_app_ranking_model.mlmodelc",
+            "System/Library/Speech/Voices",
+            "Voices",
             true
-        ));
-        assert!(!should_skip_rootfs_entry(
-            "System/Library/DuetActivityScheduler/freezer_app_ranking_model.mlmodelc",
-            "freezer_app_ranking_model.mlmodelc",
-            true
-        ));
-        assert!(!should_skip_rootfs_entry(
-            "System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd",
-            "sleepd",
-            false
-        ));
-        assert!(
-            max_bytes_for_rootfs_entry(
-                "System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSImage.framework/default.metallib",
-                "default.metallib",
-            )
-            .is_none_or(|limit| limit >= 24 * 1024 * 1024)
-        );
-        assert!(
-            max_bytes_for_rootfs_entry(
-                "System/Library/Frameworks/QuartzCore.framework/default.metallib",
-                "default.metallib",
-            )
-            .is_none_or(|limit| limit >= 24 * 1024 * 1024)
-        );
-        assert!(!should_skip_rootfs_entry(
-            "System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin",
-            "IOHIDEventServicePlugin.plugin",
-            true
-        ));
-        assert!(!should_skip_rootfs_entry(
-            "System/Library/ExtensionKit",
-            "ExtensionKit",
-            true
-        ));
-        assert!(!should_skip_rootfs_entry(
-            "System/Library/Keychains/cert.der",
-            "cert.der",
-            false
-        ));
-        assert!(!should_skip_rootfs_entry(
-            "Applications/Preferences.app/Info.plist",
-            "Info.plist",
-            false
         ));
         assert!(!should_skip_rootfs_entry(
             "System/Library/Caches/harmonios/.rootfs_extract_version",
             ".rootfs_extract_version",
             false
         ));
-        assert!(should_skip_rootfs_entry(
-            "System/DriverKit/System/Library/dyld/dyld_shared_cache_arm64e",
-            "dyld_shared_cache_arm64e",
-            false
-        ));
-        assert!(should_skip_rootfs_entry(
-            "System/Library/PrivateFrameworks/Foo.framework/model.mil",
-            "model.mil",
-            false
-        ));
-        assert_eq!(max_bytes_for_rootfs_entry("sbin/launchd", "launchd"), None);
         assert_eq!(
             max_bytes_for_rootfs_entry(
-                "System/Library/PrivateFrameworks/DragUI.framework/Support/druid",
-                "druid"
+                "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+                "PingFangUI.ttc"
             ),
             None
-        );
-        assert_eq!(
-            max_bytes_for_rootfs_entry(
-                "System/Library/PrivateFrameworks/CoreUI.framework/Assets.car",
-                "Assets.car"
-            ),
-            Some(32 * 1024 * 1024)
         );
         assert_eq!(
             max_bytes_for_rootfs_entry(
                 "System/Library/PrivateFrameworks/VisionCore.framework/weights.bin",
                 "weights.bin"
             ),
-            Some(256 * 1024)
-        );
-        assert_eq!(
-            max_bytes_for_rootfs_entry(
-                "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
-                "PlugInKitDaemon"
-            ),
             None
         );
-        assert!(is_newly_allowed_since_v3(
-            "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
-            "PlugInKitDaemon"
-        ));
-        assert_eq!(
-            max_bytes_for_rootfs_entry(
-                "System/Library/PrivateFrameworks/PosterKit.framework/Assets.car",
-                "Assets.car"
-            ),
-            Some(32 * 1024 * 1024)
-        );
-        assert_eq!(
-            max_bytes_for_rootfs_entry(
-                "System/Library/PrivateFrameworks/VisionCore.framework/Info.plist",
-                "Info.plist"
-            ),
-            Some(8 * 1024 * 1024)
-        );
+        assert!(is_kept_lproj_dir("Base.lproj"));
+        assert!(is_kept_lproj_dir("en.lproj"));
+        assert!(is_kept_lproj_dir("zh-Hans.lproj"));
     }
 
     #[test]

@@ -662,16 +662,18 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             // swtch_pri / swtch: yield without holding guestGate.
             // On Linux, sched_yield() returns in ~200ns when idle cores exist,
             // causing Intel TBB worker spin-loops (e.g. MercuryPosterExtension
-            // Celosia) to burn 6+ cores at ~990k traps/s and starve SpringBoard.
-            // Keep zero-latency sched_yield() for short spinlocks, then apply
-            // gentle nanosleep backoff on sustained consecutive spin-waits.
+            // Celosia) to burn cores and starve SpringBoard. Keep zero-latency
+            // sched_yield() for short spinlocks, then apply gentle nanosleep
+            // backoff on sustained consecutive spin-waits.
+            // Note: thread_switch (-61) is handled in ports.rs with a 5ms burst
+            // window so SpringBoard's SWITCH_OPTION_DEPRESS handoffs never stall.
             recordSyscallPerf(fastNum, true, 0, 0, 0);
             const uint32_t spins = ++t_consecutiveSwtchPri;
             if (spins <= 16) {
                 sched_yield();
             } else {
                 struct timespec ts {};
-                ts.tv_nsec = (spins <= 64) ? 50000L : 500000L; // 50us -> 500us
+                ts.tv_nsec = (spins <= 64) ? 50000L : ((spins <= 128) ? 500000L : 2000000L); // 50us -> 500us -> 2ms
                 nanosleep(&ts, nullptr);
             }
             state.regs[0] = 0;

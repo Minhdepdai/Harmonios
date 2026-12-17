@@ -3917,30 +3917,102 @@ impl MachHub {
                 }
             }
         }
+        if dest_pid == 1 && (sender_role & ROLE_SPRINGBOARD) != 0 {
+            static SB_TO_L_CNT: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = SB_TO_L_CNT.fetch_add(1, Ordering::Relaxed);
+            if n >= 2000 && n % 2000 == 0 {
+                let msg_id = read_u32(&bytes, 20);
+                let svc = bytes
+                    .windows(10)
+                    .position(|w| w == b"com.apple.")
+                    .map(|p| {
+                        let slice = &bytes[p..bytes.len().min(p + 64)];
+                        let end = slice
+                            .iter()
+                            .position(|&b| !(0x21..=0x7e).contains(&b))
+                            .unwrap_or(slice.len());
+                        String::from_utf8_lossy(&slice[..end]).into_owned()
+                    })
+                    .unwrap_or_else(|| "?".to_string());
+                crate::darwin::xpc::console_line(
+                    sender,
+                    format_args!(
+                        "SimSbToLaunchd n={} id=0x{:x} len={} svc={}",
+                        n,
+                        msg_id,
+                        bytes.len(),
+                        svc
+                    ),
+                );
+            }
+        }
         let absent_storm_sleep_ms: u64 = if dest_pid == 1
             && bytes.len() >= 48
             && read_u32(&bytes, 20) == 0x4000_0324
         {
             let tail = &bytes[48..bytes.len().min(256)];
-            let is_absent_storm_svc = tail.windows(16).any(|w| w == b"com.apple.cloudd")
-                || tail.windows(24).any(|w| w == b"com.apple.manageddeviced")
-                || tail.windows(16).any(|w| w == b"com.apple.pearld")
-                || tail
-                    .windows(27)
-                    .any(|w| w == b"com.apple.biome.access.user");
-            if is_absent_storm_svc {
-                let sender_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
-                if sender_exe.ends_with("/securityd")
-                    || sender_exe.ends_with("/appprotectiond")
-                    || sender_exe.ends_with("/profiled")
-                    || sender_exe.ends_with("/mobiletimerd")
-                {
-                    20
+            if tail
+                .windows(42)
+                .any(|w| w == b"com.apple.NeighborhoodActivityConduitServi")
+            {
+                // SpringBoard's background thread hammers launchd ~350x/s (~35k traps/s)
+                // looking up this absent SharePlay/Nearby service; skip the first 8 calls
+                // so boot has zero delay, then apply 250ms backoff to cut the storm by 99%.
+                static NAC_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if NAC_CNT.fetch_add(1, Ordering::Relaxed) >= 8 {
+                    250
+                } else {
+                    0
+                }
+            } else if tail
+                .windows(28)
+                .any(|w| w == b"com.apple.sleepd.sleepserver")
+            {
+                // SpringBoard (and mobiletimerd) hammer launchd ~170x/s (~15k traps/2s)
+                // looking up absent sleepd.sleepserver; skip the first 8 calls so boot
+                // has zero delay, then apply 250ms backoff.
+                static SLEEPD_CNT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if SLEEPD_CNT.fetch_add(1, Ordering::Relaxed) >= 8 {
+                    250
                 } else {
                     0
                 }
             } else {
-                0
+                let is_absent_storm_svc = tail.windows(16).any(|w| w == b"com.apple.cloudd")
+                    || tail.windows(24).any(|w| w == b"com.apple.manageddeviced")
+                    || tail.windows(16).any(|w| w == b"com.apple.pearld")
+                    || tail.windows(28).any(|w| w == b"com.apple.sleepd.sleepserver")
+                    || tail
+                        .windows(27)
+                        .any(|w| w == b"com.apple.biome.access.user")
+                    || tail
+                        .windows(40)
+                        .any(|w| w == b"com.apple.PerfPowerTelemetryClientRegist");
+                if is_absent_storm_svc {
+                    let sender_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
+                    if sender_exe.ends_with("/securityd")
+                        || sender_exe.ends_with("/appprotectiond")
+                        || sender_exe.ends_with("/profiled")
+                        || sender_exe.ends_with("/mobiletimerd")
+                        || sender_exe.ends_with("/dasd")
+                    {
+                        // Skip the first 16 calls so boot initialization of dasd/profiled/
+                        // securityd never stalls com.apple.duetactivityscheduler or chronod.
+                        static ABSENT_DAEMON_CNT: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        if ABSENT_DAEMON_CNT.fetch_add(1, Ordering::Relaxed) >= 16 {
+                            200
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
             }
         } else {
             0

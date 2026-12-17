@@ -1946,9 +1946,10 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // `_dispatch_mach_send_and_wait_for_reply` (`opts = 0x40700020e`,
         // `a6 = 0x4000`) while holding `@synchronized(self)`. That leaks 10-17
         // SpringBoard workers onto `objc_sync_enter` and eventually deadlocks
-        // SpringBoard's main thread on the Apple logo. Unblock after 1500ms with
+        // SpringBoard's main thread on the Apple logo. Unblock after 200ms with
         // MACH_RCV_PORT_CHANGED (0x10004006) so libdispatch returns
-        // XPC_ERROR_CONNECTION_INTERRUPTED and BiometricKit releases its lock.
+        // XPC_ERROR_CONNECTION_INTERRUPTED and BiometricKit releases its lock
+        // quickly (SpringBoard makes ~15-20 serialized BiometricKit calls at boot).
         if should_unblock_local_only_sync_reply_wait(
             process,
             port,
@@ -2265,7 +2266,7 @@ fn should_unblock_local_only_sync_reply_wait(
         || is_scene_port
         || timed_wait
         || vector
-        || elapsed < Duration::from_millis(1500)
+        || elapsed < Duration::from_millis(200)
         || (a[1] & 0x4000) != 0
         || (a[1] & SYNC_XPC_REPLY_OPTS_MASK) != SYNC_XPC_REPLY_OPTS_MASK
         || a[6] != 0x4000
@@ -3814,7 +3815,7 @@ mod tests {
             0x4000,
             0,
         ];
-        // Too early (< 1500ms) -> keep waiting.
+        // Too early (< 200ms) -> keep waiting.
         assert!(!should_unblock_local_only_sync_reply_wait(
             &process,
             port,
@@ -3823,9 +3824,9 @@ mod tests {
             false,
             false,
             false,
-            Duration::from_millis(1499),
+            Duration::from_millis(199),
         ));
-        // Exact `_dispatch_mach_send_and_wait_for_reply` local-only shape >= 1500ms -> unblock.
+        // Exact `_dispatch_mach_send_and_wait_for_reply` local-only shape >= 200ms -> unblock.
         assert!(should_unblock_local_only_sync_reply_wait(
             &process,
             port,
@@ -3834,7 +3835,7 @@ mod tests {
             false,
             false,
             false,
-            Duration::from_millis(1500),
+            Duration::from_millis(200),
         ));
         // Port set / scene port / timed wait / vector / wrong rcv_size -> never unblock.
         assert!(!should_unblock_local_only_sync_reply_wait(

@@ -1753,7 +1753,24 @@ async fn dispatch_task(
                                 break;
                             }
                         }
-                        Ok(None) | Err(_) => break,
+                        Ok(None) => {
+                            let _ = tcp_map
+                                .send_channel_message(
+                                    channel_id,
+                                    b"[Fail]Channel closed before command completed\r\n",
+                                )
+                                .await;
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = tcp_map
+                                .send_channel_message(
+                                    channel_id,
+                                    b"[Fail]Shell command timed out\r\n",
+                                )
+                                .await;
+                            break;
+                        }
                     }
                 }
                 usb_map.unregister_response_channel(session_id, channel_id).await;

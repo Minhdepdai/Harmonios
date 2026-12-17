@@ -1298,7 +1298,7 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     }
     auto &sim = Sim();
     const uint64_t count = sim.presentedFrames.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (count == 95) NotifyBootHomeScreenReady();
+    if (count == 55) NotifyBootHomeScreenReady();
     sim.frontSurfaceId.store(baseSurfaceId, std::memory_order_relaxed);
     uint64_t nowNs = 0;
     hm_guest_clock(nullptr, 0, &nowNs);
@@ -1785,14 +1785,19 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("/nanoregistrylaunchd") != std::string::npos ||
             job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
             job.guestExecutable.find("/mediaremoted") != std::string::npos ||
-            job.guestExecutable.find("/logd") != std::string::npos ||
             job.guestExecutable.find("/appprotectiond") != std::string::npos;
         const bool isHeavyBg =
+            job.guestExecutable.find("/logd") != std::string::npos ||
             (job.guestExecutable.find("Widget") != std::string::npos &&
              job.guestExecutable.find("WidgetRenderer_Default") == std::string::npos);
         const bool inEarlyBoot = (launchStartNs >= bootNs) &&
             ((launchStartNs - bootNs) < 22ULL * 1000000000ULL);
-        if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd) {
+        const bool isEarlyBootCritical = inEarlyBoot && (
+            isRunningboard || isLsd ||
+            job.guestExecutable.find("/chronod") != std::string::npos ||
+            isBootRenderCritical);
+        if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd ||
+            isEarlyBootCritical || (!inEarlyBoot && isXpcProxy)) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
 #if defined(__linux__) || defined(__OHOS__)
             // Pin ONLY backboardd/SpringBoard/foreground app/launchd onto
@@ -1819,7 +1824,9 @@ void RunVirtualProcessThread(SpawnJob job)
             // so logd/dasd/profiled/nanoregistryd/donotdisturbd never starve
             // SpringBoard, PosterBoard, WidgetRenderer, or foreground apps.
             (void)setpriority(PRIO_PROCESS, 0, 10);
-        } else if (isRunningboard || isLsd || isCfprefs || isBootXpcDep || isBootRenderCritical) {
+        } else if (isRunningboard || isLsd || isCfprefs) {
+            (void)setpriority(PRIO_PROCESS, 0, 3);
+        } else if (isBootXpcDep || isBootRenderCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 6);
         } else if (isHeavyBg) {
             (void)setpriority(PRIO_PROCESS, 0, 19);
@@ -1840,10 +1847,11 @@ void RunVirtualProcessThread(SpawnJob job)
             isForegroundApp || isWallpaperPosterAppex ||
             job.guestExecutable.find("PosterBoard") != std::string::npos ||
             job.guestExecutable.find("WidgetRenderer") != std::string::npos ||
-            job.guestExecutable.find("splashboardd") != std::string::npos;
-        const uint64_t cfgClusterPages = isTransientHelper
-            ? 4ULL
-            : (isFastMemfdApp ? 16ULL : HmDataPager::GetGlobalConfig().clusterPages);
+            job.guestExecutable.find("splashboardd") != std::string::npos ||
+            job.guestExecutable.find("chronod") != std::string::npos ||
+            job.guestExecutable.find("iconservicesagent") != std::string::npos ||
+            job.guestExecutable.find("/lsd") != std::string::npos;
+        const uint64_t cfgClusterPages = isTransientHelper ? 4ULL : 8ULL;
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper);
         hm_cache_set_data_foreground(owner->cache, isFastMemfdApp);

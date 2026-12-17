@@ -38,7 +38,7 @@ enum class HmPagerReclaimMode : uint8_t {
 struct HmPagerGlobalConfig {
     HmPagerBackingMode backingMode = HmPagerBackingMode::Memfd;
     HmPagerReclaimMode reclaimMode = HmPagerReclaimMode::Adaptive;
-    uint64_t clusterPages = 32; // 32 * 16 KiB = 512 KiB (keeps total VMAs < 25k across 60+ procs, zero flash I/O)
+    uint64_t clusterPages = 8; // 8 * 16 KiB = 128 KiB (fast cold boot; bg daemons override to 16 = 256 KiB)
     uint64_t reclaimBudgetMb = 128;
     uint64_t coldIdleSec = 4;
 };
@@ -115,7 +115,7 @@ private:
     std::string backingPath_;
 
     uint8_t *base_ = nullptr;
-    uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 32, clusterPagesOverride_ = 0;
+    uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 8, clusterPagesOverride_ = 0;
     bool ephemeralAnon_ = false;
     uint64_t sharedCleanClusters_ = 0, rebasedMemfdClusters_ = 0, anonFallbackClusters_ = 0;
     Signer signer_ = nullptr;

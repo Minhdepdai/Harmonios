@@ -876,11 +876,15 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     // Stripped unmapped or non-executable dyld subcache function (e.g.
                     // VideoToolbox hardware codec plugin registration, CoreMedia/AVFAudio
                     // optional subcache entrypoints): return 0 cleanly so frameworks fall back.
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                        "Stripped dyld subcache function recovered pcOff=0x%{public}llx lrOff=0x%{public}llx unmapped=%{public}d insn=0x%{public}08x",
-                        (unsigned long long)(state.pc - gBase),
-                        (unsigned long long)(retLr >= gBase ? retLr - gBase : retLr),
-                        int(unmappedSubcache), insn);
+                    // Rate-limit logging per thread so repeated calls (e.g. dasd) don't flood hilog.
+                    static thread_local volatile sig_atomic_t strippedSubcacheLogCount = 0;
+                    if (strippedSubcacheLogCount++ < 8) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                            "Stripped dyld subcache function recovered pcOff=0x%{public}llx lrOff=0x%{public}llx unmapped=%{public}d insn=0x%{public}08x",
+                            (unsigned long long)(state.pc - gBase),
+                            (unsigned long long)(retLr >= gBase ? retLr - gBase : retLr),
+                            int(unmappedSubcache), insn);
+                    }
                     state.regs[0] = 0;
                     state.pc = retLr;
                     trapCount.fetch_add(1, std::memory_order_relaxed);

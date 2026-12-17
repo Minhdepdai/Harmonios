@@ -2015,6 +2015,9 @@ impl OhosInstallerEngine {
             }
         }
         let _ = fs::remove_dir_all(&sim_work);
+        self.set_progress(97, "正在同步字体与系统资源至果易通沙箱...");
+        self.ensure_target_sandbox_dir(&dev.addr, &bundle);
+        self.sync_sysroot_to_sandbox(&dev.addr, &bundle, &sysroot)?;
         self.invalidate_device_lsd_and_legacy_staged_apps(&dev.addr, &bundle);
         let _ = self.refresh_device(&dev.addr);
         let msg = format!(
@@ -2898,47 +2901,68 @@ impl OhosInstallerEngine {
                 let mut count = 0usize;
                 for (slot, shard_idx, entries, bytes) in unpack_rx {
                     let remote = format!("data/storage/el2/base/files/.ios-root-shard-{slot}.tar");
-                    let unpack_out = unpack_engine.run_hdc(
-                        Some(&unpack_addr),
-                        &[
-                            "shell",
-                            "-b",
-                            &unpack_bundle,
-                            &format!(
-                                "tar -xmof '{remote}' -C data/storage/el2/base/files/ios-root 2>&1 && rm -f '{remote}' && echo HM_TAR_OK"
-                            ),
-                        ],
+                    let tar_cmd = format!(
+                        "tar -xmof '{remote}' -C data/storage/el2/base/files/ios-root 2>&1; rc=$?; if [ $rc -eq 0 ]; then rm -f '{remote}' && echo HM_TAR_OK; else echo \"HM_TAR_ERR rc=$rc\"; fi"
                     );
-                    match unpack_out {
-                        Ok(out) if !out.contains("[Fail]") && out.contains("HM_TAR_OK") => {
-                            let _ = slot_tx.send(slot);
-                            count += 1;
-                            unpack_engine.push_log(format!(
-                                "streamed {log_tag} shard #{shard_idx} -> sandbox ({entries} entries, {:.1} MB)",
-                                bytes as f64 / (1024.0 * 1024.0)
-                            ));
+                    let mut last_err = String::new();
+                    let mut unpacked = false;
+                    for attempt in 1..=2 {
+                        let unpack_out = unpack_engine.run_hdc(
+                            Some(&unpack_addr),
+                            &["shell", "-b", &unpack_bundle, &tar_cmd],
+                        );
+                        match unpack_out {
+                            Ok(out) if !out.contains("[Fail]") && out.contains("HM_TAR_OK") => {
+                                unpacked = true;
+                                break;
+                            }
+                            Ok(out) => {
+                                let trimmed = out.trim();
+                                let empty_or_drop = trimmed.is_empty()
+                                    || Self::is_hdc_session_dropped(trimmed);
+                                last_err = if trimmed.is_empty() {
+                                    "无线调试连接中断或设备端 tar 无输出".to_string()
+                                } else {
+                                    trimmed.to_string()
+                                };
+                                if attempt == 1 && empty_or_drop {
+                                    unpack_engine.push_log(format!(
+                                        "[WARN] 分片 #{shard_idx} 解压通信中断 ({last_err})，正在重试..."
+                                    ));
+                                    std::thread::sleep(Duration::from_millis(600));
+                                    continue;
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                let retryable = Self::is_hdc_session_dropped(&e);
+                                last_err = e;
+                                if attempt == 1 && retryable {
+                                    unpack_engine.push_log(format!(
+                                        "[WARN] 分片 #{shard_idx} 解压通道断开 ({last_err})，正在重试..."
+                                    ));
+                                    std::thread::sleep(Duration::from_millis(600));
+                                    continue;
+                                }
+                                break;
+                            }
                         }
-                        Ok(out) => {
-                            let err = format!(
-                                "解压 RootFS 分片 #{shard_idx} 失败: {}",
-                                out.trim()
-                            );
-                            unpack_engine.push_log(format!("[ERROR] {err}"));
-                            let _ = unpack_engine.run_hdc(
-                                Some(&unpack_addr),
-                                &["shell", "-b", &unpack_bundle, "rm -f data/storage/el2/base/files/.ios-root-shard*.tar"],
-                            );
-                            return Err(err);
-                        }
-                        Err(e) => {
-                            let err = format!("解压 RootFS 分片 #{shard_idx} 失败: {e}");
-                            unpack_engine.push_log(format!("[ERROR] {err}"));
-                            let _ = unpack_engine.run_hdc(
-                                Some(&unpack_addr),
-                                &["shell", "-b", &unpack_bundle, "rm -f data/storage/el2/base/files/.ios-root-shard*.tar"],
-                            );
-                            return Err(err);
-                        }
+                    }
+                    if unpacked {
+                        let _ = slot_tx.send(slot);
+                        count += 1;
+                        unpack_engine.push_log(format!(
+                            "streamed {log_tag} shard #{shard_idx} -> sandbox ({entries} entries, {:.1} MB)",
+                            bytes as f64 / (1024.0 * 1024.0)
+                        ));
+                    } else {
+                        let err = format!("解压 RootFS 分片 #{shard_idx} 失败: {last_err}");
+                        unpack_engine.push_log(format!("[ERROR] {err}"));
+                        let _ = unpack_engine.run_hdc(
+                            Some(&unpack_addr),
+                            &["shell", "-b", &unpack_bundle, "rm -f data/storage/el2/base/files/.ios-root-shard*.tar"],
+                        );
+                        return Err(err);
                     }
                 }
                 Ok(count)
@@ -3022,26 +3046,48 @@ impl OhosInstallerEngine {
                 send_out.trim()
             ));
         }
-        let unpack_out = self.run_hdc(
-            Some(addr),
-            &[
-                "shell",
-                "-b",
-                bundle,
-                &format!(
-                    "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root 2>&1 && rm -f '{remote_shard}' && echo HM_TAR_OK"
-                ),
-            ],
-        )?;
-        if unpack_out.contains("[Fail]") || !unpack_out.contains("HM_TAR_OK") {
+        let tar_cmd = format!(
+            "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root 2>&1; rc=$?; if [ $rc -eq 0 ]; then rm -f '{remote_shard}' && echo HM_TAR_OK; else echo \"HM_TAR_ERR rc=$rc\"; fi"
+        );
+        let mut last_err = String::new();
+        let mut unpacked = false;
+        for attempt in 1..=2 {
+            match self.run_hdc(Some(addr), &["shell", "-b", bundle, &tar_cmd]) {
+                Ok(out) if !out.contains("[Fail]") && out.contains("HM_TAR_OK") => {
+                    unpacked = true;
+                    break;
+                }
+                Ok(out) => {
+                    let trimmed = out.trim();
+                    let retryable = trimmed.is_empty() || Self::is_hdc_session_dropped(trimmed);
+                    last_err = if trimmed.is_empty() {
+                        "无线调试连接中断或设备端 tar 无输出".to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    if attempt == 1 && retryable {
+                        std::thread::sleep(Duration::from_millis(600));
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    let retryable = Self::is_hdc_session_dropped(&e);
+                    last_err = e;
+                    if attempt == 1 && retryable {
+                        std::thread::sleep(Duration::from_millis(600));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if !unpacked {
             let _ = self.run_hdc(
                 Some(addr),
                 &["shell", "-b", bundle, &format!("rm -f '{remote_shard}'")],
             );
-            return Err(format!(
-                "解压 RootFS 分片 #{shard_idx} 失败: {}",
-                unpack_out.trim()
-            ));
+            return Err(format!("解压 RootFS 分片 #{shard_idx} 失败: {last_err}"));
         }
         Ok(())
     }
@@ -4266,7 +4312,7 @@ impl OhosInstallerEngine {
                 "echo -n 'STAGED_APPS='; ls data/storage/el2/base/files/ios-root/private/var/staged_system_apps 2>/dev/null | wc -l; ",
                 "if [ -f data/storage/el2/base/files/vk_probe_report.txt ]; then echo '---VK_PROBE_REPORT---'; head -c 32768 data/storage/el2/base/files/vk_probe_report.txt; echo ''; fi; ",
                 "if [ -d data/storage/el2/base/files/crash-logs ]; then echo '---CRASH_LOGS---'; ls -lt data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/base/files/crash-logs 2>/dev/null | head -n 5); do echo \"*** crash-logs/$f ***\"; tail -n 200 \"data/storage/el2/base/files/crash-logs/$f\" 2>/dev/null; done; fi; ",
-                "for hd in data/storage/el2/log/hiappevent data/storage/el2/base/files/hiappevent; do if [ -d \"$hd\" ]; then echo \"---HIAPPEVENT_LOGS ($hd)---\"; ls -ltR \"$hd\" 2>/dev/null | head -n 30; for f in $(find \"$hd\" -type f \\( -name '*.txt' -o -name '*.log' -o -name '*.json' -o -name '*CRASH*' -o -name '*crash*' \\) 2>/dev/null | head -n 4); do echo \"*** $f ***\"; head -c 16384 \"$f\" 2>/dev/null; echo ''; done; fi; done; ",
+                "for hd in data/storage/el2/log/hiappevent data/storage/el2/base/files/hiappevent; do if [ -d \"$hd\" ]; then echo \"---HIAPPEVENT_LOGS $hd---\"; ls -ltR \"$hd\" 2>/dev/null | head -n 30; for f in $(ls -t \"$hd\"/*.txt \"$hd\"/*.log \"$hd\"/*.json \"$hd\"/*/*.txt \"$hd\"/*/*.log \"$hd\"/*/*.json 2>/dev/null | head -n 4); do [ -f \"$f\" ] || continue; echo \"*** $f ***\"; head -c 16384 \"$f\" 2>/dev/null; echo ''; done; fi; done; ",
                 "if [ -d data/storage/el2/base/files/ios-root/private/var/log ]; then echo '---IOS_VAR_LOG---'; ls -lt data/storage/el2/base/files/ios-root/private/var/log 2>/dev/null | head -n 12; for f in $(ls -t data/storage/el2/base/files/ios-root/private/var/log/*.log* 2>/dev/null | head -n 3); do echo \"*** $f ***\"; tail -n 120 \"$f\" 2>/dev/null; done; fi"
             );
             match self.run_hdc(Some(&dev_addr), &["shell", "-b", &bundle, sandbox_cmd]) {

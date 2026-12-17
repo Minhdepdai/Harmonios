@@ -1329,6 +1329,19 @@ struct Index {
         return;
       }
       const outDir = `${context.cacheDir}/exported-logs`;
+      const snapDev = this.snapshot?.device;
+      if (snapDev && !snapDev.connected && snapDev.addr && snapDev.addr.length > 0 && !this.connecting) {
+        this.showToast('无线调试未连接，正在尝试自动重连...');
+        this.connecting = true;
+        try {
+          await connectHdc(snapDev.addr);
+          await this.refreshSnapshotNow();
+        } catch (_) {
+          // Proceed with local-only log export and prompt user below.
+        } finally {
+          this.connecting = false;
+        }
+      }
       this.showToast('正在采集最近日志...');
       const info = await exportRecentLogs(outDir);
       if (!info.hdcConnected) {
@@ -1481,6 +1494,16 @@ struct Index {
       .border({ width: 0.5, color: $r('app.color.border_subtle') })
 
       Column({ space: 8 }) {
+        if (!(this.snapshot?.device?.connected ?? false)) {
+          Text('当前未连接无线调试：直接导出只会包含安装器本地摘要，不会包含设备崩溃与运行日志。请先在第 1 步连接无线调试后再导出。')
+            .fontSize(12)
+            .fontColor('#B26A00')
+            .lineHeight(18)
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .backgroundColor('#FFF7E6')
+            .borderRadius(10)
+        }
         Button() {
           Row({ space: 8 }) {
             if (this.exportingLogs) {
@@ -1493,7 +1516,9 @@ struct Index {
                 .fontSize(16)
                 .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
             }
-            Text(this.exportingLogs ? '正在采集最近日志...' : '导出最近日志并分享 (.log)')
+            Text(this.exportingLogs
+              ? '正在采集最近日志...'
+              : ((this.snapshot?.device?.connected ?? false) ? '导出最近日志并分享 (.log)' : '重连并导出最近日志 (.log)'))
               .fontSize(14.5)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))

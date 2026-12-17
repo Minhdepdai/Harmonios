@@ -95,6 +95,14 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d err=%{public}s",
                     static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0,
                     err ? err : "");
+                // Align SpringBoard/app ISDefaults with iconservicesagent so Home Screen
+                // icons don't get a mismatched Solarium corner-radius white rim.
+                const int iconSwizzled = DisableIconServicesGlassInGuest();
+                if (iconSwizzled > 0) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                        "Aligned ISDefaults icon glass for pid=%{public}llu swizzled=%{public}d",
+                        static_cast<unsigned long long>(CurrentSession().logicalPid), iconSwizzled);
+                }
                 GuestSceneCalls ccCalls;
                 const bool btOk = hm::probe::kits::InstallBluetoothKit(ccCalls);
                 const bool ccOk = hm::probe::kits::InstallControlCenterKit(ccCalls);

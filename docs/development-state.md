@@ -1,3 +1,28 @@
+### 2026-12-17 真机验证（`vCode 1000597`–`1000614`）：图标 360° 白边根治、`metal2vulkan4maleoon` 上游固定、桌面横滑 `117.2 FPS`（`p50 = 8.30 ms`）与待解锁验证项
+
+1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000597`–`1000611`）**：
+   - **桌面图标 360° 白边根治**（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp#L98-L105), `vCode 1000597`–`1000607`）：
+     - 对照实验证实纯 Apple CPU 渲染器存在完全相同的图标白边；根因是 `DisableIconServicesGlassInGuest()` 仅在 `iconservicesagent` 内 swizzle 了 `ISDefaults`（`isEnhancedGlassEnabled` / `isSolariumEnabled` / `isSolariumCornerRadiusEnabled`），未在 `SpringBoard`/App 侧对齐。
+     - 修复：为 `SpringBoard`/App 同样调用 `DisableIconServicesGlassInGuest()`（`Aligned ISDefaults icon glass for pid=25 swizzled=8`）；`home_597_2.jpeg` / `home_605.jpeg` / `home_607.jpeg` 目视及像素 RGB（`FaceTime` 边缘 `(35,198,71)` vs 内部 `(26,193,43)`）确认白边彻底消失，Liquid Glass Dock、搜索栏、小组件与 Celosia 3D 壁纸 100% 完整。
+   - **`metal2vulkan` 升级证伪与 `oboard/metal2vulkan4maleoon` 分支固定**：
+     - 实测证伪上游 `1d75f200`（最新 `master`）与 `09b6d0fb`（`31d8a874^`）：采用 identity-domains ABI（`PushField::ArgumentTableAddress`），生成 `OpConvertUToPtr -> OpTypeInt 64 -> OpCapability Int64`，而 Maleoon 920C 硬件不支持 `shaderInt64`（`RequirementsExceedProfile: Feature(ShaderInt64)` / `SPV01: Unsupported capability (11)`）；
+     - 实测证伪上游 `779eb522`（descriptor-based 最终提交）：在 Maleoon 920C TBDR 上 `inputs_between_draws` 子通道内 `BY_REGION` 屏障与 `clear_reach`/`inline_first` 会导致局部黑块与变暗；
+     - 已将 `external_refs/metal2vulkan` 的 `upstream` 固定为 `https://github.com/steelbrain/metal2vulkan.git` 的 `219f01365dc4c8eb346816c405b5b17403793764`（tag `upstream-219f0136`），`origin` 切换为 `https://github.com/oboard/metal2vulkan4maleoon.git` 并同步更新 [.gitmodules](file:///Users/oboard/Development/Harmonios/.gitmodules)，强制推送 Maleoon 920C 适配提交 `e2eb0aa7d` 至 `master` 并清理其余远端分支。
+   - **消除 `SpringBoard` 空闲 35k+ traps/s XPC 风暴**（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L3920-L4010), [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp#L661-L680)）：
+     - 抓出 `SpringBoard` 后台线程对缺失服务 `com.apple.NeighborhoodActivityConduitService`（~350×/s）与 `com.apple.sleepd.sleepserver`（~171×/s）持续轰炸 `launchd`，对其在前 8 次启动探测后施加 250 ms 锁外退避；同时将 `swtch_pri (-59/-60)` 持续自旋退避上限延至 `2 ms`；
+     - 实测空闲系统调用率由 `45,291 traps/s` 直降至 **`3,130–3,623 traps/s`**（`slow=742`），降幅 **93%**。
+   - **桌面左右滑动达到 `117.2 FPS`（`dtUs p50 = 8.30–8.38 ms`）**（[binding.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/binding.rs), [noted_apart.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/noted_apart.rs), [encoder.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/encoder.rs), [render.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs), [inline_first.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render/inline_first.rs)）：
+     - `LastSetZero` 升级为 16 项 MRU 哈希缓存；`draw_resident` 增加 `is_simple_2d` 快路径、`heap_writes`/`before_instance` 短路；`NotedApart` 升级为 128 项 per-pass `seen` 去重；`set_zero` 合并 `CommandBuffer::state()` 锁；`inline_first.rs` + `end_pass` 放开 `LoadAction::DontCare` 内联录制，将 `end_pass` 快路径命中率从 `22%` 提升至 **`78–89%`**；
+     - `vCode 1000611` 真机实测：稳态桌面滑动 **`117.2 FPS`**（`dtUs p50 = 8,384 µs, p95 = 9,851 µs`），连续 6 次横滑 **`dtUs p50 = 8,303 µs, p95 = 10,092 µs`**，触控呈现延迟 `TouchToPresentMs = 0.5 ms`。
+2. **真机证伪记录（已回退）**：
+   - 将 `thread_switch (-61)` 移入 `darwin_dispatch.cpp` 的 `2 ms` 退避路径（`vCode 1000608`–`1000612`）会导致 `SpringBoard` 使用 `SWITCH_OPTION_DEPRESS` 移交锁时被饿死，触发 `WidgetRenderer`/`MercuryPosterExtension` 对 `SpringBoard` 的 21s+21s XPC 超时并丢失壁纸；已回退至 `ports.rs` 原 5 ms 突发窗口退避（`vCode 1000613`）。
+3. **当前阻塞与待验证项（`vCode 1000614`）**：
+   - `vCode 1000614` 已完成编译与 `updateRuntime` 安装（将早期启动 `logd`/`logd_helper` 降至 `nice +19`，将 `chronod`/`runningboardd`/`lsd`/`PosterBoard`/`WidgetRenderer`/`MercuryPosterExtension` 提升至启动期大核 `nice +2`，将启动后 `xpcproxy` 置于大核 `nice +2` + UI/App 16-page `256 KiB` 簇），但在拉起 `HarmoniosSimulatorAbility` 时被 HarmonyOS 应用管控（AppGuard）拦截（`Error Code: 10106105 The target application is under control`）。
+   - 待用户在真机放行 `fun.oboard.harmonios` 后，继续验证：
+     1. 冷启动 `< 10.0s`（当前 `PosterBoard = 11.00s`）及 `inline_first.rs` `DontCare` 下 Celosia 壁纸目视核验；
+     2. 全部桌面 App 点击 `< 2.0s` 显示内容（当前 `Settings ~2.1s`, `Clock ~3.0s`, `Notes ~3.7s`）；
+     3. 清理 `render.rs`/`metal_objc.rs`/`metal_objc_bridge.cpp` 临时 `m2v=`/`ep=` 剖析计数并提交。
+
 ### 2026-12-17 真机验证（`vCode 1000579`–`1000582`）：`end_pass` 快路径、Apple A15 24 MHz Mach 时基与冷启 `10.04s` 新纪录
 
 1. **已真机验证（`MRT-AL10`, `vCode 1000579`–`1000582`）**：
