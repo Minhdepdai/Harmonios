@@ -1613,34 +1613,6 @@ pub(crate) fn setpriority(process: &Process, state: &State, frame: &TrapFrame) -
     };
     let mut guard = state.priorities.lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(key, prio);
-    drop(guard);
-    // Let iOS's own `setpriority` (PRIO_DARWIN_THREAD / PRIO_PROCESS) drive the
-    // host Linux thread's nice value (clamped to [2, 19] so HarmonyOS watchdogs
-    // at nice 0 are never starved).
-    #[cfg(any(target_os = "linux", target_env = "ohos"))]
-    {
-        let mapped_nice = if which == 3 && who == 0 {
-            // PRIO_DARWIN_THREAD: PRIO_DARWIN_BG (0x1000), PRIO_DARWIN_NONUI (0x1001), normal (0)
-            match prio {
-                0x1000 => Some(15),
-                0x1001 => Some(8),
-                0 => Some(4),
-                _ => None,
-            }
-        } else if which == 0 && (who == 0 || who as u32 == process.pid) {
-            Some(prio.clamp(2, 19))
-        } else {
-            None
-        };
-        if let Some(nice) = mapped_nice {
-            unsafe extern "C" {
-                fn setpriority(which: i32, who: u32, prio: i32) -> i32;
-            }
-            unsafe {
-                let _ = setpriority(0, 0, nice);
-            }
-        }
-    }
     Ok(0)
 }
 

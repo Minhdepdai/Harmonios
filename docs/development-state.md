@@ -1,3 +1,33 @@
+### 2026-12-17 真机验证（`vCode 1000637`–`1000647`）：`Settings` 渲染打通、iOS TTY Server + `harmonios shell` CLI 落地与 `setpriority` 单向降权修复
+
+1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000644`–`1000647`）**：
+   - **修复 `mach_hub.rs` `absent_lookup_rates` 误限流所有在线服务**：此前以 `!state.services.contains_key(*name)` 判定缺失服务，在 `sim_mode` 下所有 `/sbin/launchd` 管理的真实服务都不在 `state.services` 中，导致 `SpringBoard`/`MobileTimer` 每次查询都被误罚 200ms；改为按 `launchd` 回包（`first_translated_rx_port == 0 && error != 0`）统计并清除成功解析项，真机验证所有在线服务 `0ms` 放行。
+   - **修复 `posix_extras.rs` Linux 非 root `setpriority` 单向降权棘轮**：HarmonyOS 非特权进程无 `CAP_SYS_NICE`，一旦线程因 `PRIO_DARWIN_BG` 被调到 `nice 15`，后续切回前台 `nice 4` 会静默返回 `EACCES` 永久卡死在低优先级；已移除宿主 `setpriority` 调用。
+   - **限制 `PrewarmFgSlot` 仅面向交互式用户 `.app/` 并分级集群大小**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：`SpringBoard`/预热槽用 `128 KiB`（8 页），其他前台/核心用 `512 KiB`（32 页），后台守护/扩展用 `1 MiB`（64 页），且将 `vma-guard` 移至 `s_prepInFlight` 递增前防止计数泄漏；真机 `0 vma-guard`、`0 fg-reserved`。
+   - **新增 iOS 进程内 TTY Server（`127.0.0.1:48492`）与 `harmonios shell` CLI**（[pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)、[shell.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/shell.rs)）：
+     - `hm_vpm_reset_for_boot()` 自动监听 `127.0.0.1:48492`，支持 `EXEC <cmd>` 非交互单命令与 `TTY <cols> <rows>` 交互式原始终端，接入真实 VPM 进程表（`ps`/`kill`）、`MachHub` 服务/端口/风暴查询（`launchctl`/`ports`/`xpc`）、`/proc/self/maps`（`vma`）、`display` 与真实 `ios-root` 路径；
+     - `harmonios shell [--device <id>] [-c <cmd> | <cmd...>]` 自动 `hdc fport` 转发与退出清理，真机实测 `display`/`ps`/`ports`/`launchctl`/`kill` 均 `< 1s` 返回。
+   - **`Settings`（`Preferences`）与 `Clock`（`MobileTimer`）真机目视验证通过（`vCode 1000647`）**：经 `harmonios factory-reset --launch` 清理旧损坏用户数据后，`Settings` 完整渲染主界面（Apple Account / Airplane Mode / Wi-Fi / Bluetooth / Battery / General / Accessibility / Appearance / Camera / Control Center / Display & Brightness + Liquid Glass 搜索栏），`Clock` 完整渲染 World Clock 与底部 Liquid Glass Tab Bar，桌面 Weather/Calendar 小组件正常显示。
+2. **真机发现的待解问题**：
+   - `Settings` 内部分设置项图标（Wi-Fi、Bluetooth、Battery、Camera、Control Center）未显示（空白）；
+   - 恢复出厂设置后极少数首次启动在 `lsd` 重建后触发 `SpringBoard` `SIGSEGV`（`PC cache+0x5baadc`, `fault address 0xf8f80005`, `libxpc`）；
+   - 用户新增需求：实现相机（Camera）接入。
+
+### 2026-12-17 GitHub Actions：`package_installer.sh` 接入 CI 与 CLI 构建/测试修复
+
+1. **CLI 构建与测试修复（已本地验证）**：
+   - 修复 `cargo test --locked --manifest-path tools/converter/Cargo.toml` 的 3 项集成测试失败：
+     - [native_network.cpp](file:///Users/oboard/Development/Harmonios/tests/native_network.cpp)：对齐 `guest_network.cpp` 已支持的 IPv6（`AF_INET6=30`）与 `SOCK_DGRAM=2`，改用非法族 `99` 与非法套接字类型 `3` 校验拒绝路径；
+     - [native_frame_diagnostics.cpp](file:///Users/oboard/Development/Harmonios/tests/native_frame_diagnostics.cpp)：对齐 `frame_schedule.rs` `TOUCH_REPAINTS = 180`（首次 `advance_update` 返回 `179` 而非旧值 `59`）；
+     - [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)：macOS 主机编译测试时使用 `fsync()` 替代 `fdatasync()`，并对 `posix_fadvise(..., POSIX_FADV_DONTNEED)` 增加 `#if defined(POSIX_FADV_DONTNEED)` 守卫；
+   - [.github/workflows/cli.yml](file:///Users/oboard/Development/Harmonios/.github/workflows/cli.yml)：为 `aarch64-unknown-linux-gnu` 构建补充 `CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc` 与 `AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar`（供 `ureq`/`aws-lc-sys` C 代码交叉编译）。
+   - **本地验证证据**：`cargo test --locked --manifest-path tools/converter/Cargo.toml`（91 个单元测试 + `entry_prologue`/`network`/`renderer`/`resource_staging`/`test_cli`/`vm` 全部通过）、`cargo build --locked --release --manifest-path tools/converter/Cargo.toml` 通过、`cargo check --locked --lib --manifest-path runtime/Cargo.toml` 通过。
+2. **`package_installer.sh` 写入 GitHub Actions（已本地验证脚本与 YAML，待远端 CI 额度恢复后实跑验证）**：
+   - 跨平台化改造：[ohos-aarch64-ar.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/ohos-aarch64-ar.sh) + [config.toml](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/.cargo/config.toml) 移除硬编码 `/Applications/DevEco-Studio.app/.../llvm-ar`；[package_installer.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/package_installer.sh) 支持从 `PATH` 自动发现 `hvigorw`/`ohpm`、兼容 `sha256sum`/`shasum`、在缺失 `oh_modules` 时自动 `ohpm install --all`，并支持回退读取源码构建的 `ioscache`/`guest_shell_00000000000` 模板；
+   - 重写 [.github/workflows/installer-release.yml](file:///Users/oboard/Development/Harmonios/.github/workflows/installer-release.yml)（替换已失效的旧桌面 `tools/installer` 流程）：在 `ubuntu-22.04` 使用 `ErBWs/setup-ohos@v2`（默认 `26.0.0.821`）+ `aarch64-unknown-linux-ohos` Rust 工具链，自动生成干净的 CI `build-profile.json5` 与 `guest_shell_00000000000`/`ioscache` 模板并执行 `./ohos-installer/scripts/package_installer.sh --rebuild-all --no-daemon [--release-pack]`，校验 4 份内置模板与 `libhm_installer.so` 后上传产物（`installer-v*` tag 自动发布 Release）。
+   - **本地验证证据**：`ruby -ryaml` 校验两份 workflow YAML 通过，`bash -n` 语法校验通过，本地 `./ohos-installer/scripts/package_installer.sh --no-daemon` 11.82s 成功产出 `Installer-1000638-unsigned.hap`（25.00 MB）。
+   - **远端 CI 阻塞记录**：`gh api` 查询最近失败的 `cli.yml` run（如 `49982160180`）均未进入任何 step 即失败，GitHub 报错 `"The job was not started because recent account payments have failed or your spending limit needs to be increased"`，需在 GitHub `Billing & plans` 恢复额度后远端实跑验证两份 workflow。
+
 ### 2026-12-17 真机验证（`vCode 1000625`–`1000630`）：首次启动白苹果根治（VMA 上限）、去硬编码打表交还 iOS 调度与 `CoreMedia` `FigXpc` 协议修复
 
 1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000625`–`1000630`）**：

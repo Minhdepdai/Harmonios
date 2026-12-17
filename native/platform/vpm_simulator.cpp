@@ -1802,11 +1802,6 @@ void RunVirtualProcessThread(SpawnJob job)
         static int s_prepInFlight = 0;
         const bool hasReusedCache = (reusedCacheView.entry != nullptr);
         const bool bypassPrepGate = isForegroundPriority || isXpcProxy || hasReusedCache;
-        if (!bypassPrepGate) {
-            std::unique_lock<std::mutex> pLock(s_prepGateMutex);
-            s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 8; });
-            ++s_prepInFlight;
-        }
         if (!isForegroundPriority && !isXpcProxy &&
             HmDataPager::CachedSelfVmaCount() >= 54000) {
             static std::atomic<uint32_t> sVmaGuardLogs {0};
@@ -1817,13 +1812,23 @@ void RunVirtualProcessThread(SpawnJob job)
             }
             return;
         }
+        if (!bypassPrepGate) {
+            std::unique_lock<std::mutex> pLock(s_prepGateMutex);
+            s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 8; });
+            ++s_prepInFlight;
+        }
         auto owner = std::make_unique<HmGuestSessionOwner>();
         owner->foregroundPriority = isForegroundPriority;
         const bool isPrewarmConsumer =
             !isXpcProxy &&
+            (job.guestExecutable.find(".app/") != std::string::npos) &&
+            (job.guestExecutable.find(".appex/") == std::string::npos) &&
             (job.guestExecutable.find("SpringBoard") == std::string::npos) &&
-            ((job.guestExecutable.find(".app/") != std::string::npos) ||
-             isWallpaperPosterAppex);
+            (job.guestExecutable.find("PosterBoard") == std::string::npos) &&
+            (job.guestExecutable.find("WidgetRenderer") == std::string::npos) &&
+            (job.guestExecutable.find("InputUI") == std::string::npos) &&
+            (job.guestExecutable.find("Spotlight") == std::string::npos) &&
+            (job.guestExecutable.find("SystemVoiceAssistant") == std::string::npos);
         PrewarmedFgSlot prewarmedSlot;
         bool usedPrewarmedSlot = false;
         if (isPrewarmConsumer && TryPopPrewarmedFgSlot(prewarmedSlot)) {
@@ -1913,7 +1918,10 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("/launchd") != std::string::npos);
         const char *schedArg1 = (job.argv.size() >= 2) ? job.argv[1].c_str() : "";
         const bool isPromotedByXpc = hm_vpm_is_service_promoted(schedArg1, job.guestExecutable.c_str());
-        if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd || isPromotedByXpc) {
+        const bool isUiAppLauncher = isXpcProxy && (job.argv.size() >= 2) &&
+            (job.argv[1].rfind("UIKitApplication:", 0) == 0);
+        if (isBackboard || isSpringBoard || isInteractiveUserApp || isUiAppLauncher ||
+            isLaunchd || isPromotedByXpc) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
 #if defined(__linux__) || defined(__OHOS__)
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -1951,12 +1959,15 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("chronod") != std::string::npos ||
             job.guestExecutable.find("iconservicesagent") != std::string::npos ||
             job.guestExecutable.find("/lsd") != std::string::npos;
-        // Keep 128 KiB (8-page) clusters for SpringBoard (hot-cluster recorder),
-        // prewarmed slots, and foreground/boot-critical apps; use 512 KiB
-        // (32-page) clusters for background daemons/extensions so total VMA
-        // count stays far below Linux vm.max_map_count (65530) on first boot.
+        // Keep 128 KiB (8-page) clusters for SpringBoard (hot-cluster recorder)
+        // and prewarmed foreground slots; use 512 KiB (32-page) for other
+        // boot-critical/foreground processes and 1 MiB (64-page) for background
+        // daemons/extensions so total VMA count stays far below Linux
+        // vm.max_map_count (65530) even with on-demand daemons and many apps.
         const uint64_t cfgClusterPages =
-            (usedPrewarmedSlot || isSpringBoard || isFastMemfdApp) ? 8ULL : 32ULL;
+            (usedPrewarmedSlot || isSpringBoard)
+                ? 8ULL
+                : (isFastMemfdApp ? 32ULL : 64ULL);
         if (usedPrewarmedSlot && prewarmedSlot.pager) {
             if (hm_cache_adopt_prewarmed_pager(owner->cache, std::move(prewarmedSlot.pager))) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
@@ -2552,7 +2563,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                         rec.executable.find("/assistantd") != std::string::npos ||
                                         rec.executable.find("InputUI") != std::string::npos ||
                                         rec.executable.find("Spotlight") != std::string::npos ||
-                                        rec.executable.find("PosterBoard") != std::string::npos))) {
+                                        rec.executable.find("PosterBoard") != std::string::npos ||
+                                        (rec.executable.find(".app/") != std::string::npos &&
+                                         rec.executable.find(".appex/") == std::string::npos)))) {
                         for (uint32_t wi = 0; wi < std::size(sess.activeWorkers); ++wi) {
                             const int64_t wsys = sess.activeWorkers[wi].syscall.load(std::memory_order_acquire);
                             const uint64_t wwl = sess.activeWorkers[wi].workloop.load(std::memory_order_acquire);

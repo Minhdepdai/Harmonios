@@ -1,4 +1,4 @@
-use harmonios_converter::{analyzer, aot, device::DeviceManager, toolkit, unpacker};
+use harmonios_converter::{analyzer, aot, device::DeviceManager, shell, toolkit, unpacker};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,7 @@ Usage:
     harmonios factory-reset [--device <id>] [--bundle <host_id>] [--launch]
     harmonios setup runtime|ioscache [--device <id>] [--force]
     harmonios run <bundle-id> [--device <id>] [--fast]
+    harmonios shell [--device <id>] [-c <cmd> | <cmd...>]
     harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
     harmonios apps
     harmonios performance [configure|record|report] [options]
@@ -189,6 +190,7 @@ fn main() {
         "install" | "installer" | "factory-reset" | "run" | "debug" | "setup" | "apps" => {
             toolkit::app_command(&args[1..])
         }
+        "shell" => shell::cmd_shell(&args[2..]),
         "performance" => {
             let status = std::process::Command::new("python3")
                 .arg("-c")

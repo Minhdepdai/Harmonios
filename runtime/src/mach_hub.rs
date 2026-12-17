@@ -2300,10 +2300,10 @@ impl MachHub {
             }
         }
         let base = std::path::Path::new(root);
-        let exists = base
-            .join("System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd")
-            .is_file()
-            || base.join("usr/libexec/sleepd").is_file();
+        let manifest_path = base.join("System/Library/Caches/harmonios/ios-system-targets.json");
+        let exists = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .is_some_and(|s| s.contains("/sleepd\""));
         let mut cache = SLEEPD_EXISTS_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3890,13 +3890,47 @@ impl MachHub {
                 }
             } else if sender.pid == 1 {
                 if let Some(svc) = state.pending_lookups.remove(&remote_binding.global_id) {
-                    if first_translated_rx_port != 0 && state.port_lookup_names.len() < 4096 {
-                        if let Some(gid) = state
-                            .bindings
-                            .get(&(dest_pid, first_translated_rx_port))
-                            .map(|b| b.global_id)
-                        {
-                            state.port_lookup_names.insert(gid, svc);
+                    let mut svc_hash: u64 = 0xcbf2_9ce4_8422_2325;
+                    for &b in svc.as_bytes() {
+                        svc_hash ^= u64::from(b);
+                        svc_hash = svc_hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    if first_translated_rx_port != 0 {
+                        state.absent_lookup_rates.remove(&(dest_pid, svc_hash));
+                        if state.port_lookup_names.len() < 4096 {
+                            if let Some(gid) = state
+                                .bindings
+                                .get(&(dest_pid, first_translated_rx_port))
+                                .map(|b| b.global_id)
+                            {
+                                state.port_lookup_names.insert(gid, svc);
+                            }
+                        }
+                    } else {
+                        let has_error = Self::extract_xpc_payload(&bytes, complex)
+                            .and_then(crate::xpc::XpcDecoder::parse_root)
+                            .and_then(|root| {
+                                crate::xpc::XpcDecoder::dictionary_get(root, b"error")
+                            })
+                            .and_then(crate::xpc::XpcDecoder::integer)
+                            .is_some_and(|e| e != 0);
+                        if has_error {
+                            let now = std::time::Instant::now();
+                            if state.absent_lookup_rates.len() > 1024 {
+                                state
+                                    .absent_lookup_rates
+                                    .retain(|_, (t, _)| now.duration_since(*t).as_secs() < 5);
+                            }
+                            let entry = state
+                                .absent_lookup_rates
+                                .entry((dest_pid, svc_hash))
+                                .or_insert((now, 0));
+                            if now.duration_since(entry.0).as_secs() >= 2 {
+                                entry.0 = now;
+                                entry.1 = 1;
+                            } else {
+                                entry.1 = entry.1.saturating_add(1);
+                            }
                         }
                     }
                 }
@@ -4004,16 +4038,16 @@ impl MachHub {
             }
         }
         // Generic absent-service storm controller (zero hardcoded service/process
-        // names): if a process repeatedly looks up an unregistered service via
-        // `launchd` (> 8 times within a 2s sliding window), apply a 200ms
-        // out-of-guestGate backoff so pruned daemons cannot burn CPU or flood
-        // `launchd`, while live services and initial boot probes have 0ms delay.
-        let absent_storm_sleep_ms: u64 = if dest_pid == 1
+        // names): only throttle lookups for services where `launchd` itself
+        // returned `error != 0` with no port > 8 times within a 2s window.
+        // Live services (which resolve to a port) always have 0ms delay.
+        let (absent_storm_sleep_ms, absent_storm_log): (u64, Option<(String, u32)>) = if dest_pid
+            == 1
             && sender.pid > 1
             && bytes.len() >= 48
             && read_u32(&bytes, 20) == 0x4000_0324
         {
-            let maybe_absent_name = Self::extract_xpc_payload(&bytes, complex)
+            let maybe_name = Self::extract_xpc_payload(&bytes, complex)
                 .and_then(crate::xpc::XpcDecoder::parse_root)
                 .and_then(|root| {
                     let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
@@ -4025,40 +4059,33 @@ impl MachHub {
                         .and_then(crate::xpc::XpcDecoder::string)
                         .map(|s| s.trim_end_matches('\0'))
                 })
-                .filter(|name| !name.is_empty() && !state.services.contains_key(*name));
-            if let Some(svc_name) = maybe_absent_name {
+                .filter(|name| !name.is_empty());
+            if let Some(svc_name) = maybe_name {
                 let mut h: u64 = 0xcbf2_9ce4_8422_2325;
                 for &b in svc_name.as_bytes() {
                     h ^= u64::from(b);
                     h = h.wrapping_mul(0x0000_0100_0000_01b3);
                 }
                 let now = std::time::Instant::now();
-                if state.absent_lookup_rates.len() > 1024 {
-                    state
-                        .absent_lookup_rates
-                        .retain(|_, (t, _)| now.duration_since(*t).as_secs() < 5);
-                }
-                let entry = state
-                    .absent_lookup_rates
-                    .entry((sender.pid, h))
-                    .or_insert((now, 0));
-                if now.duration_since(entry.0).as_secs() >= 2 {
-                    entry.0 = now;
-                    entry.1 = 1;
-                    0
-                } else {
-                    entry.1 = entry.1.saturating_add(1);
-                    if entry.1 > 8 {
-                        200
+                if let Some(&(t, cnt)) = state.absent_lookup_rates.get(&(sender.pid, h)) {
+                    if now.duration_since(t).as_secs() < 2 && cnt > 8 {
+                        let log = if cnt == 9 || cnt % 50 == 9 {
+                            Some((svc_name.to_string(), cnt))
+                        } else {
+                            None
+                        };
+                        (200, log)
                     } else {
-                        0
+                        (0, None)
                     }
+                } else {
+                    (0, None)
                 }
             } else {
-                0
+                (0, None)
             }
         } else {
-            0
+            (0, None)
         };
         let secd_log_snapshot = if !bytes.is_empty()
             && (sender_role & ROLE_SECURITYD) != 0
@@ -4100,6 +4127,17 @@ impl MachHub {
         receiver.workqueue.dispatch_manager_message_arrived();
         receiver.xpc.notify();
         drop(state);
+        if let Some((svc_name, cnt)) = absent_storm_log {
+            let exe = crate::darwin::vpm_proc::executable_of(sender.pid);
+            let short_exe = exe.rsplit('/').next().unwrap_or(&exe);
+            crate::darwin::xpc::console_line(
+                sender,
+                format_args!(
+                    "SimAbsentStorm: pid={}({short_exe}) svc={svc_name} count={cnt} sleepMs={absent_storm_sleep_ms}",
+                    sender.pid
+                ),
+            );
+        }
         if absent_storm_sleep_ms > 0 {
             if let (Some(leave), Some(enter)) = (sender.wait_leave, sender.wait_enter) {
                 unsafe { leave() };
@@ -4685,6 +4723,172 @@ fn write_u64(bytes: &mut [u8], at: usize, val: u64) {
     if at + 8 <= bytes.len() {
         bytes[at..at + 8].copy_from_slice(&val.to_le_bytes());
     }
+}
+
+pub(crate) fn format_services_report(filter: Option<&str>) -> String {
+    let hub = MachHub::global();
+    let state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows: Vec<(String, u32, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (gid, name) in &state.port_lookup_names {
+        if let Some(f) = filter {
+            if !name.contains(f) {
+                continue;
+            }
+        }
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let owner_pid = state.ports.get(gid).map(|p| p.owner_pid).unwrap_or(0);
+        let kind = if let Some(nk) = state.native_port_kinds.get(gid) {
+            format!("native:{nk:?}")
+        } else if state.parked_ports.contains(gid) {
+            "parked".to_string()
+        } else {
+            "live".to_string()
+        };
+        rows.push((name.clone(), owner_pid, kind));
+    }
+    for (name, gid) in &state.parked_services {
+        if let Some(f) = filter {
+            if !name.contains(f) {
+                continue;
+            }
+        }
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let kind = state
+            .native_port_kinds
+            .get(gid)
+            .map(|nk| format!("native:{nk:?}"))
+            .unwrap_or_else(|| "parked".to_string());
+        rows.push((name.clone(), 0, kind));
+    }
+    drop(state);
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = format!("{:<6} {:<16} {}\n", "PID", "KIND", "SERVICE");
+    for (name, pid, kind) in &rows {
+        let exe = if *pid > 0 {
+            let e = crate::darwin::vpm_proc::executable_of(*pid);
+            let leaf = e.rsplit('/').next().unwrap_or(&e);
+            format!("{kind}({leaf})")
+        } else {
+            kind.clone()
+        };
+        out.push_str(&format!("{:<6} {:<24} {}\n", pid, exe, name));
+    }
+    out.push_str(&format!("Total: {} services\n", rows.len()));
+    out
+}
+
+pub(crate) fn format_ports_report(pid_filter: Option<u32>) -> String {
+    let hub = MachHub::global();
+    let state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by_pid: std::collections::BTreeMap<u32, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for port in state.ports.values() {
+        by_pid.entry(port.owner_pid).or_default().0 += 1;
+        for &(holder_pid, _) in &port.send_holders {
+            by_pid.entry(holder_pid).or_default().1 += 1;
+        }
+    }
+    let pending: Vec<(u64, String)> = state
+        .pending_lookups
+        .iter()
+        .map(|(&gid, name)| (gid.0, name.clone()))
+        .collect();
+    let mut detail_ports: Vec<(u64, u32, usize, String)> = Vec::new();
+    if let Some(pid) = pid_filter {
+        for (&gid, port) in &state.ports {
+            if port.owner_pid == pid {
+                let svc = state
+                    .port_lookup_names
+                    .get(&gid)
+                    .cloned()
+                    .unwrap_or_default();
+                detail_ports.push((gid.0, port.owner_port, port.send_holders.len(), svc));
+            }
+        }
+        detail_ports.sort_by_key(|x| x.1);
+    }
+    let total_ports = state.ports.len();
+    let total_bindings = state.bindings.len();
+    drop(state);
+
+    let mut out = String::new();
+    if let Some(pid) = pid_filter {
+        let exe = crate::darwin::vpm_proc::executable_of(pid);
+        out.push_str(&format!(
+            "PID {pid} ({exe}): {} owned receive ports\n",
+            detail_ports.len()
+        ));
+        out.push_str(&format!(
+            "{:<10} {:<10} {:<8} {}\n",
+            "LOCAL", "GLOBAL", "SENDERS", "SERVICE"
+        ));
+        for (gid, local, senders, svc) in detail_ports.iter().take(64) {
+            out.push_str(&format!(
+                "0x{:<8x} 0x{:<8x} {:<8} {}\n",
+                local, gid, senders, svc
+            ));
+        }
+        if detail_ports.len() > 64 {
+            out.push_str(&format!("... ({} more)\n", detail_ports.len() - 64));
+        }
+    } else {
+        out.push_str(&format!(
+            "MachHub: {} global ports, {} bindings, {} pending lookups\n",
+            total_ports,
+            total_bindings,
+            pending.len()
+        ));
+        out.push_str(&format!("{:<6} {:<8} {:<8} {}\n", "PID", "RX", "TX", "EXE"));
+        for (pid, (rx, tx)) in &by_pid {
+            let exe = if *pid == 0 {
+                "<kernel>".to_string()
+            } else {
+                let e = crate::darwin::vpm_proc::executable_of(*pid);
+                e.rsplit('/').next().unwrap_or(&e).to_string()
+            };
+            out.push_str(&format!("{:<6} {:<8} {:<8} {}\n", pid, rx, tx, exe));
+        }
+        if !pending.is_empty() {
+            out.push_str("\nPending launchd lookups:\n");
+            for (gid, name) in pending.iter().take(20) {
+                out.push_str(&format!("  reply_gid=0x{gid:x} {name}\n"));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn format_storms_report() -> String {
+    let hub = MachHub::global();
+    let state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let mut rows: Vec<(u32, u64, u32, u128)> = state
+        .absent_lookup_rates
+        .iter()
+        .map(|(&(pid, hash), &(started, count))| {
+            (pid, hash, count, now.saturating_duration_since(started).as_millis())
+        })
+        .collect();
+    drop(state);
+    rows.sort_by(|a, b| b.2.cmp(&a.2));
+    if rows.is_empty() {
+        return "No absent-service lookup storms recorded.\n".to_string();
+    }
+    let mut out = format!("{:<6} {:<8} {:<10} {:<18} {}\n", "PID", "COUNT", "AGE_MS", "HASH", "EXE");
+    for (pid, hash, count, age_ms) in rows.iter().take(40) {
+        let exe = crate::darwin::vpm_proc::executable_of(*pid);
+        let leaf = exe.rsplit('/').next().unwrap_or(&exe);
+        out.push_str(&format!(
+            "{:<6} {:<8} {:<10} 0x{:016x} {}\n",
+            pid, count, age_ms, hash, leaf
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

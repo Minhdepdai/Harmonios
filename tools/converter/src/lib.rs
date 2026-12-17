@@ -5,6 +5,7 @@ pub mod device;
 pub mod ir;
 pub mod manifest;
 pub mod sha256;
+pub mod shell;
 pub mod splash;
 pub mod toolkit;
 pub mod unpacker;

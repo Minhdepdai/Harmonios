@@ -654,10 +654,16 @@ impl DarwinFs {
         } else {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"))
         };
-        let sysroot = {
-            let p = data_root.join("sysroot");
-            if p.is_dir() {
-                p
+        let ios_root_cfg = super::vpm_proc::ios_root();
+        let sysroot = if !ios_root_cfg.is_empty() && Path::new(&ios_root_cfg).is_dir() {
+            PathBuf::from(ios_root_cfg)
+        } else {
+            let ios_root = data_root.join("ios-root");
+            let legacy = data_root.join("sysroot");
+            if ios_root.is_dir() {
+                ios_root
+            } else if legacy.is_dir() {
+                legacy
             } else {
                 data_root.clone()
             }
@@ -856,11 +862,12 @@ impl ShellState {
         let mut matches: Vec<String> = Vec::new();
         if is_first_word && !token.contains('/') {
             const BUILTINS: &[&str] = &[
-                "basename", "cat", "cd", "clear", "cp", "date", "df", "dirname", "echo", "env",
-                "exit", "export", "false", "file", "find", "grep", "head", "help", "hexdump",
-                "history", "hostname", "id", "logout", "ls", "mkdir", "mv", "printf", "ps", "pwd",
-                "reset", "rm", "seq", "stat", "stty", "sw_vers", "sysctl", "tail", "touch", "true",
-                "uname", "unset", "uptime", "wc", "which", "whoami",
+                "basename", "cat", "cd", "clear", "cp", "date", "df", "dirname", "display",
+                "echo", "env", "exit", "export", "false", "file", "find", "grep", "head", "help",
+                "hexdump", "history", "hostname", "id", "kill", "launchctl", "logout", "ls",
+                "mkdir", "mv", "ports", "printf", "ps", "pwd", "reset", "rm", "seq", "stat",
+                "stty", "sw_vers", "sysctl", "tail", "touch", "true", "uname", "unset", "uptime",
+                "vma", "wc", "which", "whoami", "xpc",
             ];
             for &b in BUILTINS {
                 if b.starts_with(token) {
@@ -1485,13 +1492,136 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
         }
         "date" => (true, format!("{} UTC 2026\n", format_darwin_login_time())),
         "uptime" => (true, "19:36  up 1 day,  4:12, 1 user, load averages: 1.12 1.05 0.98\n".to_string()),
-        "ps" => (
-            true,
-            format!(
-                "  PID TTY           TIME CMD\n    1 ??         0:12.40 /sbin/launchd\n   64 ??         0:08.15 /System/Library/CoreServices/SpringBoard.app/SpringBoard\n 1000 ??         0:01.82 /Applications/NewTerm.app/NewTerm\n {:4} {:<8}   0:00.04 -zsh\n",
-                st.pid, st.tty_short
-            ),
-        ),
+        "ps" => {
+            let show_all = args.iter().skip(1).any(|a| a.contains('a') || a.contains('x') || a.contains('e'));
+            let procs = super::vpm_proc::snapshot_processes();
+            if procs.is_empty() {
+                (
+                    true,
+                    format!(
+                        "  PID TTY           TIME CMD\n    1 ??         0:12.40 /sbin/launchd\n   64 ??         0:08.15 /System/Library/CoreServices/SpringBoard.app/SpringBoard\n {:4} {:<8}   0:00.04 -zsh\n",
+                        st.pid, st.tty_short
+                    ),
+                )
+            } else {
+                let mut out = format!("{:>5} {:>5} {:>4} {:<6} {}\n", "PID", "PPID", "UID", "STAT", "CMD");
+                for p in &procs {
+                    if p.exited && !show_all {
+                        continue;
+                    }
+                    let stat = if p.exited {
+                        format!("Z({})", p.exit_status)
+                    } else if p.suspend_count > 0 {
+                        "T".to_string()
+                    } else {
+                        "R".to_string()
+                    };
+                    out.push_str(&format!(
+                        "{:>5} {:>5} {:>4} {:<6} {}\n",
+                        p.pid, p.ppid, p.cred.euid, stat, p.executable
+                    ));
+                }
+                out.push_str(&format!(
+                    "{:>5} {:>5} {:>4} {:<6} -zsh ({})\n",
+                    st.pid, 1, 501, "S+", st.tty_short
+                ));
+                (true, out)
+            }
+        }
+        "launchctl" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
+            let filter = args.get(2).map(|s| s.as_str());
+            let out = match sub {
+                "list" | "services" | "print" => crate::mach_hub::format_services_report(filter),
+                "storms" | "absent" => crate::mach_hub::format_storms_report(),
+                "pending" => crate::mach_hub::format_ports_report(None),
+                _ => "usage: launchctl <list|services|storms|pending> [filter]\n".to_string(),
+            };
+            (true, out)
+        }
+        "ports" | "xpc" => {
+            let pid_filter = args.get(1).and_then(|s| s.parse::<u32>().ok());
+            (true, crate::mach_hub::format_ports_report(pid_filter))
+        }
+        "kill" => {
+            let mut sig = 15i32;
+            let mut target_pid: Option<u32> = None;
+            for a in &args[1..] {
+                if let Some(rest) = a.strip_prefix('-') {
+                    if let Ok(n) = rest.parse::<i32>() {
+                        sig = n;
+                    } else if rest.eq_ignore_ascii_case("KILL") {
+                        sig = 9;
+                    } else if rest.eq_ignore_ascii_case("TERM") {
+                        sig = 15;
+                    }
+                } else if let Ok(p) = a.parse::<u32>() {
+                    target_pid = Some(p);
+                }
+            }
+            match target_pid {
+                Some(pid) => match super::vpm_proc::kill_guest_process(pid, sig) {
+                    Ok(()) => (true, format!("sent signal {sig} to pid {pid}\n")),
+                    Err(e) => {
+                        st.last_status = 1;
+                        (true, format!("kill: {e}\n"))
+                    }
+                },
+                None => {
+                    st.last_status = 1;
+                    (true, "usage: kill [-9|-15] <pid>\n".to_string())
+                }
+            }
+        }
+        "vma" => {
+            match std::fs::read_to_string("/proc/self/maps") {
+                Ok(maps) => {
+                    let mut total = 0usize;
+                    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+                    for line in maps.lines() {
+                        total += 1;
+                        let label = line
+                            .split_whitespace()
+                            .nth(5)
+                            .map(|p| {
+                                if p.starts_with('/') {
+                                    p.rsplit('/').next().unwrap_or(p).to_string()
+                                } else {
+                                    p.to_string()
+                                }
+                            })
+                            .unwrap_or_else(|| "[anon]".to_string());
+                        *by_kind.entry(label).or_insert(0) += 1;
+                    }
+                    let mut top: Vec<(String, usize)> = by_kind.into_iter().collect();
+                    top.sort_by(|a, b| b.1.cmp(&a.1));
+                    let mut out = format!("Total host VMAs: {total} (Linux limit ~65530)\n");
+                    for (name, cnt) in top.iter().take(15) {
+                        out.push_str(&format!("  {:>6}  {}\n", cnt, name));
+                    }
+                    (true, out)
+                }
+                Err(e) => {
+                    st.last_status = 1;
+                    (true, format!("vma: cannot read /proc/self/maps: {e}\n"))
+                }
+            }
+        }
+        "display" => {
+            let procs = super::vpm_proc::snapshot_processes();
+            let live_procs = procs.iter().filter(|p| !p.exited).count();
+            let vma_count = std::fs::read_to_string("/proc/self/maps")
+                .map(|m| m.lines().count())
+                .unwrap_or(0);
+            let ios_root = super::vpm_proc::ios_root();
+            (
+                true,
+                format!(
+                    "ios_root:   {}\nlive_procs: {}\nhost_vmas:  {}\ntty_port:   127.0.0.1:{}\n",
+                    ios_root, live_procs, vma_count, IOS_TTY_SERVER_PORT
+                ),
+            )
+        }
         "df" => (
             true,
             "Filesystem     Size   Used  Avail Capacity  Mounted on\n/dev/disk0s1s1 256Gi   98Gi  158Gi    39%   /\n/dev/disk0s1s2 256Gi   98Gi  158Gi    39%   /private/var\n"
@@ -1995,6 +2125,142 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             }
         }
     }
+}
+
+/// Loopback TCP port exposing the iOS Darwin TTY & remote command shell inside
+/// `fun.oboard.harmonios`. Forward with `hdc fport tcp:<local> tcp:48492` or
+/// connect via `harmonios shell`.
+pub const IOS_TTY_SERVER_PORT: u16 = 48492;
+
+#[cfg(unix)]
+pub(crate) fn start_ios_tty_server() -> bool {
+    use std::net::TcpListener;
+    use std::sync::OnceLock;
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let addr = format!("127.0.0.1:{IOS_TTY_SERVER_PORT}");
+        let Ok(listener) = TcpListener::bind(&addr) else {
+            return false;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("hm-ios-tty-server".into())
+            .spawn(move || {
+                static NEXT_TTY_SESSION: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(100);
+                for incoming in listener.incoming() {
+                    let Ok(stream) = incoming else {
+                        continue;
+                    };
+                    let sid = NEXT_TTY_SESSION.fetch_add(1, Ordering::Relaxed);
+                    let _ = std::thread::Builder::new()
+                        .name(format!("hm-ios-tty-{sid}"))
+                        .spawn(move || handle_tcp_tty_client(stream, sid));
+                }
+            })
+            .is_ok();
+        spawned
+    })
+}
+
+#[cfg(unix)]
+fn handle_tcp_tty_client(mut stream: std::net::TcpStream, sid: u32) {
+    use std::io::{Read, Write};
+    use std::os::unix::io::AsRawFd;
+
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+
+    // Read optional 1-line handshake: `EXEC <cmd>\n` or `TTY <cols> <rows>\n`.
+    let mut header = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    let mut got_newline = false;
+    while header.len() < 4096 {
+        match stream.read(&mut byte) {
+            Ok(0) => return,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    got_newline = true;
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    header.push(byte[0]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.set_read_timeout(None);
+
+    let line = if got_newline {
+        String::from_utf8_lossy(&header).into_owned()
+    } else {
+        String::new()
+    };
+
+    if let Some(cmd) = line.strip_prefix("EXEC ") {
+        let fs = DarwinFs::detect();
+        let home = "/var/mobile".to_string();
+        let mut env = BTreeMap::new();
+        env.insert("USER".into(), "mobile".into());
+        env.insert("LOGNAME".into(), "mobile".into());
+        env.insert("HOME".into(), home.clone());
+        env.insert("PWD".into(), home.clone());
+        env.insert("SHELL".into(), "/bin/zsh".into());
+        env.insert("TERM".into(), "xterm-256color".into());
+        env.insert(
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        );
+        let mut st = ShellState {
+            fs,
+            cwd: home.clone(),
+            home,
+            tty_short: format!("ttys{:03}", sid % 1000),
+            pid: 9000 + (sid % 1000),
+            winsize: Arc::new(Mutex::new([24, 80, 0, 0])),
+            termios: Arc::new(Mutex::new(default_darwin_termios())),
+            env,
+            history: Vec::new(),
+            last_status: 0,
+        };
+        for semi_seg in cmd.split(';') {
+            for part in semi_seg.split("&&") {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let (alive, out) = run_pipeline(trimmed, &mut st);
+                if !out.is_empty() {
+                    let _ = stream.write_all(out.as_bytes());
+                }
+                if !alive || st.last_status != 0 {
+                    break;
+                }
+            }
+        }
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        return;
+    }
+
+    let mut cols: u16 = 80;
+    let mut rows: u16 = 24;
+    if let Some(rest) = line.strip_prefix("TTY ") {
+        let mut parts = rest.split_whitespace();
+        if let Some(c) = parts.next().and_then(|s| s.parse::<u16>().ok()) {
+            cols = c.clamp(20, 500);
+        }
+        if let Some(r) = parts.next().and_then(|s| s.parse::<u16>().ok()) {
+            rows = r.clamp(5, 200);
+        }
+    }
+
+    let raw_fd = stream.as_raw_fd();
+    let tty_short = format!("ttys{:03}", sid % 1000);
+    let winsize = Arc::new(Mutex::new([rows, cols, 0, 0]));
+    let termios = Arc::new(Mutex::new(default_darwin_termios()));
+    let kill = AtomicBool::new(false);
+    run_ios_shell(raw_fd, 9000 + (sid % 1000), &tty_short, winsize, termios, &kill);
 }
 
 #[cfg(all(test, unix))]

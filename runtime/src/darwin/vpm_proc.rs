@@ -356,6 +356,34 @@ pub fn find_pid_by_exe_suffix(suffix: &str) -> Option<u32> {
         .map(|(&pid, _)| pid)
 }
 
+pub(crate) fn snapshot_processes() -> Vec<VpmProcEntry> {
+    let table = kernel()
+        .proc_table
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<VpmProcEntry> = table.procs.values().cloned().collect();
+    list.sort_by_key(|p| p.pid);
+    list
+}
+
+pub(crate) fn kill_guest_process(pid: u32, sig: i32) -> Result<(), String> {
+    if pid <= 1 {
+        return Err(format!("refusing to signal pid {pid}"));
+    }
+    let exists = {
+        let table = kernel()
+            .proc_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table.procs.get(&pid).is_some_and(|p| !p.exited)
+    };
+    if !exists {
+        return Err(format!("No such live process: {pid}"));
+    }
+    notify_c_kill(pid, sig);
+    Ok(())
+}
+
 pub fn ios_root() -> String {
     super::iokit_sim::current_ios_root()
 }
@@ -367,6 +395,8 @@ pub fn reset_for_boot() {
         super::sysctl::reset_for_boot();
         #[cfg(unix)]
         super::sim_socket::reset_for_boot(&ios_root());
+        #[cfg(unix)]
+        super::pty::start_ios_tty_server();
     }
 }
 
@@ -2810,7 +2840,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v64");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v69");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={};assistive=1\n",
