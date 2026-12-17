@@ -232,6 +232,7 @@ struct FastSlot {
     uint64_t handle = 0;
     FacadeKind kind = FacadeKind::Count;
     uint64_t gen = 0;
+    bool hasNoCopy = false;
 };
 constexpr size_t kFastCacheSize = 256;
 std::array<std::atomic<uint64_t>, static_cast<size_t>(FacadeKind::Count)> gKindCacheGen {};
@@ -263,8 +264,13 @@ inline size_t FastCacheSlot(void *obj) {
     return ((p >> 4) ^ (p >> 12)) & (kFastCacheSize - 1);
 }
 
-bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind) {
-    if (!obj) { outHandle = 0; outKind = FacadeKind::Count; return false; }
+bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind, bool *outHasNoCopy = nullptr) {
+    if (!obj) {
+        outHandle = 0;
+        outKind = FacadeKind::Count;
+        if (outHasNoCopy) *outHasNoCopy = false;
+        return false;
+    }
     InitKindCacheGensOnce();
     FastSlot &slot = t_fastCache[FastCacheSlot(obj)];
     if (slot.obj == obj) {
@@ -273,25 +279,30 @@ bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind) {
             slot.gen == gKindCacheGen[kIdx].load(std::memory_order_acquire)) {
             outHandle = slot.handle;
             outKind = slot.kind;
+            if (outHasNoCopy) *outHasNoCopy = slot.hasNoCopy;
             return true;
         }
     }
+    bool hasNoCopy = false;
     {
         std::lock_guard<std::mutex> lock(R().handleMutex);
         auto it = R().handles.find(obj);
         if (it == R().handles.end()) {
             outHandle = 0;
             outKind = FacadeKind::Count;
+            if (outHasNoCopy) *outHasNoCopy = false;
             return false;
         }
         outHandle = it->second.handle;
         outKind = it->second.kind;
+        hasNoCopy = (it->second.noCopyPtr != nullptr && it->second.noCopyBufHandle != 0 && it->second.noCopyCopyLen > 0);
     }
     const size_t kIdx = static_cast<size_t>(outKind);
     const uint64_t gen = (kIdx < gKindCacheGen.size())
         ? gKindCacheGen[kIdx].load(std::memory_order_acquire)
         : 0;
-    slot = {obj, outHandle, outKind, gen};
+    slot = {obj, outHandle, outKind, gen, hasNoCopy};
+    if (outHasNoCopy) *outHasNoCopy = hasNoCopy;
     return true;
 }
 
@@ -299,6 +310,43 @@ uint64_t HandleOf(void *obj) {
     uint64_t h = 0;
     FacadeKind k = FacadeKind::Count;
     return LookupHandle(obj, h, k) ? h : 0;
+}
+
+void SyncNoCopyIfNeeded(void *obj, bool hasNoCopy) {
+    if (__builtin_expect(!hasNoCopy || !obj, 1)) return;
+    const uint8_t *srcPtr = nullptr;
+    uint64_t bufH = 0;
+    uint64_t off = 0;
+    uint64_t copyLen = 0;
+    {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        auto it = R().handles.find(obj);
+        if (it == R().handles.end() || !it->second.noCopyPtr || !it->second.noCopyBufHandle || it->second.noCopyCopyLen == 0) {
+            return;
+        }
+        srcPtr = reinterpret_cast<const uint8_t *>(it->second.noCopyPtr);
+        bufH = it->second.noCopyBufHandle;
+        off = it->second.noCopyCopyOffset;
+        copyLen = it->second.noCopyCopyLen;
+    }
+    uint8_t *dstPtr = reinterpret_cast<uint8_t *>(hm_metal_objc_buffer_contents(bufH));
+    const uint64_t dstLen = hm_metal_objc_buffer_length(bufH);
+    if (!dstPtr || off >= dstLen) return;
+    const uint64_t clamped = std::min<uint64_t>(copyLen, dstLen - off);
+    if (clamped > 0) {
+        std::memcpy(dstPtr + off, srcPtr + off, static_cast<size_t>(clamped));
+    }
+}
+
+uint64_t HandleOfSynced(void *obj) {
+    uint64_t h = 0;
+    FacadeKind k = FacadeKind::Count;
+    bool hasNoCopy = false;
+    if (!LookupHandle(obj, h, k, &hasNoCopy)) return 0;
+    if (__builtin_expect(hasNoCopy, 0)) {
+        SyncNoCopyIfNeeded(obj, true);
+    }
+    return h;
 }
 
 FacadeKind KindOf(void *obj) {
@@ -695,7 +743,18 @@ void *DeviceNewBufferBytes(void *self, void *, const void *bytes, uint64_t len, 
         hm_metal_objc_device_new_buffer(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, opts), self);
 }
 void *DeviceNewBufferNoCopy(void *self, void *, void *bytes, uint64_t len, uint64_t opts, void *) {
-    return DeviceNewBufferBytes(self, nullptr, bytes, len, opts);
+    void *obj = DeviceNewBufferBytes(self, nullptr, bytes, len, opts);
+    if (obj && bytes && len > 0) {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        if (auto it = R().handles.find(obj); it != R().handles.end()) {
+            it->second.noCopyPtr = bytes;
+            it->second.noCopyLen = len;
+            it->second.noCopyBufHandle = it->second.handle;
+            it->second.noCopyCopyOffset = 0;
+            it->second.noCopyCopyLen = len;
+        }
+    }
+    return obj;
 }
 
 void *LoadLibraryFromNSData(void *self, void *data, void **errorOut) {
@@ -1535,10 +1594,21 @@ void *BufferNewTexture(void *self, void *, void *desc, uint64_t offset, uint64_t
     if (obj) {
         void *retBuf = Msg<void *>(self, "retain");
         std::lock_guard<std::mutex> lock(R().handleMutex);
-        if (auto it = R().handles.find(obj); it != R().handles.end()) {
-            it->second.parentBuffer = retBuf;
-            it->second.bufferOffset = offset;
-            it->second.bufferBytesPerRow = bpr;
+        auto bufIt = R().handles.find(self);
+        auto dstIt = R().handles.find(obj);
+        if (dstIt != R().handles.end()) {
+            dstIt->second.parentBuffer = retBuf;
+            dstIt->second.bufferOffset = offset;
+            dstIt->second.bufferBytesPerRow = bpr;
+            if (bufIt != R().handles.end() && bufIt->second.noCopyPtr && bufIt->second.noCopyLen > offset) {
+                dstIt->second.noCopyPtr = bufIt->second.noCopyPtr;
+                dstIt->second.noCopyLen = bufIt->second.noCopyLen;
+                dstIt->second.noCopyBufHandle = bufH;
+                dstIt->second.noCopyCopyOffset = offset;
+                const uint64_t avail = bufIt->second.noCopyLen - offset;
+                const uint64_t sliceBytes = (bpr > 0 && h > 0) ? (bpr * h) : avail;
+                dstIt->second.noCopyCopyLen = std::min<uint64_t>(sliceBytes, avail);
+            }
         }
     }
     return obj;
@@ -1555,7 +1625,28 @@ void *BufferNewLinearTexture(void *self, void *, void *desc, uint64_t offset, ui
     if (!handle) return nullptr;
     hm_gpu_texture_register(handle, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h), fmt);
     CheckBufferGlassSentinel(bufH, handle, w, h, offset, bpr);
-    return MakeFacade(FacadeKind::Texture, handle, CommonParent(self, nullptr));
+    void *obj = MakeFacade(FacadeKind::Texture, handle, CommonParent(self, nullptr));
+    if (obj) {
+        void *retBuf = Msg<void *>(self, "retain");
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        auto bufIt = R().handles.find(self);
+        auto dstIt = R().handles.find(obj);
+        if (dstIt != R().handles.end()) {
+            dstIt->second.parentBuffer = retBuf;
+            dstIt->second.bufferOffset = offset;
+            dstIt->second.bufferBytesPerRow = bpr;
+            if (bufIt != R().handles.end() && bufIt->second.noCopyPtr && bufIt->second.noCopyLen > offset) {
+                dstIt->second.noCopyPtr = bufIt->second.noCopyPtr;
+                dstIt->second.noCopyLen = bufIt->second.noCopyLen;
+                dstIt->second.noCopyBufHandle = bufH;
+                dstIt->second.noCopyCopyOffset = offset;
+                const uint64_t avail = bufIt->second.noCopyLen - offset;
+                const uint64_t sliceBytes = (bpr > 0 && h > 0) ? (bpr * h) : avail;
+                dstIt->second.noCopyCopyLen = std::min<uint64_t>(sliceBytes, avail);
+            }
+        }
+    }
+    return obj;
 }
 
 bool GetTexInfo(void *self, HmMetalTextureInfo &out) {
@@ -1630,6 +1721,11 @@ void *WrapTexView(void *self, uint64_t viewHandle) {
             dstIt->second.iosurfaceId = srcIt->second.iosurfaceId;
             dstIt->second.iosurface = srcIt->second.iosurface ? Msg<void *>(srcIt->second.iosurface, "retain") : nullptr;
             dstIt->second.iosurfacePlane = srcIt->second.iosurfacePlane;
+            dstIt->second.noCopyPtr = srcIt->second.noCopyPtr;
+            dstIt->second.noCopyLen = srcIt->second.noCopyLen;
+            dstIt->second.noCopyBufHandle = srcIt->second.noCopyBufHandle;
+            dstIt->second.noCopyCopyOffset = srcIt->second.noCopyCopyOffset;
+            dstIt->second.noCopyCopyLen = srcIt->second.noCopyCopyLen;
         }
     }
     return obj;
@@ -2090,21 +2186,21 @@ void EncSetScissor(void *self, void *, MTLScissorRect r) {
 }
 void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOf(buf), off, idx, 0);
+    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOfSynced(buf), off, idx, 0);
 }
 void EncSetFragmentBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOf(buf), off, idx, 1);
+    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOfSynced(buf), off, idx, 1);
 }
 void EncSetVertexBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
     const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_buffer(eh, HandleOf(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 0);
+        hm_metal_objc_encoder_set_buffer(eh, HandleOfSynced(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 0);
 }
 void EncSetFragmentBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
     const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_buffer(eh, HandleOf(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 1);
+        hm_metal_objc_encoder_set_buffer(eh, HandleOfSynced(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 1);
 }
 void EncSetVertexBufOff(void *self, void *, uint64_t off, uint64_t idx) {
     hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 0);
@@ -2122,21 +2218,21 @@ void EncSetFragmentBytes(void *self, void *, const void *bytes, uint64_t len, ui
 }
 void EncSetVertexTex(void *self, void *, void *tex, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_vertex_texture(HandleOf(self), HandleOf(tex), idx);
+    hm_metal_objc_encoder_set_vertex_texture(HandleOf(self), HandleOfSynced(tex), idx);
 }
 void EncSetFragmentTex(void *self, void *, void *tex, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_fragment_texture(HandleOf(self), HandleOf(tex), idx);
+    hm_metal_objc_encoder_set_fragment_texture(HandleOf(self), HandleOfSynced(tex), idx);
 }
 void EncSetVertexTexs(void *self, void *, void **texs, NSRange r) {
     const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_vertex_texture(eh, HandleOf(texs ? texs[i] : nullptr), r.location + i);
+        hm_metal_objc_encoder_set_vertex_texture(eh, HandleOfSynced(texs ? texs[i] : nullptr), r.location + i);
 }
 void EncSetFragmentTexs(void *self, void *, void **texs, NSRange r) {
     const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_fragment_texture(eh, HandleOf(texs ? texs[i] : nullptr), r.location + i);
+        hm_metal_objc_encoder_set_fragment_texture(eh, HandleOfSynced(texs ? texs[i] : nullptr), r.location + i);
 }
 void EncSetVertexSamp(void *self, void *, void *samp, uint64_t idx) {
     hm_metal_objc_encoder_set_vertex_sampler(HandleOf(self), HandleOf(samp), idx);
@@ -2241,16 +2337,16 @@ void *CBBlitEncoder(void *self, void *) {
 void *CBBlitEncoderDesc(void *self, void *, void *) { return CBBlitEncoder(self, nullptr); }
 
 void BlitBufToBuf(void *s, void *, void *src, uint64_t so, void *dst, uint64_t doff, uint64_t sz) {
-    hm_metal_objc_blit_copy_buffer_to_buffer(HandleOf(s), HandleOf(src), so, HandleOf(dst), doff, sz);
+    hm_metal_objc_blit_copy_buffer_to_buffer(HandleOf(s), HandleOfSynced(src), so, HandleOf(dst), doff, sz);
 }
 void BlitBufToTex(void *s, void *, void *src, uint64_t so, uint64_t bpr, uint64_t bpi, MTLSize sz,
     void *dst, uint64_t slc, uint64_t lvl, MTLOrigin orig)
 {
+    const uint64_t srcH = HandleOfSynced(src);
     const uint64_t dstH = HandleOf(dst);
     if (sz.width == 2 && sz.height == 2) {
-        const uint64_t sh = HandleOf(src);
-        const uint64_t slen = hm_metal_objc_buffer_length(sh);
-        const auto *base = reinterpret_cast<const uint8_t *>(hm_metal_objc_buffer_contents(sh));
+        const uint64_t slen = hm_metal_objc_buffer_length(srcH);
+        const auto *base = reinterpret_cast<const uint8_t *>(hm_metal_objc_buffer_contents(srcH));
         if (base && so < slen) {
             const uint8_t gid = DetectGlassSentinelId(base + so, slen - so, sz.width, sz.height, bpr);
             if (gid != 0) {
@@ -2265,7 +2361,7 @@ void BlitBufToTex(void *s, void *, void *src, uint64_t so, uint64_t bpr, uint64_
         }
     }
     hm_gpu_cb_note_texture_write(HandleOf(CommonParent(s, nullptr)), dstH);
-    hm_metal_objc_blit_copy_buffer_to_texture(HandleOf(s), HandleOf(src), so, bpr, bpi,
+    hm_metal_objc_blit_copy_buffer_to_texture(HandleOf(s), srcH, so, bpr, bpi,
         sz.width, sz.height, sz.depth, dstH, slc, lvl, orig.x, orig.y, orig.z);
 }
 void BlitBufToTexOpts(void *s, void *, void *src, uint64_t so, uint64_t bpr, uint64_t bpi, MTLSize sz,
@@ -2276,7 +2372,7 @@ void BlitBufToTexOpts(void *s, void *, void *src, uint64_t so, uint64_t bpr, uin
 void BlitTexToBuf(void *s, void *, void *src, uint64_t slc, uint64_t lvl, MTLOrigin orig, MTLSize sz,
     void *dst, uint64_t doff, uint64_t bpr, uint64_t bpi)
 {
-    hm_metal_objc_blit_copy_texture_to_buffer(HandleOf(s), HandleOf(src), slc, lvl,
+    hm_metal_objc_blit_copy_texture_to_buffer(HandleOf(s), HandleOfSynced(src), slc, lvl,
         orig.x, orig.y, orig.z, sz.width, sz.height, sz.depth, HandleOf(dst), doff, bpr, bpi);
 }
 void BlitTexToBufOpts(void *s, void *, void *src, uint64_t slc, uint64_t lvl, MTLOrigin orig, MTLSize sz,
@@ -2289,7 +2385,7 @@ void BlitTexToTex(void *s, void *, void *src, uint64_t ss, uint64_t sl, MTLOrigi
 {
     const uint64_t dstH = HandleOf(dst);
     hm_gpu_cb_note_texture_write(HandleOf(CommonParent(s, nullptr)), dstH);
-    hm_metal_objc_blit_copy_texture_to_texture(HandleOf(s), HandleOf(src), ss, sl,
+    hm_metal_objc_blit_copy_texture_to_texture(HandleOf(s), HandleOfSynced(src), ss, sl,
         so.x, so.y, so.z, sz.width, sz.height, sz.depth, dstH, ds, dl, dorig.x, dorig.y, dorig.z);
 }
 void BlitTexWhole(void *s, void *, void *src, void *dst) {

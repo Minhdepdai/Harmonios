@@ -95,6 +95,14 @@ struct HandleEntry {
     void *parentBuffer = nullptr;
     uint64_t bufferOffset = 0;
     uint64_t bufferBytesPerRow = 0;
+    // Live CPU backing pointer for MTLDevice newBufferWithBytesNoCopy:length:options:deallocator:
+    // (and any linear MTLTexture / texture view created over it) so QuartzCore CABackingStore
+    // double-buffered Shmem redraws (e.g. Clock Stopwatch digits) sync into the VkBuffer before GPU read.
+    void *noCopyPtr = nullptr;
+    uint64_t noCopyLen = 0;
+    uint64_t noCopyBufHandle = 0;
+    uint64_t noCopyCopyOffset = 0;
+    uint64_t noCopyCopyLen = 0;
     void *parentTexture = nullptr;
     uint64_t parentRelativeLevel = 0;
     uint64_t parentRelativeSlice = 0;
