@@ -1,3 +1,26 @@
+### 2026-12-18 真机验证（`vCode 1000688`–`1000691`）：`Settings -> About/Storage` 打通、前台 VA 槽防饿死、Celosia 壁纸恢复与 `lsd` 重建提速
+
+1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000688`–`1000691`）**：
+   - **`Settings` / `General -> About` / `iPhone Storage` 真机全量验收**（`4cb14fc`, `vCode 1000688`）：
+     - 补全 `com.apple.NeighborhoodActivityConduitService` 与 `com.apple.geod` 的 `Parked` 拦截，消除 `SpringBoard`/`WeatherWidget` 最后两个 `SimAbsentStorm`；
+     - 目视验证 `v688_set_6s.jpeg`（`143 KB`，全部图标正向清晰）、`v688_about2.jpeg`（`iPhone 14 Plus / iOS 27.0 / 485 GB / 68.72 GB Available`）与 `v688_storage.jpeg`（`416.74 GB of 486 GB used`）。
+   - **修复预热槽抢占前台 VA 保留槽导致连续启动 App 报 `private-cache-reserve-alias`**（`9820232`, `vCode 1000689`）：
+     - 根因：开机后 `PrewarmSlotPoolLoop` 以 `foregroundPriority = true` 申请 8 GiB VA 槽，耗尽 `kArenaForegroundReserve`，导致后续前台 `xpcproxy` 启动 `Messages`/`Music`/`Safari`/`Phone` 时报 `private-cache-reserve-alias` 失败（即使 `g_prewarmPool` 内还有空闲槽）；
+     - 修复（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）：开机后预热槽改用 `foregroundPriority = false`，前台 `Prepare()` 遇 `private-cache-reserve-alias` 自动回收 1 个预热槽并重试，同时 park `com.apple.kvsd`；真机验证 `0` 次 `private-cache-reserve-alias` 报错。
+   - **修复 Celosia 壁纸黑屏回归并优化 App 开合动画**（`2ed12bd`, `vCode 1000690`）：
+     - 根因：`8fb4949` 对所有进程的高频 Metal 调用（`renderEncoder`/`draw`/`drawIndexed`/`endEncoding`）均释放 `guestGate`，导致 `MercuryPosterExtension` 多线程交错丢壁纸且 `backboardd` 每秒增加 7k+ 互斥锁竞争；
+     - 修复（[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：`ScopedGuestWaitRelease` 仅对 `backboardd` 的阻塞调用（`newRenderPipeline`/`newComputePipeline`/`commit`/`wait`）生效；将 `xpcproxy` 8 GiB `cacheView` 后台 `munmap` 延迟 800 ms 避开 `SpringBoard` 缩放动画；开机后预热槽补齐延迟延至 4000 ms；`backboardd`/`SpringBoard` 保持 `nice +2` 优先于启动期 App（`nice +4`）；
+     - **真机实测（`vCode 1000690`–`1000691`）**：`screen_690_home.jpeg`（`216 KB`）与 `screen_691_2nd_home.jpeg`（`219 KB`）Celosia 动态壁纸、Weather/Calendar 小组件、Liquid Glass Dock/搜索栏、0 图标白边完整恢复；`backboardd` 绘制 CPU 耗时由 `249 ms` 降至 **`107 ms`**（2.3×）。
+   - **`lsd` 重建提速与 `.known_good` 快照保护**（`6ff5ef4`, `vCode 1000691`）：
+     - [files.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/files.rs)：`InodePathCache` 新增 `path_to_ino` 反向表，消除 `getattrlist (220)` 中 `resolve_parent_inode` 的二次宿主 `stat()`；
+     - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：`coreservicesd` 与 `containermanagerd` 纳入大核 `isBootCritical`（`nice +2`），`lsd`/`coreservicesd`/`containermanagerd` workqueue 线程由 6 提至 12；
+     - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：为通过校验的 `com.apple.LaunchServices-*.csstore` 保存 `.known_good` 快照，强杀损坏时 1 ms 恢复，避免误触全量重建；
+     - **真机实测（`vCode 1000691`）**：`harmonios factory-reset --device 10.0.0.140:37269 --launch` 首次启动重建吞吐翻倍（`11–16k -> 27–31k traps/s`）并 0 白苹果卡死直达桌面；二次冷启 0s `lsd` 重建，`PosterBoard` `14.8s`，桌面 Celosia 壁纸完整（`219 KB`），横滑 `TouchToPresentMs = 4.1–6.9 ms`、`p50 = 9.5 ms`（`84.6 FPS` 含动态壁纸）。
+2. **已知后续优化方向（未完成项诚实记录）**：
+   - 恢复出厂设置后的**首次**开机仍需经历 `lsd` 全量扫描（~120s）与 `vk_cache` 首次着色器编译（桌面刚进入时有 3 次 `750–880 ms` 编译停顿；可在安装器/恢复出厂流程保留 `vk_cache` 与预置 `.csstore` 进一步压缩）；
+   - 常规冷启至桌面淡入当前 `~24.6s`（`SpringBoard` `1.8s` -> `PosterBoard` `14.8s` -> `WidgetRenderer` `24.3s`），距 `< 10.0s` 目标仍需继续压低 `SpringBoard`/`chronod`/`PosterBoard` 串行初始化与 `xpcproxy` 绕路；
+   - 部分重型 App（如 `Settings ~3.5s`、`Photos`/`Music`/`FaceTime`/`Phone`）首次冷启含 `xpcproxy`（~280 ms）与首次 Vulkan pipeline 编译，距全部 12 个 App `< 2.0s` 仍需继续切掉 `xpcproxy` 绕路与预热公共着色器。
+
 ### 2026-12-17 真机验证（`vCode 1000674`–`1000687`）：触控跟手延迟根治、Celosia 壁纸恢复、单例 `HarmoniosAbility` 与冷启提速
 
 1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000674`–`1000687`）**：
