@@ -1,3 +1,17 @@
+### 2026-12-18 真机验证（`vCode 1000746`–`1000750`）：根治键盘弹出极慢/不出与按键无响应（`UIKeyboardDictationAvailabilityDidChangeNotification` 100 Hz 死循环 + `kbd` 预热）
+
+1. **根因**：
+   - **主线程 100 Hz 通知死循环导致 Spotlight / Notes / Safari 全部锁死并 OOM 崩溃**：因 `com.apple.assistantd` 处于禁用状态，任意应用进入文本输入（或 `Spotlight` 开机预建搜索框）时，`AssistantServices` 与 `UIDictationController` / `UISystemKeyboardDockController` 会进入 100 Hz 闭环，每秒反复投递 100 次 `UIKeyboardDictationAvailabilityDidChangeNotification`。每次回调都会触发 `systemImageNamed:@"mic"`（每轮探测 `CoreGlyphsPriority.bundle/mic*.png`，造成 `2,400 次/s` `faccessat` 风暴）以及 `TIInputModeController.supportedInputModeIdentifiers`（持续分配 `NSArray` 不释放），导致前景应用主线程 100% 锁死无法处理任何触控/键盘输入，20–30 秒后 `libsystem_malloc` 因 OOM 触发 `SIGTRAP` 崩溃（`Spotlight` 直接消失，下滑只剩空白模糊背景）。
+   - **首次弹键盘慢（5–8s）**：`/System/Library/TextInput/kbd` 未在开机阶段预热，首次弹键盘才按需冷启；启动时又向 `com.apple.email.maild` 发起 XPC 连接，被 `fg-reserved` 延后导致 `kbd` 在 `SimXpcWait` 阻塞 `>= 3s`；同时 `InputUI` 向 `com.apple.uiintelligencesupport.agent` 发出的消息滞留在 `launchd` 收件箱中。
+2. **修复**：
+   - [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)（`v74`）：将 `com.apple.TextInput.kbd` 加入 `EAGER_CORE_BOOT_LABELS` 与 `FORCE_RUN_AT_LOAD_LABELS` 开机预热；将 `com.apple.email.maild` 加入 `DISABLED_HARDWARE_OR_TELEMETRY_LABELS`。
+   - [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)：将 `com.apple.assistant.*`、`com.apple.uiintelligencesupport.agent`、`com.apple.email.maild` 纳入 `NativeServiceKind::Parked`，避免 `kbd`/`InputUI`/`SpringBoard` 阻塞等待。
+   - [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)：对 `.app/` 进程将 `-[AFPreferences dictationIsEnabled]` swizzle 为 `NO`，并在 `-[NSNotificationCenter postNotificationName:object:userInfo:]` 中抑制重复的 `UIKeyboardDictationAvailabilityDidChangeNotification` 风暴（首次正常放行，后续重复投递直接拦截）。
+3. **真机验证（`MRT-AL10`, `vCode 1000750`）**：
+   - 日志确认 `Suppressed UIKeyboardDictationAvailabilityDidChangeNotification storm` 在 `Spotlight`（`pid=77`）与 `MobileNotes`（`pid=89`）生效；系统空载 `traps/s` 从 `~28k` 降至 `~6.5k–10.6k`，`faccessat (466)` 风暴归零，`0` OOM 崩溃。
+   - **Spotlight**：桌面下滑 `< 1.5s` 即弹出 Siri Suggestions、搜索栏与键盘；输入 `cal` 实时上屏、按键气泡与蓝色搜索键均正常响应（`spot750_cal2.jpeg`）。
+   - **Notes**：点击正文 `< 1.2s` 弹出键盘，输入 `Hi` 实时上屏且 `kbd` 候选词条（`"Hi" | His | Hit`）正常联想，点击 `123` 即时切换数字符号键盘（`notes750_hi4.jpeg`）。
+
 ### 2026-12-18 真机验证（`vCode 1000745`）：修复 SwiftUI `Menu` 展开崩溃/卡死（`subCache33` `NSValue` 选择器未缓存）
 
 1. **根因**：

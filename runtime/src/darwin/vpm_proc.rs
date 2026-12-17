@@ -2840,7 +2840,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v73");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v74");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities=1\n",
@@ -3091,6 +3091,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.contacts.donation-agent",
         "com.apple.assetsd.nebulad",
         "com.apple.uiintelligencesupport.agent",
+        "com.apple.email.maild",
     ];
     // Strict allowlist of core boot daemons allowed to keep eager RunAtLoad/KeepAlive
     // at second 0. Every other compiled daemon stays on-demand via its MachServices,
@@ -3130,6 +3131,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.dasd",
         "com.apple.coreservicesd",
         "com.apple.splashboard",
+        "com.apple.TextInput.kbd",
     ];
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
         "com.apple.cfprefsd.xpc.daemon",
@@ -3157,6 +3159,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.usernotificationsd",
         "com.apple.coreservicesd",
         "com.apple.splashboard",
+        "com.apple.TextInput.kbd",
     ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {

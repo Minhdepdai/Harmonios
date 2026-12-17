@@ -2429,10 +2429,15 @@ impl MachHub {
             | "com.apple.NeighborhoodActivityConduitService"
             | "com.apple.geod"
             | "com.apple.kvsd"
-            | "com.apple.spotlight.IndexAgent" => Some((
+            | "com.apple.spotlight.IndexAgent"
+            | "com.apple.uiintelligencesupport.agent"
+            | "com.apple.email.maild" => Some((
                 name.to_string(),
                 NativeServiceKind::Parked,
             )),
+            _ if name.starts_with("com.apple.assistant.") => {
+                Some((name.to_string(), NativeServiceKind::Parked))
+            }
             _ if name.starts_with("com.apple.coremedia.") => {
                 Some((name.to_string(), NativeServiceKind::FigXpc))
             }

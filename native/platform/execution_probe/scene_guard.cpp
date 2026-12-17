@@ -25,6 +25,105 @@ bool SimIconServicesReturnFalse(void *, void *)
     return false;
 }
 
+using PostNotifImp = void (*)(void *, void *, void *, void *, void *);
+struct PostNotifSlot {
+    std::atomic<uint64_t> cacheBase {0};
+    std::atomic<uintptr_t> origImp {0};
+};
+PostNotifSlot g_postNotifSlots[64];
+
+PostNotifImp LookupPostNotifOrig(uint64_t cacheBase)
+{
+    for (auto &slot : g_postNotifSlots) {
+        if (slot.cacheBase.load(std::memory_order_acquire) == cacheBase) {
+            return reinterpret_cast<PostNotifImp>(slot.origImp.load(std::memory_order_acquire));
+        }
+    }
+    return nullptr;
+}
+
+void StorePostNotifOrig(uint64_t cacheBase, PostNotifImp orig)
+{
+    for (auto &slot : g_postNotifSlots) {
+        uint64_t cur = slot.cacheBase.load(std::memory_order_acquire);
+        if (cur == cacheBase) {
+            slot.origImp.store(reinterpret_cast<uintptr_t>(orig), std::memory_order_release);
+            return;
+        }
+        if (cur == 0 && slot.cacheBase.compare_exchange_strong(cur, cacheBase, std::memory_order_acq_rel)) {
+            slot.origImp.store(reinterpret_cast<uintptr_t>(orig), std::memory_order_release);
+            return;
+        }
+    }
+}
+
+void HookPostNotificationName(void *self, void *sel, void *name, void *obj, void *userInfo)
+{
+    const uint64_t logicalPid = CurrentSession().logicalPid;
+    const auto orig = LookupPostNotifOrig(logicalPid);
+    if (!orig) return;
+
+    // AssistantServices + UIDictationController enters a 100 Hz feedback loop
+    // posting UIKeyboardDictationAvailabilityDidChangeNotification when
+    // assistantd is unavailable, saturating the main thread of Spotlight,
+    // Notes, Safari, etc. with 2,400 faccessat/s and leaking memory until OOM.
+    if (name) {
+        static thread_local void *s_dictationNotifPtr = nullptr;
+        static thread_local uint32_t s_dictationNotifCount = 0;
+        bool isDictationNotif = (s_dictationNotifPtr && name == s_dictationNotifPtr);
+        if (!isDictationNotif && !s_dictationNotifPtr) {
+            GuestSceneCalls calls;
+            if (auto utf8 = reinterpret_cast<const char *(*)(void *, void *)>(calls.lookup(name, "UTF8String"))) {
+                SyncCurrentGuestX18();
+                const char *s = utf8(name, calls.selector("UTF8String"));
+                if (s && std::strcmp(s, "UIKeyboardDictationAvailabilityDidChangeNotification") == 0) {
+                    s_dictationNotifPtr = name;
+                    isDictationNotif = true;
+                }
+            }
+        }
+        if (isDictationNotif) {
+            if (++s_dictationNotifCount > 1) {
+                if (s_dictationNotifCount == 2) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKbd",
+                        "Suppressed UIKeyboardDictationAvailabilityDidChangeNotification storm for pid=%{public}llu",
+                        static_cast<unsigned long long>(logicalPid));
+                }
+                return;
+            }
+        }
+    }
+    SyncCurrentGuestX18();
+    orig(self, sel, name, obj, userInfo);
+}
+
+void InstallKeyboardNotifDiag(GuestSceneCalls &calls)
+{
+    using GetMethodFn = void *(*)(void *, void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImp) return;
+    if (void *afCls = calls.getClass("AFPreferences")) {
+        if (void *m = getMethod(afCls, calls.selector("dictationIsEnabled"))) {
+            SyncCurrentGuestX18();
+            setImp(m, reinterpret_cast<void *>(SimIconServicesReturnFalse));
+        }
+    }
+    void *cls = calls.getClass("NSNotificationCenter");
+    void *sel = calls.selector("postNotificationName:object:userInfo:");
+    if (!cls || !sel) return;
+    SyncCurrentGuestX18();
+    void *m = getMethod(cls, sel);
+    if (!m) return;
+    SyncCurrentGuestX18();
+    void *prev = setImp(m, reinterpret_cast<void *>(HookPostNotificationName));
+    if (prev && prev != reinterpret_cast<void *>(HookPostNotificationName)) {
+        StorePostNotifOrig(CurrentSession().logicalPid,
+            reinterpret_cast<PostNotifImp>(hm_pac_strip_instruction(reinterpret_cast<uintptr_t>(prev))));
+    }
+}
+
 int DisableIconServicesGlassInGuest()
 {
     using GetClassFn = void *(*)(const char *);
@@ -145,8 +244,18 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                             "Installed Network kits (dns=%{public}d url=%{public}d) for simulator pid=%{public}llu exe=%{public}s",
                             dnsOk ? 1 : 0, urlOk ? 1 : 0,
                             static_cast<unsigned long long>(CurrentSession().logicalPid),
-                            CurrentSession().customArgv[0].c_str());
+                            guestExe.c_str());
                     }
+                    const bool locOk = hm::probe::kits::InstallLocationKit(ccCalls);
+                    if (locOk) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+                            "Installed LocationKit bridge for simulator pid=%{public}llu exe=%{public}s",
+                            static_cast<unsigned long long>(CurrentSession().logicalPid),
+                            guestExe.c_str());
+                    }
+                }
+                if (isUserApp) {
+                    InstallKeyboardNotifDiag(ccCalls);
                     EnsureJsvmBridgeInstalled(ccCalls);
                     EnsureWebKitBridgeInstalled(ccCalls);
                 }
