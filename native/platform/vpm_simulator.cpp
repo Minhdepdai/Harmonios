@@ -1326,8 +1326,9 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
         HmResolvedIosCache cacheSyms {};
         std::string cacheErr;
         if (hm_resolve_ios_cache(cacheSyms, cacheErr) && cacheSyms.base) {
+            const bool allowFgReserve = !g_prewarmHomeReady.load(std::memory_order_acquire);
             const std::string mapErr = hm_map_signed_guest_view(
-                cacheSyms.base, slot.cacheView, 0, {8ULL << 30, 1024, true, true});
+                cacheSyms.base, slot.cacheView, 0, {8ULL << 30, 1024, true, allowFgReserve});
             if (mapErr.empty() && slot.cacheView.entry) {
                 auto pager = hm_build_prewarmed_pager(
                     static_cast<uint8_t *>(slot.cacheView.entry),
@@ -2006,7 +2007,15 @@ void RunVirtualProcessThread(SpawnJob job)
         } else if (hasReusedCache) {
             owner->cacheView = std::move(reusedCacheView);
         }
-        const std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
+        std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
+        if (prepErr == "private-cache-reserve-alias" && isForegroundPriority) {
+            PrewarmedFgSlot reclaimed;
+            if (TryPopPrewarmedFgSlot(reclaimed)) {
+                reclaimed.pager.reset();
+                reclaimed.cacheView.Clear();
+                prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
+            }
+        }
         if (!bypassPrepGate) {
             std::lock_guard<std::mutex> pLock(s_prepGateMutex);
             --s_prepInFlight;

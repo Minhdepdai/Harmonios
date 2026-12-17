@@ -2427,7 +2427,8 @@ impl MachHub {
             | "com.apple.replicatorservices"
             | "com.apple.locationd.synchronous"
             | "com.apple.NeighborhoodActivityConduitService"
-            | "com.apple.geod" => Some((
+            | "com.apple.geod"
+            | "com.apple.kvsd" => Some((
                 name.to_string(),
                 NativeServiceKind::Parked,
             )),
