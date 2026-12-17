@@ -1,4 +1,5 @@
 #include "vpm_simulator.h"
+#include "../graphics/metal_objc_ffi.h"
 #include "cache_image.h"
 #include "data_pager.h"
 #include "entry_prologue.h"
@@ -1231,7 +1232,8 @@ struct PrewarmedFgSlot {
     size_t warmedClusters = 0;
 };
 
-constexpr size_t kPrewarmPoolTarget = 2;
+constexpr size_t kPrewarmPoolTarget = 3;
+constexpr size_t kPrewarmBootPoolTarget = 6;
 constexpr size_t kPrewarmMaxClusters = 1024;
 
 std::mutex g_prewarmMutex;
@@ -1274,6 +1276,7 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
     prctl(PR_SET_NAME, "hm_slot_prewarm", 0, 0, 0);
 #endif
     bool loweredPriority = false;
+    bool bootBurstDone = false;
     size_t savedCount = HmDataPager::RecordedHotClusterCount();
 
     for (;;) {
@@ -1291,8 +1294,15 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
         }
         {
             std::unique_lock<std::mutex> lock(g_prewarmMutex);
-            g_prewarmCv.wait(lock, []() {
-                return g_prewarmPool.size() < kPrewarmPoolTarget;
+            g_prewarmCv.wait(lock, [&]() {
+                if (g_prewarmHomeReady.load(std::memory_order_acquire)) {
+                    return g_prewarmPool.size() < kPrewarmPoolTarget;
+                }
+                // Build the initial boot burst (5 slots at t=0.0..0.5s), then
+                // stay completely quiet until Home Screen ready so we never
+                // contend on Linux mmap_lock while SpringBoard/backboardd boot.
+                if (bootBurstDone) return false;
+                return g_prewarmPool.size() < kPrewarmBootPoolTarget;
             });
         }
         const uint64_t delayUntil = g_prewarmDelayUntilMs.load(std::memory_order_acquire);
@@ -1337,6 +1347,9 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
                 std::lock_guard<std::mutex> lock(g_prewarmMutex);
                 g_prewarmPool.push_back(std::move(slot));
                 poolSz = g_prewarmPool.size();
+            }
+            if (!bootBurstDone && poolSz >= kPrewarmBootPoolTarget) {
+                bootBurstDone = true;
             }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                 "PrewarmFgSlot ready pool=%{public}zu/%{public}zu clusters=%{public}zu elapsedMs=%{public}llu recorded=%{public}zu",
@@ -1671,6 +1684,15 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
             return false;
         }
         guestPath = hp.substr(normRoot.size());
+        // Only lazy-load dynamically dlopen'd bundles/plugins/frameworks/dylibs,
+        // never main executables (like /usr/sbin/notifyd) which dyld opens to
+        // inspect headers/signatures and already have their own targetView.
+        if (guestPath.find(".bundle/") == std::string::npos &&
+            guestPath.find(".plugin/") == std::string::npos &&
+            guestPath.find(".framework/") == std::string::npos &&
+            guestPath.find(".dylib") == std::string::npos) {
+            return false;
+        }
         auto it = sim.targetByGuestPath.find(guestPath);
         if (it == sim.targetByGuestPath.end()) return false;
         soname = it->second;
@@ -1924,20 +1946,38 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         auto owner = std::make_unique<HmGuestSessionOwner>();
         owner->foregroundPriority = isForegroundPriority;
+        const bool isBootPrewarmConsumer =
+            !g_prewarmHomeReady.load(std::memory_order_acquire) &&
+            !isXpcProxy && (
+                (job.guestExecutable.find("backboardd") != std::string::npos) ||
+                (job.guestExecutable.find("PosterBoard") != std::string::npos) ||
+                (job.guestExecutable.find("/chronod") != std::string::npos) ||
+                (job.guestExecutable.find("/lsd") != std::string::npos) ||
+                (job.guestExecutable.find("runningboardd") != std::string::npos) ||
+                (job.guestExecutable.find("/notifyd") != std::string::npos) ||
+                (job.guestExecutable.find("WidgetRenderer") != std::string::npos) ||
+                isWallpaperPosterAppex);
         const bool isPrewarmConsumer =
-            !isXpcProxy &&
-            (job.guestExecutable.find(".app/") != std::string::npos) &&
-            (job.guestExecutable.find(".appex/") == std::string::npos) &&
-            (job.guestExecutable.find("SpringBoard") == std::string::npos) &&
-            (job.guestExecutable.find("PosterBoard") == std::string::npos) &&
-            (job.guestExecutable.find("WidgetRenderer") == std::string::npos) &&
-            (job.guestExecutable.find("InputUI") == std::string::npos) &&
-            (job.guestExecutable.find("Spotlight") == std::string::npos) &&
-            (job.guestExecutable.find("SystemVoiceAssistant") == std::string::npos);
+            isBootPrewarmConsumer || (
+                !isXpcProxy &&
+                (job.guestExecutable.find(".app/") != std::string::npos) &&
+                (job.guestExecutable.find(".appex/") == std::string::npos) &&
+                (job.guestExecutable.find("SpringBoard") == std::string::npos) &&
+                (job.guestExecutable.find("AssistiveTouch") == std::string::npos) &&
+                (job.guestExecutable.find("PosterBoard") == std::string::npos) &&
+                (job.guestExecutable.find("WidgetRenderer") == std::string::npos) &&
+                (job.guestExecutable.find("InputUI") == std::string::npos) &&
+                (job.guestExecutable.find("Spotlight") == std::string::npos) &&
+                (job.guestExecutable.find("SystemVoiceAssistant") == std::string::npos));
         PrewarmedFgSlot prewarmedSlot;
         bool usedPrewarmedSlot = false;
         if (isPrewarmConsumer && TryPopPrewarmedFgSlot(prewarmedSlot)) {
-            reusedCacheView.Clear();
+            if (reusedCacheView.entry != nullptr) {
+                // Free the replaced xpcproxy 8 GiB cacheView off the critical
+                // app-launch thread so munmap/mmap_lock doesn't stall Prepare().
+                auto oldView = std::make_shared<HmSignedGuestView>(std::move(reusedCacheView));
+                std::thread([oldView]() { oldView->Clear(); }).detach();
+            }
             owner->cacheView = std::move(prewarmedSlot.cacheView);
             owner->cacheViewPrewarmed = true;
             usedPrewarmedSlot = true;
@@ -2027,6 +2067,7 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.argv[1].rfind("UIKitApplication:", 0) == 0);
         const bool isBootCritical = !g_prewarmHomeReady.load(std::memory_order_acquire) && (
             job.guestExecutable.find("runningboardd") != std::string::npos ||
+            job.guestExecutable.find("/notifyd") != std::string::npos ||
             job.guestExecutable.find("/chronod") != std::string::npos ||
             job.guestExecutable.find("/dasd") != std::string::npos ||
             job.guestExecutable.find("/lsd") != std::string::npos ||
@@ -2034,7 +2075,20 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("iconservicesagent") != std::string::npos ||
             job.guestExecutable.find("PosterBoard") != std::string::npos ||
             job.guestExecutable.find("WidgetRenderer") != std::string::npos ||
-            isWallpaperPosterAppex);
+            isWallpaperPosterAppex ||
+            (isXpcProxy && (
+                arg1.find("SpringBoard") != std::string::npos ||
+                arg1.find("backboardd") != std::string::npos ||
+                arg1.find("runningboardd") != std::string::npos ||
+                arg1.find("notifyd") != std::string::npos ||
+                arg1.find("chronod") != std::string::npos ||
+                arg1.find("com.apple.lsd") != std::string::npos ||
+                arg1.find("dasd") != std::string::npos ||
+                arg1.find("localizationswitcherd") != std::string::npos ||
+                arg1.find("iconservices") != std::string::npos ||
+                arg1.find("PosterBoard") != std::string::npos ||
+                arg1.find("WidgetRenderer") != std::string::npos ||
+                arg1.find("MercuryPoster") != std::string::npos)));
         if (isBackboard || isSpringBoard || isInteractiveUserApp || isUiAppLauncher ||
             isLaunchd || isPromotedByXpc || isBootCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
@@ -2075,15 +2129,15 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("iconservicesagent") != std::string::npos ||
             job.guestExecutable.find("/lsd") != std::string::npos;
         // Keep 128 KiB (8-page) clusters for SpringBoard (hot-cluster recorder)
-        // and prewarmed foreground slots; use 512 KiB (32-page) for other
-        // boot-critical/foreground processes and 1 MiB (64-page) for background
-        // daemons/extensions so total VMA count stays far below Linux
-        // vm.max_map_count (65530) even with on-demand daemons and many apps.
+        // and prewarmed foreground slots; use 256 KiB (16-page) for other
+        // boot-critical daemons, 512 KiB (32-page) for fast memfd apps, and
+        // 1 MiB (64-page) for background daemons to minimize mmap_lock
+        // contention and keep VMA count well below vm.max_map_count (65530).
         const uint64_t cfgClusterPages =
-            isTransientHelper
-                ? 4ULL
-                : ((usedPrewarmedSlot || isSpringBoard)
-                       ? 8ULL
+            (usedPrewarmedSlot || isSpringBoard)
+                ? 8ULL
+                : (isTransientHelper
+                       ? 4ULL
                        : (isBootCritical ? 16ULL : (isFastMemfdApp ? 32ULL : 64ULL)));
         if (usedPrewarmedSlot && prewarmedSlot.pager) {
             if (hm_cache_adopt_prewarmed_pager(owner->cache, std::move(prewarmedSlot.pager))) {
@@ -2093,7 +2147,7 @@ void RunVirtualProcessThread(SpawnJob job)
             }
         }
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
-        hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper);
+        hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper && !usedPrewarmedSlot);
         hm_cache_set_data_foreground(owner->cache, isFastMemfdApp);
         if (isSpringBoard || isInteractiveUserApp) {
             hm_cache_set_record_hot_clusters(owner->cache, true);
@@ -2287,7 +2341,8 @@ bool IsHostFilesystemNoopBootTool(const std::string &exe)
            exe == "/sbin/pfctl" ||
            exe == "/usr/libexec/cc_fips_test" ||
            exe == "/usr/libexec/dirs_cleaner" ||
-           exe == "/usr/libexec/dirhelper";
+           exe == "/usr/libexec/dirhelper" ||
+           exe == "/usr/libexec/mobile_obliterator";
 }
 
 extern "C" int32_t OnVpmFullSpawn(
@@ -2329,7 +2384,8 @@ extern "C" int32_t OnVpmFullSpawn(
     {
         std::lock_guard<std::mutex> lock(sim.mutex);
         if (!sim.running) return 1; // EPERM
-        if (!ResolveSpawnTargetLocked(sim, rawExe, job.guestExecutable, job.hostExecutable, job.targetSoname)) {
+        if (IsHostFilesystemNoopBootTool(rawExe) ||
+            !ResolveSpawnTargetLocked(sim, rawExe, job.guestExecutable, job.hostExecutable, job.targetSoname)) {
             if (IsHostFilesystemNoopBootTool(rawExe)) {
                 if (rawExe == "/usr/libexec/dirs_cleaner" && !sim.config.iosRoot.empty()) {
                     std::error_code ec;
@@ -2350,7 +2406,7 @@ extern "C" int32_t OnVpmFullSpawn(
                 } else {
                     try {
                         std::thread([pid]() {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             hm_vpm_mark_process_exited(pid, 0);
                         }).detach();
                     } catch (const std::exception &e) {
@@ -2582,6 +2638,15 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         };
         hm_vpm_register_process(1, 0, 0, 0, "/sbin/launchd");
         sim.totalSpawns.store(1, std::memory_order_relaxed);
+        // Pre-initialize shared Vulkan device & internal shaders in parallel
+        // with early launchd helpers so SpringBoard doesn't pay ~360 ms on its
+        // main thread.
+        std::thread([]() {
+#if defined(__linux__) || defined(__OHOS__)
+            prctl(PR_SET_NAME, "hm:vk_prewarm", 0, 0, 0);
+#endif
+            (void)hm_metal_objc_device_create();
+        }).detach();
         std::thread(RunVirtualProcessThread, std::move(launchdJob)).detach();
         std::thread([]() {
             (void)setpriority(PRIO_PROCESS, 0, 19);

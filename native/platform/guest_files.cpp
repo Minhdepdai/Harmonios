@@ -2,7 +2,9 @@
 #include "city_info_db.h"
 #include "cache_image.h"
 #include "darwin_errno.h"
+#include <array>
 #include <atomic>
+#include <shared_mutex>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -756,6 +758,32 @@ enum class SimLinkKind {
     HostBind,
 };
 
+struct SimLinkCacheEntry {
+    int64_t size = 0;
+    int64_t mtimeSec = 0;
+    int64_t mtimeNsec = 0;
+    SimLinkKind kind = SimLinkKind::None;
+    std::string target;
+};
+
+struct SimLinkCacheShard {
+    std::shared_mutex mutex;
+    std::unordered_map<uint64_t, SimLinkCacheEntry> entries;
+};
+
+constexpr size_t kSimLinkCacheShards = 16;
+std::array<SimLinkCacheShard, kSimLinkCacheShards> &SimLinkCache()
+{
+    static std::array<SimLinkCacheShard, kSimLinkCacheShards> shards;
+    return shards;
+}
+
+uint64_t SimLinkCacheKey(const struct stat &st)
+{
+    return (static_cast<uint64_t>(st.st_dev) * 0x9e3779b97f4a7c15ULL) ^
+           static_cast<uint64_t>(st.st_ino);
+}
+
 SimLinkKind InspectSimLinkAtFd(int dirFd, const char *pathOrName, const struct stat &st, std::string &outTarget)
 {
     if (S_ISLNK(st.st_mode)) {
@@ -772,23 +800,66 @@ SimLinkKind InspectSimLinkAtFd(int dirFd, const char *pathOrName, const struct s
     if (!S_ISREG(st.st_mode) || st.st_size < 12 || st.st_size > 2048) {
         return SimLinkKind::None;
     }
+    const uint64_t key = SimLinkCacheKey(st);
+    auto &shard = SimLinkCache()[key & (kSimLinkCacheShards - 1)];
+    const int64_t fSize = static_cast<int64_t>(st.st_size);
+#if defined(__APPLE__)
+    const int64_t mSec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+    const int64_t mNsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    const int64_t mSec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    const int64_t mNsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+    {
+        std::shared_lock<std::shared_mutex> rlock(shard.mutex);
+        auto it = shard.entries.find(key);
+        if (it != shard.entries.end() &&
+            it->second.size == fSize &&
+            it->second.mtimeSec == mSec &&
+            it->second.mtimeNsec == mNsec) {
+            if (it->second.kind != SimLinkKind::None) {
+                outTarget = it->second.target;
+            }
+            return it->second.kind;
+        }
+    }
     const int fd = dirFd >= 0
         ? openat(dirFd, pathOrName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         : open(pathOrName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return SimLinkKind::None;
-    char buf[2048];
-    const ssize_t n = read(fd, buf, static_cast<size_t>(st.st_size));
+    char hdr[12];
+    const ssize_t hn = read(fd, hdr, sizeof(hdr));
+    SimLinkKind kind = SimLinkKind::None;
+    std::string target;
+    if (hn == 12) {
+        const bool isSym = (std::memcmp(hdr, kHmSymlinkMagic, 12) == 0);
+        const bool isHost = !isSym && (std::memcmp(hdr, kHmHostLinkMagic, 12) == 0);
+        if (isSym || isHost) {
+            const size_t rem = static_cast<size_t>(st.st_size - 12);
+            if (rem > 0 && rem <= 2036) {
+                target.resize(rem);
+                const ssize_t tn = read(fd, target.data(), rem);
+                if (tn > 0) {
+                    target.resize(static_cast<size_t>(tn));
+                    kind = isSym ? SimLinkKind::GuestSymlink : SimLinkKind::HostBind;
+                } else {
+                    target.clear();
+                }
+            }
+        }
+    }
     close(fd);
-    if (n < 12) return SimLinkKind::None;
-    if (std::memcmp(buf, kHmSymlinkMagic, 12) == 0) {
-        outTarget.assign(buf + 12, static_cast<size_t>(n - 12));
-        return SimLinkKind::GuestSymlink;
+    {
+        std::unique_lock<std::shared_mutex> wlock(shard.mutex);
+        if (shard.entries.size() > 4096) {
+            shard.entries.clear();
+        }
+        shard.entries[key] = SimLinkCacheEntry{fSize, mSec, mNsec, kind, target};
     }
-    if (std::memcmp(buf, kHmHostLinkMagic, 12) == 0) {
-        outTarget.assign(buf + 12, static_cast<size_t>(n - 12));
-        return SimLinkKind::HostBind;
+    if (kind != SimLinkKind::None) {
+        outTarget = std::move(target);
     }
-    return SimLinkKind::None;
+    return kind;
 }
 
 struct SimResolvedPath {
@@ -891,6 +962,42 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
     while (root.size() > 1 && root.back() == '/') root.pop_back();
 
     out = SimResolvedPath {};
+    // Fast path: for clean absolute paths under canonical non-symlink prefixes
+    // (/System/Library/, /private/, /usr/, /Applications/), a single lstat()
+    // verifies that no ancestor is a HostBind or virtual symlink (which would
+    // fail with ENOTDIR) and avoids 6-10 per-segment lstat() syscalls.
+    if (guestPath.size() > 1 && guestPath[0] == '/' &&
+        guestPath.find("//") == std::string::npos &&
+        guestPath.find("/.") == std::string::npos &&
+        (guestPath.rfind("/System/Library/", 0) == 0 ||
+         guestPath.rfind("/private/", 0) == 0 ||
+         guestPath.rfind("/usr/", 0) == 0 ||
+         guestPath.rfind("/Applications/", 0) == 0)) {
+        std::string fastHost;
+        fastHost.reserve(root.size() + guestPath.size());
+        fastHost.append(root);
+        fastHost.append(guestPath);
+        if (fastHost.size() > 1 && fastHost.back() == '/') {
+            fastHost.pop_back();
+        }
+        struct stat fst {};
+        if (lstat(fastHost.c_str(), &fst) == 0 && !S_ISLNK(fst.st_mode)) {
+            bool isPlain = S_ISDIR(fst.st_mode);
+            if (!isPlain && S_ISREG(fst.st_mode)) {
+                std::string dummyTarget;
+                isPlain = (InspectSimLinkAtFd(-1, fastHost.c_str(), fst, dummyTarget) == SimLinkKind::None);
+            }
+            if (isPlain) {
+                out.hostPath = std::move(fastHost);
+                out.canonicalGuest = guestPath;
+                if (out.canonicalGuest.size() > 1 && out.canonicalGuest.back() == '/') {
+                    out.canonicalGuest.pop_back();
+                }
+                return 0;
+            }
+        }
+    }
+
     std::deque<std::string> pending;
     PushPathSegments(guestPath, pending, false);
 
@@ -1755,7 +1862,7 @@ extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descrip
     // Cap getdents64 inputSize so Darwin dirent64 expansion (~4/3x worst case)
     // fits within `size` without needing lseek(cookie) — F2FS directory hash
     // cookies can have bit 63 set, causing lseek(SEEK_SET) to fail with EINVAL.
-    const size_t inputSize = std::min<size_t>(std::max<size_t>((size * 2) / 3, 256), 2048);
+    const size_t inputSize = std::min<size_t>(std::max<size_t>((size * 2) / 3, 256), 16384);
     std::unique_ptr<uint8_t[]> input(new (std::nothrow) uint8_t[inputSize]);
     if (!input) return 12; // Darwin ENOMEM
     const long result = syscall(SYS_getdents64, descriptor, input.get(), inputSize);
