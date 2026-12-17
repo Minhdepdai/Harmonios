@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../execution/core/execution_dispatcher.h"
 #if defined(__ANDROID__)
 #include "android_wx_loader.h"
 #endif
@@ -554,6 +555,14 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         errno = savedErrno;
+    }
+    if (isInstrFetchFault && activeProbe && activeGuest && info && context) {
+        const auto &session = CurrentSession();
+        if (session.interpRegistry &&
+                hm::exec::TryPivotFromSignal(number, info, context, *session.interpRegistry,
+                    const_cast<HmCacheImage *>(activeGuest))) {
+            return;
+        }
     }
     if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info && !isInstrFetchFault) {
         const auto savedErrno = errno;

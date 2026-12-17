@@ -24,6 +24,7 @@ extern "C" bool hm_touch_queue_pop(HmTouchQueue *, hm::probe::GuestTouchEvent *)
 extern "C" bool hm_touch_queue_front(HmTouchQueue *, hm::probe::GuestTouchEvent *);
 extern "C" void hm_touch_queue_clear(HmTouchQueue *);
 namespace hm::graphics { struct RendererSessionState; struct GuestSurfaceState; }
+namespace hm::exec { class InterpretedCodeRegistry; }
 namespace hm::probe {
 struct GuestWorkers;
 struct GuestTouchEvent { int32_t type; int32_t pointerId; double x, y; uint64_t timestampNs; };
@@ -65,6 +66,7 @@ struct GuestSessionState {
     GuestSessionState &operator=(const GuestSessionState &) = delete;
     std::unique_ptr<hm::graphics::RendererSessionState> renderer;
     std::unique_ptr<hm::graphics::GuestSurfaceState> surface;
+    std::unique_ptr<hm::exec::InterpretedCodeRegistry> interpRegistry;
     HmFrameSchedule *const frameSchedule;
     const HmCacheImage * g_activeGuest {nullptr};
     uintptr_t g_guestBegin {0};

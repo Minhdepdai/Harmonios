@@ -1,4 +1,5 @@
 #include "session_state.h"
+#include "../execution/core/code_registry.h"
 #include "../../graphics/ca_renderer_state.h"
 #include "../../graphics/harmony_surface_state.h"
 #include <unistd.h>
@@ -26,6 +27,7 @@ thread_local bool guestGateHeld=false;
 GuestSessionState::GuestSessionState()
     : renderer(std::make_unique<hm::graphics::RendererSessionState>()),
       surface(std::make_unique<hm::graphics::GuestSurfaceState>()),
+      interpRegistry(std::make_unique<hm::exec::InterpretedCodeRegistry>()),
       frameSchedule(hm_frame_schedule_create()), guestTouchQueue(hm_touch_queue_create()) {}
 GuestSessionState::~GuestSessionState() {
     hm_touch_queue_destroy(guestTouchQueue);
