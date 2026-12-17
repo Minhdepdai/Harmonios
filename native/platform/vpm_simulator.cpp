@@ -1263,7 +1263,7 @@ bool TryPopPrewarmedFgSlot(PrewarmedFgSlot &out) {
         // During boot, replenish quickly (100 ms) so PosterBoard/WidgetRenderer/
         // MercuryPosterExtension all get hot slots; after Home Screen ready,
         // delay 1500 ms so replenishment never competes with an opening app.
-        const uint64_t delayMs = g_prewarmHomeReady.load(std::memory_order_acquire) ? 1500ULL : 100ULL;
+        const uint64_t delayMs = g_prewarmHomeReady.load(std::memory_order_acquire) ? 4000ULL : 100ULL;
         g_prewarmDelayUntilMs.store(PrewarmNowMs() + delayMs, std::memory_order_release);
         g_prewarmCv.notify_one();
     }
@@ -1997,9 +1997,16 @@ void RunVirtualProcessThread(SpawnJob job)
         if (isPrewarmConsumer && TryPopPrewarmedFgSlot(prewarmedSlot)) {
             if (reusedCacheView.entry != nullptr) {
                 // Free the replaced xpcproxy 8 GiB cacheView off the critical
-                // app-launch thread so munmap/mmap_lock doesn't stall Prepare().
+                // app-launch thread and after SpringBoard's ~450ms zoom-in
+                // animation so munmap/mmap_lock doesn't freeze the animation.
                 auto oldView = std::make_shared<HmSignedGuestView>(std::move(reusedCacheView));
-                std::thread([oldView]() { oldView->Clear(); }).detach();
+                const bool homeReady = g_prewarmHomeReady.load(std::memory_order_acquire);
+                std::thread([oldView, homeReady]() {
+                    if (homeReady) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                    }
+                    oldView->Clear();
+                }).detach();
             }
             owner->cacheView = std::move(prewarmedSlot.cacheView);
             owner->cacheViewPrewarmed = true;
@@ -2118,8 +2125,8 @@ void RunVirtualProcessThread(SpawnJob job)
                     arg1.find("localizationswitcherd") != std::string::npos ||
                     arg1.find("iconservices") != std::string::npos ||
                     arg1.find("PosterBoard") != std::string::npos)));
-        if (isBackboard || isSpringBoard || isInteractiveUserApp || isUiAppLauncher ||
-            isLaunchd || isAssistiveTouch || isPromotedByXpc || isBootCritical) {
+        if (isBackboard || isSpringBoard || isLaunchd || isAssistiveTouch ||
+            isPromotedByXpc || isBootCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
 #if defined(__linux__) || defined(__OHOS__)
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -2132,6 +2139,11 @@ void RunVirtualProcessThread(SpawnJob job)
                 (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
             }
 #endif
+        } else if (isInteractiveUserApp || isUiAppLauncher) {
+            // Keep launching/foreground user apps slightly below backboardd
+            // and SpringBoard (nice +4 vs +2) so 120Hz open/close animations
+            // are never starved by app dyld/shader startup.
+            (void)setpriority(PRIO_PROCESS, 0, 4);
         } else if (isWallpaperOrWidget) {
             (void)setpriority(PRIO_PROCESS, 0, 6);
         } else if (isAppex) {
