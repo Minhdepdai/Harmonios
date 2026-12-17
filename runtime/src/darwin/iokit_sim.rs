@@ -3714,7 +3714,7 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
             );
         }
         (
-            hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, phase != 1),
+            hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, true),
             orient_notify,
         )
     };

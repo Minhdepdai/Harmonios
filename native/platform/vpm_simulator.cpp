@@ -1403,7 +1403,6 @@ struct PendingTouchMove {
 std::mutex g_touchCoalesceMutex;
 PendingTouchMove g_pendingMoves[5] {};
 uint64_t g_lastMoveFlushNs = 0;
-uint32_t g_movesSincePresent = 0;
 
 void FlushCoalescedTouchMovesOnPresent(uint64_t nowNs)
 {
@@ -1411,7 +1410,6 @@ void FlushCoalescedTouchMovesOnPresent(uint64_t nowNs)
     bool any = false;
     {
         std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
-        g_movesSincePresent = 0;
         const uint64_t vsyncNs = hm_harmony_vsync_get_period_ns();
         const uint64_t minGapNs = ((vsyncNs ? vsyncNs : 8333333ULL) * 75ULL) / 100ULL;
         const uint64_t elapsedNs = nowNs > g_lastMoveFlushNs ? (nowNs - g_lastMoveFlushNs) : 0;
@@ -1425,7 +1423,6 @@ void FlushCoalescedTouchMovesOnPresent(uint64_t nowNs)
             }
             if (any) {
                 g_lastMoveFlushNs = nowNs;
-                g_movesSincePresent = 1;
             }
         }
     }
@@ -2838,8 +2835,7 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
         {
             std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
             g_pendingMoves[finger].pending = false;
-            g_movesSincePresent = 0;
-            g_lastMoveFlushNs = nowNs;
+            g_lastMoveFlushNs = 0;
         }
         hm_iokit_hid_touch(finger, 0, clampedX, clampedY, ts);
         return;
@@ -2851,13 +2847,14 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
             std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
             g_pendingMoves[finger] = PendingTouchMove {true, clampedX, clampedY, ts};
             const uint64_t vsyncNs = hm_harmony_vsync_get_period_ns();
-            const uint64_t minGapNs = ((vsyncNs ? vsyncNs : 8333333ULL) * 80ULL) / 100ULL;
-            const uint64_t elapsedNs = nowNs > g_lastMoveFlushNs ? (nowNs - g_lastMoveFlushNs) : 0;
-            // Align MOVE delivery to display refresh / frame present:
-            // inject at most 1 MOVE per VSync and at most 1 unpresented MOVE in flight,
-            // with a 33ms fallback for static screens that don't repaint on move.
-            if ((g_movesSincePresent == 0 && elapsedNs >= minGapNs) ||
-                elapsedNs >= 33000000ULL) {
+            const uint64_t minGapNs = ((vsyncNs ? vsyncNs : 8333333ULL) * 75ULL) / 100ULL;
+            const uint64_t elapsedNs = (g_lastMoveFlushNs == 0 || nowNs <= g_lastMoveFlushNs)
+                ? minGapNs
+                : (nowNs - g_lastMoveFlushNs);
+            // Coalesce high-frequency (240Hz+) host touch samples to display VSync
+            // cadence (~120Hz) without stalling on frame present, so initial pan
+            // recognition before the first scroll repaint never throttles to 30Hz.
+            if (elapsedNs >= minGapNs) {
                 for (uint32_t f = 0; f < 5; ++f) {
                     if (g_pendingMoves[f].pending) {
                         batch[f] = g_pendingMoves[f];
@@ -2867,7 +2864,6 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
                 }
                 if (doFlush) {
                     g_lastMoveFlushNs = nowNs;
-                    g_movesSincePresent = 1;
                 }
             }
         }
@@ -2888,7 +2884,7 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
         std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
         finalMove = g_pendingMoves[finger];
         g_pendingMoves[finger].pending = false;
-        g_movesSincePresent = 0;
+        g_lastMoveFlushNs = 0;
     }
     if (finalMove.pending &&
         (std::fabs(finalMove.x - clampedX) > 1e-4f ||

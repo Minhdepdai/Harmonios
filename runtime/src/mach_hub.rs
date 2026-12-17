@@ -2282,35 +2282,6 @@ impl MachHub {
         Self::grant_global_send_locked(state, process, global_id)
     }
 
-    fn sleepd_binary_exists_on_disk() -> bool {
-        static SLEEPD_EXISTS_CACHE: Mutex<Option<(String, bool)>> = Mutex::new(None);
-        let root = crate::darwin::vpm_proc::ios_root();
-        let root = root.trim();
-        if root.is_empty() {
-            return false;
-        }
-        {
-            let cache = SLEEPD_EXISTS_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_root, exists)) = cache.as_ref() {
-                if cached_root == root {
-                    return *exists;
-                }
-            }
-        }
-        let base = std::path::Path::new(root);
-        let manifest_path = base.join("System/Library/Caches/harmonios/ios-system-targets.json");
-        let exists = std::fs::read_to_string(&manifest_path)
-            .ok()
-            .is_some_and(|s| s.contains("/sleepd\""));
-        let mut cache = SLEEPD_EXISTS_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *cache = Some((root.to_string(), exists));
-        exists
-    }
-
     fn cached_process_role_locked(state: &mut HubState, pid: u32) -> u8 {
         if pid <= 1 {
             return 0;
@@ -2442,7 +2413,11 @@ impl MachHub {
                 "com.apple.DeviceAccess.xpc".to_string(),
                 NativeServiceKind::Parked,
             )),
-            "com.apple.sleepd.sleepserver" if !Self::sleepd_binary_exists_on_disk() => Some((
+            // `com.apple.sleepd` is disabled in `vpm_proc.rs`; always park
+            // `com.apple.sleepd.sleepserver` so SpringBoard's main thread never
+            // enters an infinite `BOOTSTRAP_UNKNOWN_SERVICE` / `SimAbsentStorm`
+            // 200ms sleep loop that freezes touch-down delivery.
+            "com.apple.sleepd.sleepserver" => Some((
                 "com.apple.sleepd.sleepserver".to_string(),
                 NativeServiceKind::Parked,
             )),
