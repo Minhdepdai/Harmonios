@@ -9,7 +9,23 @@ const BLOCKINFO_BLOCK: u32 = 0;
 const MODULE_BLOCK: u32 = 8;
 const IDENTIFICATION_BLOCK: u32 = 13;
 const VALUE_SYMTAB_BLOCK: u32 = 14;
+const METADATA_BLOCK: u32 = 15;
+const TYPE_BLOCK: u32 = 17;
+const METADATA_KIND_BLOCK: u32 = 22;
 const STRTAB_BLOCK: u32 = 23;
+
+const TYPE_NUMENTRY: u32 = 1;
+const TYPE_VOID: u32 = 2;
+const TYPE_METADATA: u32 = 16;
+const TYPE_STRUCT_NAME: u32 = 19;
+
+const METADATA_STRING_OLD: u32 = 1;
+const METADATA_VALUE: u32 = 2;
+const METADATA_NODE: u32 = 3;
+const METADATA_DISTINCT_NODE: u32 = 5;
+const METADATA_KIND: u32 = 6;
+const METADATA_OLD_NODE: u32 = 8;
+const METADATA_STRINGS: u32 = 35;
 
 const MODULE_VERSION: u32 = 1;
 const MODULE_GLOBALVAR: u32 = 7;
@@ -336,6 +352,252 @@ impl BitWriter {
 enum ModuleItem<'a> {
     Record { code: u32, ops: Vec<u64> },
     RawSubBlock { id: u32, abbrev_width: u32, payload: &'a [u8] },
+    OwnedSubBlock { id: u32, abbrev_width: u32, payload: Vec<u8> },
+}
+
+/// Scan `TYPE_BLOCK (17)` to find the type indices of `void` (`TYPE_VOID = 2`)
+/// and `metadata` (`TYPE_METADATA = 16`), needed to upgrade legacy
+/// `METADATA_OLD_NODE (8)` records.
+fn scan_type_block(
+    r: &mut BitReader<'_>,
+    width: u32,
+    end_bit: usize,
+    global_abbrevs: &HashMap<u32, Vec<Vec<AbbrevOp>>>,
+) -> Option<(Option<u64>, Option<u64>)> {
+    let mut abbrevs: Vec<Vec<AbbrevOp>> = global_abbrevs
+        .get(&TYPE_BLOCK)
+        .cloned()
+        .unwrap_or_default();
+    let mut next_ty: u64 = 0;
+    let mut void_ty: Option<u64> = None;
+    let mut meta_ty: Option<u64> = None;
+
+    while r.bit < end_bit {
+        let code = r.read(width)?;
+        let rc = match code {
+            0 => {
+                r.align32();
+                break;
+            }
+            1 => return Some((void_ty, meta_ty)),
+            2 => {
+                abbrevs.push(r.read_abbrev_def()?);
+                continue;
+            }
+            3 => {
+                let rc = r.vbr(6)? as u32;
+                let n = usize::try_from(r.vbr(6)?).ok()?;
+                for _ in 0..n {
+                    let _ = r.vbr(6)?;
+                }
+                rc
+            }
+            c if c >= 4 => {
+                let ab = abbrevs.get((c - 4) as usize)?;
+                let (rc, _, _) = r.read_abbrev_record(ab)?;
+                rc
+            }
+            _ => return None,
+        };
+        if rc == TYPE_NUMENTRY || rc == TYPE_STRUCT_NAME {
+            continue;
+        }
+        if rc == TYPE_VOID && void_ty.is_none() {
+            void_ty = Some(next_ty);
+        } else if rc == TYPE_METADATA && meta_ty.is_none() {
+            meta_ty = Some(next_ty);
+        }
+        next_ty += 1;
+    }
+    Some((void_ty, meta_ty))
+}
+
+/// Upgrade a Bitcode v1 `METADATA_BLOCK` (block 15) in-place:
+/// - Converts legacy `METADATA_STRING_OLD (1)` records into v2 `METADATA_STRINGS (35)`
+///   (preserving exact sequential metadata IDs).
+/// - Converts legacy `METADATA_OLD_NODE (8)` `[ty, val, ...]` records into v2
+///   `METADATA_NODE (3)` records in the same metadata ID slot, appending any
+///   non-metadata `(ty, val)` operands at the end of the block as `METADATA_VALUE (2)`
+///   records so all existing metadata IDs remain unchanged.
+/// - Moves any legacy inline `METADATA_KIND (6)` records into a separate
+///   `METADATA_KIND_BLOCK (22)`.
+/// Returns `Some(None)` if the block contains no legacy records and can be copied verbatim.
+fn upgrade_metadata_block(
+    r: &mut BitReader<'_>,
+    width: u32,
+    end_bit: usize,
+    global_abbrevs: &HashMap<u32, Vec<Vec<AbbrevOp>>>,
+    void_ty: Option<u64>,
+    meta_ty: Option<u64>,
+) -> Option<Option<(u32, Vec<u8>, Option<Vec<u8>>)>> {
+    let mut abbrevs: Vec<Vec<AbbrevOp>> = global_abbrevs
+        .get(&METADATA_BLOCK)
+        .cloned()
+        .unwrap_or_default();
+    let global_count = abbrevs.len();
+    let mut records: Vec<(u32, Vec<u64>, Option<Vec<u8>>)> = Vec::new();
+    let mut needs_upgrade = false;
+    let mut orig_md_count: u64 = 0;
+
+    while r.bit < end_bit {
+        let code = r.read(width)?;
+        let (rc, ops, blob) = match code {
+            0 => {
+                r.align32();
+                break;
+            }
+            1 => {
+                // Nested subblock inside METADATA_BLOCK (unexpected); bail to verbatim.
+                return Some(None);
+            }
+            2 => {
+                abbrevs.push(r.read_abbrev_def()?);
+                continue;
+            }
+            3 => {
+                let rc = r.vbr(6)? as u32;
+                let n = usize::try_from(r.vbr(6)?).ok()?;
+                let rem_bits = end_bit.saturating_sub(r.bit);
+                if n > MAX_RECORD_OPS || n.saturating_mul(6) > rem_bits {
+                    return None;
+                }
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ops.push(r.vbr(6)?);
+                }
+                (rc, ops, None)
+            }
+            c if c >= 4 => {
+                let ab = abbrevs.get((c - 4) as usize)?;
+                r.read_abbrev_record(ab)?
+            }
+            _ => return None,
+        };
+        if rc == METADATA_STRING_OLD || rc == METADATA_KIND || rc == METADATA_OLD_NODE {
+            needs_upgrade = true;
+        }
+        match rc {
+            METADATA_STRING_OLD
+            | METADATA_VALUE
+            | METADATA_NODE
+            | METADATA_DISTINCT_NODE
+            | METADATA_OLD_NODE
+            | 12..=34 => {
+                orig_md_count += 1;
+            }
+            METADATA_STRINGS => {
+                if let Some(&cnt) = ops.first() {
+                    orig_md_count = orig_md_count.saturating_add(cnt);
+                }
+            }
+            _ => {}
+        }
+        records.push((rc, ops, blob));
+    }
+
+    if !needs_upgrade {
+        return Some(None);
+    }
+
+    let abbrev_id = 4u32.checked_add(global_count as u32)?;
+    let out_w = (32 - abbrev_id.leading_zeros()).max(3);
+    let mut w = BitWriter::new();
+    // Define local abbrev #abbrev_id: [LIT(METADATA_STRINGS), VBR(6), VBR(6), Blob]
+    w.write(2, out_w);
+    w.vbr(4, 5);
+    w.write(1, 1);
+    w.vbr(u64::from(METADATA_STRINGS), 8);
+    w.write(0, 1);
+    w.write(2, 3);
+    w.vbr(6, 5);
+    w.write(0, 1);
+    w.write(2, 3);
+    w.vbr(6, 5);
+    w.write(0, 1);
+    w.write(5, 3);
+
+    let mut kind_records: Vec<Vec<u64>> = Vec::new();
+    let mut appended_values: Vec<(u64, u64)> = Vec::new();
+    for (rc, ops, blob) in records {
+        if rc == METADATA_STRING_OLD {
+            let bytes: Vec<u8> = match blob {
+                Some(b) => b,
+                None => ops.iter().map(|&v| v as u8).collect(),
+            };
+            let mut lb = BitWriter::new();
+            lb.vbr(bytes.len() as u64, 6);
+            if lb.bit_count > 0 {
+                lb.bytes.push(lb.bit_buf as u8);
+            }
+            let len_bytes = lb.bytes;
+            let offset = len_bytes.len() as u64;
+            let blob_len = (len_bytes.len() + bytes.len()) as u64;
+            w.write(u64::from(abbrev_id), out_w);
+            w.vbr(1, 6);
+            w.vbr(offset, 6);
+            w.vbr(blob_len, 6);
+            w.align32();
+            w.bytes.extend_from_slice(&len_bytes);
+            w.bytes.extend_from_slice(&bytes);
+            w.bit_len += (len_bytes.len() + bytes.len()) * 8;
+            w.align32();
+        } else if rc == METADATA_OLD_NODE {
+            let mut node_ops = Vec::with_capacity(ops.len() / 2);
+            let mut i = 0;
+            while i + 1 < ops.len() {
+                let ty = ops[i];
+                let val = ops[i + 1];
+                i += 2;
+                if Some(ty) == void_ty {
+                    node_ops.push(0);
+                } else if Some(ty) == meta_ty {
+                    node_ops.push(val.saturating_add(1));
+                } else {
+                    let new_id = orig_md_count + appended_values.len() as u64;
+                    appended_values.push((ty, val));
+                    node_ops.push(new_id.saturating_add(1));
+                }
+            }
+            w.write_unabbrev(out_w, METADATA_NODE, &node_ops);
+        } else if rc == METADATA_KIND {
+            kind_records.push(ops);
+        } else if rc == METADATA_STRINGS {
+            if let (Some(b), true) = (blob, ops.len() >= 2) {
+                w.write(u64::from(abbrev_id), out_w);
+                w.vbr(ops[0], 6);
+                w.vbr(ops[1], 6);
+                w.vbr(b.len() as u64, 6);
+                w.align32();
+                w.bytes.extend_from_slice(&b);
+                w.bit_len += b.len() * 8;
+                w.align32();
+            } else {
+                w.write_unabbrev(out_w, rc, &ops);
+            }
+        } else {
+            w.write_unabbrev(out_w, rc, &ops);
+        }
+    }
+    for (ty, val) in appended_values {
+        w.write_unabbrev(out_w, METADATA_VALUE, &[ty, val]);
+    }
+    w.write(0, out_w);
+    w.align32();
+    let meta_payload = w.bytes;
+
+    let kind_payload = if kind_records.is_empty() {
+        None
+    } else {
+        let mut kw = BitWriter::new();
+        for kops in kind_records {
+            kw.write_unabbrev(3, METADATA_KIND, &kops);
+        }
+        kw.write(0, 3);
+        kw.align32();
+        Some(kw.bytes)
+    };
+
+    Some(Some((out_w, meta_payload, kind_payload)))
 }
 
 fn parse_blockinfo(
@@ -482,6 +744,8 @@ pub(crate) fn upgrade_bitcode_module_v1_to_v2(raw: &[u8]) -> Option<Vec<u8>> {
                 saw_module = true;
                 let mut global_abbrevs: HashMap<u32, Vec<Vec<AbbrevOp>>> = HashMap::new();
                 let mut mod_abbrevs: Vec<Vec<AbbrevOp>> = Vec::new();
+                let mut void_ty: Option<u64> = None;
+                let mut meta_ty: Option<u64> = None;
                 while r.bit < end_bit {
                     let mcode = r.read(new_w)?;
                     match mcode {
@@ -521,6 +785,49 @@ pub(crate) fn upgrade_bitcode_module_v1_to_v2(raw: &[u8]) -> Option<Vec<u8>> {
                                     &global_abbrevs,
                                     &mut names,
                                 )?;
+                            } else if sbid == TYPE_BLOCK {
+                                let (vt, mt) = scan_type_block(&mut r, sw, send_bit, &global_abbrevs)?;
+                                if void_ty.is_none() {
+                                    void_ty = vt;
+                                }
+                                if meta_ty.is_none() {
+                                    meta_ty = mt;
+                                }
+                                module_items.push(ModuleItem::RawSubBlock {
+                                    id: sbid,
+                                    abbrev_width: sw,
+                                    payload: spayload,
+                                });
+                            } else if sbid == METADATA_BLOCK {
+                                if let Some((out_w, meta_payload, kind_payload)) =
+                                    upgrade_metadata_block(
+                                        &mut r,
+                                        sw,
+                                        send_bit,
+                                        &global_abbrevs,
+                                        void_ty,
+                                        meta_ty,
+                                    )?
+                                {
+                                    module_items.push(ModuleItem::OwnedSubBlock {
+                                        id: METADATA_BLOCK,
+                                        abbrev_width: out_w,
+                                        payload: meta_payload,
+                                    });
+                                    if let Some(kp) = kind_payload {
+                                        module_items.push(ModuleItem::OwnedSubBlock {
+                                            id: METADATA_KIND_BLOCK,
+                                            abbrev_width: 3,
+                                            payload: kp,
+                                        });
+                                    }
+                                } else {
+                                    module_items.push(ModuleItem::RawSubBlock {
+                                        id: sbid,
+                                        abbrev_width: sw,
+                                        payload: spayload,
+                                    });
+                                }
                             } else {
                                 module_items.push(ModuleItem::RawSubBlock {
                                     id: sbid,
@@ -603,6 +910,13 @@ pub(crate) fn upgrade_bitcode_module_v1_to_v2(raw: &[u8]) -> Option<Vec<u8>> {
             } => {
                 w.write_raw_subblock(mod_w, id, abbrev_width, payload);
             }
+            ModuleItem::OwnedSubBlock {
+                id,
+                abbrev_width,
+                payload,
+            } => {
+                w.write_raw_subblock(mod_w, id, abbrev_width, &payload);
+            }
             ModuleItem::Record { code, ops } => match code {
                 MODULE_VERSION | MODULE_VSTOFFSET => {}
                 MODULE_GLOBALVAR | MODULE_FUNCTION | MODULE_ALIAS_OLD | MODULE_ALIAS
@@ -630,7 +944,7 @@ pub(crate) fn upgrade_bitcode_module_v1_to_v2(raw: &[u8]) -> Option<Vec<u8>> {
     Some(w.finish())
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,

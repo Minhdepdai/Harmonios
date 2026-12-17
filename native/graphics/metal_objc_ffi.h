@@ -173,6 +173,55 @@ struct HmMetalVertexAttrReflection {
     uint8_t _pad[5];
 };
 
+struct HmMetalBindingInfo {
+    uint64_t binding_type;
+    uint64_t access;
+    uint64_t index;
+    uint8_t is_used;
+    uint8_t is_argument;
+    uint8_t is_depth_texture;
+    uint8_t _pad[5];
+    uint64_t buffer_alignment;
+    uint64_t buffer_data_size;
+    uint64_t buffer_data_type;
+    uint64_t texture_type;
+    uint64_t texture_data_type;
+    uint64_t array_length;
+    uint64_t tg_alignment;
+    uint64_t tg_data_size;
+    uint64_t struct_handle;
+    const uint8_t *name_ptr;
+    size_t name_len;
+};
+
+struct HmMetalStructMemberInfo {
+    uint64_t offset;
+    uint64_t data_type;
+    uint64_t argument_index;
+    uint64_t struct_handle;
+    uint64_t array_handle;
+    const uint8_t *name_ptr;
+    size_t name_len;
+};
+
+struct HmMetalArrayTypeInfo {
+    uint64_t element_type;
+    uint64_t array_length;
+    uint64_t stride;
+    uint64_t elem_struct_handle;
+    uint64_t elem_array_handle;
+};
+
+uint64_t hm_metal_objc_render_pipeline_compiled_reflection(uint64_t pipeline);
+void hm_metal_objc_reflection_release(uint64_t refl);
+void hm_metal_objc_struct_type_release(uint64_t st);
+void hm_metal_objc_array_type_release(uint64_t arr);
+uint64_t hm_metal_objc_reflection_binding_count(uint64_t refl, uint32_t stage);
+uint64_t hm_metal_objc_reflection_binding_info(uint64_t refl, uint32_t stage, uint64_t idx, HmMetalBindingInfo *out);
+uint64_t hm_metal_objc_struct_member_count(uint64_t st);
+uint64_t hm_metal_objc_struct_member_info(uint64_t st, uint64_t idx, HmMetalStructMemberInfo *out);
+uint64_t hm_metal_objc_array_type_info(uint64_t arr, HmMetalArrayTypeInfo *out);
+
 struct HmGpuDrawAction {
     bool skip_draw;
     bool swapped;

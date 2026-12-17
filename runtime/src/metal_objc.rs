@@ -2601,6 +2601,248 @@ pub(crate) fn normalize_mtlb_extended_header(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Legacy Metal 1.x/2.x `metallib` containers (e.g. precompiled game shaders)
+/// may omit optional/defaulted function-table tags (`VERS`, `HASH`, `OFFT`, or
+/// single-function `MDSZ`) that `metal2vulkan-air` strictly requires. Synthesize
+/// any missing tags before `ENDT` and shift downstream section offsets.
+pub(crate) fn normalize_mtlb_missing_function_tags(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 88 || &bytes[0..4] != b"MTLB" {
+        return None;
+    }
+    let read_u64 = |off: usize| -> u64 {
+        u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+    };
+    let file_size = read_u64(16);
+    if file_size > bytes.len() as u64 {
+        return None;
+    }
+    let fl_off = usize::try_from(read_u64(24)).ok()?;
+    let fl_sz = usize::try_from(read_u64(32)).ok()?;
+    let pm_off = read_u64(40);
+    let pr_off = read_u64(56);
+    let bc_off = read_u64(72);
+    let bc_sz = read_u64(80);
+    let entries_start = fl_off.checked_add(4)?;
+    let entries_end = entries_start.checked_add(fl_sz)?;
+    if entries_end > usize::try_from(file_size).ok()? {
+        return None;
+    }
+    let fn_count = u32::from_le_bytes(bytes.get(fl_off..entries_start)?.try_into().ok()?) as usize;
+    struct ParsedFnEntry {
+        pos: usize,
+        end: usize,
+        endt_pos: usize,
+        has_offt: bool,
+        has_mdsz: bool,
+        has_vers: bool,
+        has_hash: bool,
+        bitcode_at: u64,
+        mdsz: u64,
+        hash: [u8; 32],
+    }
+    let mut entries = Vec::with_capacity(fn_count);
+    let mut distinct_bc_offs: Vec<u64> = Vec::with_capacity(fn_count);
+    let mut pos = entries_start;
+    let mut any_missing = false;
+
+    for _ in 0..fn_count {
+        let ent_sz = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        let end = pos.checked_add(ent_sz)?;
+        if ent_sz < 8 || end > entries_end {
+            return None;
+        }
+        let mut p = pos + 4;
+        let mut endt_pos = None;
+        let mut has_offt = false;
+        let mut has_mdsz = false;
+        let mut has_vers = false;
+        let mut has_hash = false;
+        let mut bitcode_at: u64 = 0;
+        let mut mdsz: u64 = 0;
+        let mut hash = [0u8; 32];
+        while p + 4 <= end {
+            let tag = &bytes[p..p + 4];
+            if tag == b"ENDT" {
+                endt_pos = Some(p);
+                break;
+            }
+            p += 4;
+            if p + 2 > end {
+                return None;
+            }
+            let tsz = u16::from_le_bytes(bytes[p..p + 2].try_into().unwrap()) as usize;
+            p += 2;
+            if p + tsz > end {
+                return None;
+            }
+            if tag == b"OFFT" && tsz == 24 {
+                has_offt = true;
+                bitcode_at = u64::from_le_bytes(bytes[p + 16..p + 24].try_into().unwrap());
+            } else if tag == b"MDSZ" && tsz == 8 {
+                has_mdsz = true;
+                mdsz = u64::from_le_bytes(bytes[p..p + 8].try_into().unwrap());
+            } else if tag == b"VERS" && tsz == 8 {
+                has_vers = true;
+            } else if tag == b"HASH" && tsz == 32 {
+                has_hash = true;
+                hash.copy_from_slice(&bytes[p..p + 32]);
+            }
+            p += tsz;
+        }
+        let endt_pos = endt_pos?;
+        if !has_offt || !has_mdsz || !has_vers || !has_hash {
+            any_missing = true;
+        }
+        if has_offt {
+            distinct_bc_offs.push(bitcode_at);
+        }
+        entries.push(ParsedFnEntry {
+            pos,
+            end,
+            endt_pos,
+            has_offt,
+            has_mdsz,
+            has_vers,
+            has_hash,
+            bitcode_at,
+            mdsz,
+            hash,
+        });
+        pos = end;
+    }
+
+    if !any_missing {
+        return None;
+    }
+
+    distinct_bc_offs.sort_unstable();
+    distinct_bc_offs.dedup();
+
+    let mut new_entries = Vec::with_capacity(fl_sz + fn_count * 72);
+    let mut total_added: u64 = 0;
+    let mut running_bc_off: u64 = 0;
+
+    for e in &entries {
+        let mut extra = Vec::new();
+        if !e.has_offt || !e.has_mdsz || !e.has_vers || !e.has_hash {
+            let eff_bc_at = if e.has_offt { e.bitcode_at } else { running_bc_off };
+            let eff_mdsz = if e.has_mdsz {
+                e.mdsz
+            } else {
+                // Infer bitcode slice length from next distinct OFFT boundary,
+                // LLVM bitcode wrapper header, or full remaining bitcode section,
+                // verifying against HASH when present.
+                let next_off = distinct_bc_offs
+                    .iter()
+                    .copied()
+                    .find(|&o| o > eff_bc_at)
+                    .unwrap_or(bc_sz);
+                let mut candidates = [0u64; 3];
+                let mut ncand = 0usize;
+                if next_off > eff_bc_at {
+                    candidates[ncand] = next_off - eff_bc_at;
+                    ncand += 1;
+                }
+                if let Some(s) = bc_off.checked_add(eff_bc_at).and_then(|v| usize::try_from(v).ok()) {
+                    if let Some(hdr) = bytes.get(s..s + 20) {
+                        if &hdr[0..4] == b"\xde\xc0\x17\x0b" {
+                            let w_off = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as u64;
+                            let w_sz = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as u64;
+                            let total = w_off.saturating_add(w_sz);
+                            if total >= 20 && eff_bc_at.saturating_add(total) <= bc_sz {
+                                candidates[ncand] = total;
+                                ncand += 1;
+                            }
+                        }
+                    }
+                }
+                if bc_sz > eff_bc_at {
+                    candidates[ncand] = bc_sz - eff_bc_at;
+                    ncand += 1;
+                }
+                let mut chosen = if ncand > 0 { candidates[0] } else { return None };
+                if e.has_hash {
+                    for &cand in &candidates[..ncand] {
+                        if let (Some(s), Some(len)) = (
+                            bc_off.checked_add(eff_bc_at).and_then(|v| usize::try_from(v).ok()),
+                            usize::try_from(cand).ok(),
+                        ) {
+                            if let Some(slice) = bytes.get(s..s.saturating_add(len)) {
+                                if crate::air_v1_to_v2::sha256(slice) == e.hash {
+                                    chosen = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                chosen
+            };
+            running_bc_off = eff_bc_at.saturating_add(eff_mdsz);
+            if !e.has_offt {
+                extra.extend_from_slice(b"OFFT");
+                extra.extend_from_slice(&24u16.to_le_bytes());
+                extra.extend_from_slice(&0u64.to_le_bytes());
+                extra.extend_from_slice(&0u64.to_le_bytes());
+                extra.extend_from_slice(&eff_bc_at.to_le_bytes());
+            }
+            if !e.has_mdsz {
+                extra.extend_from_slice(b"MDSZ");
+                extra.extend_from_slice(&8u16.to_le_bytes());
+                extra.extend_from_slice(&eff_mdsz.to_le_bytes());
+            }
+            if !e.has_vers {
+                extra.extend_from_slice(b"VERS");
+                extra.extend_from_slice(&8u16.to_le_bytes());
+                extra.extend_from_slice(&2u16.to_le_bytes());
+                extra.extend_from_slice(&0u16.to_le_bytes());
+                extra.extend_from_slice(&2u16.to_le_bytes());
+                extra.extend_from_slice(&0u16.to_le_bytes());
+            }
+            if !e.has_hash {
+                let slice_start = usize::try_from(bc_off.checked_add(eff_bc_at)?).ok()?;
+                let slice_end = slice_start.checked_add(usize::try_from(eff_mdsz).ok()?)?;
+                let bc_slice = bytes.get(slice_start..slice_end)?;
+                let digest = crate::air_v1_to_v2::sha256(bc_slice);
+                extra.extend_from_slice(b"HASH");
+                extra.extend_from_slice(&32u16.to_le_bytes());
+                extra.extend_from_slice(&digest);
+            }
+        }
+        let ent_sz = e.end - e.pos;
+        let new_ent_sz = u32::try_from(ent_sz.checked_add(extra.len())?).ok()?;
+        new_entries.extend_from_slice(&new_ent_sz.to_le_bytes());
+        new_entries.extend_from_slice(&bytes[e.pos + 4..e.endt_pos]);
+        new_entries.extend_from_slice(&extra);
+        new_entries.extend_from_slice(&bytes[e.endt_pos..e.end]);
+        total_added += extra.len() as u64;
+    }
+
+    if total_added == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() + total_added as usize);
+    out.extend_from_slice(&bytes[..entries_start]);
+    out.extend_from_slice(&new_entries);
+    out.extend_from_slice(&bytes[entries_end..]);
+    let bump = |buf: &mut [u8], off: usize, val: u64| {
+        buf[off..off + 8].copy_from_slice(&(val + total_added).to_le_bytes());
+    };
+    bump(&mut out, 16, file_size);
+    bump(&mut out, 32, fl_sz as u64);
+    let entries_end_u64 = entries_end as u64;
+    if pm_off >= entries_end_u64 {
+        bump(&mut out, 40, pm_off);
+    }
+    if pr_off >= entries_end_u64 {
+        bump(&mut out, 56, pr_off);
+    }
+    if bc_off >= entries_end_u64 {
+        bump(&mut out, 72, bc_off);
+    }
+    Some(out)
+}
+
 /// Create a real Metal library from metallib bytes.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
@@ -2623,18 +2865,30 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
         };
         let dev = unsafe { handle_ref::<Device>(device, "device")? };
         // Normalize Metal 1.x/2.x MTLB containers (such as Flutter Impeller's
-        // prebuilt shaders): insert missing empty ENDT sentinel if needed, and
+        // prebuilt shaders): insert missing empty ENDT sentinel if needed,
+        // synthesize any omitted function-table tags (VERS/HASH/OFFT/MDSZ), and
         // upgrade any LLVM Bitcode v1 shader modules to Bitcode v2 (STRTAB_BLOCK)
         // so metal2vulkan compiles them cleanly.
         let mut owned_bytes: Option<Vec<u8>> = normalize_mtlb_extended_header(bytes);
+        if let Some(patched) =
+            normalize_mtlb_missing_function_tags(owned_bytes.as_deref().unwrap_or(bytes))
+        {
+            owned_bytes = Some(patched);
+        }
         let candidate = owned_bytes.as_deref().unwrap_or(bytes);
         if let Some(upgraded) = crate::air_v1_to_v2::upgrade_mtlb_bitcode_v1_to_v2(candidate) {
             owned_bytes = Some(upgraded);
         }
         let final_bytes = owned_bytes.as_deref().unwrap_or(bytes);
-        let library = dev
-            .new_library_with_data(final_bytes)
-            .map_err(|e| e.to_string())?;
+        let library = dev.new_library_with_data(final_bytes).map_err(|e| {
+            let sample_end = final_bytes.len().min(184);
+            let sample = if final_bytes.len() > 88 {
+                &final_bytes[88..sample_end]
+            } else {
+                final_bytes
+            };
+            format!("{e} (fl88={sample:02x?})")
+        })?;
         Ok(owned_handle(library))
     })
 }
@@ -4088,6 +4342,220 @@ pub unsafe extern "C" fn hm_metal_objc_depth_stencil_release(state: u64) {
         unsafe { release_handle::<DepthStencilState>(state) };
         Ok(())
     });
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct HmMetalBindingInfo {
+    pub binding_type: u64,
+    pub access: u64,
+    pub index: u64,
+    pub is_used: u8,
+    pub is_argument: u8,
+    pub is_depth_texture: u8,
+    pub _pad: [u8; 5],
+    pub buffer_alignment: u64,
+    pub buffer_data_size: u64,
+    pub buffer_data_type: u64,
+    pub texture_type: u64,
+    pub texture_data_type: u64,
+    pub array_length: u64,
+    pub tg_alignment: u64,
+    pub tg_data_size: u64,
+    pub struct_handle: u64,
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct HmMetalStructMemberInfo {
+    pub offset: u64,
+    pub data_type: u64,
+    pub argument_index: u64,
+    pub struct_handle: u64,
+    pub array_handle: u64,
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct HmMetalArrayTypeInfo {
+    pub element_type: u64,
+    pub array_length: u64,
+    pub stride: u64,
+    pub elem_struct_handle: u64,
+    pub elem_array_handle: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_render_pipeline_compiled_reflection(pipeline: u64) -> u64 {
+    protect(0, || {
+        let pipe = unsafe { handle_ref::<RenderPipelineState>(pipeline, "render pipeline")? };
+        let refl = pipe.compiled_reflection().map_err(|e| e.to_string())?;
+        Ok(owned_handle(refl))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_reflection_release(refl: u64) {
+    protect((), || {
+        unsafe { release_handle::<metal2vulkan::reflection::RenderPipelineReflection>(refl) };
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_struct_type_release(st: u64) {
+    protect((), || {
+        unsafe { release_handle::<metal2vulkan::reflection::StructType>(st) };
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_array_type_release(arr: u64) {
+    protect((), || {
+        unsafe { release_handle::<metal2vulkan::reflection::ArrayType>(arr) };
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_reflection_binding_count(refl: u64, stage: u32) -> u64 {
+    protect(0, || {
+        let r = unsafe {
+            handle_ref::<metal2vulkan::reflection::RenderPipelineReflection>(refl, "reflection")?
+        };
+        let list = match stage {
+            0 => r.vertex_bindings(),
+            1 => r.fragment_bindings(),
+            2 => r.tile_bindings(),
+            _ => &[],
+        };
+        Ok(list.len() as u64)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_reflection_binding_info(
+    refl: u64,
+    stage: u32,
+    idx: u64,
+    out: *mut HmMetalBindingInfo,
+) -> u64 {
+    protect(0, || {
+        if out.is_null() {
+            return Err("null binding info out".into());
+        }
+        let r = unsafe {
+            handle_ref::<metal2vulkan::reflection::RenderPipelineReflection>(refl, "reflection")?
+        };
+        let list = match stage {
+            0 => r.vertex_bindings(),
+            1 => r.fragment_bindings(),
+            2 => r.tile_bindings(),
+            _ => return Err("invalid stage".into()),
+        };
+        let b = list
+            .get(usize::try_from(idx).map_err(|e| e.to_string())?)
+            .ok_or_else(|| "binding index out of range".to_string())?;
+        let mut info = HmMetalBindingInfo {
+            binding_type: u64::from(b.binding_type().as_raw()),
+            access: u64::from(b.access().as_raw()),
+            index: u64::from(b.index()),
+            is_used: if b.is_used() { 1 } else { 0 },
+            is_argument: if b.is_argument() { 1 } else { 0 },
+            array_length: 1,
+            name_ptr: b.name().as_ptr(),
+            name_len: b.name().len(),
+            ..Default::default()
+        };
+        if let Some(buf) = b.buffer() {
+            info.buffer_alignment = buf.buffer_alignment();
+            info.buffer_data_size = buf.buffer_data_size();
+            info.buffer_data_type = u64::from(buf.buffer_data_type().as_raw());
+            if let Some(st) = buf.buffer_struct_type() {
+                info.struct_handle = owned_handle(st.clone());
+            }
+        } else if let Some(tex) = b.texture() {
+            info.texture_type = u64::from(tex.texture_type().as_raw());
+            info.texture_data_type = u64::from(tex.texture_data_type().as_raw());
+            info.is_depth_texture = if tex.is_depth_texture() { 1 } else { 0 };
+            info.array_length = u64::from(tex.array_length());
+        } else if let Some(tg) = b.threadgroup() {
+            info.tg_alignment = tg.threadgroup_memory_alignment();
+            info.tg_data_size = tg.threadgroup_memory_data_size();
+        }
+        unsafe { *out = info };
+        Ok(1)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_struct_member_count(st: u64) -> u64 {
+    protect(0, || {
+        let s = unsafe { handle_ref::<metal2vulkan::reflection::StructType>(st, "struct type")? };
+        Ok(s.members().len() as u64)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_struct_member_info(
+    st: u64,
+    idx: u64,
+    out: *mut HmMetalStructMemberInfo,
+) -> u64 {
+    protect(0, || {
+        if out.is_null() {
+            return Err("null struct member info out".into());
+        }
+        let s = unsafe { handle_ref::<metal2vulkan::reflection::StructType>(st, "struct type")? };
+        let m = s
+            .members()
+            .get(usize::try_from(idx).map_err(|e| e.to_string())?)
+            .ok_or_else(|| "member index out of range".to_string())?;
+        let info = HmMetalStructMemberInfo {
+            offset: m.offset(),
+            data_type: u64::from(m.data_type().as_raw()),
+            argument_index: u64::from(m.argument_index()),
+            struct_handle: m.struct_type().map(|t| owned_handle(t.clone())).unwrap_or(0),
+            array_handle: m.array_type().map(|t| owned_handle(t.clone())).unwrap_or(0),
+            name_ptr: m.name().as_ptr(),
+            name_len: m.name().len(),
+        };
+        unsafe { *out = info };
+        Ok(1)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_array_type_info(
+    arr: u64,
+    out: *mut HmMetalArrayTypeInfo,
+) -> u64 {
+    protect(0, || {
+        if out.is_null() {
+            return Err("null array type info out".into());
+        }
+        let a = unsafe { handle_ref::<metal2vulkan::reflection::ArrayType>(arr, "array type")? };
+        let info = HmMetalArrayTypeInfo {
+            element_type: u64::from(a.element_type().as_raw()),
+            array_length: u64::from(a.array_length()),
+            stride: a.stride(),
+            elem_struct_handle: a
+                .element_struct_type()
+                .map(|t| owned_handle(t.clone()))
+                .unwrap_or(0),
+            elem_array_handle: a
+                .element_array_type()
+                .map(|t| owned_handle(t.clone()))
+                .unwrap_or(0),
+        };
+        unsafe { *out = info };
+        Ok(1)
+    })
 }
 
 #[no_mangle]

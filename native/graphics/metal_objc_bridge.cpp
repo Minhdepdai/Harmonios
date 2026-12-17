@@ -701,10 +701,19 @@ void *LoadLibraryFromNSData(void *self, void *data, void **errorOut) {
     if (!data) return nullptr;
     const uint8_t *bytes = Msg<const uint8_t *>(data, "bytes");
     const uint64_t len = Msg<uint64_t>(data, "length");
-    if (!bytes || !len) return nullptr;
+    if (!bytes || !len) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "LoadLibraryFromNSData empty bytes=%{public}p len=%{public}llu pid=%{public}u",
+            bytes, (unsigned long long)len, CurrentPid());
+        return nullptr;
+    }
     const uint64_t h = hm_metal_objc_device_new_library_with_data(HandleOf(self), bytes, static_cast<size_t>(len));
     if (!h) {
-        if (errorOut) *errorOut = MakeNSError(LastRustError());
+        const std::string err = LastRustError();
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosCARenderer",
+            "DeviceNewLibraryWithData FAILED pid=%{public}u len=%{public}llu err=%{public}s",
+            CurrentPid(), (unsigned long long)len, err.c_str());
+        if (errorOut) *errorOut = MakeNSError(err);
         return nullptr;
     }
     return MakeFacade(FacadeKind::Library, h, self);
@@ -775,7 +784,12 @@ void *DeviceNewDefaultLibraryBundle(void *self, void *, void *bundle, void **err
     }
     if (!bundle) return nullptr;
     void *url = Msg<void *>(bundle, "URLForResource:withExtension:", NsString("default"), NsString("metallib"));
-    return url ? DeviceNewLibraryWithURL(self, nullptr, url, errorOut) : nullptr;
+    if (!url) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "DeviceNewDefaultLibraryBundle: no default.metallib in bundle pid=%{public}u", CurrentPid());
+        return nullptr;
+    }
+    return DeviceNewLibraryWithURL(self, nullptr, url, errorOut);
 }
 void *DeviceNewDefaultLibrary(void *self, void *) { return DeviceNewDefaultLibraryBundle(self, nullptr, nullptr, nullptr); }
 
@@ -785,7 +799,11 @@ void *DeviceNewLibraryWithSource(void *self, void *, void *source, void *, void 
     const uint64_t h = hm_metal_objc_device_new_library_with_source(
         HandleOf(self), reinterpret_cast<const uint8_t *>(src.data()), src.size());
     if (!h) {
-        if (errorOut) *errorOut = MakeNSError(LastRustError());
+        const std::string err = LastRustError();
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosCARenderer",
+            "DeviceNewLibraryWithSource FAILED pid=%{public}u len=%{public}zu err=%{public}s",
+            CurrentPid(), src.size(), err.c_str());
+        if (errorOut) *errorOut = MakeNSError(err);
         return nullptr;
     }
     return MakeFacade(FacadeKind::Library, h, self);
@@ -843,6 +861,8 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
     const uint64_t vh = HandleOf(vFn);
     const uint64_t fh = HandleOf(fFn);
     if (!vh) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "DeviceNewRenderPipeline missing vertexFunction pid=%{public}u", CurrentPid());
         if (errorOut) *errorOut = MakeNSError("render pipeline missing vertexFunction");
         return nullptr;
     }
@@ -911,9 +931,289 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
     return MakeFacade(FacadeKind::Pipeline, h, self);
 }
 
+// ---- MTLRenderPipelineReflection / MTLArgument / MTLStructType / MTLStructMember / MTLArrayType ----
+struct ReflArgData {
+    std::string name;
+    uint64_t bindingType = 0;
+    uint64_t access = 0;
+    uint64_t index = 0;
+    bool isUsed = false;
+    bool isArgument = false;
+    bool isDepthTexture = false;
+    uint64_t bufferAlignment = 0;
+    uint64_t bufferDataSize = 0;
+    uint64_t bufferDataType = 0;
+    uint64_t textureType = 0;
+    uint64_t textureDataType = 0;
+    uint64_t arrayLength = 1;
+    uint64_t tgAlignment = 0;
+    uint64_t tgDataSize = 0;
+    void *structTypeObj = nullptr;
+};
+struct ReflMemberData {
+    std::string name;
+    uint64_t offset = 0;
+    uint64_t dataType = 0;
+    uint64_t argumentIndex = 0;
+    void *structTypeObj = nullptr;
+    void *arrayTypeObj = nullptr;
+};
+struct ReflStructData {
+    void *membersArray = nullptr;
+    std::vector<std::pair<std::string, void *>> byName;
+};
+struct ReflArrayData {
+    uint64_t elementType = 0;
+    uint64_t arrayLength = 0;
+    uint64_t stride = 0;
+    void *elemStructObj = nullptr;
+    void *elemArrayObj = nullptr;
+};
+struct ReflPipeData {
+    void *vertexArgs = nullptr;
+    void *fragmentArgs = nullptr;
+    void *tileArgs = nullptr;
+};
+
+static std::mutex g_reflMutex;
+static std::unordered_map<void *, ReflPipeData> g_reflPipes;
+static std::unordered_map<void *, ReflArgData> g_reflArgs;
+static std::unordered_map<void *, ReflStructData> g_reflStructs;
+static std::unordered_map<void *, ReflMemberData> g_reflMembers;
+static std::unordered_map<void *, ReflArrayData> g_reflArrays;
+
+static void *BuildReflArrayObj(uint64_t arrHandle);
+static void *BuildReflStructObj(uint64_t stHandle);
+
+static void *MakeNsArray(const std::vector<void *> &items) {
+    void *cls = Cls("NSArray");
+    if (!cls) return nullptr;
+    if (items.empty()) return Msg<void *>(cls, "array");
+    return Msg<void *>(cls, "arrayWithObjects:count:", items.data(), static_cast<uint64_t>(items.size()));
+}
+
+static void *BuildReflArrayObj(uint64_t arrHandle) {
+    if (!arrHandle) return nullptr;
+    HmMetalArrayTypeInfo info {};
+    const uint64_t ok = hm_metal_objc_array_type_info(arrHandle, &info);
+    hm_metal_objc_array_type_release(arrHandle);
+    if (!ok) return nullptr;
+    void *cls = Cls("HMRealMetalArrayType");
+    if (!cls) return nullptr;
+    void *obj = Msg<void *>(cls, "alloc");
+    if (!obj) return nullptr;
+    ReflArrayData data {};
+    data.elementType = info.element_type;
+    data.arrayLength = info.array_length;
+    data.stride = info.stride;
+    data.elemStructObj = BuildReflStructObj(info.elem_struct_handle);
+    data.elemArrayObj = BuildReflArrayObj(info.elem_array_handle);
+    if (data.elemStructObj) Msg<void *>(data.elemStructObj, "retain");
+    if (data.elemArrayObj) Msg<void *>(data.elemArrayObj, "retain");
+    std::lock_guard<std::mutex> lock(g_reflMutex);
+    g_reflArrays[obj] = data;
+    return obj;
+}
+
+static void *BuildReflStructObj(uint64_t stHandle) {
+    if (!stHandle) return nullptr;
+    const uint64_t count = hm_metal_objc_struct_member_count(stHandle);
+    void *mCls = Cls("HMRealMetalStructMember");
+    void *sCls = Cls("HMRealMetalStructType");
+    if (!mCls || !sCls) {
+        hm_metal_objc_struct_type_release(stHandle);
+        return nullptr;
+    }
+    std::vector<void *> memberObjs;
+    std::vector<std::pair<std::string, void *>> byName;
+    memberObjs.reserve(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        HmMetalStructMemberInfo mi {};
+        if (!hm_metal_objc_struct_member_info(stHandle, i, &mi)) continue;
+        void *mObj = Msg<void *>(mCls, "alloc");
+        if (!mObj) continue;
+        ReflMemberData md {};
+        if (mi.name_ptr && mi.name_len) md.name.assign(reinterpret_cast<const char *>(mi.name_ptr), mi.name_len);
+        md.offset = mi.offset;
+        md.dataType = mi.data_type;
+        md.argumentIndex = mi.argument_index;
+        md.structTypeObj = BuildReflStructObj(mi.struct_handle);
+        md.arrayTypeObj = BuildReflArrayObj(mi.array_handle);
+        if (md.structTypeObj) Msg<void *>(md.structTypeObj, "retain");
+        if (md.arrayTypeObj) Msg<void *>(md.arrayTypeObj, "retain");
+        {
+            std::lock_guard<std::mutex> lock(g_reflMutex);
+            g_reflMembers[mObj] = md;
+        }
+        byName.emplace_back(md.name, mObj);
+        memberObjs.push_back(mObj);
+    }
+    hm_metal_objc_struct_type_release(stHandle);
+    void *sObj = Msg<void *>(sCls, "alloc");
+    if (!sObj) return nullptr;
+    void *arr = MakeNsArray(memberObjs);
+    if (arr) Msg<void *>(arr, "retain");
+    for (void *mObj : memberObjs) (void)Msg<void *>(mObj, "release");
+    std::lock_guard<std::mutex> lock(g_reflMutex);
+    g_reflStructs[sObj] = ReflStructData { arr, std::move(byName) };
+    return sObj;
+}
+
+static void *BuildReflStageArray(uint64_t reflHandle, uint32_t stage) {
+    const uint64_t count = hm_metal_objc_reflection_binding_count(reflHandle, stage);
+    void *aCls = Cls("HMRealMetalArgument");
+    std::vector<void *> argObjs;
+    if (aCls) {
+        argObjs.reserve(count);
+        for (uint64_t i = 0; i < count; ++i) {
+            HmMetalBindingInfo bi {};
+            if (!hm_metal_objc_reflection_binding_info(reflHandle, stage, i, &bi)) continue;
+            void *aObj = Msg<void *>(aCls, "alloc");
+            if (!aObj) continue;
+            ReflArgData ad {};
+            if (bi.name_ptr && bi.name_len) ad.name.assign(reinterpret_cast<const char *>(bi.name_ptr), bi.name_len);
+            ad.bindingType = bi.binding_type;
+            ad.access = bi.access;
+            ad.index = bi.index;
+            ad.isUsed = bi.is_used != 0;
+            ad.isArgument = bi.is_argument != 0;
+            ad.isDepthTexture = bi.is_depth_texture != 0;
+            ad.bufferAlignment = bi.buffer_alignment;
+            ad.bufferDataSize = bi.buffer_data_size;
+            ad.bufferDataType = bi.buffer_data_type;
+            ad.textureType = bi.texture_type;
+            ad.textureDataType = bi.texture_data_type;
+            ad.arrayLength = bi.array_length ? bi.array_length : 1;
+            ad.tgAlignment = bi.tg_alignment;
+            ad.tgDataSize = bi.tg_data_size;
+            ad.structTypeObj = BuildReflStructObj(bi.struct_handle);
+            if (ad.structTypeObj) Msg<void *>(ad.structTypeObj, "retain");
+            {
+                std::lock_guard<std::mutex> lock(g_reflMutex);
+                g_reflArgs[aObj] = std::move(ad);
+            }
+            argObjs.push_back(aObj);
+        }
+    }
+    void *arr = MakeNsArray(argObjs);
+    if (arr) Msg<void *>(arr, "retain");
+    for (void *aObj : argObjs) (void)Msg<void *>(aObj, "release");
+    return arr;
+}
+
+static void *BuildRenderPipelineReflectionObj(uint64_t pipeHandle) {
+    if (!pipeHandle) return nullptr;
+    const uint64_t reflH = hm_metal_objc_render_pipeline_compiled_reflection(pipeHandle);
+    if (!reflH) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "compiled_reflection FAILED pid=%{public}u err=%{public}s",
+            CurrentPid(), LastRustError().c_str());
+        return nullptr;
+    }
+    void *rCls = Cls("HMRealMetalRenderPipelineReflection");
+    if (!rCls) {
+        hm_metal_objc_reflection_release(reflH);
+        return nullptr;
+    }
+    void *obj = Msg<void *>(rCls, "alloc");
+    if (!obj) {
+        hm_metal_objc_reflection_release(reflH);
+        return nullptr;
+    }
+    ReflPipeData pd {};
+    pd.vertexArgs = BuildReflStageArray(reflH, 0);
+    pd.fragmentArgs = BuildReflStageArray(reflH, 1);
+    pd.tileArgs = BuildReflStageArray(reflH, 2);
+    hm_metal_objc_reflection_release(reflH);
+    {
+        std::lock_guard<std::mutex> lock(g_reflMutex);
+        g_reflPipes[obj] = pd;
+    }
+    return obj;
+}
+
+void *ReflPipeVertexArgs(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflPipes.find(self); return it != g_reflPipes.end() ? it->second.vertexArgs : MakeNsArray({}); }
+void *ReflPipeFragmentArgs(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflPipes.find(self); return it != g_reflPipes.end() ? it->second.fragmentArgs : MakeNsArray({}); }
+void *ReflPipeTileArgs(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflPipes.find(self); return it != g_reflPipes.end() ? it->second.tileArgs : MakeNsArray({}); }
+void ReflPipeDealloc(void *self, void *) {
+    ReflPipeData pd {};
+    { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflPipes.find(self); if (it != g_reflPipes.end()) { pd = it->second; g_reflPipes.erase(it); } }
+    if (pd.vertexArgs) (void)Msg<void *>(pd.vertexArgs, "release");
+    if (pd.fragmentArgs) (void)Msg<void *>(pd.fragmentArgs, "release");
+    if (pd.tileArgs) (void)Msg<void *>(pd.tileArgs, "release");
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+void *ReflArgName(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return NsString(it != g_reflArgs.end() ? it->second.name.c_str() : ""); }
+uint64_t ReflArgType(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.bindingType : 0; }
+uint64_t ReflArgAccess(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.access : 0; }
+uint64_t ReflArgIndex(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.index : 0; }
+bool ReflArgActive(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() && it->second.isUsed; }
+bool ReflArgIsArg(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() && it->second.isArgument; }
+uint64_t ReflArgBufAlign(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.bufferAlignment : 0; }
+uint64_t ReflArgBufSize(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.bufferDataSize : 0; }
+uint64_t ReflArgBufType(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.bufferDataType : 0; }
+void *ReflArgBufStruct(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.structTypeObj : nullptr; }
+uint64_t ReflArgTexType(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.textureType : 0; }
+uint64_t ReflArgTexDataType(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.textureDataType : 0; }
+bool ReflArgIsDepthTex(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() && it->second.isDepthTexture; }
+uint64_t ReflArgArrayLen(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.arrayLength : 1; }
+uint64_t ReflArgTgAlign(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.tgAlignment : 0; }
+uint64_t ReflArgTgSize(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); return it != g_reflArgs.end() ? it->second.tgDataSize : 0; }
+void ReflArgDealloc(void *self, void *) {
+    void *stObj = nullptr;
+    { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArgs.find(self); if (it != g_reflArgs.end()) { stObj = it->second.structTypeObj; g_reflArgs.erase(it); } }
+    if (stObj) (void)Msg<void *>(stObj, "release");
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+void *ReflStructMembers(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflStructs.find(self); return it != g_reflStructs.end() ? it->second.membersArray : MakeNsArray({}); }
+void *ReflStructMemberByName(void *self, void *, void *nameNs) {
+    const std::string name = FromNsString(nameNs);
+    std::lock_guard<std::mutex> l(g_reflMutex);
+    auto it = g_reflStructs.find(self);
+    if (it == g_reflStructs.end()) return nullptr;
+    for (const auto &kv : it->second.byName) if (kv.first == name) return kv.second;
+    return nullptr;
+}
+uint64_t ReflStructDataType(void *, void *) { return 1; } // MTLDataTypeStruct
+void ReflStructDealloc(void *self, void *) {
+    void *arr = nullptr;
+    { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflStructs.find(self); if (it != g_reflStructs.end()) { arr = it->second.membersArray; g_reflStructs.erase(it); } }
+    if (arr) (void)Msg<void *>(arr, "release");
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+void *ReflMemberName(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflMembers.find(self); return NsString(it != g_reflMembers.end() ? it->second.name.c_str() : ""); }
+uint64_t ReflMemberOffset(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflMembers.find(self); return it != g_reflMembers.end() ? it->second.offset : 0; }
+uint64_t ReflMemberDataType(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflMembers.find(self); return it != g_reflMembers.end() ? it->second.dataType : 0; }
+uint64_t ReflMemberArgIdx(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflMembers.find(self); return it != g_reflMembers.end() ? it->second.argumentIndex : 0; }
+void *ReflMemberStruct(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflMembers.find(self); return it != g_reflMembers.end() ? it->second.structTypeObj : nullptr; }
+void *ReflMemberArray(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflMembers.find(self); return it != g_reflMembers.end() ? it->second.arrayTypeObj : nullptr; }
+void ReflMemberDealloc(void *self, void *) {
+    void *s = nullptr, *a = nullptr;
+    { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflMembers.find(self); if (it != g_reflMembers.end()) { s = it->second.structTypeObj; a = it->second.arrayTypeObj; g_reflMembers.erase(it); } }
+    if (s) (void)Msg<void *>(s, "release");
+    if (a) (void)Msg<void *>(a, "release");
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+uint64_t ReflArrayElemType(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArrays.find(self); return it != g_reflArrays.end() ? it->second.elementType : 0; }
+uint64_t ReflArrayLen(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArrays.find(self); return it != g_reflArrays.end() ? it->second.arrayLength : 0; }
+uint64_t ReflArrayStride(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArrays.find(self); return it != g_reflArrays.end() ? it->second.stride : 0; }
+void *ReflArrayElemStruct(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArrays.find(self); return it != g_reflArrays.end() ? it->second.elemStructObj : nullptr; }
+void *ReflArrayElemArray(void *self, void *) { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArrays.find(self); return it != g_reflArrays.end() ? it->second.elemArrayObj : nullptr; }
+uint64_t ReflArrayDataType(void *, void *) { return 2; } // MTLDataTypeArray
+void ReflArrayDealloc(void *self, void *) {
+    void *s = nullptr, *a = nullptr;
+    { std::lock_guard<std::mutex> l(g_reflMutex); auto it = g_reflArrays.find(self); if (it != g_reflArrays.end()) { s = it->second.elemStructObj; a = it->second.elemArrayObj; g_reflArrays.erase(it); } }
+    if (s) (void)Msg<void *>(s, "release");
+    if (a) (void)Msg<void *>(a, "release");
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+
 void *DeviceNewRenderPipelineOpts(void *self, void *, void *desc, uint64_t, void **reflOut, void **errOut) {
-    if (reflOut) *reflOut = nullptr;
-    return DeviceNewRenderPipeline(self, nullptr, desc, errOut);
+    void *pipe = DeviceNewRenderPipeline(self, nullptr, desc, errOut);
+    if (reflOut) {
+        *reflOut = pipe ? BuildRenderPipelineReflectionObj(HandleOf(pipe)) : nullptr;
+    }
+    return pipe;
 }
 
 void *DeviceNewComputePipelineFn(void *self, void *, void *fn, void **errorOut) {
@@ -966,7 +1266,13 @@ int64_t LibraryType(void *, void *) { return 0; }
 void *LibraryNewFunction(void *self, void *, void *nameNs) {
     const std::string name = FromNsString(nameNs);
     if (name.empty()) return nullptr;
-    return MakeFacade(FacadeKind::Function, hm_metal_objc_library_new_function(HandleOf(self), name.c_str()), self);
+    const uint64_t h = hm_metal_objc_library_new_function(HandleOf(self), name.c_str());
+    if (!h) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "LibraryNewFunction FAILED pid=%{public}u name=%{public}s",
+            CurrentPid(), name.c_str());
+    }
+    return MakeFacade(FacadeKind::Function, h, self);
 }
 
 // ---- Clean MTLFunctionConstantValues public-API recorder ----
@@ -2611,6 +2917,76 @@ bool EnsureFacades() {
             r.runtime.objc_registerClassPair(evCls);
         }
     }
+    auto regReflClass = [&](const char *name, const char *supName, const MethodEntry *ms, size_t n, const char *proto = nullptr) {
+        if (Cls(name)) return;
+        void *sup = supName ? Cls(supName) : nullptr;
+        if (!sup) sup = nsobj;
+        if (void *c = r.runtime.objc_allocateClassPair(sup, name, 0)) {
+            for (size_t i = 0; i < n; ++i) r.runtime.class_addMethod(c, Sel(ms[i].sel), ms[i].imp, ms[i].types);
+            if (proto) if (void *pr = r.runtime.objc_getProtocol(proto)) r.runtime.class_addProtocol(c, pr);
+            r.runtime.objc_registerClassPair(c);
+        }
+    };
+    const MethodEntry rpReflM[] = {
+        {"vertexArguments", (void *)&ReflPipeVertexArgs, "@16@0:8"},
+        {"vertexBindings", (void *)&ReflPipeVertexArgs, "@16@0:8"},
+        {"fragmentArguments", (void *)&ReflPipeFragmentArgs, "@16@0:8"},
+        {"fragmentBindings", (void *)&ReflPipeFragmentArgs, "@16@0:8"},
+        {"tileArguments", (void *)&ReflPipeTileArgs, "@16@0:8"},
+        {"tileBindings", (void *)&ReflPipeTileArgs, "@16@0:8"},
+        {"dealloc", (void *)&ReflPipeDealloc, "v16@0:8"},
+    };
+    const MethodEntry argReflM[] = {
+        {"name", (void *)&ReflArgName, "@16@0:8"},
+        {"type", (void *)&ReflArgType, "Q16@0:8"},
+        {"access", (void *)&ReflArgAccess, "Q16@0:8"},
+        {"index", (void *)&ReflArgIndex, "Q16@0:8"},
+        {"isActive", (void *)&ReflArgActive, "B16@0:8"},
+        {"active", (void *)&ReflArgActive, "B16@0:8"},
+        {"isUsed", (void *)&ReflArgActive, "B16@0:8"},
+        {"used", (void *)&ReflArgActive, "B16@0:8"},
+        {"isArgument", (void *)&ReflArgIsArg, "B16@0:8"},
+        {"bufferAlignment", (void *)&ReflArgBufAlign, "Q16@0:8"},
+        {"bufferDataSize", (void *)&ReflArgBufSize, "Q16@0:8"},
+        {"bufferDataType", (void *)&ReflArgBufType, "Q16@0:8"},
+        {"bufferStructType", (void *)&ReflArgBufStruct, "@16@0:8"},
+        {"textureType", (void *)&ReflArgTexType, "Q16@0:8"},
+        {"textureDataType", (void *)&ReflArgTexDataType, "Q16@0:8"},
+        {"isDepthTexture", (void *)&ReflArgIsDepthTex, "B16@0:8"},
+        {"arrayLength", (void *)&ReflArgArrayLen, "Q16@0:8"},
+        {"threadgroupMemoryAlignment", (void *)&ReflArgTgAlign, "Q16@0:8"},
+        {"threadgroupMemoryDataSize", (void *)&ReflArgTgSize, "Q16@0:8"},
+        {"dealloc", (void *)&ReflArgDealloc, "v16@0:8"},
+    };
+    const MethodEntry stReflM[] = {
+        {"members", (void *)&ReflStructMembers, "@16@0:8"},
+        {"memberByName:", (void *)&ReflStructMemberByName, "@24@0:8@16"},
+        {"dataType", (void *)&ReflStructDataType, "Q16@0:8"},
+        {"dealloc", (void *)&ReflStructDealloc, "v16@0:8"},
+    };
+    const MethodEntry memReflM[] = {
+        {"name", (void *)&ReflMemberName, "@16@0:8"},
+        {"offset", (void *)&ReflMemberOffset, "Q16@0:8"},
+        {"dataType", (void *)&ReflMemberDataType, "Q16@0:8"},
+        {"argumentIndex", (void *)&ReflMemberArgIdx, "Q16@0:8"},
+        {"structType", (void *)&ReflMemberStruct, "@16@0:8"},
+        {"arrayType", (void *)&ReflMemberArray, "@16@0:8"},
+        {"dealloc", (void *)&ReflMemberDealloc, "v16@0:8"},
+    };
+    const MethodEntry arrReflM[] = {
+        {"elementType", (void *)&ReflArrayElemType, "Q16@0:8"},
+        {"arrayLength", (void *)&ReflArrayLen, "Q16@0:8"},
+        {"stride", (void *)&ReflArrayStride, "Q16@0:8"},
+        {"elementStructType", (void *)&ReflArrayElemStruct, "@16@0:8"},
+        {"elementArrayType", (void *)&ReflArrayElemArray, "@16@0:8"},
+        {"dataType", (void *)&ReflArrayDataType, "Q16@0:8"},
+        {"dealloc", (void *)&ReflArrayDealloc, "v16@0:8"},
+    };
+    regReflClass("HMRealMetalRenderPipelineReflection", "MTLRenderPipelineReflection", rpReflM, std::size(rpReflM));
+    regReflClass("HMRealMetalArgument", "MTLArgument", argReflM, std::size(argReflM), "MTLBinding");
+    regReflClass("HMRealMetalStructType", "MTLStructType", stReflM, std::size(stReflM));
+    regReflClass("HMRealMetalStructMember", "MTLStructMember", memReflM, std::size(memReflM));
+    regReflClass("HMRealMetalArrayType", "MTLArrayType", arrReflM, std::size(arrReflM));
 
     EnsureMetalLayerBridge();
     InstallFunctionConstantValuesHooks();
