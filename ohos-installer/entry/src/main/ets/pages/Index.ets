@@ -10,6 +10,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   cancelHuaweiSign,
   cancelJob,
+  closeRootfsBrowser,
   connectHdc,
   ensureTemplatesExtracted,
   exportRecentLogs,
@@ -20,10 +21,12 @@ import {
   InstalledGuestItem,
   InstallerSnapshot,
   launchApp,
+  listRootfsDirs,
   parseSnapshot,
   RECOMMENDED_IPSW_FILENAME,
   RECOMMENDED_IPSW_TITLE,
   RECOMMENDED_IPSW_URL,
+  RootfsTreeEntry,
   startFactoryReset,
   startHuaweiSign,
   startImportIpsw,
@@ -47,6 +50,19 @@ interface QueuedInstallItem {
   localPath: string;
   status: QueueItemStatus;
   error: string;
+}
+
+type RootfsCheckState = 'checked' | 'partial' | 'unchecked';
+
+interface RootfsVisibleNode {
+  path: string;
+  name: string;
+  depth: number;
+  hasChildren: boolean;
+  expanded: boolean;
+  loading: boolean;
+  checkState: RootfsCheckState;
+  hint: string;
 }
 
 @Component
@@ -104,7 +120,17 @@ struct Index {
   @State step3Cancelling: boolean = false;
   @State step3JobDismissed: boolean = false;
   @State exportingLogs: boolean = false;
+  @State rootfsTreeSheetVisible: boolean = false;
+  @State rootfsTreeLoading: boolean = false;
+  @State rootfsTreeError: string = '';
+  @State rootfsTreeIpswName: string = '';
+  @State rootfsTreeNodes: RootfsVisibleNode[] = [];
+  @State rootfsSelectedPaths: string[] = [];
   private wasIpswJobRunning: boolean = false;
+  private rootfsTreeIpswFdPath: string = '';
+  private rootfsChildrenCache: Map<string, RootfsTreeEntry[]> = new Map<string, RootfsTreeEntry[]>();
+  private rootfsExpandedSet: Set<string> = new Set<string>();
+  private rootfsLoadingSet: Set<string> = new Set<string>();
 
   private pollTimer: number = -1;
   private pollInFlight: boolean = false;
@@ -165,6 +191,7 @@ struct Index {
     this.pageVisible = false;
     this.stopPolling();
     this.syncKeepScreenOn(false);
+    closeRootfsBrowser();
     this.closeActiveIpswFd();
   }
 
@@ -179,6 +206,9 @@ struct Index {
   private isStep3JobKind(kind: string): boolean {
     return kind === 'ipsw-env'
       || kind === 'update-ioscache'
+      || kind === 'update-iossystm'
+      || kind === 'update-sysapps'
+      || kind === 'update-fonts'
       || kind === 'update-rootfs'
       || kind === 'update-runtime'
       || kind === 'update-app';
@@ -532,11 +562,16 @@ struct Index {
     }
 
     if (cliAction === 'updateApp' || cliAction === 'updateRuntimeOnly' ||
-        cliAction === 'updateIoscache' || cliAction === 'updateRootfs') {
+        cliAction === 'updateIoscache' || cliAction === 'updateIossystm' ||
+        cliAction === 'updateSysapps' || cliAction === 'updateFonts' ||
+        cliAction === 'updateRootfs') {
       const compMap: Record<string, UpdateComponentKind> = {
         'updateApp': 'app',
         'updateRuntimeOnly': 'runtime',
         'updateIoscache': 'ioscache',
+        'updateIossystm': 'iossystm',
+        'updateSysapps': 'sysapps',
+        'updateFonts': 'fonts',
         'updateRootfs': 'rootfs'
       };
       const comp: UpdateComponentKind = compMap[cliAction];
@@ -870,6 +905,293 @@ struct Index {
     } catch (err) {
       this.closeActiveIpswFd();
       this.showToast(`更新 ${comp} 失败: ${String(err)}`);
+    }
+  }
+
+  private rootfsDirHint(path: string): string {
+    switch (path) {
+      case 'Applications':
+        return '系统应用';
+      case 'System':
+        return 'iOS 核心系统目录';
+      case 'System/Library':
+        return '系统库与资源';
+      case 'System/Library/Fonts':
+        return '系统字体';
+      case 'System/Library/CoreServices':
+        return '核心服务与 SpringBoard';
+      case 'System/Library/Frameworks':
+        return '系统框架';
+      case 'System/Library/PrivateFrameworks':
+        return '私有框架';
+      case 'System/Library/ExtensionKit':
+        return '动态壁纸与系统扩展';
+      case 'System/Library/PreferenceBundles':
+        return '系统设置面板';
+      case 'System/Library/Audio':
+        return '系统音频资源';
+      case 'System/Library/TextInput':
+        return '输入法与词典';
+      case 'usr':
+        return '系统工具与动态库';
+      case 'usr/lib':
+        return '系统动态库';
+      case 'usr/libexec':
+        return '后台守护进程';
+      case 'usr/share':
+        return '时区与共享数据';
+      case 'private':
+        return '系统配置与可变数据';
+      case 'private/etc':
+        return '系统配置文件';
+      case 'private/var':
+        return '运行时数据目录';
+      case 'Library':
+        return '扩展资源目录';
+      case 'bin':
+      case 'sbin':
+        return '基础系统命令';
+      default:
+        return '';
+    }
+  }
+
+  private isPathCoveredBySelected(target: string, selected: string[]): boolean {
+    for (let i = 0; i < selected.length; i++) {
+      const s = selected[i];
+      if (target === s || target.startsWith(`${s}/`)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private getRootfsNodeCheckState(path: string): RootfsCheckState {
+    if (this.isPathCoveredBySelected(path, this.rootfsSelectedPaths)) {
+      return 'checked';
+    }
+    const prefix = `${path}/`;
+    for (let i = 0; i < this.rootfsSelectedPaths.length; i++) {
+      if (this.rootfsSelectedPaths[i].startsWith(prefix)) {
+        return 'partial';
+      }
+    }
+    return 'unchecked';
+  }
+
+  private isAllTopLevelRootfsSelected(): boolean {
+    const roots = this.rootfsChildrenCache.get('');
+    if (!roots || roots.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < roots.length; i++) {
+      if (!this.isPathCoveredBySelected(roots[i].path, this.rootfsSelectedPaths)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private rebuildRootfsVisibleNodes(): void {
+    const out: RootfsVisibleNode[] = [];
+    const appendLevel = (parentPath: string, depth: number): void => {
+      const list = this.rootfsChildrenCache.get(parentPath);
+      if (!list) {
+        return;
+      }
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        const expanded = this.rootfsExpandedSet.has(item.path);
+        const loading = this.rootfsLoadingSet.has(item.path);
+        out.push({
+          path: item.path,
+          name: item.name,
+          depth,
+          hasChildren: item.hasChildren,
+          expanded,
+          loading,
+          checkState: this.getRootfsNodeCheckState(item.path),
+          hint: this.rootfsDirHint(item.path)
+        });
+        if (expanded && !loading) {
+          appendLevel(item.path, depth + 1);
+        }
+      }
+    };
+    appendLevel('', 0);
+    this.rootfsTreeNodes = out;
+  }
+
+  private toggleRootfsNodeSelection(path: string): void {
+    const state = this.getRootfsNodeCheckState(path);
+    if (state !== 'checked') {
+      // Select this directory and collapse any already-selected descendants under it
+      const prefix = `${path}/`;
+      const next: string[] = [];
+      for (let i = 0; i < this.rootfsSelectedPaths.length; i++) {
+        const s = this.rootfsSelectedPaths[i];
+        if (s !== path && !s.startsWith(prefix)) {
+          next.push(s);
+        }
+      }
+      next.push(path);
+      next.sort();
+      this.rootfsSelectedPaths = next;
+      this.rebuildRootfsVisibleNodes();
+      return;
+    }
+
+    // Currently checked: either directly selected or inherited from an ancestor
+    if (this.rootfsSelectedPaths.includes(path)) {
+      this.rootfsSelectedPaths = this.rootfsSelectedPaths.filter((s: string) => s !== path);
+      this.rebuildRootfsVisibleNodes();
+      return;
+    }
+
+    // Inherited from an ancestor `anc`: split `anc` down along the chain to `path`,
+    // keeping every sibling except the branch leading to `path`.
+    let ancestor = '';
+    for (let i = 0; i < this.rootfsSelectedPaths.length; i++) {
+      const s = this.rootfsSelectedPaths[i];
+      if (path.startsWith(`${s}/`)) {
+        ancestor = s;
+        break;
+      }
+    }
+    if (!ancestor) {
+      return;
+    }
+
+    const next: string[] = this.rootfsSelectedPaths.filter((s: string) => s !== ancestor);
+    const ancParts = ancestor.split('/');
+    const targetParts = path.split('/');
+    let cur = ancestor;
+    for (let idx = ancParts.length; idx < targetParts.length; idx++) {
+      const nextStep = `${cur}/${targetParts[idx]}`;
+      const children = this.rootfsChildrenCache.get(cur) ?? [];
+      for (let j = 0; j < children.length; j++) {
+        if (children[j].path !== nextStep) {
+          next.push(children[j].path);
+        }
+      }
+      cur = nextStep;
+    }
+    next.sort();
+    this.rootfsSelectedPaths = next;
+    this.rebuildRootfsVisibleNodes();
+  }
+
+  private async onToggleExpandRootfsNode(node: RootfsVisibleNode): Promise<void> {
+    if (!node.hasChildren || this.rootfsLoadingSet.has(node.path)) {
+      return;
+    }
+    if (this.rootfsExpandedSet.has(node.path)) {
+      this.rootfsExpandedSet.delete(node.path);
+      this.rebuildRootfsVisibleNodes();
+      return;
+    }
+    this.rootfsExpandedSet.add(node.path);
+    if (this.rootfsChildrenCache.has(node.path)) {
+      this.rebuildRootfsVisibleNodes();
+      return;
+    }
+    this.rootfsLoadingSet.add(node.path);
+    this.rebuildRootfsVisibleNodes();
+    try {
+      const entries = await listRootfsDirs(this.rootfsTreeIpswFdPath, node.path);
+      this.rootfsChildrenCache.set(node.path, entries);
+    } catch (err) {
+      this.rootfsExpandedSet.delete(node.path);
+      this.showToast(`读取目录失败: ${String(err)}`);
+    } finally {
+      this.rootfsLoadingSet.delete(node.path);
+      this.rebuildRootfsVisibleNodes();
+    }
+  }
+
+  private onSelectAllRootfsTopLevel(): void {
+    const roots = this.rootfsChildrenCache.get('') ?? [];
+    this.rootfsSelectedPaths = roots.map((e: RootfsTreeEntry) => e.path);
+    this.rebuildRootfsVisibleNodes();
+  }
+
+  private onClearRootfsSelection(): void {
+    this.rootfsSelectedPaths = [];
+    this.rebuildRootfsVisibleNodes();
+  }
+
+  private onDismissRootfsTreePicker(releaseIpswFd: boolean): void {
+    this.rootfsTreeSheetVisible = false;
+    this.rootfsTreeLoading = false;
+    this.rootfsTreeError = '';
+    this.rootfsTreeNodes = [];
+    this.rootfsSelectedPaths = [];
+    this.rootfsChildrenCache.clear();
+    this.rootfsExpandedSet.clear();
+    this.rootfsLoadingSet.clear();
+    closeRootfsBrowser();
+    if (releaseIpswFd) {
+      this.rootfsTreeIpswFdPath = '';
+      this.closeActiveIpswFd();
+    }
+  }
+
+  private async onOpenRootfsTreePicker(): Promise<void> {
+    if (!this.snapshot || !this.snapshot.device.connected || !this.snapshot.signingReady || this.snapshot.job.running) {
+      return;
+    }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const options = new picker.DocumentSelectOptions();
+      options.fileSuffixFilters = ['iOS Firmware|.ipsw'];
+      options.maxSelectNumber = 1;
+      const uris = await new picker.DocumentViewPicker(context).select(options);
+      if (uris.length === 0) {
+        return;
+      }
+      closeRootfsBrowser();
+      this.closeActiveIpswFd();
+      const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+      this.activeIpswFile = opened;
+      const fdPath = `/proc/self/fd/${opened.fd}`;
+      this.rootfsTreeIpswFdPath = fdPath;
+      this.rootfsTreeIpswName = this.extractDisplayName(uris[0]);
+      this.rootfsChildrenCache.clear();
+      this.rootfsExpandedSet.clear();
+      this.rootfsLoadingSet.clear();
+      this.rootfsTreeNodes = [];
+      this.rootfsSelectedPaths = [];
+      this.rootfsTreeError = '';
+      this.rootfsTreeLoading = true;
+      this.rootfsTreeSheetVisible = true;
+
+      const entries = await listRootfsDirs(fdPath, '');
+      this.rootfsChildrenCache.set('', entries);
+      this.rebuildRootfsVisibleNodes();
+      this.rootfsTreeLoading = false;
+    } catch (err) {
+      this.rootfsTreeLoading = false;
+      this.rootfsTreeError = `读取 IPSW 目录树失败: ${String(err)}`;
+    }
+  }
+
+  private async onConfirmRootfsTreeRebuild(): Promise<void> {
+    if (this.rootfsSelectedPaths.length === 0 || !this.rootfsTreeIpswFdPath) {
+      this.showToast('请至少选择一个目录');
+      return;
+    }
+    const fdPath = this.rootfsTreeIpswFdPath;
+    const isFull = this.isAllTopLevelRootfsSelected();
+    const pathsToRun: string[] = isFull ? [] : this.rootfsSelectedPaths.slice();
+    this.onDismissRootfsTreePicker(false);
+    try {
+      this.step3Cancelling = false;
+      this.step3JobDismissed = false;
+      startUpdateComponent('rootfs', fdPath, pathsToRun);
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.closeActiveIpswFd();
+      this.showToast(`重建 RootFS 失败: ${String(err)}`);
     }
   }
 
@@ -2155,12 +2477,12 @@ struct Index {
     if (this.snapshot) {
       Column({ space: 10 }) {
         Row() {
-          Text('组件状态')
+          Text('组件状态与分项重建')
             .fontSize(13.5)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
           Blank()
-          Text('可单独更新任一项')
+          Text('按需重建更省时')
             .fontSize(11.5)
             .fontColor($r('app.color.text_secondary'))
         }
@@ -2194,20 +2516,77 @@ struct Index {
               ? `ioscache · v${this.snapshot.device.versionCode}`
               : (this.snapshot.device.hasIoscache ? 'ioscache · 待同步' : 'ioscache · 未安装'),
             this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
-            '更新 ioscache',
+            '重建 ioscache',
             this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
             () => this.onPickIpswAndUpdateComponent('ioscache')
           )
           this.envStatusGridCell(
-            '系统镜像',
-            this.snapshot.device.hasIossystm ? 'rootfs · 已安装' : 'rootfs · 未安装',
+            '系统守护',
+            this.snapshot.device.hasIossystm ? 'system · 已安装' : 'system · 未安装',
             this.snapshot.device.hasIossystm === true,
-            '更新 rootfs',
+            '重建 system',
             this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-            () => this.onPickIpswAndUpdateComponent('rootfs')
+            () => this.onPickIpswAndUpdateComponent('iossystm')
           )
         }
         .width('100%')
+
+        Row({ space: 10 }) {
+          this.envStatusGridCell(
+            '系统软件',
+            'sysapps · /Applications',
+            this.snapshot.device.hasIossystm === true,
+            '重建系统软件',
+            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            () => this.onPickIpswAndUpdateComponent('sysapps')
+          )
+          this.envStatusGridCell(
+            '字体资源',
+            'fonts · 字体与着色器',
+            this.snapshot.ioscacheSoReady,
+            '重建字体资源',
+            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            () => this.onPickIpswAndUpdateComponent('fonts')
+          )
+        }
+        .width('100%')
+
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            SymbolGlyph(this.snapshot.device.hasIossystm ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
+              .fontSize(15)
+              .fontColor([this.snapshot.device.hasIossystm ? $r('app.color.status_success') : $r('app.color.status_warning')])
+            Column({ space: 2 }) {
+              Text('系统镜像（RootFS 按目录树重建）')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+              Text('展开并勾选需要重建的文件夹，跳过其余目录大幅提速')
+                .fontSize(11)
+                .fontColor($r('app.color.text_secondary'))
+                .maxLines(2)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          }
+          .width('100%')
+
+          Button('选择目录树重建 RootFS…')
+            .width('100%')
+            .height(34)
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Medium)
+            .borderRadius(9)
+            .backgroundColor($r('app.color.card_background'))
+            .fontColor($r('sys.color.ohos_id_color_emphasize'))
+            .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+            .opacity((this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running) ? 1 : 0.45)
+            .onClick(() => this.onOpenRootfsTreePicker())
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .backgroundColor($r('app.color.inset_background'))
+        .borderRadius(12)
 
         if (this.snapshot.bundledVersionCode > 0) {
           Row() {
@@ -2232,6 +2611,195 @@ struct Index {
     }
   }
 
+  @Builder
+  private rootfsTreePickerSheet() {
+    Column({ space: 12 }) {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('选择要重建的 RootFS 目录')
+            .fontSize(17)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Text(this.rootfsTreeIpswName ? `固件：${this.rootfsTreeIpswName}` : '按需增量覆盖，不清空未选目录与用户数据')
+            .fontSize(11.5)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Button('取消')
+          .height(32)
+          .fontSize(13)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.inset_background'))
+          .fontColor($r('app.color.text_primary'))
+          .onClick(() => this.onDismissRootfsTreePicker(true))
+      }
+      .width('100%')
+
+      Row({ space: 8 }) {
+        Text(this.rootfsSelectedPaths.length === 0
+          ? '未选择目录'
+          : (this.isAllTopLevelRootfsSelected()
+            ? '已全选 RootFS'
+            : `已选 ${this.rootfsSelectedPaths.length} 个目录`))
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.rootfsSelectedPaths.length > 0
+            ? $r('sys.color.ohos_id_color_emphasize')
+            : $r('app.color.text_secondary'))
+        Blank()
+        Button('全选')
+          .height(28)
+          .fontSize(12)
+          .borderRadius(14)
+          .backgroundColor($r('app.color.inset_background'))
+          .fontColor($r('app.color.text_primary'))
+          .enabled(!this.rootfsTreeLoading && this.rootfsTreeNodes.length > 0)
+          .onClick(() => this.onSelectAllRootfsTopLevel())
+        Button('清空')
+          .height(28)
+          .fontSize(12)
+          .borderRadius(14)
+          .backgroundColor($r('app.color.inset_background'))
+          .fontColor($r('app.color.text_primary'))
+          .enabled(this.rootfsSelectedPaths.length > 0)
+          .onClick(() => this.onClearRootfsSelection())
+      }
+      .width('100%')
+
+      if (this.rootfsTreeLoading) {
+        Column({ space: 10 }) {
+          LoadingProgress()
+            .width(32)
+            .height(32)
+            .color($r('sys.color.ohos_id_color_emphasize'))
+          Text('正在直连挂载 IPSW 读取目录结构...')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else if (this.rootfsTreeError.length > 0) {
+        Column({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+            .fontSize(28)
+            .fontColor([$r('app.color.status_danger')])
+          Text(this.rootfsTreeError)
+            .fontSize(13)
+            .fontColor($r('app.color.status_danger'))
+            .textAlign(TextAlign.Center)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+        .padding(16)
+      } else {
+        List({ space: 2 }) {
+          ForEach(this.rootfsTreeNodes, (node: RootfsVisibleNode) => {
+            ListItem() {
+              Row({ space: 6 }) {
+                if (node.hasChildren) {
+                  Row() {
+                    if (node.loading) {
+                      LoadingProgress()
+                        .width(14)
+                        .height(14)
+                        .color($r('app.color.text_secondary'))
+                    } else {
+                      SymbolGlyph(node.expanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+                        .fontSize(14)
+                        .fontColor([$r('app.color.text_secondary')])
+                    }
+                  }
+                  .width(26)
+                  .height(36)
+                  .justifyContent(FlexAlign.Center)
+                  .onClick(() => {
+                    this.onToggleExpandRootfsNode(node);
+                  })
+                } else {
+                  Blank().width(26)
+                }
+
+                Row({ space: 8 }) {
+                  SymbolGlyph(
+                    node.checkState === 'checked'
+                      ? $r('sys.symbol.checkmark_square_fill')
+                      : (node.checkState === 'partial'
+                        ? $r('sys.symbol.minus_square_fill')
+                        : $r('sys.symbol.square'))
+                  )
+                    .fontSize(19)
+                    .fontColor([
+                      node.checkState === 'unchecked'
+                        ? $r('app.color.text_secondary')
+                        : $r('sys.color.ohos_id_color_emphasize')
+                    ])
+
+                  Column({ space: 1 }) {
+                    Text(node.name)
+                      .fontSize(14)
+                      .fontWeight(node.depth === 0 ? FontWeight.Medium : FontWeight.Normal)
+                      .fontColor($r('app.color.text_primary'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (node.hint.length > 0) {
+                      Text(node.hint)
+                        .fontSize(11)
+                        .fontColor($r('app.color.text_secondary'))
+                        .maxLines(1)
+                    }
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+                }
+                .layoutWeight(1)
+                .height(42)
+                .alignItems(VerticalAlign.Center)
+                .onClick(() => this.toggleRootfsNodeSelection(node.path))
+              }
+              .width('100%')
+              .padding({ left: 6 + node.depth * 18, right: 10 })
+              .backgroundColor(node.checkState === 'checked'
+                ? $r('app.color.inset_background')
+                : Color.Transparent)
+              .borderRadius(10)
+            }
+          }, (node: RootfsVisibleNode) => `${node.path}:${node.expanded ? 1 : 0}:${node.loading ? 1 : 0}:${node.checkState}`)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .scrollBar(BarState.Auto)
+        .padding({ top: 4, bottom: 4 })
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(14)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      }
+
+      Button(this.rootfsSelectedPaths.length === 0
+        ? '请先勾选要重建的目录'
+        : (this.isAllTopLevelRootfsSelected()
+          ? '全量重建 RootFS'
+          : `开始重建已选 ${this.rootfsSelectedPaths.length} 个目录`))
+        .width('100%')
+        .height(44)
+        .fontSize(14.5)
+        .fontWeight(FontWeight.Medium)
+        .borderRadius(12)
+        .enabled(!this.rootfsTreeLoading && this.rootfsSelectedPaths.length > 0)
+        .opacity((!this.rootfsTreeLoading && this.rootfsSelectedPaths.length > 0) ? 1 : 0.45)
+        .onClick(() => this.onConfirmRootfsTreeRebuild())
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 18, right: 18, top: 18, bottom: Math.max(18, this.safeBottom + 12) })
+    .backgroundColor($r('app.color.page_background'))
+  }
+
   private step3JobTitle(): string {
     if (!this.snapshot) {
       return '正在安装运行环境';
@@ -2249,9 +2817,15 @@ struct Index {
       case 'update-runtime':
         return '正在更新运行库';
       case 'update-ioscache':
-        return '正在更新共享缓存';
+        return '正在重建共享缓存';
+      case 'update-iossystm':
+        return '正在重建系统守护';
+      case 'update-sysapps':
+        return '正在重建系统软件';
+      case 'update-fonts':
+        return '正在重建字体资源';
       case 'update-rootfs':
-        return '正在更新系统镜像';
+        return '正在重建系统镜像';
       default:
         return '正在安装运行环境';
     }
@@ -2820,6 +3394,16 @@ struct Index {
       .layoutWeight(1)
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
+      .bindSheet(this.rootfsTreeSheetVisible, this.rootfsTreePickerSheet(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        backgroundColor: $r('app.color.page_background'),
+        onDisappear: () => {
+          if (this.rootfsTreeSheetVisible) {
+            this.onDismissRootfsTreePicker(true);
+          }
+        }
+      })
 
       // Bottom wizard navigation bar (only shown when connected and before Step 4)
       if (this.isConnected() && this.step < 3) {

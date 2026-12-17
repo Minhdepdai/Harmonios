@@ -197,14 +197,37 @@ export function startImportIpsw(ipswPath: string): void {
   parseEnvelope<Object>(native.startImportIpsw(ipswPath));
 }
 
-export type UpdateComponentKind = 'ioscache' | 'rootfs' | 'runtime' | 'app';
+export type UpdateComponentKind =
+  'app' | 'runtime' | 'ioscache' | 'iossystm' | 'sysapps' | 'fonts' | 'rootfs';
+
+export interface RootfsTreeEntry {
+  name: string;
+  path: string;
+  hasChildren: boolean;
+}
 
 export function startUpdateRuntime(): void {
   parseEnvelope<Object>(native.startUpdateRuntime());
 }
 
-export function startUpdateComponent(component: UpdateComponentKind, ipswPath: string = ''): void {
-  parseEnvelope<Object>(native.startUpdateComponent(component, ipswPath));
+export function startUpdateComponent(
+  component: UpdateComponentKind,
+  ipswPath: string = '',
+  selectedPaths: string[] = []
+): void {
+  const selJson = selectedPaths.length > 0 ? JSON.stringify(selectedPaths) : '';
+  parseEnvelope<Object>(native.startUpdateComponent(component, ipswPath, selJson));
+}
+
+export async function listRootfsDirs(ipswPath: string, relPath: string = ''): Promise<RootfsTreeEntry[]> {
+  const raw = await native.listRootfsDirs(ipswPath, relPath);
+  return parseEnvelope<RootfsTreeEntry[]>(raw);
+}
+
+export function closeRootfsBrowser(): void {
+  try {
+    native.closeRootfsBrowser();
+  } catch (_) {}
 }
 
 export function startFactoryReset(): void {

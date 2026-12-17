@@ -126,11 +126,47 @@ pub extern "C" fn hm_ohos_inst_start_update_runtime() -> *mut c_char {
 pub extern "C" fn hm_ohos_inst_start_update_component(
     component: *const c_char,
     ipsw_path: *const c_char,
+    selected_paths_json: *const c_char,
 ) -> *mut c_char {
     let comp = cstr(component);
     let path = cstr(ipsw_path);
-    match OhosInstallerEngine::get().and_then(|eng| eng.start_update_component(comp, path)) {
+    let sel_raw = cstr(selected_paths_json);
+    let selected_paths: Vec<String> = if sel_raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        match serde_json::from_str(&sel_raw) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("selectedPaths JSON 格式无效: {e}")),
+        }
+    };
+    match OhosInstallerEngine::get()
+        .and_then(|eng| eng.start_update_component(comp, path, selected_paths))
+    {
         Ok(()) => ok_json(json!({ "started": true })),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_list_rootfs_dirs(
+    ipsw_path: *const c_char,
+    rel_path: *const c_char,
+) -> *mut c_char {
+    let path = cstr(ipsw_path);
+    let rel = cstr(rel_path);
+    match OhosInstallerEngine::get().and_then(|eng| eng.list_rootfs_dirs(&path, &rel)) {
+        Ok(entries) => ok_json(serde_json::to_value(entries).unwrap_or_default()),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_close_rootfs_browser() -> *mut c_char {
+    match OhosInstallerEngine::get() {
+        Ok(eng) => {
+            eng.close_rootfs_browser();
+            ok_json(json!({ "closed": true }))
+        }
         Err(e) => err_json(e),
     }
 }

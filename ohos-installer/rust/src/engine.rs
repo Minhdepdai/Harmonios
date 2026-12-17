@@ -18,8 +18,10 @@ use harmonios_converter::toolkit::hap_repack::{
 };
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
 use harmonios_converter::toolkit::ios_system_prep::{
-    build_rootfs_only_from_ipsw_streaming, build_unified_environment_from_ipsw_streaming,
-    extract_incremental_rootfs_from_ipsw, sync_directory_sharded_tars, ROOTFS_EXTRACT_STAMP_REL,
+    build_iossystm_only_from_ipsw_streaming, build_rootfs_only_from_ipsw_streaming,
+    build_unified_environment_from_ipsw_streaming, extract_incremental_rootfs_from_ipsw,
+    extract_selected_rootfs_from_ipsw_streaming, normalize_selected_rootfs_prefixes,
+    sync_directory_sharded_tars, RootfsBrowser, RootfsTreeEntry, ROOTFS_EXTRACT_STAMP_REL,
     ROOTFS_EXTRACT_VERSION,
 };
 use harmonios_converter::toolkit::{
@@ -169,6 +171,11 @@ impl Default for CachedDiskStatus {
     }
 }
 
+struct CachedRootfsBrowser {
+    key: String,
+    browser: RootfsBrowser,
+}
+
 pub struct OhosInstallerEngine {
     files_dir: PathBuf,
     templates_dir: PathBuf,
@@ -178,6 +185,7 @@ pub struct OhosInstallerEngine {
     job: Mutex<JobInner>,
     pending_auth_url: Mutex<String>,
     hdc_reconnect_lock: Mutex<()>,
+    rootfs_browser: Mutex<Option<CachedRootfsBrowser>>,
     huawei_cancel: Arc<AtomicBool>,
     job_cancel: Arc<AtomicBool>,
 }
@@ -220,6 +228,7 @@ impl OhosInstallerEngine {
             job: Mutex::new(JobInner::default()),
             pending_auth_url: Mutex::new(String::new()),
             hdc_reconnect_lock: Mutex::new(()),
+            rootfs_browser: Mutex::new(None),
             huawei_cancel: Arc::new(AtomicBool::new(false)),
             job_cancel: Arc::new(AtomicBool::new(false)),
         });
@@ -1291,7 +1300,8 @@ impl OhosInstallerEngine {
             return Err("请先连接本机无线调试".into());
         }
         let _ = self.signing_material()?;
-        self.begin_job("ipsw-env", "正在准备导入 iOS 固件 (.ipsw)...")?;
+        self.close_rootfs_browser();
+        self.begin_job("ipsw-env", "准备导入 iOS 固件")?;
 
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
@@ -1319,21 +1329,70 @@ impl OhosInstallerEngine {
         Ok(())
     }
 
-    /// Update a single environment component without touching the other three:
+    /// List immediate subdirectories under virtual iOS RootFS path `rel_path` (`""` for `/`)
+    /// from an `.ipsw` file (cached across successive expands for instant tree browsing).
+    pub fn list_rootfs_dirs(
+        &self,
+        ipsw_path: &str,
+        rel_path: &str,
+    ) -> Result<Vec<RootfsTreeEntry>, String> {
+        let trimmed = ipsw_path.trim();
+        if trimmed.is_empty() {
+            return Err("缺少 .ipsw 固件路径".into());
+        }
+        let mut guard = self
+            .rootfs_browser
+            .lock()
+            .map_err(|_| "RootFS 目录浏览器锁异常".to_string())?;
+        let need_open = match guard.as_ref() {
+            Some(cached) => cached.key != trimmed,
+            None => true,
+        };
+        if need_open {
+            *guard = None;
+            let fcs_cache = self.sysroot_dir().join(".fcs_keys");
+            let browse_work = self.work_dir().join("rootfs_browse");
+            let browser = RootfsBrowser::open(Path::new(trimmed), &fcs_cache, &browse_work)?;
+            *guard = Some(CachedRootfsBrowser {
+                key: trimmed.to_string(),
+                browser,
+            });
+        }
+        guard
+            .as_mut()
+            .ok_or_else(|| "RootFS 目录浏览器未就绪".to_string())?
+            .browser
+            .list_subdirs(rel_path)
+    }
+
+    /// Release any cached IPSW RootFS browser handle.
+    pub fn close_rootfs_browser(&self) {
+        if let Ok(mut guard) = self.rootfs_browser.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Update a single environment component without touching the others:
     /// - `"app"`: `harmonios.hap` (主程序，无需 IPSW)
     /// - `"runtime"`: `hmruntime.hsp` (运行库，无需 IPSW)
-    /// - `"ioscache"`: `libhm_ioscache.so` + `cache-data.pack` + `ioscache.hsp` (需要 IPSW)
-    /// - `"rootfs"`: `ios-root` 流式根文件系统 + `iossystm.hsp` (需要 IPSW)
+    /// - `"ioscache"`: `libhm_ioscache.so` + `libhm_iosboot.so` + `cache-data.pack` + `ioscache.hsp` (需要 IPSW)
+    /// - `"iossystm"` / `"system"`: 仅重构 `iossystm.hsp` + `launchd`/设备树配置，不重写 RootFS (需要 IPSW)
+    /// - `"sysapps"`: 仅重构系统应用 (`/Applications` + `staged_system_apps`) (需要 IPSW)
+    /// - `"fonts"`: 仅重构系统字体与着色器资源 (`System/Library/Fonts` + `sysroot`) (需要 IPSW)
+    /// - `"rootfs"`: `ios-root` 根文件系统（支持通过 `selected_paths` 仅重构指定目录树）(需要 IPSW)
     pub fn start_update_component(
         self: &Arc<Self>,
         component: String,
         ipsw_path: String,
+        selected_paths: Vec<String>,
     ) -> Result<(), String> {
         let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
         if !dev.connected {
             return Err("请先连接本机无线调试".into());
         }
         let _ = self.signing_material()?;
+        self.close_rootfs_browser();
+
         let comp = component.trim().to_ascii_lowercase();
         let (job_kind, init_stage) = match comp.as_str() {
             "app" => ("update-app", "准备更新果易通"),
@@ -1342,17 +1401,35 @@ impl OhosInstallerEngine {
                 if ipsw_path.trim().is_empty() {
                     return Err("单独更新 iOS 共享缓存需要选择 .ipsw 固件".into());
                 }
-                ("update-ioscache", "准备更新共享缓存")
+                ("update-ioscache", "准备重建共享缓存")
+            }
+            "iossystm" | "system" => {
+                if ipsw_path.trim().is_empty() {
+                    return Err("单独重构系统守护进程需要选择 .ipsw 固件".into());
+                }
+                ("update-iossystm", "准备重建系统守护")
+            }
+            "sysapps" => {
+                if ipsw_path.trim().is_empty() {
+                    return Err("单独重构系统应用需要选择 .ipsw 固件".into());
+                }
+                ("update-sysapps", "准备重建系统应用")
+            }
+            "fonts" => {
+                if ipsw_path.trim().is_empty() {
+                    return Err("单独重构字体与系统资源需要选择 .ipsw 固件".into());
+                }
+                ("update-fonts", "准备重建字体资源")
             }
             "rootfs" => {
                 if ipsw_path.trim().is_empty() {
-                    return Err("单独更新 RootFS 模拟器需要选择 .ipsw 固件".into());
+                    return Err("单独更新 RootFS 需要选择 .ipsw 固件".into());
                 }
-                ("update-rootfs", "准备更新系统镜像")
+                ("update-rootfs", "准备重建系统镜像")
             }
             other => {
                 return Err(format!(
-                    "不支持的组件名称 '{other}'，仅支持 ioscache / rootfs / runtime / app"
+                    "不支持的组件名称 '{other}'，仅支持 app / runtime / ioscache / iossystm / sysapps / fonts / rootfs"
                 ));
             }
         };
@@ -1364,7 +1441,14 @@ impl OhosInstallerEngine {
                 "app" => engine.update_app_only_inner(&dev),
                 "runtime" => engine.update_runtime_only_inner(&dev),
                 "ioscache" => engine.update_ioscache_only_inner(&dev, Path::new(&ipsw_path)),
-                "rootfs" => engine.update_rootfs_only_inner(&dev, Path::new(&ipsw_path)),
+                "iossystm" | "system" => {
+                    engine.update_iossystm_only_inner(&dev, Path::new(&ipsw_path))
+                }
+                "sysapps" => engine.update_sysapps_only_inner(&dev, Path::new(&ipsw_path)),
+                "fonts" => engine.update_fonts_only_inner(&dev, Path::new(&ipsw_path)),
+                "rootfs" => {
+                    engine.update_rootfs_only_inner(&dev, Path::new(&ipsw_path), selected_paths)
+                }
                 _ => Err("不支持的组件".into()),
             };
             engine.refresh_disk_status();
@@ -1791,11 +1875,363 @@ impl OhosInstallerEngine {
         Ok(msg)
     }
 
-    fn update_rootfs_only_inner(
+    fn update_iossystm_only_inner(
         self: &Arc<Self>,
         dev: &DeviceStatus,
         ipsw_path: &Path,
     ) -> Result<String, String> {
+        struct ProgressHookGuard;
+        impl Drop for ProgressHookGuard {
+            fn drop(&mut self) {
+                set_progress_hook(None);
+                set_cancel_flag(None);
+            }
+        }
+        set_cancel_flag(Some(Arc::clone(&self.job_cancel)));
+        let _guard = ProgressHookGuard;
+        self.check_job_cancelled()?;
+
+        let signing = self.signing_material()?;
+        let bundle = self.target_bundle();
+        let sysroot = self.sysroot_dir();
+        if !sysroot.join("libhm_ioscache.so").is_file() {
+            return Err("本地缺少 libhm_ioscache.so，请先重建「共享缓存 (ioscache)」或执行完整安装".into());
+        }
+        let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
+        if !tmpl_ioscache.is_file() {
+            return Err(format!("缺少内置模板: {}", tmpl_ioscache.display()));
+        }
+
+        let (bundled_vc, _) = self.bundled_runtime_info();
+        let target_bms_vc = if dev.version_code > 0 {
+            dev.version_code
+        } else {
+            bundled_vc
+        };
+
+        let sim_work = self.work_dir().join("iossystm_only");
+        let _ = fs::remove_dir_all(&sim_work);
+        let shard_dir = sim_work.join("shards");
+        fs::create_dir_all(&shard_dir).map_err(|e| e.to_string())?;
+
+        self.ensure_target_sandbox_dir(&dev.addr, &bundle);
+        let _ = self.run_hdc(
+            Some(&dev.addr),
+            &[
+                "shell",
+                "-b",
+                &bundle,
+                "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard.tar",
+            ],
+        );
+
+        let (tx, pusher_handle) =
+            self.spawn_double_buffered_shard_pusher(&dev.addr, &bundle, "iossystm-overlay", 4);
+
+        self.set_progress(2, "正在仅重构系统守护进程 (iossystm.hsp，跳过 RootFS)...");
+        let engine_for_cb = Arc::clone(self);
+        set_progress_hook(Some(Arc::new(move |pct, msg| {
+            let mapped = 2u8.saturating_add(((pct.min(100) * 78) / 100) as u8);
+            engine_for_cb.set_progress(mapped, msg);
+        })));
+
+        let build_res = build_iossystm_only_from_ipsw_streaming(
+            ipsw_path,
+            &sysroot,
+            &sim_work,
+            &tmpl_ioscache,
+            &bundle,
+            target_bms_vc,
+            Some((
+                &shard_dir,
+                Box::new(move |idx, path, entries, bytes| {
+                    tx.send((idx, path, entries, bytes))
+                        .map_err(|_| "后台沙箱写入线程异常终止".to_string())
+                }),
+            )),
+        );
+        set_progress_hook(None);
+        let built = match build_res {
+            Ok(b) => b,
+            Err(e) => {
+                let real_err = match pusher_handle.join() {
+                    Ok(Err(pe)) => pe,
+                    Err(_) => "后台沙箱写入线程发生 panic".to_string(),
+                    _ => e,
+                };
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(real_err);
+            }
+        };
+
+        let iossystm_unsigned = sim_work.join("iossystm-unsigned.hsp");
+        let iossystm_signed = sim_work.join("iossystm-signed.hsp");
+        self.set_progress(82, "正在签名系统守护进程包 (iossystm.hsp)...");
+        if let Err(e) = sign_hap_native(&signing, &iossystm_unsigned, &iossystm_signed) {
+            let _ = pusher_handle.join();
+            let _ = fs::remove_dir_all(&sim_work);
+            return Err(e);
+        }
+        let _ = fs::remove_file(&iossystm_unsigned);
+
+        self.force_stop_target_bundle(&dev.addr);
+        self.set_progress(88, "正在安装系统守护进程包 (iossystm.hsp)...");
+        let pstr = iossystm_signed.to_string_lossy().to_string();
+        let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr]);
+        let _ = fs::remove_file(&iossystm_signed);
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = pusher_handle.join();
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(e);
+            }
+        };
+        self.push_log(format!("install iossystm.hsp (system-only): {}", out.trim()));
+        if !out.to_ascii_lowercase().contains("install bundle successfully") {
+            let _ = pusher_handle.join();
+            let _ = fs::remove_dir_all(&sim_work);
+            return Err(format!("安装 iossystm.hsp 失败: {}", out.trim()));
+        }
+
+        self.set_progress(95, "正在同步系统配置覆盖分片...");
+        match pusher_handle.join() {
+            Ok(Ok(_)) => {}
+            Ok(Err(pe)) => {
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(pe);
+            }
+            Err(_) => {
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err("后台沙箱写入线程发生 panic".to_string());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&sim_work);
+        let _ = self.refresh_device(&dev.addr);
+        let msg = format!(
+            "已单独重构系统守护进程包 iossystm.hsp（{} 个目标，未重写 RootFS）",
+            built.manifest.targets.len()
+        );
+        self.set_progress(100, msg.clone());
+        Ok(msg)
+    }
+
+    fn update_selected_rootfs_stream_inner(
+        self: &Arc<Self>,
+        dev: &DeviceStatus,
+        ipsw_path: &Path,
+        selected_paths: &[String],
+        extract_sysroot_fonts: bool,
+        extract_system_apps_cache: bool,
+        invalidate_lsd: bool,
+        sync_sysroot: bool,
+        tag: &'static str,
+        start_msg: &str,
+    ) -> Result<String, String> {
+        struct ProgressHookGuard;
+        impl Drop for ProgressHookGuard {
+            fn drop(&mut self) {
+                set_progress_hook(None);
+                set_cancel_flag(None);
+            }
+        }
+        set_cancel_flag(Some(Arc::clone(&self.job_cancel)));
+        let _guard = ProgressHookGuard;
+        self.check_job_cancelled()?;
+
+        let bundle = self.target_bundle();
+        let sysroot = self.sysroot_dir();
+        let work = self.work_dir().join(format!("partial_{tag}"));
+        let _ = fs::remove_dir_all(&work);
+        let shard_dir = work.join("shards");
+        fs::create_dir_all(&shard_dir).map_err(|e| e.to_string())?;
+
+        self.force_stop_target_bundle(&dev.addr);
+        self.ensure_target_sandbox_dir(&dev.addr, &bundle);
+        let _ = self.run_hdc(
+            Some(&dev.addr),
+            &[
+                "shell",
+                "-b",
+                &bundle,
+                "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard.tar",
+            ],
+        );
+
+        let (tx, pusher_handle) =
+            self.spawn_double_buffered_shard_pusher(&dev.addr, &bundle, tag, 6);
+
+        self.set_progress(2, start_msg);
+        let engine_for_cb = Arc::clone(self);
+        set_progress_hook(Some(Arc::new(move |pct, msg| {
+            let mapped = 2u8.saturating_add(((pct.min(100) * 86) / 100) as u8);
+            engine_for_cb.set_progress(mapped, msg);
+        })));
+
+        let res = extract_selected_rootfs_from_ipsw_streaming(
+            ipsw_path,
+            &sysroot,
+            &work.join("extract"),
+            selected_paths,
+            extract_sysroot_fonts,
+            extract_system_apps_cache,
+            &shard_dir,
+            Box::new(move |idx, path, entries, bytes| {
+                tx.send((idx, path, entries, bytes))
+                    .map_err(|_| "后台沙箱写入线程异常终止".to_string())
+            }),
+        );
+        set_progress_hook(None);
+
+        let built = match res {
+            Ok(b) => b,
+            Err(e) => {
+                let real_err = match pusher_handle.join() {
+                    Ok(Err(pe)) => pe,
+                    Err(_) => "后台沙箱写入线程发生 panic".to_string(),
+                    _ => e,
+                };
+                let _ = fs::remove_dir_all(&work);
+                return Err(real_err);
+            }
+        };
+
+        self.set_progress(90, "正在等待后台分片写入完成...");
+        match pusher_handle.join() {
+            Ok(Ok(_)) => {}
+            Ok(Err(pe)) => {
+                let _ = fs::remove_dir_all(&work);
+                return Err(pe);
+            }
+            Err(_) => {
+                let _ = fs::remove_dir_all(&work);
+                return Err("后台沙箱写入线程发生 panic".to_string());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&work);
+        if sync_sysroot {
+            self.set_progress(95, "正在同步字体与系统资源至果易通沙箱...");
+            self.sync_sysroot_to_sandbox(&dev.addr, &bundle, &sysroot)?;
+        }
+        if invalidate_lsd {
+            self.set_progress(97, "正在刷新系统应用注册缓存...");
+            self.invalidate_device_lsd_and_legacy_staged_apps(&dev.addr, &bundle);
+        }
+        let _ = self.refresh_device(&dev.addr);
+        Ok(format!(
+            "{} 文件 · {:.1} MB",
+            built.files,
+            built.bytes as f64 / (1024.0 * 1024.0)
+        ))
+    }
+
+    fn update_sysapps_only_inner(
+        self: &Arc<Self>,
+        dev: &DeviceStatus,
+        ipsw_path: &Path,
+    ) -> Result<String, String> {
+        let prefixes = vec!["Applications".to_string()];
+        let summary = self.update_selected_rootfs_stream_inner(
+            dev,
+            ipsw_path,
+            &prefixes,
+            false,
+            true,
+            true,
+            false,
+            "sysapps-only",
+            "正在仅重构系统应用 (/Applications)...",
+        )?;
+        let msg = format!("已单独重构系统应用（{summary}）");
+        self.set_progress(100, msg.clone());
+        Ok(msg)
+    }
+
+    fn update_fonts_only_inner(
+        self: &Arc<Self>,
+        dev: &DeviceStatus,
+        ipsw_path: &Path,
+    ) -> Result<String, String> {
+        let prefixes = vec![
+            "System/Library/Fonts".to_string(),
+            "System/Library/CoreServices/SystemVersion.plist".to_string(),
+        ];
+        let summary = self.update_selected_rootfs_stream_inner(
+            dev,
+            ipsw_path,
+            &prefixes,
+            true,
+            false,
+            false,
+            true,
+            "fonts-only",
+            "正在仅重构系统字体与着色器资源...",
+        )?;
+        let msg = format!("已单独重构字体与系统资源（{summary}）");
+        self.set_progress(100, msg.clone());
+        Ok(msg)
+    }
+
+    fn update_rootfs_only_inner(
+        self: &Arc<Self>,
+        dev: &DeviceStatus,
+        ipsw_path: &Path,
+        selected_paths: Vec<String>,
+    ) -> Result<String, String> {
+        let normalized = normalize_selected_rootfs_prefixes(&selected_paths);
+        if !normalized.is_empty() {
+            let touches_fonts = normalized.iter().any(|p| {
+                p == "System"
+                    || p == "System/Library"
+                    || p.starts_with("System/Library/Fonts")
+            });
+            let touches_apps = normalized
+                .iter()
+                .any(|p| p == "Applications" || p.starts_with("Applications/"));
+            let preview = if normalized.len() <= 3 {
+                normalized.join(", ")
+            } else {
+                format!("{} 等 {} 个目录", normalized[..2].join(", "), normalized.len())
+            };
+            let summary = self.update_selected_rootfs_stream_inner(
+                dev,
+                ipsw_path,
+                &normalized,
+                touches_fonts,
+                touches_apps,
+                touches_apps,
+                touches_fonts,
+                "rootfs-selected",
+                &format!("正在按需重构 {preview}..."),
+            )?;
+            let msg = format!("已完成选中目录重建（{preview} · {summary}）");
+            self.set_progress(100, msg.clone());
+            return Ok(msg);
+        }
+
+        // Full RootFS rebuild: if `iossystm.hsp` is already installed on device, stream full
+        // RootFS directly without wasting 40–60s recompiling/re-signing `iossystm.hsp`
+        // (users can rebuild `iossystm` separately via "重建 system"). If `iossystm` is NOT
+        // installed yet, run the combined `build_rootfs_only_from_ipsw_streaming` path.
+        if dev.has_iossystm {
+            let summary = self.update_selected_rootfs_stream_inner(
+                dev,
+                ipsw_path,
+                &[],
+                true,
+                true,
+                true,
+                true,
+                "rootfs-full",
+                "正在全量流式重构 RootFS（保留现有 iossystm）...",
+            )?;
+            let msg = format!("已全量重构 RootFS（{summary}）");
+            self.set_progress(100, msg.clone());
+            return Ok(msg);
+        }
+
         struct ProgressHookGuard;
         impl Drop for ProgressHookGuard {
             fn drop(&mut self) {

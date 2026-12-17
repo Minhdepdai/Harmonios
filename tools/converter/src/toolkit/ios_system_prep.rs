@@ -3212,6 +3212,7 @@ fn needs_local_ios_root_stage(guest_rel: &str, name: &str) -> bool {
         || rel_matches_prefix(rel, "System/Applications")
         || rel_matches_prefix(rel, "System/Library/CoreServices")
         || rel_matches_prefix(rel, "System/Library/ExtensionKit/Extensions")
+        || rel_matches_prefix(rel, "System/Library/PreferenceBundles")
         || rel.contains("/PlugIns/")
         || rel.contains("/Extensions/")
         || rel.contains("/XPCServices/")
@@ -3271,13 +3272,27 @@ impl<'a> StreamingTarShardWriter<'a> {
         max_shard_bytes: u64,
         on_shard: RootfsShardCallback<'a>,
     ) -> Result<Self> {
+        Self::new_with_manifest(sysroot_dir, shard_dir, max_shard_bytes, true, on_shard)
+    }
+
+    fn new_with_manifest(
+        sysroot_dir: &Path,
+        shard_dir: &Path,
+        max_shard_bytes: u64,
+        write_manifest: bool,
+        on_shard: RootfsShardCallback<'a>,
+    ) -> Result<Self> {
         fs::create_dir_all(shard_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
         let manifest_final = sysroot_dir.join(ROOTFS_MANIFEST_FILE);
         let manifest_tmp = sysroot_dir.join(format!("{ROOTFS_MANIFEST_FILE}.tmp"));
-        let manifest_out = File::create(&manifest_tmp)
-            .ok()
-            .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
+        let manifest_out = if write_manifest {
+            File::create(&manifest_tmp)
+                .ok()
+                .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f))
+        } else {
+            None
+        };
         Ok(Self {
             shard_dir: shard_dir.to_path_buf(),
             max_shard_bytes: max_shard_bytes.max(16 * 1024 * 1024),
@@ -3658,6 +3673,748 @@ pub fn build_unified_environment_from_ipsw_streaming<'a>(
         shard_pipeline,
         false,
     )
+}
+
+/// Normalize a list of user-selected RootFS directory prefixes (trim leading/trailing `/`,
+/// drop duplicates and redundant children covered by a selected ancestor).
+pub fn normalize_selected_rootfs_prefixes(raw: &[String]) -> Vec<String> {
+    let mut cleaned: Vec<String> = raw
+        .iter()
+        .map(|s| s.trim().trim_matches('/').replace('\\', "/"))
+        .filter(|s| !s.is_empty() && !s.contains(".."))
+        .collect();
+    cleaned.sort();
+    cleaned.dedup();
+    let mut minimal: Vec<String> = Vec::with_capacity(cleaned.len());
+    for p in cleaned {
+        if minimal.iter().any(|anc| rel_matches_prefix(&p, anc)) {
+            continue;
+        }
+        minimal.push(p);
+    }
+    minimal
+}
+
+/// Filter predicate for selective RootFS extraction when `selected_prefixes` is non-empty.
+/// Returns `true` if the entry should be SKIPPED (pruned).
+///
+/// Accounts for the two virtual mount points remapped during `extract_volume_streaming`:
+/// - `System/Cryptexes/OS` -> `/` (so `System` and `System/Cryptexes` stay traversable)
+/// - `private/var/staged_system_apps` / `var/staged_system_apps` -> `Applications`
+///   (so `private`, `private/var`, and `var` stay traversable when any `Applications` path is selected)
+pub fn should_skip_for_selected_prefixes(
+    guest_rel: &str,
+    name: &str,
+    is_dir: bool,
+    selected_prefixes: &[String],
+) -> bool {
+    if should_skip_rootfs_entry(guest_rel, name, is_dir) {
+        return true;
+    }
+    if selected_prefixes.is_empty() {
+        return false;
+    }
+    let trimmed = guest_rel.trim_matches('/');
+    let rel = trimmed
+        .strip_prefix("System/Cryptexes/OS/")
+        .unwrap_or(trimmed);
+    if rel.is_empty() {
+        return false;
+    }
+    // Entry is inside (or equal to) a selected prefix -> keep!
+    if selected_prefixes.iter().any(|sel| rel_matches_prefix(rel, sel)) {
+        return false;
+    }
+    if !is_dir {
+        return true;
+    }
+    // Directory is an ancestor of any selected prefix -> descend!
+    if selected_prefixes.iter().any(|sel| rel_matches_prefix(sel, rel)) {
+        return false;
+    }
+    // Keep virtual mount ancestors reachable:
+    // 1. `System/Cryptexes/OS` remaps to `/`
+    if rel == "System" || rel == "System/Cryptexes" || rel == "System/Cryptexes/OS" {
+        return false;
+    }
+    // 2. `private/var/staged_system_apps` & `var/staged_system_apps` remap to `Applications`
+    let wants_apps = selected_prefixes
+        .iter()
+        .any(|sel| rel_matches_prefix(sel, "Applications") || rel_matches_prefix("Applications", sel));
+    if wants_apps && matches!(rel, "private" | "private/var" | "var") {
+        return false;
+    }
+    true
+}
+
+/// A single directory node returned by [`RootfsBrowser::list_subdirs`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootfsTreeEntry {
+    pub name: String,
+    pub path: String,
+    pub has_children: bool,
+}
+
+/// On-demand APFS RootFS directory tree browser backed by zero-copy AEA access inside an `.ipsw`.
+pub struct RootfsBrowser {
+    readers: Vec<ipsw_fs::ApfsReader>,
+    tmp_dmgs: Vec<PathBuf>,
+}
+
+impl Drop for RootfsBrowser {
+    fn drop(&mut self) {
+        self.readers.clear();
+        for p in &self.tmp_dmgs {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+impl RootfsBrowser {
+    /// Mount RootFS (and SystemOS if present) from `ipsw_path` for fast lazy directory browsing.
+    pub fn open(ipsw_path: &Path, fcs_cache: &Path, work_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(fcs_cache).map_err(|e| e.to_string())?;
+        fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+        let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+        let mut readers = Vec::new();
+        let mut tmp_dmgs = Vec::new();
+        let mut members: Vec<String> = Vec::new();
+        if let Some(rf) = summary.rootfs_member {
+            members.push(rf);
+        }
+        if let Some(sys) = summary.system_os_member {
+            if !members.contains(&sys) {
+                members.push(sys);
+            }
+        }
+        if members.is_empty() {
+            return Err("IPSW 中未找到 RootFS 或 SystemOS 镜像".into());
+        }
+        for m in members {
+            let (reader, tmp_dmg) =
+                ipsw_fs::ApfsReader::open_ipsw_member(ipsw_path, &m, fcs_cache, work_dir, |_, _| {
+                })?;
+            readers.push(reader);
+            if let Some(p) = tmp_dmg {
+                tmp_dmgs.push(p);
+            }
+        }
+        Ok(Self { readers, tmp_dmgs })
+    }
+
+    fn candidate_apfs_paths(rel_path: &str) -> Vec<String> {
+        let norm = rel_path.trim().trim_matches('/');
+        let mut out = Vec::new();
+        out.push(norm.to_string());
+        if norm.is_empty() {
+            out.push("System/Cryptexes/OS".to_string());
+        } else {
+            out.push(format!("System/Cryptexes/OS/{norm}"));
+            if norm == "Applications" {
+                out.push("private/var/staged_system_apps".to_string());
+                out.push("var/staged_system_apps".to_string());
+            } else if let Some(rest) = norm.strip_prefix("Applications/") {
+                out.push(format!("private/var/staged_system_apps/{rest}"));
+                out.push(format!("var/staged_system_apps/{rest}"));
+            }
+        }
+        out
+    }
+
+    fn dir_has_any_subdir(&mut self, guest_rel: &str) -> bool {
+        let cands = Self::candidate_apfs_paths(guest_rel);
+        for reader in &mut self.readers {
+            let nvols = reader.volumes().len();
+            for vol_idx in 0..nvols {
+                for apfs_path in &cands {
+                    if let Ok(Some(entries)) = reader.list_dir(vol_idx, apfs_path) {
+                        for e in entries {
+                            if !e.is_dir
+                                || e.name == "."
+                                || e.name == ".."
+                                || e.name.is_empty()
+                                || e.name.contains('/')
+                            {
+                                continue;
+                            }
+                            let child_rel = if guest_rel.is_empty() {
+                                e.name.clone()
+                            } else {
+                                format!("{guest_rel}/{}", e.name)
+                            };
+                            if child_rel == "System/Cryptexes/OS"
+                                || child_rel == "private/var/staged_system_apps"
+                                || child_rel == "var/staged_system_apps"
+                                || should_skip_rootfs_entry(&child_rel, &e.name, true)
+                            {
+                                continue;
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// List immediate subdirectories under virtual iOS RootFS path `rel_path` (`""` for `/`).
+    pub fn list_subdirs(&mut self, rel_path: &str) -> Result<Vec<RootfsTreeEntry>> {
+        let norm = rel_path.trim().trim_matches('/');
+        let cands = Self::candidate_apfs_paths(norm);
+        let mut names: BTreeSet<String> = BTreeSet::new();
+
+        for reader in &mut self.readers {
+            let nvols = reader.volumes().len();
+            for vol_idx in 0..nvols {
+                for apfs_path in &cands {
+                    if let Ok(Some(entries)) = reader.list_dir(vol_idx, apfs_path) {
+                        for e in entries {
+                            if !e.is_dir
+                                || e.name == "."
+                                || e.name == ".."
+                                || e.name.is_empty()
+                                || e.name.contains('/')
+                            {
+                                continue;
+                            }
+                            let child_rel = if norm.is_empty() {
+                                e.name.clone()
+                            } else {
+                                format!("{norm}/{}", e.name)
+                            };
+                            // Hide raw remapped mount points (they are merged into `/` & `Applications`)
+                            if child_rel == "System/Cryptexes/OS"
+                                || child_rel == "private/var/staged_system_apps"
+                                || child_rel == "var/staged_system_apps"
+                            {
+                                continue;
+                            }
+                            if should_skip_rootfs_entry(&child_rel, &e.name, true) {
+                                continue;
+                            }
+                            names.insert(e.name);
+                        }
+                    }
+                }
+            }
+        }
+
+        // If root `/` is requested and `private/var/staged_system_apps` exists, ensure `Applications` is listed.
+        if norm.is_empty() && !names.contains("Applications") {
+            let has_staged = self.dir_has_any_subdir("Applications");
+            if has_staged {
+                names.insert("Applications".to_string());
+            }
+        }
+
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let path = if norm.is_empty() {
+                name.clone()
+            } else {
+                format!("{norm}/{name}")
+            };
+            let has_children = self.dir_has_any_subdir(&path);
+            out.push(RootfsTreeEntry {
+                name,
+                path,
+                has_children,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Summary of a selective RootFS / SystemApps / Fonts streaming extraction.
+#[derive(Clone, Debug)]
+pub struct SelectedRootfsBuildResult {
+    pub files: usize,
+    pub symlinks: usize,
+    pub bytes: u64,
+    pub streamed_entries: u64,
+    pub streamed_bytes: u64,
+    pub system_apps_extracted: usize,
+}
+
+/// Stream only the selected RootFS directory prefixes (or full RootFS when `selected_prefixes`
+/// is empty) directly from `ipsw_path` into 128 MiB tar shards without rebuilding `ioscache`
+/// or `iossystm.hsp`.
+///
+/// Unselected subtrees are pruned before any APFS extent read / AEA block decryption,
+/// making single-directory updates (e.g. `System/Library/Fonts` or `Applications`) 10x–50x faster.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_selected_rootfs_from_ipsw_streaming<'a>(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    work_dir: &Path,
+    selected_prefixes: &[String],
+    extract_sysroot_fonts: bool,
+    extract_system_apps_cache: bool,
+    shard_dir: &Path,
+    on_shard: RootfsShardCallback<'a>,
+) -> Result<SelectedRootfsBuildResult> {
+    fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(work_dir);
+    fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+    let ios_root = work_dir.join("ios-root");
+    fs::create_dir_all(&ios_root).map_err(|e| e.to_string())?;
+    let spill_path = work_dir.join(".stream_entry.tmp");
+    let fcs_cache = sysroot_dir.join(".fcs_keys");
+
+    let prefixes = normalize_selected_rootfs_prefixes(selected_prefixes);
+    let is_full = prefixes.is_empty();
+    let mut sw = StreamingTarShardWriter::new_with_manifest(
+        sysroot_dir,
+        shard_dir,
+        128 * 1024 * 1024,
+        is_full,
+        on_shard,
+    )?;
+
+    super::emit_progress(3, "正在读取 IPSW 清单...");
+    let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+
+    let mut total_files = 0usize;
+    let mut total_symlinks = 0usize;
+    let mut total_bytes = 0u64;
+    let mut system_apps_extracted = 0usize;
+
+    // Only mount SystemOS if full RootFS is requested or a selected prefix could exist under
+    // SystemOS (`System/...` or `usr/...`).
+    let need_system_os = is_full
+        || prefixes.iter().any(|p| {
+            rel_matches_prefix(p, "System")
+                || rel_matches_prefix("System", p)
+                || rel_matches_prefix(p, "usr")
+                || rel_matches_prefix("usr", p)
+        });
+
+    if need_system_os {
+        if let Some(sys_member) = summary.system_os_member.as_deref() {
+            super::check_cancelled()?;
+            super::emit_progress(8, "正在挂载 SystemOS 镜像（按需块解密）...");
+            let (mut sys_reader, sys_tmp) = ipsw_fs::ApfsReader::open_ipsw_member(
+                ipsw_path,
+                sys_member,
+                &fcs_cache,
+                work_dir,
+                |_, _| {},
+            )?;
+            let prefixes_ref = &prefixes;
+            for vol_idx in 0..sys_reader.volumes().len() {
+                let st = sys_reader.extract_volume_streaming(
+                    vol_idx,
+                    &ios_root,
+                    &spill_path,
+                    true,
+                    |rel, name, is_dir| {
+                        should_skip_for_selected_prefixes(rel, name, is_dir, prefixes_ref)
+                    },
+                    max_bytes_for_rootfs_entry,
+                    |_rel, _name| false,
+                    |rel, payload| sw.write_streamed_payload(rel, payload),
+                    |s| {
+                        let pct = (10 + (((s.files + s.symlinks) as u32) / 512).min(18)).min(28);
+                        super::emit_progress(
+                            pct,
+                            &format!(
+                                "流式提取 SystemOS ({} 文件 / {:.1} MB)...",
+                                total_files + s.files,
+                                (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
+                            ),
+                        );
+                    },
+                )?;
+                total_files += st.files;
+                total_symlinks += st.symlinks;
+                total_bytes += st.bytes;
+            }
+            drop(sys_reader);
+            if let Some(tmp) = sys_tmp {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
+        super::check_cancelled()?;
+        super::emit_progress(32, "正在挂载 RootFS 镜像（仅解密已选目录）...");
+        let (mut rf_reader, rf_tmp) = ipsw_fs::ApfsReader::open_ipsw_member(
+            ipsw_path,
+            rootfs_member,
+            &fcs_cache,
+            work_dir,
+            |_, _| {},
+        )?;
+
+        if extract_sysroot_fonts {
+            super::emit_progress(38, "正在提取字体与系统着色器至 sysroot...");
+            let _ = ipsw_fs::extract_sysroot_resources_with_reader(
+                &summary.build_version,
+                Some(&mut rf_reader),
+                None,
+                None,
+                true,
+                sysroot_dir,
+            );
+        }
+        if extract_system_apps_cache {
+            super::emit_progress(42, "正在刷新系统应用缓存 (system_apps)...");
+            system_apps_extracted = ipsw_fs::extract_system_apps_from_reader(
+                &mut rf_reader,
+                &sysroot_dir.join("system_apps"),
+            )?;
+        }
+
+        let prefixes_ref = &prefixes;
+        for vol_idx in 0..rf_reader.volumes().len() {
+            let st = rf_reader.extract_volume_streaming(
+                vol_idx,
+                &ios_root,
+                &spill_path,
+                true,
+                |rel, name, is_dir| {
+                    should_skip_for_selected_prefixes(rel, name, is_dir, prefixes_ref)
+                },
+                max_bytes_for_rootfs_entry,
+                |rel, _name| {
+                    // Only locally stage standalone plugins that need PAC-stripping if they match
+                    rel == "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon"
+                        || rel_matches_prefix(rel, "System/Library/HIDPlugins")
+                },
+                |rel, payload| {
+                    if (extract_sysroot_fonts || is_full) && ipsw_fs::should_mirror_to_sysroot(rel) {
+                        let dst = sysroot_dir.join(rel);
+                        if !dst.is_file() {
+                            if let Some(parent) = dst.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            match payload {
+                                ipsw_fs::StreamedPayload::Bytes(b) => {
+                                    let _ = fs::write(&dst, b);
+                                }
+                                ipsw_fs::StreamedPayload::SpillFile(p, _) => {
+                                    let _ = fs::copy(p, &dst);
+                                }
+                                ipsw_fs::StreamedPayload::Symlink(_) => {}
+                            }
+                        }
+                    }
+                    sw.write_streamed_payload(rel, payload)
+                },
+                |s| {
+                    let pct = (45 + (((s.files + s.symlinks) as u32) / 3000).min(48)).min(93);
+                    super::emit_progress(
+                        pct,
+                        &format!(
+                            "流式提取已选目录 ({} 文件 / {:.1} MB)...",
+                            total_files + s.files,
+                            (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
+                        ),
+                    );
+                },
+            )?;
+            total_files += st.files;
+            total_symlinks += st.symlinks;
+            total_bytes += st.bytes;
+        }
+        drop(rf_reader);
+        if let Some(tmp) = rf_tmp {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    pac_strip_simulator_standalone_plugins(&ios_root);
+    if is_full {
+        write_rootfs_extract_stamp(&ios_root)?;
+    }
+    sw.pack_local_dir(&ios_root)?;
+    let (streamed_entries, streamed_bytes) = sw.finish()?;
+    let _ = fs::remove_dir_all(work_dir);
+
+    super::emit_progress(100, "目录提取完成");
+    Ok(SelectedRootfsBuildResult {
+        files: total_files,
+        symlinks: total_symlinks,
+        bytes: total_bytes,
+        streamed_entries,
+        streamed_bytes,
+        system_apps_extracted,
+    })
+}
+
+/// System-only (`iossystm.hsp`) streaming builder:
+/// rebuilds `iossystm-unsigned.hsp`, `ios-system-targets.json`, `launchd.plist`, and DeviceTree
+/// registry WITHOUT extracting or streaming the 150k+ RootFS resource files.
+/// Only the minimal Mach-O executables and plists required by `needs_local_ios_root_stage` are
+/// read on-demand from IPSW, cutting rebuild time dramatically.
+pub fn build_iossystm_only_from_ipsw_streaming<'a>(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    sim_out_dir: &Path,
+    template_ioscache_hsp: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
+) -> Result<UnifiedEnvBuildResult> {
+    if !sysroot_dir.join("libhm_ioscache.so").is_file() {
+        return Err("本地缺少 libhm_ioscache.so，请先单独更新「共享缓存 (ioscache)」或执行完整安装".into());
+    }
+    fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(sim_out_dir).map_err(|e| e.to_string())?;
+    let ios_root = sim_out_dir.join("ios-root");
+    let work_dir = sim_out_dir.join(".iossystm_work");
+    let _ = fs::remove_dir_all(&work_dir);
+    let _ = fs::remove_dir_all(&ios_root);
+    fs::create_dir_all(&ios_root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let fcs_cache = sysroot_dir.join(".fcs_keys");
+    let spill_path = work_dir.join(".stream_entry.tmp");
+
+    super::emit_progress(2, "正在读取 IPSW 与设备树...");
+    let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+    let (_dt_member, dt_im4p_bytes) = find_device_tree_member_in_ipsw(ipsw_path)?;
+    let sys_member = summary
+        .system_os_member
+        .clone()
+        .or_else(|| summary.rootfs_member.clone())
+        .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
+
+    // Pass 1: Mount SystemOS on-demand, extract dyld_shared_cache + minimal staged binaries only.
+    super::emit_progress(6, "正在挂载 SystemOS 提取共享缓存与符号...");
+    let (mut sys_reader, sys_tmp_dmg) = ipsw_fs::ApfsReader::open_ipsw_member(
+        ipsw_path,
+        &sys_member,
+        &fcs_cache,
+        &work_dir,
+        |_, _| {},
+    )?;
+    let cache_dir = work_dir.join("extracted_cache");
+    super::emit_progress(12, "正在流式提取 dyld 共享缓存...");
+    let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
+    let primary_cache = extracted_cache
+        .get("dyld_shared_cache_arm64e")
+        .cloned()
+        .or_else(|| extracted_cache.values().next().cloned())
+        .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
+
+    let mut sys_readers = [sys_reader];
+    let mut unresolved_root_files: Vec<&str> = Vec::new();
+    for &rel in SIMULATOR_ROOT_FILES {
+        if try_extract_from_readers(&ios_root, &mut sys_readers, rel)?.is_none() {
+            unresolved_root_files.push(rel);
+        }
+    }
+    super::emit_progress(24, "正在解析 WindowServer 符号补丁...");
+    let qc_patch = resolve_quartzcore_windowserver_patches_with_reader(
+        &primary_cache,
+        Some(&mut sys_readers[0]),
+    )?;
+    drop(sys_readers);
+    if let Some(tmp_dmg) = sys_tmp_dmg {
+        let _ = fs::remove_file(&tmp_dmg);
+    }
+
+    super::check_cancelled()?;
+    let ioscache_so = sysroot_dir.join("libhm_ioscache.so");
+
+    // Pass 2: Mount RootFS and ONLY extract Mach-O executables + plists needed for AOT compilation.
+    let mut extracted_execs: Vec<(String, PathBuf)> = Vec::new();
+    let mut system_apps_extracted = 0usize;
+    let mut rf_readers: Vec<ipsw_fs::ApfsReader> = Vec::new();
+    let mut rf_dmg_opt: Option<PathBuf> = None;
+
+    if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
+        super::emit_progress(30, "正在按需提取系统守护进程与扩展可执行文件...");
+        let (mut rf_reader, tmp_rf) = ipsw_fs::ApfsReader::open_ipsw_member(
+            ipsw_path,
+            rootfs_member,
+            &fcs_cache,
+            &work_dir,
+            |_, _| {},
+        )?;
+        let sys_apps_dir = sysroot_dir.join("system_apps");
+        let has_cached_sys_apps = sys_apps_dir.is_dir()
+            && fs::read_dir(&sys_apps_dir)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false);
+        if !has_cached_sys_apps {
+            super::emit_progress(34, "正在提取系统应用可执行文件...");
+            system_apps_extracted =
+                ipsw_fs::extract_system_apps_from_reader(&mut rf_reader, &sys_apps_dir)?;
+        }
+        // Extract ONLY files matching `needs_local_ios_root_stage` (skips ~99.5% of RootFS!).
+        for vol_idx in 0..rf_reader.volumes().len() {
+            let _ = rf_reader.extract_volume_streaming(
+                vol_idx,
+                &ios_root,
+                &spill_path,
+                true,
+                |rel, name, is_dir| {
+                    if should_skip_rootfs_entry(rel, name, is_dir) {
+                        return true;
+                    }
+                    if is_dir {
+                        return false;
+                    }
+                    !needs_local_ios_root_stage(rel, name)
+                },
+                max_bytes_for_rootfs_entry,
+                needs_local_ios_root_stage,
+                |_rel, _payload| Ok(()),
+                |s| {
+                    let pct = (38 + ((s.files as u32) / 40).min(14)).min(52);
+                    super::emit_progress(
+                        pct,
+                        &format!("正在按需提取系统二进制 ({} 个)...", s.files),
+                    );
+                },
+            )?;
+        }
+        rf_readers.push(rf_reader);
+        rf_dmg_opt = tmp_rf;
+    }
+
+    for &rel in &unresolved_root_files {
+        if try_extract_from_readers(&ios_root, &mut rf_readers, rel)?.is_none() {
+            return Err(format!("required boot file '{rel}' not found in firmware APFS"));
+        }
+    }
+
+    super::check_cancelled()?;
+    super::emit_progress(54, "正在构建设备树注册表与 launchd 配置...");
+    install_iokit_registry_to_root(&dt_im4p_bytes, &ios_root)?;
+    let core_programs = prepare_ios_data_volume_and_launchd(&ios_root, false)?;
+
+    let mut seen_guest_paths = BTreeSet::new();
+    for guest_path in core_programs {
+        let rel = guest_path.trim_start_matches('/');
+        if rel.is_empty() || !seen_guest_paths.insert(guest_path.clone()) {
+            continue;
+        }
+        if let Some(host_bin) = try_extract_from_readers(&ios_root, &mut rf_readers, rel)? {
+            extracted_execs.push((guest_path, host_bin));
+        }
+    }
+    drop(rf_readers);
+    if let Some(rf_dmg) = rf_dmg_opt {
+        let _ = fs::remove_file(&rf_dmg);
+    }
+
+    stage_and_collect_system_app_execs(
+        &ios_root,
+        &sysroot_dir.join("system_apps"),
+        &mut seen_guest_paths,
+        &mut extracted_execs,
+    )?;
+    pac_strip_simulator_standalone_plugins(&ios_root);
+
+    // Pass 3: Parallel AOT compilation -> iossystm-unsigned.hsp
+    super::check_cancelled()?;
+    super::emit_progress(58, "正在计算共享缓存代码覆盖区...");
+    let exec_host_paths: Vec<PathBuf> = extracted_execs.iter().map(|(_, p)| p.clone()).collect();
+    let shared_overlays = cache_pack::compute_merged_missing_cache_overlays(
+        &exec_host_paths,
+        &primary_cache,
+        &ioscache_so,
+    )?;
+    let overlay_blocks = shared_overlays.len();
+    let overlay_bytes: usize = shared_overlays.iter().map(|o| o.bytes.len()).sum();
+
+    let backboardd_patch_overlays = cache_pack::extract_patched_cache_overlay_pages(
+        &primary_cache,
+        &[
+            (qc_patch.accel_renderer_addr, vec![qc_patch.branch_word]),
+            (
+                qc_patch.metal_context_create_addr,
+                vec![0xD280_0000, 0xD65F_03C0],
+            ),
+        ],
+    )?;
+
+    super::emit_progress(63, "正在加载共享缓存 AOT 上下文...");
+    let preload_ctx = macho::PreloadedArm64eCacheContext::load(&primary_cache)?;
+    let so_dir = work_dir.join("so");
+    fs::create_dir_all(&so_dir).map_err(|e| e.to_string())?;
+
+    let overlay_soname = "libhm_sys_launchd.so".to_string();
+    let (so_files, targets) = compile_daemons_parallel(
+        &extracted_execs,
+        &preload_ctx,
+        &overlay_soname,
+        &shared_overlays,
+        &backboardd_patch_overlays,
+        &so_dir,
+        65,
+        92,
+    )?;
+    let cache_uuid_hex = preload_ctx.cache_uuid_hex.clone();
+    drop(shared_overlays);
+    drop(backboardd_patch_overlays);
+    drop(preload_ctx);
+    super::cache::clear_memo();
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    let manifest = PreparedIosSystemManifest {
+        build_version: summary.build_version,
+        product_version: summary.product_version,
+        cache_uuid: cache_uuid_hex,
+        overlay_soname,
+        overlay_blocks,
+        overlay_bytes,
+        quartzcore_patch: qc_patch,
+        hid_bundle_embedded: true,
+        targets,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    let manifest_dest = ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json");
+    if let Some(parent) = manifest_dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&manifest_dest, &manifest_bytes).map_err(|e| e.to_string())?;
+    fs::write(sim_out_dir.join("ios-system-targets.json"), &manifest_bytes)
+        .map_err(|e| e.to_string())?;
+
+    let (streamed_shards, streamed_entries, streamed_bytes) =
+        if let Some((sdir, cb)) = shard_pipeline {
+            super::emit_progress(94, "正在封装系统核心配置覆盖分片...");
+            let mut sw = StreamingTarShardWriter::new_with_manifest(
+                sysroot_dir,
+                sdir,
+                128 * 1024 * 1024,
+                false,
+                cb,
+            )?;
+            sw.pack_local_dir(&ios_root)?;
+            let (ent, bytes) = sw.finish()?;
+            let _ = fs::remove_dir_all(&ios_root);
+            (true, ent, bytes)
+        } else {
+            (false, 0, 0)
+        };
+
+    super::check_cancelled()?;
+    super::emit_progress(97, "正在打包系统守护进程包 iossystm.hsp...");
+    let unsigned_hsp = sim_out_dir.join("iossystm-unsigned.hsp");
+    hap_repack::repack_iossystem_hsp(
+        template_ioscache_hsp,
+        &so_files,
+        Some(&manifest_bytes),
+        host_bundle_name,
+        version_code,
+        &unsigned_hsp,
+    )?;
+    let _ = fs::remove_dir_all(&work_dir);
+    super::emit_progress(100, "系统守护进程包构建完成");
+    Ok(UnifiedEnvBuildResult {
+        manifest,
+        system_apps_extracted,
+        streamed_shards,
+        streamed_entries,
+        streamed_bytes,
+    })
 }
 
 /// RootFS-only streaming variant: reuses the existing local `sysroot/libhm_ioscache.so`
@@ -5222,5 +5979,99 @@ mod tests {
         assert_eq!(info["entryWitnessInstalled"], false);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selective_rootfs_prefix_filter_prunes_unrelated_and_preserves_virtual_mounts() {
+        let prefixes = normalize_selected_rootfs_prefixes(&[
+            "/System/Library/Fonts/".to_string(),
+            "System/Library/Fonts/Core".to_string(),
+            "Applications/MobileCal.app".to_string(),
+        ]);
+        assert_eq!(
+            prefixes,
+            vec![
+                "Applications/MobileCal.app".to_string(),
+                "System/Library/Fonts".to_string(),
+            ]
+        );
+
+        // Selected files and subdirectories are kept
+        assert!(!should_skip_for_selected_prefixes(
+            "System/Library/Fonts/CoreUI/PingFangUI.ttc",
+            "PingFangUI.ttc",
+            false,
+            &prefixes
+        ));
+        assert!(!should_skip_for_selected_prefixes(
+            "Applications/MobileCal.app/Info.plist",
+            "Info.plist",
+            false,
+            &prefixes
+        ));
+
+        // Ancestor directories of selected prefixes stay traversable
+        assert!(!should_skip_for_selected_prefixes(
+            "System", "System", true, &prefixes
+        ));
+        assert!(!should_skip_for_selected_prefixes(
+            "System/Library",
+            "Library",
+            true,
+            &prefixes
+        ));
+        assert!(!should_skip_for_selected_prefixes(
+            "Applications",
+            "Applications",
+            true,
+            &prefixes
+        ));
+
+        // Virtual mount ancestors (`private/var` for staged_system_apps -> Applications,
+        // `System/Cryptexes` for Cryptexes/OS -> `/`) stay traversable
+        assert!(!should_skip_for_selected_prefixes(
+            "private", "private", true, &prefixes
+        ));
+        assert!(!should_skip_for_selected_prefixes(
+            "private/var",
+            "var",
+            true,
+            &prefixes
+        ));
+        assert!(!should_skip_for_selected_prefixes(
+            "System/Cryptexes",
+            "Cryptexes",
+            true,
+            &prefixes
+        ));
+
+        // Unrelated directories and files are pruned
+        assert!(should_skip_for_selected_prefixes(
+            "System/Library/Frameworks",
+            "Frameworks",
+            true,
+            &prefixes
+        ));
+        assert!(should_skip_for_selected_prefixes(
+            "usr/lib/libSystem.B.dylib",
+            "libSystem.B.dylib",
+            false,
+            &prefixes
+        ));
+        assert!(should_skip_for_selected_prefixes(
+            "Applications/MobileSafari.app",
+            "MobileSafari.app",
+            true,
+            &prefixes
+        ));
+
+        // Structural dyld cache exclude still applies even if `System/Library` is selected
+        let lib_sel = normalize_selected_rootfs_prefixes(&["System/Library".to_string()]);
+        assert!(should_skip_for_selected_prefixes(
+            "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+            "dyld_shared_cache_arm64e",
+            false,
+            &lib_sel
+        ));
     }
 }
