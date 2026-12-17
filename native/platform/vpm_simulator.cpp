@@ -1758,10 +1758,7 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("/cfprefsd") != std::string::npos;
         const bool isBootXpcDep =
             job.guestExecutable.find("/chronod") != std::string::npos ||
-            job.guestExecutable.find("/dasd") != std::string::npos ||
             job.guestExecutable.find("/mobileactivationd") != std::string::npos ||
-            job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
-            job.guestExecutable.find("/profiled") != std::string::npos ||
             job.guestExecutable.find("/containermanagerd") != std::string::npos ||
             job.guestExecutable.find("/tccd") != std::string::npos ||
             job.guestExecutable.find("/securityd") != std::string::npos ||
@@ -1774,16 +1771,25 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("/notifyd") != std::string::npos ||
             job.guestExecutable.find("/powerd") != std::string::npos ||
             job.guestExecutable.find("/configd") != std::string::npos ||
-            job.guestExecutable.find("/nanoregistryd") != std::string::npos ||
-            job.guestExecutable.find("/nanoregistrylaunchd") != std::string::npos ||
-            job.guestExecutable.find("/MobileGestaltHelper") != std::string::npos ||
+            job.guestExecutable.find("/fseventsd") != std::string::npos ||
+            job.guestExecutable.find("/fontservicesd") != std::string::npos ||
+            job.guestExecutable.find("/MobileGestaltHelper") != std::string::npos;
+        const bool isBootRenderCritical =
             job.guestExecutable.find("PosterBoard") != std::string::npos ||
             job.guestExecutable.find("MercuryPosterExtension") != std::string::npos ||
             job.guestExecutable.find("WidgetRenderer_Default") != std::string::npos;
+        const bool isBackgroundNonUiDaemon =
+            job.guestExecutable.find("/dasd") != std::string::npos ||
+            job.guestExecutable.find("/profiled") != std::string::npos ||
+            job.guestExecutable.find("/nanoregistryd") != std::string::npos ||
+            job.guestExecutable.find("/nanoregistrylaunchd") != std::string::npos ||
+            job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
+            job.guestExecutable.find("/mediaremoted") != std::string::npos ||
+            job.guestExecutable.find("/logd") != std::string::npos ||
+            job.guestExecutable.find("/appprotectiond") != std::string::npos;
         const bool isHeavyBg =
             (job.guestExecutable.find("Widget") != std::string::npos &&
-             job.guestExecutable.find("WidgetRenderer_Default") == std::string::npos) ||
-            job.guestExecutable.find("appprotectiond") != std::string::npos;
+             job.guestExecutable.find("WidgetRenderer_Default") == std::string::npos);
         const bool inEarlyBoot = (launchStartNs >= bootNs) &&
             ((launchStartNs - bootNs) < 22ULL * 1000000000ULL);
         if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd) {
@@ -1791,8 +1797,8 @@ void RunVirtualProcessThread(SpawnJob job)
 #if defined(__linux__) || defined(__OHOS__)
             // Pin ONLY backboardd/SpringBoard/foreground app/launchd onto
             // mid+prime performance cores (CPUs 4..N-1) so 120Hz compositing
-            // and interactive UI never get demoted to little cores or crowded
-            // out by 25+ boot daemons.
+            // and interactive UI never get demoted to little cores or starve
+            // HarmonyOS system watchdogs.
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
             if (ncpus >= 8) {
                 cpu_set_t cpuset;
@@ -1803,12 +1809,17 @@ void RunVirtualProcessThread(SpawnJob job)
                 (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
             }
 #endif
-        } else if (inEarlyBoot && (isXpcProxy || isRunningboard || isLsd || isCfprefs || isBootXpcDep)) {
+        } else if (inEarlyBoot && (isXpcProxy || isRunningboard || isLsd || isCfprefs || isBootXpcDep || isBootRenderCritical)) {
             // During early boot, let boot-critical XPC daemons run across ALL
             // 12 cores at nice +4 (below backboardd/SpringBoard's nice +2, but
-            // far above nice +15/+19 so XPC replies never hit priority inversion).
+            // far above nice +10/+19 so XPC replies never hit priority inversion).
             (void)setpriority(PRIO_PROCESS, 0, 4);
-        } else if (isRunningboard || isLsd || isCfprefs || isBootXpcDep) {
+        } else if (isBackgroundNonUiDaemon) {
+            // Keep real iOS background daemons running faithfully, but at nice +10
+            // so logd/dasd/profiled/nanoregistryd/donotdisturbd never starve
+            // SpringBoard, PosterBoard, WidgetRenderer, or foreground apps.
+            (void)setpriority(PRIO_PROCESS, 0, 10);
+        } else if (isRunningboard || isLsd || isCfprefs || isBootXpcDep || isBootRenderCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 6);
         } else if (isHeavyBg) {
             (void)setpriority(PRIO_PROCESS, 0, 19);
@@ -1832,7 +1843,7 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("splashboardd") != std::string::npos;
         const uint64_t cfgClusterPages = isTransientHelper
             ? 4ULL
-            : (isFastMemfdApp ? 8ULL : HmDataPager::GetGlobalConfig().clusterPages);
+            : (isFastMemfdApp ? 16ULL : HmDataPager::GetGlobalConfig().clusterPages);
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper);
         hm_cache_set_data_foreground(owner->cache, isFastMemfdApp);
@@ -2351,6 +2362,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         rec.executable.find("runningboardd") != std::string::npos ||
                         rec.executable.find("InputUI") != std::string::npos ||
                         rec.executable.find("Spotlight") != std::string::npos ||
+                        rec.executable.find("/Applications/") != std::string::npos ||
                         rec.executable.find("/lsd") != std::string::npos;
                     if (!interesting) continue;
                     auto oit = s.activeOwnersByPid.find(pid);

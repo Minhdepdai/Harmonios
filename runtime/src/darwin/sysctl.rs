@@ -246,11 +246,8 @@ fn dyn_read(process: &Process, frame: &TrapFrame, idx: u32) -> Option<u32> {
 const GUEST_PAGE_SIZE: i32 = 16384; // iOS ARM64 16 KiB software page size
 const GUEST_MEMSIZE: u64 = 6 * 1024 * 1024 * 1024; // 6 GiB
 const GUEST_PHYSMEM32: u32 = 0x8000_0000; // 2 GiB (standard 32-bit XNU cap)
-// Match the 1:1 nanosecond guest Mach timebase (`mach_timebase_info = 1/1`,
-// `mach_absolute_time()` in nanoseconds). Advertising 24 MHz while ticks are
-// nanoseconds compresses `hw.tbfrequency`-derived idle timeouts by ~41.7x
-// (turning 30s daemon idle timeouts into ~0.72s).
-const GUEST_TBFREQ: u64 = 1_000_000_000;
+// Match the Apple A15 24 MHz guest Mach timebase (`mach_timebase_info = 125/3`).
+const GUEST_TBFREQ: u64 = 24_000_000;
 
 fn realtime_usecs() -> u64 {
     std::time::SystemTime::now()

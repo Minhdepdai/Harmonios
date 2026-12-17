@@ -642,7 +642,10 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             const uint32_t continuous = (fastNum == -4 || fastNum == 0xfffffffcLL) ? 1U : 0U;
             if (hm_guest_clock(fastGuest, continuous, &ticks) == 0) {
                 recordSyscallPerf(continuous ? -4 : -3, true, 0, 0, 0);
-                state.regs[0] = ticks;
+                // Convert internal CLOCK_MONOTONIC/BOOTTIME nanoseconds to Apple A15
+                // 24 MHz Mach ticks (timebase 125/3 ns/tick).
+                state.regs[0] = static_cast<uint64_t>(
+                    (static_cast<unsigned __int128>(ticks) * 3ULL) / 125ULL);
                 state.pc = pc + 4;
                 return true;
             }

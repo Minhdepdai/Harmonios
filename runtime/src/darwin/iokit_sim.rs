@@ -1378,7 +1378,7 @@ fn mach_time_of(floor: &mut u64, host_ns: u64) -> u64 {
         at = *floor;
     }
     *floor = at;
-    at
+    super::ns_to_mach_ticks(at)
 }
 
 fn ensure_battery_from_env() {
@@ -5954,14 +5954,15 @@ fn serve_iokit_request(
                 } else if selector == 18 && scalar_out >= 1 {
                     oscal[0] = 1;
                 } else if selector == 19 && scalar_out >= 1 {
-                    // Wait/query real 120Hz OH_NativeVSync timestamp
+                    // Wait/query real 120Hz OH_NativeVSync timestamp (24 MHz Mach ticks)
                     let (_, ts) = wait_next_vsync(20);
-                    oscal[0] = if ts != 0 { ts } else { monotonic_now_ns() };
+                    let ts_ns = if ts != 0 { ts } else { monotonic_now_ns() };
+                    oscal[0] = super::ns_to_mach_ticks(ts_ns);
                     if scalar_out >= 2 {
-                        oscal[1] = VSYNC_PERIOD_NS.load(Ordering::Acquire);
+                        oscal[1] = super::ns_to_mach_ticks(VSYNC_PERIOD_NS.load(Ordering::Acquire));
                     }
                 } else if selector == 20 && scalar_out >= 1 {
-                    oscal[0] = VSYNC_PERIOD_NS.load(Ordering::Acquire);
+                    oscal[0] = super::ns_to_mach_ticks(VSYNC_PERIOD_NS.load(Ordering::Acquire));
                 } else if selector == 25 && scalar_out >= 1 {
                     oscal[0] = u64::from(PANEL_ON.load(Ordering::Acquire));
                 } else if selector == 4 && scalar_out >= 1 {
@@ -6329,7 +6330,7 @@ fn serve_iokit_request(
                         let orient = CURRENT_ORIENTATION.load(Ordering::Acquire).clamp(1, 6);
                         let oelem = HidOrientationElement {
                             h: HidEventHeader {
-                                timestamp: monotonic_now_ns(),
+                                timestamp: super::ns_to_mach_ticks(monotonic_now_ns()),
                                 sender: node_id,
                                 options: 1,
                                 attribute_length: 0,
@@ -6405,7 +6406,7 @@ fn serve_iokit_request(
                     }
                     let elem = HidKeyboardElement {
                         h: HidEventHeader {
-                            timestamp: monotonic_now_ns(),
+                            timestamp: super::ns_to_mach_ticks(monotonic_now_ns()),
                             sender: node_id,
                             options: 1,
                             attribute_length: 0,

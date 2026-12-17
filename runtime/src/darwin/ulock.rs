@@ -125,7 +125,7 @@ pub(super) fn wait(
 
 // XNU converts the old 32-bit microsecond timeout to nanoseconds before
 // entering wait2. wait2 carries a full-width nanosecond timeout; DEADLINE
-// uses the same 1:1 mach absolute timebase as this process's clock traps.
+// uses the guest's 24 MHz mach_absolute_time timebase (125/3 ns/tick).
 fn timeout_duration(
     frame: &TrapFrame,
     clock: Option<Clock>,
@@ -147,7 +147,7 @@ fn timeout_duration(
         if unsafe { clock(context, 0, &mut now) } != 0 {
             return Err(5);
         }
-        timeout.saturating_sub(now)
+        super::mach_ticks_to_ns(timeout).saturating_sub(now)
     } else {
         timeout
     };
@@ -581,7 +581,8 @@ mod tests {
             timeout_duration(&modern, None, std::ptr::null()),
             Ok(Some(Duration::from_nanos(0x1_0000_0001)))
         );
-        for (timeout, expected) in [(110, 10), (90, 0)] {
+        // clock returns 100 ns; 3 ticks = 125 ns (+25 ns), 2 ticks = 83 ns (0 remaining).
+        for (timeout, expected) in [(3, 25), (2, 0)] {
             let absolute = frame(544, UL_COMPARE_AND_WAIT | ULF_DEADLINE, address, 0, timeout);
             assert_eq!(
                 timeout_duration(&absolute, Some(clock), std::ptr::null()),

@@ -1404,19 +1404,16 @@ std::string hm_prepare_commpage()
 extern "C" uint32_t hm_guest_clock(const void *, uint32_t mode, uint64_t *value)
 {
     if (!value || mode > 2) return 4;
-    clockid_t clock = CLOCK_MONOTONIC;
-    if (mode == 2) clock = CLOCK_REALTIME;
-    if (mode == 1) {
-#ifdef CLOCK_BOOTTIME
-        clock = CLOCK_BOOTTIME;
-#else
-        return 46;
-#endif
-    }
+    // Keep mach_continuous_time (mode 1) identical to mach_absolute_time (mode 0,
+    // CLOCK_MONOTONIC), matching commpage _COMM_PAGE_CONT_TIMEBASE == 0 and
+    // EVFILT_TIMER / mk_timer / ulock deadline comparisons (all use mode 0).
+    // Using CLOCK_BOOTTIME on a phone that has slept puts mach_continuous_time
+    // hours ahead of CLOCK_MONOTONIC and makes Swift ContinuousClock timers hang.
+    clockid_t clock = (mode == 2) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
     timespec now {};
     if (clock_gettime(clock, &now)) return 5;
-    // Guest timebase is nanoseconds; mach_timebase_info must use numerator and
-    // denominator 1 when that interface is added.
+    // Internal host clock is nanoseconds; Darwin ABI traps convert to/from
+    // Apple A15 24 MHz Mach ticks (125/3 ns/tick).
     *value = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
     return 0;
 }

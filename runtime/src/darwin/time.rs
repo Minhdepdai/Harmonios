@@ -46,7 +46,7 @@ pub(super) fn gettimeofday(process: &Process, frame: &TrapFrame) -> Option<u32> 
         }
     }
     if absolute != 0 {
-        let bytes = absolute_ns.to_le_bytes();
+        let bytes = super::ns_to_mach_ticks(absolute_ns).to_le_bytes();
         if unsafe { write(process.host_context, absolute, bytes.as_ptr(), bytes.len()) } != 0 {
             return Some(14);
         }
@@ -150,7 +150,10 @@ mod tests {
         );
         assert_eq!(&host.memory[28..32], &[0; 4]);
         assert_eq!(&host.memory[48..56], &[0; 8]);
-        assert_eq!(&host.memory[72..80], &host.absolute_ns.to_le_bytes());
+        assert_eq!(
+            &host.memory[72..80],
+            &super::super::ns_to_mach_ticks(host.absolute_ns).to_le_bytes()
+        );
         for range in [0..16, 32..48, 56..72, 80..128] {
             assert!(host.memory[range].iter().all(|&byte| byte == 0xaa));
         }

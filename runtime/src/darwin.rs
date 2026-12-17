@@ -65,8 +65,19 @@ pub type GetEntropy = unsafe extern "C" fn(*const c_void, u64, u64) -> u32;
 pub type CopyOut = unsafe extern "C" fn(*const c_void, u64, *const u8, usize) -> u32;
 pub type CopyIn = unsafe extern "C" fn(*const c_void, u64, *mut u8, usize) -> u32;
 // Clock kind: 0 = monotonic, 1 = continuous, 2 = Unix calendar time.
-// Values use nanoseconds in the guest's 1:1 mach timebase.
+// Internal host clock returns nanoseconds; Darwin ABI boundary converts to/from
+// Apple A15 24 MHz Mach ticks (timebase 125/3 ns/tick).
 pub type Clock = unsafe extern "C" fn(*const c_void, u32, *mut u64) -> u32;
+
+#[inline]
+pub(crate) fn ns_to_mach_ticks(ns: u64) -> u64 {
+    ((ns as u128).saturating_mul(3) / 125) as u64
+}
+
+#[inline]
+pub(crate) fn mach_ticks_to_ns(ticks: u64) -> u64 {
+    ((ticks as u128).saturating_mul(125) / 3).min(u64::MAX as u128) as u64
+}
 pub type Console = unsafe extern "C" fn(*const c_void, u32, *const u8, usize);
 pub type VmMap = unsafe extern "C" fn(*const c_void, *mut u64, u64, u64, u32, u32) -> u32;
 pub type MapFile = unsafe extern "C" fn(*const c_void, *mut u64, u64, u32, u32, i32, u64) -> u32;
@@ -2541,7 +2552,7 @@ impl Process {
                 if let Some(clock) = self.clock {
                     let mut value = 0;
                     if unsafe { clock(self.host_context, kind.raw(), &mut value) } == 0 {
-                        frame.result = [value, frame.arguments[1]];
+                        frame.result = [ns_to_mach_ticks(value), frame.arguments[1]];
                         self.handled.fetch_add(1, Ordering::Relaxed);
                         return true;
                     }
@@ -2552,9 +2563,12 @@ impl Process {
                 let Some(copy_out) = self.copy_out else {
                     return self.complete_unsupported(frame, syscall.raw());
                 };
+                // Apple A15/iOS arm64e standard 24 MHz Mach timebase (125/3 ns/tick).
+                // Required by libswift_Concurrency (ContinuousClock / AsyncAlgorithmsInternal)
+                // which hardcodes 24 MHz when converting Swift task deadlines to ticks.
                 let mut value = [0u8; 8];
-                value[..4].copy_from_slice(&1u32.to_le_bytes());
-                value[4..].copy_from_slice(&1u32.to_le_bytes());
+                value[..4].copy_from_slice(&125u32.to_le_bytes());
+                value[4..].copy_from_slice(&3u32.to_le_bytes());
                 let error = unsafe {
                     copy_out(
                         self.host_context,
@@ -2566,13 +2580,13 @@ impl Process {
                 self.complete_mach(frame, u64::from(error))
             }
             Syscall::MachWaitUntil => {
-                let deadline = frame.arguments[0];
+                let deadline_ns = mach_ticks_to_ns(frame.arguments[0]);
                 if let Some(clock) = self.clock {
                     let mut now = 0u64;
                     if unsafe { clock(self.host_context, ClockKind::Monotonic.raw(), &mut now) } == 0
-                        && deadline > now
+                        && deadline_ns > now
                     {
-                        let wait_ns = (deadline - now).min(60_000_000_000);
+                        let wait_ns = (deadline_ns - now).min(60_000_000_000);
                         let hooks = self.wait_leave.zip(self.wait_enter);
                         if let Some((leave, _)) = hooks {
                             unsafe { leave() };
@@ -4743,7 +4757,8 @@ mod tests {
         };
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], 0);
-        assert_eq!(&memory[8..], &[1, 0, 0, 0, 1, 0, 0, 0]);
+        // Apple A15 24 MHz Mach timebase: numer=125, denom=3.
+        assert_eq!(&memory[8..], &[125, 0, 0, 0, 3, 0, 0, 0]);
     }
 
     #[test]

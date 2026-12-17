@@ -669,11 +669,11 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
         void *handEvent = nullptr;
         if (createDigitizer && createFinger && setInteger && appendEvent && machAbs) {
-            // On Harmony, Darwin's guest timebase is one tick per nanosecond.
+            // Guest Mach timebase is Apple A15 24 MHz (125/3 ns/tick).
 #if defined(__APPLE__)
             const uint64_t mTime = machAbs();
 #else
-            const uint64_t mTime = timestampNs;
+            const uint64_t mTime = static_cast<uint64_t>((static_cast<unsigned __int128>(timestampNs) * 3U) / 125U);
 #endif
             const uint32_t mask = (phase == 1) ? 4 : (1 | 2);
             const bool isTouching = phase != 3 && phase != 4;

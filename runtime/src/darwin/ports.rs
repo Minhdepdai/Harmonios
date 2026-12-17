@@ -179,9 +179,10 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             process
                 .timer_arms
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let deadline_ns = super::mach_ticks_to_ns(frame.arguments[1]);
             let result = process
                 .ports
-                .arm_timer(frame.arguments[0] as u32, frame.arguments[1]);
+                .arm_timer(frame.arguments[0] as u32, deadline_ns);
             if result == KernReturn::Success.code() {
                 process.xpc.notify();
             }
@@ -193,9 +194,10 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             process
                 .timer_arms
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let deadline_ns = super::mach_ticks_to_ns(frame.arguments[2]);
             let result = process
                 .ports
-                .arm_timer(frame.arguments[0] as u32, frame.arguments[2]);
+                .arm_timer(frame.arguments[0] as u32, deadline_ns);
             if result == KernReturn::Success.code() {
                 process.xpc.notify();
             }
@@ -207,12 +209,13 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
             let result = match process.ports.cancel_timer(frame.arguments[0] as u32) {
                 Ok(_deadline) if frame.arguments[1] == 0 => KernReturn::Success.code(),
-                Ok(deadline) => match process.copy_out {
+                Ok(deadline_ns) => match process.copy_out {
                     Some(write) => unsafe {
+                        let deadline_ticks = super::ns_to_mach_ticks(deadline_ns);
                         write(
                             process.host_context,
                             frame.arguments[1],
-                            deadline.to_le_bytes().as_ptr(),
+                            deadline_ticks.to_le_bytes().as_ptr(),
                             size_of::<u64>(),
                         )
                     },
@@ -780,7 +783,10 @@ mod tests {
         );
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], code(KernReturn::Success));
-        assert_eq!(process.ports.timer_deadline(timer), Some(TIMER_DEADLINE));
+        assert_eq!(
+            process.ports.timer_deadline(timer),
+            Some(super::super::mach_ticks_to_ns(TIMER_DEADLINE))
+        );
 
         frame = trap_frame(
             Syscall::MkTimerCancel,
@@ -794,7 +800,7 @@ mod tests {
                     .try_into()
                     .unwrap()
             ),
-            TIMER_DEADLINE
+            super::super::ns_to_mach_ticks(super::super::mach_ticks_to_ns(TIMER_DEADLINE))
         );
         assert_eq!(process.ports.timer_deadline(timer), None);
 
@@ -816,7 +822,10 @@ mod tests {
         );
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], code(KernReturn::Success));
-        assert_eq!(process.ports.timer_deadline(timer), Some(TIMER_DEADLINE));
+        assert_eq!(
+            process.ports.timer_deadline(timer),
+            Some(super::super::mach_ticks_to_ns(TIMER_DEADLINE))
+        );
         assert_ne!(process.ports.timer_deadline(timer), Some(1));
     }
 

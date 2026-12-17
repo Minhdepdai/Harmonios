@@ -1,3 +1,19 @@
+### 2026-12-17 真机验证（`vCode 1000579`–`1000582`）：`end_pass` 快路径、Apple A15 24 MHz Mach 时基与冷启 `10.04s` 新纪录
+
+1. **已真机验证（`MRT-AL10`, `vCode 1000579`–`1000582`）**：
+   - **`metal2vulkan-runtime` 单实例 inline `end_pass` 快路径**（[render.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs), `vCode 1000579`）：
+     - 对单实例 inline 纯色 Pass（无 depth/stencil、resolve、shadow、stand-in、memoryless、sparse、deferred）跳过 ~1300 行多实例/resolve/PassSteps 规划；
+     - 实测 71-pass 帧 `bbMs(n)` 降 **`-66%`**（`105ms -> 36ms`），常规桌面横滑 **`84–85 FPS`，`dtUs p50 = 8.520 ms`（`117.4 FPS` 中位数）**，`bbMs = 1.20 ms/frame`；重度 61 帧 / 344-pass 横滑 **`59.9 FPS`，`dtUs p50 = 9.428 ms`（`106 FPS` 中位数）**，0 `VK_ERROR`。
+   - **Apple A15 24 MHz（`125/3` ns/tick）Mach 时基全链路改造**（[darwin.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin.rs)、[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)、[ports.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ports.rs)、[ulock.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ulock.rs)、[ordinary_kqueue.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ordinary_kqueue.rs)、[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs)、[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)、[sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs)、[time.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/time.rs)、[scene_render.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_render.cpp)）：
+     - 根因：`libswift_Concurrency` 在 iOS `arm64e` 硬编码 A15 24 MHz（`125/3`）时基将 `ContinuousClock` 截止时间转为 ticks；原 `1 GHz` 时基导致所有 `Task.sleep` 立即超时自旋（~200k traps/s）。
+     - 同步修复 `mk_timer_arm`/`leeway`/`cancel`、`ulock_wait` `ULF_DEADLINE` 及 `scale_interval` 对 `DISPATCH_TIME_FOREVER`（`INT64_MAX * 125 / 3 > u64::MAX`）饱和至 `u64::MAX`（修复 `vCode 1000581` 下 `EVFILT_TIMER` 返回 `EINVAL` 的回归）；6 项对应单元测试全部通过。
+     - **`vCode 1000582` 真机实测**：
+       - `ClockSpin`（`200k traps/s`）彻底消除；`Clock`（`MobileTimer`）完整渲染 Liquid Glass UI 且 `Alarms` 标签交互流畅（`clock_582_now.jpeg` / `at_check.jpeg`）；
+       - 冷启再创全链路新纪录：`PosterBoard` **`10.042s`**、`WidgetRenderer_Default` **`15.325s`**、`MercuryPosterExtension` **`18.628s`**、`Spotlight` **`22.428s`**；0 `VPM fault` / 0 `VK_ERROR` / 0 `fg-reserved`。
+2. **已编译并安装安装器、待真机解锁验证（`vCode 1000583`–`1000584`，因锁屏 `Error Code:10106102` 暂未启动）**：
+   - **`mach_continuous_time` 统一至 `CLOCK_MONOTONIC`**（[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）：修复真机休眠后 `CLOCK_BOOTTIME` 领先 `CLOCK_MONOTONIC` 数小时，导致 `Settings`/`Notes` 内 Swift `ContinuousClock` 定时器长睡黑屏的根因（与 `commpage + 0x98 = 0` 及 `iDroid` 对齐）；
+   - **启动关键路径 CPU QoS + `v61` 并行预热**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）：启动前 22s 将 `PosterBoard`/`WidgetRenderer_Default`/`MercuryPosterExtension` 提升至性能核 `4..11` + `nice +2`，将 `dasd`/`profiled`/`nanoregistryd`/`donotdisturbd`/`mediaremoted`/`logd`/`appprotectiond` 设为 `nice +10`，并预热 `containermanagerd.system`/`fseventsd`/`fonts.fontservicesd`/`mobiletimerd`。
+
 ### 2026-12-17 真机微剖析（`vCode 1000573`–`1000578`）：`metal2vulkan` 逐阶段耗时、`Preferences` Swift Concurrency 自旋定位与全进程 `memfd` + 68 槽位升级
 
 1. **已验证的真机剖析数据（`MRT-AL10`, `vCode 1000573`–`1000577`）**：

@@ -712,6 +712,8 @@ impl State {
                 now.saturating_add(interval.saturating_sub(wall_now_ns))
             } else if fflags & NOTE_ABSOLUTE != 0 {
                 interval
+            } else if fflags & NOTE_MACHTIME != 0 {
+                now.saturating_add(interval)
             } else {
                 now.checked_add(interval).ok_or(EINVAL)?
             }
@@ -1009,18 +1011,18 @@ pub(crate) fn scale_interval(data: i64, fflags: u32) -> Result<u64, u32> {
     if data < 0 {
         return Err(EINVAL);
     }
-    let multiplier = if fflags & NOTE_MACHTIME != 0
+    if fflags & NOTE_MACHTIME != 0
         || (fflags & NOTE_MACH_CONTINUOUS_TIME != 0 && (fflags & 0x7) == 0)
     {
-        1u128
-    } else {
-        match fflags & 0xf {
-            0 => 1_000_000u128, // XNU default: milliseconds.
-            NOTE_SECONDS => 1_000_000_000u128,
-            NOTE_USECONDS => 1_000u128,
-            NOTE_NSECONDS => 1u128,
-            _ => return Err(ENOTSUP),
-        }
+        let value = (data as u128).saturating_mul(125) / 3;
+        return Ok(value.min(u64::MAX as u128) as u64);
+    }
+    let multiplier = match fflags & 0xf {
+        0 => 1_000_000u128, // XNU default: milliseconds.
+        NOTE_SECONDS => 1_000_000_000u128,
+        NOTE_USECONDS => 1_000u128,
+        NOTE_NSECONDS => 1u128,
+        _ => return Err(ENOTSUP),
     };
     let value = (data as u128).checked_mul(multiplier).ok_or(EINVAL)?;
     u64::try_from(value).map_err(|_| EINVAL)
@@ -1554,7 +1556,7 @@ mod tests {
             (NOTE_SECONDS, 2, 2_000_000_000),
             (NOTE_USECONDS, 2, 2_000),
             (NOTE_NSECONDS, 2, 2),
-            (NOTE_MACHTIME, 2, 2),
+            (NOTE_MACHTIME, 3, 125),
             (0, 2, 2_000_000),
         ] {
             let state = State::default();
@@ -1588,7 +1590,7 @@ mod tests {
         let mut host = Host::default();
         let process = process(&mut host);
         let fd = state.create();
-        let absolute = host.now + 10;
+        let absolute_ticks = super::super::ns_to_mach_ticks(host.now) + 3; // +125 ns
         put_timer(
             &mut host,
             1024,
@@ -1596,7 +1598,7 @@ mod tests {
                 2,
                 EV_ADD | EV_ENABLE | EV_ONESHOT,
                 NOTE_NSECONDS | NOTE_ABSOLUTE | NOTE_MACHTIME,
-                absolute as i64,
+                absolute_ticks as i64,
                 0,
             ),
         );
@@ -1604,7 +1606,7 @@ mod tests {
             state.kevent(&process, &frame(fd, 1024, 1, 4096, 1, 0)),
             Some(Ok(0))
         );
-        host.now += 10;
+        host.now += 125;
         assert_eq!(
             state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
             Some(Ok(1))

@@ -479,7 +479,7 @@ impl State {
         } else if note.fflags & NOTE_ABSOLUTE != 0 {
             interval
         } else if note.flags & EV_ADD != 0 {
-            now.checked_add(interval).ok_or(EINVAL)?
+            now.saturating_add(interval)
         } else {
             timer.deadline_ns.load(Ordering::Acquire)
         };
