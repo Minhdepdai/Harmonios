@@ -26,6 +26,9 @@ char *hm_ohos_inst_start_install_ipa(const char *ipa_path, bool launch);
 char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name, const char *bundle_id);
 char *hm_ohos_inst_uninstall_app(const char *module_name, const char *bundle_id, const char *container_uuid);
 char *hm_ohos_inst_export_recent_logs(const char *out_dir);
+char *hm_ohos_inst_set_sileo_enabled(bool enabled);
+char *hm_ohos_inst_set_tweaks_enabled(bool enabled);
+char *hm_ohos_inst_import_sileo_deb(const char *deb_path);
 }
 
 namespace {
@@ -227,6 +230,36 @@ napi_value NapiExportRecentLogs(napi_env env, napi_callback_info info) {
     });
 }
 
+napi_value NapiSetSileoEnabled(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    bool enabled = false;
+    if (argc >= 1) {
+        napi_get_value_bool(env, argv[0], &enabled);
+    }
+    return TakeRustString(env, hm_ohos_inst_set_sileo_enabled(enabled));
+}
+
+napi_value NapiSetTweaksEnabled(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    bool enabled = false;
+    if (argc >= 1) {
+        napi_get_value_bool(env, argv[0], &enabled);
+    }
+    return TakeRustString(env, hm_ohos_inst_set_tweaks_enabled(enabled));
+}
+
+napi_value NapiImportSileoDeb(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string path = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    return TakeRustString(env, hm_ohos_inst_import_sileo_deb(path.c_str()));
+}
+
 napi_value RegisterModule(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"init", nullptr, NapiInit, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -245,6 +278,9 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"launchApp", nullptr, NapiLaunchApp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"uninstallApp", nullptr, NapiUninstallApp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"exportRecentLogs", nullptr, NapiExportRecentLogs, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setSileoEnabled", nullptr, NapiSetSileoEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setTweaksEnabled", nullptr, NapiSetTweaksEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"importSileoDeb", nullptr, NapiImportSileoDeb, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

@@ -29,6 +29,7 @@ export interface DeviceStatus {
   hasRuntime: boolean;
   hasIoscache: boolean;
   hasIossystm?: boolean;
+  jbBootstrapInstalled?: boolean;
   installedApps: InstalledGuestItem[];
   lastError: string;
 }
@@ -54,6 +55,15 @@ export interface JobStatus {
   logs: string[];
 }
 
+export interface JailbreakStatus {
+  sileoEnabled: boolean;
+  tweaksEnabled: boolean;
+  bootstrapInstalled: boolean;
+  downloadsReady: boolean;
+  sileoAppInstalled: boolean;
+  localSileoDebReady?: boolean;
+}
+
 export interface InstallerSnapshot {
   initialized: boolean;
   targetBundle: string;
@@ -66,6 +76,7 @@ export interface InstallerSnapshot {
   templatesReady: boolean;
   bundledVersionCode: number;
   runtimeUpdateAvailable: boolean;
+  jailbreak?: JailbreakStatus;
   job: JobStatus;
 }
 
@@ -255,6 +266,18 @@ export async function uninstallApp(
 export async function exportRecentLogs(outDir: string = ''): Promise<ExportedLogInfo> {
   const raw = await native.exportRecentLogs(outDir);
   return parseEnvelope<ExportedLogInfo>(raw);
+}
+
+export function setSileoEnabled(enabled: boolean): void {
+  parseEnvelope<Object>(native.setSileoEnabled(enabled));
+}
+
+export function setTweaksEnabled(enabled: boolean): void {
+  parseEnvelope<Object>(native.setTweaksEnabled(enabled));
+}
+
+export function importSileoDeb(debPath: string): void {
+  parseEnvelope<Object>(native.importSileoDeb(debPath));
 }
 
 export function formatBytes(bytes: number): string {

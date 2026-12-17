@@ -2,6 +2,7 @@
 
 pub mod engine;
 pub mod ios_root_apps;
+pub mod jailbreak;
 
 use engine::OhosInstallerEngine;
 use serde_json::json;
@@ -226,6 +227,31 @@ pub extern "C" fn hm_ohos_inst_export_recent_logs(out_dir: *const c_char) -> *mu
     let dir = PathBuf::from(cstr(out_dir));
     match OhosInstallerEngine::get().and_then(|eng| eng.export_recent_logs(&dir)) {
         Ok(info) => ok_json(serde_json::to_value(info).unwrap_or_default()),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_set_sileo_enabled(enabled: bool) -> *mut c_char {
+    match OhosInstallerEngine::get().and_then(|eng| eng.start_set_sileo_enabled(enabled)) {
+        Ok(()) => ok_json(json!({ "started": true })),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_set_tweaks_enabled(enabled: bool) -> *mut c_char {
+    match OhosInstallerEngine::get().and_then(|eng| eng.start_set_tweaks_enabled(enabled)) {
+        Ok(()) => ok_json(json!({ "started": true })),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_import_sileo_deb(deb_path: *const c_char) -> *mut c_char {
+    let path = cstr(deb_path);
+    match OhosInstallerEngine::get().and_then(|eng| eng.start_import_sileo_deb(path)) {
+        Ok(()) => ok_json(json!({ "started": true })),
         Err(e) => err_json(e),
     }
 }

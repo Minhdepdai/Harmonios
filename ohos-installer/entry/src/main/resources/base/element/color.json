@@ -2,11 +2,11 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#F4F6FA"
+      "value": "#F1F3F5"
     },
     {
       "name": "page_background",
-      "value": "#F4F6FA"
+      "value": "#F1F3F5"
     },
     {
       "name": "card_background",
@@ -14,7 +14,23 @@
     },
     {
       "name": "inset_background",
-      "value": "#EEF1F6"
+      "value": "#0D000000"
+    },
+    {
+      "name": "float_bar_blur",
+      "value": "#CCF1F3F5"
+    },
+    {
+      "name": "topbar_blur",
+      "value": "#D9F1F3F5"
+    },
+    {
+      "name": "float_shadow",
+      "value": "#26000000"
+    },
+    {
+      "name": "accent_shadow",
+      "value": "#550A59F7"
     },
     {
       "name": "text_primary",

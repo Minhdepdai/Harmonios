@@ -7,6 +7,7 @@ import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { SymbolGlyphModifier, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { CheckItemRow, SectionHeader } from '../components/CommonRows';
 import {
   cancelHuaweiSign,
   cancelJob,
@@ -17,6 +18,7 @@ import {
   formatBytes,
   getSnapshot,
   getSnapshotRaw,
+  importSileoDeb,
   initEngine,
   InstalledGuestItem,
   InstallerSnapshot,
@@ -27,6 +29,8 @@ import {
   RECOMMENDED_IPSW_TITLE,
   RECOMMENDED_IPSW_URL,
   RootfsTreeEntry,
+  setSileoEnabled,
+  setTweaksEnabled,
   startFactoryReset,
   startHuaweiSign,
   startImportIpsw,
@@ -65,36 +69,6 @@ interface RootfsVisibleNode {
   hint: string;
 }
 
-@Component
-struct CheckItemRow {
-  @Prop title: string = '';
-  @Prop detail: string = '';
-  @Prop ok: boolean = false;
-
-  build() {
-    Row({ space: 12 }) {
-      SymbolGlyph(this.ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
-        .fontSize(20)
-        .fontColor([this.ok ? $r('app.color.status_success') : $r('app.color.status_warning')])
-      Column({ space: 3 }) {
-        Text(this.title)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_primary'))
-        Text(this.detail)
-          .fontSize(12)
-          .fontColor($r('app.color.text_secondary'))
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-    }
-    .width('100%')
-    .padding({ top: 6, bottom: 6 })
-  }
-}
-
 @Entry
 @Component
 struct Index {
@@ -102,23 +76,27 @@ struct Index {
   @StorageLink('safeBottom') safeBottom: number = 0;
   @StorageLink('incomingPkgSeq') @Watch('onIncomingPkgChanged') incomingPkgSeq: number = 0;
 
-  @State step: number = 0; // 0 = 连接, 1 = 签名, 2 = 固件, 3 = 应用
+  // Dual-mode navigation:
+  // - Setup wizard (when not yet ready): setupStep 0 = 连接, 1 = 签名, 2 = 环境
+  // - Daily console (when environment ready): activeTab 0 = 应用, 1 = 环境, 2 = 设置
+  @State setupStep: number = 0;
+  @State activeTab: number = 0;
   @State snapshot?: InstallerSnapshot = undefined;
   @State hdcAddrInput: string = '127.0.0.1:';
   @State connecting: boolean = false;
   @State authSheetVisible: boolean = false;
   @State authUrl: string = '';
-  @State aboutSheetVisible: boolean = false;
-  @State showJobLogs: boolean = false;
-  @State showSystemApps: boolean = true;
+  @State taskSheetVisible: boolean = false;
+  @State taskDockDismissed: boolean = false;
+  @State showSystemApps: boolean = false;
+  @State appSearchQuery: string = '';
   @State installerVersionName: string = '1.0.0';
   @State installerVersionCode: number = 0;
   @State installQueue: QueuedInstallItem[] = [];
   @State userApps: InstalledGuestItem[] = [];
   @State systemApps: InstalledGuestItem[] = [];
   @State shortcutBusyId: string = '';
-  @State step3Cancelling: boolean = false;
-  @State step3JobDismissed: boolean = false;
+  @State jobCancelling: boolean = false;
   @State exportingLogs: boolean = false;
   @State rootfsTreeSheetVisible: boolean = false;
   @State rootfsTreeLoading: boolean = false;
@@ -126,7 +104,8 @@ struct Index {
   @State rootfsTreeIpswName: string = '';
   @State rootfsTreeNodes: RootfsVisibleNode[] = [];
   @State rootfsSelectedPaths: string[] = [];
-  private wasIpswJobRunning: boolean = false;
+
+  private wasJobRunning: boolean = false;
   private rootfsTreeIpswFdPath: string = '';
   private rootfsChildrenCache: Map<string, RootfsTreeEntry[]> = new Map<string, RootfsTreeEntry[]>();
   private rootfsExpandedSet: Set<string> = new Set<string>();
@@ -196,14 +175,18 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.isStep3InstallLocked()) {
+    if (this.taskSheetVisible) {
+      this.taskSheetVisible = false;
+      return true;
+    }
+    if (this.isCriticalJobLocked()) {
       this.showToast('正在安装运行环境，请先取消后再离开');
       return true;
     }
     return false;
   }
 
-  private isStep3JobKind(kind: string): boolean {
+  private isFirmwareJobKind(kind: string): boolean {
     return kind === 'ipsw-env'
       || kind === 'update-ioscache'
       || kind === 'update-iossystm'
@@ -214,33 +197,10 @@ struct Index {
       || kind === 'update-app';
   }
 
-  private isStep3InstallLocked(): boolean {
-    return this.step === 2
-      && this.snapshot !== undefined
+  private isCriticalJobLocked(): boolean {
+    return this.snapshot !== undefined
       && this.snapshot.job.running
-      && this.isStep3JobKind(this.snapshot.job.kind);
-  }
-
-  private shouldShowStep3ProgressCard(): boolean {
-    if (!this.snapshot || !this.isStep3JobKind(this.snapshot.job.kind)) {
-      return false;
-    }
-    if (this.snapshot.job.running) {
-      return true;
-    }
-    return this.snapshot.job.done
-      && !this.snapshot.job.ok
-      && !this.snapshot.job.cancelled
-      && !this.step3JobDismissed;
-  }
-
-  private closeActiveIpswFd(): void {
-    if (this.activeIpswFile) {
-      try {
-        fs.closeSync(this.activeIpswFile);
-      } catch (_) {}
-      this.activeIpswFile = undefined;
-    }
+      && this.isFirmwareJobKind(this.snapshot.job.kind);
   }
 
   private isConnected(): boolean {
@@ -257,68 +217,49 @@ struct Index {
       && snap.ioscacheSoReady;
   }
 
-  private recommendedStep(snap: InstallerSnapshot): number {
+  private isDailyMode(): boolean {
+    return this.snapshot !== undefined && this.isEnvironmentReady(this.snapshot);
+  }
+
+  private recommendedSetupStep(snap: InstallerSnapshot): number {
     if (!snap.device.connected) {
       return 0;
     }
     if (!snap.signingReady) {
       return 1;
     }
-    if (!this.isEnvironmentReady(snap)) {
-      return 2;
-    }
-    return 3;
+    return 2;
   }
 
-  private canEnterStep(targetStep: number): boolean {
-    if (targetStep <= 0) {
-      return true;
-    }
-    const snap = this.snapshot;
-    if (!snap || !snap.device.connected) {
-      return false;
-    }
-    if (targetStep === 1) {
-      return true;
-    }
-    if (!snap.signingReady) {
-      return false;
-    }
-    if (targetStep === 2) {
-      return true;
-    }
-    return this.isEnvironmentReady(snap);
-  }
-
-  private tryNavigateToStep(targetStep: number): void {
-    if (this.isStep3InstallLocked()) {
+  private tryNavigateSetupStep(target: number): void {
+    if (this.isCriticalJobLocked()) {
       return;
     }
-    if (targetStep <= 0) {
-      this.step = 0;
+    if (target <= 0) {
+      this.setupStep = 0;
       return;
     }
     const snap = this.snapshot;
     if (!snap || !snap.device.connected) {
-      this.step = 0;
+      this.setupStep = 0;
       this.showToast('请先连接无线调试');
       return;
     }
-    if (targetStep >= 2 && !snap.signingReady) {
-      this.step = 1;
+    if (target >= 2 && !snap.signingReady) {
+      this.setupStep = 1;
       this.showToast('请先完成签名配置');
       return;
     }
-    if (targetStep >= 3 && !this.isEnvironmentReady(snap)) {
-      this.step = 2;
-      if (snap.device.hasIoscache && !snap.ioscacheSoReady) {
-        this.showToast('共享缓存版本过旧，请先更新 ioscache');
-      } else {
-        this.showToast('请先完成运行环境安装');
-      }
-      return;
+    this.setupStep = target;
+  }
+
+  private closeActiveIpswFd(): void {
+    if (this.activeIpswFile) {
+      try {
+        fs.closeSync(this.activeIpswFile);
+      } catch (_) {}
+      this.activeIpswFile = undefined;
     }
-    this.step = targetStep;
   }
 
   private async verifyConnectionOnResume(): Promise<void> {
@@ -337,15 +278,13 @@ struct Index {
     try {
       await connectHdc(addr);
       const updated = await this.refreshSnapshotNow();
-      if (updated && updated.device.connected) {
-        if (!this.canEnterStep(this.step)) {
-          this.step = this.recommendedStep(updated);
-        }
+      if (updated && !this.isEnvironmentReady(updated)) {
+        this.setupStep = this.recommendedSetupStep(updated);
       }
     } catch (_) {
       await this.refreshSnapshotNow();
       if (!this.isConnected()) {
-        this.step = 0;
+        this.setupStep = 0;
       }
     } finally {
       this.resumeVerifyInFlight = false;
@@ -372,8 +311,7 @@ struct Index {
       if (snap.device.addr && snap.device.addr.length > 0) {
         this.hdcAddrInput = snap.device.addr;
       }
-      // Always stay on Step 1 until wireless debugging is confirmed connected.
-      this.step = snap.device.connected ? this.recommendedStep(snap) : 0;
+      this.setupStep = snap.device.connected ? this.recommendedSetupStep(snap) : 0;
       this.scheduleNextPoll();
 
       if (snap.device.addr && snap.device.addr.length > 0 && !snap.device.connected) {
@@ -382,18 +320,16 @@ struct Index {
           await connectHdc(snap.device.addr);
           const updated = await this.refreshSnapshotNow();
           if (updated) {
-            this.step = this.recommendedStep(updated);
+            this.setupStep = this.recommendedSetupStep(updated);
           }
         } catch (_) {
-          // Port may have changed after reboot; stay on Step 1 to update port.
           await this.refreshSnapshotNow();
-          this.step = 0;
+          this.setupStep = 0;
         } finally {
           this.connecting = false;
         }
       }
 
-      // Process any file received via Open-With or System Share during cold start
       await this.consumePendingIncomingPackage();
     } catch (err) {
       hilog.error(DOMAIN, 'HmInstaller', 'Bootstrap error: %{public}s', String(err));
@@ -489,14 +425,14 @@ struct Index {
     }
 
     if (!snap.device.connected) {
-      this.step = 0;
+      this.setupStep = 0;
       const msg = '已收到任务，请先连接本机无线调试';
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
       return;
     }
     if (cliAction === 'uninstall') {
-      this.step = 3;
+      this.activeTab = 0;
       const label = uninstallAppName.length > 0
         ? uninstallAppName
         : (uninstallBundleId.length > 0 ? uninstallBundleId : pkgPath);
@@ -512,7 +448,7 @@ struct Index {
       return;
     }
     if (cliAction === 'factoryReset') {
-      this.step = 3;
+      this.activeTab = 2;
       if (snap.job.running) {
         const msg = '当前有任务正在执行，请稍后再试';
         this.writeCliPreconditionError(cliJobId, 'factory-reset', msg);
@@ -532,14 +468,13 @@ struct Index {
       return;
     }
     if (!snap.signingReady) {
-      this.step = 1;
+      this.setupStep = 1;
       const msg = '已收到任务，请先登录华为开发者账号';
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
       return;
     }
     if (snap.job.running) {
-      this.step = 3;
       const msg = '当前有任务正在执行，请稍后再试';
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
@@ -547,7 +482,7 @@ struct Index {
     }
 
     if (cliAction === 'updateRuntime') {
-      this.step = 3;
+      this.activeTab = 1;
       try {
         this.stageCliJobId(cliJobId);
         startUpdateRuntime();
@@ -575,7 +510,8 @@ struct Index {
         'updateRootfs': 'rootfs'
       };
       const comp: UpdateComponentKind = compMap[cliAction];
-      this.step = 2;
+      this.activeTab = 1;
+      this.setupStep = 2;
       try {
         this.stageCliJobId(cliJobId);
         startUpdateComponent(comp, pkgPath);
@@ -590,7 +526,8 @@ struct Index {
     }
 
     if (cliAction === 'importIpsw') {
-      this.step = 2;
+      this.setupStep = 2;
+      this.activeTab = 1;
       try {
         this.stageCliJobId(cliJobId);
         startImportIpsw(pkgPath);
@@ -605,14 +542,14 @@ struct Index {
     }
 
     if (!snap.ioscacheSoReady) {
-      this.step = 2;
-      const msg = '已收到安装包，请先在第 3 步选择 iOS 固件安装完整运行环境';
+      this.setupStep = 2;
+      const msg = '已收到安装包，请先导入 iOS 固件安装完整运行环境';
       this.writeCliPreconditionError(cliJobId, 'install-ipa', msg);
       this.showToast(msg);
       return;
     }
 
-    this.step = 3;
+    this.activeTab = 0;
     try {
       this.stageCliJobId(cliJobId);
       startInstallIpa(pkgPath, autoLaunch);
@@ -650,6 +587,7 @@ struct Index {
     this.snapshot = snap;
     this.syncAppLists(snap);
     this.syncKeepScreenOn(snap.job.running || this.hasActiveInstallQueue());
+
     if (snap.pendingAuthUrl && snap.pendingAuthUrl.length > 0 && snap.pendingAuthUrl !== this.authUrl) {
       this.authUrl = snap.pendingAuthUrl;
       this.authSheetVisible = true;
@@ -657,36 +595,35 @@ struct Index {
       this.authSheetVisible = false;
       this.authUrl = '';
     }
-    if (this.isStep3JobKind(snap.job.kind) && snap.job.running) {
-      this.wasIpswJobRunning = true;
-      this.step3JobDismissed = false;
-    } else if (this.wasIpswJobRunning && this.isStep3JobKind(snap.job.kind) && !snap.job.running) {
-      this.wasIpswJobRunning = false;
-      this.step3Cancelling = false;
+
+    if (snap.job.running) {
+      this.wasJobRunning = true;
+      this.taskDockDismissed = false;
+    } else if (this.wasJobRunning && !snap.job.running) {
+      this.wasJobRunning = false;
+      this.jobCancelling = false;
       if (snap.job.done && snap.job.ok) {
-        if (this.isEnvironmentReady(snap) && (snap.job.kind === 'ipsw-env' || snap.job.kind === 'update-ioscache')) {
-          this.step = 3;
-          this.showToast(snap.job.stage || '运行环境已就绪');
-        } else if (snap.device.hasIoscache && !snap.ioscacheSoReady) {
-          this.step = 2;
-          this.showToast('请继续点击「更新 ioscache」升级共享缓存');
-        } else {
-          this.showToast(snap.job.stage || '组件更新完成');
+        if (snap.job.kind !== 'install-ipa' || !this.hasActiveInstallQueue()) {
+          this.showToast(snap.job.stage || '任务已完成');
         }
       } else if (snap.job.done && snap.job.cancelled) {
-        this.showToast('已取消当前安装任务');
+        this.showToast('已取消当前任务');
       }
     }
-    if (!snap.job.running && !this.connecting) {
-      if (!snap.device.connected && this.step !== 0) {
-        this.step = 0;
-      } else if (snap.device.connected && !this.canEnterStep(this.step)) {
-        this.step = this.recommendedStep(snap);
+
+    if (!snap.job.running && !this.connecting && !this.isEnvironmentReady(snap)) {
+      const rec = this.recommendedSetupStep(snap);
+      if (!snap.device.connected) {
+        this.setupStep = 0;
+      } else if (this.setupStep < rec && rec === 2 && snap.signingReady) {
+        this.setupStep = 2;
       }
     }
+
     if (!snap.job.running && this.activeIpswFile) {
       this.closeActiveIpswFd();
     }
+
     if (this.activeQueueItemId > 0 && this.activeQueueJobSubmitted &&
         snap.job.kind === 'install-ipa' && !snap.job.running && snap.job.done) {
       this.onActiveQueueItemFinished(snap.job.ok, snap.job.error);
@@ -765,13 +702,13 @@ struct Index {
     this.connecting = true;
     try {
       const dev = await connectHdc(addr);
+      if (dev.addr && dev.addr.length > 0) {
+        this.hdcAddrInput = dev.addr;
+      }
       const updated = await this.refreshSnapshotNow();
       this.showToast(`连接成功: ${dev.model}`);
-      if (updated) {
-        const next = this.recommendedStep(updated);
-        if (next > this.step) {
-          this.step = next;
-        }
+      if (updated && !this.isEnvironmentReady(updated)) {
+        this.setupStep = this.recommendedSetupStep(updated);
       }
     } catch (err) {
       this.showToast(String(err));
@@ -830,12 +767,11 @@ struct Index {
         return;
       }
       this.closeActiveIpswFd();
-      // Open read-only FD and pass /proc/self/fd/<fd> directly to importer (zero 8GB copy!)
       const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
       this.activeIpswFile = opened;
       const fdPath = `/proc/self/fd/${opened.fd}`;
-      this.step3Cancelling = false;
-      this.step3JobDismissed = false;
+      this.jobCancelling = false;
+      this.taskDockDismissed = false;
       startImportIpsw(fdPath);
       await this.refreshSnapshotNow();
     } catch (err) {
@@ -844,22 +780,24 @@ struct Index {
     }
   }
 
-  private async onCancelStep3Install(): Promise<void> {
-    if (this.step3Cancelling || !this.isStep3InstallLocked()) {
+  private async onCancelCurrentJob(): Promise<void> {
+    if (this.jobCancelling || !this.snapshot?.job.running) {
       return;
     }
-    this.step3Cancelling = true;
+    this.jobCancelling = true;
     try {
       cancelJob();
       await this.refreshSnapshotNow();
     } catch (err) {
-      this.step3Cancelling = false;
+      this.jobCancelling = false;
       this.showToast(`取消失败: ${String(err)}`);
     }
   }
 
   private async onUpdateRuntime(): Promise<void> {
     try {
+      this.jobCancelling = false;
+      this.taskDockDismissed = false;
       startUpdateRuntime();
       await this.refreshSnapshotNow();
     } catch (err) {
@@ -872,8 +810,8 @@ struct Index {
       return;
     }
     try {
-      this.step3Cancelling = false;
-      this.step3JobDismissed = false;
+      this.jobCancelling = false;
+      this.taskDockDismissed = false;
       startUpdateComponent(comp, '');
       await this.refreshSnapshotNow();
     } catch (err) {
@@ -898,8 +836,8 @@ struct Index {
       const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
       this.activeIpswFile = opened;
       const fdPath = `/proc/self/fd/${opened.fd}`;
-      this.step3Cancelling = false;
-      this.step3JobDismissed = false;
+      this.jobCancelling = false;
+      this.taskDockDismissed = false;
       startUpdateComponent(comp, fdPath);
       await this.refreshSnapshotNow();
     } catch (err) {
@@ -910,49 +848,28 @@ struct Index {
 
   private rootfsDirHint(path: string): string {
     switch (path) {
-      case 'Applications':
-        return '系统应用';
-      case 'System':
-        return 'iOS 核心系统目录';
-      case 'System/Library':
-        return '系统库与资源';
-      case 'System/Library/Fonts':
-        return '系统字体';
-      case 'System/Library/CoreServices':
-        return '核心服务与 SpringBoard';
-      case 'System/Library/Frameworks':
-        return '系统框架';
-      case 'System/Library/PrivateFrameworks':
-        return '私有框架';
-      case 'System/Library/ExtensionKit':
-        return '动态壁纸与系统扩展';
-      case 'System/Library/PreferenceBundles':
-        return '系统设置面板';
-      case 'System/Library/Audio':
-        return '系统音频资源';
-      case 'System/Library/TextInput':
-        return '输入法与词典';
-      case 'usr':
-        return '系统工具与动态库';
-      case 'usr/lib':
-        return '系统动态库';
-      case 'usr/libexec':
-        return '后台守护进程';
-      case 'usr/share':
-        return '时区与共享数据';
-      case 'private':
-        return '系统配置与可变数据';
-      case 'private/etc':
-        return '系统配置文件';
-      case 'private/var':
-        return '运行时数据目录';
-      case 'Library':
-        return '扩展资源目录';
+      case 'Applications': return '系统应用';
+      case 'System': return 'iOS 核心系统目录';
+      case 'System/Library': return '系统库与资源';
+      case 'System/Library/Fonts': return '系统字体';
+      case 'System/Library/CoreServices': return '核心服务与 SpringBoard';
+      case 'System/Library/Frameworks': return '系统框架';
+      case 'System/Library/PrivateFrameworks': return '私有框架';
+      case 'System/Library/ExtensionKit': return '动态壁纸与系统扩展';
+      case 'System/Library/PreferenceBundles': return '系统设置面板';
+      case 'System/Library/Audio': return '系统音频资源';
+      case 'System/Library/TextInput': return '输入法与词典';
+      case 'usr': return '系统工具与动态库';
+      case 'usr/lib': return '系统动态库';
+      case 'usr/libexec': return '后台守护进程';
+      case 'usr/share': return '时区与共享数据';
+      case 'private': return '系统配置与可变数据';
+      case 'private/etc': return '系统配置文件';
+      case 'private/var': return '运行时数据目录';
+      case 'Library': return '扩展资源目录';
       case 'bin':
-      case 'sbin':
-        return '基础系统命令';
-      default:
-        return '';
+      case 'sbin': return '基础系统命令';
+      default: return '';
     }
   }
 
@@ -1025,7 +942,6 @@ struct Index {
   private toggleRootfsNodeSelection(path: string): void {
     const state = this.getRootfsNodeCheckState(path);
     if (state !== 'checked') {
-      // Select this directory and collapse any already-selected descendants under it
       const prefix = `${path}/`;
       const next: string[] = [];
       for (let i = 0; i < this.rootfsSelectedPaths.length; i++) {
@@ -1041,15 +957,12 @@ struct Index {
       return;
     }
 
-    // Currently checked: either directly selected or inherited from an ancestor
     if (this.rootfsSelectedPaths.includes(path)) {
       this.rootfsSelectedPaths = this.rootfsSelectedPaths.filter((s: string) => s !== path);
       this.rebuildRootfsVisibleNodes();
       return;
     }
 
-    // Inherited from an ancestor `anc`: split `anc` down along the chain to `path`,
-    // keeping every sibling except the branch leading to `path`.
     let ancestor = '';
     for (let i = 0; i < this.rootfsSelectedPaths.length; i++) {
       const s = this.rootfsSelectedPaths[i];
@@ -1185,8 +1098,8 @@ struct Index {
     const pathsToRun: string[] = isFull ? [] : this.rootfsSelectedPaths.slice();
     this.onDismissRootfsTreePicker(false);
     try {
-      this.step3Cancelling = false;
-      this.step3JobDismissed = false;
+      this.jobCancelling = false;
+      this.taskDockDismissed = false;
       startUpdateComponent('rootfs', fdPath, pathsToRun);
       await this.refreshSnapshotNow();
     } catch (err) {
@@ -1225,12 +1138,152 @@ struct Index {
 
   private async onFactoryReset(): Promise<void> {
     try {
+      this.taskDockDismissed = false;
       startFactoryReset();
       await this.refreshSnapshotNow();
       this.showToast('正在恢复出厂设置...');
     } catch (err) {
       this.showToast(`恢复出厂设置失败: ${String(err)}`);
     }
+  }
+
+  private onRequestSileoToggle(wantOn: boolean): void {
+    const jb = this.snapshot?.jailbreak;
+    const currentOn = jb?.sileoEnabled ?? false;
+    if (wantOn === currentOn) {
+      return;
+    }
+    if (!this.snapshot || !this.snapshot.device.connected) {
+      this.showToast('请先连接无线调试');
+      return;
+    }
+    if (this.snapshot.job.running) {
+      this.showToast('当前有任务正在执行，请稍后再试');
+      return;
+    }
+    if (!wantOn) {
+      this.applySileoEnabled(false);
+      return;
+    }
+    const alreadyThere = (jb?.bootstrapInstalled ?? false) || (jb?.downloadsReady ?? false);
+    const msg = alreadyThere
+      ? '将重新启用已存在的 /var/jb Rootless 越狱环境并同步 LaunchDaemons（不会恢复此前已删除的软件包）。插件注入默认保持关闭，需单独开启。'
+      : '仅用于学习与研究。Sileo 与 Procursus Rootless 引导不包含在安装器内：开启后将从各自上游项目（apt.procurs.us 与 github.com/Sileo）下载约 23 MB 压缩包，经 SHA-256 校验后部署到 /var/jb，并编译签名 Sileo.app。\n\n仅安装可信软件源的包。关闭此开关时已安装的包与图标会保留在 /var/jb。';
+    this.getUIContext().showAlertDialog({
+      title: '启用 Sileo 与 Rootless 引导？',
+      message: msg,
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '启用',
+        fontColor: $r('sys.color.ohos_id_color_emphasize'),
+        action: () => {
+          this.applySileoEnabled(true);
+        }
+      }
+    });
+  }
+
+  private async applySileoEnabled(enabled: boolean): Promise<void> {
+    try {
+      this.jobCancelling = false;
+      this.taskDockDismissed = false;
+      setSileoEnabled(enabled);
+      await this.refreshSnapshotNow();
+      this.showToast(enabled ? '正在配置 Sileo 与 Rootless 引导...' : '正在停用 Sileo 越狱环境...');
+    } catch (err) {
+      this.showToast(`操作失败: ${String(err)}`);
+    }
+  }
+
+  private onRequestTweaksToggle(wantOn: boolean): void {
+    const jb = this.snapshot?.jailbreak;
+    const currentOn = jb?.tweaksEnabled ?? false;
+    if (wantOn === currentOn) {
+      return;
+    }
+    if (!this.snapshot || !this.snapshot.device.connected) {
+      this.showToast('请先连接无线调试');
+      return;
+    }
+    if (this.snapshot.job.running) {
+      this.showToast('当前有任务正在执行，请稍后再试');
+      return;
+    }
+    if (!wantOn) {
+      this.applyTweaksEnabled(false);
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '开启 Tweak 插件注入？',
+      message: '默认关闭。开启后将在下次启动果易通时生效，并扫描 /var/jb/usr/lib/TweakInject 下的插件过滤规则写入受管名单。\n\n插件运行在 SpringBoard 及系统应用进程内，不兼容的插件可能导致崩溃或无法进入桌面。如遇异常，请回到此处关闭开关并重启果易通，再在 Sileo 中卸载问题插件。',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '开启',
+        fontColor: $r('app.color.status_warning'),
+        action: () => {
+          this.applyTweaksEnabled(true);
+        }
+      }
+    });
+  }
+
+  private async applyTweaksEnabled(enabled: boolean): Promise<void> {
+    try {
+      this.taskDockDismissed = false;
+      setTweaksEnabled(enabled);
+      await this.refreshSnapshotNow();
+      this.showToast(enabled ? '正在开启 Tweak 插件注入...' : '正在关闭 Tweak 插件注入...');
+    } catch (err) {
+      this.showToast(`操作失败: ${String(err)}`);
+    }
+  }
+
+  private async onPickLocalSileoDeb(): Promise<void> {
+    if (!this.snapshot || this.snapshot.job.running) {
+      return;
+    }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const options = new picker.DocumentSelectOptions();
+      options.fileSuffixFilters = ['Sileo 安装包|.deb'];
+      options.maxSelectNumber = 1;
+      const uris = await new picker.DocumentViewPicker(context).select(options);
+      if (uris.length === 0) {
+        return;
+      }
+      const workDir = `${context.getApplicationContext().filesDir}/work`;
+      if (!fs.accessSync(workDir)) {
+        fs.mkdirSync(workDir, true);
+      }
+      const localDeb = `${workDir}/sileo_picked_${Date.now()}.deb`;
+      const src = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+      try {
+        await fs.copyFile(src.fd, localDeb);
+      } finally {
+        fs.closeSync(src);
+      }
+      this.jobCancelling = false;
+      this.taskDockDismissed = false;
+      importSileoDeb(localDeb);
+      await this.refreshSnapshotNow();
+      this.showToast('正在导入本地 Sileo.deb...');
+    } catch (err) {
+      this.showToast(`选择 Sileo.deb 失败: ${String(err)}`);
+    }
+  }
+
+  private findSileoApp(): InstalledGuestItem | undefined {
+    return this.userApps.find((a: InstalledGuestItem) => a.bundleId === 'org.coolstar.SileoStore');
   }
 
   private hasActiveInstallQueue(): boolean {
@@ -1367,6 +1420,7 @@ struct Index {
         fs.closeSync(src);
       }
       this.updateQueueItem(nextItem.id, 'installing', '', localPkg);
+      this.taskDockDismissed = false;
       startInstallIpa(localPkg, false);
       this.activeQueueJobSubmitted = true;
       this.queueAdvancing = false;
@@ -1406,6 +1460,7 @@ struct Index {
         });
       }
       this.installQueue = baseQueue;
+      this.taskDockDismissed = false;
       if (uris.length > 1) {
         this.showToast(`已添加 ${uris.length} 个安装包到队列`);
       } else if (this.activeQueueItemId > 0 || this.snapshot?.job.running) {
@@ -1585,57 +1640,13 @@ struct Index {
       }
 
       await productViewManager.requestNewPinShortcut(context, tid);
-      hilog.info(DOMAIN, 'HmInstaller', 'Home screen shortcut added: %{public}s (%{public}s)', app.name, shortcutId);
       this.showToast(`已将「${app.name}」添加到主屏幕`);
     } catch (error) {
       const err = error as BusinessError;
       const code = err.code || -1;
-      if (code !== 1006620007) {
-        hilog.error(DOMAIN, 'HmInstaller', 'Add Home screen shortcut failed: %{public}d %{public}s',
-          code, err.message || String(error));
-      }
       this.showToast(this.shortcutErrorMessage(app.name, code));
     } finally {
       this.shortcutBusyId = '';
-    }
-  }
-
-  @Builder
-  private appActionMenu(app: InstalledGuestItem) {
-    Menu() {
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.play_circle'))
-          .fontSize(18)
-          .fontColor([$r('app.color.text_primary')]),
-        content: '打开'
-      })
-        .onClick(() => {
-          this.onLaunchGuest(app);
-        })
-
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.house'))
-          .fontSize(18)
-          .fontColor([$r('app.color.text_primary')]),
-        content: '添加到主屏幕'
-      })
-        .enabled(this.shortcutBusyId.length === 0)
-        .onClick(() => {
-          this.addAppToHomeScreen(app);
-        })
-
-      if (this.isAppRemovable(app)) {
-        MenuItem({
-          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
-            .fontSize(18)
-            .fontColor([$r('app.color.status_danger')]),
-          content: '卸载'
-        })
-          .contentFontColor($r('app.color.status_danger'))
-          .onClick(() => {
-            this.onConfirmUninstallGuest(app);
-          })
-      }
     }
   }
 
@@ -1659,7 +1670,6 @@ struct Index {
           await connectHdc(snapDev.addr);
           await this.refreshSnapshotNow();
         } catch (_) {
-          // Proceed with local-only log export and prompt user below.
         } finally {
           this.connecting = false;
         }
@@ -1670,15 +1680,6 @@ struct Index {
         await this.refreshSnapshotNow();
         this.showToast('无线调试未连接，已导出本地日志；获取完整崩溃日志请先重连无线调试');
       }
-      hilog.info(
-        DOMAIN,
-        'HmInstaller',
-        'Exported recent logs -> %{public}s (%{public}d bytes, %{public}d lines, hdc=%{public}s)',
-        info.path,
-        info.sizeBytes,
-        info.lineCount,
-        String(info.hdcConnected)
-      );
 
       const logUtd = utd.getUniformDataTypeByFilenameExtension('.log', utd.UniformDataType.PLAIN_TEXT)
         || utd.UniformDataType.PLAIN_TEXT;
@@ -1700,9 +1701,7 @@ struct Index {
           selectionMode: systemShare.SelectionMode.SINGLE,
           previewMode: systemShare.SharePreviewMode.DETAIL
         });
-      } catch (shareErr) {
-        hilog.warn(DOMAIN, 'HmInstaller', 'systemShare failed, falling back to DocumentViewPicker.save: %{public}s',
-          String(shareErr));
+      } catch (_) {
         const savePicker = new picker.DocumentViewPicker(context);
         const saveOpts = new picker.DocumentSaveOptions();
         saveOpts.newFileNames = [info.fileName];
@@ -1724,148 +1723,278 @@ struct Index {
       }
     } catch (err) {
       const msg = (err as Error)?.message || String(err);
-      hilog.error(DOMAIN, 'HmInstaller', 'Export recent logs failed: %{public}s', msg);
       this.showToast(`导出日志失败: ${msg}`);
     } finally {
       this.exportingLogs = false;
     }
   }
 
+  private isSystemApp(app: InstalledGuestItem): boolean {
+    if (app.category === 'system') {
+      return true;
+    }
+    if (app.category === 'user') {
+      return false;
+    }
+    const bid = (app.bundleId || '').toLowerCase();
+    return bid.startsWith('com.apple.') || bid === 'fun.oboard.harmonios.home';
+  }
+
+  private isAppRemovable(app: InstalledGuestItem): boolean {
+    if (app.removable !== undefined) {
+      return app.removable;
+    }
+    return !this.isSystemApp(app);
+  }
+
+  private syncAppLists(snap: InstallerSnapshot): void {
+    const users: InstalledGuestItem[] = [];
+    const sys: InstalledGuestItem[] = [];
+    for (const app of snap.device.installedApps) {
+      if (this.isSystemApp(app)) {
+        sys.push(app);
+      } else {
+        users.push(app);
+      }
+    }
+    users.sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
+    sys.sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
+    this.userApps = users;
+    this.systemApps = sys;
+  }
+
+  private filteredApps(list: InstalledGuestItem[]): InstalledGuestItem[] {
+    const q = this.appSearchQuery.trim().toLowerCase();
+    if (q.length === 0) {
+      return list;
+    }
+    return list.filter((a: InstalledGuestItem) =>
+      a.name.toLowerCase().includes(q) || a.bundleId.toLowerCase().includes(q));
+  }
+
+  private appInitial(name: string): string {
+    const trimmed = (name || '').trim();
+    return trimmed.length > 0 ? trimmed.substring(0, 1).toUpperCase() : '?';
+  }
+
+  private queueStatusLabel(item: QueuedInstallItem): string {
+    if (item.status === 'copying') return '正在读取安装包...';
+    if (item.status === 'installing') return '正在转换并安装...';
+    if (item.status === 'done') return '已完成';
+    if (item.status === 'failed') return item.error.length > 0 ? `失败：${item.error}` : '安装失败';
+    return '排队等待中';
+  }
+
+  private queueDoneCount(): number {
+    return this.installQueue.filter((item: QueuedInstallItem) =>
+      item.status === 'done' || item.status === 'failed').length;
+  }
+
+  private currentJobTitle(): string {
+    if (!this.snapshot) {
+      return '正在处理';
+    }
+    const job = this.snapshot.job;
+    if (this.jobCancelling) {
+      return '正在取消';
+    }
+    if (!job.running) {
+      if (job.cancelled) return '已取消';
+      return job.ok ? '已完成' : '执行失败';
+    }
+    switch (job.kind) {
+      case 'huawei-sign': return '正在配置华为签名';
+      case 'ipsw-env': return '正在安装完整运行环境';
+      case 'update-app': return '正在更新果易通';
+      case 'update-runtime': return '正在更新运行库';
+      case 'update-ioscache': return '正在重建共享缓存';
+      case 'update-iossystm': return '正在重建系统守护';
+      case 'update-sysapps': return '正在重建系统软件';
+      case 'update-fonts': return '正在重建字体资源';
+      case 'update-rootfs': return '正在重建系统镜像';
+      case 'install-ipa': return '正在安装应用';
+      case 'jailbreak-sileo': return '正在配置 Sileo 越狱环境';
+      case 'jailbreak-tweaks': return '正在同步 Tweak 插件名单';
+      case 'factory-reset': return '正在恢复出厂设置';
+      default: return '正在处理';
+    }
+  }
+
+  private shouldShowTaskDock(): boolean {
+    if (this.hasActiveInstallQueue()) {
+      return true;
+    }
+    if (!this.snapshot) {
+      return false;
+    }
+    const job = this.snapshot.job;
+    if (job.running) {
+      return true;
+    }
+    if (job.done && !job.ok && !job.cancelled && !this.taskDockDismissed) {
+      return true;
+    }
+    return false;
+  }
+
+  // =========================================================================
+  // Shared Builders & Sheets
+  // =========================================================================
+
   @Builder
-  private aboutSheet() {
-    Column({ space: 16 }) {
-      Row() {
-        Text('关于果易通安装器')
+  private appActionMenu(app: InstalledGuestItem) {
+    Menu() {
+      MenuItem({
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.play_circle'))
           .fontSize(18)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-        Blank()
-      }
-      .width('100%')
+          .fontColor([$r('app.color.text_primary')]),
+        content: '打开'
+      })
+        .onClick(() => this.onLaunchGuest(app))
 
-      Column() {
-        Row() {
-          Text('安装器版本')
-            .fontSize(14)
-            .fontColor($r('app.color.text_primary'))
-          Blank()
-          Text(this.installerVersionCode > 0
-            ? `v${this.installerVersionName} (${this.installerVersionCode})`
-            : `v${this.installerVersionName}`)
-            .fontSize(14)
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .width('100%')
-        .padding({ top: 12, bottom: 12 })
+      MenuItem({
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.house'))
+          .fontSize(18)
+          .fontColor([$r('app.color.text_primary')]),
+        content: '添加到主屏幕'
+      })
+        .enabled(this.shortcutBusyId.length === 0)
+        .onClick(() => this.addAppToHomeScreen(app))
 
-        Divider().color($r('app.color.border_subtle'))
-
-        Row() {
-          Text('内置运行环境 versionCode')
-            .fontSize(14)
-            .fontColor($r('app.color.text_primary'))
-          Blank()
-          Text(this.snapshot && this.snapshot.bundledVersionCode > 0 ? `${this.snapshot.bundledVersionCode}` : '-')
-            .fontSize(14)
-            .fontFamily('monospace')
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .width('100%')
-        .padding({ top: 12, bottom: 12 })
-
-        Divider().color($r('app.color.border_subtle'))
-
-        Row() {
-          Text('设备已装 versionCode')
-            .fontSize(14)
-            .fontColor($r('app.color.text_primary'))
-          Blank()
-          Text(this.snapshot && this.snapshot.device.versionCode > 0 ? `${this.snapshot.device.versionCode}` : '未安装')
-            .fontSize(14)
-            .fontFamily('monospace')
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .width('100%')
-        .padding({ top: 12, bottom: 12 })
-
-        Divider().color($r('app.color.border_subtle'))
-
-        Row() {
-          Text('GitHub')
-            .fontSize(14)
-            .fontColor($r('app.color.text_primary'))
-          Blank()
-          Row({ space: 4 }) {
-            Text(AUTHOR_GITHUB_HANDLE)
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.link_accent'))
-            SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(12)
-              .fontColor([$r('app.color.text_secondary')])
-          }
-        }
-        .width('100%')
-        .padding({ top: 12, bottom: 12 })
-        .onClick(() => this.onOpenUrl(AUTHOR_GITHUB_URL))
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 4, bottom: 4 })
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
-
-      Column({ space: 8 }) {
-        if (!(this.snapshot?.device?.connected ?? false)) {
-          Text('当前未连接无线调试：直接导出只会包含安装器本地摘要，不会包含设备崩溃与运行日志。请先在第 1 步连接无线调试后再导出。')
-            .fontSize(12)
-            .fontColor('#B26A00')
-            .lineHeight(18)
-            .width('100%')
-            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-            .backgroundColor('#FFF7E6')
-            .borderRadius(10)
-        }
-        Button() {
-          Row({ space: 8 }) {
-            if (this.exportingLogs) {
-              LoadingProgress()
-                .width(16)
-                .height(16)
-                .color($r('sys.color.ohos_id_color_text_primary_contrary'))
-            } else {
-              SymbolGlyph($r('sys.symbol.share'))
-                .fontSize(16)
-                .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
-            }
-            Text(this.exportingLogs
-              ? '正在采集最近日志...'
-              : ((this.snapshot?.device?.connected ?? false) ? '导出最近日志并分享 (.log)' : '重连并导出最近日志 (.log)'))
-              .fontSize(14.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
-          }
-          .justifyContent(FlexAlign.Center)
-          .alignItems(VerticalAlign.Center)
-        }
-        .width('100%')
-        .height(44)
-        .borderRadius(12)
-        .enabled(!this.exportingLogs)
-        .onClick(() => {
-          this.aboutSheetVisible = false;
-          this.onExportAndShareLogs();
+      if (this.isAppRemovable(app)) {
+        MenuItem({
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
+            .fontSize(18)
+            .fontColor([$r('app.color.status_danger')]),
+          content: '卸载'
         })
-
-        Text('采集最近系统 hilog、果易通 GPU/崩溃报告与安装器日志，方便反馈闪退问题。')
-          .fontSize(12)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
+          .contentFontColor($r('app.color.status_danger'))
+          .onClick(() => this.onConfirmUninstallGuest(app))
       }
-      .width('100%')
+    }
+  }
+
+  @Builder
+  private installedAppRow(app: InstalledGuestItem) {
+    Row({ space: 10 }) {
+      Row({ space: 12 }) {
+        if (app.iconPath && app.iconPath.length > 0) {
+          Image(`file://${app.iconPath}`)
+            .width(42)
+            .height(42)
+            .borderRadius(11)
+            .objectFit(ImageFit.Cover)
+            .backgroundColor($r('app.color.inset_background'))
+        } else {
+          Column() {
+            Text(this.appInitial(app.name))
+              .fontSize(17)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
+          }
+          .width(42)
+          .height(42)
+          .borderRadius(11)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .backgroundColor($r('app.color.inset_background'))
+        }
+
+        Column({ space: 2 }) {
+          Text(app.name)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(`${app.version} · ${app.bundleId}`)
+            .fontSize(11.5)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .wordBreak(WordBreak.BREAK_ALL)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => this.onLaunchGuest(app))
+
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        if (this.shortcutBusyId.length > 0 && this.shortcutBusyId === this.appKey(app)) {
+          LoadingProgress()
+            .width(16)
+            .height(16)
+            .color($r('sys.color.ohos_id_color_emphasize'))
+        } else {
+          SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+            .fontSize(18)
+            .fontColor([$r('app.color.text_secondary')])
+        }
+      }
+        .width(34)
+        .height(34)
+        .backgroundColor($r('app.color.inset_background'))
+        .accessibilityText(`${app.name} 更多操作`)
+        .bindMenu(this.appActionMenu(app))
     }
     .width('100%')
-    .padding({ left: 20, right: 20, top: 16, bottom: Math.max(24, this.safeBottom + 16) })
+    .alignItems(VerticalAlign.Center)
+    .padding({ top: 10, bottom: 10 })
+  }
+
+  @Builder
+  private envGridCell(
+    title: string,
+    detail: string,
+    ok: boolean,
+    actionLabel: string,
+    canUpdate: boolean,
+    onUpdate: () => void
+  ) {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        SymbolGlyph(ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
+          .fontSize(16)
+          .fontColor([ok ? $r('app.color.status_success') : $r('app.color.status_warning')])
+        Text(title)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(detail)
+        .fontSize(11.5)
+        .fontColor($r('app.color.text_secondary'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      Button(actionLabel)
+        .width('100%')
+        .height(30)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(canUpdate ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(9)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        .enabled(canUpdate)
+        .opacity(canUpdate ? 1 : 0.45)
+        .margin({ top: 2 })
+        .onClick(() => onUpdate())
+    }
+    .alignItems(HorizontalAlign.Start)
+    .layoutWeight(1)
+    .padding({ left: 12, right: 12, top: 11, bottom: 11 })
+    .backgroundColor($r('app.color.inset_background'))
+    .borderRadius(14)
   }
 
   @Builder
@@ -1903,712 +2032,171 @@ struct Index {
     .height('100%')
   }
 
-  private jobMatchesCurrentStep(): boolean {
-    if (!this.snapshot) {
-      return false;
-    }
-    const kind = this.snapshot.job.kind;
-    if (this.snapshot.job.running) {
-      return true;
-    }
-    if (!this.snapshot.job.done) {
-      return false;
-    }
-    if (this.step === 1) {
-      return kind === 'huawei-sign';
-    }
-    if (this.step === 2) {
-      return this.isStep3JobKind(kind);
-    }
-    if (this.step === 3) {
-      return kind === 'install-ipa' || this.isStep3JobKind(kind);
-    }
-    return false;
-  }
-
-  private queueStatusLabel(item: QueuedInstallItem): string {
-    if (item.status === 'copying') {
-      return '正在读取安装包...';
-    }
-    if (item.status === 'installing') {
-      return '正在转换并安装...';
-    }
-    if (item.status === 'done') {
-      return '已完成';
-    }
-    if (item.status === 'failed') {
-      return item.error.length > 0 ? `失败：${item.error}` : '安装失败';
-    }
-    return '排队等待中';
-  }
-
-  private queueDoneCount(): number {
-    return this.installQueue.filter((item: QueuedInstallItem) =>
-      item.status === 'done' || item.status === 'failed').length;
-  }
-
   @Builder
-  private installQueueCard() {
-    if (this.installQueue.length > 1) {
-      Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          Text(`安装队列 (${this.queueDoneCount()}/${this.installQueue.length})`)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
+  private taskDetailSheet() {
+    Column({ space: 14 }) {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text(this.currentJobTitle())
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
-          Blank()
-          if (this.hasPendingInstallQueue() || !this.hasActiveInstallQueue()) {
+          if (this.snapshot && this.snapshot.job.stage.length > 0) {
+            Text(this.snapshot.job.stage)
+              .fontSize(12.5)
+              .fontColor($r('app.color.text_secondary'))
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        if (this.snapshot?.job.running) {
+          Button(this.jobCancelling ? '取消中' : '取消任务')
+            .height(32)
+            .fontSize(12.5)
+            .borderRadius(16)
+            .backgroundColor($r('app.color.danger_soft'))
+            .fontColor($r('app.color.status_danger'))
+            .enabled(!this.jobCancelling)
+            .onClick(() => this.onCancelCurrentJob())
+        } else {
+          Button('关闭')
+            .height(32)
+            .fontSize(12.5)
+            .borderRadius(16)
+            .backgroundColor($r('app.color.inset_background'))
+            .fontColor($r('app.color.text_primary'))
+            .onClick(() => {
+              this.taskSheetVisible = false;
+            })
+        }
+      }
+      .width('100%')
+
+      if (this.snapshot) {
+        Row({ space: 10 }) {
+          Progress({ value: this.snapshot.job.progress, total: 100, type: ProgressType.Linear })
+            .layoutWeight(1)
+            .color(this.snapshot.job.running || this.snapshot.job.ok
+              ? $r('sys.color.ohos_id_color_emphasize')
+              : $r('app.color.status_danger'))
+          Text(`${this.snapshot.job.progress}%`)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontFamily('monospace')
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+
+      if (this.installQueue.length > 0) {
+        Column({ space: 8 }) {
+          Row() {
+            Text(`安装队列 (${this.queueDoneCount()}/${this.installQueue.length})`)
+              .fontSize(13.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+            Blank()
             Text(this.hasActiveInstallQueue() ? '清空待装' : '清空')
               .fontSize(12)
               .fontColor($r('sys.color.ohos_id_color_emphasize'))
               .onClick(() => this.onClearInstallQueue())
           }
-        }
-        .width('100%')
+          .width('100%')
 
-        Column({ space: 6 }) {
-          ForEach(this.installQueue, (item: QueuedInstallItem) => {
-            Row({ space: 10 }) {
-              if (item.status === 'copying' || item.status === 'installing') {
-                LoadingProgress()
-                  .width(16)
-                  .height(16)
-                  .color($r('sys.color.ohos_id_color_emphasize'))
-              } else {
-                SymbolGlyph(item.status === 'done'
-                  ? $r('sys.symbol.checkmark_circle_fill')
-                  : (item.status === 'failed'
-                    ? $r('sys.symbol.xmark_circle_fill')
-                    : $r('sys.symbol.clock')))
-                  .fontSize(16)
-                  .fontColor([item.status === 'done'
-                    ? $r('app.color.status_success')
+          Column({ space: 6 }) {
+            ForEach(this.installQueue, (item: QueuedInstallItem) => {
+              Row({ space: 10 }) {
+                if (item.status === 'copying' || item.status === 'installing') {
+                  LoadingProgress()
+                    .width(15)
+                    .height(15)
+                    .color($r('sys.color.ohos_id_color_emphasize'))
+                } else {
+                  SymbolGlyph(item.status === 'done'
+                    ? $r('sys.symbol.checkmark_circle_fill')
                     : (item.status === 'failed'
+                      ? $r('sys.symbol.xmark_circle_fill')
+                      : $r('sys.symbol.clock')))
+                    .fontSize(16)
+                    .fontColor([item.status === 'done'
+                      ? $r('app.color.status_success')
+                      : (item.status === 'failed'
+                        ? $r('app.color.status_danger')
+                        : $r('app.color.text_secondary'))])
+                }
+                Column({ space: 2 }) {
+                  Text(item.name)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_primary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(this.queueStatusLabel(item))
+                    .fontSize(11)
+                    .fontColor(item.status === 'failed'
                       ? $r('app.color.status_danger')
-                      : $r('app.color.text_secondary'))])
-              }
+                      : $r('app.color.text_secondary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
 
-              Column({ space: 2 }) {
-                Text(item.name)
-                  .fontSize(13.5)
-                  .fontWeight(item.status === 'installing' || item.status === 'copying'
-                    ? FontWeight.Medium : FontWeight.Regular)
-                  .fontColor($r('app.color.text_primary'))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(this.queueStatusLabel(item))
-                  .fontSize(11.5)
-                  .fontColor(item.status === 'failed'
-                    ? $r('app.color.status_danger')
-                    : (item.status === 'installing' || item.status === 'copying'
-                      ? $r('sys.color.ohos_id_color_emphasize')
-                      : $r('app.color.text_secondary')))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (item.status === 'pending') {
+                  Text('移除')
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_secondary'))
+                    .onClick(() => this.onRemoveQueuedItem(item.id))
+                }
               }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              if (item.status === 'pending') {
-                Text('移除')
-                  .fontSize(12)
-                  .fontColor($r('app.color.text_secondary'))
-                  .padding({ left: 6, right: 2, top: 4, bottom: 4 })
-                  .onClick(() => this.onRemoveQueuedItem(item.id))
-              }
-            }
-            .width('100%')
-            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-            .backgroundColor($r('app.color.inset_background'))
-            .borderRadius(10)
-          }, (item: QueuedInstallItem) => `${item.id}_${item.status}_${item.error}`)
+              .width('100%')
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .backgroundColor($r('app.color.inset_background'))
+              .borderRadius(10)
+            }, (item: QueuedInstallItem) => `${item.id}_${item.status}_${item.error}`)
+          }
+          .width('100%')
         }
         .width('100%')
       }
-      .width('100%')
-      .padding(14)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
-    }
-  }
 
-  @Builder
-  private jobLogConsole(logs: string[]) {
-    Scroll() {
-      Column({ space: 2 }) {
-        ForEach(logs.slice(-15), (line: string) => {
-          Text(line)
-            .fontSize(10.5)
-            .fontFamily('monospace')
-            .fontColor($r('app.color.log_text'))
-            .width('100%')
-        })
-      }
-      .width('100%')
-      .padding(10)
-    }
-    .width('100%')
-    .height(104)
-    .backgroundColor($r('app.color.log_background'))
-    .borderRadius(10)
-  }
-
-  @Builder
-  private jobProgressCard() {
-    if (this.snapshot && this.jobMatchesCurrentStep()) {
-      Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          Text(this.snapshot.job.running ? '正在处理' : (this.snapshot.job.ok ? '已完成' : '执行失败'))
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.snapshot.job.running
-              ? $r('sys.color.ohos_id_color_emphasize')
-              : (this.snapshot.job.ok ? $r('app.color.status_success') : $r('app.color.status_danger')))
-          Blank()
-          Text(`${this.snapshot.job.progress}%`)
+      if (this.snapshot && this.snapshot.job.logs.length > 0) {
+        Column({ space: 6 }) {
+          Text('实时执行日志')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_secondary'))
-          if (this.snapshot.job.logs.length > 0) {
-            Text(this.showJobLogs || (!this.snapshot.job.running && !this.snapshot.job.ok) ? '收起日志' : '查看日志')
-              .fontSize(12)
-              .fontColor($r('sys.color.ohos_id_color_emphasize'))
-              .onClick(() => {
-                this.showJobLogs = !this.showJobLogs;
-              })
-          }
-        }
-        .width('100%')
-
-        Progress({ value: this.snapshot.job.progress, total: 100, type: ProgressType.Linear })
-          .width('100%')
-          .color(this.snapshot.job.ok || this.snapshot.job.running
-            ? $r('sys.color.ohos_id_color_emphasize')
-            : $r('app.color.status_danger'))
-
-        Text(this.snapshot.job.stage)
-          .fontSize(12.5)
-          .lineHeight(18)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
-
-        if (this.snapshot.job.logs.length > 0 && (this.showJobLogs || (!this.snapshot.job.running && !this.snapshot.job.ok))) {
-          this.jobLogConsole(this.snapshot.job.logs)
-        }
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
-    }
-  }
-
-  @Builder
-  private step1WirelessHdc() {
-    Column({ space: 14 }) {
-      Column({ space: 6 }) {
-        Text('连接无线调试')
-          .fontSize(24)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-          .width('100%')
-        Text('在「设置 → 系统 → 开发者选项 → 无线调试」打开开关，填入端口后点击连接。首次连接请在弹窗选择「始终信任」。')
-          .fontSize(13)
-          .lineHeight(20)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
-      }
-      .width('100%')
-
-      Column({ space: 10 }) {
-        Text('调试地址')
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
-
-        TextInput({ placeholder: '例如 127.0.0.1:37269', text: this.hdcAddrInput })
-          .width('100%')
-          .height(44)
-          .fontColor($r('app.color.text_primary'))
-          .placeholderColor($r('app.color.text_secondary'))
-          .backgroundColor($r('app.color.inset_background'))
-          .borderRadius(12)
-          .onChange((val: string) => {
-            this.hdcAddrInput = val;
-          })
-
-        Button() {
-          Row({ space: 6 }) {
-            SymbolGlyph($r('sys.symbol.wifi'))
-              .fontSize(16)
-              .fontColor(['#FFFFFF'])
-            Text(this.connecting ? '正在连接...' : (this.snapshot?.device.connected ? '重新连接' : '连接无线调试'))
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-          }
-        }
-          .width('100%')
-          .height(44)
-          .borderRadius(12)
-          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-          .enabled(!this.connecting)
-          .onClick(() => this.onConnectHdc())
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
-
-      if (this.snapshot) {
-        Column({ space: 6 }) {
-          CheckItemRow({
-            title: '无线调试',
-            detail: this.snapshot.device.connected
-              ? `${this.snapshot.device.model} · ${this.snapshot.device.addr}`
-              : (this.snapshot.device.lastError || '尚未连接'),
-            ok: this.snapshot.device.connected
-          })
-          Divider().color($r('app.color.border_subtle'))
-          CheckItemRow({
-            title: '设备标识 (UDID)',
-            detail: this.snapshot.device.udid || '连接后自动获取',
-            ok: this.snapshot.device.udid.length > 0
-          })
-          Divider().color($r('app.color.border_subtle'))
-          CheckItemRow({
-            title: '可用空间',
-            detail: `${formatBytes(this.snapshot.device.freeBytes)}（建议 ≥ 8 GB）`,
-            ok: this.snapshot.device.freeBytes >= 8 * 1024 * 1024 * 1024
-          })
-          Divider().color($r('app.color.border_subtle'))
-          CheckItemRow({
-            title: '运行环境组件',
-            detail: this.snapshot.templatesReady ? '已就绪' : '缺少部分组件',
-            ok: this.snapshot.templatesReady
-          })
-        }
-        .width('100%')
-        .padding(16)
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(16)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
-      }
-    }
-    .width('100%')
-  }
-
-  @Builder
-  private step2Signing() {
-    Column({ space: 14 }) {
-      Column({ space: 6 }) {
-        Text('登录开发者账号')
-          .fontSize(24)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-          .width('100%')
-        Text('登录华为开发者账号以自动生成本机签名证书，用于统一签名运行环境与 iOS 应用。')
-          .fontSize(13)
-          .lineHeight(20)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
-      }
-      .width('100%')
-
-      if (this.snapshot) {
-        Column({ space: 12 }) {
-          CheckItemRow({
-            title: '签名证书',
-            detail: this.snapshot.signingSummary,
-            ok: this.snapshot.signingReady
-          })
-          if (this.snapshot.huaweiAuth.authenticated) {
-            Divider().color($r('app.color.border_subtle'))
-            CheckItemRow({
-              title: '华为账号',
-              detail: `${this.snapshot.huaweiAuth.userName}（${this.snapshot.huaweiAuth.realName ? '已实名 · 180 天' : '未实名 · 14 天'}）`,
-              ok: true
-            })
-          }
-          Button() {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.person'))
-                .fontSize(16)
-                .fontColor(['#FFFFFF'])
-              Text(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
-                .fontSize(15)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
-            }
-          }
             .width('100%')
-            .height(44)
-            .borderRadius(12)
-            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-            .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
-            .onClick(() => this.onStartHuaweiSign())
-        }
-        .width('100%')
-        .padding(16)
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(16)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
-      }
-    }
-    .width('100%')
-  }
-
-  @Builder
-  private step3ImportIpsw() {
-    Column({ space: 14 }) {
-      Column({ space: 6 }) {
-        Text('安装完整运行环境')
-          .fontSize(24)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-          .width('100%')
-        Text('选择 iOS 27 固件 (.ipsw)，一次性自动完成系统缓存、完整 iOS 模拟器及全部系统应用安装，完成后即可直接使用。')
-          .fontSize(13)
-          .lineHeight(20)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
-      }
-      .width('100%')
-
-      if (this.snapshot && this.snapshot.device.hasIoscache && !this.snapshot.ioscacheSoReady && !this.shouldShowStep3ProgressCard()) {
-        Column({ space: 10 }) {
-          Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-              .fontSize(18)
-              .fontColor([$r('app.color.status_warning')])
-            Text('共享缓存需要更新')
-              .fontSize(15)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_primary'))
-              .layoutWeight(1)
-            Text('必选')
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.status_warning'))
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .backgroundColor($r('app.color.inset_background'))
-              .borderRadius(6)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          Text('检测到当前共享缓存为旧版（缺少新版系统与桌面框架），直接启动果易通会无法进入桌面。请选择 iOS 27 固件 (.ipsw) 快速重建共享缓存。')
-            .fontSize(12.5)
-            .fontColor($r('app.color.text_secondary'))
-            .lineHeight(18)
-            .width('100%')
-
-          Button() {
-            Row({ space: 7 }) {
-              SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-                .fontSize(15)
-                .fontColor(['#FFFFFF'])
-              Text('选择 .ipsw 立即更新共享缓存 (ioscache)')
-                .fontSize(14.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
-            }
-          }
-            .width('100%')
-            .height(44)
-            .borderRadius(12)
-            .backgroundColor($r('app.color.status_warning'))
-            .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-            .onClick(() => this.onPickIpswAndUpdateComponent('ioscache'))
-        }
-        .width('100%')
-        .padding(16)
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(16)
-        .border({ width: 1.2, color: $r('app.color.status_warning') })
-      }
-
-      Column({ space: 12 }) {
-        Column({ space: 3 }) {
-          Text(RECOMMENDED_IPSW_TITLE)
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_primary'))
-            .width('100%')
-          Text(`${RECOMMENDED_IPSW_FILENAME} · 约 11.2 GB`)
-            .fontSize(12)
-            .fontColor($r('app.color.text_secondary'))
-            .width('100%')
-        }
-        .width('100%')
-
-        Row({ space: 10 }) {
-          Button() {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_circle'))
-                .fontSize(15)
-                .fontColor([$r('app.color.text_primary')])
-              Text('下载固件')
-                .fontSize(14)
-                .fontColor($r('app.color.text_primary'))
-            }
-          }
-            .layoutWeight(1)
-            .height(40)
-            .borderRadius(12)
-            .backgroundColor($r('app.color.inset_background'))
-            .enabled(!this.isStep3InstallLocked())
-            .opacity(this.isStep3InstallLocked() ? 0.5 : 1)
-            .onClick(() => this.onOpenIpswDownload())
-          Button() {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.link'))
-                .fontSize(15)
-                .fontColor([$r('app.color.text_primary')])
-              Text('复制链接')
-                .fontSize(14)
-                .fontColor($r('app.color.text_primary'))
-            }
-          }
-            .layoutWeight(1)
-            .height(40)
-            .borderRadius(12)
-            .backgroundColor($r('app.color.inset_background'))
-            .enabled(!this.isStep3InstallLocked())
-            .opacity(this.isStep3InstallLocked() ? 0.5 : 1)
-            .onClick(() => this.onCopyIpswUrl())
-        }
-        .width('100%')
-
-        Button() {
-          Row({ space: 7 }) {
-            SymbolGlyph($r('sys.symbol.folder_fill'))
-              .fontSize(16)
-              .fontColor(['#FFFFFF'])
-            Text(this.isStep3InstallLocked() ? '正在安装完整运行环境...' : '选择 .ipsw 安装完整运行环境')
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-          }
-        }
-          .width('100%')
-          .height(44)
-          .borderRadius(12)
-          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-          .onClick(() => this.onPickAndImportIpsw())
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
-
-      if (this.snapshot) {
-        if (this.shouldShowStep3ProgressCard()) {
-          this.step3ProgressCard()
-        } else {
-          this.step3StatusGridCard()
-        }
-      }
-    }
-    .width('100%')
-  }
-
-  @Builder
-  private envStatusGridCell(
-    title: string,
-    detail: string,
-    ok: boolean,
-    actionLabel: string,
-    canUpdate: boolean,
-    onUpdate: () => void
-  ) {
-    Column({ space: 6 }) {
-      Row({ space: 6 }) {
-        SymbolGlyph(ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
-          .fontSize(16)
-          .fontColor([ok ? $r('app.color.status_success') : $r('app.color.status_warning')])
-        Text(title)
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_primary'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Text(detail)
-        .fontSize(11.5)
-        .fontColor($r('app.color.text_secondary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-
-      Button(actionLabel)
-        .width('100%')
-        .height(28)
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(canUpdate ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(8)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
-        .enabled(canUpdate)
-        .opacity(canUpdate ? 1 : 0.45)
-        .margin({ top: 2 })
-        .onClick(() => onUpdate())
-    }
-    .alignItems(HorizontalAlign.Start)
-    .layoutWeight(1)
-    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-    .backgroundColor($r('app.color.inset_background'))
-    .borderRadius(12)
-  }
-
-  @Builder
-  private step3StatusGridCard() {
-    if (this.snapshot) {
-      Column({ space: 10 }) {
-        Row() {
-          Text('组件状态与分项重建')
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_primary'))
-          Blank()
-          Text('按需重建更省时')
-            .fontSize(11.5)
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .width('100%')
-        .padding({ left: 2, right: 2 })
-
-        Row({ space: 10 }) {
-          this.envStatusGridCell(
-            '果易通',
-            this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : 'app · 未安装',
-            this.snapshot.device.hasLauncher,
-            '更新 app',
-            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-            () => this.onUpdateSingleComponent('app')
-          )
-          this.envStatusGridCell(
-            '运行库',
-            this.snapshot.device.hasRuntime ? `runtime · v${this.snapshot.device.versionCode}` : 'runtime · 未安装',
-            this.snapshot.device.hasRuntime,
-            '更新 runtime',
-            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-            () => this.onUpdateSingleComponent('runtime')
-          )
-        }
-        .width('100%')
-
-        Row({ space: 10 }) {
-          this.envStatusGridCell(
-            '共享缓存',
-            (this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
-              ? `ioscache · v${this.snapshot.device.versionCode}`
-              : (this.snapshot.device.hasIoscache ? 'ioscache · 待同步' : 'ioscache · 未安装'),
-            this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
-            '重建 ioscache',
-            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-            () => this.onPickIpswAndUpdateComponent('ioscache')
-          )
-          this.envStatusGridCell(
-            '系统守护',
-            this.snapshot.device.hasIossystm ? 'system · 已安装' : 'system · 未安装',
-            this.snapshot.device.hasIossystm === true,
-            '重建 system',
-            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-            () => this.onPickIpswAndUpdateComponent('iossystm')
-          )
-        }
-        .width('100%')
-
-        Row({ space: 10 }) {
-          this.envStatusGridCell(
-            '系统软件',
-            'sysapps · /Applications',
-            this.snapshot.device.hasIossystm === true,
-            '重建系统软件',
-            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-            () => this.onPickIpswAndUpdateComponent('sysapps')
-          )
-          this.envStatusGridCell(
-            '字体资源',
-            'fonts · 字体与着色器',
-            this.snapshot.ioscacheSoReady,
-            '重建字体资源',
-            this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-            () => this.onPickIpswAndUpdateComponent('fonts')
-          )
-        }
-        .width('100%')
-
-        Column({ space: 8 }) {
-          Row({ space: 8 }) {
-            SymbolGlyph(this.snapshot.device.hasIossystm ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
-              .fontSize(15)
-              .fontColor([this.snapshot.device.hasIossystm ? $r('app.color.status_success') : $r('app.color.status_warning')])
+          Scroll() {
             Column({ space: 2 }) {
-              Text('系统镜像（RootFS 按目录树重建）')
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_primary'))
-              Text('展开并勾选需要重建的文件夹，跳过其余目录大幅提速')
-                .fontSize(11)
-                .fontColor($r('app.color.text_secondary'))
-                .maxLines(2)
+              ForEach(this.snapshot.job.logs.slice(-40), (line: string) => {
+                Text(line)
+                  .fontSize(10.5)
+                  .fontFamily('monospace')
+                  .fontColor($r('app.color.log_text'))
+                  .width('100%')
+              })
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
+            .width('100%')
+            .padding(10)
           }
           .width('100%')
-
-          Button('选择目录树重建 RootFS…')
-            .width('100%')
-            .height(34)
-            .fontSize(12.5)
-            .fontWeight(FontWeight.Medium)
-            .borderRadius(9)
-            .backgroundColor($r('app.color.card_background'))
-            .fontColor($r('sys.color.ohos_id_color_emphasize'))
-            .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-            .opacity((this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running) ? 1 : 0.45)
-            .onClick(() => this.onOpenRootfsTreePicker())
+          .layoutWeight(1)
+          .backgroundColor($r('app.color.log_background'))
+          .borderRadius(12)
         }
         .width('100%')
-        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-        .backgroundColor($r('app.color.inset_background'))
-        .borderRadius(12)
-
-        if (this.snapshot.bundledVersionCode > 0) {
-          Row() {
-            Text('内置模板 versionCode')
-              .fontSize(12)
-              .fontColor($r('app.color.text_secondary'))
-            Blank()
-            Text(`${this.snapshot.bundledVersionCode}`)
-              .fontSize(12)
-              .fontFamily('monospace')
-              .fontColor($r('app.color.text_primary'))
-          }
-          .width('100%')
-          .padding({ left: 2, right: 2, top: 2 })
-        }
+        .layoutWeight(1)
       }
-      .width('100%')
-      .padding(14)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
     }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 18, right: 18, top: 18, bottom: Math.max(20, this.safeBottom + 12) })
+    .backgroundColor($r('app.color.page_background'))
   }
 
   @Builder
@@ -2718,9 +2306,7 @@ struct Index {
                   .width(26)
                   .height(36)
                   .justifyContent(FlexAlign.Center)
-                  .onClick(() => {
-                    this.onToggleExpandRootfsNode(node);
-                  })
+                  .onClick(() => this.onToggleExpandRootfsNode(node))
                 } else {
                   Blank().width(26)
                 }
@@ -2800,319 +2386,1169 @@ struct Index {
     .backgroundColor($r('app.color.page_background'))
   }
 
-  private step3JobTitle(): string {
-    if (!this.snapshot) {
-      return '正在安装运行环境';
-    }
-    const kind = this.snapshot.job.kind;
-    if (!this.snapshot.job.running) {
-      return kind === 'ipsw-env' ? '安装失败' : '更新失败';
-    }
-    if (this.step3Cancelling) {
-      return '正在取消';
-    }
-    switch (kind) {
-      case 'update-app':
-        return '正在更新果易通';
-      case 'update-runtime':
-        return '正在更新运行库';
-      case 'update-ioscache':
-        return '正在重建共享缓存';
-      case 'update-iossystm':
-        return '正在重建系统守护';
-      case 'update-sysapps':
-        return '正在重建系统软件';
-      case 'update-fonts':
-        return '正在重建字体资源';
-      case 'update-rootfs':
-        return '正在重建系统镜像';
-      default:
-        return '正在安装运行环境';
-    }
-  }
+  // =========================================================================
+  // Global Sticky Bottom Task Dock
+  // =========================================================================
 
   @Builder
-  private step3ProgressCard() {
-    if (this.snapshot) {
-      Column({ space: 12 }) {
-        Row({ space: 8 }) {
-          if (this.snapshot.job.running) {
+  private globalTaskDock() {
+    if (this.snapshot && this.shouldShowTaskDock()) {
+      Column({ space: 6 }) {
+        Row({ space: 10 }) {
+          if (this.snapshot.job.running || this.hasActiveInstallQueue()) {
             LoadingProgress()
-              .width(16)
-              .height(16)
+              .width(18)
+              .height(18)
               .color($r('sys.color.ohos_id_color_emphasize'))
           } else {
-            SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
-              .fontSize(16)
-              .fontColor([$r('app.color.status_danger')])
+            SymbolGlyph(this.snapshot.job.ok
+              ? $r('sys.symbol.checkmark_circle_fill')
+              : $r('sys.symbol.xmark_circle_fill'))
+              .fontSize(18)
+              .fontColor([this.snapshot.job.ok ? $r('app.color.status_success') : $r('app.color.status_danger')])
           }
-          Text(this.step3JobTitle())
-            .fontSize(14.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.snapshot.job.running
-              ? $r('sys.color.ohos_id_color_emphasize')
-              : $r('app.color.status_danger'))
-          Blank()
-          Text(`${this.snapshot.job.progress}%`)
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_secondary'))
-          if (this.snapshot.job.logs.length > 0) {
-            Text(this.showJobLogs || (!this.snapshot.job.running && !this.snapshot.job.ok) ? '收起日志' : '查看日志')
+
+          Column({ space: 2 }) {
+            Row({ space: 6 }) {
+              Text(this.currentJobTitle())
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (this.installQueue.length > 1) {
+                Text(`${this.queueDoneCount()}/${this.installQueue.length}`)
+                  .fontSize(11)
+                  .fontFamily('monospace')
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                  .backgroundColor($r('app.color.inset_background'))
+                  .borderRadius(6)
+              }
+            }
+            Text(this.snapshot.job.stage || (this.snapshot.job.error || '点击查看队列与日志'))
+              .fontSize(11.5)
+              .fontColor(this.snapshot.job.running || this.snapshot.job.ok
+                ? $r('app.color.text_secondary')
+                : $r('app.color.status_danger'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          .onClick(() => {
+            this.taskSheetVisible = true;
+          })
+
+          if (this.snapshot.job.running) {
+            Text(`${this.snapshot.job.progress}%`)
               .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontFamily('monospace')
               .fontColor($r('sys.color.ohos_id_color_emphasize'))
+            Button(this.jobCancelling ? '...' : '取消')
+              .height(28)
+              .fontSize(11.5)
+              .borderRadius(14)
+              .padding({ left: 10, right: 10 })
+              .backgroundColor($r('app.color.danger_soft'))
+              .fontColor($r('app.color.status_danger'))
+              .enabled(!this.jobCancelling)
+              .onClick(() => this.onCancelCurrentJob())
+          } else {
+            Button('详情')
+              .height(28)
+              .fontSize(11.5)
+              .borderRadius(14)
+              .padding({ left: 10, right: 10 })
+              .backgroundColor($r('app.color.inset_background'))
+              .fontColor($r('app.color.text_primary'))
               .onClick(() => {
-                this.showJobLogs = !this.showJobLogs;
+                this.taskSheetVisible = true;
+              })
+            SymbolGlyph($r('sys.symbol.xmark_circle'))
+              .fontSize(18)
+              .fontColor([$r('app.color.text_secondary')])
+              .onClick(() => {
+                this.taskDockDismissed = true;
               })
           }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        Progress({ value: this.snapshot.job.progress, total: 100, type: ProgressType.Linear })
-          .width('100%')
-          .color(this.snapshot.job.running
-            ? $r('sys.color.ohos_id_color_emphasize')
-            : $r('app.color.status_danger'))
-
-        Text(this.snapshot.job.stage)
-          .fontSize(12.5)
-          .lineHeight(18)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
-
-        if (this.snapshot.job.logs.length > 0 && (this.showJobLogs || (!this.snapshot.job.running && !this.snapshot.job.ok))) {
-          this.jobLogConsole(this.snapshot.job.logs)
-        }
-
         if (this.snapshot.job.running) {
-          Button() {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.xmark_circle'))
-                .fontSize(15)
-                .fontColor([$r('app.color.status_danger')])
-              Text(this.step3Cancelling ? '正在取消...' : '取消安装')
-                .fontSize(14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.status_danger'))
-            }
-          }
+          Progress({ value: this.snapshot.job.progress, total: 100, type: ProgressType.Linear })
             .width('100%')
-            .height(40)
-            .borderRadius(12)
-            .backgroundColor($r('app.color.danger_soft'))
-            .enabled(!this.step3Cancelling)
-            .onClick(() => this.onCancelStep3Install())
-        } else {
-          Button('返回环境状态')
-            .width('100%')
-            .height(40)
-            .fontSize(14)
-            .borderRadius(12)
-            .backgroundColor($r('app.color.inset_background'))
-            .fontColor($r('app.color.text_primary'))
-            .onClick(() => {
-              this.step3JobDismissed = true;
-            })
+            .height(3)
+            .color($r('sys.color.ohos_id_color_emphasize'))
         }
       }
       .width('100%')
-      .padding(16)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      .padding({ left: 16, right: 16, top: 11, bottom: 11 })
+      .backgroundColor($r('app.color.float_bar_blur'))
+      .backdropBlur(30)
+      .borderRadius(24)
+      .shadow({ radius: 15, offsetY: 4, color: $r('app.color.float_shadow') })
     }
   }
 
-  private isSystemApp(app: InstalledGuestItem): boolean {
-    if (app.category === 'system') {
-      return true;
-    }
-    if (app.category === 'user') {
-      return false;
-    }
-    const bid = (app.bundleId || '').toLowerCase();
-    return bid.startsWith('com.apple.') || bid === 'fun.oboard.harmonios.home';
-  }
-
-  private isAppRemovable(app: InstalledGuestItem): boolean {
-    if (app.removable !== undefined) {
-      return app.removable;
-    }
-    return !this.isSystemApp(app);
-  }
-
-  private syncAppLists(snap: InstallerSnapshot): void {
-    const users: InstalledGuestItem[] = [];
-    const sys: InstalledGuestItem[] = [];
-    for (const app of snap.device.installedApps) {
-      if (this.isSystemApp(app)) {
-        sys.push(app);
-      } else {
-        users.push(app);
-      }
-    }
-    users.sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
-    sys.sort((a: InstalledGuestItem, b: InstalledGuestItem) => a.name.localeCompare(b.name));
-    this.userApps = users;
-    this.systemApps = sys;
-  }
-
-  private appInitial(name: string): string {
-    const trimmed = (name || '').trim();
-    return trimmed.length > 0 ? trimmed.substring(0, 1).toUpperCase() : '?';
-  }
+  // =========================================================================
+  // Mode A: First-Time Setup Wizard (3 focused steps)
+  // =========================================================================
 
   @Builder
-  private installedAppRow(app: InstalledGuestItem) {
-    Row({ space: 10 }) {
-      Row({ space: 12 }) {
-        if (app.iconPath && app.iconPath.length > 0) {
-          Image(`file://${app.iconPath}`)
-            .width(40)
-            .height(40)
-            .borderRadius(10)
-            .objectFit(ImageFit.Cover)
-            .backgroundColor($r('app.color.inset_background'))
-        } else {
-          Column() {
-            Text(this.appInitial(app.name))
-              .fontSize(17)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('sys.color.ohos_id_color_emphasize'))
-          }
-          .width(40)
-          .height(40)
-          .borderRadius(10)
-          .justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Center)
-          .backgroundColor($r('app.color.inset_background'))
-        }
-
-        Column({ space: 2 }) {
-          Text(app.name)
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_primary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(`${app.version} · ${app.bundleId}`)
-            .fontSize(11.5)
-            .fontColor($r('app.color.text_secondary'))
-            .maxLines(1)
-            .wordBreak(WordBreak.BREAK_ALL)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-      }
-      .layoutWeight(1)
-      .alignItems(VerticalAlign.Center)
-      .onClick(() => this.onLaunchGuest(app))
-
-      Button({ type: ButtonType.Circle, stateEffect: true }) {
-        if (this.shortcutBusyId.length > 0 && this.shortcutBusyId === this.appKey(app)) {
-          LoadingProgress()
-            .width(16)
-            .height(16)
-            .color($r('sys.color.ohos_id_color_emphasize'))
-        } else {
-          SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
-            .fontSize(18)
-            .fontColor([$r('app.color.text_secondary')])
-        }
-      }
-        .width(34)
-        .height(34)
-        .backgroundColor($r('app.color.inset_background'))
-        .accessibilityText(`${app.name} 更多操作`)
-        .bindMenu(this.appActionMenu(app))
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Center)
-    .padding({ top: 10, bottom: 10 })
-  }
-
-  @Builder
-  private step4InstallIpa() {
-    Column({ space: 12 }) {
-      if (this.snapshot && this.snapshot.runtimeUpdateAvailable) {
-        Column({ space: 10 }) {
-          Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
-              .fontSize(17)
-              .fontColor([$r('app.color.status_success')])
-            Text('发现新版运行环境')
-              .fontSize(14.5)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.update_card_title'))
-              .layoutWeight(1)
-            Text(`${this.snapshot.device.versionCode} → ${this.snapshot.bundledVersionCode}`)
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontFamily('monospace')
-              .fontColor($r('app.color.update_badge_text'))
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .backgroundColor($r('app.color.update_badge_bg'))
-              .borderRadius(6)
-          }
+  private wizardConnectStep() {
+    Column({ space: 14 }) {
+      Column({ space: 6 }) {
+        Text('连接无线调试')
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
           .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          Button('更新果易通与运行环境')
-            .width('100%')
-            .height(38)
-            .fontSize(14)
-            .borderRadius(10)
-            .backgroundColor($r('app.color.update_button_bg'))
-            .fontColor('#FFFFFF')
-            .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-            .onClick(() => this.onUpdateRuntime())
-        }
-        .width('100%')
-        .padding(14)
-        .backgroundColor($r('app.color.update_card_bg'))
-        .borderRadius(16)
-        .border({ width: 1, color: $r('app.color.update_card_border') })
+        Text('在「设置 → 系统 → 开发者选项 → 无线调试」打开开关，填入端口后点击连接（本机 IP 将自动转为 127.0.0.1）。首次连接请在弹窗选择「始终信任」。')
+          .fontSize(13)
+          .lineHeight(20)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
       }
+      .width('100%')
 
-      // Primary action card: IPA install + Harmonios launch
       Column({ space: 10 }) {
+        Text('调试地址')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+
+        TextInput({ placeholder: '例如 127.0.0.1:37269', text: this.hdcAddrInput })
+          .width('100%')
+          .height(44)
+          .fontColor($r('app.color.text_primary'))
+          .placeholderColor($r('app.color.text_secondary'))
+          .backgroundColor($r('app.color.inset_background'))
+          .borderRadius(12)
+          .onChange((val: string) => {
+            this.hdcAddrInput = val;
+          })
+
         Button() {
-          Row({ space: 8 }) {
-            SymbolGlyph(this.hasActiveInstallQueue() ? $r('sys.symbol.plus') : $r('sys.symbol.folder_fill'))
-              .fontSize(17)
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.wifi'))
+              .fontSize(16)
               .fontColor(['#FFFFFF'])
-            Text(this.hasActiveInstallQueue() ? '继续添加安装包' : '选择安装包')
-              .fontSize(15.5)
+            Text(this.connecting ? '正在连接...' : (this.snapshot?.device.connected ? '重新连接' : '连接无线调试'))
+              .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
           }
         }
           .width('100%')
-          .height(46)
+          .height(44)
           .borderRadius(12)
           .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
-          .onClick(() => this.onPickAndInstallIpa())
+          .enabled(!this.connecting)
+          .onClick(() => this.onConnectHdc())
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(20)
 
-        if (this.snapshot && this.snapshot.device.hasLauncher) {
-          Row({ space: 8 }) {
-            Button() {
-              Row({ space: 6 }) {
-                SymbolGlyph($r('sys.symbol.play_circle'))
-                  .fontSize(15)
-                  .fontColor([$r('app.color.text_primary')])
-                Text('打开果易通')
-                  .fontSize(13.5)
-                  .fontColor($r('app.color.text_primary'))
-              }
+      if (this.snapshot) {
+        Column({ space: 4 }) {
+          CheckItemRow({
+            title: '无线调试',
+            detail: this.snapshot.device.connected
+              ? `${this.snapshot.device.model} · ${this.snapshot.device.addr}`
+              : (this.snapshot.device.lastError || '尚未连接'),
+            ok: this.snapshot.device.connected
+          })
+          Divider().color($r('app.color.border_subtle'))
+          CheckItemRow({
+            title: '设备标识 (UDID)',
+            detail: this.snapshot.device.udid || '连接后自动获取',
+            ok: this.snapshot.device.udid.length > 0
+          })
+          Divider().color($r('app.color.border_subtle'))
+          CheckItemRow({
+            title: '可用空间',
+            detail: `${formatBytes(this.snapshot.device.freeBytes)}（建议 ≥ 8 GB）`,
+            ok: this.snapshot.device.freeBytes >= 8 * 1024 * 1024 * 1024
+          })
+          Divider().color($r('app.color.border_subtle'))
+          CheckItemRow({
+            title: '内置运行环境模板',
+            detail: this.snapshot.templatesReady ? '已就绪' : '缺少部分组件',
+            ok: this.snapshot.templatesReady
+          })
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(18)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      }
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private wizardSignStep() {
+    Column({ space: 14 }) {
+      Column({ space: 6 }) {
+        Text('登录开发者账号')
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        Text('登录华为开发者账号以自动生成本机签名证书，用于统一签名运行环境与 iOS 应用。')
+          .fontSize(13)
+          .lineHeight(20)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+      }
+      .width('100%')
+
+      if (this.snapshot) {
+        Column({ space: 12 }) {
+          CheckItemRow({
+            title: '签名证书',
+            detail: this.snapshot.signingSummary,
+            ok: this.snapshot.signingReady
+          })
+          if (this.snapshot.huaweiAuth.authenticated) {
+            Divider().color($r('app.color.border_subtle'))
+            CheckItemRow({
+              title: '华为账号',
+              detail: `${this.snapshot.huaweiAuth.userName}（${this.snapshot.huaweiAuth.realName ? '已实名 · 180 天' : '未实名 · 14 天'}）`,
+              ok: true
+            })
+          }
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.person'))
+                .fontSize(16)
+                .fontColor(['#FFFFFF'])
+              Text(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
             }
+          }
+            .width('100%')
+            .height(44)
+            .borderRadius(12)
+            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
+            .onClick(() => this.onStartHuaweiSign())
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(18)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      }
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private wizardFirmwareStep() {
+    Column({ space: 14 }) {
+      Column({ space: 6 }) {
+        Text('安装完整运行环境')
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        Text('选择 iOS 27 固件 (.ipsw)，一次性完成系统缓存、模拟器与全部系统应用部署。')
+          .fontSize(13)
+          .lineHeight(20)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+      }
+      .width('100%')
+
+      if (this.snapshot && this.snapshot.device.hasIoscache && !this.snapshot.ioscacheSoReady) {
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+              .fontSize(18)
+              .fontColor([$r('app.color.status_warning')])
+            Text('共享缓存需要更新')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            Text('必选')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.status_warning'))
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .backgroundColor($r('app.color.inset_background'))
+              .borderRadius(6)
+          }
+          .width('100%')
+
+          Text('检测到当前共享缓存为旧版，请选择 iOS 27 固件 (.ipsw) 快速重建共享缓存。')
+            .fontSize(12.5)
+            .fontColor($r('app.color.text_secondary'))
+            .lineHeight(18)
+            .width('100%')
+
+          Button('选择 .ipsw 立即更新共享缓存 (ioscache)')
+            .width('100%')
+            .height(42)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.status_warning'))
+            .fontColor('#FFFFFF')
+            .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+            .onClick(() => this.onPickIpswAndUpdateComponent('ioscache'))
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(18)
+        .border({ width: 1.2, color: $r('app.color.status_warning') })
+      }
+
+      this.ipswImportCard()
+
+      this.componentGridCard()
+    }
+    .width('100%')
+  }
+
+  // =========================================================================
+  // Mode B: Daily 3-Tab Console (Tab 0: 应用, Tab 1: 环境, Tab 2: 设置)
+  // =========================================================================
+
+  @Builder
+  private appsTab() {
+    if (this.snapshot) {
+      Column({ space: 14 }) {
+        // Optional runtime update banner
+        if (this.snapshot.runtimeUpdateAvailable) {
+          Column({ space: 10 }) {
+            Row({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
+                .fontSize(18)
+                .fontColor([$r('app.color.status_success')])
+              Text('发现新版运行环境')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.update_card_title'))
+                .layoutWeight(1)
+              Text(`${this.snapshot.device.versionCode} → ${this.snapshot.bundledVersionCode}`)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontFamily('monospace')
+                .fontColor($r('app.color.update_badge_text'))
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .backgroundColor($r('app.color.update_badge_bg'))
+                .borderRadius(6)
+            }
+            .width('100%')
+
+            Button('立即更新果易通与运行库')
+              .width('100%')
+              .height(38)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .borderRadius(11)
+              .backgroundColor($r('app.color.update_button_bg'))
+              .fontColor('#FFFFFF')
+              .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+              .onClick(() => this.onUpdateRuntime())
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor($r('app.color.update_card_bg'))
+          .borderRadius(18)
+          .border({ width: 1, color: $r('app.color.update_card_border') })
+        }
+
+        // ClashBox-inspired 2-column Bento Overview Row
+        Row({ space: 12 }) {
+          // Left Bento Card: Harmonios Runtime Status
+          Column({ space: 6 }) {
+            Row({ space: 6 }) {
+              Text('果易通环境')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Circle({ width: 7, height: 7 })
+                .fill($r('app.color.status_success'))
+            }
+            .width('100%')
+
+            Text(this.snapshot.device.versionCode > 0 ? `v${this.snapshot.device.versionCode}` : '已就绪')
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontFamily('monospace')
+              .fontColor($r('app.color.text_primary'))
+              .maxLines(1)
+              .width('100%')
+
+            Blank()
+
+            Row() {
+              Blank()
+              Button('打开果易通')
+                .height(30)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(15)
+                .padding({ left: 12, right: 12 })
+                .backgroundColor($r('app.color.inset_background'))
+                .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                .onClick(() => this.onOpenHarmonios())
+            }
+            .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          .height(124)
+          .padding(14)
+          .backgroundColor($r('app.color.card_background'))
+          .borderRadius(20)
+
+          // Right Bento Card: Apps & Quick Install
+          Column({ space: 6 }) {
+            Row({ space: 6 }) {
+              Text('已装应用')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Text(this.snapshot.jailbreak?.sileoEnabled ? 'JB' : 'iOS')
+                .fontSize(10.5)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.snapshot.jailbreak?.sileoEnabled
+                  ? $r('app.color.status_success')
+                  : $r('sys.color.ohos_id_color_emphasize'))
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .backgroundColor($r('app.color.inset_background'))
+                .borderRadius(6)
+            }
+            .width('100%')
+
+            Text(`${this.userApps.length} 用户 · ${this.systemApps.length} 系统`)
+              .fontSize(15.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+              .maxLines(1)
+              .width('100%')
+
+            Blank()
+
+            Row() {
+              Blank()
+              Button(this.hasActiveInstallQueue() ? '继续添加' : '+ 安装应用')
+                .height(30)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(15)
+                .padding({ left: 12, right: 12 })
+                .backgroundColor($r('app.color.inset_background'))
+                .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                .enabled(this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
+                .opacity((this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning()) ? 1 : 0.45)
+                .onClick(() => this.onPickAndInstallIpa())
+            }
+            .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          .height(124)
+          .padding(14)
+          .backgroundColor($r('app.color.card_background'))
+          .borderRadius(20)
+        }
+        .width('100%')
+
+        // Search bar when there are plenty of apps
+        if (this.snapshot.device.installedApps.length >= 6) {
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '搜索已安装应用名称或 Bundle ID...', text: this.appSearchQuery })
               .layoutWeight(1)
               .height(38)
-              .borderRadius(10)
+              .fontSize(13.5)
+              .backgroundColor(Color.Transparent)
+              .fontColor($r('app.color.text_primary'))
+              .placeholderColor($r('app.color.text_secondary'))
+              .onChange((val: string) => {
+                this.appSearchQuery = val;
+              })
+            if (this.appSearchQuery.length > 0) {
+              SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                .fontSize(16)
+                .fontColor([$r('app.color.text_secondary')])
+                .onClick(() => {
+                  this.appSearchQuery = '';
+                })
+            }
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12 })
+          .backgroundColor($r('app.color.card_background'))
+          .borderRadius(14)
+          .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        }
+
+        // User Apps Section
+        Column({ space: 6 }) {
+          SectionHeader({
+            title: `用户应用 (${this.filteredApps(this.userApps).length})`
+          })
+
+          if (this.filteredApps(this.userApps).length === 0) {
+            Text(this.appSearchQuery.trim().length > 0
+              ? '未找到匹配的用户应用'
+              : '暂无用户安装的应用，点击上方按钮可多选 .ipa / .tipa / .app / .deb 排队安装。')
+              .fontSize(13)
+              .fontColor($r('app.color.text_secondary'))
+              .textAlign(TextAlign.Center)
+              .width('100%')
+              .padding({ top: 22, bottom: 22, left: 16, right: 16 })
+              .backgroundColor($r('app.color.card_background'))
+              .borderRadius(18)
+              .border({ width: 0.5, color: $r('app.color.border_subtle') })
+          } else {
+            Column() {
+              ForEach(this.filteredApps(this.userApps), (app: InstalledGuestItem, idx: number) => {
+                if (idx > 0) {
+                  Divider().color($r('app.color.border_subtle'))
+                }
+                this.installedAppRow(app)
+              }, (app: InstalledGuestItem) => `${app.category ?? 'user'}_${app.bundleId}_${app.containerUuid ?? ''}_${app.moduleName}_${app.iconPath ?? ''}`)
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14 })
+            .backgroundColor($r('app.color.card_background'))
+            .borderRadius(18)
+            .border({ width: 0.5, color: $r('app.color.border_subtle') })
+          }
+        }
+        .width('100%')
+
+        // System Apps Section (collapsed by default, auto-expands on search)
+        if (this.systemApps.length > 0) {
+          Column({ space: 6 }) {
+            Row() {
+              Text(`系统应用 (${this.filteredApps(this.systemApps).length})`)
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Text(this.showSystemApps || this.appSearchQuery.trim().length > 0 ? '收起' : '展开')
+                .fontSize(12.5)
+                .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                .padding({ left: 8, top: 2, bottom: 2 })
+                .onClick(() => {
+                  this.showSystemApps = !this.showSystemApps;
+                })
+            }
+            .padding({ left: 4, right: 4 })
+            .width('100%')
+
+            if (this.showSystemApps || this.appSearchQuery.trim().length > 0) {
+              if (this.filteredApps(this.systemApps).length === 0) {
+                Text('未找到匹配的系统应用')
+                  .fontSize(13)
+                  .fontColor($r('app.color.text_secondary'))
+                  .textAlign(TextAlign.Center)
+                  .width('100%')
+                  .padding({ top: 16, bottom: 16 })
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(18)
+                  .border({ width: 0.5, color: $r('app.color.border_subtle') })
+              } else {
+                Column() {
+                  ForEach(this.filteredApps(this.systemApps), (app: InstalledGuestItem, idx: number) => {
+                    if (idx > 0) {
+                      Divider().color($r('app.color.border_subtle'))
+                    }
+                    this.installedAppRow(app)
+                  }, (app: InstalledGuestItem) => `${app.category ?? 'system'}_${app.bundleId}_${app.containerUuid ?? ''}_${app.moduleName}_${app.iconPath ?? ''}`)
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14 })
+                .backgroundColor($r('app.color.card_background'))
+                .borderRadius(18)
+                .border({ width: 0.5, color: $r('app.color.border_subtle') })
+              }
+            }
+          }
+          .width('100%')
+        }
+      }
+      .width('100%')
+    }
+  }
+
+  @Builder
+  private jailbreakCard() {
+    if (this.snapshot) {
+      Column({ space: 6 }) {
+        SectionHeader({
+          title: '越狱环境（Rootless / Sileo）',
+          trailing: this.snapshot.jailbreak?.sileoEnabled
+            ? '已启用'
+            : (this.snapshot.jailbreak?.bootstrapInstalled ? '已安装 /var/jb' : '未启用')
+        })
+
+        Column({ space: 12 }) {
+          Row({ space: 12 }) {
+            Column({ space: 2 }) {
+              Text('Sileo 与 Rootless 引导')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+              Text('在 /var/jb 部署 Procursus CLI、dpkg/apt 与 Sileo')
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+                .maxLines(2)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Button(this.snapshot.jailbreak?.sileoEnabled ? '停用' : '启用')
+              .height(32)
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .borderRadius(16)
+              .padding({ left: 15, right: 15 })
+              .backgroundColor(this.snapshot.jailbreak?.sileoEnabled
+                ? $r('app.color.inset_background')
+                : $r('sys.color.ohos_id_color_emphasize'))
+              .fontColor(this.snapshot.jailbreak?.sileoEnabled
+                ? $r('app.color.text_primary')
+                : '#FFFFFF')
+              .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
+              .opacity((this.snapshot.device.connected && !this.snapshot.job.running) ? 1 : 0.45)
+              .onClick(() => {
+                const cur = this.snapshot?.jailbreak?.sileoEnabled ?? false;
+                this.onRequestSileoToggle(!cur);
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          if (this.snapshot.jailbreak?.sileoEnabled) {
+            Divider().color($r('app.color.border_subtle'))
+
+            Row({ space: 12 }) {
+              Column({ space: 2 }) {
+                Text('Tweak 插件注入')
+                  .fontSize(14.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+                Text('同步 /var/jb/usr/lib/TweakInject 过滤名单并在重启后生效')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_secondary'))
+                  .maxLines(2)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Button(this.snapshot.jailbreak?.tweaksEnabled ? '关闭' : '开启')
+                .height(32)
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(16)
+                .padding({ left: 15, right: 15 })
+                .backgroundColor(this.snapshot.jailbreak?.tweaksEnabled
+                  ? $r('app.color.inset_background')
+                  : $r('app.color.status_warning'))
+                .fontColor(this.snapshot.jailbreak?.tweaksEnabled
+                  ? $r('app.color.text_primary')
+                  : '#FFFFFF')
+                .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
+                .opacity((this.snapshot.device.connected && !this.snapshot.job.running) ? 1 : 0.45)
+                .onClick(() => {
+                  const cur = this.snapshot?.jailbreak?.tweaksEnabled ?? false;
+                  this.onRequestTweaksToggle(!cur);
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            if (this.findSileoApp() !== undefined) {
+              Row({ space: 10 }) {
+                Button('打开 Sileo')
+                  .layoutWeight(1)
+                  .height(38)
+                  .fontSize(13.5)
+                  .fontWeight(FontWeight.Medium)
+                  .borderRadius(11)
+                  .backgroundColor($r('app.color.inset_background'))
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                  .onClick(() => {
+                    const sileo = this.findSileoApp();
+                    if (sileo) {
+                      this.onLaunchGuest(sileo);
+                    }
+                  })
+                Button('重装 Sileo.deb')
+                  .layoutWeight(1)
+                  .height(38)
+                  .fontSize(13.5)
+                  .fontWeight(FontWeight.Medium)
+                  .borderRadius(11)
+                  .backgroundColor($r('app.color.inset_background'))
+                  .fontColor($r('app.color.text_primary'))
+                  .enabled(!this.snapshot.job.running)
+                  .onClick(() => this.onPickLocalSileoDeb())
+              }
+              .width('100%')
+            } else {
+              Button('手动选择本地 Sileo.deb 安装')
+                .width('100%')
+                .height(38)
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(11)
+                .backgroundColor($r('app.color.inset_background'))
+                .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                .enabled(!this.snapshot.job.running)
+                .onClick(() => this.onPickLocalSileoDeb())
+            }
+          } else {
+            Button(this.snapshot.jailbreak?.localSileoDebReady
+              ? '已导入本地 Sileo.deb（点击更换）'
+              : '手动选择本地 Sileo.deb（免访问 GitHub）')
+              .width('100%')
+              .height(36)
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .borderRadius(11)
               .backgroundColor($r('app.color.inset_background'))
-              .onClick(() => this.onOpenHarmonios())
+              .fontColor(this.snapshot.jailbreak?.localSileoDebReady
+                ? $r('app.color.status_success')
+                : $r('app.color.text_secondary'))
+              .enabled(!this.snapshot.job.running)
+              .onClick(() => this.onPickLocalSileoDeb())
+          }
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(18)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      }
+      .width('100%')
+    }
+  }
+
+  @Builder
+  private componentGridCard() {
+    if (this.snapshot) {
+      Column({ space: 6 }) {
+        SectionHeader({
+          title: '运行环境组件与按需重建',
+          trailing: this.snapshot.bundledVersionCode > 0 ? `模板 v${this.snapshot.bundledVersionCode}` : ''
+        })
+
+        Column({ space: 10 }) {
+          Row({ space: 10 }) {
+            this.envGridCell(
+              '果易通',
+              this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : 'app · 未安装',
+              this.snapshot.device.hasLauncher,
+              '更新 app',
+              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              () => this.onUpdateSingleComponent('app')
+            )
+            this.envGridCell(
+              '运行库',
+              this.snapshot.device.hasRuntime ? `runtime · v${this.snapshot.device.versionCode}` : 'runtime · 未安装',
+              this.snapshot.device.hasRuntime,
+              '更新 runtime',
+              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              () => this.onUpdateSingleComponent('runtime')
+            )
+          }
+          .width('100%')
+
+          Row({ space: 10 }) {
+            this.envGridCell(
+              '共享缓存',
+              (this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
+                ? `ioscache · v${this.snapshot.device.versionCode}`
+                : (this.snapshot.device.hasIoscache ? 'ioscache · 待同步' : 'ioscache · 未安装'),
+              this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
+              '重建 ioscache',
+              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              () => this.onPickIpswAndUpdateComponent('ioscache')
+            )
+            this.envGridCell(
+              '系统守护',
+              this.snapshot.device.hasIossystm ? 'iossystm · 已安装' : 'iossystm · 未安装',
+              this.snapshot.device.hasIossystm === true,
+              '重建 system',
+              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              () => this.onPickIpswAndUpdateComponent('iossystm')
+            )
+          }
+          .width('100%')
+
+          Row({ space: 10 }) {
+            this.envGridCell(
+              '系统软件',
+              'sysapps · /Applications',
+              this.snapshot.device.hasIossystm === true,
+              '重建系统软件',
+              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              () => this.onPickIpswAndUpdateComponent('sysapps')
+            )
+            this.envGridCell(
+              '字体资源',
+              'fonts · 字体与着色器',
+              this.snapshot.ioscacheSoReady,
+              '重建字体资源',
+              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              () => this.onPickIpswAndUpdateComponent('fonts')
+            )
+          }
+          .width('100%')
+
+          Column({ space: 8 }) {
+            Row({ space: 8 }) {
+              SymbolGlyph(this.snapshot.device.hasIossystm ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
+                .fontSize(15)
+                .fontColor([this.snapshot.device.hasIossystm ? $r('app.color.status_success') : $r('app.color.status_warning')])
+              Column({ space: 2 }) {
+                Text('系统镜像（RootFS 按目录树重建）')
+                  .fontSize(13.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+                Text('勾选需要重建的目录，跳过其余目录大幅提速')
+                  .fontSize(11.5)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+            }
+            .width('100%')
+
+            Button('选择目录树重建 RootFS…')
+              .width('100%')
+              .height(34)
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .borderRadius(10)
+              .backgroundColor($r('app.color.card_background'))
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+              .opacity((this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running) ? 1 : 0.45)
+              .onClick(() => this.onOpenRootfsTreePicker())
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor($r('app.color.inset_background'))
+          .borderRadius(14)
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(18)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      }
+      .width('100%')
+    }
+  }
+
+  @Builder
+  private ipswImportCard() {
+    Column({ space: 6 }) {
+      SectionHeader({ title: 'iOS 系统固件 (.ipsw)' })
+
+      Column({ space: 12 }) {
+        Column({ space: 3 }) {
+          Text(RECOMMENDED_IPSW_TITLE)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .width('100%')
+          Text(`${RECOMMENDED_IPSW_FILENAME} · 约 11.2 GB`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+        }
+        .width('100%')
+
+        Row({ space: 10 }) {
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.arrow_down_circle'))
+                .fontSize(15)
+                .fontColor([$r('app.color.text_primary')])
+              Text('下载固件')
+                .fontSize(13.5)
+                .fontColor($r('app.color.text_primary'))
+            }
+          }
+            .layoutWeight(1)
+            .height(38)
+            .borderRadius(11)
+            .backgroundColor($r('app.color.inset_background'))
+            .enabled(!this.isCriticalJobLocked())
+            .onClick(() => this.onOpenIpswDownload())
+
+          Button() {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.link'))
+                .fontSize(15)
+                .fontColor([$r('app.color.text_primary')])
+              Text('复制链接')
+                .fontSize(13.5)
+                .fontColor($r('app.color.text_primary'))
+            }
+          }
+            .layoutWeight(1)
+            .height(38)
+            .borderRadius(11)
+            .backgroundColor($r('app.color.inset_background'))
+            .enabled(!this.isCriticalJobLocked())
+            .onClick(() => this.onCopyIpswUrl())
+        }
+        .width('100%')
+
+        Button() {
+          Row({ space: 7 }) {
+            SymbolGlyph($r('sys.symbol.folder_fill'))
+              .fontSize(16)
+              .fontColor(['#FFFFFF'])
+            Text(this.isCriticalJobLocked() ? '正在安装运行环境...' : '选择 .ipsw 安装 / 重装完整环境')
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+        }
+          .width('100%')
+          .height(44)
+          .borderRadius(12)
+          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+          .onClick(() => this.onPickAndImportIpsw())
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(20)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private envTab() {
+    Column({ space: 16 }) {
+      this.jailbreakCard()
+      this.componentGridCard()
+      this.ipswImportCard()
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private settingsTab() {
+    if (this.snapshot) {
+      Column({ space: 16 }) {
+        // 1. Wireless debugging connection
+        Column({ space: 6 }) {
+          SectionHeader({ title: '无线调试连接' })
+
+          Column({ space: 10 }) {
+            Row({ space: 8 }) {
+              TextInput({ placeholder: '127.0.0.1:端口', text: this.hdcAddrInput })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(14)
+                .fontColor($r('app.color.text_primary'))
+                .placeholderColor($r('app.color.text_secondary'))
+                .backgroundColor($r('app.color.inset_background'))
+                .borderRadius(11)
+                .onChange((val: string) => {
+                  this.hdcAddrInput = val;
+                })
+              Button(this.connecting ? '连接中' : '重连')
+                .height(40)
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(11)
+                .padding({ left: 16, right: 16 })
+                .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+                .fontColor('#FFFFFF')
+                .enabled(!this.connecting)
+                .onClick(() => this.onConnectHdc())
+            }
+            .width('100%')
+
+            Divider().color($r('app.color.border_subtle'))
+
+            CheckItemRow({
+              title: '当前设备',
+              detail: `${this.snapshot.device.model || '未知设备'} · 可用空间 ${formatBytes(this.snapshot.device.freeBytes)}`,
+              ok: this.snapshot.device.connected
+            })
+            Divider().color($r('app.color.border_subtle'))
+            CheckItemRow({
+              title: '设备标识 (UDID)',
+              detail: this.snapshot.device.udid || '未获取',
+              ok: this.snapshot.device.udid.length > 0
+            })
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor($r('app.color.card_background'))
+          .borderRadius(18)
+          .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        }
+        .width('100%')
+
+        // 2. Developer signing
+        Column({ space: 6 }) {
+          SectionHeader({ title: '签名与开发者账号' })
+
+          Column({ space: 10 }) {
+            CheckItemRow({
+              title: '签名证书',
+              detail: this.snapshot.signingSummary,
+              ok: this.snapshot.signingReady
+            })
+            if (this.snapshot.huaweiAuth.authenticated) {
+              Divider().color($r('app.color.border_subtle'))
+              CheckItemRow({
+                title: '华为账号',
+                detail: `${this.snapshot.huaweiAuth.userName}（${this.snapshot.huaweiAuth.realName ? '已实名 · 180 天' : '未实名 · 14 天'}）`,
+                ok: true
+              })
+            }
+            Button(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .borderRadius(11)
+              .backgroundColor($r('app.color.inset_background'))
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
+              .onClick(() => this.onStartHuaweiSign())
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor($r('app.color.card_background'))
+          .borderRadius(18)
+          .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        }
+        .width('100%')
+
+        // 3. Diagnostics & About
+        Column({ space: 6 }) {
+          SectionHeader({ title: '诊断与关于' })
+
+          Column({ space: 0 }) {
+            Row() {
+              Text('安装器版本')
+                .fontSize(14)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+              Text(this.installerVersionCode > 0
+                ? `v${this.installerVersionName} (${this.installerVersionCode})`
+                : `v${this.installerVersionName}`)
+                .fontSize(13.5)
+                .fontColor($r('app.color.text_secondary'))
+            }
+            .width('100%')
+            .padding({ top: 12, bottom: 12 })
+
+            Divider().color($r('app.color.border_subtle'))
+
+            Row() {
+              Text('运行环境 versionCode')
+                .fontSize(14)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+              Text(`设备 ${this.snapshot.device.versionCode || '-'} / 模板 ${this.snapshot.bundledVersionCode || '-'}`)
+                .fontSize(13)
+                .fontFamily('monospace')
+                .fontColor($r('app.color.text_secondary'))
+            }
+            .width('100%')
+            .padding({ top: 12, bottom: 12 })
+
+            Divider().color($r('app.color.border_subtle'))
+
+            Row() {
+              Text('GitHub')
+                .fontSize(14)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+              Row({ space: 4 }) {
+                Text(AUTHOR_GITHUB_HANDLE)
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.link_accent'))
+                SymbolGlyph($r('sys.symbol.chevron_right'))
+                  .fontSize(12)
+                  .fontColor([$r('app.color.text_secondary')])
+              }
+            }
+            .width('100%')
+            .padding({ top: 12, bottom: 12 })
+            .onClick(() => this.onOpenUrl(AUTHOR_GITHUB_URL))
+
+            Divider().color($r('app.color.border_subtle'))
+
+            Button() {
+              Row({ space: 8 }) {
+                if (this.exportingLogs) {
+                  LoadingProgress()
+                    .width(15)
+                    .height(15)
+                    .color($r('sys.color.ohos_id_color_emphasize'))
+                } else {
+                  SymbolGlyph($r('sys.symbol.share'))
+                    .fontSize(15)
+                    .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+                }
+                Text(this.exportingLogs ? '正在采集诊断日志...' : '导出并分享最近诊断日志 (.log)')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              }
+            }
+              .width('100%')
+              .height(40)
+              .margin({ top: 12, bottom: 6 })
+              .borderRadius(11)
+              .backgroundColor($r('app.color.inset_background'))
+              .enabled(!this.exportingLogs)
+              .onClick(() => this.onExportAndShareLogs())
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 4, bottom: 10 })
+          .backgroundColor($r('app.color.card_background'))
+          .borderRadius(18)
+          .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        }
+        .width('100%')
+
+        // 4. Isolated Danger Zone
+        Column({ space: 6 }) {
+          SectionHeader({ title: '危险操作' })
+
+          Column({ space: 10 }) {
+            Text('清空 iOS 用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。')
+              .fontSize(12.5)
+              .lineHeight(18)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
 
             Button() {
               Row({ space: 6 }) {
@@ -3120,284 +3556,111 @@ struct Index {
                   .fontSize(15)
                   .fontColor([$r('app.color.status_danger')])
                 Text('恢复出厂设置')
-                  .fontSize(13.5)
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.status_danger'))
               }
             }
-              .layoutWeight(1)
-              .height(38)
-              .borderRadius(10)
-              .backgroundColor($r('app.color.inset_background'))
+              .width('100%')
+              .height(42)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.danger_soft'))
               .enabled(this.snapshot.device.connected && !this.snapshot.job.running)
+              .opacity((this.snapshot.device.connected && !this.snapshot.job.running) ? 1 : 0.45)
               .onClick(() => this.onConfirmFactoryReset())
           }
           .width('100%')
-        }
-      }
-      .width('100%')
-      .padding(14)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(16)
-      .border({ width: 0.5, color: $r('app.color.border_subtle') })
-
-      this.installQueueCard()
-
-      this.jobProgressCard()
-
-      if (this.snapshot) {
-        Column({ space: 12 }) {
-          if (this.snapshot.device.installedApps.length === 0) {
-            Row() {
-              Text('已安装应用')
-                .fontSize(12.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_secondary'))
-              Blank()
-              if (this.snapshot.device.versionCode > 0) {
-                Text(`vCode ${this.snapshot.device.versionCode}`)
-                  .fontSize(11.5)
-                  .fontFamily('monospace')
-                  .fontColor($r('app.color.text_secondary'))
-              }
-            }
-            .padding({ left: 4, right: 4 })
-            .width('100%')
-
-            Text('暂无已安装的应用，支持多选 .ipa / .tipa / .app / .deb 排队安装。')
-              .fontSize(13)
-              .fontColor($r('app.color.text_secondary'))
-              .textAlign(TextAlign.Center)
-              .width('100%')
-              .padding({ top: 22, bottom: 22, left: 16, right: 16 })
-              .backgroundColor($r('app.color.card_background'))
-              .borderRadius(16)
-              .border({ width: 0.5, color: $r('app.color.border_subtle') })
-          } else {
-            // User-installed apps grouped in one clean card
-            Column({ space: 6 }) {
-              Row() {
-                Text(`用户应用 (${this.userApps.length})`)
-                  .fontSize(12.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_secondary'))
-                Blank()
-                if (this.snapshot.device.versionCode > 0) {
-                  Text(`vCode ${this.snapshot.device.versionCode}`)
-                    .fontSize(11.5)
-                    .fontFamily('monospace')
-                    .fontColor($r('app.color.text_secondary'))
-                }
-              }
-              .padding({ left: 4, right: 4 })
-              .width('100%')
-
-              if (this.userApps.length === 0) {
-                Text('暂无用户安装的应用，支持多选 .ipa / .tipa / .app / .deb 排队安装。')
-                  .fontSize(13)
-                  .fontColor($r('app.color.text_secondary'))
-                  .textAlign(TextAlign.Center)
-                  .width('100%')
-                  .padding({ top: 18, bottom: 18, left: 16, right: 16 })
-                  .backgroundColor($r('app.color.card_background'))
-                  .borderRadius(16)
-                  .border({ width: 0.5, color: $r('app.color.border_subtle') })
-              } else {
-                Column() {
-                  ForEach(this.userApps, (app: InstalledGuestItem, idx: number) => {
-                    if (idx > 0) {
-                      Divider().color($r('app.color.border_subtle'))
-                    }
-                    this.installedAppRow(app)
-                  }, (app: InstalledGuestItem) => `${app.category ?? 'user'}_${app.bundleId}_${app.containerUuid ?? ''}_${app.moduleName}_${app.iconPath ?? ''}`)
-                }
-                .width('100%')
-                .padding({ left: 14, right: 14 })
-                .backgroundColor($r('app.color.card_background'))
-                .borderRadius(16)
-                .border({ width: 0.5, color: $r('app.color.border_subtle') })
-              }
-            }
-            .width('100%')
-
-            // System apps cleanly separated in a collapsible grouped card
-            if (this.systemApps.length > 0) {
-              Column({ space: 6 }) {
-                Row() {
-                  Text(`系统应用 (${this.systemApps.length})`)
-                    .fontSize(12.5)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.text_secondary'))
-                  Blank()
-                  Text(this.showSystemApps ? '收起' : '展开')
-                    .fontSize(12)
-                    .fontColor($r('sys.color.ohos_id_color_emphasize'))
-                    .padding({ left: 8, top: 2, bottom: 2 })
-                    .onClick(() => {
-                      this.showSystemApps = !this.showSystemApps;
-                    })
-                }
-                .padding({ left: 4, right: 4, top: 2 })
-                .width('100%')
-
-                if (this.showSystemApps) {
-                  Column() {
-                    ForEach(this.systemApps, (app: InstalledGuestItem, idx: number) => {
-                      if (idx > 0) {
-                        Divider().color($r('app.color.border_subtle'))
-                      }
-                      this.installedAppRow(app)
-                    }, (app: InstalledGuestItem) => `${app.category ?? 'user'}_${app.bundleId}_${app.containerUuid ?? ''}_${app.moduleName}_${app.iconPath ?? ''}`)
-                  }
-                  .width('100%')
-                  .padding({ left: 14, right: 14 })
-                  .backgroundColor($r('app.color.card_background'))
-                  .borderRadius(16)
-                  .border({ width: 0.5, color: $r('app.color.border_subtle') })
-                }
-              }
-              .width('100%')
-            }
-          }
+          .padding(16)
+          .backgroundColor($r('app.color.card_background'))
+          .borderRadius(18)
+          .border({ width: 0.8, color: $r('app.color.danger_soft') })
         }
         .width('100%')
       }
+      .width('100%')
     }
-    .width('100%')
+  }
+
+  @Builder
+  private bottomTabItem(idx: number, label: string, icon: Resource, activeIcon: Resource) {
+    Column({ space: 2 }) {
+      SymbolGlyph(this.activeTab === idx ? activeIcon : icon)
+        .fontSize(22)
+        .fontColor([this.activeTab === idx
+          ? $r('sys.color.ohos_id_color_emphasize')
+          : $r('app.color.text_secondary')])
+        .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_OPACITY)
+        .translate({ y: this.activeTab === idx ? -2 : 0 })
+        .animation({ duration: 220, curve: Curve.FastOutSlowIn })
+      Text(label)
+        .fontSize(10.5)
+        .fontWeight(this.activeTab === idx ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.activeTab === idx
+          ? $r('sys.color.ohos_id_color_emphasize')
+          : $r('app.color.text_secondary'))
+    }
+    .layoutWeight(1)
+    .height(58)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .onClick(() => {
+      if (!this.isCriticalJobLocked()) {
+        this.activeTab = idx;
+      } else {
+        this.showToast('当前环境安装进行中，请等待或取消');
+      }
+    })
+  }
+
+  private dailyTabTitle(): string {
+    if (this.activeTab === 1) return '环境';
+    if (this.activeTab === 2) return '设置';
+    return '应用';
   }
 
   build() {
-    Column() {
-      // Top header + tappable 4-step navigator
-      Column({ space: 12 }) {
-        Row({ space: 8 }) {
-          Text('果易通安装器')
-            .fontSize(20)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-          Blank()
-          Row({ space: 5 }) {
-            Circle({ width: 7, height: 7 })
-              .fill(this.snapshot?.device.connected ? $r('app.color.status_success') : $r('app.color.status_warning'))
-            Text(this.connecting ? '连接中' : (this.snapshot?.device.connected ? '已连接' : '未连接'))
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.snapshot?.device.connected ? $r('app.color.status_success') : $r('app.color.status_warning'))
-          }
-          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-          .backgroundColor($r('app.color.inset_background'))
-          .borderRadius(10)
-          .enabled(!this.isStep3InstallLocked())
-          .opacity(this.isStep3InstallLocked() ? 0.45 : 1)
-          .onClick(() => {
-            if (this.isStep3InstallLocked()) {
-              return;
-            }
-            this.step = 0;
-          })
-
-          Row({ space: 4 }) {
-            if (this.exportingLogs) {
-              LoadingProgress()
-                .width(12)
-                .height(12)
-                .color($r('app.color.text_secondary'))
-            }
-            Text(this.exportingLogs ? '采集中' : '日志')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_secondary'))
-          }
-          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
-          .backgroundColor($r('app.color.inset_background'))
-          .borderRadius(10)
-          .enabled(!this.exportingLogs)
-          .opacity(this.exportingLogs ? 0.55 : 1)
-          .onClick(() => {
-            this.onExportAndShareLogs();
-          })
-
-          Text('关于')
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_secondary'))
-            .padding({ left: 9, right: 9, top: 4, bottom: 4 })
-            .backgroundColor($r('app.color.inset_background'))
-            .borderRadius(10)
-            .enabled(!this.isStep3InstallLocked())
-            .opacity(this.isStep3InstallLocked() ? 0.45 : 1)
-            .onClick(() => {
-              if (this.isStep3InstallLocked()) {
-                return;
-              }
-              this.aboutSheetVisible = true;
-            })
-        }
-        .width('100%')
-
-        if (this.isConnected()) {
-          Row({ space: 6 }) {
-            ForEach(['1 连接', '2 签名', '3 固件', '4 应用'], (label: string, idx: number) => {
-              Text(label)
-                .fontSize(12.5)
-                .fontWeight(this.step === idx ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.step === idx
-                  ? $r('sys.color.ohos_id_color_text_primary_contrary')
-                  : $r('app.color.text_secondary'))
-                .textAlign(TextAlign.Center)
-                .layoutWeight(1)
-                .height(32)
-                .backgroundColor(this.step === idx
-                  ? $r('sys.color.ohos_id_color_emphasize')
-                  : $r('app.color.inset_background'))
-                .borderRadius(16)
-                .enabled(!this.isStep3InstallLocked())
-                .opacity((this.isStep3InstallLocked() && this.step !== idx) || !this.canEnterStep(idx) ? 0.45 : 1)
-                .onClick(() => {
-                  this.tryNavigateToStep(idx);
-                })
-            }, (label: string) => label)
-          }
-          .width('100%')
-        }
-      }
-      .width('100%')
-      .padding({ left: 20, right: 20, top: this.safeTop + 12, bottom: 10 })
-      .bindSheet(this.aboutSheetVisible, this.aboutSheet(), {
-        height: SheetSize.FIT_CONTENT,
-        dragBar: true,
-        backgroundColor: $r('app.color.page_background'),
-        onDisappear: () => {
-          this.aboutSheetVisible = false;
-        }
-      })
-
+    Stack({ alignContent: Alignment.TopStart }) {
+      // Layer 1: Full-bleed Scrollable Canvas (scrolls cleanly behind frosted top & bottom bars)
       Scroll() {
-        Column({ space: 16 }) {
-          if (!this.isConnected() || this.step === 0) {
-            this.step1WirelessHdc()
-          } else if (this.step === 1) {
-            this.step2Signing()
-          } else if (this.step === 2) {
-            this.step3ImportIpsw()
+        Column({ space: 14 }) {
+          if (this.isDailyMode()) {
+            if (this.activeTab === 0) {
+              this.appsTab()
+            } else if (this.activeTab === 1) {
+              this.envTab()
+            } else {
+              this.settingsTab()
+            }
           } else {
-            this.step4InstallIpa()
-          }
-
-          if (this.isConnected() && this.step !== 2 && this.step !== 3) {
-            this.jobProgressCard()
+            if (this.setupStep === 0) {
+              this.wizardConnectStep()
+            } else if (this.setupStep === 1) {
+              this.wizardSignStep()
+            } else {
+              this.wizardFirmwareStep()
+            }
           }
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: 8, bottom: (!this.isConnected() || this.step >= 3) ? Math.max(24, this.safeBottom + 16) : 20 })
+        .padding({
+          left: 16,
+          right: 16,
+          top: this.isDailyMode()
+            ? Math.max(66, this.safeTop + 62)
+            : Math.max(108, this.safeTop + 104),
+          bottom: this.isDailyMode()
+            ? Math.max(112, this.safeBottom + (this.shouldShowTaskDock() ? 164 : 100))
+            : Math.max(40, this.safeBottom + (this.shouldShowTaskDock() ? 96 : 28))
+        })
       }
       .width('100%')
-      .layoutWeight(1)
-      .align(Alignment.Top)
+      .height('100%')
       .scrollBar(BarState.Off)
+      .align(Alignment.Top)
       .bindSheet(this.rootfsTreeSheetVisible, this.rootfsTreePickerSheet(), {
         height: SheetSize.LARGE,
         showClose: false,
-        backgroundColor: $r('app.color.page_background'),
+        dragBar: true,
         onDisappear: () => {
           if (this.rootfsTreeSheetVisible) {
             this.onDismissRootfsTreePicker(true);
@@ -3405,40 +3668,159 @@ struct Index {
         }
       })
 
-      // Bottom wizard navigation bar (only shown when connected and before Step 4)
-      if (this.isConnected() && this.step < 3) {
-        Row({ space: 12 }) {
-          if (this.step > 0) {
-            Button('上一步')
-              .layoutWeight(1)
-              .height(44)
-              .borderRadius(12)
+      // Layer 2: ClashBox-style Frosted Translucent Top Bar
+      Column({ space: 10 }) {
+        Row({ space: 10 }) {
+          Text(this.isDailyMode() ? this.dailyTabTitle() : '果易通安装器')
+            .fontSize(26)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Blank()
+
+          if (this.isDailyMode() && this.activeTab === 0) {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              SymbolGlyph($r('sys.symbol.plus'))
+                .fontSize(20)
+                .fontColor([$r('app.color.text_primary')])
+            }
+              .width(38)
+              .height(38)
               .backgroundColor($r('app.color.inset_background'))
-              .fontColor($r('app.color.text_primary'))
-              .enabled(!this.isStep3InstallLocked())
-              .opacity(this.isStep3InstallLocked() ? 0.45 : 1)
-              .onClick(() => {
-                if (this.isStep3InstallLocked()) {
-                  return;
-                }
-                this.step = Math.max(0, this.step - 1);
-              })
+              .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
+              .onClick(() => this.onPickAndInstallIpa())
           }
-          Button('下一步')
-            .layoutWeight(1)
-            .height(44)
-            .borderRadius(12)
-            .enabled(!this.isStep3InstallLocked() && this.canEnterStep(Math.min(3, this.step + 1)))
-            .opacity(this.isStep3InstallLocked() || !this.canEnterStep(Math.min(3, this.step + 1)) ? 0.45 : 1)
-            .onClick(() => {
-              this.tryNavigateToStep(Math.min(3, this.step + 1));
-            })
+
+          if (!this.isDailyMode()) {
+            Row({ space: 4 }) {
+              if (this.exportingLogs) {
+                LoadingProgress()
+                  .width(12)
+                  .height(12)
+                  .color($r('app.color.text_secondary'))
+              }
+              Text(this.exportingLogs ? '采集中' : '日志')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_secondary'))
+            }
+            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .backgroundColor($r('app.color.inset_background'))
+            .borderRadius(16)
+            .enabled(!this.exportingLogs)
+            .onClick(() => this.onExportAndShareLogs())
+          }
+
+          Row({ space: 6 }) {
+            Circle({ width: 7, height: 7 })
+              .fill(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
+            Text(this.connecting
+              ? '连接中'
+              : (this.isConnected()
+                ? (this.snapshot?.device.model || '已连接')
+                : '未连接'))
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .padding({ left: 11, right: 11, top: 7, bottom: 7 })
+          .backgroundColor($r('app.color.inset_background'))
+          .borderRadius(16)
+          .onClick(() => {
+            if (this.isDailyMode()) {
+              this.activeTab = 2;
+            } else {
+              this.tryNavigateSetupStep(0);
+            }
+          })
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: 10, bottom: Math.max(16, this.safeBottom + 10) })
-        .backgroundColor($r('app.color.card_background'))
-        .border({ width: { top: 0.5 }, color: $r('app.color.border_subtle') })
+        .alignItems(VerticalAlign.Center)
+
+        if (!this.isDailyMode()) {
+          Row({ space: 8 }) {
+            ForEach(['1 连接', '2 签名', '3 环境'], (label: string, idx: number) => {
+              Text(label)
+                .fontSize(12.5)
+                .fontWeight(this.setupStep === idx ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.setupStep === idx
+                  ? $r('sys.color.ohos_id_color_text_primary_contrary')
+                  : $r('app.color.text_secondary'))
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .height(32)
+                .backgroundColor(this.setupStep === idx
+                  ? $r('sys.color.ohos_id_color_emphasize')
+                  : $r('app.color.inset_background'))
+                .borderRadius(16)
+                .onClick(() => this.tryNavigateSetupStep(idx))
+            })
+          }
+          .width('100%')
+        }
       }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: Math.max(12, this.safeTop + 8), bottom: 10 })
+      .backgroundColor($r('app.color.topbar_blur'))
+      .backdropBlur(28)
+      .bindSheet(this.taskSheetVisible, this.taskDetailSheet(), {
+        height: SheetSize.MEDIUM,
+        showClose: false,
+        dragBar: true,
+        onDisappear: () => {
+          this.taskSheetVisible = false;
+        }
+      })
+
+      // Layer 3: ClashBox-style Floating Task Capsule + Floating Frosted Pill TabBar & Circular Control Button
+      Column({ space: 10 }) {
+        if (this.shouldShowTaskDock()) {
+          this.globalTaskDock()
+        }
+
+        if (this.isDailyMode()) {
+          Row({ space: 12 }) {
+            // Floating Frosted Tab Pill (ClashBox FloatBar)
+            Row() {
+              this.bottomTabItem(0, '应用', $r('sys.symbol.house'), $r('sys.symbol.house_fill'))
+              this.bottomTabItem(1, '环境', $r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_grid_2x2'))
+              this.bottomTabItem(2, '设置', $r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'))
+            }
+            .layoutWeight(1)
+            .height(60)
+            .padding({ left: 8, right: 8 })
+            .borderRadius(30)
+            .backgroundColor($r('app.color.float_bar_blur'))
+            .backdropBlur(30)
+            .shadow({ radius: 15, offsetY: 4, color: $r('app.color.float_shadow') })
+
+            // Companion Circular Floating Launch Button (ClashBox FloatControlButton)
+            Row() {
+              SymbolGlyph($r('sys.symbol.play_fill'))
+                .fontSize(25)
+                .fontColor([Color.White])
+            }
+            .width(60)
+            .height(60)
+            .borderRadius(30)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .shadow({ radius: 15, offsetY: 4, color: $r('app.color.accent_shadow') })
+            .onClick(() => this.onOpenHarmonios())
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+      }
+      .width('100%')
+      .padding({
+        left: 16,
+        right: 16,
+        bottom: Math.max(14, this.safeBottom + 6)
+      })
+      .position({ bottom: 0 })
     }
     .width('100%')
     .height('100%')
@@ -3446,7 +3828,13 @@ struct Index {
     .bindSheet(this.authSheetVisible, this.huaweiAuthSheet(), {
       height: SheetSize.LARGE,
       showClose: false,
-      backgroundColor: $r('app.color.page_background')
+      onDisappear: () => {
+        if (this.authSheetVisible) {
+          cancelHuaweiSign();
+          this.authSheetVisible = false;
+          this.authUrl = '';
+        }
+      }
     })
   }
 }

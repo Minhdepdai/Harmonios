@@ -798,12 +798,18 @@ dependencies = [
 name = "harmonios-ohos-installer"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "harmonios-converter",
  "harmonios-installer-core",
  "hdc",
+ "lzma-rs",
  "plist",
+ "ruzstd",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
+ "ureq",
  "zip 0.6.6",
 ]
 

@@ -1,3 +1,42 @@
+### 2026-12-18 `ohos-installer` UI 重构（对标 `ClashBox` HarmonyOS NEXT 悬浮毛玻璃 + 双态 3-Tab，已本地构建验证，未上机目视）
+
+1. **参考 [ClashBox](file:///Users/oboard/Development/Harmonios/external_refs/ClashBox)（`master` 分支 `FloatBar.ets` / `FloatControlButton.ets` / `TopBar.ets` / `HomePage.ets`）完成 `ohos-installer` 界面重构**：
+   - [color.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/base/element/color.json) / [dark/color.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/dark/element/color.json)：切至 HarmonyOS NEXT 标准画布底色（`#F1F3F5` / `#000000`）、无边框卡片（`#FFFFFF` / `#1C1C1E`）、柔和胶囊填充（`#0D000000` / `#1AFFFFFF`）与毛玻璃/阴影色板（`float_bar_blur` / `topbar_blur` / `float_shadow` / `accent_shadow`）；
+   - [CommonRows.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/components/CommonRows.ets) + [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)：
+     - **双态架构**：未就绪时为聚焦 3 步首次引导（`1 连接` → `2 签名` → `3 环境`）；环境就绪后自动进入日常 3-Tab 控制台（`应用` / `环境` / `设置`）；
+     - **ClashBox 悬浮毛玻璃外壳**：全屏滚动画布从半透明模糊顶栏（`backdropBlur(28)`）与底部悬浮毛玻璃胶囊 Tab（`borderRadius(30)` + `backdropBlur(30)` + `MULTIPLE_OPACITY` 图标动效）下方顺滑穿行；右侧独立 `60×60` 圆形主题色悬浮启动按钮（`play_fill` + 强调色光晕阴影）随时一键启动果易通；
+     - **页面职责收敛**：`应用` Tab 顶部采用 2 列 Bento 卡片 + 应用搜索 + 默认折叠系统应用；`环境` Tab 聚合 Rootless/Sileo 越狱、2×2 组件按需重建与 IPSW/RootFS 目录树；`设置` Tab 聚合无线调试、华为签名、诊断日志/关于并将「恢复出厂设置」隔离至底部危险操作区；
+     - **全局悬浮任务胶囊**：任意后台任务/安装队列均在底部悬浮条上方实时显示，点击弹出半模态详情 Sheet 查看队列与滚动日志。
+2. **本地验证证据（待真机目视验收）**：
+   - `./ohos-installer/scripts/package_installer.sh --no-daemon`：`CompileArkTS` + `PackageHap` 0 错误通过，产出 [Installer-1000701-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000701-unsigned.hap)（`25.42 MB`）。
+
+### 2026-12-18 `ohos-installer` Rootless 越狱方案（对标 `iDroid` Sileo / Procursus / Tweak 配置，已本地单测与全量打包验证，未上机实测）
+
+1. **参考 `external_refs/iDroid` 实现并落地到 `ohos-installer`**：
+   - [jailbreak.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/jailbreak.rs)：
+     - 复用与 `iDroid` `tools/fwprep/sileo.go` 一致的上游固定版本清单（`bootstrap-iphoneos-arm64.tar.zst` `20,772,810 B` 与 `org.coolstar.sileo_2.5.1_iphoneos-arm64.deb` `2,909,972 B`，严格校验大小与 SHA-256），按需经 HTTPS 下载至 `sileo-download/`；
+     - 纯 Rust 组装 `/private/var/jb` tar 镜像：解压 Procursus `tar.zst` 与 Sileo `.deb`（`ar` + `control.tar.*`/`data.tar.*`），写入 `org.coolstar.sileo.list`，锁定 `launchctl`（`hold` + `99:1.2.0-harmonios`），补齐虚拟包（`firmware`/`cy+os.ios`/`cy+cpu.arm64`/`org.swift.libswift`/`libkrw0-plugin`），写入 `sbreload`/`ldrestart`/`reboot`/`launchctl`/`uicache` shims、`.installed_dopamine`、APT/dpkg 目录、`TweakInject`/`DynamicLibraries` 软链与 `/bin/sh -> /var/jb/bin/sh`；
+     - 实现对标 `tools/fwprep/pkgjobs.go` 的 `sync_package_jobs_in_plist`（将 `/var/jb/Library/LaunchDaemons/*.plist` 合并进 `System/Library/xpc/launchd.plist` 的 `fun.oboard.harmonios.package.*` 命名空间，跳过 `us.diatr.shshd` 与冲突 Label/MachServices；关闭时自动清理）与 `collect_tweak_daemons`（扫描 `TweakInject`/`DynamicLibraries` 的 `Filter.Executables` 写入 `System/Library/Caches/harmonios/tweak-daemons`）。
+   - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) / [lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs)：
+     - 新增 `start_set_sileo_enabled` / `start_set_tweaks_enabled` 后台任务、`JailbreakStatus` 快照状态（实时探测设备 `ios-root/private/var/jb` 安装状态）与持久化开关；
+     - 首次开启时下载并解压 `/private/var/jb`（带 `.sileo-installing` 断点保护），若签名与 `ioscache` 就绪则自动走 `run_install_ipa_inner` 编译并签名 `Sileo.app`；二次开启仅刷新受管运行时与虚拟包，不覆盖用户已装/已卸载的软件包；
+     - 同步写入 `ios-root/System/Library/Caches/harmonios/jailbreak.json`、`launchd.plist` 与 `tweak-daemons`。
+   - [napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp) / [Index.d.ts](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/types/libhm_installer/Index.d.ts) / [InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets) / [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)：
+     - 在安装器第 4 步（应用页）新增「越狱环境（Rootless / Sileo）」卡片，提供「Sileo 与 Rootless 引导」及二级「Tweak 插件注入」开关、确认提示弹窗与实时进度条/日志展示。
+   - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：启动 `/sbin/launchd` 前读取 `ios-root/System/Library/Caches/harmonios/jailbreak.json`，启用时自动前置 `/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin` 到 `PATH`。
+2. **本地验证证据（尚未上机实测）**：
+   - `cargo test --manifest-path ohos-installer/rust/Cargo.toml`：6/6 单元测试全部通过（含 `jb_relative_name`、`ensure_virtual_packages`、`sync_package_jobs_in_plist`、`collect_tweak_daemons`）；
+   - `./ohos-installer/scripts/package_installer.sh --no-daemon`：`aarch64-unknown-linux-ohos` Rust 交叉编译 + C++ N-API + ArkTS + HAP 打包全部 0 错误通过（产出 `Installer-1000700-unsigned.hap`，`25.38 MB`）。
+- **真机踩坑修复（`MRT-AL10`）**：HarmonyOS 沙盒禁止 POSIX `symlink()` / `link()`（`tar -xmof` 解压 `/private/var/jb` 报 `can't link ... Operation not permitted`、`HM_TAR_ERR rc=1`）。已将 [jailbreak.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/jailbreak.rs) 中全部 `EntryType::Symlink` / `EntryType::Link` 与 [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) 中的 `ln -s` 统一改为 Harmonios 虚拟软链常规文件（`\x7fHMSYMLINK1\n<target>`），单测 6/6 通过并重打 [Installer-1000703-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000703-unsigned.hap)（`25.42 MB`）。
+- **真机踩坑修复 2（`Sileo.app` 未出现在桌面）**：
+  - 现场排查 `10.0.0.140:37269` 确认 `ios-root/private/var/jb/Applications/Sileo.app` 与 `jailbreak.json` 均已就位，但 `bm dump` 与 `private/var/containers/Bundle/Application/` 无 `Sileo`；
+  - 根因：`ohos-installer` 启动时未设置 `TMPDIR`，导致 `tools/converter/src/deb.rs::extract_deb_app` 写 `/tmp` 报 `Permission denied`，且此前逻辑将 `run_install_ipa_inner` 失败静默降级为 `[WARN]`；
+  - 修复（[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[jailbreak.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/jailbreak.rs)）：`OhosInstallerEngine::init` 设置 `TMPDIR=<files_dir>/tmp`；新增 `download_sileo_deb_only`，无论首次或二次启用只要 `org.coolstar.SileoStore` 未注册，均自动编译签名安装 `Sileo.app` 并清除 `*.csstore` 触发桌面图标刷新；已重打 [Installer-1000705-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000705-unsigned.hap)（`25.43 MB`）。
+- **免 GitHub 依赖 / Sileo.deb 可跳过与手动导入**（[jailbreak.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/jailbreak.rs)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）：
+  - 启用 Rootless 引导时若无法访问 GitHub 下载 `Sileo.deb`，自动跳过而不中断 `/private/var/jb` 引导安装；
+  - 新增 `importSileoDeb` 全链路与「环境」页「手动选择本地 Sileo.deb」按钮：未启用越狱前可预导入免访问 GitHub，启用越狱后可随时手动选择本地 `.deb` 直接编译签名安装 `Sileo.app`。
+- **待真机验证**：重装 [Installer-1000705-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000705-unsigned.hap)（`25.44 MB`）后，验证停用再启用或点击「手动选择本地 Sileo.deb 安装」完成 `Sileo.app` 注册与桌面显示。
+
 ### 2026-12-18 真机验证（`vCode 1000688`–`1000691`）：`Settings -> About/Storage` 打通、前台 VA 槽防饿死、Celosia 壁纸恢复与 `lsd` 重建提速
 
 1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000688`–`1000691`）**：

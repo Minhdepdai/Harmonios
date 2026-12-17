@@ -2687,13 +2687,38 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         launchdJob.gid = 0;
         launchdJob.argv = {"/sbin/launchd"};
         const uint32_t heartbeatHz = sim.config.refreshHz ? sim.config.refreshHz : 120u;
+        bool sileoBootEnabled = false;
+        {
+            std::ifstream jbCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/jailbreak.json");
+            if (jbCfg.is_open()) {
+                std::string raw((std::istreambuf_iterator<char>(jbCfg)), std::istreambuf_iterator<char>());
+                if (raw.find("\"sileoEnabled\"") != std::string::npos &&
+                    raw.find("true", raw.find("\"sileoEnabled\"")) != std::string::npos) {
+                    const size_t pos = raw.find("\"sileoEnabled\"");
+                    const size_t colon = raw.find(':', pos);
+                    if (colon != std::string::npos) {
+                        size_t valPos = colon + 1;
+                        while (valPos < raw.size() && (raw[valPos] == ' ' || raw[valPos] == '\t' || raw[valPos] == '\n' || raw[valPos] == '\r')) {
+                            ++valPos;
+                        }
+                        sileoBootEnabled = raw.compare(valPos, 4, "true") == 0;
+                    }
+                }
+            }
+        }
         launchdJob.envp = {
-            "PATH=/usr/sbin:/sbin:/usr/bin:/bin",
+            sileoBootEnabled
+                ? "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/sbin:/sbin:/usr/bin:/bin"
+                : "PATH=/usr/sbin:/sbin:/usr/bin:/bin",
             "HOME=/var/root",
             "USER=root",
             "LOGNAME=root",
             "CA_HEARTBEAT_RATE=" + std::to_string(heartbeatHz),
         };
+        if (sileoBootEnabled) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "Jailbreak rootless PATH enabled for /sbin/launchd (/var/jb)");
+        }
         hm_vpm_register_process(1, 0, 0, 0, "/sbin/launchd");
         sim.totalSpawns.store(1, std::memory_order_relaxed);
         // Pre-initialize shared Vulkan device & internal shaders in parallel
