@@ -21,8 +21,20 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$INST_DIR/.." && pwd)"
 OHOS_SDK="${OHOS_NDK_HOME:-/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony}"
-HVIGORW="${HVIGORW:-/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw}"
-OHPM="${OHPM:-/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm}"
+if [ -z "${HVIGORW:-}" ]; then
+  if [ -x "/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw" ]; then
+    HVIGORW="/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw"
+  else
+    HVIGORW="$(command -v hvigorw || true)"
+  fi
+fi
+if [ -z "${OHPM:-}" ]; then
+  if [ -x "/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm" ]; then
+    OHPM="/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm"
+  else
+    OHPM="$(command -v ohpm || true)"
+  fi
+fi
 DIST_DIR="$INST_DIR/dist"
 
 DO_SIGN=0
@@ -121,6 +133,14 @@ fmt_elapsed() {
   perl -e 'printf "%.2fs", $ARGV[1] - $ARGV[0]' "$1" "$2"
 }
 
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1"
+  else
+    sha256sum "$1"
+  fi
+}
+
 hdc_cmd() {
   if [ -n "$INSTALL_TARGET" ]; then
     hdc -t "$INSTALL_TARGET" "$@"
@@ -178,6 +198,9 @@ HMRUNTIME_HSP_OUT="$ROOT_DIR/hmruntime/build/default/outputs/default/hmruntime-d
 if [ "$REBUILD_RUNTIME" -eq 1 ]; then
   T_STEP="$(now_s)"
   echo "==> [0/4] Rebuilding runtime unsigned templates..."
+  if [ ! -d "$ROOT_DIR/oh_modules" ]; then
+    (cd "$ROOT_DIR" && "$OHPM" install --all)
+  fi
   if [ "$REBUILD_ALL" -eq 1 ] || is_newer_than "$HARMONIOS_HAP_OUT" \
     "$ROOT_DIR/harmonios/src" \
     "$ROOT_DIR/harmonios/build-profile.json5" \
@@ -229,11 +252,17 @@ copy_first "hmruntime-unsigned.hsp" \
 
 copy_first "guest-shell-unsigned.hap" \
   "$ROOT_DIR/tools/installer/.cache/templates/guest-shell-unsigned.hap" \
-  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/guest-shell-unsigned.hap"
+  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/guest-shell-unsigned.hap" \
+  "$ROOT_DIR/apps/guest_shell_00000000000/build/default/outputs/default/guest_shell_00000000000-default-unsigned.hap"
 
+IOSCACHE_SHELL_CAND=""
+if [ ! -f "$ROOT_DIR/ioscache/libs/arm64-v8a/libhm_ioscache.so" ]; then
+  IOSCACHE_SHELL_CAND="$ROOT_DIR/ioscache/build/default/outputs/default/ioscache-default-unsigned.hsp"
+fi
 copy_first "ioscache-shell-unsigned.hsp" \
   "$ROOT_DIR/tools/installer/.cache/templates/ioscache-shell-unsigned.hsp" \
-  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/ioscache-shell-unsigned.hsp"
+  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/ioscache-shell-unsigned.hsp" \
+  ${IOSCACHE_SHELL_CAND:+"$IOSCACHE_SHELL_CAND"}
 
 # Clean up legacy HarmoniosHome.ipa template if left over from old builds (real Simulator Mode uses SpringBoard via iossystm.hsp)
 rm -f "$TMPL_DST/HarmoniosHome.ipa"
@@ -269,6 +298,7 @@ if is_newer_than "$INST_RUST_LIB" \
     AR_aarch64_unknown_linux_ohos="$OHOS_SDK/native/llvm/bin/llvm-ar" \
     CFLAGS_aarch64_unknown_linux_ohos="--target=aarch64-linux-ohos --sysroot=$OHOS_SDK/native/sysroot" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$INST_DIR/rust/ohos-aarch64-clang.sh" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_AR="$INST_DIR/rust/ohos-aarch64-ar.sh" \
     RUSTC_WRAPPER="" cargo build \
       --manifest-path "$INST_DIR/rust/Cargo.toml" \
       --target aarch64-unknown-linux-ohos \
@@ -280,6 +310,7 @@ if is_newer_than "$INST_RUST_LIB" \
     AR_aarch64_unknown_linux_ohos="$OHOS_SDK/native/llvm/bin/llvm-ar" \
     CFLAGS_aarch64_unknown_linux_ohos="--target=aarch64-linux-ohos --sysroot=$OHOS_SDK/native/sysroot" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$INST_DIR/rust/ohos-aarch64-clang.sh" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_AR="$INST_DIR/rust/ohos-aarch64-ar.sh" \
     CARGO_INCREMENTAL=1 \
     CARGO_PROFILE_RELEASE_LTO=off \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
@@ -343,7 +374,7 @@ if [ "$DO_SIGN" -eq 1 ]; then
   OUT_SIGNED="$DIST_DIR/Installer-${VCODE}-signed.hap"
   cp "$SIGNED_HAP" "$OUT_SIGNED"
   echo "Signed HAP: $OUT_SIGNED"
-  shasum -a 256 "$OUT_SIGNED"
+  sha256_file "$OUT_SIGNED"
 
   if [ "$DO_INSTALL" -eq 1 ]; then
     echo "==> Stopping existing Harmonios processes on device..."
@@ -410,5 +441,5 @@ if [ "$DEPLOY_SIM" -eq 1 ]; then
 fi
 
 echo "Unsigned HAP: $OUT_UNSIGNED"
-shasum -a 256 "$OUT_UNSIGNED"
+sha256_file "$OUT_UNSIGNED"
 echo "Total elapsed: $(fmt_elapsed "$TOTAL_T0" "$(now_s)")"

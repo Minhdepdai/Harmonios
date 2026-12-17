@@ -1,36 +1,51 @@
-name: Harmonios Installer (macOS & Windows)
+name: Harmonios Package Installer (HarmonyOS HAP)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'installer-v*'
     paths:
-      - 'tools/installer/**'
+      - 'ohos-installer/**'
+      - 'harmonios/**'
+      - 'hmruntime/**'
+      - 'native/**'
+      - 'runtime/**'
+      - 'ioscache/**'
+      - 'templates/apphost/**'
       - 'tools/converter/**'
+      - 'tools/installer-core/**'
+      - 'tools/installer/ext/**'
+      - 'crates/harmonios-format/**'
+      - 'AppScope/**'
       - '.github/workflows/installer-release.yml'
   pull_request:
     paths:
-      - 'tools/installer/**'
+      - 'ohos-installer/**'
+      - 'harmonios/**'
+      - 'hmruntime/**'
+      - 'native/**'
+      - 'runtime/**'
+      - 'ioscache/**'
+      - 'templates/apphost/**'
       - 'tools/converter/**'
+      - 'tools/installer-core/**'
+      - 'tools/installer/ext/**'
+      - 'crates/harmonios-format/**'
+      - 'AppScope/**'
       - '.github/workflows/installer-release.yml'
   workflow_dispatch:
     inputs:
-      app_version:
-        description: 'Installer version (e.g. 0.2.0)'
+      ohos_sdk_version:
+        description: 'HarmonyOS Command Line Tools SDK version (ErBWs/ohos-sdk tag)'
         required: false
-        default: '0.2.0'
-      runtime_bundle_url:
-        description: 'URL to .tar.gz or .zip containing runtime/{harmonios-unsigned.hap,hmruntime-unsigned.hsp} and templates/{guest-shell-unsigned.hap,ioscache-shell-unsigned.hsp}'
+        default: '26.0.0.821'
+      release_pack:
+        description: 'Enable --release-pack (LTO + deflate level 6)'
+        type: boolean
         required: false
-        default: ''
-      ohos_toolchains_macos_url:
-        description: 'URL to macOS OpenHarmony toolchains archive containing hdc, libusb_shared.dylib (signing is built in, no Java)'
-        required: false
-        default: ''
-      ohos_toolchains_windows_url:
-        description: 'URL to Windows OpenHarmony toolchains archive containing hdc.exe, libusb_shared.dll (signing is built in, no Java)'
-        required: false
-        default: ''
+        default: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -40,17 +55,9 @@ permissions:
   contents: write
 
 jobs:
-  verify:
-    name: Verify converter & installer (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macos-arm64
-            os: macos-latest
-          - name: windows-x64
-            os: windows-latest
+  package-installer:
+    name: Package On-Device Installer HAP
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -58,201 +65,178 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev jq perl zip unzip
+
+      - name: Setup HarmonyOS Command Line Tools & SDK
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: ${{ inputs.ohos_sdk_version || '26.0.0.821' }}
+          cache: true
+
+      - name: Export HarmonyOS toolchain paths
+        run: |
+          echo "DEVECO_SDK_HOME=${HOS_SDK_HOME}" >> "$GITHUB_ENV"
+          echo "HVIGORW=$(command -v hvigorw)" >> "$GITHUB_ENV"
+          echo "OHPM=$(command -v ohpm)" >> "$GITHUB_ENV"
+          hvigorw -v
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
 
       - name: Setup Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             tools/converter
-            tools/installer/ext/harmonios-installer-native
+            runtime
+            ohos-installer/rust
+          key: ohos-installer-aarch64
 
-      - name: Run converter unit tests
-        run: cargo test --manifest-path tools/converter/Cargo.toml
-
-      - name: Check native installer crate
-        run: cargo check --manifest-path tools/installer/ext/harmonios-installer-native/Cargo.toml
-
-  package-macos:
-    name: Package macOS Installer (.dmg)
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/installer-v')
-    runs-on: macos-latest
-    env:
-      APP_VERSION: ${{ inputs.app_version || '0.2.0' }}
-      RUNTIME_BUNDLE_URL: ${{ inputs.runtime_bundle_url || vars.HARMONIOS_RUNTIME_BUNDLE_URL }}
-      TOOLCHAINS_URL: ${{ inputs.ohos_toolchains_macos_url || vars.OHOS_TOOLCHAINS_MACOS_URL }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install nsh CLI
+      - name: Prepare CI build-profile.json5 and shell templates
         run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import shutil
 
-      - name: Fetch prebuilt HarmonyOS runtime HAP/HSP bundle
-        run: |
-          mkdir -p /tmp/hm-runtime /tmp/hm-toolchains
-          if [ -n "$RUNTIME_BUNDLE_URL" ]; then
-            curl -fL "$RUNTIME_BUNDLE_URL" -o /tmp/runtime-bundle.archive
-            if file /tmp/runtime-bundle.archive | grep -qi zip; then
-              unzip -q /tmp/runtime-bundle.archive -d /tmp/hm-runtime
-            else
-              tar -xzf /tmp/runtime-bundle.archive -C /tmp/hm-runtime
-            fi
-          fi
-          if [ -n "$TOOLCHAINS_URL" ]; then
-            curl -fL "$TOOLCHAINS_URL" -o /tmp/toolchains.archive
-            if file /tmp/toolchains.archive | grep -qi zip; then
-              unzip -q /tmp/toolchains.archive -d /tmp/hm-toolchains
-            else
-              tar -xzf /tmp/toolchains.archive -C /tmp/hm-toolchains
-            fi
-          fi
+          root = pathlib.Path.cwd()
 
-      - name: Build macOS .app and .dmg with bundled HAP/HSP runtime
-        run: |
-          VERSION="${APP_VERSION}"
-          if [[ "${GITHUB_REF}" == refs/tags/installer-v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/installer-v}"
-          fi
-          RUNTIME_DIR=$(find /tmp/hm-runtime -name 'harmonios-unsigned.hap' -exec dirname {} \; | head -n 1 || true)
-          TOOLCHAIN_DIR=$(find /tmp/hm-toolchains -name 'hdc' -exec dirname {} \; | head -n 1 || true)
-          if [ -z "$RUNTIME_DIR" ]; then
-            echo "::error::Missing prebuilt runtime HAP/HSP bundle. Provide workflow input runtime_bundle_url or repo variable HARMONIOS_RUNTIME_BUNDLE_URL."
-            exit 1
-          fi
-          ARGS=(--version "$VERSION" --arch arm64 --runtime-dir "$RUNTIME_DIR")
-          if [ -n "$TOOLCHAIN_DIR" ]; then
-            ARGS+=(--toolchain-dir "$TOOLCHAIN_DIR")
-          fi
-          RUSTC_WRAPPER="" ./tools/installer/scripts/package_macos.sh "${ARGS[@]}"
+          # 1. Generate clean guest_shell_00000000000 module from templates/apphost
+          mod = "guest_shell_00000000000"
+          ability = "Guest_00000000Ability"
+          app_name = "Harmonios Guest Shell"
+          meta = json.dumps({
+              "abilityName": ability,
+              "bundleId": "org.harmonios.guest.shell",
+              "moduleName": mod,
+              "name": app_name,
+              "version": "1.0",
+          }, separators=(",", ":"))
+          meta_json_str = json.dumps(meta)
 
-      - name: Verify bundled macOS runtime and standalone hdc
-        run: |
-          APP="tools/installer/dist/macos/Harmonios Installer.app"
-          test -f "$APP/Contents/Resources/runtime/harmonios-unsigned.hap"
-          test -f "$APP/Contents/Resources/runtime/hmruntime-unsigned.hsp"
-          test -f "$APP/Contents/Resources/templates/ioscache-shell-unsigned.hsp"
-          test -f "$APP/Contents/Resources/templates/guest-shell-unsigned.hap"
-          if [ -x "$APP/Contents/Resources/toolchains/hdc" ]; then
-            "$APP/Contents/Resources/toolchains/hdc" version
-          fi
-          codesign --verify --deep --strict "$APP"
+          dst = root / "apps" / mod
+          if dst.exists():
+              shutil.rmtree(dst)
+          shutil.copytree(root / "templates" / "apphost", dst)
 
-      - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: harmonios-installer-macos-arm64
-          path: tools/installer/dist/macos/*.dmg
-          if-no-files-found: error
+          for rel in [
+              "oh-package.json5",
+              "src/main/module.json5",
+              "src/main/resources/base/element/string.json",
+              "src/main/ets/pages/AppRunner.ets",
+          ]:
+              p = dst / rel
+              text = p.read_text(encoding="utf-8")
+              text = (
+                  text.replace("__HM_MODULE_NAME__", mod)
+                  .replace("__HM_ABILITY_NAME__", ability)
+                  .replace("__HM_APP_NAME__", app_name)
+                  .replace("__HM_GUEST_METADATA_JSON__", meta_json_str)
+              )
+              p.write_text(text, encoding="utf-8")
 
-  package-windows:
-    name: Package Windows Installer (.exe + portable .zip)
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/installer-v')
-    runs-on: windows-latest
-    env:
-      APP_VERSION: ${{ inputs.app_version || '0.2.0' }}
-      RUNTIME_BUNDLE_URL: ${{ inputs.runtime_bundle_url || vars.HARMONIOS_RUNTIME_BUNDLE_URL }}
-      TOOLCHAINS_URL: ${{ inputs.ohos_toolchains_windows_url || vars.OHOS_TOOLCHAINS_WINDOWS_URL }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Setup MSVC
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: amd64
-
-      - name: Install nsh CLI
-        shell: pwsh
-        run: |
-          irm https://nsh.dev/install.ps1 | iex
-          "$HOME\.nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "$HOME\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      - name: Ensure Inno Setup 6 is available
-        shell: pwsh
-        run: |
-          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-            choco install innosetup -y --no-progress
-          }
-
-      - name: Fetch prebuilt HarmonyOS runtime HAP/HSP bundle & Windows toolchains
-        shell: pwsh
-        run: |
-          $RuntimeRoot = Join-Path $env:RUNNER_TEMP "hm-runtime"
-          $ToolchainRoot = Join-Path $env:RUNNER_TEMP "hm-toolchains"
-          New-Item -ItemType Directory -Force -Path $RuntimeRoot, $ToolchainRoot | Out-Null
-
-          if ($env:RUNTIME_BUNDLE_URL) {
-            $Archive = Join-Path $env:RUNNER_TEMP "runtime-bundle"
-            Invoke-WebRequest -Uri $env:RUNTIME_BUNDLE_URL -OutFile $Archive
-            if ($env:RUNTIME_BUNDLE_URL -match '\.zip($|\?)') {
-              Expand-Archive -Path $Archive -DestinationPath $RuntimeRoot -Force
-            } else {
-              tar -xzf $Archive -C $RuntimeRoot
-            }
-          }
-          if ($env:TOOLCHAINS_URL) {
-            $TcArchive = Join-Path $env:RUNNER_TEMP "toolchains-win"
-            Invoke-WebRequest -Uri $env:TOOLCHAINS_URL -OutFile $TcArchive
-            if ($env:TOOLCHAINS_URL -match '\.zip($|\?)') {
-              Expand-Archive -Path $TcArchive -DestinationPath $ToolchainRoot -Force
-            } else {
-              tar -xzf $TcArchive -C $ToolchainRoot
-            }
-          }
-
-      - name: Build Windows portable ZIP and Inno Setup .exe
-        shell: pwsh
-        run: |
-          $Version = $env:APP_VERSION
-          if ($env:GITHUB_REF -like "refs/tags/installer-v*") {
-            $Version = $env:GITHUB_REF.Substring("refs/tags/installer-v".Length)
-          }
-          $RuntimeHap = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "hm-runtime") -Recurse -Filter "harmonios-unsigned.hap" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $RuntimeHap) {
-            throw "Missing prebuilt runtime HAP/HSP bundle. Provide workflow input runtime_bundle_url or repo variable HARMONIOS_RUNTIME_BUNDLE_URL."
-          }
-          $HdcExe = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "hm-toolchains") -Recurse -Filter "hdc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          $ArgsList = @(
-            "-AppVersion", $Version,
-            "-RuntimeDir", $RuntimeHap.Directory.FullName
+          # Wire module-specific loader package name
+          oh_pkg = dst / "oh-package.json5"
+          oh_pkg.write_text(
+              oh_pkg.read_text(encoding="utf-8").replace(
+                  '"libhm_load_probe.so"', f'"libhm_load_probe_{mod}.so"'
+              ),
+              encoding="utf-8",
           )
-          if ($HdcExe) {
-            $ArgsList += @("-ToolchainDir", $HdcExe.Directory.FullName)
-          }
-          & .\tools\installer\scripts\package_windows.ps1 @ArgsList
+          types_pkg = dst / "src/main/cpp/types/libhm_load_probe/oh-package.json5"
+          types_pkg.write_text(
+              types_pkg.read_text(encoding="utf-8").replace(
+                  '"libhm_load_probe.so"', f'"libhm_load_probe_{mod}.so"'
+              ),
+              encoding="utf-8",
+          )
 
-      - name: Upload Windows installer artifacts
+          # Shell-only CMakeLists: build only libhm_load_probe_guest_shell_00000000000.so
+          shell_cmake = """cmake_minimum_required(VERSION 3.16)
+          project(HarmoniosGuestShell LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          add_compile_options(-Wno-unused-command-line-argument)
+          get_filename_component(HM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+          get_filename_component(HM_GUEST_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+          get_filename_component(HM_GUEST_MODULE "${HM_GUEST_DIRECTORY}" NAME)
+          set(HM_TARGET_LIBRARY "hm_target_${HM_GUEST_MODULE}")
+          set(HM_LOADER_LIBRARY "hm_load_probe_${HM_GUEST_MODULE}")
+          add_library(${HM_LOADER_LIBRARY} SHARED "${HM_ROOT}/harmonios/src/main/cpp/load_probe.cpp")
+          target_compile_definitions(${HM_LOADER_LIBRARY} PRIVATE
+              HM_TARGET_LIBRARY_NAME="lib${HM_TARGET_LIBRARY}.so"
+              HM_RUNTIME_MODULE_PATH="fun.oboard.harmonios/hmruntime")
+          target_link_libraries(${HM_LOADER_LIBRARY} PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
+          """
+          (dst / "src/main/cpp/CMakeLists.txt").write_text(
+              "\n".join(line.lstrip() for line in shell_cmake.splitlines()) + "\n",
+              encoding="utf-8",
+          )
+
+          # 2. Sanitize root build-profile.json5 for clean unsigned CI build
+          bp_path = root / "build-profile.json5"
+          bp = bp_path.read_text(encoding="utf-8")
+          bp = re.sub(
+              r'"signingConfigs"\s*:\s*\[.*?\]\s*,',
+              '"signingConfigs": [],',
+              bp,
+              flags=re.S,
+          )
+          bp = re.sub(r'\s*"signingConfig"\s*:\s*"default"\s*,', "", bp)
+          bp = re.sub(
+              r"// BEGIN GENERATED GUEST MODULES.*?// END GENERATED GUEST MODULES",
+              "// BEGIN GENERATED GUEST MODULES\n"
+              f'    {{ "name": "{mod}", "srcPath": "./apps/{mod}",\n'
+              '      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },\n'
+              "    // END GENERATED GUEST MODULES",
+              bp,
+              flags=re.S,
+          )
+          bp_path.write_text(bp, encoding="utf-8")
+          PY
+
+          "$OHPM" install --all
+          "$HVIGORW" default@PackageHsp -p module=ioscache@default -p product=default --no-daemon
+          "$HVIGORW" default@PackageHap -p module=guest_shell_00000000000@default -p product=default --no-daemon
+
+      - name: Run package_installer.sh
+        run: |
+          ARGS=(--rebuild-all --no-daemon)
+          if [ "${{ inputs.release_pack != false }}" = "true" ]; then
+            ARGS+=(--release-pack)
+          fi
+          ./ohos-installer/scripts/package_installer.sh "${ARGS[@]}"
+
+      - name: Verify packaged Installer HAP contents
+        run: |
+          HAP="$(ls -1 ohos-installer/dist/Installer-*-unsigned.hap | head -n 1)"
+          test -f "$HAP"
+          echo "Verifying $HAP..."
+          unzip -l "$HAP" | grep -q "resources/rawfile/templates/harmonios-unsigned.hap"
+          unzip -l "$HAP" | grep -q "resources/rawfile/templates/hmruntime-unsigned.hsp"
+          unzip -l "$HAP" | grep -q "resources/rawfile/templates/guest-shell-unsigned.hap"
+          unzip -l "$HAP" | grep -q "resources/rawfile/templates/ioscache-shell-unsigned.hsp"
+          unzip -l "$HAP" | grep -q "libs/arm64-v8a/libhm_installer.so"
+          (cd ohos-installer/dist && sha256sum *.hap > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Installer HAP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: harmonios-installer-windows-x64
+          name: harmonios-ohos-installer-unsigned
           path: |
-            tools/installer/dist/windows/*.exe
-            tools/installer/dist/windows/*.zip
+            ohos-installer/dist/Installer-*-unsigned.hap
+            ohos-installer/dist/SHA256SUMS.txt
           if-no-files-found: error
 
   release:
     name: Publish Installer Release
-    needs: [package-macos, package-windows]
+    needs: [package-installer]
     if: startsWith(github.ref, 'refs/tags/installer-v')
     runs-on: ubuntu-latest
     steps:
@@ -261,12 +245,6 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-
-      - name: Generate SHA256SUMS
-        working-directory: release-assets
-        run: |
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

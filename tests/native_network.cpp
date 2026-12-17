@@ -223,16 +223,24 @@ void TestErrnoMapping()
 void TestValidation()
 {
     int32_t descriptor = -1;
-    Require(hm_guest_net_socket_create(nullptr, 30, 1, 0, &descriptor) == 47,
-        "IPv6 is outside NET-1");
-    Require(hm_guest_net_socket_create(nullptr, 2, 2, 0, &descriptor) == 41,
-        "non-stream socket rejected");
+    Require(hm_guest_net_socket_create(nullptr, 99, 1, 0, &descriptor) == 47,
+        "unsupported address family rejected");
+    Require(hm_guest_net_socket_create(nullptr, 30, 1, 0, &descriptor) == 0 && descriptor >= 0,
+        "IPv6 stream socket supported");
+    Require(hm_guest_close(nullptr, descriptor) == 0, "close IPv6 validation socket");
+    descriptor = -1;
+    Require(hm_guest_net_socket_create(nullptr, 2, 2, 0, &descriptor) == 0 && descriptor >= 0,
+        "IPv4 datagram socket supported");
+    Require(hm_guest_close(nullptr, descriptor) == 0, "close datagram validation socket");
+    descriptor = -1;
+    Require(hm_guest_net_socket_create(nullptr, 2, 3, 0, &descriptor) == 41,
+        "unsupported socket type rejected");
     Require(hm_guest_net_socket_create(nullptr, 2, 1, 1, &descriptor) == 43,
         "unsupported protocol rejected");
     const int socket = CreateGuestSocket();
     const auto address = Loopback(9);
     auto wrongFamily = address;
-    wrongFamily.family = 30;
+    wrongFamily.family = 99;
     Require(hm_guest_net_connect(nullptr, socket, &wrongFamily) == 47,
         "address family converted explicitly");
     auto scoped = address;

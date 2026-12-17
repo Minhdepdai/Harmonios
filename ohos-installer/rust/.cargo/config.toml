@@ -1,4 +1,4 @@
 [target.aarch64-unknown-linux-ohos]
 linker = "./ohos-aarch64-clang.sh"
-ar = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/llvm-ar"
+ar = "./ohos-aarch64-ar.sh"
 rustflags = ["-C", "target-feature=+aes,+sha2"]
