@@ -1,3 +1,16 @@
+### 2026-12-18 真机验证（`vCode 1000745`）：修复 SwiftUI `Menu` 展开崩溃/卡死（`subCache33` `NSValue` 选择器未缓存）
+
+1. **根因**：
+   - 展开任意 SwiftUI `Menu`（如计算器右上角模式切换菜单）时，`AnimationKit` 通过 `libswiftQuartzCore.dylib`（`cache+0x1425a1f54`）构造 `CATransform3D` 的 `NSValue`，调用位于未映射 `subCache33` 区域的 `objc_msgSend$initWithBytes:objCType:` stub（`cache+0x148007780`）。
+   - 虽然 [signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp) 已为 `0x148007780` / `0x148004e20` / `0x148007770` 实现了恢复分支，但 `CacheGuestStubSelectors()` 仅在单应用模式的 `InstallGuestEarlyRuntimeHooks()` 中调用，模拟器 VPM 路径（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）从未调用，导致 `session.cachedSelValueWithBytesObjCType` 为 `0`。
+   - 触发 `SIGSEGV` 后 `signal.cpp` 读到 `sel=0` 落入 `Stripped dyld subcache function recovered` 返回 `nil`，`AnimationKit` 随即抛出未捕获 `NSException` 令前景 App 崩溃退出，其最后一帧残留在屏幕上表现为模拟器卡死。
+2. **修复**：
+   - [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)：在模拟器 `simMtlDevicePending` 路径中调用 `CacheGuestStubSelectors(ccCalls)`，为所有模拟器进程缓存 `_objc_msgSend` 与 `initWithBytes:objCType:` / `objCType` / `getValue:size:` 选择器；
+   - [signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)：为上述 3 个 `subCache33` stub 增加 `dyld_shared_cache` `__objc_methname` 常量偏移回退（`0x757cfc20` / `0x75314cc8` / `0x7530eb2b`），确保即使在 `MTLCreateSystemDefaultDevice` 之前触发也能直接解析。
+3. **真机验证（`MRT-AL10`, `vCode 1000745`）**：
+   - 所有模拟器进程日志确认 `Cached subCache33 stub symbols` 命中精确偏移；
+   - 打开 `Calculator` 点击右上角模式按钮，Liquid Glass SwiftUI `Menu`（`Basic` / `Scientific` / `Math Notes` / `Convert`）丝滑展开，点击 `Scientific` 完整过渡到科学计算器界面，`0 Unmapped subCache33`、`0 NSException`、`0` 崩溃，顶部灵动岛秒表持续正常计时。
+
 ### 2026-12-18 真机验证（`vCode 1000725`–`1000744`）：原生灵动岛（Dynamic Island）+ 实时秒表数字循环修复 + `liveactivitiesd`
 
 1. **修复 Clock 实时秒表数字卡死循环两帧（`DeviceNewBufferNoCopy` 实时同步）**：

@@ -111,6 +111,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         static_cast<unsigned long long>(CurrentSession().logicalPid), iconSwizzled);
                 }
                 GuestSceneCalls ccCalls;
+                CacheGuestStubSelectors(ccCalls);
                 const bool btOk = hm::probe::kits::InstallBluetoothKit(ccCalls);
                 const bool ccOk = hm::probe::kits::InstallControlCenterKit(ccCalls);
                 if (btOk || ccOk) {

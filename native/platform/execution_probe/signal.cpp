@@ -716,9 +716,18 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 return;
             }
             switch (stubOff) {
-                case 0x148007780ULL: sel = session.cachedSelValueWithBytesObjCType.load(std::memory_order_acquire); break;
-                case 0x148004e20ULL: sel = session.cachedSelObjCType.load(std::memory_order_acquire); break;
-                case 0x148007770ULL: sel = session.cachedSelGetValueSize.load(std::memory_order_acquire); break;
+                case 0x148007780ULL:
+                    sel = session.cachedSelValueWithBytesObjCType.load(std::memory_order_acquire);
+                    if (!sel) sel = gBase + 0x757cfc20ULL; // initWithBytes:objCType:
+                    break;
+                case 0x148004e20ULL:
+                    sel = session.cachedSelObjCType.load(std::memory_order_acquire);
+                    if (!sel) sel = gBase + 0x75314cc8ULL; // objCType
+                    break;
+                case 0x148007770ULL:
+                    sel = session.cachedSelGetValueSize.load(std::memory_order_acquire);
+                    if (!sel) sel = gBase + 0x7530eb2bULL; // getValue:size:
+                    break;
                 // libusd_ms.dylib (MercuryPosterExtension / Celosia 3D wallpaper):
                 //   0x14800b570 -> -[NSURL URLByResolvingSymlinksInPath]
                 //   0x14800b5e0 -> -[NSString UTF8String]
