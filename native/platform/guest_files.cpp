@@ -1570,8 +1570,18 @@ extern "C" uint32_t hm_guest_file_write(const void *, int32_t descriptor,
     return 0;
 }
 
-extern "C" uint32_t hm_guest_file_sync(const void *, int32_t descriptor)
+extern "C" uint32_t hm_guest_file_sync(const void *context, int32_t descriptor)
 {
+    const auto *image = static_cast<const HmCacheImage *>(context);
+    if (image && image->fullSimulatorRoot) {
+        // Validate descriptor without blocking on F2FS/UFS write barriers:
+        // Linux page cache guarantees immediate read-after-write visibility
+        // across all virtual processes and flushes asynchronously to disk.
+        if (descriptor < 0 || fcntl(descriptor, F_GETFD) < 0) {
+            return DarwinError(errno);
+        }
+        return 0;
+    }
     return fsync(descriptor) ? DarwinError(errno) : 0;
 }
 

@@ -1684,9 +1684,18 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
             return false;
         }
         guestPath = hp.substr(normRoot.size());
-        // Only lazy-load dynamically dlopen'd bundles/plugins/frameworks/dylibs,
-        // never main executables (like /usr/sbin/notifyd) which dyld opens to
-        // inspect headers/signatures and already have their own targetView.
+        // Never intercept the calling process's own main executable (which dyld
+        // opens to inspect headers/code-signature and already has targetView),
+        // nor standalone daemons living under *.framework/Support/ or Executables/.
+        const auto &curArgv = hm::probe::CurrentSession().customArgv;
+        if (!curArgv.empty() && curArgv[0] == guestPath) {
+            return false;
+        }
+        if (guestPath.find("/Support/") != std::string::npos ||
+            guestPath.find("/Executables/") != std::string::npos ||
+            guestPath.find("/XPCServices/") != std::string::npos) {
+            return false;
+        }
         if (guestPath.find(".bundle/") == std::string::npos &&
             guestPath.find(".plugin/") == std::string::npos &&
             guestPath.find(".framework/") == std::string::npos &&
