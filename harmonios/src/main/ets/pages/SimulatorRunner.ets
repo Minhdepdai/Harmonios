@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
+import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -37,6 +38,170 @@ interface GuestHttpRequestPayload {
   timeoutMs?: number;
   bodyBase64?: string;
   headers?: Array<[string, string]>;
+}
+
+interface SimWebViewSnapshot {
+  id: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  visible: boolean;
+  handlers?: string[];
+  schemes?: string[];
+  userScripts?: string[];
+}
+
+interface SimWebViewCommand {
+  id: number;
+  evalId: number;
+  op: string;
+  arg1: string;
+  arg2: string;
+}
+
+interface SimWebViewPollPayload {
+  views?: SimWebViewSnapshot[];
+  commands?: SimWebViewCommand[];
+}
+
+class SimWebViewBridgeProxy {
+  private readonly postFn: (name: string, bodyJson: string) => void;
+
+  constructor(postFn: (name: string, bodyJson: string) => void) {
+    this.postFn = postFn;
+  }
+
+  post(name: string, bodyJson: string): void {
+    this.postFn(name, bodyJson);
+  }
+}
+
+@Observed
+class SimWebViewOverlay {
+  id: number = 0;
+  x: number = 0;
+  y: number = 0;
+  w: number = 1;
+  h: number = 1;
+  visible: boolean = false;
+  attached: boolean = false;
+  hasLoaded: boolean = false;
+  handlers: string[] = [];
+  userScripts: string[] = [];
+  pendingCommands: SimWebViewCommand[] = [];
+  controller: webview.WebviewController = new webview.WebviewController();
+
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+
+function buildSimWebKitShim(handlers: string[]): string {
+  const namesJson = JSON.stringify(handlers);
+  return `(function(){if(!window.webkit)window.webkit={};if(!window.webkit.messageHandlers)window.webkit.messageHandlers={};` +
+    `var names=${namesJson};for(var i=0;i<names.length;i++){(function(n){` +
+    `window.webkit.messageHandlers[n]={postMessage:function(b){try{var j=(b===undefined)?'null':JSON.stringify(b);` +
+    `if(window.__hmBridge&&window.__hmBridge.post){window.__hmBridge.post(n,j);}}catch(e){}}};})(names[i]);}})();`;
+}
+
+function injectSimShimIntoHtml(html: string, handlers: string[], userScripts: string[] = []): string {
+  let scripts = `<script>${buildSimWebKitShim(handlers)}</script>`;
+  for (const s of userScripts) {
+    if (s && s.length > 0) {
+      scripts += `<script>${s}</script>`;
+    }
+  }
+  const headIdx = html.search(/<head(\s[^>]*)?>/i);
+  if (headIdx >= 0) {
+    const closeIdx = html.indexOf('>', headIdx);
+    if (closeIdx >= 0) {
+      return html.slice(0, closeIdx + 1) + scripts + html.slice(closeIdx + 1);
+    }
+  }
+  return scripts + html;
+}
+
+@Component
+struct SimWebViewItem {
+  @ObjectLink item: SimWebViewOverlay;
+  onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => void =
+    () => {};
+  onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => void = () => {};
+
+  private proxy: SimWebViewBridgeProxy = new SimWebViewBridgeProxy((name: string, bodyJson: string) => {
+    this.onPostEvent('scriptMessage', this.item.id, 0, name, bodyJson, '', 0);
+  });
+
+  private injectShim(): void {
+    if (!this.item.attached) return;
+    try {
+      this.item.controller.runJavaScript(buildSimWebKitShim(this.item.handlers)).catch(() => {});
+      for (const s of this.item.userScripts) {
+        if (s && s.length > 0) {
+          this.item.controller.runJavaScript(s).catch(() => {});
+        }
+      }
+    } catch (_) {}
+  }
+
+  private navFlags(): number {
+    let flags = 0;
+    try {
+      if (this.item.controller.accessBackward()) flags |= 2;
+      if (this.item.controller.accessForward()) flags |= 4;
+    } catch (_) {}
+    return flags;
+  }
+
+  build() {
+    Web({ src: 'about:blank', controller: this.item.controller })
+      .javaScriptAccess(true)
+      .domStorageAccess(true)
+      .fileAccess(true)
+      .mixedMode(MixedMode.All)
+      .cacheMode(CacheMode.Default)
+      .backgroundColor('#FFFFFF')
+      .position({ x: this.item.x, y: this.item.y })
+      .width(Math.max(1, this.item.w))
+      .height(Math.max(1, this.item.h))
+      .visibility(this.item.visible ? Visibility.Visible : Visibility.None)
+      .hitTestBehavior(this.item.visible ? HitTestMode.Default : HitTestMode.None)
+      .onControllerAttached(() => {
+        this.item.attached = true;
+        try {
+          this.item.controller.registerJavaScriptProxy(this.proxy, '__hmBridge', ['post']);
+        } catch (_) {}
+        const queued = this.item.pendingCommands.splice(0, this.item.pendingCommands.length);
+        for (const cmd of queued) {
+          this.onExecuteCommand(this.item, cmd);
+        }
+      })
+      .onPageBegin((ev) => {
+        const url = ev?.url ?? '';
+        this.item.hasLoaded = true;
+        this.injectShim();
+        this.onPostEvent('navStart', this.item.id, 0, url, '', '', 1 | this.navFlags());
+      })
+      .onPageEnd((ev) => {
+        const url = ev?.url ?? '';
+        let title = '';
+        try { title = this.item.controller.getTitle() ?? ''; } catch (_) {}
+        this.injectShim();
+        this.onPostEvent('navFinish', this.item.id, 0, url, title, '', this.navFlags());
+      })
+      .onTitleReceive((ev) => {
+        const title = ev?.title ?? '';
+        let url = '';
+        try { url = this.item.controller.getUrl() ?? ''; } catch (_) {}
+        this.onPostEvent('title', this.item.id, 0, url, title, '', this.navFlags());
+      })
+      .onErrorReceive((ev) => {
+        const url = ev?.request?.getRequestUrl() ?? '';
+        const info = ev?.error?.getErrorInfo() ?? 'load failed';
+        this.onPostEvent('navFail', this.item.id, 0, url, '', info, this.navFlags());
+      })
+  }
 }
 
 interface SimulatorHwRuntimeExports extends RuntimeExports {
@@ -90,6 +255,7 @@ struct SimulatorRunner {
   @State bootDetailText: string = '';
   @State bootErrorText: string = '';
   @State elapsedText: string = '0 ms';
+  @State webViews: SimWebViewOverlay[] = [];
 
   private runtime: RuntimeExports | undefined = undefined;
   private surfaceId: string = '';
@@ -103,6 +269,7 @@ struct SimulatorRunner {
   private statusTimer: number = -1;
   private hwSyncTimer: number = -1;
   private httpPollTimer: number = -1;
+  private webViewPollTimer: number = -1;
   private readonly base64Helper: util.Base64Helper = new util.Base64Helper();
   private simulatorStarted: boolean = false;
   private iosRootDir: string = '';
@@ -122,6 +289,7 @@ struct SimulatorRunner {
     this.stopBootStatusPoller();
     this.stopHardwareSyncPoller();
     this.stopHttpBridgePoller();
+    this.stopWebViewBridgePoller();
     simulatorHardwareBridge.stopBluetoothObserver();
     try {
       this.runtime?.detachRenderSurface();
@@ -161,6 +329,7 @@ struct SimulatorRunner {
 
   private onSimulatorActiveChange(): void {
     if (this.simulatorActive && this.surfaceId.length > 0 && this.runtime) {
+      this.runtime.setActiveProjectedWindow?.(0);
       this.runtime.attachRenderSurface(
         this.surfaceId,
         this.surfaceWidthPx,
@@ -213,6 +382,7 @@ struct SimulatorRunner {
     }
 
     if (this.surfaceId.length > 0) {
+      this.runtime.setActiveProjectedWindow?.(0);
       const attachRes = this.runtime.attachRenderSurface(
         this.surfaceId,
         this.surfaceWidthPx,
@@ -261,6 +431,7 @@ struct SimulatorRunner {
   private initHardwareBridges(ctx: common.UIAbilityContext | undefined): void {
     this.startHardwareSyncPoller();
     this.startHttpBridgePoller();
+    this.startWebViewBridgePoller();
     if (!ctx) {
       return;
     }
@@ -359,6 +530,123 @@ struct SimulatorRunner {
       clearInterval(this.httpPollTimer);
       this.httpPollTimer = -1;
     }
+  }
+
+  private startWebViewBridgePoller(): void {
+    if (this.webViewPollTimer !== -1) {
+      return;
+    }
+    this.webViewPollTimer = setInterval(() => {
+      if (!this.firstFramePresented) {
+        return;
+      }
+      const rt = this.runtime;
+      if (!rt || !rt.pollGuestSessionWebViews) {
+        return;
+      }
+      let raw = '';
+      try {
+        raw = rt.pollGuestSessionWebViews(0);
+      } catch (_) {
+        return;
+      }
+      if (!raw || raw.length === 0) {
+        if (this.webViews.length > 0) {
+          this.webViews = [];
+        }
+        return;
+      }
+      let payload: SimWebViewPollPayload;
+      try {
+        payload = JSON.parse(raw) as SimWebViewPollPayload;
+      } catch (_) {
+        return;
+      }
+      const views = payload.views ?? [];
+      const commands = payload.commands ?? [];
+      const activeIds = new Set<number>();
+      let listChanged = false;
+      const nextList = this.webViews.slice();
+      for (const snap of views) {
+        activeIds.add(snap.id);
+        let existing = nextList.find((v) => v.id === snap.id);
+        if (!existing) {
+          existing = new SimWebViewOverlay(snap.id);
+          nextList.push(existing);
+          listChanged = true;
+        }
+        if (Math.abs(existing.x - snap.x) > 0.25) existing.x = snap.x;
+        if (Math.abs(existing.y - snap.y) > 0.25) existing.y = snap.y;
+        if (Math.abs(existing.w - snap.w) > 0.25) existing.w = snap.w;
+        if (Math.abs(existing.h - snap.h) > 0.25) existing.h = snap.h;
+        if (existing.visible !== snap.visible) existing.visible = snap.visible;
+        const nextHandlers = snap.handlers ?? [];
+        if (JSON.stringify(existing.handlers) !== JSON.stringify(nextHandlers)) {
+          existing.handlers = nextHandlers.slice();
+        }
+        const nextScripts = snap.userScripts ?? [];
+        if (JSON.stringify(existing.userScripts) !== JSON.stringify(nextScripts)) {
+          existing.userScripts = nextScripts.slice();
+        }
+      }
+      const filtered = nextList.filter((v) => activeIds.has(v.id));
+      if (filtered.length !== nextList.length) listChanged = true;
+      if (listChanged) {
+        this.webViews = filtered;
+      }
+      for (const view of filtered) {
+        if (view.attached && view.pendingCommands.length > 0) {
+          const queued = view.pendingCommands.splice(0, view.pendingCommands.length);
+          for (const q of queued) {
+            this.executeSimWebViewCommand(view, q);
+          }
+        }
+      }
+      for (const cmd of commands) {
+        if (cmd.op === 'destroy') continue;
+        const target = filtered.find((v) => v.id === cmd.id);
+        if (target) {
+          this.executeSimWebViewCommand(target, cmd);
+        }
+      }
+    }, 80);
+  }
+
+  private stopWebViewBridgePoller(): void {
+    if (this.webViewPollTimer !== -1) {
+      clearInterval(this.webViewPollTimer);
+      this.webViewPollTimer = -1;
+    }
+  }
+
+  private executeSimWebViewCommand(view: SimWebViewOverlay, cmd: SimWebViewCommand): void {
+    if (!view.attached) {
+      view.pendingCommands.push(cmd);
+      return;
+    }
+    const rt = this.runtime;
+    try {
+      if (cmd.op === 'loadUrl') {
+        view.controller.loadUrl(cmd.arg1);
+      } else if (cmd.op === 'loadHtml') {
+        const html = injectSimShimIntoHtml(cmd.arg1, view.handlers, view.userScripts);
+        view.controller.loadData(html, 'text/html', 'UTF-8', cmd.arg2 || 'about:blank');
+      } else if (cmd.op === 'evalJs') {
+        view.controller.runJavaScript(cmd.arg1).then((res: string) => {
+          rt?.postGuestSessionWebViewEvent?.(0, 'evalResult', view.id, cmd.evalId, res ?? '', '', '', 0);
+        }).catch((err: Object) => {
+          rt?.postGuestSessionWebViewEvent?.(0, 'evalResult', view.id, cmd.evalId, '', '', String(err), 1);
+        });
+      } else if (cmd.op === 'goBack') {
+        if (view.controller.accessBackward()) view.controller.backward();
+      } else if (cmd.op === 'goForward') {
+        if (view.controller.accessForward()) view.controller.forward();
+      } else if (cmd.op === 'reload') {
+        view.controller.refresh();
+      } else if (cmd.op === 'stopLoading') {
+        view.controller.stop();
+      }
+    } catch (_) {}
   }
 
   private executeGuestHttpRequest(req: GuestHttpRequestPayload): void {
@@ -556,6 +844,20 @@ struct SimulatorRunner {
         .backgroundColor('#000000')
         .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
           [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+
+      ForEach(this.webViews, (wv: SimWebViewOverlay) => {
+        SimWebViewItem({
+          item: wv,
+          onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
+            try {
+              this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
+            } catch (_) {}
+          },
+          onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
+            this.executeSimWebViewCommand(item, cmd);
+          }
+        })
+      }, (wv: SimWebViewOverlay) => `${wv.id}`)
 
       if (!this.firstFramePresented) {
         Column({ space: 14 }) {

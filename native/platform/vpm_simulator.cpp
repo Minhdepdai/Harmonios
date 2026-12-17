@@ -1,3 +1,4 @@
+#include "execution_probe/webkit_bridge.h"
 #include "vpm_simulator.h"
 #include "../graphics/metal_objc_ffi.h"
 #include "cache_image.h"
@@ -1223,6 +1224,14 @@ extern "C" bool OnProjectedAppPresentSurface(
 }
 
 namespace {
+std::atomic<uint64_t> g_activeProjectedWindowHandle {0};
+std::mutex g_pendingOpenAppMutex;
+std::string g_pendingOpenAppBundleId;
+std::atomic<uint64_t> g_pendingOpenAppSeq {0};
+std::atomic<uint64_t> g_handledOpenAppSeq {0};
+} // namespace
+
+namespace {
 std::mutex g_bootGateMutex;
 std::condition_variable g_bootGateCv;
 
@@ -1453,9 +1462,18 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
     const uint32_t *overlaySurfaceIds, size_t overlayCount,
     bool directScanout)
 {
-    hm::probe::GuestSessionScope legacyScope(hm::probe::LegacySession());
-    if (!hm_harmony_surface_present_iosurface_gpu(
-            swapId, baseSurfaceId, overlaySurfaceIds, overlayCount, directScanout)) {
+    const uint64_t activeProj = g_activeProjectedWindowHandle.load(std::memory_order_acquire);
+    bool presented = false;
+    if (activeProj != 0) {
+        presented = hm_guest_registry_present_iosurface_gpu_ex(
+            activeProj, swapId, baseSurfaceId, overlaySurfaceIds, overlayCount, directScanout);
+    }
+    if (!presented) {
+        hm::probe::GuestSessionScope legacyScope(hm::probe::LegacySession());
+        presented = hm_harmony_surface_present_iosurface_gpu(
+            swapId, baseSurfaceId, overlaySurfaceIds, overlayCount, directScanout);
+    }
+    if (!presented) {
         return false;
     }
     auto &sim = Sim();
@@ -1572,13 +1590,24 @@ void OnSimulatorPresentSurface(
     sim.lastPresentNs.store(nowNs, std::memory_order_relaxed);
     const uint64_t frameNo = sim.presentedFrames.fetch_add(1, std::memory_order_release) + 1;
     if (frameNo == 14) NotifyBootHomeScreenReady();
-    hm::probe::GuestSessionScope legacyScope(hm::probe::LegacySession());
-    const auto res = hm_harmony_surface_present_bgra(pixels, len, width, height, bytesPerRow);
+    const uint64_t activeProj = g_activeProjectedWindowHandle.load(std::memory_order_acquire);
+    bool cpuOk = false;
+    const char *cpuStatus = "projected";
+    if (activeProj != 0) {
+        cpuOk = hm_guest_registry_present_bgra(
+            activeProj, pixels, len, width, height, bytesPerRow);
+    }
+    if (!cpuOk) {
+        hm::probe::GuestSessionScope legacyScope(hm::probe::LegacySession());
+        const auto res = hm_harmony_surface_present_bgra(pixels, len, width, height, bytesPerRow);
+        cpuOk = res.success;
+        cpuStatus = res.status ? res.status : "";
+    }
     if (frameNo <= 10 || (frameNo % 300) == 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
             "backboardd scanout frame=%{public}llu surface=%{public}u %{public}ux%{public}u stride=%{public}u ok=%{public}d status=%{public}s",
             (unsigned long long)frameNo, surfaceId, width, height, bytesPerRow,
-            res.success ? 1 : 0, res.status ? res.status : "");
+            cpuOk ? 1 : 0, cpuStatus);
     }
 }
 
@@ -2377,6 +2406,9 @@ void RunVirtualProcessThread(SpawnJob job)
                 job.pid, job.guestExecutable.c_str(), res.status.c_str());
         }
 
+        if (owner) {
+            hm::probe::UnregisterSimulatorWebViewSession(&owner->session);
+        }
         {
             std::lock_guard<std::mutex> lock(sim.mutex);
             sim.liveProcs.erase(job.pid);
@@ -3001,6 +3033,70 @@ bool hm_ios_simulator_attach_app_window(uint32_t pid, uint64_t sessionHandle, co
 bool hm_ios_simulator_detach_app_window(uint32_t pid)
 {
     return hm_vpm_detach_app_window(pid);
+}
+
+void hm_ios_simulator_set_active_projected_window(uint64_t sessionHandle)
+{
+    const uint64_t prev = g_activeProjectedWindowHandle.exchange(sessionHandle, std::memory_order_acq_rel);
+    if (prev != sessionHandle) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Active projected window handle %{public}llu -> %{public}llu",
+            static_cast<unsigned long long>(prev),
+            static_cast<unsigned long long>(sessionHandle));
+    }
+}
+
+void hm_ios_simulator_clear_active_projected_window(uint64_t sessionHandle)
+{
+    if (sessionHandle == 0) return;
+    uint64_t expected = sessionHandle;
+    if (g_activeProjectedWindowHandle.compare_exchange_strong(
+            expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Cleared active projected window handle=%{public}llu",
+            static_cast<unsigned long long>(sessionHandle));
+    }
+}
+
+bool hm_ios_simulator_open_app(const std::string &bundleId)
+{
+    if (bundleId.empty()) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_pendingOpenAppMutex);
+        g_pendingOpenAppBundleId = bundleId;
+    }
+    const uint64_t seq = g_pendingOpenAppSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+        "Queued VPM open_app bundleId=%{public}s seq=%{public}llu",
+        bundleId.c_str(), static_cast<unsigned long long>(seq));
+    return true;
+}
+
+bool hm_ios_simulator_has_pending_open_app()
+{
+    return g_pendingOpenAppSeq.load(std::memory_order_acquire) !=
+        g_handledOpenAppSeq.load(std::memory_order_acquire);
+}
+
+bool hm_ios_simulator_take_pending_open_app(std::string &outBundleId)
+{
+    const uint64_t pending = g_pendingOpenAppSeq.load(std::memory_order_acquire);
+    const uint64_t handled = g_handledOpenAppSeq.load(std::memory_order_acquire);
+    if (pending == handled) return false;
+    // Wait until SpringBoard has finished initial Home Screen bring-up before
+    // requesting FrontBoard/LaunchServices to open the target app.
+    if (!g_prewarmHomeReady.load(std::memory_order_acquire) &&
+        Sim().presentedFrames.load(std::memory_order_acquire) < 30) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_pendingOpenAppMutex);
+    if (g_pendingOpenAppBundleId.empty()) {
+        g_handledOpenAppSeq.store(pending, std::memory_order_release);
+        return false;
+    }
+    outBundleId = g_pendingOpenAppBundleId;
+    g_handledOpenAppSeq.store(pending, std::memory_order_release);
+    return true;
 }
 
 std::string hm_ios_simulator_status_json()

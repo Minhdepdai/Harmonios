@@ -1029,10 +1029,19 @@ napi_value GuestTextInput(napi_env env,napi_callback_info info) {
     }
     napi_get_boolean(env,hm_guest_registry_text_input(handle,operation,text,count),&result);return result;
 }
+static bool ReadGuestHandleOrZero(napi_env env, napi_value value, uint64_t &handle) {
+    double number = 0;
+    if (napi_get_value_double(env, value, &number) != napi_ok || !std::isfinite(number) ||
+        number < 0 || number > 9007199254740991.0 || std::floor(number) != number) {
+        return false;
+    }
+    handle = static_cast<uint64_t>(number);
+    return true;
+}
 napi_value GuestWebViewPoll(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    if (argc != 1 || !ReadGuestHandle(env, args[0], handle)) {
+    if (argc != 1 || !ReadGuestHandleOrZero(env, args[0], handle)) {
         napi_throw_type_error(env, nullptr, "Expected guest handle");
         return nullptr;
     }
@@ -1044,7 +1053,7 @@ napi_value GuestWebViewEvent(napi_env env, napi_callback_info info) {
     std::string type, arg1, arg2, arg3;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     constexpr size_t kMaxWebViewPayload = 32 * 1024 * 1024;
-    if (argc != 8 || !ReadGuestHandle(env, args[0], handle) || !ReadString(env, args[1], type) ||
+    if (argc != 8 || !ReadGuestHandleOrZero(env, args[0], handle) || !ReadString(env, args[1], type) ||
         napi_get_value_uint32(env, args[2], &webViewId) != napi_ok ||
         napi_get_value_uint32(env, args[3], &evalId) != napi_ok ||
         !ReadString(env, args[4], arg1, kMaxWebViewPayload) ||
@@ -1250,15 +1259,6 @@ napi_value GuestOpenUrl(napi_env env, napi_callback_info info) {
     }
     napi_get_boolean(env, hm_share_post_open_url(handle, url.c_str()), &result);
     return result;
-}
-static bool ReadGuestHandleOrZero(napi_env env, napi_value value, uint64_t &handle) {
-    double number = 0;
-    if (napi_get_value_double(env, value, &number) != napi_ok || !std::isfinite(number) ||
-        number < 0 || number > 9007199254740991.0 || std::floor(number) != number) {
-        return false;
-    }
-    handle = static_cast<uint64_t>(number);
-    return true;
 }
 napi_value GuestHttpPoll(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
@@ -1642,6 +1642,38 @@ napi_value DestroyProjectedWindow(napi_env env, napi_callback_info info)
     return result;
 }
 
+napi_value SetActiveProjectedWindow(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int64_t handleSigned = 0;
+    if (argc != 1 || napi_get_value_int64(env, args[0], &handleSigned) != napi_ok || handleSigned < 0) {
+        napi_throw_type_error(env, nullptr, "Expected non-negative projected window handle (0 to clear)");
+        return nullptr;
+    }
+    hm_ios_simulator_set_active_projected_window(static_cast<uint64_t>(handleSigned));
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value OpenIosSimulatorApp(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string bundleId;
+    if (argc != 1 || !ReadString(env, args[0], bundleId) || bundleId.empty()) {
+        napi_throw_type_error(env, nullptr, "Expected non-empty bundleId");
+        return nullptr;
+    }
+    const bool ok = hm_ios_simulator_open_app(bundleId);
+    napi_value result;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
 napi_value ScanIosRootApps(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -1732,6 +1764,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"detachIosSimulatorAppWindow",nullptr,DetachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"createProjectedWindow",nullptr,CreateProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"destroyProjectedWindow",nullptr,DestroyProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setActiveProjectedWindow",nullptr,SetActiveProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"openIosSimulatorApp",nullptr,OpenIosSimulatorApp,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"scanIosRootApps",nullptr,ScanIosRootApps,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"startIosAppBridgeServer",nullptr,StartIosAppBridgeServer,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},

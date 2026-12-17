@@ -1,3 +1,24 @@
+### 2026-12-18 完整 VPM 独立鸿蒙窗口投影闭环（`HarmoniosSpecifiedAbility` + 前台路由 + SpringBoard `openApp` + 安装器统一入口，已本地打包验证，待真机实测）
+
+1. **完整 VPM 窗口投影「最后一公里」实现**：
+   - **前台投影窗口路由（零拷贝 GPU + CPU 回退）**：
+     - [guest_registry.h](file:///Users/oboard/Development/Harmonios/native/platform/guest_registry.h) / [guest_registry.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_registry.cpp)：新增 `hm_guest_registry_present_iosurface_gpu_ex`（透传多图层 `overlaySurfaceIds`）与 `hm_guest_registry_present_bgra`，并在 `hm_guest_registry_destroy_projected_window` 自动 CAS 清理活跃投影句柄；
+     - [vpm_simulator.h](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.h) / [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：新增 `hm_ios_simulator_set_active_projected_window` / `clear_active_projected_window` 与 `hm_ios_simulator_open_app` 队列；`OnSimulatorPresentSurfaceGpu` 与 `OnSimulatorPresentSurface` 在活跃投影句柄非零时优先将 `backboardd` 扫出帧（含 `DirectScanout` 与 `GpuComposite`）路由至该 `HarmoniosSpecifiedAbility` 窗口，切回主模拟器窗口自动回落至 `LegacySession`。
+   - **SpringBoard 主 RunLoop 定时拉起目标 App**：
+     - [scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)：在 `InstallVpmGlassAndCornerObserver()` 中为 `SpringBoard` 安装低开销 `CFRunLoopTimer`（空闲时仅 1 次原子读），待桌面就绪（`g_prewarmHomeReady || presentedFrames >= 30`）后在 `sigsetjmp` + `GuestX18Guard` 保护下通过 `[[LSApplicationWorkspace defaultWorkspace] openApplicationWithBundleID:]`（回退 `[[UIApplication sharedApplication] launchApplicationWithIdentifier:suspended:]`）拉起目标 `bundleId`。
+   - **N-API 与 ArkTS 投影窗口生命周期**：
+     - [napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp) / [Index.d.ts](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/types/libhm_load_probe/Index.d.ts)：导出 `setActiveProjectedWindow` 与 `openIosSimulatorApp`；
+     - [HarmoniosAbilityStage.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/abilitystage/HarmoniosAbilityStage.ets) / [HarmoniosSpecifiedAbility.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/specifiedability/HarmoniosSpecifiedAbility.ets) / [AppRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/AppRunner.ets) / [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：`HarmoniosSpecifiedAbility` 按 `bundleId` 分实例并接入全屏防误触；`AppRunner` 支持按 `bundleId`/`simulatorProjectedApp` 自动冷启/复用 VPM、绑定前台投影窗口、触发 `openIosSimulatorApp`、转发触控与切回前台重聚焦；`SimulatorRunner` 回到前台时自动 `setActiveProjectedWindow(0)` 切回主窗口。
+   - **安装器与桌面快捷方式统一入口**：
+     - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) / [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets) / [InstallerAbility.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/entryability/InstallerAbility.ets)：点击任意已安装 iOS 应用（第三方 IPA 或系统 App）及创建桌面快捷方式均统一拉起 `harmonios/HarmoniosSpecifiedAbility`（携带 `bundleId`、`targetBundleId`、`simulatorProjectedApp=true`）。
+2. **本地验证证据（尚未上机实测）**：
+   - `cargo test --manifest-path ohos-installer/rust/Cargo.toml`：6/6 单元测试通过；
+   - `hvigorw assembleHap -p product=default -p module=harmonios@default --no-daemon`：`hmruntime` + `harmonios` 全量 C++/ArkTS 编译打包 0 错误通过；
+   - `./ohos-installer/scripts/package_installer.sh --no-daemon`：0 错误打包产出 [Installer-1000712-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000712-unsigned.hap)（`25.49 MB`，内置 `vCode 1000711` `harmonios`/`hmruntime`）。
+3. **待真机验证**：
+   - 真机点击安装器内应用列表（含冷启 VPM 与已启动 VPM 两种场景）验证独立窗口投影、触控、多任务卡片切换与切回主模拟器窗口恢复画面；
+   - 核实横屏游戏在 `HarmoniosSpecifiedAbility` 窗口内的方向同步表现。
+
 ### 2026-12-18 `ohos-installer` HarmonyOS 6 兼容升级与渐进毛玻璃 / Liquid Glass 视觉精修（0 警告打包通过，待真机目视）
 
 1. **HarmonyOS 6.0 (API 20) 兼容配置**：

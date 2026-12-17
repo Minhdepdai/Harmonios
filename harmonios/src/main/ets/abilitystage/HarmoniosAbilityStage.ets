@@ -226,8 +226,9 @@ export default class HarmoniosAbilityStage extends AbilityStage {
   onAcceptWant(want: Want): string {
     if (want.abilityName === 'HarmoniosSpecifiedAbility') {
       AppStorage.setOrCreate('wantParams', want.parameters);
-      if (want.parameters?.bundleId !== undefined) {
-        const bundleId = String(want.parameters.bundleId);
+      const rawBid = want.parameters?.bundleId ?? want.parameters?.targetBundleId;
+      if (rawBid !== undefined && String(rawBid).length > 0) {
+        const bundleId = String(rawBid);
         hilog.info(DOMAIN, TAG, 'onAcceptWant instance: %{public}s', bundleId);
         return `HarmoniosInstance_${bundleId}`;
       }

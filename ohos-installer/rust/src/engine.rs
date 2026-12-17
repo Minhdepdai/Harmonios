@@ -4559,6 +4559,31 @@ impl OhosInstallerEngine {
             return Err("无线调试未连接".into());
         }
         let bundle = self.target_bundle();
+        if !bundle_id.is_empty() {
+            // Project any iOS app (third-party IPA or system app) inside its own
+            // HarmoniosSpecifiedAbility window backed by the full VPM simulator.
+            let args = vec![
+                "shell",
+                "aa",
+                "start",
+                "-b",
+                &bundle,
+                "-m",
+                "harmonios",
+                "-a",
+                "HarmoniosSpecifiedAbility",
+                "--ps",
+                "bundleId",
+                bundle_id,
+                "--ps",
+                "targetBundleId",
+                bundle_id,
+                "--ps",
+                "simulatorProjectedApp",
+                "true",
+            ];
+            return self.run_hdc(Some(&dev.addr), &args);
+        }
         if !module_name.is_empty() && !ability_name.is_empty() {
             let args = vec![
                 "shell",
@@ -4573,13 +4598,7 @@ impl OhosInstallerEngine {
             ];
             return self.run_hdc(Some(&dev.addr), &args);
         }
-        // System app from `/Applications` or simulator-managed app -> open via Harmonios.
-        let mut args = vec!["shell", "aa", "start", "-b", &bundle, "-a", "HarmoniosAbility"];
-        if !bundle_id.is_empty() {
-            args.push("--ps");
-            args.push("targetBundleId");
-            args.push(bundle_id);
-        }
+        let args = vec!["shell", "aa", "start", "-b", &bundle, "-a", "HarmoniosAbility"];
         self.run_hdc(Some(&dev.addr), &args)
     }
 

@@ -1586,8 +1586,8 @@ struct Index {
       const iconPath = await this.resolveShortcutIcon(app, context);
       const shortcutId = this.shortcutIdFor(app);
       const targetBundle = this.snapshot?.targetBundle || 'fun.oboard.harmonios';
-      const launchModule = app.moduleName.length > 0 ? app.moduleName : 'harmonios';
-      const launchAbility = app.abilityName.length > 0 ? app.abilityName : 'HarmoniosAbility';
+      const launchModule = 'harmonios';
+      const launchAbility = app.bundleId.length > 0 ? 'HarmoniosSpecifiedAbility' : 'HarmoniosAbility';
       const directWant: Want = {
         bundleName: targetBundle,
         moduleName: launchModule,
@@ -1595,7 +1595,8 @@ struct Index {
         parameters: {
           'bundleId': app.bundleId,
           'targetBundleId': app.bundleId,
-          'appName': app.name
+          'appName': app.name,
+          'simulatorProjectedApp': true
         }
       };
       const trampolineWant: Want = {
@@ -3594,9 +3595,9 @@ struct Index {
 
   @Builder
   private bottomTabItem(idx: number, label: string, icon: Resource, activeIcon: Resource) {
-    Column({ space: 2 }) {
+    Column({ space: 3 }) {
       SymbolGlyph(this.activeTab === idx ? activeIcon : icon)
-        .fontSize(this.activeTab === idx ? 23 : 21)
+        .fontSize(22)
         .fontColor([this.activeTab === idx
           ? $r('sys.color.ohos_id_color_emphasize')
           : $r('app.color.text_secondary')])
@@ -3605,18 +3606,10 @@ struct Index {
         .animation({ curve: curves.springMotion(0.32, 0.85) })
       Text(label)
         .fontSize(10.5)
-        .fontWeight(this.activeTab === idx ? FontWeight.Bold : FontWeight.Normal)
+        .fontWeight(this.activeTab === idx ? FontWeight.Medium : FontWeight.Normal)
         .fontColor(this.activeTab === idx
           ? $r('sys.color.ohos_id_color_emphasize')
           : $r('app.color.text_secondary'))
-      Column()
-        .width(this.activeTab === idx ? 12 : 0)
-        .height(2.5)
-        .borderRadius(2)
-        .backgroundColor(this.activeTab === idx
-          ? $r('sys.color.ohos_id_color_emphasize')
-          : Color.Transparent)
-        .animation({ curve: curves.springMotion(0.32, 0.85) })
     }
     .layoutWeight(1)
     .height(60)
@@ -3692,8 +3685,8 @@ struct Index {
       Stack({ alignContent: Alignment.TopStart }) {
         FeatheredHeaderBackdrop({
           backdropHeight: this.isDailyMode()
-            ? Math.max(76, this.safeTop + 70)
-            : Math.max(118, this.safeTop + 112)
+            ? Math.max(58, this.safeTop + 56)
+            : Math.max(100, this.safeTop + 98)
         })
 
         Column({ space: 10 }) {

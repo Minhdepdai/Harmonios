@@ -72,10 +72,12 @@ export default class InstallerAbility extends UIAbility {
       want.parameters?.['shortcutLaunch'] === 'true';
     if (isShortcutLaunch) {
       const targetBundle = (want.parameters?.['targetBundle'] as string | undefined) || 'fun.oboard.harmonios';
-      const launchModule = (want.parameters?.['launchModule'] as string | undefined) ?? '';
-      const launchAbility = (want.parameters?.['launchAbility'] as string | undefined) || 'HarmoniosAbility';
       const bundleId = (want.parameters?.['bundleId'] as string | undefined) ?? '';
       const appName = (want.parameters?.['appName'] as string | undefined) ?? '';
+      const launchModule = bundleId.length > 0 ? 'harmonios' : ((want.parameters?.['launchModule'] as string | undefined) ?? '');
+      const launchAbility = bundleId.length > 0
+        ? 'HarmoniosSpecifiedAbility'
+        : ((want.parameters?.['launchAbility'] as string | undefined) || 'HarmoniosAbility');
       const targetWant: Want = {
         bundleName: targetBundle,
         moduleName: launchModule.length > 0 ? launchModule : 'harmonios',
@@ -83,7 +85,8 @@ export default class InstallerAbility extends UIAbility {
         parameters: {
           'bundleId': bundleId,
           'targetBundleId': bundleId,
-          'appName': appName
+          'appName': appName,
+          'simulatorProjectedApp': bundleId.length > 0
         }
       };
       this.context.startAbility(targetWant).then(() => {

@@ -3,7 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { uiMaterial, window } from '@kit.ArkUI';
+import { display, uiMaterial, window } from '@kit.ArkUI';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 
@@ -121,6 +121,9 @@ struct AppRunner {
   private projectedPid: number = 0;
   private projectedHandle: number = 0;
   private projectedBundleId: string = '';
+  private isProjectedMode: boolean = false;
+  private projectedStatusTimer: number = -1;
+  private projectedVpmRequested: boolean = false;
   private projectedFingerSlots: Array<number | undefined> = [undefined, undefined, undefined, undefined, undefined];
   private lastStatusBarHidden: number = -1;
   private lastStatusBarStyle: number = -1;
@@ -295,18 +298,137 @@ struct AppRunner {
     this.stopLaunchTimer();
     if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
     this.managedStateTimer = -1;
+    if (this.projectedStatusTimer >= 0) clearInterval(this.projectedStatusTimer);
+    this.projectedStatusTimer = -1;
     this.releaseProjectedWindow();
     this.releaseSplashImages();
+  }
+
+  private resolveIosRootDir(filesDir: string): string {
+    const candidates: string[] = [
+      `${filesDir}/ios-root`,
+      '/data/storage/el2/base/files/ios-root',
+    ];
+    for (const dir of candidates) {
+      try {
+        if (fs.accessSync(`${dir}/sbin/launchd`)) {
+          return dir;
+        }
+      } catch (_) {}
+    }
+    return `${filesDir}/ios-root`;
+  }
+
+  private ensureVpmBootedAndOpenProjectedApp(): void {
+    const runtime = this.ensureRuntime();
+    if (!runtime.startIosSimulator) {
+      this.rendererStatus = '当前运行时不支持模拟器投影';
+      return;
+    }
+    let alreadyRunning = false;
+    let alreadyBooting = false;
+    let initialFrames = 0;
+    try {
+      const raw = runtime.getIosSimulatorStatus?.() ?? '';
+      if (raw.length > 0) {
+        const st = JSON.parse(raw) as Record<string, Object>;
+        alreadyRunning = st['running'] === true;
+        alreadyBooting = st['booting'] === true;
+        if (typeof st['presentedFrames'] === 'number') {
+          initialFrames = st['presentedFrames'] as number;
+        }
+      }
+    } catch (_) {}
+
+    if (!alreadyRunning && !alreadyBooting && !this.projectedVpmRequested) {
+      this.projectedVpmRequested = true;
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+      const iosRoot = this.resolveIosRootDir(filesDir);
+      let ppi = 458;
+      try {
+        const d = display.getDefaultDisplaySync();
+        if (d.densityDPI > 0) ppi = Math.round(d.densityDPI);
+      } catch (_) {}
+      try {
+        runtime.startIosAppBridgeServer?.(iosRoot, `${filesDir}/guest-icons`);
+      } catch (_) {}
+      this.rendererStatus = '正在启动 iOS 系统环境…';
+      const res = runtime.startIosSimulator(
+        iosRoot,
+        filesDir,
+        this.surfaceWidth > 0 ? this.surfaceWidth : 1284,
+        this.surfaceHeight > 0 ? this.surfaceHeight : 2778,
+        ppi,
+        120
+      );
+      if (!res.success) {
+        this.rendererStatus = `系统启动失败：${res.error}`;
+        hilog.error(0x484d, 'AppRunner', 'Projected VPM startIosSimulator failed: %{public}s', res.error);
+        return;
+      }
+    }
+
+    if (this.projectedBundleId.length > 0) {
+      runtime.openIosSimulatorApp?.(this.projectedBundleId);
+      hilog.info(0x484d, 'AppRunner', 'Requested VPM openIosSimulatorApp bundleId=%{public}s', this.projectedBundleId);
+    }
+
+    if (initialFrames > 0) {
+      this.frameVisible = true;
+      this.stopLaunchTimer();
+      return;
+    }
+
+    if (this.projectedStatusTimer < 0) {
+      this.startLaunchTimer();
+      this.projectedStatusTimer = setInterval(() => {
+        try {
+          const raw = this.runtime?.getIosSimulatorStatus?.() ?? '';
+          if (!raw) return;
+          const st = JSON.parse(raw) as Record<string, Object>;
+          const frames = typeof st['presentedFrames'] === 'number' ? st['presentedFrames'] as number : 0;
+          const bootErr = typeof st['bootError'] === 'string' ? st['bootError'] as string : '';
+          if (bootErr.length > 0) {
+            this.rendererStatus = `启动失败：${bootErr}`;
+            return;
+          }
+          if (frames > 0) {
+            this.frameVisible = true;
+            this.stopLaunchTimer();
+            clearInterval(this.projectedStatusTimer);
+            this.projectedStatusTimer = -1;
+          } else if (st['unpackingRoot'] === true) {
+            this.rendererStatus = '正在解压 iOS 系统环境…';
+          } else {
+            this.rendererStatus = `正在启动 ${this.appName}…`;
+          }
+        } catch (_) {}
+      }, 150);
+    }
   }
 
   private syncProjectedModeFromWant(): boolean {
     const parameters = this.currentWant?.parameters;
     const rawPid = parameters?.simulatorProjectedPid;
     if (typeof rawPid === 'number' && Number.isFinite(rawPid) && rawPid > 0) {
+      this.isProjectedMode = true;
       this.projectedPid = Math.trunc(rawPid);
-      this.projectedBundleId = parameters?.bundleId ? String(parameters.bundleId) : this.bundleId;
+      const rawBid = parameters?.bundleId ?? parameters?.targetBundleId;
+      this.projectedBundleId = rawBid ? String(rawBid) : this.bundleId;
       this.bundleId = this.projectedBundleId;
       this.frameVisible = true;
+      this.splashSpec = null;
+      return true;
+    }
+    const rawBid = parameters?.bundleId ?? parameters?.targetBundleId;
+    const bidStr = rawBid ? String(rawBid) : '';
+    const explicitProj = parameters?.simulatorProjectedApp === true || parameters?.simulatorProjectedApp === 'true';
+    if (explicitProj || bidStr.length > 0) {
+      this.isProjectedMode = true;
+      this.projectedPid = 0;
+      this.projectedBundleId = bidStr;
+      if (bidStr.length > 0) this.bundleId = bidStr;
       this.splashSpec = null;
       return true;
     }
@@ -425,6 +547,18 @@ struct AppRunner {
   private framePolling: boolean = false;
 
   private guestActiveChanged(): void {
+    if (this.isProjectedMode) {
+      if (this.guestActive && this.projectedHandle > 0) {
+        this.attachRenderSurface(true);
+        this.ensureRuntime().setActiveProjectedWindow?.(this.projectedHandle);
+        if (this.projectedBundleId.length > 0) {
+          this.ensureRuntime().openIosSimulatorApp?.(this.projectedBundleId);
+        }
+      }
+      hilog.info(0x484d, 'AppRunner', 'Projected window visibility=%{public}d handle=%{public}d bundleId=%{public}s',
+        this.guestActive ? 1 : 0, this.projectedHandle, this.projectedBundleId);
+      return;
+    }
     if (this.managedTarget) {
       if (this.managedHandle > 0) {
         if (this.guestActive) this.attachRenderSurface(true);
@@ -445,11 +579,16 @@ struct AppRunner {
   private targetAppChanged(): void {
     const parameters = this.currentWant?.parameters;
     const nextName = parameters?.appName ? String(parameters.appName) : this.appName;
-    const nextBundle = parameters?.bundleId ? String(parameters.bundleId) : this.bundleId;
+    const nextBundle = parameters?.bundleId ? String(parameters.bundleId) :
+      (parameters?.targetBundleId ? String(parameters.targetBundleId) : this.bundleId);
     if (this.syncProjectedModeFromWant()) {
       this.appName = nextName;
       if (this.surfaceReady) {
         this.attachRenderSurface(true);
+        if (this.projectedHandle > 0 && this.guestActive) {
+          this.ensureRuntime().setActiveProjectedWindow?.(this.projectedHandle);
+        }
+        this.ensureVpmBootedAndOpenProjectedApp();
       }
       return;
     }
@@ -480,7 +619,9 @@ struct AppRunner {
 
   private ensureRuntime(): RuntimeExports {
     if (!this.runtime) {
-      if (this.currentWant?.parameters?.managedGuest !== false && this.currentWant?.parameters?.privateGuest !== true) {
+      if (this.isProjectedMode) {
+        this.runtime = loadRuntime(cacheLibraryName);
+      } else if (this.currentWant?.parameters?.managedGuest !== false && this.currentWant?.parameters?.privateGuest !== true) {
         const loaded = loadRuntimeSession(cacheLibraryName);
         this.runtime = loaded.runtime;
         this.managedTarget = loaded.descriptor;
@@ -818,7 +959,7 @@ struct AppRunner {
       if (!force && surfaceId === this.surfaceId && width === this.surfaceWidth && height === this.surfaceHeight) return;
       const runtime = this.ensureRuntime();
       const pixelRatio = this.getUIContext().vp2px(1);
-      if (this.projectedPid > 0) {
+      if (this.isProjectedMode) {
         if (this.projectedHandle === 0) {
           const handle = runtime.createProjectedWindow?.(surfaceId, width, height, pixelRatio) ?? 0;
           if (handle <= 0) {
@@ -826,16 +967,25 @@ struct AppRunner {
             return;
           }
           this.projectedHandle = handle;
-          const attached = runtime.attachIosSimulatorAppWindow?.(this.projectedPid, handle, this.projectedBundleId) ?? false;
-          hilog.info(0x484d, 'AppRunner', 'Projected window pid=%{public}d handle=%{public}d attached=%{public}s',
-            this.projectedPid, handle, String(attached));
+          if (this.projectedPid > 0) {
+            const attached = runtime.attachIosSimulatorAppWindow?.(this.projectedPid, handle, this.projectedBundleId) ?? false;
+            hilog.info(0x484d, 'AppRunner', 'Projected window pid=%{public}d handle=%{public}d attached=%{public}s',
+              this.projectedPid, handle, String(attached));
+          }
         } else {
           runtime.attachGuestSessionSurface(this.projectedHandle, surfaceId, width, height, pixelRatio);
         }
         this.surfaceId = surfaceId;
         this.surfaceWidth = width;
         this.surfaceHeight = height;
-        this.frameVisible = true;
+        if (this.guestActive) {
+          runtime.setActiveProjectedWindow?.(this.projectedHandle);
+        }
+        if (this.projectedPid > 0) {
+          this.frameVisible = true;
+        } else {
+          this.ensureVpmBootedAndOpenProjectedApp();
+        }
         return;
       }
       if (this.managedTarget && this.managedHandle === 0) {
@@ -911,7 +1061,7 @@ struct AppRunner {
     this.surfaceWidth = 0;
     this.surfaceHeight = 0;
     try {
-      if (this.projectedPid > 0) {
+      if (this.isProjectedMode) {
         this.releaseProjectedWindow();
       } else if (this.managedHandle > 0) {
         this.ensureRuntime().detachGuestSessionSurface(this.managedHandle);
@@ -943,7 +1093,7 @@ struct AppRunner {
               const tType = touch.type !== undefined ? touch.type : event.type;
               const pointerId = touch.id !== undefined ? touch.id : 0;
               let handled = false;
-              if (this.projectedPid > 0) {
+              if (this.isProjectedMode) {
                 const phase = tType === TouchType.Down ? 0 :
                   (tType === TouchType.Move ? 1 : (tType === TouchType.Up ? 2 : 3));
                 const slot = this.allocateProjectedFinger(pointerId, phase === 0 || phase === 1);

@@ -82,7 +82,21 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onNewWant: %{public}s', JSON.stringify(want.parameters));
+    this.launchedWant = want;
     this.localState.setOrCreate('currentAppWant', want);
+  }
+
+  private applyEdgeAntiMistouch(): void {
+    const mainWindow = this.mainWindow;
+    if (!mainWindow) return;
+    try {
+      mainWindow.setGestureBackEnabled(false).catch(() => {});
+    } catch (_) {}
+    try {
+      mainWindow.setSpecificSystemBarEnabled('status', false, true).catch(() => {});
+      mainWindow.setSpecificSystemBarEnabled('navigationIndicator', false, true).catch(() => {});
+      mainWindow.setSpecificSystemBarEnabled('navigation', false, true).catch(() => {});
+    } catch (_) {}
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -94,7 +108,10 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
       mainWindow.setWindowKeepScreenOn(true).catch(() => {
         hilog.warn(DOMAIN, TAG, 'Could not keep the runtime window awake');
       });
+      mainWindow.setWindowSystemBarEnable([]).catch(() => {});
+      this.applyEdgeAntiMistouch();
       mainWindow.setWindowLayoutFullScreen(true).then(() => {
+        this.applyEdgeAntiMistouch();
         this.updateSafeArea();
         this.updateSystemBars();
       }).catch((error: Error) => {
@@ -108,6 +125,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
         return;
       }
       hilog.info(DOMAIN, TAG, 'Succeeded in loading AppRunner.');
+      this.applyEdgeAntiMistouch();
       this.updateSafeArea();
       this.updateSystemBars();
     });
@@ -121,6 +139,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
 
   onForeground(): void {
     if (this.launchedWant) this.localState.setOrCreate('currentAppWant', this.launchedWant);
+    this.applyEdgeAntiMistouch();
     this.updateSystemBars();
     this.updateSafeArea();
     this.localState.setOrCreate('guestActive', true);

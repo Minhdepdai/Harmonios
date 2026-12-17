@@ -11,6 +11,7 @@ namespace hm::probe::kits { void SetAudioOutputPaused(bool paused); }
 #include "../graphics/harmony_surface_state.h"
 #include "../graphics/ca_context_registry.h"
 #include "vpm_daemons.h"
+#include "vpm_simulator.h"
 #include <atomic>
 
 extern unsigned hm_net_socket_call_count();
@@ -579,14 +580,15 @@ bool hm_guest_registry_text_input(uint64_t id,int32_t operation,const std::strin
     return true;
 }
 std::string hm_guest_registry_poll_webviews(uint64_t id) {
+    if (id == 0) {
+        return hm::probe::PollSimulatorWebViewsJson();
+    }
     auto record=Find(id);
     if(!record || record->owner->session.stopRequested.load()) return {};
     return hm::probe::PollSessionWebViewsJson(record->owner->session);
 }
 bool hm_guest_registry_webview_event(uint64_t id, const std::string &type, uint32_t webViewId,
     uint32_t evalId, const std::string &arg1, const std::string &arg2, const std::string &arg3, uint32_t flags) {
-    auto record=Find(id);
-    if(!record || record->owner->session.stopRequested.load()) return false;
     hm::probe::WebViewHostEvent ev;
     ev.type = type;
     ev.webViewId = webViewId;
@@ -595,6 +597,11 @@ bool hm_guest_registry_webview_event(uint64_t id, const std::string &type, uint3
     ev.arg2 = arg2;
     ev.arg3 = arg3;
     ev.flags = flags;
+    if (id == 0) {
+        return hm::probe::EnqueueSimulatorWebViewEvent(std::move(ev));
+    }
+    auto record=Find(id);
+    if(!record || record->owner->session.stopRequested.load()) return false;
     return hm::probe::EnqueueSessionWebViewEvent(record->owner->session, std::move(ev));
 }
 std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
@@ -886,13 +893,28 @@ bool hm_guest_registry_surface_attached(uint64_t id) {
     auto record=Find(id);if(!record)return false;
     hm::probe::GuestSessionScope scope(record->owner->session);return hm_harmony_surface_is_attached();
 }
-bool hm_guest_registry_present_iosurface_gpu(
-    uint64_t id, uint32_t swapId, uint32_t surfaceId, bool directScanout) {
+bool hm_guest_registry_present_iosurface_gpu_ex(
+    uint64_t id, uint32_t swapId, uint32_t surfaceId,
+    const uint32_t *overlaySurfaceIds, size_t overlayCount, bool directScanout) {
     auto record = Find(id);
     if (!record) return false;
     hm::probe::GuestSessionScope scope(record->owner->session);
     return hm_harmony_surface_present_iosurface_gpu(
-        swapId, surfaceId, nullptr, 0, directScanout);
+        swapId, surfaceId, overlaySurfaceIds, overlayCount, directScanout);
+}
+bool hm_guest_registry_present_iosurface_gpu(
+    uint64_t id, uint32_t swapId, uint32_t surfaceId, bool directScanout) {
+    return hm_guest_registry_present_iosurface_gpu_ex(
+        id, swapId, surfaceId, nullptr, 0, directScanout);
+}
+bool hm_guest_registry_present_bgra(
+    uint64_t id, const uint8_t *pixels, size_t len,
+    uint32_t width, uint32_t height, uint32_t bytesPerRow) {
+    auto record = Find(id);
+    if (!record) return false;
+    hm::probe::GuestSessionScope scope(record->owner->session);
+    const auto res = hm_harmony_surface_present_bgra(pixels, len, width, height, bytesPerRow);
+    return res.success;
 }
 uint64_t hm_guest_registry_create_projected_window(const HmGuestSurfaceOptions &surface) {
     if (surface.id.empty() || surface.width == 0 || surface.height == 0 ||
@@ -930,6 +952,7 @@ uint64_t hm_guest_registry_create_projected_window(const HmGuestSurfaceOptions &
     return record->id;
 }
 bool hm_guest_registry_destroy_projected_window(uint64_t id) {
+    hm_ios_simulator_clear_active_projected_window(id);
     auto record = Find(id);
     if (!record) return false;
     {

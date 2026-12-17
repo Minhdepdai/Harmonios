@@ -106,6 +106,8 @@ export interface RuntimeExports {
   detachIosSimulatorAppWindow?: (pid: number) => boolean;
   createProjectedWindow?: (id: string, width: number, height: number, pixelRatio: number) => number;
   destroyProjectedWindow?: (handle: number) => boolean;
+  setActiveProjectedWindow?: (handle: number) => boolean;
+  openIosSimulatorApp?: (bundleId: string) => boolean;
   scanIosRootApps?: (iosRoot: string, iconCacheDir?: string) => string;
   startIosAppBridgeServer?: (iosRoot: string, iconCacheDir?: string) => boolean;
   startGuestSession: (target: GuestTargetDescriptor, executable: string, sysroot: string, surface?: GuestSurfaceOptions) => Promise<number>;

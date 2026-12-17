@@ -46,6 +46,12 @@ size_t hm_guest_registry_running_count();
 bool hm_guest_registry_detach_surface(uint64_t, bool preserveSession=false);
 bool hm_guest_registry_surface_attached(uint64_t);
 bool hm_guest_registry_present_iosurface_gpu(uint64_t handle, uint32_t swapId, uint32_t surfaceId, bool directScanout);
+bool hm_guest_registry_present_iosurface_gpu_ex(
+    uint64_t handle, uint32_t swapId, uint32_t surfaceId,
+    const uint32_t *overlaySurfaceIds, size_t overlayCount, bool directScanout);
+bool hm_guest_registry_present_bgra(
+    uint64_t handle, const uint8_t *pixels, size_t len,
+    uint32_t width, uint32_t height, uint32_t bytesPerRow);
 uint64_t hm_guest_registry_create_projected_window(const HmGuestSurfaceOptions &surface);
 bool hm_guest_registry_destroy_projected_window(uint64_t handle);
 bool hm_guest_registry_set_interface_style(uint64_t, int32_t);
