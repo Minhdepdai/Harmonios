@@ -13,6 +13,7 @@
 #include "ios_boot_loader.h"
 #endif
 #include "mem_probe.h"
+#include "objc_aot.h"
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
 #include <algorithm>
@@ -917,6 +918,8 @@ void RegisterTargetAliasesLocked(SimulatorState &sim, const std::string &guestPa
     }
 }
 
+bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleResult &out);
+
 bool LoadSystemTargetManifestLocked(SimulatorState &sim, std::string &error)
 {
     const std::string manifestPath = sim.config.iosRoot + "/System/Library/Caches/harmonios/ios-system-targets.json";
@@ -956,6 +959,7 @@ bool LoadSystemTargetManifestLocked(SimulatorState &sim, std::string &error)
         error = "launchd-target-missing-in-manifest";
         return false;
     }
+    hm_objc_aot_set_lazy_bundle_resolver(&TryLazyLoadSystemAotBundle);
     return true;
 }
 
@@ -1616,6 +1620,105 @@ const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int fl
         s_cachedDescs[soname] = desc;
     }
     return desc;
+}
+
+uint64_t ReadMachoCodeEndFromFd(int fd, uint64_t fileSize, uint32_t *outSigOff, uint32_t *outSigSize)
+{
+    if (outSigOff) *outSigOff = 0;
+    if (outSigSize) *outSigSize = 0;
+    uint32_t hdr[8] {};
+    if (pread(fd, hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) return fileSize;
+    if (hdr[0] != 0xfeedfacfU) return fileSize; // MH_MAGIC_64
+    const uint32_t ncmds = hdr[4];
+    const uint32_t sizeofcmds = hdr[5];
+    if (ncmds == 0 || sizeofcmds == 0 || sizeofcmds > 1024 * 1024) return fileSize;
+    std::vector<uint8_t> cmds(sizeofcmds);
+    if (pread(fd, cmds.data(), sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) return fileSize;
+    size_t off = 0;
+    for (uint32_t i = 0; i < ncmds && off + 8 <= cmds.size(); ++i) {
+        uint32_t cmd = 0, cmdsize = 0;
+        std::memcpy(&cmd, cmds.data() + off, 4);
+        std::memcpy(&cmdsize, cmds.data() + off + 4, 4);
+        if (cmdsize < 8 || off + cmdsize > cmds.size()) break;
+        if (cmd == 0x1dU && cmdsize >= 16) { // LC_CODE_SIGNATURE
+            uint32_t dataoff = 0, datasize = 0;
+            std::memcpy(&dataoff, cmds.data() + off + 8, 4);
+            std::memcpy(&datasize, cmds.data() + off + 12, 4);
+            if (outSigOff) *outSigOff = dataoff;
+            if (outSigSize) *outSigSize = datasize;
+            if (dataoff > 0 && dataoff <= fileSize) return dataoff;
+        }
+        off += cmdsize;
+    }
+    return fileSize;
+}
+
+bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleResult &out)
+{
+    if (!hostPath || !hostPath[0] || fd < 0) return false;
+    std::string soname;
+    std::string guestPath;
+    {
+        auto &sim = Sim();
+        std::lock_guard<std::mutex> lock(sim.mutex);
+        const std::string &root = sim.config.iosRoot;
+        if (root.empty() || sim.targetByGuestPath.empty()) return false;
+        std::string hp(hostPath);
+        std::string normRoot = root;
+        while (normRoot.size() > 1 && normRoot.back() == '/') normRoot.pop_back();
+        if (hp.size() <= normRoot.size() || hp.compare(0, normRoot.size(), normRoot) != 0 ||
+            hp[normRoot.size()] != '/') {
+            return false;
+        }
+        guestPath = hp.substr(normRoot.size());
+        auto it = sim.targetByGuestPath.find(guestPath);
+        if (it == sim.targetByGuestPath.end()) return false;
+        soname = it->second;
+    }
+    const HmTargetDescriptor *desc = OpenBundleDescriptor(soname, RTLD_NOW | RTLD_LOCAL);
+    if (!desc || desc->abiVersion != HM_TARGET_DESCRIPTOR_ABI_VERSION ||
+        !desc->image || !desc->span || !desc->segments || !desc->segmentCount) {
+        return false;
+    }
+    HmSignedGuestLimits limits {};
+    limits.maxSpan = 256ULL * 1024 * 1024;
+    limits.maxSegments = 64;
+    const std::string mapErr = hm_map_signed_guest_view(desc->image, out.alias, 0, limits);
+    if (!mapErr.empty() || out.alias.base == reinterpret_cast<void *>(-1)) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+            "Lazy AOT bundle map failed for %{public}s (%{public}s): %{public}s",
+            guestPath.c_str(), soname.c_str(), mapErr.c_str());
+        return false;
+    }
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        out.alias.Clear();
+        return false;
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+    uint32_t sigOff = 0, sigSize = 0;
+    const uint64_t codeEnd = ReadMachoCodeEndFromFd(fd, fileSize, &sigOff, &sigSize);
+    out.view.relativePath = guestPath.size() > 1 && guestPath[0] == '/' ? guestPath.substr(1) : guestPath;
+    out.view.image = static_cast<uint8_t *>(out.alias.base);
+    out.view.span = desc->span;
+    out.view.fileSize = fileSize;
+    out.view.sliceOffset = 0;
+    out.view.signatureOffset = sigOff;
+    out.view.signatureSize = sigSize;
+    out.view.codeEnd = codeEnd;
+    out.view.segments.clear();
+    out.view.segments.reserve(desc->segmentCount);
+    const auto *segs = static_cast<const HmTargetSegment *>(desc->segments);
+    for (size_t i = 0; i < desc->segmentCount; ++i) {
+        HmEmbeddedDylibSegment es {};
+        es.vmOffset = segs[i].offset;
+        es.vmSize = segs[i].size;
+        es.fileOffset = segs[i].offset;
+        es.fileSize = segs[i].size;
+        es.protection = static_cast<uint32_t>(segs[i].protection & 7U);
+        out.view.segments.push_back(es);
+    }
+    return true;
 }
 
 void RunVirtualProcessThread(SpawnJob job)

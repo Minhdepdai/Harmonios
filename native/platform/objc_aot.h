@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "signed_guest_view.h"
 #include "target_descriptor.h"
 struct HmCacheImage;
 struct HmObjcAotState;
@@ -17,6 +18,12 @@ struct HmEmbeddedDylibView {
     uint64_t codeEnd = 0;
     std::vector<HmEmbeddedDylibSegment> segments;
 };
+struct HmLazyAotBundleResult {
+    HmEmbeddedDylibView view;
+    HmSignedGuestView alias;
+};
+using HmLazyAotBundleResolver = bool (*)(const char *hostPath, int fd, HmLazyAotBundleResult &out);
+void hm_objc_aot_set_lazy_bundle_resolver(HmLazyAotBundleResolver resolver) noexcept;
 // Borrowed regions of the owner's already-signed runtime/target ELF aliases.
 // No executable bytes are allocated or copied by this runtime API.
 struct HmObjcAotMapping {

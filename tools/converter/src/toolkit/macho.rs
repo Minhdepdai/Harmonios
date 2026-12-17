@@ -1884,12 +1884,17 @@ pub fn build_target_elf_bytes(
     let mut b = read(&path)?;
     let mut m = macho::parse(&b)?;
     let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    let is_executable = m.file_type == 2;
+    let is_loadable_image = matches!(m.file_type, 2 | 6 | 8); // MH_EXECUTE | MH_DYLIB | MH_BUNDLE
     if m.architecture != "arm64"
         || m.encrypted
-        || m.file_type != 2
+        || !is_loadable_image
         || (!is_arm64e && (m.cpu_subtype & 0x00ff_ffff) != 0)
     {
-        return Err("AOT target ELF requires unencrypted ARM64/ARM64e Mach-O executable".into());
+        return Err(format!(
+            "AOT target ELF requires unencrypted ARM64/ARM64e Mach-O executable/dylib/bundle (type={})",
+            m.file_type
+        ));
     }
     if is_arm64e {
         // Strip PAC instructions for keys-off runtime execution and normalize subtype to arm64.
@@ -1920,17 +1925,22 @@ pub fn build_target_elf_bytes(
     }
     let base = text.vm_address;
     let end = segs.iter().map(|seg| seg.vm_address + seg.vm_size).max().unwrap();
-    if end - base > 512 * 1024 * 1024 || m.entry_vm_address.is_none() {
+    if end - base > 512 * 1024 * 1024 || (is_executable && m.entry_vm_address.is_none()) {
         return Err("unsupported span or entry".into());
     }
-    let entry_offset = m.entry_vm_address.unwrap() - base;
-    let entry_original_word = if (entry_offset as usize) <= b.len().saturating_sub(4) {
+    let entry_offset = m.entry_vm_address.map(|e| e.saturating_sub(base)).unwrap_or(0);
+    let entry_original_word = if is_executable && (entry_offset as usize) <= b.len().saturating_sub(4) {
         cache::u32le(&b, entry_offset as usize)?
     } else {
         0
     };
-    let replay_kind = entry_replay_kind(entry_original_word);
-    let entry_witness_installed = replay_kind != 0
+    let replay_kind = if is_executable {
+        entry_replay_kind(entry_original_word)
+    } else {
+        0
+    };
+    let entry_witness_installed = is_executable
+        && replay_kind != 0
         && entry_offset >= m.slice_offset as u64 + text.file_offset
         && entry_offset + 4 <= m.slice_offset as u64 + text.file_offset + text.file_size
         && !s.addresses.iter().any(|(_, file, _, _)| *file == entry_offset);
@@ -2396,13 +2406,15 @@ pub fn build_arm64e_system_target_elf_bytes(
     let mut b = read(&path)?;
     let mut m = macho::parse(&b)?;
     let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    let is_executable = m.file_type == 2;
+    let is_loadable_image = matches!(m.file_type, 2 | 6 | 8); // MH_EXECUTE | MH_DYLIB | MH_BUNDLE
     if m.architecture != "arm64"
         || m.encrypted
-        || m.file_type != 2
+        || !is_loadable_image
         || (!is_arm64e && (m.cpu_subtype & 0x00ff_ffff) != 0)
     {
         return Err(format!(
-            "{}: expected unencrypted ARM64/ARM64e Mach-O executable (type={})",
+            "{}: expected unencrypted ARM64/ARM64e Mach-O executable/dylib/bundle (type={})",
             input.display(),
             m.file_type
         ));
@@ -2436,17 +2448,22 @@ pub fn build_arm64e_system_target_elf_bytes(
     }
     let base = text.vm_address;
     let end = segs.iter().map(|seg| seg.vm_address + seg.vm_size).max().unwrap();
-    if end - base > 512 * 1024 * 1024 || m.entry_vm_address.is_none() {
+    if end - base > 512 * 1024 * 1024 || (is_executable && m.entry_vm_address.is_none()) {
         return Err("unsupported span or entry".into());
     }
-    let entry_offset = m.entry_vm_address.unwrap() - base;
-    let entry_original_word = if (entry_offset as usize) <= b.len().saturating_sub(4) {
+    let entry_offset = m.entry_vm_address.map(|e| e.saturating_sub(base)).unwrap_or(0);
+    let entry_original_word = if is_executable && (entry_offset as usize) <= b.len().saturating_sub(4) {
         cache::u32le(&b, entry_offset as usize)?
     } else {
         0
     };
-    let replay_kind = entry_replay_kind(entry_original_word);
-    let entry_witness_installed = replay_kind != 0
+    let replay_kind = if is_executable {
+        entry_replay_kind(entry_original_word)
+    } else {
+        0
+    };
+    let entry_witness_installed = is_executable
+        && replay_kind != 0
         && entry_offset >= m.slice_offset as u64 + text.file_offset
         && entry_offset + 4 <= m.slice_offset as u64 + text.file_offset + text.file_size
         && !s.addresses.iter().any(|(_, file, _, _)| *file == entry_offset);

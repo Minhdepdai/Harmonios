@@ -1604,6 +1604,22 @@ fn stage_and_collect_system_app_execs(
             seen_guest_paths,
             extracted_execs,
         );
+        collect_bundles_in_dir(
+            ios_root,
+            &app_dir.join("PlugIns"),
+            &format!("/Applications/{app_name}/PlugIns"),
+            ".bundle",
+            seen_guest_paths,
+            extracted_execs,
+        );
+        collect_bundles_in_dir(
+            ios_root,
+            &app_dir.join("Bundles"),
+            &format!("/Applications/{app_name}/Bundles"),
+            ".bundle",
+            seen_guest_paths,
+            extracted_execs,
+        );
     }
     collect_system_extension_execs(ios_root, seen_guest_paths, extracted_execs);
     Ok(())
@@ -1659,6 +1675,98 @@ fn collect_bundles_in_dir(
     }
 }
 
+fn collect_bundles_recursive(
+    ios_root: &Path,
+    dir: &Path,
+    guest_dir: &str,
+    suffix: &str,
+    max_depth: usize,
+    seen_guest_paths: &mut BTreeSet<String>,
+    extracted_execs: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for ent in entries {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let entry_path = ent.path();
+        if name.ends_with(suffix) {
+            if !entry_path.is_dir() {
+                continue;
+            }
+            let info_path = entry_path.join("Info.plist");
+            let exe_name = plist::Value::from_file(&info_path)
+                .ok()
+                .and_then(|v| {
+                    v.into_dictionary()?
+                        .get("CFBundleExecutable")?
+                        .as_string()
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| name.trim_end_matches(suffix).to_string());
+            if !exe_name.is_empty() && !exe_name.contains('/') && !exe_name.contains("..") {
+                let host_exe = entry_path.join(&exe_name);
+                if let Some(resolved_exe) = ipsw_fs::resolve_virtual_file(ios_root, &host_exe) {
+                    if let Ok(bytes) = fs::read(&resolved_exe) {
+                        if harmonios_format::macho::parse(&bytes).is_ok() {
+                            let guest_path = format!("{guest_dir}/{name}/{exe_name}");
+                            if seen_guest_paths.insert(guest_path.clone()) {
+                                extracted_execs.push((guest_path, resolved_exe));
+                            }
+                        }
+                    }
+                }
+            }
+            if max_depth > 0 {
+                let plugins = entry_path.join("PlugIns");
+                if plugins.is_dir() {
+                    collect_bundles_in_dir(
+                        ios_root,
+                        &plugins,
+                        &format!("{guest_dir}/{name}/PlugIns"),
+                        ".appex",
+                        seen_guest_paths,
+                        extracted_execs,
+                    );
+                    collect_bundles_in_dir(
+                        ios_root,
+                        &plugins,
+                        &format!("{guest_dir}/{name}/PlugIns"),
+                        ".bundle",
+                        seen_guest_paths,
+                        extracted_execs,
+                    );
+                }
+            }
+            continue;
+        }
+        if max_depth == 0 {
+            continue;
+        }
+        // Recurse into real subdirectories (e.g. PreferenceBundles/AccountSettings/)
+        // without following directory symlinks to prevent cycles.
+        if let Ok(meta) = fs::symlink_metadata(&entry_path) {
+            if meta.file_type().is_dir()
+                && !name.ends_with(".lproj")
+                && !name.ends_with(".xcassets")
+                && !name.ends_with(".framework")
+            {
+                collect_bundles_recursive(
+                    ios_root,
+                    &entry_path,
+                    &format!("{guest_dir}/{name}"),
+                    suffix,
+                    max_depth - 1,
+                    seen_guest_paths,
+                    extracted_execs,
+                );
+            }
+        }
+    }
+}
+
 fn collect_system_extension_execs(
     ios_root: &Path,
     seen_guest_paths: &mut BTreeSet<String>,
@@ -1674,6 +1782,22 @@ fn collect_system_extension_execs(
         seen_guest_paths,
         extracted_execs,
     );
+    // 1b. System PreferenceBundles (e.g. AboutSettings.bundle, StorageSettings.bundle,
+    //     AccountSettings/*.bundle) loaded lazily via NSBundle/dyld inside Preferences.
+    for bundle_root in [
+        "System/Library/PreferenceBundles",
+        "System/Library/NanoPreferenceBundles",
+    ] {
+        collect_bundles_recursive(
+            ios_root,
+            &ios_root.join(bundle_root),
+            &format!("/{bundle_root}"),
+            ".bundle",
+            3,
+            seen_guest_paths,
+            extracted_execs,
+        );
+    }
     // 2. CoreServices app plugins, extensions, and XPCServices
     if let Ok(rd) = fs::read_dir(ios_root.join("System/Library/CoreServices")) {
         for ent in rd.flatten() {
@@ -5001,6 +5125,102 @@ mod tests {
                 "expected system app missing after streaming unpack: {app}"
             );
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_minimal_arm64_mh_bundle() -> Vec<u8> {
+        let mut buf = vec![0u8; 0x4000];
+        // Mach-O 64-bit header: MH_MAGIC_64, CPU_TYPE_ARM64, subtype=0, MH_BUNDLE=8, ncmds=1, sizeofcmds=152
+        buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&8u32.to_le_bytes()); // MH_BUNDLE
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds
+        buf[20..24].copy_from_slice(&152u32.to_le_bytes()); // sizeofcmds = 72 + 80
+        buf[24..28].copy_from_slice(&0x0020_0085u32.to_le_bytes()); // flags
+        // LC_SEGMENT_64 (0x19), cmdsize = 152
+        let seg = 32;
+        buf[seg..seg + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        buf[seg + 4..seg + 8].copy_from_slice(&152u32.to_le_bytes());
+        buf[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+        buf[seg + 24..seg + 32].copy_from_slice(&0u64.to_le_bytes()); // vmaddr
+        buf[seg + 32..seg + 40].copy_from_slice(&0x4000u64.to_le_bytes()); // vmsize
+        buf[seg + 40..seg + 48].copy_from_slice(&0u64.to_le_bytes()); // fileoff
+        buf[seg + 48..seg + 56].copy_from_slice(&0x4000u64.to_le_bytes()); // filesize
+        buf[seg + 56..seg + 60].copy_from_slice(&5u32.to_le_bytes()); // maxprot = RX
+        buf[seg + 60..seg + 64].copy_from_slice(&5u32.to_le_bytes()); // initprot = RX
+        buf[seg + 64..seg + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
+        // section_64 (__text)
+        let sec = seg + 72;
+        buf[sec..sec + 6].copy_from_slice(b"__text");
+        buf[sec + 16..sec + 22].copy_from_slice(b"__TEXT");
+        buf[sec + 32..sec + 40].copy_from_slice(&0x1000u64.to_le_bytes()); // addr
+        buf[sec + 40..sec + 48].copy_from_slice(&4u64.to_le_bytes()); // size
+        buf[sec + 48..sec + 52].copy_from_slice(&0x1000u32.to_le_bytes()); // offset
+        buf[sec + 52..sec + 56].copy_from_slice(&2u32.to_le_bytes()); // align
+        buf[sec + 64..sec + 68].copy_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS
+        // Single `ret` instruction at 0x1000
+        buf[0x1000..0x1004].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn collect_system_preference_bundles_discovers_nested_and_compiles_mh_bundle() {
+        let base = std::env::temp_dir().join(format!(
+            "hm_pref_bundles_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let bundle_bytes = make_minimal_arm64_mh_bundle();
+
+        let about_dir = base.join("System/Library/PreferenceBundles/AboutSettings.bundle");
+        let mail_dir = base.join("System/Library/PreferenceBundles/AccountSettings/MailSettings.bundle");
+        let non_macho_dir = base.join("System/Library/PreferenceBundles/ResourcesOnly.bundle");
+        fs::create_dir_all(&about_dir).unwrap();
+        fs::create_dir_all(&mail_dir).unwrap();
+        fs::create_dir_all(&non_macho_dir).unwrap();
+
+        fs::write(about_dir.join("AboutSettings"), &bundle_bytes).unwrap();
+        fs::write(
+            mail_dir.join("Info.plist"),
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>MailSettingsCustom</string></dict></plist>",
+        )
+        .unwrap();
+        fs::write(mail_dir.join("MailSettingsCustom"), &bundle_bytes).unwrap();
+        fs::write(non_macho_dir.join("ResourcesOnly"), b"not a macho").unwrap();
+
+        let mut seen = BTreeSet::new();
+        let mut extracted = Vec::new();
+        collect_system_extension_execs(&base, &mut seen, &mut extracted);
+
+        let guest_paths: Vec<&str> = extracted.iter().map(|(g, _)| g.as_str()).collect();
+        assert_eq!(
+            guest_paths,
+            vec![
+                "/System/Library/PreferenceBundles/AboutSettings.bundle/AboutSettings",
+                "/System/Library/PreferenceBundles/AccountSettings/MailSettings.bundle/MailSettingsCustom",
+            ]
+        );
+
+        let ctx = macho::PreloadedArm64eCacheContext {
+            cache_uuid_hex: "00000000000000000000000000000000".to_string(),
+            objc_cache_uuid: [0u8; 16],
+            objc_runtime_symbols: Vec::new(),
+            scene_idle_ranges: Vec::new(),
+            swift_abi_auth_sites: Vec::new(),
+        };
+        let (elf_bytes, norm_macho, info) = macho::build_arm64e_system_target_elf_bytes(
+            &extracted[0].1,
+            &ctx,
+            "libhm_sys_aboutsettings.so",
+            Vec::new(),
+        )
+        .expect("MH_BUNDLE should compile cleanly into AOT ELF");
+        assert_eq!(&elf_bytes[0..4], b"\x7fELF");
+        assert_eq!(norm_macho.len(), bundle_bytes.len());
+        assert_eq!(info["entryOffset"], 0);
+        assert_eq!(info["entryWitnessInstalled"], false);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

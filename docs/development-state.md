@@ -1,3 +1,16 @@
+### 2026-12-17 P0-B：扩展 AOT 打包器支持系统 `.bundle`（`MH_BUNDLE`）与运行时 VPM 懒加载接入（已本地验证，待真机实测）
+
+1. **AOT 打包器支持 `MH_BUNDLE` / `MH_DYLIB` 与系统 `.bundle` 扫描**：
+   - [macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)：`build_target_elf_bytes` 与 `build_arm64e_system_target_elf_bytes` 放开 Mach-O 文件类型至 `MH_EXECUTE (2) | MH_DYLIB (6) | MH_BUNDLE (8)`，对非可执行镜像允许无 `LC_MAIN`（`entry_offset = 0`、不安装 `entry_witness`），完整保留 PAC strip、`svc #0x80 -> brk`、`mrs tpidrro_el0 -> brk` 与 `HmTargetDescriptor` ELF 输出；
+   - [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)：新增 `collect_bundles_recursive`（深度上限 3，跳过 symlink 目录防环），在 `collect_system_extension_execs` 中扫描 `/System/Library/PreferenceBundles`、`/System/Library/NanoPreferenceBundles`，并在 `stage_and_collect_system_app_execs` 中补充扫描 `Applications/*.app/{PlugIns,Bundles}/*.bundle`，统一编译为 `libhm_sys_*.so` 写入 `iossystm.hsp` 与 `ios-system-targets.json`。
+2. **运行时 VPM 按需懒加载接入（保持零启动开销与多进程隔离）**：
+   - [objc_aot.h](file:///Users/oboard/Development/Harmonios/native/platform/objc_aot.h)、[objc_aot.cpp](file:///Users/oboard/Development/Harmonios/native/platform/objc_aot.cpp)：新增 `hm_objc_aot_set_lazy_bundle_resolver`、`HmEmbeddedDylibRuntime::ownedAlias` 与 `ResolveOrMatchEmbeddedFd`（带 `(st_dev, st_ino)` 负缓存）；仅当 `dyld` 真正打开并执行 `fcntl(F_ADDFILESIGS)` / `mmap` 某个 `.bundle` 时才按需解析并持有进程独立 `HmSignedGuestView`，进程退出时随 `HmObjcAotState` 自动释放；
+   - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：新增 `TryLazyLoadSystemAotBundle`，在 `LoadSystemTargetManifestLocked` 注册回调，将宿主路径反查 `targetByGuestPath` → `OpenBundleDescriptor` → `hm_map_signed_guest_view` 并从真实文件读取 `LC_CODE_SIGNATURE` 的 `codeEnd`。
+3. **本地验证证据（尚未在真机重打 `iossystm.hsp` 实测）**：
+   - 新增单测 `collect_system_preference_bundles_discovers_nested_and_compiles_mh_bundle` 通过；
+   - `cargo test --locked --manifest-path tools/converter/Cargo.toml` 全量通过（92 个单元测试 + 全部集成测试 0 失败）；
+   - OHOS `arm64-v8a` `ninja -C hmruntime/.cxx/default/default/debug/arm64-v8a` 编译链接 `libharmonios.so` 通过（0 错误）。
+
 ### 2026-12-17 真机验证（`vCode 1000650`–`1000652`）：接入真实宿主内存/VMA 水位上报与修复设置图标倒立
 
 1. **真实宿主内存与 VMA 压力上报给 iOS**（[sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs), `vCode 1000651`）：

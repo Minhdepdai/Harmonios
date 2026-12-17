@@ -2,18 +2,29 @@
 #include "cache_image.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <unordered_set>
 #include "hm_log.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+namespace {
+std::atomic<HmLazyAotBundleResolver> gLazyBundleResolver{nullptr};
+}
+void hm_objc_aot_set_lazy_bundle_resolver(HmLazyAotBundleResolver resolver) noexcept
+{
+    gLazyBundleResolver.store(resolver, std::memory_order_release);
+}
 #if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
 #include "ios_boot_loader.h"
 struct HmEmbeddedDylibRuntime {
     HmEmbeddedDylibView view;
+    HmSignedGuestView ownedAlias;
     bool reserved = false;
     std::vector<uint8_t> permissions;
     std::vector<uint8_t> maxPermissions;
@@ -28,6 +39,8 @@ struct HmObjcAotState {
     std::vector<std::array<uint8_t,4>> poolPermissions;
     int pendingEmbedded = -1;
     std::vector<HmEmbeddedDylibRuntime> embedded;
+    std::mutex lazyMutex;
+    std::unordered_set<uint64_t> lazyMisses;
 };
 namespace {
 constexpr size_t Page=0x4000;
@@ -99,6 +112,64 @@ int MatchEmbeddedFd(const HmObjcAotState *state, int fd)
         }
     }
     return -1;
+}
+
+int ResolveOrMatchEmbeddedFd(HmObjcAotState *state, int fd)
+{
+    if (!state || fd < 0) return -1;
+    {
+        const int existing = MatchEmbeddedFd(state, fd);
+        if (existing >= 0) return existing;
+    }
+    const auto resolver = gLazyBundleResolver.load(std::memory_order_acquire);
+    if (!resolver) return -1;
+    struct stat info {};
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0) return -1;
+    const uint64_t fileKey = (static_cast<uint64_t>(info.st_dev) << 32) ^ static_cast<uint64_t>(info.st_ino);
+    {
+        std::lock_guard<std::mutex> lock(state->lazyMutex);
+        const int existing = MatchEmbeddedFd(state, fd);
+        if (existing >= 0) return existing;
+        if (state->lazyMisses.find(fileKey) != state->lazyMisses.end()) return -1;
+    }
+    char procPath[64] {};
+    std::snprintf(procPath, sizeof(procPath), "/proc/self/fd/%d", fd);
+    char linkBuf[1024] {};
+    const ssize_t linkLen = readlink(procPath, linkBuf, sizeof(linkBuf) - 1);
+    if (linkLen <= 0) return -1;
+    linkBuf[linkLen] = '\0';
+
+    HmLazyAotBundleResult lazyRes {};
+    if (!resolver(linkBuf, fd, lazyRes) || !lazyRes.view.image || !lazyRes.view.span ||
+        (lazyRes.view.span % Page) != 0) {
+        std::lock_guard<std::mutex> lock(state->lazyMutex);
+        state->lazyMisses.insert(fileKey);
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(state->lazyMutex);
+    const int existing = MatchEmbeddedFd(state, fd);
+    if (existing >= 0) return existing;
+    HmEmbeddedDylibRuntime rt;
+    rt.view = std::move(lazyRes.view);
+    rt.ownedAlias = std::move(lazyRes.alias);
+    const size_t pages = static_cast<size_t>(rt.view.span / Page);
+    rt.permissions.assign(pages, 0);
+    rt.maxPermissions.assign(pages, 0);
+    for (const auto &s : rt.view.segments) {
+        const size_t first = static_cast<size_t>(s.vmOffset / Page);
+        const size_t count = static_cast<size_t>((s.vmSize + Page - 1) / Page);
+        for (size_t p = first; p < first + count && p < pages; ++p) {
+            rt.maxPermissions[p] = static_cast<uint8_t>(s.protection & 7U);
+        }
+    }
+    const int newIdx = static_cast<int>(state->embedded.size());
+    state->embedded.push_back(std::move(rt));
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+        "Lazy-loaded signed AOT bundle %{public}s at 0x%{public}llx (span=0x%{public}llx, idx=%{public}d)",
+        state->embedded[newIdx].view.relativePath.c_str(),
+        (unsigned long long)reinterpret_cast<uintptr_t>(state->embedded[newIdx].view.image),
+        (unsigned long long)state->embedded[newIdx].view.span, newIdx);
+    return newIdx;
 }
 
 struct View { uint64_t base, size; uint8_t *permissions; const uint8_t *maxPermissions; bool image; int embeddedIndex; };
@@ -192,8 +263,8 @@ void hm_objc_aot_note_mapped_fd(const void *context, int32_t descriptor)
 {
 #if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto *state = State(context);
-    if (!state || state->embedded.empty()) return;
-    const int idx = MatchEmbeddedFd(state, descriptor);
+    if (!state) return;
+    const int idx = ResolveOrMatchEmbeddedFd(state, descriptor);
     if (idx >= 0 && !state->embedded[idx].reserved) {
         state->pendingEmbedded = idx;
     }
@@ -358,7 +429,7 @@ extern "C" uint32_t hm_objc_aot_fcntl(const void *context, int32_t descriptor,
         state->pendingImage = true;
         return 0;
     }
-    const int idx = MatchEmbeddedFd(state, descriptor);
+    const int idx = ResolveOrMatchEmbeddedFd(state, descriptor);
     if (idx < 0) {
 #if defined(__ANDROID__)
         // On Android, embedded .framework/.dylib files inside any imported .ipa are
@@ -412,7 +483,7 @@ extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
         const auto result = hm_objc_aot_protect(context,*address, size, protection);
         return result < 0 ? 45 : static_cast<uint32_t>(result);
     }
-    const int idx = MatchEmbeddedFd(state, descriptor);
+    const int idx = ResolveOrMatchEmbeddedFd(state, descriptor);
     if (idx < 0 || !state->embedded[idx].reserved) {
 #if defined(__ANDROID__)
         // Dynamic W^X loader for embedded .framework/.dylib Mach-O segments on Android.
