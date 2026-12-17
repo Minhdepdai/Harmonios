@@ -1,3 +1,38 @@
+### 2026-12-18 `ohos-installer` HarmonyOS 6 兼容升级与渐进毛玻璃 / Liquid Glass 视觉精修（0 警告打包通过，待真机目视）
+
+1. **HarmonyOS 6.0 (API 20) 兼容配置**：
+   - [build-profile.json5](file:///Users/oboard/Development/Harmonios/ohos-installer/build-profile.json5)：将 `compatibleSdkVersion` 从 `26.0.0` 下调至 `6.0.0(20)`（`targetSdkVersion` 保持 `26.0.0`），覆盖 HarmonyOS 6.0 (API 20+) 及 HarmonyOS 7.0 / API 26 设备；
+   - 清理两处触发 API 26 兼容警告的 `Circle().fill()`，达到全量 0 警告。
+2. **融合 `Spatialization`、`qingye-reader`、`ohos_glass_ui` 与 `ClashBox` 视觉体系**：
+   - [FeatheredHeaderBackdrop.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/components/FeatheredHeaderBackdrop.ets)：新增渐进羽化毛玻璃顶栏背景（`backgroundEffect(radius: 32, saturation: 1.15)` + 离屏 `DST_IN` 底部 18vp 渐变羽化），消除顶栏底部硬边；
+   - [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets) / [color.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/base/element/color.json) / [dark/color.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/dark/element/color.json)：
+     - 悬浮底栏与任务胶囊升级为 `backgroundEffect(radius: 36-38, saturation: 1.25-1.3)` + 镜面高光细边（`glass_rim`）+ 底部选中指示条 + `curves.springMotion(0.32, 0.85)` 物理弹簧微动效；
+     - 半模态面板（`taskDetailSheet`、`rootfsTreePickerSheet`）接入系统超厚毛玻璃（`BlurStyle.COMPONENT_ULTRA_THICK`）；
+     - 2 列 Bento 卡片增加微弱空间轮廓边（`card_rim`）提升深色模式层级感。
+3. **本地验证证据**：
+   - `./ohos-installer/scripts/package_installer.sh --no-daemon`：0 警告、0 错误通过，产出 [Installer-1000706-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000706-unsigned.hap)（`25.46 MB`）。
+
+### 2026-12-18 真机验证（`vCode 1000692`–`1000706`）：Candy Crush Saga 60 FPS Metal 渲染 + 48kHz 立体声音频全链路打通
+
+1. **已真机验证并提交的突破（`MRT-AL10`, `vCode 1000706`）**：
+   - **AudioKit + OpenGLESKit 接入 VPM 模拟器（`47282e4`）**：
+     - 在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 为模拟器用户 `.app/` 进程接入 `InstallAudioKit`（`AudioUnit`/`AVAudioPlayer -> OHAudio`）与 `InstallOpenGLESKit`；
+     - 在 [opengles_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/opengles/opengles_kit.cpp) 补齐 `EAGLContext` `initWithAPI:properties:`、`presentRenderbuffer:atTime:/afterMinimumDuration:` 钩子，将 EGL 绑定缓存改为 `thread_local` 并在驱动查询后解绑以兼容独立渲染线程。
+     - 真机验证：`AudioOutputUnitStart guestRate=48000 ohRate=48000 ch=2`，背景音乐与按键音效连续播放 7500+ chunk、**0 underruns**（`peak=4557–5894`）。
+   - **旧版 Metal 1.x/2.x `.metallib` + Bitcode v1 + `MTLRenderPipelineReflection` 全链路兼容（`1c7f950` + `external_refs/metal2vulkan` `b7e7011ee`）**：
+     - [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)：新增 `normalize_mtlb_missing_function_tags`，为 Candy Crush 等旧版多函数 `.metallib` 自动推导并补齐缺失的 `MDSZ`/`OFFT`/`VERS`/`HASH` 标签（结合相邻 `OFFT`、LLVM bitcode wrapper 头与 SHA-256 校验），消除 `Container(MissingTag) at offset 92`；
+     - [air_v1_to_v2.rs](file:///Users/oboard/Development/Harmonios/runtime/src/air_v1_to_v2.rs)：新增 `TYPE_BLOCK` 扫描与 `METADATA_BLOCK` 原位升级，将旧版 `METADATA_STRING_OLD (1)` 转为 `METADATA_STRINGS (35)`、`METADATA_OLD_NODE (8)` 转为 `METADATA_NODE (3)`（值操作数追加为末尾 `METADATA_VALUE (2)`，保持原有全部 metadata ID 不变）、内联 `METADATA_KIND (6)` 提到 `METADATA_KIND_BLOCK (22)`；
+     - [external_refs/metal2vulkan](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan)（`b7e7011ee`，[codes.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-air/src/bitcode/codes.rs) / [function.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-air/src/bitcode/function.rs)）：在 `FunctionDecoder` 中追踪 `local_pointees`，补齐旧版 typed-pointer 指令 `GEP_OLD (4)`、`INBOUNDS_GEP_OLD (30)`、`SELECT (5)`、`STORE_OLD (24)`、无显式类型 `LOAD (20)` / `ALLOCA (19)` 以及 `CALL_EXPLICIT_TYPE == 0`；
+     - [metal_objc_ffi.h](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_ffi.h) / [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)：桥接 `metal2vulkan` 的 `RenderPipelineState::compiled_reflection()` 至 ObjC 门面 `HMRealMetalRenderPipelineReflection` / `HMRealMetalArgument` / `HMRealMetalStructType` / `HMRealMetalStructMember` / `HMRealMetalArrayType`，根治游戏在 `newRenderPipelineStateWithDescriptor:options:reflection:error:` 拿到 `nil` 反射后 `abort()` 的闪退；
+     - 真机验证（`vCode 1000706`）：Candy Crush Saga 15+ Vulkan 管线在 Maleoon 920C 全部编译通过，主界面稳定 **60.0 FPS**（`72:60/60/660/185ms`），画面清晰无花屏，左下角游戏内设置齿轮与右上角关闭按钮触摸即时响应。
+   - **首次开机优化与自旋降噪（`f42b849`）**：
+     - [apps.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/apps.rs) 在 `factory-reset` 时保留 `$F/vk_cache`（避免首次进桌面 3× `750–880 ms` 着色器编译卡顿）；
+     - [ports.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ports.rs) 为 `Syscall::ThreadSwitch (-61)` 持续自旋增加 `wait_leave`/`wait_enter` 与 2ms 退避，消除 `keybagd` 4k traps/s 刷屏。
+   - **单测验证**：`normalize_mtlb` 1/1、`air_v1_to_v2` 3/3、`factory_reset_script_preserves_sysroot_and_wipes_mutable_state` 1/1 全部通过。
+2. **待继续排查**：
+   - Candy Crush Saga 标题页点击 `Play` / `Retrieve My Progress` 暂未进入关卡地图（左下角游戏内 `Settings` 齿轮与关闭 `X` 均可正常打开/关闭，说明触摸坐标准确；需进一步排查 `Play` 是否在等待隐私条款/网络/StoreKit 异步初始化）。
+   - 继续推进 `/goal` 剩余性能指标（冷启动 `< 10.0s`、桌面 12 个 App `< 2.0s` 渲染与开关动画流畅度）。
+
 ### 2026-12-18 `ohos-installer` UI 重构（对标 `ClashBox` HarmonyOS NEXT 悬浮毛玻璃 + 双态 3-Tab，已本地构建验证，未上机目视）
 
 1. **参考 [ClashBox](file:///Users/oboard/Development/Harmonios/external_refs/ClashBox)（`master` 分支 `FloatBar.ets` / `FloatControlButton.ets` / `TopBar.ets` / `HomePage.ets`）完成 `ohos-installer` 界面重构**：
