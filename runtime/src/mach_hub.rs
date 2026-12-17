@@ -2414,9 +2414,10 @@ impl MachHub {
                 NativeServiceKind::Parked,
             )),
             // Disabled/absent hardware & telemetry services: park them so
-            // `SpringBoard`, `powerd`, `backboardd`, `chronod`, `dasd`, and
-            // `profiled` never enter `BOOTSTRAP_UNKNOWN_SERVICE` /
-            // `SimAbsentStorm` 200ms sleep cascades during boot or touch.
+            // `SpringBoard`, `powerd`, `backboardd`, `chronod`, `dasd`,
+            // `profiled`, and `WeatherWidget` never enter
+            // `BOOTSTRAP_UNKNOWN_SERVICE` / `SimAbsentStorm` 200ms sleep
+            // cascades during boot or touch.
             "com.apple.sleepd.sleepserver"
             | "com.apple.biome.access.user"
             | "com.apple.biome.access.system"
@@ -2424,7 +2425,9 @@ impl MachHub {
             | "com.apple.PerfPowerTelemetryClientRegistrationService"
             | "com.apple.manageddeviced"
             | "com.apple.replicatorservices"
-            | "com.apple.locationd.synchronous" => Some((
+            | "com.apple.locationd.synchronous"
+            | "com.apple.NeighborhoodActivityConduitService"
+            | "com.apple.geod" => Some((
                 name.to_string(),
                 NativeServiceKind::Parked,
             )),
