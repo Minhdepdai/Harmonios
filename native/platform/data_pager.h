@@ -78,6 +78,7 @@ public:
     static uint64_t CurrentPssMb();
     static uint64_t CurrentMemAvailMb();
     static size_t CachedSelfVmaCount();
+    static void NotifyUserInteraction(uint64_t quietMs = 2500);
     static void ReclaimGlobalIfNeeded(size_t targetVmaLimit = 36000, uint64_t targetVmRssMb = 1800);
 
     void SetClusterPages(uint64_t pages);

@@ -1,3 +1,21 @@
+### 2026-12-18 真机验证（`vCode 1000716`）：App 开关动画加速（Iteration 1 & 2：`RenderLoweringPolicy::Worker` + 管线内存去重 + `BgReclaim` 触控静默窗口）
+
+1. **优化措施**：
+   - [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)：
+     - 启用 `RenderLoweringPolicy::Worker`，将 `metal2vulkan` 渲染通道 lowering/commit 卸载到后台工作线程；
+     - 设置 `pipeline_creation_wait = Duration::ZERO`，允许突发 `newRenderPipelineState` 在多核并行编译（保留 `pipeline_commit_wait = 4.5s` 确保不丢帧）；
+     - 新增 `RenderPipelineState` 内存去重缓存（上限 2048 项，按 `(device, vertex_handle, fragment_handle, color0_fmt, depth_fmt, sample_count)` + `RenderPipelineDescriptor` 精确匹配）。
+   - [data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h) / [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) / [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：
+     - 新增 `HmDataPager::NotifyUserInteraction(2500)` 2.5s 触控静默窗口，在 `hm_ios_simulator_touch` / `hm_ios_simulator_touch_c` 触发时跳过 `RunReclaimTick`（避免遍历 52k VMA `/proc/self/smaps_rollup` 与 `madvise` 争抢 `mmap_lock` 拖慢动画）。
+2. **真机 Clock (`MobileTimer`) 基准对比（`MRT-AL10`, `vCode 1000713 -> 1000716`）**：
+   - **冷开动画**：`r` 从 `364 ms -> 100 ms`，动画阶段达 **`53 frames / 44.2 FPS` (`dtUs p50 = 9.8 ms`)**，`BgReclaim` 干扰 `142 ms -> 0 ms`（冷开前仍有 `1,480 ms` `xpcproxy` + `MobileTimer` `dyld`/UIKit 启动窗口待优化）。
+   - **热关 #1**：`TouchToPresentMs` **`490.6 ms -> 66.4 ms`**（7.4×），`30 frames / 29.6 FPS`，`r` `333 ms -> 25 ms`。
+   - **热开**：`TouchToPresentMs` **`588.1 ms -> 75.5 ms`**（7.8×），`r` **`294 ms -> 12 ms`**（24×）。
+   - **热关 #2**：**`TouchToPresentMs = 14.7 ms`**，**`37 frames / 35.8 FPS` (`dtUs p50 = 22.9 ms`, `p99 = 67.0 ms`, 0 stalls > 70 ms)**，`bbMs` 总计 `422 ms / 43 frames` = **`9.8 ms/frame`**（较基线 `44.1 ms/frame` 提速 4.5×），GPU 栅栏等待 `swF = 6 µs`。
+3. **下一步（Iteration 3）**：
+   - 压低 34 pass/帧下 `CBRenderEncoder` (`e = 296 ms / 1,470 passes`) 与 `SYS_madvise (75)` CPU/内核开销，推动 Clock 热开关动画从 `35.8 FPS` 迈向 `60–120 FPS`；
+   - 切掉 `xpcproxy` 绕路并排查冷开前 `1,480 ms` 等待。
+
 ### 2026-12-18 完整 VPM 独立鸿蒙窗口投影闭环（`HarmoniosSpecifiedAbility` + 前台路由 + SpringBoard `openApp` + 安装器统一入口，已本地打包验证，待真机实测）
 
 1. **完整 VPM 窗口投影「最后一公里」实现**：

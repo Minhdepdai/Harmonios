@@ -1334,9 +1334,14 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
         options.shader_cache = ShaderCacheOptions::in_directory(m2v_dir);
     }
     // Trusted iOS system/app compositor: disable untrusted-guest in-shader
-    // bounds checks and software vertex pulling for faster SPIR-V & GPU execution.
+    // bounds checks and software vertex pulling for faster SPIR-V & GPU execution,
+    // offload render-pass lowering/commit to metal2vulkan's worker thread, and
+    // let newRenderPipelineState return immediately so bursts of CA shader
+    // variants compile in parallel across CPU cores instead of stalling serially.
     options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
     options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
+    options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
+    options.policy.pipeline_creation_wait = Duration::ZERO;
     apply_unverified_extension_workarounds(&mut options);
     options
 }
@@ -3266,6 +3271,62 @@ pub unsafe extern "C" fn hm_metal_objc_render_pipeline_reflection(
 }
 
 /// Create a render pipeline from real vertex/fragment functions.
+type RenderPipelineCacheBucketKey = (u64, u64, u64, u32, u32, u32);
+
+fn render_pipeline_cache(
+) -> &'static Mutex<HashMap<RenderPipelineCacheBucketKey, Vec<(RenderPipelineDescriptor, RenderPipelineState)>>> {
+    static CACHE: OnceLock<
+        Mutex<HashMap<RenderPipelineCacheBucketKey, Vec<(RenderPipelineDescriptor, RenderPipelineState)>>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn new_or_cached_render_pipeline(
+    device_handle: u64,
+    vertex_handle: u64,
+    fragment_handle: u64,
+    descriptor: &RenderPipelineDescriptor,
+) -> Result<RenderPipelineState, String> {
+    let color0 = descriptor.color_attachments[0]
+        .as_ref()
+        .map(|c| c.pixel_format.as_raw())
+        .unwrap_or(0);
+    let depth = descriptor
+        .depth_format
+        .map(|f| f.as_raw())
+        .unwrap_or(0);
+    let bucket_key = (
+        device_handle,
+        vertex_handle,
+        fragment_handle,
+        color0,
+        depth,
+        descriptor.raster_sample_count,
+    );
+    if let Ok(cache) = render_pipeline_cache().lock() {
+        if let Some(entries) = cache.get(&bucket_key) {
+            for (desc, state) in entries {
+                if desc == descriptor {
+                    return Ok(state.clone());
+                }
+            }
+        }
+    }
+    let pipeline = unsafe { handle_ref::<Device>(device_handle, "device")? }
+        .new_render_pipeline_state(descriptor, &PipelineOptions::default())
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = render_pipeline_cache().lock() {
+        if cache.len() > 2048 {
+            cache.clear();
+        }
+        cache
+            .entry(bucket_key)
+            .or_default()
+            .push((descriptor.clone(), pipeline.clone()));
+    }
+    Ok(pipeline)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
     device: u64,
@@ -3281,6 +3342,8 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
         if attachment_info.is_null() {
             return Err("null render pipeline color attachment".into());
         }
+        let vertex_handle = vertex;
+        let fragment_handle = fragment;
         let vertex = unsafe { handle_ref::<Function>(vertex, "vertex function")? };
         let fragment = unsafe { handle_ref::<Function>(fragment, "fragment function")? };
         fn raw(value: u64) -> Result<u32, String> {
@@ -3364,9 +3427,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
         } else if let Some(fallback_vd) = fallback_vertex_descriptor_from_function(vertex) {
             descriptor.vertex_descriptor = Some(fallback_vd);
         }
-        let pipeline = unsafe { handle_ref::<Device>(device, "device")? }
-            .new_render_pipeline_state(&descriptor, &PipelineOptions::default())
-            .map_err(|e| e.to_string())?;
+        let pipeline = new_or_cached_render_pipeline(device, vertex_handle, fragment_handle, &descriptor)?;
         Ok(owned_handle(pipeline))
     })
 }
@@ -4182,6 +4243,8 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline_ex(
         if attachment_info.is_null() {
             return Err("null render pipeline color attachment".into());
         }
+        let vertex_handle = vertex;
+        let fragment_handle = fragment;
         let vertex = unsafe { handle_ref::<Function>(vertex, "vertex function")? };
         fn raw(value: u64) -> Result<u32, String> {
             u32::try_from(value).map_err(|e| e.to_string())
@@ -4281,9 +4344,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline_ex(
         } else if let Some(fallback_vd) = fallback_vertex_descriptor_from_function(vertex) {
             descriptor.vertex_descriptor = Some(fallback_vd);
         }
-        let pipeline = unsafe { handle_ref::<Device>(device, "device")? }
-            .new_render_pipeline_state(&descriptor, &PipelineOptions::default())
-            .map_err(|e| e.to_string())?;
+        let pipeline = new_or_cached_render_pipeline(device, vertex_handle, fragment_handle, &descriptor)?;
         Ok(owned_handle(pipeline))
     })
 }

@@ -253,6 +253,14 @@ std::atomic<uint64_t> gAnonFallbackPages {0};
 std::atomic<uint64_t> gBgReclaimedBytes {0};
 std::atomic<uint64_t> gBgReclaimRounds {0};
 std::atomic<uint64_t> gBgReclaimLastMs {0};
+std::atomic<uint64_t> gReclaimQuietUntilMs {0};
+
+uint64_t MonotonicMs() {
+    timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
 
 // Async-signal-safe ring buffer for recording the first hot __DATA clusters
 // touched by SpringBoard so the background pre-warmer can pre-rebase idle
@@ -841,9 +849,17 @@ void HmDataPager::StopReclaimThread() {
     }
 }
 
+void HmDataPager::NotifyUserInteraction(uint64_t quietMs) {
+    const uint64_t until = MonotonicMs() + quietMs;
+    uint64_t cur = gReclaimQuietUntilMs.load(std::memory_order_relaxed);
+    while (until > cur && !gReclaimQuietUntilMs.compare_exchange_weak(cur, until, std::memory_order_relaxed)) {
+    }
+}
+
 void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec) {
     const HmPagerGlobalConfig cfg = HmDataPager::GetGlobalConfig();
     if (cfg.reclaimMode == HmPagerReclaimMode::None) return;
+    if (MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed)) return;
 
     const uint64_t nowSec = MonotonicSec();
     const uint64_t dtSec = (nowSec > prevTickSec) ? (nowSec - prevTickSec) : 1;
@@ -942,7 +958,8 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     size_t reclaimedBytes = 0;
     size_t procsDone = 0;
     for (const auto &t : targets) {
-        if (remainingBytes > 0 && !gReclaimStop.load(std::memory_order_acquire)) {
+        if (remainingBytes > 0 && !gReclaimStop.load(std::memory_order_acquire) &&
+            MonotonicMs() >= gReclaimQuietUntilMs.load(std::memory_order_relaxed)) {
             bool completedSweep = false;
             const size_t got = t.pager->ReclaimPagesBg(t.advice, remainingBytes, t.sync, completedSweep);
             if (completedSweep) {

@@ -2992,6 +2992,7 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
     // phase == 2 (UP) or 3 (CANCEL): flush the latest coalesced MOVE first so
     // UIScrollView / UIPanGestureRecognizer sees the exact pre-lift velocity,
     // then deliver UP/CANCEL immediately with zero backlog.
+    HmDataPager::NotifyUserInteraction(2500);
     PendingTouchMove finalMove {};
     {
         std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
@@ -3010,6 +3011,9 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
 
 extern "C" void hm_ios_simulator_touch_c(uint32_t finger, uint32_t phase, float normX, float normY, uint64_t timeNs)
 {
+    if (phase == 0 || phase == 2) {
+        HmDataPager::NotifyUserInteraction(2500);
+    }
     hm_ios_simulator_touch(finger, phase, normX, normY, timeNs);
 }
 
