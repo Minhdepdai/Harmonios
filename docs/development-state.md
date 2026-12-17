@@ -1,3 +1,20 @@
+### 2026-12-18 真机验证（`vCode 1000717`–`1000719`）：App 开关动画加速（Iteration 3 & 4：`AtCall` + `DontCare->Clear` 内联主 CB + `Texture` `VkFramebuffer` 缓存 + `hm_slot_prewarm` 静默 + `SpringBoard`/`Spotlight` 调度隔离）
+
+1. **性能诊断与根因**：
+   - 新增 `hm_metal_objc_work_counts_delta`（[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)）与 `CBRenderEncoder` ObjC/Rust 耗时拆分（[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)），真机 `vCode 1000717` 测得两处精确瓶颈：
+     - `end(t=1 p=555)`：在 `backboardd` 每帧 36–53 个短 pass 场景下，`RenderLoweringPolicy::Worker` 有 99.8% 的 pass 仍被 `settle_end()` 同步拉回调用线程执行，白付 `CallLog`/`Mutex`/`Condvar` 开销；
+     - `ni(dc=287 att=0 lay=0 act=287)`：100% 非内联 pass（占总 pass 25%）均因 `LoadAction::DontCare` 被踢出 `inline_first`，被迫分配次级 `VkCommandBuffer` 并走完整 `PassSteps`。
+   - 真机 `top -H` 进一步暴露：`hm_slot_prewarm` 动画期间占 `26.3%` CPU 争抢 `mmap_lock`；后台 `Spotlight` 持续占 `39.4%` CPU 且与 `SpringBoard` 同处 `nice +2` 抢占大核；且 `render_target::made_framebuffer` 每秒无缓存调用 `1,115` 次 `vkCreateFramebuffer`/`vkDestroyFramebuffer`。
+2. **优化措施**：
+   - [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)：切回 `RenderLoweringPolicy::AtCall`，并将非 memoryless、无 resolve 的 `DontCare + Store` 颜色附件转为 `Clear(0,0,0,0)`（TBDR Maleoon 920C 片上清零零 DRAM 读带宽，解锁 99.9% pass 走 `inline_first` 主 CB 快路径）。
+   - `external_refs/metal2vulkan`（`82c0b0a66`，[texture.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs) / [render_target.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render_target.rs)）：为单颜色附件 + 设备常驻 `VkRenderPass` 的 pass 增加 `Texture` 级 `VkFramebuffer` 缓存（每纹理上限 8 项，在 `TextureShared::drop` 释放视图前销毁）。
+   - [data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h) / [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) / [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：前台 `.app/` 启动也触发 `NotifyUserInteraction(2500)`；`PrewarmSlotPoolLoop` 在静默窗口内暂停；`backboardd`/`SpringBoard` 提至 `nice +1`（性能核），`Spotlight` 降至 `nice +10`。
+3. **真机验证（`MRT-AL10`, `vCode 1000719`）**：
+   - `M2vCounts`：`inl=3193`, `ni(dc=0 att=0 lay=0 act=0 drw=4)`（**99.9% 内联主 CB**）；
+   - `backboardd` 单 pass Metal+Vulkan CPU 开销由 `0.49 ms/pass`（`vCode 1000717`）→ `0.32 ms/pass`（`vCode 1000718`）→ **`0.25 ms/pass`**（`vCode 1000719`，**2.0× 提速**，每秒支撑 `43 CB / 1,549 passes / 4,950 draws`）；
+   - Clock 热关动画 `p95 = 52.8 ms`, `p99 = 64.5 ms`（0 次 > 65ms 卡顿），开机淡入 `97.5 FPS (p50 = 8.3 ms)`，`top -H` 证实动画期间 `hm_slot_prewarm = 0% CPU`、`Spotlight` 固定 `NI=10`；
+   - `snapshot_display`（`v719_home.jpeg`）目视确认 Celosia 壁纸、Liquid Glass Dock/搜索栏/图标、小组件与状态栏 0 视觉回归。
+
 ### 2026-12-18 真机验证（`vCode 1000716`）：App 开关动画加速（Iteration 1 & 2：`RenderLoweringPolicy::Worker` + 管线内存去重 + `BgReclaim` 触控静默窗口）
 
 1. **优化措施**：

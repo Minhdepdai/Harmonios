@@ -83,6 +83,7 @@ static inline bool IsBackboardProcess() {
     return bbPid != 0 && CurrentPid() == bbPid;
 }
 static std::atomic<uint64_t> g_bbEncUs {0};
+static std::atomic<uint64_t> g_bbEncRustUs {0};
 static std::atomic<uint64_t> g_bbDrawUs {0};
 static std::atomic<uint64_t> g_bbEndUs {0};
 static std::atomic<uint64_t> g_bbCommitUs {0};
@@ -2057,7 +2058,11 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
         ? ResolveEffectiveSampleCount(0, reqDefSamples)
         : 0;
 
-    const uint64_t encH = hm_metal_objc_command_buffer_render_encoder_ex(cbHandle, &info);
+    uint64_t encH = 0;
+    {
+        ScopedBbTimer rustTimer(CurrentPid(), g_bbEncRustUs);
+        encH = hm_metal_objc_command_buffer_render_encoder_ex(cbHandle, &info);
+    }
     if (!encH) {
         static std::atomic<uint32_t> s_encFails {0};
         if (s_encFails.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -3151,18 +3156,27 @@ void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap) {
         if (pos >= cap) pos = cap - 1;
     }
     const uint64_t encMs = g_bbEncUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t encRustMs = g_bbEncRustUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t drawMs = g_bbDrawUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t endMs = g_bbEndUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t comMs = g_bbCommitUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t setMs = g_bbSetUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t resMs = g_bbResUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     if ((encMs || drawMs || endMs || comMs || setMs || resMs) && pos + 1 < cap) {
-        const int w = std::snprintf(buf + pos, cap - pos, "%sbbMs(e=%llu d=%llu n=%llu c=%llu s=%llu r=%llu)",
+        const int w = std::snprintf(buf + pos, cap - pos, "%sbbMs(e=%llu/%llu d=%llu n=%llu c=%llu s=%llu r=%llu)",
             pos ? " " : "",
-            (unsigned long long)encMs, (unsigned long long)drawMs,
+            (unsigned long long)encMs, (unsigned long long)encRustMs,
+            (unsigned long long)drawMs,
             (unsigned long long)endMs, (unsigned long long)comMs,
             (unsigned long long)setMs, (unsigned long long)resMs);
         if (w > 0) pos = std::min(cap - 1, pos + static_cast<size_t>(w));
+    }
+    extern size_t hm_metal_objc_work_counts_delta(char *buf, size_t cap);
+    if (encMs >= 50) {
+        char wcBuf[256] {};
+        if (hm_metal_objc_work_counts_delta(wcBuf, sizeof(wcBuf)) > 0) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosM2vPerf", "M2vCounts %{public}s", wcBuf);
+        }
     }
     extern void hm_swapchain_timing_delta(uint64_t *out_fence_us, uint64_t *out_sched_us, uint64_t *out_acq_us, uint64_t *out_count);
     uint64_t swF = 0, swS = 0, swA = 0, swCnt = 0;

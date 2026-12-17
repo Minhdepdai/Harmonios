@@ -1335,12 +1335,13 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     }
     // Trusted iOS system/app compositor: disable untrusted-guest in-shader
     // bounds checks and software vertex pulling for faster SPIR-V & GPU execution,
-    // offload render-pass lowering/commit to metal2vulkan's worker thread, and
-    // let newRenderPipelineState return immediately so bursts of CA shader
-    // variants compile in parallel across CPU cores instead of stalling serially.
+    // use AtCall render lowering (backboardd emits 30-60 tiny 2-draw passes per
+    // frame where Worker's settle_end() ran 99.8% on the caller thread anyway
+    // while paying CallLog/Mutex/Condvar overhead), and let newRenderPipelineState
+    // return immediately so bursts of CA shader variants compile in parallel.
     options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
     options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
-    options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
+    options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::AtCall;
     options.policy.pipeline_creation_wait = Duration::ZERO;
     apply_unverified_extension_workarounds(&mut options);
     options
@@ -4634,8 +4635,9 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder_ex(
             if slot.base.texture == 0 {
                 continue;
             }
-            color.texture =
-                Some(unsafe { handle_ref::<Texture>(slot.base.texture, "texture")? }.clone());
+            let tex = unsafe { handle_ref::<Texture>(slot.base.texture, "texture")? }.clone();
+            let is_memoryless = tex.storage_mode() == StorageMode::Memoryless;
+            color.texture = Some(tex);
             color.level = slot.base.level;
             color.slice = slot.base.slice;
             color.depth_plane = slot.base.depth_plane;
@@ -4661,6 +4663,18 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder_ex(
                 slot.base.clear_blue,
                 slot.base.clear_alpha,
             );
+            // On TBDR Maleoon 920C, VK_ATTACHMENT_LOAD_OP_CLEAR is free in tile
+            // memory (zero DRAM read) and lets metal2vulkan take its inline
+            // primary-CB fast path instead of refusing DontCareLoad into a
+            // secondary VkCommandBuffer + full PassSteps plan.
+            if !is_memoryless
+                && color.resolve_texture.is_none()
+                && color.load_action == LoadAction::DontCare
+                && color.store_action == StoreAction::Store
+            {
+                color.load_action = LoadAction::Clear;
+                color.clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
+            }
         }
         if info.depth.texture != 0 {
             let d = &mut pass.depth_attachment;
@@ -5485,6 +5499,75 @@ pub unsafe extern "C" fn hm_metal_objc_glass_render(
     _blur_epoch: u64,
 ) -> i32 {
     0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_work_counts_delta(
+    buf: *mut std::ffi::c_char,
+    cap: usize,
+) -> usize {
+    if buf.is_null() || cap < 2 {
+        return 0;
+    }
+    let dev = match SHARED_DEVICE.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => None,
+    };
+    let Some(dev) = dev else {
+        unsafe { *buf = 0 };
+        return 0;
+    };
+    static PREV: Mutex<Option<metal2vulkan_runtime::WorkCounts>> = Mutex::new(None);
+    let cur = dev.work_counts();
+    let prev = {
+        let mut guard = PREV.lock().unwrap_or_else(|e| e.into_inner());
+        let old = guard.clone();
+        *guard = Some(cur.clone());
+        old
+    };
+    let Some(p) = prev else {
+        unsafe { *buf = 0 };
+        return 0;
+    };
+    let d_inl = cur.inline_passes.saturating_sub(p.inline_passes);
+    let d_dc = cur
+        .passes_not_inline_actions_dont_care_load
+        .saturating_sub(p.passes_not_inline_actions_dont_care_load);
+    let d_att = cur
+        .passes_not_inline_attachments
+        .saturating_sub(p.passes_not_inline_attachments);
+    let d_lay = cur
+        .passes_not_inline_layouts
+        .saturating_sub(p.passes_not_inline_layouts);
+    let d_act = cur
+        .passes_not_inline_actions
+        .saturating_sub(p.passes_not_inline_actions);
+    let d_drw = cur
+        .passes_not_inline_draws
+        .saturating_sub(p.passes_not_inline_draws);
+    let d_et = cur
+        .render_log_ends_by_thread
+        .saturating_sub(p.render_log_ends_by_thread);
+    let d_ep = cur
+        .render_log_ends_by_program
+        .saturating_sub(p.render_log_ends_by_program);
+    let d_ct = cur
+        .render_log_commits_by_thread
+        .saturating_sub(p.render_log_commits_by_thread);
+    let d_cp = cur
+        .render_log_commits_by_program
+        .saturating_sub(p.render_log_commits_by_program);
+    let d_wt = cur.render_log_waits.saturating_sub(p.render_log_waits);
+    let text = format!(
+        "inl={d_inl} ni(dc={d_dc} att={d_att} lay={d_lay} act={d_act} drw={d_drw}) end(t={d_et} p={d_ep}) com(t={d_ct} p={d_cp}) w={d_wt}"
+    );
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const std::ffi::c_char, buf, n);
+        *buf.add(n) = 0;
+    }
+    n
 }
 
 #[cfg(test)]

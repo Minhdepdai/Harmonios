@@ -1320,6 +1320,11 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
         if (delayUntil > nowMs) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delayUntil - nowMs));
         }
+        if (g_prewarmHomeReady.load(std::memory_order_acquire) &&
+            HmDataPager::IsInInteractionQuietWindow()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
+        }
         if (HmDataPager::RecordedHotClusterCount() < 64) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             continue;
@@ -1968,6 +1973,9 @@ void RunVirtualProcessThread(SpawnJob job)
             ((job.guestExecutable.find(".app/") != std::string::npos) &&
              (job.guestExecutable.find(".appex/") == std::string::npos)) ||
             hm_vpm_is_service_promoted(arg1.c_str(), job.guestExecutable.c_str());
+        if (isForegroundPriority) {
+            HmDataPager::NotifyUserInteraction(2500);
+        }
 
         // Stagger concurrent Prepare() calls for background daemons (max 4 at a time),
         // while letting foreground UI apps bypass the gate immediately so app launch
@@ -2112,10 +2120,13 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("/chronod") != std::string::npos;
         const bool isDasd =
             job.guestExecutable.find("/dasd") != std::string::npos;
+        const bool isSpotlight =
+            job.guestExecutable.find("Spotlight.app/") != std::string::npos;
         const bool isForegroundApp =
             (job.guestExecutable.find(".app/") != std::string::npos) &&
             (job.guestExecutable.find(".appex/") == std::string::npos) &&
-            (job.guestExecutable.find("PosterBoard") == std::string::npos);
+            (job.guestExecutable.find("PosterBoard") == std::string::npos) &&
+            !isSpotlight;
         const bool isInteractiveUserApp = isForegroundApp;
         // Never raise guest threads to nice 0: out-prioritizing HarmonyOS
         // `com.ohos.sceneboard` / `render_service` under heavy boot load starves
@@ -2159,8 +2170,21 @@ void RunVirtualProcessThread(SpawnJob job)
                     arg1.find("localizationswitcherd") != std::string::npos ||
                     arg1.find("iconservices") != std::string::npos ||
                     arg1.find("PosterBoard") != std::string::npos)));
-        if (isBackboard || isSpringBoard || isLaunchd || isAssistiveTouch ||
-            isPromotedByXpc || isBootCritical) {
+        if (isBackboard || isSpringBoard) {
+            (void)setpriority(PRIO_PROCESS, 0, 1);
+#if defined(__linux__) || defined(__OHOS__)
+            const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpus >= 8) {
+                cpu_set_t cpuset;
+                CPU_ZERO(&cpuset);
+                for (long c = 4; c < ncpus && c < CPU_SETSIZE; ++c) {
+                    CPU_SET(static_cast<int>(c), &cpuset);
+                }
+                (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
+            }
+#endif
+        } else if (isLaunchd || isAssistiveTouch ||
+            (isPromotedByXpc && !isSpotlight) || isBootCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
 #if defined(__linux__) || defined(__OHOS__)
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -2173,6 +2197,11 @@ void RunVirtualProcessThread(SpawnJob job)
                 (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
             }
 #endif
+        } else if (isSpotlight) {
+            // Spotlight runs background indexing at ~40% CPU; keep it below
+            // SpringBoard/backboardd and foreground user apps so it never
+            // steals perf cores during 120Hz animations.
+            (void)setpriority(PRIO_PROCESS, 0, 10);
         } else if (isInteractiveUserApp || isUiAppLauncher) {
             // Keep launching/foreground user apps slightly below backboardd
             // and SpringBoard (nice +4 vs +2) so 120Hz open/close animations

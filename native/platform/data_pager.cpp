@@ -856,6 +856,10 @@ void HmDataPager::NotifyUserInteraction(uint64_t quietMs) {
     }
 }
 
+bool HmDataPager::IsInInteractionQuietWindow() {
+    return MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed);
+}
+
 void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec) {
     const HmPagerGlobalConfig cfg = HmDataPager::GetGlobalConfig();
     if (cfg.reclaimMode == HmPagerReclaimMode::None) return;
