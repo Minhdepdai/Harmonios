@@ -914,7 +914,7 @@ struct Index {
     const want: Want = {
       bundleName: 'fun.oboard.harmonios',
       moduleName: 'harmonios',
-      abilityName: 'HarmoniosSimulatorAbility',
+      abilityName: 'HarmoniosAbility',
       parameters: params
     };
     try {

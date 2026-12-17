@@ -1670,7 +1670,7 @@ fn run_factory_reset(o: &Options) -> Result<()> {
     println!("==> factory reset completed on {device} (sysroot and OS firmware preserved).");
 
     if o.launch {
-        println!("==> launching HarmoniosSimulatorAbility on {device}...");
+        println!("==> launching HarmoniosAbility on {device}...");
         super::run(Command::new(hdc).args([
             "-t",
             &device,
@@ -1678,7 +1678,7 @@ fn run_factory_reset(o: &Options) -> Result<()> {
             "aa",
             "start",
             "-a",
-            "HarmoniosSimulatorAbility",
+            "HarmoniosAbility",
             "-b",
             host,
         ]))?;

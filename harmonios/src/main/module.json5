@@ -27,7 +27,6 @@
         "reason": "$string:permission_microphone_reason",
         "usedScene": {
           "abilities": [
-            "HarmoniosSimulatorAbility",
             "HarmoniosAbility",
             "HarmoniosSpecifiedAbility"
           ],
@@ -39,7 +38,6 @@
         "reason": "$string:permission_bluetooth_reason",
         "usedScene": {
           "abilities": [
-            "HarmoniosSimulatorAbility",
             "HarmoniosAbility",
             "HarmoniosSpecifiedAbility"
           ],
@@ -57,6 +55,7 @@
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "launchType": "singleton",
         "skills": [
           {
             "entities": [
@@ -78,17 +77,6 @@
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "launchType": "specified"
-      },
-      {
-        "name": "HarmoniosSimulatorAbility",
-        "srcEntry": "./ets/simulatorability/HarmoniosSimulatorAbility.ets",
-        "description": "$string:SimulatorAbility_desc",
-        "icon": "$media:layered_image",
-        "label": "$string:SimulatorAbility_label",
-        "startWindowIcon": "$media:startIcon",
-        "startWindowBackground": "$color:start_window_background",
-        "exported": true,
-        "launchType": "singleton"
       }
     ],
     "extensionAbilities": [

@@ -406,11 +406,11 @@ if [ "$DEPLOY_SIM" -eq 1 ]; then
     exit 1
   fi
   echo "    updateRuntime installed cleanly in $(fmt_elapsed "$T_STEP" "$(now_s)")"
-  echo "==> Launching HarmoniosSimulatorAbility..."
-  LAUNCH_OUT="$(hdc_cmd shell "hilog -r; aa force-stop fun.oboard.harmonios; aa start -b fun.oboard.harmonios -m harmonios -a HarmoniosSimulatorAbility" 2>&1 || true)"
+  echo "==> Launching HarmoniosAbility..."
+  LAUNCH_OUT="$(hdc_cmd shell "hilog -r; aa force-stop fun.oboard.harmonios; aa start -b fun.oboard.harmonios -m harmonios -a HarmoniosAbility" 2>&1 || true)"
   printf '%s\n' "$LAUNCH_OUT"
   if printf '%s\n' "$LAUNCH_OUT" | grep -qE 'Error Code:|error: failed'; then
-    echo "ERROR: HarmoniosSimulatorAbility launch blocked/failed; aborting before wait." >&2
+    echo "ERROR: HarmoniosAbility launch blocked/failed; aborting before wait." >&2
     exit 1
   fi
 
