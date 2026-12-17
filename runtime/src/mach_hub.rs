@@ -2413,12 +2413,19 @@ impl MachHub {
                 "com.apple.DeviceAccess.xpc".to_string(),
                 NativeServiceKind::Parked,
             )),
-            // `com.apple.sleepd` is disabled in `vpm_proc.rs`; always park
-            // `com.apple.sleepd.sleepserver` so SpringBoard's main thread never
-            // enters an infinite `BOOTSTRAP_UNKNOWN_SERVICE` / `SimAbsentStorm`
-            // 200ms sleep loop that freezes touch-down delivery.
-            "com.apple.sleepd.sleepserver" => Some((
-                "com.apple.sleepd.sleepserver".to_string(),
+            // Disabled/absent hardware & telemetry services: park them so
+            // `SpringBoard`, `powerd`, `backboardd`, `chronod`, `dasd`, and
+            // `profiled` never enter `BOOTSTRAP_UNKNOWN_SERVICE` /
+            // `SimAbsentStorm` 200ms sleep cascades during boot or touch.
+            "com.apple.sleepd.sleepserver"
+            | "com.apple.biome.access.user"
+            | "com.apple.biome.access.system"
+            | "com.apple.pearld"
+            | "com.apple.PerfPowerTelemetryClientRegistrationService"
+            | "com.apple.manageddeviced"
+            | "com.apple.replicatorservices"
+            | "com.apple.locationd.synchronous" => Some((
+                name.to_string(),
                 NativeServiceKind::Parked,
             )),
             _ if name.starts_with("com.apple.coremedia.") => {

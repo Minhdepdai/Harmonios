@@ -2171,6 +2171,9 @@ void RunVirtualProcessThread(SpawnJob job)
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper && !usedPrewarmedSlot);
         hm_cache_set_data_foreground(owner->cache, isFastMemfdApp);
+        if (job.pid == 1) {
+            EnsurePrewarmThreadStarted(iosRoot);
+        }
         if (isSpringBoard || isInteractiveUserApp) {
             hm_cache_set_record_hot_clusters(owner->cache, true);
             if (isSpringBoard) {
