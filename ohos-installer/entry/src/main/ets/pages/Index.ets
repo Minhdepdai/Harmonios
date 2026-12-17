@@ -4,10 +4,11 @@ import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { productViewManager } from '@kit.AppGalleryKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
-import { SymbolGlyphModifier, window } from '@kit.ArkUI';
+import { curves, SymbolGlyphModifier, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CheckItemRow, SectionHeader } from '../components/CommonRows';
+import { FeatheredHeaderBackdrop } from '../components/FeatheredHeaderBackdrop';
 import {
   cancelHuaweiSign,
   cancelJob,
@@ -2486,10 +2487,15 @@ struct Index {
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 11, bottom: 11 })
-      .backgroundColor($r('app.color.float_bar_blur'))
-      .backdropBlur(30)
+      .backgroundEffect({
+        radius: 36,
+        saturation: 1.25,
+        brightness: 1.02,
+        color: $r('app.color.float_bar_blur')
+      })
       .borderRadius(24)
-      .shadow({ radius: 15, offsetY: 4, color: $r('app.color.float_shadow') })
+      .border({ width: 0.75, color: $r('app.color.glass_rim') })
+      .shadow({ radius: 18, offsetY: 6, color: $r('app.color.float_shadow') })
     }
   }
 
@@ -2781,8 +2787,11 @@ struct Index {
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.text_secondary'))
               Blank()
-              Circle({ width: 7, height: 7 })
-                .fill($r('app.color.status_success'))
+              Row()
+                .width(7)
+                .height(7)
+                .borderRadius(4)
+                .backgroundColor($r('app.color.status_success'))
             }
             .width('100%')
 
@@ -2816,6 +2825,7 @@ struct Index {
           .padding(14)
           .backgroundColor($r('app.color.card_background'))
           .borderRadius(20)
+          .border({ width: 0.6, color: $r('app.color.card_rim') })
 
           // Right Bento Card: Apps & Quick Install
           Column({ space: 6 }) {
@@ -2868,6 +2878,7 @@ struct Index {
           .padding(14)
           .backgroundColor($r('app.color.card_background'))
           .borderRadius(20)
+          .border({ width: 0.6, color: $r('app.color.card_rim') })
         }
         .width('100%')
 
@@ -3585,22 +3596,30 @@ struct Index {
   private bottomTabItem(idx: number, label: string, icon: Resource, activeIcon: Resource) {
     Column({ space: 2 }) {
       SymbolGlyph(this.activeTab === idx ? activeIcon : icon)
-        .fontSize(22)
+        .fontSize(this.activeTab === idx ? 23 : 21)
         .fontColor([this.activeTab === idx
           ? $r('sys.color.ohos_id_color_emphasize')
           : $r('app.color.text_secondary')])
         .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_OPACITY)
         .translate({ y: this.activeTab === idx ? -2 : 0 })
-        .animation({ duration: 220, curve: Curve.FastOutSlowIn })
+        .animation({ curve: curves.springMotion(0.32, 0.85) })
       Text(label)
         .fontSize(10.5)
-        .fontWeight(this.activeTab === idx ? FontWeight.Medium : FontWeight.Normal)
+        .fontWeight(this.activeTab === idx ? FontWeight.Bold : FontWeight.Normal)
         .fontColor(this.activeTab === idx
           ? $r('sys.color.ohos_id_color_emphasize')
           : $r('app.color.text_secondary'))
+      Column()
+        .width(this.activeTab === idx ? 12 : 0)
+        .height(2.5)
+        .borderRadius(2)
+        .backgroundColor(this.activeTab === idx
+          ? $r('sys.color.ohos_id_color_emphasize')
+          : Color.Transparent)
+        .animation({ curve: curves.springMotion(0.32, 0.85) })
     }
     .layoutWeight(1)
-    .height(58)
+    .height(60)
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .onClick(() => {
@@ -3661,6 +3680,7 @@ struct Index {
         height: SheetSize.LARGE,
         showClose: false,
         dragBar: true,
+        blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
         onDisappear: () => {
           if (this.rootfsTreeSheetVisible) {
             this.onDismissRootfsTreePicker(true);
@@ -3668,112 +3688,126 @@ struct Index {
         }
       })
 
-      // Layer 2: ClashBox-style Frosted Translucent Top Bar
-      Column({ space: 10 }) {
-        Row({ space: 10 }) {
-          Text(this.isDailyMode() ? this.dailyTabTitle() : '果易通安装器')
-            .fontSize(26)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-          Blank()
+      // Layer 2: HarmonyOS 6 Feathered Progressive-Blur Top Bar
+      Stack({ alignContent: Alignment.TopStart }) {
+        FeatheredHeaderBackdrop({
+          backdropHeight: this.isDailyMode()
+            ? Math.max(76, this.safeTop + 70)
+            : Math.max(118, this.safeTop + 112)
+        })
 
-          if (this.isDailyMode() && this.activeTab === 0) {
-            Button({ type: ButtonType.Circle, stateEffect: true }) {
-              SymbolGlyph($r('sys.symbol.plus'))
-                .fontSize(20)
-                .fontColor([$r('app.color.text_primary')])
-            }
-              .width(38)
-              .height(38)
-              .backgroundColor($r('app.color.inset_background'))
-              .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
-              .onClick(() => this.onPickAndInstallIpa())
-          }
+        Column({ space: 10 }) {
+          Row({ space: 10 }) {
+            Text(this.isDailyMode() ? this.dailyTabTitle() : '果易通安装器')
+              .fontSize(26)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+            Blank()
 
-          if (!this.isDailyMode()) {
-            Row({ space: 4 }) {
-              if (this.exportingLogs) {
-                LoadingProgress()
-                  .width(12)
-                  .height(12)
-                  .color($r('app.color.text_secondary'))
+            if (this.isDailyMode() && this.activeTab === 0) {
+              Button({ type: ButtonType.Circle, stateEffect: true }) {
+                SymbolGlyph($r('sys.symbol.plus'))
+                  .fontSize(20)
+                  .fontColor([$r('app.color.text_primary')])
               }
-              Text(this.exportingLogs ? '采集中' : '日志')
+                .width(38)
+                .height(38)
+                .backgroundColor($r('app.color.inset_background'))
+                .border({ width: 0.6, color: $r('app.color.glass_rim') })
+                .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
+                .onClick(() => this.onPickAndInstallIpa())
+            }
+
+            if (!this.isDailyMode()) {
+              Row({ space: 4 }) {
+                if (this.exportingLogs) {
+                  LoadingProgress()
+                    .width(12)
+                    .height(12)
+                    .color($r('app.color.text_secondary'))
+                }
+                Text(this.exportingLogs ? '采集中' : '日志')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+              .backgroundColor($r('app.color.inset_background'))
+              .borderRadius(16)
+              .border({ width: 0.6, color: $r('app.color.glass_rim') })
+              .enabled(!this.exportingLogs)
+              .onClick(() => this.onExportAndShareLogs())
+            }
+
+            Row({ space: 6 }) {
+              Row()
+                .width(7)
+                .height(7)
+                .borderRadius(4)
+                .backgroundColor(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
+              Text(this.connecting
+                ? '连接中'
+                : (this.isConnected()
+                  ? (this.snapshot?.device.model || '已连接')
+                  : '未连接'))
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_secondary'))
+                .fontColor(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
-            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .padding({ left: 11, right: 11, top: 7, bottom: 7 })
             .backgroundColor($r('app.color.inset_background'))
             .borderRadius(16)
-            .enabled(!this.exportingLogs)
-            .onClick(() => this.onExportAndShareLogs())
-          }
-
-          Row({ space: 6 }) {
-            Circle({ width: 7, height: 7 })
-              .fill(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
-            Text(this.connecting
-              ? '连接中'
-              : (this.isConnected()
-                ? (this.snapshot?.device.model || '已连接')
-                : '未连接'))
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .padding({ left: 11, right: 11, top: 7, bottom: 7 })
-          .backgroundColor($r('app.color.inset_background'))
-          .borderRadius(16)
-          .onClick(() => {
-            if (this.isDailyMode()) {
-              this.activeTab = 2;
-            } else {
-              this.tryNavigateSetupStep(0);
-            }
-          })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        if (!this.isDailyMode()) {
-          Row({ space: 8 }) {
-            ForEach(['1 连接', '2 签名', '3 环境'], (label: string, idx: number) => {
-              Text(label)
-                .fontSize(12.5)
-                .fontWeight(this.setupStep === idx ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.setupStep === idx
-                  ? $r('sys.color.ohos_id_color_text_primary_contrary')
-                  : $r('app.color.text_secondary'))
-                .textAlign(TextAlign.Center)
-                .layoutWeight(1)
-                .height(32)
-                .backgroundColor(this.setupStep === idx
-                  ? $r('sys.color.ohos_id_color_emphasize')
-                  : $r('app.color.inset_background'))
-                .borderRadius(16)
-                .onClick(() => this.tryNavigateSetupStep(idx))
+            .border({ width: 0.6, color: $r('app.color.glass_rim') })
+            .onClick(() => {
+              if (this.isDailyMode()) {
+                this.activeTab = 2;
+              } else {
+                this.tryNavigateSetupStep(0);
+              }
             })
           }
           .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          if (!this.isDailyMode()) {
+            Row({ space: 8 }) {
+              ForEach(['1 连接', '2 签名', '3 环境'], (label: string, idx: number) => {
+                Text(label)
+                  .fontSize(12.5)
+                  .fontWeight(this.setupStep === idx ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.setupStep === idx
+                    ? $r('sys.color.ohos_id_color_text_primary_contrary')
+                    : $r('app.color.text_secondary'))
+                  .textAlign(TextAlign.Center)
+                  .layoutWeight(1)
+                  .height(32)
+                  .backgroundColor(this.setupStep === idx
+                    ? $r('sys.color.ohos_id_color_emphasize')
+                    : $r('app.color.inset_background'))
+                  .borderRadius(16)
+                  .onClick(() => this.tryNavigateSetupStep(idx))
+              })
+            }
+            .width('100%')
+          }
         }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: Math.max(12, this.safeTop + 8), bottom: 12 })
       }
       .width('100%')
-      .padding({ left: 18, right: 18, top: Math.max(12, this.safeTop + 8), bottom: 10 })
-      .backgroundColor($r('app.color.topbar_blur'))
-      .backdropBlur(28)
       .bindSheet(this.taskSheetVisible, this.taskDetailSheet(), {
         height: SheetSize.MEDIUM,
         showClose: false,
         dragBar: true,
+        blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
         onDisappear: () => {
           this.taskSheetVisible = false;
         }
       })
 
-      // Layer 3: ClashBox-style Floating Task Capsule + Floating Frosted Pill TabBar & Circular Control Button
+      // Layer 3: HarmonyOS 6 Liquid Glass Floating Dock + Companion Circular Launch Button
       Column({ space: 10 }) {
         if (this.shouldShowTaskDock()) {
           this.globalTaskDock()
@@ -3781,33 +3815,39 @@ struct Index {
 
         if (this.isDailyMode()) {
           Row({ space: 12 }) {
-            // Floating Frosted Tab Pill (ClashBox FloatBar)
+            // Floating Liquid Glass Tab Pill
             Row() {
               this.bottomTabItem(0, '应用', $r('sys.symbol.house'), $r('sys.symbol.house_fill'))
               this.bottomTabItem(1, '环境', $r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_grid_2x2'))
               this.bottomTabItem(2, '设置', $r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'))
             }
             .layoutWeight(1)
-            .height(60)
-            .padding({ left: 8, right: 8 })
-            .borderRadius(30)
-            .backgroundColor($r('app.color.float_bar_blur'))
-            .backdropBlur(30)
-            .shadow({ radius: 15, offsetY: 4, color: $r('app.color.float_shadow') })
+            .height(62)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(31)
+            .backgroundEffect({
+              radius: 38,
+              saturation: 1.3,
+              brightness: 1.02,
+              color: $r('app.color.float_bar_blur')
+            })
+            .border({ width: 0.75, color: $r('app.color.glass_rim') })
+            .shadow({ radius: 18, offsetY: 6, color: $r('app.color.float_shadow') })
 
-            // Companion Circular Floating Launch Button (ClashBox FloatControlButton)
+            // Companion Circular Floating Launch Button
             Row() {
               SymbolGlyph($r('sys.symbol.play_fill'))
                 .fontSize(25)
                 .fontColor([Color.White])
             }
-            .width(60)
-            .height(60)
-            .borderRadius(30)
+            .width(62)
+            .height(62)
+            .borderRadius(31)
             .justifyContent(FlexAlign.Center)
             .alignItems(VerticalAlign.Center)
             .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-            .shadow({ radius: 15, offsetY: 4, color: $r('app.color.accent_shadow') })
+            .border({ width: 0.75, color: $r('app.color.glass_rim') })
+            .shadow({ radius: 18, offsetY: 6, color: $r('app.color.accent_shadow') })
             .onClick(() => this.onOpenHarmonios())
           }
           .width('100%')

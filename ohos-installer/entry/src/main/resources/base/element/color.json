@@ -33,6 +33,18 @@
       "value": "#550A59F7"
     },
     {
+      "name": "glass_rim",
+      "value": "#1AFFFFFF"
+    },
+    {
+      "name": "card_rim",
+      "value": "#0F000000"
+    },
+    {
+      "name": "header_tint",
+      "value": "#88F1F3F5"
+    },
+    {
       "name": "text_primary",
       "value": "#111827"
     },
