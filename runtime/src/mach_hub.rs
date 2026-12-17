@@ -2428,7 +2428,8 @@ impl MachHub {
             | "com.apple.locationd.synchronous"
             | "com.apple.NeighborhoodActivityConduitService"
             | "com.apple.geod"
-            | "com.apple.kvsd" => Some((
+            | "com.apple.kvsd"
+            | "com.apple.spotlight.IndexAgent" => Some((
                 name.to_string(),
                 NativeServiceKind::Parked,
             )),

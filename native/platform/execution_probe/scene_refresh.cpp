@@ -75,6 +75,10 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
 
 void InstallVpmGlassAndCornerObserver()
 {
+    if (CurrentSession().customArgv.empty() ||
+        CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos) {
+        return;
+    }
     using Dlsym = void *(*)(void *, const char *);
     const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
     if (!dlsym) return;
