@@ -1961,6 +1961,7 @@ void RunVirtualProcessThread(SpawnJob job)
             !isXpcProxy && (
                 isWallpaperOrWidget ||
                 (!g_prewarmHomeReady.load(std::memory_order_acquire) && (
+                    (job.guestExecutable.find("SpringBoard") != std::string::npos) ||
                     (job.guestExecutable.find("backboardd") != std::string::npos) ||
                     (job.guestExecutable.find("PosterBoard") != std::string::npos) ||
                     (job.guestExecutable.find("/chronod") != std::string::npos) ||
