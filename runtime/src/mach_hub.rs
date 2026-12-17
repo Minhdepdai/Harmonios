@@ -445,6 +445,7 @@ pub unsafe extern "C" fn hm_vpm_is_service_promoted(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeServiceKind {
     Parked,
+    FigXpc,
     Logd,
     Notifyd,
     Cfprefsd,
@@ -509,6 +510,9 @@ struct HubState {
     /// Cached per-PID process role bitmask so hot-path Mach sends avoid
     /// repeated `vpm_proc::executable_of` lock + `String` allocations.
     process_roles: HashMap<u32, u8>,
+    /// Generic sliding-window rate tracker for repeated `launchd` lookups of
+    /// unregistered/pruned services: `(sender_pid, fnv1a(service_name)) -> (window_start, count)`.
+    absent_lookup_rates: HashMap<(u32, u64), (std::time::Instant, u32)>,
     system_status_pid: u32,
     springboard_pid: u32,
     posterboard_pid: u32,
@@ -2389,7 +2393,7 @@ impl MachHub {
     fn parked_bootstrap_lookup_service(
         bytes: &[u8],
         complex: bool,
-    ) -> Option<(&'static str, NativeServiceKind)> {
+    ) -> Option<(String, NativeServiceKind)> {
         let payload = Self::extract_xpc_payload(bytes, complex)?;
         let root = crate::xpc::XpcDecoder::parse_root(payload)?;
         let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
@@ -2415,10 +2419,10 @@ impl MachHub {
             | "com.apple.logd.watchdog"
                 if tier1_enabled =>
             {
-                Some(("com.apple.logd", NativeServiceKind::Logd))
+                Some(("com.apple.logd".to_string(), NativeServiceKind::Logd))
             }
             "com.apple.system.notification_center" if tier1_enabled => Some((
-                "com.apple.system.notification_center",
+                "com.apple.system.notification_center".to_string(),
                 NativeServiceKind::Notifyd,
             )),
             "com.apple.cfprefsd.daemon"
@@ -2426,11 +2430,24 @@ impl MachHub {
             | "com.apple.cfprefsd.daemon.system"
                 if tier1_enabled =>
             {
-                Some(("com.apple.cfprefsd.daemon", NativeServiceKind::Cfprefsd))
+                Some((
+                    "com.apple.cfprefsd.daemon".to_string(),
+                    NativeServiceKind::Cfprefsd,
+                ))
             }
-            "com.apple.timed.xpc" => Some(("com.apple.timed.xpc", NativeServiceKind::Timed)),
-            "com.apple.sleepd.sleepserver" if !Self::sleepd_binary_exists_on_disk() => {
-                Some(("com.apple.sleepd.sleepserver", NativeServiceKind::Parked))
+            "com.apple.timed.xpc" => {
+                Some(("com.apple.timed.xpc".to_string(), NativeServiceKind::Timed))
+            }
+            "com.apple.DeviceAccess.xpc" => Some((
+                "com.apple.DeviceAccess.xpc".to_string(),
+                NativeServiceKind::Parked,
+            )),
+            "com.apple.sleepd.sleepserver" if !Self::sleepd_binary_exists_on_disk() => Some((
+                "com.apple.sleepd.sleepserver".to_string(),
+                NativeServiceKind::Parked,
+            )),
+            _ if name.starts_with("com.apple.coremedia.") => {
+                Some((name.to_string(), NativeServiceKind::FigXpc))
             }
             _ => None,
         }
@@ -3022,6 +3039,43 @@ impl MachHub {
                         );
                     }
                 }
+                NativeServiceKind::FigXpc => {
+                    if reply_port != 0 {
+                        let is_ping = Self::extract_xpc_payload(&bytes, complex)
+                            .and_then(crate::xpc::XpcDecoder::parse_root)
+                            .and_then(|root| {
+                                crate::xpc::XpcDecoder::dictionary_get(root, b".Operation")
+                            })
+                            .and_then(crate::xpc::XpcDecoder::integer)
+                            .map(|op| op == 0x2e70_6e67) // FourCC '.png' handshake
+                            .unwrap_or(false);
+                        let mut reply_buf = [0u8; 256];
+                        if let Some(mut builder) =
+                            crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)
+                        {
+                            builder.set_message_id(0x2000_0000);
+                            // FigXPCRemoteClient validates `.ServerCapabilities` bit 0
+                            // to skip secondary server-endpoint setup, reads `.Token`,
+                            // and returns `.ErrorReturn`. Succeed on '.png' handshake
+                            // so MediaExperience caches the client instead of looping,
+                            // and return kFigBaseObjectError_ParamErr (-12780) for RPCs.
+                            let _ = builder.put_uint64(b".ServerCapabilities", 1);
+                            let _ = builder.put_int64(b".Token", 1);
+                            let _ = builder.put_int64(
+                                b".ErrorReturn",
+                                if is_ping { 0 } else { -12780 },
+                            );
+                            if let Some(len) = builder.finish() {
+                                Self::queue_parked_xpc_reply(
+                                    sender,
+                                    reply_port,
+                                    reply_buf[..len].to_vec(),
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
                 NativeServiceKind::Parked => {
                     if reply_port != 0 {
                         let mut reply_buf = [0u8; 128];
@@ -3067,23 +3121,24 @@ impl MachHub {
             && local_disp != 0
         {
             if let Some((parked_name, svc_kind)) = pre_parked_lookup {
-                if !state.services.contains_key(parked_name) {
-                    let parked_gid = if let Some(&gid) = state.parked_services.get(parked_name) {
-                        gid
-                    } else {
-                        let gid = self.alloc_global_id();
-                        state.ports.insert(
-                            gid,
-                            PortObject {
-                                owner_pid: 0,
-                                owner_port: 0,
-                                send_holders: Vec::new(),
-                                port_destroyed_notify: None,
-                            },
-                        );
-                        state.parked_ports.insert(gid);
-                        state.native_port_kinds.insert(gid, svc_kind);
-                        state.parked_services.insert(parked_name.to_string(), gid);
+                if !state.services.contains_key(parked_name.as_str()) {
+                    let parked_gid =
+                        if let Some(&gid) = state.parked_services.get(parked_name.as_str()) {
+                            gid
+                        } else {
+                            let gid = self.alloc_global_id();
+                            state.ports.insert(
+                                gid,
+                                PortObject {
+                                    owner_pid: 0,
+                                    owner_port: 0,
+                                    send_holders: Vec::new(),
+                                    port_destroyed_notify: None,
+                                },
+                            );
+                            state.parked_ports.insert(gid);
+                            state.native_port_kinds.insert(gid, svc_kind);
+                            state.parked_services.insert(parked_name, gid);
                         gid
                     };
                     if let Some(send_port) =
@@ -3917,10 +3972,10 @@ impl MachHub {
                 }
             }
         }
-        if dest_pid == 1 && (sender_role & ROLE_SPRINGBOARD) != 0 {
-            static SB_TO_L_CNT: std::sync::atomic::AtomicU64 =
+        if dest_pid == 1 && sender.pid > 1 {
+            static TO_L_CNT: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
-            let n = SB_TO_L_CNT.fetch_add(1, Ordering::Relaxed);
+            let n = TO_L_CNT.fetch_add(1, Ordering::Relaxed);
             if n >= 2000 && n % 2000 == 0 {
                 let msg_id = read_u32(&bytes, 20);
                 let svc = bytes
@@ -3938,7 +3993,8 @@ impl MachHub {
                 crate::darwin::xpc::console_line(
                     sender,
                     format_args!(
-                        "SimSbToLaunchd n={} id=0x{:x} len={} svc={}",
+                        "SimToLaunchd pid={} n={} id=0x{:x} len={} svc={}",
+                        sender.pid,
                         n,
                         msg_id,
                         bytes.len(),
@@ -3947,72 +4003,59 @@ impl MachHub {
                 );
             }
         }
+        // Generic absent-service storm controller (zero hardcoded service/process
+        // names): if a process repeatedly looks up an unregistered service via
+        // `launchd` (> 8 times within a 2s sliding window), apply a 200ms
+        // out-of-guestGate backoff so pruned daemons cannot burn CPU or flood
+        // `launchd`, while live services and initial boot probes have 0ms delay.
         let absent_storm_sleep_ms: u64 = if dest_pid == 1
+            && sender.pid > 1
             && bytes.len() >= 48
             && read_u32(&bytes, 20) == 0x4000_0324
         {
-            let tail = &bytes[48..bytes.len().min(256)];
-            if tail
-                .windows(42)
-                .any(|w| w == b"com.apple.NeighborhoodActivityConduitServi")
-            {
-                // SpringBoard's background thread hammers launchd ~350x/s (~35k traps/s)
-                // looking up this absent SharePlay/Nearby service; skip the first 8 calls
-                // so boot has zero delay, then apply 250ms backoff to cut the storm by 99%.
-                static NAC_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if NAC_CNT.fetch_add(1, Ordering::Relaxed) >= 8 {
-                    250
-                } else {
-                    0
+            let maybe_absent_name = Self::extract_xpc_payload(&bytes, complex)
+                .and_then(crate::xpc::XpcDecoder::parse_root)
+                .and_then(|root| {
+                    let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
+                        .and_then(crate::xpc::XpcDecoder::integer);
+                    if matches!(routine, Some(206 | 805)) {
+                        return None;
+                    }
+                    crate::xpc::XpcDecoder::dictionary_get(root, b"name")
+                        .and_then(crate::xpc::XpcDecoder::string)
+                        .map(|s| s.trim_end_matches('\0'))
+                })
+                .filter(|name| !name.is_empty() && !state.services.contains_key(*name));
+            if let Some(svc_name) = maybe_absent_name {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in svc_name.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
                 }
-            } else if tail
-                .windows(28)
-                .any(|w| w == b"com.apple.sleepd.sleepserver")
-            {
-                // SpringBoard (and mobiletimerd) hammer launchd ~170x/s (~15k traps/2s)
-                // looking up absent sleepd.sleepserver; skip the first 8 calls so boot
-                // has zero delay, then apply 250ms backoff.
-                static SLEEPD_CNT: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                if SLEEPD_CNT.fetch_add(1, Ordering::Relaxed) >= 8 {
-                    250
-                } else {
-                    0
+                let now = std::time::Instant::now();
+                if state.absent_lookup_rates.len() > 1024 {
+                    state
+                        .absent_lookup_rates
+                        .retain(|_, (t, _)| now.duration_since(*t).as_secs() < 5);
                 }
-            } else {
-                let is_absent_storm_svc = tail.windows(16).any(|w| w == b"com.apple.cloudd")
-                    || tail.windows(24).any(|w| w == b"com.apple.manageddeviced")
-                    || tail.windows(16).any(|w| w == b"com.apple.pearld")
-                    || tail.windows(28).any(|w| w == b"com.apple.sleepd.sleepserver")
-                    || tail
-                        .windows(27)
-                        .any(|w| w == b"com.apple.biome.access.user")
-                    || tail
-                        .windows(40)
-                        .any(|w| w == b"com.apple.PerfPowerTelemetryClientRegist");
-                if is_absent_storm_svc {
-                    let sender_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
-                    if sender_exe.ends_with("/securityd")
-                        || sender_exe.ends_with("/appprotectiond")
-                        || sender_exe.ends_with("/profiled")
-                        || sender_exe.ends_with("/mobiletimerd")
-                        || sender_exe.ends_with("/dasd")
-                    {
-                        // Skip the first 16 calls so boot initialization of dasd/profiled/
-                        // securityd never stalls com.apple.duetactivityscheduler or chronod.
-                        static ABSENT_DAEMON_CNT: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(0);
-                        if ABSENT_DAEMON_CNT.fetch_add(1, Ordering::Relaxed) >= 16 {
-                            200
-                        } else {
-                            0
-                        }
+                let entry = state
+                    .absent_lookup_rates
+                    .entry((sender.pid, h))
+                    .or_insert((now, 0));
+                if now.duration_since(entry.0).as_secs() >= 2 {
+                    entry.0 = now;
+                    entry.1 = 1;
+                    0
+                } else {
+                    entry.1 = entry.1.saturating_add(1);
+                    if entry.1 > 8 {
+                        200
                     } else {
                         0
                     }
-                } else {
-                    0
                 }
+            } else {
+                0
             }
         } else {
             0
@@ -4058,7 +4101,13 @@ impl MachHub {
         receiver.xpc.notify();
         drop(state);
         if absent_storm_sleep_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(absent_storm_sleep_ms));
+            if let (Some(leave), Some(enter)) = (sender.wait_leave, sender.wait_enter) {
+                unsafe { leave() };
+                std::thread::sleep(std::time::Duration::from_millis(absent_storm_sleep_ms));
+                unsafe { enter() };
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(absent_storm_sleep_ms));
+            }
         }
         if let Some((msg_id, total_len, tail_bytes)) = secd_log_snapshot {
             let mut ascii = String::with_capacity(tail_bytes.len());

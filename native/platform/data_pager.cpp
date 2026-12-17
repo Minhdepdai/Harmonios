@@ -254,6 +254,13 @@ std::atomic<uint64_t> gBgReclaimedBytes {0};
 std::atomic<uint64_t> gBgReclaimRounds {0};
 std::atomic<uint64_t> gBgReclaimLastMs {0};
 
+// Async-signal-safe ring buffer for recording the first hot __DATA clusters
+// touched by SpringBoard so the background pre-warmer can pre-rebase idle
+// foreground slots ahead of app launch.
+constexpr size_t kMaxRecordedHotClusters = 512;
+HmHotCluster gHotClusterBuf[kMaxRecordedHotClusters] {};
+std::atomic<uint32_t> gHotClusterCount {0};
+
 std::mutex gPagersMutex;
 std::vector<HmDataPager *> gActivePagers;
 
@@ -540,6 +547,127 @@ void HmDataPager::SetEphemeralAnon(bool ephemeral) {
 
 void HmDataPager::SetForeground(bool foreground) {
     isForeground_.store(foreground, std::memory_order_relaxed);
+}
+
+void HmDataPager::SetRecordHotClusters(bool record) {
+    recordHotClusters_ = record;
+}
+
+size_t HmDataPager::CachedSelfVmaCount() {
+    static std::atomic<uint64_t> sLastCheckSec {0};
+    static std::atomic<size_t> sCachedVmas {0};
+    const uint64_t now = MonotonicSec();
+    uint64_t prev = sLastCheckSec.load(std::memory_order_relaxed);
+    if (now != prev && sLastCheckSec.compare_exchange_strong(
+            prev, now, std::memory_order_relaxed)) {
+        const size_t v = CountSelfVmas();
+        sCachedVmas.store(v, std::memory_order_relaxed);
+        return v;
+    }
+    return sCachedVmas.load(std::memory_order_relaxed);
+}
+
+size_t HmDataPager::RecordedHotClusterCount() {
+    return std::min<size_t>(
+        gHotClusterCount.load(std::memory_order_acquire),
+        kMaxRecordedHotClusters);
+}
+
+std::vector<HmHotCluster> HmDataPager::SnapshotHotClusters(size_t maxCount) {
+    const size_t n = std::min<size_t>(
+        gHotClusterCount.load(std::memory_order_acquire),
+        kMaxRecordedHotClusters);
+    std::vector<HmHotCluster> out;
+    out.reserve(std::min(n, maxCount));
+    for (size_t i = 0; i < n && out.size() < maxCount; ++i) {
+        const HmHotCluster c = gHotClusterBuf[i];
+        bool dup = false;
+        for (const auto &prev : out) {
+            if (prev.mappingIdx == c.mappingIdx &&
+                prev.clusterStartPage == c.clusterStartPage) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(c);
+    }
+    return out;
+}
+
+bool HmDataPager::LoadHotClustersFromDisk(const std::string &path) {
+    if (path.empty()) return false;
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint32_t hdr[3] {};
+    const ssize_t nh = read(fd, hdr, sizeof(hdr));
+    if (nh != static_cast<ssize_t>(sizeof(hdr)) || hdr[0] != 0x484D4843U || hdr[1] != 1U ||
+        hdr[2] == 0 || hdr[2] > kMaxRecordedHotClusters) {
+        close(fd);
+        return false;
+    }
+    const uint32_t count = hdr[2];
+    std::vector<HmHotCluster> tmp(count);
+    const size_t bodyBytes = size_t(count) * sizeof(HmHotCluster);
+    const ssize_t nb = read(fd, tmp.data(), bodyBytes);
+    close(fd);
+    if (nb != static_cast<ssize_t>(bodyBytes)) return false;
+    if (gHotClusterCount.load(std::memory_order_acquire) == 0) {
+        std::memcpy(gHotClusterBuf, tmp.data(), bodyBytes);
+        gHotClusterCount.store(count, std::memory_order_release);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+            "Loaded %{public}u persisted hot clusters from %{public}s", count, path.c_str());
+        return true;
+    }
+    return false;
+}
+
+bool HmDataPager::SaveHotClustersToDisk(const std::string &path) {
+    if (path.empty()) return false;
+    auto clusters = SnapshotHotClusters(kMaxRecordedHotClusters);
+    if (clusters.empty()) return false;
+    const std::string tmpPath = path + ".tmp";
+    const int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    uint32_t hdr[3] { 0x484D4843U, 1U, static_cast<uint32_t>(clusters.size()) };
+    const size_t bodyBytes = clusters.size() * sizeof(HmHotCluster);
+    const bool ok =
+        (write(fd, hdr, sizeof(hdr)) == static_cast<ssize_t>(sizeof(hdr))) &&
+        (write(fd, clusters.data(), bodyBytes) == static_cast<ssize_t>(bodyBytes));
+    close(fd);
+    if (!ok) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    if (rename(tmpPath.c_str(), path.c_str()) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+        "Saved %{public}zu hot clusters to %{public}s", clusters.size(), path.c_str());
+    return true;
+}
+
+size_t HmDataPager::PrewarmClusters(const std::vector<HmHotCluster> &clusters) {
+    if (!base_ || !index_ || clusters.empty()) return 0;
+    size_t warmed = 0;
+    while (lock_.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+    for (const auto &c : clusters) {
+        if (c.mappingIdx >= mappings_.size()) continue;
+        auto &m = mappings_[c.mappingIdx];
+        if (c.clusterStartPage >= m.loaded.size()) continue;
+        if (!m.permissions[c.clusterStartPage]) continue;
+        if (m.loaded[c.clusterStartPage]) continue;
+        if (Load(m, c.clusterStartPage)) {
+            ++warmed;
+        }
+    }
+    lastFaultSec_.store(MonotonicSec(), std::memory_order_relaxed);
+    lock_.clear(std::memory_order_release);
+    return warmed;
 }
 
 size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep) {
@@ -1210,6 +1338,18 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                 ++sharedCleanClusters_;
                 RecordClusterStats(true, false, totalPages);
                 pages_ += totalPages;
+                if (recordHotClusters_) {
+                    const uint32_t cur = gHotClusterCount.load(std::memory_order_relaxed);
+                    if (cur < kMaxRecordedHotClusters) {
+                        const uint32_t slot = gHotClusterCount.fetch_add(1, std::memory_order_relaxed);
+                        if (slot < kMaxRecordedHotClusters) {
+                            gHotClusterBuf[slot] = {
+                                static_cast<uint32_t>(&m - mappings_.data()),
+                                0U
+                            };
+                        }
+                    }
+                }
                 return true;
             }
         }
@@ -1476,6 +1616,18 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         m.loaded[pIdx] = 2;
     }
     pages_ += clusterCount;
+    if (recordHotClusters_) {
+        const uint32_t cur = gHotClusterCount.load(std::memory_order_relaxed);
+        if (cur < kMaxRecordedHotClusters) {
+            const uint32_t slot = gHotClusterCount.fetch_add(1, std::memory_order_relaxed);
+            if (slot < kMaxRecordedHotClusters) {
+                gHotClusterBuf[slot] = {
+                    static_cast<uint32_t>(&m - mappings_.data()),
+                    static_cast<uint32_t>(clusterStart)
+                };
+            }
+        }
+    }
     return true;
 }
 

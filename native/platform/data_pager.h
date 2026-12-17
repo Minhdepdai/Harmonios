@@ -43,6 +43,11 @@ struct HmPagerGlobalConfig {
     uint64_t coldIdleSec = 4;
 };
 
+struct HmHotCluster {
+    uint32_t mappingIdx = 0;
+    uint32_t clusterStartPage = 0;
+};
+
 // Only non-executable pages inside the signed ELF's cache reservation are
 // admitted. Open/mark/reset run outside guest execution; fault/access/protect
 // allocate no memory and take no host allocator locks.
@@ -72,11 +77,19 @@ public:
     static uint64_t CurrentVmRssMb();
     static uint64_t CurrentPssMb();
     static uint64_t CurrentMemAvailMb();
+    static size_t CachedSelfVmaCount();
     static void ReclaimGlobalIfNeeded(size_t targetVmaLimit = 36000, uint64_t targetVmRssMb = 1800);
 
     void SetClusterPages(uint64_t pages);
     void SetEphemeralAnon(bool ephemeral);
     void SetForeground(bool foreground);
+    void SetRecordHotClusters(bool record);
+    bool IsAttached() const { return base_ != nullptr && index_ != nullptr; }
+    static size_t RecordedHotClusterCount();
+    static std::vector<HmHotCluster> SnapshotHotClusters(size_t maxCount = 512);
+    static bool LoadHotClustersFromDisk(const std::string &path);
+    static bool SaveHotClustersToDisk(const std::string &path);
+    size_t PrewarmClusters(const std::vector<HmHotCluster> &clusters);
     bool Open(const char *path, uint8_t *base, uint64_t span, const uint8_t *uuid, Signer signer,
         uint64_t expectedPreferred = 0);
     void Reset();
@@ -117,6 +130,7 @@ private:
     uint8_t *base_ = nullptr;
     uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 8, clusterPagesOverride_ = 0;
     bool ephemeralAnon_ = false;
+    bool recordHotClusters_ = false;
     uint64_t sharedCleanClusters_ = 0, rebasedMemfdClusters_ = 0, anonFallbackClusters_ = 0;
     Signer signer_ = nullptr;
     std::shared_ptr<const HmDataIndex> index_;

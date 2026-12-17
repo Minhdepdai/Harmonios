@@ -50,6 +50,11 @@ uint64_t hm_guest_sign_pointer(uint64_t value, uint64_t modifier, uint32_t key);
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages);
 void hm_cache_set_data_ephemeral_anon(HmCacheImage &image, bool ephemeral);
 void hm_cache_set_data_foreground(HmCacheImage &image, bool foreground);
+void hm_cache_set_record_hot_clusters(HmCacheImage &image, bool record);
+bool hm_cache_adopt_prewarmed_pager(HmCacheImage &image, std::unique_ptr<class HmDataPager> pager);
+std::unique_ptr<class HmDataPager> hm_build_prewarmed_pager(
+    uint8_t *cacheBase, const std::string &sysroot, bool fullSimulatorRoot,
+    size_t maxClusters, size_t &outWarmedClusters);
 std::string hm_prepare_cache_dynamic_data(HmCacheImage &image);
 std::string hm_prepare_cache_data(HmCacheImage &image);
 bool hm_cache_exec_fault(const HmCacheImage *image, uint64_t address);

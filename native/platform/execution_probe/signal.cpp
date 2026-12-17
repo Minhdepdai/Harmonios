@@ -861,7 +861,11 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         if (gBase && info && reinterpret_cast<uintptr_t>(info->si_addr) == state.pc &&
             state.pc >= gBase && state.pc < guestEnd && (state.pc & 3) == 0) {
             const uint64_t retLr = hm_pac_strip_instruction(state.regs[30]);
-            const bool isFallthroughSamePage = state.pc > retLr && (state.pc - retLr) <= 0x1000ULL;
+            uint32_t insn = 0;
+            const bool unmappedSubcache =
+                hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn)) != 0;
+            const bool isFallthroughSamePage =
+                state.pc > retLr && (state.pc - retLr) <= 0x1000ULL && insn != 0xd503237fU;
             if (!isFallthroughSamePage && retLr > 0x100000004ULL && (retLr & 3) == 0 && retLr != state.pc) {
                 uint32_t callInsn = 0;
                 const bool callerIsCall =
@@ -869,9 +873,6 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     (((callInsn & 0xfc000000U) == 0x94000000U) || // BL
                      ((callInsn & 0xfffffc1fU) == 0xd63f0000U) || // BLR
                      ((callInsn & 0xfffffc00U) == 0xd73f0800U));  // BLRAA/BLRAB
-                uint32_t insn = 0;
-                const bool unmappedSubcache =
-                    hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn)) != 0;
                 if (callerIsCall && (unmappedSubcache || info->si_code == SEGV_ACCERR || insn == 0xd503237fU)) {
                     // Stripped unmapped or non-executable dyld subcache function (e.g.
                     // VideoToolbox hardware codec plugin registration, CoreMedia/AVFAudio

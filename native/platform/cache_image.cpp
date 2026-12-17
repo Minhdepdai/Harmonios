@@ -212,7 +212,7 @@ void hm_set_shared_cache_overlay_library(const char *path)
 struct HmCacheMemory {
     bool legacy = false;
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
-    HmDataPager dataPager;
+    std::unique_ptr<HmDataPager> dataPager = std::make_unique<HmDataPager>();
     struct LazyExecEntry {
         uint64_t start = 0;
         uint64_t size = 0;
@@ -430,7 +430,7 @@ extern "C" bool hm_iosurface_range_accessible(uint64_t address, uint64_t size);
 
 bool CanAccess(const HmCacheImage *cache, uint64_t address, uint64_t size, uint8_t protection) {
     if (!cache || !cache->memory || address > UINT64_MAX - size) return false;
-    auto &dataPager = cache->memory->dataPager;
+    auto &dataPager = *cache->memory->dataPager;
     if (hm_objc_aot_access(cache,address, size, protection)) return true;
     if (dataPager.Contains(address, size)) return dataPager.Access(address, size, protection);
     const auto stack = reinterpret_cast<uintptr_t>(cache->stack);
@@ -973,30 +973,100 @@ HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase, c
 
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages)
 {
-    if (image.memory) {
-        image.memory->dataPager.SetClusterPages(pages);
+    if (image.memory && image.memory->dataPager) {
+        image.memory->dataPager->SetClusterPages(pages);
     }
 }
 
 void hm_cache_set_data_ephemeral_anon(HmCacheImage &image, bool ephemeral)
 {
-    if (image.memory) {
-        image.memory->dataPager.SetEphemeralAnon(ephemeral);
+    if (image.memory && image.memory->dataPager) {
+        image.memory->dataPager->SetEphemeralAnon(ephemeral);
     }
 }
 
 void hm_cache_set_data_foreground(HmCacheImage &image, bool foreground)
 {
-    if (image.memory) {
-        image.memory->dataPager.SetForeground(foreground);
+    if (image.memory && image.memory->dataPager) {
+        image.memory->dataPager->SetForeground(foreground);
     }
+}
+
+void hm_cache_set_record_hot_clusters(HmCacheImage &image, bool record)
+{
+    if (image.memory && image.memory->dataPager) {
+        image.memory->dataPager->SetRecordHotClusters(record);
+    }
+}
+
+bool hm_cache_adopt_prewarmed_pager(HmCacheImage &image, std::unique_ptr<HmDataPager> pager)
+{
+    if (!image.memory || !pager || !pager->IsAttached()) return false;
+    image.memory->dataPager = std::move(pager);
+    return true;
+}
+
+std::unique_ptr<HmDataPager> hm_build_prewarmed_pager(
+    uint8_t *cacheBase, const std::string &sysroot, bool fullSimulatorRoot,
+    size_t maxClusters, size_t &outWarmedClusters)
+{
+    outWarmedClusters = 0;
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    if (!cacheBase || sysroot.empty()) return nullptr;
+    std::string tmplErr;
+    const auto cacheTemplate = ReadCacheTemplate(tmplErr);
+    if (!cacheTemplate) return nullptr;
+    const uint64_t span = cacheTemplate->span;
+    std::string path = sysroot + "/cache-data.pack";
+    if (fullSimulatorRoot) {
+        std::string resolved;
+        if (hm_sim_resolve_host_path(sysroot.c_str(), "/cache-data.pack", resolved)) {
+            path = std::move(resolved);
+        }
+        struct stat st {};
+        if (stat(path.c_str(), &st) != 0) {
+            const std::string fallback = "/data/storage/el2/base/files/sysroot/cache-data.pack";
+            if (stat(fallback.c_str(), &st) == 0) {
+                path = fallback;
+            }
+        }
+    }
+    const char *error = "";
+    auto index = HmDataPager::OpenIndex(path.c_str(), cacheBase, span,
+        cacheBase + 88, Quad(cacheBase + 224), error);
+    if (!index) return nullptr;
+    auto pager = std::make_unique<HmDataPager>();
+    pager->SetClusterPages(8);
+    pager->SetEphemeralAnon(false);
+    pager->SetForeground(true);
+    if (!pager->Attach(std::move(index), cacheBase, span, hm_guest_sign_pointer)) {
+        return nullptr;
+    }
+    for (const auto &range : cacheTemplate->ranges) {
+        pager->MarkLoaded(range.start, range.size, range.protection);
+    }
+    if (!pager->ReserveUnloaded(/*legacy=*/false)) {
+        return nullptr;
+    }
+    auto hot = HmDataPager::SnapshotHotClusters(maxClusters);
+    if (!hot.empty()) {
+        outWarmedClusters = pager->PrewarmClusters(hot);
+    }
+    return pager;
+#else
+    (void)cacheBase; (void)sysroot; (void)fullSimulatorRoot; (void)maxClusters;
+    return nullptr;
+#endif
 }
 
 std::string hm_prepare_cache_data(HmCacheImage &image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    if (!image.memory || !image.base || !image.sysroot) return "cache-data-context-missing";
-    auto &dataPager = image.memory->dataPager;
+    if (!image.memory || !image.memory->dataPager || !image.base || !image.sysroot) return "cache-data-context-missing";
+    auto &dataPager = *image.memory->dataPager;
+    if (dataPager.IsAttached()) {
+        return {};
+    }
     auto &ranges = image.memory->ranges;
     std::string path = std::string(image.sysroot) + "/cache-data.pack";
     if (image.fullSimulatorRoot) {
@@ -1044,7 +1114,7 @@ bool hm_cache_exec_fault(const HmCacheImage *image, uint64_t address)
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    if (image && image->memory && image->memory->dataPager.Fault(address)) {
+    if (image && image->memory && image->memory->dataPager && image->memory->dataPager->Fault(address)) {
         return true;
     }
 #if defined(__ANDROID__)
@@ -1062,7 +1132,7 @@ uint64_t hm_cache_data_pages(const HmCacheImage *image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     auto *memory = image ? image->memory.get() : legacyMemory.get();
-    return memory ? memory->dataPager.Pages() : 0;
+    return (memory && memory->dataPager) ? memory->dataPager->Pages() : 0;
 #else
     return 0;
 #endif
@@ -1072,7 +1142,7 @@ const char *hm_cache_data_error(const HmCacheImage *image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     auto *memory = image ? image->memory.get() : legacyMemory.get();
-    return memory ? memory->dataPager.Error() : "";
+    return (memory && memory->dataPager) ? memory->dataPager->Error() : "";
 #else
     return "";
 #endif
@@ -1163,8 +1233,8 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     const auto *cache = static_cast<const HmCacheImage *>(context);
-    if (!cache || !cache->memory) return 46;
-    auto &dataPager = cache->memory->dataPager;
+    if (!cache || !cache->memory || !cache->memory->dataPager) return 46;
+    auto &dataPager = *cache->memory->dataPager;
     if (protection & ~0x17U || (protection & 6) == 6) return 4;
     if (!size) return 0;
     if (address > UINT64_MAX - size) return 4;
@@ -1507,7 +1577,7 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
             if (!advanced) break;
         }
         if (cursor != end) {
-            auto &dataPager = cache->memory->dataPager;
+            auto &dataPager = *cache->memory->dataPager;
             const auto cacheBase = reinterpret_cast<uintptr_t>(cache->base);
             if (cacheBase && address >= cacheBase && dataPager.Contains(address, rounded)) {
                 auto *mapped = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(address), rounded,

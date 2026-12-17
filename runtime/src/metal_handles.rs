@@ -218,6 +218,7 @@ fn device_options() -> DeviceOptions {
     if loader.exists() {
         options.loader = Some(PathBuf::from(loader));
     }
+    crate::metal_objc::apply_unverified_extension_workarounds(&mut options);
     options
 }
 

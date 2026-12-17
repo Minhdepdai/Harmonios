@@ -1382,11 +1382,32 @@ fn run_installer_command(sub: &str, extra_arg: Option<&str>, o: &Options) -> Res
             Ok(())
         }
         "deploy" => {
-            let hap = root().join("ohos-installer/dist/Harmonios-Installer-ohos-signed.hap");
+            let dist_dir = root().join("ohos-installer/dist");
+            let mut versioned: Vec<(u64, std::path::PathBuf)> = fs::read_dir(&dist_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    let name = path.file_name()?.to_str()?;
+                    let vcode = name
+                        .strip_prefix("Installer-")?
+                        .strip_suffix("-signed.hap")?
+                        .parse::<u64>()
+                        .ok()?;
+                    Some((vcode, path))
+                })
+                .collect();
+            versioned.sort_by_key(|(v, _)| *v);
+            let hap = versioned
+                .pop()
+                .map(|(_, p)| p)
+                .unwrap_or_else(|| dist_dir.join("Harmonios-Installer-ohos-signed.hap"));
             if !hap.is_file() {
                 return Err(format!(
-                    "signed installer HAP not found at {}; build it first with './ohos-installer/scripts/package_installer.sh --sign'",
-                    hap.display()
+                    "signed installer HAP not found in {}; build it first with './ohos-installer/scripts/package_installer.sh --sign'",
+                    dist_dir.display()
                 ));
             }
             println!("==> deploying {} to {device}...", hap.display());

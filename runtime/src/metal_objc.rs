@@ -1252,6 +1252,54 @@ pub unsafe extern "C" fn hm_vulkan_flush_pipeline_cache(device: u64) -> bool {
     })
 }
 
+/// Withhold Vulkan extensions/features that Maleoon 935 (`SGT-AL00`, Kirin 9030)
+/// advertises beyond our proven Maleoon 920C (`MRT-AL10`) baseline.
+///
+/// Field crash logs (`harmonios-logs-20261217-132810.log`) show deterministic
+/// `SIGSEGV` (`si_addr=0x10`) inside Huawei's Maleoon 935 shader compiler
+/// (`libbishenggpucompiler_v350.so.15+0x17139ac`) on `metal2vulkan-pipelines`
+/// while compiling boot/wallpaper pipelines. Keeping these unverified extensions
+/// withheld aligns Maleoon 935 to the exact SPIR-V and pipeline layout path
+/// verified on Maleoon 920C, with zero impact on devices that do not advertise
+/// them. Set `HM_VULKAN_ALLOW_UNVERIFIED_EXTENSIONS=1` to bypass for testing.
+pub(crate) fn apply_unverified_extension_workarounds(options: &mut DeviceOptions) {
+    use metal2vulkan::device::{VkExtension, VkFeature};
+
+    if std::env::var_os("HM_VULKAN_ALLOW_UNVERIFIED_EXTENSIONS")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+
+    for ext in [
+        VkExtension::KhrPushDescriptor,
+        VkExtension::KhrDynamicRenderingLocalRead,
+        VkExtension::KhrShaderMaximalReconvergence,
+        VkExtension::KhrShaderQuadControl,
+        VkExtension::KhrShaderSubgroupUniformControlFlow,
+        VkExtension::KhrShaderSubgroupRotate,
+        VkExtension::KhrRayQuery,
+        VkExtension::KhrAccelerationStructure,
+        VkExtension::KhrDeferredHostOperations,
+        VkExtension::ExtDescriptorBuffer,
+    ] {
+        options.withheld_extensions.insert(ext);
+    }
+
+    for feat in [
+        VkFeature::DynamicRenderingLocalRead,
+        VkFeature::ShaderMaximalReconvergence,
+        VkFeature::ShaderQuadControl,
+        VkFeature::ShaderSubgroupUniformControlFlow,
+        VkFeature::ShaderSubgroupRotate,
+        VkFeature::ShaderSubgroupRotateClustered,
+        VkFeature::RayQuery,
+        VkFeature::AccelerationStructure,
+    ] {
+        options.withheld_features.insert(feat);
+    }
+}
+
 fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     let mut options = DeviceOptions::default();
     let custom_loader = std::env::var_os("HM_VULKAN_LOADER").map(std::path::PathBuf::from);
@@ -1289,6 +1337,7 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     // bounds checks and software vertex pulling for faster SPIR-V & GPU execution.
     options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
     options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
+    apply_unverified_extension_workarounds(&mut options);
     options
 }
 
@@ -5448,5 +5497,75 @@ fragment float4 fragMain(
         assert!(load_shader_disk_cache(&dir, ShaderArtifactKind::Spirv, msl, 42).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_maleoon935_extensions_withhold_cleanly_without_breaking_dependencies() {
+        use metal2vulkan::device::{DeviceDescription, VkExtension, VkFeature};
+
+        let mut desc = DeviceDescription::new(metal2vulkan::vk::ApiVersion::V1_3);
+        for ext in [
+            VkExtension::KhrPushDescriptor,
+            VkExtension::KhrDynamicRenderingLocalRead,
+            VkExtension::KhrShaderMaximalReconvergence,
+            VkExtension::KhrShaderQuadControl,
+            VkExtension::KhrShaderSubgroupUniformControlFlow,
+            VkExtension::KhrShaderSubgroupRotate,
+            VkExtension::KhrRayQuery,
+            VkExtension::KhrAccelerationStructure,
+            VkExtension::KhrDeferredHostOperations,
+            VkExtension::ExtDescriptorBuffer,
+            VkExtension::KhrMaintenance5,
+            VkExtension::ExtVertexAttributeDivisor,
+        ] {
+            desc.extensions.insert(ext);
+        }
+        for feat in [
+            VkFeature::BufferDeviceAddress,
+            VkFeature::Synchronization2,
+            VkFeature::DynamicRenderingLocalRead,
+            VkFeature::ShaderMaximalReconvergence,
+            VkFeature::ShaderQuadControl,
+            VkFeature::ShaderSubgroupUniformControlFlow,
+            VkFeature::ShaderSubgroupRotate,
+            VkFeature::ShaderSubgroupRotateClustered,
+            VkFeature::RayQuery,
+            VkFeature::AccelerationStructure,
+            VkFeature::Maintenance5,
+        ] {
+            desc.features.insert(feat);
+        }
+
+        let mut opts = DeviceOptions::default();
+        opts.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
+        opts.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
+        apply_unverified_extension_workarounds(&mut opts);
+
+        let mut set = desc.recommended_enables(&opts.policy);
+        assert!(set.extensions.contains(&VkExtension::KhrPushDescriptor));
+        assert!(set.extensions.contains(&VkExtension::KhrShaderQuadControl));
+        assert!(set.features.contains(&VkFeature::DynamicRenderingLocalRead));
+
+        set.features.retain(|f| !opts.withheld_features.contains(f));
+        set.extensions
+            .retain(|e| !opts.withheld_extensions.contains(e));
+
+        // Must pass metal2vulkan's strict dependency checker (`with_enabled`)
+        let validated = desc
+            .with_enabled(&set)
+            .expect("withheld Maleoon 935 extensions must leave a valid EnableSet");
+        for ext in &opts.withheld_extensions {
+            assert!(
+                !validated.extensions.contains(ext),
+                "extension {ext:?} should be withheld"
+            );
+        }
+        for feat in &opts.withheld_features {
+            assert!(
+                !validated.features.contains(feat),
+                "feature {feat:?} should be withheld"
+            );
+        }
+        assert!(validated.extensions.contains(&VkExtension::KhrMaintenance5));
     }
 }

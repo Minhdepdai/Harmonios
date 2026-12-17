@@ -9,6 +9,9 @@
 #include "harmonios.h"
 #include "harmony_surface.h"
 #include "hm_log.h"
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && (defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)) && defined(HM_HAS_AOT_TARGET)
+#include "ios_boot_loader.h"
+#endif
 #include "mem_probe.h"
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
@@ -1217,8 +1220,139 @@ extern "C" bool OnProjectedAppPresentSurface(
 namespace {
 std::mutex g_bootGateMutex;
 std::condition_variable g_bootGateCv;
+
+struct PrewarmedFgSlot {
+    HmSignedGuestView cacheView;        // declared first -> destroyed second
+    std::unique_ptr<HmDataPager> pager; // declared second -> destroyed first
+    size_t warmedClusters = 0;
+};
+
+constexpr size_t kPrewarmPoolTarget = 2;
+constexpr size_t kPrewarmMaxClusters = 512;
+
+std::mutex g_prewarmMutex;
+std::condition_variable g_prewarmCv;
+std::deque<PrewarmedFgSlot> g_prewarmPool;
+std::atomic<bool> g_prewarmStarted {false};
+std::atomic<bool> g_prewarmHomeReady {false};
+std::atomic<uint64_t> g_prewarmDelayUntilMs {0};
+
+uint64_t PrewarmNowMs() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000ULL + uint64_t(ts.tv_nsec) / 1000000ULL;
+}
+
+bool TryPopPrewarmedFgSlot(PrewarmedFgSlot &out) {
+    bool popped = false;
+    {
+        std::lock_guard<std::mutex> lock(g_prewarmMutex);
+        if (!g_prewarmPool.empty()) {
+            out = std::move(g_prewarmPool.front());
+            g_prewarmPool.pop_front();
+            popped = true;
+        }
+    }
+    if (popped) {
+        // During boot, replenish quickly (100 ms) so PosterBoard/WidgetRenderer/
+        // MercuryPosterExtension all get hot slots; after Home Screen ready,
+        // delay 1500 ms so replenishment never competes with an opening app.
+        const uint64_t delayMs = g_prewarmHomeReady.load(std::memory_order_acquire) ? 1500ULL : 100ULL;
+        g_prewarmDelayUntilMs.store(PrewarmNowMs() + delayMs, std::memory_order_release);
+        g_prewarmCv.notify_one();
+    }
+    return popped;
+}
+
+void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
+    setpriority(PRIO_PROCESS, 0, 6);
+#if defined(__linux__) || defined(__OHOS__)
+    prctl(PR_SET_NAME, "hm_slot_prewarm", 0, 0, 0);
+#endif
+    bool loweredPriority = false;
+    bool savedToDisk = (HmDataPager::RecordedHotClusterCount() >= 256);
+
+    for (;;) {
+        if (!loweredPriority && g_prewarmHomeReady.load(std::memory_order_acquire)) {
+            setpriority(PRIO_PROCESS, 0, 19);
+            loweredPriority = true;
+        }
+        if (!savedToDisk && !hotClustersPath.empty() &&
+            HmDataPager::RecordedHotClusterCount() >= 256) {
+            if (HmDataPager::SaveHotClustersToDisk(hotClustersPath)) {
+                savedToDisk = true;
+            }
+        }
+        {
+            std::unique_lock<std::mutex> lock(g_prewarmMutex);
+            g_prewarmCv.wait(lock, []() {
+                return g_prewarmPool.size() < kPrewarmPoolTarget;
+            });
+        }
+        const uint64_t delayUntil = g_prewarmDelayUntilMs.load(std::memory_order_acquire);
+        const uint64_t nowMs = PrewarmNowMs();
+        if (delayUntil > nowMs) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delayUntil - nowMs));
+        }
+        if (HmDataPager::RecordedHotClusterCount() < 64) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
+        }
+        if (HmDataPager::CachedSelfVmaCount() >= 50000) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
+        }
+        PrewarmedFgSlot slot;
+        bool ok = false;
+        size_t warmedCount = 0;
+        const uint64_t t0 = PrewarmNowMs();
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && (defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)) && defined(HM_HAS_AOT_TARGET) && !defined(__ANDROID__)
+        HmResolvedIosCache cacheSyms {};
+        std::string cacheErr;
+        if (hm_resolve_ios_cache(cacheSyms, cacheErr) && cacheSyms.base) {
+            const std::string mapErr = hm_map_signed_guest_view(
+                cacheSyms.base, slot.cacheView, 0, {8ULL << 30, 1024, true, true});
+            if (mapErr.empty() && slot.cacheView.entry) {
+                auto pager = hm_build_prewarmed_pager(
+                    static_cast<uint8_t *>(slot.cacheView.entry),
+                    iosRoot, true, kPrewarmMaxClusters, warmedCount);
+                if (pager && pager->IsAttached()) {
+                    slot.pager = std::move(pager);
+                    slot.warmedClusters = warmedCount;
+                    ok = true;
+                }
+            }
+        }
+#endif
+        if (ok) {
+            const uint64_t elapsedMs = PrewarmNowMs() - t0;
+            size_t poolSz = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_prewarmMutex);
+                g_prewarmPool.push_back(std::move(slot));
+                poolSz = g_prewarmPool.size();
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "PrewarmFgSlot ready pool=%{public}zu/%{public}zu clusters=%{public}zu elapsedMs=%{public}llu recorded=%{public}zu",
+                poolSz, kPrewarmPoolTarget, warmedCount,
+                static_cast<unsigned long long>(elapsedMs),
+                HmDataPager::RecordedHotClusterCount());
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        }
+    }
+}
+
+void EnsurePrewarmThreadStarted(const std::string &iosRoot, const std::string &hotClustersPath = {}) {
+    if (!iosRoot.empty() && !g_prewarmStarted.exchange(true, std::memory_order_acq_rel)) {
+        std::thread(PrewarmSlotPoolLoop, iosRoot, hotClustersPath).detach();
+    }
+}
+
 void NotifyBootHomeScreenReady() {
     g_bootGateCv.notify_all();
+    g_prewarmHomeReady.store(true, std::memory_order_release);
+    g_prewarmCv.notify_all();
 }
 } // namespace
 
@@ -1673,9 +1807,31 @@ void RunVirtualProcessThread(SpawnJob job)
             s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 8; });
             ++s_prepInFlight;
         }
+        if (!isForegroundPriority && !isXpcProxy &&
+            HmDataPager::CachedSelfVmaCount() >= 54000) {
+            static std::atomic<uint32_t> sVmaGuardLogs {0};
+            if (sVmaGuardLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                    "VPM vma-guard deferred pid=%{public}u exe=%{public}s vmas=%{public}zu",
+                    job.pid, job.guestExecutable.c_str(), HmDataPager::CachedSelfVmaCount());
+            }
+            return;
+        }
         auto owner = std::make_unique<HmGuestSessionOwner>();
         owner->foregroundPriority = isForegroundPriority;
-        if (hasReusedCache) {
+        const bool isPrewarmConsumer =
+            !isXpcProxy &&
+            (job.guestExecutable.find("SpringBoard") == std::string::npos) &&
+            ((job.guestExecutable.find(".app/") != std::string::npos) ||
+             isWallpaperPosterAppex);
+        PrewarmedFgSlot prewarmedSlot;
+        bool usedPrewarmedSlot = false;
+        if (isPrewarmConsumer && TryPopPrewarmedFgSlot(prewarmedSlot)) {
+            reusedCacheView.Clear();
+            owner->cacheView = std::move(prewarmedSlot.cacheView);
+            owner->cacheViewPrewarmed = true;
+            usedPrewarmedSlot = true;
+        } else if (hasReusedCache) {
             owner->cacheView = std::move(reusedCacheView);
         }
         const std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
@@ -1686,6 +1842,7 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         expectedBytes.reset();
         if (!prepErr.empty()) {
+            prewarmedSlot.pager.reset();
             if (prepErr == "private-cache-reserve-alias-fg-reserved") {
                 static std::atomic<uint32_t> s_fgReserveLogs {0};
                 if (s_fgReserveLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -1745,65 +1902,20 @@ void RunVirtualProcessThread(SpawnJob job)
         // Never raise guest threads to nice 0: out-prioritizing HarmonyOS
         // `com.ohos.sceneboard` / `render_service` under heavy boot load starves
         // system watchdogs (THREAD_BLOCK_6S) and triggers a SystemUI soft-reset.
-        // Strictly prioritize backboardd/SpringBoard/foreground apps (nice +2)
-        // above core boot daemons (nice +6) and background daemons/extensions
-        // (nice +15/+19) so background work never starves 120Hz compositing.
+        // Use 3 structural tiers here (no hardcoded daemon-name tables) and let
+        // iOS's own `setpriority` (PRIO_DARWIN_THREAD / PRIO_PROCESS) dynamically
+        // adjust threads at runtime:
+        //   Tier 1 (nice +2, perf cores): launchd, backboardd, SpringBoard,
+        //                                 foreground `.app/`, or XPC-promoted.
+        //   Tier 2 (nice +5, all cores):  system daemons & xpcproxy.
+        //   Tier 3 (nice +14, all cores): background `.appex/` extensions.
         const bool isLaunchd = (job.pid == 1) ||
             (job.guestExecutable.find("/launchd") != std::string::npos);
-        const bool isRunningboard =
-            job.guestExecutable.find("runningboardd") != std::string::npos;
-        const bool isLsd =
-            job.guestExecutable.find("/lsd") != std::string::npos;
-        const bool isCfprefs =
-            job.guestExecutable.find("/cfprefsd") != std::string::npos;
-        const bool isBootXpcDep =
-            job.guestExecutable.find("/chronod") != std::string::npos ||
-            job.guestExecutable.find("/mobileactivationd") != std::string::npos ||
-            job.guestExecutable.find("/containermanagerd") != std::string::npos ||
-            job.guestExecutable.find("/tccd") != std::string::npos ||
-            job.guestExecutable.find("/securityd") != std::string::npos ||
-            job.guestExecutable.find("/usernotificationsd") != std::string::npos ||
-            job.guestExecutable.find("/iconservicesagent") != std::string::npos ||
-            job.guestExecutable.find("/coreservicesd") != std::string::npos ||
-            job.guestExecutable.find("/systemstatusd") != std::string::npos ||
-            job.guestExecutable.find("/localizationswitcherd") != std::string::npos ||
-            job.guestExecutable.find("/distnoted") != std::string::npos ||
-            job.guestExecutable.find("/notifyd") != std::string::npos ||
-            job.guestExecutable.find("/powerd") != std::string::npos ||
-            job.guestExecutable.find("/configd") != std::string::npos ||
-            job.guestExecutable.find("/fseventsd") != std::string::npos ||
-            job.guestExecutable.find("/fontservicesd") != std::string::npos ||
-            job.guestExecutable.find("/MobileGestaltHelper") != std::string::npos;
-        const bool isBootRenderCritical =
-            job.guestExecutable.find("PosterBoard") != std::string::npos ||
-            job.guestExecutable.find("MercuryPosterExtension") != std::string::npos ||
-            job.guestExecutable.find("WidgetRenderer_Default") != std::string::npos;
-        const bool isBackgroundNonUiDaemon =
-            job.guestExecutable.find("/dasd") != std::string::npos ||
-            job.guestExecutable.find("/profiled") != std::string::npos ||
-            job.guestExecutable.find("/nanoregistryd") != std::string::npos ||
-            job.guestExecutable.find("/nanoregistrylaunchd") != std::string::npos ||
-            job.guestExecutable.find("/donotdisturbd") != std::string::npos ||
-            job.guestExecutable.find("/mediaremoted") != std::string::npos ||
-            job.guestExecutable.find("/appprotectiond") != std::string::npos;
-        const bool isHeavyBg =
-            job.guestExecutable.find("/logd") != std::string::npos ||
-            (job.guestExecutable.find("Widget") != std::string::npos &&
-             job.guestExecutable.find("WidgetRenderer_Default") == std::string::npos);
-        const bool inEarlyBoot = (launchStartNs >= bootNs) &&
-            ((launchStartNs - bootNs) < 22ULL * 1000000000ULL);
-        const bool isEarlyBootCritical = inEarlyBoot && (
-            isRunningboard || isLsd ||
-            job.guestExecutable.find("/chronod") != std::string::npos ||
-            isBootRenderCritical);
-        if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd ||
-            isEarlyBootCritical || (!inEarlyBoot && isXpcProxy)) {
+        const char *schedArg1 = (job.argv.size() >= 2) ? job.argv[1].c_str() : "";
+        const bool isPromotedByXpc = hm_vpm_is_service_promoted(schedArg1, job.guestExecutable.c_str());
+        if (isBackboard || isSpringBoard || isInteractiveUserApp || isLaunchd || isPromotedByXpc) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
 #if defined(__linux__) || defined(__OHOS__)
-            // Pin ONLY backboardd/SpringBoard/foreground app/launchd onto
-            // mid+prime performance cores (CPUs 4..N-1) so 120Hz compositing
-            // and interactive UI never get demoted to little cores or starve
-            // HarmonyOS system watchdogs.
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
             if (ncpus >= 8) {
                 cpu_set_t cpuset;
@@ -1814,24 +1926,10 @@ void RunVirtualProcessThread(SpawnJob job)
                 (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
             }
 #endif
-        } else if (inEarlyBoot && (isXpcProxy || isRunningboard || isLsd || isCfprefs || isBootXpcDep || isBootRenderCritical)) {
-            // During early boot, let boot-critical XPC daemons run across ALL
-            // 12 cores at nice +4 (below backboardd/SpringBoard's nice +2, but
-            // far above nice +10/+19 so XPC replies never hit priority inversion).
-            (void)setpriority(PRIO_PROCESS, 0, 4);
-        } else if (isBackgroundNonUiDaemon) {
-            // Keep real iOS background daemons running faithfully, but at nice +10
-            // so logd/dasd/profiled/nanoregistryd/donotdisturbd never starve
-            // SpringBoard, PosterBoard, WidgetRenderer, or foreground apps.
-            (void)setpriority(PRIO_PROCESS, 0, 10);
-        } else if (isRunningboard || isLsd || isCfprefs) {
-            (void)setpriority(PRIO_PROCESS, 0, 3);
-        } else if (isBootXpcDep || isBootRenderCritical) {
-            (void)setpriority(PRIO_PROCESS, 0, 6);
-        } else if (isHeavyBg) {
-            (void)setpriority(PRIO_PROCESS, 0, 19);
-        } else if (!isXpcProxy) {
-            (void)setpriority(PRIO_PROCESS, 0, 15);
+        } else if (isAppex) {
+            (void)setpriority(PRIO_PROCESS, 0, 14);
+        } else {
+            (void)setpriority(PRIO_PROCESS, 0, 5);
         }
         // Use configurable cluster size (default 128 pages = 2 MiB) for long-lived
         // processes to keep VMA count low, but use small 4-page (64 KiB) clusters
@@ -1842,6 +1940,8 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("launchd_cache_loader") != std::string::npos ||
             job.guestExecutable.find("xpcroleaccountd") != std::string::npos ||
             (job.argv.size() >= 2 && job.argv[1] == "--init");
+        const bool isRunningboard =
+            job.guestExecutable.find("runningboardd") != std::string::npos;
         const bool isFastMemfdApp =
             isSpringBoard || isBackboard || isLaunchd || isRunningboard ||
             isForegroundApp || isWallpaperPosterAppex ||
@@ -1851,10 +1951,26 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("chronod") != std::string::npos ||
             job.guestExecutable.find("iconservicesagent") != std::string::npos ||
             job.guestExecutable.find("/lsd") != std::string::npos;
-        const uint64_t cfgClusterPages = isTransientHelper ? 4ULL : 8ULL;
+        // Keep 128 KiB (8-page) clusters for SpringBoard (hot-cluster recorder),
+        // prewarmed slots, and foreground/boot-critical apps; use 512 KiB
+        // (32-page) clusters for background daemons/extensions so total VMA
+        // count stays far below Linux vm.max_map_count (65530) on first boot.
+        const uint64_t cfgClusterPages =
+            (usedPrewarmedSlot || isSpringBoard || isFastMemfdApp) ? 8ULL : 32ULL;
+        if (usedPrewarmedSlot && prewarmedSlot.pager) {
+            if (hm_cache_adopt_prewarmed_pager(owner->cache, std::move(prewarmedSlot.pager))) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                    "VPM adopted prewarmed fg slot pid=%{public}u exe=%{public}s warmedClusters=%{public}zu",
+                    job.pid, job.guestExecutable.c_str(), prewarmedSlot.warmedClusters);
+            }
+        }
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper);
         hm_cache_set_data_foreground(owner->cache, isFastMemfdApp);
+        if (isSpringBoard) {
+            hm_cache_set_record_hot_clusters(owner->cache, true);
+            EnsurePrewarmThreadStarted(iosRoot);
+        }
 
         uint64_t prepDoneNs = 0;
         hm_guest_clock(nullptr, 0, &prepDoneNs);
@@ -2260,6 +2376,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
 
         const std::string probeDir = cfg.hostFilesDir.empty() ? cfg.iosRoot : cfg.hostFilesDir;
         HmDataPager::SetBackingDir(shmDir + "/pager_tmp");
+        const std::string hotClustersPath = probeDir + "/hot_clusters.bin";
+        HmDataPager::LoadHotClustersFromDisk(hotClustersPath);
+        EnsurePrewarmThreadStarted(cfg.iosRoot, hotClustersPath);
         HmDataPager::LoadExperimentConfig(probeDir + "/pager_exp.cfg");
         HmDataPager::StartReclaimThread();
         const std::string probeTrigger = probeDir + "/run_mem_probe";

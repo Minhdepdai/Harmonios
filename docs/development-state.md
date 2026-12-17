@@ -1,3 +1,22 @@
+### 2026-12-17 真机验证（`vCode 1000625`–`1000630`）：首次启动白苹果根治（VMA 上限）、去硬编码打表交还 iOS 调度与 `CoreMedia` `FigXpc` 协议修复
+
+1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000625`–`1000630`）**：
+   - **首次启动（恢复出厂设置后）卡白苹果根治**（[data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h)、[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp), `vCode 1000630`）：
+     - 复现抓出真实根因：`vCode 1000629` 恢复出厂设置后首次启动期间，`lsd` 重建数据库后并发拉起 63 个进程，每个 128 KiB 簇进程占 ~1,000 个 VMA，总 VMA 飙升至 **`63,542`（逼近 Linux `vm.max_map_count = 65,530`）**；尽管 `MemAvail = 3,254 MB`，Vulkan 编译着色器 `mmap` 仍触发 `ENOMEM` → `backboardd (pid=40)` 报 `VK_ERROR_OUT_OF_HOST_MEMORY` 退出 → `SpringBoard` 永久死等 `backboardd` 卡在白苹果。
+     - 修复：仅前台/预热槽与 `SpringBoard` 保持 `128 KiB`（8 页）簇，非前台后台守护进程/扩展使用 `512 KiB`（32 页）簇，并将预热槽池由 `3` 调至 `2`；新增 `HmDataPager::CachedSelfVmaCount()` 全局 VMA 水位保护（`>= 50,000` 暂停预热槽、`>= 54,000` 延后非前台后台拉起）。
+     - **`vCode 1000630` 恢复出厂设置实测验证**：`procs=40` 时 `vmas` 从 `37,866` 降至 **`34,057`**，首次启动完整通过 `lsd` 重建、`WidgetRenderer`、`MercuryPosterExtension` 与首次 `vk_cache` 编译直达桌面（`firstboot_630c.jpeg` 目视核验 20 图标 0 白边、Weather 小组件、Liquid Glass Dock/Search、状态栏完整），`0 VPM fault`、`0 VK_ERROR_OUT_OF_HOST_MEMORY`。
+   - **彻底去硬编码打表，将 XPC 频控与进程调度交还 iOS 自身**（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)、[posix_extras.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/posix_extras.rs)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp), `vCode 1000629`）：
+     - 删除 `mach_hub.rs` 中全部缺失服务名与进程名硬编码退避名单，改为通用的 `(sender_pid, fnv1a(service_name))` 2 秒滑动窗口频控（未注册服务前 8 次 0ms 放行，超阈值自动门外 `wait_leave`/`wait_enter` 200ms 退避）；
+     - 在 `posix_extras.rs::setpriority` 中将 iOS 自身下发的 `PRIO_DARWIN_THREAD` / `PRIO_PROCESS` 优先级实时映射至宿主 Linux `nice`（安全限幅 `[2, 19]`）；
+     - 删除 `vpm_simulator.cpp` 中 76 行硬编码守护进程名优先级表，仅保留 3 层结构分级（核心交互/XPC 提权 `nice +2`、系统守护进程 `nice +5`、后台 `.appex` `nice +14`）。
+   - **Pre-Rebased Hot Slot Pool（用户态 Zygote）与 Maleoon 935 扩展保护**（[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)、[guest_session_owner.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_session_owner.cpp)、[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)、[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)）：
+     - 持久化 `SpringBoard` 前 512 个热 `__DATA` 簇至 `hot_clusters.bin`，后台预重定位 2 个热槽位（单槽 `57–208 ms`），冷启 App `dyld -> MTLDevice` 耗时减半；放行 `signal.cpp` `isFallthroughSamePage` `pacibsp (0xd503237f)` 消除 `Preferences` workqueue `SIGSEGV`；对 Maleoon 935 屏蔽未验证 Vulkan 扩展防止 `libbishenggpucompiler` 崩溃。
+   - **消除 `Preferences`（设置）主线程 `CoreMedia` `31k traps/s` 死循环**（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs), `vCode 1000627`–`1000629`）：
+     - 反汇编 `CoreMedia` `0x18f018ca0` 与 `0x18ef0ee94` 证实 `FigXPCRemoteClient` 握手 `.Operation` 为 FourCC `'.png'` (`0x2e706e67`)，新增 `NativeServiceKind::FigXpc` 按 `com.apple.coremedia.` 前缀统一响应（握手返回 `.ServerCapabilities=1, .Token=1, .ErrorReturn=0`，后续 RPC 返回 `-12780`），同时将 `com.apple.DeviceAccess.xpc` 置为 `Parked`；`Preferences` 已在 `1.53s` 内脱离死循环进入 `CFRunLoopRun`（0 空转），剩余黑屏未出帧待下步继续定位。
+2. **待继续推进**：
+   - 定位 `Preferences` 已进 `CFRunLoopRun` 仍黑屏的渲染/场景激活原因；
+   - 消除 `xpcproxy` 绕路并实测全部桌面 App `< 2.0s` 与冷启 `< 10.0s`。
+
 ### 2026-12-17 真机验证（`vCode 1000597`–`1000614`）：图标 360° 白边根治、`metal2vulkan4maleoon` 上游固定、桌面横滑 `117.2 FPS`（`p50 = 8.30 ms`）与待解锁验证项
 
 1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000597`–`1000611`）**：

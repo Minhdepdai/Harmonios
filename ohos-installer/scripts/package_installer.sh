@@ -306,7 +306,13 @@ UNSIGNED_HAP="$INST_DIR/entry/build/default/outputs/default/entry-default-unsign
 HM_HAP_COMPRESS_LEVEL="$HAP_COMPRESS_LEVEL" "$CONVERTER_BIN" optimize-installer-hap "$UNSIGNED_HAP"
 
 mkdir -p "$DIST_DIR"
-OUT_UNSIGNED="$DIST_DIR/Harmonios-Installer-ohos-unsigned.hap"
+VCODE="$(perl -ne 'if (/"versionCode"\s*:\s*(\d+)/) { print $1; exit 0 }' "$INST_DIR/runtime-version.json" "$ROOT_DIR/AppScope/app.json5")"
+if [ -z "$VCODE" ]; then
+  echo "ERROR: failed to read versionCode from runtime-version.json / AppScope/app.json5" >&2
+  exit 1
+fi
+rm -f "$DIST_DIR"/*.hap
+OUT_UNSIGNED="$DIST_DIR/Installer-${VCODE}-unsigned.hap"
 cp "$UNSIGNED_HAP" "$OUT_UNSIGNED"
 echo "    [3/4] finished in $(fmt_elapsed "$T_STEP" "$(now_s)")"
 
@@ -334,7 +340,7 @@ if [ "$DO_SIGN" -eq 1 ]; then
   fi
   (cd "$ROOT_DIR" && "$SIGNER_BIN" ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"})
   SIGNED_HAP="$INST_DIR/entry/build/default/outputs/default/entry-default-signed.hap"
-  OUT_SIGNED="$DIST_DIR/Harmonios-Installer-ohos-signed.hap"
+  OUT_SIGNED="$DIST_DIR/Installer-${VCODE}-signed.hap"
   cp "$SIGNED_HAP" "$OUT_SIGNED"
   echo "Signed HAP: $OUT_SIGNED"
   shasum -a 256 "$OUT_SIGNED"
