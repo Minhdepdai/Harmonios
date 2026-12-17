@@ -2231,10 +2231,14 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         // Trim idle workqueue worker counts to cut host thread stacks, guard
         // VMAs, and CPU contention while keeping every service deadlock-free.
+        // PosterBoard fans out concurrent AppStoreDaemon/PosterFoundation tasks
+        // alongside its store refresh queue and deadlocks with <= 8 workers.
+        const bool isPosterBoard = job.guestExecutable.find("PosterBoard") != std::string::npos;
         owner->session.workqueueWorkerCount.store(
             isXpcProxy ? 1
             : (isSpringBoard || isBackboard) ? 24
-            : (isLaunchd || isChronod || isDasd || isRunningboard) ? 16
+            : (isLaunchd || isChronod || isDasd || isRunningboard || isPosterBoard) ? 16
+            : isForegroundApp ? 12
             : isIconServices ? 8
             : (isHeavyDaemon || isWallpaperService) ? 8
             : 6,
