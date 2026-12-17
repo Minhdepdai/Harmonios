@@ -1909,7 +1909,7 @@ pub fn dispatch_gethostuuid(process: &Process, frame: &mut TrapFrame) -> bool {
 pub fn dispatch_memorystatus_get_level(process: &Process, frame: &mut TrapFrame) -> bool {
     let ptr = frame.arguments[0];
     if ptr != 0 {
-        let level: i32 = 80;
+        let level: i32 = super::sysctl::host_memory_pressure_snapshot().memorystatus_level;
         if copy_out_bytes(process, ptr, &level.to_le_bytes()).is_err() {
             return process.complete_bsd_errno(frame, Errno::Efault);
         }

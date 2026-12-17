@@ -1,3 +1,14 @@
+### 2026-12-17 真机验证（`vCode 1000650`–`1000652`）：接入真实宿主内存/VMA 水位上报与修复设置图标倒立
+
+1. **真实宿主内存与 VMA 压力上报给 iOS**（[sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs), `vCode 1000651`）：
+   - 读取 Linux `/proc/meminfo`（`MemTotal`/`MemAvailable`）与 `/proc/self/maps` VMA 总数（500ms 缓存），综合计算 `memorystatus_level`（`min(mem_free_pct, vma_free_pct)`）、`vm.memory_pressure`（`0/2/4`）与 `vm.page_free_count`，替换此前硬编码的 `80%` / `0`，让 iOS 自身能感知真实内存与 VMA 压力；
+   - `harmonios shell -c "display"` 同步展示实时 `mem_avail_mb`、`host_vmas`、`memorystatus` 与 `pressure`（真机实测 `mem_avail_mb: 1560 / 11640, memorystatus: 13% (pressure=2)`）。
+2. **修复 `Settings` 图标上下倒立**（[iconservices_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/iconservices/iconservices_kit.cpp), `vCode 1000652`）：
+   - 仅在独立模式（`logicalPid == 0`）执行垂直行翻转，VPM 模拟器模式下直接把 `UIGraphicsGetImageFromCurrentImageContext` 的 `CGImage` 交给真实 `CARenderServer`/`backboardd`；
+   - **真机目视验证（`settings_652b.jpeg`）**：`Wi-Fi`、`Bluetooth`、`Battery`、`Accessibility`、`Camera`、`Control Center`、`Home Screen & App Library` 全部正向清晰显示。
+3. **开机关键路径与预热槽优化**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：
+   - 预热槽上限由 `512` 提升至 `768` 簇并同步录制交互 App 热簇；开机关键守护进程（`lsd`/`chronod`/`localizationswitcherd`/`dasd`/`runningboardd`/`PosterBoard`/`WidgetRenderer`）在启动期使用大核 `nice +2` 与 `16` 页簇。
+
 ### 2026-12-17 真机验证（`vCode 1000648`–`1000649`）：根治重启后全 App 黑屏（脏 `SplashBoard`/`FrontBoard`/`sim-shm`）、补齐 `Settings` 全图标与 `hidutil`/`killall`/`uiopen`
 
 1. **核心根因与永久修复（`MRT-AL10`, `vCode 1000649` 已真机验证）**：

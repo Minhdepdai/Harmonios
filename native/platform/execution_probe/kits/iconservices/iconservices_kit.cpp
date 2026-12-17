@@ -450,10 +450,13 @@ void *RenderGraphicIconCGImage(IconServicesState &st, const GraphicIconSpec &spe
     void *cgImg = st.calls.callObject(renderedUiImg, "CGImage");
     if (!cgImg) return nullptr;
 
-    // Flip the rasterized bitmap vertically so ISImage/IconServices displays
-    // asymmetric SF Symbols (Accessibility, Search, Home Screen) right-side-up.
+    // Standalone mode's custom CPU renderer uses an inverted Y origin, so it
+    // needs a vertical row swap. In VPM simulator mode (`logicalPid != 0`),
+    // real Apple CARenderServer/backboardd composites ISImage right-side-up
+    // directly from UIGraphicsGetImageFromCurrentImageContext().
     void *finalCg = nullptr;
-    if (st.cgColorSpaceCreateRGB && st.cgBitmapCtxCreate && st.cgBitmapCtxCreateImg && st.cgCtxDrawImage) {
+    if (CurrentSession().logicalPid == 0 &&
+        st.cgColorSpaceCreateRGB && st.cgBitmapCtxCreate && st.cgBitmapCtxCreateImg && st.cgCtxDrawImage) {
         SyncCurrentGuestX18();
         void *cs = st.cgColorSpaceCreateRGB();
         if (cs) {

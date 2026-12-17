@@ -1773,15 +1773,20 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
         "display" => {
             let procs = super::vpm_proc::snapshot_processes();
             let live_procs = procs.iter().filter(|p| !p.exited).count();
-            let vma_count = std::fs::read_to_string("/proc/self/maps")
-                .map(|m| m.lines().count())
-                .unwrap_or(0);
+            let mem = super::sysctl::host_memory_pressure_snapshot();
             let ios_root = super::vpm_proc::ios_root();
             (
                 true,
                 format!(
-                    "ios_root:   {}\nlive_procs: {}\nhost_vmas:  {}\ntty_port:   127.0.0.1:{}\n",
-                    ios_root, live_procs, vma_count, IOS_TTY_SERVER_PORT
+                    "ios_root:       {}\nlive_procs:     {}\nhost_vmas:      {} / 65530\nmem_avail_mb:   {} / {}\nmemorystatus:   {}% (pressure={})\ntty_port:       127.0.0.1:{}\n",
+                    ios_root,
+                    live_procs,
+                    mem.vma_count,
+                    mem.mem_avail_kb / 1024,
+                    mem.mem_total_kb / 1024,
+                    mem.memorystatus_level,
+                    mem.pressure_level,
+                    IOS_TTY_SERVER_PORT
                 ),
             )
         }

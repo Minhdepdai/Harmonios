@@ -28,6 +28,96 @@ const KERN_PROC_ALL: u32 = 0;
 const KERN_PROC_PID: u32 = 1;
 const KINFO_PROC_SIZE: usize = 648;
 const KINFO_PROC_PID_OFFSET: usize = 40;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HostMemoryPressureSnapshot {
+    pub mem_total_kb: u64,
+    pub mem_avail_kb: u64,
+    pub vma_count: usize,
+    pub memorystatus_level: i32,
+    pub pressure_level: i32,
+    pub page_free_count: i32,
+}
+
+pub(crate) fn host_memory_pressure_snapshot() -> HostMemoryPressureSnapshot {
+    static CACHE: OnceLock<Mutex<(std::time::Instant, HostMemoryPressureSnapshot)>> =
+        OnceLock::new();
+    let now = std::time::Instant::now();
+    let lock = CACHE.get_or_init(|| {
+        Mutex::new((
+            now.checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or(now),
+            HostMemoryPressureSnapshot {
+                mem_total_kb: 8 * 1024 * 1024,
+                mem_avail_kb: 4 * 1024 * 1024,
+                vma_count: 0,
+                memorystatus_level: 80,
+                pressure_level: 0,
+                page_free_count: 100_000,
+            },
+        ))
+    });
+    if let Ok(guard) = lock.lock() {
+        if now.duration_since(guard.0) < std::time::Duration::from_millis(500) {
+            return guard.1;
+        }
+    }
+
+    let mut mem_total_kb: u64 = 8 * 1024 * 1024;
+    let mut mem_avail_kb: u64 = 4 * 1024 * 1024;
+    if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+        for line in info.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    mem_total_kb = v.max(1);
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    mem_avail_kb = v;
+                }
+            }
+        }
+    }
+    let vma_count = std::fs::read_to_string("/proc/self/maps")
+        .map(|m| m.lines().count())
+        .unwrap_or(0);
+    const LINUX_VMA_LIMIT: usize = 65530;
+    let mem_free_pct = ((mem_avail_kb.saturating_mul(100)) / mem_total_kb.max(1)).clamp(5, 100) as i32;
+    let vma_free_pct = if vma_count > 0 {
+        let rem = LINUX_VMA_LIMIT.saturating_sub(vma_count);
+        ((rem.saturating_mul(100)) / LINUX_VMA_LIMIT).clamp(1, 100) as i32
+    } else {
+        100
+    };
+    let memorystatus_level = mem_free_pct.min(vma_free_pct).clamp(1, 100);
+    // Darwin vm.memory_pressure: 0 = NORMAL, 2 = WARN, 4 = CRITICAL
+    let pressure_level = if memorystatus_level <= 12 {
+        4
+    } else if memorystatus_level <= 25 {
+        2
+    } else {
+        0
+    };
+    let raw_free_pages = (mem_avail_kb / 16).min(i32::MAX as u64) as i32;
+    let page_free_count = if vma_free_pct < mem_free_pct {
+        ((raw_free_pages as i64 * vma_free_pct as i64) / mem_free_pct.max(1) as i64)
+            .clamp(512, i32::MAX as i64) as i32
+    } else {
+        raw_free_pages.max(512)
+    };
+    let snap = HostMemoryPressureSnapshot {
+        mem_total_kb,
+        mem_avail_kb,
+        vma_count,
+        memorystatus_level,
+        pressure_level,
+        page_free_count,
+    };
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (now, snap);
+    }
+    snap
+}
 const KINFO_PROC_PPID_OFFSET: usize = 560;
 const KERN_MAXFILESPERPROC: u32 = 29;
 const KERN_MAXPROCPERUID: u32 = 30;
@@ -82,6 +172,7 @@ const PRIV_PAGE_FREE_COUNT: [u32; 2] = [PRIV_DOMAIN, 23];
 const PRIV_PAGE_FREE_TARGET: [u32; 2] = [PRIV_DOMAIN, 24];
 const PRIV_WQ_MAX_THREADS: [u32; 2] = [PRIV_DOMAIN, 25];
 const PRIV_SANDBOX_SENTINEL: [u32; 2] = [PRIV_DOMAIN, 26];
+const PRIV_MEMORY_PRESSURE: [u32; 2] = [PRIV_DOMAIN, 27];
 const DYN_DOMAIN: u32 = 0x484d_0002;
 const MAX_DYN_SYSCTLS: usize = 64;
 
@@ -460,7 +551,12 @@ fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
         x if x == PRIV_EMPTY_STR => Some(SysctlValue::Bytes(b"\0")),
         x if x == PRIV_NUM_TASKS => Some(SysctlValue::Int(4096)),
         x if x == PRIV_NUM_THREADS => Some(SysctlValue::Int(20480)),
-        x if x == PRIV_MEMORYSTATUS_LEVEL => Some(SysctlValue::Int(80)),
+        x if x == PRIV_MEMORYSTATUS_LEVEL => {
+            Some(SysctlValue::Int(host_memory_pressure_snapshot().memorystatus_level))
+        }
+        x if x == PRIV_MEMORY_PRESSURE => {
+            Some(SysctlValue::Int(host_memory_pressure_snapshot().pressure_level))
+        }
         x if x == PRIV_EXCLAVES_STATUS => Some(SysctlValue::Int(0xff)), // EXCLAVES_STATUS_NOT_SUPPORTED
         x if x == PRIV_MONOTONICCLOCK_USECS => Some(SysctlValue::Uint64(realtime_usecs())),
         x if x == PRIV_WAKETIME => Some(SysctlValue::Timeval([0u8; 16])),
@@ -472,7 +568,9 @@ fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
                 .map(|g| g.target_type.clone())
                 .unwrap_or_else(|_| b"D93\0".to_vec()),
         )),
-        x if x == PRIV_PAGE_FREE_COUNT => Some(SysctlValue::Int(100_000)),
+        x if x == PRIV_PAGE_FREE_COUNT => {
+            Some(SysctlValue::Int(host_memory_pressure_snapshot().page_free_count))
+        }
         x if x == PRIV_PAGE_FREE_TARGET => Some(SysctlValue::Int(4000)),
         x if x == PRIV_WQ_MAX_THREADS => Some(SysctlValue::Int(512)),
         x if x == PRIV_SANDBOX_SENTINEL => Some(SysctlValue::Bytes(b".sb-00000000\0")),
@@ -601,9 +699,10 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
         | b"hw.optional.arm.FEAT_PAuth"
         | b"net.link.generic.system.ifcount" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
         _ if name.starts_with(b"hw.optional.") => Some(NameLookup::Oid(PRIV_OPT_ZERO)),
-        b"vm.ecc.enabled" | b"vm.memory_pressure" | b"vm.shared_region_pager_reclaimed" => {
+        b"vm.ecc.enabled" | b"vm.shared_region_pager_reclaimed" => {
             Some(NameLookup::Oid(PRIV_OPT_ZERO))
         }
+        b"vm.memory_pressure" => Some(NameLookup::Oid(PRIV_MEMORY_PRESSURE)),
         b"vm.page_free_count" => Some(NameLookup::Oid(PRIV_PAGE_FREE_COUNT)),
         b"vm.vm_page_free_target" => Some(NameLookup::Oid(PRIV_PAGE_FREE_TARGET)),
         b"machdep.wake_abstime" | b"machdep.wake_conttime" => {
