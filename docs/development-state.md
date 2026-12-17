@@ -107,7 +107,11 @@
 - **免 GitHub 依赖 / Sileo.deb 可跳过与手动导入**（[jailbreak.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/jailbreak.rs)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）：
   - 启用 Rootless 引导时若无法访问 GitHub 下载 `Sileo.deb`，自动跳过而不中断 `/private/var/jb` 引导安装；
   - 新增 `importSileoDeb` 全链路与「环境」页「手动选择本地 Sileo.deb」按钮：未启用越狱前可预导入免访问 GitHub，启用越狱后可随时手动选择本地 `.deb` 直接编译签名安装 `Sileo.app`。
-- **待真机验证**：重装 [Installer-1000705-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000705-unsigned.hap)（`25.44 MB`）后，验证停用再启用或点击「手动选择本地 Sileo.deb 安装」完成 `Sileo.app` 注册与桌面显示。
+- **真机踩坑修复 3（`Sileo.deb` AOT 转换报 `legacy bind offset overflow`）**：
+  - 现场排查 `10.0.0.140:37269` 拉取 `sileo-local.deb` 并实跑 `harmonios pack-macho` 复现：`Sileo` 二进制使用经典 `LC_DYLD_INFO_ONLY`，Apple `ld64` 在 `BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB (0xA0)` 与 `REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB (0x70)` 中以 64 位补码 ULEB128 编码负偏移回跳；
+  - 修复（[fixups.rs](file:///Users/oboard/Development/Harmonios/crates/harmonios-format/src/macho/fixups.rs)）：对单次跳址操作码 `0xA0`/`0xB0`（bind）与 `0x60`/`0x70`（rebase）改为 `wrapping_add`（与真实 `dyld` 一致，同时保留 `0xC0`/`0x80` 步进循环的 `checked_add` DoS 防护）；
+  - **本地验证**：`cargo test --manifest-path crates/harmonios-format/Cargo.toml` 17/17 通过，`harmonios pack-macho` 实测转换 `Sileo` 0 错误通过，重打 [Installer-1000713-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000713-unsigned.hap)（`25.49 MB`）。
+- **待真机验证**：重装 [Installer-1000713-unsigned.hap](file:///Users/oboard/Development/Harmonios/ohos-installer/dist/Installer-1000713-unsigned.hap) 后再次选择 `Sileo.deb` 安装，验证 `Sileo.app` 在桌面显示与启动。
 
 ### 2026-12-18 真机验证（`vCode 1000688`–`1000691`）：`Settings -> About/Storage` 打通、前台 VA 槽防饿死、Celosia 壁纸恢复与 `lsd` 重建提速
 

@@ -1,45 +1,32 @@
 /**
- * HarmonyOS 6 progressive feathered-blur header backdrop (inspired by qingye-reader's
- * HeaderBackdrop + Huawei Spatialization ScrollEffectType.GRADIENT_BLUR).
+ * Crisp HarmonyOS 6 frosted header backdrop without offscreen `DST_IN` compositing.
  *
- * Uses `backgroundEffect` for real-time frosted sampling and an offscreen `DST_IN`
- * linear gradient mask to feather the bottom 18vp seamlessly into the scrolling canvas
- * without affecting the crisp title and action controls layered above it.
+ * Uses native `BlurStyle.COMPONENT_THICK` strictly behind the header area and adds
+ * a soft 14vp gradient scrim below it so scrolling content transitions smoothly
+ * while keeping the header title and action buttons 100% razor-sharp.
  */
 @Component
 export struct FeatheredHeaderBackdrop {
-  @Prop backdropHeight: number = 76;
-
-  private gradientColors(): Array<[ResourceColor, number]> {
-    const total = Math.max(1, this.backdropHeight);
-    const feather = Math.min(total, 18);
-    const stopStart = Math.max(0, (total - feather) / total);
-    const stopMid = Math.max(stopStart, (total - feather * 0.45) / total);
-    return [
-      ['#FFFFFFFF', 0],
-      ['#FFFFFFFF', stopStart],
-      ['#88FFFFFF', stopMid],
-      ['#00FFFFFF', 1]
-    ];
-  }
+  @Prop backdropHeight: number = 64;
 
   build() {
-    Row() {
+    Column() {
       Row()
         .width('100%')
-        .height('100%')
-        .linearGradient({ direction: GradientDirection.Bottom, colors: this.gradientColors() })
-        .blendMode(BlendMode.DST_IN, BlendApplyType.OFFSCREEN)
+        .height(Math.max(0, this.backdropHeight))
+        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+      Row()
+        .width('100%')
+        .height(14)
+        .linearGradient({
+          direction: GradientDirection.Bottom,
+          colors: [
+            [$r('app.color.header_tint'), 0.0],
+            ['#00000000', 1.0]
+          ]
+        })
     }
     .width('100%')
-    .height(Math.max(0, this.backdropHeight))
-    .blendMode(BlendMode.SRC_OVER, BlendApplyType.OFFSCREEN)
-    .backgroundEffect({
-      radius: 32,
-      saturation: 1.15,
-      brightness: 1.0,
-      color: $r('app.color.header_tint')
-    })
     .hitTestBehavior(HitTestMode.None)
   }
 }

@@ -542,16 +542,13 @@ fn parse_legacy_dyld_info(
                     }
                     for _ in 0..count {
                         emit_rebase(seg_idx, seg_off, kind)?;
-                        seg_off = seg_off.checked_add(8).ok_or("legacy rebase offset overflow")?;
+                        seg_off = seg_off.wrapping_add(8);
                     }
                 }
                 0x70 => {
                     emit_rebase(seg_idx, seg_off, kind)?;
                     let skip = read_uleb128(stream, &mut pos)?;
-                    seg_off = seg_off
-                        .checked_add(8)
-                        .and_then(|v| v.checked_add(skip))
-                        .ok_or("legacy rebase offset overflow")?;
+                    seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
                 }
                 0x80 => {
                     let count = read_uleb128(stream, &mut pos)?;
@@ -669,16 +666,11 @@ fn parse_legacy_dyld_info(
                 0xa0 => {
                     do_bind(&mut plan, seg_idx, seg_off)?;
                     let skip = read_uleb128(stream, &mut pos)?;
-                    seg_off = seg_off
-                        .checked_add(8)
-                        .and_then(|v| v.checked_add(skip))
-                        .ok_or("legacy bind offset overflow")?;
+                    seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
                 }
                 0xb0 => {
                     do_bind(&mut plan, seg_idx, seg_off)?;
-                    seg_off = seg_off
-                        .checked_add(8 + (imm as u64) * 8)
-                        .ok_or("legacy bind offset overflow")?;
+                    seg_off = seg_off.wrapping_add(8 + (imm as u64) * 8);
                 }
                 0xc0 => {
                     let count = read_uleb128(stream, &mut pos)?;
