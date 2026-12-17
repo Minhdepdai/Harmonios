@@ -50,6 +50,7 @@ const MAP_ANON: u32 = 0x1000;
 const MAP_RESILIENT_CODESIGN: u32 = 0x2000;
 const MAP_RESILIENT_MEDIA: u32 = 0x4000;
 const MAP_UNIX03: u32 = 0x40000;
+const MAP_TPRO: u32 = 0x80000;
 const VM_FLAGS_ANYWHERE: u32 = 1;
 const VM_FLAGS_OVERWRITE: u32 = 0x4000;
 const MAX_MAPPING: u64 = 1 << 30;
@@ -107,7 +108,8 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
                 | MAP_ANON
                 | MAP_RESILIENT_CODESIGN
                 | MAP_RESILIENT_MEDIA
-                | MAP_UNIX03;
+                | MAP_UNIX03
+                | MAP_TPRO;
             if flags & !allowed != 0 {
                 return Some(Err(Errno::Enotsup.code()));
             }
@@ -133,7 +135,13 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
         }
         // No executable mmap is performed here. The native callback may only
         // identify an existing immutable mapping from the signed HAP.
-        let allowed = MAP_PRIVATE | MAP_FIXED | MAP_UNIX03;
+        let allowed = MAP_PRIVATE
+            | MAP_FIXED
+            | MAP_NORESERVE
+            | MAP_NOCACHE
+            | MAP_RESILIENT_CODESIGN
+            | MAP_UNIX03
+            | MAP_TPRO;
         if flags & !allowed != 0 || flags & 3 != MAP_PRIVATE || protection & 6 == 6 {
             return Some(Err(Errno::Enotsup.code()));
         }

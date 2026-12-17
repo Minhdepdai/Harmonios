@@ -278,7 +278,23 @@ int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t siz
 {
 #if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto *state=State(context); if (!state || !state->boot) return -1;
-    if (!address || (flags & 0x00ffffffU) != 1 || mask > Page - 1 || protection & ~3U) return -1;
+    if (!address || mask > Page - 1 || protection & ~3U) return -1;
+    const uint32_t userFlags = flags & 0x00ffffffU;
+    if ((userFlags & ~0x80U) == 0x4000) {
+        // VM_FLAGS_OVERWRITE inside an already-reserved embedded AOT bundle
+        // (e.g. dyld zero-fill MAP_FIXED|MAP_ANON for __bss / trailing pages).
+        const uint64_t rounded = (size + Page - 1) & ~(Page - 1);
+        const auto view = Find(state, *address, rounded);
+        if (view.permissions && view.embeddedIndex >= 0 && (*address % Page) == 0) {
+            if (protection & 2U) {
+                std::memset(reinterpret_cast<void *>(*address), 0, static_cast<size_t>(rounded));
+            }
+            const int32_t rc = hm_objc_aot_protect(context, *address, rounded, protection);
+            return rc < 0 ? 4 : rc;
+        }
+        return -1;
+    }
+    if (userFlags != 1) return -1;
     const auto tag = flags >> 24;
     if (state->pendingImage && !state->imageReserved && size == state->boot->objcSpan && (tag == 60 || tag == 0)) {
         *address = reinterpret_cast<uintptr_t>(state->image);
@@ -376,7 +392,14 @@ int32_t hm_objc_aot_protect(const void *context, uint64_t address, uint64_t size
         const uint32_t maximum = view.maxPermissions
             ? uint32_t(view.maxPermissions[i])
             : (view.image ? (i < 3 ? 5 : 1) : (i == 0 ? 3 : 5));
-        if (protection & ~maximum) return 2;
+        if (protection & ~maximum) {
+            if (view.embeddedIndex >= 0) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "Harmonios",
+                    "hm_objc_aot_protect denied embedded idx=%{public}d page=%{public}zu prot=%{public}u max=%{public}u",
+                    view.embeddedIndex, i, protection, maximum);
+            }
+            return 2;
+        }
     }
     std::fill_n(view.permissions + first, size / Page, protection);
     return 0;
@@ -394,6 +417,9 @@ int32_t hm_objc_aot_deallocate(const void *context, uint64_t address, uint64_t s
     if (address != view.base || size != view.size) return 4;
     if (view.embeddedIndex >= 0) {
         auto &e = state->embedded[view.embeddedIndex];
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "Harmonios",
+            "hm_objc_aot_deallocate embedded %{public}s at 0x%{public}llx (span=0x%{public}llx)",
+            e.view.relativePath.c_str(), (unsigned long long)address, (unsigned long long)size);
         e.reserved = false;
         std::fill(e.permissions.begin(), e.permissions.end(), 0);
     } else if (view.image) {
@@ -473,7 +499,12 @@ extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
     const bool isPrivateOnly = (flags == 0x02 || flags == 0x40002);
     if (!isFixed && !isPrivateOnly) return 45;
 #else
-    if (flags != 0x12 && flags != 0x40012) return 45; // PRIVATE | FIXED [| UNIX03]
+    if ((flags & 0x12) != 0x12) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "Harmonios",
+            "hm_objc_aot_map_file rejected flags=0x%{public}x prot=%{public}u size=0x%{public}llx off=0x%{public}llx",
+            flags, protection, (unsigned long long)size, (unsigned long long)offset);
+        return 45; // PRIVATE | FIXED
+    }
 #endif
     if (state->imageReserved && MatchesFile(state->boot, descriptor)) {
         const auto base = reinterpret_cast<uintptr_t>(state->image);
@@ -514,6 +545,9 @@ extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
         *address = reinterpret_cast<uint64_t>(mapped);
         return 0;
 #else
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "Harmonios",
+            "hm_objc_aot_map_file unmatched fd=%{public}d idx=%{public}d addr=0x%{public}llx size=0x%{public}llx prot=%{public}u flags=0x%{public}x",
+            descriptor, idx, (unsigned long long)*address, (unsigned long long)size, protection, flags);
         return 45;
 #endif
     }
@@ -522,9 +556,19 @@ extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
     const uint64_t rounded = (size + Page - 1) & ~(Page - 1);
     if (!size || *address < base || ((*address - base) % Page) != 0 ||
         (*address - base) > e.view.span || rounded > e.view.span - (*address - base)) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "Harmonios",
+            "hm_objc_aot_map_file bounds failed %{public}s addr=0x%{public}llx base=0x%{public}llx span=0x%{public}llx size=0x%{public}llx off=0x%{public}llx prot=%{public}u",
+            e.view.relativePath.c_str(), (unsigned long long)*address, (unsigned long long)base,
+            (unsigned long long)e.view.span, (unsigned long long)size, (unsigned long long)offset, protection);
         return 22;
     }
     const auto result = hm_objc_aot_protect(context, *address, rounded, protection);
+    if (result != 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "Harmonios",
+            "hm_objc_aot_map_file protect failed %{public}s off=0x%{public}llx size=0x%{public}llx prot=%{public}u flags=0x%{public}x rc=%{public}d",
+            e.view.relativePath.c_str(), (unsigned long long)(*address - base),
+            (unsigned long long)rounded, protection, flags, result);
+    }
     return result < 0 ? 45 : static_cast<uint32_t>(result);
 #else
     return 45;

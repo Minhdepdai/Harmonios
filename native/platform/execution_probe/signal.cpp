@@ -986,6 +986,44 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (info && reinterpret_cast<uintptr_t>(info->si_addr) == state.pc) {
+            char mapLine[256] = "none";
+            if (int mfd = open("/proc/self/maps", O_RDONLY); mfd >= 0) {
+                char buf[4096];
+                size_t len = 0;
+                ssize_t n = 0;
+                bool found = false;
+                while (!found && (n = read(mfd, buf + len, sizeof(buf) - 1 - len)) > 0) {
+                    len += static_cast<size_t>(n);
+                    buf[len] = '\0';
+                    char *p = buf;
+                    while (char *nl = strchr(p, '\n')) {
+                        *nl = '\0';
+                        unsigned long long lo = 0, hi = 0;
+                        if (sscanf(p, "%llx-%llx", &lo, &hi) == 2 &&
+                            state.pc >= lo && state.pc < hi) {
+                            snprintf(mapLine, sizeof(mapLine), "%s", p);
+                            found = true;
+                            break;
+                        }
+                        p = nl + 1;
+                    }
+                    const size_t rem = len - static_cast<size_t>(p - buf);
+                    if (!found && rem < sizeof(buf) - 1) {
+                        memmove(buf, p, rem);
+                        len = rem;
+                    } else {
+                        len = 0;
+                    }
+                }
+                close(mfd);
+            }
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSignal",
+                "Unhandled instr-fetch SIGSEGV si_code=%{public}d pc=0x%{public}llx pcOff=0x%{public}llx map=%{public}s",
+                info->si_code, (unsigned long long)state.pc,
+                (unsigned long long)(gBase && state.pc >= gBase ? state.pc - gBase : 0),
+                mapLine);
+        }
     }
     if (number == SIGTRAP && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;

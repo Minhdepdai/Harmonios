@@ -1715,7 +1715,7 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
     limits.maxSpan = 256ULL * 1024 * 1024;
     limits.maxSegments = 64;
     const std::string mapErr = hm_map_signed_guest_view(desc->image, out.alias, 0, limits);
-    if (!mapErr.empty() || out.alias.base == reinterpret_cast<void *>(-1)) {
+    if (!mapErr.empty() || out.alias.base == reinterpret_cast<void *>(-1) || !out.alias.entry) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
             "Lazy AOT bundle map failed for %{public}s (%{public}s): %{public}s",
             guestPath.c_str(), soname.c_str(), mapErr.c_str());
@@ -1730,7 +1730,7 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
     uint32_t sigOff = 0, sigSize = 0;
     const uint64_t codeEnd = ReadMachoCodeEndFromFd(fd, fileSize, &sigOff, &sigSize);
     out.view.relativePath = guestPath.size() > 1 && guestPath[0] == '/' ? guestPath.substr(1) : guestPath;
-    out.view.image = static_cast<uint8_t *>(out.alias.base);
+    out.view.image = static_cast<uint8_t *>(out.alias.entry);
     out.view.span = desc->span;
     out.view.fileSize = fileSize;
     out.view.sliceOffset = 0;
@@ -1955,17 +1955,21 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         auto owner = std::make_unique<HmGuestSessionOwner>();
         owner->foregroundPriority = isForegroundPriority;
+        const bool isAssistiveTouch =
+            job.guestExecutable.find("assistivetouchd") != std::string::npos;
+        const bool isWallpaperOrWidget =
+            isWallpaperPosterAppex ||
+            (job.guestExecutable.find("WidgetRenderer") != std::string::npos);
         const bool isBootPrewarmConsumer =
-            !g_prewarmHomeReady.load(std::memory_order_acquire) &&
             !isXpcProxy && (
-                (job.guestExecutable.find("backboardd") != std::string::npos) ||
-                (job.guestExecutable.find("PosterBoard") != std::string::npos) ||
-                (job.guestExecutable.find("/chronod") != std::string::npos) ||
-                (job.guestExecutable.find("/lsd") != std::string::npos) ||
-                (job.guestExecutable.find("runningboardd") != std::string::npos) ||
-                (job.guestExecutable.find("/notifyd") != std::string::npos) ||
-                (job.guestExecutable.find("WidgetRenderer") != std::string::npos) ||
-                isWallpaperPosterAppex);
+                isWallpaperOrWidget ||
+                (!g_prewarmHomeReady.load(std::memory_order_acquire) && (
+                    (job.guestExecutable.find("backboardd") != std::string::npos) ||
+                    (job.guestExecutable.find("PosterBoard") != std::string::npos) ||
+                    (job.guestExecutable.find("/chronod") != std::string::npos) ||
+                    (job.guestExecutable.find("/lsd") != std::string::npos) ||
+                    (job.guestExecutable.find("runningboardd") != std::string::npos) ||
+                    (job.guestExecutable.find("/notifyd") != std::string::npos))));
         const bool isPrewarmConsumer =
             isBootPrewarmConsumer || (
                 !isXpcProxy &&
@@ -2074,32 +2078,30 @@ void RunVirtualProcessThread(SpawnJob job)
         const bool isPromotedByXpc = hm_vpm_is_service_promoted(schedArg1, job.guestExecutable.c_str());
         const bool isUiAppLauncher = isXpcProxy && (job.argv.size() >= 2) &&
             (job.argv[1].rfind("UIKitApplication:", 0) == 0);
-        const bool isBootCritical = !g_prewarmHomeReady.load(std::memory_order_acquire) && (
-            job.guestExecutable.find("runningboardd") != std::string::npos ||
-            job.guestExecutable.find("/notifyd") != std::string::npos ||
-            job.guestExecutable.find("/chronod") != std::string::npos ||
-            job.guestExecutable.find("/dasd") != std::string::npos ||
-            job.guestExecutable.find("/lsd") != std::string::npos ||
-            job.guestExecutable.find("localizationswitcherd") != std::string::npos ||
-            job.guestExecutable.find("iconservicesagent") != std::string::npos ||
-            job.guestExecutable.find("PosterBoard") != std::string::npos ||
-            job.guestExecutable.find("WidgetRenderer") != std::string::npos ||
-            isWallpaperPosterAppex ||
-            (isXpcProxy && (
-                arg1.find("SpringBoard") != std::string::npos ||
-                arg1.find("backboardd") != std::string::npos ||
-                arg1.find("runningboardd") != std::string::npos ||
-                arg1.find("notifyd") != std::string::npos ||
-                arg1.find("chronod") != std::string::npos ||
-                arg1.find("com.apple.lsd") != std::string::npos ||
-                arg1.find("dasd") != std::string::npos ||
-                arg1.find("localizationswitcherd") != std::string::npos ||
-                arg1.find("iconservices") != std::string::npos ||
-                arg1.find("PosterBoard") != std::string::npos ||
-                arg1.find("WidgetRenderer") != std::string::npos ||
-                arg1.find("MercuryPoster") != std::string::npos)));
+        const bool isBootCritical =
+            !g_prewarmHomeReady.load(std::memory_order_acquire) && (
+                isWallpaperOrWidget ||
+                job.guestExecutable.find("runningboardd") != std::string::npos ||
+                job.guestExecutable.find("/notifyd") != std::string::npos ||
+                job.guestExecutable.find("/chronod") != std::string::npos ||
+                job.guestExecutable.find("/dasd") != std::string::npos ||
+                job.guestExecutable.find("/lsd") != std::string::npos ||
+                job.guestExecutable.find("localizationswitcherd") != std::string::npos ||
+                job.guestExecutable.find("iconservicesagent") != std::string::npos ||
+                job.guestExecutable.find("PosterBoard") != std::string::npos ||
+                (isXpcProxy && (
+                    arg1.find("SpringBoard") != std::string::npos ||
+                    arg1.find("backboardd") != std::string::npos ||
+                    arg1.find("runningboardd") != std::string::npos ||
+                    arg1.find("notifyd") != std::string::npos ||
+                    arg1.find("chronod") != std::string::npos ||
+                    arg1.find("com.apple.lsd") != std::string::npos ||
+                    arg1.find("dasd") != std::string::npos ||
+                    arg1.find("localizationswitcherd") != std::string::npos ||
+                    arg1.find("iconservices") != std::string::npos ||
+                    arg1.find("PosterBoard") != std::string::npos)));
         if (isBackboard || isSpringBoard || isInteractiveUserApp || isUiAppLauncher ||
-            isLaunchd || isPromotedByXpc || isBootCritical) {
+            isLaunchd || isAssistiveTouch || isPromotedByXpc || isBootCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
 #if defined(__linux__) || defined(__OHOS__)
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -2112,6 +2114,8 @@ void RunVirtualProcessThread(SpawnJob job)
                 (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
             }
 #endif
+        } else if (isWallpaperOrWidget) {
+            (void)setpriority(PRIO_PROCESS, 0, 6);
         } else if (isAppex) {
             (void)setpriority(PRIO_PROCESS, 0, 14);
         } else {

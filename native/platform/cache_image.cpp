@@ -284,6 +284,19 @@ struct HmCacheMemory {
         return true;
     }
 
+    bool ContainsLazyExec(uint8_t *base, uint64_t span, uint64_t address, uint64_t size) const {
+        if (!base || !size || lazyExec.empty()) return false;
+        const uint64_t baseAddr = reinterpret_cast<uintptr_t>(base);
+        if (address < baseAddr || address >= baseAddr + span || size > (baseAddr + span) - address) return false;
+        const uint64_t startOff = address - baseAddr;
+        const uint64_t endOff = startOff + size;
+        auto it = std::upper_bound(lazyExec.begin(), lazyExec.end(), startOff,
+            [](uint64_t value, const LazyExecEntry &entry) { return value < entry.start; });
+        if (it == lazyExec.begin()) return false;
+        --it;
+        return startOff >= it->start && endOff <= it->start + it->size;
+    }
+
     bool EnsureLazyExecRange(uint8_t *base, uint64_t span, uint64_t address, uint64_t size) {
         if (!base || !size || lazyExec.empty()) return true;
         const uint64_t baseAddr = reinterpret_cast<uintptr_t>(base);
@@ -432,6 +445,9 @@ bool CanAccess(const HmCacheImage *cache, uint64_t address, uint64_t size, uint8
     if (!cache || !cache->memory || address > UINT64_MAX - size) return false;
     auto &dataPager = *cache->memory->dataPager;
     if (hm_objc_aot_access(cache,address, size, protection)) return true;
+    if ((protection & 2) == 0 && cache->memory->ContainsLazyExec(cache->base, cache->span, address, size)) {
+        return cache->memory->EnsureLazyExecRange(cache->base, cache->span, address, size);
+    }
     if (dataPager.Contains(address, size)) return dataPager.Access(address, size, protection);
     const auto stack = reinterpret_cast<uintptr_t>(cache->stack);
     if (address >= stack && size <= cache->stackSize && address - stack <= cache->stackSize - size) return (protection & ~3U) == 0;
@@ -1065,6 +1081,8 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     if (!image.memory || !image.memory->dataPager || !image.base || !image.sysroot) return "cache-data-context-missing";
     auto &dataPager = *image.memory->dataPager;
     if (dataPager.IsAttached()) {
+        for (const auto &le : image.memory->lazyExec)
+            dataPager.MarkLoaded(le.start, le.size, 5);
         return {};
     }
     auto &ranges = image.memory->ranges;
@@ -1092,6 +1110,8 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     }
     for (const auto &range : ranges)
         dataPager.MarkLoaded(range.start, range.size, range.protection);
+    for (const auto &le : image.memory->lazyExec)
+        dataPager.MarkLoaded(le.start, le.size, 5);
     if (!dataPager.ReserveUnloaded(image.memory->legacy)) {
         return dataPager.Error()[0] ? dataPager.Error() : "cache-data-reserve-failed";
     }
