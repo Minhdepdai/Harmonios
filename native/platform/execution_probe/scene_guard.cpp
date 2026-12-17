@@ -4,6 +4,8 @@
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/control_center/control_center_kit.h"
 #include "kits/iconservices/iconservices_kit.h"
+#include "kits/network/dns_kit.h"
+#include "kits/network/urlsession_kit.h"
 #include "kits/opengles/opengles_kit.h"
 #include "ca_layer_renderer.h"
 
@@ -130,6 +132,15 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
                             "Installed Audio kit bridge count=%{public}d for simulator pid=%{public}llu exe=%{public}s",
                             audioInstalled,
+                            static_cast<unsigned long long>(CurrentSession().logicalPid),
+                            CurrentSession().customArgv[0].c_str());
+                    }
+                    const bool dnsOk = hm::probe::kits::InstallDnsKit(ccCalls);
+                    const bool urlOk = hm::probe::kits::InstallUrlSessionKit(ccCalls);
+                    if (dnsOk || urlOk) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                            "Installed Network kits (dns=%{public}d url=%{public}d) for simulator pid=%{public}llu exe=%{public}s",
+                            dnsOk ? 1 : 0, urlOk ? 1 : 0,
                             static_cast<unsigned long long>(CurrentSession().logicalPid),
                             CurrentSession().customArgv[0].c_str());
                     }

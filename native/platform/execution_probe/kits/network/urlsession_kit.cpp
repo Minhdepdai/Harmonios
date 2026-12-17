@@ -603,7 +603,9 @@ void HookTaskResume(void *self, void *cmd)
     PendingHttpRequest pending;
     pending.requestId = reqId;
     pending.handle = handle;
-    pending.fromHeadlessVpm = CurrentSession().isWidgetExtension.load(std::memory_order_acquire);
+    pending.fromHeadlessVpm =
+        CurrentSession().isWidgetExtension.load(std::memory_order_acquire) ||
+        CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire);
     void *urlObj = calls.callObject(reqObj, "URL");
     void *absObj = urlObj ? calls.callObject(urlObj, "absoluteString") : nullptr;
     pending.url = GuestStringToUtf8(calls, absObj);
@@ -739,7 +741,10 @@ void HeadlessUrlPumpTick(void *)
 
 void ScheduleHeadlessUrlPumpIfNeeded()
 {
-    if (!CurrentSession().isWidgetExtension.load(std::memory_order_acquire)) return;
+    if (!CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
+        !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+        return;
+    }
     auto &gs = gUrlSessionGuest.current();
     if (!gs.dispatchAfterF) {
         using DlsymFn = void *(*)(void *, const char *);

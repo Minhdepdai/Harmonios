@@ -1251,15 +1251,31 @@ napi_value GuestOpenUrl(napi_env env, napi_callback_info info) {
     napi_get_boolean(env, hm_share_post_open_url(handle, url.c_str()), &result);
     return result;
 }
+static bool ReadGuestHandleOrZero(napi_env env, napi_value value, uint64_t &handle) {
+    double number = 0;
+    if (napi_get_value_double(env, value, &number) != napi_ok || !std::isfinite(number) ||
+        number < 0 || number > 9007199254740991.0 || std::floor(number) != number) {
+        return false;
+    }
+    handle = static_cast<uint64_t>(number);
+    return true;
+}
 napi_value GuestHttpPoll(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    if (argc != 1 || !ReadGuestHandle(env, args[0], handle)) {
+    if (argc != 1 || !ReadGuestHandleOrZero(env, args[0], handle)) {
         napi_throw_type_error(env, nullptr, "Expected guest handle");
         return nullptr;
     }
-    std::vector<char> buf(256 * 1024, '\0');
-    hm_urlsession_poll_requests(handle, buf.data(), buf.size());
+    thread_local std::vector<char> buf;
+    if (buf.size() < 256 * 1024) {
+        buf.resize(256 * 1024);
+    }
+    buf[0] = '\0';
+    const size_t n = hm_urlsession_poll_requests(handle, buf.data(), buf.size());
+    if (n == 0) {
+        return Text(env, "");
+    }
     return Text(env, buf.data());
 }
 napi_value GuestHttpResponse(napi_env env, napi_callback_info info) {
@@ -1267,7 +1283,7 @@ napi_value GuestHttpResponse(napi_env env, napi_callback_info info) {
     int64_t reqId = 0; int32_t statusCode = 0; std::string headersJson;
     int32_t errorCode = 0; std::string errorMsg;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    if (argc != 7 || !ReadGuestHandle(env, args[0], handle) ||
+    if (argc != 7 || !ReadGuestHandleOrZero(env, args[0], handle) ||
         napi_get_value_int64(env, args[1], &reqId) != napi_ok ||
         napi_get_value_int32(env, args[2], &statusCode) != napi_ok ||
         !ReadString(env, args[3], headersJson) ||
