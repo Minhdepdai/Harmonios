@@ -1,3 +1,29 @@
+### 2026-12-17 真机验证（`vCode 1000674`–`1000687`）：触控跟手延迟根治、Celosia 壁纸恢复、单例 `HarmoniosAbility` 与冷启提速
+
+1. **已真机验证并闭环的问题（`MRT-AL10`, `vCode 1000674`–`1000687`）**：
+   - **触控滑动不跟手 / 按住 1 秒才动根治**（`e98dd83` + `8fb4949`, `vCode 1000685`–`1000687`）：
+     - 定位到 4 重叠加根因：(a) 重打 `iossystm.hsp` 后 `sleepd_binary_exists_on_disk()` 误翻为 true，取消了 `com.apple.sleepd.sleepserver` 的 `Parked` 拦截，导致 `SpringBoard` 主线程掉入 200ms `SimAbsentStorm` 阻塞；(b) `workers.cpp` 使用 `sleep_for(15-50ms)` 轮询唤醒 workqueue；(c) `backboardd` 持着 `guestGate` 执行 `IOMobileFramebuffer` `wait_next_vsync(20)` 与 Vulkan/Metal 阻塞调用；(d) 无背压的 64 KB `IOSharedDataQueue` 积压 ~170 个过期 `MOVE` 事件。
+     - 修复：无条件 park `com.apple.sleepd.sleepserver`（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）；在 [kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) + [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp) 引入 `Condvar` 瞬时唤醒；在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 与 [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) 阻塞调用外释放 `guestGate`；在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 对 `MOVE` 事件实施 `unreadBytes <= 380` 零积压背压，移除 `g_movesSincePresent` 33ms 节流，并将 `harmonios shell` `hidutil swipe/tap/home` 直连 120Hz `hm_ios_simulator_touch_c`。
+     - **真机实测（`vCode 1000685`–`1000687`）**：HID 队列积压从 `64 KB`（170 事件）降至 `380–760 B`（1–2 事件），`TouchToPresentMs = 2.3–19.4 ms`，`PRESENT` 节奏回归 `8.3 ms`（120 Hz）。
+   - **Celosia 动态壁纸恢复（`PosterBoard` 8/8 workqueue 死锁）**（`cf5e38a`, `vCode 1000674+`）：
+     - 根因：`PosterBoard` 仅分配 8 个 workqueue worker，`PosterFoundation` 并发扇出 7 个 `AppStoreDaemon` + 1 个 `PosterBoard` 任务全部卡在 `__ulock_wait`，0 空闲 worker 处理异步 XPC 回包。
+     - 修复：将 `PosterBoard` worker 提升至 `16`、前台 `.app/` 提升至 `12`（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）；真机 `screen_674_wp.jpeg`（`221 KB`）目视确认 Celosia 动态壁纸、Liquid Glass Dock/Search Bar、0 图标白边完整恢复。
+   - **模拟器收拢为单例 `HarmoniosAbility`**（`703cecc`, `vCode 1000678+`）：
+     - 将 [module.json5](file:///Users/oboard/Development/Harmonios/harmonios/src/main/module.json5) 中重复的 `HarmoniosSimulatorAbility` 合并至 `"launchType": "singleton"` 的 `HarmoniosAbility`（保留单应用投屏 `HarmoniosSpecifiedAbility`），同步更新 `Index.ets`、[apps.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/apps.rs) 与 [package_installer.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/package_installer.sh)；真机验证二次从桌面启动命中同 PID `onNewWant`。
+   - **冷启风暴消除与 `launchd` 早期预热槽**（`8dd4396` + `37705b8`, `vCode 1000687`）：
+     - 将 7 个已禁用/缺失的硬件与遥测服务（`com.apple.biome.access.user/system`、`com.apple.pearld`、`com.apple.PerfPowerTelemetryClientRegistrationService`、`com.apple.manageddeviced`、`com.apple.replicatorservices`、`com.apple.locationd.synchronous`）纳入 `NativeServiceKind::Parked`，并在 `launchd (pid=1)` 启动时即拉起预热槽后台线程。
+     - **真机实测（`vCode 1000687`）**：`SpringBoard`/`runningboardd`/`chronod`/`backboardd`/`lsd`/`notifyd` 6 个核心守护进程全部成功采用 803 簇预热槽，`powerd -> chronod` `>=3s` 阻塞消失，冷启至桌面淡入由 `28.1s` 降至 **`24.6s`**（`-3.5s`）；桌面 Weather/Calendar 小组件与 `Clock`/`Notes`/`Calendar` 均完整渲染（0 崩溃）。
+2. **真机证伪记录（已回退）**：
+   - 从 `FORCE_RUN_AT_LOAD_LABELS` 移除 `dasd`/`pkd`/`tccd`（`vCode 1000675`–`1000676`）会导致 `SpringBoard`（`CoverSheet` -> `ChronoServices`）同步阻塞 35s 卡白苹果；已在 `8dd4396`（`v73`）恢复，不可移除。
+3. **排障与恢复经验**：
+   - **`hdc` 无线幽灵断连 / `E002106` / `list targets` 为空**：执行 `hdc kill -r && hdc tconn 10.0.0.140:37269` 可稳定恢复连接；
+   - **真机交互**：统一通过 `harmonios shell -t 10.0.0.140:37269 -c "hidutil ..."` 操控模拟器（避免 `hdc uinput`）。
+4. **本地单元测试验证（`37705b8`）**：
+   - `runtime`：`mach_hub` 15/15、`darwin::memory` 14/14、`vpm_seed` 2/2 全部通过（注：`darwin::kevent` 存在 6 个历史 machport 边缘用例失败，与本次改动无关）；
+   - `tools/converter`：93/93 单元测试全部通过（0 失败）。
+5. **当前阻塞与待继续验证（真机锁屏 `Error Code:10106102`）**：
+   - `MRT-AL10` 屏幕已锁定，`aa start` 报 `10106102`；解锁后需继续完成：(a) 定位 `Settings`/`Mail` 首帧慢于 3.5s 原因并测完剩余 App（`Photos`/`Maps`/`Phone`/`Safari`/`Messages`/`Music`/`FaceTime`）及 `Settings -> General -> About`/`iPhone Storage`；(b) 继续压低冷启时间向 `< 10.0s` 逼近；(c) 执行 `harmonios factory-reset --device 10.0.0.140:37269 --launch` 首次启动验收。
+
 ### 2026-12-17 P0-B：扩展 AOT 打包器支持系统 `.bundle`（`MH_BUNDLE`）与运行时 VPM 懒加载接入（已本地验证，待真机实测）
 
 1. **AOT 打包器支持 `MH_BUNDLE` / `MH_DYLIB` 与系统 `.bundle` 扫描**：
