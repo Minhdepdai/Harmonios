@@ -19,6 +19,22 @@
    - 真机点击安装器内应用列表（含冷启 VPM 与已启动 VPM 两种场景）验证独立窗口投影、触控、多任务卡片切换与切回主模拟器窗口恢复画面；
    - 核实横屏游戏在 `HarmoniosSpecifiedAbility` 窗口内的方向同步表现。
 
+### 2026-12-18 真机验证（`vCode 1000708`–`1000713`）：根治 App Switcher 卡死、接入 VPM 网络/JSVM/WebKit 全链路桥接
+
+1. **根治进入 App Switcher 卡死（`external_refs/metal2vulkan` `97eacd2ea`，`vCode 1000708`）**：
+   - **根因**：进入 App Switcher 时 `backboardd`（`CARenderServer`）创建面向 `MTLPixelFormatRGB10A8_2P_XR10`（`colorFmt=550`）的混合管线；因 Maleoon 920C 无 ROAA / pixel interlock，`metal2vulkan` 编译器侧 `inputs_order()` 仍返回 `false`（尽管 `metal2vulkan-runtime` 已支持 `BY_REGION` 路径），导致管线创建报 `Unsupported { feature: Format }`、`backboardd` 立即异常退出并永久冻结画面。
+   - **修复**（[fetch.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan/src/lower/fragment/fetch.rs)）：同步 `inputs_order()` 与 `extended_range_blend()` 为 `rasterization_order_color_access || !pixel_interlock`，与 `metal2vulkan-runtime` 的 `BY_REGION` 自依赖屏障对齐。
+   - **真机验证（`MRT-AL10`, `vCode 1000708`）**：首次进入编译约 20 条 `RGB10A8_2P_XR10` 管线落盘 `vk_cache` 后，重复进出 App Switcher 流畅无卡死、`backboardd` 0 崩溃（`TouchToPresentMs = 31.6 ms`，目视确认 `v708_sw_enter2.jpeg` 卡片与背景模糊清晰正常）。
+2. **接入 `kits/network`（`DnsKit` + `UrlSessionKit` + ArkTS `NetworkKit`）（`c916ac9`，`vCode 1000710`）**：
+   - 在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 为模拟器 `.app/` 进程安装 `InstallDnsKit` 与 `InstallUrlSessionKit`；
+   - 在 [urlsession_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/urlsession_kit.cpp) 为 `fullSimulatorProcess` 启用 `fromHeadlessVpm` 与 GCD 响应泵；
+   - 在 [napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp) 放行 `handle=0` 并复用 `thread_local` 缓冲区零分配轮询，在 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 接入 `@kit.NetworkKit` 异步 HTTP 执行器。
+   - **真机验证（`vCode 1000710`）**：Candy Crush Saga 启动后成功发出并收到 120+ 条真实 HTTPS `200 OK` 回包（`ClientApi` RPC 与 OTA 资源下载）。
+3. **接入多进程隔离的 `JSVM`（V8 14.4）与 `WebKit -> ArkWeb` 桥接（`vCode 1000713`）**：
+   - **踩坑与根治**：在 VPM 已切分 39-bit ARM64 虚拟地址空间（8 GiB 槽位）后才首次 `OH_JSVM_Init` 会触发 V8 `Fatal process out of memory: Oilpan: CagedHeap reservation` 崩溃；改为在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) `hm_ios_simulator_start` 启动最早期调用 `PrewarmJsvmHostRuntime()` 预先预留 V8 Oilpan 4 GiB 堆并创建共享 `gHostJsvmVm`。
+   - **多进程隔离**（[jsvm_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/jsvm_bridge.cpp)、[webkit_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/webkit_bridge.cpp)）：将 `JsvmGuestState` 与 `WebKitHookImps` 按各进程 `cacheBase` 隔离，为模拟器 `WKWebView` 分配全局唯一 ID（`10000+`）并接入主队列 60ms 几何/事件泵，在 [guest_registry.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_registry.cpp) 与 [napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp) 路由 `handle=0` 并在 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 叠加 `@kit.ArkWeb` `Web` 视图。
+   - **真机验证（`vCode 1000713`）**：`HarmonyOS JSVM ready init=0 info=0 engine=v8 version=14.4.258.16 api=1`，0 Oilpan 崩溃；桌面 5 个进程与 Safari 全部成功挂载 `JSContext -> V8 JSVM` 与 `WKWebView -> ArkWeb`（实测 Safari 注册 `WKWebView id=10000` 并成功注入 UserScripts）。
+
 ### 2026-12-18 `ohos-installer` HarmonyOS 6 兼容升级与渐进毛玻璃 / Liquid Glass 视觉精修（0 警告打包通过，待真机目视）
 
 1. **HarmonyOS 6.0 (API 20) 兼容配置**：

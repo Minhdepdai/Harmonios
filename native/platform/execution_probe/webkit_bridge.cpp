@@ -48,9 +48,32 @@ struct WebKitHookImps {
     void *origSetSchemeHandler = nullptr;
     void *scriptMessageClass = nullptr;
     void *navigationActionClass = nullptr;
+    std::atomic<bool> simPumpRunning {false};
+    uint64_t (*dispatchTime)(uint64_t, int64_t) = nullptr;
+    void (*dispatchAfterF)(uint64_t, void *, void *, void (*)(void *)) = nullptr;
+    void *mainQueue = nullptr;
 };
 
-thread_local WebKitHookImps gWebKitHooks;
+std::mutex gWebKitHooksMutex;
+std::unordered_map<uint64_t, std::unique_ptr<WebKitHookImps>> gWebKitHooksByBase;
+
+WebKitHookImps &CurrentWebKitHooks()
+{
+    const uint64_t base = CurrentSession().g_guestBegin;
+    std::lock_guard<std::mutex> lock(gWebKitHooksMutex);
+    auto &ptr = gWebKitHooksByBase[base];
+    if (!ptr) {
+        ptr = std::make_unique<WebKitHookImps>();
+        ptr->cacheBase = base;
+    }
+    return *ptr;
+}
+
+std::mutex gSimWebSessionsMutex;
+std::unordered_map<uint64_t, GuestSessionState *> gSimWebSessions;
+std::atomic<uint32_t> gNextSimWebViewId {10000};
+
+void ScheduleHeadlessWebKitPumpIfNeeded();
 
 // Associated-object keys for lightweight UIView-backed WKWebView properties
 const char kWKConfigKey = 0;
@@ -462,10 +485,11 @@ void *HMBridgeMsgFrameInfo(void *self, void *) { GuestX18Guard g; return self; }
 
 void *EnsureScriptMessageClass(const GuestSceneCalls &calls)
 {
-    if (gWebKitHooks.scriptMessageClass) return gWebKitHooks.scriptMessageClass;
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.scriptMessageClass) return hooks.scriptMessageClass;
     void *existing = calls.getClass("HMBridgeScriptMessage");
     if (existing) {
-        gWebKitHooks.scriptMessageClass = existing;
+        hooks.scriptMessageClass = existing;
         return existing;
     }
     using AllocClsFn = void *(*)(void *, const char *, size_t);
@@ -483,7 +507,7 @@ void *EnsureScriptMessageClass(const GuestSceneCalls &calls)
     addMethod(cls, calls.selector("frameInfo"), reinterpret_cast<void *>(&HMBridgeMsgFrameInfo), "@@:");
     addMethod(cls, calls.selector("isMainFrame"), reinterpret_cast<void *>(&HMBridgeFrameInfoIsMainFrame), "B@:");
     regCls(cls);
-    gWebKitHooks.scriptMessageClass = cls;
+    hooks.scriptMessageClass = cls;
     return cls;
 }
 
@@ -497,10 +521,11 @@ int64_t HMBridgeNavActionZero(void *, void *) { GuestX18Guard g; return 0; }
 
 void *EnsureNavigationActionClass(const GuestSceneCalls &calls)
 {
-    if (gWebKitHooks.navigationActionClass) return gWebKitHooks.navigationActionClass;
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.navigationActionClass) return hooks.navigationActionClass;
     void *existing = calls.getClass("HMBridgeNavigationAction");
     if (existing) {
-        gWebKitHooks.navigationActionClass = existing;
+        hooks.navigationActionClass = existing;
         return existing;
     }
     using AllocClsFn = void *(*)(void *, const char *, size_t);
@@ -520,7 +545,7 @@ void *EnsureNavigationActionClass(const GuestSceneCalls &calls)
     addMethod(cls, calls.selector("modifierFlags"), reinterpret_cast<void *>(&HMBridgeNavActionZero), "q@:");
     addMethod(cls, calls.selector("buttonNumber"), reinterpret_cast<void *>(&HMBridgeNavActionZero), "q@:");
     regCls(cls);
-    gWebKitHooks.navigationActionClass = cls;
+    hooks.navigationActionClass = cls;
     return cls;
 }
 
@@ -566,7 +591,10 @@ uint32_t EnsureWebViewRegistered(GuestSessionState &session, GuestSceneCalls &ca
     const auto it = bridge.viewIdByGuest.find(wv);
     if (it != bridge.viewIdByGuest.end()) return it->second;
 
-    const uint32_t id = bridge.nextViewId++;
+    const bool isSim = session.fullSimulatorProcess.load(std::memory_order_acquire);
+    const uint32_t id = isSim
+        ? gNextSimWebViewId.fetch_add(1, std::memory_order_relaxed)
+        : bridge.nextViewId++;
     WebViewRecord rec;
     rec.id = id;
     rec.guestWebView = wv;
@@ -597,6 +625,13 @@ uint32_t EnsureWebViewRegistered(GuestSessionState &session, GuestSceneCalls &ca
         "Registered WKWebView id=%{public}u ptr=%{public}p handlers=%{public}zu scripts=%{public}zu schemes=%{public}zu",
         id, wv, bridge.views[id].handlerNames.size(), bridge.views[id].userScripts.size(),
         bridge.views[id].customSchemes.size());
+    if (isSim) {
+        {
+            std::lock_guard<std::mutex> slock(gSimWebSessionsMutex);
+            gSimWebSessions[session.logicalPid] = &session;
+        }
+        ScheduleHeadlessWebKitPumpIfNeeded();
+    }
     return id;
 }
 
@@ -632,9 +667,10 @@ void HookAddScriptMessageHandler(void *self, void *sel, void *handler, void *nam
             "addScriptMessageHandler ucc=%{public}p name=%{public}s handler=%{public}p",
             self, name.c_str(), handler);
     }
-    if (gWebKitHooks.origAddHandler) {
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.origAddHandler) {
         using Fn = void (*)(void *, void *, void *, void *);
-        reinterpret_cast<Fn>(gWebKitHooks.origAddHandler)(self, sel, handler, nameObj);
+        reinterpret_cast<Fn>(hooks.origAddHandler)(self, sel, handler, nameObj);
     }
 }
 
@@ -664,9 +700,10 @@ void HookAddScriptMessageHandlerWorld(void *self, void *sel, void *handler, void
             }
         }
     }
-    if (gWebKitHooks.origAddHandlerWorld) {
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.origAddHandlerWorld) {
         using Fn = void (*)(void *, void *, void *, void *, void *);
-        reinterpret_cast<Fn>(gWebKitHooks.origAddHandlerWorld)(self, sel, handler, world, nameObj);
+        reinterpret_cast<Fn>(hooks.origAddHandlerWorld)(self, sel, handler, world, nameObj);
     }
 }
 
@@ -696,9 +733,10 @@ void HookRemoveScriptMessageHandler(void *self, void *sel, void *nameObj)
             }
         }
     }
-    if (gWebKitHooks.origRemoveHandler) {
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.origRemoveHandler) {
         using Fn = void (*)(void *, void *, void *);
-        reinterpret_cast<Fn>(gWebKitHooks.origRemoveHandler)(self, sel, nameObj);
+        reinterpret_cast<Fn>(hooks.origRemoveHandler)(self, sel, nameObj);
     }
 }
 
@@ -741,9 +779,10 @@ void HookAddUserScript(void *self, void *sel, void *userScriptObj)
                 self, src.size(), static_cast<long long>(injectionTime));
         }
     }
-    if (gWebKitHooks.origAddUserScript) {
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.origAddUserScript) {
         using Fn = void (*)(void *, void *, void *);
-        reinterpret_cast<Fn>(gWebKitHooks.origAddUserScript)(self, sel, userScriptObj);
+        reinterpret_cast<Fn>(hooks.origAddUserScript)(self, sel, userScriptObj);
     }
 }
 
@@ -760,9 +799,10 @@ void HookRemoveAllUserScripts(void *self, void *sel)
             }
         }
     }
-    if (gWebKitHooks.origRemoveAllUserScripts) {
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.origRemoveAllUserScripts) {
         using Fn = void (*)(void *, void *);
-        reinterpret_cast<Fn>(gWebKitHooks.origRemoveAllUserScripts)(self, sel);
+        reinterpret_cast<Fn>(hooks.origRemoveAllUserScripts)(self, sel);
     }
 }
 
@@ -784,9 +824,10 @@ void HookSetURLSchemeHandler(void *self, void *sel, void *handler, void *schemeO
             "setURLSchemeHandler cfg=%{public}p scheme=%{public}s handler=%{public}p",
             self, scheme.c_str(), handler);
     }
-    if (gWebKitHooks.origSetSchemeHandler) {
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.origSetSchemeHandler) {
         using Fn = void (*)(void *, void *, void *, void *);
-        reinterpret_cast<Fn>(gWebKitHooks.origSetSchemeHandler)(self, sel, handler, schemeObj);
+        reinterpret_cast<Fn>(hooks.origSetSchemeHandler)(self, sel, handler, schemeObj);
     }
 }
 
@@ -800,13 +841,14 @@ void *HookWKWebViewInitWithFrameConfig(void *self, void *sel, CGRect frame, void
     GuestX18Guard x18Guard;
     GuestSceneCalls calls;
     void *result = self;
-    if (gWebKitHooks.uiViewInitWithFrame) {
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.uiViewInitWithFrame) {
         using UIViewInitFn = void *(*)(void *, void *, CGRect);
-        result = reinterpret_cast<UIViewInitFn>(gWebKitHooks.uiViewInitWithFrame)(
+        result = reinterpret_cast<UIViewInitFn>(hooks.uiViewInitWithFrame)(
             self, calls.selector("initWithFrame:"), frame);
-    } else if (gWebKitHooks.origInitWithFrameConfig) {
+    } else if (hooks.origInitWithFrameConfig) {
         using Fn = void *(*)(void *, void *, CGRect, void *);
-        result = reinterpret_cast<Fn>(gWebKitHooks.origInitWithFrameConfig)(self, sel, frame, config);
+        result = reinterpret_cast<Fn>(hooks.origInitWithFrameConfig)(self, sel, frame, config);
     }
     if (result) {
         if (!config) {
@@ -942,12 +984,13 @@ void HookWKWebViewDealloc(void *self, void *sel)
                 "Destroyed WKWebView id=%{public}u ptr=%{public}p", id, self);
         }
     }
-    if (gWebKitHooks.uiViewDealloc) {
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.uiViewDealloc) {
         using Fn = void (*)(void *, void *);
-        reinterpret_cast<Fn>(gWebKitHooks.uiViewDealloc)(self, sel);
-    } else if (gWebKitHooks.origDealloc) {
+        reinterpret_cast<Fn>(hooks.uiViewDealloc)(self, sel);
+    } else if (hooks.origDealloc) {
         using Fn = void (*)(void *, void *);
-        reinterpret_cast<Fn>(gWebKitHooks.origDealloc)(self, sel);
+        reinterpret_cast<Fn>(hooks.origDealloc)(self, sel);
     }
 }
 
@@ -1231,34 +1274,89 @@ void *ReplaceMethod(GuestSceneCalls &calls, void *cls, const char *selName, void
     return reinterpret_cast<void *>(orig);
 }
 
+void HeadlessWebKitPumpTick(void *)
+{
+    GuestX18Guard guard;
+    auto &session = CurrentSession();
+    GuestSceneCalls calls;
+    SyncWebViewGeometries(session, calls, nullptr);
+    DispatchWebViewEvents(session, calls);
+    bool hasViews = false;
+    {
+        auto &bridge = session.webViewBridge;
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        hasViews = !bridge.views.empty() || !bridge.guestEvents.empty();
+    }
+    auto &hooks = CurrentWebKitHooks();
+    if (hasViews && !session.stopRequested.load(std::memory_order_acquire) &&
+        hooks.dispatchTime && hooks.dispatchAfterF && hooks.mainQueue) {
+        SyncCurrentGuestX18();
+        uint64_t when = hooks.dispatchTime(0ULL, 60LL * 1000LL * 1000LL);
+        SyncCurrentGuestX18();
+        hooks.dispatchAfterF(when, hooks.mainQueue, nullptr, HeadlessWebKitPumpTick);
+        return;
+    }
+    hooks.simPumpRunning.store(false, std::memory_order_release);
+}
+
+void ScheduleHeadlessWebKitPumpIfNeeded()
+{
+    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) return;
+    auto &hooks = CurrentWebKitHooks();
+    if (!hooks.dispatchAfterF) {
+        using DlsymFn = void *(*)(void *, const char *);
+        const auto dlsymAddr = hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_dlsym"));
+        if (dlsymAddr) {
+            auto dlsymFn = reinterpret_cast<DlsymFn>(hm_pac_sign_pointer(dlsymAddr, 0, 0));
+            void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+            SyncCurrentGuestX18();
+            if (void *s = dlsymFn(rtldDefault, "dispatch_time")) {
+                hooks.dispatchTime = reinterpret_cast<decltype(hooks.dispatchTime)>(
+                    hm_pac_sign_pointer(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(s)), 0, 0));
+            }
+            SyncCurrentGuestX18();
+            if (void *s = dlsymFn(rtldDefault, "dispatch_after_f")) {
+                hooks.dispatchAfterF = reinterpret_cast<decltype(hooks.dispatchAfterF)>(
+                    hm_pac_sign_pointer(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(s)), 0, 0));
+            }
+            SyncCurrentGuestX18();
+            if (void *s = dlsymFn(rtldDefault, "_dispatch_main_q")) {
+                hooks.mainQueue = s;
+            }
+        }
+    }
+    if (!hooks.dispatchTime || !hooks.dispatchAfterF || !hooks.mainQueue) return;
+    if (hooks.simPumpRunning.exchange(true, std::memory_order_acq_rel)) return;
+    SyncCurrentGuestX18();
+    uint64_t when = hooks.dispatchTime(0ULL, 50LL * 1000LL * 1000LL);
+    SyncCurrentGuestX18();
+    hooks.dispatchAfterF(when, hooks.mainQueue, nullptr, HeadlessWebKitPumpTick);
+}
+
 } // namespace
 
 void EnsureWebKitBridgeInstalled(GuestSceneCalls &calls)
 {
     if (!hm_guest_pac_is_stripped()) return;
-    const uint64_t base = CurrentSession().g_guestBegin;
-    if (gWebKitHooks.cacheBase == base && gWebKitHooks.origInitWithFrameConfig) return;
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.origInitWithFrameConfig) return;
     void *wkCls = calls.getClass("WKWebView");
     if (!wkCls) return;
-    if (gWebKitHooks.cacheBase != base) {
-        gWebKitHooks = {};
-        gWebKitHooks.cacheBase = base;
-    }
 
     if (void *uccCls = calls.getClass("WKUserContentController")) {
-        gWebKitHooks.origAddHandler = ReplaceMethod(calls, uccCls,
+        hooks.origAddHandler = ReplaceMethod(calls, uccCls,
             "addScriptMessageHandler:name:", reinterpret_cast<void *>(&HookAddScriptMessageHandler));
-        gWebKitHooks.origAddHandlerWorld = ReplaceMethod(calls, uccCls,
+        hooks.origAddHandlerWorld = ReplaceMethod(calls, uccCls,
             "addScriptMessageHandler:contentWorld:name:", reinterpret_cast<void *>(&HookAddScriptMessageHandlerWorld));
-        gWebKitHooks.origRemoveHandler = ReplaceMethod(calls, uccCls,
+        hooks.origRemoveHandler = ReplaceMethod(calls, uccCls,
             "removeScriptMessageHandlerForName:", reinterpret_cast<void *>(&HookRemoveScriptMessageHandler));
-        gWebKitHooks.origAddUserScript = ReplaceMethod(calls, uccCls,
+        hooks.origAddUserScript = ReplaceMethod(calls, uccCls,
             "addUserScript:", reinterpret_cast<void *>(&HookAddUserScript));
-        gWebKitHooks.origRemoveAllUserScripts = ReplaceMethod(calls, uccCls,
+        hooks.origRemoveAllUserScripts = ReplaceMethod(calls, uccCls,
             "removeAllUserScripts", reinterpret_cast<void *>(&HookRemoveAllUserScripts));
     }
     if (void *cfgCls = calls.getClass("WKWebViewConfiguration")) {
-        gWebKitHooks.origSetSchemeHandler = ReplaceMethod(calls, cfgCls,
+        hooks.origSetSchemeHandler = ReplaceMethod(calls, cfgCls,
             "setURLSchemeHandler:forURLScheme:", reinterpret_cast<void *>(&HookSetURLSchemeHandler));
     }
 
@@ -1274,8 +1372,8 @@ void EnsureWebKitBridgeInstalled(GuestSceneCalls &calls)
             const uint64_t raw = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(m)));
             return reinterpret_cast<void *>(raw);
         };
-        gWebKitHooks.uiViewInitWithFrame = uiViewImp("initWithFrame:");
-        gWebKitHooks.uiViewDealloc = uiViewImp("dealloc");
+        hooks.uiViewInitWithFrame = uiViewImp("initWithFrame:");
+        hooks.uiViewDealloc = uiViewImp("dealloc");
         for (const char *selName : {
                 "setFrame:", "setBounds:", "layoutSubviews",
                 "didMoveToWindow", "didMoveToSuperview",
@@ -1289,10 +1387,10 @@ void EnsureWebKitBridgeInstalled(GuestSceneCalls &calls)
         }
     }
 
-    gWebKitHooks.origInitWithFrameConfig = ReplaceMethod(calls, wkCls,
+    hooks.origInitWithFrameConfig = ReplaceMethod(calls, wkCls,
         "initWithFrame:configuration:", reinterpret_cast<void *>(&HookWKWebViewInitWithFrameConfig));
     ReplaceMethod(calls, wkCls, "initWithFrame:", reinterpret_cast<void *>(&HookWKWebViewInitWithFrame));
-    gWebKitHooks.origDealloc = ReplaceMethod(calls, wkCls,
+    hooks.origDealloc = ReplaceMethod(calls, wkCls,
         "dealloc", reinterpret_cast<void *>(&HookWKWebViewDealloc));
     ReplaceMethod(calls, wkCls, "configuration", reinterpret_cast<void *>(&HookWKWebViewConfiguration));
     ReplaceMethod(calls, wkCls, "scrollView", reinterpret_cast<void *>(&HookWKWebViewScrollView));
@@ -1727,6 +1825,122 @@ bool EnqueueSessionWebViewEvent(GuestSessionState &session, WebViewHostEvent eve
     return true;
 }
 
+void UnregisterSimulatorWebViewSession(GuestSessionState *session)
+{
+    if (!session) return;
+    std::lock_guard<std::mutex> lock(gSimWebSessionsMutex);
+    for (auto it = gSimWebSessions.begin(); it != gSimWebSessions.end(); ) {
+        if (it->second == session) {
+            it = gSimWebSessions.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::string PollSimulatorWebViewsJson()
+{
+    std::vector<GuestSessionState *> sessions;
+    {
+        std::lock_guard<std::mutex> lock(gSimWebSessionsMutex);
+        if (gSimWebSessions.empty()) return {};
+        for (auto it = gSimWebSessions.begin(); it != gSimWebSessions.end(); ) {
+            if (!it->second || it->second->stopRequested.load(std::memory_order_acquire)) {
+                it = gSimWebSessions.erase(it);
+            } else {
+                sessions.push_back(it->second);
+                ++it;
+            }
+        }
+    }
+    if (sessions.empty()) return {};
+
+    static const std::string kNavInterceptScript =
+        "(function(){if(window.__hmNavHooked)return;window.__hmNavHooked=1;"
+        "document.addEventListener('click',function(e){"
+        "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;"
+        "if(!a)return;var h=a.getAttribute('href');"
+        "if(!h||h.indexOf('#')===0||h.indexOf('javascript:')===0)return;"
+        "if(window.__hmBridge&&window.__hmBridge.post){"
+        "e.preventDefault();e.stopPropagation();"
+        "window.__hmBridge.post('__hm_nav_action',JSON.stringify({url:a.href}));"
+        "}},true);})();";
+
+    std::string viewsOut;
+    std::string cmdsOut;
+    bool firstView = true;
+    bool firstCmd = true;
+    for (GuestSessionState *session : sessions) {
+        if (session->stopRequested.load(std::memory_order_acquire)) continue;
+        auto &bridge = session->webViewBridge;
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        for (const auto &[id, rec] : bridge.views) {
+            if (!firstView) viewsOut.push_back(',');
+            firstView = false;
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "{\"id\":%u,\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f,\"visible\":%s,\"handlers\":[",
+                id, rec.x, rec.y, rec.width, rec.height, rec.visible ? "true" : "false");
+            viewsOut += buf;
+            for (size_t i = 0; i < rec.handlerNames.size(); ++i) {
+                if (i) viewsOut.push_back(',');
+                AppendJsonEscaped(viewsOut, rec.handlerNames[i]);
+            }
+            viewsOut += "],\"schemes\":[";
+            for (size_t i = 0; i < rec.customSchemes.size(); ++i) {
+                if (i) viewsOut.push_back(',');
+                AppendJsonEscaped(viewsOut, rec.customSchemes[i]);
+            }
+            viewsOut += "],\"userScripts\":[";
+            AppendJsonEscaped(viewsOut, kNavInterceptScript);
+            for (size_t i = 0; i < rec.userScripts.size(); ++i) {
+                viewsOut.push_back(',');
+                AppendJsonEscaped(viewsOut, rec.userScripts[i]);
+            }
+            viewsOut += "]}";
+        }
+        while (!bridge.hostCommands.empty()) {
+            const auto cmd = std::move(bridge.hostCommands.front());
+            bridge.hostCommands.pop_front();
+            if (!firstCmd) cmdsOut.push_back(',');
+            firstCmd = false;
+            char head[96];
+            std::snprintf(head, sizeof(head), "{\"id\":%u,\"evalId\":%u,\"op\":", cmd.webViewId, cmd.evalId);
+            cmdsOut += head;
+            AppendJsonEscaped(cmdsOut, cmd.op);
+            cmdsOut += ",\"arg1\":";
+            AppendJsonEscaped(cmdsOut, cmd.arg1);
+            cmdsOut += ",\"arg2\":";
+            AppendJsonEscaped(cmdsOut, cmd.arg2);
+            cmdsOut.push_back('}');
+        }
+    }
+    if (firstView && firstCmd) return {};
+    return "{\"views\":[" + viewsOut + "],\"commands\":[" + cmdsOut + "]}";
+}
+
+bool EnqueueSimulatorWebViewEvent(WebViewHostEvent event)
+{
+    std::vector<GuestSessionState *> sessions;
+    {
+        std::lock_guard<std::mutex> lock(gSimWebSessionsMutex);
+        for (const auto &[pid, s] : gSimWebSessions) {
+            if (s && !s->stopRequested.load(std::memory_order_acquire)) {
+                sessions.push_back(s);
+            }
+        }
+    }
+    for (GuestSessionState *session : sessions) {
+        auto &bridge = session->webViewBridge;
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        if (bridge.views.find(event.webViewId) != bridge.views.end()) {
+            if (bridge.guestEvents.size() >= 256) return false;
+            bridge.guestEvents.push_back(std::move(event));
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace hm::probe
 #else
 namespace hm::probe {
@@ -1735,5 +1949,8 @@ void SyncWebViewGeometries(GuestSessionState &, GuestSceneCalls &, void *) {}
 bool DispatchWebViewEvents(GuestSessionState &, GuestSceneCalls &) { return false; }
 std::string PollSessionWebViewsJson(GuestSessionState &) { return {}; }
 bool EnqueueSessionWebViewEvent(GuestSessionState &, WebViewHostEvent) { return false; }
+std::string PollSimulatorWebViewsJson() { return {}; }
+bool EnqueueSimulatorWebViewEvent(WebViewHostEvent) { return false; }
+void UnregisterSimulatorWebViewSession(GuestSessionState *) {}
 } // namespace hm::probe
 #endif

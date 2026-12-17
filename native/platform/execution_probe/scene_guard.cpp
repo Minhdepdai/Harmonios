@@ -1,5 +1,7 @@
 #include "internal.h"
+#include "jsvm_bridge.h"
 #include "scene.h"
+#include "webkit_bridge.h"
 #include "kits/audio/audio_kit.h"
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/control_center/control_center_kit.h"
@@ -144,6 +146,8 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                             static_cast<unsigned long long>(CurrentSession().logicalPid),
                             CurrentSession().customArgv[0].c_str());
                     }
+                    EnsureJsvmBridgeInstalled(ccCalls);
+                    EnsureWebKitBridgeInstalled(ccCalls);
                 }
             }
             if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {

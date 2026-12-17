@@ -76,5 +76,8 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
 bool DispatchWebViewEvents(GuestSessionState &session, GuestSceneCalls &calls);
 std::string PollSessionWebViewsJson(GuestSessionState &session);
 bool EnqueueSessionWebViewEvent(GuestSessionState &session, WebViewHostEvent event);
+std::string PollSimulatorWebViewsJson();
+bool EnqueueSimulatorWebViewEvent(WebViewHostEvent event);
+void UnregisterSimulatorWebViewSession(GuestSessionState *session);
 
 } // namespace hm::probe

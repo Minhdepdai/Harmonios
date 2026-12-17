@@ -1,3 +1,4 @@
+#include "execution_probe/jsvm_bridge.h"
 #include "execution_probe/webkit_bridge.h"
 #include "vpm_simulator.h"
 #include "../graphics/metal_objc_ffi.h"
@@ -2595,6 +2596,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
     }
 
     std::thread([cfg]() {
+        // Reserve HarmonyOS V8 JSVM's 4 GiB Oilpan CagedHeap before VPM carves
+        // the 39-bit ARM64 VA space into 8 GiB guest slots.
+        hm::probe::PrewarmJsvmHostRuntime();
         auto &sim = Sim();
         std::string bootErr;
         if (!UnpackPendingIosRootTar(cfg.hostFilesDir, cfg.iosRoot, bootErr, &sim)) {

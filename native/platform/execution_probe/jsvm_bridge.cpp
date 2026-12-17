@@ -186,19 +186,30 @@ struct JsvmContextEntry {
     void *nameRetained = nullptr;
 };
 
-struct JsvmBridgeGlobals {
-    std::mutex mutex;
-    uint64_t cacheBase = 0;
+struct JsvmGuestState {
     bool installed = false;
     void *nsObjectInit = nullptr;
     void *nsObjectDealloc = nullptr;
     void *hmValueClass = nullptr;
+};
+
+struct JsvmBridgeGlobals {
+    std::mutex mutex;
+    std::unordered_map<uint64_t, JsvmGuestState> guests;
     std::unordered_map<void *, JsvmContextEntry> contexts;
     std::unordered_map<void *, HMValueRecord> values;
 };
 
 JsvmBridgeGlobals gJsvm;
 JSVM_VM gHostJsvmVm = nullptr;
+
+JsvmGuestState CurrentJsvmGuestState()
+{
+    const uint64_t base = CurrentSession().g_guestBegin;
+    std::lock_guard<std::mutex> lock(gJsvm.mutex);
+    auto it = gJsvm.guests.find(base);
+    return it != gJsvm.guests.end() ? it->second : JsvmGuestState{};
+}
 
 struct JsvmHostWorker {
     std::mutex mutex;
@@ -399,9 +410,9 @@ void *ConvertJsvmRefToGuestObject(GuestSceneCalls &calls, const HMValueRecord &r
 void *HMValInit(void *self, void *sel)
 {
     GuestX18Guard x18Guard;
-    if (gJsvm.nsObjectInit) {
+    if (void *initImp = CurrentJsvmGuestState().nsObjectInit) {
         SyncCurrentGuestX18();
-        return reinterpret_cast<void *(*)(void *, void *)>(gJsvm.nsObjectInit)(self, sel);
+        return reinterpret_cast<void *(*)(void *, void *)>(initImp)(self, sel);
     }
     return self;
 }
@@ -443,9 +454,9 @@ void HMValDealloc(void *self, void *sel)
         GuestSceneCalls calls;
         calls.callObject(toRelease, "release");
     }
-    if (gJsvm.nsObjectDealloc) {
+    if (void *deallocImp = CurrentJsvmGuestState().nsObjectDealloc) {
         SyncCurrentGuestX18();
-        reinterpret_cast<void (*)(void *, void *)>(gJsvm.nsObjectDealloc)(self, sel);
+        reinterpret_cast<void (*)(void *, void *)>(deallocImp)(self, sel);
     }
 }
 
@@ -919,9 +930,11 @@ void *HMValCallWithArguments(void *self, void *, void *argsObj)
 
 void *EnsureHMValueClass(GuestSceneCalls &calls)
 {
-    if (gJsvm.hmValueClass) return gJsvm.hmValueClass;
+    const uint64_t base = CurrentSession().g_guestBegin;
+    if (void *cached = CurrentJsvmGuestState().hmValueClass) return cached;
     if (void *existing = calls.getClass("HMJSVMValue")) {
-        gJsvm.hmValueClass = existing;
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        gJsvm.guests[base].hmValueClass = existing;
         return existing;
     }
     void *superCls = calls.getClass("JSValue");
@@ -968,7 +981,10 @@ void *EnsureHMValueClass(GuestSceneCalls &calls)
     addMethod(cls, calls.selector("invokeMethod:withArguments:"), reinterpret_cast<void *>(&HMValInvokeMethod), "@@:@@");
     addMethod(cls, calls.selector("callWithArguments:"), reinterpret_cast<void *>(&HMValCallWithArguments), "@@:@");
     regClass(cls);
-    gJsvm.hmValueClass = cls;
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        gJsvm.guests[base].hmValueClass = cls;
+    }
     return cls;
 }
 
@@ -1403,8 +1419,8 @@ void *EvaluateWithJsvm(void *self, void *scriptObj)
 void *HookJSVirtualMachineInit(void *self, void *sel)
 {
     GuestX18Guard x18Guard;
-    if (gJsvm.nsObjectInit) {
-        return reinterpret_cast<void *(*)(void *, void *)>(gJsvm.nsObjectInit)(self, sel);
+    if (void *initImp = CurrentJsvmGuestState().nsObjectInit) {
+        return reinterpret_cast<void *(*)(void *, void *)>(initImp)(self, sel);
     }
     return self;
 }
@@ -1412,16 +1428,16 @@ void *HookJSVirtualMachineInit(void *self, void *sel)
 void HookJSVirtualMachineDealloc(void *self, void *sel)
 {
     GuestX18Guard x18Guard;
-    if (gJsvm.nsObjectDealloc) {
-        reinterpret_cast<void (*)(void *, void *)>(gJsvm.nsObjectDealloc)(self, sel);
+    if (void *deallocImp = CurrentJsvmGuestState().nsObjectDealloc) {
+        reinterpret_cast<void (*)(void *, void *)>(deallocImp)(self, sel);
     }
 }
 
 void *HookJSContextInit(void *self, void *sel)
 {
     GuestX18Guard x18Guard;
-    if (gJsvm.nsObjectInit) {
-        self = reinterpret_cast<void *(*)(void *, void *)>(gJsvm.nsObjectInit)(self, sel);
+    if (void *initImp = CurrentJsvmGuestState().nsObjectInit) {
+        self = reinterpret_cast<void *(*)(void *, void *)>(initImp)(self, sel);
     }
     if (self) GetOrCreateJsvmContext(self);
     return self;
@@ -1812,9 +1828,9 @@ void HookJSContextDealloc(void *self, void *sel)
     if (entry.exceptionRetained) calls.callObject(entry.exceptionRetained, "release");
     if (entry.exceptionHandlerRetained) calls.callObject(entry.exceptionHandlerRetained, "release");
     if (entry.nameRetained) calls.callObject(entry.nameRetained, "release");
-    if (gJsvm.nsObjectDealloc) {
+    if (void *deallocImp = CurrentJsvmGuestState().nsObjectDealloc) {
         SyncCurrentGuestX18();
-        reinterpret_cast<void (*)(void *, void *)>(gJsvm.nsObjectDealloc)(self, sel);
+        reinterpret_cast<void (*)(void *, void *)>(deallocImp)(self, sel);
     }
 }
 
@@ -1851,30 +1867,38 @@ void *GetInstanceImp(GuestSceneCalls &calls, void *cls, const char *selName)
 
 } // namespace
 
+void PrewarmJsvmHostRuntime()
+{
+    if (!EnsureJsvmApiReady()) return;
+    RunOnJsvmHostThread([] {
+        if (!gHostJsvmVm && gJsvmApi.CreateVM) {
+            JSVM_CreateVMOptions opts {};
+            gJsvmApi.CreateVM(&opts, &gHostJsvmVm);
+        }
+    });
+}
+
 void EnsureJsvmBridgeInstalled(GuestSceneCalls &calls)
 {
     if (!hm_guest_pac_is_stripped()) return;
     const uint64_t base = CurrentSession().g_guestBegin;
     {
         std::lock_guard<std::mutex> lock(gJsvm.mutex);
-        if (gJsvm.cacheBase == base && gJsvm.installed) return;
+        auto it = gJsvm.guests.find(base);
+        if (it != gJsvm.guests.end() && it->second.installed) return;
     }
     void *jsCtxCls = calls.getClass("JSContext");
     void *nsObjCls = calls.getClass("NSObject");
     if (!jsCtxCls || !nsObjCls) return;
     if (!EnsureJsvmApiReady()) return;
 
+    void *initImp = GetInstanceImp(calls, nsObjCls, "init");
+    void *deallocImp = GetInstanceImp(calls, nsObjCls, "dealloc");
     {
         std::lock_guard<std::mutex> lock(gJsvm.mutex);
-        if (gJsvm.cacheBase != base) {
-            gJsvm.contexts.clear();
-            gJsvm.values.clear();
-            gJsvm.hmValueClass = nullptr;
-            gJsvm.cacheBase = base;
-            gJsvm.installed = false;
-        }
-        gJsvm.nsObjectInit = GetInstanceImp(calls, nsObjCls, "init");
-        gJsvm.nsObjectDealloc = GetInstanceImp(calls, nsObjCls, "dealloc");
+        auto &gs = gJsvm.guests[base];
+        gs.nsObjectInit = initImp;
+        gs.nsObjectDealloc = deallocImp;
     }
 
     if (void *jsVmCls = calls.getClass("JSVirtualMachine")) {
@@ -1915,7 +1939,7 @@ void EnsureJsvmBridgeInstalled(GuestSceneCalls &calls)
     EnsureHMValueClass(calls);
     {
         std::lock_guard<std::mutex> lock(gJsvm.mutex);
-        gJsvm.installed = true;
+        gJsvm.guests[base].installed = true;
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosJSVM",
         "Installed direct JSContext/JSValue -> HarmonyOS V8 JSVM bridge jsCtxCls=%{public}p", jsCtxCls);
@@ -1924,6 +1948,7 @@ void EnsureJsvmBridgeInstalled(GuestSceneCalls &calls)
 } // namespace hm::probe
 #else
 namespace hm::probe {
+void PrewarmJsvmHostRuntime() {}
 void EnsureJsvmBridgeInstalled(GuestSceneCalls &) {}
 } // namespace hm::probe
 #endif
