@@ -1,3 +1,12 @@
+### 2026-12-18 真机验证（`vCode 1000836`）：接入 `HapticsKit` 到 VPM 模拟器并补齐 iOS 27 触感桥接
+
+1. **接入与扩展（[haptics_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/haptics/haptics_kit.cpp) & [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）**：
+   - 在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) VPM 模拟器启动探针中为 `SpringBoard` 与全部用户应用调用 `InstallHapticsKit(ccCalls)`；
+   - 将 [haptics_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/haptics/haptics_kit.cpp) 的安装状态升级为按 `logicalPid` 记录（避免 VA 槽位复用后跳过安装），加载 `libohvibrator.z.so` 的 `OH_Vibrator_PlayVibration` 与 `OH_Vibrator_Cancel`，增加 `12 ms` 节流与 `[5, 200] ms` 保护；
+   - 补齐 iOS 17.5+/iOS 27 位置参数接口（`impactOccurredAtLocation:`、`impactOccurredWithIntensity:atLocation:`、`selectionChangedAtLocation:`、`notificationOccurred:atLocation:`、`UICanvasFeedbackGenerator`）、UIKit 内部控件通道（`UIFeedbackGenerator` `_playFeedback:*`）以及 CoreHaptics（`CHDefaultHapticDeviceCapability.supportsHaptics`、`CHHapticEngine` `playPatternFromURL/Data:error:`、`PatternPlayer`/`AdvancedPatternPlayer` `startAtTime/stopAtTime:error:`）。
+2. **真机验证（`MRT-AL10`, `vCode 1000836`）**：
+   - `hilog` 实证 `libohvibrator.z.so` 正常加载，`SpringBoard` 及应用进程均安装 `28` 个触感钩子（`Installed HapticsKit hooks=28`），真机交互实测已成功触发物理震动。
+
 ### 2026-12-18 真机验证（`vCode 1000829`–`1000830`）：移除状态栏时间覆写注入恢复 iOS 原生时钟，并修复开机 Jetsam 误杀壁纸与小组件
 
 1. **根治左上角状态栏时间停在开机分钟（零注入，回归 iOS 原生时钟）**：

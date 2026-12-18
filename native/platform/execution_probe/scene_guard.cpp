@@ -6,6 +6,7 @@
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/control_center/control_center_kit.h"
 #include "kits/foundation/foundation_kit.h"
+#include "kits/haptics/haptics_kit.h"
 #include "kits/iconservices/iconservices_kit.h"
 #include "kits/location/location_kit.h"
 #include "kits/network/dns_kit.h"
@@ -343,10 +344,15 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         "Installed ControlCenter/Bluetooth IOKit bridge hooks for pid=%{public}llu",
                         static_cast<unsigned long long>(CurrentSession().logicalPid));
                 }
+                const bool isSpringBoard =
+                    guestExe.find("/SpringBoard") != std::string::npos;
                 const bool isUserApp =
                     guestExe.find(".app/") != std::string::npos &&
                     guestExe.find(".appex/") == std::string::npos &&
                     guestExe.find("SpringBoard") == std::string::npos;
+                if (isUserApp || isSpringBoard) {
+                    (void)hm::probe::kits::InstallHapticsKit(ccCalls);
+                }
                 const bool isWeatherWidgetOrDaemon =
                     guestExe.find("WeatherWidget.appex/") != std::string::npos ||
                     guestExe.find("/weatherd") != std::string::npos ||
