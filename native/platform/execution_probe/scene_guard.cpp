@@ -6,6 +6,7 @@
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/control_center/control_center_kit.h"
 #include "kits/iconservices/iconservices_kit.h"
+#include "kits/location/location_kit.h"
 #include "kits/network/dns_kit.h"
 #include "kits/network/urlsession_kit.h"
 #include "kits/opengles/opengles_kit.h"
@@ -131,6 +132,105 @@ void InstallKeyboardNotifDiag(GuestSceneCalls &calls)
     }
 }
 
+struct DiRect { double x, y, w, h; };
+struct DiPoint { double x, y; };
+using SetRectImp = void (*)(void *, void *, DiRect);
+using SetPointImp = void (*)(void *, void *, DiPoint);
+SetRectImp gOrigApertureSetFrame = nullptr;
+SetRectImp gOrigApertureSetBounds = nullptr;
+SetPointImp gOrigApertureSetCenter = nullptr;
+// Track last requested bounds height so SetCenter can keep top >= 11.55 pt.
+std::atomic<double> gLastApertureHeight {36.5};
+std::atomic<bool> gLastApertureClamped {false};
+
+void HookApertureSetFrame(void *self, void *cmd, DiRect r)
+{
+    GuestX18Guard x18Guard;
+    // Never let a non-empty Dynamic Island capsule touch or cross y = 0.
+    if (r.w > 1.0 && r.h > 1.0) {
+        if (r.h > 42.0 && r.h < 120.0 && r.w < 280.0 && r.y < 8.0) {
+            r.h = 36.5;
+            if (r.w < 175.0) r.w = 125.5;
+            r.y = 11.55;
+        } else if (r.y < 11.0) {
+            r.y = 11.55;
+        }
+        gLastApertureHeight.store(r.h, std::memory_order_relaxed);
+    }
+    if (gOrigApertureSetFrame) {
+        SyncCurrentGuestX18();
+        gOrigApertureSetFrame(self, cmd, r);
+    }
+}
+
+void HookApertureSetBounds(void *self, void *cmd, DiRect r)
+{
+    GuestX18Guard x18Guard;
+    bool clamped = false;
+    // Guard against the SpringBoard App-to-Island transition getting stuck in an
+    // inflated/negative-top capsule (e.g. 141.5x62.5 at center.y=25.8 or 256x101)
+    // while preserving genuine expanded Live Activities (w >= 280 or h >= 120).
+    if (r.w > 1.0 && r.h > 42.0 && r.h < 120.0 && r.w < 280.0) {
+        r.h = 36.5;
+        if (r.w < 175.0) r.w = 125.5;
+        clamped = true;
+    }
+    gLastApertureHeight.store(r.h > 1.0 ? r.h : 36.5, std::memory_order_relaxed);
+    gLastApertureClamped.store(clamped, std::memory_order_relaxed);
+    if (gOrigApertureSetBounds) {
+        SyncCurrentGuestX18();
+        gOrigApertureSetBounds(self, cmd, r);
+    }
+}
+
+void HookApertureSetCenter(void *self, void *cmd, DiPoint p)
+{
+    GuestX18Guard x18Guard;
+    const double h = gLastApertureHeight.load(std::memory_order_relaxed);
+    const double minCenterY = 11.55 + h * 0.5;
+    if (p.y < minCenterY || gLastApertureClamped.load(std::memory_order_relaxed)) {
+        p.y = minCenterY;
+    }
+    if (gOrigApertureSetCenter) {
+        SyncCurrentGuestX18();
+        gOrigApertureSetCenter(self, cmd, p);
+    }
+}
+
+void InstallSystemApertureDiag(GuestSceneCalls &calls)
+{
+    using GetMethodFn = void *(*)(void *, void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImp) return;
+    void *cls = calls.getClass("SBSystemApertureContainerView");
+    if (!cls) return;
+    if (void *m = getMethod(cls, calls.selector("setFrame:"))) {
+        SyncCurrentGuestX18();
+        void *prev = setImp(m, reinterpret_cast<void *>(HookApertureSetFrame));
+        if (prev && prev != reinterpret_cast<void *>(HookApertureSetFrame)) {
+            gOrigApertureSetFrame = reinterpret_cast<SetRectImp>(hm_pac_strip_instruction(reinterpret_cast<uintptr_t>(prev)));
+        }
+    }
+    if (void *m = getMethod(cls, calls.selector("setBounds:"))) {
+        SyncCurrentGuestX18();
+        void *prev = setImp(m, reinterpret_cast<void *>(HookApertureSetBounds));
+        if (prev && prev != reinterpret_cast<void *>(HookApertureSetBounds)) {
+            gOrigApertureSetBounds = reinterpret_cast<SetRectImp>(hm_pac_strip_instruction(reinterpret_cast<uintptr_t>(prev)));
+        }
+    }
+    if (void *m = getMethod(cls, calls.selector("setCenter:"))) {
+        SyncCurrentGuestX18();
+        void *prev = setImp(m, reinterpret_cast<void *>(HookApertureSetCenter));
+        if (prev && prev != reinterpret_cast<void *>(HookApertureSetCenter)) {
+            gOrigApertureSetCenter = reinterpret_cast<SetPointImp>(hm_pac_strip_instruction(reinterpret_cast<uintptr_t>(prev)));
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDI",
+        "Installed SBSystemApertureContainerView diag cls=%{public}p", cls);
+}
+
 int DisableIconServicesGlassInGuest()
 {
     using GetClassFn = void *(*)(const char *);
@@ -225,16 +325,23 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         "Installed ControlCenter/Bluetooth IOKit bridge hooks for pid=%{public}llu",
                         static_cast<unsigned long long>(CurrentSession().logicalPid));
                 }
-                if (!CurrentSession().customArgv.empty() &&
-                    CurrentSession().customArgv[0].find(".app/") != std::string::npos &&
-                    CurrentSession().customArgv[0].find(".appex/") == std::string::npos &&
-                    CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos) {
+                const std::string &guestExe = CurrentSession().customArgv.empty()
+                    ? std::string()
+                    : CurrentSession().customArgv[0];
+                const bool isUserApp =
+                    guestExe.find(".app/") != std::string::npos &&
+                    guestExe.find(".appex/") == std::string::npos &&
+                    guestExe.find("SpringBoard") == std::string::npos;
+                const bool isWeatherWidgetOrDaemon =
+                    guestExe.find("WeatherWidget.appex/") != std::string::npos ||
+                    guestExe.find("/weatherd") != std::string::npos;
+                if (isUserApp) {
                     (void)hm::probe::kits::InstallIconServicesKit(ccCalls);
                     if (hm::probe::kits::InstallOpenGLESKit(ccCalls)) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
                             "Installed OpenGL ES kit bridge for simulator pid=%{public}llu exe=%{public}s",
                             static_cast<unsigned long long>(CurrentSession().logicalPid),
-                            CurrentSession().customArgv[0].c_str());
+                            guestExe.c_str());
                     }
                     const int audioInstalled = hm::probe::kits::InstallAudioKit(ccCalls);
                     if (audioInstalled > 0) {
@@ -242,8 +349,10 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                             "Installed Audio kit bridge count=%{public}d for simulator pid=%{public}llu exe=%{public}s",
                             audioInstalled,
                             static_cast<unsigned long long>(CurrentSession().logicalPid),
-                            CurrentSession().customArgv[0].c_str());
+                            guestExe.c_str());
                     }
+                }
+                if (isUserApp || isWeatherWidgetOrDaemon) {
                     const bool dnsOk = hm::probe::kits::InstallDnsKit(ccCalls);
                     const bool urlOk = hm::probe::kits::InstallUrlSessionKit(ccCalls);
                     if (dnsOk || urlOk) {
@@ -264,7 +373,12 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 if (isUserApp) {
                     InstallKeyboardNotifDiag(ccCalls);
                     EnsureJsvmBridgeInstalled(ccCalls);
-                    EnsureWebKitBridgeInstalled(ccCalls);
+                    // WKWebView -> ArkWeb override is disabled in simulator mode:
+                    // NWebDelegate::InitializeCef crashes the host main thread and
+                    // Safari/WebKit internals rely on native WebPageProxy invariants.
+                }
+                if (guestExe.find("/SpringBoard") != std::string::npos) {
+                    InstallSystemApertureDiag(ccCalls);
                 }
             }
             if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {

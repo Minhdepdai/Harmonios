@@ -1341,7 +1341,10 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
         HmResolvedIosCache cacheSyms {};
         std::string cacheErr;
         if (hm_resolve_ios_cache(cacheSyms, cacheErr) && cacheSyms.base) {
-            const bool allowFgReserve = !g_prewarmHomeReady.load(std::memory_order_acquire);
+            // Prewarmed slots are exclusively consumed by foreground .app/ launches
+            // (and reclaimed on demand if Prepare() ever hits alias exhaustion), so
+            // always permit foreground-reserved VA slots.
+            const bool allowFgReserve = true;
             const std::string mapErr = hm_map_signed_guest_view(
                 cacheSyms.base, slot.cacheView, 0, {8ULL << 30, 1024, true, allowFgReserve});
             if (mapErr.empty() && slot.cacheView.entry) {
@@ -2011,7 +2014,6 @@ void RunVirtualProcessThread(SpawnJob job)
             !isXpcProxy && (
                 isWallpaperOrWidget ||
                 (!g_prewarmHomeReady.load(std::memory_order_acquire) && (
-                    (job.guestExecutable.find("SpringBoard") != std::string::npos) ||
                     (job.guestExecutable.find("backboardd") != std::string::npos) ||
                     (job.guestExecutable.find("PosterBoard") != std::string::npos) ||
                     (job.guestExecutable.find("/chronod") != std::string::npos) ||
