@@ -1,3 +1,17 @@
+### 2026-12-18 真机验证（`vCode 1000766`–`1000772`）：纯 Rust HTTP/2 网络栈、移除 `LoggingKit` 与定位 Candy Crush `Play` / `WKWebView` 根因（`cb0597d` / `665cce1` / `c551079`）
+
+1. **纯 Rust 高性能 HTTP/2 + TLS + DNS 缓存网络栈（`cb0597d`）**：
+   - 新增 [net_http.rs](file:///Users/oboard/Development/Harmonios/runtime/src/net_http.rs)（`tokio` 2-worker + `reqwest 0.13` + `rustls 0.23`/`ring` + `webpki-roots` + 120s TTL `CachedDnsResolver` + 连接池 HTTP/2），导出直连 C ABI `hm_rust_http_submit` 与异步回调 `HmHttpCompleteCb`，彻底移除 ArkTS `@kit.NetworkKit` / Base64 轮询桥（[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 净删 ~120 行，[urlsession_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/urlsession_kit.cpp) 净删 ~96 行并将响应派发由失效的 `dispatch_after_f` 改为 `CFRunLoopGetMain()` 16ms 零锁空转 fast-path 定时器）。
+   - 修复 [hmruntime/src/main/cpp/CMakeLists.txt](file:///Users/oboard/Development/Harmonios/hmruntime/src/main/cpp/CMakeLists.txt) 交叉编译 `ring` 的 OHOS sysroot 传参（`CC/CFLAGS/AR_aarch64_unknown_linux_ohos`）。
+   - 修复 [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp) `isParallelSyscall` 竞态（移出 `-47`/`-31`/`-32`/`374`/`375`/`-18`/`-29..-22`，保留 60+ FPS 的 `nanosleep(1ms)` 移除），并将 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 预热池收敛为 `boot=3 / steady=2` 避免大型游戏启动时 `VK_ERROR_OUT_OF_HOST_MEMORY`。
+   - **真机验证（`MRT-AL10`, `vCode 1000766`–`1000770`）**：Candy Crush Saga 稳定跑通 **136+ 次真实 HTTPS 请求**（`ClientApi` RPC、Braze、最大 3.68 MB OTA 资源下载，全部 `status=200/201, err=0`），主界面 60.0 FPS + 音频正常。
+2. **彻底删除 `LoggingKit` 并恢复原生 JavaScriptCore LLInt（`665cce1`）**：
+   - 因已通过原生 `logd` + PTY `log` 命令查看日志，删除 `native/platform/execution_probe/kits/logging/` 及全部引用（`-456` 行）。
+   - 在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 停止用 `JSVM` 接管 `JSContext`（此前会丢失 ObjC block / `JSExport` 绑定并抛出 `require is not a function`），改由原生 JavaScriptCore LLInt 无 JIT 完整执行。
+3. **定位并修复 `WKWebView` / Safari / Candy Crush `Play` 无响应的 AOT 遗漏根因（`c551079`，待重跑 IPSW AOT 验证）**：
+   - **根因**：`v1000771` 真机抓取到 Candy Crush 启动时调用 `WKWebView.loadFileURL` 加载隐私协议页 `file:///.../assets/webviews/gdpr/toupp.html`（点 `Retrieve My Progress` 则加载 `king-account-html-views/index.html`）。检查设备 `/data/storage/el1/bundle/libs/arm64` 与 `ios-system-targets.json` 证实，iOS 27 原生 WebKit 的 3 个 ExtensionKit 二进制 `com.apple.WebKit.WebContent`、`com.apple.WebKit.GPU`、`com.apple.WebKit.Networking` **完全未被 AOT 编译进系统**。根因是 [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs#L3220) 的 `needs_local_ios_root_stage` 使用 `!name.contains('.')` 过滤掉了所有带点号的 `com.apple.*` Mach-O 可执行文件。
+   - **修复**：放行无资源后缀的 `com.apple.*` 可执行文件进入本地 stage 与 Pass 3 AOT，已编入 `v1000772` 安装器（待用户在安装器内选 IPSW 触发一次 AOT 后实测验证 `WKWebView`、Candy Crush `Play` 与 Safari 网页渲染）。
+
 ### 2026-12-18 iOS PTY 新增 macOS/iOS 标准 `log` 命令与 `logd` 统一日志环（已本地单测与 OHOS 全量编译验证，待真机实测）
 
 1. **统一 `logd` 内存日志环与多源汇聚**：
