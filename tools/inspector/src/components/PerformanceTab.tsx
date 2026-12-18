@@ -64,13 +64,13 @@ export function PerformanceTab(props: PerformanceTabProps) {
       const setResMs = (v.bbSetMs + v.bbResMs) / frames;
       const presentMs = v.presentP50Ms;
       return [
-        { label: "CBRenderEncoder (ObjC)", ms: encObjc, color: pal.info, thread: "backboardd" },
-        { label: "CBRenderEncoder (Rust)", ms: encRust, color: pal.violet, thread: "m2v" },
-        { label: "Draw Encoding", ms: drawMs, color: pal.brand, thread: "backboardd" },
-        { label: "End Encoding", ms: endMs, color: pal.warn, thread: "m2v" },
+        { label: "Enc (ObjC)", ms: encObjc, color: pal.info, thread: "backboardd" },
+        { label: "Enc (Rust)", ms: encRust, color: pal.violet, thread: "m2v" },
+        { label: "Draw Encode", ms: drawMs, color: pal.brand, thread: "backboardd" },
+        { label: "End Encode", ms: endMs, color: pal.warn, thread: "m2v" },
         { label: "CB Commit", ms: commitMs, color: pal.down, thread: "vulkan" },
-        { label: "Pipeline / Res Bind", ms: setResMs, color: pal.info, thread: "m2v" },
-        { label: "GPU Present (P50)", ms: presentMs, color: pal.up, thread: "swapchain" },
+        { label: "Pipeline Bind", ms: setResMs, color: pal.info, thread: "m2v" },
+        { label: "GPU Present", ms: presentMs, color: pal.up, thread: "swapchain" },
       ];
     }
     const p = st.latestPaint;
@@ -130,8 +130,8 @@ export function PerformanceTab(props: PerformanceTabProps) {
             value={
               hasVpm()
                 ? vpm()!.directScanout
-                  ? "DirectScanout"
-                  : "GpuComposite"
+                  ? "Direct"
+                  : "Composite"
                 : `${props.state().frameStats.asyncCount} / ${props.state().frameStats.syncFallbackCount}`
             }
             hint={

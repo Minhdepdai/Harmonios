@@ -30,6 +30,13 @@ fn now_sec() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub fn find_hdc() -> String {
     if let Ok(sdk) = std::env::var("DEVECO_SDK_HOME") {
         let p = PathBuf::from(sdk).join("default/openharmony/toolchains/hdc");
@@ -286,6 +293,7 @@ struct InnerState {
 
     vpm_perf: VpmPerfSnapshot,
     vpm_frame_seq: u64,
+    last_sim_fps_ts: String,
 
     mirror_base_url: String,
 }
@@ -335,6 +343,7 @@ impl InnerState {
             profiler_result: None,
             vpm_perf: VpmPerfSnapshot::default(),
             vpm_frame_seq: 0,
+            last_sim_fps_ts: String::new(),
             mirror_base_url: String::new(),
         }
     }
@@ -375,6 +384,7 @@ impl InnerState {
         self.profiler_result = None;
         self.vpm_perf = VpmPerfSnapshot::default();
         self.vpm_frame_seq = 0;
+        self.last_sim_fps_ts.clear();
     }
 
     fn compute_live_fps(&self) -> f64 {
@@ -408,6 +418,7 @@ pub struct Backend {
     generation: AtomicU64,
     mem_sampling: AtomicBool,
     hilog_child: Mutex<Option<Child>>,
+    last_hilog_rx_ms: AtomicU64,
     mirror_server_started: AtomicBool,
     mirror_active: AtomicBool,
     mirror_interval_ms: AtomicU64,
@@ -433,6 +444,7 @@ impl Backend {
                 generation: AtomicU64::new(0),
                 mem_sampling: AtomicBool::new(false),
                 hilog_child: Mutex::new(None),
+                last_hilog_rx_ms: AtomicU64::new(0),
                 mirror_server_started: AtomicBool::new(false),
                 mirror_active: AtomicBool::new(true),
                 mirror_interval_ms: AtomicU64::new(150),
@@ -831,6 +843,25 @@ impl Backend {
 
             let pid = self.state.lock().unwrap().host_pid;
             if let Some(p) = pid {
+                // Watchdog: wireless `hdc shell hilog` streams can stall silently without EOF.
+                // If no hilog line arrived for >4s while host is alive, restart the stream and
+                // pull a snapshot tail so telemetry keeps flowing without gaps.
+                let last_rx = self.last_hilog_rx_ms.load(Ordering::Acquire);
+                let cur_ms = now_ms();
+                if last_rx > 0 && cur_ms.saturating_sub(last_rx) > 4000 {
+                    self.last_hilog_rx_ms.store(cur_ms, Ordering::Release);
+                    self.kill_hilog_child();
+                    let (ok_h, out_h, _) =
+                        run_hdc(&hdc, Some(&target), &["shell", "hilog -x -D 0x484d 2>&1 | tail -n 30"]);
+                    if ok_h && !out_h.is_empty() && self.generation.load(Ordering::Acquire) == my_gen {
+                        for line in out_h.lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                self.ingest_hilog_line(trimmed);
+                            }
+                        }
+                    }
+                }
                 if tick % 2 == 1 && !self.mem_sampling.swap(true, Ordering::AcqRel) {
                     let b = Arc::clone(self);
                     let h = hdc.clone();
@@ -1016,6 +1047,7 @@ impl Backend {
                 continue;
             };
             *self.hilog_child.lock().unwrap() = Some(child);
+            self.last_hilog_rx_ms.store(now_ms(), Ordering::Release);
 
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
@@ -1023,6 +1055,7 @@ impl Backend {
                     break;
                 }
                 let Ok(raw) = line else { break };
+                self.last_hilog_rx_ms.store(now_ms(), Ordering::Release);
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     self.ingest_hilog_line(trimmed);
@@ -1032,7 +1065,7 @@ impl Backend {
             if self.generation.load(Ordering::Acquire) != my_gen {
                 break;
             }
-            thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(300));
         }
     }
 
@@ -1082,41 +1115,48 @@ impl Backend {
                 }
             }
             "HarmoniosSim" => {
-                if parse_sim_fps_1s(&entry.msg, now, &mut st.vpm_perf) {
-                    st.vpm_frame_seq += 1;
-                    let dt_ms = if st.vpm_perf.dt_p50_ms > 0.0 {
-                        st.vpm_perf.dt_p50_ms
-                    } else if st.vpm_perf.fps > 0.0 {
-                        round2(1000.0 / st.vpm_perf.fps)
-                    } else {
-                        16.7
-                    };
-                    let mode = if st.vpm_perf.direct_scanout {
-                        "DirectScanout".to_string()
-                    } else {
-                        "GpuComposite".to_string()
-                    };
-                    let fp = FramePoint {
-                        seq: st.vpm_frame_seq,
-                        ts_ns: (now * 1_000_000_000.0) as u64,
-                        dt_ms,
-                        fps: st.vpm_perf.fps,
-                        walk_ms: st.vpm_perf.bb_enc_ms as f64,
-                        flush_ms: st.vpm_perf.bb_draw_ms as f64,
-                        render_ms: st.vpm_perf.bb_commit_ms as f64,
-                        present_mode: mode.clone(),
-                        wall: round2(now),
-                    };
-                    if st.frame_history.len() >= 140 {
-                        st.frame_history.pop_front();
+                if entry.msg.contains("SimFps1s ") {
+                    // Deduplicate replayed ring-buffer lines when hilog stream reconnects
+                    if !entry.ts.is_empty() && entry.ts <= st.last_sim_fps_ts {
+                        return;
                     }
-                    st.frame_history.push_back(fp);
-                    st.async_present_count += st.vpm_perf.frames_1s as u64;
-                    st.latest_paint.present_mode = mode;
-                    st.latest_paint.present_ms = st.vpm_perf.present_p50_ms;
-                    st.latest_render.draw_count = st.vpm_perf.draws_per_sec;
-                    st.latest_render.pipeline_count = st.vpm_perf.passes_per_sec;
-                    st.latest_counters.paints += st.vpm_perf.frames_1s as u64;
+                    if parse_sim_fps_1s(&entry.msg, now, &mut st.vpm_perf) {
+                        st.last_sim_fps_ts = entry.ts.clone();
+                        st.vpm_frame_seq += 1;
+                        let dt_ms = if st.vpm_perf.dt_p50_ms > 0.0 {
+                            st.vpm_perf.dt_p50_ms
+                        } else if st.vpm_perf.fps > 0.0 {
+                            round2(1000.0 / st.vpm_perf.fps)
+                        } else {
+                            16.7
+                        };
+                        let mode = if st.vpm_perf.direct_scanout {
+                            "DirectScanout".to_string()
+                        } else {
+                            "GpuComposite".to_string()
+                        };
+                        let fp = FramePoint {
+                            seq: st.vpm_frame_seq,
+                            ts_ns: (now * 1_000_000_000.0) as u64,
+                            dt_ms,
+                            fps: st.vpm_perf.fps,
+                            walk_ms: st.vpm_perf.bb_enc_ms as f64,
+                            flush_ms: st.vpm_perf.bb_draw_ms as f64,
+                            render_ms: st.vpm_perf.bb_commit_ms as f64,
+                            present_mode: mode.clone(),
+                            wall: round2(now),
+                        };
+                        if st.frame_history.len() >= 140 {
+                            st.frame_history.pop_front();
+                        }
+                        st.frame_history.push_back(fp);
+                        st.async_present_count += st.vpm_perf.frames_1s as u64;
+                        st.latest_paint.present_mode = mode;
+                        st.latest_paint.present_ms = st.vpm_perf.present_p50_ms;
+                        st.latest_render.draw_count = st.vpm_perf.draws_per_sec;
+                        st.latest_render.pipeline_count = st.vpm_perf.passes_per_sec;
+                        st.latest_counters.paints += st.vpm_perf.frames_1s as u64;
+                    }
                 } else if parse_touch_to_present(&entry.msg, &mut st.vpm_perf) {
                     // Updated touch_to_present_ms in vpm_perf
                 } else if parse_presented_gpu_frame(&entry.msg, &mut st.vpm_perf) {
