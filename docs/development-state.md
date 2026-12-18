@@ -1,3 +1,17 @@
+### 2026-12-19 真机验证（`vCode 1000854`）：修复切换「模拟设备机型」后 `Settings -> About` 仍显示 `iPhone 14 Plus`
+
+1. **根因**：
+   - `features.json` 与 `.mg_cache_mode_v1` 已更新为 `iPhone18,1`，但 `com.apple.MobileGestalt.plist` 的 `CacheExtra` 仍保留底包固件的陈旧字段：`Z/dqyWS6OZTRy10UcmUAhw`（`MarketingProductName`）/`bbtR9jQx50Fv5Af/affNtA`（`ProductDescription`）/`ArtworkDeviceProductDescription` 为 `iPhone 14 Plus`，且多个 `ProductType`/`HardwareModel` 键仍为 `iPhone14,8`/`D28AP`；
+   - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 中 `build_fallback_minimal_registry` 与 fallback `product` 节点仍硬编码了 `"D28AP"`、`b"iPhone 14 Pro Max\0"`、`2796`、`144`；
+   - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 中 `CacheExtra` 覆写块硬编码 `ArtworkDeviceSubType = 2796` 与 `YlEtTtHlNesRBMal1CqRaA = true`，未同步更新 `MarketingProductName` / `ProductDescription` / `ProductType` / `HardwareModel`。
+2. **修复**：
+   - [sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs)：公开 `device_board_for_model` 并新增 `current_board()` 供 `iokit_sim.rs` 与 `vpm_seed.rs` 复用；
+   - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：公开 `device_profile_for_machine`，并将上述 3 处硬编码改为动态读取 `current_board()` 与 `device_profile_for_machine(&machine)`（仅在 `island_loc.is_some()` 时写入 `island-notch-location`）；
+   - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：`expected_mode` 升级为 `...:{machine}:sub{subtype}_v5`，仅在显示几何变更时删除重建缓存；每次启动对现有 `com.apple.MobileGestalt.plist` 原地覆写 `ArtworkDeviceSubType`、`ArtworkDeviceProductDescription`、`ArtworkDeviceIdiom`、`YlEtTtHlNesRBMal1CqRaA`、`MARKETING_NAME_KEYS`、`PRODUCT_TYPE_KEYS`、`HARDWARE_MODEL_KEYS`，并替换残留的 `iPhone14,8` / `D28AP` / `iPhone 14 Plus` 字符串。
+3. **真机验收（`MRT-AL10`, `vCode 1000854`）**：
+   - `.mg_cache_mode_v1` 为 `804x1738@2x:287:iPhone18,1:sub2622_v5`；
+   - 打开 `Settings -> General -> About` 实拍（`out_about3.jpeg`）确认 **`Model Name` 已更新为 `iPhone 17 Pro`**。
+
 ### 2026-12-19 现场日志定位与修复（待 Mali-G610 真机复测）：`BRE-AL80`（Mali-G610）卡在白苹果前黑屏
 
 1. **现场日志定位（`harmonios-logs-20261219-000728.log`，`BRE-AL80` / Kirin 8000A / `Mali-G610` 驱动 `54.2.0` / `vCode 1000839`）**：

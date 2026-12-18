@@ -698,7 +698,7 @@ pub fn display_render_scale() -> f32 {
 }
 
 /// Compute the active [`ScaledDisplayMetrics`] for `IOMobileFramebufferShim`.
-fn device_profile_for_machine(machine: &str) -> (&'static [u8], u32, Option<u32>, &'static [u8]) {
+pub(crate) fn device_profile_for_machine(machine: &str) -> (&'static [u8], u32, Option<u32>, &'static [u8]) {
     match machine {
         "iPhone18,2" => (b"iPhone 17 Pro Max\0", 2868, Some(144), b"phone\0"),
         "iPhone18,1" => (b"iPhone 17 Pro\0", 2622, Some(144), b"phone\0"),
@@ -1706,8 +1706,11 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         parent: None,
         children: vec![1, 2],
     };
+    let machine = crate::darwin::sysctl::current_machine();
+    let board = crate::darwin::sysctl::current_board();
+    let (marketing, subtype, island_loc, idiom) = device_profile_for_machine(&machine);
     let arm_pe = RegNode {
-        name: "D28AP".to_string(),
+        name: board,
         cls: "AppleARMPE".to_string(),
         chain: vec![
             "AppleARMPE".to_string(),
@@ -1899,45 +1902,45 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         parent: Some(2),
         children: Vec::new(),
     };
+    let mut product_props = vec![
+        ("product-name", OsValue::data(b"iPhone\0".to_vec())),
+        ("product-description", OsValue::data(b"iPhone\0".to_vec())),
+        ("marketing-name", OsValue::data(marketing.to_vec())),
+        ("artwork-device-idiom", OsValue::data(idiom.to_vec())),
+        (
+            "artwork-device-subtype",
+            OsValue::data(subtype.to_le_bytes().to_vec()),
+        ),
+        (
+            "artwork-scale-factor",
+            OsValue::data(3u32.to_le_bytes().to_vec()),
+        ),
+        (
+            "artwork-display-gamut",
+            OsValue::data(0u32.to_le_bytes().to_vec()),
+        ),
+        (
+            "artwork-dynamic-displaymode",
+            OsValue::data(0u32.to_le_bytes().to_vec()),
+        ),
+        (
+            "display-corner-radius",
+            OsValue::data(0u32.to_le_bytes().to_vec()),
+        ),
+    ];
+    if let Some(loc) = island_loc {
+        product_props.push((
+            "island-notch-location",
+            OsValue::data(loc.to_le_bytes().to_vec()),
+        ));
+    }
     let product = RegNode {
         name: "product".to_string(),
         cls: "IORegistryEntry".to_string(),
         chain: vec!["IORegistryEntry".to_string(), "OSObject".to_string()],
         id: 0x1_0000_010b,
         planes: PLANE_IO_DEVICE_TREE,
-        props: OsValue::dict(vec![
-            ("product-name", OsValue::data(b"iPhone\0".to_vec())),
-            ("product-description", OsValue::data(b"iPhone\0".to_vec())),
-            ("marketing-name", OsValue::data(b"iPhone 14 Pro Max\0".to_vec())),
-            (
-                "artwork-device-idiom",
-                OsValue::data(b"phone\0".to_vec()),
-            ),
-            (
-                "artwork-device-subtype",
-                OsValue::data(2796u32.to_le_bytes().to_vec()),
-            ),
-            (
-                "island-notch-location",
-                OsValue::data(144u32.to_le_bytes().to_vec()),
-            ),
-            (
-                "artwork-scale-factor",
-                OsValue::data(3u32.to_le_bytes().to_vec()),
-            ),
-            (
-                "artwork-display-gamut",
-                OsValue::data(0u32.to_le_bytes().to_vec()),
-            ),
-            (
-                "artwork-dynamic-displaymode",
-                OsValue::data(0u32.to_le_bytes().to_vec()),
-            ),
-            (
-                "display-corner-radius",
-                OsValue::data(0u32.to_le_bytes().to_vec()),
-            ),
-        ]),
+        props: OsValue::dict(product_props),
         parent: Some(2),
         children: Vec::new(),
     };
@@ -2086,6 +2089,28 @@ fn post_process_registry(reg: &mut SimRegistry) {
     }
     if let Some(dt_root) = reg.dt_root {
         if entry_from_path(reg, "IODeviceTree:/product").is_none() {
+            let machine = crate::darwin::sysctl::current_machine();
+            let (marketing, subtype, island_loc, idiom) = device_profile_for_machine(&machine);
+            let mut prod_props = vec![
+                ("product-name", OsValue::data(b"iPhone\0".to_vec())),
+                ("product-description", OsValue::data(b"iPhone\0".to_vec())),
+                ("marketing-name", OsValue::data(marketing.to_vec())),
+                ("artwork-device-idiom", OsValue::data(idiom.to_vec())),
+                (
+                    "artwork-device-subtype",
+                    OsValue::data(subtype.to_le_bytes().to_vec()),
+                ),
+                (
+                    "artwork-scale-factor",
+                    OsValue::data(u32::from(scale).to_le_bytes().to_vec()),
+                ),
+            ];
+            if let Some(loc) = island_loc {
+                prod_props.push((
+                    "island-notch-location",
+                    OsValue::data(loc.to_le_bytes().to_vec()),
+                ));
+            }
             let prod_idx = reg.nodes.len();
             reg.nodes.push(RegNode {
                 name: "product".to_string(),
@@ -2093,20 +2118,7 @@ fn post_process_registry(reg: &mut SimRegistry) {
                 chain: vec!["IORegistryEntry".to_string(), "OSObject".to_string()],
                 id: 0x1_0000_010b,
                 planes: PLANE_IO_DEVICE_TREE,
-                props: OsValue::dict(vec![
-                    ("product-name", OsValue::data(b"iPhone\0".to_vec())),
-                    ("product-description", OsValue::data(b"iPhone\0".to_vec())),
-                    ("marketing-name", OsValue::data(b"iPhone 14 Pro Max\0".to_vec())),
-                    ("artwork-device-idiom", OsValue::data(b"phone\0".to_vec())),
-                    (
-                        "artwork-device-subtype",
-                        OsValue::data(2796u32.to_le_bytes().to_vec()),
-                    ),
-                    (
-                        "artwork-scale-factor",
-                        OsValue::data(u32::from(scale).to_le_bytes().to_vec()),
-                    ),
-                ]),
+                props: OsValue::dict(prod_props),
                 parent: Some(dt_root),
                 children: Vec::new(),
             });

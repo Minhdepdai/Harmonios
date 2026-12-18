@@ -202,7 +202,7 @@ fn identity_store() -> &'static RwLock<DeviceIdentity> {
     STORE.get_or_init(|| RwLock::new(DeviceIdentity::default()))
 }
 
-fn device_board_for_model(model: &str) -> (&'static str, &'static str) {
+pub(crate) fn device_board_for_model(model: &str) -> (&'static str, &'static str) {
     match model {
         "iPhone18,2" => ("D94AP", "D94"),
         "iPhone18,1" => ("D93AP", "D93"),
@@ -256,6 +256,25 @@ pub(crate) fn current_machine() -> String {
     String::from_utf8_lossy(&guard.machine)
         .trim_end_matches('\0')
         .to_string()
+}
+
+pub(crate) fn current_board() -> String {
+    let machine = current_machine();
+    let (board, _) = device_board_for_model(&machine);
+    if !board.is_empty() {
+        return board.to_string();
+    }
+    let guard = identity_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let board = String::from_utf8_lossy(&guard.board)
+        .trim_end_matches('\0')
+        .to_string();
+    if !board.is_empty() {
+        board
+    } else {
+        "D28AP".to_string()
+    }
 }
 
 pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {

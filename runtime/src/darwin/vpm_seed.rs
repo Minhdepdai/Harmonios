@@ -1367,82 +1367,183 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     // reads stale `@3x` cached metrics on an `@2x` framebuffer.
     let dm = crate::darwin::iokit_sim::render_display_metrics();
     let machine = crate::darwin::sysctl::current_machine();
-    let expected_mode = format!(
-        "{}x{}@{}x:{}:{}:sub2796_v4\n",
-        dm.render_width, dm.render_height, dm.display_scale, dm.effective_ppi, machine
+    let board = crate::darwin::sysctl::current_board();
+    let (marketing_bytes, subtype, island_loc, idiom_bytes) =
+        crate::darwin::iokit_sim::device_profile_for_machine(&machine);
+    let marketing_name = String::from_utf8_lossy(marketing_bytes)
+        .trim_end_matches('\0')
+        .to_string();
+    let idiom = String::from_utf8_lossy(idiom_bytes)
+        .trim_end_matches('\0')
+        .to_string();
+    let has_island = island_loc.is_some();
+    let display_key = format!(
+        "{}x{}@{}x:{}:",
+        dm.render_width, dm.render_height, dm.display_scale, dm.effective_ppi
     );
+    let expected_mode = format!("{}{}:sub{}_v5\n", display_key, machine, subtype);
     let mg_mode_stamp = var_dir.join(".mg_cache_mode_v1");
     let prev_mode = std::fs::read_to_string(&mg_mode_stamp).unwrap_or_default();
-    if prev_mode != expected_mode {
-        let mobile_mg = var_dir.join("mobile/Library/Caches/com.apple.MobileGestalt.plist");
-        if mobile_mg.is_file() {
-            let _ = std::fs::remove_file(&mobile_mg);
-        }
-        let sys_groups = var_dir.join("containers/Shared/SystemGroup");
-        if let Ok(entries) = std::fs::read_dir(&sys_groups) {
-            for entry in entries.flatten() {
-                let candidate = entry
+
+    let mut mg_files = vec![var_dir.join("mobile/Library/Caches/com.apple.MobileGestalt.plist")];
+    if let Ok(entries) = std::fs::read_dir(var_dir.join("containers/Shared/SystemGroup")) {
+        for entry in entries.flatten() {
+            mg_files.push(
+                entry
                     .path()
-                    .join("Library/Caches/com.apple.MobileGestalt.plist");
-                if candidate.is_file() {
-                    let _ = std::fs::remove_file(&candidate);
+                    .join("Library/Caches/com.apple.MobileGestalt.plist"),
+            );
+        }
+    }
+
+    if prev_mode != expected_mode {
+        if !prev_mode.starts_with(&display_key) {
+            for path in &mg_files {
+                if path.is_file() {
+                    let _ = std::fs::remove_file(path);
                 }
             }
         }
         let _ = std::fs::write(&mg_mode_stamp, expected_mode.as_bytes());
-    } else {
-        // Ensure Dynamic Island (ArtworkDeviceSubType = 2796) is set in any rebuilt
-        // MobileGestalt cache plist (matching Nugget/MisakaX's CacheExtra override).
-        let mut mg_files = vec![var_dir.join("mobile/Library/Caches/com.apple.MobileGestalt.plist")];
-        if let Ok(entries) = std::fs::read_dir(var_dir.join("containers/Shared/SystemGroup")) {
-            for entry in entries.flatten() {
-                mg_files.push(
-                    entry
-                        .path()
-                        .join("Library/Caches/com.apple.MobileGestalt.plist"),
-                );
-            }
+    }
+
+    // Patch any existing MobileGestalt cache plist in-place so MarketingProductName,
+    // ProductType, HardwareModel, and ArtworkDeviceSubType always match the selected
+    // simulated device model (overriding stale base-firmware iPhone 14 Plus entries).
+    const PRODUCT_TYPE_KEYS: &[&str] = &[
+        "0+nc/Udy4WNG8S+Q7a/s1A",
+        "h9jDsbgj7xIVeIQ8S3/X3Q",
+        "xNN67KktpWp7syTT3S1BFA",
+        "+1TeoctsaQC55zwHZ6MESg",
+        "myx96YOqBSDzLwljSYWBiQ",
+        "GEsznZwAYGOa1a67QU1Uew",
+        "MKE8hwsOxxRCtwBk2aDBZA",
+        "G91h5IuJvXISeyngNFqEpg",
+    ];
+    const HARDWARE_MODEL_KEYS: &[&str] = &[
+        "GGIIDN/ANr8X2WrgS6nBYQ",
+        "/YYygAofPDbhrwToVsXdeA",
+        "oQNDePXjSD1z7W0ddqt9tg",
+        "dW5fpt/6HhaTbnK/UqL6cA",
+        "ZGraRMW0TsxCvONeeJ5C2w",
+        "uCIk6n9Am5fsV2cTjhqFQw",
+        "oYicEKzVTz4/CxxE05pEgQ",
+        "b4e7mEbjqfewD6oXmo0U5g",
+        "yAfB6E2v0++rHtdW7SDg8w",
+    ];
+    const MARKETING_NAME_KEYS: &[&str] = &[
+        "Z/dqyWS6OZTRy10UcmUAhw",
+        "bbtR9jQx50Fv5Af/affNtA",
+    ];
+    for path in &mg_files {
+        if !path.is_file() {
+            continue;
         }
-        for path in mg_files {
-            if !path.is_file() {
-                continue;
-            }
-            if let Ok(mut root) = plist::Value::from_file(&path) {
-                let mut changed = false;
-                if let Some(dict) = root.as_dictionary_mut() {
-                    if let Some(extra) = dict
-                        .get_mut("CacheExtra")
+        if let Ok(mut root) = plist::Value::from_file(path) {
+            let mut changed = false;
+            if let Some(dict) = root.as_dictionary_mut() {
+                if let Some(extra) = dict
+                    .get_mut("CacheExtra")
+                    .and_then(plist::Value::as_dictionary_mut)
+                {
+                    if let Some(traits) = extra
+                        .get_mut("oPeik/9e8lQWMszEjbPzng")
                         .and_then(plist::Value::as_dictionary_mut)
                     {
-                        if let Some(traits) = extra
-                            .get_mut("oPeik/9e8lQWMszEjbPzng")
-                            .and_then(plist::Value::as_dictionary_mut)
-                        {
-                            let prev_sub = traits
-                                .get("ArtworkDeviceSubType")
-                                .and_then(plist::Value::as_signed_integer)
-                                .unwrap_or(-1);
-                            if prev_sub != 2796 {
-                                traits.insert(
-                                    "ArtworkDeviceSubType".to_string(),
-                                    plist::Value::Integer(2796.into()),
-                                );
-                                changed = true;
-                            }
+                        let prev_sub = traits
+                            .get("ArtworkDeviceSubType")
+                            .and_then(plist::Value::as_signed_integer)
+                            .unwrap_or(-1);
+                        if prev_sub != i64::from(subtype) {
+                            traits.insert(
+                                "ArtworkDeviceSubType".to_string(),
+                                plist::Value::Integer(i64::from(subtype).into()),
+                            );
+                            changed = true;
                         }
-                        if extra.get("YlEtTtHlNesRBMal1CqRaA") != Some(&plist::Value::Boolean(true))
+                        if traits
+                            .get("ArtworkDeviceProductDescription")
+                            .and_then(plist::Value::as_string)
+                            != Some(marketing_name.as_str())
                         {
-                            extra.insert(
-                                "YlEtTtHlNesRBMal1CqRaA".to_string(),
-                                plist::Value::Boolean(true),
+                            traits.insert(
+                                "ArtworkDeviceProductDescription".to_string(),
+                                plist::Value::String(marketing_name.clone()),
+                            );
+                            changed = true;
+                        }
+                        if traits
+                            .get("ArtworkDeviceIdiom")
+                            .and_then(plist::Value::as_string)
+                            != Some(idiom.as_str())
+                        {
+                            traits.insert(
+                                "ArtworkDeviceIdiom".to_string(),
+                                plist::Value::String(idiom.clone()),
                             );
                             changed = true;
                         }
                     }
+                    if extra.get("YlEtTtHlNesRBMal1CqRaA")
+                        != Some(&plist::Value::Boolean(has_island))
+                    {
+                        extra.insert(
+                            "YlEtTtHlNesRBMal1CqRaA".to_string(),
+                            plist::Value::Boolean(has_island),
+                        );
+                        changed = true;
+                    }
+                    for &key in MARKETING_NAME_KEYS {
+                        if extra.get(key).and_then(plist::Value::as_string)
+                            != Some(marketing_name.as_str())
+                        {
+                            extra.insert(
+                                key.to_string(),
+                                plist::Value::String(marketing_name.clone()),
+                            );
+                            changed = true;
+                        }
+                    }
+                    for &key in PRODUCT_TYPE_KEYS {
+                        if extra.get(key).and_then(plist::Value::as_string)
+                            != Some(machine.as_str())
+                        {
+                            extra.insert(
+                                key.to_string(),
+                                plist::Value::String(machine.clone()),
+                            );
+                            changed = true;
+                        }
+                    }
+                    for &key in HARDWARE_MODEL_KEYS {
+                        if extra.get(key).and_then(plist::Value::as_string)
+                            != Some(board.as_str())
+                        {
+                            extra.insert(
+                                key.to_string(),
+                                plist::Value::String(board.clone()),
+                            );
+                            changed = true;
+                        }
+                    }
+                    for (_k, v) in extra.iter_mut() {
+                        if let Some(s) = v.as_string() {
+                            if s == "iPhone14,8" && machine != "iPhone14,8" {
+                                *v = plist::Value::String(machine.clone());
+                                changed = true;
+                            } else if s == "D28AP" && board != "D28AP" {
+                                *v = plist::Value::String(board.clone());
+                                changed = true;
+                            } else if s == "iPhone 14 Plus" && marketing_name != "iPhone 14 Plus" {
+                                *v = plist::Value::String(marketing_name.clone());
+                                changed = true;
+                            }
+                        }
+                    }
                 }
-                if changed {
-                    let _ = root.to_file_binary(&path);
-                }
+            }
+            if changed {
+                let _ = root.to_file_binary(path);
             }
         }
     }
