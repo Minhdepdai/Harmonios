@@ -655,6 +655,8 @@ fn elf_verify(
     }
     use sha2::{Digest, Sha256};
     let mut block = vec![0; 8 * 1024 * 1024];
+    let mut covered_by_load: std::collections::BTreeMap<usize, u64> =
+        std::collections::BTreeMap::new();
     for r in ranges {
         let (prot, address) = if let Some(o) = r.data_offset {
             (4, blob + o)
@@ -668,17 +670,21 @@ fn elf_verify(
         };
         let found = loads
             .iter()
-            .filter(|p| {
+            .enumerate()
+            .filter(|(_, p)| {
                 p.0 == prot
                     && p.2 <= address
                     && address + r.size <= p.2 + p.3
-                    && (r.data_offset.is_some() || p.2 == address && p.3 == r.size && p.4 == r.size)
+                    && (r.data_offset.is_some() || p.3 == p.4)
             })
             .collect::<Vec<_>>();
         if found.len() != 1 {
             return Err("linked cache mapping differs from plan".into());
         }
-        let p = found[0];
+        let (load_idx, p) = found[0];
+        if r.data_offset.is_none() {
+            *covered_by_load.entry(load_idx).or_insert(0) += r.size;
+        }
         f.seek(SeekFrom::Start(p.1 + address - p.2))
             .map_err(|e| e.to_string())?;
         let mut h = Sha256::new();
@@ -691,6 +697,14 @@ fn elf_verify(
         }
         if format!("{:x}", h.finalize()) != r.packed_sha256 {
             return Err("linked cache bytes changed".into());
+        }
+    }
+    // Every cache-region PT_LOAD (excluding the 16 KiB NOBITS reserve tail) must be
+    // 100% accounted for by the planned non-data ranges (allows contiguous same-perm
+    // coalescing without permitting stray unrequested bytes).
+    for (idx, p) in loads.iter().enumerate() {
+        if p.2 >= start && p.3 > 0 && covered_by_load.get(&idx).copied().unwrap_or(0) != p.3 {
+            return Err("linked cache mapping differs from plan".into());
         }
     }
     Ok(())
@@ -2191,5 +2205,113 @@ mod tests {
         // Decode `b common_trampoline` at stub_off + 8 -> page.offset
         let imm26_c = (((to_common & 0x03ff_ffff) as i32) << 6) >> 6;
         assert_eq!(((stub_off + 8) as i64 + (imm26_c as i64) * 4) as u64, page.offset);
+    }
+
+    #[test]
+    fn elf_verify_accepts_coalesced_same_perm_cache_pt_loads() {
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!(
+            "hm_cache_elf_verify_coalesced_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p0_bytes = vec![0x11u8; PAGE as usize];
+        let p1_bytes = vec![0x22u8; PAGE as usize];
+        let p2_bytes = vec![0x33u8; PAGE as usize];
+        let p0_path = dir.join("p0.bin");
+        let p1_path = dir.join("p1.bin");
+        let p2_path = dir.join("p2.bin");
+        std::fs::write(&p0_path, &p0_bytes).unwrap();
+        std::fs::write(&p1_path, &p1_bytes).unwrap();
+        std::fs::write(&p2_path, &p2_bytes).unwrap();
+
+        let pieces = vec![
+            super::super::elf_builder::CacheElfPiece {
+                cache_offset: 0,
+                size: PAGE,
+                protection: 5, // R|X (contiguous with piece 1 -> merged into one PT_LOAD)
+                path: p0_path,
+            },
+            super::super::elf_builder::CacheElfPiece {
+                cache_offset: PAGE,
+                size: PAGE,
+                protection: 5, // R|X
+                path: p1_path,
+            },
+            super::super::elf_builder::CacheElfPiece {
+                cache_offset: PAGE * 3,
+                size: PAGE,
+                protection: 1, // R
+                path: p2_path,
+            },
+        ];
+
+        let lib = dir.join("libhm_ioscache.so");
+        let region_size = PAGE * 8;
+        let summary = super::super::elf_builder::write_cache_elf(
+            &lib,
+            "libhm_ioscache.so",
+            b"HMCACHE1_TEST_DESC",
+            b"",
+            region_size,
+            1,
+            &pieces,
+        )
+        .expect("write_cache_elf must succeed");
+
+        let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+        let ranges = vec![
+            Range {
+                address: 0x180000000,
+                offset: 0,
+                size: PAGE,
+                path: PathBuf::new(),
+                file_offset: 0,
+                protection: 5,
+                initial_protection: 5,
+                data_offset: None,
+                original_sha256: sha(&p0_bytes),
+                packed_sha256: sha(&p0_bytes),
+            },
+            Range {
+                address: 0x180000000 + PAGE,
+                offset: PAGE,
+                size: PAGE,
+                path: PathBuf::new(),
+                file_offset: PAGE,
+                protection: 5,
+                initial_protection: 5,
+                data_offset: None,
+                original_sha256: sha(&p1_bytes),
+                packed_sha256: sha(&p1_bytes),
+            },
+            Range {
+                address: 0x180000000 + PAGE * 3,
+                offset: PAGE * 3,
+                size: PAGE,
+                path: PathBuf::new(),
+                file_offset: PAGE * 3,
+                protection: 1,
+                initial_protection: 1,
+                data_offset: None,
+                original_sha256: sha(&p2_bytes),
+                packed_sha256: sha(&p2_bytes),
+            },
+        ];
+
+        elf_verify(
+            &lib,
+            &ranges,
+            summary.cache_start,
+            region_size,
+            summary.data_vaddr,
+            None,
+        )
+        .expect("elf_verify must accept coalesced contiguous same-perm PT_LOADs");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

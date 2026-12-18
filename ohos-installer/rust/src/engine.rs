@@ -685,11 +685,24 @@ impl OhosInstallerEngine {
     }
 
     pub fn refresh_device(&self, addr: &str) -> Result<DeviceStatus, String> {
-        let model = self
+        let model_raw = self
             .run_hdc(Some(addr), &["shell", "param", "get", "const.product.model"])
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+            .unwrap_or_default();
+        let model_lower = model_raw.to_ascii_lowercase();
+        let model = if model_raw.contains("[E0")
+            || model_raw.contains("[Fail]")
+            || model_lower.contains("unauthorized")
+            || model_lower.contains("not set")
+        {
+            String::new()
+        } else {
+            model_raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_string()
+        };
         let udid_raw = self
             .run_hdc(Some(addr), &["shell", "bm", "get", "-u"])
             .unwrap_or_default();
@@ -705,6 +718,7 @@ impl OhosInstallerEngine {
             if let Ok(mut d) = self.device.lock() {
                 d.connected = false;
                 d.addr = addr.to_string();
+                d.model.clear();
                 d.last_error = msg.clone();
             }
             return Err(msg);
