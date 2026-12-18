@@ -7,7 +7,8 @@
    - 将 [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) 紧急回收水位下调至 `3400 MB`（`3500 MB` 以上 400ms 周期唤醒），并将 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) `ReclaimRssEmergency` 触发阈值收紧至 `3300 MB -> 2900 MB`，为 `GPU` 分配 `IOSurface` 留出充足余量。
 3. **真机验证（`MRT-AL10`, `vCode 1000820`）**：
    - `cargo test --manifest-path runtime/Cargo.toml --lib darwin::semaphore`：**5 passed / 0 failed**（0 warning）；
-   - 真机冷启进入 Safari 打开 `https://www.apple.com/`：`com.apple.WebKit.GPU` 成功打开 `IOSurfaceRoot` 并加载 `QuartzCore.framework/default.metallib`，`MobileSafari` + `WebContent` + `GPU` + `Networking` 全链路零崩溃、`VmRSS = 4.17–4.28 GB`（`0` 次 `RSS_THRESHOLD_KILLER`），截屏实证 **Apple 官网首页图文、SF Pro Web 字体、Retina Hero 图片与 Liquid Glass 底栏全部像素级完整渲染**。
+   - **原生 Safari (`https://www.apple.com/`)**：冷启进入 Safari 打开 `https://www.apple.com/`，`com.apple.WebKit.GPU` 成功打开 `IOSurfaceRoot` 并加载 `QuartzCore.framework/default.metallib`，`MobileSafari` + `WebContent` + `GPU` + `Networking` 全链路零崩溃、`VmRSS = 4.17–4.28 GB`（`0` 次 `RSS_THRESHOLD_KILLER`），截屏实证 Apple 官网首页图文、SF Pro Web 字体、Retina Hero 图片与 Liquid Glass 底栏全部像素级完整渲染；
+   - **Candy Crush Saga (`com.midasplayer.apps.candycrushsaga`)**：干净重启后 `VmRSS = 3.57 GB`，主界面 60 FPS 正常渲染，点击 **Play** 成功弹出并像素级渲染原生 `WKWebView` 隐私条款页（`gdpr/toupp.html` "Terms of Use"），点击 **ACCEPT** 成功通过条款页并触发系统 Liquid Glass ATT 授权弹窗（当前发现系统 TCC 弹窗点击暂未响应，待下一步排查 `SpringBoard` 弹窗触控命中）。
 
 ### 2026-12-18 真机验证（`vCode 1000816`–`1000818`）：打通 iOS 27 `com.apple.WebKit.Networking`（`NWURLSession`）全链路实时加载 `https://www.apple.com/`
 
