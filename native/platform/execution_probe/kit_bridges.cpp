@@ -13,7 +13,6 @@
 #include "kits/iconservices/iconservices_kit.h"
 #include "kits/localauth/localauth_kit.h"
 #include "kits/location/location_kit.h"
-#include "kits/logging/logging_kit.h"
 #include "kits/motion/motion_kit.h"
 #include "kits/network/dns_kit.h"
 #include "kits/network/urlsession_kit.h"
@@ -51,7 +50,6 @@ void CleanupSessionKitBridges()
     kits::ResetControlCenterKit();
     kits::ResetFoundationKit();
     kits::ResetOpenGLESKit();
-    kits::ResetLoggingKit();
     kits::ResetDocumentPickerKit();
     kits::ResetDragKit();
     kits::ResetShareKit();
@@ -82,7 +80,6 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallBluetoothKit(calls) ? 1 : 0;
     installedNow += kits::InstallControlCenterKit(calls) ? 1 : 0;
     installedNow += kits::InstallOpenGLESKit(calls) ? 1 : 0;
-    installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
     installedNow += kits::InstallDocumentPickerKit(calls) ? 1 : 0;
     installedNow += kits::InstallDragKit(calls) ? 1 : 0;
     installedNow += kits::InstallShareKit(calls) ? 1 : 0;
@@ -105,7 +102,6 @@ void EnsureHeadlessWidgetKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallFoundationKit(calls);
     installedNow += kits::InstallLocationKit(calls) ? 1 : 0;
     installedNow += kits::InstallCloudKitAndCoreData(calls);
-    installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
     installedNow += kits::InstallDnsKit(calls) ? 1 : 0;
     installedNow += kits::InstallUrlSessionKit(calls) ? 1 : 0;
     installedNow += kits::InstallSecurityKit(calls) ? 1 : 0;

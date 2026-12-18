@@ -8,7 +8,6 @@
 #include "kits/foundation/foundation_kit.h"
 #include "kits/iconservices/iconservices_kit.h"
 #include "kits/location/location_kit.h"
-#include "kits/logging/logging_kit.h"
 #include "kits/network/dns_kit.h"
 #include "kits/network/urlsession_kit.h"
 #include "kits/opengles/opengles_kit.h"
@@ -376,8 +375,9 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 if (isUserApp) {
                     InstallExceptionObserver();
                     InstallKeyboardNotifDiag(ccCalls);
-                    EnsureJsvmBridgeInstalled(ccCalls);
-                    (void)hm::probe::kits::InstallLoggingKit(ccCalls);
+                    // Native JavaScriptCore LLInt runs without JIT and preserves
+                    // ObjC block / JSExport bindings (e.g. `require`), whereas the
+                    // JSVM bridge currently drops non-JSON bindings.
                     (void)hm::probe::kits::InstallAppTrackingKit(ccCalls);
                     (void)hm::probe::kits::InstallStoreKit(ccCalls);
                     // WKWebView -> ArkWeb override is disabled in simulator mode:
