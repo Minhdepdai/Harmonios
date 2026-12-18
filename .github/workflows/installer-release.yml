@@ -3,38 +3,10 @@ name: Harmonios Package Installer (HarmonyOS HAP)
 on:
   push:
     branches:
-      - main
+      - '**'
     tags:
-      - 'installer-v*'
-    paths:
-      - 'ohos-installer/**'
-      - 'harmonios/**'
-      - 'hmruntime/**'
-      - 'native/**'
-      - 'runtime/**'
-      - 'ioscache/**'
-      - 'templates/apphost/**'
-      - 'tools/converter/**'
-      - 'tools/installer-core/**'
-      - 'tools/installer/ext/**'
-      - 'crates/harmonios-format/**'
-      - 'AppScope/**'
-      - '.github/workflows/installer-release.yml'
+      - '**'
   pull_request:
-    paths:
-      - 'ohos-installer/**'
-      - 'harmonios/**'
-      - 'hmruntime/**'
-      - 'native/**'
-      - 'runtime/**'
-      - 'ioscache/**'
-      - 'templates/apphost/**'
-      - 'tools/converter/**'
-      - 'tools/installer-core/**'
-      - 'tools/installer/ext/**'
-      - 'crates/harmonios-format/**'
-      - 'AppScope/**'
-      - '.github/workflows/installer-release.yml'
   workflow_dispatch:
     inputs:
       ohos_sdk_version:
@@ -223,7 +195,7 @@ jobs:
           unzip -l "$HAP" | grep -q "resources/rawfile/templates/guest-shell-unsigned.hap"
           unzip -l "$HAP" | grep -q "resources/rawfile/templates/ioscache-shell-unsigned.hsp"
           unzip -l "$HAP" | grep -q "libs/arm64-v8a/libhm_installer.so"
-          (cd ohos-installer/dist && sha256sum *.hap > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd ohos-installer/dist && sha256sum *.hap > SHA256SUMS-installer.txt && cat SHA256SUMS-installer.txt)
 
       - name: Upload Installer HAP artifact
         uses: actions/upload-artifact@v4
@@ -231,13 +203,13 @@ jobs:
           name: harmonios-ohos-installer-unsigned
           path: |
             ohos-installer/dist/Installer-*-unsigned.hap
-            ohos-installer/dist/SHA256SUMS.txt
+            ohos-installer/dist/SHA256SUMS-installer.txt
           if-no-files-found: error
 
   release:
     name: Publish Installer Release
     needs: [package-installer]
-    if: startsWith(github.ref, 'refs/tags/installer-v')
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - name: Download installer artifacts
