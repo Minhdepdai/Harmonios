@@ -1533,10 +1533,35 @@ pub fn write_cache_elf(
         .unwrap_or(0);
     let need_reserve = max_end <= tail;
 
+    // Coalesce strictly contiguous, same-permission cache pieces into single PT_LOAD
+    // segments (preserving exact 16 KiB alignment, VA layout, and XPM W^X invariants).
+    struct MergedPieceLoad {
+        flags: u32,
+        cache_offset: u64,
+        size: u64,
+        first_piece_idx: usize,
+    }
+    let mut merged_loads: Vec<MergedPieceLoad> = Vec::with_capacity(pieces.len());
+    for (i, p) in pieces.iter().enumerate() {
+        let flags = darwin_prot_to_elf_flags(p.protection);
+        if let Some(last) = merged_loads.last_mut() {
+            if last.flags == flags && last.cache_offset + last.size == p.cache_offset {
+                last.size += p.size;
+                continue;
+            }
+        }
+        merged_loads.push(MergedPieceLoad {
+            flags,
+            cache_offset: p.cache_offset,
+            size: p.size,
+            first_piece_idx: i,
+        });
+    }
+
     // Program headers:
-    // PHDR + LOAD(R header/descriptor/data) + LOAD(RW .dynamic) + N*LOAD(pieces)
+    // PHDR + LOAD(R header/descriptor/data) + LOAD(RW .dynamic) + M*LOAD(merged pieces)
     // + optional LOAD(reserve NOBITS) + DYNAMIC + GNU_STACK + NOTE
-    let phnum = 6 + pieces.len() + usize::from(need_reserve);
+    let phnum = 6 + merged_loads.len() + usize::from(need_reserve);
     let phdr_bytes = (phnum * 56) as u64;
 
     // Exported symbols (all defined in R/piece sections, zero undefined symbols)
@@ -1699,16 +1724,16 @@ pub fn write_cache_elf(
         p_memsz: size_dynamic,
         p_align: PAGE_4K,
     });
-    for (i, p) in pieces.iter().enumerate() {
-        let vaddr = cache_start + p.cache_offset;
+    for m in &merged_loads {
+        let vaddr = cache_start + m.cache_offset;
         phdrs.push(Phdr {
             p_type: PT_LOAD,
-            p_flags: darwin_prot_to_elf_flags(p.protection),
-            p_offset: piece_foffs[i],
+            p_flags: m.flags,
+            p_offset: piece_foffs[m.first_piece_idx],
             p_vaddr: vaddr,
             p_paddr: vaddr,
-            p_filesz: p.size,
-            p_memsz: p.size,
+            p_filesz: m.size,
+            p_memsz: m.size,
             p_align: PAGE_16K,
         });
     }
@@ -2828,6 +2853,101 @@ mod tests {
         assert_eq!(u16le(&elf, 16), ET_DYN);
         assert_eq!(u16le(&elf, 18), EM_AARCH64);
         assert!(summary.cache_start.is_multiple_of(PAGE_16K));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_contiguous_same_perm_cache_pt_loads() {
+        let dir = std::env::temp_dir().join(format!(
+            "hm_elf_cache_merge_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p0 = dir.join("p0.bin");
+        let p1 = dir.join("p1.bin");
+        let p2 = dir.join("p2.bin");
+        let p3 = dir.join("p3.bin");
+        std::fs::write(&p0, vec![0x11u8; 0x4000]).unwrap();
+        std::fs::write(&p1, vec![0x22u8; 0x4000]).unwrap();
+        std::fs::write(&p2, vec![0x33u8; 0x4000]).unwrap();
+        std::fs::write(&p3, vec![0x44u8; 0x4000]).unwrap();
+        let out = dir.join("libhm_ioscache.so");
+
+        // p0 (0x0000, RX) + p1 (0x4000, RX) -> merged into 1 PT_LOAD (size 0x8000)
+        // p2 (0x8000, R)                    -> different perm, NOT merged
+        // p3 (0x10000, R)                   -> VA gap (0x4000), NOT merged
+        let summary = write_cache_elf(
+            &out,
+            "libhm_ioscache.so",
+            b"HMCACHE3descriptor",
+            b"DATA",
+            0x20000,
+            1,
+            &[
+                CacheElfPiece {
+                    cache_offset: 0x0,
+                    size: 0x4000,
+                    protection: 5,
+                    path: p0,
+                },
+                CacheElfPiece {
+                    cache_offset: 0x4000,
+                    size: 0x4000,
+                    protection: 5,
+                    path: p1,
+                },
+                CacheElfPiece {
+                    cache_offset: 0x8000,
+                    size: 0x4000,
+                    protection: 1,
+                    path: p2,
+                },
+                CacheElfPiece {
+                    cache_offset: 0x10000,
+                    size: 0x4000,
+                    protection: 1,
+                    path: p3,
+                },
+            ],
+        )
+        .unwrap();
+
+        let elf = std::fs::read(&out).unwrap();
+        let phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let phentsize = u16le(&elf, 54) as usize;
+        let phnum = u16le(&elf, 56) as usize;
+        let mut piece_loads = Vec::new();
+        for i in 0..phnum {
+            let base = phoff + i * phentsize;
+            let p_type = u32::from_le_bytes(elf[base..base + 4].try_into().unwrap());
+            if p_type != PT_LOAD {
+                continue;
+            }
+            let p_flags = u32::from_le_bytes(elf[base + 4..base + 8].try_into().unwrap());
+            let p_offset = u64::from_le_bytes(elf[base + 8..base + 16].try_into().unwrap());
+            let p_vaddr = u64::from_le_bytes(elf[base + 16..base + 24].try_into().unwrap());
+            let p_filesz = u64::from_le_bytes(elf[base + 32..base + 40].try_into().unwrap());
+            if p_vaddr >= summary.cache_start && p_filesz > 0 {
+                piece_loads.push((p_flags, p_offset, p_vaddr, p_filesz));
+            }
+        }
+        assert_eq!(piece_loads.len(), 3, "expected 4 pieces to coalesce into 3 PT_LOADs");
+        // First merged RX load covers p0 + p1 contiguously with exact bytes.
+        assert_eq!(piece_loads[0].0, PF_R | PF_X);
+        assert_eq!(piece_loads[0].2, summary.cache_start);
+        assert_eq!(piece_loads[0].3, 0x8000);
+        let merged_off = piece_loads[0].1 as usize;
+        assert!(elf[merged_off..merged_off + 0x4000].iter().all(|&b| b == 0x11));
+        assert!(elf[merged_off + 0x4000..merged_off + 0x8000].iter().all(|&b| b == 0x22));
+        // Second load (p2) is R at +0x8000.
+        assert_eq!(piece_loads[1].0, PF_R);
+        assert_eq!(piece_loads[1].2, summary.cache_start + 0x8000);
+        assert_eq!(piece_loads[1].3, 0x4000);
+        // Third load (p3) is R at +0x10000 (not merged due to VA gap).
+        assert_eq!(piece_loads[2].0, PF_R);
+        assert_eq!(piece_loads[2].2, summary.cache_start + 0x10000);
+        assert_eq!(piece_loads[2].3, 0x4000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

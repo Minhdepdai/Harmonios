@@ -1,3 +1,16 @@
+### 2026-12-18 审查与验证（P0-2）：Converter 侧合并 `libhm_ioscache.so` 连续同权限 `PT_LOAD` 段（含 HarmonyOS XPM 边界实测）
+
+1. **`libhm_ioscache.so` `PT_LOAD` 现状精确审查（iOS 27 `24A437` 2.48 GB 实盘镜像）**：
+   - 总计 **287 个 `PT_LOAD`**（`PF_R|PF_X`: 284、`PF_R`: 2、`PF_R|PF_W`: 1）；
+   - 其中 **28 对严格连续、同权限、16 KiB 对齐**（`gap_va == 0 && gap_off == 0`），合并后零磁盘膨胀降至 **259 个 `PT_LOAD`**（节省 ~10% `PT_LOAD` / 约 1,000–1,300 VMAs @ 46 procs）；
+   - 其余 **246 个 > 1 MiB 间隔**与 9 个 ≤ 64 KiB 间隔均为 `dyld_shared_cache` 中交错穿插的 `__DATA` / `__DATA_CONST` / `__LINKEDIT` 虚拟空洞（由 `cache-data.pack` / `HmDataPager` 映射），不可跨洞合并。
+2. **Converter 侧合并实现与单测（[elf_builder.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/elf_builder.rs)）**：
+   - 在 `write_cache_elf` 构建程序头前，合并严格连续（`last.cache_offset + last.size == p.cache_offset`）、同权限（`last.flags == flags`）、16 KiB 对齐的 `CacheElfPiece` 为单个 `PT_LOAD`（严格维持 W^X、`elf_verify` 逐段 SHA-256 校验与 16 KiB 文件/虚拟对齐）；
+   - 新增单测 `merges_contiguous_same_perm_cache_pt_loads`，`cargo test --manifest-path tools/converter/Cargo.toml --lib` **93 passed / 0 failed**。
+3. **HarmonyOS XPM 关键踩坑实证（`MRT-AL10`, `vCode 1000822`）**：
+   - 实测在运行时 [signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp) 对磁盘上**未合并**的已签名 `libhm_ioscache.so` 动态合并相邻 `lazyExecSegments` 时，HarmonyOS XPM 会拒绝跨越原签名 ELF `PT_LOAD` 边界的单次 `mmap(PROT_READ|PROT_EXEC)`（导致 `PrepareCacheView` 读取首段触发 `SIGSEGV(SEGV_MAPERR)@cache+0x482000`）；
+   - 结论：**`PT_LOAD` 合并必须在 Converter 打包签名之前完成**（已回退运行时 `signed_guest_view.cpp` 合并，保留 Converter 侧 `elf_builder.rs` 合并；重编 `libhm_ioscache.so` 并签名后自动生效）。
+
 ### 2026-12-18 真机验证（`vCode 1000821`，P0-1）：`SimPssBreakdown` / `VmaBreakdown` 精细拆账（`other=0 MB`、`other=18 VMA`）
 
 1. **改造内容（[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)）**：
