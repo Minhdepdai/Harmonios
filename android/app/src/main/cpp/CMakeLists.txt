@@ -62,7 +62,6 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/execute.cpp"
     "${HM_ROOT}/native/platform/execution_probe/input.cpp"
     "${HM_ROOT}/native/platform/execution_probe/display.cpp"
-    "${HM_ROOT}/native/platform/execution_probe/render_server.cpp"
     "${HM_ROOT}/native/platform/execution_probe/result.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene_events.cpp"
@@ -117,7 +116,6 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/vpm_daemons.cpp"
     "${HM_ROOT}/native/platform/vpm_simulator.cpp"
     "${HM_ROOT}/native/platform/guest_network.cpp"
-    "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp"
     "${HM_ROOT}/native/platform/data_pager.cpp"
     "${HM_ROOT}/native/platform/target_image.cpp"
@@ -210,7 +208,6 @@ endif()
 target_include_directories(harmonios PRIVATE
     "${HM_DARWIN_DIR}"
     "${HM_BOOTSTRAP_DIR}"
-    "${HM_ROOT}/include"
     "${HM_ROOT}/native/include"
     "${HM_ROOT}/native/platform"
     "${HM_ROOT}/native/platform/execution_probe"

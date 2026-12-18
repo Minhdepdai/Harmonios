@@ -22,7 +22,7 @@ add_library(multiguest_kernel SHARED
     "${HM_ROOT}/native/platform/guest_files.cpp")
 target_compile_definitions(multiguest_kernel PRIVATE HM_MULTIGUEST_NAPI=1 HM_SIGNAL_ROUTER_PIN_MODULE=1)
 target_include_directories(multiguest_kernel PRIVATE
-    "${HM_ROOT}/native/include" "${HM_ROOT}/native/platform" "${HM_ROOT}/include")
+    "${HM_ROOT}/native/include" "${HM_ROOT}/native/platform")
 target_link_options(multiguest_kernel PRIVATE "-Wl,--gc-sections")
 target_link_libraries(multiguest_kernel PRIVATE "${HM_RUNTIME_ARCHIVE}" libace_napi.z.so libhilog_ndk.z.so dl m)
 
