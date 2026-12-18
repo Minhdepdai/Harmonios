@@ -241,57 +241,13 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     if (reg != 31) state.regs[reg] = expectedTsd;
     if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
         MarkAppCodeExecuted(pc);
-    const bool isFullSim = tlsSession.fullSimulatorProcess.load(std::memory_order_relaxed);
-#if defined(HM_HAS_AOT_TARGET)
-    if (!isFullSim && !guestWorker && isHeadless &&
-            CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
-            CurrentSession().appCodeExecuted.load(std::memory_order_acquire) &&
-            !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
-            !inspectingUiSnapshot) {
-        earlyHooksPending = true;
-        sceneResumePc = pc + 4;
-        state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-        trapCount.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-#endif
     state.pc = pc + 4;
     trapCount.fetch_add(1, std::memory_order_relaxed);
     const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, std::memory_order_relaxed) + 1;
     (void)fastTraps;
 #if defined(HM_HAS_AOT_TARGET)
-    if (!isFullSim && !guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
-            CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
-            HasPendingGuestTouch()) {
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-            "TSD trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
-            (unsigned long long)state.pc);
-        sceneResumePc = state.pc;
-        state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-    }
-#endif
-    static thread_local uint64_t gate4016GuestBegin = 0;
-    const bool gate4016Done = isFullSim || (gate4016GuestBegin == gBegin && gBegin != 0);
-    if (!gate4016Done && activeGuest && gBegin) {
-        gate4016GuestBegin = gBegin;
-        const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
-        const int werr = hm_guest_copy_out(activeGuest,
-            gBegin + 0x67024000ULL + 4016,
-            reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
-        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-            "TSDGate4016 early-write err=%{public}d", werr);
-    }
-#if defined(HM_HAS_AOT_TARGET)
-    if (isFullSim && activeProcess && guestTsdCache.valid &&
+    if (activeProcess && guestTsdCache.valid &&
             guestTsdCache.process == activeProcess) {
-        guestTsdCache.tlsCounter = &tlsSession.tlsFastTraps;
-        guestTsdCache.x18Matches = &tlsSession.tlsX18Matches;
-        guestTsdCache.session = &tlsSession;
-        guestTsdCache.fastReady = true;
-    } else if (gate4016GuestBegin == gBegin && activeProcess && guestTsdCache.valid &&
-            guestTsdCache.process == activeProcess &&
-            tlsSession.appCodeExecuted.load(std::memory_order_relaxed) &&
-            tlsSession.sceneEventSourceReady.load(std::memory_order_acquire)) {
         guestTsdCache.tlsCounter = &tlsSession.tlsFastTraps;
         guestTsdCache.x18Matches = &tlsSession.tlsX18Matches;
         guestTsdCache.session = &tlsSession;
@@ -323,15 +279,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
 {
     HmProcess *proc = activeProcess ? activeProcess : CurrentSession().g_activeProcess;
     const auto pc = static_cast<uintptr_t>(state.pc);
-    const bool isFullSim = CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed);
     const bool isHeadless = CurrentSession().headless.load(std::memory_order_relaxed);
-    const bool uiKitHeadlessAllowed = !isHeadless ||
-        CurrentSession().enteredUIApplicationMain.load(std::memory_order_acquire);
-    // Event delivery and frame callbacks already own the guest main RunLoop.
-    // A nested Apple wait must not become another bootstrap/touch trampoline.
-    // In Full Simulator Mode, real backboardd + SpringBoard own all UIKit scenes.
-    const bool sceneInjectionAllowed = !isFullSim && uiKitHeadlessAllowed && !inspectingUiSnapshot &&
-        !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
     if (!activeProbe || !proc) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
             "DispatchDarwinTrap unhandled: activeProbe=%{public}p proc=%{public}p pc=0x%{public}llx insn=0x%{public}x",
@@ -399,13 +347,10 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     if (instruction == 0xd43fffc0U) {
     if (pc == guestBegin + 0x491407cULL) {
         CurrentSession().enteredUIApplicationMain.store(true, std::memory_order_release);
-        const bool allowUiKitEarly = !isFullSim && !inspectingUiSnapshot &&
-            !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
         // UIApplicationMain is exclusively entered from the guest app's main().
         // Apps compiled without an entry-witness-compatible first instruction
         // (e.g. ObjC/C main() starting with `stp`) have HM_TARGET_ENTRY_WITNESS_INSTALLED == 0,
-        // so mark appCodeExecuted here (using LR if in AppCode) to unblock both
-        // early ObjC runtime hooks and CFRunLoopRun scene injection!
+        // so mark appCodeExecuted here (using LR if in AppCode).
         const uintptr_t callerPc = static_cast<uintptr_t>(hm_pac_strip_instruction(state.regs[30]));
         if (InAppCode(callerPc)) {
             MarkAppCodeExecuted(callerPc);
@@ -417,15 +362,10 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 "AppCode entered via UIApplicationMain (lr=0x%{public}llx, traps=%{public}llu)",
                 (unsigned long long)callerPc, (unsigned long long)trapCount.load(std::memory_order_relaxed));
         }
-        if (isFullSim && !guestWorker &&
+        if (!guestWorker &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
             simMetalRegisterPending = true;
-            sceneResumePc = pc + 4;
-            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-        } else if (!guestWorker && allowUiKitEarly && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
-            HM_TARGET_ENTRY_OFFSET != 16384) {
-            earlyHooksPending = true;
             sceneResumePc = pc + 4;
             state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
         } else {
@@ -435,34 +375,16 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         return true;
     }
     if (pc == guestBegin + 0x6d8d68ULL) {
-        // UIApplication and the original App entry now exist. Start scene
-        // delivery before the original continuous RunLoop begins.
-        if (!guestWorker && sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
-            sceneBootstrapAttempted = true;
-            uiSnapshot.attempted = true;
-            uiSnapshot.stage = 90;
-            sceneResumePc = pc + 4;
-            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-        } else {
-            state.pc = pc + 4;
-        }
+        state.pc = pc + 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     if (pc == guestBegin + 0x2eaff690ULL) {
-        // The packer replaces dispatch_main's initial NOP. This is a stable
-        // lifecycle boundary: UIApplication exists, but the main queue has not
-        // started its long-running service loop yet.
-        if (isFullSim && !guestWorker &&
+        // The packer replaces dispatch_main's initial NOP.
+        if (!guestWorker &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
             simMetalRegisterPending = true;
-            sceneResumePc = pc + 4;
-            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-        } else if (!guestWorker && sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
-            sceneBootstrapAttempted = true;
-            uiSnapshot.attempted = true;
-            uiSnapshot.stage = 90;
             sceneResumePc = pc + 4;
             state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
         } else {
@@ -485,18 +407,10 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 state.sp, state.regs, std::size(state.regs), HM_TARGET_ENTRY_ORIGINAL_WORD)) return false;
         CurrentSession().entryWitnessTrapCount.fetch_add(1, std::memory_order_relaxed);
         MarkAppCodeExecuted(pc);
-        const bool allowWidgetEarly = !isFullSim && isHeadless &&
-            CurrentSession().isWidgetExtension.load(std::memory_order_acquire);
-        if (isFullSim && !guestWorker &&
+        if (!guestWorker &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
             simMetalRegisterPending = true;
-            sceneResumePc = pc + 4;
-            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-        } else if (!guestWorker && (sceneInjectionAllowed || allowWidgetEarly) &&
-            !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
-            HM_TARGET_ENTRY_OFFSET != 16384) {
-            earlyHooksPending = true;
             sceneResumePc = pc + 4;
             state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
         } else {
@@ -523,20 +437,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     }
     if ((instruction & 0xfffffc1fU) == 0xd4294000U)
         return DispatchGuestTlsBreakpoint(context, instruction);
-    // Provision the QuartzCore render-server port global (verified write): the
-    // guest's mach_port_type gate then passes and CA connects to the local stub.
-    // Keep this one-time probe and the dynamic-session gate off the frequent
-    // TPIDRRO_EL0 trap path above.
-    // Ensure TSDGate4016 is written on first Darwin syscall even if TLS traps
-    // are eliminated in libhm_ioscache.so.
-    static thread_local uint64_t gate4016SyscallBegin = 0;
-    if (!isFullSim && gate4016SyscallBegin != gBegin && activeGuest && gBegin) {
-        gate4016SyscallBegin = gBegin;
-        const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
-        (void)hm_guest_copy_out(activeGuest,
-            gBegin + 0x67024000ULL + 4016,
-            reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
-    }
     const uint32_t curLogicalPid = CurrentSession().logicalPid;
     auto recordSyscallPerf = [fromFastSvc, curLogicalPid](int64_t num, bool isFast, uint64_t a1, uint64_t a3, uint64_t res) {
         static constexpr size_t kHistSize = 768; // maps syscall [-128 .. 639] -> [0 .. 767]
@@ -624,8 +524,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         }
     };
     const auto *fastGuest = CurrentSession().g_activeGuest;
-    if (instruction == 0xd42909a0 && proc && fastGuest && !inspectingUiSnapshot &&
-        (isFullSim || CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire))) {
+    if (instruction == 0xd42909a0 && proc && fastGuest && !inspectingUiSnapshot) {
         // Lock-free fast paths BEFORE acquiring the global guestGate mutex.
         // Eliminates cross-thread serialization across 10-16 Minecraft worker
         // threads during map/asset loading (madvise, swtch_pri, gettimeofday,
@@ -804,7 +703,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         }
     }
     DynamicGuestGateGuard dynamicGate;
-    if (activeGuest && !isFullSim) EnsureRenderServerPort(activeGuest, proc);
     MarkAppCodeExecuted(pc);
     if (instruction == 0xd4360020) {
         if (inspectingUiSnapshot) return false;
@@ -812,17 +710,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         // Recover from redundant lock aborts in interrupted guest threads by returning to caller.
         state.pc = state.regs[30];
         trapCount.fetch_add(1, std::memory_order_relaxed);
-#if defined(HM_HAS_AOT_TARGET)
-        if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
-                CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
-                HasPendingGuestTouch()) {
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-                "Lock trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
-                (unsigned long long)state.pc);
-            sceneResumePc = state.pc;
-            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-        }
-#endif
         return true;
     }
     if (instruction != 0xd42909a0) return false;
@@ -919,39 +806,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             (unsigned long long)frame.arguments[5], (unsigned long long)frame.arguments[6],
             (unsigned long long)frame.arguments[7]);
     }
-#if defined(HM_HAS_AOT_TARGET)
-    // A valid local port-set receive can now block indefinitely. Before the
-    // first scene exists (or when a guest touch is pending), turn only an audited RunLoop's initial blocking wait
-    // into a poll. A queued real message is still consumed; only an empty poll
-    // becomes the safe scene-delivery boundary below.
-    const bool touchPendingWait = HasPendingGuestTouch();
-    if (!guestWorker && sceneInjectionAllowed &&
-            (!sceneBootstrapAttempted || (touchPendingWait && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire))) && activeGuest &&
-            frame.number == -47 && (frame.arguments[1] & 3) == 2 &&
-            !(frame.arguments[1] & 0x100) &&
-            !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
-        if (touchPendingWait) {
-            frame.arguments[1] |= 0x100;
-        } else {
-            ++sceneBlockingCandidates;
-            lastSceneCandidateLr = state.regs[30];
-            lastSceneCandidateFp = state.regs[29];
-            lastSceneCandidateMatched = SceneIdleStackMatches(state);
-            if (lastSceneCandidateMatched) ++sceneStackMatched;
-            if (sceneBlockingCandidates <= 5) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "Blocking receive candidate: matched=%{public}d lr=0x%{public}llx fp=0x%{public}llx",
-                    lastSceneCandidateMatched ? 1 : 0, (unsigned long long)lastSceneCandidateLr,
-                    (unsigned long long)lastSceneCandidateFp);
-            }
-            if (lastSceneCandidateMatched) {
-                frame.arguments[1] |= 0x100;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "Polling first blocking RunLoop wait for scene delivery");
-            }
-        }
-    }
-#endif
     if (frame.number == 360) {
         uint32_t layout[2] {};
         if (hm_process_pthread_layout(proc, layout)) {
@@ -967,23 +821,17 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     const bool isSelfExit =
         frame.number == 1 /* SYS_exit */ ||
         (frame.number == 520 /* SYS_terminate_with_payload */ &&
-         (!isFullSim || frame.arguments[0] == 0 ||
+         (frame.arguments[0] == 0 ||
           static_cast<uint32_t>(frame.arguments[0]) == CurrentSession().logicalPid));
     if (isSelfExit) {
         const int exitCode = frame.number == 1 ? static_cast<int>(frame.arguments[0]) : 9;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Guest requested process exit via syscall %{public}lld (pid=%{public}llu status=%{public}d fullSim=%{public}d)",
+            "Guest requested process exit via syscall %{public}lld (pid=%{public}llu status=%{public}d)",
             static_cast<long long>(frame.number),
             static_cast<unsigned long long>(CurrentSession().logicalPid),
-            exitCode, isFullSim ? 1 : 0);
+            exitCode);
         CurrentSession().stopRequested.store(true, std::memory_order_release);
-        if (!isFullSim) {
-            kits::ResetAudioKit();
-        }
         hm_process_stop_threads(proc);
-        if (!isFullSim && hm_guest_registry_running_count() <= 1) {
-            ::_exit(exitCode & 0xff);
-        }
         cancelledByScheduler = true;
         return false;
     }
@@ -1316,8 +1164,8 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 (unsigned long long)frame.arguments[2],
                 (unsigned long long)(gBase && pc >= gBase ? pc - gBase : pc),
                 (unsigned long long)(gBase && state.regs[30] >= gBase ? hm_pac_strip_instruction(state.regs[30]) - gBase : state.regs[30]),
-                int(guestWorker), isFullSim ? 1 : 0);
-            if (!isFullSim || static_cast<int32_t>(frame.number) == 521) {
+                int(guestWorker), 1);
+            if (static_cast<int32_t>(frame.number) == 521) {
                 if (!inspectingUiSnapshot) unsupportedDarwinCall = true;
                 return false;
             }
@@ -1348,62 +1196,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 (unsigned long long)lastIdleTrapCount);
         }
     }
-    bool safeSceneIdle = false;
-    if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneFrameObserverReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted && uiSnapshot.window &&
-            CurrentSession().guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel)) {
-        // Coalesce host resize notifications; mutate UIKit only when the
-        // original guest main thread next reaches the audited scene boundary.
-        sceneBootstrapAttempted = false;
-        sceneRetryAfterNs = 0;
-        uiSnapshot.retryCount = 0;
-    }
-    const bool swiftUIReady = CurrentSession().g_swiftUIRedLayerReady.load(std::memory_order_acquire);
-#if defined(HM_HAS_AOT_TARGET)
-    if (!guestWorker && sceneInjectionAllowed && CurrentSession().appCodeExecuted && activeGuest &&
-            !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
-        if (!sceneBootstrapAttempted && idleMachReceive) {
-            safeSceneIdle = SceneIdleStackMatches(state);
-        } else if (swiftUIReady && uiSnapshot.retryCount < 5 && idleMachReceive &&
-                !CurrentSession().renderer->layerTarget.frames.load(std::memory_order_acquire)) {
-            safeSceneIdle = true;
-        } else if (!CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().g_establishedWindow.load(std::memory_order_acquire) && HasPendingGuestTouch()) {
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-                "Syscall trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
-                (unsigned long long)state.pc);
-            safeSceneIdle = true;
-        }
-    }
-#endif
-#if defined(HM_HAS_AOT_TARGET)
-    // dispatch_main can remain busy servicing real manager events and never
-    // reach a CFRunLoop timeout. A successful main-thread workqueue return is
-    // a scheduler boundary, not an arbitrary UIKit call-stack guess.
-    if (!guestWorker && sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && activeGuest &&
-            frame.number == 368 && (frame.arguments[0] == 4 || frame.arguments[0] == 0x40 ||
-                frame.arguments[0] == 0x100) && frame.result[0] == 0 &&
-            !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
-        safeSceneIdle = true;
-    }
-#endif
-    if (safeSceneIdle) {
-        const bool touchPending = HasPendingGuestTouch();
-        timespec now {};
-        if (!touchPending && !swiftUIReady && sceneRetryAfterNs && (!clock_gettime(CLOCK_MONOTONIC, &now)) &&
-                uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec < sceneRetryAfterNs) {
-            state.pc = resumePc;
-            trapCount.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-        CurrentSession().g_swiftUIRedLayerReady.store(false, std::memory_order_release);
-        // Deliver the initial scene from the same main-thread guest context that
-        // is already waiting for FrontBoard. The trampoline preserves every
-        // interrupted register and resumes after the completed Mach receive.
-        sceneBootstrapAttempted = true;
-        uiSnapshot.attempted = true;
-        uiSnapshot.stage = 90;
-        sceneResumePc = resumePc;
-        state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-    } else if (isFullSim && !guestWorker && !inspectingUiSnapshot &&
+    if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
             (frame.arguments[4] >> 32) == 2862 &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
@@ -1411,7 +1204,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         simMetalRegisterPending = true;
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-    } else if (isFullSim && !guestWorker && !inspectingUiSnapshot &&
+    } else if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
             (InAppCode(pc) || trapCount.load(std::memory_order_relaxed) >= 2000) &&
             !CurrentSession().exceptionObserverInstalled &&
@@ -1423,47 +1216,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         simExceptionObserverPending = true;
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-    } else if (!isFullSim && !guestWorker && !inspectingUiSnapshot &&
-            CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
-            frame.number == -47) {
-        // Apple .appex extensions have LC_MAIN inside Foundation (_NSExtensionMain)
-        // rather than app __TEXT, so install WidgetKit XPC bootstrap hooks once
-        // libnotify/ExtensionFoundation initializes, and intercept xpc_main's
-        // self-check 0x400002ce ONLY AFTER its reply has been drained from the
-        // thread's XPC reply port (otherwise the stale 0x400002ce error reply
-        // stays in the reply port FIFO and corrupts NSXPCListener's subsequent
-        // bootstrap_check_in 0x40000325!).
-        const uint32_t widgetMsgId = static_cast<uint32_t>(frame.arguments[4] >> 32);
-        const bool rcvCompleted = ((frame.arguments[1] & 2ULL) != 0) && (frame.result[0] == 0);
-        bool triggerEarlyHooks = false;
-        bool triggerDirectStart = false;
-        if (!CurrentSession().widgetExtListenerStarted.load(std::memory_order_acquire)) {
-            if (CurrentSession().widgetExtAwaitReplyDrain.load(std::memory_order_acquire)) {
-                if (rcvCompleted) {
-                    CurrentSession().widgetExtAwaitReplyDrain.store(false, std::memory_order_release);
-                    triggerDirectStart = true;
-                }
-            } else if (widgetMsgId == 0x400002ceU) {
-                if (rcvCompleted) {
-                    triggerDirectStart = true;
-                } else {
-                    CurrentSession().widgetExtAwaitReplyDrain.store(true, std::memory_order_release);
-                }
-            } else if (!CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
-                    rcvCompleted && (widgetMsgId == 0x401U || widgetMsgId == 0x400002c7U)) {
-                triggerEarlyHooks = true;
-            }
-        }
-        if (triggerDirectStart || triggerEarlyHooks) {
-            if (triggerDirectStart) {
-                CurrentSession().widgetExtDirectStart.store(true, std::memory_order_release);
-            }
-            earlyHooksPending = true;
-            sceneResumePc = resumePc;
-            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-        } else {
-            state.pc = resumePc;
-        }
     } else {
         state.pc = resumePc;
     }

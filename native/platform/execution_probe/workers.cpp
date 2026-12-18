@@ -402,16 +402,6 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             if (!workerParked) {
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
                 worker.signal = caughtSignal; worker.syscall = lastSyscall;
-                const bool isFullSim =
-                    CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed);
-                const bool startupFault = !isFullSim &&
-                    !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed);
-                if (startupFault) {
-                    ++worker.startupFaults;
-                    worker.primaryFault = worker.startupFaults == 1;
-                    worker.retired = worker.startupFaults >= 2;
-                }
-                const bool retireWorker = startupFault && !worker.retired;
                 if (lastSyscall == 521 && activeGuest && faultArguments[4]) {
                     char abortReason[128] {};
                     for (size_t i = 0; i + 1 < sizeof(abortReason); ++i) {
@@ -505,7 +495,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     faultFrameCount > 3 ? (unsigned long long)faultFrames[3] : 0ULL,
                     faultFrameCount > 4 ? (unsigned long long)faultFrames[4] : 0ULL,
                     faultFrameCount > 5 ? (unsigned long long)faultFrames[5] : 0ULL);
-                if (isFullSim) {
+                {
                     const std::string fullDiag = detail.str();
                     const std::string diagSnippet = fullDiag.substr(0, 700);
                     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
@@ -562,12 +552,6 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                         0, std::memory_order_release);
                 }
                 if (managerEvent) {
-                    if (!isFullSim) {
-                        managerPoisoned.store(true, std::memory_order_release);
-                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
-                            "Disabled further dispatch manager deliveries after worker=%{public}llu fault signal=%{public}d",
-                            (unsigned long long)id, worker.signal);
-                    }
                     hm_process_finish_manager(process);
                 }
                 if (timerEvent) hm_process_finish_timer(process);
@@ -590,13 +574,6 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                         std::memcpy(reinterpret_cast<void *>(self + tsd + dq),
                             &zero, sizeof(zero));
                     }
-                }
-                if (retireWorker) {
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
-                        "Retired startup worker=%{public}llu after a bounded guest fault; root remains live",
-                        (unsigned long long)id);
-                    GuestWaitLeave();
-                    break;
                 }
             }
             GuestWaitLeave();
