@@ -402,18 +402,29 @@ pub fn parse_hidumper_mem(text: &str) -> MemSnapshot {
 }
 
 pub fn parse_hilog_raw(line: &str) -> Option<(LogEntry, String)> {
-    // Format: "12-05 01:55:34.662 20935 24806 I A0484D/fun.oboard.harmonios/HarmoniosClock: msg"
-    let mut parts = line.splitn(6, char::is_whitespace);
-    let date = parts.next()?;
+    // Format: "12-18 14:44:24.657  7790 29183 I A0484D/fun.oboard.harmonios/HarmoniosSim: msg"
+    // Note: 4-digit PIDs/TIDs are right-aligned with multiple spaces in hilog!
+    let mut rest = line.trim_start();
+    fn take_token<'a>(s: &mut &'a str) -> Option<&'a str> {
+        let trimmed = s.trim_start();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let tok = &trimmed[..end];
+        *s = &trimmed[end..];
+        Some(tok)
+    }
+    let date = take_token(&mut rest)?;
     if date.len() != 5 || !date.contains('-') {
         return None;
     }
-    let time = parts.next()?;
-    let pid = parts.next()?.parse::<u64>().ok()?;
-    let tid = parts.next()?.parse::<u64>().ok()?;
-    let level = parts.next()?;
-    let rest = parts.next()?.trim_start();
-    let (domain_tag, msg) = rest.split_once(':')?;
+    let time = take_token(&mut rest)?;
+    let pid = take_token(&mut rest)?.parse::<u64>().ok()?;
+    let tid = take_token(&mut rest)?.parse::<u64>().ok()?;
+    let level = take_token(&mut rest)?;
+    let body = rest.trim_start();
+    let (domain_tag, msg) = body.split_once(':')?;
     let tag = domain_tag.rsplit('/').next()?.trim();
     let msg_trimmed = msg.trim();
     let capped: String = msg_trimmed.chars().take(400).collect();
@@ -1300,6 +1311,12 @@ pub fn parse_sim_fps_1s(msg: &str, now: f64, out: &mut VpmPerfSnapshot) -> bool 
             }
         }
         out.top_gpu_pids = pids;
+        if out.draws_per_sec == 0 && !out.top_gpu_pids.is_empty() {
+            out.draws_per_sec = out.top_gpu_pids.iter().map(|p| p.draws as u64).sum();
+        }
+        if out.passes_per_sec == 0 && !out.top_gpu_pids.is_empty() {
+            out.passes_per_sec = out.top_gpu_pids.iter().map(|p| p.passes as u64).sum();
+        }
         if let Some(b_idx) = body.find("bbMs(") {
             if let Some(b_end) = body[b_idx..].find(')') {
                 let bb = &body[b_idx + 5..b_idx + b_end];
@@ -1539,5 +1556,17 @@ record sample:
 
         assert!(parse_darwin_traps("traps/s=8420 (fast=6568 slow=1852) pids=[1:100]", &mut snap));
         assert!((snap.traps_slow_per_sec - 1852.0).abs() < 0.1);
+
+        // Regression test: 4-digit PID right-aligned with double space in real hilog output
+        let padded = "12-18 14:44:24.657  7790 29183 I A0484D/fun.oboard.harmonios/HarmoniosSim: SimFps1s frames=61 fps=60.6 vsyncHz=120 vsyncPeriodUs=8310 dtUs(p50=16062 p95=32121 p99=34297) presentUs(p50=762 p95=1105 p99=1231) draws=+0 passes=+0 topGpu=[44:61/732/1281/0ms 78:60/60/420/433ms bbMs(e=37/29 d=106 n=50 c=5 s=6 r=1) sw=10/1204/495]";
+        let (entry, _) = parse_hilog_raw(padded).expect("must parse double-space 4-digit PID");
+        assert_eq!(entry.pid, 7790);
+        assert_eq!(entry.tid, 29183);
+        assert_eq!(entry.tag, "HarmoniosSim");
+        let mut s2 = VpmPerfSnapshot::default();
+        assert!(parse_sim_fps_1s(&entry.msg, 200.0, &mut s2));
+        assert!((s2.fps - 60.6).abs() < 0.01);
+        assert_eq!(s2.draws_per_sec, 1281 + 420);
+        assert_eq!(s2.passes_per_sec, 732 + 60);
     }
 }
