@@ -255,3 +255,16 @@ pub extern "C" fn hm_ohos_inst_import_sileo_deb(deb_path: *const c_char) -> *mut
         Err(e) => err_json(e),
     }
 }
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_set_feature_flags(
+    wallpaper_enabled: bool,
+    widgets_enabled: bool,
+) -> *mut c_char {
+    match OhosInstallerEngine::get()
+        .and_then(|eng| eng.set_feature_flags(wallpaper_enabled, widgets_enabled))
+    {
+        Ok(flags) => ok_json(serde_json::to_value(flags).unwrap_or_default()),
+        Err(e) => err_json(e),
+    }
+}

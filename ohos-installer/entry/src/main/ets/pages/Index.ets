@@ -30,6 +30,7 @@ import {
   RECOMMENDED_IPSW_TITLE,
   RECOMMENDED_IPSW_URL,
   RootfsTreeEntry,
+  setFeatureFlags,
   setSileoEnabled,
   setTweaksEnabled,
   startFactoryReset,
@@ -101,6 +102,7 @@ struct Index {
   @State shortcutBusyId: string = '';
   @State jobCancelling: boolean = false;
   @State exportingLogs: boolean = false;
+  @State featuresSaving: boolean = false;
   @State rootfsTreeSheetVisible: boolean = false;
   @State rootfsTreeLoading: boolean = false;
   @State rootfsTreeError: string = '';
@@ -1295,6 +1297,30 @@ struct Index {
       this.showToast(this.tr(enabled ? $r('app.string.toast_tweaks_enabling') : $r('app.string.toast_tweaks_disabling')));
     } catch (err) {
       this.showToast(this.tr($r('app.string.common_action_failed'), String(err)));
+    }
+  }
+
+  private async onToggleFeature(kind: 'wallpaper' | 'widgets', enabled: boolean): Promise<void> {
+    if (!this.snapshot || this.featuresSaving) {
+      return;
+    }
+    const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
+    const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
+    const nextWallpaper = kind === 'wallpaper' ? enabled : curWallpaper;
+    const nextWidgets = kind === 'widgets' ? enabled : curWidgets;
+    if (nextWallpaper === curWallpaper && nextWidgets === curWidgets) {
+      return;
+    }
+    this.featuresSaving = true;
+    try {
+      await setFeatureFlags(nextWallpaper, nextWidgets);
+      await this.refreshSnapshotNow();
+      this.showToast(this.tr($r('app.string.features_saved_toast')));
+    } catch (err) {
+      await this.refreshSnapshotNow();
+      this.showToast(this.tr($r('app.string.features_save_failed'), String(err)));
+    } finally {
+      this.featuresSaving = false;
     }
   }
 
@@ -3431,8 +3457,84 @@ struct Index {
   }
 
   @Builder
+  private featuresCard() {
+    if (this.snapshot) {
+      Column({ space: 6 }) {
+        SectionHeader({
+          title: $r('app.string.features_section_title'),
+          trailing: $r('app.string.features_section_hint')
+        })
+
+        Column({ space: 12 }) {
+          Row({ space: 12 }) {
+            Column({ space: 2 }) {
+              Text($r('app.string.features_wallpaper_title'))
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+              Text($r('app.string.features_wallpaper_desc'))
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+                .maxLines(3)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Toggle({
+              type: ToggleType.Switch,
+              isOn: this.snapshot.features?.wallpaperEnabled ?? false
+            })
+              .selectedColor($r('sys.color.ohos_id_color_emphasize'))
+              .enabled(!this.featuresSaving && !this.snapshot.job.running)
+              .onChange((isOn: boolean) => {
+                this.onToggleFeature('wallpaper', isOn);
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Divider().color($r('app.color.border_subtle'))
+
+          Row({ space: 12 }) {
+            Column({ space: 2 }) {
+              Text($r('app.string.features_widgets_title'))
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+              Text($r('app.string.features_widgets_desc'))
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+                .maxLines(3)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Toggle({
+              type: ToggleType.Switch,
+              isOn: this.snapshot.features?.widgetsEnabled ?? false
+            })
+              .selectedColor($r('sys.color.ohos_id_color_emphasize'))
+              .enabled(!this.featuresSaving && !this.snapshot.job.running)
+              .onChange((isOn: boolean) => {
+                this.onToggleFeature('widgets', isOn);
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(20)
+      }
+      .width('100%')
+    }
+  }
+
+  @Builder
   private envTab() {
     Column({ space: 16 }) {
+      this.featuresCard()
       this.jailbreakCard()
       this.componentGridCard()
       this.ipswImportCard()

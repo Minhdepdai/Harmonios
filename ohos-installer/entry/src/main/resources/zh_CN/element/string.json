@@ -293,6 +293,15 @@
     { "name": "settings_export_logs_btn", "value": "导出并分享最近诊断日志 (.log)" },
     { "name": "settings_section_danger", "value": "危险操作" },
     { "name": "settings_danger_desc", "value": "清空 iOS 用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。" },
-    { "name": "settings_factory_reset_btn", "value": "恢复出厂设置" }
+    { "name": "settings_factory_reset_btn", "value": "恢复出厂设置" },
+
+    { "name": "features_section_title", "value": "性能与系统特性" },
+    { "name": "features_section_hint", "value": "重启模拟器生效" },
+    { "name": "features_wallpaper_title", "value": "动态壁纸" },
+    { "name": "features_wallpaper_desc", "value": "默认关闭。开启后将启动 PosterBoard 与动态壁纸渲染，会显著增加内存与 GPU 开销。" },
+    { "name": "features_widgets_title", "value": "桌面小组件" },
+    { "name": "features_widgets_desc", "value": "默认关闭。开启后将启动 chronod 与小组件渲染进程，会增加开机耗时与常驻内存。" },
+    { "name": "features_saved_toast", "value": "已保存设置，重启模拟器后生效" },
+    { "name": "features_save_failed", "value": "保存特性开关失败：%1$s" }
   ]
 }

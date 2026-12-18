@@ -64,6 +64,11 @@ export interface JailbreakStatus {
   localSileoDebReady?: boolean;
 }
 
+export interface SimFeatureFlags {
+  wallpaperEnabled: boolean;
+  widgetsEnabled: boolean;
+}
+
 export interface InstallerSnapshot {
   initialized: boolean;
   targetBundle: string;
@@ -77,6 +82,7 @@ export interface InstallerSnapshot {
   bundledVersionCode: number;
   runtimeUpdateAvailable: boolean;
   jailbreak?: JailbreakStatus;
+  features?: SimFeatureFlags;
   job: JobStatus;
 }
 
@@ -278,6 +284,14 @@ export function setTweaksEnabled(enabled: boolean): void {
 
 export function importSileoDeb(debPath: string): void {
   parseEnvelope<Object>(native.importSileoDeb(debPath));
+}
+
+export async function setFeatureFlags(
+  wallpaperEnabled: boolean,
+  widgetsEnabled: boolean
+): Promise<SimFeatureFlags> {
+  const raw = await native.setFeatureFlags(wallpaperEnabled, widgetsEnabled);
+  return parseEnvelope<SimFeatureFlags>(raw);
 }
 
 export function formatBytes(bytes: number, unknownLabel: string = 'Unknown'): string {

@@ -160,6 +160,8 @@ struct SimulatorState {
     std::mutex mutex;
     bool running = false;
     bool booting = false;
+    bool wallpaperEnabled = false;
+    bool widgetsEnabled = false;
     std::atomic<bool> unpackingRoot {false};
     std::atomic<uint64_t> unpackBytesDone {0};
     std::atomic<uint64_t> unpackBytesTotal {0};
@@ -2694,6 +2696,64 @@ bool IsHostFilesystemNoopBootTool(const std::string &exe)
            exe == "/usr/libexec/mobile_obliterator";
 }
 
+bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal)
+{
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t pos = raw.find(needle);
+    if (pos == std::string::npos) return defaultVal;
+    const size_t colon = raw.find(':', pos + needle.size());
+    if (colon == std::string::npos) return defaultVal;
+    size_t valPos = colon + 1;
+    while (valPos < raw.size() &&
+           (raw[valPos] == ' ' || raw[valPos] == '\t' || raw[valPos] == '\n' || raw[valPos] == '\r')) {
+        ++valPos;
+    }
+    if (raw.compare(valPos, 4, "true") == 0) return true;
+    if (raw.compare(valPos, 5, "false") == 0) return false;
+    return defaultVal;
+}
+
+const char *DisabledFeatureNameForSpawn(
+    const SimulatorState &sim,
+    const std::string &rawExe,
+    const std::vector<std::string> &argv)
+{
+    const std::string &arg1 = argv.size() > 1 ? argv[1] : std::string();
+    auto matchesAny = [&](std::initializer_list<const char *> needles) {
+        for (const char *n : needles) {
+            if (rawExe.find(n) != std::string::npos || arg1.find(n) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!sim.wallpaperEnabled && matchesAny({
+            "PosterBoard",
+            "MercuryPoster",
+            "CollectionsPoster",
+            "InfographPoster",
+            "PhotosPoster",
+            "LoadingPoster",
+            "NullPoster",
+            "LegacyPoster",
+            "PosterPlatformSupportBundleService",
+        })) {
+        return "wallpaper";
+    }
+    if (!sim.widgetsEnabled && matchesAny({
+            "/chronod",
+            "com.apple.chronod",
+            "WidgetRenderer",
+            "WeatherWidget",
+            "weather.widget",
+            "CalendarWidgetExtension",
+            "WidgetExtension",
+        })) {
+        return "widgets";
+    }
+    return nullptr;
+}
+
 extern "C" int32_t OnVpmFullSpawn(
     uint32_t pid,
     uint32_t ppid,
@@ -2733,6 +2793,29 @@ extern "C" int32_t OnVpmFullSpawn(
     {
         std::lock_guard<std::mutex> lock(sim.mutex);
         if (!sim.running) return 1; // EPERM
+        if (const char *disabledFeature = DisabledFeatureNameForSpawn(sim, rawExe, job.argv)) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "[sim-feature-disabled:%{public}s] pid=%{public}u ppid=%{public}u setexec=%{public}d exe=%{public}s arg1=%{public}s -> exit(0)",
+                disabledFeature, pid, ppid, setexec ? 1 : 0, rawExe.c_str(),
+                job.argv.size() > 1 ? job.argv[1].c_str() : "");
+            if (setexec) {
+                auto &callerSession = hm::probe::CurrentSession();
+                callerSession.stopRequested.store(true, std::memory_order_release);
+                if (auto *proc = callerSession.g_activeProcess) {
+                    hm_process_stop_threads(proc);
+                }
+            } else {
+                try {
+                    std::thread([pid]() {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        hm_vpm_mark_process_exited(pid, 0);
+                    }).detach();
+                } catch (...) {
+                    hm_vpm_mark_process_exited(pid, 0);
+                }
+            }
+            return 0;
+        }
         if (IsHostFilesystemNoopBootTool(rawExe) ||
             !ResolveSpawnTargetLocked(sim, rawExe, job.guestExecutable, job.hostExecutable, job.targetSoname)) {
             if (IsHostFilesystemNoopBootTool(rawExe)) {
@@ -3005,20 +3088,24 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             std::ifstream jbCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/jailbreak.json");
             if (jbCfg.is_open()) {
                 std::string raw((std::istreambuf_iterator<char>(jbCfg)), std::istreambuf_iterator<char>());
-                if (raw.find("\"sileoEnabled\"") != std::string::npos &&
-                    raw.find("true", raw.find("\"sileoEnabled\"")) != std::string::npos) {
-                    const size_t pos = raw.find("\"sileoEnabled\"");
-                    const size_t colon = raw.find(':', pos);
-                    if (colon != std::string::npos) {
-                        size_t valPos = colon + 1;
-                        while (valPos < raw.size() && (raw[valPos] == ' ' || raw[valPos] == '\t' || raw[valPos] == '\n' || raw[valPos] == '\r')) {
-                            ++valPos;
-                        }
-                        sileoBootEnabled = raw.compare(valPos, 4, "true") == 0;
-                    }
-                }
+                sileoBootEnabled = ParseJsonBoolField(raw, "sileoEnabled", false);
             }
         }
+        bool wallpaperEnabled = false;
+        bool widgetsEnabled = false;
+        {
+            std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
+            if (featCfg.is_open()) {
+                std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
+                wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
+                widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
+            }
+        }
+        sim.wallpaperEnabled = wallpaperEnabled;
+        sim.widgetsEnabled = widgetsEnabled;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "SimFeatures: wallpaper=%{public}d widgets=%{public}d",
+            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0);
         launchdJob.envp = {
             sileoBootEnabled
                 ? "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/sbin:/sbin:/usr/bin:/bin"

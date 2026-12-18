@@ -1,3 +1,16 @@
+### 2026-12-18 真机验证（`vCode 1000839`）：安装器新增「性能与系统特性」开关（默认关闭动态壁纸与桌面小组件）
+
+1. **模拟器侧特性开关拦截（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) & [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+   - 统一读取 `<iosRoot>/System/Library/Caches/harmonios/features.json`（字段 `wallpaperEnabled`、`widgetsEnabled`，文件缺失或字段缺失时**均默认为 `false`**）；
+   - [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 在裁剪 `launchd.plist` 时将 `wallpaper`/`widgets` 状态纳入 stamp 并按需从 `launchd.plist.orig` 重算，默认关闭态移除 `com.apple.PosterBoard` / `MercuryPoster` / `CollectionsPoster` 与 `com.apple.chronod` / `WidgetRenderer` / `WeatherWidget` / `CalendarWidgetExtension`；
+   - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 启动时打印 `SimFeatures: wallpaper=%d widgets=%d`，并在 `OnVpmFullSpawn` 中对已关闭特性的派生（`PosterBoard`/`*Poster*` 或 `chronod`/`WidgetRenderer*`/`*Widget*`）直接记录 `[sim-feature-disabled:*]` 并立即 `exit(0)`，零 VA 槽位与内存开销。
+2. **安装器侧持久化、同步与 UI（[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+   - 在 `PersistedState` / `InstallerSnapshot` 新增 `SimFeatureFlags`（`wallpaperEnabled` / `widgetsEnabled`，默认 `false`）与异步 NAPI 接口 `setFeatureFlags`，切换时本地持久化并经 HDC 同步 `features.json` 至模拟器容器；
+   - 在安装器「环境」页顶部新增「性能与系统特性」卡片（双原生 `Toggle` 开关，中/英双语提示重启模拟器生效）。
+3. **真机验收（`MRT-AL10`, `vCode 1000839`）**：
+   - 默认关闭态启动日志实证 `SimFeatures: wallpaper=0 widgets=0`，`WidgetRenderer-Default` 与 `MercuryPoster` 均被零开销拦截（`[sim-feature-disabled:*] -> exit(0)`），桌面干净渲染（`v839_off.jpeg`），稳态 `procs=45, VmRSS=2,876 MB, vmas=37,917`；
+   - 安装器「环境」页实拍确认「性能与系统特性」双开关正常展示且默认为关闭状态（`v839_inst.jpeg`）。
+
 ### 2026-12-18 真机验证（`vCode 1000836`）：接入 `HapticsKit` 到 VPM 模拟器并补齐 iOS 27 触感桥接
 
 1. **接入与扩展（[haptics_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/haptics/haptics_kit.cpp) & [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）**：

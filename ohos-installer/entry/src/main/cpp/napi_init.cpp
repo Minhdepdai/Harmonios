@@ -29,6 +29,7 @@ char *hm_ohos_inst_export_recent_logs(const char *out_dir);
 char *hm_ohos_inst_set_sileo_enabled(bool enabled);
 char *hm_ohos_inst_set_tweaks_enabled(bool enabled);
 char *hm_ohos_inst_import_sileo_deb(const char *deb_path);
+char *hm_ohos_inst_set_feature_flags(bool wallpaper_enabled, bool widgets_enabled);
 }
 
 namespace {
@@ -260,6 +261,23 @@ napi_value NapiImportSileoDeb(napi_env env, napi_callback_info info) {
     return TakeRustString(env, hm_ohos_inst_import_sileo_deb(path.c_str()));
 }
 
+napi_value NapiSetFeatureFlags(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    bool wallpaperEnabled = false;
+    bool widgetsEnabled = false;
+    if (argc >= 1) {
+        napi_get_value_bool(env, argv[0], &wallpaperEnabled);
+    }
+    if (argc >= 2) {
+        napi_get_value_bool(env, argv[1], &widgetsEnabled);
+    }
+    return QueueAsyncRustString(env, "hm_inst_set_feature_flags", [wallpaperEnabled, widgetsEnabled]() {
+        return hm_ohos_inst_set_feature_flags(wallpaperEnabled, widgetsEnabled);
+    });
+}
+
 napi_value RegisterModule(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"init", nullptr, NapiInit, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -281,6 +299,7 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"setSileoEnabled", nullptr, NapiSetSileoEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setTweaksEnabled", nullptr, NapiSetTweaksEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"importSileoDeb", nullptr, NapiImportSileoDeb, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setFeatureFlags", nullptr, NapiSetFeatureFlags, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

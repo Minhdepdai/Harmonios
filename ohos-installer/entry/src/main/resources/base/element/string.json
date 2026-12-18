@@ -293,6 +293,15 @@
     { "name": "settings_export_logs_btn", "value": "Export & Share Recent Logs (.log)" },
     { "name": "settings_section_danger", "value": "Danger Zone" },
     { "name": "settings_danger_desc", "value": "Erases iOS user data, installed user apps, preferences, and caches (preserves imported firmware and shared cache)." },
-    { "name": "settings_factory_reset_btn", "value": "Factory Reset" }
+    { "name": "settings_factory_reset_btn", "value": "Factory Reset" },
+
+    { "name": "features_section_title", "value": "Performance & Features" },
+    { "name": "features_section_hint", "value": "Restart sim to apply" },
+    { "name": "features_wallpaper_title", "value": "Dynamic Wallpaper" },
+    { "name": "features_wallpaper_desc", "value": "Off by default. Enables PosterBoard and live wallpaper rendering, which increases RAM and GPU usage." },
+    { "name": "features_widgets_title", "value": "Home Screen Widgets" },
+    { "name": "features_widgets_desc", "value": "Off by default. Enables chronod and widget renderers, which increases boot time and resident memory." },
+    { "name": "features_saved_toast", "value": "Saved. Restart simulator to apply." },
+    { "name": "features_save_failed", "value": "Failed to save feature flags: %1$s" }
   ]
 }

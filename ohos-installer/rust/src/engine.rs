@@ -63,6 +63,19 @@ pub struct PersistedState {
     pub sileo_enabled: bool,
     #[serde(default)]
     pub tweaks_enabled: bool,
+    #[serde(default)]
+    pub wallpaper_enabled: bool,
+    #[serde(default)]
+    pub widgets_enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimFeatureFlags {
+    #[serde(default)]
+    pub wallpaper_enabled: bool,
+    #[serde(default)]
+    pub widgets_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -135,6 +148,7 @@ pub struct InstallerSnapshot {
     pub bundled_version_code: u32,
     pub runtime_update_available: bool,
     pub jailbreak: JailbreakStatus,
+    pub features: SimFeatureFlags,
     pub job: JobStatus,
 }
 
@@ -1228,12 +1242,19 @@ impl OhosInstallerEngine {
             })
             .unwrap_or_default();
 
-        let (persisted_sileo, persisted_tweaks) = self
+        let (persisted_sileo, persisted_tweaks, wallpaper_enabled, widgets_enabled) = self
             .persisted
             .lock()
             .ok()
-            .map(|p| (p.sileo_enabled, p.tweaks_enabled))
-            .unwrap_or((false, false));
+            .map(|p| {
+                (
+                    p.sileo_enabled,
+                    p.tweaks_enabled,
+                    p.wallpaper_enabled,
+                    p.widgets_enabled,
+                )
+            })
+            .unwrap_or((false, false, false, false));
         let dl_dir = jailbreak::downloads_dir(&self.files_dir);
         let dl_ready = jailbreak::downloads_ready(&dl_dir);
         let local_sileo_deb_ready = jailbreak::local_sileo_deb_path(&dl_dir).is_some();
@@ -1266,6 +1287,10 @@ impl OhosInstallerEngine {
             bundled_version_code: cached.bundled_version_code,
             runtime_update_available,
             jailbreak,
+            features: SimFeatureFlags {
+                wallpaper_enabled,
+                widgets_enabled,
+            },
             job,
         }
     }
@@ -5372,6 +5397,76 @@ impl OhosInstallerEngine {
         }
         let _ = fs::remove_file(work_tar);
         out
+    }
+
+    pub fn set_feature_flags(
+        &self,
+        wallpaper_enabled: bool,
+        widgets_enabled: bool,
+    ) -> Result<SimFeatureFlags, String> {
+        let bundle = {
+            let mut p = self
+                .persisted
+                .lock()
+                .map_err(|_| "状态锁异常".to_string())?;
+            p.wallpaper_enabled = wallpaper_enabled;
+            p.widgets_enabled = widgets_enabled;
+            if p.target_bundle.is_empty() {
+                DEFAULT_TARGET_BUNDLE.to_string()
+            } else {
+                p.target_bundle.clone()
+            }
+        };
+        self.save_persisted();
+
+        let (connected, addr) = self
+            .device
+            .lock()
+            .ok()
+            .map(|d| (d.connected, d.addr.clone()))
+            .unwrap_or((false, String::new()));
+
+        let flags = SimFeatureFlags {
+            wallpaper_enabled,
+            widgets_enabled,
+        };
+        if connected && !addr.is_empty() {
+            self.sync_feature_flags_to_device(&addr, &bundle, &flags)?;
+        }
+        Ok(flags)
+    }
+
+    fn sync_feature_flags_to_device(
+        &self,
+        addr: &str,
+        bundle: &str,
+        flags: &SimFeatureFlags,
+    ) -> Result<(), String> {
+        let feat_dir = self.work_dir().join("features");
+        fs::create_dir_all(&feat_dir).map_err(|e| e.to_string())?;
+        let cfg_local = feat_dir.join("features.json");
+        let cfg_json = serde_json::to_string_pretty(flags).map_err(|e| e.to_string())?;
+        fs::write(&cfg_local, cfg_json).map_err(|e| e.to_string())?;
+        let _ = self.run_hdc(
+            Some(addr),
+            &[
+                "shell",
+                "-b",
+                bundle,
+                "mkdir -p data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios",
+            ],
+        );
+        let cfg_remote = "data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios/features.json";
+        let cfg_local_str = cfg_local.to_string_lossy().to_string();
+        let send_cfg = self.run_hdc(
+            Some(addr),
+            &["file", "send", "-b", bundle, &cfg_local_str, cfg_remote],
+        )?;
+        let _ = fs::remove_file(&cfg_local);
+        if send_cfg.contains("[Fail]") {
+            return Err(format!("写入 features.json 失败: {}", send_cfg.trim()));
+        }
+        Ok(())
     }
 
     /// Sync `jailbreak.json`, `/var/jb/Library/LaunchDaemons/*.plist` into

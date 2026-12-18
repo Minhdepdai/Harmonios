@@ -2840,13 +2840,32 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     ]
     .iter()
     .any(|rel| ios_root.join(rel).is_file());
+    let (wallpaper_enabled, widgets_enabled) = {
+        let cfg_path = ios_root.join("System/Library/Caches/harmonios/features.json");
+        let parsed = std::fs::read_to_string(&cfg_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let wp = parsed
+            .as_ref()
+            .and_then(|v| v.get("wallpaperEnabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let wg = parsed
+            .as_ref()
+            .and_then(|v| v.get("widgetsEnabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        (wp, wg)
+    };
     let stamp_path = xpc_dir.join(".launchd.compiled_only_v74");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities=1\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities=1;wallpaper={};widgets={}\n",
         targets_arr.len(),
         cur_cache_len,
-        u8::from(pkd_daemon_ready)
+        u8::from(pkd_daemon_ready),
+        u8::from(wallpaper_enabled),
+        u8::from(widgets_enabled)
     );
     if std::fs::read_to_string(&stamp_path)
         .map(|s| s == stamp_expected)
@@ -3182,7 +3201,21 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                 let is_pkd = label == "com.apple.pluginkit.pkd"
                     || label == "com.apple.pkd"
                     || key.contains("com.apple.pluginkit.pkd");
+                let is_wallpaper_job = label == "com.apple.PosterBoard"
+                    || label.contains("PosterBoard")
+                    || key.contains("PosterBoard")
+                    || key.contains("MercuryPoster")
+                    || key.contains("CollectionsPoster")
+                    || key.contains("PosterPlatformSupportBundleService");
+                let is_widget_job = label == "com.apple.chronod"
+                    || label.contains("WidgetRenderer")
+                    || key.contains("com.apple.chronod")
+                    || key.contains("WidgetRenderer")
+                    || key.contains("WeatherWidget")
+                    || key.contains("CalendarWidgetExtension");
                 let key_disabled = (!pkd_daemon_ready && is_pkd)
+                    || (!wallpaper_enabled && is_wallpaper_job)
+                    || (!widgets_enabled && is_widget_job)
                     || (section != "XPCServices"
                         && DISABLED_HARDWARE_OR_TELEMETRY_LABELS.contains(&label));
                 if key_disabled {
@@ -3738,6 +3771,14 @@ mod tests {
             .to_file_binary(xpc_dir.join("launchd.plist"))
             .unwrap();
 
+        let hm_cache_dir = root.join("System/Library/Caches/harmonios");
+        std::fs::create_dir_all(&hm_cache_dir).unwrap();
+        std::fs::write(
+            hm_cache_dir.join("features.json"),
+            r#"{"wallpaperEnabled":true,"widgetsEnabled":true}"#,
+        )
+        .unwrap();
+
         let root_c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
         let removed = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
         assert_eq!(removed, 2);
@@ -3749,6 +3790,20 @@ mod tests {
         let lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
         assert!(lds.contains_key("com.apple.PosterBoard"));
         assert!(!lds.contains_key("com.apple.systemvoiceassistant"));
+
+        // Default (wallpaperEnabled=false) must prune PosterBoard when re-pruned from .orig.
+        std::fs::remove_file(hm_cache_dir.join("features.json")).unwrap();
+        let _ = unsafe { hm_vpm_prune_uncompiled_launchd_jobs(root_c.as_ptr()) };
+        let pruned_off = plist::Value::from_file(xpc_dir.join("launchd.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let lds_off = pruned_off
+            .get("LaunchDaemons")
+            .unwrap()
+            .as_dictionary()
+            .unwrap();
+        assert!(!lds_off.contains_key("com.apple.PosterBoard"));
 
         let cfg_ms = lds
             .get("com.apple.configd")
