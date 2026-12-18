@@ -1220,6 +1220,9 @@ pub fn try_send(
         }
 
         let is_dgram = kind == SimSockKind::UnixDgram;
+        if is_dgram && buf.starts_with(b"<") {
+            crate::services::logd::record_syslog(process.pid, &buf);
+        }
         let user_flags = if with_addr {
             translate_msg_flags(frame.arguments[3] as u32)
         } else {

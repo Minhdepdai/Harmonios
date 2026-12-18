@@ -57,9 +57,22 @@ pub(crate) struct FixedWriter<const N: usize> {
 
 /// One-line guest-stderr diagnostic used by trap-path witnesses.
 pub(crate) fn console_line(process: &Process, line: std::fmt::Arguments<'_>) {
+    let mut writer = FixedWriter::<256>::new();
+    let _ = std::io::Write::write_fmt(&mut writer, line);
+    if let Ok(msg) = std::str::from_utf8(writer.as_bytes()) {
+        let lvl = if msg.contains("ERROR")
+            || msg.contains("error")
+            || msg.contains("FAIL")
+            || msg.contains("SIG")
+            || msg.contains("fault")
+        {
+            crate::services::logd::LogLevel::Error
+        } else {
+            crate::services::logd::LogLevel::Default
+        };
+        crate::services::logd::record(process.pid, lvl, "", "runtime", msg);
+    }
     if let Some(console) = process.console {
-        let mut writer = FixedWriter::<256>::new();
-        let _ = std::io::Write::write_fmt(&mut writer, line);
         let _ = std::io::Write::write_all(&mut writer, b"\n");
         unsafe {
             console(

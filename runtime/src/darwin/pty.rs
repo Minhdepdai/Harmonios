@@ -803,8 +803,8 @@ impl DarwinFs {
 const SHELL_BUILTINS: &[&str] = &[
     "basename", "cat", "cd", "clear", "cp", "cut", "date", "df", "dirname", "echo", "env", "exit",
     "export", "false", "file", "find", "free", "grep", "head", "help", "hexdump", "history",
-    "hostname", "id", "input", "kill", "killall", "launchctl", "logout", "ls", "mkdir", "mv",
-    "open", "pgrep", "pkill", "pmap", "printf", "ps", "pwd", "reset", "rm", "seq", "simctl",
+    "hostname", "id", "input", "kill", "killall", "launchctl", "log", "logout", "ls", "mkdir",
+    "mv", "open", "pgrep", "pkill", "pmap", "printf", "ps", "pwd", "reset", "rm", "seq", "simctl",
     "sleep", "sort", "stat", "stty", "sw_vers", "sysctl", "tail", "top", "touch", "tr", "true",
     "uiopen", "uname", "uniq", "unset", "uptime", "vm_stat", "vmmap", "wc", "which", "whoami",
     "wm", "xcrun",
@@ -1500,6 +1500,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             "Standard Darwin/iOS & mobile automation commands:\n  \
              Apps:     open, simctl, xcrun simctl, uiopen\n  \
              Input:    input <tap|doubletap|longpress|swipe|drag|keyevent>\n  \
+             Logs:     log <show|stream|stats|erase>\n  \
              Display:  wm <size|density>\n  \
              Process:  ps, pgrep, pkill, kill, killall, top, launchctl, sleep\n  \
              Memory:   free, vm_stat, vmmap, pmap, df\n  \
@@ -1662,6 +1663,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             };
             (true, out)
         }
+        "log" => cmd_log(args, st),
         "pgrep" => cmd_pgrep_pkill(false, args, st),
         "pkill" => cmd_pgrep_pkill(true, args, st),
         "sleep" => cmd_sleep(args, st),
@@ -2857,6 +2859,284 @@ fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String) {
 }
 
 #[cfg(unix)]
+fn parse_duration_secs(spec: &str) -> Option<u64> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num_part, mult) = if let Some(n) = s.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86400u64)
+    } else {
+        (s, 1u64)
+    };
+    num_part.trim().parse::<u64>().ok().map(|v| v.saturating_mul(mult))
+}
+
+#[cfg(unix)]
+fn extract_predicate_value(rhs: &str) -> String {
+    let t = rhs.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+#[cfg(unix)]
+fn apply_log_predicate(
+    pred: &str,
+    process: &mut Option<String>,
+    process_exact: &mut bool,
+    subsystem: &mut Option<String>,
+    contains: &mut Option<String>,
+) {
+    // Split simple NSPredicate clauses separated by `AND` / `&&`.
+    let normalized = pred.replace("&&", " AND ").replace(" and ", " AND ");
+    for clause in normalized.split(" AND ") {
+        let c = clause.trim().trim_matches(|ch| ch == '(' || ch == ')');
+        let lc = c.to_ascii_lowercase();
+        let ops: &[(&str, bool)] = &[
+            ("==", true),
+            ("=", true),
+            (" contains[c] ", false),
+            (" contains[cd] ", false),
+            (" contains ", false),
+            (" beginswith[c] ", false),
+            (" beginswith ", false),
+            (" like ", false),
+        ];
+        for &(op, exact) in ops {
+            if let Some(pos) = lc.find(op) {
+                let lhs = lc[..pos].trim();
+                let rhs = extract_predicate_value(&c[pos + op.len()..]);
+                if rhs.is_empty() {
+                    break;
+                }
+                match lhs {
+                    "process" | "processimagepath" => {
+                        *process = Some(rhs);
+                        *process_exact = exact && lhs == "process";
+                    }
+                    "subsystem" => {
+                        *subsystem = Some(rhs);
+                    }
+                    "eventmessage" | "composedmessage" | "message" => {
+                        *contains = Some(rhs);
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cmd_log(args: &[String], st: &mut ShellState) -> (bool, String) {
+    use crate::services::logd::{self, LogLevel, LogQuery};
+
+    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    match sub {
+        "stats" => {
+            let s = logd::stats();
+            let native_msgs = crate::mach_hub::MachHub::global()
+                .native_logd()
+                .messages_received();
+            (
+                true,
+                format!(
+                    "logd ring buffer:  {} / {} entries (total={}, dropped={})\n\
+                     levels:            fault={} error={} default={} info={} debug={}\n\
+                     native_logd xpc:   {} messages\n",
+                    s.retained,
+                    s.capacity,
+                    s.total_recorded,
+                    s.dropped,
+                    s.fault_count,
+                    s.error_count,
+                    s.default_count,
+                    s.info_count,
+                    s.debug_count,
+                    native_msgs
+                ),
+            )
+        }
+        "erase" => {
+            logd::clear();
+            (true, "logd: cleared in-memory log buffer\n".to_string())
+        }
+        "show" | "stream" => {
+            let is_stream = sub == "stream";
+            let mut last_secs: Option<u64> = None;
+            let mut limit: usize = 200;
+            let mut process: Option<String> = None;
+            let mut process_exact = false;
+            let mut subsystem: Option<String> = None;
+            let mut contains: Option<String> = None;
+            let mut min_level: Option<LogLevel> = None;
+            let mut style = "compact".to_string();
+            let mut timeout_secs: f64 = 3.0;
+
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--last" if i + 1 < args.len() => {
+                        last_secs = parse_duration_secs(&args[i + 1]);
+                        if last_secs.is_none() {
+                            st.last_status = 1;
+                            return (
+                                true,
+                                format!("log {sub}: invalid --last duration '{}'\n", args[i + 1]),
+                            );
+                        }
+                        i += 2;
+                    }
+                    "--process" | "--proc" if i + 1 < args.len() => {
+                        process = Some(args[i + 1].clone());
+                        process_exact = false;
+                        i += 2;
+                    }
+                    "--subsystem" if i + 1 < args.len() => {
+                        subsystem = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--predicate" if i + 1 < args.len() => {
+                        apply_log_predicate(
+                            &args[i + 1],
+                            &mut process,
+                            &mut process_exact,
+                            &mut subsystem,
+                            &mut contains,
+                        );
+                        i += 2;
+                    }
+                    "--level" if i + 1 < args.len() => {
+                        min_level = LogLevel::from_name(&args[i + 1]);
+                        if min_level.is_none() {
+                            st.last_status = 1;
+                            return (
+                                true,
+                                format!("log {sub}: unknown level '{}'\n", args[i + 1]),
+                            );
+                        }
+                        i += 2;
+                    }
+                    "--info" => {
+                        min_level = Some(LogLevel::Info);
+                        i += 1;
+                    }
+                    "--debug" => {
+                        min_level = Some(LogLevel::Debug);
+                        i += 1;
+                    }
+                    "--style" if i + 1 < args.len() => {
+                        style = args[i + 1].to_ascii_lowercase();
+                        i += 2;
+                    }
+                    "-n" | "--limit" if i + 1 < args.len() => {
+                        limit = args[i + 1].parse::<usize>().unwrap_or(200).clamp(1, 4096);
+                        i += 2;
+                    }
+                    "--timeout" if i + 1 < args.len() => {
+                        timeout_secs = args[i + 1]
+                            .parse::<f64>()
+                            .unwrap_or(3.0)
+                            .clamp(0.1, 60.0);
+                        i += 2;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+
+            // Snapshot pid -> leaf process name once so `pidN` entries display real names.
+            let pid_names: BTreeMap<u32, String> = super::vpm_proc::snapshot_processes()
+                .into_iter()
+                .map(|p| {
+                    let leaf = p
+                        .executable
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&p.executable)
+                        .to_string();
+                    (p.pid, leaf)
+                })
+                .collect();
+
+            let format_entries = |entries: Vec<logd::LogEntry>| -> String {
+                let mut out = String::new();
+                for e in entries {
+                    out.push_str(&logd::format_entry(&e, &style));
+                    out.push('\n');
+                }
+                out
+            };
+
+            if !is_stream {
+                let entries = logd::query(
+                    &LogQuery {
+                        last_secs,
+                        since_seq: 0,
+                        limit,
+                        process: process.as_deref(),
+                        process_exact,
+                        subsystem: subsystem.as_deref(),
+                        contains: contains.as_deref(),
+                        min_level,
+                    },
+                    Some(&pid_names),
+                );
+                return (true, format_entries(entries));
+            }
+
+            // `log stream`: collect new entries arriving within `--timeout` (default 3s).
+            let mut cursor_seq = logd::latest_seq();
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs_f64(timeout_secs);
+            let mut collected = Vec::new();
+            while std::time::Instant::now() < deadline && collected.len() < limit {
+                let batch = logd::query(
+                    &LogQuery {
+                        last_secs: None,
+                        since_seq: cursor_seq,
+                        limit: limit.saturating_sub(collected.len()),
+                        process: process.as_deref(),
+                        process_exact,
+                        subsystem: subsystem.as_deref(),
+                        contains: contains.as_deref(),
+                        min_level,
+                    },
+                    Some(&pid_names),
+                );
+                if let Some(last) = batch.last() {
+                    cursor_seq = last.seq;
+                }
+                collected.extend(batch);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            (true, format_entries(collected))
+        }
+        _ => {
+            st.last_status = 1;
+            (
+                true,
+                "usage: log <show|stream|stats|erase> [--last 5m] [--process <name>] [--subsystem <name>] [--predicate '<expr>'] [--level <debug|info|default|error|fault>] [--style <compact|default|syslog>] [-n <count>] [--timeout <sec>]\n"
+                    .to_string(),
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
 fn cmd_wm(args: &[String], st: &mut ShellState) -> (bool, String) {
     let dm = super::iokit_sim::render_display_metrics();
     let scale = u32::from(dm.display_scale.max(1));
@@ -3701,8 +3981,40 @@ mod tests {
         assert_eq!(st.last_status, 0);
         assert_eq!(cut_tr.trim(), "BAR");
 
-        let which_out = eval_to_string(&mut st, "which input open simctl wm pgrep");
+        let which_out = eval_to_string(&mut st, "which input open simctl wm pgrep log");
         assert_eq!(st.last_status, 0);
-        assert!(which_out.contains("/usr/bin/input") && which_out.contains("/usr/bin/simctl"));
+        assert!(which_out.contains("/usr/bin/input") && which_out.contains("/usr/bin/log"));
+
+        // Standard macOS/iOS `log` command (`log show`, `log stats`, `log erase`)
+        let _ = eval_to_string(&mut st, "log erase");
+        crate::services::logd::record(
+            64,
+            crate::services::logd::LogLevel::Default,
+            "SpringBoard",
+            "com.apple.SpringBoard",
+            "home screen ready",
+        );
+        crate::services::logd::record(
+            89,
+            crate::services::logd::LogLevel::Error,
+            "MobileTimer",
+            "os_log",
+            "timer alarm failed",
+        );
+        let log_all = eval_to_string(&mut st, "log show --last 5m");
+        assert_eq!(st.last_status, 0);
+        assert!(log_all.contains("SpringBoard[64]") && log_all.contains("home screen ready"), "{log_all}");
+        assert!(log_all.contains("MobileTimer[89]") && log_all.contains("timer alarm failed"), "{log_all}");
+
+        let log_pred = eval_to_string(
+            &mut st,
+            "log show --predicate 'process == \"MobileTimer\" AND eventMessage CONTAINS \"alarm\"' --style syslog",
+        );
+        assert_eq!(st.last_status, 0);
+        assert!(log_pred.contains("MobileTimer[89]") && !log_pred.contains("SpringBoard"), "{log_pred}");
+
+        let log_stats = eval_to_string(&mut st, "log stats");
+        assert_eq!(st.last_status, 0);
+        assert!(log_stats.contains("logd ring buffer:") && log_stats.contains("error="), "{log_stats}");
     }
 }

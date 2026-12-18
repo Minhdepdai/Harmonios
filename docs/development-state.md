@@ -1,3 +1,15 @@
+### 2026-12-18 iOS PTY 新增 macOS/iOS 标准 `log` 命令与 `logd` 统一日志环（已本地单测与 OHOS 全量编译验证，待真机实测）
+
+1. **统一 `logd` 内存日志环与多源汇聚**：
+   - [logd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/logd.rs)：新增容量 4,096 条的线程安全日志环（支持 `Debug`/`Info`/`Default`/`Error`/`Fault` 级别、按时间窗口/进程名/子系统/关键字/级别过滤及 `compact`/`default`/`syslog` 三种输出格式），并导出 `extern "C" hm_logd_record_c`；
+   - [logging_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/logging/logging_kit.cpp)：`_os_log_impl` / `_os_log_error_impl` / `syslog` / `NSLog` 钩子同步写入 `hm_logd_record_c`；
+   - [sim_socket.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sim_socket.rs) 与 [xpc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc.rs)：`/var/run/syslog` `SOCK_DGRAM` 报文与运行时 `console_line` 诊断日志同步汇聚进 `logd` 环（不在热路径持有 `vpm_proc` 锁，查询时按 PID 映射真实进程名）。
+2. **macOS/iOS 标准 `log` 命令**：
+   - [pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs) / [shell.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/shell.rs)：实现 `log show`、`log stream`、`log stats`、`log erase`，支持 `--last <N>[s|m|h|d]`、`--process`、`--subsystem`、`--predicate`（`process`/`subsystem`/`eventMessage` 及 `AND` 组合）、`--level`/`--info`/`--debug`、`--style <compact|default|syslog>`、`-n` 与 `--timeout`。
+3. **本地验证证据（尚未上机实测）**：
+   - `cargo test --manifest-path runtime/Cargo.toml --lib darwin::pty::tests` & `services::logd::tests`：**4 passed / 0 failed**（0 warning）；
+   - `hvigorw assembleHap -p product=default -p module=harmonios@default --no-daemon`：**BUILD SUCCESSFUL**（`hm_logd_record_c` OHOS ARM64 FFI 链接通过）。
+
 ### 2026-12-18 iOS PTY 自动化测试 Shell 标准化改造（已本地单测与 OHOS 全量编译验证，待真机实测）
 
 1. **移除非标准自定义命令，替换为通用行业标准命令**：

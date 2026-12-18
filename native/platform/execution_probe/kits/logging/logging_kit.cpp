@@ -9,6 +9,13 @@
 #include <unistd.h>
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+extern "C" void hm_logd_record_c(
+    uint32_t pid,
+    uint8_t os_log_type,
+    const char *process,
+    const char *subsystem,
+    const char *message);
+
 namespace hm::probe::kits {
 namespace {
 
@@ -80,7 +87,7 @@ bool SafeReadCString(uint64_t addr, char *out, size_t cap)
 void HookOsLogErrorImpl(void *, void *, uint8_t type, const char *format, uint8_t *buf, uint32_t size)
 {
     GuestX18Guard guard;
-    if (gLogCount.fetch_add(1, std::memory_order_relaxed) >= 200) return;
+    if (gLogCount.fetch_add(1, std::memory_order_relaxed) >= 2000) return;
     char fmtBuf[256] {};
     SafeReadCString(reinterpret_cast<uint64_t>(format), fmtBuf, sizeof(fmtBuf));
     std::string decoded;
@@ -101,6 +108,22 @@ void HookOsLogErrorImpl(void *, void *, uint8_t type, const char *format, uint8_
                     SafeReadCString(val, strBuf, sizeof(strBuf))) {
                     if (!decoded.empty()) decoded += " | ";
                     decoded += strBuf;
+                } else if ((flags >> 4) == 4 && val > 0x100000ULL) {
+                    GuestSceneCalls calls;
+                    void *obj = reinterpret_cast<void *>(val);
+                    std::string s = GuestStringToUtf8(calls, obj);
+                    if (s.empty()) {
+                        void *desc = calls.callObject(obj, "description");
+                        if (desc) s = GuestStringToUtf8(calls, desc);
+                    }
+                    if (!decoded.empty()) decoded += " | ";
+                    if (!s.empty()) {
+                        decoded += s;
+                    } else {
+                        char numBuf[32];
+                        std::snprintf(numBuf, sizeof(numBuf), "0x%llx", (unsigned long long)val);
+                        decoded += numBuf;
+                    }
                 } else {
                     char numBuf[32];
                     std::snprintf(numBuf, sizeof(numBuf), "0x%llx", (unsigned long long)val);
@@ -121,6 +144,14 @@ void HookOsLogErrorImpl(void *, void *, uint8_t type, const char *format, uint8_
     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosOsLog",
         "os_log_error(type=%{public}u): fmt=\"%{public}s\" args=\"%{public}s\"",
         unsigned(type), fmtBuf, decoded.c_str());
+    std::string combined = fmtBuf;
+    if (!decoded.empty()) {
+        combined += " | ";
+        combined += decoded;
+    }
+    const uint32_t gpid = static_cast<uint32_t>(CurrentSession().logicalPid);
+    const char *gproc = CurrentSession().customArgv.empty() ? "" : CurrentSession().customArgv[0].c_str();
+    hm_logd_record_c(gpid, type, gproc, "os_log", combined.c_str());
 }
 
 // On Darwin arm64 ABI, variadic args are passed on the stack at [sp + 0], which
@@ -130,7 +161,7 @@ void HookSyslog(int priority, const char *format,
                 uint64_t darwinArg0)
 {
     GuestX18Guard guard;
-    if (gLogCount.fetch_add(1, std::memory_order_relaxed) >= 200) return;
+    if (gLogCount.fetch_add(1, std::memory_order_relaxed) >= 2000) return;
     char fmtBuf[256] {};
     SafeReadCString(reinterpret_cast<uint64_t>(format), fmtBuf, sizeof(fmtBuf));
     char argBuf[512] {};
@@ -140,16 +171,28 @@ void HookSyslog(int priority, const char *format,
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog",
         "syslog(pri=%{public}d): fmt=\"%{public}s\" arg0=\"%{public}s\"",
         priority, fmtBuf, argBuf);
+    std::string combined = fmtBuf;
+    if (argBuf[0]) {
+        combined += " | ";
+        combined += argBuf;
+    }
+    const uint8_t osType = (priority & 7) <= 2 ? 0x11 : ((priority & 7) == 3 ? 0x10 : 0x00);
+    const uint32_t gpid = static_cast<uint32_t>(CurrentSession().logicalPid);
+    const char *gproc = CurrentSession().customArgv.empty() ? "" : CurrentSession().customArgv[0].c_str();
+    hm_logd_record_c(gpid, osType, gproc, "syslog", combined.c_str());
 }
 
 void HookNSLog(void *nsFmt, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
     GuestX18Guard guard;
-    if (gLogCount.fetch_add(1, std::memory_order_relaxed) >= 200) return;
+    if (gLogCount.fetch_add(1, std::memory_order_relaxed) >= 2000) return;
     if (!nsFmt) return;
     GuestSceneCalls calls;
     std::string text = GuestStringToUtf8(calls, nsFmt);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog", "NSLog: %{public}s", text.c_str());
+    const uint32_t gpid = static_cast<uint32_t>(CurrentSession().logicalPid);
+    const char *gproc = CurrentSession().customArgv.empty() ? "" : CurrentSession().customArgv[0].c_str();
+    hm_logd_record_c(gpid, 0x00, gproc, "NSLog", text.c_str());
 }
 
 bool HookOsLogTypeEnabled(void *, uint8_t type)
@@ -210,17 +253,134 @@ int PatchGotInImage(const MachHeader64 *hdr, intptr_t slide,
     return patched;
 }
 
+PerGuestState<void *> gOrigPresentVC;
+PerGuestState<void *> gOrigWkLoadReq;
+PerGuestState<void *> gOrigWkLoadFile;
+PerGuestState<void *> gOrigWkLoadHtml;
+PerGuestState<void *> gOrigOpenUrl;
+
+void HookPresentViewController(void *self, void *sel, void *vc, bool animated, void *completion)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const char *vcCls = vc ? calls.getClassName(calls.getObjectClass(vc)) : "nil";
+    const char *selfCls = self ? calls.getClassName(calls.getObjectClass(self)) : "nil";
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog",
+        "UIViewController.presentViewController: self=%{public}s vc=%{public}s animated=%{public}d",
+        selfCls ? selfCls : "?", vcCls ? vcCls : "?", animated ? 1 : 0);
+    if (void *orig = gOrigPresentVC.current()) {
+        using Fn = void (*)(void *, void *, void *, bool, void *);
+        SyncCurrentGuestX18();
+        reinterpret_cast<Fn>(orig)(self, sel, vc, animated, completion);
+    }
+}
+
+void *HookWkLoadRequest(void *self, void *sel, void *req)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::string urlStr;
+    if (req) {
+        void *urlObj = calls.callObject(req, "URL");
+        void *absStr = urlObj ? calls.callObject(urlObj, "absoluteString") : nullptr;
+        if (absStr) urlStr = GuestStringToUtf8(calls, absStr);
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog",
+        "WKWebView.loadRequest: url=%{public}s", urlStr.c_str());
+    if (void *orig = gOrigWkLoadReq.current()) {
+        using Fn = void *(*)(void *, void *, void *);
+        SyncCurrentGuestX18();
+        return reinterpret_cast<Fn>(orig)(self, sel, req);
+    }
+    return nullptr;
+}
+
+void *HookWkLoadFileURL(void *self, void *sel, void *urlObj, void *readUrl)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::string urlStr;
+    if (urlObj) {
+        void *absStr = calls.callObject(urlObj, "absoluteString");
+        if (absStr) urlStr = GuestStringToUtf8(calls, absStr);
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog",
+        "WKWebView.loadFileURL: url=%{public}s", urlStr.c_str());
+    if (void *orig = gOrigWkLoadFile.current()) {
+        using Fn = void *(*)(void *, void *, void *, void *);
+        SyncCurrentGuestX18();
+        return reinterpret_cast<Fn>(orig)(self, sel, urlObj, readUrl);
+    }
+    return nullptr;
+}
+
+void *HookWkLoadHTML(void *self, void *sel, void *htmlObj, void *baseUrl)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::string html = htmlObj ? GuestStringToUtf8(calls, htmlObj) : "";
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog",
+        "WKWebView.loadHTMLString: len=%{public}zu", html.size());
+    if (void *orig = gOrigWkLoadHtml.current()) {
+        using Fn = void *(*)(void *, void *, void *, void *);
+        SyncCurrentGuestX18();
+        return reinterpret_cast<Fn>(orig)(self, sel, htmlObj, baseUrl);
+    }
+    return nullptr;
+}
+
+void HookAppOpenURL(void *self, void *sel, void *urlObj, void *opts, void *completion)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::string urlStr;
+    if (urlObj) {
+        void *absStr = calls.callObject(urlObj, "absoluteString");
+        if (absStr) urlStr = GuestStringToUtf8(calls, absStr);
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog",
+        "UIApplication.openURL: url=%{public}s", urlStr.c_str());
+    if (void *orig = gOrigOpenUrl.current()) {
+        using Fn = void (*)(void *, void *, void *, void *, void *);
+        SyncCurrentGuestX18();
+        reinterpret_cast<Fn>(orig)(self, sel, urlObj, opts, completion);
+    }
+}
+
 } // namespace
 
 void ResetLoggingKit()
 {
     gInstalled.eraseCurrent();
+    gOrigPresentVC.eraseCurrent();
+    gOrigWkLoadReq.eraseCurrent();
+    gOrigWkLoadFile.eraseCurrent();
+    gOrigWkLoadHtml.eraseCurrent();
+    gOrigOpenUrl.eraseCurrent();
     gLogCount.store(0, std::memory_order_relaxed);
 }
 
-bool InstallLoggingKit(GuestSceneCalls &)
+bool InstallLoggingKit(GuestSceneCalls &calls)
 {
     if (gInstalled.current()) return false;
+    auto swizzleTrace = [&](const char *clsName, const char *selName, void *hook, PerGuestState<void *> &origOut) {
+        void *cls = calls.getClass(clsName);
+        if (!cls) return;
+        void *orig = SwizzleInstanceMethod(calls, cls, selName, hook);
+        if (orig && !origOut.current()) {
+            origOut.current() = orig;
+        }
+    };
+    swizzleTrace("UIViewController", "presentViewController:animated:completion:",
+        reinterpret_cast<void *>(&HookPresentViewController), gOrigPresentVC);
+    swizzleTrace("WKWebView", "loadRequest:",
+        reinterpret_cast<void *>(&HookWkLoadRequest), gOrigWkLoadReq);
+    swizzleTrace("WKWebView", "loadFileURL:allowingReadAccessToURL:",
+        reinterpret_cast<void *>(&HookWkLoadFileURL), gOrigWkLoadFile);
+    swizzleTrace("WKWebView", "loadHTMLString:baseURL:",
+        reinterpret_cast<void *>(&HookWkLoadHTML), gOrigWkLoadHtml);
+    swizzleTrace("UIApplication", "openURL:options:completionHandler:",
+        reinterpret_cast<void *>(&HookAppOpenURL), gOrigOpenUrl);
     using DlsymFn = void *(*)(void *, const char *);
     using ImageCountFn = uint32_t (*)();
     using ImageHeaderFn = const MachHeader64 *(*)(uint32_t);
