@@ -101,6 +101,10 @@ impl State {
             ..Entry::default()
         };
         self.hwm.fetch_max(idx + 1, Ordering::Release);
+        drop(pool);
+        process
+            .mach_hub
+            .register_semaphore(process, name, count as u32);
         Ok(name)
     }
     pub(crate) fn abandon(&self, process: &Process, name: u32) {
@@ -112,6 +116,7 @@ impl State {
             self.cv.notify_all();
         }
         drop(pool);
+        process.mach_hub.destroy_semaphore(process.pid, name);
         process.ports.discard_unpublished(name);
     }
 
@@ -134,6 +139,7 @@ impl State {
         if !found {
             return KernReturn::InvalidArgument.code();
         }
+        process.mach_hub.destroy_semaphore(process.pid, name);
         let _ = process.ports.deallocate(name);
         KernReturn::Success.code()
     }
@@ -277,10 +283,76 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return None;
     }
     let name = frame.arguments[0] as u32;
-    if frame.arguments[0] != u64::from(name)
-        || !process.ports.has_send(name)
-        || !process.semaphores.contains(name)
-    {
+    if frame.arguments[0] != u64::from(name) || !process.ports.has_send(name) {
+        return Some(KernReturn::InvalidArgument.code());
+    }
+    if let Some(shared) = process.mach_hub.lookup_semaphore(process.pid, name) {
+        if trap == Syscall::SemaphoreSignal {
+            return Some(shared.signal());
+        }
+        if trap == Syscall::SemaphoreSignalAll {
+            return Some(shared.signal_all());
+        }
+        let is_wait_signal = matches!(
+            trap,
+            Syscall::SemaphoreWaitSignal | Syscall::SemaphoreTimedwaitSignal
+        );
+        if is_wait_signal {
+            let sig_name = frame.arguments[1] as u32;
+            if frame.arguments[1] != u64::from(sig_name) || !process.ports.has_send(sig_name) {
+                return Some(KernReturn::InvalidArgument.code());
+            }
+            let sig_res = if let Some(sig_shared) =
+                process.mach_hub.lookup_semaphore(process.pid, sig_name)
+            {
+                sig_shared.signal()
+            } else if process.semaphores.contains(sig_name) {
+                process.semaphores.signal(sig_name)
+            } else {
+                return Some(KernReturn::InvalidArgument.code());
+            };
+            if sig_res != KernReturn::Success.code() {
+                return Some(sig_res);
+            }
+        }
+        let timeout = if matches!(
+            trap,
+            Syscall::SemaphoreTimedwait | Syscall::SemaphoreTimedwaitSignal
+        ) {
+            let sec_idx = if trap == Syscall::SemaphoreTimedwaitSignal {
+                2
+            } else {
+                1
+            };
+            let nsec_idx = sec_idx + 1;
+            let sec = frame.arguments[sec_idx] as u32;
+            let nsec = frame.arguments[nsec_idx] as u32 as i32;
+            if !(0..1_000_000_000).contains(&nsec) {
+                return Some(KernReturn::InvalidArgument.code());
+            }
+            Some(Duration::new(u64::from(sec), nsec as u32))
+        } else {
+            None
+        };
+        match shared.try_acquire() {
+            Ok(true) => return Some(KernReturn::Success.code()),
+            Err(e) => return Some(e),
+            Ok(false) => {}
+        }
+        if let Some(duration) = timeout {
+            if duration.is_zero() {
+                return Some(KernReturn::OperationTimedOut.code());
+            }
+        }
+        let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) else {
+            return None;
+        };
+        unsafe { leave() };
+        let res = shared.wait(timeout, &process.stopping);
+        unsafe { enter() };
+        return Some(res);
+    }
+    if !process.semaphores.contains(name) {
         return Some(KernReturn::InvalidArgument.code());
     }
     if trap == Syscall::SemaphoreSignal {

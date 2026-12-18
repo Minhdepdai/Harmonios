@@ -1,3 +1,14 @@
+### 2026-12-18 真机验证（`vCode 1000819`–`1000820`）：实现跨进程 Mach 信号量（`SharedSemaphore`），原生 iOS 27 Safari 四进程完整渲染 `https://www.apple.com/`
+
+1. **根治 `WebContent` <-> `GPU` 跨进程渲染管线静默（`IPC::StreamConnection` 信号量失败）**：
+   - **根因**：[semaphore.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/semaphore.rs) 此前仅支持单进程内部 `process.semaphores`，当 `com.apple.WebKit.WebContent` 创建 Mach 信号量并通过 `MACH_MSG_TYPE_COPY_SEND` 传给 `com.apple.WebKit.GPU`（用于 `IPC::StreamClientConnection` / `IPC::StreamServerConnection` 唤醒 `RemoteRenderingBackend`）时，`GPU` 调用 `semaphore_wait_trap` 因 `process.semaphores.contains(name) == false` 直接返回 `KERN_INVALID_ARGUMENT (4)`，导致 `GPU` 从未打开 `IOSurfaceRoot` 或执行任何图层绘制。
+   - **修复**：在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 新增跨进程 `SharedSemaphore` 与 `HubState::semaphores: HashMap<GlobalPortId, Arc<SharedSemaphore>>`（含 `register_semaphore` / `lookup_semaphore` / `destroy_semaphore` 与孤儿端口回收），并在 [semaphore.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/semaphore.rs) 将 VPM 进程的 `semaphore_create` / `destroy` / `signal` / `signal_all` / `wait` / `timedwait` / `wait_signal` / `timedwait_signal` 统一路由至共享 `SharedSemaphore`（保持单进程单测 5/5 通过）。
+2. **调优 `VmRSS` 回收水位以覆盖 `WebKit.GPU` `IOSurface` + Metal 绘制峰值**：
+   - 将 [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) 紧急回收水位下调至 `3400 MB`（`3500 MB` 以上 400ms 周期唤醒），并将 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) `ReclaimRssEmergency` 触发阈值收紧至 `3300 MB -> 2900 MB`，为 `GPU` 分配 `IOSurface` 留出充足余量。
+3. **真机验证（`MRT-AL10`, `vCode 1000820`）**：
+   - `cargo test --manifest-path runtime/Cargo.toml --lib darwin::semaphore`：**5 passed / 0 failed**（0 warning）；
+   - 真机冷启进入 Safari 打开 `https://www.apple.com/`：`com.apple.WebKit.GPU` 成功打开 `IOSurfaceRoot` 并加载 `QuartzCore.framework/default.metallib`，`MobileSafari` + `WebContent` + `GPU` + `Networking` 全链路零崩溃、`VmRSS = 4.17–4.28 GB`（`0` 次 `RSS_THRESHOLD_KILLER`），截屏实证 **Apple 官网首页图文、SF Pro Web 字体、Retina Hero 图片与 Liquid Glass 底栏全部像素级完整渲染**。
+
 ### 2026-12-18 真机验证（`vCode 1000816`–`1000818`）：打通 iOS 27 `com.apple.WebKit.Networking`（`NWURLSession`）全链路实时加载 `https://www.apple.com/`
 
 1. **根治 `com.apple.WebKit.Networking` 绕过 Rust HTTP/2 网络栈返回 `"Network is down"`**：

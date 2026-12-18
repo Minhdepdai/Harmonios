@@ -874,7 +874,7 @@ void HmDataPager::StartReclaimThread() {
         }
         while (!gReclaimStop.load(std::memory_order_acquire)) {
             const uint64_t rssNow = HmDataPager::CurrentVmRssMb();
-            const int sleepSteps = (rssNow >= 4200) ? 2 : (rssNow >= 3600 ? 5 : 30);
+            const int sleepSteps = (rssNow >= 3500) ? 2 : (rssNow >= 3000 ? 5 : 25);
             for (int i = 0; i < sleepSteps && !gReclaimStop.load(std::memory_order_acquire); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
@@ -914,7 +914,7 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     const HmPagerGlobalConfig cfg = HmDataPager::GetGlobalConfig();
     if (cfg.reclaimMode == HmPagerReclaimMode::None) return;
     const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
-    const bool rssEmergency = (vmRssMb >= 4000);
+    const bool rssEmergency = (vmRssMb >= 3400);
     if (!rssEmergency && MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed)) return;
 
     const uint64_t nowSec = MonotonicSec();

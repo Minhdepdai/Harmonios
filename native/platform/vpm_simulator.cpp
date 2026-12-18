@@ -2062,7 +2062,7 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("com.apple.WebKit.") != std::string::npos;
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-            if (rssMb > 3600) {
+            if (rssMb > 3200) {
                 std::vector<std::pair<uint32_t, std::string>> victims;
                 {
                     std::lock_guard<std::mutex> lock(sim.mutex);
@@ -2081,7 +2081,7 @@ void RunVirtualProcessThread(SpawnJob job)
                         if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                         if (rec.executable.find(".appex/") != std::string::npos) {
                             candidates.emplace_back(0, rec.startedNs, p, rec.executable);
-                        } else if (rssMb > 3800 &&
+                        } else if (rssMb > 3400 &&
                                    (rec.executable.find("PosterBoard") != std::string::npos ||
                                     rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                     rec.executable.find("Spotlight") != std::string::npos ||
@@ -2121,8 +2121,8 @@ void RunVirtualProcessThread(SpawnJob job)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     rssMb = HmDataPager::CurrentVmRssMb();
                 }
-                if (rssMb > 3800) {
-                    (void)HmDataPager::ReclaimRssEmergency(3400);
+                if (rssMb > 3300) {
+                    (void)HmDataPager::ReclaimRssEmergency(2900);
                 }
             }
         }

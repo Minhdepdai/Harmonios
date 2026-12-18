@@ -63,6 +63,101 @@ const MAX_VPM_OOL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INBOX_CAPACITY: usize = 16_384;
 const MAX_PORT_INBOX_CAPACITY: usize = 512;
 
+/// Cross-process Mach semaphore shared through `MachHub` port bindings so
+/// `IPC::StreamClientConnection` / `IPC::StreamServerConnection` (`WebContent`
+/// <-> `GPU`) can `semaphore_signal_trap` and `semaphore_wait_trap` across VPM.
+pub struct SharedSemaphore {
+    state: Mutex<(u32, u64, bool)>,
+    cv: Condvar,
+}
+
+impl SharedSemaphore {
+    pub fn new(initial_count: u32) -> Self {
+        Self {
+            state: Mutex::new((initial_count, 0, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn signal(&self) -> u32 {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.2 {
+            return 42; // KERN_TERMINATED / SemaphoreDestroyed
+        }
+        s.0 = s.0.saturating_add(1);
+        self.cv.notify_one();
+        0
+    }
+
+    pub fn signal_all(&self) -> u32 {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.2 {
+            return 42;
+        }
+        s.1 = s.1.wrapping_add(1);
+        self.cv.notify_all();
+        0
+    }
+
+    pub fn destroy(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.2 = true;
+        self.cv.notify_all();
+    }
+
+    pub fn try_acquire(&self) -> Result<bool, u32> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.2 {
+            return Err(42);
+        }
+        if s.0 > 0 {
+            s.0 -= 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn wait(
+        &self,
+        timeout: Option<Duration>,
+        stopping: &std::sync::atomic::AtomicBool,
+    ) -> u32 {
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let my_epoch = s.1;
+        loop {
+            if s.2 {
+                return 42; // SemaphoreDestroyed
+            }
+            if s.0 > 0 {
+                s.0 -= 1;
+                return 0; // Success
+            }
+            if s.1 != my_epoch {
+                return 0; // Woken by signal_all
+            }
+            if stopping.load(Ordering::Acquire) {
+                return 14; // Aborted
+            }
+            let slice = match deadline {
+                Some(end) => {
+                    let now = Instant::now();
+                    if now >= end {
+                        return 49; // OperationTimedOut
+                    }
+                    (end - now).min(Duration::from_millis(100))
+                }
+                None => Duration::from_millis(100),
+            };
+            let (guard, _) = self
+                .cv
+                .wait_timeout(s, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            s = guard;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GlobalPortId(pub u64);
 
@@ -492,6 +587,10 @@ struct HubState {
     /// Cross-process `IOSurface` Mach ports (`IOSurfaceCreateMachPort` /
     /// `IOSurfaceLookupFromMachPort`) keyed by `GlobalPortId -> surface_id`.
     iosurface_ports: HashMap<GlobalPortId, u32>,
+    /// Cross-process Mach semaphores (`semaphore_create`) keyed by `GlobalPortId`
+    /// so WebKit's `IPC::StreamClientConnection` / `IPC::StreamServerConnection`
+    /// (`WebContent` <-> `GPU`) can signal and wait across virtual processes.
+    semaphores: HashMap<GlobalPortId, Arc<SharedSemaphore>>,
     /// Remote task ports (`task_for_pid` / `task_name_for_pid` / `pid_for_task`)
     /// keyed by `target_pid -> GlobalPortId` and `GlobalPortId -> target_pid`.
     task_ports_by_pid: HashMap<u32, GlobalPortId>,
@@ -1233,6 +1332,9 @@ impl MachHub {
             if let Some(surf_id) = state.iosurface_ports.remove(&id) {
                 released_surfaces.push(surf_id);
             }
+            if let Some(sem) = state.semaphores.remove(&id) {
+                sem.destroy();
+            }
         }
         drop(state);
         for surf_id in released_surfaces {
@@ -1894,6 +1996,61 @@ impl MachHub {
         let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let binding = state.bindings.get(&(pid, port))?;
         state.iosurface_ports.get(&binding.global_id).copied()
+    }
+
+    /// Register a cross-process Mach semaphore (`semaphore_create`) on an existing send port.
+    /// Returns `None` for standalone single-process test fixtures not registered in VPM `MachHub`.
+    pub fn register_semaphore(
+        &self,
+        process: &Process,
+        port: u32,
+        initial_count: u32,
+    ) -> Option<Arc<SharedSemaphore>> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.processes.contains_key(&process.pid) {
+            return None;
+        }
+        drop(state);
+        let sem = Arc::new(SharedSemaphore::new(initial_count));
+        let global_id = self.alloc_global_id();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.ports.insert(
+            global_id,
+            PortObject {
+                owner_pid: 0,
+                owner_port: 0,
+                send_holders: vec![(process.pid, port)],
+                port_destroyed_notify: None,
+            },
+        );
+        state.bindings.insert(
+            (process.pid, port),
+            PortBinding {
+                global_id,
+                is_send_once: false,
+            },
+        );
+        state.semaphores.insert(global_id, Arc::clone(&sem));
+        Some(sem)
+    }
+
+    /// Look up a cross-process Mach semaphore by `(pid, port)`.
+    pub fn lookup_semaphore(&self, pid: u32, port: u32) -> Option<Arc<SharedSemaphore>> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let binding = state.bindings.get(&(pid, port))?;
+        state.semaphores.get(&binding.global_id).cloned()
+    }
+
+    /// Destroy a cross-process Mach semaphore (wakes all waiters with `KERN_TERMINATED` / 42).
+    pub fn destroy_semaphore(&self, pid: u32, port: u32) {
+        let sem = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let gid = state.bindings.get(&(pid, port)).map(|b| b.global_id);
+            gid.and_then(|id| state.semaphores.remove(&id))
+        };
+        if let Some(sem) = sem {
+            sem.destroy();
+        }
     }
 
     /// Obtain a send right in `caller` naming `target_pid`'s task (`task_for_pid` / `task_name_for_pid`).
@@ -2564,6 +2721,7 @@ impl MachHub {
             || state.memory_entries.contains_key(&binding.global_id)
             || state.iosurface_ports.contains_key(&binding.global_id)
             || state.fileports.contains_key(&binding.global_id)
+            || state.semaphores.contains_key(&binding.global_id)
         {
             return false;
         }
@@ -2676,6 +2834,7 @@ impl MachHub {
                         || state.memory_entries.contains_key(&b.global_id)
                         || state.iosurface_ports.contains_key(&b.global_id)
                         || state.fileports.contains_key(&b.global_id)
+                        || state.semaphores.contains_key(&b.global_id)
                     {
                         SimPortCheck::NotRoutable
                     } else {
