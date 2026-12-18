@@ -1,3 +1,12 @@
+### 2026-12-18 真机核验（`vCode 1000827`，P2-2）：按 ROI 选择性 Rust 原生服务替代现状盘点与边界确认
+
+1. **五类低耦合、鸿蒙原生能力成熟组件真机核验（`MRT-AL10`, `vCode 1000827` `ps` 实证）**：
+   - **DNS（`mDNSResponder`）**：已由纯 Rust DNS 缓存 + HTTP/2 网络栈（[net.rs](file:///Users/oboard/Development/Harmonios/runtime/src/net.rs) + [dns_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/dns_kit.cpp)）替代，真机 `0` 进程（省 1×6 GiB VA 槽位）；
+   - **时间（`timed`）**：已由无槽位 Rust `NativeTimedEngine`（[timed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/timed.rs)，[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 默认开启）+ 鸿蒙 `clock_gettime` / `commpage` 替代，真机 `0` 进程；
+   - **剪贴板（`pasted` / `UIPasteboard`）**：已直连鸿蒙原生 `libpasteboard.so`（`OH_Pasteboard_Create/GetData/SetData`，[text_editing.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/text_editing.cpp)），常驻 `0` 进程；
+   - **传感器与触感（`CoreMotion` / Haptics）**：已由 [motion_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/motion/motion_kit.cpp) + [haptics_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/haptics/haptics_kit.cpp) 原生桥接，常驻 `0` 进程；
+   - **日志（`logd`）**：进程内 Rust `LogStore`（[logd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/logd.rs)）已就绪；为避免破坏 `libdispatch` Firehose（`0x2d51` 共享环），`com.apple.logd` 保持 Apple 原生守护进程待 Firehose 协议补齐后再切，**坚决不碰 `runningboardd`（`pid=27` 原生运行）等高耦合私有守护进程**。
+
 ### 2026-12-18 真机验证（`vCode 1000827`，P2-1）：39-bit VA 空洞装箱（`SmallViewVaPool` + `CacheVaArena`）
 
 1. **VA 空间审查与实现（[signed_guest_view.h](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.h) & [signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)）**：
