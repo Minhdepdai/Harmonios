@@ -1,3 +1,15 @@
+### 2026-12-18 真机定位与修复（`vCode 1000828`）：根治长时间运行（~50 分钟）后永久 `pressure=2` 换出风暴导致的卡死
+
+1. **现场诊断（`MRT-AL10`, `vCode 1000827` 连续运行 ~55 分钟后界面无响应）**：
+   - 现场实测 `VmRSS = 1,548 MB`、`PSS = 1,241 MB`（无 OOM / 无 `RSS_THRESHOLD_KILLER`），但 **`bgReclaimed = 262,315 MB / 670 rounds`** 且 **`VmSwap = 751 MB`（`SwapPss = 681 MB`）**；
+   - **根因（[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) `RunReclaimTick`）**：原高压判定 `memAvailMb <= 2500` 在 `MRT-AL10`（系统正常 `MemAvailable` 常年 1.6–2.0 GB）上永久恒真，导致即便模拟器 `VmRSS` 已低至 `1.5 GB`，后台回收线程仍在 50 分钟内以 `pressure=2` 空转 670 轮持续 `MADV_PAGEOUT` 并每 30s 对 `SpringBoard`/`backboardd` 执行 `MADV_COLD`，将 751 MB 活跃页推入 zRAM Swap 并严重拖慢 `SpringBoard` 主线程。
+2. **修复**：
+   - [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)：改为以模拟器自身 `VmRSS`/`PSS` 为主水位——`VmRSS < 2,400 MB && PSS < 1,500 MB && MemAvail > 1,000 MB` 时直接跳过 `BgReclaim`；`pressure=2` 仅在 `VmRSS >= 3,400 MB || PSS >= 2,000 MB || (MemAvail <= 800 && VmRSS >= 2,200)` 触发；`isProt`（`SpringBoard`/`backboardd`/前台应用）仅在 `VmRSS >= 3,400 MB` 紧急水位才允许温和 `MADV_COLD`。
+   - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：`hm:simmon` 在 `round > 20` 后每 4 轮继续对 `SpringBoard`/`backboardd`/前台应用采集调用栈，便于长跑诊断。
+3. **真机验收（`MRT-AL10`, `vCode 1000828`）**：
+   - 稳态 `BgReclaim` 降为温和 `p=1 / 128 MB`（8ms），`VmSwap` 稳定锁定在 **`168 MB`（`SwapPss = 97 MB`）** 不再增长，`VmRSS = 2,544 MB`；
+   - 拉起 Calculator 140ms 启动、`SimFps1s` 达 `109 FPS`、画面完整渲染（`v828_calc2.jpeg`）。
+
 ### 2026-12-18 真机核验（`vCode 1000827`，P2-2）：按 ROI 选择性 Rust 原生服务替代现状盘点与边界确认
 
 1. **五类低耦合、鸿蒙原生能力成熟组件真机核验（`MRT-AL10`, `vCode 1000827` `ps` 实证）**：

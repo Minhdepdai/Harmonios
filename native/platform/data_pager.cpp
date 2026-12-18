@@ -1166,22 +1166,30 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     }
     const uint64_t effectivePssMb = pssMb > 0 ? pssMb : vmRssMb;
 
-    int pressure = 1; // 0=low, 1=medium, 2=high
+    int pressure = 0; // 0=low, 1=medium, 2=high
     uint64_t budgetMb = cfg.reclaimBudgetMb;
     uint64_t idleThreshold = cfg.coldIdleSec;
     if (cfg.reclaimMode == HmPagerReclaimMode::Adaptive) {
-        if (rssEmergency || vmRssMb >= 3600 || memAvailMb <= 2500 || effectivePssMb >= 1900) {
+        // Gate reclaim primarily on OUR process's VmRSS/PSS so normal HarmonyOS
+        // MemAvailable (~1.6-2.0 GB) never traps BgReclaim in permanent p=2
+        // swap thrashing when VmRSS is already healthy (< 2.4 GB).
+        if (!rssEmergency && vmRssMb < 2400 && effectivePssMb < 1500 && memAvailMb > 1000) {
+            return;
+        }
+        if (rssEmergency || vmRssMb >= 3400 || effectivePssMb >= 2000 ||
+            (memAvailMb <= 800 && vmRssMb >= 2200)) {
             pressure = 2;
-            budgetMb = rssEmergency ? 768 : std::max<uint64_t>(cfg.reclaimBudgetMb * 3, 256);
+            budgetMb = rssEmergency ? 768 : std::max<uint64_t>(cfg.reclaimBudgetMb * 2, 256);
             idleThreshold = rssEmergency ? 1 : 2;
-        } else if (memAvailMb <= 3800 || effectivePssMb >= 1300) {
+        } else if (vmRssMb >= 2800 || effectivePssMb >= 1650 ||
+                   (memAvailMb <= 1300 && vmRssMb >= 2000)) {
             pressure = 1;
             budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb, 96);
             idleThreshold = cfg.coldIdleSec;
         } else {
             pressure = 0;
             budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb / 2, 32);
-            idleThreshold = std::max<uint64_t>(cfg.coldIdleSec, 6);
+            idleThreshold = std::max<uint64_t>(cfg.coldIdleSec, 8);
         }
         if (!rssEmergency && majFltPerSec > 2000) {
             budgetMb = std::max<uint64_t>(budgetMb / 2, 16);
@@ -1217,12 +1225,11 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
             const uint64_t idleSec = (lastFault > 0 && nowSec >= lastFault) ? (nowSec - lastFault) : 0;
 
             if (isProt) {
-                // Never aggressively page out critical foreground processes;
-                // only gentle MADV_COLD under medium/high pressure after long idle.
-                if (pressure == 0) continue;
-                const uint64_t protIdle = (pressure == 2) ? 10 : 20;
-                if (idleSec < protIdle) continue;
-                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < 30) continue;
+                // Never page out or MADV_COLD SpringBoard/backboardd/foreground
+                // unless we are actually in RSS emergency (>= 3400 MB).
+                if (!rssEmergency) continue;
+                if (idleSec < 15) continue;
+                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < 45) continue;
                 p->inReclaim_.fetch_add(1, std::memory_order_acq_rel);
                 targets.push_back({p, MADV_COLD, false});
             } else {

@@ -3168,30 +3168,34 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         OnVpmKillProcess(v.pid, 9);
                     }
                 }
-                if (round > 20) continue;
+                if (round > 20 && (round % 4) != 0) continue;
                 std::lock_guard<std::mutex> lock(s.mutex);
                 if (!s.running) return;
                 for (const auto &[pid, rec] : s.liveProcs) {
                     const bool interesting =
-                        rec.executable.find("/launchd") != std::string::npos ||
-                        rec.executable.find("backboardd") != std::string::npos ||
-                        rec.executable.find("SpringBoard") != std::string::npos ||
-                        rec.executable.find("PosterBoard") != std::string::npos ||
-                        rec.executable.find("/dasd") != std::string::npos ||
-                        rec.executable.find("/configd") != std::string::npos ||
-                        rec.executable.find("/securityd") != std::string::npos ||
-                        rec.executable.find("/assistantd") != std::string::npos ||
-                        rec.executable.find("audiomxd") != std::string::npos ||
-                        rec.executable.find("powerd") != std::string::npos ||
-                        rec.executable.find("chronod") != std::string::npos ||
-                        rec.executable.find("iconservicesagent") != std::string::npos ||
-                        rec.executable.find("runningboardd") != std::string::npos ||
-                        rec.executable.find("InputUI") != std::string::npos ||
-                        rec.executable.find("Spotlight") != std::string::npos ||
-                        rec.executable.find("/Applications/") != std::string::npos ||
-                        rec.executable.find("com.apple.WebKit.") != std::string::npos ||
-                        rec.executable.find("MobileGestaltHelper") != std::string::npos ||
-                        rec.executable.find("/lsd") != std::string::npos;
+                        (round > 20)
+                            ? (rec.executable.find("SpringBoard") != std::string::npos ||
+                               rec.executable.find("backboardd") != std::string::npos ||
+                               pid == s.foregroundAppPid)
+                            : (rec.executable.find("/launchd") != std::string::npos ||
+                               rec.executable.find("backboardd") != std::string::npos ||
+                               rec.executable.find("SpringBoard") != std::string::npos ||
+                               rec.executable.find("PosterBoard") != std::string::npos ||
+                               rec.executable.find("/dasd") != std::string::npos ||
+                               rec.executable.find("/configd") != std::string::npos ||
+                               rec.executable.find("/securityd") != std::string::npos ||
+                               rec.executable.find("/assistantd") != std::string::npos ||
+                               rec.executable.find("audiomxd") != std::string::npos ||
+                               rec.executable.find("powerd") != std::string::npos ||
+                               rec.executable.find("chronod") != std::string::npos ||
+                               rec.executable.find("iconservicesagent") != std::string::npos ||
+                               rec.executable.find("runningboardd") != std::string::npos ||
+                               rec.executable.find("InputUI") != std::string::npos ||
+                               rec.executable.find("Spotlight") != std::string::npos ||
+                               rec.executable.find("/Applications/") != std::string::npos ||
+                               rec.executable.find("com.apple.WebKit.") != std::string::npos ||
+                               rec.executable.find("MobileGestaltHelper") != std::string::npos ||
+                               rec.executable.find("/lsd") != std::string::npos);
                     if (!interesting) continue;
                     auto oit = s.activeOwnersByPid.find(pid);
                     if (oit == s.activeOwnersByPid.end() || !oit->second) continue;
