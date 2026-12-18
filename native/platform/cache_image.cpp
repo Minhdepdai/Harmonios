@@ -1081,8 +1081,10 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     if (!image.memory || !image.memory->dataPager || !image.base || !image.sysroot) return "cache-data-context-missing";
     auto &dataPager = *image.memory->dataPager;
     if (dataPager.IsAttached()) {
-        for (const auto &le : image.memory->lazyExec)
+        for (const auto &le : image.memory->lazyExec) {
             dataPager.MarkLoaded(le.start, le.size, 5);
+            dataPager.RegisterExecRange(reinterpret_cast<uint64_t>(image.base) + le.start, le.size);
+        }
         return {};
     }
     auto &ranges = image.memory->ranges;
@@ -1110,8 +1112,10 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     }
     for (const auto &range : ranges)
         dataPager.MarkLoaded(range.start, range.size, range.protection);
-    for (const auto &le : image.memory->lazyExec)
+    for (const auto &le : image.memory->lazyExec) {
         dataPager.MarkLoaded(le.start, le.size, 5);
+        dataPager.RegisterExecRange(reinterpret_cast<uint64_t>(image.base) + le.start, le.size);
+    }
     if (!dataPager.ReserveUnloaded(image.memory->legacy)) {
         return dataPager.Error()[0] ? dataPager.Error() : "cache-data-reserve-failed";
     }

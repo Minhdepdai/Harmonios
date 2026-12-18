@@ -98,6 +98,7 @@ public:
         uint64_t expectedPreferred = 0);
     void Reset();
     void MarkLoaded(uint64_t offset, uint64_t size, uint8_t protection);
+    void RegisterExecRange(uint64_t addr, uint64_t size);
     bool ReserveUnloaded(bool legacy = true);
     bool Contains(uint64_t address, uint64_t size) const;
     bool Fault(uint64_t address);
@@ -141,6 +142,8 @@ private:
     std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";
     std::vector<Mapping> mappings_;
+    std::vector<std::pair<uint64_t, uint64_t>> execRanges_;
+    std::atomic<uint64_t> lastExecTrimSec_ {0};
 
     std::atomic<bool> isForeground_ {false};
     std::atomic<uint64_t> lastFaultSec_ {0};

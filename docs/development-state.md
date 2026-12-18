@@ -1,3 +1,14 @@
+### 2026-12-18 真机验证（`vCode 1000826`，P1-2）：基于 P0 账本的定向内核页与 `IOSurface` 回收
+
+1. **三项定向回收改造**：
+   - **空闲后台进程 `libhm_ioscache.so` 重复 PTE 裁剪（[data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h)、[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）**：在 `hm_prepare_cache_data` 将只读文件映射的 `lazyExec` 区间登记到 `HmDataPager::RegisterExecRange`；`ReclaimPagesBg` 对空闲后台进程（`!isForeground_`，严格保护 `SpringBoard`/`backboardd`/前台应用）每 ≥15s 执行一次 `madvise(MADV_DONTNEED)`，仅清除该空闲守护进程的重复 `RssFile` PTE 而不驱逐前台共享页缓存；
+   - **宿主 `jemalloc` 线程缓存冲刷（[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)）**：在中/高内存压力回收后调用鸿蒙 NDK `<malloc.h>` 的 `mallopt(M_FLUSH_THREAD_CACHE, 0)` 释放宿主堆滞留页；
+   - **`IOSurface` `s_set_purgeable`（selector 17）真实物理页回收（[iosurface.rs](file:///Users/oboard/Development/Harmonios/runtime/src/iosurface.rs)）**：补齐 `SurfaceEntry::purgeable_state` 状态机（`0=NonVolatile / 1=Volatile / 2=Empty / 3=KeepCurrent`），对 `use_count==0` 且 `>=64 KiB` 的表面在 `Volatile` 时无损 `madvise(MADV_PAGEOUT)`、在 `Empty` 时执行 `madvise(MADV_DONTNEED)` + `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` 立即归还物理页（`cargo test --lib iosurface` 5/5 通过）。
+2. **真机量化验收（`MRT-AL10`, `vCode 1000826` vs `vCode 1000824`，47 procs vs 46 procs）**：
+   - **`libhm_ioscache.so` RSS / PSS**：Round 3 从 `322/1,353 MB` 降至 **`298/1,083 MB`（-270 MB RSS）**；Round 6 从 `258/1,200 MB` 降至 **`223/900 MB`（-300 MB RSS / -35 MB PSS）**；
+   - **总 `VmRSS`**：Round 6 从 `2,752 MB` 降至 **`2,604 MB`（-148 MB）**；Round 8 从 `2,764 MB` 降至 **`2,506 MB`（-258 MB，`RssFile` `2,012 -> 1,721 MB`）**；
+   - **副作用**：`SwapPss` 反而略降（`91 -> 88 MB`，零额外换出），`majFlt/s = 31`（零抖动），0 `VPM fault`。
+
 ### 2026-12-18 真机验证（`vCode 1000825`，P1-1）：通用 VPM 生命周期管理器（冷进程 / 重复扩展 / 后台 WebKit 扩展自动全资源回收）
 
 1. **实现（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：

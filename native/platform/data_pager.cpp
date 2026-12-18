@@ -11,6 +11,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#if __has_include(<malloc.h>)
+#include <malloc.h>
+#endif
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
@@ -343,6 +346,7 @@ std::atomic<uint64_t> gLoadCalls {0};
 std::atomic<uint64_t> gLoadTotalUs {0};
 std::atomic<uint64_t> gSparseMprotMaps {0};
 std::atomic<uint64_t> gSparseMprotHits {0};
+std::atomic<uint64_t> gExecTrimRuns {0};
 std::atomic<uint64_t> gReclaimQuietUntilMs {0};
 
 uint64_t MonotonicMs() {
@@ -986,6 +990,34 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
         (void)posix_fadvise(backingFdLocal, 0, 0, POSIX_FADV_DONTNEED);
     }
 #endif
+    // P1-2: For idle background processes, trim duplicate read-only file-backed
+    // libhm_ioscache.so PTEs via MADV_DONTNEED (zaps only this daemon's PTEs
+    // without evicting the shared kernel page cache used by foreground procs).
+    if (!isForeground_.load(std::memory_order_relaxed) && advice == MADV_PAGEOUT &&
+        !closing_.load(std::memory_order_acquire)) {
+        const uint64_t nowSec = MonotonicSec();
+        const uint64_t lastTrim = lastExecTrimSec_.load(std::memory_order_relaxed);
+        if (lastTrim == 0 || (nowSec >= lastTrim && (nowSec - lastTrim) >= 15)) {
+            std::vector<std::pair<uint64_t, uint64_t>> execSnapshot;
+            {
+                while (lock_.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+                    asm volatile("yield" ::: "memory");
+#endif
+                }
+                execSnapshot = execRanges_;
+                lock_.clear(std::memory_order_release);
+            }
+            if (!execSnapshot.empty()) {
+                for (const auto &[addr, len] : execSnapshot) {
+                    if (closing_.load(std::memory_order_acquire)) break;
+                    (void)madvise(reinterpret_cast<void *>(addr), static_cast<size_t>(len), MADV_DONTNEED);
+                }
+                lastExecTrimSec_.store(nowSec, std::memory_order_relaxed);
+                gExecTrimRuns.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     return advisedBytes;
 }
 
@@ -1226,6 +1258,11 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
     if (reclaimedBytes > 0) {
+#if defined(M_FLUSH_THREAD_CACHE)
+        if (pressure >= 1) {
+            (void)mallopt(M_FLUSH_THREAD_CACHE, 0);
+        }
+#endif
         gBgReclaimedBytes.fetch_add(reclaimedBytes, std::memory_order_relaxed);
         const uint64_t rounds = gBgReclaimRounds.fetch_add(1, std::memory_order_relaxed) + 1;
         gBgReclaimLastMs.store(dtMs, std::memory_order_relaxed);
@@ -1271,6 +1308,8 @@ void HmDataPager::Reset() {
         }
     }
     mappings_.clear();
+    execRanges_.clear();
+    lastExecTrimSec_.store(0, std::memory_order_relaxed);
     if (fd_ >= 0) close(fd_);
     if (backingFd_ >= 0) close(backingFd_);
     if (!backingPath_.empty()) {
@@ -1523,6 +1562,17 @@ bool HmDataPager::Contains(uint64_t address, uint64_t size) const {
         address += step; size -= step;
     }
     return true;
+}
+
+void HmDataPager::RegisterExecRange(uint64_t addr, uint64_t size) {
+    if (!addr || !size) return;
+    while (lock_.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+    execRanges_.emplace_back(addr, size);
+    lock_.clear(std::memory_order_release);
 }
 
 void HmDataPager::MarkLoaded(uint64_t offset, uint64_t size, uint8_t protection) {

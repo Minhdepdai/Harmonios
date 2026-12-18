@@ -524,6 +524,7 @@ struct SurfaceEntry {
     host_ptr: usize,
     values: BTreeMap<String, OsValue>,
     gpu: Option<GpuBacking>,
+    purgeable_state: u32,
 }
 
 impl Drop for SurfaceEntry {
@@ -864,6 +865,7 @@ impl IoSurfaceTable {
                             host_ptr: host_ptr as usize,
                             values: BTreeMap::new(),
                             gpu: None,
+                            purgeable_state: 0,
                         },
                     );
                     assigned
@@ -1135,7 +1137,78 @@ impl IoSurfaceTable {
                 };
                 (K_IORETURN_SUCCESS, vec![u64::from(port)], Vec::new())
             }
-            5 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 27 | 31 | 33 | 43 | 44 | 50 | 52
+            17 => {
+                // s_set_purgeable(id, new_state) -> old_state
+                // 0 = NonVolatile, 1 = Volatile, 2 = Empty, 3 = KeepCurrent
+                let Some(&raw_id) = scalars_in.first() else {
+                    return (K_IORETURN_BAD_ARGUMENT, Vec::new(), Vec::new());
+                };
+                let new_state = scalars_in.get(1).copied().unwrap_or(3) as u32;
+                let id = raw_id as u32;
+                let (old_state, advise_info) = {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(surf) = st.surfaces.get_mut(&id) else {
+                        return (K_IORETURN_NOT_FOUND, Vec::new(), Vec::new());
+                    };
+                    let prev = surf.purgeable_state;
+                    if new_state <= 2 {
+                        surf.purgeable_state = new_state;
+                    }
+                    let use_cnt = if surf.host_ptr != 0 {
+                        unsafe { &*((surf.host_ptr + ST_USE_COUNT) as *const AtomicU64) }
+                            .load(Ordering::Acquire)
+                    } else {
+                        1
+                    };
+                    let info = if use_cnt == 0
+                        && surf.host_ptr != 0
+                        && surf.total_len > STATE_PAGE_SIZE as usize
+                        && surf.total_len - STATE_PAGE_SIZE as usize >= 64 * 1024
+                        && (new_state == 1 || new_state == 2)
+                    {
+                        Some((
+                            surf.fd,
+                            surf.host_ptr + STATE_PAGE_SIZE as usize,
+                            STATE_PAGE_SIZE as usize,
+                            surf.total_len - STATE_PAGE_SIZE as usize,
+                            new_state,
+                        ))
+                    } else {
+                        None
+                    };
+                    (prev, info)
+                };
+                #[cfg(target_os = "linux")]
+                if let Some((fd, ptr, pix_off, alloc_sz, state)) = advise_info {
+                    extern "C" {
+                        fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+                        fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+                    }
+                    const MADV_DONTNEED_VAL: i32 = 4;
+                    const MADV_PAGEOUT_VAL: i32 = 21;
+                    const FALLOC_FL_KEEP_SIZE_VAL: i32 = 0x01;
+                    const FALLOC_FL_PUNCH_HOLE_VAL: i32 = 0x02;
+                    unsafe {
+                        if state == 2 {
+                            let _ = madvise(ptr as *mut core::ffi::c_void, alloc_sz, MADV_DONTNEED_VAL);
+                            if fd >= 0 {
+                                let _ = fallocate(
+                                    fd,
+                                    FALLOC_FL_PUNCH_HOLE_VAL | FALLOC_FL_KEEP_SIZE_VAL,
+                                    pix_off as i64,
+                                    alloc_sz as i64,
+                                );
+                            }
+                        } else if state == 1 {
+                            let _ = madvise(ptr as *mut core::ffi::c_void, alloc_sz, MADV_PAGEOUT_VAL);
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = advise_info;
+                (K_IORETURN_SUCCESS, vec![u64::from(old_state)], Vec::new())
+            }
+            5 | 12 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 27 | 31 | 33 | 43 | 44 | 50 | 52
             | 54 => (K_IORETURN_SUCCESS, vec![0], Vec::new()),
             _ => (K_IORETURN_UNSUPPORTED, Vec::new(), Vec::new()),
         }
@@ -1416,6 +1489,7 @@ impl IoSurfaceTable {
                 host_ptr: 0,
                 values: BTreeMap::new(),
                 gpu: None,
+                purgeable_state: 0,
             },
         );
         id
