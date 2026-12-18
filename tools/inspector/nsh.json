@@ -1,0 +1,35 @@
+{
+  "name": "Harmonios DeviceHub",
+  "id": "org.harmonios.inspector",
+  "version": "0.3.0",
+  "build": 1,
+  "appearance": "system",
+  "window": {
+    "title": "Harmonios DeviceHub",
+    "titleBar": {
+      "style": "hidden",
+      "height": 42
+    }
+  },
+  "theme": "theme.json",
+  "capabilities": {
+    "network": {
+      "hosts": [
+        "127.0.0.1",
+        "localhost"
+      ]
+    },
+    "clipboard": true,
+    "notifications": true,
+    "application": true,
+    "windows": true,
+    "homeDir": true
+  },
+  "dependencies": {
+    "harmonios-inspector-native": {
+      "path": "ext/harmonios-inspector-native"
+    },
+    "nsh-icon": "^0.2.4",
+    "nsh-icon-lucide": "^0.2.4"
+  }
+}
