@@ -12,8 +12,8 @@ rustls-tls = ["ureq/rustls"]
 
 [dependencies]
 harmonios-converter = { path = "../converter" }
-hapsigner = { path = "../installer/ext/hapsigner", default-features = false }
-aea-tools = { path = "../installer/ext/aea-tools" }
+hapsigner = { path = "../../crates/hapsigner", default-features = false }
+aea-tools = { path = "../../crates/aea-tools" }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,4 +1,0 @@
-# Local caches and OS metadata
-__pycache__/
-*.py[cod]
-.DS_Store

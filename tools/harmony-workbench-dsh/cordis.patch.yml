@@ -1,6 +1,0 @@
-- insert:
-    - id: harmony-workbench
-      name: '@local/harmony-workbench'
-      config:
-        hdcPath: ''
-        pythonPath: ''

@@ -241,18 +241,12 @@ copy_first() {
 }
 
 copy_first "harmonios-unsigned.hap" \
-  "$HARMONIOS_HAP_OUT" \
-  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/runtime/harmonios-unsigned.hap" \
-  "$ROOT_DIR/tools/installer/.cache/runtime/harmonios-unsigned.hap"
+  "$HARMONIOS_HAP_OUT"
 
 copy_first "hmruntime-unsigned.hsp" \
-  "$HMRUNTIME_HSP_OUT" \
-  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/runtime/hmruntime-unsigned.hsp" \
-  "$ROOT_DIR/tools/installer/.cache/runtime/hmruntime-unsigned.hsp"
+  "$HMRUNTIME_HSP_OUT"
 
 copy_first "guest-shell-unsigned.hap" \
-  "$ROOT_DIR/tools/installer/.cache/templates/guest-shell-unsigned.hap" \
-  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/guest-shell-unsigned.hap" \
   "$ROOT_DIR/apps/guest_shell_00000000000/build/default/outputs/default/guest_shell_00000000000-default-unsigned.hap"
 
 IOSCACHE_SHELL_CAND=""
@@ -260,8 +254,6 @@ if [ ! -f "$ROOT_DIR/ioscache/libs/arm64-v8a/libhm_ioscache.so" ]; then
   IOSCACHE_SHELL_CAND="$ROOT_DIR/ioscache/build/default/outputs/default/ioscache-default-unsigned.hsp"
 fi
 copy_first "ioscache-shell-unsigned.hsp" \
-  "$ROOT_DIR/tools/installer/.cache/templates/ioscache-shell-unsigned.hsp" \
-  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/ioscache-shell-unsigned.hsp" \
   ${IOSCACHE_SHELL_CAND:+"$IOSCACHE_SHELL_CAND"}
 
 # Clean up legacy HarmoniosHome.ipa template if left over from old builds (real Simulator Mode uses SpringBoard via iossystm.hsp)
@@ -286,10 +278,10 @@ if is_newer_than "$INST_RUST_LIB" \
   "$ROOT_DIR/tools/converter/Cargo.toml" \
   "$ROOT_DIR/crates/harmonios-format/src" \
   "$ROOT_DIR/crates/harmonios-format/Cargo.toml" \
-  "$ROOT_DIR/tools/installer/ext/hapsigner/src" \
-  "$ROOT_DIR/tools/installer/ext/aea-tools/src" \
+  "$ROOT_DIR/crates/hapsigner/src" \
+  "$ROOT_DIR/crates/aea-tools/src" \
   "$ROOT_DIR/tools/converter/ext/apfs/src" \
-  "$ROOT_DIR/tools/installer/ext/muka_rust_hdc/hdc/src"; then
+  "$ROOT_DIR/crates/muka_rust_hdc/hdc/src"; then
   echo "==> [2/4] Cross-compiling harmonios-ohos-installer (aarch64-unknown-linux-ohos)..."
   if [ "$RELEASE_PACK" -eq 1 ]; then
     OHOS_NDK_HOME="$OHOS_SDK" \
@@ -350,19 +342,17 @@ echo "    [3/4] finished in $(fmt_elapsed "$T_STEP" "$(now_s)")"
 T_STEP="$(now_s)"
 if [ "$DO_SIGN" -eq 1 ]; then
   echo "==> [4/4] Signing HAP via hapsigner..."
-  SIGNER_BIN="$ROOT_DIR/tools/installer/ext/harmonios-installer-native/target/debug/examples/sign_ohos_installer"
+  SIGNER_BIN="$ROOT_DIR/tools/installer-core/target/debug/examples/sign_ohos_installer"
   if is_newer_than "$SIGNER_BIN" \
-    "$ROOT_DIR/tools/installer/ext/harmonios-installer-native/src" \
-    "$ROOT_DIR/tools/installer/ext/harmonios-installer-native/examples" \
-    "$ROOT_DIR/tools/installer/ext/harmonios-installer-native/Cargo.toml" \
     "$ROOT_DIR/tools/installer-core/src" \
+    "$ROOT_DIR/tools/installer-core/examples" \
     "$ROOT_DIR/tools/installer-core/Cargo.toml" \
     "$ROOT_DIR/tools/converter/src" \
     "$ROOT_DIR/tools/converter/Cargo.toml" \
     "$ROOT_DIR/crates/harmonios-format/src" \
     "$ROOT_DIR/crates/harmonios-format/Cargo.toml"; then
     (cd "$ROOT_DIR" && RUSTC_WRAPPER="" CARGO_INCREMENTAL=1 cargo build --quiet \
-      --manifest-path tools/installer/ext/harmonios-installer-native/Cargo.toml \
+      --manifest-path tools/installer-core/Cargo.toml \
       --example sign_ohos_installer)
   fi
   SIGN_ARGS=()

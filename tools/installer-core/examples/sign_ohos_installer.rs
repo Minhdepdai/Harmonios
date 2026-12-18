@@ -2,8 +2,8 @@
 //! using the cached Huawei developer OAuth session in `~/.harmonios-installer/signing/huawei-auth.json`
 //! (or a pre-existing `.p12`/`.cer`/`.p7b` in `~/.harmonios-installer/installer-signing/`).
 
-use harmonios_installer_native::huawei_sign::{execute_huawei_auto_sign, HuaweiEndpoints};
-use harmonios_installer_native::native_sign::{
+use harmonios_installer_core::huawei_sign::{execute_huawei_auto_sign, HuaweiEndpoints};
+use harmonios_installer_core::native_sign::{
     decrypt_deveco_password, generate_keystore_and_csr, sign_hap_native,
 };
 use harmonios_converter::toolkit::hap_repack::SigningMaterial;

@@ -13,7 +13,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 harmonios-converter = { path = "../../tools/converter" }
 harmonios-installer-core = { path = "../../tools/installer-core", default-features = false, features = ["rustls-tls"] }
-muka-hdc = { package = "hdc", path = "../../tools/installer/ext/muka_rust_hdc/hdc", default-features = false }
+muka-hdc = { package = "hdc", path = "../../crates/muka_rust_hdc/hdc", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 plist = "1.10"

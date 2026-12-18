@@ -21,7 +21,7 @@ sha2 = "0.10"
 crc32fast = "1"
 lzfse_rust = "0.2"
 apfs = { path = "ext/apfs" }
-aea-tools = { path = "../installer/ext/aea-tools" }
+aea-tools = { path = "../../crates/aea-tools" }
 aes-gcm = "0.10"
 base64 = "0.22"
 hkdf = "0.12"

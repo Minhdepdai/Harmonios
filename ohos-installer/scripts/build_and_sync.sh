@@ -9,12 +9,13 @@ echo "==> [1/3] Syncing unsigned runtime & guest templates..."
 TMPL_DST="$INST_DIR/entry/src/main/resources/rawfile/templates"
 mkdir -p "$TMPL_DST"
 for f in \
-  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/runtime/harmonios-unsigned.hap" \
-  "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/runtime/hmruntime-unsigned.hsp" \
-  "$ROOT_DIR/tools/installer/.cache/templates/guest-shell-unsigned.hap" \
-  "$ROOT_DIR/tools/installer/.cache/templates/ioscache-shell-unsigned.hsp"; do
+  "$ROOT_DIR/harmonios/build/default/outputs/default/harmonios-default-unsigned.hap" \
+  "$ROOT_DIR/hmruntime/build/default/outputs/default/hmruntime-default-unsigned.hsp"; do
   if [ -f "$f" ]; then
-    cp "$f" "$TMPL_DST/"
+    case "$(basename "$f")" in
+      harmonios-default-unsigned.hap) cp "$f" "$TMPL_DST/harmonios-unsigned.hap" ;;
+      hmruntime-default-unsigned.hsp) cp "$f" "$TMPL_DST/hmruntime-unsigned.hsp" ;;
+    esac
   fi
 done
 
