@@ -4,7 +4,6 @@ pub use harmonios_format::{cache, iokit_registry, macho};
 pub mod darwin;
 pub mod frame_diagnostics;
 mod frame_schedule;
-pub mod guest_session;
 pub mod ios_apps;
 pub mod iosurface;
 pub mod mach;
@@ -22,15 +21,14 @@ pub mod metal_probe;
 pub mod ohos_swapchain;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod vk_probe;
+#[cfg(not(windows))]
+pub mod net_http;
 pub mod mig;
-pub mod present_queue;
-pub mod presenter;
 pub mod relocation;
 pub mod report;
 pub mod services;
 pub mod touch_queue;
 pub mod vfs;
-pub mod walk;
 pub mod xpc;
 
 use std::ffi::{c_char, CStr, CString};

@@ -29,6 +29,7 @@
 #include <deque>
 #include <pthread.h>
 extern "C" uint32_t hm_process_core_animation_port(void *process);
+extern "C" uint32_t hm_process_port_rights(HmProcess *process, uint32_t name);
 extern "C" void hm_process_set_touch_pending(HmProcess *, bool);
 extern "C" bool hm_process_register_scene_port(const HmProcess *, uint32_t);
 extern "C" bool hm_process_post_scene_event(const HmProcess *);

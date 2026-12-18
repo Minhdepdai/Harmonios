@@ -7,7 +7,6 @@
 #include "kit_bridges.h"
 #include "harmony_surface.h"
 #include "harmony_surface_state.h"
-#include "render_server.h"
 #include "ca_layer_renderer.h"
 
 extern "C" unsigned hm_iokit_rejected_tokens(unsigned char *, unsigned);

@@ -8,7 +8,6 @@
 #include "entry_prologue.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
-#include "network_probe.h"
 extern "C" {
 size_t hm_docpicker_poll_request(uint64_t handle, char *outJson, size_t capacity);
 bool hm_docpicker_post_result(uint64_t handle, uint64_t requestId, bool cancelled, const char *pathsJson);
@@ -606,73 +605,6 @@ napi_value RunDiagnostics(napi_env env, napi_callback_info info)
     if (status != napi_ok) {
         napi_value error;
         napi_create_error(env, nullptr, Text(env, "Cannot queue native diagnostics"), &error);
-        napi_reject_deferred(env, state->deferred, error);
-        if (state->work) napi_delete_async_work(env, state->work);
-        return promise;
-    }
-    state.release();
-    return promise;
-}
-
-struct NetworkProbeWork {
-    napi_async_work work = nullptr;
-    napi_deferred deferred = nullptr;
-    std::string address;
-    std::string payload;
-    uint32_t port = 0;
-    HmNetworkProbeResult result;
-};
-
-void ExecuteNetworkProbe(napi_env, void *data)
-{
-    auto *state = static_cast<NetworkProbeWork *>(data);
-    state->result = hm_run_network_probe(state->address, state->port, state->payload);
-}
-
-void CompleteNetworkProbe(napi_env env, napi_status status, void *data)
-{
-    std::unique_ptr<NetworkProbeWork> state(static_cast<NetworkProbeWork *>(data));
-    if (status != napi_ok) {
-        napi_value error;
-        napi_create_error(env, nullptr, Text(env, "Native network probe was cancelled"), &error);
-        napi_reject_deferred(env, state->deferred, error);
-    } else {
-        napi_value result;
-        napi_create_object(env, &result);
-        SetBool(env, result, "success", state->result.success);
-        SetText(env, result, "stage", state->result.stage);
-        SetInt(env, result, "errno", state->result.error);
-        SetCount(env, result, "sent", state->result.sent);
-        SetCount(env, result, "received", state->result.received);
-        SetText(env, result, "detail", state->result.detail);
-        napi_resolve_deferred(env, state->deferred, result);
-    }
-    napi_delete_async_work(env, state->work);
-}
-
-napi_value RunNetworkProbe(napi_env env, napi_callback_info info)
-{
-    size_t argc = 3;
-    napi_value args[3] {};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    auto state = std::make_unique<NetworkProbeWork>();
-    state->payload = "Harmonios NET-0 TCP echo probe";
-    if ((argc != 2 && argc != 3) || !ReadString(env, args[0], state->address) ||
-        napi_get_value_uint32(env, args[1], &state->port) != napi_ok ||
-        state->port == 0 || state->port > 65535 ||
-        (argc == 3 && !ReadString(env, args[2], state->payload))) {
-        napi_throw_type_error(env, nullptr,
-            "Expected numeric IPv4 address, port 1...65535 and optional string payload");
-        return nullptr;
-    }
-    napi_value promise;
-    if (napi_create_promise(env, &state->deferred, &promise) != napi_ok) return nullptr;
-    napi_status status = napi_create_async_work(env, nullptr, Text(env, "Harmonios TCP echo probe"),
-        ExecuteNetworkProbe, CompleteNetworkProbe, state.get(), &state->work);
-    if (status == napi_ok) status = napi_queue_async_work(env, state->work);
-    if (status != napi_ok) {
-        napi_value error;
-        napi_create_error(env, nullptr, Text(env, "Cannot queue native network probe"), &error);
         napi_reject_deferred(env, state->deferred, error);
         if (state->work) napi_delete_async_work(env, state->work);
         return promise;
@@ -1544,6 +1476,48 @@ napi_value SetIosSimulatorMicPermission(napi_env env, napi_callback_info info)
     return result;
 }
 
+extern "C" void hm_ios_simulator_set_host_location(
+    double latitude, double longitude, double altitude, double accuracy,
+    double speed, double course, int64_t timestampMs,
+    const char *city, const char *state, const char *country,
+    const char *countryCode, const char *subLocality,
+    const char *street, const char *postalCode);
+
+napi_value SetIosSimulatorLocation(napi_env env, napi_callback_info info)
+{
+    size_t argc = 14;
+    napi_value args[14] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    double lat = 0.0, lon = 0.0, alt = 0.0, acc = 15.0, spd = 0.0, crs = -1.0, tsMs = 0.0;
+    if (argc < 2 ||
+        napi_get_value_double(env, args[0], &lat) != napi_ok ||
+        napi_get_value_double(env, args[1], &lon) != napi_ok) {
+        napi_value result;
+        napi_get_boolean(env, false, &result);
+        return result;
+    }
+    if (argc >= 3) (void)napi_get_value_double(env, args[2], &alt);
+    if (argc >= 4) (void)napi_get_value_double(env, args[3], &acc);
+    if (argc >= 5) (void)napi_get_value_double(env, args[4], &spd);
+    if (argc >= 6) (void)napi_get_value_double(env, args[5], &crs);
+    if (argc >= 7) (void)napi_get_value_double(env, args[6], &tsMs);
+    std::string city, state, country, countryCode, subLocality, street, postalCode;
+    if (argc >= 8) ReadString(env, args[7], city);
+    if (argc >= 9) ReadString(env, args[8], state);
+    if (argc >= 10) ReadString(env, args[9], country);
+    if (argc >= 11) ReadString(env, args[10], countryCode);
+    if (argc >= 12) ReadString(env, args[11], subLocality);
+    if (argc >= 13) ReadString(env, args[12], street);
+    if (argc >= 14) ReadString(env, args[13], postalCode);
+    hm_ios_simulator_set_host_location(
+        lat, lon, alt, acc, spd, crs, static_cast<int64_t>(tsMs),
+        city.c_str(), state.c_str(), country.c_str(), countryCode.c_str(),
+        subLocality.c_str(), street.c_str(), postalCode.c_str());
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
 napi_value SetIosSimulatorBluetoothState(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -1760,6 +1734,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"getIosSimulatorBrightness",nullptr,GetIosSimulatorBrightness,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorMicPermission",nullptr,SetIosSimulatorMicPermission,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorBluetoothState",nullptr,SetIosSimulatorBluetoothState,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorLocation",nullptr,SetIosSimulatorLocation,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"attachIosSimulatorAppWindow",nullptr,AttachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"detachIosSimulatorAppWindow",nullptr,DetachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"createProjectedWindow",nullptr,CreateProjectedWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
@@ -1768,7 +1743,6 @@ napi_value Init(napi_env env, napi_value exports)
         {"openIosSimulatorApp",nullptr,OpenIosSimulatorApp,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"scanIosRootApps",nullptr,ScanIosRootApps,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"startIosAppBridgeServer",nullptr,StartIosAppBridgeServer,nullptr,nullptr,nullptr,napi_default,nullptr},
-        {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getRenderSurfaceStatus", nullptr, RenderSurfaceStatus, nullptr, nullptr, nullptr, napi_default, nullptr},

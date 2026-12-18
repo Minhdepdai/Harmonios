@@ -9,7 +9,6 @@
 #endif
 #include "entry_prologue.h"
 #include "mach_receive.h"
-#include "render_server.h"
 #include "ca_renderer_state.h"
 #include <sched.h>
 #include <sys/time.h>
@@ -611,14 +610,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         // DarwinWaitLeave/Enter only touches guestGate when already held.
         // Running without guestGate lets all Minecraft map-loading, LevelDB,
         // and Bedrock worker threads execute and synchronize concurrently.
-        const bool isParallelMachMsg =
-            (fastNum == -47 || fastNum == -31 || fastNum == -32) &&
-            (guestWorker ||
-             ((state.regs[4] >> 32) != 2862 &&
-              (!CurrentSession().simNeedsMetalDevice.load(std::memory_order_relaxed) ||
-               CurrentSession().simMetalDeviceRegistered.load(std::memory_order_relaxed))));
         const bool isParallelSyscall =
-            isParallelMachMsg ||
             fastNum == 3 || fastNum == 4 || fastNum == 5 || fastNum == 6 ||
             fastNum == 20 || fastNum == 24 || fastNum == 25 ||
             fastNum == 33 || fastNum == 39 || fastNum == 43 || fastNum == 47 || fastNum == 48 ||
@@ -631,7 +623,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastNum == 327 || fastNum == 329 || fastNum == 334 || fastNum == 336 ||
             fastNum == 338 || fastNum == 339 || fastNum == 340 || fastNum == 344 ||
             fastNum == 345 || fastNum == 346 || fastNum == 372 ||
-            fastNum == 374 || fastNum == 375 ||
             fastNum == 396 || fastNum == 397 || fastNum == 398 || fastNum == 399 ||
             fastNum == 406 || fastNum == 408 || fastNum == 414 || fastNum == 415 ||
             fastNum == 420 || fastNum == 423 || fastNum == 441 || fastNum == 442 ||
@@ -639,7 +630,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastNum == 470 || fastNum == 472 || fastNum == 476 ||
             fastNum == 484 || fastNum == 485 || fastNum == 486 || fastNum == 502 ||
             fastNum == 515 || fastNum == 516 || fastNum == 544 ||
-            fastNum == -18 || (fastNum >= -29 && fastNum <= -22) ||
             fastNum == -36 || fastNum == -35 || fastNum == -34 || fastNum == -33;
         if (isParallelSyscall) {
             HmDarwinTrap fastFrame {};

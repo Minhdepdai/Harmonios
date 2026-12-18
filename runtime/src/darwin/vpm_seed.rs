@@ -1408,7 +1408,6 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
                 continue;
             }
             if let Ok(mut root) = plist::Value::from_file(&path) {
-                let mut prev_sub: i64 = -1;
                 let mut changed = false;
                 if let Some(dict) = root.as_dictionary_mut() {
                     if let Some(extra) = dict
@@ -1419,7 +1418,7 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
                             .get_mut("oPeik/9e8lQWMszEjbPzng")
                             .and_then(plist::Value::as_dictionary_mut)
                         {
-                            prev_sub = traits
+                            let prev_sub = traits
                                 .get("ArtworkDeviceSubType")
                                 .and_then(plist::Value::as_signed_integer)
                                 .unwrap_or(-1);

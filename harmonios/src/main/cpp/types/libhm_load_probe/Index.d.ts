@@ -108,6 +108,11 @@ export interface RuntimeExports {
   destroyProjectedWindow?: (handle: number) => boolean;
   setActiveProjectedWindow?: (handle: number) => boolean;
   openIosSimulatorApp?: (bundleId: string) => boolean;
+  setIosSimulatorLocation?: (
+    lat: number, lon: number, alt: number, accuracy: number, speed: number, course: number,
+    timestampMs: number, city: string, state: string, country: string, countryCode: string,
+    subLocality: string, street: string, postalCode: string
+  ) => boolean;
   scanIosRootApps?: (iosRoot: string, iconCacheDir?: string) => string;
   startIosAppBridgeServer?: (iosRoot: string, iconCacheDir?: string) => boolean;
   startGuestSession: (target: GuestTargetDescriptor, executable: string, sysroot: string, surface?: GuestSurfaceOptions) => Promise<number>;
@@ -136,7 +141,6 @@ export interface RuntimeExports {
   postGuestSessionHttpResponse?: (handle: number, requestId: number, statusCode: number, headersJson: string, body: ArrayBuffer, errorCode: number, errorMsg: string) => boolean;
   attachGuestGlesSurface?: (handle: number, surfaceId: string, width: number, height: number) => boolean;
   detachGuestGlesSurface?: (handle: number) => void;
-  runNetworkProbe: (address: string, port: number, payload?: string) => Promise<NetworkProbeResult>;
   runDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
   getPrivateDiagnosticState: () => string;
   runPrivateDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;

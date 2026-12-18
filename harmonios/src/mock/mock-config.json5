@@ -1,5 +1,1 @@
-{
-  "libharmonios.so": {
-    "source": "src/mock/Libharmonios.mock.ets"
-  }
-}
+{}
