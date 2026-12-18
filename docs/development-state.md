@@ -13,6 +13,16 @@
    - `ninja -C hmruntime/.cxx/default/default/debug/arm64-v8a .../workers.cpp.o`：OHOS `aarch64` release Rust runtime + `workers.cpp.o` 均编译通过；
    - **待验证**：需打包新版本并在 `BRE-AL80`（Mali-G610）真机复测是否顺利过白苹果进入桌面（若二次 CB 在 Mali-G610 54.2.0 上仍触发驱动缺陷，可据新增 `pcMod`/`addr` 日志进一步收敛）。
 
+### 2026-12-19 真机验证（`vCode 1000849`）：提升 AssistiveTouch 至热插槽与 `nice=1` 最高优先级，确认 Minecraft 黑边成因
+
+1. **AssistiveTouch 优先级与热插槽（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+   - 将 `isAssistiveTouch` 加入 `isBootPrewarmConsumer` 并从 `isPrewarmConsumer` 排除列表中移除；
+   - 将 `isAssistiveTouch` 的调度优先级从 `nice=2` 提升至与 `backboardd` / `SpringBoard` 同级的 **`nice=1` + 大核绑定**（`4..ncpus`）。
+2. **Minecraft 左右黑边实测归因（`mc_v848.jpeg`）**：
+   - 实测 Minecraft 主界面实际渲染区域为 `x=50..2831`（`2782x1272`，左 `50px` / 右 `28px`），系系统上报 `iPhone 14 Pro Max`（`artwork-device-subtype=2796`）灵动岛/圆角 Safe Area Insets 所致，游戏引擎主动将画布和设置弹窗缩进安全区。
+3. **真机验证（`MRT-AL10`, `vCode 1000849`）**：
+   - `assistivetouchd` 在 `tMs=1748` 毫秒即完成启动（`prepMs=50ms`），并保持 `nice=1` 大核调度保护。
+
 ### 2026-12-19 真机验证（`vCode 1000841`–`1000848`）：Minecraft（RenderDragon / Metal）完整渲染、横屏窗口自适应、触摸旋转对齐与音频正常运行
 
 1. **Keychain 闪退修复（[security_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/security/security_kit.cpp) & [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）**：

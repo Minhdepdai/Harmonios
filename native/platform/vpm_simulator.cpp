@@ -2057,6 +2057,7 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("WidgetRenderer") != std::string::npos);
         const bool isBootPrewarmConsumer =
             !isXpcProxy && (
+                isAssistiveTouch ||
                 isWallpaperOrWidget ||
                 (!g_prewarmHomeReady.load(std::memory_order_acquire) && (
                     (job.guestExecutable.find("backboardd") != std::string::npos) ||
@@ -2071,7 +2072,6 @@ void RunVirtualProcessThread(SpawnJob job)
                 (job.guestExecutable.find(".app/") != std::string::npos) &&
                 (job.guestExecutable.find(".appex/") == std::string::npos) &&
                 (job.guestExecutable.find("SpringBoard") == std::string::npos) &&
-                (job.guestExecutable.find("AssistiveTouch") == std::string::npos) &&
                 (job.guestExecutable.find("PosterBoard") == std::string::npos) &&
                 (job.guestExecutable.find("WidgetRenderer") == std::string::npos) &&
                 (job.guestExecutable.find("InputUI") == std::string::npos) &&
@@ -2356,7 +2356,7 @@ void RunVirtualProcessThread(SpawnJob job)
                     arg1.find("localizationswitcherd") != std::string::npos ||
                     arg1.find("iconservices") != std::string::npos ||
                     arg1.find("PosterBoard") != std::string::npos)));
-        if (isBackboard || isSpringBoard) {
+        if (isBackboard || isSpringBoard || isAssistiveTouch) {
             (void)setpriority(PRIO_PROCESS, 0, 1);
 #if defined(__linux__) || defined(__OHOS__)
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -2369,7 +2369,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
             }
 #endif
-        } else if (isLaunchd || isAssistiveTouch ||
+        } else if (isLaunchd ||
             (isPromotedByXpc && !isSpotlight) || isBootCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
 #if defined(__linux__) || defined(__OHOS__)
