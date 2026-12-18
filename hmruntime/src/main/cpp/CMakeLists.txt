@@ -40,6 +40,13 @@ if(DEFINED ENV{HM_DISABLE_RUST_INCREMENTAL})
 else()
     set(HM_RUST_ENV "CARGO_TARGET_DIR=${HM_CARGO_DIR}" "RUSTC_WRAPPER=" "CARGO_INCREMENTAL=1")
 endif()
+if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
+    get_filename_component(HM_CLANG_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    list(APPEND HM_RUST_ENV
+        "CC_aarch64_unknown_linux_ohos=${HM_CLANG_DIR}/clang"
+        "CFLAGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=${CMAKE_SYSROOT}"
+        "AR_aarch64_unknown_linux_ohos=${CMAKE_AR}")
+endif()
 add_custom_command(OUTPUT "${HM_RUST_LIBRARY}"
     COMMAND "${CMAKE_COMMAND}" -E env ${HM_RUST_ENV}
         "${CARGO_EXECUTABLE}" build --manifest-path "${HM_ROOT}/runtime/Cargo.toml"
@@ -60,7 +67,6 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/execute.cpp"
     "${HM_ROOT}/native/platform/execution_probe/input.cpp"
     "${HM_ROOT}/native/platform/execution_probe/display.cpp"
-    "${HM_ROOT}/native/platform/execution_probe/render_server.cpp"
     "${HM_ROOT}/native/platform/execution_probe/result.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene_events.cpp"
@@ -116,7 +122,6 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/vpm_hardware_bridge.cpp"
     "${HM_ROOT}/native/platform/vpm_simulator.cpp"
     "${HM_ROOT}/native/platform/guest_network.cpp"
-    "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/execution/core/code_registry.cpp"
     "${HM_ROOT}/native/platform/execution/core/guest_semantics.cpp"
     "${HM_ROOT}/native/platform/execution/core/execution_dispatcher.cpp"
@@ -202,7 +207,7 @@ if(DEFINED HM_BOOTSTRAP_DIR)
     target_link_options(harmonios PRIVATE "-Wl,-T,${HM_BOOTSTRAP_DIR}/packed_bootstrap.ld")
     set_property(TARGET harmonios APPEND PROPERTY LINK_DEPENDS "${HM_BOOTSTRAP_DIR}/packed_bootstrap.ld")
 endif()
-target_include_directories(harmonios PRIVATE "${HM_ROOT}/include" "${HM_ROOT}/native/include"
+target_include_directories(harmonios PRIVATE "${HM_ROOT}/native/include"
     "${HM_ROOT}/native/platform" "${HM_ROOT}/native/graphics")
 target_link_libraries(harmonios PRIVATE harmonios_runtime libace_napi.z.so libhilog_ndk.z.so
     native_window libnative_drawing.so dl m)

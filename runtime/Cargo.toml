@@ -35,6 +35,10 @@ plist = "1.10"
 ash = { version = "0.38", default-features = false, features = ["std", "debug"], optional = true }
 metal2vulkan = { path = "../external_refs/metal2vulkan/crates/metal2vulkan", optional = true }
 metal2vulkan-runtime = { path = "../external_refs/metal2vulkan/crates/metal2vulkan-runtime", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "gzip", "deflate", "brotli"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [profile.release]
 opt-level = 3

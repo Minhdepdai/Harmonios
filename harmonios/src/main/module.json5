@@ -43,6 +43,28 @@
           ],
           "when": "inuse"
         }
+      },
+      {
+        "name": "ohos.permission.APPROXIMATELY_LOCATION",
+        "reason": "$string:permission_location_reason",
+        "usedScene": {
+          "abilities": [
+            "HarmoniosAbility",
+            "HarmoniosSpecifiedAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.LOCATION",
+        "reason": "$string:permission_location_reason",
+        "usedScene": {
+          "abilities": [
+            "HarmoniosAbility",
+            "HarmoniosSpecifiedAbility"
+          ],
+          "when": "inuse"
+        }
       }
     ],
     "abilities": [

@@ -1045,10 +1045,12 @@ int64_t HookAttTrackingStatus(void *, void *)
 void HookAttRequestTracking(void *, void *, void *handler)
 {
     GuestX18Guard guard;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosATT",
+        "ATTrackingManager requestTrackingAuthorizationWithCompletionHandler -> Denied(2) handler=%{public}p",
+        handler);
     if (handler) {
-        void *copied = CopyAttBlock(handler);
-        std::lock_guard<std::mutex> lock(gAttMutex);
-        gFoundationGuest.current().pendingAttHandlers.push_back(copied);
+        SyncCurrentGuestX18();
+        InvokeBlockInt64(handler, 2);
     }
 }
 
@@ -1774,6 +1776,22 @@ int InstallFoundationKit(GuestSceneCalls &calls)
         fg.provisioningInstalled = true;
     }
     return installed;
+}
+
+bool InstallAppTrackingKit(GuestSceneCalls &calls)
+{
+    auto &fg = gFoundationGuest.current();
+    if (fg.attInstalled) return false;
+    void *attCls = calls.getClass("ATTrackingManager");
+    if (!attCls) return false;
+    SwizzleClassMethod(calls, attCls, "trackingAuthorizationStatus",
+        reinterpret_cast<void *>(HookAttTrackingStatus));
+    SwizzleClassMethod(calls, attCls, "requestTrackingAuthorizationWithCompletionHandler:",
+        reinterpret_cast<void *>(HookAttRequestTracking));
+    fg.attInstalled = true;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosATT",
+        "Installed ATTrackingManager bridge cls=%{public}p", attCls);
+    return true;
 }
 
 bool DispatchFoundationEvents(GuestSceneCalls &)

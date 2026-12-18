@@ -1242,8 +1242,8 @@ struct PrewarmedFgSlot {
     size_t warmedClusters = 0;
 };
 
-constexpr size_t kPrewarmPoolTarget = 3;
-constexpr size_t kPrewarmBootPoolTarget = 6;
+constexpr size_t kPrewarmPoolTarget = 2;
+constexpr size_t kPrewarmBootPoolTarget = 3;
 constexpr size_t kPrewarmMaxClusters = 1024;
 
 std::mutex g_prewarmMutex;
@@ -2322,7 +2322,8 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find(".app/") != std::string::npos ||
             isWallpaperPosterAppex ||
             isControlCenter ||
-            job.guestExecutable.find("SBRendererService") != std::string::npos) {
+            job.guestExecutable.find("SBRendererService") != std::string::npos ||
+            job.guestExecutable.find("/weatherd") != std::string::npos) {
             owner->session.simNeedsMetalDevice.store(true, std::memory_order_release);
         }
         if (isSpringBoard ||
@@ -2835,6 +2836,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         rec.executable.find("InputUI") != std::string::npos ||
                         rec.executable.find("Spotlight") != std::string::npos ||
                         rec.executable.find("/Applications/") != std::string::npos ||
+                        rec.executable.find("MobileGestaltHelper") != std::string::npos ||
                         rec.executable.find("/lsd") != std::string::npos;
                     if (!interesting) continue;
                     auto oit = s.activeOwnersByPid.find(pid);
@@ -2890,6 +2892,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                         rec.executable.find("SpringBoard") != std::string::npos)) ||
                         (round >= 2 && (rec.executable.find("backboardd") != std::string::npos ||
                                         rec.executable.find("chronod") != std::string::npos ||
+                                        rec.executable.find("MobileGestaltHelper") != std::string::npos ||
                                         rec.executable.find("iconservicesagent") != std::string::npos ||
                                         rec.executable.find("/dasd") != std::string::npos ||
                                         rec.executable.find("/configd") != std::string::npos ||

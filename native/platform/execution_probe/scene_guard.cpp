@@ -5,11 +5,14 @@
 #include "kits/audio/audio_kit.h"
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/control_center/control_center_kit.h"
+#include "kits/foundation/foundation_kit.h"
 #include "kits/iconservices/iconservices_kit.h"
 #include "kits/location/location_kit.h"
+#include "kits/logging/logging_kit.h"
 #include "kits/network/dns_kit.h"
 #include "kits/network/urlsession_kit.h"
 #include "kits/opengles/opengles_kit.h"
+#include "kits/storekit/storekit_kit.h"
 #include "ca_layer_renderer.h"
 
 extern "C" const char *hm_metal_objc_last_error();
@@ -371,8 +374,12 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     }
                 }
                 if (isUserApp) {
+                    InstallExceptionObserver();
                     InstallKeyboardNotifDiag(ccCalls);
                     EnsureJsvmBridgeInstalled(ccCalls);
+                    (void)hm::probe::kits::InstallLoggingKit(ccCalls);
+                    (void)hm::probe::kits::InstallAppTrackingKit(ccCalls);
+                    (void)hm::probe::kits::InstallStoreKit(ccCalls);
                     // WKWebView -> ArkWeb override is disabled in simulator mode:
                     // NWebDelegate::InitializeCef crashes the host main thread and
                     // Safari/WebKit internals rely on native WebPageProxy invariants.

@@ -257,12 +257,11 @@ bool InstallLoggingKit(GuestSceneCalls &)
         const char *name = imgNameFn(i);
         if (!name) continue;
         // Patch app executable and embedded Frameworks (e.g. Flutter.framework) without touching dyld shared cache.
-        const bool isFlutter = std::strstr(name, "/Frameworks/Flutter.framework/") != nullptr;
-        if (!isFlutter && std::strstr(name, ".app/") == nullptr) {
+        if (std::strstr(name, ".app/") == nullptr) {
             continue;
         }
         const int n = PatchGotInImage(imgHdrFn(i), imgSlideFn(i),
-            targetOsLogErr, isFlutter ? targetOsLogImpl : 0, isFlutter ? targetOsLogEnabled : 0,
+            targetOsLogErr, targetOsLogImpl, targetOsLogEnabled,
             targetSyslog, targetNSLog);
         if (n > 0) {
             totalPatched += n;

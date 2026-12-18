@@ -15,8 +15,69 @@
 #include <vector>
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+extern "C" {
+struct HmHttpHeaderKV {
+    const char *name;
+    size_t name_len;
+    const char *value;
+    size_t value_len;
+};
+using HmHttpCompleteCb = void (*)(
+    uint64_t request_id,
+    int32_t status_code,
+    const char *headers_json,
+    size_t headers_json_len,
+    const uint8_t *body,
+    size_t body_len,
+    int32_t error_code,
+    const char *error_msg,
+    size_t error_msg_len);
+bool hm_rust_http_submit(
+    uint64_t request_id,
+    const char *method,
+    size_t method_len,
+    const char *url,
+    size_t url_len,
+    const HmHttpHeaderKV *headers,
+    size_t header_count,
+    const uint8_t *body,
+    size_t body_len,
+    uint32_t timeout_ms,
+    HmHttpCompleteCb on_complete);
+bool hm_urlsession_post_response(
+    uint64_t handle,
+    uint64_t requestId,
+    int32_t statusCode,
+    const char *headersJson,
+    const uint8_t *body,
+    size_t bodyLen,
+    int32_t errorCode,
+    const char *errorMsg);
+}
+
 namespace hm::probe::kits {
 namespace {
+
+void OnRustHttpComplete(
+    uint64_t requestId,
+    int32_t statusCode,
+    const char *headersJson,
+    size_t headersJsonLen,
+    const uint8_t *body,
+    size_t bodyLen,
+    int32_t errorCode,
+    const char *errorMsg,
+    size_t errorMsgLen)
+{
+    const std::string hdrs = (headersJson && headersJsonLen > 0)
+        ? std::string(headersJson, headersJsonLen)
+        : std::string("{}");
+    const std::string err = (errorMsg && errorMsgLen > 0)
+        ? std::string(errorMsg, errorMsgLen)
+        : std::string();
+    hm_urlsession_post_response(
+        0, requestId, statusCode, hdrs.c_str(), body, bodyLen, errorCode, err.c_str());
+}
 
 struct PendingHttpRequest {
     uint64_t requestId = 0;
@@ -73,6 +134,7 @@ GlobalDispositionBlockDesc gDispositionBlockDesc {0, sizeof(GlobalDispositionBlo
 
 struct UrlSessionGuestState {
     bool installed = false;
+    std::atomic<bool> cfTimerInstalled {false};
     std::atomic<bool> headlessPumpRunning {false};
     uint64_t (*dispatchTime)(uint64_t, int64_t) = nullptr;
     void (*dispatchAfterF)(uint64_t, void *, void *, void (*)(void *)) = nullptr;
@@ -113,8 +175,8 @@ std::unordered_map<void *, int64_t> gTaskStateByPtr;
 std::unordered_map<void *, uint64_t> gReqIdByTaskPtr;
 std::unordered_map<uint64_t, LiveUrlTask> gLiveTasks;
 std::unordered_map<uint64_t, WeatherKitRequestMeta> gWeatherKitReqs;
-std::deque<PendingHttpRequest> gPendingReqs;
 std::deque<PendingHttpResponse> gPendingResps;
+std::atomic<uint32_t> gPendingRespCount {0};
 
 void ScheduleHeadlessUrlPumpIfNeeded();
 
@@ -166,41 +228,6 @@ std::string EscapeJson(const std::string &in)
         else if (c == '\t') out += "\\t";
         else if (c < 0x20) continue;
         else out.push_back(static_cast<char>(c));
-    }
-    return out;
-}
-
-std::string Base64Encode(const std::vector<uint8_t> &data)
-{
-    static constexpr char kTab[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((data.size() + 2) / 3) * 4);
-    size_t i = 0;
-    while (i + 3 <= data.size()) {
-        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
-                           (static_cast<uint32_t>(data[i + 1]) << 8) |
-                           static_cast<uint32_t>(data[i + 2]);
-        out.push_back(kTab[(v >> 18) & 63]);
-        out.push_back(kTab[(v >> 12) & 63]);
-        out.push_back(kTab[(v >> 6) & 63]);
-        out.push_back(kTab[v & 63]);
-        i += 3;
-    }
-    const size_t rem = data.size() - i;
-    if (rem == 1) {
-        const uint32_t v = static_cast<uint32_t>(data[i]) << 16;
-        out.push_back(kTab[(v >> 18) & 63]);
-        out.push_back(kTab[(v >> 12) & 63]);
-        out.push_back('=');
-        out.push_back('=');
-    } else if (rem == 2) {
-        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
-                           (static_cast<uint32_t>(data[i + 1]) << 8);
-        out.push_back(kTab[(v >> 18) & 63]);
-        out.push_back(kTab[(v >> 12) & 63]);
-        out.push_back(kTab[(v >> 6) & 63]);
-        out.push_back('=');
     }
     return out;
 }
@@ -662,6 +689,7 @@ void HookTaskResume(void *self, void *cmd)
         {
             std::lock_guard<std::mutex> lock(gHttpMutex);
             gPendingResps.push_back(std::move(resp));
+            gPendingRespCount.store(static_cast<uint32_t>(gPendingResps.size()), std::memory_order_release);
         }
         WakeGuestScene();
         ScheduleHeadlessUrlPumpIfNeeded();
@@ -686,17 +714,41 @@ void HookTaskResume(void *self, void *cmd)
     }
 
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
-        "HTTP enqueue id=%{public}llu %{public}s %{public}s body=%{public}zu hdrs=%{public}zu",
+        "HTTP enqueue(rust) id=%{public}llu %{public}s %{public}s body=%{public}zu hdrs=%{public}zu",
         static_cast<unsigned long long>(pending.requestId),
         pending.method.c_str(), pending.url.c_str(),
         pending.body.size(), pending.headers.size());
     EmitReqTraceLog(pending);
 
-    {
-        std::lock_guard<std::mutex> lock(gHttpMutex);
-        gPendingReqs.push_back(std::move(pending));
-    }
     ScheduleHeadlessUrlPumpIfNeeded();
+
+    std::vector<HmHttpHeaderKV> hdrKvs;
+    hdrKvs.reserve(pending.headers.size());
+    for (const auto &kv : pending.headers) {
+        hdrKvs.push_back(HmHttpHeaderKV {
+            kv.first.data(), kv.first.size(),
+            kv.second.data(), kv.second.size(),
+        });
+    }
+    const bool submitted = hm_rust_http_submit(
+        pending.requestId,
+        pending.method.data(), pending.method.size(),
+        pending.url.data(), pending.url.size(),
+        hdrKvs.empty() ? nullptr : hdrKvs.data(), hdrKvs.size(),
+        pending.body.empty() ? nullptr : pending.body.data(), pending.body.size(),
+        pending.timeoutMs,
+        &OnRustHttpComplete);
+    if (!submitted) {
+        OnRustHttpComplete(pending.requestId, 0, "{}", 2, nullptr, 0, -1009, "rust-http-init-failed", 21);
+    }
+}
+
+void UrlSessionRunLoopTimerCb(void *, void *)
+{
+    if (gPendingRespCount.load(std::memory_order_acquire) == 0) return;
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    hm::probe::kits::DispatchUrlSessionEvents(calls);
 }
 
 void HeadlessUrlPumpTick(void *)
@@ -741,11 +793,60 @@ void HeadlessUrlPumpTick(void *)
 
 void ScheduleHeadlessUrlPumpIfNeeded()
 {
-    if (!CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
-        !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+    auto &gs = gUrlSessionGuest.current();
+    // Primary path: repeating 50ms CFRunLoopTimer on CFRunLoopGetMain().
+    // Idle ticks do a single atomic load (gPendingRespCount == 0), and responses
+    // are delivered reliably on the app's main RunLoop even when libdispatch
+    // global-queue timers do not fire.
+    if (!gs.cfTimerInstalled.load(std::memory_order_acquire)) {
+        using DlsymFn = void *(*)(void *, const char *);
+        const auto dlsymAddr = hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_dlsym"));
+        if (dlsymAddr) {
+            auto dlsymFn = reinterpret_cast<DlsymFn>(hm_pac_sign_pointer(dlsymAddr, 0, 0));
+            void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+            auto sym = [&](const char *name) -> void * {
+                SyncCurrentGuestX18();
+                return dlsymFn(rtldDefault, name);
+            };
+            using GetLoopFn = void *(*)();
+            using GetTimeFn = double (*)();
+            using TimerCb = void (*)(void *, void *);
+            using CreateTimerFn = void *(*)(void *, double, double, uint64_t, int64_t, TimerCb, void *);
+            using AddTimerFn = void (*)(void *, void *, void *);
+            const auto getMain = reinterpret_cast<GetLoopFn>(sym("CFRunLoopGetMain"));
+            const auto getTime = reinterpret_cast<GetTimeFn>(sym("CFAbsoluteTimeGetCurrent"));
+            const auto createTimer = reinterpret_cast<CreateTimerFn>(sym("CFRunLoopTimerCreate"));
+            const auto addTimer = reinterpret_cast<AddTimerFn>(sym("CFRunLoopAddTimer"));
+            auto *commonModes = static_cast<void **>(sym("kCFRunLoopCommonModes"));
+            if (getMain && getTime && createTimer && addTimer && commonModes && *commonModes) {
+                if (!gs.cfTimerInstalled.exchange(true, std::memory_order_acq_rel)) {
+                    SyncCurrentGuestX18();
+                    void *mainLoop = getMain();
+                    if (mainLoop) {
+                        SyncCurrentGuestX18();
+                        const double now = getTime();
+                        const auto signedCb = reinterpret_cast<TimerCb>(hm_pac_sign_pointer(
+                            reinterpret_cast<uint64_t>(&UrlSessionRunLoopTimerCb), 0, 0));
+                        SyncCurrentGuestX18();
+                        void *timer = createTimer(nullptr, now + 0.016, 0.016, 0, 0, signedCb, nullptr);
+                        if (timer) {
+                            SyncCurrentGuestX18();
+                            addTimer(mainLoop, timer, *commonModes);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                                "Installed CFRunLoopTimer HTTP pump pid=%{public}llu",
+                                static_cast<unsigned long long>(CurrentSession().logicalPid));
+                            return;
+                        }
+                    }
+                    gs.cfTimerInstalled.store(false, std::memory_order_release);
+                } else {
+                    return;
+                }
+            }
+        }
+    } else {
         return;
     }
-    auto &gs = gUrlSessionGuest.current();
     if (!gs.dispatchAfterF) {
         using DlsymFn = void *(*)(void *, const char *);
         const auto dlsymAddr = hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_dlsym"));
@@ -810,6 +911,7 @@ void HookTaskCancel(void *self, void *cmd)
             resp.errorMsg = "cancelled";
             std::lock_guard<std::mutex> lock(gHttpMutex);
             gPendingResps.push_back(std::move(resp));
+            gPendingRespCount.store(static_cast<uint32_t>(gPendingResps.size()), std::memory_order_release);
             WakeGuestScene();
         }
         return;
@@ -1117,16 +1219,6 @@ void ResetUrlSessionKit()
         std::lock_guard<std::mutex> lock(gHttpMutex);
         if (myHandle != 0) {
             std::unordered_set<uint64_t> removedReqIds;
-            gPendingReqs.erase(
-                std::remove_if(gPendingReqs.begin(), gPendingReqs.end(),
-                    [myHandle, &removedReqIds](const PendingHttpRequest &r) {
-                        if (r.handle == myHandle) {
-                            removedReqIds.insert(r.requestId);
-                            return true;
-                        }
-                        return false;
-                    }),
-                gPendingReqs.end());
             for (auto it = gLiveTasks.begin(); it != gLiveTasks.end(); ) {
                 if (it->second.handle == myHandle) {
                     removedReqIds.insert(it->first);
@@ -1149,6 +1241,7 @@ void ResetUrlSessionKit()
                             return removedReqIds.count(r.requestId) != 0;
                         }),
                     gPendingResps.end());
+                gPendingRespCount.store(static_cast<uint32_t>(gPendingResps.size()), std::memory_order_release);
             }
         }
     }
@@ -1237,6 +1330,7 @@ bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
             ready.emplace_back(std::move(live), std::move(resp));
         }
         gPendingResps.swap(remaining);
+        gPendingRespCount.store(static_cast<uint32_t>(gPendingResps.size()), std::memory_order_release);
     }
     bool delivered = false;
     for (const auto &entry : ready) {
@@ -1360,53 +1454,10 @@ bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
 
 } // namespace hm::probe::kits
 
-extern "C" size_t hm_urlsession_poll_requests(uint64_t handle, char *outJson, size_t capacity)
+extern "C" size_t hm_urlsession_poll_requests(uint64_t, char *outJson, size_t capacity)
 {
-    if (!outJson || capacity < 4) return 0;
-    outJson[0] = '\0';
-    std::vector<hm::probe::kits::PendingHttpRequest> batch;
-    {
-        std::lock_guard<std::mutex> lock(hm::probe::kits::gHttpMutex);
-        if (hm::probe::kits::gPendingReqs.empty()) return 0;
-        size_t approxSize = 2;
-        auto it = hm::probe::kits::gPendingReqs.begin();
-        while (it != hm::probe::kits::gPendingReqs.end() && batch.size() < 8) {
-            if (handle != 0 && it->handle != 0 && it->handle != handle && !it->fromHeadlessVpm) {
-                ++it;
-                continue;
-            }
-            const size_t est = it->url.size() + (it->body.size() * 4) / 3 + 512;
-            if (!batch.empty() && approxSize + est + 64 >= capacity) break;
-            approxSize += est;
-            batch.push_back(std::move(*it));
-            it = hm::probe::kits::gPendingReqs.erase(it);
-        }
-    }
-    if (batch.empty()) return 0;
-    std::string json = "[";
-    for (size_t i = 0; i < batch.size(); ++i) {
-        const auto &r = batch[i];
-        if (i > 0) json.push_back(',');
-        json += "{\"id\":" + std::to_string(r.requestId) +
-            ",\"url\":\"" + hm::probe::kits::EscapeJson(r.url) +
-            "\",\"method\":\"" + hm::probe::kits::EscapeJson(r.method) +
-            "\",\"timeoutMs\":" + std::to_string(r.timeoutMs) +
-            ",\"bodyBase64\":\"" + hm::probe::kits::Base64Encode(r.body) +
-            "\",\"headers\":[";
-        for (size_t h = 0; h < r.headers.size(); ++h) {
-            if (h > 0) json.push_back(',');
-            json += "[\"" + hm::probe::kits::EscapeJson(r.headers[h].first) +
-                "\",\"" + hm::probe::kits::EscapeJson(r.headers[h].second) + "\"]";
-        }
-        json += "]}";
-    }
-    json.push_back(']');
-    if (json.size() >= capacity) {
-        // Too large for caller buffer; fail-safe empty.
-        return 0;
-    }
-    std::memcpy(outJson, json.data(), json.size() + 1);
-    return json.size();
+    if (outJson && capacity > 0) outJson[0] = '\0';
+    return 0;
 }
 
 extern "C" bool hm_urlsession_post_response(
@@ -1454,6 +1505,8 @@ extern "C" bool hm_urlsession_post_response(
     {
         std::lock_guard<std::mutex> lock(hm::probe::kits::gHttpMutex);
         hm::probe::kits::gPendingResps.push_back(std::move(resp));
+        hm::probe::kits::gPendingRespCount.store(
+            static_cast<uint32_t>(hm::probe::kits::gPendingResps.size()), std::memory_order_release);
     }
     hm::probe::kits::WakeGuestScene();
     return true;

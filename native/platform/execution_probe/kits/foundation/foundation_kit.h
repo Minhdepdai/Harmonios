@@ -6,6 +6,7 @@ namespace hm::probe::kits {
 
 void ResetFoundationKit();
 int InstallFoundationKit(GuestSceneCalls &calls);
+bool InstallAppTrackingKit(GuestSceneCalls &calls);
 bool DispatchFoundationEvents(GuestSceneCalls &calls);
 
 } // namespace hm::probe::kits

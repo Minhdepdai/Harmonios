@@ -1,13 +1,11 @@
 import { common } from '@kit.AbilityKit';
-import { util } from '@kit.ArkTS';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display } from '@kit.ArkUI';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
-import { simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
+import { HostLocationFix, simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSimulator';
@@ -29,15 +27,6 @@ interface SimulatorExitInfo {
 interface SimulatorBrightnessPayload {
   brightness: number;
   seq: number;
-}
-
-interface GuestHttpRequestPayload {
-  id: number;
-  url: string;
-  method: string;
-  timeoutMs?: number;
-  bodyBase64?: string;
-  headers?: Array<[string, string]>;
 }
 
 interface SimWebViewSnapshot {
@@ -207,6 +196,11 @@ struct SimWebViewItem {
 interface SimulatorHwRuntimeExports extends RuntimeExports {
   setIosSimulatorMicPermission?: (granted: boolean) => boolean;
   setIosSimulatorBluetoothState?: (cbState: number, poweredOn: boolean) => boolean;
+  setIosSimulatorLocation?: (
+    lat: number, lon: number, alt: number, accuracy: number, speed: number, course: number,
+    timestampMs: number, city: string, state: string, country: string, countryCode: string,
+    subLocality: string, street: string, postalCode: string
+  ) => boolean;
   getIosSimulatorBrightness?: () => SimulatorBrightnessPayload;
 }
 
@@ -268,9 +262,7 @@ struct SimulatorRunner {
   private bootStartedMs: number = 0;
   private statusTimer: number = -1;
   private hwSyncTimer: number = -1;
-  private httpPollTimer: number = -1;
   private webViewPollTimer: number = -1;
-  private readonly base64Helper: util.Base64Helper = new util.Base64Helper();
   private simulatorStarted: boolean = false;
   private iosRootDir: string = '';
 
@@ -288,9 +280,9 @@ struct SimulatorRunner {
   aboutToDisappear(): void {
     this.stopBootStatusPoller();
     this.stopHardwareSyncPoller();
-    this.stopHttpBridgePoller();
     this.stopWebViewBridgePoller();
     simulatorHardwareBridge.stopBluetoothObserver();
+    simulatorHardwareBridge.stopLocationObserver();
     try {
       this.runtime?.detachRenderSurface();
     } catch (_) {}
@@ -430,7 +422,8 @@ struct SimulatorRunner {
 
   private initHardwareBridges(ctx: common.UIAbilityContext | undefined): void {
     this.startHardwareSyncPoller();
-    this.startHttpBridgePoller();
+    // HTTP/HTTPS traffic now runs directly in the Rust Tokio+reqwest+rustls stack
+    // inside hmruntime (zero ArkTS/N-API polling, HTTP/2 multiplexing + DNS cache).
     this.startWebViewBridgePoller();
     if (!ctx) {
       return;
@@ -439,6 +432,17 @@ struct SimulatorRunner {
       this.syncHostHardwareState(state.microphoneGranted, state.bluetoothCbState, state.bluetoothPoweredOn);
       simulatorHardwareBridge.startBluetoothObserver((cbState: number, poweredOn: boolean) => {
         this.syncHostHardwareState(state.microphoneGranted, cbState, poweredOn);
+      });
+      simulatorHardwareBridge.startLocationObserver((fix: HostLocationFix) => {
+        const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+        try {
+          rt?.setIosSimulatorLocation?.(
+            fix.latitude, fix.longitude, fix.altitude, fix.accuracy,
+            fix.speed, fix.direction, fix.timestampMs,
+            fix.city, fix.state, fix.country, fix.countryCode,
+            fix.subLocality, fix.street, fix.postalCode
+          );
+        } catch (_) {}
       });
     }).catch(() => {});
   }
@@ -492,43 +496,6 @@ struct SimulatorRunner {
     if (this.hwSyncTimer !== -1) {
       clearInterval(this.hwSyncTimer);
       this.hwSyncTimer = -1;
-    }
-  }
-
-  private startHttpBridgePoller(): void {
-    if (this.httpPollTimer !== -1) {
-      return;
-    }
-    this.httpPollTimer = setInterval(() => {
-      const rt = this.runtime;
-      if (!rt || !rt.pollGuestSessionHttpRequests || !rt.postGuestSessionHttpResponse) {
-        return;
-      }
-      let raw = '';
-      try {
-        raw = rt.pollGuestSessionHttpRequests(0);
-      } catch (_) {
-        return;
-      }
-      if (!raw || raw.length < 2) {
-        return;
-      }
-      let reqs: GuestHttpRequestPayload[] = [];
-      try {
-        reqs = JSON.parse(raw) as GuestHttpRequestPayload[];
-      } catch (_) {
-        return;
-      }
-      for (const req of reqs) {
-        this.executeGuestHttpRequest(req);
-      }
-    }, 50);
-  }
-
-  private stopHttpBridgePoller(): void {
-    if (this.httpPollTimer !== -1) {
-      clearInterval(this.httpPollTimer);
-      this.httpPollTimer = -1;
     }
   }
 
@@ -647,75 +614,6 @@ struct SimulatorRunner {
         view.controller.stop();
       }
     } catch (_) {}
-  }
-
-  private executeGuestHttpRequest(req: GuestHttpRequestPayload): void {
-    const rt = this.runtime;
-    if (!rt || !rt.postGuestSessionHttpResponse) {
-      return;
-    }
-    const client = http.createHttp();
-    const headerObj: Record<string, string> = {};
-    if (req.headers) {
-      for (const pair of req.headers) {
-        if (pair && pair.length >= 2 && pair[0]) {
-          headerObj[pair[0]] = pair[1];
-        }
-      }
-    }
-    const methodUpper = (req.method || 'GET').toUpperCase();
-    let method: http.RequestMethod = http.RequestMethod.GET;
-    if (methodUpper === 'POST') {
-      method = http.RequestMethod.POST;
-    } else if (methodUpper === 'PUT') {
-      method = http.RequestMethod.PUT;
-    } else if (methodUpper === 'DELETE') {
-      method = http.RequestMethod.DELETE;
-    } else if (methodUpper === 'HEAD') {
-      method = http.RequestMethod.HEAD;
-    } else if (methodUpper === 'OPTIONS') {
-      method = http.RequestMethod.OPTIONS;
-    }
-    const timeoutMs = req.timeoutMs && req.timeoutMs > 0 ? req.timeoutMs : 30000;
-    const opts: http.HttpRequestOptions = {
-      method,
-      header: headerObj,
-      expectDataType: http.HttpDataType.ARRAY_BUFFER,
-      connectTimeout: timeoutMs,
-      readTimeout: timeoutMs,
-    };
-    if (req.bodyBase64 && req.bodyBase64.length > 0) {
-      try {
-        const bytes = this.base64Helper.decodeSync(req.bodyBase64);
-        opts.extraData = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-      } catch (_) {}
-    }
-    client.request(req.url, opts).then((resp: http.HttpResponse) => {
-      let bodyBuf = new ArrayBuffer(0);
-      if (resp.result instanceof ArrayBuffer) {
-        bodyBuf = resp.result;
-      } else if (typeof resp.result === 'string') {
-        const encoder = new util.TextEncoder();
-        const encoded = encoder.encodeInto(resp.result);
-        bodyBuf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
-      }
-      let headersJson = '{}';
-      try {
-        if (resp.header) {
-          headersJson = JSON.stringify(resp.header);
-        }
-      } catch (_) {}
-      try {
-        rt.postGuestSessionHttpResponse?.(0, req.id, resp.responseCode, headersJson, bodyBuf, 0, '');
-      } catch (_) {}
-      client.destroy();
-    }).catch((err: Object) => {
-      const msg = String(err);
-      try {
-        rt.postGuestSessionHttpResponse?.(0, req.id, 0, '{}', new ArrayBuffer(0), -1009, msg);
-      } catch (_) {}
-      client.destroy();
-    });
   }
 
   private describeBootError(code: string, iosRoot: string): string {

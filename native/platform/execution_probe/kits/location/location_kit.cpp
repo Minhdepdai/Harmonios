@@ -1,7 +1,11 @@
 #include "location_kit.h"
 
+#include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <dlfcn.h>
 #include <mutex>
+#include <string>
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe::kits {
@@ -12,11 +16,42 @@ struct GeoCoord2D {
     double longitude;
 };
 
+struct HostLocationSnapshot {
+    bool hasFix = false;
+    uint64_t seq = 0;
+    double latitude = 39.9042;   // Beijing fallback when host location unavailable
+    double longitude = 116.4074;
+    double altitude = 43.0;
+    double accuracy = 15.0;
+    double speed = 0.0;
+    double course = -1.0;
+    int64_t timestampMs = 0;
+    std::string city = "Beijing";
+    std::string state = "Beijing";
+    std::string country = "China";
+    std::string countryCode = "CN";
+    std::string subLocality;
+    std::string street;
+    std::string postalCode;
+};
+
+std::mutex gHostLocMutex;
+HostLocationSnapshot gHostLoc;
+std::atomic<uint64_t> gHostLocSeq {0};
+
+HostLocationSnapshot SnapshotHostLocation()
+{
+    std::lock_guard<std::mutex> lock(gHostLocMutex);
+    return gHostLoc;
+}
+
 struct LocationState {
     bool installed = false;
     GuestSceneCalls calls {};
-    double latitude = 39.9042;   // Beijing default fallback
+    double latitude = 39.9042;
     double longitude = 116.4074;
+    uint64_t cachedLocSeq = UINT64_MAX;
+    uint64_t cachedGeoSeq = UINT64_MAX;
     void *cachedLocation = nullptr;
     void *cachedGeoMapItem = nullptr;
     void *clsHMGeoTicket = nullptr;
@@ -30,14 +65,12 @@ struct LocationState {
     void *origReverseGeocodeLocale = nullptr;
     void *origTicketRevGeo = nullptr;
     void *origTicketFwdGeo = nullptr;
-    void *origXpcInitMach = nullptr;
-    void *origXpcInitMach1 = nullptr;
-    void *origXpcInitSvc = nullptr;
     void *origPerformRequests = nullptr;
     void *origFetchAvail = nullptr;
     void *origGenerateToken = nullptr;
     void *origDefaultCities = nullptr;
     const char *(*selGetName)(void *) = nullptr;
+    void *(*guestDlsym)(void *, const char *) = nullptr;
     uint32_t authLogCount = 0;
 
     uint64_t (*dispatchTime)(uint64_t, int64_t) = nullptr;
@@ -60,36 +93,38 @@ void EnsureLoaded()
     });
 }
 
-void *ResolveGuestLocSym(const char *name)
+void *ResolveGuestLocSym(LocationState &st, const char *name)
 {
-    using DlsymFn = void *(*)(void *, const char *);
-    static thread_local DlsymFn guestDlsym = nullptr;
-    if (!guestDlsym) {
+    if (!st.guestDlsym) {
         const auto addr = hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_dlsym"));
-        guestDlsym = reinterpret_cast<DlsymFn>(hm_pac_sign_pointer(addr, 0, 0));
+        st.guestDlsym = reinterpret_cast<decltype(st.guestDlsym)>(hm_pac_sign_pointer(addr, 0, 0));
     }
-    if (!guestDlsym) return nullptr;
+    if (!st.guestDlsym) return nullptr;
     SyncCurrentGuestX18();
-    return guestDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name);
+    return st.guestDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name);
 }
 
 void EnsureDispatchSyms(LocationState &st)
 {
     if (st.dispatchAfterF) return;
-    if (void *s = ResolveGuestLocSym("dispatch_time")) {
+    if (void *s = ResolveGuestLocSym(st, "dispatch_time")) {
         const auto raw = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(s));
         st.dispatchTime = reinterpret_cast<decltype(st.dispatchTime)>(hm_pac_sign_pointer(raw, 0, 0));
     }
-    if (void *s = ResolveGuestLocSym("dispatch_after_f")) {
+    if (void *s = ResolveGuestLocSym(st, "dispatch_after_f")) {
         const auto raw = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(s));
         st.dispatchAfterF = reinterpret_cast<decltype(st.dispatchAfterF)>(hm_pac_sign_pointer(raw, 0, 0));
     }
-    st.mainQueue = ResolveGuestLocSym("_dispatch_main_q");
+    st.mainQueue = ResolveGuestLocSym(st, "_dispatch_main_q");
 }
 
 void *GetOrCreateGuestLocation(LocationState &st)
 {
-    if (st.cachedLocation) return st.cachedLocation;
+    const uint64_t curSeq = gHostLocSeq.load(std::memory_order_acquire);
+    if (st.cachedLocation && st.cachedLocSeq == curSeq) return st.cachedLocation;
+    const HostLocationSnapshot snap = SnapshotHostLocation();
+    st.latitude = snap.latitude;
+    st.longitude = snap.longitude;
     void *clsLoc = st.calls.getClass("CLLocation");
     if (!clsLoc) return nullptr;
     void *alloced = st.calls.callObject(clsLoc, "alloc");
@@ -104,7 +139,8 @@ void *GetOrCreateGuestLocation(LocationState &st)
             loc = reinterpret_cast<FullInitFn>(impFull)(
                 alloced,
                 st.calls.selector("initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:timestamp:"),
-                GeoCoord2D{st.latitude, st.longitude}, 43.0, 10.0, 10.0, nowDate);
+                GeoCoord2D{snap.latitude, snap.longitude}, snap.altitude,
+                snap.accuracy > 0.0 ? snap.accuracy : 15.0, 10.0, nowDate);
         }
     }
     if (!loc) {
@@ -112,33 +148,47 @@ void *GetOrCreateGuestLocation(LocationState &st)
             SyncCurrentGuestX18();
             using InitFn = void *(*)(void *, void *, double, double);
             loc = reinterpret_cast<InitFn>(impInit)(
-                alloced, st.calls.selector("initWithLatitude:longitude:"), st.latitude, st.longitude);
+                alloced, st.calls.selector("initWithLatitude:longitude:"), snap.latitude, snap.longitude);
         }
     }
     if (loc) {
+        if (st.cachedLocation) {
+            st.calls.callObject(st.cachedLocation, "release");
+        }
         st.cachedLocation = loc;
+        st.cachedLocSeq = snap.seq;
         void *desc = st.calls.callObject(loc, "description");
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-            "CoreLocation: created CLLocation=%{public}p desc='%{public}s'",
-            loc, desc ? GuestStringToUtf8(st.calls, desc).c_str() : "(null)");
+            "CoreLocation: created CLLocation=%{public}p hostFix=%{public}d desc='%{public}s'",
+            loc, snap.hasFix ? 1 : 0, desc ? GuestStringToUtf8(st.calls, desc).c_str() : "(null)");
     }
     return loc;
 }
 
-void *CreateBeijingPlacemark(LocationState &st, void *location)
+void *CreateHostPlacemark(LocationState &st, void *location)
 {
     void *loc = location ? location : GetOrCreateGuestLocation(st);
     void *clsPlacemark = st.calls.getClass("CLPlacemark");
     if (!clsPlacemark || !loc) return nullptr;
+    const HostLocationSnapshot snap = SnapshotHostLocation();
+    std::string displayCity = snap.city;
+    if (displayCity.empty()) displayCity = snap.state;
+    if (displayCity.empty()) displayCity = snap.country;
+    if (displayCity.empty()) {
+        char buf[64] {};
+        std::snprintf(buf, sizeof(buf), "%.2f, %.2f", snap.latitude, snap.longitude);
+        displayCity = buf;
+    }
     void *clsPostal = st.calls.getClass("CNMutablePostalAddress");
     void *postal = nullptr;
     if (clsPostal) {
         void *alloced = st.calls.callObject(clsPostal, "alloc");
         if (alloced) postal = st.calls.callObject(alloced, "init");
         if (postal) {
-            auto setStr = [&](const char *setter, const char *val) {
+            auto setStr = [&](const char *setter, const std::string &val) {
+                if (val.empty()) return;
                 if (void *imp = st.calls.lookup(postal, setter)) {
-                    void *ns = Utf8ToGuestString(st.calls, val);
+                    void *ns = Utf8ToGuestString(st.calls, val.c_str());
                     if (ns) {
                         SyncCurrentGuestX18();
                         using Fn = void (*)(void *, void *, void *);
@@ -146,10 +196,13 @@ void *CreateBeijingPlacemark(LocationState &st, void *location)
                     }
                 }
             };
-            setStr("setCity:", "Beijing");
-            setStr("setState:", "Beijing");
-            setStr("setCountry:", "China");
-            setStr("setISOCountryCode:", "CN");
+            setStr("setCity:", displayCity);
+            setStr("setState:", snap.state.empty() ? displayCity : snap.state);
+            setStr("setCountry:", snap.country);
+            setStr("setISOCountryCode:", snap.countryCode);
+            setStr("setSubLocality:", snap.subLocality);
+            setStr("setStreet:", snap.street);
+            setStr("setPostalCode:", snap.postalCode);
         }
     }
     if (void *impPm = st.calls.lookup(clsPlacemark, "placemarkWithLocation:name:postalAddress:")) {
@@ -157,16 +210,18 @@ void *CreateBeijingPlacemark(LocationState &st, void *location)
         using Fn = void *(*)(void *, void *, void *, void *, void *);
         void *pm = reinterpret_cast<Fn>(impPm)(
             clsPlacemark, st.calls.selector("placemarkWithLocation:name:postalAddress:"),
-            loc, Utf8ToGuestString(st.calls, "Beijing"), postal);
+            loc, Utf8ToGuestString(st.calls, displayCity.c_str()), postal);
         if (pm) return pm;
     }
     return nullptr;
 }
 
-void *GetOrCreateBeijingGeoMapItem(LocationState &st)
+void *GetOrCreateHostGeoMapItem(LocationState &st)
 {
-    if (st.cachedGeoMapItem) return st.cachedGeoMapItem;
-    void *pm = CreateBeijingPlacemark(st, nullptr);
+    const uint64_t curSeq = gHostLocSeq.load(std::memory_order_acquire);
+    if (st.cachedGeoMapItem && st.cachedGeoSeq == curSeq) return st.cachedGeoMapItem;
+    const HostLocationSnapshot snap = SnapshotHostLocation();
+    void *pm = CreateHostPlacemark(st, nullptr);
     void *item = pm ? st.calls.callObject(pm, "_geoMapItem") : nullptr;
     if (!item) {
         // Fallback: build MKPlacemark -> _geoMapItem
@@ -178,7 +233,7 @@ void *GetOrCreateBeijingGeoMapItem(LocationState &st)
                     using Fn = void *(*)(void *, void *, GeoCoord2D);
                     void *mkPm = reinterpret_cast<Fn>(impInit)(
                         alloced, st.calls.selector("initWithCoordinate:"),
-                        GeoCoord2D{st.latitude, st.longitude});
+                        GeoCoord2D{snap.latitude, snap.longitude});
                     if (mkPm) item = st.calls.callObject(mkPm, "_geoMapItem");
                 }
             }
@@ -186,7 +241,11 @@ void *GetOrCreateBeijingGeoMapItem(LocationState &st)
     }
     if (item) {
         st.calls.callObject(item, "retain");
+        if (st.cachedGeoMapItem) {
+            st.calls.callObject(st.cachedGeoMapItem, "release");
+        }
         st.cachedGeoMapItem = item;
+        st.cachedGeoSeq = snap.seq;
         void *wdName = st.calls.callObject(item, "weatherDisplayName");
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
             "GeoServices: created GEOMapItem=%{public}p weatherDisplayName='%{public}s'",
@@ -409,7 +468,7 @@ void HookReverseGeocode(void *self, void *, void *location, void *completion)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
         "CoreLocation: reverseGeocodeLocation called");
     if (!completion) return;
-    void *pm = CreateBeijingPlacemark(st, location);
+    void *pm = CreateHostPlacemark(st, location);
     if (pm) {
         void *clsArr = st.calls.getClass("NSArray");
         void *impArr = clsArr ? st.calls.lookup(clsArr, "arrayWithObject:") : nullptr;
@@ -433,7 +492,7 @@ void HookReverseGeocodeLocale(void *self, void *, void *location, void *, void *
 void DeliverGeoTicketHandler(LocationState &st, void *handler)
 {
     if (!handler) return;
-    void *item = GetOrCreateBeijingGeoMapItem(st);
+    void *item = GetOrCreateHostGeoMapItem(st);
     if (item) {
         void *clsArr = st.calls.getClass("NSArray");
         void *impArr = clsArr ? st.calls.lookup(clsArr, "arrayWithObject:") : nullptr;
@@ -534,7 +593,7 @@ void *HookTicketForReverseGeocodeAny(void *, void *sel)
     }
     const char *sname = (sel && st.selGetName) ? st.selGetName(sel) : "?";
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-        "GeoServices: %{public}s -> HMGeoTicket(Beijing)", sname ? sname : "?");
+        "GeoServices: %{public}s -> HMGeoTicket(host)", sname ? sname : "?");
     return CreateGeoTicket(st);
 }
 
@@ -581,61 +640,6 @@ void HookShiftCoordinate(void *, void *, GeoCoord2D coord, double accuracy, void
     SyncCurrentGuestX18();
     using Fn = void (*)(void *, GeoCoord2D, double);
     reinterpret_cast<Fn>(hm_pac_sign_pointer(fnAddr, 0, 0))(completion, coord, accuracy);
-}
-
-void *HookXpcInitMachService(void *self, void *sel, void *name, uint64_t options)
-{
-    GuestX18Guard guard;
-    auto &st = gLocState.current();
-    std::string svc = GuestStringToUtf8(st.calls, name);
-    if (svc.find("weather") != std::string::npos || svc.find("Weather") != std::string::npos ||
-        svc.find("geo") != std::string::npos || svc.find("Geo") != std::string::npos ||
-        svc.find("location") != std::string::npos) {
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-            "NSXPCConnection initWithMachServiceName:options:'%{public}s' opts=0x%{public}llx",
-            svc.c_str(), (unsigned long long)options);
-    }
-    if (st.origXpcInitMach) {
-        using Fn = void *(*)(void *, void *, void *, uint64_t);
-        return reinterpret_cast<Fn>(st.origXpcInitMach)(self, sel, name, options);
-    }
-    return self;
-}
-
-void *HookXpcInitMachService1(void *self, void *sel, void *name)
-{
-    GuestX18Guard guard;
-    auto &st = gLocState.current();
-    std::string svc = GuestStringToUtf8(st.calls, name);
-    if (svc.find("weather") != std::string::npos || svc.find("Weather") != std::string::npos ||
-        svc.find("geo") != std::string::npos || svc.find("Geo") != std::string::npos ||
-        svc.find("location") != std::string::npos) {
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-            "NSXPCConnection initWithMachServiceName:'%{public}s'", svc.c_str());
-    }
-    if (st.origXpcInitMach1) {
-        using Fn = void *(*)(void *, void *, void *);
-        return reinterpret_cast<Fn>(st.origXpcInitMach1)(self, sel, name);
-    }
-    return self;
-}
-
-void *HookXpcInitService(void *self, void *sel, void *name)
-{
-    GuestX18Guard guard;
-    auto &st = gLocState.current();
-    std::string svc = GuestStringToUtf8(st.calls, name);
-    if (svc.find("weather") != std::string::npos || svc.find("Weather") != std::string::npos ||
-        svc.find("geo") != std::string::npos || svc.find("Geo") != std::string::npos ||
-        svc.find("location") != std::string::npos) {
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-            "NSXPCConnection initWithServiceName:'%{public}s'", svc.c_str());
-    }
-    if (st.origXpcInitSvc) {
-        using Fn = void *(*)(void *, void *, void *);
-        return reinterpret_cast<Fn>(st.origXpcInitSvc)(self, sel, name);
-    }
-    return self;
 }
 
 void HookPerformWeatherRequests(void *self, void *sel, void *req, void *completion)
@@ -787,18 +791,6 @@ bool InstallLocationKit(GuestSceneCalls &calls)
             "GeoServices: swizzled GEOLocationShifter");
     }
 
-    if (void *clsXpc = calls.getClass("NSXPCConnection")) {
-        st.origXpcInitMach = SwizzleInstanceMethod(
-            calls, clsXpc, "initWithMachServiceName:options:",
-            reinterpret_cast<void *>(HookXpcInitMachService));
-        st.origXpcInitMach1 = SwizzleInstanceMethod(
-            calls, clsXpc, "initWithMachServiceName:",
-            reinterpret_cast<void *>(HookXpcInitMachService1));
-        st.origXpcInitSvc = SwizzleInstanceMethod(
-            calls, clsXpc, "initWithServiceName:",
-            reinterpret_cast<void *>(HookXpcInitService));
-    }
-
     if (void *clsProxy = calls.getClass("_TtC13WeatherDaemon23WeatherDataServiceProxy")) {
         st.origPerformRequests = SwizzleInstanceMethod(
             calls, clsProxy, "performRequestsWith:completion:",
@@ -888,4 +880,49 @@ bool InstallLocationKit(GuestSceneCalls &calls)
 }
 
 } // namespace hm::probe::kits
+
+extern "C" void hm_ios_simulator_set_host_location(
+    double latitude,
+    double longitude,
+    double altitude,
+    double accuracy,
+    double speed,
+    double course,
+    int64_t timestampMs,
+    const char *city,
+    const char *state,
+    const char *country,
+    const char *countryCode,
+    const char *subLocality,
+    const char *street,
+    const char *postalCode)
+{
+    if (!std::isfinite(latitude) || !std::isfinite(longitude)) return;
+    std::lock_guard<std::mutex> lock(hm::probe::kits::gHostLocMutex);
+    auto &loc = hm::probe::kits::gHostLoc;
+    loc.hasFix = true;
+    loc.latitude = latitude;
+    loc.longitude = longitude;
+    loc.altitude = std::isfinite(altitude) ? altitude : 0.0;
+    loc.accuracy = (std::isfinite(accuracy) && accuracy > 0.0) ? accuracy : 15.0;
+    loc.speed = std::isfinite(speed) ? speed : 0.0;
+    loc.course = std::isfinite(course) ? course : -1.0;
+    loc.timestampMs = timestampMs;
+    if (city && city[0]) loc.city = city;
+    if (state && state[0]) loc.state = state;
+    if (country && country[0]) loc.country = country;
+    if (countryCode && countryCode[0]) loc.countryCode = countryCode;
+    if (subLocality) loc.subLocality = subLocality;
+    if (street) loc.street = street;
+    if (postalCode) loc.postalCode = postalCode;
+    loc.seq += 1;
+    hm::probe::kits::gHostLocSeq.store(loc.seq, std::memory_order_release);
+}
+#else
+extern "C" void hm_ios_simulator_set_host_location(
+    double, double, double, double, double, double, int64_t,
+    const char *, const char *, const char *, const char *,
+    const char *, const char *, const char *)
+{
+}
 #endif
