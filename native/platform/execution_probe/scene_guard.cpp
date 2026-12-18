@@ -29,29 +29,35 @@ using PostNotifImp = void (*)(void *, void *, void *, void *, void *);
 struct PostNotifSlot {
     std::atomic<uint64_t> cacheBase {0};
     std::atomic<uintptr_t> origImp {0};
+    std::atomic<uintptr_t> dictationNotifPtr {0};
+    std::atomic<uint32_t> dictationCount {0};
 };
 PostNotifSlot g_postNotifSlots[64];
 
-PostNotifImp LookupPostNotifOrig(uint64_t cacheBase)
+PostNotifSlot *LookupPostNotifSlot(uint64_t logicalPid)
 {
     for (auto &slot : g_postNotifSlots) {
-        if (slot.cacheBase.load(std::memory_order_acquire) == cacheBase) {
-            return reinterpret_cast<PostNotifImp>(slot.origImp.load(std::memory_order_acquire));
+        if (slot.cacheBase.load(std::memory_order_acquire) == logicalPid) {
+            return &slot;
         }
     }
     return nullptr;
 }
 
-void StorePostNotifOrig(uint64_t cacheBase, PostNotifImp orig)
+void StorePostNotifOrig(uint64_t logicalPid, PostNotifImp orig, uintptr_t dictationNotifPtr)
 {
     for (auto &slot : g_postNotifSlots) {
         uint64_t cur = slot.cacheBase.load(std::memory_order_acquire);
-        if (cur == cacheBase) {
+        if (cur == logicalPid) {
             slot.origImp.store(reinterpret_cast<uintptr_t>(orig), std::memory_order_release);
+            slot.dictationNotifPtr.store(dictationNotifPtr, std::memory_order_release);
+            slot.dictationCount.store(0, std::memory_order_release);
             return;
         }
-        if (cur == 0 && slot.cacheBase.compare_exchange_strong(cur, cacheBase, std::memory_order_acq_rel)) {
+        if (cur == 0 && slot.cacheBase.compare_exchange_strong(cur, logicalPid, std::memory_order_acq_rel)) {
             slot.origImp.store(reinterpret_cast<uintptr_t>(orig), std::memory_order_release);
+            slot.dictationNotifPtr.store(dictationNotifPtr, std::memory_order_release);
+            slot.dictationCount.store(0, std::memory_order_release);
             return;
         }
     }
@@ -60,37 +66,26 @@ void StorePostNotifOrig(uint64_t cacheBase, PostNotifImp orig)
 void HookPostNotificationName(void *self, void *sel, void *name, void *obj, void *userInfo)
 {
     const uint64_t logicalPid = CurrentSession().logicalPid;
-    const auto orig = LookupPostNotifOrig(logicalPid);
+    PostNotifSlot *slot = LookupPostNotifSlot(logicalPid);
+    if (!slot) return;
+    const auto orig = reinterpret_cast<PostNotifImp>(slot->origImp.load(std::memory_order_acquire));
     if (!orig) return;
 
     // AssistantServices + UIDictationController enters a 100 Hz feedback loop
     // posting UIKeyboardDictationAvailabilityDidChangeNotification when
     // assistantd is unavailable, saturating the main thread of Spotlight,
     // Notes, Safari, etc. with 2,400 faccessat/s and leaking memory until OOM.
-    if (name) {
-        static thread_local void *s_dictationNotifPtr = nullptr;
-        static thread_local uint32_t s_dictationNotifCount = 0;
-        bool isDictationNotif = (s_dictationNotifPtr && name == s_dictationNotifPtr);
-        if (!isDictationNotif && !s_dictationNotifPtr) {
-            GuestSceneCalls calls;
-            if (auto utf8 = reinterpret_cast<const char *(*)(void *, void *)>(calls.lookup(name, "UTF8String"))) {
-                SyncCurrentGuestX18();
-                const char *s = utf8(name, calls.selector("UTF8String"));
-                if (s && std::strcmp(s, "UIKeyboardDictationAvailabilityDidChangeNotification") == 0) {
-                    s_dictationNotifPtr = name;
-                    isDictationNotif = true;
-                }
+    const uintptr_t dictPtr = slot->dictationNotifPtr.load(std::memory_order_acquire);
+    if (name && dictPtr && reinterpret_cast<uintptr_t>(name) == dictPtr) {
+        const uint32_t cnt = slot->dictationCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (cnt > 1) {
+            if (cnt == 2) {
+                GuestX18Guard x18Guard;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKbd",
+                    "Suppressed UIKeyboardDictationAvailabilityDidChangeNotification storm for pid=%{public}llu",
+                    static_cast<unsigned long long>(logicalPid));
             }
-        }
-        if (isDictationNotif) {
-            if (++s_dictationNotifCount > 1) {
-                if (s_dictationNotifCount == 2) {
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKbd",
-                        "Suppressed UIKeyboardDictationAvailabilityDidChangeNotification storm for pid=%{public}llu",
-                        static_cast<unsigned long long>(logicalPid));
-                }
-                return;
-            }
+            return;
         }
     }
     SyncCurrentGuestX18();
@@ -101,6 +96,7 @@ void InstallKeyboardNotifDiag(GuestSceneCalls &calls)
 {
     using GetMethodFn = void *(*)(void *, void *);
     using SetImpFn = void *(*)(void *, void *);
+    using DlsymFn = void *(*)(void *, const char *);
     const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
     const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
     if (!getMethod || !setImp) return;
@@ -110,6 +106,16 @@ void InstallKeyboardNotifDiag(GuestSceneCalls &calls)
             setImp(m, reinterpret_cast<void *>(SimIconServicesReturnFalse));
         }
     }
+    uintptr_t dictNotifPtr = 0;
+    if (const auto dlsymFn = reinterpret_cast<DlsymFn>(HmGuestObjcRuntimeSymbol("_dlsym"))) {
+        SyncCurrentGuestX18();
+        void *sym = dlsymFn(reinterpret_cast<void *>(static_cast<intptr_t>(-2)),
+            "UIKeyboardDictationAvailabilityDidChangeNotification");
+        if (sym) {
+            dictNotifPtr = *reinterpret_cast<uintptr_t *>(sym);
+        }
+    }
+    if (!dictNotifPtr) return;
     void *cls = calls.getClass("NSNotificationCenter");
     void *sel = calls.selector("postNotificationName:object:userInfo:");
     if (!cls || !sel) return;
@@ -120,7 +126,8 @@ void InstallKeyboardNotifDiag(GuestSceneCalls &calls)
     void *prev = setImp(m, reinterpret_cast<void *>(HookPostNotificationName));
     if (prev && prev != reinterpret_cast<void *>(HookPostNotificationName)) {
         StorePostNotifOrig(CurrentSession().logicalPid,
-            reinterpret_cast<PostNotifImp>(hm_pac_strip_instruction(reinterpret_cast<uintptr_t>(prev))));
+            reinterpret_cast<PostNotifImp>(hm_pac_strip_instruction(reinterpret_cast<uintptr_t>(prev))),
+            dictNotifPtr);
     }
 }
 
