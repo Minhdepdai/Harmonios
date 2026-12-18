@@ -51,7 +51,7 @@ using SecKeyCreateWithDataFn = void *(*)(void *keyData, void *attributes, void *
 using SecCertificateCreateWithDataFn = void *(*)(void *allocator, void *data);
 
 struct SecurityGuestState {
-    bool installed = false;
+    uint64_t installedPid = 0;
     GuestSceneCalls calls {};
     std::string storePath;
     bool storeLoaded = false;
@@ -824,7 +824,10 @@ void ResetSecurityKit()
 bool InstallSecurityKit(GuestSceneCalls &calls)
 {
     auto &st = gSecState.current();
-    if (st.installed) return false;
+    const uint64_t pid = CurrentSession().logicalPid;
+    if (st.installedPid == pid && pid != 0) return false;
+    st = SecurityGuestState{};
+    st.installedPid = pid;
     using DlsymFn = void *(*)(void *, const char *);
     using ImageCountFn = uint32_t (*)();
     using ImageHeaderFn = const MachHeader64 *(*)(uint32_t);
@@ -881,7 +884,6 @@ bool InstallSecurityKit(GuestSceneCalls &calls)
                 "Patched %{public}d Security (SecTrust/SecItem) GOT entries in %{public}s", n, name);
         }
     }
-    st.installed = true;
     return totalPatched > 0;
 }
 

@@ -7,6 +7,7 @@
 #include "kits/control_center/control_center_kit.h"
 #include "kits/foundation/foundation_kit.h"
 #include "kits/haptics/haptics_kit.h"
+#include "kits/security/security_kit.h"
 #include "kits/iconservices/iconservices_kit.h"
 #include "kits/location/location_kit.h"
 #include "kits/network/dns_kit.h"
@@ -400,6 +401,12 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     // JSVM bridge currently drops non-JSON bindings.
                     (void)hm::probe::kits::InstallAppTrackingKit(ccCalls);
                     (void)hm::probe::kits::InstallStoreKit(ccCalls);
+                    if (hm::probe::kits::InstallSecurityKit(ccCalls)) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSecurity",
+                            "Installed SecurityKit bridge for simulator pid=%{public}llu exe=%{public}s",
+                            static_cast<unsigned long long>(CurrentSession().logicalPid),
+                            guestExe.c_str());
+                    }
                     // WKWebView -> ArkWeb override is disabled in simulator mode:
                     // NWebDelegate::InitializeCef crashes the host main thread and
                     // Safari/WebKit internals rely on native WebPageProxy invariants.

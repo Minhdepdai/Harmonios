@@ -1017,7 +1017,9 @@ impl PresentCore {
             );
 
             let same_extent = src_width == self.extent.width && src_height == self.extent.height;
-            if !self.needs_blit && same_extent {
+            let flip_180 = src_width > src_height;
+            LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
+            if !self.needs_blit && same_extent && !flip_180 {
                 let region = vk::ImageCopy {
                     src_subresource: subresource_layers,
                     src_offset: vk::Offset3D::default(),
@@ -1049,14 +1051,25 @@ impl PresentCore {
                         },
                     ],
                     dst_subresource: subresource_layers,
-                    dst_offsets: [
-                        vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D {
-                            x: self.extent.width as i32,
-                            y: self.extent.height as i32,
-                            z: 1,
-                        },
-                    ],
+                    dst_offsets: if flip_180 {
+                        [
+                            vk::Offset3D {
+                                x: self.extent.width as i32,
+                                y: self.extent.height as i32,
+                                z: 0,
+                            },
+                            vk::Offset3D { x: 0, y: 0, z: 1 },
+                        ]
+                    } else {
+                        [
+                            vk::Offset3D { x: 0, y: 0, z: 0 },
+                            vk::Offset3D {
+                                x: self.extent.width as i32,
+                                y: self.extent.height as i32,
+                                z: 1,
+                            },
+                        ]
+                    },
                 };
                 // Use VK_FILTER_LINEAR when scaling from render-scaled resolution to native
                 // XComponent swapchain extent; VK_FILTER_NEAREST when dimensions match 1:1.
@@ -1374,6 +1387,14 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present(
 /// Returns 0 on OK, 1 on SUBOPTIMAL, 2 on OUT_OF_DATE, -1 on error / missing GPU backing.
 /// # Safety
 /// `swapchain` and `queue` must be valid live handles; `overlay_surface_ids` may be null or point to `overlay_count` readable IDs.
+static LAST_SRC_LANDSCAPE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn hm_metal_objc_swapchain_is_landscape() -> bool {
+    LAST_SRC_LANDSCAPE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
     swapchain: u64,

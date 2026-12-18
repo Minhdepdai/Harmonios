@@ -24,3 +24,4 @@ bool hm_ios_simulator_open_app(const std::string &bundleId);
 bool hm_ios_simulator_has_pending_open_app();
 bool hm_ios_simulator_take_pending_open_app(std::string &outBundleId);
 std::string hm_ios_simulator_status_json();
+bool hm_ios_simulator_is_landscape();

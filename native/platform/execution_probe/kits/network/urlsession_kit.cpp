@@ -413,19 +413,25 @@ void SwizzleTaskSelectorOnce(
 {
     if (!cls || !selName || !hookFn) return;
     if (origByCls.find(cls) != origByCls.end()) return;
+    using GetSuperFn = void *(*)(void *);
+    const auto getSuper = reinterpret_cast<GetSuperFn>(GuestObjcRuntimeSymbol("_class_getSuperclass"));
     // Check if this class already inherits our hook from a previously swizzled superclass.
     void *curImp = calls.lookup(cls, selName);
     if (curImp && hm_pac_strip_instruction(reinterpret_cast<uint64_t>(curImp)) ==
                   hm_pac_strip_instruction(reinterpret_cast<uint64_t>(hookFn))) {
-        // Reuse the original IMP already captured for the superclass.
-        void *fallbackOrig = nullptr;
-        for (const auto &kv : origByCls) {
-            if (kv.second && kv.second != hookFn) {
-                fallbackOrig = kv.second;
-                break;
+        // Walk ONLY this class's own superclass chain (never pick an unrelated sibling class
+        // such as NWURLSessionTask for __NSCFLocalDataTask).
+        void *superOrig = nullptr;
+        if (getSuper) {
+            for (void *sup = getSuper(cls); sup; sup = getSuper(sup)) {
+                auto it = origByCls.find(sup);
+                if (it != origByCls.end() && it->second && it->second != hookFn) {
+                    superOrig = it->second;
+                    break;
+                }
             }
         }
-        origByCls[cls] = fallbackOrig;
+        origByCls[cls] = superOrig;
         return;
     }
     void *orig = SwizzleInstanceMethod(calls, cls, selName, hookFn);
@@ -456,12 +462,13 @@ void *LookupOrigTaskImpLocked(
     void *cls,
     void *hookFn)
 {
-    auto it = origByCls.find(cls);
-    if (it != origByCls.end() && it->second && it->second != hookFn) {
-        return it->second;
-    }
-    for (const auto &kv : origByCls) {
-        if (kv.second && kv.second != hookFn) return kv.second;
+    using GetSuperFn = void *(*)(void *);
+    const auto getSuper = reinterpret_cast<GetSuperFn>(GuestObjcRuntimeSymbol("_class_getSuperclass"));
+    for (void *c = cls; c; c = getSuper ? getSuper(c) : nullptr) {
+        auto it = origByCls.find(c);
+        if (it != origByCls.end() && it->second && it->second != hookFn) {
+            return it->second;
+        }
     }
     return nullptr;
 }
@@ -734,6 +741,25 @@ void HookTaskResume(void *self, void *cmd)
             std::lock_guard<std::mutex> lock(gHttpMutex);
             gWeatherKitReqs[pending.requestId] = wkMeta;
         }
+    }
+
+    if (pending.url.rfind("http://0.0.0.0", 0) == 0 ||
+        pending.url.rfind("https://0.0.0.0", 0) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+            "HTTP fast-fail unroutable host id=%{public}llu %{public}s",
+            static_cast<unsigned long long>(pending.requestId), pending.url.c_str());
+        PendingHttpResponse resp;
+        resp.requestId = pending.requestId;
+        resp.errorCode = -1004;
+        resp.errorMsg = "Cannot connect to 0.0.0.0";
+        {
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            gPendingResps.push_back(std::move(resp));
+            gPendingRespCount.store(static_cast<uint32_t>(gPendingResps.size()), std::memory_order_release);
+        }
+        WakeGuestScene();
+        ScheduleHeadlessUrlPumpIfNeeded();
+        return;
     }
 
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",

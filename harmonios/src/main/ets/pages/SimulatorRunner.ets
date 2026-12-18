@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { display } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 import { HostLocationFix, simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
@@ -27,6 +27,7 @@ interface SimulatorExitInfo {
 interface SimulatorBrightnessPayload {
   brightness: number;
   seq: number;
+  landscape?: boolean;
 }
 
 interface SimWebViewSnapshot {
@@ -262,6 +263,7 @@ struct SimulatorRunner {
   private bootStartedMs: number = 0;
   private statusTimer: number = -1;
   private hwSyncTimer: number = -1;
+  private lastLandscape: boolean = false;
   private webViewPollTimer: number = -1;
   private simulatorStarted: boolean = false;
   private iosRootDir: string = '';
@@ -476,6 +478,18 @@ struct SimulatorRunner {
           const br = rt.getIosSimulatorBrightness();
           if (br && br.seq > 0) {
             simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
+          }
+          if (br && typeof br.landscape === 'boolean' && br.landscape !== this.lastLandscape) {
+            this.lastLandscape = br.landscape;
+            const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+            if (hostCtx) {
+              const targetOrient = br.landscape
+                ? window.Orientation.LANDSCAPE
+                : window.Orientation.PORTRAIT;
+              window.getLastWindow(hostCtx).then((win: window.Window) => {
+                win.setPreferredOrientation(targetOrient).catch(() => {});
+              }).catch(() => {});
+            }
           }
           return;
         }

@@ -125,7 +125,12 @@ void OnXcDispatchTouchEvent(OH_NativeXComponent *component, void *window)
         if (slot < 0) return;
         const float nx = std::max(0.0f, std::min(1.0f, x / w));
         const float ny = std::max(0.0f, std::min(1.0f, y / h));
-        touchFn(static_cast<uint32_t>(slot), phase, nx, ny, ts);
+        // backboardd always receives portrait digitizer coordinates; when HarmonyOS
+        // rotates the XComponent window into landscape (w > h), rotate touch back
+        // 90 degrees into portrait digitizer space so hit-testing stays 1:1.
+        const float outX = (w > h) ? (1.0f - ny) : nx;
+        const float outY = (w > h) ? nx : ny;
+        touchFn(static_cast<uint32_t>(slot), phase, outX, outY, ts);
         if (phase == 2 || phase == 3) {
             ReleaseXcFingerSlot(slot);
         }

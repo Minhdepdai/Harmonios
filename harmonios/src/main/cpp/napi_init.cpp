@@ -1453,11 +1453,13 @@ napi_value GetIosSimulatorBrightness(napi_env env, napi_callback_info)
     const float brightness = hm_vpm_hw_get_brightness(&seq);
     napi_value out;
     napi_create_object(env, &out);
-    napi_value brVal, seqVal;
+    napi_value brVal, seqVal, landVal;
     napi_create_double(env, static_cast<double>(brightness), &brVal);
     napi_create_double(env, static_cast<double>(seq), &seqVal);
+    napi_get_boolean(env, hm_ios_simulator_is_landscape(), &landVal);
     napi_set_named_property(env, out, "brightness", brVal);
     napi_set_named_property(env, out, "seq", seqVal);
+    napi_set_named_property(env, out, "landscape", landVal);
     return out;
 }
 

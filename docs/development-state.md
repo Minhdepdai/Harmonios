@@ -13,6 +13,26 @@
    - `ninja -C hmruntime/.cxx/default/default/debug/arm64-v8a .../workers.cpp.o`：OHOS `aarch64` release Rust runtime + `workers.cpp.o` 均编译通过；
    - **待验证**：需打包新版本并在 `BRE-AL80`（Mali-G610）真机复测是否顺利过白苹果进入桌面（若二次 CB 在 Mali-G610 54.2.0 上仍触发驱动缺陷，可据新增 `pcMod`/`addr` 日志进一步收敛）。
 
+### 2026-12-19 真机验证（`vCode 1000841`–`1000848`）：Minecraft（RenderDragon / Metal）完整渲染、横屏窗口自适应、触摸旋转对齐与音频正常运行
+
+1. **Keychain 闪退修复（[security_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/security/security_kit.cpp) & [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）**：
+   - 根因：Minecraft 启动调用 `SecItemAdd` 写 Keychain，此前 `SecurityKit` 未接入 VPM 模拟器用户应用探针，被原生 `securityd` 拒绝导致 `NSInternalInconsistencyException: Couldn't add the Keychain Item.`；
+   - 修复：将 `SecurityKit` 升级为按 `logicalPid` 记录安装态（避免 VA 槽位复用跳过）并在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 中为用户应用安装 `InstallSecurityKit`。
+2. **`__NSCFLocalDataTask` 崩溃与 `0.0.0.0` 超时修复（[urlsession_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/urlsession_kit.cpp)）**：
+   - 根因 1：`SwizzleTaskSelectorOnce` / `LookupOrigTaskImpLocked` 在找不到原 IMP 时遍历 `unordered_map` 误取兄弟类（`NWURLSessionTask`）IMP，引发 `-[__NSCFLocalDataTask logDescription]: unrecognized selector` 崩溃；改为严格沿 `_class_getSuperclass` 继承链查找；
+   - 根因 2：Minecraft 启动请求 `https://0.0.0.0` 触发 10s 连接超时；改为 `0ms` 快速失败（`-1004`）。
+3. **Metal 3.1 顶点绑定与 `MTLVertexAttribute` 反射修复（[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) & [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)）**：
+   - 补齐 Metal 3.1 `attributeStride` 系列渲染编码器绑定接口；
+   - 在 [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs) 的 `fallback_vertex_descriptor_from_function` 中优先采用应用传入的 `layouts[0]` 槽位与 `stride`，避免合成未绑定的槽位 `30` 导致 `EncDrawIndexed` 被拒黑屏；
+   - 将 [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) 的 `FunctionVertexAttributes` 从空数组桩接通到 Rust `hm_metal_objc_function_vertex_attributes` 并注册 `HMRealMetalVertexAttribute`，恢复完整 2D UI（Logo、按钮、文本、设置界面）与 3D 场景渲染。
+4. **横屏窗口自适应、180° 翻转与触摸坐标对齐（[ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[vpm_simulator.h](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.h)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)、[load_probe.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/load_probe.cpp)）**：
+   - `ohos_swapchain.rs` 检测到 `src_width > src_height` 时在 `vkCmdBlitImage` 中执行 180° 翻转，并通过无锁 `hm_metal_objc_swapchain_is_landscape()` 上报横屏状态；
+   - `SimulatorRunner.ets` 轮询该标志自动切换鸿蒙窗口方向（`LANDSCAPE` / `PORTRAIT`），使 Swapchain 1:1 切换至 `2860x1272` 无拉伸全屏显示；
+   - `load_probe.cpp` 在横屏窗口（`w > h`）下将触摸坐标旋回 `backboardd` 竖屏坐标系（`(1-ny, nx)`）。
+5. **真机验收（`MRT-AL10`, `vCode 1000848`）**：
+   - 鸿蒙窗口成功切换至 `2860x1272`（`displayOrientation: 3`, `extent=2860x1272`），画面正向无拉伸（`mc_v848.jpeg`、`mc_v848_started.jpeg`、`mc_v848_menu.jpeg`）；
+   - `presentUs(p50=705..842)`，零 `VPM fault`、零 `EncDrawIndexed FAILED`，`AudioUnit pump` 持续输出音频（`underruns=0, peak=87..124`），点击「Get started」与进入「设置 -> 常规设置」均准确响应。
+
 ### 2026-12-18 真机验证（`vCode 1000839`）：安装器新增「性能与系统特性」开关（默认关闭动态壁纸与桌面小组件）
 
 1. **模拟器侧特性开关拦截（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) & [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：

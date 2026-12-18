@@ -402,22 +402,37 @@ fn flatten_struct_members(
     (start, count)
 }
 
-fn fallback_vertex_descriptor_from_function(vertex: &Function) -> Option<VertexDescriptor> {
+fn fallback_vertex_descriptor_from_function(
+    vertex: &Function,
+    layouts: &[HmMetalVertexLayoutInfo],
+) -> Option<VertexDescriptor> {
     let attrs = vertex.vertex_attributes().ok()??;
     if attrs.is_empty() {
         return None;
     }
-    // Choose a vertex buffer slot that does not collide with any vertex uniform/storage buffer binding.
-    let mut used_buffers = std::collections::HashSet::new();
-    let probe_desc = RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
-    if let Ok(refl) = probe_desc.reflection(&metal2vulkan::Budget::standard()) {
-        for b in refl.vertex_bindings() {
-            if b.binding_type() == metal2vulkan::metal::BindingType::Buffer {
-                used_buffers.insert(b.index());
+    // If the app supplied a vertex buffer layout (e.g. bgfx/RenderDragon), prefer its
+    // real buffer_index and stride over synthesizing an unbound fallback slot.
+    let (buffer_index, layout_stride_override) = if let Some(first) = layouts.first() {
+        let idx = u32::try_from(first.buffer_index).unwrap_or(0);
+        let stride = if first.stride > 0 && first.stride != u64::MAX {
+            u32::try_from(first.stride).ok()
+        } else {
+            None
+        };
+        (idx, stride)
+    } else {
+        // Choose a vertex buffer slot that does not collide with any vertex uniform/storage buffer binding.
+        let mut used_buffers = std::collections::HashSet::new();
+        let probe_desc = RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
+        if let Ok(refl) = probe_desc.reflection(&metal2vulkan::Budget::standard()) {
+            for b in refl.vertex_bindings() {
+                if b.binding_type() == metal2vulkan::metal::BindingType::Buffer {
+                    used_buffers.insert(b.index());
+                }
             }
         }
-    }
-    let buffer_index = (0u32..=30).rev().find(|idx| !used_buffers.contains(idx)).unwrap_or(30);
+        ((0u32..=30).rev().find(|idx| !used_buffers.contains(idx)).unwrap_or(30), None)
+    };
     let mut vd = VertexDescriptor::new();
     let mut offset = 0u32;
     for attr in &attrs {
@@ -466,7 +481,7 @@ fn fallback_vertex_descriptor_from_function(vertex: &Function) -> Option<VertexD
     if offset == 0 {
         return None;
     }
-    let stride = (offset + 3) & !3;
+    let stride = layout_stride_override.unwrap_or((offset + 3) & !3);
     let mut layout = VertexBufferLayoutDescriptor::new(Some(stride));
     layout.step_function = VertexStepFunction::PerVertex;
     layout.step_rate = 1;
@@ -3448,8 +3463,15 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
                 vertex_descriptor.layouts.insert(buffer_index, converted);
             }
             descriptor.vertex_descriptor = Some(vertex_descriptor);
-        } else if let Some(fallback_vd) = fallback_vertex_descriptor_from_function(vertex) {
-            descriptor.vertex_descriptor = Some(fallback_vd);
+        } else {
+            let layouts_slice = if layout_count == 0 || layouts.is_null() {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(layouts, usize::try_from(layout_count).unwrap_or(0)) }
+            };
+            if let Some(fallback_vd) = fallback_vertex_descriptor_from_function(vertex, layouts_slice) {
+                descriptor.vertex_descriptor = Some(fallback_vd);
+            }
         }
         let pipeline = new_or_cached_render_pipeline(device, vertex_handle, fragment_handle, &descriptor)?;
         Ok(owned_handle(pipeline))
@@ -4365,8 +4387,15 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline_ex(
                 vertex_descriptor.layouts.insert(buffer_index, converted);
             }
             descriptor.vertex_descriptor = Some(vertex_descriptor);
-        } else if let Some(fallback_vd) = fallback_vertex_descriptor_from_function(vertex) {
-            descriptor.vertex_descriptor = Some(fallback_vd);
+        } else {
+            let layouts_slice = if layout_count == 0 || layouts.is_null() {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(layouts, usize::try_from(layout_count).unwrap_or(0)) }
+            };
+            if let Some(fallback_vd) = fallback_vertex_descriptor_from_function(vertex, layouts_slice) {
+                descriptor.vertex_descriptor = Some(fallback_vd);
+            }
         }
         let pipeline = new_or_cached_render_pipeline(device, vertex_handle, fragment_handle, &descriptor)?;
         Ok(owned_handle(pipeline))

@@ -121,6 +121,7 @@ uint32_t hm_iokit_front_surface_id();
 void hm_iokit_hid_touch(uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns);
 void hm_iokit_hid_button(uint32_t usage_page, uint32_t usage, bool down, uint64_t time_ns);
 void hm_iokit_set_battery(uint32_t percent, bool charging, bool external);
+bool hm_metal_objc_swapchain_is_landscape();
 }
 
 namespace {
@@ -3669,4 +3670,9 @@ std::string hm_ios_simulator_status_json()
 extern "C" uint64_t hm_vpm_presented_frame_count()
 {
     return Sim().presentedFrames.load(std::memory_order_acquire);
+}
+
+bool hm_ios_simulator_is_landscape()
+{
+    return hm_metal_objc_swapchain_is_landscape();
 }

@@ -968,6 +968,46 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
             }
         }
     }
+    if (CurrentPid() > 50) {
+        static std::atomic<uint32_t> s_appPipeLogs {0};
+        if (s_appPipeLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+            std::string bufIdxList;
+            for (const auto &a : attrs) {
+                if (!bufIdxList.empty()) bufIdxList += ",";
+                bufIdxList += std::to_string(a.index) + "@" + std::to_string(a.buffer_index) + ":" + std::to_string(a.format);
+            }
+            std::string layList;
+            for (const auto &l : layouts) {
+                if (!layList.empty()) layList += ",";
+                layList += std::to_string(l.buffer_index) + ":" + std::to_string(l.stride);
+            }
+            std::string vdDesc;
+            void *aArrPtr = nullptr;
+            void *a0Ptr = nullptr;
+            uint64_t a0Fmt = 0, a0Off = 0, a0Buf = 0;
+            if (void *vd = Msg<void *>(desc, "vertexDescriptor")) {
+                aArrPtr = Msg<void *>(vd, "attributes");
+                if (aArrPtr) {
+                    a0Ptr = Msg<void *>(aArrPtr, "objectAtIndexedSubscript:", static_cast<uint64_t>(0));
+                    if (a0Ptr) {
+                        a0Fmt = Msg<uint64_t>(a0Ptr, "format");
+                        a0Off = Msg<uint64_t>(a0Ptr, "offset");
+                        a0Buf = Msg<uint64_t>(a0Ptr, "bufferIndex");
+                    }
+                }
+                vdDesc = FromNsString(Msg<void *>(vd, "description"));
+                for (char &ch : vdDesc) {
+                    if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+                }
+                if (vdDesc.size() > 450) vdDesc.resize(450);
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+                "AppPipeline pid=%{public}u attrs=%{public}zu [%{public}s] layouts=%{public}zu [%{public}s] aArr=%{public}p a0=%{public}p(%{public}llu/%{public}llu/%{public}llu) vd=%{public}s",
+                CurrentPid(), attrs.size(), bufIdxList.c_str(), layouts.size(), layList.c_str(),
+                aArrPtr, a0Ptr, (unsigned long long)a0Fmt, (unsigned long long)a0Off, (unsigned long long)a0Buf,
+                vdDesc.c_str());
+        }
+    }
     const uint64_t depthFmt = Msg<uint64_t>(desc, "depthAttachmentPixelFormat");
     const uint64_t stencilFmt = Msg<uint64_t>(desc, "stencilAttachmentPixelFormat");
     const uint64_t samples = ResolveEffectiveSampleCount(
@@ -1542,9 +1582,88 @@ void *FunctionName(void *self, void *) {
     return NsString("");
 }
 uint64_t FunctionType(void *self, void *) { return hm_metal_objc_function_type(HandleOf(self)); }
-void *FunctionVertexAttributes(void *, void *) {
-    void *arrCls = Cls("NSArray");
-    return arrCls ? Msg<void *>(arrCls, "array") : nullptr;
+struct ReflVertexAttrData {
+    std::string name;
+    uint64_t attributeIndex = 0;
+    uint64_t attributeType = 0;
+    bool active = true;
+    bool patchData = false;
+    bool patchControlPointData = false;
+};
+static std::unordered_map<void *, ReflVertexAttrData> g_reflVertexAttrs;
+
+static void *ReflVertexAttrName(void *self, void *) {
+    std::lock_guard<std::mutex> lock(g_reflMutex);
+    auto it = g_reflVertexAttrs.find(self);
+    return NsString(it != g_reflVertexAttrs.end() ? it->second.name.c_str() : "");
+}
+static uint64_t ReflVertexAttrIndex(void *self, void *) {
+    std::lock_guard<std::mutex> lock(g_reflMutex);
+    auto it = g_reflVertexAttrs.find(self);
+    return it != g_reflVertexAttrs.end() ? it->second.attributeIndex : 0;
+}
+static uint64_t ReflVertexAttrType(void *self, void *) {
+    std::lock_guard<std::mutex> lock(g_reflMutex);
+    auto it = g_reflVertexAttrs.find(self);
+    return it != g_reflVertexAttrs.end() ? it->second.attributeType : 0;
+}
+static bool ReflVertexAttrActive(void *self, void *) {
+    std::lock_guard<std::mutex> lock(g_reflMutex);
+    auto it = g_reflVertexAttrs.find(self);
+    return it != g_reflVertexAttrs.end() ? it->second.active : false;
+}
+static bool ReflVertexAttrPatchData(void *self, void *) {
+    std::lock_guard<std::mutex> lock(g_reflMutex);
+    auto it = g_reflVertexAttrs.find(self);
+    return it != g_reflVertexAttrs.end() ? it->second.patchData : false;
+}
+static bool ReflVertexAttrPatchCP(void *self, void *) {
+    std::lock_guard<std::mutex> lock(g_reflMutex);
+    auto it = g_reflVertexAttrs.find(self);
+    return it != g_reflVertexAttrs.end() ? it->second.patchControlPointData : false;
+}
+static void ReflVertexAttrDealloc(void *self, void *) {
+    {
+        std::lock_guard<std::mutex> lock(g_reflMutex);
+        g_reflVertexAttrs.erase(self);
+    }
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+
+void *FunctionVertexAttributes(void *self, void *) {
+    const uint64_t fnHandle = HandleOf(self);
+    if (!fnHandle) {
+        void *arrCls = Cls("NSArray");
+        return arrCls ? Msg<void *>(arrCls, "array") : nullptr;
+    }
+    HmMetalVertexAttrReflection raw[32] {};
+    const size_t n = hm_metal_objc_function_vertex_attributes(fnHandle, raw, 32);
+    const size_t count = n < 32 ? n : 32;
+    void *vaCls = Cls("HMRealMetalVertexAttribute");
+    std::vector<void *> objs;
+    if (vaCls && count > 0) {
+        objs.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            void *obj = Msg<void *>(vaCls, "alloc");
+            if (!obj) continue;
+            ReflVertexAttrData d {};
+            raw[i].name[sizeof(raw[i].name) - 1] = '\0';
+            d.name = raw[i].name;
+            d.attributeIndex = raw[i].attribute_index;
+            d.attributeType = raw[i].attribute_type;
+            d.active = raw[i].active != 0;
+            d.patchData = raw[i].patch_data != 0;
+            d.patchControlPointData = raw[i].patch_control_point_data != 0;
+            {
+                std::lock_guard<std::mutex> lock(g_reflMutex);
+                g_reflVertexAttrs[obj] = std::move(d);
+            }
+            objs.push_back(obj);
+        }
+    }
+    void *arr = MakeNsArray(objs);
+    for (void *o : objs) (void)Msg<void *>(o, "release");
+    return arr;
 }
 
 // ============================================================================
@@ -2186,7 +2305,16 @@ void EncSetScissor(void *self, void *, MTLScissorRect r) {
 }
 void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOfSynced(buf), off, idx, 0);
+    const uint64_t bh = HandleOfSynced(buf);
+    if (CurrentPid() > 50) {
+        static std::atomic<uint32_t> s_vbLogs {0};
+        if (s_vbLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+                "AppSetVertexBuf pid=%{public}u idx=%{public}llu off=%{public}llu bh=%{public}llu",
+                CurrentPid(), (unsigned long long)idx, (unsigned long long)off, (unsigned long long)bh);
+        }
+    }
+    hm_metal_objc_encoder_set_buffer(HandleOf(self), bh, off, idx, 0);
 }
 void EncSetFragmentBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
@@ -2211,6 +2339,18 @@ void EncSetFragmentBufOff(void *self, void *, uint64_t off, uint64_t idx) {
 void EncSetVertexBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
     hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 0);
+}
+void EncSetVertexBufferStride(void *self, void *, void *buf, uint64_t off, uint64_t /*stride*/, uint64_t idx) {
+    EncSetVertexBuffer(self, nullptr, buf, off, idx);
+}
+void EncSetVertexBuffersStride(void *self, void *, void **bufs, const uint64_t *offs, const uint64_t * /*strides*/, NSRange r) {
+    EncSetVertexBuffers(self, nullptr, bufs, offs, r);
+}
+void EncSetVertexBufOffStride(void *self, void *, uint64_t off, uint64_t /*stride*/, uint64_t idx) {
+    EncSetVertexBufOff(self, nullptr, off, idx);
+}
+void EncSetVertexBytesStride(void *self, void *, const void *bytes, uint64_t len, uint64_t /*stride*/, uint64_t idx) {
+    EncSetVertexBytes(self, nullptr, bytes, len, idx);
 }
 void EncSetFragmentBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
@@ -2280,18 +2420,57 @@ void EncSetColorStore(void *self, void *, uint64_t a, uint64_t i) { hm_metal_obj
 void EncSetDepthStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_set_depth_store_action(HandleOf(self), a); }
 void EncSetStencilStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_set_stencil_store_action(HandleOf(self), a); }
 
+bool TryBindDummyMissingVertexBuffer(uint64_t eh, const char *err) {
+    if (!err) return false;
+    const char *p = std::strstr(err, "UnboundVertexBuffer");
+    if (!p) return false;
+    const char *idxPos = std::strstr(p, "index:");
+    if (!idxPos) return false;
+    idxPos += 6;
+    while (*idxPos == ' ') ++idxPos;
+    char *end = nullptr;
+    const unsigned long slot = std::strtoul(idxPos, &end, 10);
+    if (end == idxPos || slot > 30) return false;
+    static std::atomic<uint64_t> s_dummyZeroBuf {0};
+    uint64_t dummy = s_dummyZeroBuf.load(std::memory_order_acquire);
+    if (!dummy) {
+        static std::mutex s_dummyMu;
+        std::lock_guard<std::mutex> lock(s_dummyMu);
+        dummy = s_dummyZeroBuf.load(std::memory_order_acquire);
+        if (!dummy) {
+            const uint64_t dev = hm_metal_objc_get_shared_device();
+            if (dev) {
+                std::vector<uint8_t> zeros(65536, 0);
+                dummy = hm_metal_objc_device_new_buffer(dev, zeros.data(), zeros.size(), 0);
+                s_dummyZeroBuf.store(dummy, std::memory_order_release);
+            }
+        }
+    }
+    if (!dummy) return false;
+    static std::atomic<uint32_t> s_dummyLogs {0};
+    if (s_dummyLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+            "Auto-bound 64KB zero dummy vertex buffer slot=%{public}lu pid=%{public}u",
+            slot, CurrentPid());
+    }
+    return hm_metal_objc_encoder_set_buffer(eh, dummy, 0, slot, 0) == 0;
+}
+
 void EncDrawBaseInst(void *self, void *, uint64_t prim, uint64_t start, uint64_t count, uint64_t inst, uint64_t baseInst) {
     const uint32_t curPid = CurrentPid();
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
     const uint64_t eh = HandleOf(self);
-    if (hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst) != 0) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst) == 0) return;
+        const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+        if (attempt < 4 && TryBindDummyMissingVertexBuffer(eh, err)) continue;
         static std::atomic<uint32_t> s_drawFails {0};
         if (s_drawFails.fetch_add(1, std::memory_order_relaxed) < 16) {
-            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
                 "EncDraw FAILED pid=%{public}u err=%{public}s", CurrentPid(), err);
         }
+        return;
     }
 }
 void EncDrawInst(void *s, void *, uint64_t p, uint64_t st, uint64_t c, uint64_t i) { EncDrawBaseInst(s, nullptr, p, st, c, i, 0); }
@@ -2306,13 +2485,16 @@ void EncDrawIdxBase(void *self, void *, uint64_t prim, uint64_t count, uint64_t 
     const uint64_t eh = HandleOf(self);
     const uint64_t ib = HandleOf(idxBuf);
     if (!ib) return;
-    if (hm_metal_objc_encoder_draw_indexed(eh, prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst) != 0) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (hm_metal_objc_encoder_draw_indexed(eh, prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst) == 0) return;
+        const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+        if (attempt < 4 && TryBindDummyMissingVertexBuffer(eh, err)) continue;
         static std::atomic<uint32_t> s_drawIdxFails {0};
         if (s_drawIdxFails.fetch_add(1, std::memory_order_relaxed) < 16) {
-            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
                 "EncDrawIndexed FAILED pid=%{public}u err=%{public}s", CurrentPid(), err);
         }
+        return;
     }
 }
 void EncDrawIdxInst(void *s, void *, uint64_t p, uint64_t c, uint64_t t, void *b, uint64_t o, uint64_t i) {
@@ -2854,6 +3036,10 @@ bool EnsureFacades() {
         {"setVertexBuffers:offsets:withRange:", (void *)&EncSetVertexBuffers, "v48@0:8r^@16r^Q24{_NSRange=QQ}32"},
         {"setVertexBufferOffset:atIndex:", (void *)&EncSetVertexBufOff, "v32@0:8Q16Q24"},
         {"setVertexBytes:length:atIndex:", (void *)&EncSetVertexBytes, "v40@0:8r^v16Q24Q32"},
+        {"setVertexBuffer:offset:attributeStride:atIndex:", (void *)&EncSetVertexBufferStride, "v48@0:8@16Q24Q32Q40"},
+        {"setVertexBuffers:offsets:attributeStrides:withRange:", (void *)&EncSetVertexBuffersStride, "v56@0:8r^@16r^Q24r^Q32{_NSRange=QQ}40"},
+        {"setVertexBufferOffset:attributeStride:atIndex:", (void *)&EncSetVertexBufOffStride, "v40@0:8Q16Q24Q32"},
+        {"setVertexBytes:length:attributeStride:atIndex:", (void *)&EncSetVertexBytesStride, "v48@0:8r^v16Q24Q32Q40"},
         {"setVertexTexture:atIndex:", (void *)&EncSetVertexTex, "v32@0:8@16Q24"},
         {"setVertexTextures:withRange:", (void *)&EncSetVertexTexs, "v40@0:8r^@16{_NSRange=QQ}24"},
         {"setVertexSamplerState:atIndex:", (void *)&EncSetVertexSamp, "v32@0:8@16Q24"},
@@ -3083,11 +3269,21 @@ bool EnsureFacades() {
         {"dataType", (void *)&ReflArrayDataType, "Q16@0:8"},
         {"dealloc", (void *)&ReflArrayDealloc, "v16@0:8"},
     };
+    const MethodEntry vaReflM[] = {
+        {"name", (void *)&ReflVertexAttrName, "@16@0:8"},
+        {"attributeIndex", (void *)&ReflVertexAttrIndex, "Q16@0:8"},
+        {"attributeType", (void *)&ReflVertexAttrType, "Q16@0:8"},
+        {"isActive", (void *)&ReflVertexAttrActive, "B16@0:8"},
+        {"isPatchData", (void *)&ReflVertexAttrPatchData, "B16@0:8"},
+        {"isPatchControlPointData", (void *)&ReflVertexAttrPatchCP, "B16@0:8"},
+        {"dealloc", (void *)&ReflVertexAttrDealloc, "v16@0:8"},
+    };
     regReflClass("HMRealMetalRenderPipelineReflection", "MTLRenderPipelineReflection", rpReflM, std::size(rpReflM));
     regReflClass("HMRealMetalArgument", "MTLArgument", argReflM, std::size(argReflM), "MTLBinding");
     regReflClass("HMRealMetalStructType", "MTLStructType", stReflM, std::size(stReflM));
     regReflClass("HMRealMetalStructMember", "MTLStructMember", memReflM, std::size(memReflM));
     regReflClass("HMRealMetalArrayType", "MTLArrayType", arrReflM, std::size(arrReflM));
+    regReflClass("HMRealMetalVertexAttribute", "MTLVertexAttribute", vaReflM, std::size(vaReflM));
 
     EnsureMetalLayerBridge();
     InstallFunctionConstantValuesHooks();
