@@ -1,3 +1,20 @@
+### 2026-12-18 零性能损耗代码清理与目录结构整理（已本地全量编译与单测验证，保留所有现有未提交改动）
+
+1. **废弃子模块、历史脚本与临时产物清理（释放 ~16 GB 磁盘，移除 182 个死文件）**：
+   - **共享 Rust Crates 规整**：将 `ohos-installer` / `tools/installer-core` / `tools/converter` 依赖的 `aea-tools`、`hapsigner`、`muka_rust_hdc` 从已废弃的桌面安装器目录迁移至 [crates/](file:///Users/oboard/Development/Harmonios/crates/)，将签名工具 `sign_ohos_installer.rs` 迁至 `tools/installer-core/examples/`，同步更新所有 `Cargo.toml` 及 [package_installer.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/package_installer.sh) / [build_and_sync.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/build_and_sync.sh)；
+   - **移除废弃目录与脚本**：彻底删除桌面端 `tools/installer/`、`tools/inspector/`、`tools/harmony-workbench-dsh/`、`tools/springboard_home/`、`templates/apphost/`、`probes/` 以及 `tools/` 根目录 44 个一次性历史实验/验收脚本（保留活跃被引用的 `tools/cache-demand-overrides.json` 与 `tools/performance.py`）；清理未追踪的 `artifacts/` 释放约 **16 GB** 磁盘空间。
+2. **顶级目录收敛与文档归档**：
+   - 将根目录仅含单文件的 `include/harmonios/runtime.h` 并入 [native/include/harmonios/runtime.h](file:///Users/oboard/Development/Harmonios/native/include/harmonios/runtime.h)，更新 `hmruntime`/`android`/`tests` 的 `CMakeLists.txt`；
+   - 将 `docs/` 根目录平铺的 43 篇带日期后缀历史实验记录归档至 `docs/archive/`，`docs/` 根目录保持 VitePress 活跃文档与 `development-state.md` 整洁。
+3. **核心运行时（Rust `runtime/` & C++ `native/` & `harmonios/`）死代码清理（零热路径改动）**：
+   - **Rust `runtime/`**：删除全仓 0 引用的 `metal_handles.rs`、`guest_session.rs`、`present_queue.rs`、`presenter.rs`、`walk.rs`（共净删 3,367+ 行死代码），并修复 [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 中 `prev_sub` 编译警告达到 `harmonios-runtime` 0 warning；
+   - **C++ `native/` & `harmonios/`**：删除 0 调用的 `native/platform/execution_probe/render_server.{cpp,h}`（将 `hm_process_port_rights` 声明归入 [internal.h](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/internal.h)）、`native/platform/network_probe.{cpp,h}`（移除 `napi_init.cpp` 中孤立的 `runNetworkProbe` 导出）、无任何 Ability 入口的 2,197 行旧单应用调试页 `harmonios/src/main/ets/pages/Index.ets` 以及旧模板 `harmonios/src/main/cpp/types/libharmonios/` 与 `Libharmonios.mock.ets`。
+4. **本地验证证据**：
+   - `cargo check --manifest-path tools/installer-core/Cargo.toml --example sign_ohos_installer`：0 错误通过；
+   - `cargo test --manifest-path tools/converter/Cargo.toml --lib`：**92 passed / 0 failed**；
+   - `cargo test --manifest-path ohos-installer/rust/Cargo.toml --lib`：**6 passed / 0 failed**；
+   - `hvigorw assembleHap -p product=default -p module=harmonios@default --no-daemon`：`harmonios-runtime`（0 warning）+ `hmruntime` C++ + `harmonios` ArkTS + HAP 打包签名 **BUILD SUCCESSFUL**。
+
 ### 2026-12-18 真机验证（`vCode 1000752`–`1000761`）：解锁并行 `mach_msg`/`kevent` 冲破 60+ FPS、修复 Safari 崩溃与灵动岛几何异常、清除 `isFullSim`（`b1c63c4` / `978268d` / `c76f0d0`）
 
 1. **60+ FPS App 开关动画与冷启动 `< 2.0s` / 开机 `< 10.0s`（`b1c63c4`、`978268d`）**：
