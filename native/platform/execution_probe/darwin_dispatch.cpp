@@ -712,7 +712,14 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         // DarwinWaitLeave/Enter only touches guestGate when already held.
         // Running without guestGate lets all Minecraft map-loading, LevelDB,
         // and Bedrock worker threads execute and synchronize concurrently.
+        const bool isParallelMachMsg =
+            (fastNum == -47 || fastNum == -31 || fastNum == -32) &&
+            (guestWorker ||
+             ((state.regs[4] >> 32) != 2862 &&
+              (!CurrentSession().simNeedsMetalDevice.load(std::memory_order_relaxed) ||
+               CurrentSession().simMetalDeviceRegistered.load(std::memory_order_relaxed))));
         const bool isParallelSyscall =
+            isParallelMachMsg ||
             fastNum == 3 || fastNum == 4 || fastNum == 5 || fastNum == 6 ||
             fastNum == 20 || fastNum == 24 || fastNum == 25 ||
             fastNum == 33 || fastNum == 39 || fastNum == 43 || fastNum == 47 || fastNum == 48 ||
@@ -725,6 +732,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastNum == 327 || fastNum == 329 || fastNum == 334 || fastNum == 336 ||
             fastNum == 338 || fastNum == 339 || fastNum == 340 || fastNum == 344 ||
             fastNum == 345 || fastNum == 346 || fastNum == 372 ||
+            fastNum == 374 || fastNum == 375 ||
             fastNum == 396 || fastNum == 397 || fastNum == 398 || fastNum == 399 ||
             fastNum == 406 || fastNum == 408 || fastNum == 414 || fastNum == 415 ||
             fastNum == 420 || fastNum == 423 || fastNum == 441 || fastNum == 442 ||
@@ -732,6 +740,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastNum == 470 || fastNum == 472 || fastNum == 476 ||
             fastNum == 484 || fastNum == 485 || fastNum == 486 || fastNum == 502 ||
             fastNum == 515 || fastNum == 516 || fastNum == 544 ||
+            fastNum == -18 || (fastNum >= -29 && fastNum <= -22) ||
             fastNum == -36 || fastNum == -35 || fastNum == -34 || fastNum == -33;
         if (isParallelSyscall) {
             HmDarwinTrap fastFrame {};
@@ -1315,15 +1324,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         }
     }
     const bool dispatchingSceneEvent = !guestWorker && CurrentSession().sceneEventDispatching;
-    if (guestStopping && !dispatchingSceneEvent && (frame.number == 374 || frame.number == 375 ||
-        (frame.number == 368 && frame.arguments[0] == 0x20))) {
-        // A syscall return is a scheduling point. Let registered asynchronous
-        // work execute during normal startup, before a later blocking wait.
-        GuestWaitLeave();
-        const timespec timeslice {0, 1000000};
-        nanosleep(&timeslice, nullptr);
-        GuestWaitEnter();
-    }
+    (void)dispatchingSceneEvent;
     state.regs[0] = frame.result[0];
     state.regs[1] = frame.result[1];
     state.pstate = frame.nzcv;
@@ -1461,24 +1462,9 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             sceneResumePc = resumePc;
             state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
         } else {
-            if (!guestWorker && !dispatchingSceneEvent && idleMachReceive && guestStopping) {
-                GuestWaitLeave();
-                const timespec yield {0, 1000000};
-                nanosleep(&yield, nullptr);
-                GuestWaitEnter();
-            }
             state.pc = resumePc;
         }
     } else {
-        // An empty timed receive is currently a polling boundary, not a host
-        // blocking sleep. Release the guest gate briefly so registered main /
-        // workloop callbacks cannot be starved by a tight CoreFoundation loop.
-        if (!guestWorker && !dispatchingSceneEvent && idleMachReceive && guestStopping) {
-            GuestWaitLeave();
-            const timespec yield {0, 1000000};
-            nanosleep(&yield, nullptr);
-            GuestWaitEnter();
-        }
         state.pc = resumePc;
     }
     trapCount.fetch_add(1, std::memory_order_relaxed);

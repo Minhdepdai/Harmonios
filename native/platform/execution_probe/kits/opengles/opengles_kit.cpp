@@ -1022,6 +1022,11 @@ void *HookEaglInitWithApi(void *self, void *, uint64_t api)
     GuestX18Guard guard;
     if (!self) return nullptr;
     InitHostEglAndGles();
+    static PerGuestState<bool> gGlesGotPatchedByGuest;
+    if (!gGlesGotPatchedByGuest.current()) {
+        gGlesGotPatchedByGuest.current() = true;
+        PatchAllGuestGlGots();
+    }
     EGLContext eglCtx = nullptr;
     if (gEgl.ready) {
         // Always prefer an OpenGL ES 3.0 host context (backwards-compatible with
@@ -1628,9 +1633,6 @@ bool InstallOpenGLESKit(GuestSceneCalls &calls)
     if (gGlesInstalledByGuest.current()) return false;
     void *eaglCls = calls.getClass("EAGLContext");
     if (!eaglCls) return false;
-
-    InitHostEglAndGles();
-    PatchAllGuestGlGots();
 
     SwizzleInstanceMethod(calls, eaglCls, "initWithAPI:", reinterpret_cast<void *>(HookEaglInitWithApi));
     SwizzleInstanceMethod(calls, eaglCls, "initWithAPI:sharegroup:", reinterpret_cast<void *>(HookEaglInitWithApiSharegroup));
