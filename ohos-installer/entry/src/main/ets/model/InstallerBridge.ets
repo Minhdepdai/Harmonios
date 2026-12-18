@@ -280,9 +280,9 @@ export function importSileoDeb(debPath: string): void {
   parseEnvelope<Object>(native.importSileoDeb(debPath));
 }
 
-export function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number, unknownLabel: string = 'Unknown'): string {
   if (!bytes || bytes <= 0) {
-    return '未知';
+    return unknownLabel;
   }
   const gb = bytes / (1024 * 1024 * 1024);
   if (gb >= 1) {

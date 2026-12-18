@@ -12,6 +12,22 @@
    - **根因**：`v1000771` 真机抓取到 Candy Crush 启动时调用 `WKWebView.loadFileURL` 加载隐私协议页 `file:///.../assets/webviews/gdpr/toupp.html`（点 `Retrieve My Progress` 则加载 `king-account-html-views/index.html`）。检查设备 `/data/storage/el1/bundle/libs/arm64` 与 `ios-system-targets.json` 证实，iOS 27 原生 WebKit 的 3 个 ExtensionKit 二进制 `com.apple.WebKit.WebContent`、`com.apple.WebKit.GPU`、`com.apple.WebKit.Networking` **完全未被 AOT 编译进系统**。根因是 [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs#L3220) 的 `needs_local_ios_root_stage` 使用 `!name.contains('.')` 过滤掉了所有带点号的 `com.apple.*` Mach-O 可执行文件。
    - **修复**：放行无资源后缀的 `com.apple.*` 可执行文件进入本地 stage 与 Pass 3 AOT，已编入 `v1000772` 安装器（待用户在安装器内选 IPSW 触发一次 AOT 后实测验证 `WKWebView`、Candy Crush `Play` 与 Safari 网页渲染）。
 
+### 2026-12-18 `ohos-installer` 接入 HarmonyOS 官方国际化（i18n）方案并支持英文（已本地构建与资源校验，待真机实测）
+
+1. **官方限定词资源目录与中英文全量文案**：
+   - `AppScope/resources/{base,en_US,zh_CN}/element/string.json` 与 `ohos-installer/entry/src/main/resources/{base,en_US,zh_CN}/element/string.json`：`base` 与 `en_US` 提供英文兜底与英文文案，`zh_CN` 提供简体中文文案（`AppScope` 1 键、`entry` 275 键，三套目录键名与 `%s`/`%d`/`%1$s` 占位符 100% 对齐）；
+   - 应用名/Ability 标签同步支持英文 `Harmonios Installer` 与中文 `果易通安装器`。
+2. **官方 `@kit.LocalizationKit` 应用内语言管理与热切换**：
+   - 新增 [LanguageManager.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/utils/LanguageManager.ets)：基于 `i18n.System.setAppPreferredLanguage` + `@kit.ArkData` `preferences` 持久化 + `AppStorage('appLangSeq')`，支持 `跟随系统 (default)` / `简体中文 (zh-Hans)` / `English (en-US)` 三态切换；
+   - [InstallerAbility.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/entryability/InstallerAbility.ets)：在 `onCreate` 初始化已保存语言并在 `onConfigurationUpdate` 监听系统语言变化触发 UI 刷新。
+3. **ArkTS UI 与逻辑层全量迁移至 `$r('app.string.*')` 与 `resourceManager.getStringSync`**：
+   - [CommonRows.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/components/CommonRows.ets) 将 `CheckItemRow`/`SectionHeader` 属性升级为 `ResourceStr`；
+   - [InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets) 将 `formatBytes` 未知占位改为可传参；
+   - [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets) 全部界面文案、向导、弹窗、Toast、任务标题、RootFS 目录提示与 Rust 签名回退文案均迁移至官方资源体系，并在设置页新增「语言 / Language」切换卡片。
+4. **本地验证证据（尚未上机实测）**：
+   - 资源一致性脚本校验：`AppScope`（1 键）与 `entry`（275 键）在 `base`/`en_US`/`zh_CN` 键名与占位符 100% 一致，全部 271 处 `$r('app.string.*')` 引用均有效；
+   - `cd ohos-installer && hvigorw assembleHap -p product=default --no-daemon`：`CompileResource` + `CompileArkTS` + `PackageHap` **BUILD SUCCESSFUL**（0 error，0 ArkTS warning）。
+
 ### 2026-12-18 iOS PTY 新增 macOS/iOS 标准 `log` 命令与 `logd` 统一日志环（已本地单测与 OHOS 全量编译验证，待真机实测）
 
 1. **统一 `logd` 内存日志环与多源汇聚**：

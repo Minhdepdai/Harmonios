@@ -8,6 +8,7 @@ import { curves, SymbolGlyphModifier, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CheckItemRow, SectionHeader } from '../components/CommonRows';
+import { AppLanguageMode, LanguageManager } from '../utils/LanguageManager';
 import {
   cancelHuaweiSign,
   cancelJob,
@@ -75,6 +76,8 @@ struct Index {
   @StorageLink('safeTop') safeTop: number = 0;
   @StorageLink('safeBottom') safeBottom: number = 0;
   @StorageLink('incomingPkgSeq') @Watch('onIncomingPkgChanged') incomingPkgSeq: number = 0;
+  @StorageProp('appLanguageMode') appLanguageMode: AppLanguageMode = 'default';
+  @StorageProp('appLangSeq') @Watch('onAppLangChanged') appLangSeq: number = 0;
 
   // Dual-mode navigation:
   // - Setup wizard (when not yet ready): setupStep 0 = 连接, 1 = 签名, 2 = 环境
@@ -174,13 +177,61 @@ struct Index {
     this.closeActiveIpswFd();
   }
 
+  private onAppLangChanged(): void {
+    if (this.rootfsTreeSheetVisible && this.rootfsChildrenCache.size > 0) {
+      this.rebuildRootfsVisibleNodes();
+    }
+  }
+
+  private tr(res: Resource, ...args: Array<string | number>): string {
+    // Reference appLangSeq so ArkTS tracks reactive re-evaluation on language switches
+    const _seq = this.appLangSeq;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (context) {
+        if (args.length > 0) {
+          return context.resourceManager.getStringSync(res.id, ...args);
+        }
+        return context.resourceManager.getStringSync(res.id);
+      }
+    } catch (_) {}
+    return _seq >= 0 ? '' : '';
+  }
+
+  private fmtBytes(bytes: number): string {
+    return formatBytes(bytes, this.tr($r('app.string.common_unknown')));
+  }
+
+  private formatSigningSummary(summary: string): string {
+    if (summary === '证书与 Profile 已就绪') {
+      return this.tr($r('app.string.signing_summary_ready'));
+    }
+    if (summary === '签名凭证未配置，请先登录华为账号自动签名或导入证书') {
+      return this.tr($r('app.string.signing_summary_missing_creds'));
+    }
+    if (summary === '签名凭证文件缺失，请重新生成或导入') {
+      return this.tr($r('app.string.signing_summary_missing_files'));
+    }
+    return summary;
+  }
+
+  private onSelectLanguage(mode: AppLanguageMode): void {
+    if (this.appLanguageMode === mode) {
+      return;
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (context) {
+      LanguageManager.apply(context, mode);
+    }
+  }
+
   onBackPress(): boolean {
     if (this.taskSheetVisible) {
       this.taskSheetVisible = false;
       return true;
     }
     if (this.isCriticalJobLocked()) {
-      this.showToast('正在安装运行环境，请先取消后再离开');
+      this.showToast(this.tr($r('app.string.toast_critical_job_leave')));
       return true;
     }
     return false;
@@ -242,12 +293,12 @@ struct Index {
     const snap = this.snapshot;
     if (!snap || !snap.device.connected) {
       this.setupStep = 0;
-      this.showToast('请先连接无线调试');
+      this.showToast(this.tr($r('app.string.toast_connect_hdc_first')));
       return;
     }
     if (target >= 2 && !snap.signingReady) {
       this.setupStep = 1;
-      this.showToast('请先完成签名配置');
+      this.showToast(this.tr($r('app.string.toast_sign_first')));
       return;
     }
     this.setupStep = target;
@@ -426,7 +477,7 @@ struct Index {
 
     if (!snap.device.connected) {
       this.setupStep = 0;
-      const msg = '已收到任务，请先连接本机无线调试';
+      const msg = this.tr($r('app.string.toast_incoming_connect_first'));
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
       return;
@@ -439,9 +490,9 @@ struct Index {
       try {
         await uninstallApp(pkgPath, uninstallBundleId, uninstallContainerUuid);
         await this.refreshSnapshotNow();
-        this.showToast(`已卸载 ${label}`);
+        this.showToast(this.tr($r('app.string.toast_uninstall_done'), label));
       } catch (err) {
-        const msg = `卸载失败: ${String(err)}`;
+        const msg = this.tr($r('app.string.toast_uninstall_failed'), String(err));
         this.writeCliPreconditionError(cliJobId, 'uninstall', msg);
         this.showToast(msg);
       }
@@ -450,7 +501,7 @@ struct Index {
     if (cliAction === 'factoryReset') {
       this.activeTab = 2;
       if (snap.job.running) {
-        const msg = '当前有任务正在执行，请稍后再试';
+        const msg = this.tr($r('app.string.toast_job_busy'));
         this.writeCliPreconditionError(cliJobId, 'factory-reset', msg);
         this.showToast(msg);
         return;
@@ -459,9 +510,9 @@ struct Index {
         this.stageCliJobId(cliJobId);
         startFactoryReset();
         await this.refreshSnapshotNow();
-        this.showToast('正在恢复出厂设置...');
+        this.showToast(this.tr($r('app.string.toast_factory_reset_started')));
       } catch (err) {
-        const msg = `恢复出厂设置失败: ${String(err)}`;
+        const msg = this.tr($r('app.string.toast_factory_reset_failed'), String(err));
         this.writeCliPreconditionError(cliJobId, 'factory-reset', msg);
         this.showToast(msg);
       }
@@ -469,13 +520,13 @@ struct Index {
     }
     if (!snap.signingReady) {
       this.setupStep = 1;
-      const msg = '已收到任务，请先登录华为开发者账号';
+      const msg = this.tr($r('app.string.toast_incoming_sign_first'));
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
       return;
     }
     if (snap.job.running) {
-      const msg = '当前有任务正在执行，请稍后再试';
+      const msg = this.tr($r('app.string.toast_job_busy'));
       this.writeCliPreconditionError(cliJobId, cliAction, msg);
       this.showToast(msg);
       return;
@@ -487,9 +538,9 @@ struct Index {
         this.stageCliJobId(cliJobId);
         startUpdateRuntime();
         await this.refreshSnapshotNow();
-        this.showToast('正在更新果易通与运行环境...');
+        this.showToast(this.tr($r('app.string.toast_update_runtime_started')));
       } catch (err) {
-        const msg = `更新运行环境失败: ${String(err)}`;
+        const msg = this.tr($r('app.string.toast_update_runtime_failed'), String(err));
         this.writeCliPreconditionError(cliJobId, 'update-runtime', msg);
         this.showToast(msg);
       }
@@ -516,9 +567,9 @@ struct Index {
         this.stageCliJobId(cliJobId);
         startUpdateComponent(comp, pkgPath);
         await this.refreshSnapshotNow();
-        this.showToast(`正在单独更新 ${comp}...`);
+        this.showToast(this.tr($r('app.string.toast_update_component_started'), comp));
       } catch (err) {
-        const msg = `更新 ${comp} 失败: ${String(err)}`;
+        const msg = this.tr($r('app.string.toast_update_component_failed'), comp, String(err));
         this.writeCliPreconditionError(cliJobId, `update-${comp}`, msg);
         this.showToast(msg);
       }
@@ -532,9 +583,9 @@ struct Index {
         this.stageCliJobId(cliJobId);
         startImportIpsw(pkgPath);
         await this.refreshSnapshotNow();
-        this.showToast('正在一次性构建并安装运行环境、模拟器与全部系统应用...');
+        this.showToast(this.tr($r('app.string.toast_import_ipsw_started')));
       } catch (err) {
-        const msg = `导入 IPSW 失败: ${String(err)}`;
+        const msg = this.tr($r('app.string.toast_import_ipsw_failed'), String(err));
         this.writeCliPreconditionError(cliJobId, 'ipsw-env', msg);
         this.showToast(msg);
       }
@@ -543,7 +594,7 @@ struct Index {
 
     if (!snap.ioscacheSoReady) {
       this.setupStep = 2;
-      const msg = '已收到安装包，请先导入 iOS 固件安装完整运行环境';
+      const msg = this.tr($r('app.string.toast_incoming_ipsw_first'));
       this.writeCliPreconditionError(cliJobId, 'install-ipa', msg);
       this.showToast(msg);
       return;
@@ -554,9 +605,9 @@ struct Index {
       this.stageCliJobId(cliJobId);
       startInstallIpa(pkgPath, autoLaunch);
       await this.refreshSnapshotNow();
-      this.showToast('已收到安装包，正在安装...');
+      this.showToast(this.tr($r('app.string.toast_incoming_installing')));
     } catch (err) {
-      const msg = `安装失败: ${String(err)}`;
+      const msg = this.tr($r('app.string.toast_install_failed'), String(err));
       this.writeCliPreconditionError(cliJobId, 'install-ipa', msg);
       this.showToast(msg);
     }
@@ -604,10 +655,10 @@ struct Index {
       this.jobCancelling = false;
       if (snap.job.done && snap.job.ok) {
         if (snap.job.kind !== 'install-ipa' || !this.hasActiveInstallQueue()) {
-          this.showToast(snap.job.stage || '任务已完成');
+          this.showToast(snap.job.stage || this.tr($r('app.string.toast_job_done')));
         }
       } else if (snap.job.done && snap.job.cancelled) {
-        this.showToast('已取消当前任务');
+        this.showToast(this.tr($r('app.string.toast_job_cancelled')));
       }
     }
 
@@ -693,7 +744,7 @@ struct Index {
     }
     const addr = this.hdcAddrInput.trim();
     if (!addr || addr.endsWith(':')) {
-      this.showToast('请输入完整的无线调试 IP:端口（如 127.0.0.1:37269）');
+      this.showToast(this.tr($r('app.string.toast_hdc_addr_invalid')));
       return;
     }
     try {
@@ -706,7 +757,7 @@ struct Index {
         this.hdcAddrInput = dev.addr;
       }
       const updated = await this.refreshSnapshotNow();
-      this.showToast(`连接成功: ${dev.model}`);
+      this.showToast(this.tr($r('app.string.toast_hdc_connected'), dev.model));
       if (updated && !this.isEnvironmentReady(updated)) {
         this.setupStep = this.recommendedSetupStep(updated);
       }
@@ -730,9 +781,9 @@ struct Index {
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, RECOMMENDED_IPSW_URL);
       pasteboard.getSystemPasteboard().setDataSync(data);
-      this.showToast('已复制 iOS 27 IPSW 下载链接');
+      this.showToast(this.tr($r('app.string.toast_ipsw_url_copied')));
     } catch (err) {
-      this.showToast(`复制失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_copy_failed'), String(err)));
     }
   }
 
@@ -745,10 +796,10 @@ struct Index {
         uri: url
       };
       context.startAbility(want).catch((err: Error) => {
-        this.showToast(`无法打开浏览器: ${err.message}`);
+        this.showToast(this.tr($r('app.string.toast_open_browser_failed'), err.message));
       });
     } catch (err) {
-      this.showToast(`无法打开浏览器: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_open_browser_failed'), String(err)));
     }
   }
 
@@ -776,7 +827,7 @@ struct Index {
       await this.refreshSnapshotNow();
     } catch (err) {
       this.closeActiveIpswFd();
-      this.showToast(`导入 IPSW 失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_import_ipsw_failed'), String(err)));
     }
   }
 
@@ -790,7 +841,7 @@ struct Index {
       await this.refreshSnapshotNow();
     } catch (err) {
       this.jobCancelling = false;
-      this.showToast(`取消失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_cancel_failed'), String(err)));
     }
   }
 
@@ -815,7 +866,7 @@ struct Index {
       startUpdateComponent(comp, '');
       await this.refreshSnapshotNow();
     } catch (err) {
-      this.showToast(`更新失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_update_failed'), String(err)));
     }
   }
 
@@ -842,33 +893,33 @@ struct Index {
       await this.refreshSnapshotNow();
     } catch (err) {
       this.closeActiveIpswFd();
-      this.showToast(`更新 ${comp} 失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_update_component_failed'), comp, String(err)));
     }
   }
 
   private rootfsDirHint(path: string): string {
     switch (path) {
-      case 'Applications': return '系统应用';
-      case 'System': return 'iOS 核心系统目录';
-      case 'System/Library': return '系统库与资源';
-      case 'System/Library/Fonts': return '系统字体';
-      case 'System/Library/CoreServices': return '核心服务与 SpringBoard';
-      case 'System/Library/Frameworks': return '系统框架';
-      case 'System/Library/PrivateFrameworks': return '私有框架';
-      case 'System/Library/ExtensionKit': return '动态壁纸与系统扩展';
-      case 'System/Library/PreferenceBundles': return '系统设置面板';
-      case 'System/Library/Audio': return '系统音频资源';
-      case 'System/Library/TextInput': return '输入法与词典';
-      case 'usr': return '系统工具与动态库';
-      case 'usr/lib': return '系统动态库';
-      case 'usr/libexec': return '后台守护进程';
-      case 'usr/share': return '时区与共享数据';
-      case 'private': return '系统配置与可变数据';
-      case 'private/etc': return '系统配置文件';
-      case 'private/var': return '运行时数据目录';
-      case 'Library': return '扩展资源目录';
+      case 'Applications': return this.tr($r('app.string.rootfs_hint_applications'));
+      case 'System': return this.tr($r('app.string.rootfs_hint_system'));
+      case 'System/Library': return this.tr($r('app.string.rootfs_hint_system_library'));
+      case 'System/Library/Fonts': return this.tr($r('app.string.rootfs_hint_fonts'));
+      case 'System/Library/CoreServices': return this.tr($r('app.string.rootfs_hint_core_services'));
+      case 'System/Library/Frameworks': return this.tr($r('app.string.rootfs_hint_frameworks'));
+      case 'System/Library/PrivateFrameworks': return this.tr($r('app.string.rootfs_hint_private_frameworks'));
+      case 'System/Library/ExtensionKit': return this.tr($r('app.string.rootfs_hint_extension_kit'));
+      case 'System/Library/PreferenceBundles': return this.tr($r('app.string.rootfs_hint_preference_bundles'));
+      case 'System/Library/Audio': return this.tr($r('app.string.rootfs_hint_audio'));
+      case 'System/Library/TextInput': return this.tr($r('app.string.rootfs_hint_text_input'));
+      case 'usr': return this.tr($r('app.string.rootfs_hint_usr'));
+      case 'usr/lib': return this.tr($r('app.string.rootfs_hint_usr_lib'));
+      case 'usr/libexec': return this.tr($r('app.string.rootfs_hint_usr_libexec'));
+      case 'usr/share': return this.tr($r('app.string.rootfs_hint_usr_share'));
+      case 'private': return this.tr($r('app.string.rootfs_hint_private'));
+      case 'private/etc': return this.tr($r('app.string.rootfs_hint_private_etc'));
+      case 'private/var': return this.tr($r('app.string.rootfs_hint_private_var'));
+      case 'Library': return this.tr($r('app.string.rootfs_hint_library'));
       case 'bin':
-      case 'sbin': return '基础系统命令';
+      case 'sbin': return this.tr($r('app.string.rootfs_hint_bin'));
       default: return '';
     }
   }
@@ -1015,7 +1066,7 @@ struct Index {
       this.rootfsChildrenCache.set(node.path, entries);
     } catch (err) {
       this.rootfsExpandedSet.delete(node.path);
-      this.showToast(`读取目录失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_rootfs_read_dir_failed'), String(err)));
     } finally {
       this.rootfsLoadingSet.delete(node.path);
       this.rebuildRootfsVisibleNodes();
@@ -1084,13 +1135,13 @@ struct Index {
       this.rootfsTreeLoading = false;
     } catch (err) {
       this.rootfsTreeLoading = false;
-      this.rootfsTreeError = `读取 IPSW 目录树失败: ${String(err)}`;
+      this.rootfsTreeError = this.tr($r('app.string.sheet_rootfs_read_failed'), String(err));
     }
   }
 
   private async onConfirmRootfsTreeRebuild(): Promise<void> {
     if (this.rootfsSelectedPaths.length === 0 || !this.rootfsTreeIpswFdPath) {
-      this.showToast('请至少选择一个目录');
+      this.showToast(this.tr($r('app.string.toast_rootfs_select_at_least_one')));
       return;
     }
     const fdPath = this.rootfsTreeIpswFdPath;
@@ -1104,30 +1155,30 @@ struct Index {
       await this.refreshSnapshotNow();
     } catch (err) {
       this.closeActiveIpswFd();
-      this.showToast(`重建 RootFS 失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_rootfs_rebuild_failed'), String(err)));
     }
   }
 
   private onConfirmFactoryReset(): void {
     if (!this.snapshot || !this.snapshot.device.connected) {
-      this.showToast('请先连接无线调试');
+      this.showToast(this.tr($r('app.string.toast_connect_hdc_first')));
       return;
     }
     if (this.snapshot.job.running) {
-      this.showToast('当前有任务正在执行，请稍后再试');
+      this.showToast(this.tr($r('app.string.toast_job_busy')));
       return;
     }
     this.getUIContext().showAlertDialog({
-      title: '恢复出厂设置',
-      message: '将清空 iOS 用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。下次打开果易通时将重新初始化 iOS 环境，确定继续吗？',
+      title: $r('app.string.dialog_factory_reset_title'),
+      message: $r('app.string.dialog_factory_reset_msg'),
       autoCancel: true,
       alignment: DialogAlignment.Center,
       primaryButton: {
-        value: '取消',
+        value: $r('app.string.common_cancel'),
         action: () => {}
       },
       secondaryButton: {
-        value: '恢复出厂设置',
+        value: $r('app.string.settings_factory_reset_btn'),
         fontColor: $r('app.color.status_danger'),
         action: () => {
           this.onFactoryReset();
@@ -1141,9 +1192,9 @@ struct Index {
       this.taskDockDismissed = false;
       startFactoryReset();
       await this.refreshSnapshotNow();
-      this.showToast('正在恢复出厂设置...');
+      this.showToast(this.tr($r('app.string.toast_factory_reset_started')));
     } catch (err) {
-      this.showToast(`恢复出厂设置失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_factory_reset_failed'), String(err)));
     }
   }
 
@@ -1154,11 +1205,11 @@ struct Index {
       return;
     }
     if (!this.snapshot || !this.snapshot.device.connected) {
-      this.showToast('请先连接无线调试');
+      this.showToast(this.tr($r('app.string.toast_connect_hdc_first')));
       return;
     }
     if (this.snapshot.job.running) {
-      this.showToast('当前有任务正在执行，请稍后再试');
+      this.showToast(this.tr($r('app.string.toast_job_busy')));
       return;
     }
     if (!wantOn) {
@@ -1166,20 +1217,19 @@ struct Index {
       return;
     }
     const alreadyThere = (jb?.bootstrapInstalled ?? false) || (jb?.downloadsReady ?? false);
-    const msg = alreadyThere
-      ? '将重新启用已存在的 /var/jb Rootless 越狱环境并同步 LaunchDaemons（不会恢复此前已删除的软件包）。插件注入默认保持关闭，需单独开启。'
-      : '仅用于学习与研究。Sileo 与 Procursus Rootless 引导不包含在安装器内：开启后将从各自上游项目（apt.procurs.us 与 github.com/Sileo）下载约 23 MB 压缩包，经 SHA-256 校验后部署到 /var/jb，并编译签名 Sileo.app。\n\n仅安装可信软件源的包。关闭此开关时已安装的包与图标会保留在 /var/jb。';
     this.getUIContext().showAlertDialog({
-      title: '启用 Sileo 与 Rootless 引导？',
-      message: msg,
+      title: $r('app.string.dialog_sileo_title'),
+      message: alreadyThere
+        ? $r('app.string.dialog_sileo_msg_existing')
+        : $r('app.string.dialog_sileo_msg_fresh'),
       autoCancel: true,
       alignment: DialogAlignment.Center,
       primaryButton: {
-        value: '取消',
+        value: $r('app.string.common_cancel'),
         action: () => {}
       },
       secondaryButton: {
-        value: '启用',
+        value: $r('app.string.common_enable'),
         fontColor: $r('sys.color.ohos_id_color_emphasize'),
         action: () => {
           this.applySileoEnabled(true);
@@ -1194,9 +1244,9 @@ struct Index {
       this.taskDockDismissed = false;
       setSileoEnabled(enabled);
       await this.refreshSnapshotNow();
-      this.showToast(enabled ? '正在配置 Sileo 与 Rootless 引导...' : '正在停用 Sileo 越狱环境...');
+      this.showToast(this.tr(enabled ? $r('app.string.toast_sileo_enabling') : $r('app.string.toast_sileo_disabling')));
     } catch (err) {
-      this.showToast(`操作失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.common_action_failed'), String(err)));
     }
   }
 
@@ -1207,11 +1257,11 @@ struct Index {
       return;
     }
     if (!this.snapshot || !this.snapshot.device.connected) {
-      this.showToast('请先连接无线调试');
+      this.showToast(this.tr($r('app.string.toast_connect_hdc_first')));
       return;
     }
     if (this.snapshot.job.running) {
-      this.showToast('当前有任务正在执行，请稍后再试');
+      this.showToast(this.tr($r('app.string.toast_job_busy')));
       return;
     }
     if (!wantOn) {
@@ -1219,16 +1269,16 @@ struct Index {
       return;
     }
     this.getUIContext().showAlertDialog({
-      title: '开启 Tweak 插件注入？',
-      message: '默认关闭。开启后将在下次启动果易通时生效，并扫描 /var/jb/usr/lib/TweakInject 下的插件过滤规则写入受管名单。\n\n插件运行在 SpringBoard 及系统应用进程内，不兼容的插件可能导致崩溃或无法进入桌面。如遇异常，请回到此处关闭开关并重启果易通，再在 Sileo 中卸载问题插件。',
+      title: $r('app.string.dialog_tweaks_title'),
+      message: $r('app.string.dialog_tweaks_msg'),
       autoCancel: true,
       alignment: DialogAlignment.Center,
       primaryButton: {
-        value: '取消',
+        value: $r('app.string.common_cancel'),
         action: () => {}
       },
       secondaryButton: {
-        value: '开启',
+        value: $r('app.string.common_turn_on'),
         fontColor: $r('app.color.status_warning'),
         action: () => {
           this.applyTweaksEnabled(true);
@@ -1242,9 +1292,9 @@ struct Index {
       this.taskDockDismissed = false;
       setTweaksEnabled(enabled);
       await this.refreshSnapshotNow();
-      this.showToast(enabled ? '正在开启 Tweak 插件注入...' : '正在关闭 Tweak 插件注入...');
+      this.showToast(this.tr(enabled ? $r('app.string.toast_tweaks_enabling') : $r('app.string.toast_tweaks_disabling')));
     } catch (err) {
-      this.showToast(`操作失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.common_action_failed'), String(err)));
     }
   }
 
@@ -1255,7 +1305,7 @@ struct Index {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options = new picker.DocumentSelectOptions();
-      options.fileSuffixFilters = ['Sileo 安装包|.deb'];
+      options.fileSuffixFilters = [this.tr($r('app.string.picker_filter_sileo_deb'))];
       options.maxSelectNumber = 1;
       const uris = await new picker.DocumentViewPicker(context).select(options);
       if (uris.length === 0) {
@@ -1276,9 +1326,9 @@ struct Index {
       this.taskDockDismissed = false;
       importSileoDeb(localDeb);
       await this.refreshSnapshotNow();
-      this.showToast('正在导入本地 Sileo.deb...');
+      this.showToast(this.tr($r('app.string.toast_sileo_deb_importing')));
     } catch (err) {
-      this.showToast(`选择 Sileo.deb 失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_sileo_deb_pick_failed'), String(err)));
     }
   }
 
@@ -1352,7 +1402,7 @@ struct Index {
     this.activeQueueJobSubmitted = false;
     if (finishedItem) {
       this.cleanupLocalPkg(finishedItem.localPath);
-      this.updateQueueItem(finishedId, ok ? 'done' : 'failed', ok ? '' : (error || '安装失败'), '');
+      this.updateQueueItem(finishedId, ok ? 'done' : 'failed', ok ? '' : (error || this.tr($r('app.string.queue_status_failed'))), '');
     }
     setTimeout(() => {
       this.advanceInstallQueue();
@@ -1385,9 +1435,9 @@ struct Index {
         const doneCount = this.installQueue.filter((item: QueuedInstallItem) => item.status === 'done').length;
         const failCount = this.installQueue.filter((item: QueuedInstallItem) => item.status === 'failed').length;
         if (failCount === 0) {
-          this.showToast(`排队安装完成：成功 ${doneCount} 个`);
+          this.showToast(this.tr($r('app.string.toast_queue_all_done'), doneCount));
         } else {
-          this.showToast(`排队安装完成：成功 ${doneCount} 个，失败 ${failCount} 个`);
+          this.showToast(this.tr($r('app.string.toast_queue_partial_done'), doneCount, failCount));
         }
       }
       return;
@@ -1441,7 +1491,7 @@ struct Index {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options = new picker.DocumentSelectOptions();
-      options.fileSuffixFilters = ['iOS 安装包|.ipa,.tipa,.app,.deb'];
+      options.fileSuffixFilters = [this.tr($r('app.string.picker_filter_ios_pkg'))];
       options.maxSelectNumber = 50;
       const uris = await new picker.DocumentViewPicker(context).select(options);
       if (uris.length === 0) {
@@ -1462,13 +1512,13 @@ struct Index {
       this.installQueue = baseQueue;
       this.taskDockDismissed = false;
       if (uris.length > 1) {
-        this.showToast(`已添加 ${uris.length} 个安装包到队列`);
+        this.showToast(this.tr($r('app.string.toast_queue_added_many'), uris.length));
       } else if (this.activeQueueItemId > 0 || this.snapshot?.job.running) {
-        this.showToast('已加入安装队列');
+        this.showToast(this.tr($r('app.string.toast_queue_added_one')));
       }
       await this.advanceInstallQueue();
     } catch (err) {
-      this.showToast(`选择安装包失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_queue_pick_failed'), String(err)));
     }
   }
 
@@ -1476,26 +1526,26 @@ struct Index {
     try {
       await launchApp(app.moduleName, app.abilityName, app.bundleId);
     } catch (err) {
-      this.showToast(`启动失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_launch_failed'), String(err)));
     }
   }
 
   private onConfirmUninstallGuest(app: InstalledGuestItem): void {
     if (!this.isAppRemovable(app)) {
-      this.showToast('系统应用不可卸载');
+      this.showToast(this.tr($r('app.string.toast_system_app_not_removable')));
       return;
     }
     this.getUIContext().showAlertDialog({
-      title: `卸载「${app.name}」`,
-      message: `确定要卸载 ${app.name} (${app.bundleId}) 吗？`,
+      title: this.tr($r('app.string.dialog_uninstall_title'), app.name),
+      message: this.tr($r('app.string.dialog_uninstall_msg'), app.name, app.bundleId),
       autoCancel: true,
       alignment: DialogAlignment.Center,
       primaryButton: {
-        value: '取消',
+        value: $r('app.string.common_cancel'),
         action: () => {}
       },
       secondaryButton: {
-        value: '卸载',
+        value: $r('app.string.common_uninstall'),
         fontColor: $r('app.color.status_danger'),
         action: () => {
           this.performUninstallGuest(app);
@@ -1508,9 +1558,9 @@ struct Index {
     try {
       await uninstallApp(app.moduleName, app.bundleId, app.containerUuid ?? '');
       await this.refreshSnapshotNow();
-      this.showToast(`已卸载 ${app.name}`);
+      this.showToast(this.tr($r('app.string.toast_uninstall_done'), app.name));
     } catch (err) {
-      this.showToast(`卸载失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_uninstall_failed'), String(err)));
     }
   }
 
@@ -1518,7 +1568,7 @@ struct Index {
     try {
       await launchApp('harmonios', 'HarmoniosAbility');
     } catch (err) {
-      this.showToast(`启动果易通失败: ${String(err)}`);
+      this.showToast(this.tr($r('app.string.toast_launch_harmonios_failed'), String(err)));
     }
   }
 
@@ -1560,15 +1610,15 @@ struct Index {
 
   private shortcutErrorMessage(appName: string, code: number): string {
     if (code === 1006620003) {
-      return `「${appName}」已在主屏幕上`;
+      return this.tr($r('app.string.toast_shortcut_already_exists'), appName);
     }
     if (code === 1006620004) {
-      return '主屏幕快捷方式数量已达上限';
+      return this.tr($r('app.string.toast_shortcut_limit_reached'));
     }
     if (code === 1006620007) {
-      return '已取消添加到主屏幕';
+      return this.tr($r('app.string.toast_shortcut_cancelled'));
     }
-    return `无法添加「${appName}」到主屏幕 (${code})`;
+    return this.tr($r('app.string.toast_shortcut_failed'), appName, code);
   }
 
   private appKey(app: InstalledGuestItem): string {
@@ -1641,7 +1691,7 @@ struct Index {
       }
 
       await productViewManager.requestNewPinShortcut(context, tid);
-      this.showToast(`已将「${app.name}」添加到主屏幕`);
+      this.showToast(this.tr($r('app.string.toast_shortcut_added'), app.name));
     } catch (error) {
       const err = error as BusinessError;
       const code = err.code || -1;
@@ -1659,13 +1709,13 @@ struct Index {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       if (!context) {
-        this.showToast('无法获取应用上下文');
+        this.showToast(this.tr($r('app.string.toast_context_unavailable')));
         return;
       }
       const outDir = `${context.cacheDir}/exported-logs`;
       const snapDev = this.snapshot?.device;
       if (snapDev && !snapDev.connected && snapDev.addr && snapDev.addr.length > 0 && !this.connecting) {
-        this.showToast('无线调试未连接，正在尝试自动重连...');
+        this.showToast(this.tr($r('app.string.toast_log_reconnecting')));
         this.connecting = true;
         try {
           await connectHdc(snapDev.addr);
@@ -1675,19 +1725,20 @@ struct Index {
           this.connecting = false;
         }
       }
-      this.showToast('正在采集最近日志...');
+      this.showToast(this.tr($r('app.string.toast_log_collecting')));
       const info = await exportRecentLogs(outDir);
       if (!info.hdcConnected) {
         await this.refreshSnapshotNow();
-        this.showToast('无线调试未连接，已导出本地日志；获取完整崩溃日志请先重连无线调试');
+        this.showToast(this.tr($r('app.string.toast_log_local_only')));
       }
 
       const logUtd = utd.getUniformDataTypeByFilenameExtension('.log', utd.UniformDataType.PLAIN_TEXT)
         || utd.UniformDataType.PLAIN_TEXT;
       const uri = fileUri.getUriFromPath(info.path);
+      const sizeStr = this.fmtBytes(info.sizeBytes);
       const desc = info.hdcConnected
-        ? `果易通诊断日志（${info.lineCount} 行 · ${formatBytes(info.sizeBytes)}）`
-        : `安装器本地日志（未连无线调试 · ${info.lineCount} 行 · ${formatBytes(info.sizeBytes)}）`;
+        ? this.tr($r('app.string.log_desc_connected'), info.lineCount, sizeStr)
+        : this.tr($r('app.string.log_desc_local'), info.lineCount, sizeStr);
 
       try {
         const shareData = new systemShare.SharedData({
@@ -1719,12 +1770,12 @@ struct Index {
             fs.closeSync(srcFile);
             fs.closeSync(dstFile);
           }
-          this.showToast(`日志已保存：${info.fileName}`);
+          this.showToast(this.tr($r('app.string.toast_log_saved'), info.fileName));
         }
       }
     } catch (err) {
       const msg = (err as Error)?.message || String(err);
-      this.showToast(`导出日志失败: ${msg}`);
+      this.showToast(this.tr($r('app.string.toast_log_export_failed'), msg));
     } finally {
       this.exportingLogs = false;
     }
@@ -1779,11 +1830,15 @@ struct Index {
   }
 
   private queueStatusLabel(item: QueuedInstallItem): string {
-    if (item.status === 'copying') return '正在读取安装包...';
-    if (item.status === 'installing') return '正在转换并安装...';
-    if (item.status === 'done') return '已完成';
-    if (item.status === 'failed') return item.error.length > 0 ? `失败：${item.error}` : '安装失败';
-    return '排队等待中';
+    if (item.status === 'copying') return this.tr($r('app.string.queue_status_copying'));
+    if (item.status === 'installing') return this.tr($r('app.string.queue_status_installing'));
+    if (item.status === 'done') return this.tr($r('app.string.common_done'));
+    if (item.status === 'failed') {
+      return item.error.length > 0
+        ? this.tr($r('app.string.queue_status_failed_detail'), item.error)
+        : this.tr($r('app.string.queue_status_failed'));
+    }
+    return this.tr($r('app.string.queue_status_pending'));
   }
 
   private queueDoneCount(): number {
@@ -1793,31 +1848,31 @@ struct Index {
 
   private currentJobTitle(): string {
     if (!this.snapshot) {
-      return '正在处理';
+      return this.tr($r('app.string.common_processing'));
     }
     const job = this.snapshot.job;
     if (this.jobCancelling) {
-      return '正在取消';
+      return this.tr($r('app.string.common_cancelling'));
     }
     if (!job.running) {
-      if (job.cancelled) return '已取消';
-      return job.ok ? '已完成' : '执行失败';
+      if (job.cancelled) return this.tr($r('app.string.common_cancelled'));
+      return job.ok ? this.tr($r('app.string.common_done')) : this.tr($r('app.string.common_failed'));
     }
     switch (job.kind) {
-      case 'huawei-sign': return '正在配置华为签名';
-      case 'ipsw-env': return '正在安装完整运行环境';
-      case 'update-app': return '正在更新果易通';
-      case 'update-runtime': return '正在更新运行库';
-      case 'update-ioscache': return '正在重建共享缓存';
-      case 'update-iossystm': return '正在重建系统守护';
-      case 'update-sysapps': return '正在重建系统软件';
-      case 'update-fonts': return '正在重建字体资源';
-      case 'update-rootfs': return '正在重建系统镜像';
-      case 'install-ipa': return '正在安装应用';
-      case 'jailbreak-sileo': return '正在配置 Sileo 越狱环境';
-      case 'jailbreak-tweaks': return '正在同步 Tweak 插件名单';
-      case 'factory-reset': return '正在恢复出厂设置';
-      default: return '正在处理';
+      case 'huawei-sign': return this.tr($r('app.string.job_title_huawei_sign'));
+      case 'ipsw-env': return this.tr($r('app.string.job_title_ipsw_env'));
+      case 'update-app': return this.tr($r('app.string.job_title_update_app'));
+      case 'update-runtime': return this.tr($r('app.string.job_title_update_runtime'));
+      case 'update-ioscache': return this.tr($r('app.string.job_title_update_ioscache'));
+      case 'update-iossystm': return this.tr($r('app.string.job_title_update_iossystm'));
+      case 'update-sysapps': return this.tr($r('app.string.job_title_update_sysapps'));
+      case 'update-fonts': return this.tr($r('app.string.job_title_update_fonts'));
+      case 'update-rootfs': return this.tr($r('app.string.job_title_update_rootfs'));
+      case 'install-ipa': return this.tr($r('app.string.job_title_install_ipa'));
+      case 'jailbreak-sileo': return this.tr($r('app.string.job_title_jb_sileo'));
+      case 'jailbreak-tweaks': return this.tr($r('app.string.job_title_jb_tweaks'));
+      case 'factory-reset': return this.tr($r('app.string.job_title_factory_reset'));
+      default: return this.tr($r('app.string.common_processing'));
     }
   }
 
@@ -1849,7 +1904,7 @@ struct Index {
         symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.play_circle'))
           .fontSize(18)
           .fontColor([$r('app.color.text_primary')]),
-        content: '打开'
+        content: $r('app.string.common_open')
       })
         .onClick(() => this.onLaunchGuest(app))
 
@@ -1857,7 +1912,7 @@ struct Index {
         symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.house'))
           .fontSize(18)
           .fontColor([$r('app.color.text_primary')]),
-        content: '添加到主屏幕'
+        content: $r('app.string.menu_add_to_home')
       })
         .enabled(this.shortcutBusyId.length === 0)
         .onClick(() => this.addAppToHomeScreen(app))
@@ -1867,7 +1922,7 @@ struct Index {
           symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash'))
             .fontSize(18)
             .fontColor([$r('app.color.status_danger')]),
-          content: '卸载'
+          content: $r('app.string.common_uninstall')
         })
           .contentFontColor($r('app.color.status_danger'))
           .onClick(() => this.onConfirmUninstallGuest(app))
@@ -1937,7 +1992,7 @@ struct Index {
         .width(34)
         .height(34)
         .backgroundColor($r('app.color.inset_background'))
-        .accessibilityText(`${app.name} 更多操作`)
+        .accessibilityText(this.tr($r('app.string.a11y_more_actions'), app.name))
         .bindMenu(this.appActionMenu(app))
     }
     .width('100%')
@@ -1947,10 +2002,10 @@ struct Index {
 
   @Builder
   private envGridCell(
-    title: string,
-    detail: string,
+    title: ResourceStr,
+    detail: ResourceStr,
     ok: boolean,
-    actionLabel: string,
+    actionLabel: ResourceStr,
     canUpdate: boolean,
     onUpdate: () => void
   ) {
@@ -2002,12 +2057,12 @@ struct Index {
   private huaweiAuthSheet() {
     Column({ space: 12 }) {
       Row() {
-        Text('登录华为开发者账号')
+        Text($r('app.string.sheet_huawei_auth_title'))
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
         Blank()
-        Button('取消')
+        Button($r('app.string.common_cancel'))
           .fontSize(13)
           .backgroundColor($r('app.color.inset_background'))
           .fontColor($r('app.color.text_primary'))
@@ -2054,7 +2109,7 @@ struct Index {
         .layoutWeight(1)
 
         if (this.snapshot?.job.running) {
-          Button(this.jobCancelling ? '取消中' : '取消任务')
+          Button(this.jobCancelling ? $r('app.string.common_cancelling') : $r('app.string.sheet_task_cancel'))
             .height(32)
             .fontSize(12.5)
             .borderRadius(16)
@@ -2063,7 +2118,7 @@ struct Index {
             .enabled(!this.jobCancelling)
             .onClick(() => this.onCancelCurrentJob())
         } else {
-          Button('关闭')
+          Button($r('app.string.common_close'))
             .height(32)
             .fontSize(12.5)
             .borderRadius(16)
@@ -2096,12 +2151,12 @@ struct Index {
       if (this.installQueue.length > 0) {
         Column({ space: 8 }) {
           Row() {
-            Text(`安装队列 (${this.queueDoneCount()}/${this.installQueue.length})`)
+            Text(this.tr($r('app.string.sheet_task_queue_header'), this.queueDoneCount(), this.installQueue.length))
               .fontSize(13.5)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.text_primary'))
             Blank()
-            Text(this.hasActiveInstallQueue() ? '清空待装' : '清空')
+            Text(this.hasActiveInstallQueue() ? $r('app.string.sheet_task_clear_pending') : $r('app.string.common_clear'))
               .fontSize(12)
               .fontColor($r('sys.color.ohos_id_color_emphasize'))
               .onClick(() => this.onClearInstallQueue())
@@ -2148,7 +2203,7 @@ struct Index {
                 .layoutWeight(1)
 
                 if (item.status === 'pending') {
-                  Text('移除')
+                  Text($r('app.string.common_remove'))
                     .fontSize(12)
                     .fontColor($r('app.color.text_secondary'))
                     .onClick(() => this.onRemoveQueuedItem(item.id))
@@ -2167,7 +2222,7 @@ struct Index {
 
       if (this.snapshot && this.snapshot.job.logs.length > 0) {
         Column({ space: 6 }) {
-          Text('实时执行日志')
+          Text($r('app.string.sheet_task_live_logs'))
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_secondary'))
@@ -2205,11 +2260,13 @@ struct Index {
     Column({ space: 12 }) {
       Row({ space: 10 }) {
         Column({ space: 2 }) {
-          Text('选择要重建的 RootFS 目录')
+          Text($r('app.string.sheet_rootfs_title'))
             .fontSize(17)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
-          Text(this.rootfsTreeIpswName ? `固件：${this.rootfsTreeIpswName}` : '按需增量覆盖，不清空未选目录与用户数据')
+          Text(this.rootfsTreeIpswName
+            ? this.tr($r('app.string.sheet_rootfs_firmware'), this.rootfsTreeIpswName)
+            : $r('app.string.sheet_rootfs_subtitle'))
             .fontSize(11.5)
             .fontColor($r('app.color.text_secondary'))
             .maxLines(1)
@@ -2218,7 +2275,7 @@ struct Index {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        Button('取消')
+        Button($r('app.string.common_cancel'))
           .height(32)
           .fontSize(13)
           .borderRadius(16)
@@ -2230,17 +2287,17 @@ struct Index {
 
       Row({ space: 8 }) {
         Text(this.rootfsSelectedPaths.length === 0
-          ? '未选择目录'
+          ? $r('app.string.sheet_rootfs_none_selected')
           : (this.isAllTopLevelRootfsSelected()
-            ? '已全选 RootFS'
-            : `已选 ${this.rootfsSelectedPaths.length} 个目录`))
+            ? $r('app.string.sheet_rootfs_all_selected')
+            : this.tr($r('app.string.sheet_rootfs_count_selected'), this.rootfsSelectedPaths.length)))
           .fontSize(12.5)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.rootfsSelectedPaths.length > 0
             ? $r('sys.color.ohos_id_color_emphasize')
             : $r('app.color.text_secondary'))
         Blank()
-        Button('全选')
+        Button($r('app.string.common_select_all'))
           .height(28)
           .fontSize(12)
           .borderRadius(14)
@@ -2248,7 +2305,7 @@ struct Index {
           .fontColor($r('app.color.text_primary'))
           .enabled(!this.rootfsTreeLoading && this.rootfsTreeNodes.length > 0)
           .onClick(() => this.onSelectAllRootfsTopLevel())
-        Button('清空')
+        Button($r('app.string.common_clear'))
           .height(28)
           .fontSize(12)
           .borderRadius(14)
@@ -2265,7 +2322,7 @@ struct Index {
             .width(32)
             .height(32)
             .color($r('sys.color.ohos_id_color_emphasize'))
-          Text('正在直连挂载 IPSW 读取目录结构...')
+          Text($r('app.string.sheet_rootfs_loading'))
             .fontSize(13)
             .fontColor($r('app.color.text_secondary'))
         }
@@ -2368,10 +2425,10 @@ struct Index {
       }
 
       Button(this.rootfsSelectedPaths.length === 0
-        ? '请先勾选要重建的目录'
+        ? $r('app.string.sheet_rootfs_btn_none')
         : (this.isAllTopLevelRootfsSelected()
-          ? '全量重建 RootFS'
-          : `开始重建已选 ${this.rootfsSelectedPaths.length} 个目录`))
+          ? $r('app.string.sheet_rootfs_btn_all')
+          : this.tr($r('app.string.sheet_rootfs_btn_selected'), this.rootfsSelectedPaths.length)))
         .width('100%')
         .height(44)
         .fontSize(14.5)
@@ -2427,7 +2484,7 @@ struct Index {
                   .borderRadius(6)
               }
             }
-            Text(this.snapshot.job.stage || (this.snapshot.job.error || '点击查看队列与日志'))
+            Text(this.snapshot.job.stage || (this.snapshot.job.error || $r('app.string.dock_tap_for_logs')))
               .fontSize(11.5)
               .fontColor(this.snapshot.job.running || this.snapshot.job.ok
                 ? $r('app.color.text_secondary')
@@ -2447,7 +2504,7 @@ struct Index {
               .fontWeight(FontWeight.Medium)
               .fontFamily('monospace')
               .fontColor($r('sys.color.ohos_id_color_emphasize'))
-            Button(this.jobCancelling ? '...' : '取消')
+            Button(this.jobCancelling ? '...' : $r('app.string.common_cancel'))
               .height(28)
               .fontSize(11.5)
               .borderRadius(14)
@@ -2457,7 +2514,7 @@ struct Index {
               .enabled(!this.jobCancelling)
               .onClick(() => this.onCancelCurrentJob())
           } else {
-            Button('详情')
+            Button($r('app.string.common_details'))
               .height(28)
               .fontSize(11.5)
               .borderRadius(14)
@@ -2507,12 +2564,12 @@ struct Index {
   private wizardConnectStep() {
     Column({ space: 14 }) {
       Column({ space: 6 }) {
-        Text('连接无线调试')
+        Text($r('app.string.wizard_connect_title'))
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('在「设置 → 系统 → 开发者选项 → 无线调试」打开开关，填入端口后点击连接（本机 IP 将自动转为 127.0.0.1）。首次连接请在弹窗选择「始终信任」。')
+        Text($r('app.string.wizard_connect_desc'))
           .fontSize(13)
           .lineHeight(20)
           .fontColor($r('app.color.text_secondary'))
@@ -2521,13 +2578,13 @@ struct Index {
       .width('100%')
 
       Column({ space: 10 }) {
-        Text('调试地址')
+        Text($r('app.string.wizard_connect_addr_label'))
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
 
-        TextInput({ placeholder: '例如 127.0.0.1:37269', text: this.hdcAddrInput })
+        TextInput({ placeholder: $r('app.string.wizard_connect_addr_placeholder'), text: this.hdcAddrInput })
           .width('100%')
           .height(44)
           .fontColor($r('app.color.text_primary'))
@@ -2543,7 +2600,11 @@ struct Index {
             SymbolGlyph($r('sys.symbol.wifi'))
               .fontSize(16)
               .fontColor(['#FFFFFF'])
-            Text(this.connecting ? '正在连接...' : (this.snapshot?.device.connected ? '重新连接' : '连接无线调试'))
+            Text(this.connecting
+              ? $r('app.string.wizard_connect_btn_connecting')
+              : (this.snapshot?.device.connected
+                ? $r('app.string.wizard_connect_btn_reconnect')
+                : $r('app.string.wizard_connect_btn_connect')))
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
@@ -2564,28 +2625,28 @@ struct Index {
       if (this.snapshot) {
         Column({ space: 4 }) {
           CheckItemRow({
-            title: '无线调试',
+            title: $r('app.string.check_hdc_title'),
             detail: this.snapshot.device.connected
               ? `${this.snapshot.device.model} · ${this.snapshot.device.addr}`
-              : (this.snapshot.device.lastError || '尚未连接'),
+              : (this.snapshot.device.lastError || $r('app.string.check_hdc_not_connected')),
             ok: this.snapshot.device.connected
           })
           Divider().color($r('app.color.border_subtle'))
           CheckItemRow({
-            title: '设备标识 (UDID)',
-            detail: this.snapshot.device.udid || '连接后自动获取',
+            title: $r('app.string.check_udid_title'),
+            detail: this.snapshot.device.udid || $r('app.string.check_udid_auto'),
             ok: this.snapshot.device.udid.length > 0
           })
           Divider().color($r('app.color.border_subtle'))
           CheckItemRow({
-            title: '可用空间',
-            detail: `${formatBytes(this.snapshot.device.freeBytes)}（建议 ≥ 8 GB）`,
+            title: $r('app.string.check_storage_title'),
+            detail: this.tr($r('app.string.check_storage_detail'), this.fmtBytes(this.snapshot.device.freeBytes)),
             ok: this.snapshot.device.freeBytes >= 8 * 1024 * 1024 * 1024
           })
           Divider().color($r('app.color.border_subtle'))
           CheckItemRow({
-            title: '内置运行环境模板',
-            detail: this.snapshot.templatesReady ? '已就绪' : '缺少部分组件',
+            title: $r('app.string.check_templates_title'),
+            detail: this.snapshot.templatesReady ? $r('app.string.common_ready') : $r('app.string.check_templates_missing'),
             ok: this.snapshot.templatesReady
           })
         }
@@ -2603,12 +2664,12 @@ struct Index {
   private wizardSignStep() {
     Column({ space: 14 }) {
       Column({ space: 6 }) {
-        Text('登录开发者账号')
+        Text($r('app.string.wizard_sign_title'))
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('登录华为开发者账号以自动生成本机签名证书，用于统一签名运行环境与 iOS 应用。')
+        Text($r('app.string.wizard_sign_desc'))
           .fontSize(13)
           .lineHeight(20)
           .fontColor($r('app.color.text_secondary'))
@@ -2619,15 +2680,20 @@ struct Index {
       if (this.snapshot) {
         Column({ space: 12 }) {
           CheckItemRow({
-            title: '签名证书',
-            detail: this.snapshot.signingSummary,
+            title: $r('app.string.check_cert_title'),
+            detail: this.formatSigningSummary(this.snapshot.signingSummary),
             ok: this.snapshot.signingReady
           })
           if (this.snapshot.huaweiAuth.authenticated) {
             Divider().color($r('app.color.border_subtle'))
             CheckItemRow({
-              title: '华为账号',
-              detail: `${this.snapshot.huaweiAuth.userName}（${this.snapshot.huaweiAuth.realName ? '已实名 · 180 天' : '未实名 · 14 天'}）`,
+              title: $r('app.string.check_huawei_account_title'),
+              detail: this.tr(
+                this.snapshot.huaweiAuth.realName
+                  ? $r('app.string.huawei_account_verified')
+                  : $r('app.string.huawei_account_unverified'),
+                this.snapshot.huaweiAuth.userName
+              ),
               ok: true
             })
           }
@@ -2636,7 +2702,7 @@ struct Index {
               SymbolGlyph($r('sys.symbol.person'))
                 .fontSize(16)
                 .fontColor(['#FFFFFF'])
-              Text(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
+              Text(this.snapshot.signingReady ? $r('app.string.btn_refresh_cert') : $r('app.string.btn_sign_in_huawei'))
                 .fontSize(15)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#FFFFFF')
@@ -2663,12 +2729,12 @@ struct Index {
   private wizardFirmwareStep() {
     Column({ space: 14 }) {
       Column({ space: 6 }) {
-        Text('安装完整运行环境')
+        Text($r('app.string.wizard_firmware_title'))
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('选择 iOS 27 固件 (.ipsw)，一次性完成系统缓存、模拟器与全部系统应用部署。')
+        Text($r('app.string.wizard_firmware_desc'))
           .fontSize(13)
           .lineHeight(20)
           .fontColor($r('app.color.text_secondary'))
@@ -2682,12 +2748,12 @@ struct Index {
             SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
               .fontSize(18)
               .fontColor([$r('app.color.status_warning')])
-            Text('共享缓存需要更新')
+            Text($r('app.string.cache_update_title'))
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.text_primary'))
               .layoutWeight(1)
-            Text('必选')
+            Text($r('app.string.common_required'))
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.status_warning'))
@@ -2697,13 +2763,13 @@ struct Index {
           }
           .width('100%')
 
-          Text('检测到当前共享缓存为旧版，请选择 iOS 27 固件 (.ipsw) 快速重建共享缓存。')
+          Text($r('app.string.cache_update_desc'))
             .fontSize(12.5)
             .fontColor($r('app.color.text_secondary'))
             .lineHeight(18)
             .width('100%')
 
-          Button('选择 .ipsw 立即更新共享缓存 (ioscache)')
+          Button($r('app.string.cache_update_btn'))
             .width('100%')
             .height(42)
             .fontSize(14)
@@ -2743,7 +2809,7 @@ struct Index {
               SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
                 .fontSize(18)
                 .fontColor([$r('app.color.status_success')])
-              Text('发现新版运行环境')
+              Text($r('app.string.update_banner_title'))
                 .fontSize(14.5)
                 .fontWeight(FontWeight.Bold)
                 .fontColor($r('app.color.update_card_title'))
@@ -2759,7 +2825,7 @@ struct Index {
             }
             .width('100%')
 
-            Button('立即更新果易通与运行库')
+            Button($r('app.string.update_banner_btn'))
               .width('100%')
               .height(38)
               .fontSize(14)
@@ -2782,7 +2848,7 @@ struct Index {
           // Left Bento Card: Harmonios Runtime Status
           Column({ space: 6 }) {
             Row({ space: 6 }) {
-              Text('果易通环境')
+              Text($r('app.string.bento_env_title'))
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.text_secondary'))
@@ -2795,7 +2861,7 @@ struct Index {
             }
             .width('100%')
 
-            Text(this.snapshot.device.versionCode > 0 ? `v${this.snapshot.device.versionCode}` : '已就绪')
+            Text(this.snapshot.device.versionCode > 0 ? `v${this.snapshot.device.versionCode}` : $r('app.string.common_ready'))
               .fontSize(20)
               .fontWeight(FontWeight.Bold)
               .fontFamily('monospace')
@@ -2807,7 +2873,7 @@ struct Index {
 
             Row() {
               Blank()
-              Button('打开果易通')
+              Button($r('app.string.bento_env_open_btn'))
                 .height(30)
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
@@ -2830,7 +2896,7 @@ struct Index {
           // Right Bento Card: Apps & Quick Install
           Column({ space: 6 }) {
             Row({ space: 6 }) {
-              Text('已装应用')
+              Text($r('app.string.bento_apps_title'))
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.text_secondary'))
@@ -2847,7 +2913,7 @@ struct Index {
             }
             .width('100%')
 
-            Text(`${this.userApps.length} 用户 · ${this.systemApps.length} 系统`)
+            Text(this.tr($r('app.string.bento_apps_counts'), this.userApps.length, this.systemApps.length))
               .fontSize(15.5)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.text_primary'))
@@ -2858,7 +2924,7 @@ struct Index {
 
             Row() {
               Blank()
-              Button(this.hasActiveInstallQueue() ? '继续添加' : '+ 安装应用')
+              Button(this.hasActiveInstallQueue() ? $r('app.string.bento_apps_add_more') : $r('app.string.bento_apps_install'))
                 .height(30)
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
@@ -2885,7 +2951,7 @@ struct Index {
         // Search bar when there are plenty of apps
         if (this.snapshot.device.installedApps.length >= 6) {
           Row({ space: 8 }) {
-            TextInput({ placeholder: '搜索已安装应用名称或 Bundle ID...', text: this.appSearchQuery })
+            TextInput({ placeholder: $r('app.string.apps_search_placeholder'), text: this.appSearchQuery })
               .layoutWeight(1)
               .height(38)
               .fontSize(13.5)
@@ -2914,13 +2980,13 @@ struct Index {
         // User Apps Section
         Column({ space: 6 }) {
           SectionHeader({
-            title: `用户应用 (${this.filteredApps(this.userApps).length})`
+            title: this.tr($r('app.string.apps_section_user'), this.filteredApps(this.userApps).length)
           })
 
           if (this.filteredApps(this.userApps).length === 0) {
             Text(this.appSearchQuery.trim().length > 0
-              ? '未找到匹配的用户应用'
-              : '暂无用户安装的应用，点击上方按钮可多选 .ipa / .tipa / .app / .deb 排队安装。')
+              ? $r('app.string.apps_empty_search_user')
+              : $r('app.string.apps_empty_user'))
               .fontSize(13)
               .fontColor($r('app.color.text_secondary'))
               .textAlign(TextAlign.Center)
@@ -2951,12 +3017,14 @@ struct Index {
         if (this.systemApps.length > 0) {
           Column({ space: 6 }) {
             Row() {
-              Text(`系统应用 (${this.filteredApps(this.systemApps).length})`)
+              Text(this.tr($r('app.string.apps_section_system'), this.filteredApps(this.systemApps).length))
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.text_secondary'))
               Blank()
-              Text(this.showSystemApps || this.appSearchQuery.trim().length > 0 ? '收起' : '展开')
+              Text(this.showSystemApps || this.appSearchQuery.trim().length > 0
+                ? $r('app.string.common_collapse')
+                : $r('app.string.common_expand'))
                 .fontSize(12.5)
                 .fontColor($r('sys.color.ohos_id_color_emphasize'))
                 .padding({ left: 8, top: 2, bottom: 2 })
@@ -2969,7 +3037,7 @@ struct Index {
 
             if (this.showSystemApps || this.appSearchQuery.trim().length > 0) {
               if (this.filteredApps(this.systemApps).length === 0) {
-                Text('未找到匹配的系统应用')
+                Text($r('app.string.apps_empty_search_system'))
                   .fontSize(13)
                   .fontColor($r('app.color.text_secondary'))
                   .textAlign(TextAlign.Center)
@@ -3007,20 +3075,22 @@ struct Index {
     if (this.snapshot) {
       Column({ space: 6 }) {
         SectionHeader({
-          title: '越狱环境（Rootless / Sileo）',
+          title: $r('app.string.jb_section_title'),
           trailing: this.snapshot.jailbreak?.sileoEnabled
-            ? '已启用'
-            : (this.snapshot.jailbreak?.bootstrapInstalled ? '已安装 /var/jb' : '未启用')
+            ? $r('app.string.jb_status_enabled')
+            : (this.snapshot.jailbreak?.bootstrapInstalled
+              ? $r('app.string.jb_status_installed')
+              : $r('app.string.jb_status_disabled'))
         })
 
         Column({ space: 12 }) {
           Row({ space: 12 }) {
             Column({ space: 2 }) {
-              Text('Sileo 与 Rootless 引导')
+              Text($r('app.string.jb_sileo_title'))
                 .fontSize(14.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.text_primary'))
-              Text('在 /var/jb 部署 Procursus CLI、dpkg/apt 与 Sileo')
+              Text($r('app.string.jb_sileo_desc'))
                 .fontSize(12)
                 .fontColor($r('app.color.text_secondary'))
                 .maxLines(2)
@@ -3028,7 +3098,7 @@ struct Index {
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            Button(this.snapshot.jailbreak?.sileoEnabled ? '停用' : '启用')
+            Button(this.snapshot.jailbreak?.sileoEnabled ? $r('app.string.common_disable') : $r('app.string.common_enable'))
               .height(32)
               .fontSize(12.5)
               .fontWeight(FontWeight.Medium)
@@ -3055,11 +3125,11 @@ struct Index {
 
             Row({ space: 12 }) {
               Column({ space: 2 }) {
-                Text('Tweak 插件注入')
+                Text($r('app.string.jb_tweaks_title'))
                   .fontSize(14.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.text_primary'))
-                Text('同步 /var/jb/usr/lib/TweakInject 过滤名单并在重启后生效')
+                Text($r('app.string.jb_tweaks_desc'))
                   .fontSize(12)
                   .fontColor($r('app.color.text_secondary'))
                   .maxLines(2)
@@ -3067,7 +3137,7 @@ struct Index {
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
 
-              Button(this.snapshot.jailbreak?.tweaksEnabled ? '关闭' : '开启')
+              Button(this.snapshot.jailbreak?.tweaksEnabled ? $r('app.string.common_turn_off') : $r('app.string.common_turn_on'))
                 .height(32)
                 .fontSize(12.5)
                 .fontWeight(FontWeight.Medium)
@@ -3091,7 +3161,7 @@ struct Index {
 
             if (this.findSileoApp() !== undefined) {
               Row({ space: 10 }) {
-                Button('打开 Sileo')
+                Button($r('app.string.jb_btn_open_sileo'))
                   .layoutWeight(1)
                   .height(38)
                   .fontSize(13.5)
@@ -3105,7 +3175,7 @@ struct Index {
                       this.onLaunchGuest(sileo);
                     }
                   })
-                Button('重装 Sileo.deb')
+                Button($r('app.string.jb_btn_reinstall_sileo'))
                   .layoutWeight(1)
                   .height(38)
                   .fontSize(13.5)
@@ -3118,7 +3188,7 @@ struct Index {
               }
               .width('100%')
             } else {
-              Button('手动选择本地 Sileo.deb 安装')
+              Button($r('app.string.jb_btn_pick_sileo_install'))
                 .width('100%')
                 .height(38)
                 .fontSize(13.5)
@@ -3131,8 +3201,8 @@ struct Index {
             }
           } else {
             Button(this.snapshot.jailbreak?.localSileoDebReady
-              ? '已导入本地 Sileo.deb（点击更换）'
-              : '手动选择本地 Sileo.deb（免访问 GitHub）')
+              ? $r('app.string.jb_btn_sileo_local_ready')
+              : $r('app.string.jb_btn_sileo_local_pick'))
               .width('100%')
               .height(36)
               .fontSize(12.5)
@@ -3161,25 +3231,27 @@ struct Index {
     if (this.snapshot) {
       Column({ space: 6 }) {
         SectionHeader({
-          title: '运行环境组件与按需重建',
-          trailing: this.snapshot.bundledVersionCode > 0 ? `模板 v${this.snapshot.bundledVersionCode}` : ''
+          title: $r('app.string.comp_section_title'),
+          trailing: this.snapshot.bundledVersionCode > 0
+            ? this.tr($r('app.string.comp_template_version'), this.snapshot.bundledVersionCode)
+            : ''
         })
 
         Column({ space: 10 }) {
           Row({ space: 10 }) {
             this.envGridCell(
-              '果易通',
-              this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : 'app · 未安装',
+              $r('app.string.comp_app_title'),
+              this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : $r('app.string.comp_app_not_installed'),
               this.snapshot.device.hasLauncher,
-              '更新 app',
+              $r('app.string.comp_app_btn'),
               this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
               () => this.onUpdateSingleComponent('app')
             )
             this.envGridCell(
-              '运行库',
-              this.snapshot.device.hasRuntime ? `runtime · v${this.snapshot.device.versionCode}` : 'runtime · 未安装',
+              $r('app.string.comp_runtime_title'),
+              this.snapshot.device.hasRuntime ? `runtime · v${this.snapshot.device.versionCode}` : $r('app.string.comp_runtime_not_installed'),
               this.snapshot.device.hasRuntime,
-              '更新 runtime',
+              $r('app.string.comp_runtime_btn'),
               this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
               () => this.onUpdateSingleComponent('runtime')
             )
@@ -3188,20 +3260,22 @@ struct Index {
 
           Row({ space: 10 }) {
             this.envGridCell(
-              '共享缓存',
+              $r('app.string.comp_ioscache_title'),
               (this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
                 ? `ioscache · v${this.snapshot.device.versionCode}`
-                : (this.snapshot.device.hasIoscache ? 'ioscache · 待同步' : 'ioscache · 未安装'),
+                : (this.snapshot.device.hasIoscache
+                  ? $r('app.string.comp_ioscache_pending')
+                  : $r('app.string.comp_ioscache_not_installed')),
               this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
-              '重建 ioscache',
+              $r('app.string.comp_ioscache_btn'),
               this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
               () => this.onPickIpswAndUpdateComponent('ioscache')
             )
             this.envGridCell(
-              '系统守护',
-              this.snapshot.device.hasIossystm ? 'iossystm · 已安装' : 'iossystm · 未安装',
+              $r('app.string.comp_iossystm_title'),
+              this.snapshot.device.hasIossystm ? $r('app.string.comp_iossystm_installed') : $r('app.string.comp_iossystm_not_installed'),
               this.snapshot.device.hasIossystm === true,
-              '重建 system',
+              $r('app.string.comp_iossystm_btn'),
               this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
               () => this.onPickIpswAndUpdateComponent('iossystm')
             )
@@ -3210,18 +3284,18 @@ struct Index {
 
           Row({ space: 10 }) {
             this.envGridCell(
-              '系统软件',
+              $r('app.string.comp_sysapps_title'),
               'sysapps · /Applications',
               this.snapshot.device.hasIossystm === true,
-              '重建系统软件',
+              $r('app.string.comp_sysapps_btn'),
               this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
               () => this.onPickIpswAndUpdateComponent('sysapps')
             )
             this.envGridCell(
-              '字体资源',
-              'fonts · 字体与着色器',
+              $r('app.string.comp_fonts_title'),
+              $r('app.string.comp_fonts_detail'),
               this.snapshot.ioscacheSoReady,
-              '重建字体资源',
+              $r('app.string.comp_fonts_btn'),
               this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
               () => this.onPickIpswAndUpdateComponent('fonts')
             )
@@ -3234,11 +3308,11 @@ struct Index {
                 .fontSize(15)
                 .fontColor([this.snapshot.device.hasIossystm ? $r('app.color.status_success') : $r('app.color.status_warning')])
               Column({ space: 2 }) {
-                Text('系统镜像（RootFS 按目录树重建）')
+                Text($r('app.string.comp_rootfs_title'))
                   .fontSize(13.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.text_primary'))
-                Text('勾选需要重建的目录，跳过其余目录大幅提速')
+                Text($r('app.string.comp_rootfs_desc'))
                   .fontSize(11.5)
                   .fontColor($r('app.color.text_secondary'))
               }
@@ -3247,7 +3321,7 @@ struct Index {
             }
             .width('100%')
 
-            Button('选择目录树重建 RootFS…')
+            Button($r('app.string.comp_rootfs_btn'))
               .width('100%')
               .height(34)
               .fontSize(12.5)
@@ -3277,7 +3351,7 @@ struct Index {
   @Builder
   private ipswImportCard() {
     Column({ space: 6 }) {
-      SectionHeader({ title: 'iOS 系统固件 (.ipsw)' })
+      SectionHeader({ title: $r('app.string.ipsw_section_title') })
 
       Column({ space: 12 }) {
         Column({ space: 3 }) {
@@ -3286,7 +3360,7 @@ struct Index {
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
             .width('100%')
-          Text(`${RECOMMENDED_IPSW_FILENAME} · 约 11.2 GB`)
+          Text(this.tr($r('app.string.ipsw_file_size_hint'), RECOMMENDED_IPSW_FILENAME))
             .fontSize(12)
             .fontColor($r('app.color.text_secondary'))
             .width('100%')
@@ -3299,7 +3373,7 @@ struct Index {
               SymbolGlyph($r('sys.symbol.arrow_down_circle'))
                 .fontSize(15)
                 .fontColor([$r('app.color.text_primary')])
-              Text('下载固件')
+              Text($r('app.string.ipsw_btn_download'))
                 .fontSize(13.5)
                 .fontColor($r('app.color.text_primary'))
             }
@@ -3316,7 +3390,7 @@ struct Index {
               SymbolGlyph($r('sys.symbol.link'))
                 .fontSize(15)
                 .fontColor([$r('app.color.text_primary')])
-              Text('复制链接')
+              Text($r('app.string.ipsw_btn_copy_link'))
                 .fontSize(13.5)
                 .fontColor($r('app.color.text_primary'))
             }
@@ -3335,7 +3409,7 @@ struct Index {
             SymbolGlyph($r('sys.symbol.folder_fill'))
               .fontSize(16)
               .fontColor(['#FFFFFF'])
-            Text(this.isCriticalJobLocked() ? '正在安装运行环境...' : '选择 .ipsw 安装 / 重装完整环境')
+            Text(this.isCriticalJobLocked() ? $r('app.string.ipsw_btn_installing') : $r('app.string.ipsw_btn_select'))
               .fontSize(14.5)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
@@ -3372,11 +3446,11 @@ struct Index {
       Column({ space: 16 }) {
         // 1. Wireless debugging connection
         Column({ space: 6 }) {
-          SectionHeader({ title: '无线调试连接' })
+          SectionHeader({ title: $r('app.string.settings_section_hdc') })
 
           Column({ space: 10 }) {
             Row({ space: 8 }) {
-              TextInput({ placeholder: '127.0.0.1:端口', text: this.hdcAddrInput })
+              TextInput({ placeholder: $r('app.string.settings_hdc_placeholder'), text: this.hdcAddrInput })
                 .layoutWeight(1)
                 .height(40)
                 .fontSize(14)
@@ -3387,7 +3461,7 @@ struct Index {
                 .onChange((val: string) => {
                   this.hdcAddrInput = val;
                 })
-              Button(this.connecting ? '连接中' : '重连')
+              Button(this.connecting ? $r('app.string.common_connecting') : $r('app.string.settings_hdc_reconnect'))
                 .height(40)
                 .fontSize(13.5)
                 .fontWeight(FontWeight.Medium)
@@ -3403,14 +3477,18 @@ struct Index {
             Divider().color($r('app.color.border_subtle'))
 
             CheckItemRow({
-              title: '当前设备',
-              detail: `${this.snapshot.device.model || '未知设备'} · 可用空间 ${formatBytes(this.snapshot.device.freeBytes)}`,
+              title: $r('app.string.settings_device_title'),
+              detail: this.tr(
+                $r('app.string.settings_device_detail'),
+                this.snapshot.device.model || this.tr($r('app.string.settings_device_unknown')),
+                this.fmtBytes(this.snapshot.device.freeBytes)
+              ),
               ok: this.snapshot.device.connected
             })
             Divider().color($r('app.color.border_subtle'))
             CheckItemRow({
-              title: '设备标识 (UDID)',
-              detail: this.snapshot.device.udid || '未获取',
+              title: $r('app.string.check_udid_title'),
+              detail: this.snapshot.device.udid || $r('app.string.common_not_fetched'),
               ok: this.snapshot.device.udid.length > 0
             })
           }
@@ -3424,23 +3502,28 @@ struct Index {
 
         // 2. Developer signing
         Column({ space: 6 }) {
-          SectionHeader({ title: '签名与开发者账号' })
+          SectionHeader({ title: $r('app.string.settings_section_signing') })
 
           Column({ space: 10 }) {
             CheckItemRow({
-              title: '签名证书',
-              detail: this.snapshot.signingSummary,
+              title: $r('app.string.check_cert_title'),
+              detail: this.formatSigningSummary(this.snapshot.signingSummary),
               ok: this.snapshot.signingReady
             })
             if (this.snapshot.huaweiAuth.authenticated) {
               Divider().color($r('app.color.border_subtle'))
               CheckItemRow({
-                title: '华为账号',
-                detail: `${this.snapshot.huaweiAuth.userName}（${this.snapshot.huaweiAuth.realName ? '已实名 · 180 天' : '未实名 · 14 天'}）`,
+                title: $r('app.string.check_huawei_account_title'),
+                detail: this.tr(
+                  this.snapshot.huaweiAuth.realName
+                    ? $r('app.string.huawei_account_verified')
+                    : $r('app.string.huawei_account_unverified'),
+                  this.snapshot.huaweiAuth.userName
+                ),
                 ok: true
               })
             }
-            Button(this.snapshot.signingReady ? '刷新签名证书' : '登录华为账号')
+            Button(this.snapshot.signingReady ? $r('app.string.btn_refresh_cert') : $r('app.string.btn_sign_in_huawei'))
               .width('100%')
               .height(40)
               .fontSize(14)
@@ -3459,13 +3542,62 @@ struct Index {
         }
         .width('100%')
 
-        // 3. Diagnostics & About
+        // 3. Language (LocalizationKit i18n.System.setAppPreferredLanguage)
         Column({ space: 6 }) {
-          SectionHeader({ title: '诊断与关于' })
+          SectionHeader({ title: $r('app.string.settings_section_language') })
+
+          Row({ space: 8 }) {
+            Button($r('app.string.settings_lang_system'))
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(13)
+              .fontWeight(this.appLanguageMode === 'default' ? FontWeight.Medium : FontWeight.Normal)
+              .borderRadius(10)
+              .backgroundColor(this.appLanguageMode === 'default'
+                ? $r('sys.color.ohos_id_color_emphasize')
+                : $r('app.color.inset_background'))
+              .fontColor(this.appLanguageMode === 'default' ? '#FFFFFF' : $r('app.color.text_primary'))
+              .onClick(() => this.onSelectLanguage('default'))
+
+            Button($r('app.string.settings_lang_zh'))
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(13)
+              .fontWeight(this.appLanguageMode === 'zh-Hans' ? FontWeight.Medium : FontWeight.Normal)
+              .borderRadius(10)
+              .backgroundColor(this.appLanguageMode === 'zh-Hans'
+                ? $r('sys.color.ohos_id_color_emphasize')
+                : $r('app.color.inset_background'))
+              .fontColor(this.appLanguageMode === 'zh-Hans' ? '#FFFFFF' : $r('app.color.text_primary'))
+              .onClick(() => this.onSelectLanguage('zh-Hans'))
+
+            Button($r('app.string.settings_lang_en'))
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(13)
+              .fontWeight(this.appLanguageMode === 'en-US' ? FontWeight.Medium : FontWeight.Normal)
+              .borderRadius(10)
+              .backgroundColor(this.appLanguageMode === 'en-US'
+                ? $r('sys.color.ohos_id_color_emphasize')
+                : $r('app.color.inset_background'))
+              .fontColor(this.appLanguageMode === 'en-US' ? '#FFFFFF' : $r('app.color.text_primary'))
+              .onClick(() => this.onSelectLanguage('en-US'))
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor($r('app.color.card_background'))
+          .borderRadius(18)
+          .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        }
+        .width('100%')
+
+        // 4. Diagnostics & About
+        Column({ space: 6 }) {
+          SectionHeader({ title: $r('app.string.settings_section_about') })
 
           Column({ space: 0 }) {
             Row() {
-              Text('安装器版本')
+              Text($r('app.string.settings_installer_version'))
                 .fontSize(14)
                 .fontColor($r('app.color.text_primary'))
               Blank()
@@ -3481,11 +3613,15 @@ struct Index {
             Divider().color($r('app.color.border_subtle'))
 
             Row() {
-              Text('运行环境 versionCode')
+              Text($r('app.string.settings_runtime_version_code'))
                 .fontSize(14)
                 .fontColor($r('app.color.text_primary'))
               Blank()
-              Text(`设备 ${this.snapshot.device.versionCode || '-'} / 模板 ${this.snapshot.bundledVersionCode || '-'}`)
+              Text(this.tr(
+                $r('app.string.settings_runtime_version_detail'),
+                this.snapshot.device.versionCode > 0 ? String(this.snapshot.device.versionCode) : '-',
+                this.snapshot.bundledVersionCode > 0 ? String(this.snapshot.bundledVersionCode) : '-'
+              ))
                 .fontSize(13)
                 .fontFamily('monospace')
                 .fontColor($r('app.color.text_secondary'))
@@ -3528,7 +3664,9 @@ struct Index {
                     .fontSize(15)
                     .fontColor([$r('sys.color.ohos_id_color_emphasize')])
                 }
-                Text(this.exportingLogs ? '正在采集诊断日志...' : '导出并分享最近诊断日志 (.log)')
+                Text(this.exportingLogs
+                  ? $r('app.string.settings_export_logs_busy')
+                  : $r('app.string.settings_export_logs_btn'))
                   .fontSize(14)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.ohos_id_color_emphasize'))
@@ -3550,12 +3688,12 @@ struct Index {
         }
         .width('100%')
 
-        // 4. Isolated Danger Zone
+        // 5. Isolated Danger Zone
         Column({ space: 6 }) {
-          SectionHeader({ title: '危险操作' })
+          SectionHeader({ title: $r('app.string.settings_section_danger') })
 
           Column({ space: 10 }) {
-            Text('清空 iOS 用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。')
+            Text($r('app.string.settings_danger_desc'))
               .fontSize(12.5)
               .lineHeight(18)
               .fontColor($r('app.color.text_secondary'))
@@ -3566,7 +3704,7 @@ struct Index {
                 SymbolGlyph($r('sys.symbol.arrow_counterclockwise'))
                   .fontSize(15)
                   .fontColor([$r('app.color.status_danger')])
-                Text('恢复出厂设置')
+                Text($r('app.string.settings_factory_reset_btn'))
                   .fontSize(14)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.status_danger'))
@@ -3593,7 +3731,7 @@ struct Index {
   }
 
   @Builder
-  private bottomTabItem(idx: number, label: string, icon: Resource, activeIcon: Resource) {
+  private bottomTabItem(idx: number, label: ResourceStr, icon: Resource, activeIcon: Resource) {
     Column({ space: 3 }) {
       SymbolGlyph(this.activeTab === idx ? activeIcon : icon)
         .fontSize(22)
@@ -3618,15 +3756,15 @@ struct Index {
       if (!this.isCriticalJobLocked()) {
         this.activeTab = idx;
       } else {
-        this.showToast('当前环境安装进行中，请等待或取消');
+        this.showToast(this.tr($r('app.string.toast_critical_job_switch_tab')));
       }
     })
   }
 
-  private dailyTabTitle(): string {
-    if (this.activeTab === 1) return '环境';
-    if (this.activeTab === 2) return '设置';
-    return '应用';
+  private dailyTabTitle(): Resource {
+    if (this.activeTab === 1) return $r('app.string.tab_env');
+    if (this.activeTab === 2) return $r('app.string.tab_settings');
+    return $r('app.string.tab_apps');
   }
 
   build() {
@@ -3683,7 +3821,7 @@ struct Index {
       // Layer 2: ClashBox-style Clean Seamless Top Bar (fixed 56vp title row, exact same title position on all tabs)
       Column({ space: 6 }) {
         Row({ space: 10 }) {
-          Text(this.isDailyMode() ? this.dailyTabTitle() : '果易通安装器')
+          Text(this.isDailyMode() ? this.dailyTabTitle() : $r('app.string.InstallerAbility_label'))
             .fontSize(26)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
@@ -3710,7 +3848,7 @@ struct Index {
                   .height(12)
                   .color($r('app.color.text_secondary'))
               }
-              Text(this.exportingLogs ? '采集中' : '日志')
+              Text(this.exportingLogs ? $r('app.string.topbar_collecting') : $r('app.string.topbar_logs'))
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.text_secondary'))
@@ -3730,10 +3868,10 @@ struct Index {
               .borderRadius(4)
               .backgroundColor(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
             Text(this.connecting
-              ? '连接中'
+              ? $r('app.string.common_connecting')
               : (this.isConnected()
-                ? (this.snapshot?.device.model || '已连接')
-                : '未连接'))
+                ? (this.snapshot?.device.model || $r('app.string.common_connected'))
+                : $r('app.string.common_disconnected')))
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
@@ -3758,7 +3896,11 @@ struct Index {
 
         if (!this.isDailyMode()) {
           Row({ space: 8 }) {
-            ForEach(['1 连接', '2 签名', '3 环境'], (label: string, idx: number) => {
+            ForEach([
+              $r('app.string.wizard_step_connect'),
+              $r('app.string.wizard_step_sign'),
+              $r('app.string.wizard_step_env')
+            ], (label: Resource, idx: number) => {
               Text(label)
                 .fontSize(12.5)
                 .fontWeight(this.setupStep === idx ? FontWeight.Medium : FontWeight.Normal)
@@ -3803,9 +3945,9 @@ struct Index {
           Row({ space: 12 }) {
             // Floating Liquid Glass Tab Pill
             Row() {
-              this.bottomTabItem(0, '应用', $r('sys.symbol.house'), $r('sys.symbol.house_fill'))
-              this.bottomTabItem(1, '环境', $r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_grid_2x2'))
-              this.bottomTabItem(2, '设置', $r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'))
+              this.bottomTabItem(0, $r('app.string.tab_apps'), $r('sys.symbol.house'), $r('sys.symbol.house_fill'))
+              this.bottomTabItem(1, $r('app.string.tab_env'), $r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_grid_2x2'))
+              this.bottomTabItem(2, $r('app.string.tab_settings'), $r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'))
             }
             .layoutWeight(1)
             .height(62)

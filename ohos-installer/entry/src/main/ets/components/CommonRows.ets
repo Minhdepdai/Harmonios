@@ -1,7 +1,7 @@
 @Component
 export struct CheckItemRow {
-  @Prop title: string = '';
-  @Prop detail: string = '';
+  @Prop title: ResourceStr = '';
+  @Prop detail: ResourceStr = '';
   @Prop ok: boolean = false;
 
   build() {
@@ -30,8 +30,15 @@ export struct CheckItemRow {
 
 @Component
 export struct SectionHeader {
-  @Prop title: string = '';
-  @Prop trailing: string = '';
+  @Prop title: ResourceStr = '';
+  @Prop trailing: ResourceStr = '';
+
+  private hasTrailing(): boolean {
+    if (typeof this.trailing === 'string') {
+      return this.trailing.length > 0;
+    }
+    return true;
+  }
 
   build() {
     Row() {
@@ -40,7 +47,7 @@ export struct SectionHeader {
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_secondary'))
       Blank()
-      if (this.trailing.length > 0) {
+      if (this.hasTrailing()) {
         Text(this.trailing)
           .fontSize(11.5)
           .fontFamily('monospace')

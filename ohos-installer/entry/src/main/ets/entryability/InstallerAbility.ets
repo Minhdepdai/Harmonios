@@ -3,6 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
+import { LanguageManager } from '../utils/LanguageManager';
 
 const DOMAIN = 0x484d;
 
@@ -47,6 +48,9 @@ export default class InstallerAbility extends UIAbility {
   onConfigurationUpdate(newConfig: Configuration): void {
     this.updateSystemBars(newConfig.colorMode);
     this.updateAvoidArea();
+    if (newConfig.language !== undefined) {
+      LanguageManager.bumpLangSeq();
+    }
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
@@ -55,6 +59,7 @@ export default class InstallerAbility extends UIAbility {
     } catch (err) {
       hilog.warn(DOMAIN, 'HmInstaller', 'setColorMode failed: %{public}s', JSON.stringify(err));
     }
+    LanguageManager.init(this.context);
     this.handleIncomingWant(want);
     hilog.info(DOMAIN, 'HmInstaller', 'InstallerAbility onCreate');
   }
