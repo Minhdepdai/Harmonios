@@ -9,6 +9,10 @@ Using Harmonios is **really simple** — you don't need to memorize a pile of te
 
 > **Install the `ohos-installer` main app on your phone → Open it → Everything else can be completed right on your phone.**
 
+Click through the interactive mock below to preview the full flow in seconds:
+
+<InstallerMock lang="en" />
+
 ::: tip Before you begin
 - An ARM64 phone running **HarmonyOS 6.0 or newer**
 - A **Huawei Developer account** (for local personal signing)
@@ -37,6 +41,8 @@ Once installed, open **`ohos-installer`** on your phone. All remaining steps —
 5. Enable **Wireless debugging**, and note the displayed **IP address and port** (for example `192.168.3.24:43811`).
 6. Open **`ohos-installer`** on your phone and enter the IP/port as prompted to connect.
 
+<InstallerMock lang="en" :step="1" mode="single" />
+
 ::: info Tip: Can't find Wireless Debugging?
 - Make sure your device is on **HarmonyOS 6.0+** and connected to a **Wi-Fi network**.
 - On some firmware builds, **Wireless debugging** appears after turning on **USB debugging** first.
@@ -48,6 +54,8 @@ Once installed, open **`ohos-installer`** on your phone. All remaining steps —
 ## Step 3: Huawei App Signing FAQ
 
 HarmonyOS requires every `.hap` / `.hsp` installed on a real device to carry a **valid Huawei signature**.
+
+<InstallerMock lang="en" :step="2" mode="single" />
 
 ### 1. Why is the download named `unsigned.hap`?
 GitHub Actions publishes an **unsigned HAP** so no private certificates or keys ever live in the open-source repository. Sign it with your own Huawei developer profile before installing.
@@ -70,14 +78,19 @@ GitHub Actions publishes an **unsigned HAP** so no private certificates or keys 
 
 ---
 
-## Step 4: Finish Everything On-Device
+## Step 4: Import Firmware & Finish Everything On-Device
 
-After connecting wireless debugging and signing inside `ohos-installer`, you can:
+In step 3 of `ohos-installer`, pick your legally obtained iOS 27 firmware (`.ipsw`). The installer deploys the shared cache, simulator, and system apps in one go:
 
-- **Import iOS firmware / runtime cache** and initialize the environment;
-- **Import and install `.ipa` / `.tipa` / `.deb` packages**;
-- **Toggle performance & system features** (live wallpapers, widgets, simulated device model, etc.);
-- Launch **Harmonios** and enjoy iOS apps natively on HarmonyOS!
+<InstallerMock lang="en" :step="3" mode="single" />
+
+Once finished, the home screen lets you do everything in one place:
+
+- Tap **Open Harmonios** to launch the iOS desktop and apps;
+- Tap **+ Install App** to install `.ipa` / `.tipa` / `.deb` packages;
+- Toggle **Performance & Features** (live wallpapers, widgets, simulated device model, etc.).
+
+<InstallerMock lang="en" :step="4" mode="single" />
 
 ---
 
