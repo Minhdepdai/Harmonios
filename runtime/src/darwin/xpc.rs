@@ -1950,6 +1950,18 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             && process.ports.self_send_once_refs(port) == 0
             && crate::mach_hub::MachHub::global().is_orphaned_reply_port(process.pid, port)
         {
+            // Re-check inbox AFTER observing send_holders.is_empty(): a peer
+            // delivering a reply consumes its send-once right in MachHub right
+            // before enqueuing the reply into our inbox. Without this re-check,
+            // a reply arriving >=500ms into a slow launchd SUBMIT_AND_START can
+            // falsely return 0x10004006 and crash runningboardd.
+            if let Some(result) = receive_ready(process, frame, vector) {
+                return Some(result);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            if let Some(result) = receive_ready(process, frame, vector) {
+                return Some(result);
+            }
             return Some(0x1000_4006);
         }
         // Unconnected synchronous XPC waits (e.g. BiometricKitXPCClient ->

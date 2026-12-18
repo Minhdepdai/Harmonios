@@ -336,7 +336,9 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     guestExe.find("SpringBoard") == std::string::npos;
                 const bool isWeatherWidgetOrDaemon =
                     guestExe.find("WeatherWidget.appex/") != std::string::npos ||
-                    guestExe.find("/weatherd") != std::string::npos;
+                    guestExe.find("/weatherd") != std::string::npos ||
+                    guestExe.find("com.apple.WebKit.Networking") != std::string::npos ||
+                    guestExe.find("com.apple.WebKit.WebContent") != std::string::npos;
                 if (isUserApp) {
                     (void)hm::probe::kits::InstallIconServicesKit(ccCalls);
                     if (hm::probe::kits::InstallOpenGLESKit(ccCalls)) {

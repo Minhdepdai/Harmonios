@@ -93,6 +93,7 @@ void hm_vpm_mark_process_exited(uint32_t pid, int32_t status);
 bool hm_vpm_is_service_promoted(const char *arg1, const char *exe);
 void hm_vpm_set_c_full_spawner(HmCFullSpawnCallback cb);
 void hm_vpm_set_c_kill_handler(HmCKillCallback cb);
+void OnVpmKillProcess(uint32_t pid, int32_t sig);
 bool hm_vpm_attach_app_window(
     uint32_t pid,
     uint64_t windowId,
@@ -1943,6 +1944,7 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("/pasted") != std::string::npos) ||
             (job.guestExecutable.find("Spotlight.app/") != std::string::npos) ||
             (job.guestExecutable.find("/assistantd") != std::string::npos) ||
+            (arg1.find("runningboardd") != std::string::npos) ||
             (arg1.find("UIKitApplication:") != std::string::npos) ||
             (arg1.find("profiled") != std::string::npos) ||
             (arg1.find("InputUI") != std::string::npos) ||
@@ -1970,6 +1972,8 @@ void RunVirtualProcessThread(SpawnJob job)
             (arg1.find("NullPoster") != std::string::npos) ||
             (arg1.find("weather.widget") != std::string::npos) ||
             (arg1.find("WeatherWidget") != std::string::npos) ||
+            (arg1.find("com.apple.WebKit.") != std::string::npos) ||
+            (job.guestExecutable.find("com.apple.WebKit.") != std::string::npos) ||
             (arg1.find("CalendarWidgetExtension") != std::string::npos) ||
             (job.guestExecutable.find("WeatherWidget.appex/") != std::string::npos) ||
             (job.guestExecutable.find("CalendarWidgetExtension.appex/") != std::string::npos) ||
@@ -2057,10 +2061,54 @@ void RunVirtualProcessThread(SpawnJob job)
         std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
         if (prepErr == "private-cache-reserve-alias" && isForegroundPriority) {
             PrewarmedFgSlot reclaimed;
-            if (TryPopPrewarmedFgSlot(reclaimed)) {
+            while (prepErr == "private-cache-reserve-alias" && TryPopPrewarmedFgSlot(reclaimed)) {
                 reclaimed.pager.reset();
                 reclaimed.cacheView.Clear();
                 prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
+            }
+            // Jetsam VA-slot eviction: when all 62 CacheVaArena slots are occupied,
+            // evict an idle/suspended background .appex (or duplicate poster extension)
+            // so foreground apps and WebKit ExtensionKit helpers never starve or trigger
+            // runningboardd "unexpected state after START: 1".
+            for (int evictTry = 0; evictTry < 2 && prepErr == "private-cache-reserve-alias"; ++evictTry) {
+                uint32_t victimPid = 0;
+                uint64_t oldestNs = UINT64_MAX;
+                std::string victimExe;
+                {
+                    std::lock_guard<std::mutex> lock(sim.mutex);
+                    int mercuryCount = 0;
+                    for (const auto &kv : sim.liveProcs) {
+                        if (kv.second.executable.find("MercuryPosterExtension") != std::string::npos) {
+                            ++mercuryCount;
+                        }
+                    }
+                    for (const auto &kv : sim.liveProcs) {
+                        const uint32_t p = kv.first;
+                        const auto &rec = kv.second;
+                        if (p == job.pid || p <= 60) continue;
+                        if (rec.executable.find(".appex/") == std::string::npos) continue;
+                        if (rec.executable.find("com.apple.WebKit.") != std::string::npos) continue;
+                        if (rec.executable.find("MercuryPosterExtension") != std::string::npos &&
+                            mercuryCount <= 1) {
+                            continue;
+                        }
+                        if (rec.startedNs < oldestNs) {
+                            oldestNs = rec.startedNs;
+                            victimPid = p;
+                            victimExe = rec.executable;
+                        }
+                    }
+                }
+                if (victimPid == 0) break;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                    "VPM Jetsam evicting pid=%{public}u exe=%{public}s to free VA slot for pid=%{public}u exe=%{public}s",
+                    victimPid, victimExe.c_str(), job.pid, job.guestExecutable.c_str());
+                OnVpmKillProcess(victimPid, 9);
+                for (int waitIdx = 0; waitIdx < 20; ++waitIdx) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
+                    if (prepErr != "private-cache-reserve-alias") break;
+                }
             }
         }
         if (!bypassPrepGate) {
@@ -2290,6 +2338,17 @@ void RunVirtualProcessThread(SpawnJob job)
             ? std::vector<std::string>{job.guestExecutable}
             : job.argv;
         owner->session.customEnvp = job.envp;
+        // Disable bmalloc 16 GiB Gigacage and JSC RWX JIT in 39-bit VA / non-JIT host
+        // so native WebKit ExtensionKit (com.apple.WebKit.WebContent) runs cleanly.
+        auto ensureEnv = [&](const char *keyPrefix, const char *kv) {
+            for (const auto &e : owner->session.customEnvp) {
+                if (e.rfind(keyPrefix, 0) == 0) return;
+            }
+            owner->session.customEnvp.push_back(kv);
+        };
+        ensureEnv("GIGACAGE_ENABLED=", "GIGACAGE_ENABLED=0");
+        ensureEnv("Malloc=", "Malloc=1");
+        ensureEnv("JSC_useJIT=", "JSC_useJIT=0");
         static const bool s_enableOsActivityLog = []() {
             const char *v = std::getenv("HM_SIM_OS_ACTIVITY_DT_MODE");
             return v && v[0] == '1';
@@ -2323,7 +2382,8 @@ void RunVirtualProcessThread(SpawnJob job)
             isWallpaperPosterAppex ||
             isControlCenter ||
             job.guestExecutable.find("SBRendererService") != std::string::npos ||
-            job.guestExecutable.find("/weatherd") != std::string::npos) {
+            job.guestExecutable.find("/weatherd") != std::string::npos ||
+            job.guestExecutable.find("com.apple.WebKit.") != std::string::npos) {
             owner->session.simNeedsMetalDevice.store(true, std::memory_order_release);
         }
         if (isSpringBoard ||
@@ -2628,6 +2688,14 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
     }
 
     std::thread([cfg]() {
+        // Reserve Darwin's fixed commpage addresses (0xfffffc000 / 0xfffff4000)
+        // BEFORE V8 JSVM or CacheVaArena carves the 39-bit ARM64 VA space, so
+        // pid=1 launchd never fails with darwin-commpage-address-unavailable.
+        const std::string commpageErr = hm_prepare_commpage();
+        if (!commpageErr.empty()) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                "Early hm_prepare_commpage warning: %{public}s", commpageErr.c_str());
+        }
         // Reserve HarmonyOS V8 JSVM's 4 GiB Oilpan CagedHeap before VPM carves
         // the 39-bit ARM64 VA space into 8 GiB guest slots.
         hm::probe::PrewarmJsvmHostRuntime();

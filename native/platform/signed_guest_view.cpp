@@ -57,6 +57,7 @@ ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregrou
         // Reserve up to kArenaTargetSlots in descending chunk sizes (16, 8, 4, 2, 1)
         // so fragmented 39-bit VA spaces still pack all available 6 GiB slots
         // cleanly without requiring one single 384 GiB contiguous hole.
+        std::vector<uintptr_t> deferredCommpageUnmaps;
         static constexpr size_t kChunkSizes[] = {16, 8, 4, 2, 1};
         for (size_t chunk : kChunkSizes) {
             while (a.slotBases.size() + chunk <= kArenaTargetSlots) {
@@ -71,21 +72,30 @@ ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregrou
                 if (suffix) munmap(reinterpret_cast<void *>(aligned + chunk * stride), suffix);
                 constexpr uintptr_t kDarwinCommpageStart = 0x0000000FFFFF0000ULL;
                 constexpr uintptr_t kDarwinCommpageEnd   = 0x0000001000010000ULL;
+                size_t added = 0;
                 for (size_t k = 0; k < chunk; ++k) {
                     const uintptr_t sBase = aligned + k * stride;
                     if (sBase < kDarwinCommpageEnd && sBase + stride > kDarwinCommpageStart) {
                         // Never occupy the fixed Darwin commpage VA (0x0FFFFFC000).
-                        munmap(reinterpret_cast<void *>(sBase), stride);
+                        // Defer munmap until after reservation finishes so the kernel
+                        // doesn't immediately hand back the same overlapping hole in an
+                        // infinite loop.
+                        deferredCommpageUnmaps.push_back(sBase);
                         continue;
                     }
                     a.slotBases.push_back(sBase);
                     a.used.push_back(false);
+                    ++added;
                 }
+                if (added == 0 && deferredCommpageUnmaps.size() >= 8) break;
             }
         }
-        // Keep ~16 GiB (2-3 slots) unreserved for dynamic heaps/stacks/Vulkan
-        // if we packed near the entire 39-bit VA ceiling.
-        const size_t keepHeadroom = a.slotBases.size() > 70 ? 2 : 0;
+        for (uintptr_t sBase : deferredCommpageUnmaps) {
+            munmap(reinterpret_cast<void *>(sBase), stride);
+        }
+        // Keep ~12 GiB (2 slots) unreserved for dynamic heaps/stacks/Vulkan
+        // so large GPU apps never hit VK_ERROR_OUT_OF_HOST_MEMORY in 39-bit VA.
+        const size_t keepHeadroom = a.slotBases.size() > 54 ? 2 : 0;
         for (size_t k = 0; k < keepHeadroom && !a.slotBases.empty(); ++k) {
             munmap(reinterpret_cast<void *>(a.slotBases.back()), stride);
             a.slotBases.pop_back();
