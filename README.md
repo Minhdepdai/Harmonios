@@ -107,6 +107,7 @@ Harmonios/
 ├── crates/                 # Shared Rust crates (harmonios-format, aea-tools, hapsigner, muka_rust_hdc)
 ├── tools/
 │   ├── converter/          # `harmonios` CLI (IPA/IPSW processing, ELF builder, device deploy & shell)
+│   ├── inspector/          # Harmonios DeviceHub (FPS, CPU profiler, telemetry & touch screen mirroring)
 │   └── installer-core/     # Shared signing, Huawei OAuth, and Apple AEA decryption core
 ├── android/                # Experimental Android platform port
 ├── external_refs/          # Git submodules (e.g. metal2vulkan)
@@ -237,9 +238,21 @@ EOF
 
 ---
 
-## Contributing
+## Contributing — "Swarm It" Initiative
 
-Issues and Pull Requests are welcome! Before contributing:
+Welcome to **"Swarm It"** — our open-source plan to bring more developers and AI compute together to make **Harmonios (果易通)** stronger!
+
+Our top priorities:
+
+1. **Compatibility (Top Priority)** — run more iOS apps and IPAs reliably on HarmonyOS.
+2. **Performance (Top Priority)** — optimize graphics (Metal → Vulkan), CPU scheduling, and memory (RSS / PSS / VMA / Swap).
+3. **More HarmonyOS 6.0+ Devices** — HarmonyOS phones differ in CPU instruction sets and GPU Vulkan features. Newer GPUs can opt into newer Vulkan extensions for higher performance, **while every new feature must be capability-gated so older devices stay compatible**.
+
+> [!TIP]
+> **Found an app or IPA that stutters, renders incorrectly, or crashes?**
+> See [CONTRIBUTING.md](CONTRIBUTING.md) for a ready-to-copy AI Agent prompt that guides your coding agent to diagnose logs via `tools/converter` and `tools/inspector`, patch the source, rebuild, verify on device, and submit a PR!
+
+Before opening a PR:
 
 1. **Read the current baseline**: Review [docs/development-state.md](docs/development-state.md) to understand the latest device verification results and known pitfalls.
 2. **Commit message style**: Follow `<type>(<scope>): <subject>` (`feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`), starting the subject with an imperative verb (≤ 50 chars) and wrapping the body at 72 chars.

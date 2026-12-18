@@ -1,138 +1,104 @@
 ---
-title: Quick Start
-description: 安装 Harmonios CLI，检查第一个 IPA，并按需部署到 HarmonyOS 真机。
+title: 快速上手
+description: 下载果易通安装器（ohos-installer），开启鸿蒙无线调试并完成华为签名，在手机上轻松体验 Harmonios。
 ---
 
-# Quick Start
+# 快速上手（Getting Started）
 
-从源码安装 `harmonios` CLI，先完成一次不需要真机的 IPA 检查，再按需进入设备部署与运行诊断。
+用起来其实**非常简单**！你不需要在电脑上敲一大堆复杂命令：
 
-::: warning 实验性项目
-Harmonios 仍在积极研发中，并不意味着任意 iOS 应用都能完整运行。当前 AOT 也不是 ARM64e 到 ARM64 的全量重编译；应用兼容性取决于具体指令、框架与运行时路径。
+> **拿到 `ohos-installer`（果易通安装器）主程序并装到手机 → 点开它 → 剩下的所有操作都可以直接在手机上完成。**
+
+::: tip 开始之前准备
+- 一台运行 **HarmonyOS 6.0 及以上** 的 ARM64 手机
+- 一个 **华为开发者账号**（用于给应用做本地个人调试签名）
+- 你自己合法获取的 iOS 固件或未加密 ARM64 `.ipa` 安装包（本仓库与官网不分发任何 Apple 专有文件）
 :::
 
-## 1. 准备环境
+---
 
-仅安装 CLI 和检查 IPA，需要：
+## 第一步：下载并安装果易通安装器（`ohos-installer`）
 
-- macOS 或 Linux，以及 Rust 1.98 或更新版本的工具链（`rustup`、Cargo）。
-- 完整的本地源码依赖。当前 `runtime` 直接引用 `external_refs/metal2vulkan`，该目录未包含在 Git 仓库中，也不会由安装命令自动下载。
-- 一个你有权使用、未加密且包含普通 ARM64 可执行文件的 `.ipa` 包；加密 App Store 包与 ARM64e 目标不属于当前输入范围。
+1. 前往 [下载中心](/download)，选择最适合你的下载源（国内推荐 **`ghfast.top`** 镜像加速）。
+2. 下载最新的 `Installer-*-unsigned.hap`（由 GitHub Actions 自动构建）。
+3. 使用个人华为签名将它安装到手机上（首次安装可用 DevEco Studio 自动签名或本地签名工具完成）。
 
-继续构建并部署到真机，还需要：
+装好后在桌面点开 **果易通安装器（`ohos-installer`）**，后面的无线调试连接、运行时部署、签名配置、IPA 导入与安装，全部都有图形界面引导，**直接在手机上操作即可**！
 
-- macOS，以及默认安装路径下的 DevEco Studio、HarmonyOS SDK、BiSheng 编译器，和配置好的 Node.js、Java、hvigor、HDC。
-- 一台已开启调试、可通过 HDC 连接的 ARM64 HarmonyOS 设备。
-- 在 DevEco Studio 中配置本机签名；不要将证书、私钥或签名密码提交到仓库。
-- 与当前实现匹配的 iOS 27 ARM64e 共享缓存、sysroot、系统资源及缓存 HSP。这些 Apple 输入和本地产物不随 Git 仓库分发。
+---
 
-::: tip 当前工具链边界
-完整真机链路依赖 `artifacts/` 下的本地资源，并强绑定当前验证过的系统版本。IPA 能解析、能转换与能在真机运行是三个不同阶段，请按后面的验证方式逐项确认。
+## 第二步：开启鸿蒙开发者选项与无线调试
+
+为了让 `ohos-installer` 在本机完成应用部署与调试，需要先打开鸿蒙的**开发者选项**和**无线调试**：
+
+1. 打开手机 **设置** → **关于手机**（或「关于本机」）。
+2. 找到 **版本号**，**连续快速点击 7 次**。
+   - 系统提示输入锁屏密码时，输入后即可看到「您已处于开发者模式」。
+3. 返回 **设置** 主界面，进入 **系统和更新** → **开发人员选项**（也可以直接在设置顶部搜索「开发者选项」）。
+4. 开启 **USB 调试**（部分鸿蒙版本首次无线连接前需要此开关配合信任授权）。
+5. 开启 **无线调试**，记下页面显示的 **IP 地址和端口号**（例如 `192.168.3.24:43811`）。
+6. 打开 **果易通安装器（`ohos-installer`）**，按界面提示填入 IP 与端口完成本机连接。
+
+::: info 小贴士：找不到「无线调试」开关怎么办？
+- 请确认手机系统已升级至 **HarmonyOS 6.0+**，且已连接 **Wi-Fi 局域网**（关闭纯移动数据）。
+- 部分机型在开发人员选项中可能需要先打开 **USB 调试** 后，**无线调试** 选项才会显示或可点击。
+- 如使用电脑端调试，也可以连接同一 Wi-Fi 后通过 `hdc tconn <IP>:<端口>` 建立连接。
 :::
 
-## 2. 安装 Harmonios CLI
+---
 
-克隆仓库并进入项目根目录：
+## 第三步：关于华为 App 签名的常见问题
 
-```sh
+HarmonyOS 出于安全机制要求，所有安装到真机的 `.hap` / `.hsp` 包都必须经过**有效的华为签名**。
+
+### 1. 为什么 GitHub 下载的是 `unsigned.hap`？
+GitHub Actions 构建出的产物是**未签名包（`unsigned`）**，这是为了避免把任何个人证书或密钥放到开源仓库中。你需要用自己的华为开发者账号签名后才能安装。
+
+### 2. 怎么签名？有哪些注意事项？
+- **个人开发者免费签名（推荐）**：登录华为开发者联盟账号，在 DevEco Studio 或 `ohos-installer` 内置的签名流程中生成调试证书与 Profile（`.p12` / `.cer` / `.p7b`），确保你的手机设备 UDID 已加入调试 Profile。
+- **有效期与续签**：调试证书和 Profile 存在有效期（过期后应用可能无法启动或无法覆盖安装），届时重新申请/刷新 Profile 再次签名安装即可。
+- **多模块签名一致**：果易通包含主程序（`harmonios`）、运行时（`hmruntime`）和缓存模块（`ioscache`）等包，**安装或更新时请确保它们使用同一套签名配置**，否则可能出现安装校验失败。
+
+### 3. 常见签名报错排查
+| 报错现象 | 常见原因 | 解决方法 |
+| --- | --- | --- |
+| 安装提示签名校验失败 / `signature verification failed` | 包未签名，或新旧版本签名不一致 | 使用同一套证书重新签名；必要时先卸载旧版本再安装 |
+| 提示设备未在 Profile 中 | 当前手机 UDID 未加入调试证书 Profile | 在华为开发者后台 / DevEco 自动签名中添加当前设备并更新 Profile |
+| 证书或 Profile 已过期 | 调试签名超过有效期 | 重新生成调试证书与 Profile 后重签 |
+
+::: warning 安全提醒
+**永远不要**将你自己的 `.p12`、`.cer`、`.p7b` 证书文件、密码或 OAuth 令牌上传到 GitHub、论坛或聊天群。
+:::
+
+---
+
+## 第四步：在手机上完成剩下的一切
+
+连接好无线调试并完成签名后，在 `ohos-installer` 里就可以一站式完成：
+
+- **导入 iOS 固件 / 运行时缓存**并完成初始化；
+- **导入并安装 `.ipa` / `.tipa` / `.deb`**；
+- **调整性能与系统特性开关**（例如动态壁纸、桌面小组件、模拟设备机型等）；
+- 直接启动 **果易通（Harmonios）** 体验 iOS 桌面与应用！
+
+---
+
+## 进阶：给开发者的电脑端工具
+
+如果你想进一步调试应用、排查闪退或参与 [「Swarm It」开源计划](/swarm-it)，仓库 `tools/` 目录下提供了两个非常强大的电脑端工具：
+
+- **`tools/converter`（`harmonios` CLI）**：在电脑上完成 IPA/IPSW 检查与转换、真机部署，以及通过 `harmonios shell` 操控果易通（`open`、`simctl`、`input`、`log`、`wm`、`launchctl`、`vmmap` 等）。
+- **`tools/inspector`（Harmonios DeviceHub）**：实时监测运行中的 **性能指标、CPU Profiler、帧率（FPS）、内存/PSS/GPU**，并内置**可触摸交互的鸿蒙屏幕镜像**，方便直接复现问题与调试。
+
+```bash
+# 克隆仓库并拉取子模块
 git clone https://github.com/oboard/Harmonios.git
 cd Harmonios
-```
+git submodule update --init --recursive
 
-先确认 `external_refs/metal2vulkan/Cargo.toml` 存在。如果你的源码快照缺少该目录，需要先取得与项目匹配的依赖快照，否则下一步会因路径依赖缺失而失败。确认依赖完整后安装统一 Rust 工具链：
-
-```sh
+# 安装 harmonios CLI（converter）
 cargo install --path tools/converter --locked
+harmonios shell
 ```
 
-确认命令可用：
-
-```sh
-harmonios --version
-harmonios --help
-```
-
-请保留这份源码目录：CLI 的构建与设备命令会定位仓库内的模块、配置和运行时产物。
-
-## 3. 检查第一个 IPA
-
-将路径替换为你的 IPA 实际路径：
-
-```sh
-harmonios inspect /absolute/path/to/App.ipa
-```
-
-命令会解包应用并输出 JSON，包括 Bundle ID、可执行文件、Mach-O 架构与依赖信息。能看到这份报告，就说明 CLI 安装和基础分析链路已经正常工作。
-
-也可以生成转换产物，便于进一步检查：
-
-```sh
-harmonios convert /absolute/path/to/App.ipa --out ./artifacts/quick-start
-```
-
-`convert` 的完成只代表转换产物已生成；这些源码仍需编译和签名，不代表应用已经成功运行。
-
-## 4. 部署到 HarmonyOS 设备
-
-连接设备并确认 HDC 能识别它：
-
-```sh
-hdc list targets
-```
-
-在仓库根目录执行应用安装：
-
-```sh
-harmonios install /absolute/path/to/App.ipa --device <device-id>
-```
-
-只有一台已连接设备时可省略 `--device`。连接多台时请指定目标设备。
-`install` 默认在签名、安装并登记应用后返回。加上 `--launch` 会继续请求设备打开该应用。
-如果打开失败，可按终端提示使用 `harmonios run` 重试。安装和启动日志保存在终端显示的目录。
-
-查看已登记的应用及其 Guest Bundle ID：
-
-```sh
-harmonios apps
-```
-
-这里展示的是本机工作区登记记录，不是设备应用清单。
-
-## 5. 启动与采集诊断
-
-启动已安装的应用：
-
-```sh
-harmonios run com.example.App --device <device-id>
-```
-
-`run` 启动后会立即返回。需要等待报告并收集诊断证据时，使用：
-
-```sh
-harmonios debug com.example.App --device <device-id> --output artifacts/quick-start-debug
-```
-
-`install --launch` 打开应用后，可用 `harmonios debug com.example.App collect --device <device-id>`
-采集当前会话。诊断目录中的 `debug-observation.json` 记录电脑端从请求启动或开始采集到
-收到报告或错误的耗时，包含 HDC 传输和轮询开销。实际交互延迟需通过设备上的输入和画面测量。
-
-`debug` 默认会重新启动应用、等待运行报告，并在确认 Guest 已执行且产生有效帧后保存截图。后续使用 `--fast` 可复用当前已安装的宿主，但更换设备、修改原生代码或替换宿主后不要跳过重新部署。
-
-::: important 如何判断“跑起来了”
-命令退出、宿主白块或固定 `test-pixels` 画面都不能作为 iOS 应用首帧证据。请检查输出目录中的报告、运行阶段、信号和真实帧记录；发生 Guest 信号或场景故障时，`debug` 会保留证据并返回非零状态。
-:::
-
-## 常用命令
-
-| 命令 | 用途 |
-| --- | --- |
-| `harmonios inspect App.ipa` | 解包并分析 IPA / Mach-O |
-| `harmonios convert App.ipa` | 生成 AOT 转换产物 |
-| `harmonios install App.ipa` | 构建、签名并安装，不默认启动 |
-| `harmonios apps` | 查看本机登记的应用 |
-| `harmonios run <bundle-id>` | 启动应用并立即返回 |
-| `harmonios debug <bundle-id>` | 启动应用并采集报告与帧证据 |
-| `harmonios debug <bundle-id> logs` | 查看运行时 HiLog 快照 |
-| `harmonios debug <bundle-id> report` | 读取最近一次本地报告 |
-
-项目源码与问题反馈请访问 [GitHub 仓库](https://github.com/oboard/Harmonios)。
+遇到 App 卡顿、画面异常或闪退？前往 [「Swarm It」计划](/swarm-it) 复制专属 AI 提示词，一起修好它并提交 PR！

@@ -107,6 +107,7 @@ Harmonios/
 ├── crates/                 # 共享 Rust Crates（harmonios-format、aea-tools、hapsigner、muka_rust_hdc）
 ├── tools/
 │   ├── converter/          # `harmonios` CLI 工具（IPA/IPSW 处理、ELF 打包、真机部署与 Shell）
+│   ├── inspector/          # Harmonios DeviceHub（帧率、CPU Profiler、性能监控与可触摸屏幕镜像）
 │   └── installer-core/     # 跨端签名、华为云 OAuth 与 AEA 解密核心库
 ├── android/                # Android 平台实验性适配模块
 ├── external_refs/          # Git submodules（如 metal2vulkan）
@@ -237,9 +238,21 @@ EOF
 
 ---
 
-## 贡献指南
+## 贡献指南 — 「Swarm It」开源计划
 
-欢迎提交 Issue 与 Pull Request！参与贡献前请留意以下约定：
+欢迎加入 **「Swarm It」开源计划**！我们希望凝聚更多开发者与 AI 算力，共同把 **果易通（Harmonios）** 建设得更加强大。加油华为，加油 China！
+
+三大核心目标：
+
+1. **提升兼容性（最重要）**：让更多 iOS App / IPA 能够稳定运行在鸿蒙上。
+2. **提升性能（最重要）**：持续优化图形（Metal → Vulkan）、CPU 调度与内存占用（RSS / PSS / VMA / Swap）。
+3. **适配更多鸿蒙机型**：不同 HarmonyOS 6.0+ 手机的 CPU 指令集与 GPU 支持的 Vulkan 特性各不相同。较新 GPU 机型可利用新的 Vulkan 特性提升性能，**但必须通过能力探测与门控保证老机型的兼容性**。
+
+> [!TIP]
+> **想运行的 App / IPA 不够流畅、出现卡顿或闪退？**
+> 我们已在 [CONTRIBUTING.md](CONTRIBUTING.md) 中准备好一段**可直接复制给 AI Agent 的提示词**：只需填入应用与机型信息，即可让 AI 借助 `tools/converter` 与 `tools/inspector` 定位原因、修改源码、重新构建验证，并向 Harmonios 提交 PR！
+
+参与贡献前请留意以下约定：
 
 1. **先读状态文档**：开发前请查阅 [docs/development-state.md](docs/development-state.md) 了解最新真机验证基线与已知坑点。
 2. **提交信息规范**：遵循 `<type>(<scope>): <subject>`（`type` 为 `feat`、`fix`、`docs`、`style`、`refactor`、`test`、`chore`），主题行以动词开头并控制在 50 字符内，正文按 72 字符换行并说明修改动机、原理与副作用。

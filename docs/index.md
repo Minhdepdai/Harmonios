@@ -2,28 +2,29 @@
 layout: home
 pageClass: landing-page
 
-title: Harmonios
+title: Harmonios 果易通
 titleTemplate: 跨越系统，原生抵达
 
 hero:
-  name: Harmonios
+  name: Harmonios · 果易通
   text: 跨越系统，<br>原生抵达。
-  tagline: 在 HarmonyOS 设备上探索 ARM64 iOS 应用的另一种可能。<br>AOT 兼容层、Darwin 运行时与统一工具链，由此开始。
+  tagline: 在 HarmonyOS 6.0+ 上原生运行 ARM64 iOS 应用。<br>下载果易通安装器（ohos-installer），其余步骤全部在手机上完成。
   actions:
     - theme: brand
-      text: 快速开始
+      text: 下载安装器
+      link: /download
+    - theme: alt
+      text: 快速上手
       link: /quick-start
     - theme: alt
-      text: 在 GitHub 查看
-      link: https://github.com/oboard/Harmonios
-      target: _blank
-      rel: noreferrer
+      text: 加入 Swarm It
+      link: /swarm-it
 
 features:
-  - title: AOT，而非传统模拟
-    details: 将 Mach-O 与所需运行时代码封装为签名 ELF，让 ARM64 代码在目标设备上直接执行。
-  - title: 一条工具链，从 IPA 到真机
-    details: 检查、转换、构建、签名、部署与诊断，统一由 harmonios CLI 串联。
-  - title: 每一步，都有据可循
-    details: 以运行时报告、帧证据与真机测试验证兼容性，让实验进展清晰可见。
+  - title: 上手超简单：打开安装器就搞定
+    details: 只需要把果易通安装器（ohos-installer）装到手机上，点开它，连接无线调试、签名、导入固件和 IPA 全程都在手机端完成。
+  - title: 原生 ARM64 执行，而非传统模拟
+    details: 将 Mach-O 与系统共享缓存封装为 HarmonyOS 签名 ELF，配合 Rust Darwin 内核与 Metal → Vulkan 管线直接跑在真机硬件上。
+  - title: 「Swarm It」开源共建
+    details: 遇到卡顿、闪退或新 GPU 机型？复制我们的 AI 提示词，用 tools/converter 与 tools/inspector 定位并提交 PR，一起把果易通越做越强！
 ---
