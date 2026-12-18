@@ -1,3 +1,15 @@
+### 2026-12-18 真机验证（`vCode 1000829`–`1000830`）：移除状态栏时间覆写注入恢复 iOS 原生时钟，并修复开机 Jetsam 误杀壁纸与小组件
+
+1. **根治左上角状态栏时间停在开机分钟（零注入，回归 iOS 原生时钟）**：
+   - **根因**：[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 遗留的 `ST_DOMAIN_STATUS_BAR_OVERRIDES`（domain 14）静态时间注入在开机时写入当前时间字符串，且被 `SpringBoard` 持久化至 `/private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive`，永久覆盖了 iOS 原生分钟时钟；
+   - **修复**：移除 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 中的 domain 14 静态时间覆写注入，并在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 启动时自动清理旧版本遗留的 `StatusBarOverrides.archive`。
+2. **修复开机阶段内联 `VPM RSS Jetsam` 误杀动态壁纸与小组件**：
+   - **根因**：开机 20s 附近 `WidgetRenderer_Default` 与 `MercuryPosterExtension` 拉起瞬间 `VmRSS` 短时触及 `3,431–3,517 MB`，被旧内联 `VPM RSS Jetsam`（阈值 `3,200/3,400 MB` 且无启动保护窗）在 2 秒内连续误杀，导致桌面黑屏无壁纸、小组件空白；
+   - **修复**：将 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 内联 Jetsam 阈值抬升至 `3,800/4,000 MB` 并为新启动进程增加 `25s` 保护窗（稳态回收由 P1-1 生命周期管理器与 P1-2 定向回收承接）。
+3. **真机目视验收（`MRT-AL10`, `vCode 1000830`, `v830_check.jpeg`）**：
+   - 左上角状态栏原生显示实时 **`10:58`**（与桌面 Clock 图标指针完全一致，零覆写注入）；
+   - iOS 27 原生 Celosia 动态壁纸与 Liquid Glass 毛玻璃 Dock 正常呈现，`VmRSS` 稳态回落至 `2,713 MB`、`VmSwap = 201 MB`。
+
 ### 2026-12-18 真机定位与修复（`vCode 1000828`）：根治长时间运行（~50 分钟）后永久 `pressure=2` 换出风暴导致的卡死
 
 1. **现场诊断（`MRT-AL10`, `vCode 1000827` 连续运行 ~55 分钟后界面无响应）**：

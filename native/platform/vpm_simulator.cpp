@@ -2100,7 +2100,10 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("com.apple.WebKit.") != std::string::npos;
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-            if (rssMb > 3200) {
+            if (rssMb > 3800) {
+                uint64_t jetsamNowNs = 0;
+                hm_guest_clock(nullptr, 0, &jetsamNowNs);
+                constexpr uint64_t kBootProtectNs = 25ULL * 1000000000ULL;
                 std::vector<std::pair<uint32_t, std::string>> victims;
                 {
                     std::lock_guard<std::mutex> lock(sim.mutex);
@@ -2115,11 +2118,13 @@ void RunVirtualProcessThread(SpawnJob job)
                         const uint32_t p = kv.first;
                         const auto &rec = kv.second;
                         if (p == job.pid || p <= 25) continue;
+                        const uint64_t age = jetsamNowNs > rec.startedNs ? (jetsamNowNs - rec.startedNs) : 0;
+                        if (age < kBootProtectNs) continue;
                         if (rec.executable.find("com.apple.WebKit.") != std::string::npos) continue;
                         if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                         if (rec.executable.find(".appex/") != std::string::npos) {
                             candidates.emplace_back(0, rec.startedNs, p, rec.executable);
-                        } else if (rssMb > 3400 &&
+                        } else if (rssMb > 4000 &&
                                    (rec.executable.find("PosterBoard") != std::string::npos ||
                                     rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                     rec.executable.find("Spotlight") != std::string::npos ||
@@ -2921,6 +2926,17 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         HmDataPager::LoadHotClustersFromDisk(hotClustersPath);
         EnsurePrewarmThreadStarted(cfg.iosRoot, hotClustersPath);
         HmDataPager::LoadExperimentConfig(probeDir + "/pager_exp.cfg");
+        // Clear any stale SpringBoard StatusBarOverrides.archive persisted by older
+        // builds that injected a static domain-14 time override, so iOS's native
+        // status bar clock updates live every minute.
+        {
+            const std::string staleSbOverride =
+                cfg.iosRoot + "/private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive";
+            if (unlink(staleSbOverride.c_str()) == 0) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                    "Removed stale StatusBarOverrides.archive for live native clock");
+            }
+        }
         HmDataPager::StartReclaimThread();
         const std::string probeTrigger = probeDir + "/run_mem_probe";
         if (access(probeTrigger.c_str(), F_OK) == 0) {
