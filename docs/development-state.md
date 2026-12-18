@@ -1,3 +1,26 @@
+### 2026-12-18 真机验证（`vCode 1000821`，P0-1）：`SimPssBreakdown` / `VmaBreakdown` 精细拆账（`other=0 MB`、`other=18 VMA`）
+
+1. **改造内容（[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)）**：
+   - 将 `LogSelfVmaBreakdown` 原先笼统的 `otherFile` 拆细为 `anon(none/ro/rw/named)`、`ioscache`、`sysSo`、`targetSo`、`pager`、`pack`、`memfdOther`、`devDma`、`iosRoot`、`ohosSo`、`other`，并新增 `VmaTop(<tag>)` 输出前 12 大 VMA 路径/标签桶；
+   - 将 `SimPssBreakdown` 原先 6 桶扩展为 12 桶（新增 `targetSo`、`anonNamed`、`memfdOther`、`devDma`、`iosRoot`、`ohosSo`），并新增 `SimPssTop#<round>` 输出按 PSS 排序的前 14 大精确来源（`PSS/RSS MB (N VMAs)`）。
+2. **真机实测账本（`MRT-AL10`，`vCode 1000821`，46 procs / 595 threads，稳态桌面 Round 3 -> Round 6）**：
+   - **PSS / RSS 账本（`other = 0/0 MB`，100% 归因）**：
+     - Round 3（`VmRSS=3,362 MB, PSS=2,018 MB, VmSwap=164 MB`）-> Round 6（`VmRSS=2,791 MB, PSS=1,747 MB`）：
+       - `<anon-unnamed>`：`367/367 MB` -> `359/359 MB`（`15,499` VMAs，含 `13,183` `PROT_NONE`）
+       - `[anon:native_heap:jemalloc]`：`357/359 MB` -> `358/360 MB`（`28` VMAs，`anonNamed` 总计 `383/391 MB, swp=82 MB`，宿主 C++/Rust/OHOS 堆）
+       - `hm_cache_data`（`HmDataPager` memfd）：`320/320 MB` -> `343/343 MB`（`10,556` VMAs）
+       - `libhm_ioscache.so`：`314/1,373 MB` -> `287/1,191 MB`（`7,052` VMAs — 多进程共享 PTE 导致 **RSS 比 PSS 虚高 +904~1,059 MB**，是触碰 HarmonyOS 5 GB `RSS_THRESHOLD_KILLER` 的第一推手）
+       - `cache-data.pack`：`463/553 MB` -> `251/268 MB`（`324` VMAs，经 `BgReclaim` 有效回收 -212 MB PSS）
+       - `ohos:bundle/libs` + `ohos:/system+vendor`：`65/183 MB` -> `60/152 MB`（`5,252` VMAs）
+       - `iosRoot`（`*.car` `17/21 MB`、`*.WlcphK` `15/15 MB` 等）：`38/57 MB` -> `43/61 MB`（`334` VMAs）
+       - `libhm_sys_*.so`：`31/31 MB` -> `11/11 MB`（`768` VMAs）
+       - `memfd:hm_shmem`：`3/8 MB` -> `2/7 MB`（`260` VMAs），`devDma=0/0 MB`
+   - **VMA 账本（Round 4 `total = 42,653`，`other = 18` 仅占 0.04%）**：
+     - **`HmDataPager` 碎片（`anon(none)=13,183` + `pager=10,554` = `23,737` VMAs，占 55.6%）**：按 128 KB cluster `mmap(MAP_FIXED)` 打碎 `PROT_NONE` 保留区形成大量交替碎片（P0-3 A/B 实测靶点）；
+     - **`libhm_ioscache.so`（`7,052` VMAs，占 16.5%）**：46 进程 × ~153 `PT_LOAD`/进程（P0-2 Converter 合并靶点）；
+     - **OHOS 宿主固定开销**：`ohos:/system+vendor=4,106` + `ohos:bundle/libs=1,150` + `anon(named)=2,473` = `7,729` VMAs（18.1%）；
+     - **其余**：`anon(rw/ro)=2,320`、`sysSo=768`、`iosRoot=334`、`pack=324`、`memfdOther=324`（`hm_shmem=261`, `relro_cache=63`）、`devDma=51`、`other=18`。
+
 ### 2026-12-18 真机验证（`vCode 1000819`–`1000820`）：实现跨进程 Mach 信号量（`SharedSemaphore`），原生 iOS 27 Safari 四进程完整渲染 `https://www.apple.com/`
 
 1. **根治 `WebContent` <-> `GPU` 跨进程渲染管线静默（`IPC::StreamConnection` 信号量失败）**：

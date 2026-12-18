@@ -136,7 +136,53 @@ size_t CountSelfVmas() {
 void LogSelfVmaBreakdown(const char *tag) {
     const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    size_t total = 0, anonNone = 0, anonRo = 0, anonRw = 0, ioscache = 0, overlay = 0, pagerTmp = 0, packFile = 0, otherFile = 0;
+    size_t total = 0, anonNone = 0, anonRo = 0, anonRw = 0;
+    size_t ioscache = 0, overlay = 0, targetSo = 0, pagerTmp = 0, packFile = 0;
+    size_t anonNamed = 0, memfdOther = 0, dmabufDev = 0, iosRootfs = 0, ohosSysSo = 0, otherFile = 0;
+    std::unordered_map<std::string, size_t> topBuckets;
+    auto normalizeBucket = [](const char *p) -> std::string {
+        if (!p || !*p) return "<empty>";
+        if (p[0] == '[') {
+            std::string s(p);
+            if (s.size() > 32) s.resize(32);
+            return s;
+        }
+        if (std::strstr(p, "memfd:")) {
+            const char *m = std::strstr(p, "memfd:");
+            std::string s(m);
+            const size_t del = s.find(" (deleted)");
+            if (del != std::string::npos) s.resize(del);
+            // Strip trailing numeric/hex suffixes after last '_' or '-'
+            for (size_t i = s.size(); i > 6; --i) {
+                if (s[i - 1] == '_' || s[i - 1] == '-') {
+                    bool allHexNum = true;
+                    for (size_t j = i; j < s.size(); ++j) {
+                        if (!std::isxdigit(static_cast<unsigned char>(s[j]))) { allHexNum = false; break; }
+                    }
+                    if (allHexNum && i < s.size()) { s.resize(i - 1); break; }
+                }
+            }
+            return s;
+        }
+        if (std::strstr(p, "dmabuf") || std::strstr(p, "/dev/")) {
+            const char *sl = std::strrchr(p, '/');
+            return sl ? std::string("/dev/") + (sl + 1) : std::string(p);
+        }
+        if (std::strstr(p, "libhm_target_")) return "libhm_target_*.so";
+        if (std::strstr(p, "libhm_sys_")) return "libhm_sys_*.so";
+        if (std::strstr(p, "libhm_ioscache")) return "libhm_ioscache.so";
+        if (std::strstr(p, "cache-data.pack")) return "cache-data.pack";
+        if (std::strstr(p, "/system/") || std::strstr(p, "/vendor/") || std::strstr(p, "/lib/")) {
+            return "ohos:/system+vendor";
+        }
+        if (std::strstr(p, "/el1/bundle/libs/")) return "ohos:bundle/libs";
+        const char *dot = std::strrchr(p, '.');
+        if (dot && std::strlen(dot) <= 10 && std::strchr(dot, '/') == nullptr) {
+            return std::string("file:*") + dot;
+        }
+        const char *sl = std::strrchr(p, '/');
+        return sl ? std::string("file:") + (sl + 1) : std::string(p);
+    };
     char buf[4096];
     char line[512];
     size_t lineLen = 0;
@@ -144,17 +190,45 @@ void LogSelfVmaBreakdown(const char *tag) {
         if (!lineLen) return;
         line[lineLen] = '\0';
         ++total;
-        const bool hasPath = std::strchr(line, '/') != nullptr || std::strchr(line, '[') != nullptr;
-        if (std::strstr(line, "libhm_ioscache")) {
-            ++ioscache;
-        } else if (std::strstr(line, "libhm_sys_")) {
-            ++overlay;
-        } else if (std::strstr(line, "hm_pager_") || std::strstr(line, "hm_cache_data")) {
-            ++pagerTmp;
-        } else if (std::strstr(line, "cache-data.pack")) {
-            ++packFile;
-        } else if (hasPath) {
-            ++otherFile;
+        // Find path column (first '/' or '[' after perms)
+        const char *path = nullptr;
+        for (const char *q = line; *q; ++q) {
+            if (*q == '/' || *q == '[') { path = q; break; }
+        }
+        if (path) {
+            if (std::strstr(path, "libhm_ioscache")) {
+                ++ioscache;
+            } else if (std::strstr(path, "libhm_sys_")) {
+                ++overlay;
+            } else if (std::strstr(path, "libhm_target_")) {
+                ++targetSo;
+            } else if (std::strstr(path, "hm_pager_") || std::strstr(path, "hm_cache_data")) {
+                ++pagerTmp;
+            } else if (std::strstr(path, "cache-data.pack")) {
+                ++packFile;
+            } else if (path[0] == '[') {
+                ++anonNamed;
+                ++topBuckets[normalizeBucket(path)];
+            } else if (std::strstr(path, "memfd:")) {
+                ++memfdOther;
+                ++topBuckets[normalizeBucket(path)];
+            } else if (std::strstr(path, "/dev/") || std::strstr(path, "dmabuf") ||
+                       std::strstr(path, "ashmem") || std::strstr(path, "gralloc")) {
+                ++dmabufDev;
+                ++topBuckets[normalizeBucket(path)];
+            } else if (std::strstr(path, "/system/") || std::strstr(path, "/vendor/") ||
+                       std::strstr(path, "/lib/") || std::strstr(path, "/el1/bundle/libs/")) {
+                ++ohosSysSo;
+                ++topBuckets[normalizeBucket(path)];
+            } else if (std::strstr(path, "ios-root") || std::strstr(path, "Containers") ||
+                       std::strstr(path, "/System/Library/") || std::strstr(path, "/var/") ||
+                       std::strstr(path, "/el2/")) {
+                ++iosRootfs;
+                ++topBuckets[normalizeBucket(path)];
+            } else {
+                ++otherFile;
+                ++topBuckets[normalizeBucket(path)];
+            }
         } else {
             const char *sp = std::strchr(line, ' ');
             if (sp && sp[1] == '-' && sp[2] == '-') ++anonNone;
@@ -178,8 +252,20 @@ void LogSelfVmaBreakdown(const char *tag) {
     finishLine();
     close(fd);
     OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
-        "VmaBreakdown(%{public}s): total=%{public}zu anonNone=%{public}zu anonRo=%{public}zu anonRw=%{public}zu ioscache=%{public}zu sysSo=%{public}zu pager=%{public}zu pack=%{public}zu otherFile=%{public}zu",
-        tag, total, anonNone, anonRo, anonRw, ioscache, overlay, pagerTmp, packFile, otherFile);
+        "VmaBreakdown(%{public}s): total=%{public}zu anon(none=%{public}zu ro=%{public}zu rw=%{public}zu named=%{public}zu) ioscache=%{public}zu sysSo=%{public}zu targetSo=%{public}zu pager=%{public}zu pack=%{public}zu memfdOther=%{public}zu devDma=%{public}zu iosRoot=%{public}zu ohosSo=%{public}zu other=%{public}zu",
+        tag, total, anonNone, anonRo, anonRw, anonNamed, ioscache, overlay, targetSo,
+        pagerTmp, packFile, memfdOther, dmabufDev, iosRootfs, ohosSysSo, otherFile);
+    std::vector<std::pair<size_t, std::string>> ranked;
+    ranked.reserve(topBuckets.size());
+    for (const auto &kv : topBuckets) ranked.emplace_back(kv.second, kv.first);
+    std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::string topStr;
+    for (size_t i = 0; i < ranked.size() && i < 12; ++i) {
+        if (i) topStr += ' ';
+        topStr += ranked[i].second + "=" + std::to_string(ranked[i].first);
+    }
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
+        "VmaTop(%{public}s): %{public}s", tag, topStr.c_str());
 }
 
 uint64_t Q(const uint8_t *p) { uint64_t value; std::memcpy(&value, p, 8); return value; }
@@ -510,36 +596,125 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
     if (round == 3 || round == 6) {
         std::ifstream in("/proc/self/smaps");
         if (in.is_open()) {
-            uint64_t pssKb[6] {}, rssKb[6] {}, swpKb[6] {};
-            int cur = 5;
+            // 0:ioscache 1:cacheData 2:hmPager 3:sysSo 4:anonUnnamed 5:anonNamed
+            // 6:memfdOther 7:devDma 8:targetSo 9:iosRoot 10:ohosSo 11:other
+            constexpr int kN = 12;
+            uint64_t pssKb[kN] {}, rssKb[kN] {}, swpKb[kN] {};
+            struct BucketAgg { uint64_t pssKb = 0, rssKb = 0, swpKb = 0, vmas = 0; };
+            std::unordered_map<std::string, BucketAgg> detailed;
+            int cur = 11;
+            std::string curKey = "other";
             std::string line;
             while (std::getline(in, line)) {
                 if (!line.empty() && std::isxdigit(static_cast<unsigned char>(line[0])) &&
                     line.find('-') != std::string::npos) {
-                    if (line.find("libhm_ioscache") != std::string::npos) cur = 0;
-                    else if (line.find("cache-data") != std::string::npos) cur = 1;
-                    else if (line.find("hm_pager_") != std::string::npos) cur = 2;
-                    else if (line.find("libhm_sys_") != std::string::npos) cur = 3;
-                    else if (line.find('/') == std::string::npos && line.find('[') == std::string::npos) cur = 4;
-                    else cur = 5;
+                    const size_t pathPos = line.find_first_of("/[");
+                    if (pathPos == std::string::npos) {
+                        cur = 4;
+                        curKey = "<anon-unnamed>";
+                    } else {
+                        const char *p = line.c_str() + pathPos;
+                        if (std::strstr(p, "libhm_ioscache")) { cur = 0; curKey = "libhm_ioscache.so"; }
+                        else if (std::strstr(p, "cache-data")) { cur = 1; curKey = "cache-data.pack"; }
+                        else if (std::strstr(p, "hm_pager_") || std::strstr(p, "hm_cache_data")) {
+                            cur = 2;
+                            curKey = std::strstr(p, "hm_cache_data") ? "hm_cache_data" : "hm_pager";
+                        } else if (std::strstr(p, "libhm_sys_")) { cur = 3; curKey = "libhm_sys_*.so"; }
+                        else if (std::strstr(p, "libhm_target_")) { cur = 8; curKey = "libhm_target_*.so"; }
+                        else if (p[0] == '[') {
+                            cur = 5;
+                            curKey.assign(p);
+                            if (curKey.size() > 28) curKey.resize(28);
+                        } else if (std::strstr(p, "memfd:")) {
+                            cur = 6;
+                            const char *m = std::strstr(p, "memfd:");
+                            curKey.assign(m);
+                            const size_t del = curKey.find(" (deleted)");
+                            if (del != std::string::npos) curKey.resize(del);
+                            for (size_t i = curKey.size(); i > 6; --i) {
+                                if (curKey[i - 1] == '_' || curKey[i - 1] == '-') {
+                                    bool allHex = true;
+                                    for (size_t j = i; j < curKey.size(); ++j) {
+                                        if (!std::isxdigit(static_cast<unsigned char>(curKey[j]))) { allHex = false; break; }
+                                    }
+                                    if (allHex && i < curKey.size()) { curKey.resize(i - 1); break; }
+                                }
+                            }
+                        } else if (std::strstr(p, "/dev/") || std::strstr(p, "dmabuf") ||
+                                   std::strstr(p, "ashmem") || std::strstr(p, "gralloc")) {
+                            cur = 7;
+                            const char *sl = std::strrchr(p, '/');
+                            curKey = sl ? std::string("/dev/") + (sl + 1) : std::string(p);
+                        } else if (std::strstr(p, "/system/") || std::strstr(p, "/vendor/") ||
+                                   std::strstr(p, "/lib/") || std::strstr(p, "/el1/bundle/libs/")) {
+                            cur = 10;
+                            curKey = std::strstr(p, "/el1/bundle/libs/") ? "ohos:bundle/libs" : "ohos:/system+vendor";
+                        } else if (std::strstr(p, "ios-root") || std::strstr(p, "Containers") ||
+                                   std::strstr(p, "/System/Library/") || std::strstr(p, "/var/") ||
+                                   std::strstr(p, "/el2/")) {
+                            cur = 9;
+                            const char *dot = std::strrchr(p, '.');
+                            if (dot && std::strlen(dot) <= 10 && std::strchr(dot, '/') == nullptr) {
+                                curKey = std::string("ios:*") + dot;
+                            } else {
+                                const char *sl = std::strrchr(p, '/');
+                                curKey = sl ? std::string("ios:") + (sl + 1) : "ios:other";
+                            }
+                        } else {
+                            cur = 11;
+                            const char *sl = std::strrchr(p, '/');
+                            curKey = sl ? std::string("other:") + (sl + 1) : std::string(p);
+                        }
+                    }
+                    ++detailed[curKey].vmas;
                 } else if (line.compare(0, 4, "Pss:") == 0) {
-                    pssKb[cur] += std::strtoull(line.c_str() + 4, nullptr, 10);
+                    const uint64_t v = std::strtoull(line.c_str() + 4, nullptr, 10);
+                    pssKb[cur] += v;
+                    detailed[curKey].pssKb += v;
                 } else if (line.compare(0, 4, "Rss:") == 0) {
-                    rssKb[cur] += std::strtoull(line.c_str() + 4, nullptr, 10);
+                    const uint64_t v = std::strtoull(line.c_str() + 4, nullptr, 10);
+                    rssKb[cur] += v;
+                    detailed[curKey].rssKb += v;
                 } else if (line.compare(0, 8, "SwapPss:") == 0) {
-                    swpKb[cur] += std::strtoull(line.c_str() + 8, nullptr, 10);
+                    const uint64_t v = std::strtoull(line.c_str() + 8, nullptr, 10);
+                    swpKb[cur] += v;
+                    detailed[curKey].swpKb += v;
                 }
             }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                "SimPssBreakdown#%{public}d ioscache=%{public}llu/%{public}lluMB cacheData=%{public}llu/%{public}lluMB hmPager=%{public}llu/%{public}lluMB sysSo=%{public}llu/%{public}lluMB anon=%{public}llu/%{public}lluMB(swp=%{public}lluMB) other=%{public}llu/%{public}lluMB",
+                "SimPssBreakdown#%{public}d ioscache=%{public}llu/%{public}lluMB cacheData=%{public}llu/%{public}lluMB hmPager=%{public}llu/%{public}lluMB sysSo=%{public}llu/%{public}lluMB targetSo=%{public}llu/%{public}lluMB anon=%{public}llu/%{public}lluMB(swp=%{public}lluMB) anonNamed=%{public}llu/%{public}lluMB(swp=%{public}lluMB) memfdOther=%{public}llu/%{public}lluMB devDma=%{public}llu/%{public}lluMB iosRoot=%{public}llu/%{public}lluMB ohosSo=%{public}llu/%{public}lluMB other=%{public}llu/%{public}lluMB",
                 round,
                 (unsigned long long)(pssKb[0] >> 10), (unsigned long long)(rssKb[0] >> 10),
                 (unsigned long long)(pssKb[1] >> 10), (unsigned long long)(rssKb[1] >> 10),
                 (unsigned long long)(pssKb[2] >> 10), (unsigned long long)(rssKb[2] >> 10),
                 (unsigned long long)(pssKb[3] >> 10), (unsigned long long)(rssKb[3] >> 10),
-                (unsigned long long)(pssKb[4] >> 10), (unsigned long long)(rssKb[4] >> 10),
-                (unsigned long long)(swpKb[4] >> 10),
-                (unsigned long long)(pssKb[5] >> 10), (unsigned long long)(rssKb[5] >> 10));
+                (unsigned long long)(pssKb[8] >> 10), (unsigned long long)(rssKb[8] >> 10),
+                (unsigned long long)(pssKb[4] >> 10), (unsigned long long)(rssKb[4] >> 10), (unsigned long long)(swpKb[4] >> 10),
+                (unsigned long long)(pssKb[5] >> 10), (unsigned long long)(rssKb[5] >> 10), (unsigned long long)(swpKb[5] >> 10),
+                (unsigned long long)(pssKb[6] >> 10), (unsigned long long)(rssKb[6] >> 10),
+                (unsigned long long)(pssKb[7] >> 10), (unsigned long long)(rssKb[7] >> 10),
+                (unsigned long long)(pssKb[9] >> 10), (unsigned long long)(rssKb[9] >> 10),
+                (unsigned long long)(pssKb[10] >> 10), (unsigned long long)(rssKb[10] >> 10),
+                (unsigned long long)(pssKb[11] >> 10), (unsigned long long)(rssKb[11] >> 10));
+            std::vector<std::pair<uint64_t, std::string>> ranked;
+            ranked.reserve(detailed.size());
+            for (const auto &kv : detailed) {
+                if ((kv.second.pssKb >> 10) >= 4 || kv.second.vmas >= 200) {
+                    ranked.emplace_back(kv.second.pssKb, kv.first);
+                }
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+            std::string topStr;
+            for (size_t i = 0; i < ranked.size() && i < 14; ++i) {
+                const auto &agg = detailed[ranked[i].second];
+                if (i) topStr += ' ';
+                topStr += ranked[i].second + "=" +
+                    std::to_string(agg.pssKb >> 10) + "/" +
+                    std::to_string(agg.rssKb >> 10) + "MB(" +
+                    std::to_string(agg.vmas) + "v)";
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+                "SimPssTop#%{public}d %{public}s", round, topStr.c_str());
         }
     }
 }
