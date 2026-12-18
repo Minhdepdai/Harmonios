@@ -339,6 +339,10 @@ std::atomic<uint64_t> gAnonFallbackPages {0};
 std::atomic<uint64_t> gBgReclaimedBytes {0};
 std::atomic<uint64_t> gBgReclaimRounds {0};
 std::atomic<uint64_t> gBgReclaimLastMs {0};
+std::atomic<uint64_t> gLoadCalls {0};
+std::atomic<uint64_t> gLoadTotalUs {0};
+std::atomic<uint64_t> gSparseMprotMaps {0};
+std::atomic<uint64_t> gSparseMprotHits {0};
 std::atomic<uint64_t> gReclaimQuietUntilMs {0};
 
 uint64_t MonotonicMs() {
@@ -498,17 +502,20 @@ void HmDataPager::LoadExperimentConfig(const std::string &cfgPath) {
             cfg.reclaimBudgetMb = std::strtoull(v.c_str(), nullptr, 10);
         } else if (k == "idle_sec") {
             cfg.coldIdleSec = std::strtoull(v.c_str(), nullptr, 10);
+        } else if (k == "sparse_mprotect") {
+            cfg.sparseMprotect = (v == "1" || v == "true" || v == "on");
         }
     }
     ConfigureGlobal(cfg);
     cfg = GetGlobalConfig();
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-        "PagerConfig(file=%{public}s): backing=%{public}s reclaim=%{public}s clusterPages=%{public}llu(%{public}lluKB) budget=%{public}lluMB idleSec=%{public}llu",
+        "PagerConfig(file=%{public}s): backing=%{public}s reclaim=%{public}s clusterPages=%{public}llu(%{public}lluKB) budget=%{public}lluMB idleSec=%{public}llu sparseMprot=%{public}d",
         cfgPath.c_str(), BackingModeStr(cfg.backingMode), ReclaimModeStr(cfg.reclaimMode),
         static_cast<unsigned long long>(cfg.clusterPages),
         static_cast<unsigned long long>((cfg.clusterPages * PAGE) >> 10),
         static_cast<unsigned long long>(cfg.reclaimBudgetMb),
-        static_cast<unsigned long long>(cfg.coldIdleSec));
+        static_cast<unsigned long long>(cfg.coldIdleSec),
+        int(cfg.sparseMprotect));
 }
 
 void HmDataPager::SetBackingDir(const std::string &dir) {
@@ -565,10 +572,15 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
     const uint64_t anonMb = (gAnonFallbackPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);
     const uint64_t reclaimedMb = gBgReclaimedBytes.load(std::memory_order_relaxed) >> 20;
     const uint64_t reclaimRounds = gBgReclaimRounds.load(std::memory_order_relaxed);
+    const uint64_t loadCalls = gLoadCalls.load(std::memory_order_relaxed);
+    const uint64_t loadTotalUs = gLoadTotalUs.load(std::memory_order_relaxed);
+    const uint64_t avgFaultUs = loadCalls > 0 ? (loadTotalUs / loadCalls) : 0;
+    const uint64_t spMaps = gSparseMprotMaps.load(std::memory_order_relaxed);
+    const uint64_t spHits = gSparseMprotHits.load(std::memory_order_relaxed);
     const auto cfg = GetGlobalConfig();
 
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-        "SimMemStats#%{public}d procs=%{public}zu thr=%{public}llu VmSize=%{public}lluGB VmRSS=%{public}lluMB(anon=%{public}llu file=%{public}llu shmem=%{public}llu) PSS=%{public}lluMB VmSwap=%{public}lluMB(SwapPss=%{public}lluMB) MemAvail=%{public}lluMB SwapFree=%{public}lluMB vmas=%{public}zu pager(clean=%{public}lluMB rebased=%{public}lluMB anon=%{public}lluMB bgReclaimed=%{public}lluMB/%{public}llu mode=%{public}s/%{public}s/%{public}lluKB)",
+        "SimMemStats#%{public}d procs=%{public}zu thr=%{public}llu VmSize=%{public}lluGB VmRSS=%{public}lluMB(anon=%{public}llu file=%{public}llu shmem=%{public}llu) PSS=%{public}lluMB VmSwap=%{public}lluMB(SwapPss=%{public}lluMB) MemAvail=%{public}lluMB SwapFree=%{public}lluMB vmas=%{public}zu pager(clean=%{public}lluMB rebased=%{public}lluMB anon=%{public}lluMB bgReclaimed=%{public}lluMB/%{public}llu faults=%{public}llu/%{public}lluus sp=%{public}d:%{public}llu/%{public}llu mode=%{public}s/%{public}s/%{public}lluKB)",
         round, liveProcs,
         static_cast<unsigned long long>(threads),
         static_cast<unsigned long long>(vmSizeGb),
@@ -587,6 +599,11 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
         static_cast<unsigned long long>(anonMb),
         static_cast<unsigned long long>(reclaimedMb),
         static_cast<unsigned long long>(reclaimRounds),
+        static_cast<unsigned long long>(loadCalls),
+        static_cast<unsigned long long>(avgFaultUs),
+        int(cfg.sparseMprotect),
+        static_cast<unsigned long long>(spMaps),
+        static_cast<unsigned long long>(spHits),
         BackingModeStr(cfg.backingMode),
         ReclaimModeStr(cfg.reclaimMode),
         static_cast<unsigned long long>((cfg.clusterPages * PAGE) >> 10));
@@ -1237,6 +1254,11 @@ void HmDataPager::Reset() {
     }
     WaitReclaimIdle();
     for (const auto &mapping : mappings_) {
+        if (mapping.sparseMemfdMapped) {
+            mmap(base_ + mapping.start, static_cast<size_t>(mapping.size),
+                 PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            continue;
+        }
         const size_t total = mapping.loaded.size();
         size_t i = 0;
         while (i < total) {
@@ -1569,6 +1591,17 @@ bool HmDataPager::ReserveUnloaded(bool legacy) {
 
 bool HmDataPager::Load(Mapping &m, uint64_t index) {
     if (m.loaded[index]) return true;
+    const auto loadT0 = std::chrono::steady_clock::now();
+    struct LoadTimerGuard {
+        std::chrono::steady_clock::time_point t0;
+        ~LoadTimerGuard() {
+            const auto us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            gLoadCalls.fetch_add(1, std::memory_order_relaxed);
+            gLoadTotalUs.fetch_add(us, std::memory_order_relaxed);
+        }
+    } loadTimer {loadT0};
     const uint64_t totalPages = m.loaded.size();
     const uint8_t targetPerm = m.permissions[index];
     const int packFd = (index_ && index_->packFd >= 0) ? index_->packFd : fd_;
@@ -1662,7 +1695,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
 
     // Level 0: Direct file-backed MAP_PRIVATE | MAP_FIXED mapping for clean clusters.
     bool mappedSharedClean = false;
-    if (!anyRebased && packFd >= 0 && !verifyCrc) {
+    if (!anyRebased && !m.sparseMemfdMapped && packFd >= 0 && !verifyCrc) {
         const off_t packOff = static_cast<off_t>(m.dataOffset + clusterStart * PAGE);
         void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
             targetPerm, MAP_PRIVATE | MAP_FIXED, packFd, packOff);
@@ -1803,19 +1836,43 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                 }
             }
             if (prepOk) {
-                void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
-                    targetPerm, MAP_SHARED | MAP_FIXED, backingFd_, static_cast<off_t>(fileOff));
-                if (mappedAddr != MAP_FAILED) {
-                    mappedViaBacking = true;
-                    dirtySinceSync_.store(true, std::memory_order_release);
+                const bool useSparseMprot = backingSparse_ && !backingIsTempFile_ &&
+                    GetGlobalConfig().sparseMprotect;
+                if (useSparseMprot && !m.sparseMemfdMapped) {
+                    bool anyLoaded = false;
+                    for (uint8_t st : m.loaded) {
+                        if (st != 0) { anyLoaded = true; break; }
+                    }
+                    if (!anyLoaded) {
+                        void *whole = mmap(base_ + m.start, static_cast<size_t>(m.size),
+                            PROT_NONE, MAP_SHARED | MAP_FIXED, backingFd_, static_cast<off_t>(m.start));
+                        if (whole != MAP_FAILED) {
+                            m.sparseMemfdMapped = true;
+                            gSparseMprotMaps.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                if (m.sparseMemfdMapped) {
+                    if (mprotect(clusterAddr, static_cast<size_t>(clusterBytes), targetPerm) == 0) {
+                        mappedViaBacking = true;
+                        dirtySinceSync_.store(true, std::memory_order_release);
+                        gSparseMprotHits.fetch_add(1, std::memory_order_relaxed);
+                    }
                 } else {
-                    const int err = errno;
-                    static std::atomic<uint32_t> sMapErrLogs {0};
-                    if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
-                        const size_t vmas = CountSelfVmas();
-                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
-                            "Level-1 backing mmap failed errno=%{public}d vmas=%{public}zu; demoting to anon",
-                            err, vmas);
+                    void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
+                        targetPerm, MAP_SHARED | MAP_FIXED, backingFd_, static_cast<off_t>(fileOff));
+                    if (mappedAddr != MAP_FAILED) {
+                        mappedViaBacking = true;
+                        dirtySinceSync_.store(true, std::memory_order_release);
+                    } else {
+                        const int err = errno;
+                        static std::atomic<uint32_t> sMapErrLogs {0};
+                        if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                            const size_t vmas = CountSelfVmas();
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
+                                "Level-1 backing mmap failed errno=%{public}d vmas=%{public}zu; demoting to anon",
+                                err, vmas);
+                        }
                     }
                 }
             }

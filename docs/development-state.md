@@ -1,3 +1,17 @@
+### 2026-12-18 真机同场景 A/B 实测（`vCode 1000823` vs `1000824`，P0-3）：连续偏移 sparse `memfd` + `mprotect`（保留并默认开启）
+
+1. **实现与对照设计（[data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h) & [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)）**：
+   - 新增 `HmPagerGlobalConfig::sparseMprotect`（支持 `pager_exp.cfg` `sparse_mprotect=0/1` 开关）与 `Load()` 缺页次数/均耗时统计（`faults=N/Xus`）；
+   - **Mode A（基线 `vCode 1000823`，`sparse_mprotect=0`）**：每次重定位 cluster 缺页执行 `pwrite` + `mmap(MAP_SHARED | MAP_FIXED, backingFd_, fileOff)`，无重定位 cluster 走 Level-0 `packFd`；
+   - **Mode B（实验 `vCode 1000824`，`sparse_mprotect=1`）**：单个 `Mapping` 首次重定位缺页时将其整段以 `PROT_NONE` 映射至连续偏移 sparse `memfd`（`backingFd_`, `off=m.start`），后续该 `Mapping` 内所有 cluster 仅执行 `pwrite` + `mprotect(targetPerm)`（零重复 `mmap(MAP_FIXED)`，`Reset()` 时整段恢复 `PROT_NONE` 匿名）。
+2. **同机同场景冷启 55s（Round 1–6，46 procs）实测 A/B 对比（`MRT-AL10`）**：
+   - **Total VMAs（Round 4）**：`42,579`（A）-> **`37,979`（B，-4,600 VMAs / -10.8%）**；其中 `anon(none)` 从 `13,145` 骤降至 **`7,670`（-5,475）**，`pager` 从 `10,555` 变至 `11,507`，`pack` 从 `325` 降至 `256`（`sp=1:611/13681`，611 次整段映射命中 13,681 次 `mprotect`）；
+   - **VmRSS（Round 6）**：`2,761 MB`（A）-> **`2,752 MB`（B，-9 MB，持平略优）**；
+   - **PSS / SwapPss（Round 6）**：`1,663 MB / 94 MB`（A）-> **`1,725 MB / 91 MB`（B，+62 MB PSS，主要来自同一重定位 `Mapping` 内相邻 clean cluster 一并入 `memfd` 合并 VMA 导致 `hmPager` `320 -> 368 MB`）**；
+   - **缺页均耗时**：`16,879 次 / 866 µs/f`（A）-> **`16,601 次 / 972 µs/f`（B，+106 µs/f，多线程均摊对开机墙钟无可见影响）**；
+   - **稳定性与 `BgReclaim`**：0 崩溃、`BgReclaim` 正常工作（`8,228 MB / 17 rounds`）。
+3. **数据决策**：**保留并默认开启 `sparseMprotect = true`**（保留 `pager_exp.cfg` 开关可随时回退）。以仅 +62 MB PSS、0 VmRSS 增长的代价稳定削减 **-4,600 VMAs（-10.8%）**，显著拓宽多应用/Safari 并发时距离 `vm.max_map_count = 65530` 的安全余量。
+
 ### 2026-12-18 审查与验证（P0-2）：Converter 侧合并 `libhm_ioscache.so` 连续同权限 `PT_LOAD` 段（含 HarmonyOS XPM 边界实测）
 
 1. **`libhm_ioscache.so` `PT_LOAD` 现状精确审查（iOS 27 `24A437` 2.48 GB 实盘镜像）**：

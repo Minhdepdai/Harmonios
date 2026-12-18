@@ -41,6 +41,7 @@ struct HmPagerGlobalConfig {
     uint64_t clusterPages = 8; // 8 * 16 KiB = 128 KiB (fast cold boot; bg daemons override to 16 = 256 KiB)
     uint64_t reclaimBudgetMb = 128;
     uint64_t coldIdleSec = 4;
+    bool sparseMprotect = true;
 };
 
 struct HmHotCluster {
@@ -111,6 +112,7 @@ private:
     struct Mapping {
         uint64_t start, size, dataOffset, maximum, slidePage, valueAdd, startsOffset, startsCount, crcOffset;
         std::vector<uint8_t> permissions, loaded;
+        bool sparseMemfdMapped = false;
     };
     struct ReclaimRun {
         uint8_t *addr = nullptr;
