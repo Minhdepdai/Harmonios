@@ -42,11 +42,12 @@ fn compile_and_run(
     if let Some(implementation) = implementation {
         compiler
             .arg(root.join("native/graphics").join(implementation))
-            .arg(root.join("native/platform/execution_probe/session_state.cpp"));
+            .arg(root.join("native/platform/execution_probe/session_state.cpp"))
+            .arg(root.join("native/platform/execution/core/code_registry.cpp"));
     }
     compiler.arg(runtime_archive());
     #[cfg(target_os = "macos")]
-    compiler.args(["-framework", "Security"]);
+    compiler.args(["-framework", "Security", "-framework", "CoreFoundation"]);
     let compiler = compiler
         .arg("-o")
         .arg(&binary)

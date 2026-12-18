@@ -148,7 +148,7 @@ jobs:
           target_compile_definitions(${HM_LOADER_LIBRARY} PRIVATE
               HM_TARGET_LIBRARY_NAME="lib${HM_TARGET_LIBRARY}.so"
               HM_RUNTIME_MODULE_PATH="fun.oboard.harmonios/hmruntime")
-          target_link_libraries(${HM_LOADER_LIBRARY} PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
+          target_link_libraries(${HM_LOADER_LIBRARY} PRIVATE libace_napi.z.so libace_ndk.z.so libhilog_ndk.z.so dl)
           """
           (dst / "src/main/cpp/CMakeLists.txt").write_text(
               "\n".join(line.lstrip() for line in shell_cmake.splitlines()) + "\n",
