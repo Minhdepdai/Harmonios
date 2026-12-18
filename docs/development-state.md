@@ -1,3 +1,27 @@
+### 2026-12-18 真机验证（`vCode 1000752`–`1000761`）：解锁并行 `mach_msg`/`kevent` 冲破 60+ FPS、修复 Safari 崩溃与灵动岛几何异常、清除 `isFullSim`（`b1c63c4` / `978268d` / `c76f0d0`）
+
+1. **60+ FPS App 开关动画与冷启动 `< 2.0s` / 开机 `< 10.0s`（`b1c63c4`、`978268d`）**：
+   - **根因**：[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp) 中遗留的协作式 `nanosleep(1ms)`（`kevent_id`/`kevent_qos`/`workq_kernreturn`/`idleMachReceive`）每次触发注入 `500–1,469 ms` 假睡眠，且 `mach_msg2`（`-47`）、`kevent_id`（`375`）、`kevent_qos`（`374`）、`mach_port` traps 全部串行抢占全局 `guestGate`（`17,417 slow syscalls/s`）；[opengles_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/opengles/opengles_kit.cpp) 在每个非 GL 应用启动时同步 `InitHostEglAndGles` + `PatchAllGuestGlGots` 浪费 `~147 ms`；[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) `PrewarmSlotPoolLoop` 在桌面就绪后禁用 `allowFgReserve` 导致预热槽无法补池，且误将 `SpringBoard` 放入 `isBootPrewarmConsumer` 引发启动后崩溃。
+   - **修复**：
+     - 移除 `darwin_dispatch.cpp` 上述遗留 `nanosleep(1ms)`，并将 `mach_msg2` / `mach_msg`（保留主线程 `2862` 首次 `MTLDevice` 注册拦截）/ `kevent_id` / `kevent_qos` / `mach_port` traps 迁入无锁 `isParallelSyscall` 快路径；
+     - 将 `opengles_kit.cpp` 的 EGL/GLES 初始化与 GOT patch 推迟到 `HookEaglInitWithApi` 按需触发；
+     - `vpm_simulator.cpp` 将 `PrewarmSlotPoolLoop` 的 `allowFgReserve` 恒设为 `true`（桌面就绪后持续补齐 `3/3` 槽位）并将 `SpringBoard` 移出 `isBootPrewarmConsumer`。
+   - **真机验证（`MRT-AL10`, `vCode 1000759`–`1000760`）**：
+     - `guestGate` 串行 `slow` syscall 下降 **9.4×**（`17,417/s -> 1,852/s`）；
+     - 冷启动首帧（Frame #1）由 `7.51s` 压至 **`5.87s`**（`SpringBoard ready 1.02s`，`PosterBoard ready 9.67s`）；
+     - App 开关动画从 `< 10 FPS` 提升至 **`60–99 FPS`**：`Clock` 冷开 **`66.0–99.3 FPS`**（`dtUs p50 = 8.4–8.8 ms`）、`Settings` 冷开 **`59.9–63.6 FPS`**（`p50 = 8.5–9.1 ms`）、`Safari` 开关 **`60.5–65.6 FPS`**、`Clock` 热关 **`58.3 FPS`**（`TouchToPresentMs = 4.1 ms`）；
+     - 桌面多 App 冷启动（点击至 `MTLDevice` 就绪）全部 **`< 2.0s`**：`Calendar 0.84s`、`Photos 0.86s`、`Clock 0.94s`、`Settings 1.12–1.13s`、`Safari 1.21s`、`Maps 1.23s`、`Notes 1.87s`。
+2. **修复打开 Safari 导致宿主崩溃（`978268d`）**：
+   - **根因**：强制将 `WKWebView` 替换为 `@kit.ArkWeb` 会触发 `NWebDelegate::InitializeCef` 在宿主主线程 `DFX_SignalHandler signo(11)` 崩溃，且无法对齐原生 Safari/WebKit `WebPageProxy` 行为。
+   - **修复**：在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 禁用模拟器模式的 `EnsureWebKitBridgeInstalled`，后续再另行规划原生 WebKit 适配方案。
+   - **真机验证（`MRT-AL10`, `vCode 1000752` & `1000760`）**：打开 Safari 0 宿主崩溃、0 卡死，Start Page / Favorites / Liquid Glass 搜索栏渲染正常且可流畅切回桌面。
+3. **修复灵动岛（Dynamic Island）从 Clock 返回桌面后变大顶到屏幕顶部且卡死（`978268d`）**：
+   - **根因**：`SBSystemApertureContainerView` 在正常状态为 `bounds=(125.5..232.5 × 36.5)`、`center.y=29.8`（`top=11.55 pt`）；从 `Clock` 返回桌面时 `SpringBoard` 过渡动画将其设为 `bounds=(141.5 × 62.5..64.0)`、`center.y=25.2..26.5`（`top=-5.45..-6.55 pt`，直接顶死 `y=0` 并超出状态栏高度且无法恢复）。
+   - **修复**：在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) `InstallSystemApertureDiag` 对 `SBSystemApertureContainerView` 的 `setFrame:`/`setBounds:`/`setCenter:` 施加几何保护，拦截异常膨胀的非展开胶囊（`42 < h < 120 && w < 280`）并强制 `top >= 11.55 pt`（保留真实展开态 `w >= 280 || h >= 120`）。
+   - **真机验证（`MRT-AL10`, `vCode 1000756` & `1000760`）**：`v760_home.jpeg`、`v760_after_clock_home.jpeg` 目视确认多次 `Clock -> Home` 往返后灵动岛尺寸与顶部留白（`11.55 pt`）始终与时间/信号/电量对齐正常。
+4. **移除全部遗留 `isFullSim` 分支（`c76f0d0`）**：
+   - 按要求将 [execution_probe.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe.cpp)、[workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)、[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp) 中全部 `isFullSim` 恒定按 `true` 内联清理（净删 `307` 行，`native/` 与 `runtime/` 现存 `0` 处 `isFullSim`），并在 `MRT-AL10`（`vCode 1000761`）编译部署验证正常开机进入桌面。
+
 ### 2026-12-18 真机验证（`vCode 1000746`–`1000750`）：根治键盘弹出极慢/不出与按键无响应（`UIKeyboardDictationAvailabilityDidChangeNotification` 100 Hz 死循环 + `kbd` 预热）
 
 1. **根因**：
