@@ -81,6 +81,7 @@ public:
     static void NotifyUserInteraction(uint64_t quietMs = 2500);
     static bool IsInInteractionQuietWindow();
     static void ReclaimGlobalIfNeeded(size_t targetVmaLimit = 36000, uint64_t targetVmRssMb = 1800);
+    static uint64_t ReclaimRssEmergency(uint64_t targetVmRssMb = 3400);
 
     void SetClusterPages(uint64_t pages);
     void SetEphemeralAnon(bool ephemeral);

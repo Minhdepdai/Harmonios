@@ -1656,6 +1656,11 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
                     let pid_filter = filter.and_then(|s| s.parse::<u32>().ok());
                     crate::mach_hub::format_ports_report(pid_filter)
                 }
+                "inbox" | "ipc" => {
+                    let pid = filter.and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                    let (inbox, kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(pid);
+                    format!("PID {pid} inbox={inbox}\nPID {pid} kq={kq}\n")
+                }
                 _ => {
                     st.last_status = 1;
                     "usage: launchctl <list|print|ports|storms> [filter]\n".to_string()

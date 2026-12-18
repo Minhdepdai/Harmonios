@@ -1,3 +1,20 @@
+### 2026-12-18 真机验证（`vCode 1000805`–`1000809`）：根治 WebKit Mach IPC 死锁（`EVFILT_USER`）、HarmonyOS 5 GB `RSS_THRESHOLD_KILLER` 与 `LinkSecurity` Swift 空指针崩溃
+
+1. **根治原生 WebKit 四进程 Mach IPC 永久阻塞（`MobileSafari` <-> `WebContent` / `GPU` / `Networking`）**：
+   - **根因 1（[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) `dispatch_manager_message_consumed`）**：当本地 Mach 队列排空时无条件清零 `_dispatch_mgr_q`（`EVFILT_USER`）的 `pending`，吞掉 `libdispatch` 显式发出的 `EVFILT_USER | NOTE_TRIGGER` 唤醒。
+   - **根因 2（[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) `register_user`）**：已注册的 `EVFILT_USER` 在后续仅触发 `NOTE_TRIGGER`（`flags=0, qos=0, udata=0`）时无条件覆写 `manager_event` / `udata` / `clear`，抹掉 `_PTHREAD_PRIORITY_EVENT_MANAGER_FLAG (0x02000000)`，导致 `_dispatch_mgr_q` 永远不再以 `isEventManager=true` 派发，`DISPATCH_SOURCE_TYPE_MACH_SEND`（WebKit `m_sendSource`）从未触发 `mach_port_request_notification(MACH_NOTIFY_SEND_POSSIBLE)`，从而将 `InitializeNetworkProcess` / `InitializeGPUProcess` / `InitializeWebProcess` 永久滞留在 `m_outgoingMessages`。
+   - **修复**：引入 `user_triggered: AtomicBool` 保护显式 `NOTE_TRIGGER` 不被队列排空误清；仅在 `EV_ADD` 时更新 `manager_event`/`udata`/`clear` 并保留已有非零 `qos`/`udata`；同步修复 `EVFILT_MACHPORT` 注册与 `machport_message_arrived` 的 store-load 竞态（先发布 `workloop`+`machport_hwm`+`SeqCst` 再查 `vpm_inbox`）。新增 `launchctl inbox <pid>`（[pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs)）实时检视进程 Mach 收件箱与 kqueue 状态。
+2. **根治 HarmonyOS 前台 5 GB `RSS_THRESHOLD_KILLER`（`killId=4004`, `SIGKILL`）**：
+   - **根因**：`_dispatch_mgr_q` 恢复后，系统常驻扩展与 Safari 四进程同时完成初始化，50+ guest 进程共享的只读 `dyld_shared_cache` 重复 PTE 记账将单宿主 `VmRSS` 在 Safari 启动 5s 内推高至 `5012 MB`（其中 `RssAnon=1011 MB`、`RssFile=4000 MB`、`PSS=2544 MB`），越过 HarmonyOS 5.0 GB 硬上限被系统强杀；而旧 `HmDataPager` 仅按 `PSS` 触发、每 6s 唤醒一次且在 `NotifyUserInteraction(2500)` 期间完全暂停回收。
+   - **修复**：[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) 改为 `VmRSS` 感知自适应回收（`VmRSS >= 3600 MB` 1s 唤醒、`>= 4000 MB` 突破交互静默窗且放宽扫描与预算），并新增串行化 `HmDataPager::ReclaimRssEmergency(3400)`；[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 将 RSS Jetsam 扩展至 `com.apple.WebKit.` 拉起路径，按需驱逐空闲 `.appex` 与非核心后台 UI 助手（`PosterBoard`/`WidgetRenderer_Default`/`Spotlight`/`ClockAngel`）并在 `>3800 MB` 时先执行紧急回收。
+3. **修复 `MobileSafari` 导航 `LinkSecurity.framework` Swift 空指针崩溃 & WebKit 探针精简**：
+   - [signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)：恢复 `LinkSecurity.framework` 缺少 `imagent`/`EnhancedLinkSecurityStore` 时传给 `libswiftCore` 的近空指针（`cache+0x1cb1eec` `getEnumTagSinglePayload` 返回 `Optional.none`、`cache+0x1cc7d1c` 40 字节 POD `initializeWithCopy` 跳过空写返回）。
+   - [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp) 与 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)：为 `com.apple.WebKit.` 启用 post-dyld receive-only `mach_msg2` 探针触发，并将 `com.apple.WebKit.Networking` 探针限定为 `InstallDnsKit` + `InstallUrlSessionKit`。
+4. **真机验证（`MRT-AL10`, `vCode 1000805`–`1000809`）**：
+   - `MobileSafari` 与 `WebContent`×2、`GPU`、`Networking` 全部完成 `Initialize*` Mach IPC 握手且零崩溃；
+   - 开启 Safari 并点击 Apple 收藏后，`VmRSS` 稳定在 `3.27–3.99 GB`（`PSS=1.95–2.28 GB`，`0` 次 `RSS_THRESHOLD_KILLER`），`LinkSecurity` 两处 Swift 空指针均成功恢复，Safari 地址栏已正常切至 `apple.com`；
+   - **尚未完成（下一步继续深挖）**：Safari 访问 `apple.com` 时地址栏立即回到刷新按钮且页面空白，`com.apple.WebKit.Networking` 尚未触发 `HarmoniosNet` HTTP 请求；Candy Crush Saga 仍需在干净启动下继续验证 `Play` 按钮本地 `WKWebView`（`gdpr/toupp.html`）渲染。
+
 ### 2026-12-18 真机验证（`vCode 1000773`–`1000777`）：根治 `runningboardd` 偶发自杀、`CacheVaArena` commpage 死循环、Vulkan `out of Host memory` 与原生 WebKit ExtensionKit 三进程拉起（`b510e22`）
 
 1. **根治 `pid=1 launchd` 偶发黑屏卡死（`darwin-commpage-address-unavailable` & `CacheVaArena` 死循环）**：

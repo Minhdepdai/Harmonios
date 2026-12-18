@@ -911,6 +911,42 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 }
             }
         }
+        if (gBase && state.pc == gBase + 0x1cb1eecULL && info &&
+            reinterpret_cast<uintptr_t>(info->si_addr) < 0x1000 &&
+            state.regs[0] < 0x1000) {
+            // Swift FixedSizeBufferValueWitnesses::getEnumTagSinglePayload called with a
+            // null/near-null OpaqueValue* (e.g. iOS 27 LinkSecurity.framework singleton
+            // queried by WebKit::hasURLsRequiringEnhancedSecurityCheck when imagent's
+            // EnhancedLinkSecurityStore is absent): return emptyCases (x1 -> Optional.none).
+            const uint64_t retLr = hm_pac_strip_instruction(state.regs[30]);
+            if (retLr >= gBase && retLr < guestEnd && (retLr & 3) == 0 && retLr != state.pc) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                    "Swift getEnumTagSinglePayload null value recovered x0=0x%{public}llx x1=0x%{public}llx lrOff=0x%{public}llx",
+                    (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                    (unsigned long long)(retLr - gBase));
+                state.regs[0] = state.regs[1];
+                state.pc = retLr;
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        if (gBase && state.pc == gBase + 0x1cc7d1cULL && info &&
+            reinterpret_cast<uintptr_t>(info->si_addr) < 0x1000 &&
+            state.regs[0] < 0x1000) {
+            // Swift POD initializeWithCopy (40-byte store to [x0]) called with null/near-null
+            // destination (e.g. LinkSecurity.framework dispatch_once singleton storage when
+            // backing service is absent): skip store and return cleanly.
+            const uint64_t retLr = hm_pac_strip_instruction(state.regs[30]);
+            if (retLr >= gBase && retLr < guestEnd && (retLr & 3) == 0 && retLr != state.pc) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                    "Swift pod initializeWithCopy null dest recovered x0=0x%{public}llx x1=0x%{public}llx lrOff=0x%{public}llx",
+                    (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                    (unsigned long long)(retLr - gBase));
+                state.pc = retLr;
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
         if (gBase && state.pc == gBase + 0x3c8b4000ULL && info &&
             reinterpret_cast<uintptr_t>(info->si_addr) == state.pc) {
             // AudioToolbox.framework/AudioCodecs + 0x2000 falls through across a

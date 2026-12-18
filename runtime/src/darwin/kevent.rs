@@ -182,6 +182,7 @@ pub struct StateTables {
     pub(super) present: AtomicBool,
     pub(super) enabled: AtomicBool,
     pub(super) pending: AtomicBool,
+    pub(super) user_triggered: AtomicBool,
     pub(super) clear: AtomicBool,
     pub(super) ident: AtomicU64,
     pub(super) udata: AtomicU64,
@@ -466,7 +467,7 @@ impl State {
     }
 
     pub(super) fn dispatch_manager_message_consumed(&self, queue_drained: bool) {
-        if queue_drained {
+        if queue_drained && !self.user_triggered.load(Ordering::Acquire) {
             self.pending.store(false, Ordering::Release);
         }
     }
@@ -635,7 +636,10 @@ impl State {
         bytes[24..28].copy_from_slice(&fflags.to_le_bytes());
         write_u64(&mut bytes, 32, self.data.load(Ordering::Acquire));
         if self.clear.load(Ordering::Acquire) {
+            self.user_triggered.store(false, Ordering::Release);
             self.pending.store(false, Ordering::Release);
+        } else {
+            self.user_triggered.store(false, Ordering::Release);
         }
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
         true
@@ -759,15 +763,24 @@ impl State {
         }
         let cur_flags = registration.flags.load(Ordering::Acquire);
         let enabled = cur_flags & u32::from(EV_DISABLE) == 0 && cur_flags & REG_DEFER_DELETE == 0;
+        if !enabled {
+            registration.ready.store(false, Ordering::Release);
+        }
+        // Publish workloop + hwm BEFORE checking vpm_inbox so a concurrent
+        // machport_message_arrived() cannot miss this registration (store-load race).
+        registration.workloop.store(workloop, Ordering::Release);
+        self.machport_hwm.fetch_max(index + 1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
         let port_valid = process.ports.has_receive(port) || process.ports.has_port_set(port);
         let has_waiting = port_valid
             && (super::xpc::local_message_waiting(process, port)
                 || process.vpm_inbox.has_pending_for(&process.ports, port));
-        registration
-            .ready
-            .store(enabled && has_waiting, Ordering::Release);
-        registration.workloop.store(workloop, Ordering::Release);
-        self.machport_hwm.fetch_max(index + 1, Ordering::Release);
+        if enabled && has_waiting {
+            registration.ready.store(true, Ordering::Release);
+            if workloop != Self::ANON_MACHPORT_WORKLOOP {
+                self.wake_workers();
+            }
+        }
         const LOG_VPM_IPC: bool = false;
         if LOG_VPM_IPC && process.pid != 1000 && note.flags & EV_ADD != 0 {
             super::xpc::console_line(
@@ -782,6 +795,7 @@ impl State {
     }
 
     pub(crate) fn machport_message_arrived(&self, port: u32) {
+        std::sync::atomic::fence(Ordering::SeqCst);
         let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
         let mut woke = false;
         for registration in &self.machports[..mp_hwm] {
@@ -1235,6 +1249,7 @@ impl State {
             self.present.store(false, Ordering::Release);
             self.enabled.store(false, Ordering::Release);
             self.pending.store(false, Ordering::Release);
+            self.user_triggered.store(false, Ordering::Release);
             return Ok(());
         }
 
@@ -1250,19 +1265,35 @@ impl State {
             self.enabled
                 .store(flags & EV_DISABLE == 0, Ordering::Release);
             self.pending.store(false, Ordering::Release);
+            self.user_triggered.store(false, Ordering::Release);
             if note.fflags & NOTE_TRIGGER != 0 {
+                self.user_triggered.store(true, Ordering::Release);
                 self.signal_manager();
             }
             self.present.store(true, Ordering::Release);
             return Ok(());
         }
 
-        for (i, word) in self.manager_event.iter().enumerate() {
-            word.store(read_u64(event, i * 8), Ordering::Relaxed);
+        if flags & EV_ADD != 0 {
+            let prev_w1 = self.manager_event[1].load(Ordering::Relaxed).to_le_bytes();
+            let prev_qos = u32::from_le_bytes(prev_w1[4..8].try_into().unwrap());
+            for (i, word) in self.manager_event.iter().enumerate() {
+                word.store(read_u64(event, i * 8), Ordering::Relaxed);
+            }
+            let new_qos = u32::from_le_bytes(event[12..16].try_into().unwrap());
+            if new_qos == 0 && prev_qos != 0 {
+                let mut w1 = self.manager_event[1].load(Ordering::Relaxed).to_le_bytes();
+                w1[4..8].copy_from_slice(&prev_qos.to_le_bytes());
+                self.manager_event[1].store(u64::from_le_bytes(w1), Ordering::Relaxed);
+            }
+            if note.udata != 0 {
+                self.udata.store(note.udata, Ordering::Relaxed);
+            }
+            self.clear.store(flags & 0x0020 != 0, Ordering::Relaxed);
         }
-        self.udata.store(note.udata, Ordering::Relaxed);
-        self.data.store(note.data, Ordering::Relaxed);
-        self.clear.store(flags & 0x0020 != 0, Ordering::Relaxed);
+        if note.data != 0 {
+            self.data.store(note.data, Ordering::Relaxed);
+        }
         let control = note.fflags & NOTE_FFCTRLMASK;
         let value = note.fflags & NOTE_FFLAGSMASK;
         let mut stored = self.fflags.load(Ordering::Relaxed);
@@ -1274,6 +1305,7 @@ impl State {
         }
         self.fflags.store(stored, Ordering::Relaxed);
         if note.fflags & NOTE_TRIGGER != 0 {
+            self.user_triggered.store(true, Ordering::Release);
             self.signal_manager();
         }
         if flags & EV_ENABLE != 0 {

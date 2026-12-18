@@ -1186,9 +1186,15 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 (unsigned long long)lastIdleTrapCount);
         }
     }
+    const bool isWebKitExt =
+        !CurrentSession().customArgv.empty() &&
+        CurrentSession().customArgv[0].find("com.apple.WebKit.") != std::string::npos;
     if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
-            (frame.arguments[4] >> 32) == 2862 &&
+            ((frame.arguments[4] >> 32) == 2862 ||
+             (isWebKitExt && (idleMachReceive ||
+                 ((frame.arguments[1] & 3) == 2 &&
+                  trapCount.load(std::memory_order_relaxed) >= 600)))) &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
         simMetalRegisterPending = true;

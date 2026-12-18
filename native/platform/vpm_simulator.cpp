@@ -2058,6 +2058,74 @@ void RunVirtualProcessThread(SpawnJob job)
         } else if (hasReusedCache) {
             owner->cacheView = std::move(reusedCacheView);
         }
+        const bool isWebKitHelper =
+            job.guestExecutable.find("com.apple.WebKit.") != std::string::npos;
+        if (isForegroundPriority || isWebKitHelper) {
+            uint64_t rssMb = HmDataPager::CurrentVmRssMb();
+            if (rssMb > 3600) {
+                std::vector<std::pair<uint32_t, std::string>> victims;
+                {
+                    std::lock_guard<std::mutex> lock(sim.mutex);
+                    int webContentCount = 0;
+                    for (const auto &kv : sim.liveProcs) {
+                        if (kv.second.executable.find("com.apple.WebKit.WebContent") != std::string::npos) {
+                            ++webContentCount;
+                        }
+                    }
+                    std::vector<std::tuple<int, uint64_t, uint32_t, std::string>> candidates;
+                    for (const auto &kv : sim.liveProcs) {
+                        const uint32_t p = kv.first;
+                        const auto &rec = kv.second;
+                        if (p == job.pid || p <= 25) continue;
+                        if (rec.executable.find("com.apple.WebKit.") != std::string::npos) continue;
+                        if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
+                        if (rec.executable.find(".appex/") != std::string::npos) {
+                            candidates.emplace_back(0, rec.startedNs, p, rec.executable);
+                        } else if (rssMb > 3800 &&
+                                   (rec.executable.find("PosterBoard") != std::string::npos ||
+                                    rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
+                                    rec.executable.find("Spotlight") != std::string::npos ||
+                                    rec.executable.find("ClockAngel") != std::string::npos)) {
+                            candidates.emplace_back(1, rec.startedNs, p, rec.executable);
+                        }
+                    }
+                    std::sort(candidates.begin(), candidates.end());
+                    for (size_t i = 0; i < candidates.size() && victims.size() < 4; ++i) {
+                        victims.emplace_back(std::get<2>(candidates[i]), std::get<3>(candidates[i]));
+                    }
+                    if (victims.empty() && webContentCount > 2) {
+                        uint32_t oldestWc = 0;
+                        uint64_t oldestWcNs = UINT64_MAX;
+                        std::string oldestWcExe;
+                        for (const auto &kv : sim.liveProcs) {
+                            const uint32_t p = kv.first;
+                            const auto &rec = kv.second;
+                            if (p == job.pid || p <= 25) continue;
+                            if (rec.executable.find("com.apple.WebKit.WebContent") == std::string::npos) continue;
+                            if (rec.startedNs < oldestWcNs) {
+                                oldestWcNs = rec.startedNs;
+                                oldestWc = p;
+                                oldestWcExe = rec.executable;
+                            }
+                        }
+                        if (oldestWc != 0) victims.emplace_back(oldestWc, oldestWcExe);
+                    }
+                }
+                for (const auto &v : victims) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                        "VPM RSS Jetsam (rss=%{public}lluMB) evicting pid=%{public}u exe=%{public}s for pid=%{public}u exe=%{public}s",
+                        (unsigned long long)rssMb, v.first, v.second.c_str(), job.pid, job.guestExecutable.c_str());
+                    OnVpmKillProcess(v.first, 9);
+                }
+                if (!victims.empty()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    rssMb = HmDataPager::CurrentVmRssMb();
+                }
+                if (rssMb > 3800) {
+                    (void)HmDataPager::ReclaimRssEmergency(3400);
+                }
+            }
+        }
         std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
         if (prepErr == "private-cache-reserve-alias" && isForegroundPriority) {
             PrewarmedFgSlot reclaimed;
@@ -2076,10 +2144,15 @@ void RunVirtualProcessThread(SpawnJob job)
                 std::string victimExe;
                 {
                     std::lock_guard<std::mutex> lock(sim.mutex);
+                    // First pass: evict duplicate MercuryPosterExtension or non-WebKit .appex.
+                    // Second pass (if none found): evict oldest idle WebKit.WebContent when > 2 exist.
                     int mercuryCount = 0;
+                    int webContentCount = 0;
                     for (const auto &kv : sim.liveProcs) {
                         if (kv.second.executable.find("MercuryPosterExtension") != std::string::npos) {
                             ++mercuryCount;
+                        } else if (kv.second.executable.find("com.apple.WebKit.WebContent") != std::string::npos) {
+                            ++webContentCount;
                         }
                     }
                     for (const auto &kv : sim.liveProcs) {
@@ -2096,6 +2169,23 @@ void RunVirtualProcessThread(SpawnJob job)
                             oldestNs = rec.startedNs;
                             victimPid = p;
                             victimExe = rec.executable;
+                        }
+                    }
+                    const bool requesterIsPoster =
+                        job.guestExecutable.find("MercuryPosterExtension") != std::string::npos ||
+                        (!job.argv.empty() && job.argv.size() > 1 &&
+                         job.argv[1].find("MercuryPoster") != std::string::npos);
+                    if (victimPid == 0 && !requesterIsPoster && webContentCount > 3) {
+                        for (const auto &kv : sim.liveProcs) {
+                            const uint32_t p = kv.first;
+                            const auto &rec = kv.second;
+                            if (p == job.pid || p <= 60) continue;
+                            if (rec.executable.find("com.apple.WebKit.WebContent") == std::string::npos) continue;
+                            if (rec.startedNs < oldestNs) {
+                                oldestNs = rec.startedNs;
+                                victimPid = p;
+                                victimExe = rec.executable;
+                            }
                         }
                     }
                 }
@@ -2904,6 +2994,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         rec.executable.find("InputUI") != std::string::npos ||
                         rec.executable.find("Spotlight") != std::string::npos ||
                         rec.executable.find("/Applications/") != std::string::npos ||
+                        rec.executable.find("com.apple.WebKit.") != std::string::npos ||
                         rec.executable.find("MobileGestaltHelper") != std::string::npos ||
                         rec.executable.find("/lsd") != std::string::npos;
                     if (!interesting) continue;
@@ -2969,6 +3060,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                         rec.executable.find("InputUI") != std::string::npos ||
                                         rec.executable.find("Spotlight") != std::string::npos ||
                                         rec.executable.find("PosterBoard") != std::string::npos ||
+                                        rec.executable.find("com.apple.WebKit.") != std::string::npos ||
                                         (rec.executable.find(".app/") != std::string::npos &&
                                          rec.executable.find(".appex/") == std::string::npos)))) {
                         for (uint32_t wi = 0; wi < std::size(sess.activeWorkers); ++wi) {

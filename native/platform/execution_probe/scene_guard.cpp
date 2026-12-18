@@ -304,6 +304,22 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     "Disabled IconServices EnhancedGlass/Solarium/CoreImage for pid=%{public}llu swizzled=%{public}d (CPU icon path)",
                     static_cast<unsigned long long>(CurrentSession().logicalPid), swizzled);
             } else {
+                const std::string &guestExe = CurrentSession().customArgv.empty()
+                    ? std::string()
+                    : CurrentSession().customArgv[0];
+                const bool isWebKitNetworking =
+                    guestExe.find("com.apple.WebKit.Networking") != std::string::npos;
+                if (isWebKitNetworking) {
+                    GuestSceneCalls netCalls;
+                    CacheGuestStubSelectors(netCalls);
+                    const bool dnsOk = hm::probe::kits::InstallDnsKit(netCalls);
+                    const bool urlOk = hm::probe::kits::InstallUrlSessionKit(netCalls);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                        "Installed Network kits (dns=%{public}d url=%{public}d) for simulator pid=%{public}llu exe=%{public}s",
+                        dnsOk ? 1 : 0, urlOk ? 1 : 0,
+                        static_cast<unsigned long long>(CurrentSession().logicalPid),
+                        guestExe.c_str());
+                } else {
                 const bool ok = hm_ca_renderer_register_default_metal_device();
                 const char *err = ok ? "" : hm_metal_objc_last_error();
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
@@ -327,9 +343,6 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         "Installed ControlCenter/Bluetooth IOKit bridge hooks for pid=%{public}llu",
                         static_cast<unsigned long long>(CurrentSession().logicalPid));
                 }
-                const std::string &guestExe = CurrentSession().customArgv.empty()
-                    ? std::string()
-                    : CurrentSession().customArgv[0];
                 const bool isUserApp =
                     guestExe.find(".app/") != std::string::npos &&
                     guestExe.find(".appex/") == std::string::npos &&
@@ -337,7 +350,6 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 const bool isWeatherWidgetOrDaemon =
                     guestExe.find("WeatherWidget.appex/") != std::string::npos ||
                     guestExe.find("/weatherd") != std::string::npos ||
-                    guestExe.find("com.apple.WebKit.Networking") != std::string::npos ||
                     guestExe.find("com.apple.WebKit.WebContent") != std::string::npos;
                 if (isUserApp) {
                     (void)hm::probe::kits::InstallIconServicesKit(ccCalls);
@@ -388,6 +400,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 if (guestExe.find("/SpringBoard") != std::string::npos) {
                     InstallSystemApertureDiag(ccCalls);
+                }
                 }
             }
             if (CurrentSession().simEnableGlassAndCorners.exchange(false, std::memory_order_acq_rel)) {

@@ -803,6 +803,52 @@ void HmDataPager::ReclaimGlobalIfNeeded(size_t /*targetVmaLimit*/, uint64_t /*ta
     // spawn, render, and IPC hot paths are never stalled.
 }
 
+uint64_t HmDataPager::ReclaimRssEmergency(uint64_t targetVmRssMb) {
+    const uint64_t startRss = CurrentVmRssMb();
+    if (startRss <= targetVmRssMb) return startRss;
+    static std::atomic_flag s_emergencyInFlight = ATOMIC_FLAG_INIT;
+    if (s_emergencyInFlight.test_and_set(std::memory_order_acq_rel)) {
+        return startRss;
+    }
+    struct Guard {
+        std::atomic_flag &f;
+        ~Guard() { f.clear(std::memory_order_release); }
+    } guard {s_emergencyInFlight};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<HmDataPager *> targets;
+    {
+        std::lock_guard<std::mutex> lock(gPagersMutex);
+        targets.reserve(gActivePagers.size());
+        for (HmDataPager *p : gActivePagers) {
+            if (!p || p->closing_.load(std::memory_order_acquire)) continue;
+            if (p->isForeground_.load(std::memory_order_relaxed)) continue;
+            p->inReclaim_.fetch_add(1, std::memory_order_acq_rel);
+            targets.push_back(p);
+        }
+    }
+    size_t procsDone = 0;
+    uint64_t curRss = startRss;
+    for (HmDataPager *p : targets) {
+        if (curRss > targetVmRssMb && !gReclaimStop.load(std::memory_order_acquire)) {
+            bool completed = false;
+            const size_t got = p->ReclaimPagesBg(MADV_PAGEOUT, 256ULL * 1024 * 1024, true, completed);
+            if (got > 0) {
+                ++procsDone;
+                curRss = CurrentVmRssMb();
+            }
+        }
+        p->inReclaim_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    const auto dtMs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+        "EmergencyReclaim: VmRSS=%{public}llu->%{public}lluMB procs=%{public}zu time=%{public}llums",
+        (unsigned long long)startRss, (unsigned long long)curRss, procsDone,
+        (unsigned long long)dtMs);
+    return curRss;
+}
+
 void HmDataPager::StartReclaimThread() {
     std::lock_guard<std::mutex> lock(gReclaimThreadMutex);
     if (gReclaimRunning.load(std::memory_order_acquire)) return;
@@ -820,12 +866,16 @@ void HmDataPager::StartReclaimThread() {
         if (getrusage(RUSAGE_SELF, &ruInit) == 0) {
             prevMajFlt = ruInit.ru_majflt;
         }
-        // Let early boot finish without contending on mmap_lock / fdatasync.
+        // Let early boot finish without contending on mmap_lock / fdatasync,
+        // unless VmRSS is already approaching HarmonyOS's ~5GB RSS_THRESHOLD_KILLER.
         for (int i = 0; i < 60 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
+            if (i >= 15 && (i % 5) == 0 && HmDataPager::CurrentVmRssMb() >= 3800) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         while (!gReclaimStop.load(std::memory_order_acquire)) {
-            for (int i = 0; i < 30 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
+            const uint64_t rssNow = HmDataPager::CurrentVmRssMb();
+            const int sleepSteps = (rssNow >= 4200) ? 2 : (rssNow >= 3600 ? 5 : 30);
+            for (int i = 0; i < sleepSteps && !gReclaimStop.load(std::memory_order_acquire); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
             if (gReclaimStop.load(std::memory_order_acquire)) break;
@@ -863,7 +913,9 @@ bool HmDataPager::IsInInteractionQuietWindow() {
 void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec) {
     const HmPagerGlobalConfig cfg = HmDataPager::GetGlobalConfig();
     if (cfg.reclaimMode == HmPagerReclaimMode::None) return;
-    if (MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed)) return;
+    const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
+    const bool rssEmergency = (vmRssMb >= 4000);
+    if (!rssEmergency && MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed)) return;
 
     const uint64_t nowSec = MonotonicSec();
     const uint64_t dtSec = (nowSec > prevTickSec) ? (nowSec - prevTickSec) : 1;
@@ -880,7 +932,6 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     prevMajFlt = curMajFlt;
 
     const uint64_t memAvailMb = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
-    const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
     static std::atomic<uint64_t> s_cachedPssMb {0};
     static std::atomic<uint32_t> s_tickCount {0};
     const uint32_t tick = s_tickCount.fetch_add(1, std::memory_order_relaxed);
@@ -895,10 +946,10 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     uint64_t budgetMb = cfg.reclaimBudgetMb;
     uint64_t idleThreshold = cfg.coldIdleSec;
     if (cfg.reclaimMode == HmPagerReclaimMode::Adaptive) {
-        if (memAvailMb <= 2500 || effectivePssMb >= 1900) {
+        if (rssEmergency || vmRssMb >= 3600 || memAvailMb <= 2500 || effectivePssMb >= 1900) {
             pressure = 2;
-            budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb * 3, 192);
-            idleThreshold = 2;
+            budgetMb = rssEmergency ? 768 : std::max<uint64_t>(cfg.reclaimBudgetMb * 3, 256);
+            idleThreshold = rssEmergency ? 1 : 2;
         } else if (memAvailMb <= 3800 || effectivePssMb >= 1300) {
             pressure = 1;
             budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb, 96);
@@ -908,7 +959,7 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
             budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb / 2, 32);
             idleThreshold = std::max<uint64_t>(cfg.coldIdleSec, 6);
         }
-        if (majFltPerSec > 2000) {
+        if (!rssEmergency && majFltPerSec > 2000) {
             budgetMb = std::max<uint64_t>(budgetMb / 2, 16);
         }
     }
@@ -916,6 +967,8 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     const int bgAdvice = (cfg.reclaimMode == HmPagerReclaimMode::Cold) ? MADV_COLD : MADV_PAGEOUT;
     const bool bgSync = (bgAdvice == MADV_PAGEOUT);
     size_t remainingBytes = static_cast<size_t>(budgetMb) * 1024ULL * 1024ULL;
+    const size_t maxTargets = rssEmergency ? 32 : 12;
+    const uint64_t minRecIntervalSec = rssEmergency ? 5 : 30;
 
     struct Target {
         HmDataPager *pager;
@@ -929,7 +982,7 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
         if (n == 0) return;
         if (rrCursor >= n) rrCursor = 0;
         size_t scanned = 0;
-        while (scanned < n && targets.size() < 12) {
+        while (scanned < n && targets.size() < maxTargets) {
             HmDataPager *p = gActivePagers[rrCursor];
             rrCursor = (rrCursor + 1) % n;
             ++scanned;
@@ -950,7 +1003,7 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
                 targets.push_back({p, MADV_COLD, false});
             } else {
                 if (idleSec < idleThreshold) continue;
-                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < 30) continue;
+                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < minRecIntervalSec) continue;
                 p->inReclaim_.fetch_add(1, std::memory_order_acq_rel);
                 targets.push_back({p, bgAdvice, bgSync});
             }
@@ -963,7 +1016,7 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     size_t procsDone = 0;
     for (const auto &t : targets) {
         if (remainingBytes > 0 && !gReclaimStop.load(std::memory_order_acquire) &&
-            MonotonicMs() >= gReclaimQuietUntilMs.load(std::memory_order_relaxed)) {
+            (rssEmergency || MonotonicMs() >= gReclaimQuietUntilMs.load(std::memory_order_relaxed))) {
             bool completedSweep = false;
             const size_t got = t.pager->ReclaimPagesBg(t.advice, remainingBytes, t.sync, completedSweep);
             if (completedSweep) {
