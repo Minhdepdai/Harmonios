@@ -71,6 +71,10 @@ jobs:
 
       - name: Prepare CI build-profile.json5 and shell templates
         run: |
+          if [ ! -d templates/apphost ]; then
+            git fetch --depth=1 origin 45367d727fd1d77a4d75d849989102f2c1cf1335
+            git checkout 45367d727fd1d77a4d75d849989102f2c1cf1335 -- templates/apphost
+          fi
           python3 - <<'PY'
           import json
           import pathlib
