@@ -3217,7 +3217,58 @@ fn needs_local_ios_root_stage(guest_rel: &str, name: &str) -> bool {
         || rel.contains("/Extensions/")
         || rel.contains("/XPCServices/")
         || rel.contains("/Support/");
-    if in_bundle_area && (name == "Info.plist" || !name.contains('.')) {
+    let is_dotted_apple_exec = name.starts_with("com.apple.")
+        && !matches!(
+            name.rsplit('.').next().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some(
+                "plist"
+                    | "strings"
+                    | "loctable"
+                    | "json"
+                    | "xml"
+                    | "txt"
+                    | "html"
+                    | "js"
+                    | "css"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "svg"
+                    | "pdf"
+                    | "heic"
+                    | "icns"
+                    | "car"
+                    | "nib"
+                    | "wav"
+                    | "caf"
+                    | "mp3"
+                    | "m4a"
+                    | "aiff"
+                    | "mov"
+                    | "mp4"
+                    | "ttf"
+                    | "otf"
+                    | "ttc"
+                    | "db"
+                    | "sqlite"
+                    | "sql"
+                    | "dat"
+                    | "bin"
+                    | "der"
+                    | "cer"
+                    | "pem"
+                    | "dylib"
+                    | "appex"
+                    | "xpc"
+                    | "bundle"
+                    | "framework"
+                    | "app"
+                    | "lproj"
+                    | "xcassets"
+            )
+        );
+    if in_bundle_area && (name == "Info.plist" || !name.contains('.') || is_dotted_apple_exec) {
         return true;
     }
     false
