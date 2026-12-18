@@ -1,3 +1,16 @@
+### 2026-12-18 真机验证（`vCode 1000825`，P1-1）：通用 VPM 生命周期管理器（冷进程 / 重复扩展 / 后台 WebKit 扩展自动全资源回收）
+
+1. **实现（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+   - 在 `LiveProcRecord` / `SimulatorState` 中按路径结构（无硬编码应用名）持续追踪前台用户应用 `foregroundAppPid`、退后台时间戳 `backgroundedNs` 及 `com.apple.WebKit.*` 扩展的归属应用 `ownerAppPid`（覆盖 `xpcproxy -> execReplaced` 交接）；
+   - 将 `hm:simmon` 升级为常驻 8s 周期生命周期巡检器（`RunVpmLifecycleSweep`），执行三层策略（始终保护 `pid<=25` 核心系统进程与当前前台应用，遵守新进程宽限期）：
+     1. **Pass A**：同路径重复 `.appex/` 去重及超额 `WebContent`（`>2`）回收；
+     2. **Pass B**：自动回收归属应用已退后台（`>=12s`）或已退出（`>=5s`）的 `com.apple.WebKit.{WebContent,GPU,Networking}` 扩展；
+     3. **Pass C**：在 `VmRSS >= 3,400 MB`、`vmas >= 46,000` 或 `procs >= 52` 时主动按优先级回收空闲 `.appex/`、后台用户应用与冷 UI 助手，触发 `owner.reset()` + `MachHub::unregister_process` 完整释放 `CacheVaArena` 6 GiB VA 槽位、`HmDataPager`、`IOSurface` 与 Mach 端口。
+2. **真机全链路验证（`MRT-AL10`, `vCode 1000825`, Safari -> Calculator 切换）**：
+   - 启动 Safari 后拉起 `MobileSafari` + `WebContent`×2 + `GPU` + `Networking`，再切换至 Calculator，峰值 `SimMemStats#12`：`procs=60, thr=733, VmRSS=4,137 MB, PSS=2,315 MB, vmas=50,547, MemAvail=1,381 MB`；
+   - 生命周期管理器自动触发 `r=7`（`pressure-cold-ui` `Spotlight`）、`r=12`（`pressure-bg-app` `MobileSafari`）及 `r=13`（`orphan-webkit` 一次性回收全部 4 个 WebKit 扩展 `pid=77/82/83/88`）；
+   - 回收后 `SimMemStats#14/#15` 立即回落至 **`procs=55 (-5), thr=676 (-57), VmRSS=3,308 MB (-829 MB), PSS=1,978 MB (-337 MB), vmas=44,668 (-5,879 VMAs), MemAvail=2,229 MB (+848 MB)`**，全程 `0 VPM fault`、Calculator 正常运行。
+
 ### 2026-12-18 真机同场景 A/B 实测（`vCode 1000823` vs `1000824`，P0-3）：连续偏移 sparse `memfd` + `mprotect`（保留并默认开启）
 
 1. **实现与对照设计（[data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h) & [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)）**：

@@ -144,6 +144,8 @@ struct LiveProcRecord {
     std::string executable;
     std::string soname;
     uint64_t startedNs = 0;
+    uint32_t ownerAppPid = 0;
+    uint64_t backgroundedNs = 0;
 };
 
 struct ExitRecord {
@@ -168,6 +170,8 @@ struct SimulatorState {
     std::unordered_map<uint32_t, SpawnJob> pendingExecByPid;
     std::unordered_map<uint32_t, HmGuestSessionOwner *> activeOwnersByPid;
     std::map<uint32_t, LiveProcRecord> liveProcs;
+    uint32_t foregroundAppPid = 0;
+    uint64_t lifecycleEvictions = 0;
     std::deque<ExitRecord> recentExits;
     std::deque<std::string> missingBinaries;
 
@@ -1810,8 +1814,42 @@ void RunVirtualProcessThread(SpawnJob job)
         uint64_t nowNs = 0;
         hm_guest_clock(nullptr, 0, &nowNs);
         sim.liveProcs[job.pid] = LiveProcRecord {
-            job.pid, job.ppid, job.guestExecutable, job.targetSoname, nowNs
+            job.pid, job.ppid, job.guestExecutable, job.targetSoname, nowNs, 0, 0
         };
+        auto isUserAppExe = [](const std::string &e) {
+            if (e.find(".appex/") != std::string::npos) return false;
+            const bool inApps =
+                e.find("/Applications/") != std::string::npos ||
+                e.find("/Bundle/Application/") != std::string::npos;
+            if (!inApps) return false;
+            if (e.find("SpringBoard") != std::string::npos ||
+                e.find("AssistiveTouch") != std::string::npos ||
+                e.find("InputUI") != std::string::npos ||
+                e.find("Spotlight") != std::string::npos ||
+                e.find("PosterBoard") != std::string::npos ||
+                e.find("WidgetRenderer") != std::string::npos ||
+                e.find("ClockAngel") != std::string::npos) {
+                return false;
+            }
+            return true;
+        };
+        if (isUserAppExe(job.guestExecutable)) {
+            const uint32_t prevFg = sim.foregroundAppPid;
+            if (prevFg != 0 && prevFg != job.pid) {
+                auto pit = sim.liveProcs.find(prevFg);
+                if (pit != sim.liveProcs.end() && pit->second.backgroundedNs == 0) {
+                    pit->second.backgroundedNs = nowNs;
+                }
+                for (auto &kv : sim.liveProcs) {
+                    if (kv.second.ownerAppPid == prevFg && kv.second.backgroundedNs == 0) {
+                        kv.second.backgroundedNs = nowNs;
+                    }
+                }
+            }
+            sim.foregroundAppPid = job.pid;
+        } else if (job.guestExecutable.find("com.apple.WebKit.") != std::string::npos) {
+            sim.liveProcs[job.pid].ownerAppPid = sim.foregroundAppPid;
+        }
     }
 
     HmSignedGuestView reusedCacheView;
@@ -2557,6 +2595,39 @@ void RunVirtualProcessThread(SpawnJob job)
                     if (liveIt != sim.liveProcs.end()) {
                         liveIt->second.executable = nextJob.guestExecutable;
                         liveIt->second.soname = nextJob.targetSoname;
+                        uint64_t execNowNs = 0;
+                        hm_guest_clock(nullptr, 0, &execNowNs);
+                        const std::string &e = nextJob.guestExecutable;
+                        const bool isUserApp =
+                            e.find(".appex/") == std::string::npos &&
+                            (e.find("/Applications/") != std::string::npos ||
+                             e.find("/Bundle/Application/") != std::string::npos) &&
+                            e.find("SpringBoard") == std::string::npos &&
+                            e.find("AssistiveTouch") == std::string::npos &&
+                            e.find("InputUI") == std::string::npos &&
+                            e.find("Spotlight") == std::string::npos &&
+                            e.find("PosterBoard") == std::string::npos &&
+                            e.find("WidgetRenderer") == std::string::npos &&
+                            e.find("ClockAngel") == std::string::npos;
+                        if (isUserApp) {
+                            const uint32_t prevFg = sim.foregroundAppPid;
+                            if (prevFg != 0 && prevFg != job.pid) {
+                                auto pit = sim.liveProcs.find(prevFg);
+                                if (pit != sim.liveProcs.end() && pit->second.backgroundedNs == 0) {
+                                    pit->second.backgroundedNs = execNowNs;
+                                }
+                                for (auto &kv : sim.liveProcs) {
+                                    if (kv.second.ownerAppPid == prevFg && kv.second.backgroundedNs == 0) {
+                                        kv.second.backgroundedNs = execNowNs;
+                                    }
+                                }
+                            }
+                            sim.foregroundAppPid = job.pid;
+                            liveIt->second.backgroundedNs = 0;
+                        } else if (e.find("com.apple.WebKit.") != std::string::npos) {
+                            liveIt->second.ownerAppPid = sim.foregroundAppPid;
+                            liveIt->second.backgroundedNs = 0;
+                        }
                     }
                 }
             }
@@ -2963,7 +3034,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             prctl(PR_SET_NAME, "hm:simmon", 0, 0, 0);
 #endif
             hm::probe::InstallSampleSignalHandler();
-            for (int round = 1; round <= 20; ++round) {
+            for (int round = 1;; ++round) {
                 std::this_thread::sleep_for(std::chrono::seconds(8));
                 auto &s = Sim();
                 size_t liveCount = 0;
@@ -2973,7 +3044,131 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     liveCount = s.liveProcs.size();
                 }
                 // Never hold Sim().mutex while reading /proc/self/smaps_rollup or /proc/self/maps!
-                HmDataPager::LogGlobalMemStats(round, liveCount);
+                if (round <= 20 || (round % 4) == 0) {
+                    HmDataPager::LogGlobalMemStats(round, liveCount);
+                }
+
+                // Generic VPM Lifecycle Manager sweep:
+                // 1) Deduplicate redundant .appex instances & excess WebContent (>2)
+                // 2) Reclaim WebKit extensions belonging to backgrounded/exited apps
+                // 3) Under RSS/VMA/slot pressure, proactively reclaim idle extensions / bg apps
+                {
+                    const uint64_t rssMb = HmDataPager::CurrentVmRssMb();
+                    const size_t vmas = HmDataPager::CachedSelfVmaCount();
+                    uint64_t nowNs = 0;
+                    hm_guest_clock(nullptr, 0, &nowNs);
+                    constexpr uint64_t kGraceNs = 15ULL * 1000000000ULL;
+                    constexpr uint64_t kBgWebKitGraceNs = 12ULL * 1000000000ULL;
+                    constexpr uint64_t kOrphanWebKitGraceNs = 5ULL * 1000000000ULL;
+
+                    struct Victim {
+                        uint32_t pid;
+                        const char *reason;
+                        std::string exe;
+                    };
+                    std::vector<Victim> victims;
+                    auto alreadyPicked = [&](uint32_t p) {
+                        for (const auto &v : victims) if (v.pid == p) return true;
+                        return false;
+                    };
+                    {
+                        std::lock_guard<std::mutex> lock(s.mutex);
+                        if (!s.running) return;
+                        const uint32_t fgPid = s.foregroundAppPid;
+
+                        // Pass A: Duplicate non-WebKit .appex deduplication & excess WebContent (>2).
+                        std::unordered_map<std::string, std::vector<std::pair<uint64_t, uint32_t>>> appexByExe;
+                        std::vector<std::pair<uint64_t, uint32_t>> webContents;
+                        for (const auto &[pid, rec] : s.liveProcs) {
+                            if (pid <= 25) continue;
+                            if (rec.executable.find("com.apple.WebKit.WebContent") != std::string::npos) {
+                                webContents.emplace_back(rec.startedNs, pid);
+                            } else if (rec.executable.find(".appex/") != std::string::npos &&
+                                       rec.executable.find("com.apple.WebKit.") == std::string::npos) {
+                                appexByExe[rec.executable].emplace_back(rec.startedNs, pid);
+                            }
+                        }
+                        for (auto &[exe, list] : appexByExe) {
+                            if (list.size() <= 1) continue;
+                            std::sort(list.begin(), list.end());
+                            for (size_t i = 0; i + 1 < list.size() && victims.size() < 4; ++i) {
+                                const uint64_t age = nowNs > list[i].first ? (nowNs - list[i].first) : 0;
+                                if (age >= kGraceNs && !alreadyPicked(list[i].second)) {
+                                    victims.push_back({list[i].second, "dup-appex", exe});
+                                }
+                            }
+                        }
+                        if (webContents.size() > 2) {
+                            std::sort(webContents.begin(), webContents.end());
+                            for (size_t i = 0; i + 2 < webContents.size() && victims.size() < 4; ++i) {
+                                const uint64_t age = nowNs > webContents[i].first ? (nowNs - webContents[i].first) : 0;
+                                if (age >= kGraceNs && !alreadyPicked(webContents[i].second)) {
+                                    auto it = s.liveProcs.find(webContents[i].second);
+                                    if (it != s.liveProcs.end()) {
+                                        victims.push_back({webContents[i].second, "excess-webcontent", it->second.executable});
+                                    }
+                                }
+                            }
+                        }
+
+                        // Pass B: Reclaim WebKit extensions owned by exited or backgrounded apps.
+                        for (const auto &[pid, rec] : s.liveProcs) {
+                            if (victims.size() >= 4) break;
+                            if (pid <= 25 || alreadyPicked(pid)) continue;
+                            if (rec.executable.find("com.apple.WebKit.") == std::string::npos) continue;
+                            if (rec.ownerAppPid == 0) continue;
+                            const bool ownerAlive = s.liveProcs.find(rec.ownerAppPid) != s.liveProcs.end();
+                            const uint64_t age = nowNs > rec.startedNs ? (nowNs - rec.startedNs) : 0;
+                            if (!ownerAlive && age >= kOrphanWebKitGraceNs) {
+                                victims.push_back({pid, "orphan-webkit", rec.executable});
+                            } else if (rec.ownerAppPid != fgPid && rec.backgroundedNs != 0 &&
+                                       nowNs > rec.backgroundedNs &&
+                                       (nowNs - rec.backgroundedNs) >= kBgWebKitGraceNs) {
+                                victims.push_back({pid, "bg-app-webkit", rec.executable});
+                            }
+                        }
+
+                        // Pass C: Proactive pressure reclaim (RSS >= 3400MB, VMAs >= 46000, or procs >= 52).
+                        const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || s.liveProcs.size() >= 52);
+                        if (underPressure && victims.size() < 2) {
+                            std::vector<std::tuple<int, uint64_t, uint32_t, const char *, std::string>> cands;
+                            for (const auto &[pid, rec] : s.liveProcs) {
+                                if (pid <= 25 || pid == fgPid || alreadyPicked(pid)) continue;
+                                const uint64_t age = nowNs > rec.startedNs ? (nowNs - rec.startedNs) : 0;
+                                if (age < kGraceNs) continue;
+                                if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
+                                if (rec.executable.find(".appex/") != std::string::npos &&
+                                    rec.executable.find("com.apple.WebKit.") == std::string::npos) {
+                                    cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
+                                } else if (rec.backgroundedNs != 0 &&
+                                           (rssMb >= 3600 || vmas >= 48000) &&
+                                           rec.executable.find("com.apple.WebKit.") == std::string::npos) {
+                                    cands.emplace_back(1, rec.backgroundedNs, pid, "pressure-bg-app", rec.executable);
+                                } else if ((rssMb >= 3700 || vmas >= 50000) &&
+                                           (rec.executable.find("PosterBoard") != std::string::npos ||
+                                            rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
+                                            rec.executable.find("Spotlight") != std::string::npos ||
+                                            rec.executable.find("ClockAngel") != std::string::npos)) {
+                                    cands.emplace_back(2, rec.startedNs, pid, "pressure-cold-ui", rec.executable);
+                                }
+                            }
+                            std::sort(cands.begin(), cands.end());
+                            for (size_t i = 0; i < cands.size() && victims.size() < 2; ++i) {
+                                victims.push_back({std::get<2>(cands[i]), std::get<3>(cands[i]), std::get<4>(cands[i])});
+                            }
+                        }
+                        s.lifecycleEvictions += victims.size();
+                    }
+
+                    for (const auto &v : victims) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                            "VPM Lifecycle[r=%{public}d]: evicting pid=%{public}u reason=%{public}s exe=%{public}s (rss=%{public}lluMB vmas=%{public}zu procs=%{public}zu)",
+                            round, v.pid, v.reason, v.exe.c_str(),
+                            static_cast<unsigned long long>(rssMb), vmas, liveCount);
+                        OnVpmKillProcess(v.pid, 9);
+                    }
+                }
+                if (round > 20) continue;
                 std::lock_guard<std::mutex> lock(s.mutex);
                 if (!s.running) return;
                 for (const auto &[pid, rec] : s.liveProcs) {
