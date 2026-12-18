@@ -302,6 +302,15 @@
     { "name": "features_widgets_title", "value": "Home Screen Widgets" },
     { "name": "features_widgets_desc", "value": "Off by default. Enables chronod and widget renderers, which increases boot time and resident memory." },
     { "name": "features_saved_toast", "value": "Saved. Restart simulator to apply." },
-    { "name": "features_save_failed", "value": "Failed to save feature flags: %1$s" }
+    { "name": "features_save_failed", "value": "Failed to save feature flags: %1$s" },
+    { "name": "features_device_title", "value": "Device Model" },
+    { "name": "features_device_picker_title", "value": "Select Simulated Device" },
+    { "name": "features_device_host_screen", "value": "Host screen: %1$s (%2$s)" },
+    { "name": "features_device_filter_all", "value": "All" },
+    { "name": "features_device_badge_recommended", "value": "Best Match" },
+    { "name": "features_device_tag_island", "value": "Dynamic Island" },
+    { "name": "features_device_tag_notch", "value": "Notch" },
+    { "name": "features_device_tag_home", "value": "Home Button" },
+    { "name": "features_device_tag_pad", "value": "iPad" }
   ]
 }

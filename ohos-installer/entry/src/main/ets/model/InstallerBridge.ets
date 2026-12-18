@@ -67,6 +67,7 @@ export interface JailbreakStatus {
 export interface SimFeatureFlags {
   wallpaperEnabled: boolean;
   widgetsEnabled: boolean;
+  deviceModel?: string;
 }
 
 export interface InstallerSnapshot {
@@ -288,9 +289,10 @@ export function importSileoDeb(debPath: string): void {
 
 export async function setFeatureFlags(
   wallpaperEnabled: boolean,
-  widgetsEnabled: boolean
+  widgetsEnabled: boolean,
+  deviceModel: string = ''
 ): Promise<SimFeatureFlags> {
-  const raw = await native.setFeatureFlags(wallpaperEnabled, widgetsEnabled);
+  const raw = await native.setFeatureFlags(wallpaperEnabled, widgetsEnabled, deviceModel);
   return parseEnvelope<SimFeatureFlags>(raw);
 }
 

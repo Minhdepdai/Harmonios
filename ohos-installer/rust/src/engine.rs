@@ -67,6 +67,8 @@ pub struct PersistedState {
     pub wallpaper_enabled: bool,
     #[serde(default)]
     pub widgets_enabled: bool,
+    #[serde(default)]
+    pub device_model: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -76,6 +78,8 @@ pub struct SimFeatureFlags {
     pub wallpaper_enabled: bool,
     #[serde(default)]
     pub widgets_enabled: bool,
+    #[serde(default)]
+    pub device_model: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1256,7 +1260,7 @@ impl OhosInstallerEngine {
             })
             .unwrap_or_default();
 
-        let (persisted_sileo, persisted_tweaks, wallpaper_enabled, widgets_enabled) = self
+        let (persisted_sileo, persisted_tweaks, wallpaper_enabled, widgets_enabled, device_model) = self
             .persisted
             .lock()
             .ok()
@@ -1266,9 +1270,10 @@ impl OhosInstallerEngine {
                     p.tweaks_enabled,
                     p.wallpaper_enabled,
                     p.widgets_enabled,
+                    p.device_model.clone(),
                 )
             })
-            .unwrap_or((false, false, false, false));
+            .unwrap_or((false, false, false, false, String::new()));
         let dl_dir = jailbreak::downloads_dir(&self.files_dir);
         let dl_ready = jailbreak::downloads_ready(&dl_dir);
         let local_sileo_deb_ready = jailbreak::local_sileo_deb_path(&dl_dir).is_some();
@@ -1304,6 +1309,7 @@ impl OhosInstallerEngine {
             features: SimFeatureFlags {
                 wallpaper_enabled,
                 widgets_enabled,
+                device_model,
             },
             job,
         }
@@ -5417,7 +5423,9 @@ impl OhosInstallerEngine {
         &self,
         wallpaper_enabled: bool,
         widgets_enabled: bool,
+        device_model: String,
     ) -> Result<SimFeatureFlags, String> {
+        let model = device_model.trim().to_string();
         let bundle = {
             let mut p = self
                 .persisted
@@ -5425,6 +5433,7 @@ impl OhosInstallerEngine {
                 .map_err(|_| "状态锁异常".to_string())?;
             p.wallpaper_enabled = wallpaper_enabled;
             p.widgets_enabled = widgets_enabled;
+            p.device_model = model.clone();
             if p.target_bundle.is_empty() {
                 DEFAULT_TARGET_BUNDLE.to_string()
             } else {
@@ -5443,6 +5452,7 @@ impl OhosInstallerEngine {
         let flags = SimFeatureFlags {
             wallpaper_enabled,
             widgets_enabled,
+            device_model: model,
         };
         if connected && !addr.is_empty() {
             self.sync_feature_flags_to_device(&addr, &bundle, &flags)?;

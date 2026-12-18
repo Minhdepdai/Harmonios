@@ -13,6 +13,16 @@
    - `ninja -C hmruntime/.cxx/default/default/debug/arm64-v8a .../workers.cpp.o`：OHOS `aarch64` release Rust runtime + `workers.cpp.o` 均编译通过；
    - **待验证**：需打包新版本并在 `BRE-AL80`（Mali-G610）真机复测是否顺利过白苹果进入桌面（若二次 CB 在 Mali-G610 54.2.0 上仍触发驱动缺陷，可据新增 `pcMod`/`addr` 日志进一步收敛）。
 
+### 2026-12-19 真机验证（`vCode 1000851`–`1000853`）：安装器新增「模拟设备机型」选择器（支持 iPhone / iPad 与本机比例推荐排序）
+
+1. **模拟器侧机型动态覆盖（[sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs) & [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）**：
+   - 从 `System/Library/Caches/harmonios/features.json` 读取 `deviceModel` 字段，动态覆盖 `hw.machine`、`board`、`target_type`、`marketing-name`、`artwork-device-subtype`、`island-notch-location`、`artwork-device-idiom`（支持 29 款 iPhone 与 iPad 预设，默认空值保持 `iPhone15,3`）。
+2. **安装器持久化、预设列表与 UI（[DevicePresets.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/DevicePresets.ets)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+   - 内置 29 款机型（`iPhone 17 Pro Max` → `iPhone 11` + `iPad Pro 13" (M4)` → `iPad (10th gen)`），采集本机真实像素分辨率并按宽高比匹配度将推荐机型排在顶部并标记「推荐」，其余按 iPhone（最新 → 最老）→ iPad（最新 → 最老）排序；
+   - 修复 ArkUI 同一 `Scroll` 节点链式挂载双 `.bindSheet` 导致设备选择器弹窗被覆盖的问题，将 `devicePickerVisible` 抽屉移至独立行节点；入口行改为标题/机型名 + 整行单行 `1290×2796 · 19.5:9 · iPhone15,3`。
+3. **真机验收（`MRT-AL10`, `vCode 1000853`）**：
+   - 安装器入口行单行完整无截断（`v853_inst.jpeg`）；点击后正常弹出设备选择抽屉（`v853_picker.jpeg`），显示本机 `1272 × 2860（20.2:9）`、`全部 / iPhone / iPad` 筛选，`iPhone 17 Pro Max` / `iPhone 17 Pro` 标记推荐置顶，往下按最新到最老排列。
+
 ### 2026-12-19 真机验证（`vCode 1000849`）：提升 AssistiveTouch 至热插槽与 `nice=1` 最高优先级，确认 Minecraft 黑边成因
 
 1. **AssistiveTouch 优先级与热插槽（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：

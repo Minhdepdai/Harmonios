@@ -17,4 +17,4 @@ export const exportRecentLogs: (outDir?: string) => Promise<string>;
 export const setSileoEnabled: (enabled: boolean) => string;
 export const setTweaksEnabled: (enabled: boolean) => string;
 export const importSileoDeb: (debPath: string) => string;
-export const setFeatureFlags: (wallpaperEnabled: boolean, widgetsEnabled: boolean) => Promise<string>;
+export const setFeatureFlags: (wallpaperEnabled: boolean, widgetsEnabled: boolean, deviceModel?: string) => Promise<string>;

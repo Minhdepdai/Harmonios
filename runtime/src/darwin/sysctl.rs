@@ -202,6 +202,41 @@ fn identity_store() -> &'static RwLock<DeviceIdentity> {
     STORE.get_or_init(|| RwLock::new(DeviceIdentity::default()))
 }
 
+fn device_board_for_model(model: &str) -> (&'static str, &'static str) {
+    match model {
+        "iPhone18,2" => ("D94AP", "D94"),
+        "iPhone18,1" => ("D93AP", "D93"),
+        "iPhone17,2" => ("D94AP", "D94"),
+        "iPhone17,1" => ("D93AP", "D93"),
+        "iPhone17,4" => ("D48AP", "D48"),
+        "iPhone17,3" => ("D47AP", "D47"),
+        "iPhone16,2" => ("D84AP", "D84"),
+        "iPhone16,1" => ("D83AP", "D83"),
+        "iPhone15,5" => ("D38AP", "D38"),
+        "iPhone15,4" => ("D37AP", "D37"),
+        "iPhone15,3" => ("D74AP", "D74"),
+        "iPhone15,2" => ("D73AP", "D73"),
+        "iPhone14,8" => ("D28AP", "D28"),
+        "iPhone14,7" => ("D27AP", "D27"),
+        "iPhone14,3" => ("D64AP", "D64"),
+        "iPhone14,2" => ("D63AP", "D63"),
+        "iPhone14,5" => ("D17AP", "D17"),
+        "iPhone14,4" => ("D16AP", "D16"),
+        "iPhone14,6" => ("D49AP", "D49"),
+        "iPhone13,4" => ("D54pAP", "D54p"),
+        "iPhone13,2" => ("D53gAP", "D53g"),
+        "iPhone12,5" => ("D431AP", "D431"),
+        "iPhone12,1" => ("N104AP", "N104"),
+        "iPad16,5" => ("J720AP", "J720"),
+        "iPad16,3" => ("J717AP", "J717"),
+        "iPad14,10" => ("J637AP", "J637"),
+        "iPad14,8" => ("J607AP", "J607"),
+        "iPad16,1" => ("J410AP", "J410"),
+        "iPad13,18" => ("J271AP", "J271"),
+        _ => ("", ""),
+    }
+}
+
 fn cstr_bytes(s: &str) -> Vec<u8> {
     let mut v = s.trim().as_bytes().to_vec();
     v.push(0);
@@ -254,6 +289,28 @@ pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
         id.machine = b"iPhone15,3\0".to_vec();
         id.board = b"D74AP\0".to_vec();
         id.target_type = b"D74\0".to_vec();
+    }
+
+    // Apply user-selected device model from installer `features.json` if present.
+    let feat_path = ios_root.join("System/Library/Caches/harmonios/features.json");
+    if let Ok(raw) = std::fs::read_to_string(&feat_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(model) = val
+                .get("deviceModel")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (board, target) = device_board_for_model(model);
+                id.machine = cstr_bytes(model);
+                if !board.is_empty() {
+                    id.board = cstr_bytes(board);
+                }
+                if !target.is_empty() {
+                    id.target_type = cstr_bytes(target);
+                }
+            }
+        }
     }
 
     if !has_os_build || !has_os_version {

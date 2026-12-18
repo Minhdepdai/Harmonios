@@ -698,6 +698,41 @@ pub fn display_render_scale() -> f32 {
 }
 
 /// Compute the active [`ScaledDisplayMetrics`] for `IOMobileFramebufferShim`.
+fn device_profile_for_machine(machine: &str) -> (&'static [u8], u32, Option<u32>, &'static [u8]) {
+    match machine {
+        "iPhone18,2" => (b"iPhone 17 Pro Max\0", 2868, Some(144), b"phone\0"),
+        "iPhone18,1" => (b"iPhone 17 Pro\0", 2622, Some(144), b"phone\0"),
+        "iPhone17,2" => (b"iPhone 16 Pro Max\0", 2868, Some(144), b"phone\0"),
+        "iPhone17,1" => (b"iPhone 16 Pro\0", 2622, Some(144), b"phone\0"),
+        "iPhone17,4" => (b"iPhone 16 Plus\0", 2796, Some(144), b"phone\0"),
+        "iPhone17,3" => (b"iPhone 16\0", 2556, Some(144), b"phone\0"),
+        "iPhone16,2" => (b"iPhone 15 Pro Max\0", 2796, Some(144), b"phone\0"),
+        "iPhone16,1" => (b"iPhone 15 Pro\0", 2556, Some(144), b"phone\0"),
+        "iPhone15,5" => (b"iPhone 15 Plus\0", 2796, Some(144), b"phone\0"),
+        "iPhone15,4" => (b"iPhone 15\0", 2556, Some(144), b"phone\0"),
+        "iPhone15,3" => (b"iPhone 14 Pro Max\0", 2796, Some(144), b"phone\0"),
+        "iPhone15,2" => (b"iPhone 14 Pro\0", 2556, Some(144), b"phone\0"),
+        "iPhone14,8" => (b"iPhone 14 Plus\0", 2778, None, b"phone\0"),
+        "iPhone14,7" => (b"iPhone 14\0", 2532, None, b"phone\0"),
+        "iPhone14,3" => (b"iPhone 13 Pro Max\0", 2778, None, b"phone\0"),
+        "iPhone14,2" => (b"iPhone 13 Pro\0", 2532, None, b"phone\0"),
+        "iPhone14,5" => (b"iPhone 13\0", 2532, None, b"phone\0"),
+        "iPhone14,4" => (b"iPhone 13 mini\0", 2340, None, b"phone\0"),
+        "iPhone14,6" => (b"iPhone SE (3rd gen)\0", 1334, None, b"phone\0"),
+        "iPhone13,4" => (b"iPhone 12 Pro Max\0", 2778, None, b"phone\0"),
+        "iPhone13,2" => (b"iPhone 12\0", 2532, None, b"phone\0"),
+        "iPhone12,5" => (b"iPhone 11 Pro Max\0", 2688, None, b"phone\0"),
+        "iPhone12,1" => (b"iPhone 11\0", 1792, None, b"phone\0"),
+        "iPad16,5" => (b"iPad Pro 13-inch (M4)\0", 2752, None, b"pad\0"),
+        "iPad16,3" => (b"iPad Pro 11-inch (M4)\0", 2420, None, b"pad\0"),
+        "iPad14,10" => (b"iPad Air 13-inch (M2)\0", 2732, None, b"pad\0"),
+        "iPad14,8" => (b"iPad Air 11-inch (M2)\0", 2360, None, b"pad\0"),
+        "iPad16,1" => (b"iPad mini (A17 Pro)\0", 2266, None, b"pad\0"),
+        "iPad13,18" => (b"iPad (10th gen)\0", 2360, None, b"pad\0"),
+        _ => (b"iPhone 14 Pro Max\0", 2796, Some(144), b"phone\0"),
+    }
+}
+
 pub fn render_display_metrics() -> ScaledDisplayMetrics {
     let nw = PANEL_WIDTH.load(Ordering::Acquire);
     let nh = PANEL_HEIGHT.load(Ordering::Acquire);
@@ -2013,36 +2048,39 @@ fn post_process_registry(reg: &mut SimRegistry) {
                         }
                     }
                 }
-                // Upgrade notch-only 2778 (iPhone 14 Plus) to 2796 (iPhone 14 Pro Max)
-                // so MobileGestalt/SpringBoard enables Dynamic Island (SystemAperture).
-                if crate::darwin::sysctl::current_machine() == "iPhone15,3" {
-                    dict_set(
-                        d,
-                        "artwork-device-subtype",
-                        OsValue::data(2796u32.to_le_bytes().to_vec()),
-                    );
+                let machine = crate::darwin::sysctl::current_machine();
+                let (marketing, subtype, island_loc, idiom) =
+                    device_profile_for_machine(&machine);
+                dict_set(d, "artwork-device-idiom", OsValue::data(idiom.to_vec()));
+                dict_set(
+                    d,
+                    "artwork-device-subtype",
+                    OsValue::data(subtype.to_le_bytes().to_vec()),
+                );
+                if let Some(loc) = island_loc {
                     dict_set(
                         d,
                         "island-notch-location",
-                        OsValue::data(144u32.to_le_bytes().to_vec()),
-                    );
-                    dict_set(
-                        d,
-                        "marketing-name",
-                        OsValue::data(b"iPhone 14 Pro Max\0".to_vec()),
+                        OsValue::data(loc.to_le_bytes().to_vec()),
                     );
                 }
+                dict_set(
+                    d,
+                    "marketing-name",
+                    OsValue::data(marketing.to_vec()),
+                );
             }
         } else if n.name == "device-tree" {
             if let Some(d) = n.props.as_dict_mut() {
-                if crate::darwin::sysctl::current_machine() == "iPhone15,3" {
-                    dict_set(d, "model", OsValue::data(b"iPhone15,3\0".to_vec()));
-                    dict_set(
-                        d,
-                        "compatible",
-                        OsValue::data(b"D74AP\0iPhone15,3\0AppleARM\0".to_vec()),
-                    );
-                }
+                let machine = crate::darwin::sysctl::current_machine();
+                let mut m_bytes = machine.as_bytes().to_vec();
+                m_bytes.push(0);
+                dict_set(d, "model", OsValue::data(m_bytes));
+                let mut compat = Vec::new();
+                compat.extend_from_slice(machine.as_bytes());
+                compat.push(0);
+                compat.extend_from_slice(b"AppleARM\0");
+                dict_set(d, "compatible", OsValue::data(compat));
             }
         }
     }

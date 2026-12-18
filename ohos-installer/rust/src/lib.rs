@@ -260,9 +260,11 @@ pub extern "C" fn hm_ohos_inst_import_sileo_deb(deb_path: *const c_char) -> *mut
 pub extern "C" fn hm_ohos_inst_set_feature_flags(
     wallpaper_enabled: bool,
     widgets_enabled: bool,
+    device_model: *const c_char,
 ) -> *mut c_char {
+    let model = cstr(device_model);
     match OhosInstallerEngine::get()
-        .and_then(|eng| eng.set_feature_flags(wallpaper_enabled, widgets_enabled))
+        .and_then(|eng| eng.set_feature_flags(wallpaper_enabled, widgets_enabled, model))
     {
         Ok(flags) => ok_json(serde_json::to_value(flags).unwrap_or_default()),
         Err(e) => err_json(e),

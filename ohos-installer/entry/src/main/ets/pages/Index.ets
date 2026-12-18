@@ -4,7 +4,15 @@ import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { productViewManager } from '@kit.AppGalleryKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
-import { curves, SymbolGlyphModifier, window } from '@kit.ArkUI';
+import { curves, display, SymbolGlyphModifier, window } from '@kit.ArkUI';
+import {
+  DEFAULT_DEVICE_MODEL,
+  DeviceCategory,
+  findDevicePreset,
+  formatAspectRatio,
+  RankedDevicePreset,
+  rankDevicesForHost
+} from '../model/DevicePresets';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CheckItemRow, SectionHeader } from '../components/CommonRows';
@@ -103,6 +111,10 @@ struct Index {
   @State jobCancelling: boolean = false;
   @State exportingLogs: boolean = false;
   @State featuresSaving: boolean = false;
+  @State devicePickerVisible: boolean = false;
+  @State deviceCategoryFilter: 'all' | DeviceCategory = 'all';
+  @State hostScreenW: number = 1272;
+  @State hostScreenH: number = 2860;
   @State rootfsTreeSheetVisible: boolean = false;
   @State rootfsTreeLoading: boolean = false;
   @State rootfsTreeError: string = '';
@@ -1306,6 +1318,7 @@ struct Index {
     }
     const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
     const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
+    const curModel = this.snapshot.features?.deviceModel ?? DEFAULT_DEVICE_MODEL;
     const nextWallpaper = kind === 'wallpaper' ? enabled : curWallpaper;
     const nextWidgets = kind === 'widgets' ? enabled : curWidgets;
     if (nextWallpaper === curWallpaper && nextWidgets === curWidgets) {
@@ -1313,7 +1326,7 @@ struct Index {
     }
     this.featuresSaving = true;
     try {
-      await setFeatureFlags(nextWallpaper, nextWidgets);
+      await setFeatureFlags(nextWallpaper, nextWidgets, curModel);
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
     } catch (err) {
@@ -1322,6 +1335,164 @@ struct Index {
     } finally {
       this.featuresSaving = false;
     }
+  }
+
+  private captureHostScreenSize(): void {
+    try {
+      const d = display.getDefaultDisplaySync();
+      if (d && d.width > 0 && d.height > 0) {
+        this.hostScreenW = Math.round(Math.min(d.width, d.height));
+        this.hostScreenH = Math.round(Math.max(d.width, d.height));
+      }
+    } catch (_) {}
+  }
+
+  private openDevicePicker(): void {
+    this.captureHostScreenSize();
+    this.devicePickerVisible = true;
+  }
+
+  private async onSelectDeviceModel(model: string): Promise<void> {
+    if (!this.snapshot || this.featuresSaving) {
+      return;
+    }
+    const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
+    const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
+    this.devicePickerVisible = false;
+    this.featuresSaving = true;
+    try {
+      await setFeatureFlags(curWallpaper, curWidgets, model);
+      await this.refreshSnapshotNow();
+      this.showToast(this.tr($r('app.string.features_saved_toast')));
+    } catch (err) {
+      await this.refreshSnapshotNow();
+      this.showToast(this.tr($r('app.string.features_save_failed'), String(err)));
+    } finally {
+      this.featuresSaving = false;
+    }
+  }
+
+  private displayTagLabel(tag: 'island' | 'notch' | 'home' | 'pad'): Resource {
+    if (tag === 'island') return $r('app.string.features_device_tag_island');
+    if (tag === 'notch') return $r('app.string.features_device_tag_notch');
+    if (tag === 'home') return $r('app.string.features_device_tag_home');
+    return $r('app.string.features_device_tag_pad');
+  }
+
+  @Builder
+  private devicePickerSheet() {
+    Column({ space: 12 }) {
+      Row() {
+        Text($r('app.string.features_device_picker_title'))
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+        Blank()
+        Button() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(16)
+            .fontColor([$r('app.color.text_secondary')])
+        }
+        .type(ButtonType.Circle)
+        .width(32)
+        .height(32)
+        .backgroundColor($r('app.color.inset_background'))
+        .onClick(() => {
+          this.devicePickerVisible = false;
+        })
+      }
+      .width('100%')
+
+      Text(this.tr(
+        $r('app.string.features_device_host_screen'),
+        `${this.hostScreenW} × ${this.hostScreenH}`,
+        formatAspectRatio(this.hostScreenW, this.hostScreenH)
+      ))
+        .fontSize(12.5)
+        .fontColor($r('app.color.text_secondary'))
+        .width('100%')
+
+      Row({ space: 8 }) {
+        ForEach(['all', 'iphone', 'ipad'] as Array<'all' | DeviceCategory>, (cat: 'all' | DeviceCategory) => {
+          Button(cat === 'all' ? $r('app.string.features_device_filter_all') : (cat === 'iphone' ? 'iPhone' : 'iPad'))
+            .height(30)
+            .fontSize(12.5)
+            .fontWeight(this.deviceCategoryFilter === cat ? FontWeight.Medium : FontWeight.Normal)
+            .borderRadius(15)
+            .padding({ left: 14, right: 14 })
+            .backgroundColor(this.deviceCategoryFilter === cat
+              ? $r('sys.color.ohos_id_color_emphasize')
+              : $r('app.color.inset_background'))
+            .fontColor(this.deviceCategoryFilter === cat
+              ? '#FFFFFF'
+              : $r('app.color.text_primary'))
+            .onClick(() => {
+              this.deviceCategoryFilter = cat;
+            })
+        }, (cat: string) => cat)
+      }
+      .width('100%')
+
+      List({ space: 8 }) {
+        ForEach(
+          rankDevicesForHost(this.hostScreenW, this.hostScreenH, this.deviceCategoryFilter),
+          (item: RankedDevicePreset) => {
+            ListItem() {
+              Row({ space: 12 }) {
+                Column({ space: 3 }) {
+                  Row({ space: 6 }) {
+                    Text(item.preset.name)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('app.color.text_primary'))
+                    if (item.recommended) {
+                      Text($r('app.string.features_device_badge_recommended'))
+                        .fontSize(10.5)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor('#FFFFFF')
+                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        .borderRadius(6)
+                        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+                    }
+                  }
+                  Text(`${item.preset.width}×${item.preset.height} · ${item.aspectLabel} · ${item.preset.model}`)
+                    .fontSize(12)
+                    .fontFamily('monospace')
+                    .fontColor($r('app.color.text_secondary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(this.displayTagLabel(item.preset.displayTag))
+                    .fontSize(11)
+                    .fontColor($r('app.color.text_secondary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                if ((this.snapshot?.features?.deviceModel || DEFAULT_DEVICE_MODEL) === item.preset.model) {
+                  SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                    .fontSize(22)
+                    .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+                }
+              }
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 11, bottom: 11 })
+              .backgroundColor($r('app.color.card_background'))
+              .borderRadius(14)
+              .onClick(() => {
+                this.onSelectDeviceModel(item.preset.model);
+              })
+            }
+          },
+          (item: RankedDevicePreset) => `${item.preset.model}-${this.deviceCategoryFilter}`
+        )
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .scrollBar(BarState.Off)
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 16, right: 16, top: 12, bottom: 16 })
   }
 
   private async onPickLocalSileoDeb(): Promise<void> {
@@ -3466,6 +3637,54 @@ struct Index {
         })
 
         Column({ space: 12 }) {
+          Row({ space: 10 }) {
+            Column({ space: 3 }) {
+              Row({ space: 8 }) {
+                Text($r('app.string.features_device_title'))
+                  .fontSize(14.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+                Blank()
+                Text(findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).name)
+                  .fontSize(13.5)
+                  .fontColor($r('app.color.text_secondary'))
+                  .maxLines(1)
+              }
+              .width('100%')
+
+              Text(`${findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).width}×${findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).height} · ${formatAspectRatio(findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).width, findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).height)} · ${findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).model}`)
+                .fontSize(12)
+                .fontFamily('monospace')
+                .fontColor($r('app.color.text_secondary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(16)
+              .fontColor([$r('app.color.text_secondary')])
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            if (!this.featuresSaving && !this.snapshot?.job.running) {
+              this.openDevicePicker();
+            }
+          })
+          .bindSheet(this.devicePickerVisible, this.devicePickerSheet(), {
+            height: SheetSize.LARGE,
+            showClose: false,
+            dragBar: true,
+            blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+            onDisappear: () => {
+              this.devicePickerVisible = false;
+            }
+          })
+
+          Divider().color($r('app.color.border_subtle'))
+
           Row({ space: 12 }) {
             Column({ space: 2 }) {
               Text($r('app.string.features_wallpaper_title'))
