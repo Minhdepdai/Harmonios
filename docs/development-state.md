@@ -1,3 +1,16 @@
+### 2026-12-18 真机验证（`vCode 1000816`–`1000818`）：打通 iOS 27 `com.apple.WebKit.Networking`（`NWURLSession`）全链路实时加载 `https://www.apple.com/`
+
+1. **根治 `com.apple.WebKit.Networking` 绕过 Rust HTTP/2 网络栈返回 `"Network is down"`**：
+   - **根因**：iOS 27 `com.apple.WebKit.Networking` 不再使用旧版 `__NSURLSessionLocal` / `__NSCFLocalDataTask`，而是使用 `Network.framework` 支持的新类 **`NWURLSession`** / **`NWURLSessionDataTask`**（拥有独立 `dataTaskWithRequest:` 与 `resume` 实现），导致此前仅 hook `NSURLSession` / `__NSCFLocal*` 的 [urlsession_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/urlsession_kit.cpp) 完全漏截，请求落回原生 CFNetwork 报 `NSPOSIXErrorDomain "Network is down"`。
+   - **修复**：在 [urlsession_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/urlsession_kit.cpp) 补充 swizzle `NWURLSession` / `__NSURLSessionLocal` / `__NSURLSessionTaskGroupForConfiguration` 的 `dataTaskWithRequest:`、`NSURLSession` 的 `dataTaskWithRequest:uniqueIdentifier:` / `_dataTaskWithRequest:delegate:`，以及 `NWURLSessionTask` / `NWURLSessionDataTask` / `NWURLSessionUploadTask` / `NWURLSessionDownloadTask` / `NSURLSessionDataTask` 的 `resume`/`cancel`/`response`/`error`/`state`。
+2. **修复 `URLSession:dataTask:didReceiveResponse:completionHandler:` 异步 `disposition` 回调**：
+   - **根因**：旧实现传入空操作 `NoopDispositionInvoke` 后立即同步调用 `didReceiveData:` 与 `didCompleteWithError:nil`；而 `WKNetworkSessionDelegate` 必须先将响应发给 `WebContent` -> `MobileSafari` 完成 `decidePolicyForNavigationResponse` 后才异步回调 `completionHandler(NSURLSessionResponseAllow)`，提前到达的 body/complete 会被 `NetworkResourceLoader` 丢弃。
+   - **修复**：改为携带 `pendingId` 的 `DispositionBlockBox`（`BLOCK_IS_GLOBAL`）+ `AsyncDispositionInvoke`，在 delegate 回调 `completionHandler(disposition)` 时再按 `disposition` 派发 `didReceiveData:` 与 `didCompleteWithError:` 并释放对象。
+3. **真机验证（`MRT-AL10`, `vCode 1000818`）**：
+   - Safari 打开 `https://www.apple.com/` 通过 `NWURLSession` -> Rust HTTP/2 栈连续完成 **41+ 次真实 HTTPS 请求**（`252 KB` 首页 HTML、CSS、`SF-Pro` `.woff2` 字体、`ComponentMap`/`HpViewport`/`AnimSystemModel` 等 JS 模块、`favicon.ico`，全部 `status=200, disp=1`）；
+   - `com.apple.WebKit.WebContent` 完整解析 DOM、加载字体并执行真实 JavaScript（页面 JS 计算出视口 `bw=402&bh=904` 并上报），且 `WKScrollView` 已获得可滚动布局（上滑可折叠 Safari 底栏）；
+   - **尚未完成（最后一步）**：网页内容区域目前仍呈空白，需继续排查 `WebContent` / `GPU` 跨进程图元绘制与 `IOSurface` / `RemoteLayerTree` 合成显示。
+
 ### 2026-12-18 真机验证（`vCode 1000805`–`1000809`）：根治 WebKit Mach IPC 死锁（`EVFILT_USER`）、HarmonyOS 5 GB `RSS_THRESHOLD_KILLER` 与 `LinkSecurity` Swift 空指针崩溃
 
 1. **根治原生 WebKit 四进程 Mach IPC 永久阻塞（`MobileSafari` <-> `WebContent` / `GPU` / `Networking`）**：

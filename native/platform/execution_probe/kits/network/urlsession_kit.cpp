@@ -128,9 +128,26 @@ struct GlobalDispositionBlock {
     GlobalDispositionBlockDesc *descriptor;
 };
 
+struct DispositionBlockBox {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *, int64_t);
+    GlobalDispositionBlockDesc *descriptor;
+    uint64_t pendingId;
+};
+
+struct PendingDispositionDelivery {
+    LiveUrlTask live;
+    void *delegate = nullptr;
+    void *nsData = nullptr;
+    size_t bodySize = 0;
+};
+
 void NoopDispositionInvoke(void *, int64_t) {}
 
 GlobalDispositionBlockDesc gDispositionBlockDesc {0, sizeof(GlobalDispositionBlock)};
+GlobalDispositionBlockDesc gAsyncDispositionBlockDesc {0, sizeof(DispositionBlockBox)};
 
 struct UrlSessionGuestState {
     bool installed = false;
@@ -140,6 +157,9 @@ struct UrlSessionGuestState {
     void (*dispatchAfterF)(uint64_t, void *, void *, void (*)(void *)) = nullptr;
     void *(*dispatchGetGlobalQueue)(long, unsigned long) = nullptr;
     void *origDataTaskReq = nullptr;
+    std::unordered_map<void *, void *> origLocalDataTaskReqByCls;
+    void *origDataTaskReqUid = nullptr;
+    void *origDataTaskReqDel = nullptr;
     void *origDataTaskReqCb = nullptr;
     void *origDataTaskUrl = nullptr;
     void *origDataTaskUrlCb = nullptr;
@@ -174,6 +194,9 @@ std::unordered_map<void *, int64_t> gTaskStateByPtr;
 
 std::unordered_map<void *, uint64_t> gReqIdByTaskPtr;
 std::unordered_map<uint64_t, LiveUrlTask> gLiveTasks;
+std::unordered_map<uint64_t, PendingDispositionDelivery> gAwaitingDisposition;
+std::deque<std::unique_ptr<DispositionBlockBox>> gDispositionBoxes;
+std::atomic<uint64_t> gNextDispositionId {1};
 std::unordered_map<uint64_t, WeatherKitRequestMeta> gWeatherKitReqs;
 std::deque<PendingHttpResponse> gPendingResps;
 std::atomic<uint32_t> gPendingRespCount {0};
@@ -929,6 +952,56 @@ void HookTaskCancel(void *self, void *cmd)
     }
 }
 
+void *HookLocalDataTaskReq(void *self, void *cmd, void *req)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    auto &gs = gUrlSessionGuest.current();
+    void *cls = calls.getObjectClass(self);
+    void *orig = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gs.origLocalDataTaskReqByCls.find(cls);
+        if (it != gs.origLocalDataTaskReqByCls.end()) orig = it->second;
+    }
+    if (!orig) orig = gs.origDataTaskReq;
+    if (!orig) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req);
+    if (task && req) {
+        RegisterLiveTask(calls, self, task, req, nullptr, nullptr);
+    }
+    return task;
+}
+
+void *HookDataTaskReqUid(void *self, void *cmd, void *req, void *uid)
+{
+    GuestX18Guard guard;
+    void *orig = gUrlSessionGuest.current().origDataTaskReqUid;
+    if (!orig) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req, uid);
+    if (task && req) {
+        GuestSceneCalls calls;
+        RegisterLiveTask(calls, self, task, req, nullptr, nullptr);
+    }
+    return task;
+}
+
+void *HookDataTaskReqDel(void *self, void *cmd, void *req, void *del)
+{
+    GuestX18Guard guard;
+    void *orig = gUrlSessionGuest.current().origDataTaskReqDel;
+    if (!orig) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req, del);
+    if (task && req) {
+        GuestSceneCalls calls;
+        RegisterLiveTask(calls, self, task, req, nullptr, nullptr);
+    }
+    return task;
+}
+
 void *HookDataTaskReq(void *self, void *cmd, void *req)
 {
     GuestX18Guard guard;
@@ -1257,6 +1330,10 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
     gs.dispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
     gs.origDataTaskReq = SwizzleInstanceMethod(calls, sessCls,
         "dataTaskWithRequest:", reinterpret_cast<void *>(HookDataTaskReq));
+    gs.origDataTaskReqUid = SwizzleInstanceMethod(calls, sessCls,
+        "dataTaskWithRequest:uniqueIdentifier:", reinterpret_cast<void *>(HookDataTaskReqUid));
+    gs.origDataTaskReqDel = SwizzleInstanceMethod(calls, sessCls,
+        "_dataTaskWithRequest:delegate:", reinterpret_cast<void *>(HookDataTaskReqDel));
     gs.origDataTaskReqCb = SwizzleInstanceMethod(calls, sessCls,
         "dataTaskWithRequest:completionHandler:", reinterpret_cast<void *>(HookDataTaskReqCb));
     gs.origDataTaskUrl = SwizzleInstanceMethod(calls, sessCls,
@@ -1275,11 +1352,32 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
         "downloadTaskWithURL:", reinterpret_cast<void *>(HookDownloadTaskUrl));
     gs.origDownloadTaskUrlCb = SwizzleInstanceMethod(calls, sessCls,
         "downloadTaskWithURL:completionHandler:", reinterpret_cast<void *>(HookDownloadTaskUrlCb));
-    // Also proactively swizzle concrete CFNetwork task classes so tasks created
-    // through private factories (__NSURLSessionLocal / Swift async URLSession.data(for:))
-    // are intercepted on -resume even if the base NSURLSession factory wasn't called.
+    // Also swizzle concrete CFNetwork / Network.framework session & task-group classes
+    // used by iOS 27 WebKit.Networking (NWURLSession, __NSURLSessionLocal, etc.).
+    const char *extraSessClasses[] = {
+        "NWURLSession",
+        "__NSURLSessionLocal",
+        "__NSURLSessionTaskGroupForConfiguration",
+    };
+    for (const char *sc : extraSessClasses) {
+        if (void *c = calls.getClass(sc)) {
+            void *orig = SwizzleInstanceMethod(calls, c, "dataTaskWithRequest:", reinterpret_cast<void *>(HookLocalDataTaskReq));
+            if (orig && hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)) !=
+                        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(HookLocalDataTaskReq))) {
+                std::lock_guard<std::mutex> lock(gHttpMutex);
+                gs.origLocalDataTaskReqByCls[c] = orig;
+            }
+        }
+    }
+    // Also proactively swizzle concrete CFNetwork & Network.framework (NWURLSession*) task
+    // classes so tasks created through private factories or NWURLSession are intercepted on -resume.
     const char *taskClasses[] = {
         "NSURLSessionTask",
+        "NSURLSessionDataTask",
+        "NWURLSessionTask",
+        "NWURLSessionDataTask",
+        "NWURLSessionUploadTask",
+        "NWURLSessionDownloadTask",
         "__NSCFLocalSessionTask",
         "__NSCFLocalDataTask",
         "__NSCFLocalUploadTask",
@@ -1305,6 +1403,66 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
         "Installed NSURLSession -> HarmonyOS NetworkKit bridge (taskClasses=%{public}d)", swizzledTasks);
     return true;
+}
+
+void AsyncDispositionInvoke(void *rawBlock, int64_t disposition)
+{
+    if (!rawBlock) return;
+    GuestX18Guard guard;
+    auto *box = reinterpret_cast<DispositionBlockBox *>(rawBlock);
+    const uint64_t dispId = box->pendingId;
+    PendingDispositionDelivery item;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gAwaitingDisposition.find(dispId);
+        if (it != gAwaitingDisposition.end()) {
+            item = std::move(it->second);
+            gAwaitingDisposition.erase(it);
+            found = true;
+        }
+    }
+    if (!found) return;
+
+    GuestSceneCalls calls;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "HTTP disposition id=%{public}llu disp=%{public}lld bytes=%{public}zu",
+        static_cast<unsigned long long>(item.live.requestId),
+        static_cast<long long>(disposition),
+        item.bodySize);
+
+    if (item.delegate) {
+        if (disposition != 0) {
+            if (item.nsData && item.bodySize > 0 &&
+                GuestRespondsTo(calls, item.delegate, "URLSession:dataTask:didReceiveData:")) {
+                calls.callObjects(item.delegate, "URLSession:dataTask:didReceiveData:",
+                    item.live.session, item.live.task, item.nsData);
+            }
+            if (GuestRespondsTo(calls, item.delegate, "URLSession:task:didCompleteWithError:")) {
+                calls.callObjects(item.delegate, "URLSession:task:didCompleteWithError:",
+                    item.live.session, item.live.task, nullptr);
+            }
+        } else {
+            void *cancelErr = MakeGuestUrlError(calls, -999, "cancelled");
+            if (GuestRespondsTo(calls, item.delegate, "URLSession:task:didCompleteWithError:")) {
+                calls.callObjects(item.delegate, "URLSession:task:didCompleteWithError:",
+                    item.live.session, item.live.task, cancelErr);
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        gTaskResponseByPtr.erase(item.live.task);
+        gTaskErrorByPtr.erase(item.live.task);
+        gTaskStateByPtr.erase(item.live.task);
+    }
+    ReleaseGuestObj(calls, item.nsData);
+    ReleaseGuestObj(calls, item.delegate);
+    ReleaseGuestObj(calls, item.live.uploadData);
+    ReleaseGuestObj(calls, item.live.request);
+    ReleaseGuestObj(calls, item.live.task);
+    ReleaseGuestObj(calls, item.live.session);
 }
 
 bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
@@ -1406,10 +1564,39 @@ bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
                                 if (!gs.dispositionBlock.isa) {
                                     gs.dispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
                                 }
+                                const uint64_t dispId = gNextDispositionId.fetch_add(1, std::memory_order_relaxed);
+                                RetainGuestObj(calls, del);
+                                RetainGuestObj(calls, nsData);
+                                auto box = std::make_unique<DispositionBlockBox>(DispositionBlockBox {
+                                    gs.dispositionBlock.isa,
+                                    (1 << 28), // BLOCK_IS_GLOBAL
+                                    0,
+                                    AsyncDispositionInvoke,
+                                    &gAsyncDispositionBlockDesc,
+                                    dispId,
+                                });
+                                DispositionBlockBox *boxPtr = box.get();
+                                {
+                                    std::lock_guard<std::mutex> lock(gHttpMutex);
+                                    PendingDispositionDelivery pendingDel;
+                                    pendingDel.live = live;
+                                    pendingDel.delegate = del;
+                                    pendingDel.nsData = nsData;
+                                    pendingDel.bodySize = resp.body.size();
+                                    gAwaitingDisposition[dispId] = std::move(pendingDel);
+                                    gDispositionBoxes.push_back(std::move(box));
+                                    if (gDispositionBoxes.size() > 512) {
+                                        gDispositionBoxes.pop_front();
+                                    }
+                                }
                                 using RecvRespFn = void (*)(void *, void *, void *, void *, void *, void *);
                                 reinterpret_cast<RecvRespFn>(imp)(
                                     del, calls.selector("URLSession:dataTask:didReceiveResponse:completionHandler:"),
-                                    live.session, live.task, nsResp, &gs.dispositionBlock);
+                                    live.session, live.task, nsResp, boxPtr);
+                                // Remaining delivery (didReceiveData + didCompleteWithError + release)
+                                // is owned by AsyncDispositionInvoke once the delegate calls completionHandler.
+                                delivered = true;
+                                continue;
                             }
                         }
                         if (nsData && !resp.body.empty() &&
