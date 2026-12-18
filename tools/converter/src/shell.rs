@@ -180,7 +180,9 @@ pub fn cmd_shell(args: &[String]) -> Result<(), String> {
                 println!(
                     "Usage: harmonios shell [--device <id>] [--port <local_port>] [-c <command> | <command...>]\n\n\
                      Connects to the in-process iOS Darwin TTY server (tcp:{REMOTE_IOS_TTY_PORT}) over hdc fport.\n\
-                     Built-in iOS debug commands: ps, launchctl, ports, xpc, kill, vma, display, ls, cat, find, grep, sw_vers, sysctl."
+                     Standard commands: open, simctl, xcrun simctl, uiopen, input <tap|swipe|longpress|keyevent>,\n\
+                     wm size, ps, pgrep, pkill, kill, killall, top, launchctl, sleep, free, vm_stat, vmmap,\n\
+                     ls, cat, find, grep, wc, sort, uniq, cut, tr, sw_vers, sysctl."
                 );
                 return Ok(());
             }

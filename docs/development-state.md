@@ -1,3 +1,16 @@
+### 2026-12-18 iOS PTY 自动化测试 Shell 标准化改造（已本地单测与 OHOS 全量编译验证，待真机实测）
+
+1. **移除非标准自定义命令，替换为通用行业标准命令**：
+   - [pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs)：移除不通用的 `hidutil` / `display` / `vma` / `ports` / `xpc`：
+     - **触控与按键（`adb shell input` 通用规范）**：新增 `input tap <x> <y>`、`input doubletap`、`input longpress`、`input swipe`、`input drag`、`input keyevent`（支持 `home` / `back` / `app_switch` / `power` / `volume_up` / `volume_down` / `mute` / `spotlight` / `control_center` / `notification` 及标准 Android `KEYCODE_*` 与数字码）；`input text` 诚实返回硬件键盘 HID 注入暂未支持；
+     - **应用生命周期（macOS/Xcode/iOS 通用规范）**：新增 `open`（`-l`/`--list`/`-b`/`-a`）、`simctl` / `xcrun simctl`（`listapps`/`launch`/`terminate`/`status`/`location set`）并完善 `uiopen`，均接入 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 新增的 `extern "C" hm_ios_simulator_open_app_c` 真正触发 `SpringBoard` 拉起应用（而非仅打印路径）；
+     - **自动化脚本原语与系统检查（Unix/Darwin/Android 通用规范）**：新增 `sleep`、`pgrep`、`pkill`、`top`、`free`、`vm_stat`、`vmmap`、`pmap`、`wm size` / `wm density`、`sort`、`uniq`、`cut`、`tr`；增强 `grep`（`-i/-v/-c/-q/-n`）、`wc`（`-l/-w/-c`）、`launchctl`（吸收 `ports`）与命令链解析（支持 `||`、`&&`、`;` 与 `#` 注释），统一 `which` 与 Tab 补全表；
+   - [shell.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/shell.rs)：同步更新 `harmonios shell --help` 命令清单。
+2. **本地验证证据（尚未上机实测）**：
+   - `cargo test --manifest-path runtime/Cargo.toml darwin::pty::tests`：**2 passed / 0 failed**（0 warning）；
+   - `cargo test --manifest-path tools/converter/Cargo.toml --lib`：**92 passed / 0 failed**；
+   - `hvigorw assembleHap -p product=default -p module=harmonios@default --no-daemon`：`harmonios-runtime`（0 warning）+ `hmruntime` C++ + `harmonios` ArkTS + HAP 打包签名 **BUILD SUCCESSFUL**。
+
 ### 2026-12-18 零性能损耗代码清理与目录结构整理（已本地全量编译与单测验证，保留所有现有未提交改动）
 
 1. **废弃子模块、历史脚本与临时产物清理（释放 ~16 GB 磁盘，移除 182 个死文件）**：

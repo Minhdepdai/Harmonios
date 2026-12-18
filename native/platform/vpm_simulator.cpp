@@ -3114,6 +3114,12 @@ bool hm_ios_simulator_open_app(const std::string &bundleId)
     return true;
 }
 
+extern "C" bool hm_ios_simulator_open_app_c(const char *bundleId)
+{
+    if (!bundleId || bundleId[0] == '\0') return false;
+    return hm_ios_simulator_open_app(std::string(bundleId));
+}
+
 bool hm_ios_simulator_has_pending_open_app()
 {
     return g_pendingOpenAppSeq.load(std::memory_order_acquire) !=

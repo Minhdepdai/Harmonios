@@ -800,6 +800,17 @@ impl DarwinFs {
 }
 
 #[cfg(unix)]
+const SHELL_BUILTINS: &[&str] = &[
+    "basename", "cat", "cd", "clear", "cp", "cut", "date", "df", "dirname", "echo", "env", "exit",
+    "export", "false", "file", "find", "free", "grep", "head", "help", "hexdump", "history",
+    "hostname", "id", "input", "kill", "killall", "launchctl", "logout", "ls", "mkdir", "mv",
+    "open", "pgrep", "pkill", "pmap", "printf", "ps", "pwd", "reset", "rm", "seq", "simctl",
+    "sleep", "sort", "stat", "stty", "sw_vers", "sysctl", "tail", "top", "touch", "tr", "true",
+    "uiopen", "uname", "uniq", "unset", "uptime", "vm_stat", "vmmap", "wc", "which", "whoami",
+    "wm", "xcrun",
+];
+
+#[cfg(unix)]
 struct ShellState {
     fs: DarwinFs,
     cwd: String,
@@ -861,15 +872,7 @@ impl ShellState {
 
         let mut matches: Vec<String> = Vec::new();
         if is_first_word && !token.contains('/') {
-            const BUILTINS: &[&str] = &[
-                "basename", "cat", "cd", "clear", "cp", "date", "df", "dirname", "display",
-                "echo", "env", "exit", "export", "false", "file", "find", "grep", "head", "help",
-                "hexdump", "hidutil", "history", "hostname", "id", "kill", "killall", "launchctl",
-                "logout", "ls", "mkdir", "mv", "ports", "printf", "ps", "pwd", "reset", "rm",
-                "seq", "stat", "stty", "sw_vers", "sysctl", "tail", "touch", "true", "uiopen",
-                "uname", "unset", "uptime", "vma", "wc", "which", "whoami", "xpc",
-            ];
-            for &b in BUILTINS {
+            for &b in SHELL_BUILTINS {
                 if b.starts_with(token) {
                     matches.push(b.to_string());
                 }
@@ -1287,29 +1290,138 @@ fn split_shell_words(input: &str, st: &ShellState) -> Vec<String> {
     words
 }
 
-/// Split a command line on `;` and `&&`, then run each pipeline (`|`) and optional `>`/`>>` redirect.
 #[cfg(unix)]
-fn run_command_line(fd: i32, line: &str, st: &mut ShellState) -> bool {
-    for semi_seg in line.split(';') {
-        let and_parts: Vec<&str> = semi_seg.split("&&").collect();
-        for part in and_parts {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ChainOp {
+    Always,
+    And,
+    Or,
+}
+
+#[cfg(unix)]
+fn split_command_chain(line: &str) -> Vec<(ChainOp, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut next_op = ChainOp::Always;
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                cur.push(b as char);
+                cur.push(bytes[i + 1] as char);
+                i += 2;
                 continue;
             }
-            let (alive, out) = run_pipeline(trimmed, st);
-            if !out.is_empty() {
-                let _ = write_crlf(fd, &out);
+            if b == b'"' {
+                in_double = false;
             }
-            if !alive {
-                return false;
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            cur.push(b as char);
+            cur.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            cur.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            cur.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'#' && (cur.is_empty() || cur.ends_with(char::is_whitespace)) {
+            break;
+        }
+        if b == b';' {
+            let trimmed = cur.trim().to_string();
+            if !trimmed.is_empty() {
+                out.push((next_op, trimmed));
             }
-            if st.last_status != 0 {
-                break;
+            cur.clear();
+            next_op = ChainOp::Always;
+            i += 1;
+            continue;
+        }
+        if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+            let trimmed = cur.trim().to_string();
+            if !trimmed.is_empty() {
+                out.push((next_op, trimmed));
             }
+            cur.clear();
+            next_op = ChainOp::And;
+            i += 2;
+            continue;
+        }
+        if b == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+            let trimmed = cur.trim().to_string();
+            if !trimmed.is_empty() {
+                out.push((next_op, trimmed));
+            }
+            cur.clear();
+            next_op = ChainOp::Or;
+            i += 2;
+            continue;
+        }
+        cur.push(b as char);
+        i += 1;
+    }
+    let trimmed = cur.trim().to_string();
+    if !trimmed.is_empty() {
+        out.push((next_op, trimmed));
+    }
+    out
+}
+
+/// Evaluate a command line supporting `;`, `&&`, `||`, `#` comments, pipes (`|`), and `>`/`>>` redirects.
+#[cfg(unix)]
+fn eval_command_line<F>(line: &str, st: &mut ShellState, mut emit: F) -> bool
+where
+    F: FnMut(&str),
+{
+    for (op, part) in split_command_chain(line) {
+        match op {
+            ChainOp::Always => {}
+            ChainOp::And if st.last_status != 0 => continue,
+            ChainOp::Or if st.last_status == 0 => continue,
+            _ => {}
+        }
+        let (alive, out) = run_pipeline(&part, st);
+        if !out.is_empty() {
+            emit(&out);
+        }
+        if !alive {
+            return false;
         }
     }
     true
+}
+
+/// Split a command line on `;`, `&&`, and `||`, then run each pipeline (`|`) and optional `>`/`>>` redirect.
+#[cfg(unix)]
+fn run_command_line(fd: i32, line: &str, st: &mut ShellState) -> bool {
+    eval_command_line(line, st, |out| {
+        let _ = write_crlf(fd, out);
+    })
 }
 
 #[cfg(unix)]
@@ -1385,11 +1497,16 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
         "clear" | "reset" => (true, "\x1b[2J\x1b[H".to_string()),
         "help" => (
             true,
-            "Darwin/iOS shell built-ins:\n  \
-             ls, cd, pwd, cat, head, tail, grep, wc, find, stat, file, hexdump,\n  \
-             echo, printf, env, export, unset, which, history, clear, stty,\n  \
-             sw_vers, uname, sysctl, id, whoami, hostname, date, uptime, ps, df,\n  \
-             mkdir, touch, cp, mv, rm, seq, basename, dirname, exit\n"
+            "Standard Darwin/iOS & mobile automation commands:\n  \
+             Apps:     open, simctl, xcrun simctl, uiopen\n  \
+             Input:    input <tap|doubletap|longpress|swipe|drag|keyevent>\n  \
+             Display:  wm <size|density>\n  \
+             Process:  ps, pgrep, pkill, kill, killall, top, launchctl, sleep\n  \
+             Memory:   free, vm_stat, vmmap, pmap, df\n  \
+             System:   sw_vers, uname, sysctl, id, whoami, hostname, date, uptime, stty\n  \
+             Files:    ls, cd, pwd, cat, head, tail, grep, wc, sort, uniq, cut, tr,\n  \
+                       find, stat, file, hexdump, mkdir, touch, cp, mv, rm, seq,\n  \
+                       basename, dirname, echo, printf, env, export, unset, which, history, clear, exit\n"
                 .to_string(),
         ),
         "pwd" => (true, format!("{}\n", st.cwd)),
@@ -1534,14 +1651,35 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             let out = match sub {
                 "list" | "services" | "print" => crate::mach_hub::format_services_report(filter),
                 "storms" | "absent" => crate::mach_hub::format_storms_report(),
-                "pending" => crate::mach_hub::format_ports_report(None),
-                _ => "usage: launchctl <list|services|storms|pending> [filter]\n".to_string(),
+                "ports" | "pending" => {
+                    let pid_filter = filter.and_then(|s| s.parse::<u32>().ok());
+                    crate::mach_hub::format_ports_report(pid_filter)
+                }
+                _ => {
+                    st.last_status = 1;
+                    "usage: launchctl <list|print|ports|storms> [filter]\n".to_string()
+                }
             };
             (true, out)
         }
-        "ports" | "xpc" => {
-            let pid_filter = args.get(1).and_then(|s| s.parse::<u32>().ok());
-            (true, crate::mach_hub::format_ports_report(pid_filter))
+        "pgrep" => cmd_pgrep_pkill(false, args, st),
+        "pkill" => cmd_pgrep_pkill(true, args, st),
+        "sleep" => cmd_sleep(args, st),
+        "top" => cmd_top(st),
+        "free" => cmd_free(args),
+        "vm_stat" => cmd_vm_stat(),
+        "vmmap" | "pmap" => cmd_vmmap(cmd, st),
+        "wm" => cmd_wm(args, st),
+        "input" => cmd_input(args, st),
+        "open" | "uiopen" => cmd_open_app(cmd, args, st),
+        "simctl" => cmd_simctl(&args[1..], st),
+        "xcrun" => {
+            if args.get(1).map(|s| s.as_str()) == Some("simctl") {
+                cmd_simctl(&args[2..], st)
+            } else {
+                st.last_status = 1;
+                (true, "usage: xcrun simctl <listapps|launch|terminate|status|location> ...\n".to_string())
+            }
         }
         "kill" => {
             let mut sig = 15i32;
@@ -1616,201 +1754,6 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
                 (true, out)
             }
         }
-        "hidutil" => {
-            let send_touch = |finger: u32, phase: u32, x: f32, y: f32| {
-                #[cfg(target_env = "ohos")]
-                {
-                    extern "C" {
-                        fn hm_ios_simulator_touch_c(
-                            finger: u32,
-                            phase: u32,
-                            norm_x: f32,
-                            norm_y: f32,
-                            time_ns: u64,
-                        );
-                    }
-                    unsafe {
-                        hm_ios_simulator_touch_c(finger, phase, x, y, 0);
-                    }
-                }
-                #[cfg(not(target_env = "ohos"))]
-                {
-                    super::iokit_sim::inject_hid_touch(finger, phase, x, y, 0);
-                }
-            };
-            let now_ns = || {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0)
-            };
-            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            match sub {
-                "home" => {
-                    // iPhone17,1 uses the FaceID bottom-edge Home indicator swipe.
-                    let steps = 18u64;
-                    send_touch(0, 0, 0.5, 0.99);
-                    for s in 1..steps {
-                        std::thread::sleep(std::time::Duration::from_millis(8));
-                        let t = s as f32 / steps as f32;
-                        send_touch(0, 1, 0.5, 0.99 - 0.34 * t);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                    send_touch(0, 2, 0.5, 0.65);
-                    (true, "hidutil: home swipe (0.500,0.990) -> (0.500,0.650)\n".to_string())
-                }
-                "lock" | "power" | "volup" | "voldown" => {
-                    let usage: u32 = match sub {
-                        "lock" | "power" => 0x30,
-                        "volup" => 0xE9,
-                        "voldown" => 0xEA,
-                        _ => 0x40,
-                    };
-                    super::iokit_sim::inject_hid_button(0x0C, usage, true, now_ns());
-                    std::thread::sleep(std::time::Duration::from_millis(60));
-                    super::iokit_sim::inject_hid_button(0x0C, usage, false, now_ns());
-                    (true, format!("hidutil: pressed {sub} (0x0c/0x{usage:02x})\n"))
-                }
-                "tap" if args.len() >= 4 => {
-                    let x = args[2].parse::<f32>().unwrap_or(-1.0);
-                    let y = args[3].parse::<f32>().unwrap_or(-1.0);
-                    if x < 0.0 || y < 0.0 {
-                        st.last_status = 1;
-                        (true, "usage: hidutil tap <x> <y> (normalized 0..1 or pixels)\n".to_string())
-                    } else {
-                        let dm = super::iokit_sim::render_display_metrics();
-                        let (w, h) = (dm.native_width, dm.native_height);
-                        let nx = if x > 1.0 { (x / w.max(1) as f32).clamp(0.0, 1.0) } else { x };
-                        let ny = if y > 1.0 { (y / h.max(1) as f32).clamp(0.0, 1.0) } else { y };
-                        send_touch(0, 0, nx, ny);
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        send_touch(0, 2, nx, ny);
-                        (true, format!("hidutil: tap ({nx:.3}, {ny:.3})\n"))
-                    }
-                }
-                "swipe" if args.len() >= 6 => {
-                    let x1 = args[2].parse::<f32>().unwrap_or(0.5);
-                    let y1 = args[3].parse::<f32>().unwrap_or(0.5);
-                    let x2 = args[4].parse::<f32>().unwrap_or(0.5);
-                    let y2 = args[5].parse::<f32>().unwrap_or(0.5);
-                    let dur_ms = args.get(6).and_then(|s| s.parse::<u64>().ok()).unwrap_or(200).clamp(40, 2000);
-                    let dm = super::iokit_sim::render_display_metrics();
-                    let (w, h) = (dm.native_width, dm.native_height);
-                    let norm = |v: f32, max: u32| if v > 1.0 { (v / max.max(1) as f32).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) };
-                    let (nx1, ny1, nx2, ny2) = (norm(x1, w), norm(y1, h), norm(x2, w), norm(y2, h));
-                    let steps = (dur_ms / 8).clamp(4, 150);
-                    send_touch(0, 0, nx1, ny1);
-                    for s in 1..steps {
-                        std::thread::sleep(std::time::Duration::from_millis(dur_ms / steps));
-                        let t = s as f32 / steps as f32;
-                        send_touch(0, 1, nx1 + (nx2 - nx1) * t, ny1 + (ny2 - ny1) * t);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(dur_ms / steps));
-                    send_touch(0, 2, nx2, ny2);
-                    (true, format!("hidutil: swipe ({nx1:.3},{ny1:.3}) -> ({nx2:.3},{ny2:.3}) {dur_ms}ms\n"))
-                }
-                _ => {
-                    st.last_status = 1;
-                    (true, "usage: hidutil <home|lock|volup|voldown|tap x y|swipe x1 y1 x2 y2 [ms]>\n".to_string())
-                }
-            }
-        }
-        "uiopen" => {
-            let list_only = args.iter().any(|a| a == "--list" || a == "-l");
-            if list_only || args.len() < 2 {
-                let root = super::vpm_proc::ios_root();
-                let apps = crate::ios_apps::scan_ios_root_apps(Path::new(&root), None);
-                let mut out = format!("{:<38} {}\n", "BUNDLE_ID", "NAME");
-                for app in &apps {
-                    out.push_str(&format!("{:<38} {}\n", app.bundle_id, app.name));
-                }
-                out.push_str(&format!("Total: {} apps\n", apps.len()));
-                (true, out)
-            } else {
-                let target = args
-                    .iter()
-                    .skip(1)
-                    .find(|a| !a.starts_with('-'))
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                if target.is_empty() {
-                    st.last_status = 1;
-                    (true, "usage: uiopen [--list | -b <bundle-id>]\n".to_string())
-                } else {
-                    let root = super::vpm_proc::ios_root();
-                    let apps = crate::ios_apps::scan_ios_root_apps(Path::new(&root), None);
-                    if let Some(app) = apps.iter().find(|a| {
-                        a.bundle_id.eq_ignore_ascii_case(target)
-                            || a.name.eq_ignore_ascii_case(target)
-                    }) {
-                        (
-                            true,
-                            format!(
-                                "uiopen: found {} ({}) at {}\n",
-                                app.bundle_id, app.name, app.app_path
-                            ),
-                        )
-                    } else {
-                        st.last_status = 1;
-                        (true, format!("uiopen: app not found: {target}\n"))
-                    }
-                }
-            }
-        }
-        "vma" => {
-            match std::fs::read_to_string("/proc/self/maps") {
-                Ok(maps) => {
-                    let mut total = 0usize;
-                    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
-                    for line in maps.lines() {
-                        total += 1;
-                        let label = line
-                            .split_whitespace()
-                            .nth(5)
-                            .map(|p| {
-                                if p.starts_with('/') {
-                                    p.rsplit('/').next().unwrap_or(p).to_string()
-                                } else {
-                                    p.to_string()
-                                }
-                            })
-                            .unwrap_or_else(|| "[anon]".to_string());
-                        *by_kind.entry(label).or_insert(0) += 1;
-                    }
-                    let mut top: Vec<(String, usize)> = by_kind.into_iter().collect();
-                    top.sort_by(|a, b| b.1.cmp(&a.1));
-                    let mut out = format!("Total host VMAs: {total} (Linux limit ~65530)\n");
-                    for (name, cnt) in top.iter().take(15) {
-                        out.push_str(&format!("  {:>6}  {}\n", cnt, name));
-                    }
-                    (true, out)
-                }
-                Err(e) => {
-                    st.last_status = 1;
-                    (true, format!("vma: cannot read /proc/self/maps: {e}\n"))
-                }
-            }
-        }
-        "display" => {
-            let procs = super::vpm_proc::snapshot_processes();
-            let live_procs = procs.iter().filter(|p| !p.exited).count();
-            let mem = super::sysctl::host_memory_pressure_snapshot();
-            let ios_root = super::vpm_proc::ios_root();
-            (
-                true,
-                format!(
-                    "ios_root:       {}\nlive_procs:     {}\nhost_vmas:      {} / 65530\nmem_avail_mb:   {} / {}\nmemorystatus:   {}% (pressure={})\ntty_port:       127.0.0.1:{}\n",
-                    ios_root,
-                    live_procs,
-                    mem.vma_count,
-                    mem.mem_avail_kb / 1024,
-                    mem.mem_total_kb / 1024,
-                    mem.memorystatus_level,
-                    mem.pressure_level,
-                    IOS_TTY_SERVER_PORT
-                ),
-            )
-        }
         "df" => (
             true,
             "Filesystem     Size   Used  Avail Capacity  Mounted on\n/dev/disk0s1s1 256Gi   98Gi  158Gi    39%   /\n/dev/disk0s1s2 256Gi   98Gi  158Gi    39%   /private/var\n"
@@ -1860,10 +1803,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
         "which" => {
             let mut out = String::new();
             for arg in &args[1..] {
-                if matches!(
-                    arg.as_str(),
-                    "zsh" | "sh" | "ls" | "cd" | "pwd" | "cat" | "grep" | "uname" | "sw_vers" | "sysctl" | "ps" | "id" | "env"
-                ) {
+                if matches!(arg.as_str(), "zsh" | "sh") || SHELL_BUILTINS.contains(&arg.as_str()) {
                     out.push_str(&format!("/usr/bin/{arg}\n"));
                 } else {
                     st.last_status = 1;
@@ -2044,15 +1984,31 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             (true, out)
         }
         "grep" => {
-            let ignore_case = args.iter().any(|a| a == "-i");
-            let positional: Vec<&str> = args[1..]
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(|s| s.as_str())
-                .collect();
+            let mut ignore_case = false;
+            let mut invert = false;
+            let mut count_only = false;
+            let mut quiet = false;
+            let mut line_numbers = false;
+            let mut positional: Vec<&str> = Vec::new();
+            for a in &args[1..] {
+                if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+                    for ch in a[1..].chars() {
+                        match ch {
+                            'i' => ignore_case = true,
+                            'v' => invert = true,
+                            'c' => count_only = true,
+                            'q' => quiet = true,
+                            'n' => line_numbers = true,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    positional.push(a.as_str());
+                }
+            }
             let Some(&pattern) = positional.first() else {
                 st.last_status = 2;
-                return (true, "usage: grep [-i] pattern [file]\n".to_string());
+                return (true, "usage: grep [-ivcqn] pattern [file]\n".to_string());
             };
             let content = if let Some(&f) = positional.get(1) {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
@@ -2068,24 +2024,56 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             };
             let pat_lc = pattern.to_ascii_lowercase();
             let mut out = String::new();
-            for ln in content.lines() {
-                let hit = if ignore_case {
+            let mut hits = 0usize;
+            for (idx, ln) in content.lines().enumerate() {
+                let matched = if ignore_case {
                     ln.to_ascii_lowercase().contains(&pat_lc)
                 } else {
                     ln.contains(pattern)
                 };
-                if hit {
-                    out.push_str(ln);
-                    out.push('\n');
+                if matched ^ invert {
+                    hits += 1;
+                    if !quiet && !count_only {
+                        if line_numbers {
+                            out.push_str(&format!("{}:{ln}\n", idx + 1));
+                        } else {
+                            out.push_str(ln);
+                            out.push('\n');
+                        }
+                    }
                 }
             }
-            if out.is_empty() {
+            if hits == 0 {
                 st.last_status = 1;
             }
-            (true, out)
+            if quiet {
+                (true, String::new())
+            } else if count_only {
+                (true, format!("{hits}\n"))
+            } else {
+                (true, out)
+            }
         }
         "wc" => {
-            let content = if let Some(f) = args.iter().skip(1).find(|a| !a.starts_with('-')) {
+            let mut show_l = false;
+            let mut show_w = false;
+            let mut show_c = false;
+            let mut file_arg: Option<&str> = None;
+            for a in &args[1..] {
+                if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+                    for ch in a[1..].chars() {
+                        match ch {
+                            'l' => show_l = true,
+                            'w' => show_w = true,
+                            'c' => show_c = true,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    file_arg = Some(a.as_str());
+                }
+            }
+            let content = if let Some(f) = file_arg {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
                 match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
                     Some(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -2100,8 +2088,26 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
             let lines = content.lines().count();
             let words = content.split_whitespace().count();
             let bytes = content.len();
-            (true, format!("{lines:8}{words:8}{bytes:8}\n"))
+            if !show_l && !show_w && !show_c {
+                (true, format!("{lines:8}{words:8}{bytes:8}\n"))
+            } else {
+                let mut parts = Vec::new();
+                if show_l {
+                    parts.push(lines.to_string());
+                }
+                if show_w {
+                    parts.push(words.to_string());
+                }
+                if show_c {
+                    parts.push(bytes.to_string());
+                }
+                (true, format!("{}\n", parts.join(" ")))
+            }
         }
+        "sort" => cmd_sort(args, stdin_buf, st),
+        "uniq" => cmd_uniq(args, stdin_buf, st),
+        "cut" => cmd_cut(args, stdin_buf, st),
+        "tr" => cmd_tr(args, stdin_buf, st),
         "mkdir" => {
             for a in args[1..].iter().filter(|a| !a.starts_with('-')) {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
@@ -2316,6 +2322,1018 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
     }
 }
 
+#[cfg(unix)]
+fn sim_send_touch(finger: u32, phase: u32, x: f32, y: f32) {
+    #[cfg(target_env = "ohos")]
+    {
+        extern "C" {
+            fn hm_ios_simulator_touch_c(
+                finger: u32,
+                phase: u32,
+                norm_x: f32,
+                norm_y: f32,
+                time_ns: u64,
+            );
+        }
+        unsafe {
+            hm_ios_simulator_touch_c(finger, phase, x, y, 0);
+        }
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        super::iokit_sim::inject_hid_touch(finger, phase, x, y, 0);
+    }
+}
+
+#[cfg(unix)]
+fn sim_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn sim_normalize_coord(v: f32, max_px: u32) -> f32 {
+    if v > 1.0 {
+        (v / max_px.max(1) as f32).clamp(0.0, 1.0)
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(unix)]
+fn sim_swipe(x1: f32, y1: f32, x2: f32, y2: f32, dur_ms: u64, hold_end_ms: u64) {
+    let steps = (dur_ms / 8).clamp(4, 150);
+    let step_ms = (dur_ms / steps).max(1);
+    sim_send_touch(0, 0, x1, y1);
+    for s in 1..steps {
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
+        let t = s as f32 / steps as f32;
+        sim_send_touch(0, 1, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(step_ms));
+    sim_send_touch(0, 1, x2, y2);
+    if hold_end_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(hold_end_ms));
+    }
+    sim_send_touch(0, 2, x2, y2);
+}
+
+#[cfg(unix)]
+fn sim_open_app_bundle(bundle_id: &str) -> bool {
+    #[cfg(target_env = "ohos")]
+    {
+        extern "C" {
+            fn hm_ios_simulator_open_app_c(bundle_id: *const std::ffi::c_char) -> bool;
+        }
+        let Ok(cstr) = std::ffi::CString::new(bundle_id) else {
+            return false;
+        };
+        unsafe { hm_ios_simulator_open_app_c(cstr.as_ptr()) }
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        !bundle_id.is_empty()
+    }
+}
+
+#[cfg(unix)]
+fn sim_set_location(lat: f64, lon: f64) {
+    #[cfg(target_env = "ohos")]
+    {
+        extern "C" {
+            fn hm_ios_simulator_set_host_location(
+                latitude: f64,
+                longitude: f64,
+                altitude: f64,
+                accuracy: f64,
+                speed: f64,
+                course: f64,
+                timestamp_ms: i64,
+                city: *const std::ffi::c_char,
+                state: *const std::ffi::c_char,
+                country: *const std::ffi::c_char,
+                country_code: *const std::ffi::c_char,
+                sub_locality: *const std::ffi::c_char,
+                street: *const std::ffi::c_char,
+                postal_code: *const std::ffi::c_char,
+            );
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        unsafe {
+            hm_ios_simulator_set_host_location(
+                lat,
+                lon,
+                0.0,
+                10.0,
+                0.0,
+                -1.0,
+                ts_ms,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        let _ = (lat, lon);
+    }
+}
+
+#[cfg(unix)]
+fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) {
+    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    let dm = super::iokit_sim::render_display_metrics();
+    let (w, h) = (dm.native_width, dm.native_height);
+
+    match sub {
+        "tap" if args.len() >= 4 => {
+            let x = args[2].parse::<f32>().unwrap_or(-1.0);
+            let y = args[3].parse::<f32>().unwrap_or(-1.0);
+            if x < 0.0 || y < 0.0 {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: input tap <x> <y> (normalized 0..1 or pixels)\n".to_string(),
+                );
+            }
+            let nx = sim_normalize_coord(x, w);
+            let ny = sim_normalize_coord(y, h);
+            sim_send_touch(0, 0, nx, ny);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            sim_send_touch(0, 2, nx, ny);
+            (true, format!("tap ({nx:.3}, {ny:.3})\n"))
+        }
+        "doubletap" if args.len() >= 4 => {
+            let x = args[2].parse::<f32>().unwrap_or(-1.0);
+            let y = args[3].parse::<f32>().unwrap_or(-1.0);
+            if x < 0.0 || y < 0.0 {
+                st.last_status = 1;
+                return (true, "usage: input doubletap <x> <y>\n".to_string());
+            }
+            let nx = sim_normalize_coord(x, w);
+            let ny = sim_normalize_coord(y, h);
+            for i in 0..2 {
+                sim_send_touch(0, 0, nx, ny);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                sim_send_touch(0, 2, nx, ny);
+                if i == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(70));
+                }
+            }
+            (true, format!("doubletap ({nx:.3}, {ny:.3})\n"))
+        }
+        "longpress" if args.len() >= 4 => {
+            let x = args[2].parse::<f32>().unwrap_or(-1.0);
+            let y = args[3].parse::<f32>().unwrap_or(-1.0);
+            if x < 0.0 || y < 0.0 {
+                st.last_status = 1;
+                return (true, "usage: input longpress <x> <y> [ms]\n".to_string());
+            }
+            let dur_ms = args
+                .get(4)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(600)
+                .clamp(100, 5000);
+            let nx = sim_normalize_coord(x, w);
+            let ny = sim_normalize_coord(y, h);
+            sim_send_touch(0, 0, nx, ny);
+            std::thread::sleep(std::time::Duration::from_millis(dur_ms));
+            sim_send_touch(0, 2, nx, ny);
+            (true, format!("longpress ({nx:.3}, {ny:.3}) {dur_ms}ms\n"))
+        }
+        "swipe" if args.len() >= 6 => {
+            let x1 = args[2].parse::<f32>().unwrap_or(0.5);
+            let y1 = args[3].parse::<f32>().unwrap_or(0.5);
+            let x2 = args[4].parse::<f32>().unwrap_or(0.5);
+            let y2 = args[5].parse::<f32>().unwrap_or(0.5);
+            let dur_ms = args
+                .get(6)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(200)
+                .clamp(40, 2000);
+            let (nx1, ny1, nx2, ny2) = (
+                sim_normalize_coord(x1, w),
+                sim_normalize_coord(y1, h),
+                sim_normalize_coord(x2, w),
+                sim_normalize_coord(y2, h),
+            );
+            sim_swipe(nx1, ny1, nx2, ny2, dur_ms, 0);
+            (
+                true,
+                format!("swipe ({nx1:.3},{ny1:.3}) -> ({nx2:.3},{ny2:.3}) {dur_ms}ms\n"),
+            )
+        }
+        "drag" | "draganddrop" if args.len() >= 6 => {
+            let x1 = args[2].parse::<f32>().unwrap_or(0.5);
+            let y1 = args[3].parse::<f32>().unwrap_or(0.5);
+            let x2 = args[4].parse::<f32>().unwrap_or(0.5);
+            let y2 = args[5].parse::<f32>().unwrap_or(0.5);
+            let dur_ms = args
+                .get(6)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(500)
+                .clamp(100, 3000);
+            let (nx1, ny1, nx2, ny2) = (
+                sim_normalize_coord(x1, w),
+                sim_normalize_coord(y1, h),
+                sim_normalize_coord(x2, w),
+                sim_normalize_coord(y2, h),
+            );
+            sim_send_touch(0, 0, nx1, ny1);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let steps = (dur_ms / 10).clamp(6, 150);
+            let step_ms = (dur_ms / steps).max(1);
+            for s in 1..=steps {
+                std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                let t = s as f32 / steps as f32;
+                sim_send_touch(0, 1, nx1 + (nx2 - nx1) * t, ny1 + (ny2 - ny1) * t);
+            }
+            sim_send_touch(0, 2, nx2, ny2);
+            (
+                true,
+                format!("drag ({nx1:.3},{ny1:.3}) -> ({nx2:.3},{ny2:.3}) {dur_ms}ms\n"),
+            )
+        }
+        "keyevent" | "key" if args.len() >= 3 => {
+            let key = args[2].to_ascii_lowercase();
+            match key.as_str() {
+                "home" | "keycode_home" | "3" => {
+                    sim_swipe(0.5, 0.99, 0.5, 0.65, 144, 0);
+                    (true, "keyevent home\n".to_string())
+                }
+                "back" | "keycode_back" | "4" => {
+                    sim_swipe(0.02, 0.50, 0.65, 0.50, 180, 0);
+                    (true, "keyevent back\n".to_string())
+                }
+                "app_switch" | "recents" | "switcher" | "keycode_app_switch" | "187" => {
+                    sim_swipe(0.5, 0.99, 0.5, 0.68, 220, 260);
+                    (true, "keyevent app_switch\n".to_string())
+                }
+                "spotlight" | "search" | "keycode_search" | "84" => {
+                    sim_swipe(0.5, 0.35, 0.5, 0.68, 180, 0);
+                    (true, "keyevent spotlight\n".to_string())
+                }
+                "control_center" => {
+                    sim_swipe(0.88, 0.02, 0.88, 0.40, 180, 0);
+                    (true, "keyevent control_center\n".to_string())
+                }
+                "notification" | "notifications" => {
+                    sim_swipe(0.25, 0.02, 0.25, 0.65, 200, 0);
+                    (true, "keyevent notification\n".to_string())
+                }
+                "power" | "lock" | "keycode_power" | "26" => {
+                    super::iokit_sim::inject_hid_button(0x0C, 0x30, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    super::iokit_sim::inject_hid_button(0x0C, 0x30, false, sim_now_ns());
+                    (true, "keyevent power\n".to_string())
+                }
+                "volup" | "volume_up" | "keycode_volume_up" | "24" => {
+                    super::iokit_sim::inject_hid_button(0x0C, 0xE9, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    super::iokit_sim::inject_hid_button(0x0C, 0xE9, false, sim_now_ns());
+                    (true, "keyevent volume_up\n".to_string())
+                }
+                "voldown" | "volume_down" | "keycode_volume_down" | "25" => {
+                    super::iokit_sim::inject_hid_button(0x0C, 0xEA, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    super::iokit_sim::inject_hid_button(0x0C, 0xEA, false, sim_now_ns());
+                    (true, "keyevent volume_down\n".to_string())
+                }
+                "mute" | "ringer" | "keycode_mute" | "164" => {
+                    super::iokit_sim::inject_hid_button(0x0B, 0x2F, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    super::iokit_sim::inject_hid_button(0x0B, 0x2F, false, sim_now_ns());
+                    (true, "keyevent mute\n".to_string())
+                }
+                _ => {
+                    st.last_status = 1;
+                    (
+                        true,
+                        format!(
+                            "input keyevent: unknown key '{key}'\n\
+                             supported: home, back, app_switch, power, volume_up, volume_down, mute, spotlight, control_center, notification\n"
+                        ),
+                    )
+                }
+            }
+        }
+        "text" => {
+            st.last_status = 1;
+            (
+                true,
+                "input text: hardware keyboard HID injection is not yet supported; use `input tap` on the on-screen keyboard\n"
+                    .to_string(),
+            )
+        }
+        _ => {
+            st.last_status = 1;
+            (
+                true,
+                "usage: input <tap x y | doubletap x y | longpress x y [ms] | swipe x1 y1 x2 y2 [ms] | drag x1 y1 x2 y2 [ms] | keyevent <key>>\n"
+                    .to_string(),
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+fn format_installed_apps_list() -> String {
+    let root = super::vpm_proc::ios_root();
+    let apps = crate::ios_apps::scan_ios_root_apps(Path::new(&root), None);
+    let mut out = format!("{:<38} {}\n", "BUNDLE_ID", "NAME");
+    for app in &apps {
+        out.push_str(&format!("{:<38} {}\n", app.bundle_id, app.name));
+    }
+    out.push_str(&format!("Total: {} apps\n", apps.len()));
+    out
+}
+
+#[cfg(unix)]
+fn resolve_app_bundle(target: &str) -> Option<(String, String)> {
+    let root = super::vpm_proc::ios_root();
+    let apps = crate::ios_apps::scan_ios_root_apps(Path::new(&root), None);
+    if let Some(app) = apps.iter().find(|a| {
+        a.bundle_id.eq_ignore_ascii_case(target) || a.name.eq_ignore_ascii_case(target)
+    }) {
+        return Some((app.bundle_id.clone(), app.name.clone()));
+    }
+    // Allow launching a raw bundle identifier (e.g. `com.apple.mobiletimer`) directly.
+    if target.contains('.') && !target.contains('/') && !target.contains(' ') {
+        return Some((target.to_string(), target.to_string()));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn cmd_open_app(cmd: &str, args: &[String], st: &mut ShellState) -> (bool, String) {
+    let list_only = args.iter().any(|a| a == "--list" || a == "-l");
+    if list_only || (cmd == "uiopen" && args.len() < 2) {
+        return (true, format_installed_apps_list());
+    }
+    let mut target: Option<&str> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-b" | "-a" => {
+                if i + 1 < args.len() {
+                    target = Some(args[i + 1].as_str());
+                    i += 2;
+                    continue;
+                }
+            }
+            s if !s.starts_with('-') => {
+                target = Some(s);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        st.last_status = 1;
+        return (
+            true,
+            format!("usage: {cmd} [--list | -b <bundle-id> | -a <app-name> | <bundle-id|name>]\n"),
+        );
+    };
+    let Some((bundle_id, display_name)) = resolve_app_bundle(target) else {
+        st.last_status = 1;
+        return (true, format!("{cmd}: app not found: {target}\n"));
+    };
+    if sim_open_app_bundle(&bundle_id) {
+        (true, format!("opened {bundle_id} ({display_name})\n"))
+    } else {
+        st.last_status = 1;
+        (true, format!("{cmd}: failed to queue launch for {bundle_id}\n"))
+    }
+}
+
+#[cfg(unix)]
+fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    // Standard `simctl <subcmd> [booted] ...` ignores optional device selector `booted`.
+    fn strip_booted(slice: &[String]) -> &[String] {
+        if slice
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("booted"))
+        {
+            &slice[1..]
+        } else {
+            slice
+        }
+    }
+
+    match sub {
+        "list" | "listapps" => (true, format_installed_apps_list()),
+        "launch" => {
+            let tail = strip_booted(rest);
+            let Some(target) = tail.first().map(|s| s.as_str()) else {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: simctl launch [booted] <bundle-id|app-name>\n".to_string(),
+                );
+            };
+            let Some((bundle_id, display_name)) = resolve_app_bundle(target) else {
+                st.last_status = 1;
+                return (true, format!("simctl launch: app not found: {target}\n"));
+            };
+            if sim_open_app_bundle(&bundle_id) {
+                (true, format!("launched {bundle_id} ({display_name})\n"))
+            } else {
+                st.last_status = 1;
+                (true, format!("simctl launch: failed to queue {bundle_id}\n"))
+            }
+        }
+        "terminate" => {
+            let tail = strip_booted(rest);
+            let Some(target) = tail.first().map(|s| s.as_str()) else {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: simctl terminate [booted] <bundle-id|app-name>\n".to_string(),
+                );
+            };
+            let needle = resolve_app_bundle(target)
+                .map(|(_, name)| name)
+                .unwrap_or_else(|| target.to_string());
+            let needle_lc = needle.to_ascii_lowercase();
+            let target_lc = target.to_ascii_lowercase();
+            let procs = super::vpm_proc::snapshot_processes();
+            let mut killed = 0usize;
+            let mut out = String::new();
+            for p in &procs {
+                if p.exited || p.pid <= 1 {
+                    continue;
+                }
+                let exec_lc = p.executable.to_ascii_lowercase();
+                let leaf = p.executable.rsplit('/').next().unwrap_or(&p.executable);
+                if exec_lc.contains(&target_lc) || exec_lc.contains(&needle_lc) {
+                    match super::vpm_proc::kill_guest_process(p.pid, 15) {
+                        Ok(()) => {
+                            killed += 1;
+                            out.push_str(&format!("terminated {} (pid {})\n", leaf, p.pid));
+                        }
+                        Err(e) => out.push_str(&format!("simctl terminate: {e}\n")),
+                    }
+                }
+            }
+            if killed == 0 {
+                st.last_status = 1;
+                out.push_str(&format!("simctl terminate: no running process for '{target}'\n"));
+            }
+            (true, out)
+        }
+        "status" => {
+            let procs = super::vpm_proc::snapshot_processes();
+            let live_procs = procs.iter().filter(|p| !p.exited).count();
+            let mem = super::sysctl::host_memory_pressure_snapshot();
+            let dm = super::iokit_sim::render_display_metrics();
+            let ios_root = super::vpm_proc::ios_root();
+            (
+                true,
+                format!(
+                    "device:         iPhone (iOS 27.0 / iPhone17,1)\n\
+                     display:        {}x{} px (render {}x{}, @{}x, {} ppi)\n\
+                     ios_root:       {}\n\
+                     live_procs:     {}\n\
+                     host_vmas:      {} / 65530\n\
+                     mem_avail_mb:   {} / {}\n\
+                     memorystatus:   {}% (pressure={})\n\
+                     tty_port:       127.0.0.1:{}\n",
+                    dm.native_width,
+                    dm.native_height,
+                    dm.render_width,
+                    dm.render_height,
+                    dm.display_scale,
+                    dm.effective_ppi,
+                    ios_root,
+                    live_procs,
+                    mem.vma_count,
+                    mem.mem_avail_kb / 1024,
+                    mem.mem_total_kb / 1024,
+                    mem.memorystatus_level,
+                    mem.pressure_level,
+                    IOS_TTY_SERVER_PORT
+                ),
+            )
+        }
+        "location" => {
+            let tail = strip_booted(rest);
+            if tail.first().map(|s| s.as_str()) == Some("set") && tail.len() >= 3 {
+                let Ok(lat) = tail[1].parse::<f64>() else {
+                    st.last_status = 1;
+                    return (true, "simctl location: invalid latitude\n".to_string());
+                };
+                let Ok(lon) = tail[2].parse::<f64>() else {
+                    st.last_status = 1;
+                    return (true, "simctl location: invalid longitude\n".to_string());
+                };
+                sim_set_location(lat, lon);
+                (true, format!("location set to {lat:.6}, {lon:.6}\n"))
+            } else {
+                st.last_status = 1;
+                (true, "usage: simctl location [booted] set <lat> <lon>\n".to_string())
+            }
+        }
+        _ => {
+            st.last_status = 1;
+            (
+                true,
+                "usage: simctl <listapps|launch|terminate|status|location> ...\n".to_string(),
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cmd_wm(args: &[String], st: &mut ShellState) -> (bool, String) {
+    let dm = super::iokit_sim::render_display_metrics();
+    let scale = u32::from(dm.display_scale.max(1));
+    match args.get(1).map(|s| s.as_str()).unwrap_or("") {
+        "size" => (
+            true,
+            format!(
+                "Physical size: {}x{}\nRender size: {}x{}\nLogical size: {}x{} (@{}x)\n",
+                dm.native_width,
+                dm.native_height,
+                dm.render_width,
+                dm.render_height,
+                dm.native_width / scale,
+                dm.native_height / scale,
+                scale
+            ),
+        ),
+        "density" => (
+            true,
+            format!(
+                "Physical density: {} dpi (@{}x)\n",
+                dm.effective_ppi, scale
+            ),
+        ),
+        _ => {
+            st.last_status = 1;
+            (true, "usage: wm <size|density>\n".to_string())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cmd_pgrep_pkill(is_kill: bool, args: &[String], st: &mut ShellState) -> (bool, String) {
+    let cmd = if is_kill { "pkill" } else { "pgrep" };
+    let mut sig = 15i32;
+    let mut ignore_case = false;
+    let mut full_match = false;
+    let mut list_name = false;
+    let mut pattern: Option<&str> = None;
+
+    for a in &args[1..] {
+        if let Some(rest) = a.strip_prefix('-') {
+            if is_kill {
+                if let Ok(n) = rest.parse::<i32>() {
+                    sig = n;
+                    continue;
+                } else if rest.eq_ignore_ascii_case("KILL") {
+                    sig = 9;
+                    continue;
+                } else if rest.eq_ignore_ascii_case("TERM") {
+                    sig = 15;
+                    continue;
+                }
+            }
+            for ch in rest.chars() {
+                match ch {
+                    'i' => ignore_case = true,
+                    'f' => full_match = true,
+                    'l' => list_name = true,
+                    _ => {}
+                }
+            }
+        } else {
+            pattern = Some(a.as_str());
+        }
+    }
+
+    let Some(pat) = pattern else {
+        st.last_status = 2;
+        return if is_kill {
+            (true, "usage: pkill [-9|-15] [-if] <pattern>\n".to_string())
+        } else {
+            (true, "usage: pgrep [-ifl] <pattern>\n".to_string())
+        };
+    };
+
+    let pat_lc = pat.to_ascii_lowercase();
+    let procs = super::vpm_proc::snapshot_processes();
+    let mut out = String::new();
+    let mut matched = 0usize;
+
+    for p in &procs {
+        if p.exited || (is_kill && p.pid <= 1) {
+            continue;
+        }
+        let leaf = p.executable.rsplit('/').next().unwrap_or(&p.executable);
+        let hay = if full_match { p.executable.as_str() } else { leaf };
+        let hit = if ignore_case {
+            hay.to_ascii_lowercase().contains(&pat_lc)
+        } else {
+            hay.contains(pat)
+        };
+        if !hit {
+            continue;
+        }
+        if is_kill {
+            match super::vpm_proc::kill_guest_process(p.pid, sig) {
+                Ok(()) => {
+                    matched += 1;
+                    out.push_str(&format!("killed {} (pid {})\n", leaf, p.pid));
+                }
+                Err(e) => out.push_str(&format!("{cmd}: {e}\n")),
+            }
+        } else {
+            matched += 1;
+            if list_name {
+                out.push_str(&format!("{} {}\n", p.pid, if full_match { &p.executable } else { leaf }));
+            } else {
+                out.push_str(&format!("{}\n", p.pid));
+            }
+        }
+    }
+
+    if matched == 0 {
+        st.last_status = 1;
+    }
+    (true, out)
+}
+
+#[cfg(unix)]
+fn cmd_sleep(args: &[String], st: &mut ShellState) -> (bool, String) {
+    let Some(raw) = args.get(1) else {
+        st.last_status = 1;
+        return (true, "usage: sleep <seconds>\n".to_string());
+    };
+    let Ok(secs) = raw.parse::<f64>() else {
+        st.last_status = 1;
+        return (true, format!("sleep: invalid time interval '{raw}'\n"));
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        st.last_status = 1;
+        return (true, format!("sleep: invalid time interval '{raw}'\n"));
+    }
+    let clamped = secs.min(300.0);
+    std::thread::sleep(std::time::Duration::from_secs_f64(clamped));
+    (true, String::new())
+}
+
+#[cfg(unix)]
+fn cmd_free(args: &[String]) -> (bool, String) {
+    let human = args.iter().any(|a| a == "-h");
+    let mem = super::sysctl::host_memory_pressure_snapshot();
+    let total_mb = mem.mem_total_kb / 1024;
+    let avail_mb = mem.mem_avail_kb / 1024;
+    let used_mb = total_mb.saturating_sub(avail_mb);
+    if human {
+        (
+            true,
+            format!(
+                "              total        used        avail  vmas       pressure\n\
+                 Mem:        {:>5.1}Gi     {:>5.1}Gi     {:>5.1}Gi  {}/65530  {}% (lvl {})\n",
+                total_mb as f64 / 1024.0,
+                used_mb as f64 / 1024.0,
+                avail_mb as f64 / 1024.0,
+                mem.vma_count,
+                mem.memorystatus_level,
+                mem.pressure_level
+            ),
+        )
+    } else {
+        (
+            true,
+            format!(
+                "              total        used        avail  vmas       pressure\n\
+                 Mem(MiB):   {:>7}     {:>7}     {:>7}  {}/65530  {}% (lvl {})\n",
+                total_mb, used_mb, avail_mb, mem.vma_count, mem.memorystatus_level, mem.pressure_level
+            ),
+        )
+    }
+}
+
+#[cfg(unix)]
+fn cmd_vm_stat() -> (bool, String) {
+    let mem = super::sysctl::host_memory_pressure_snapshot();
+    let page_kb = 16u64;
+    let total_pages = mem.mem_total_kb / page_kb;
+    let avail_pages = mem.mem_avail_kb / page_kb;
+    let used_pages = total_pages.saturating_sub(avail_pages);
+    (
+        true,
+        format!(
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+             Pages free:                             {:>12}.\n\
+             Pages active:                           {:>12}.\n\
+             Pages total:                            {:>12}.\n\
+             Host VMA mappings:                      {:>12} / 65530.\n\
+             Memorystatus level:                     {:>11}% (pressure={}).\n",
+            avail_pages,
+            used_pages,
+            total_pages,
+            mem.vma_count,
+            mem.memorystatus_level,
+            mem.pressure_level
+        ),
+    )
+}
+
+#[cfg(unix)]
+fn cmd_vmmap(cmd: &str, st: &mut ShellState) -> (bool, String) {
+    match std::fs::read_to_string("/proc/self/maps") {
+        Ok(maps) => {
+            let mut total = 0usize;
+            let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+            for line in maps.lines() {
+                total += 1;
+                let label = line
+                    .split_whitespace()
+                    .nth(5)
+                    .map(|p| {
+                        if p.starts_with('/') {
+                            p.rsplit('/').next().unwrap_or(p).to_string()
+                        } else {
+                            p.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "[anon]".to_string());
+                *by_kind.entry(label).or_insert(0) += 1;
+            }
+            let mut top: Vec<(String, usize)> = by_kind.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut out = format!("Total VMAs: {total} (Linux limit ~65530)\n");
+            for (name, cnt) in top.iter().take(15) {
+                out.push_str(&format!("  {:>6}  {}\n", cnt, name));
+            }
+            (true, out)
+        }
+        Err(e) => {
+            st.last_status = 1;
+            (true, format!("{cmd}: cannot read /proc/self/maps: {e}\n"))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cmd_top(st: &ShellState) -> (bool, String) {
+    let procs = super::vpm_proc::snapshot_processes();
+    let live: Vec<_> = procs.iter().filter(|p| !p.exited).collect();
+    let exited = procs.len().saturating_sub(live.len());
+    let mem = super::sysctl::host_memory_pressure_snapshot();
+    let dm = super::iokit_sim::render_display_metrics();
+    let mut out = format!(
+        "Processes: {} total, {} running, {} exited\n\
+         Mem: {}M avail / {}M total | VMAs: {}/65530 | Display: {}x{} @{}x\n\n\
+         {:>5} {:>5} {:>4} {:<6} {}\n",
+        procs.len(),
+        live.len(),
+        exited,
+        mem.mem_avail_kb / 1024,
+        mem.mem_total_kb / 1024,
+        mem.vma_count,
+        dm.native_width,
+        dm.native_height,
+        dm.display_scale,
+        "PID",
+        "PPID",
+        "UID",
+        "STAT",
+        "CMD"
+    );
+    for p in live {
+        let stat = if p.suspend_count > 0 { "T" } else { "R" };
+        out.push_str(&format!(
+            "{:>5} {:>5} {:>4} {:<6} {}\n",
+            p.pid, p.ppid, p.cred.euid, stat, p.executable
+        ));
+    }
+    out.push_str(&format!(
+        "{:>5} {:>5} {:>4} {:<6} -zsh ({})\n",
+        st.pid, 1, 501, "S+", st.tty_short
+    ));
+    (true, out)
+}
+
+#[cfg(unix)]
+fn read_cmd_input(file_arg: Option<&str>, stdin_buf: &str, st: &mut ShellState, cmd: &str) -> Result<String, String> {
+    if let Some(f) = file_arg {
+        let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
+        match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
+            Some(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+            None => {
+                st.last_status = 1;
+                Err(format!("{cmd}: {f}: No such file or directory\n"))
+            }
+        }
+    } else {
+        Ok(stdin_buf.to_string())
+    }
+}
+
+#[cfg(unix)]
+fn cmd_sort(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
+    let mut reverse = false;
+    let mut numeric = false;
+    let mut unique = false;
+    let mut file_arg = None;
+    for a in &args[1..] {
+        if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+            for ch in a[1..].chars() {
+                match ch {
+                    'r' => reverse = true,
+                    'n' => numeric = true,
+                    'u' => unique = true,
+                    _ => {}
+                }
+            }
+        } else {
+            file_arg = Some(a.as_str());
+        }
+    }
+    let content = match read_cmd_input(file_arg, stdin_buf, st, "sort") {
+        Ok(c) => c,
+        Err(e) => return (true, e),
+    };
+    let mut lines: Vec<&str> = content.lines().collect();
+    if numeric {
+        lines.sort_by(|a, b| {
+            let fa = a.trim().split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let fb = b.trim().split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.cmp(b))
+        });
+    } else {
+        lines.sort_unstable();
+    }
+    if reverse {
+        lines.reverse();
+    }
+    if unique {
+        lines.dedup();
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    (true, out)
+}
+
+#[cfg(unix)]
+fn cmd_uniq(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
+    let count = args.iter().any(|a| a == "-c");
+    let file_arg = args.iter().skip(1).find(|a| !a.starts_with('-')).map(|s| s.as_str());
+    let content = match read_cmd_input(file_arg, stdin_buf, st, "uniq") {
+        Ok(c) => c,
+        Err(e) => return (true, e),
+    };
+    let mut out = String::new();
+    let mut prev: Option<&str> = None;
+    let mut run = 0usize;
+    let flush = |out: &mut String, prev: Option<&str>, run: usize, count: bool| {
+        if let Some(line) = prev {
+            if count {
+                out.push_str(&format!("{run:7} {line}\n"));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    };
+    for line in content.lines() {
+        if prev == Some(line) {
+            run += 1;
+        } else {
+            flush(&mut out, prev, run, count);
+            prev = Some(line);
+            run = 1;
+        }
+    }
+    flush(&mut out, prev, run, count);
+    (true, out)
+}
+
+#[cfg(unix)]
+fn cmd_cut(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
+    let mut delim = '\t';
+    let mut field_idx: Option<usize> = None;
+    let mut file_arg: Option<&str> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-d" && i + 1 < args.len() {
+            if let Some(ch) = args[i + 1].chars().next() {
+                delim = ch;
+            }
+            i += 2;
+        } else if let Some(rest) = a.strip_prefix("-d") {
+            if let Some(ch) = rest.chars().next() {
+                delim = ch;
+            }
+            i += 1;
+        } else if a == "-f" && i + 1 < args.len() {
+            field_idx = args[i + 1].parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            i += 2;
+        } else if let Some(rest) = a.strip_prefix("-f") {
+            field_idx = rest.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            i += 1;
+        } else if !a.starts_with('-') {
+            file_arg = Some(a);
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(idx) = field_idx else {
+        st.last_status = 1;
+        return (true, "usage: cut [-d delim] -f <field> [file]\n".to_string());
+    };
+    let content = match read_cmd_input(file_arg, stdin_buf, st, "cut") {
+        Ok(c) => c,
+        Err(e) => return (true, e),
+    };
+    let mut out = String::new();
+    for line in content.lines() {
+        if let Some(field) = line.split(delim).nth(idx) {
+            out.push_str(field);
+        }
+        out.push('\n');
+    }
+    (true, out)
+}
+
+#[cfg(unix)]
+fn expand_tr_set(spec: &str) -> Vec<char> {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i] <= chars[i + 2] {
+            for c in chars[i]..=chars[i + 2] {
+                out.push(c);
+            }
+            i += 3;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn cmd_tr(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
+    let delete = args.iter().any(|a| a == "-d");
+    let pos: Vec<&str> = args[1..]
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(|s| s.as_str())
+        .collect();
+    if delete {
+        let Some(&set1) = pos.first() else {
+            st.last_status = 1;
+            return (true, "usage: tr [-d] set1 [set2]\n".to_string());
+        };
+        let del = expand_tr_set(set1);
+        let filtered: String = stdin_buf.chars().filter(|c| !del.contains(c)).collect();
+        return (true, filtered);
+    }
+    if pos.len() < 2 {
+        st.last_status = 1;
+        return (true, "usage: tr [-d] set1 [set2]\n".to_string());
+    }
+    let from = expand_tr_set(pos[0]);
+    let to = expand_tr_set(pos[1]);
+    if to.is_empty() {
+        return (true, stdin_buf.to_string());
+    }
+    let mapped: String = stdin_buf
+        .chars()
+        .map(|c| {
+            if let Some(idx) = from.iter().position(|&fc| fc == c) {
+                to[idx.min(to.len() - 1)]
+            } else {
+                c
+            }
+        })
+        .collect();
+    (true, mapped)
+}
+
 /// Loopback TCP port exposing the iOS Darwin TTY & remote command shell inside
 /// `fun.oboard.harmonios`. Forward with `hdc fport tcp:<local> tcp:48492` or
 /// connect via `harmonios shell`.
@@ -2412,21 +3430,9 @@ fn handle_tcp_tty_client(mut stream: std::net::TcpStream, sid: u32) {
             history: Vec::new(),
             last_status: 0,
         };
-        for semi_seg in cmd.split(';') {
-            for part in semi_seg.split("&&") {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let (alive, out) = run_pipeline(trimmed, &mut st);
-                if !out.is_empty() {
-                    let _ = stream.write_all(out.as_bytes());
-                }
-                if !alive || st.last_status != 0 {
-                    break;
-                }
-            }
-        }
+        eval_command_line(cmd, &mut st, |out| {
+            let _ = stream.write_all(out.as_bytes());
+        });
         let _ = stream.flush();
         let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
@@ -2596,5 +3602,107 @@ mod tests {
         assert_eq!(status, 0);
 
         on_close(&process, master);
+    }
+
+    fn make_test_shell() -> ShellState {
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), "/var/mobile".into());
+        env.insert("PWD".into(), "/var/mobile".into());
+        ShellState {
+            fs: DarwinFs::detect(),
+            cwd: "/var/mobile".into(),
+            home: "/var/mobile".into(),
+            tty_short: "ttys000".into(),
+            pid: 9001,
+            winsize: Arc::new(Mutex::new([24, 80, 0, 0])),
+            termios: Arc::new(Mutex::new(default_darwin_termios())),
+            env,
+            history: Vec::new(),
+            last_status: 0,
+        }
+    }
+
+    fn eval_to_string(st: &mut ShellState, line: &str) -> String {
+        let mut out = String::new();
+        eval_command_line(line, st, |s| out.push_str(s));
+        out
+    }
+
+    #[test]
+    fn universal_automation_commands_and_shell_operators() {
+        let mut st = make_test_shell();
+
+        // Standard mobile input commands (adb shell input compatible)
+        let tap = eval_to_string(&mut st, "input tap 0.5 0.5");
+        assert_eq!(st.last_status, 0);
+        assert!(tap.contains("tap (0.500, 0.500)"), "unexpected tap output: {tap}");
+
+        let swipe = eval_to_string(&mut st, "input swipe 0.5 0.8 0.5 0.2 50");
+        assert_eq!(st.last_status, 0);
+        assert!(swipe.contains("swipe (0.500,0.800) -> (0.500,0.200)"), "{swipe}");
+
+        let home = eval_to_string(&mut st, "input keyevent KEYCODE_HOME");
+        assert_eq!(st.last_status, 0);
+        assert!(home.contains("keyevent home"), "{home}");
+
+        let text_err = eval_to_string(&mut st, "input text hello");
+        assert_eq!(st.last_status, 1);
+        assert!(text_err.contains("not yet supported"), "{text_err}");
+
+        // Standard app launch commands (`open`, `simctl`, `xcrun simctl`, `uiopen`)
+        let opened = eval_to_string(&mut st, "open -b com.apple.mobiletimer");
+        assert_eq!(st.last_status, 0);
+        assert!(opened.contains("opened com.apple.mobiletimer"), "{opened}");
+
+        let launched = eval_to_string(&mut st, "xcrun simctl launch booted com.apple.Preferences");
+        assert_eq!(st.last_status, 0);
+        assert!(launched.contains("launched com.apple.Preferences"), "{launched}");
+
+        let status = eval_to_string(&mut st, "simctl status");
+        assert_eq!(st.last_status, 0);
+        assert!(status.contains("display:") && status.contains("tty_port:"), "{status}");
+
+        let wm = eval_to_string(&mut st, "wm size");
+        assert_eq!(st.last_status, 0);
+        assert!(wm.contains("Physical size:") && wm.contains("Logical size:"), "{wm}");
+
+        // Standard memory/timing/process commands
+        let free_out = eval_to_string(&mut st, "free -m");
+        assert_eq!(st.last_status, 0);
+        assert!(free_out.contains("Mem(MiB):"), "{free_out}");
+
+        let vm_out = eval_to_string(&mut st, "vm_stat");
+        assert_eq!(st.last_status, 0);
+        assert!(vm_out.contains("Mach Virtual Memory Statistics"), "{vm_out}");
+
+        let top_out = eval_to_string(&mut st, "top -l 1");
+        assert_eq!(st.last_status, 0);
+        assert!(top_out.contains("Processes:") && top_out.contains("PID"), "{top_out}");
+
+        let _ = eval_to_string(&mut st, "sleep 0.01");
+        assert_eq!(st.last_status, 0);
+
+        // `||`, `&&`, `#` comments, and pipeline utilities (`grep -q/-c/-v`, `wc -l`, `sort`, `uniq`, `cut`, `tr`)
+        let chain = eval_to_string(
+            &mut st,
+            "false || echo fallback_ok && echo and_ok # trailing comment",
+        );
+        assert_eq!(st.last_status, 0);
+        assert_eq!(chain, "fallback_ok\nand_ok\n");
+
+        let pipe = eval_to_string(
+            &mut st,
+            "printf 'b\\na\\nb\\nc\\n' | sort | uniq -c | grep -v c | wc -l",
+        );
+        assert_eq!(st.last_status, 0);
+        assert_eq!(pipe.trim(), "2");
+
+        let cut_tr = eval_to_string(&mut st, "echo 'foo:bar:baz' | cut -d: -f2 | tr 'a-z' 'A-Z'");
+        assert_eq!(st.last_status, 0);
+        assert_eq!(cut_tr.trim(), "BAR");
+
+        let which_out = eval_to_string(&mut st, "which input open simctl wm pgrep");
+        assert_eq!(st.last_status, 0);
+        assert!(which_out.contains("/usr/bin/input") && which_out.contains("/usr/bin/simctl"));
     }
 }
