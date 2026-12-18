@@ -7,6 +7,7 @@
 #endif
 #include "workers.h"
 #if defined(__linux__) || defined(__OHOS__)
+#include <dlfcn.h>
 #include <sys/prctl.h>
 #endif
 
@@ -723,16 +724,50 @@ void GuestWorkers::RunDynamic() {
                 }
                 const bool retireWorker = startupFault && !localRetired;
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                    "Dynamic worker exit: slot=%{public}u first=%{public}d retired=%{public}d faults=%{public}u signal=%{public}d syscall=%{public}lld pc=0x%{public}llx",
+                    "Dynamic worker exit: slot=%{public}u first=%{public}d retired=%{public}d faults=%{public}u signal=%{public}d syscall=%{public}lld pc=0x%{public}llx addr=0x%{public}llx",
                     slot, localPrimary ? 1 : 0, localRetired ? 1 : 0,
                     localStartupFaults, caughtSignal,
-                    (long long)lastSyscall, (unsigned long long)faultPc);
+                    (long long)lastSyscall, (unsigned long long)faultPc,
+                    (unsigned long long)faultAddress);
                 std::ostringstream faultDetails;
-                faultDetails << "lr=0x" << std::hex << faultLr << " args=";
+                faultDetails << "lr=0x" << std::hex << faultLr << " addr=0x" << faultAddress;
+#if defined(__linux__) || defined(__OHOS__)
+                auto appendModule = [&](const char *label, uint64_t addr) {
+                    if (addr < 0x1000) return;
+                    Dl_info dl {};
+                    if (dladdr(reinterpret_cast<const void *>(addr), &dl) && dl.dli_fbase) {
+                        const char *path = dl.dli_fname ? dl.dli_fname : "?";
+                        const char *slash = std::strrchr(path, '/');
+                        const char *baseName = (slash && slash[1]) ? slash + 1 : path;
+                        const uint64_t off = addr - reinterpret_cast<uintptr_t>(dl.dli_fbase);
+                        faultDetails << " " << label << "=" << baseName << "+0x" << std::hex << off;
+                        if (dl.dli_sname && dl.dli_saddr) {
+                            const uint64_t symOff = addr - reinterpret_cast<uintptr_t>(dl.dli_saddr);
+                            faultDetails << "(" << dl.dli_sname << "+0x" << symOff << ")";
+                        }
+                    }
+                };
+                appendModule("pcMod", faultPc);
+                appendModule("lrMod", faultLr);
+#endif
+                faultDetails << " args=";
                 for (auto argument:faultArguments) faultDetails << " 0x" << argument;
                 faultDetails << " frames=";
-                for(size_t frame=0;frame<std::min<size_t>(faultFrameCount,16);++frame)
+                for(size_t frame=0;frame<std::min<size_t>(faultFrameCount,16);++frame) {
                     faultDetails << " 0x" << faultFrames[frame];
+#if defined(__linux__) || defined(__OHOS__)
+                    if (frame < 8 && faultFrames[frame] >= 0x1000) {
+                        Dl_info dl {};
+                        if (dladdr(reinterpret_cast<const void *>(faultFrames[frame]), &dl) && dl.dli_fbase) {
+                            const char *path = dl.dli_fname ? dl.dli_fname : "?";
+                            const char *slash = std::strrchr(path, '/');
+                            const char *baseName = (slash && slash[1]) ? slash + 1 : path;
+                            const uint64_t off = faultFrames[frame] - reinterpret_cast<uintptr_t>(dl.dli_fbase);
+                            faultDetails << "[" << baseName << "+0x" << off << "]";
+                        }
+                    }
+#endif
+                }
                 if (lastSyscall==-47 && (faultArguments[1]&1)) {
                     const auto bytes=std::min<uint64_t>(faultArguments[2]>>32,96);
                     uint8_t request[96] {};

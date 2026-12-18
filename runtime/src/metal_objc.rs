@@ -1253,15 +1253,21 @@ pub unsafe extern "C" fn hm_vulkan_flush_pipeline_cache(device: u64) -> bool {
 }
 
 /// Withhold Vulkan extensions/features that Maleoon 935 (`SGT-AL00`, Kirin 9030)
-/// advertises beyond our proven Maleoon 920C (`MRT-AL10`) baseline.
+/// and Mali-G610 (`BRE-AL80`, Kirin 8000A) advertise beyond our proven
+/// Maleoon 920C (`MRT-AL10`) baseline.
 ///
-/// Field crash logs (`harmonios-logs-20261217-132810.log`) show deterministic
-/// `SIGSEGV` (`si_addr=0x10`) inside Huawei's Maleoon 935 shader compiler
-/// (`libbishenggpucompiler_v350.so.15+0x17139ac`) on `metal2vulkan-pipelines`
-/// while compiling boot/wallpaper pipelines. Keeping these unverified extensions
-/// withheld aligns Maleoon 935 to the exact SPIR-V and pipeline layout path
-/// verified on Maleoon 920C, with zero impact on devices that do not advertise
-/// them. Set `HM_VULKAN_ALLOW_UNVERIFIED_EXTENSIONS=1` to bypass for testing.
+/// Field crash logs show deterministic driver SIGSEGV on both GPUs when these
+/// unverified extensions are enabled:
+/// - Maleoon 935 (`harmonios-logs-20261217-132810.log`): `SIGSEGV` (`si_addr=0x10`)
+///   inside `libbishenggpucompiler_v350.so.15+0x17139ac` on `metal2vulkan-pipelines`.
+/// - Mali-G610 (`harmonios-logs-20261219-000728.log`): `SIGSEGV` inside Mali Vulkan
+///   ICD during `RenderLowering::end_pass` -> `vkEndCommandBuffer(secondary_cb)` on
+///   `backboardd`'s very first frame.
+///
+/// Keeping these unverified extensions withheld aligns both GPUs to the exact
+/// SPIR-V, render-pass, and pipeline layout path verified on Maleoon 920C, with
+/// zero impact on devices that do not advertise them.
+/// Set `HM_VULKAN_ALLOW_UNVERIFIED_EXTENSIONS=1` to bypass for testing.
 pub(crate) fn apply_unverified_extension_workarounds(options: &mut DeviceOptions) {
     use metal2vulkan::device::{VkExtension, VkFeature};
 
@@ -1272,6 +1278,7 @@ pub(crate) fn apply_unverified_extension_workarounds(options: &mut DeviceOptions
     }
 
     for ext in [
+        // Maleoon 935 unverified extensions
         VkExtension::KhrPushDescriptor,
         VkExtension::KhrDynamicRenderingLocalRead,
         VkExtension::KhrShaderMaximalReconvergence,
@@ -1282,11 +1289,19 @@ pub(crate) fn apply_unverified_extension_workarounds(options: &mut DeviceOptions
         VkExtension::KhrAccelerationStructure,
         VkExtension::KhrDeferredHostOperations,
         VkExtension::ExtDescriptorBuffer,
+        // Mali-G610 unverified extensions (absent on Maleoon 920C baseline)
+        VkExtension::ExtRasterizationOrderAttachmentAccess,
+        VkExtension::ExtExtendedDynamicState3,
+        VkExtension::ExtMutableDescriptorType,
+        VkExtension::ExtCustomBorderColor,
+        VkExtension::ExtBorderColorSwizzle,
+        VkExtension::ExtShaderImageAtomicInt64,
     ] {
         options.withheld_extensions.insert(ext);
     }
 
     for feat in [
+        // Maleoon 935 unverified features
         VkFeature::DynamicRenderingLocalRead,
         VkFeature::ShaderMaximalReconvergence,
         VkFeature::ShaderQuadControl,
@@ -1295,6 +1310,14 @@ pub(crate) fn apply_unverified_extension_workarounds(options: &mut DeviceOptions
         VkFeature::ShaderSubgroupRotateClustered,
         VkFeature::RayQuery,
         VkFeature::AccelerationStructure,
+        // Mali-G610 unverified features (paired with withheld extensions above)
+        VkFeature::RasterizationOrderColorAttachmentAccess,
+        VkFeature::RasterizationOrderDepthAttachmentAccess,
+        VkFeature::RasterizationOrderStencilAttachmentAccess,
+        VkFeature::ExtendedDynamicState3ColorWriteMask,
+        VkFeature::BorderColorSwizzle,
+        VkFeature::BorderColorSwizzleFromImage,
+        VkFeature::ShaderImageInt64Atomics,
     ] {
         options.withheld_features.insert(feat);
     }
@@ -6112,7 +6135,7 @@ fragment float4 fragMain(
     }
 
     #[test]
-    fn unverified_maleoon935_extensions_withhold_cleanly_without_breaking_dependencies() {
+    fn unverified_gpu_extensions_withhold_cleanly_without_breaking_dependencies() {
         use metal2vulkan::device::{DeviceDescription, VkExtension, VkFeature};
 
         let mut desc = DeviceDescription::new(metal2vulkan::vk::ApiVersion::V1_3);
@@ -6127,6 +6150,12 @@ fragment float4 fragMain(
             VkExtension::KhrAccelerationStructure,
             VkExtension::KhrDeferredHostOperations,
             VkExtension::ExtDescriptorBuffer,
+            VkExtension::ExtRasterizationOrderAttachmentAccess,
+            VkExtension::ExtExtendedDynamicState3,
+            VkExtension::ExtMutableDescriptorType,
+            VkExtension::ExtCustomBorderColor,
+            VkExtension::ExtBorderColorSwizzle,
+            VkExtension::ExtShaderImageAtomicInt64,
             VkExtension::KhrMaintenance5,
             VkExtension::ExtVertexAttributeDivisor,
         ] {
@@ -6143,6 +6172,13 @@ fragment float4 fragMain(
             VkFeature::ShaderSubgroupRotateClustered,
             VkFeature::RayQuery,
             VkFeature::AccelerationStructure,
+            VkFeature::RasterizationOrderColorAttachmentAccess,
+            VkFeature::RasterizationOrderDepthAttachmentAccess,
+            VkFeature::RasterizationOrderStencilAttachmentAccess,
+            VkFeature::ExtendedDynamicState3ColorWriteMask,
+            VkFeature::BorderColorSwizzle,
+            VkFeature::BorderColorSwizzleFromImage,
+            VkFeature::ShaderImageInt64Atomics,
             VkFeature::Maintenance5,
         ] {
             desc.features.insert(feat);
@@ -6156,7 +6192,19 @@ fragment float4 fragMain(
         let mut set = desc.recommended_enables(&opts.policy);
         assert!(set.extensions.contains(&VkExtension::KhrPushDescriptor));
         assert!(set.extensions.contains(&VkExtension::KhrShaderQuadControl));
+        assert!(set
+            .extensions
+            .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
+        assert!(set
+            .extensions
+            .contains(&VkExtension::ExtExtendedDynamicState3));
         assert!(set.features.contains(&VkFeature::DynamicRenderingLocalRead));
+        assert!(set
+            .features
+            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
+        assert!(set
+            .features
+            .contains(&VkFeature::ExtendedDynamicState3ColorWriteMask));
 
         set.features.retain(|f| !opts.withheld_features.contains(f));
         set.extensions
@@ -6165,7 +6213,7 @@ fragment float4 fragMain(
         // Must pass metal2vulkan's strict dependency checker (`with_enabled`)
         let validated = desc
             .with_enabled(&set)
-            .expect("withheld Maleoon 935 extensions must leave a valid EnableSet");
+            .expect("withheld Maleoon 935 / Mali-G610 extensions must leave a valid EnableSet");
         for ext in &opts.withheld_extensions {
             assert!(
                 !validated.extensions.contains(ext),

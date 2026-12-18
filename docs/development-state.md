@@ -1,3 +1,18 @@
+### 2026-12-19 现场日志定位与修复（待 Mali-G610 真机复测）：`BRE-AL80`（Mali-G610）卡在白苹果前黑屏
+
+1. **现场日志定位（`harmonios-logs-20261219-000728.log`，`BRE-AL80` / Kirin 8000A / `Mali-G610` 驱动 `54.2.0` / `vCode 1000839`）**：
+   - `00:06:52.672` `backboardd (pid=43)` 启动首帧 `SimFB SwapBegin: pid=43 sid=1`，`330 ms` 后其 QuartzCore 渲染线程（`slot=2`, `tid=63216`）在 `00:06:53.002` 发生 `SIGSEGV`（`pc=0x5b781a0e74`, `lr=0x5b78115208`）并被 `HarmoniosSignal` 静默退役（`Retired startup dynamic worker slot=2; root remains live`），此后 0 帧输出，`SpringBoard (pid=25)` 永久阻塞等待 `backboardd` XPC。
+   - 对照未 strip 的 `libharmonios.so`（唯一匹配基址 `0x6063040000`）反解调用栈确认崩溃链：`EncEnd` → `hm_metal_objc_encoder_end` → `RenderCommandEncoder::end_encoding` → `RenderLowering::end_encoding` → `RenderLowering::end_pass`（`render.rs:5086` `end_raw(draws)` → **`vkEndCommandBuffer(secondary_cb)`**）→ `libvulkan.so` → Mali-G610 Vulkan 驱动内部 `SIGSEGV`。
+   - 根因：Mali-G610 额外声明并自动启用了 6 个 `Maleoon 920C` 基线未覆盖的扩展（`VK_EXT_rasterization_order_attachment_access` / `VK_ARM_rasterization_order_attachment_access`、`VK_EXT_extended_dynamic_state3`、`VK_EXT_mutable_descriptor_type`、`VK_EXT_custom_border_color`、`VK_EXT_border_color_swizzle`、`VK_EXT_shader_image_atomic_int64`），且 `render_target.rs:1779` 在无条件设置 `SubpassDescriptionFlags::RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT` 时未按 `has_roaa` 门控。
+2. **修复**：
+   - [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)：在 `apply_unverified_extension_workarounds` 中补齐屏蔽上述 6 个 Mali-G610 未验证扩展及配套 7 个 `VkFeature`（`HM_VULKAN_ALLOW_UNVERIFIED_EXTENSIONS=1` 可放开调试），并扩展单测覆盖。
+   - [render_target.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render_target.rs)：`make_pass` 中 `RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT` 改为仅在 `device.enabled().features` 含 `RasterizationOrderColorAttachmentAccess` 时设置。
+   - [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)：`Dynamic worker exit` / `details` 补充打印 `addr`（`si_addr`）及 `dladdr` 模块名+偏移（`pcMod`、`lrMod`、前 8 帧 `[so+0xoff]`），后续宿主机驱动崩溃可直接定位。
+3. **验证状态**：
+   - `cargo test --manifest-path runtime/Cargo.toml --lib unverified_gpu_extensions`：`1 passed, 0 failed`；
+   - `ninja -C hmruntime/.cxx/default/default/debug/arm64-v8a .../workers.cpp.o`：OHOS `aarch64` release Rust runtime + `workers.cpp.o` 均编译通过；
+   - **待验证**：需打包新版本并在 `BRE-AL80`（Mali-G610）真机复测是否顺利过白苹果进入桌面（若二次 CB 在 Mali-G610 54.2.0 上仍触发驱动缺陷，可据新增 `pcMod`/`addr` 日志进一步收敛）。
+
 ### 2026-12-18 真机验证（`vCode 1000839`）：安装器新增「性能与系统特性」开关（默认关闭动态壁纸与桌面小组件）
 
 1. **模拟器侧特性开关拦截（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) & [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
