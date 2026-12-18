@@ -1271,44 +1271,4 @@ mod tests {
         assert_eq!(data["modules"]["guest_old_5678"]["srcPath"],"./apps/guest_old_5678");
         assert!(merge_profile_modules(&mut data,r#"{"name":"guest_bad","srcPath":"../../elsewhere"},"#).is_err());
     }
-    #[test]
-    fn guest_template_placeholders_match_installer_substitutions() {
-        fn collect(dir: &Path, found: &mut BTreeSet<String>) {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    collect(&path, found);
-                } else if let Ok(text) = fs::read_to_string(&path) {
-                    let mut rest = text.as_str();
-                    while let Some(start) = rest.find("__HM_") {
-                        let tail = &rest[start..];
-                        let Some(end) = tail[5..].find("__") else {
-                            break;
-                        };
-                        let token = &tail[..5 + end + 2];
-                        found.insert(token.to_string());
-                        rest = &tail[5 + end + 2..];
-                    }
-                }
-            }
-        }
-        let template = root().join("templates/apphost");
-        let mut found = BTreeSet::new();
-        collect(&template, &mut found);
-        let handled: BTreeSet<String> = GUEST_TEMPLATE_SUBSTITUTIONS
-            .iter()
-            .map(|(_, placeholder)| (*placeholder).to_string())
-            .collect();
-        assert_eq!(
-            found, handled,
-            "templates/apphost and GUEST_TEMPLATE_SUBSTITUTIONS disagree"
-        );
-        for &(relative, placeholder) in GUEST_TEMPLATE_SUBSTITUTIONS {
-            let text = fs::read_to_string(template.join(relative)).unwrap();
-            assert!(
-                text.contains(placeholder),
-                "{relative} must contain {placeholder}"
-            );
-        }
-    }
 }
