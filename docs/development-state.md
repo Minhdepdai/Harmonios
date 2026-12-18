@@ -1,3 +1,18 @@
+### 2026-12-18 真机验证（`vCode 1000773`–`1000777`）：根治 `runningboardd` 偶发自杀、`CacheVaArena` commpage 死循环、Vulkan `out of Host memory` 与原生 WebKit ExtensionKit 三进程拉起（`b510e22`）
+
+1. **根治 `pid=1 launchd` 偶发黑屏卡死（`darwin-commpage-address-unavailable` & `CacheVaArena` 死循环）**：
+   - **根因**：`hm_prepare_commpage()` 原在 `launchd` 进 dyld 时才映射 `0xfffffc000`/`0xfffff4000`（易被先行的 `CacheVaArena` / V8 堆撞占）；且 [signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp#L60) `AcquireArenaSlot` 在 `chunk=1` 拿到覆盖 commpage 的 6 GiB 空洞时立刻 `munmap` 还给内核后 `continue`，导致下一次 `while` 又拿到同一个空洞陷入持 `a.mutex` 死循环。
+   - **修复**：在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L2690) 启动最前头调用 `hm_prepare_commpage()`；[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp#L60) 将与 commpage 重叠的槽位暂存 `deferredCommpageUnmaps` 待全部 chunk 划完后再统一 `munmap`，并将 `keepHeadroom` 改为 `> 54 ? 2 : 0`（保留 ~12 GiB VA 余量，解决大型游戏 `VK_ERROR_OUT_OF_HOST_MEMORY`）。
+2. **根治 `runningboardd` 开机约 10s 偶发自杀（`SimAbortWithPayload: unexpected state after SUBMIT_AND_START: 1`）**：
+   - **根因**：[xpc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc.rs#L1946) 在 `receive_ready` 返回 `None` 后检查 `is_orphaned_reply_port`（`send_holders.is_empty()`）。当 `launchd` 处理 `SUBMIT_AND_START` 超过 500ms 回包时，`route_send` 先消耗 `send_holders` 再将回包入队，形成经典 TOCTOU 窗口，误返 `0x10004006`（`MACH_RCV_PORT_DIED`）导致 `runningboardd` 判定 `state=1` 直接 `abort_with_payload`。
+   - **修复**：`is_orphaned_reply_port` 命中后二次 `receive_ready`（并附 5ms 入队宽限窗）；同时将 `arg1=runningboardd` 与 `com.apple.WebKit.` 纳入 `isForegroundPriority`，并在 `private-cache-reserve-alias` 时通过 Jetsam 自动驱逐空闲/重复后台 `.appex`（如多余 `MercuryPosterExtension`）释放 6 GiB VA 槽位。
+3. **原生 iOS 27 WebKit ExtensionKit 三进程全部成功拉起无崩溃**：
+   - **根因**：`com.apple.WebKit.WebContent` 拉起后在 `bmalloc::Gigacage` 尝试 `mmap` 16 GiB 对齐空间崩溃（`FATAL: Could not allocate gigacage memory with maxAlignment = 17179869184`）。
+   - **修复**：在 [bootstrap.rs](file:///Users/oboard/Development/Harmonios/runtime/src/bootstrap.rs#L146) 与 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L2295) 注入 `GIGACAGE_ENABLED=0`、`Malloc=1`、`JSC_useJIT=0`，并为 `com.apple.WebKit.*` 开启 `simNeedsMetalDevice` 与 Rust HTTP/2 `UrlSessionKit` + `DnsKit`。
+4. **真机验证（`MRT-AL10`, `vCode 1000777`）**：
+   - 连续 2 次冷启一次进桌面，`0` commpage 冲突、`0` 死循环、`0` `runningboardd` 自杀、`0` Vulkan `out of Host memory`；
+   - Safari 与 Candy Crush Saga 均成功拉起原生 `com.apple.WebKit.WebContent`、`com.apple.WebKit.GPU`、`com.apple.WebKit.Networking` 三类 ExtensionKit 进程且 `0` Gigacage 崩溃，Jetsam 自动驱逐多余 `MercuryPosterExtension` 释放槽位，Candy Crush 主界面 60 FPS 正常渲染。
+
 ### 2026-12-18 真机验证（`vCode 1000766`–`1000772`）：纯 Rust HTTP/2 网络栈、移除 `LoggingKit` 与定位 Candy Crush `Play` / `WKWebView` 根因（`cb0597d` / `665cce1` / `c551079`）
 
 1. **纯 Rust 高性能 HTTP/2 + TLS + DNS 缓存网络栈（`cb0597d`）**：
