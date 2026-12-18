@@ -28,3 +28,15 @@ features:
   - title: Swarm It Open-Source Plan
     details: Found a slow or crashing app, or own a newer GPU? Copy our AI prompt, debug with tools/converter and tools/inspector, and open a PR to make Harmonios stronger!
 ---
+
+<section style="max-width:1152px;margin:56px auto 24px;padding:0 24px;">
+  <h2 style="text-align:center;font-size:26px;font-weight:700;letter-spacing:-0.02em;margin-bottom:10px;">Real HarmonyOS Device Showcase</h2>
+  <p style="text-align:center;color:var(--vp-c-text-2);font-size:15px;margin-bottom:24px;">
+    Captured straight from real HarmonyOS hardware: ohos-installer, iOS 27 Home Screen, App Library, Settings, and Calculator.
+  </p>
+  <img
+    src="/showcase-grid.png"
+    alt="Harmonios Real HarmonyOS Device Showcase"
+    style="width:100%;border-radius:20px;border:1px solid var(--vp-c-divider);box-shadow:0 24px 60px rgba(0,0,0,0.28);"
+  />
+</section>

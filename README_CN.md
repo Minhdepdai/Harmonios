@@ -13,6 +13,7 @@
 [![Core](https://img.shields.io/badge/Core-Rust%20%2B%20C%2B%2B20%20%2B%20ArkTS-DEA584?style=flat-square)](#系统架构)
 [![Graphics](https://img.shields.io/badge/Graphics-Metal%20%E2%86%92%20Vulkan-AC162C?style=flat-square)](#真机性能实测)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-oboard%2FHarmonios-181717?style=flat-square&logo=github)](https://github.com/oboard/Harmonios)
+[![License](https://img.shields.io/badge/License-AGPL--3.0-22C55E?style=flat-square)](LICENSE)
 
 [核心特性](#核心特性) · [真机性能实测](#真机性能实测) · [系统架构](#系统架构) · [目录结构](#目录结构) · [快速开始](#快速开始) · [iOS Shell](#ios-shell-与自动化测试) · [文档索引](#文档索引) · [贡献指南](#贡献指南)
 
@@ -23,6 +24,10 @@
 ## 简介
 
 **Harmonios（果易通）** 是一个面向 HarmonyOS 设备的 Darwin / iOS 原生兼容层与虚拟进程管理（VPM）运行时。它通过将用户合法持有的 iOS 系统镜像、共享缓存（`dyld_shared_cache`）与 ARM64 Mach-O 应用封装为 HarmonyOS 可执行的签名 ELF，在 ARM64 CPU 上**原生执行**（非指令解释器或动态二进制翻译），并借助 Rust 实现的 Darwin/XNU 内核兼容层与 Metal → Vulkan 图形转译管线，在鸿蒙设备上运行完整的 iOS 桌面环境（`SpringBoard` / `backboardd` / `PosterBoard`）与第三方应用。
+
+<p align="center">
+  <img src="docs/public/showcase-grid.png" alt="Harmonios 果易通鸿蒙真机实拍展示" width="100%" />
+</p>
 
 > [!NOTE]
 > 本项目仍处于积极研发阶段。下方所有性能数据均基于 HarmonyOS 真机实测（`MRT-AL10` / Maleoon 920C），详见 [研发状态记录](docs/development-state.md)。
@@ -272,6 +277,11 @@ EOF
 
 ## 声明与许可
 
+- 本项目采用 **双协议（Dual Licensing）** 模式：
+  - **开源协议**：**[GNU Affero General Public License v3.0（`AGPL-3.0-only`）](LICENSE)** — 欢迎所有人使用、修改、贡献与 Fork，但任何衍生作品或网络服务都必须在 `AGPL-3.0` 下公开完整对应源码。
+  - **署名与品牌保留（AGPLv3 第 7 条补充条款）**：开源使用时必须保留原作者署名（`oboard`）、项目名称（`Harmonios` / `果易通`）、Logo 及版权声明，不得冒用或虚假背书。详见 [TRADEMARK.md](TRADEMARK.md)。
+  - **商业授权（Commercial License）**：如需**闭源使用/集成**、**去除原作者署名或 Logo**，或企业法务不允许使用 `AGPL-3.0`，请通过 GitHub 联系 `oboard` 获取单独的商业授权。
+  - **贡献者协议**：提交 Pull Request 即表示同意 [CLA.md](CLA.md)。
 - 本项目仅提供兼容层运行时与开发工具链源码，**不包含任何 Apple 专有系统镜像、共享缓存（`dyld_shared_cache`）或第三方受版权保护的应用程序**。
 - 使用本项目时，请确保所使用的 iOS 固件与应用程序均通过合法合规途径获取，并严格遵守相关软件许可协议与当地法律法规。
-- 仓库根目录当前尚未添加顶层 `LICENSE` 文件；各第三方依赖库（位于 `crates/` 与 `external_refs/`）沿用其各自目录中的开源许可证。
+- 各第三方依赖库（位于 `crates/` 与 `external_refs/`）沿用其各自目录中的开源许可证。

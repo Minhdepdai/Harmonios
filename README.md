@@ -13,6 +13,7 @@
 [![Core](https://img.shields.io/badge/Core-Rust%20%2B%20C%2B%2B20%20%2B%20ArkTS-DEA584?style=flat-square)](#architecture)
 [![Graphics](https://img.shields.io/badge/Graphics-Metal%20%E2%86%92%20Vulkan-AC162C?style=flat-square)](#device-benchmarks)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-oboard%2FHarmonios-181717?style=flat-square&logo=github)](https://github.com/oboard/Harmonios)
+[![License](https://img.shields.io/badge/License-AGPL--3.0-22C55E?style=flat-square)](LICENSE)
 
 [Features](#features) · [Benchmarks](#device-benchmarks) · [Architecture](#architecture) · [Layout](#repository-layout) · [Quick Start](#quick-start) · [iOS Shell](#ios-shell-and-automation) · [Documentation](#documentation) · [Contributing](#contributing)
 
@@ -23,6 +24,10 @@
 ## Overview
 
 **Harmonios** is a Darwin / iOS compatibility runtime and Virtual Process Manager (VPM) for HarmonyOS devices. By packaging user-supplied iOS system images, `dyld_shared_cache`, and ARM64 Mach-O binaries into HarmonyOS-signed ELF modules, Harmonios executes iOS code **natively on ARM64 CPUs** (without dynamic binary translation or interpretation). A Rust-based Darwin/XNU kernel layer and a Metal-to-Vulkan graphics pipeline power a full multi-process iOS environment (`SpringBoard`, `backboardd`, `PosterBoard`, and third-party apps) directly on HarmonyOS hardware.
+
+<p align="center">
+  <img src="docs/public/showcase-grid.png" alt="Harmonios Real HarmonyOS Device Showcase" width="100%" />
+</p>
 
 > [!NOTE]
 > Harmonios is under active development. All benchmark figures below are measured on real HarmonyOS hardware (`MRT-AL10`, Maleoon 920C GPU); see [docs/development-state.md](docs/development-state.md) for verification logs.
@@ -272,6 +277,11 @@ Harmonios builds upon the work of open-source projects including:
 
 ## Legal Notice & License
 
+- This repository is dual-licensed:
+  - **Open-Source License**: **[GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE)** — anyone may use, modify, contribute, and fork this project, provided all derivative works and network-deployed versions keep their full corresponding source code open under `AGPL-3.0`.
+  - **Section 7 Attribution & Branding Terms**: Under AGPLv3 Section 7, you must retain the original author attribution (`oboard`), project name (`Harmonios` / `果易通`), logo, and copyright notices. See [TRADEMARK.md](TRADEMARK.md).
+  - **Commercial License**: If you wish to use Harmonios in a closed-source/proprietary product, remove original branding/attribution, or cannot comply with `AGPL-3.0`, please contact `oboard` via GitHub to obtain a separate **Commercial License**.
+  - **Contributions**: By submitting a PR, you agree to [CLA.md](CLA.md).
 - This repository contains only the compatibility runtime and toolchain source code. **It does not include any Apple proprietary system images, `dyld_shared_cache`, or third-party copyrighted applications.**
 - Users are responsible for supplying legally obtained iOS firmware and applications and complying with all applicable software licenses and local laws.
-- A top-level `LICENSE` file has not yet been added to this repository; vendored third-party crates under `crates/` and `external_refs/` retain their respective licenses.
+- Vendored third-party crates under `crates/` and `external_refs/` retain their respective licenses.
