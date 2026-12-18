@@ -21,6 +21,114 @@ constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
 constexpr size_t kArenaMinSpan = 1ULL << 30; // 1 GiB+ views (dyld_shared_cache)
 constexpr size_t kArenaTargetSlots = 68;   // 68 * 6 GiB = 408 GiB, leaving ~100 GiB VA for heaps/stacks/Vulkan/targetViews
 constexpr size_t kArenaForegroundReserve = 6;
+constexpr size_t kSmallPoolBytes = 512ULL << 20; // 512 MiB packed VA arena for runtimeView / targetView (< 64 MiB)
+constexpr size_t kSmallPoolMaxView = 64ULL << 20;
+
+struct SmallViewVaPool {
+    std::mutex mutex;
+    bool initialized = false;
+    uintptr_t base = 0;
+    size_t totalBytes = 0;
+    struct Hole { uintptr_t start; size_t len; };
+    std::vector<Hole> freeHoles;
+    size_t liveAllocs = 0;
+    size_t peakUsedBytes = 0;
+    size_t usedBytes = 0;
+};
+
+SmallViewVaPool &SmallPool() {
+    static SmallViewVaPool pool;
+    return pool;
+}
+
+void *ReserveAbovePageZero(size_t length) noexcept;
+
+void *AcquireSmallPoolRegion(size_t span, size_t alignment, size_t &outLen) noexcept {
+    outLen = 0;
+    if (span == 0 || span > kSmallPoolMaxView || alignment > (1ULL << 21)) return nullptr;
+    const size_t align = std::max<size_t>(alignment, 0x4000);
+    const size_t need = (span + align - 1) & ~(align - 1);
+    auto &p = SmallPool();
+    std::lock_guard<std::mutex> lock(p.mutex);
+    if (!p.initialized) {
+        p.initialized = true;
+        void *raw = ReserveAbovePageZero(kSmallPoolBytes + align);
+        if (raw != MAP_FAILED) {
+            const auto rawAddr = reinterpret_cast<uintptr_t>(raw);
+            const auto aligned = (rawAddr + align - 1) & ~(align - 1);
+            const auto prefix = aligned - rawAddr;
+            const auto suffix = (kSmallPoolBytes + align) - prefix - kSmallPoolBytes;
+            if (prefix) munmap(raw, prefix);
+            if (suffix) munmap(reinterpret_cast<void *>(aligned + kSmallPoolBytes), suffix);
+            p.base = aligned;
+            p.totalBytes = kSmallPoolBytes;
+            p.freeHoles.push_back({aligned, kSmallPoolBytes});
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+                "SmallViewVaPool initialized base=0x%{public}llx size=%{public}zuMB",
+                static_cast<unsigned long long>(p.base), p.totalBytes >> 20);
+        }
+    }
+    if (!p.base) return nullptr;
+    // Best-fit VA hole packing with alignment preservation.
+    size_t bestIdx = SIZE_MAX;
+    size_t bestSlack = SIZE_MAX;
+    uintptr_t bestAligned = 0;
+    for (size_t i = 0; i < p.freeHoles.size(); ++i) {
+        const auto &h = p.freeHoles[i];
+        const uintptr_t aligned = (h.start + align - 1) & ~(align - 1);
+        if (aligned < h.start || aligned >= h.start + h.len) continue;
+        const size_t avail = (h.start + h.len) - aligned;
+        if (avail < need) continue;
+        const size_t slack = h.len - need;
+        if (slack < bestSlack) {
+            bestSlack = slack;
+            bestIdx = i;
+            bestAligned = aligned;
+        }
+    }
+    if (bestIdx == SIZE_MAX) return nullptr;
+    const auto hole = p.freeHoles[bestIdx];
+    p.freeHoles.erase(p.freeHoles.begin() + static_cast<std::ptrdiff_t>(bestIdx));
+    if (bestAligned > hole.start) {
+        p.freeHoles.push_back({hole.start, bestAligned - hole.start});
+    }
+    const uintptr_t allocEnd = bestAligned + need;
+    const uintptr_t holeEnd = hole.start + hole.len;
+    if (holeEnd > allocEnd) {
+        p.freeHoles.push_back({allocEnd, holeEnd - allocEnd});
+    }
+    ++p.liveAllocs;
+    p.usedBytes += need;
+    if (p.usedBytes > p.peakUsedBytes) p.peakUsedBytes = p.usedBytes;
+    outLen = need;
+    return reinterpret_cast<void *>(bestAligned);
+}
+
+void ReleaseSmallPoolRegion(void *addr, size_t len) noexcept {
+    if (!addr || addr == MAP_FAILED || !len) return;
+    const size_t need = len;
+    auto &p = SmallPool();
+    std::lock_guard<std::mutex> lock(p.mutex);
+    const auto start = reinterpret_cast<uintptr_t>(addr);
+    if (!p.base || start < p.base || start + need > p.base + p.totalBytes) return;
+    // Re-park freed region as PROT_NONE | MAP_NORESERVE and coalesce adjacent holes.
+    (void)mmap(addr, need, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    p.freeHoles.push_back({start, need});
+    std::sort(p.freeHoles.begin(), p.freeHoles.end(),
+              [](const SmallViewVaPool::Hole &a, const SmallViewVaPool::Hole &b) { return a.start < b.start; });
+    std::vector<SmallViewVaPool::Hole> merged;
+    merged.reserve(p.freeHoles.size());
+    for (const auto &h : p.freeHoles) {
+        if (!merged.empty() && merged.back().start + merged.back().len == h.start) {
+            merged.back().len += h.len;
+        } else {
+            merged.push_back(h);
+        }
+    }
+    p.freeHoles = std::move(merged);
+    if (p.liveAllocs > 0) --p.liveAllocs;
+    p.usedBytes = (p.usedBytes >= need) ? (p.usedBytes - need) : 0;
+}
 
 struct VaSlotArena {
     std::mutex mutex;
@@ -196,10 +304,14 @@ void HmSignedGuestView::Clear() noexcept {
     if (arenaSlot >= 0) {
         ReleaseArenaSlot(arenaSlot);
         arenaSlot = -1;
+    } else if (smallPoolLen > 0 && base != MAP_FAILED) {
+        ReleaseSmallPoolRegion(base, smallPoolLen);
+        smallPoolLen = 0;
     } else if (base != MAP_FAILED) {
         munmap(base, size);
     }
     base = MAP_FAILED; size = 0; entry = originalEntry = originalBase = nullptr;
+    smallPoolLen = 0;
     ranges.clear(); lazyExecSegments.clear();
 }
 HmSignedGuestView::~HmSignedGuestView() { Clear(); }
@@ -280,6 +392,10 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     } else if (arenaSt == ArenaAcquireStatus::ReservedForForeground) {
         alias.base = MAP_FAILED;
         return error("reserve-alias-fg-reserved");
+    } else if (size_t packedLen = 0; void *packed = AcquireSmallPoolRegion(span, alignment, packedLen)) {
+        alias.base = packed;
+        alias.arenaSlot = -1;
+        alias.smallPoolLen = packedLen;
     } else {
         void *reservation = ReserveAbovePageZero(span + alignment);
         if (reservation == MAP_FAILED) { alias.base = MAP_FAILED; return error("reserve-alias"); }
@@ -290,6 +406,7 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
         if (suffix) munmap(reinterpret_cast<void *>(aligned + span), suffix);
         alias.base = reinterpret_cast<void *>(aligned);
         alias.arenaSlot = -1;
+        alias.smallPoolLen = 0;
     }
     const int sharedFd = limits.lazyExec ? AcquireSharedReadOnlyFd(info.dli_fname) : -1;
     for (const auto &segment : segments) {
@@ -338,6 +455,7 @@ HmSignedGuestView::HmSignedGuestView(HmSignedGuestView &&other) noexcept
     : base(other.base),
       size(other.size),
       arenaSlot(other.arenaSlot),
+      smallPoolLen(other.smallPoolLen),
       entry(other.entry),
       originalEntry(other.originalEntry),
       ranges(std::move(other.ranges)),
@@ -346,6 +464,7 @@ HmSignedGuestView::HmSignedGuestView(HmSignedGuestView &&other) noexcept
     other.base = reinterpret_cast<void *>(-1);
     other.size = 0;
     other.arenaSlot = -1;
+    other.smallPoolLen = 0;
     other.entry = nullptr;
     other.originalEntry = nullptr;
     other.originalBase = nullptr;
@@ -357,6 +476,7 @@ HmSignedGuestView &HmSignedGuestView::operator=(HmSignedGuestView &&other) noexc
     base = other.base;
     size = other.size;
     arenaSlot = other.arenaSlot;
+    smallPoolLen = other.smallPoolLen;
     entry = other.entry;
     originalEntry = other.originalEntry;
     ranges = std::move(other.ranges);
@@ -365,6 +485,7 @@ HmSignedGuestView &HmSignedGuestView::operator=(HmSignedGuestView &&other) noexc
     other.base = reinterpret_cast<void *>(-1);
     other.size = 0;
     other.arenaSlot = -1;
+    other.smallPoolLen = 0;
     other.entry = nullptr;
     other.originalEntry = nullptr;
     other.originalBase = nullptr;

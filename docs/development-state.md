@@ -1,3 +1,13 @@
+### 2026-12-18 真机验证（`vCode 1000827`，P2-1）：39-bit VA 空洞装箱（`SmallViewVaPool` + `CacheVaArena`）
+
+1. **VA 空间审查与实现（[signed_guest_view.h](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.h) & [signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)）**：
+   - `CacheVaArena` 已通过降序分块（`{16,8,4,2,1}`）与释放后 `PROT_NONE | MAP_NORESERVE` 停泊，在 512 GiB 39-bit VA 空间中稳定装箱 **62 个 6,099 MB 槽位（369 GiB）** 并保留 ~80 GiB 动态 VA 余量；
+   - 新增 **512 MiB `SmallViewVaPool`**（Best-Fit VA 空洞装箱 + 释放后 `PROT_NONE` 停泊与相邻空洞合并），将所有 `< 64 MiB` 的 `runtimeView`（`dyld` + `objc`）与 `targetView`（系统守护进程/应用二进制）集中装箱于单一连续 512 MiB 池中，避免 ~100+ 小视图反复散布打碎 80 GiB 动态 VA（保护 Vulkan / `IOSurface` / JSC 大块连续 VA 分配）。
+2. **真机验收（`MRT-AL10`, `vCode 1000827`）**：
+   - `CacheVaArena reserved slots=62 (fgReserve=6) stride=6099MB total=369GB`；
+   - `SmallViewVaPool initialized base=0x60d3cb0000 size=512MB`；
+   - 47 进程冷启至 Round 4：`VmSize=432 GB, VmRSS=2,889 MB, PSS=1,986 MB, vmas=39,423`，**0 `VPM fault`、0 `SIGSEGV`**。
+
 ### 2026-12-18 真机验证（`vCode 1000826`，P1-2）：基于 P0 账本的定向内核页与 `IOSurface` 回收
 
 1. **三项定向回收改造**：

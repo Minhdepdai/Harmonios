@@ -13,6 +13,7 @@ struct HmSignedGuestView {
     void *base = reinterpret_cast<void *>(-1);
     size_t size = 0;
     int arenaSlot = -1;
+    size_t smallPoolLen = 0;
     void *entry = nullptr;
     void *originalEntry = nullptr;
     struct Range { uintptr_t start, end; uint32_t flags; };
