@@ -1,4 +1,8 @@
 import { http } from '@kit.NetworkKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+const IPSW_LOG_DOMAIN = 0x0001;
+const IPSW_LOG_TAG = 'IpswCatalog';
 
 export interface IpswDevicePreset {
   identifier: string;
@@ -299,13 +303,41 @@ export function formatIpswSize(bytes: number): string {
   return `${Math.round(mb)} MB`;
 }
 
+export function formatIpswOsName(identifier: string): string {
+  if (identifier.startsWith('Watch')) {
+    return 'watchOS';
+  }
+  if (identifier.startsWith('iPad')) {
+    return 'iPadOS';
+  }
+  return 'iOS';
+}
+
 export function formatIpswTitle(item: IpswFirmwareItem): string {
-  const osPrefix = item.identifier.startsWith('Watch')
-    ? 'watchOS'
-    : item.identifier.startsWith('iPad')
-      ? 'iPadOS'
-      : 'iOS';
-  return `${osPrefix} ${item.version} (${item.buildId}) · ${item.deviceName}`;
+  return `${formatIpswOsName(item.identifier)} ${item.version} (${item.buildId}) · ${item.deviceName}`;
+}
+
+function formatHttpError(err: Object | Error | string | number | undefined): string {
+  if (err === undefined || err === null) {
+    return 'Unknown error';
+  }
+  if (err instanceof Error) {
+    return err.message || String(err);
+  }
+  if (typeof err === 'string' || typeof err === 'number') {
+    return String(err);
+  }
+  try {
+    const rec = err as Record<string, Object | undefined>;
+    const code = rec['code'];
+    const msg = rec['message'];
+    if (code !== undefined || msg !== undefined) {
+      return `code=${String(code ?? '')} ${String(msg ?? '')}`.trim();
+    }
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
 }
 
 async function fetchWatchFirmwaresFromAppleDb(identifier: string): Promise<IpswFirmwareItem[]> {
@@ -316,8 +348,10 @@ async function fetchWatchFirmwaresFromAppleDb(identifier: string): Promise<IpswF
       {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 8000,
-        readTimeout: 20000,
+        usingProtocol: http.HttpProtocol.HTTP1_1,
+        maxLimit: 10 * 1024 * 1024,
+        connectTimeout: 15000,
+        readTimeout: 60000,
         header: {
           'Accept': 'application/json',
           'Accept-Encoding': 'gzip'
@@ -328,6 +362,14 @@ async function fetchWatchFirmwaresFromAppleDb(identifier: string): Promise<IpswF
       throw new Error(`HTTP ${resp.responseCode}`);
     }
     const rawText = typeof resp.result === 'string' ? resp.result : String(resp.result);
+    hilog.info(
+      IPSW_LOG_DOMAIN,
+      IPSW_LOG_TAG,
+      'watchOS raw resp code=%{public}d len=%{public}d head=%{public}s',
+      resp.responseCode,
+      rawText.length,
+      rawText.substring(0, 24)
+    );
     const rows = JSON.parse(rawText) as AppleDbRowRaw[];
     if (!Array.isArray(rows)) {
       throw new Error('Invalid watchOS catalog payload');
@@ -389,6 +431,7 @@ async function fetchWatchFirmwaresFromAppleDb(identifier: string): Promise<IpswF
     if (items.length === 0) {
       throw new Error('Empty watchOS firmware list');
     }
+    hilog.info(IPSW_LOG_DOMAIN, IPSW_LOG_TAG, 'Fetched %{public}d watchOS items for %{public}s', items.length, identifier);
     return items;
   } finally {
     req.destroy();
@@ -411,11 +454,13 @@ export async function fetchIpswFirmwares(
       catalogCache.set(identifier, items);
       return { items: items, fromNetwork: true };
     } catch (err) {
+      const msg = formatHttpError(err as Object);
+      hilog.warn(IPSW_LOG_DOMAIN, IPSW_LOG_TAG, 'watchOS fetch failed for %{public}s: %{public}s', identifier, msg);
       const fallback = identifier === 'Watch7,1' ? FALLBACK_WATCH_FIRMWARES : [];
       return {
         items: fallback,
         fromNetwork: false,
-        error: String(err)
+        error: msg
       };
     }
   }
@@ -426,8 +471,10 @@ export async function fetchIpswFirmwares(
       {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 8000,
-        readTimeout: 12000,
+        usingProtocol: http.HttpProtocol.HTTP1_1,
+        maxLimit: 10 * 1024 * 1024,
+        connectTimeout: 10000,
+        readTimeout: 15000,
         header: {
           'Accept': 'application/json'
         }
@@ -467,6 +514,8 @@ export async function fetchIpswFirmwares(
     catalogCache.set(identifier, items);
     return { items: items, fromNetwork: true };
   } catch (err) {
+    const msg = formatHttpError(err as Object);
+    hilog.warn(IPSW_LOG_DOMAIN, IPSW_LOG_TAG, 'ipsw fetch failed for %{public}s: %{public}s', identifier, msg);
     const fallback = identifier === 'iPhone14,8'
       ? FALLBACK_IPSW_FIRMWARES
       : identifier === 'Watch7,1'
@@ -475,7 +524,7 @@ export async function fetchIpswFirmwares(
     return {
       items: fallback,
       fromNetwork: false,
-      error: String(err)
+      error: msg
     };
   } finally {
     req.destroy();
