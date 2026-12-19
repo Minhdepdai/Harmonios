@@ -13,7 +13,7 @@ char *hm_ohos_inst_connect_hdc(const char *addr);
 char *hm_ohos_inst_start_huawei_sign();
 char *hm_ohos_inst_cancel_huawei_sign();
 char *hm_ohos_inst_cancel_job();
-char *hm_ohos_inst_start_import_ipsw(const char *ipsw_path);
+char *hm_ohos_inst_start_import_ipsw(const char *ipsw_path, const char *target_root_dir, const char *target_label);
 char *hm_ohos_inst_start_update_runtime();
 char *hm_ohos_inst_start_update_component(
     const char *component,
@@ -140,11 +140,13 @@ napi_value NapiCancelJob(napi_env env, napi_callback_info) {
 }
 
 napi_value NapiStartImportIpsw(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value argv[1] = {nullptr};
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     std::string path = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
-    return TakeRustString(env, hm_ohos_inst_start_import_ipsw(path.c_str()));
+    std::string rootDir = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
+    std::string label = argc >= 3 ? ReadStringArg(env, argv[2]) : "";
+    return TakeRustString(env, hm_ohos_inst_start_import_ipsw(path.c_str(), rootDir.c_str(), label.c_str()));
 }
 
 napi_value NapiStartUpdateRuntime(napi_env env, napi_callback_info) {

@@ -107,9 +107,17 @@ pub extern "C" fn hm_ohos_inst_cancel_job() -> *mut c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn hm_ohos_inst_start_import_ipsw(ipsw_path: *const c_char) -> *mut c_char {
+pub extern "C" fn hm_ohos_inst_start_import_ipsw(
+    ipsw_path: *const c_char,
+    target_root_dir: *const c_char,
+    target_label: *const c_char,
+) -> *mut c_char {
     let path = cstr(ipsw_path);
-    match OhosInstallerEngine::get().and_then(|eng| eng.start_import_ipsw_and_install_env(path)) {
+    let root_dir = cstr(target_root_dir);
+    let label = cstr(target_label);
+    match OhosInstallerEngine::get()
+        .and_then(|eng| eng.start_import_ipsw_and_install_env(path, root_dir, label))
+    {
         Ok(()) => ok_json(json!({ "started": true })),
         Err(e) => err_json(e),
     }

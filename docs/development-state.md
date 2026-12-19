@@ -1,3 +1,15 @@
+### 2026-12-20 修复安装 watchOS/非主模拟器固件未做目录隔离（严重防误删）
+
+- **严重问题**：`ohos-installer` 的 IPSW 导入流程（`startImportIpsw` → `hm_ohos_inst_start_import_ipsw` → `run_import_ipsw_and_install_env_inner`）未透传当前选中 VM 实例的 `rootDir` / `osType`，内部 `prepare_clean_ios_root_for_full_stream`、`spawn_double_buffered_shard_pusher` 与 `sync_ios_root_sharded` 全部硬编码操作 `data/storage/el2/base/files/ios-root`，安装 watchOS 等非主实例时会直接清理主模拟器 `ios-root` 并覆盖主 `sysroot` / `iossystm.hsp`。
+- **修复**：
+  - [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets#L1054-L1058)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets#L214-L220)、[Index.d.ts](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/types/libhm_installer/Index.d.ts#L7)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/napi_init.cpp#L142-L150)、[lib.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/lib.rs#L109-L124)：全链路透传 `targetRootDir` 与 `targetLabel`（`watchOS` / `iPadOS` / `iOS`）。
+  - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：
+    - 新增 `normalize_target_root_rel`（空值回退 `ios-root`，拦截 `..`/引号/反斜杠等非法路径）。
+    - `prepare_clean_ios_root_for_full_stream`、`spawn_double_buffered_shard_pusher`、`sync_ios_root_sharded` 全部按 `target_root_rel` 隔离操作；非主实例提示「正在准备独立实例目录 …（不影响主模拟器）」且任务标题显示真实系统名（如「准备导入 watchOS 固件」）。
+    - 非主实例使用独立本地 `vm_sysroot/<key>`，并跳过主实例 `ioscache` 快速路径、增量 RootFS 叠加、`iossystm.hsp` 安装、`sync_sysroot_to_sandbox` 与 `invalidate_device_lsd_and_legacy_staged_apps`。
+- **已验证**：`harmonios-ohos-installer` (`aarch64-unknown-linux-ohos --release --lib`) 编译通过；`ohos-installer` `assembleHap` `BUILD SUCCESSFUL`。
+- **待验证**：需签名安装新版 `ohos-installer` 后真机实测安装 watchOS 实例并确认主 `ios-root` 完好无损。
+
 ### 2026-12-20 修复启动超时弹窗在已进系统后误报（`Post4` 字符串解析 bug）
 
 - **真机证据（`MRT-AL10` `10.0.0.140:37269`）**：

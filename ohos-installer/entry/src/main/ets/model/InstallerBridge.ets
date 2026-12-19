@@ -211,8 +211,12 @@ export function cancelJob(): void {
   parseEnvelope<Object>(native.cancelJob());
 }
 
-export function startImportIpsw(ipswPath: string): void {
-  parseEnvelope<Object>(native.startImportIpsw(ipswPath));
+export function startImportIpsw(
+  ipswPath: string,
+  targetRootDir: string = '',
+  targetLabel: string = 'iOS'
+): void {
+  parseEnvelope<Object>(native.startImportIpsw(ipswPath, targetRootDir, targetLabel));
 }
 
 export type UpdateComponentKind =

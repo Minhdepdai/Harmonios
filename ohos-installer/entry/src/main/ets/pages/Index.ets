@@ -1051,7 +1051,10 @@ struct Index {
       const fdPath = `/proc/self/fd/${opened.fd}`;
       this.jobCancelling = false;
       this.taskDockDismissed = false;
-      startImportIpsw(fdPath);
+      const vm = this.activeVm();
+      const targetRootDir = vm.isPrimary ? '' : (vm.rootDir || `vms/${vm.id}/ios-root`);
+      const targetLabel = vm.osType === 'watch' ? 'watchOS' : (vm.osType === 'ipados' ? 'iPadOS' : 'iOS');
+      startImportIpsw(fdPath, targetRootDir, targetLabel);
       await this.refreshSnapshotNow();
     } catch (err) {
       this.closeActiveIpswFd();

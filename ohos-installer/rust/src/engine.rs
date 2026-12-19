@@ -1411,18 +1411,34 @@ impl OhosInstallerEngine {
     pub fn start_import_ipsw_and_install_env(
         self: &Arc<Self>,
         ipsw_path: String,
+        target_root_dir: String,
+        target_label: String,
     ) -> Result<(), String> {
         let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
         if !dev.connected {
             return Err("请先连接本机无线调试".into());
         }
+        let target_root_rel = Self::normalize_target_root_rel(&target_root_dir)?;
+        let label = {
+            let trimmed = target_label.trim();
+            if trimmed.is_empty() {
+                "iOS".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
         let _ = self.signing_material()?;
         self.close_rootfs_browser();
-        self.begin_job("ipsw-env", "准备导入 iOS 固件")?;
+        self.begin_job("ipsw-env", &format!("准备导入 {label} 固件"))?;
 
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
-            let res = engine.run_import_ipsw_and_install_env_inner(&dev.addr, Path::new(&ipsw_path));
+            let res = engine.run_import_ipsw_and_install_env_inner(
+                &dev.addr,
+                Path::new(&ipsw_path),
+                &target_root_rel,
+                &label,
+            );
             engine.refresh_disk_status();
             engine.finish_job(res);
         });
@@ -2042,8 +2058,13 @@ impl OhosInstallerEngine {
             ],
         );
 
-        let (tx, pusher_handle) =
-            self.spawn_double_buffered_shard_pusher(&dev.addr, &bundle, "iossystm-overlay", 4);
+        let (tx, pusher_handle) = self.spawn_double_buffered_shard_pusher(
+            &dev.addr,
+            &bundle,
+            "iossystm-overlay",
+            4,
+            "ios-root",
+        );
 
         self.set_progress(2, "正在仅重构系统守护进程 (iossystm.hsp，跳过 RootFS)...");
         let engine_for_cb = Arc::clone(self);
@@ -2176,8 +2197,13 @@ impl OhosInstallerEngine {
             ],
         );
 
-        let (tx, pusher_handle) =
-            self.spawn_double_buffered_shard_pusher(&dev.addr, &bundle, tag, 6);
+        let (tx, pusher_handle) = self.spawn_double_buffered_shard_pusher(
+            &dev.addr,
+            &bundle,
+            tag,
+            6,
+            "ios-root",
+        );
 
         self.set_progress(2, start_msg);
         let engine_for_cb = Arc::clone(self);
@@ -2386,7 +2412,10 @@ impl OhosInstallerEngine {
         let mut live_sandbox_stream = false;
         if dev.has_launcher || dev.version_code > 0 {
             self.ensure_target_sandbox_dir(&dev.addr, &bundle);
-            if self.prepare_clean_ios_root_for_full_stream(&dev.addr, &bundle).is_ok() {
+            if self
+                .prepare_clean_ios_root_for_full_stream(&dev.addr, &bundle, "ios-root")
+                .is_ok()
+            {
                 live_sandbox_stream = true;
             }
         }
@@ -2398,7 +2427,7 @@ impl OhosInstallerEngine {
         self.set_progress(
             2,
             if live_sandbox_stream {
-                "正在流式单独更新 RootFS（双缓冲并发直写沙箱）..."
+                "正在流式单独更新 RootFS..."
             } else {
                 "正在直连挂载 IPSW 单独提取 RootFS..."
             },
@@ -2415,6 +2444,7 @@ impl OhosInstallerEngine {
                 &bundle,
                 "rootfs-only",
                 6,
+                "ios-root",
             );
             pusher_handle = Some(handle);
             build_rootfs_only_from_ipsw_streaming(
@@ -2586,6 +2616,8 @@ impl OhosInstallerEngine {
         self: &Arc<Self>,
         addr: &str,
         ipsw_path: &Path,
+        target_root_rel: &str,
+        target_label: &str,
     ) -> Result<String, String> {
         struct ProgressHookGuard;
         impl Drop for ProgressHookGuard {
@@ -2600,7 +2632,15 @@ impl OhosInstallerEngine {
 
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
-        let sysroot = self.sysroot_dir();
+        let is_primary_root = target_root_rel == "ios-root";
+        let sysroot = if is_primary_root {
+            self.sysroot_dir()
+        } else {
+            let safe_key = target_root_rel.replace('/', "_");
+            let dir = self.work_dir().join("vm_sysroot").join(safe_key);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            dir
+        };
         let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
         let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
         let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
@@ -2631,7 +2671,7 @@ impl OhosInstallerEngine {
         // (`full-blacklist-v7` + ExtensionKit targets), and ONLY `libhm_ioscache.so`
         // needs rebuilding (e.g. expanded 56-framework simulator closure upgrade):
         // skip the 9.5 GB RootFS decrypt/extract/sync and rebuild only `ioscache.hsp`.
-        if dev_version_code > 0 && !is_ioscache_so_current(&sysroot) {
+        if is_primary_root && dev_version_code > 0 && !is_ioscache_so_current(&sysroot) {
             let device_stamp = self
                 .run_hdc(
                     Some(addr),
@@ -2705,7 +2745,8 @@ impl OhosInstallerEngine {
         // Harmonios + ios-root installed and local sysroot cache artifacts exist,
         // extract ONLY newly added/unblocked files from the IPSW and overlay them
         // onto the device's existing ios-root (preserving .csstore and user data).
-        if dev_version_code > 0
+        if is_primary_root
+            && dev_version_code > 0
             && is_ioscache_so_current(&sysroot)
             && sysroot.join("cache-data.pack").is_file()
         {
@@ -2801,6 +2842,7 @@ impl OhosInstallerEngine {
                     &shard_dir,
                     85,
                     98,
+                    "ios-root",
                 );
                 let _ = fs::remove_dir_all(&sim_work);
                 let (entry_count, total_bytes) = sync_res?;
@@ -2929,7 +2971,10 @@ impl OhosInstallerEngine {
 
         if has_launcher || bootstrapped_runtime_and_app {
             self.ensure_target_sandbox_dir(addr, &bundle);
-            if self.prepare_clean_ios_root_for_full_stream(addr, &bundle).is_ok() {
+            if self
+                .prepare_clean_ios_root_for_full_stream(addr, &bundle, target_root_rel)
+                .is_ok()
+            {
                 live_sandbox_stream = true;
             }
         }
@@ -2954,7 +2999,13 @@ impl OhosInstallerEngine {
         })));
 
         let build_res = if live_sandbox_stream {
-            let (tx, handle) = self.spawn_double_buffered_shard_pusher(addr, &bundle, "ios-root", 6);
+            let (tx, handle) = self.spawn_double_buffered_shard_pusher(
+                addr,
+                &bundle,
+                if is_primary_root { "ios-root" } else { "vm-root" },
+                6,
+                target_root_rel,
+            );
             pusher_handle = Some(handle);
             build_unified_environment_from_ipsw_streaming(
                 ipsw_path,
@@ -3109,9 +3160,15 @@ impl OhosInstallerEngine {
         }
         harmonios_converter::toolkit::cache::clear_memo();
 
-        // Install iossystm.hsp (and hmruntime/harmonios if not already bootstrapped)
-        let mut remaining_installs: Vec<(u8, &str, PathBuf)> =
-            vec![(74u8, "iossystm.hsp", iossystm_signed.clone())];
+        // Install iossystm.hsp (and hmruntime/harmonios if not already bootstrapped).
+        // Non-primary VMs (e.g. watchOS / alternate OS versions) keep their own isolated
+        // rootDir and must NOT overwrite the primary iOS iossystm.hsp or primary sysroot.
+        let mut remaining_installs: Vec<(u8, &str, PathBuf)> = if is_primary_root {
+            vec![(74u8, "iossystm.hsp", iossystm_signed.clone())]
+        } else {
+            let _ = fs::remove_file(&iossystm_signed);
+            Vec::new()
+        };
         if !bootstrapped_runtime_and_app {
             let runtime_src = if target_version_code != bundled_version_code {
                 repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_version_code, &runtime_unsigned)?;
@@ -3185,12 +3242,14 @@ impl OhosInstallerEngine {
         self.set_progress(80, "正在初始化运行环境沙箱...");
         self.ensure_target_sandbox_dir(addr, &bundle);
 
-        if let Err(e) = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot) {
-            if let Some(h) = pusher_handle.take() {
-                let _ = h.join();
+        if is_primary_root {
+            if let Err(e) = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot) {
+                if let Some(h) = pusher_handle.take() {
+                    let _ = h.join();
+                }
+                let _ = fs::remove_dir_all(&sim_work);
+                return Err(e);
             }
-            let _ = fs::remove_dir_all(&sim_work);
-            return Err(e);
         }
 
         if let Some(h) = pusher_handle.take() {
@@ -3206,21 +3265,24 @@ impl OhosInstallerEngine {
         }
 
         if live_sandbox_stream && built.streamed_shards {
-            self.set_progress(95, "iOS 27 根文件系统已随解密解压同步写入完成");
+            self.set_progress(95, format!("{target_label} 根文件系统已写入完成"));
             self.push_log(format!(
-                "concurrently streamed unified ios-root ({} entries, {} bytes directly into ios-root)",
+                "concurrently streamed unified {target_root_rel} ({} entries, {} bytes directly into {target_root_rel})",
                 built.streamed_entries, built.streamed_bytes
             ));
             let _ = fs::remove_dir_all(&sim_work);
         } else if built.streamed_shards {
             // Fallback offline shards path (only if early bootstrap failed)
+            let remote_root = format!("data/storage/el2/base/files/{target_root_rel}");
             let _ = self.run_hdc(
                 Some(addr),
                 &[
                     "shell",
                     "-b",
                     &bundle,
-                    "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard*.tar",
+                    &format!(
+                        "mkdir -p '{remote_root}' && rm -f data/storage/el2/base/files/.ios-root-shard*.tar"
+                    ),
                 ],
             );
             let shards = pending_shards
@@ -3228,7 +3290,13 @@ impl OhosInstallerEngine {
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
             let total_shards = shards.len().max(1);
-            let (tx, handle) = self.spawn_double_buffered_shard_pusher(addr, &bundle, "ios-root", 4);
+            let (tx, handle) = self.spawn_double_buffered_shard_pusher(
+                addr,
+                &bundle,
+                if is_primary_root { "ios-root" } else { "vm-root" },
+                4,
+                target_root_rel,
+            );
             for (i, (shard_idx, shard_path, entries, bytes)) in shards.into_iter().enumerate() {
                 if let Err(e) = self.check_job_cancelled() {
                     drop(tx);
@@ -3240,7 +3308,7 @@ impl OhosInstallerEngine {
                 self.set_progress(
                     pct,
                     format!(
-                        "正在双缓冲直写 RootFS 分片 #{shard_idx}/{total_shards}（{entries} 项 · {:.1} MB）...",
+                        "正在双缓冲直写 {target_label} RootFS 分片 #{shard_idx}/{total_shards}（{entries} 项 · {:.1} MB）...",
                         bytes as f64 / (1024.0 * 1024.0)
                     ),
                 );
@@ -3256,22 +3324,31 @@ impl OhosInstallerEngine {
             let _ = fs::remove_dir_all(&sim_work);
             pusher_res?;
             self.push_log(format!(
-                "stream-unpacked unified ios-root ({} entries, {} bytes directly into ios-root)",
+                "stream-unpacked unified {target_root_rel} ({} entries, {} bytes directly into {target_root_rel})",
                 built.streamed_entries, built.streamed_bytes
             ));
         } else {
-            self.set_progress(84, "正在分片直写 iOS 27 根文件系统至果易通沙箱（零大包落盘）...");
+            self.set_progress(84, format!("正在写入 {target_label} 根文件系统至果易通沙箱..."));
             let ios_root_dir = sim_work.join("ios-root");
-            let sync_res =
-                self.sync_ios_root_sharded(addr, &bundle, &ios_root_dir, &shard_dir, 84, 99);
+            let sync_res = self.sync_ios_root_sharded(
+                addr,
+                &bundle,
+                &ios_root_dir,
+                &shard_dir,
+                84,
+                99,
+                target_root_rel,
+            );
             let _ = fs::remove_dir_all(&sim_work);
             let (entry_count, total_bytes) = sync_res?;
             self.push_log(format!(
-                "stream-unpacked unified ios-root ({entry_count} entries, {total_bytes} bytes directly into ios-root)"
+                "stream-unpacked unified {target_root_rel} ({entry_count} entries, {total_bytes} bytes directly into {target_root_rel})"
             ));
         }
 
-        self.invalidate_device_lsd_and_legacy_staged_apps(addr, &bundle);
+        if is_primary_root {
+            self.invalidate_device_lsd_and_legacy_staged_apps(addr, &bundle);
+        }
 
         if let Ok(mut p) = self.persisted.lock() {
             p.installed_runtime_fingerprint = bundled_fp;
@@ -3389,35 +3466,55 @@ impl OhosInstallerEngine {
         None
     }
 
-    /// Prepare `ios-root` for a full RootFS stream by removing stale read-only system
-    /// trees and top-level symlink paths (`var`/`tmp`/`etc`) from older installs while
-    /// preserving all user apps and user data under `ios-root/private/var/` (except
-    /// legacy `private/var/staged_system_apps`). Prevents toybox `tar -xmof` from
-    /// hitting `EISDIR`/`ENOTDIR` against leftover files/dirs from older versions.
+    fn normalize_target_root_rel(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok("ios-root".to_string());
+        }
+        if trimmed.contains("..") || trimmed.contains('\0') || trimmed.contains('\'') || trimmed.contains('\\') {
+            return Err(format!("无效的目标实例根目录路径: {raw}"));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// Prepare target instance root directory for a full RootFS stream by removing stale
+    /// read-only system trees and top-level symlink paths (`var`/`tmp`/`etc`) from older
+    /// installs while preserving all user apps and user data under `private/var/`.
+    /// When `target_root_rel` points to a non-primary VM (e.g. `base/watch-27.2-24S118`),
+    /// the primary `ios-root` directory is never touched.
     fn prepare_clean_ios_root_for_full_stream(
         &self,
         addr: &str,
         bundle: &str,
+        target_root_rel: &str,
     ) -> Result<(), String> {
-        self.set_progress(1, "正在清理旧系统镜像残留目录（保留用户应用与数据）...");
-        let cmd = concat!(
-            "mkdir -p data/storage/el2/base/files/ios-root && ",
-            "rm -rf ",
-            "data/storage/el2/base/files/ios-root/System ",
-            "data/storage/el2/base/files/ios-root/Applications ",
-            "data/storage/el2/base/files/ios-root/usr ",
-            "data/storage/el2/base/files/ios-root/Library ",
-            "data/storage/el2/base/files/ios-root/bin ",
-            "data/storage/el2/base/files/ios-root/sbin ",
-            "data/storage/el2/base/files/ios-root/Developer ",
-            "data/storage/el2/base/files/ios-root/var ",
-            "data/storage/el2/base/files/ios-root/tmp ",
-            "data/storage/el2/base/files/ios-root/etc ",
-            "data/storage/el2/base/files/ios-root/private/var/staged_system_apps ",
-            "data/storage/el2/base/files/.ios-root-shard*.tar ",
-            "2>/dev/null; true"
+        let is_primary = target_root_rel == "ios-root";
+        if is_primary {
+            self.set_progress(1, "正在清理旧系统镜像残留目录（保留用户应用与数据）...");
+        } else {
+            self.set_progress(
+                1,
+                format!("正在准备独立实例目录 {target_root_rel}..."),
+            );
+        }
+        let remote_root = format!("data/storage/el2/base/files/{target_root_rel}");
+        let cmd = format!(
+            "mkdir -p '{remote_root}' && rm -rf \
+            '{remote_root}/System' \
+            '{remote_root}/Applications' \
+            '{remote_root}/usr' \
+            '{remote_root}/Library' \
+            '{remote_root}/bin' \
+            '{remote_root}/sbin' \
+            '{remote_root}/Developer' \
+            '{remote_root}/var' \
+            '{remote_root}/tmp' \
+            '{remote_root}/etc' \
+            '{remote_root}/private/var/staged_system_apps' \
+            data/storage/el2/base/files/.ios-root-shard*.tar \
+            2>/dev/null; true"
         );
-        self.run_hdc(Some(addr), &["shell", "-b", bundle, cmd])
+        self.run_hdc(Some(addr), &["shell", "-b", bundle, &cmd])
             .map(|_| ())
     }
 
@@ -3431,6 +3528,7 @@ impl OhosInstallerEngine {
         bundle: &str,
         log_tag: &'static str,
         queue_cap: usize,
+        target_root_rel: &str,
     ) -> (
         std::sync::mpsc::SyncSender<(usize, PathBuf, u64, u64)>,
         std::thread::JoinHandle<Result<usize, String>>,
@@ -3439,6 +3537,7 @@ impl OhosInstallerEngine {
         let engine = Arc::clone(self);
         let addr_owned = addr.to_string();
         let bundle_owned = bundle.to_string();
+        let remote_root_owned = format!("data/storage/el2/base/files/{target_root_rel}");
 
         let handle = std::thread::spawn(move || -> Result<usize, String> {
             let (slot_tx, slot_rx) = std::sync::mpsc::sync_channel::<u8>(2);
@@ -3450,12 +3549,13 @@ impl OhosInstallerEngine {
             let unpack_engine = Arc::clone(&engine);
             let unpack_addr = addr_owned.clone();
             let unpack_bundle = bundle_owned.clone();
+            let unpack_root = remote_root_owned.clone();
             let unpack_handle = std::thread::spawn(move || -> Result<usize, String> {
                 let mut count = 0usize;
                 for (slot, shard_idx, entries, bytes) in unpack_rx {
                     let remote = format!("data/storage/el2/base/files/.ios-root-shard-{slot}.tar");
                     let tar_cmd = format!(
-                        "tar -xmof '{remote}' -C data/storage/el2/base/files/ios-root 2>&1; rc=$?; if [ $rc -eq 0 ]; then rm -f '{remote}' && echo HM_TAR_OK; else echo \"HM_TAR_ERR rc=$rc\"; fi"
+                        "tar -xmof '{remote}' -C '{unpack_root}' 2>&1; rc=$?; if [ $rc -eq 0 ]; then rm -f '{remote}' && echo HM_TAR_OK; else echo \"HM_TAR_ERR rc=$rc\"; fi"
                     );
                     let mut last_err = String::new();
                     let mut unpacked = false;
@@ -3670,14 +3770,18 @@ impl OhosInstallerEngine {
         shard_dir: &Path,
         pct_start: u8,
         pct_end: u8,
+        target_root_rel: &str,
     ) -> Result<(u64, u64), String> {
+        let remote_root = format!("data/storage/el2/base/files/{target_root_rel}");
         let _ = self.run_hdc(
             Some(addr),
             &[
                 "shell",
                 "-b",
                 bundle,
-                "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/ios-root.tar data/storage/el2/base/files/.ios-root-shard.tar",
+                &format!(
+                    "mkdir -p '{remote_root}' && rm -f data/storage/el2/base/files/ios-root.tar data/storage/el2/base/files/.ios-root-shard.tar"
+                ),
             ],
         );
         let remote_shard = "data/storage/el2/base/files/.ios-root-shard.tar";
@@ -3714,7 +3818,7 @@ impl OhosInstallerEngine {
                         "-b",
                         bundle,
                         &format!(
-                            "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root 2>&1 && rm -f '{remote_shard}' && echo HM_TAR_OK"
+                            "tar -xmof '{remote_shard}' -C '{remote_root}' 2>&1 && rm -f '{remote_shard}' && echo HM_TAR_OK"
                         ),
                     ],
                 )?;
