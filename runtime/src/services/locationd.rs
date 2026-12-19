@@ -257,3 +257,68 @@ pub fn diag_bits() -> u32 {
 pub fn last_published_orientation() -> u32 {
     LAST_PUBLISHED.load(Ordering::Acquire)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_register_check_2(name: &str, complex: bool) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let count = name_bytes.len() + 1;
+        let aligned = (count + 3) & !3;
+        let desc_bytes = if complex { 16 } else { 0 };
+        let total = 24 + desc_bytes + 8 + 8 + aligned;
+        let mut msg = vec![0u8; total];
+        let bits = if complex { 0x8000_1100u32 } else { 0x0000_1100u32 };
+        msg[0..4].copy_from_slice(&bits.to_le_bytes());
+        msg[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        msg[20..24].copy_from_slice(&ROUTINE_REGISTER_CHECK_2.to_le_bytes());
+        let ndr_off = 24 + desc_bytes;
+        if complex {
+            msg[24..28].copy_from_slice(&1u32.to_le_bytes());
+        }
+        msg[ndr_off..ndr_off + 8].copy_from_slice(&NDR);
+        msg[ndr_off + 12..ndr_off + 16].copy_from_slice(&(count as u32).to_le_bytes());
+        msg[ndr_off + 16..ndr_off + 16 + name_bytes.len()].copy_from_slice(name_bytes);
+        msg
+    }
+
+    #[test]
+    fn parses_simple_and_complex_notify_names() {
+        let simple = build_register_check_2(RAW_ORIENTATION, false);
+        assert_eq!(parse_notify_name(&simple), Some(RAW_ORIENTATION));
+        let complex = build_register_check_2(UNAMBIGUOUS_ORIENTATION, true);
+        assert_eq!(parse_notify_name(&complex), Some(UNAMBIGUOUS_ORIENTATION));
+    }
+
+    #[test]
+    fn builds_expected_set_state_2_and_post_4_layouts() {
+        let set_msg = build_set_state_2_msg(0x1234_5678, 3);
+        assert_eq!(set_msg.len(), 52);
+        assert_eq!(read_u32(&set_msg, 0), Some(0x0000_1100));
+        assert_eq!(read_u32(&set_msg, 4), Some(52));
+        assert_eq!(read_u32(&set_msg, 20), Some(ROUTINE_SET_STATE_2));
+        assert_eq!(read_u64(&set_msg, 32), Some(0x1234_5678));
+        assert_eq!(read_u64(&set_msg, 40), Some(3));
+
+        let post_msg = build_post_4_msg(ORIENTATION);
+        assert_eq!(read_u32(&post_msg, 0), Some(0x0000_1100));
+        assert_eq!(read_u32(&post_msg, 4), Some(post_msg.len() as u32));
+        assert_eq!(read_u32(&post_msg, 20), Some(ROUTINE_POST_4));
+        assert_eq!(parse_notify_name(&post_msg), Some(ORIENTATION));
+    }
+
+    #[test]
+    fn observes_register_check_reply_and_captures_notifyd_endpoint() {
+        let req = build_register_check_2(RAW_ORIENTATION, false);
+        observe_notifyd_ipc(ROUTINE_REGISTER_CHECK_2, 999_001, 54, 0x1a03, &req);
+        let mut reply = vec![0u8; 56];
+        reply[20..24].copy_from_slice(&(ROUTINE_REGISTER_CHECK_2 + 100).to_le_bytes());
+        reply[44..52].copy_from_slice(&0x42u64.to_le_bytes());
+        observe_notifyd_ipc(ROUTINE_REGISTER_CHECK_2 + 100, 999_001, 25, 0x2b03, &reply);
+        assert_eq!(NOTIFYD_TARGET.load(Ordering::Acquire), (54u64 << 32) | 0x1a03);
+        let bits = diag_bits();
+        assert_ne!(bits & 0x1, 0);
+        assert_ne!(bits & (0x1 << 4), 0);
+    }
+}
