@@ -2857,7 +2857,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             .unwrap_or(false);
         (wp, wg)
     };
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v74");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v76");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities=1;wallpaper={};widgets={}\n",

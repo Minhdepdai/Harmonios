@@ -101,6 +101,8 @@ export interface RuntimeExports {
   stopIosSimulator?: () => boolean;
   dispatchIosSimulatorTouch?: (finger: number, phase: number, normX: number, normY: number, timeNs?: number) => boolean;
   dispatchIosSimulatorButton?: (usagePage: number, usage: number, down: boolean, timeNs?: number) => boolean;
+  dispatchIosSimulatorOrientation?: (orientation: number, timeNs?: number) => boolean;
+  dispatchIosSimulatorMotion?: (ax: number, ay: number, az: number, gx: number, gy: number, gz: number, timeNs?: number) => boolean;
   getIosSimulatorStatus?: () => string;
   attachIosSimulatorAppWindow?: (pid: number, sessionHandle: number, bundleId?: string) => boolean;
   detachIosSimulatorAppWindow?: (pid: number) => boolean;

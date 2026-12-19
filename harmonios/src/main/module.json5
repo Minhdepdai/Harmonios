@@ -23,6 +23,12 @@
         "name": "ohos.permission.VIBRATE"
       },
       {
+        "name": "ohos.permission.ACCELEROMETER"
+      },
+      {
+        "name": "ohos.permission.GYROSCOPE"
+      },
+      {
         "name": "ohos.permission.MICROPHONE",
         "reason": "$string:permission_microphone_reason",
         "usedScene": {
@@ -78,6 +84,7 @@
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "launchType": "singleton",
+        "orientation": "portrait",
         "skills": [
           {
             "entities": [

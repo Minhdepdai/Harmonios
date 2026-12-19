@@ -3,6 +3,7 @@ pub mod bootstrap;
 pub mod cfprefsd;
 pub mod containermanager;
 pub mod core_animation;
+pub mod locationd;
 pub mod logd;
 pub mod mobilegestalt;
 pub mod notification_center;

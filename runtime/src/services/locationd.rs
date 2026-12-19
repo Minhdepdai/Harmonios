@@ -1,0 +1,259 @@
+//! Native Rust replacement for iOS `locationd`'s device-orientation duty.
+//!
+//! The real `locationd` reads the AOP orientation HID service, works out which way up the
+//! phone is held and hands it to `backboardd`, which publishes it to every UIKit client as
+//! Darwin notifications (`com.apple.backboardd.*Orientation`). The stock `locationd` never
+//! becomes ready here (its HID client sees no services), so it is disabled and this engine
+//! publishes the same notification state and posts directly to the active `notifyd`
+//! (either the guest `notifyd` daemon via `com.apple.system.notification_center` or the
+//! in-process `NativeNotifydEngine` when tier-1 interception is enabled).
+//!
+//! The orientation itself still comes from the host's accelerometer (native `libohsensor`
+//! bridge in C++), and iOS decides the interface orientation from it.
+
+use crate::mach_hub::MachHub;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Notification names `backboardd` publishes the device orientation under.
+const RAW_ORIENTATION: &str = "com.apple.backboardd.rawOrientation";
+const UNAMBIGUOUS_ORIENTATION: &str = "com.apple.backboardd.unambiguousOrientation";
+const ORIENTATION: &str = "com.apple.backboardd.orientation";
+
+const NOTIFY_SERVICE_NAME: &str = "com.apple.system.notification_center";
+const ROUTINE_POST_2: u32 = 1008;
+const ROUTINE_POST_4: u32 = 1010;
+const ROUTINE_REGISTER_PLAIN_2: u32 = 1011;
+const ROUTINE_REGISTER_CHECK_2: u32 = 1012;
+const ROUTINE_REGISTER_SIGNAL_2: u32 = 1013;
+const ROUTINE_REGISTER_FD_2: u32 = 1014;
+const ROUTINE_REGISTER_MACH_PORT_2: u32 = 1015;
+const ROUTINE_REGISTER_COMMON_PORT: u32 = 1026;
+const ROUTINE_REGISTER_MACH_PORT_3: u32 = 1027;
+const ROUTINE_SET_STATE_2: u32 = 1019;
+const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
+
+static LAST_PUBLISHED: AtomicU32 = AtomicU32::new(0);
+static LAST_SENT: AtomicU32 = AtomicU32::new(0);
+static SEEN_MASK: AtomicU32 = AtomicU32::new(0);
+static ID_MASK: AtomicU32 = AtomicU32::new(0);
+static NOTIFYD_TARGET: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct NotifyNameTable {
+    /// Pending `notify_register_check_2` reply `GlobalPortId` -> orientation name.
+    pending_regs: HashMap<u64, &'static str>,
+    /// Resolved guest `notifyd` `name_id` for each orientation notification.
+    name_ids: HashMap<&'static str, u64>,
+}
+
+fn name_table() -> &'static Mutex<NotifyNameTable> {
+    static TABLE: OnceLock<Mutex<NotifyNameTable>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(NotifyNameTable::default()))
+}
+
+fn match_orientation_name(name: &str) -> Option<(&'static str, u32)> {
+    match name {
+        RAW_ORIENTATION => Some((RAW_ORIENTATION, 1 << 0)),
+        ORIENTATION => Some((ORIENTATION, 1 << 1)),
+        UNAMBIGUOUS_ORIENTATION => Some((UNAMBIGUOUS_ORIENTATION, 1 << 2)),
+        _ => None,
+    }
+}
+
+fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+}
+
+fn parse_notify_name(bytes: &[u8]) -> Option<&str> {
+    let bits = read_u32(bytes, 0)?;
+    let ndr_off = if (bits & 0x8000_0000) != 0 {
+        let desc_count = read_u32(bytes, 24)? as usize;
+        28usize.checked_add(desc_count.checked_mul(12)?)?
+    } else {
+        24
+    };
+    // NDR(8) + offset(4) + count(4) + cstring
+    let count = read_u32(bytes, ndr_off + 12)? as usize;
+    let raw = bytes.get(ndr_off + 16..ndr_off + 16 + count)?;
+    let trimmed = raw
+        .iter()
+        .position(|&b| b == 0)
+        .map(|p| &raw[..p])
+        .unwrap_or(raw);
+    std::str::from_utf8(trimmed).ok()
+}
+
+/// Observe guest `notifyd` register/post requests and replies solely to learn the
+/// guest `name_id` assigned to the three `com.apple.backboardd.*Orientation` names so we
+/// can send `notify_set_state_2` + `notify_post_4` directly to the real `notifyd`.
+pub fn observe_notifyd_ipc(
+    msg_id: u32,
+    reply_global_id: u64,
+    dest_pid: u32,
+    dest_port: u32,
+    bytes: &[u8],
+) {
+    let is_reg_with_id = msg_id == ROUTINE_REGISTER_CHECK_2 || msg_id == ROUTINE_POST_2;
+    let is_any_reg = matches!(
+        msg_id,
+        ROUTINE_REGISTER_PLAIN_2
+            | ROUTINE_REGISTER_SIGNAL_2
+            | ROUTINE_REGISTER_FD_2
+            | ROUTINE_REGISTER_MACH_PORT_2
+            | ROUTINE_REGISTER_COMMON_PORT
+            | ROUTINE_REGISTER_MACH_PORT_3
+    );
+    if is_reg_with_id || is_any_reg {
+        let Some(name) = parse_notify_name(bytes) else {
+            return;
+        };
+        if let Some((canon, bit)) = match_orientation_name(name) {
+            if dest_pid != 0 && dest_port != 0 {
+                NOTIFYD_TARGET.store(
+                    (u64::from(dest_pid) << 32) | u64::from(dest_port),
+                    Ordering::Release,
+                );
+            }
+            SEEN_MASK.fetch_or(bit, Ordering::Release);
+            if is_reg_with_id && reply_global_id != 0 {
+                if let Ok(mut tbl) = name_table().lock() {
+                    tbl.pending_regs.insert(reply_global_id, canon);
+                }
+            }
+        }
+    } else if (msg_id == ROUTINE_REGISTER_CHECK_2 + 100 || msg_id == ROUTINE_POST_2 + 100)
+        && reply_global_id != 0
+    {
+        let canon = name_table()
+            .lock()
+            .ok()
+            .and_then(|mut tbl| tbl.pending_regs.remove(&reply_global_id));
+        let name_id_off = if msg_id == ROUTINE_POST_2 + 100 { 36 } else { 44 };
+        if let (Some(canon), Some(name_id)) = (canon, read_u64(bytes, name_id_off)) {
+            if name_id != 0 {
+                if let Some((_, bit)) = match_orientation_name(canon) {
+                    ID_MASK.fetch_or(bit, Ordering::Release);
+                }
+                if let Ok(mut tbl) = name_table().lock() {
+                    tbl.name_ids.insert(canon, name_id);
+                }
+            }
+        }
+    }
+}
+
+/// Build a `notify_ipc` `ROUTINE_SET_STATE_2` (1019) MIG message matching Apple's 52-byte layout.
+fn build_set_state_2_msg(name_id: u64, value: u64) -> Vec<u8> {
+    let mut msg = vec![0u8; 52];
+    msg[0..4].copy_from_slice(&0x0000_1100u32.to_le_bytes()); // post-delivery local=MOVE_SEND
+    msg[4..8].copy_from_slice(&52u32.to_le_bytes());
+    msg[20..24].copy_from_slice(&ROUTINE_SET_STATE_2.to_le_bytes());
+    msg[24..32].copy_from_slice(&NDR);
+    msg[32..40].copy_from_slice(&name_id.to_le_bytes());
+    msg[40..48].copy_from_slice(&value.to_le_bytes());
+    msg
+}
+
+/// Build a `notify_ipc` `ROUTINE_POST_4` (1010) MIG message matching `backboardd`'s `0x3f2` layout.
+fn build_post_4_msg(name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let count = name_bytes.len() + 1;
+    let aligned_name = (count + 3) & !3;
+    let total_len = 24 + 8 + 8 + aligned_name + 4;
+    let mut msg = vec![0u8; total_len];
+    msg[0..4].copy_from_slice(&0x0000_1100u32.to_le_bytes());
+    msg[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
+    msg[20..24].copy_from_slice(&ROUTINE_POST_4.to_le_bytes());
+    msg[24..32].copy_from_slice(&NDR);
+    msg[32..36].copy_from_slice(&0u32.to_le_bytes()); // offset
+    msg[36..40].copy_from_slice(&(count as u32).to_le_bytes());
+    msg[40..40 + name_bytes.len()].copy_from_slice(name_bytes);
+    msg
+}
+
+/// Publish a `UIDeviceOrientation` (1 portrait, 2 upside down, 3 landscape left,
+/// 4 landscape right, 5 face up, 6 face down) as `locationd` + `backboardd` would.
+pub fn publish_device_orientation(orientation: u32) -> usize {
+    let orient = orientation.clamp(1, 6);
+    LAST_PUBLISHED.store(orient, Ordering::Release);
+    let hub = MachHub::global();
+    let value = u64::from(orient);
+
+    // 1. Send to the live guest `notifyd` daemon (default when tier-1 interception is off).
+    let mut sent = 0usize;
+    let targets: &[&'static str] = if (1..=4).contains(&orient) {
+        &[RAW_ORIENTATION, ORIENTATION, UNAMBIGUOUS_ORIENTATION]
+    } else {
+        &[RAW_ORIENTATION, ORIENTATION]
+    };
+    let ids: Vec<(&'static str, Option<u64>)> = name_table()
+        .lock()
+        .map(|tbl| {
+            targets
+                .iter()
+                .map(|&name| (name, tbl.name_ids.get(name).copied()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let packed = NOTIFYD_TARGET.load(Ordering::Acquire);
+    let notifyd_pid = (packed >> 32) as u32;
+    let notifyd_port = (packed & 0xffff_ffff) as u32;
+    let send_to_notifyd = |mut msg: Vec<u8>| -> bool {
+        if notifyd_pid != 0 && notifyd_port != 0 {
+            if msg.len() >= 24 {
+                msg[12..16].copy_from_slice(&notifyd_port.to_le_bytes());
+            }
+            hub.send_kernel_notification(notifyd_pid, notifyd_port, msg)
+        } else {
+            hub.send_to_registered_service(NOTIFY_SERVICE_NAME, msg)
+        }
+    };
+    for (name, maybe_id) in ids {
+        if let Some(name_id) = maybe_id {
+            if send_to_notifyd(build_set_state_2_msg(name_id, value)) {
+                sent += 1;
+            }
+        }
+        if send_to_notifyd(build_post_4_msg(name)) {
+            sent += 1;
+        }
+    }
+
+    // 2. Also keep the in-process `NativeNotifydEngine` updated if tier-1 interception is enabled.
+    let mut deliveries = hub.native_notifyd().host_set_state_and_post(RAW_ORIENTATION, value);
+    deliveries.extend(hub.native_notifyd().host_set_state_and_post(ORIENTATION, value));
+    if (1..=4).contains(&orient) {
+        deliveries.extend(
+            hub.native_notifyd()
+                .host_set_state_and_post(UNAMBIGUOUS_ORIENTATION, value),
+        );
+    }
+    for delivery in deliveries {
+        let msg = crate::services::NativeNotifydEngine::build_delivery_message(delivery);
+        if hub.send_kernel_notification(delivery.target_pid, delivery.target_port, msg) {
+            sent += 1;
+        }
+    }
+    LAST_SENT.store(sent as u32, Ordering::Release);
+    sent
+}
+
+/// Compact diagnostic bitmask: bits 0..2 = learned `name_id`, bits 4..6 = seen request,
+/// bits 8..15 = last `sent` count.
+pub fn diag_bits() -> u32 {
+    let ids = ID_MASK.load(Ordering::Acquire) & 0x7;
+    let seen = (SEEN_MASK.load(Ordering::Acquire) & 0x7) << 4;
+    let sent = (LAST_SENT.load(Ordering::Acquire) & 0xff) << 8;
+    ids | seen | sent
+}
+
+/// Last orientation published (0 before the first sample).
+pub fn last_published_orientation() -> u32 {
+    LAST_PUBLISHED.load(Ordering::Acquire)
+}

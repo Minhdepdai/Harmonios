@@ -241,6 +241,15 @@ impl NativeNotifydEngine {
         st.unregister_pid(pid);
     }
 
+    /// Host-originated `notify_set_state` + `notify_post` for `name` (used by the native
+    /// `locationd` replacement). Returns the Mach wakeups to deliver to subscribers.
+    pub fn host_set_state_and_post(&self, name: &str, value: u64) -> Vec<NotifyDelivery> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = st.get_or_create_name(name);
+        st.set_state_by_id(id, value);
+        st.post_by_id(id)
+    }
+
     /// Build a 24-byte Mach notification message carrying `token` in `msgh_id`,
     /// which `libsystem_notify` dispatches on the client's registered Mach port.
     pub fn build_delivery_message(delivery: NotifyDelivery) -> Vec<u8> {

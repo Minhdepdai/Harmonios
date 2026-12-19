@@ -1707,6 +1707,7 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
         class: "AppleARMPE".into(),
         chain: vec![
             "AppleARMPE".into(),
+            "IOPlatformExpertDevice".into(),
             "IOPlatformExpert".into(),
             "IOService".into(),
             "IORegistryEntry".into(),

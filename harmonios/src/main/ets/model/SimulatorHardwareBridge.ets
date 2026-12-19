@@ -3,6 +3,7 @@ import { window } from '@kit.ArkUI';
 import { access } from '@kit.ConnectivityKit';
 import { geoLocationManager } from '@kit.LocationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { sensor } from '@kit.SensorServiceKit';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosHwBridge';
@@ -42,6 +43,8 @@ export interface HostLocationFix {
 
 type BluetoothStateListener = (cbState: number, poweredOn: boolean) => void;
 type LocationFixListener = (fix: HostLocationFix) => void;
+type OrientationListener = (orientation: number) => void;
+type MotionListener = (ax: number, ay: number, az: number, gx: number, gy: number, gz: number) => void;
 
 class SimulatorHardwareBridgeImpl {
   private activeWindow: window.Window | undefined = undefined;
@@ -60,6 +63,134 @@ class SimulatorHardwareBridgeImpl {
   private lastGeocodedLon: number = 0;
   private hasGeocoded: boolean = false;
   private lastFix: HostLocationFix | undefined = undefined;
+  private accelSubscribed: boolean = false;
+  private gyroSubscribed: boolean = false;
+  private orientListener: OrientationListener | undefined = undefined;
+  private motionListener: MotionListener | undefined = undefined;
+  private lastOrientation: number = 0;
+  private filteredAx: number = 0;
+  private filteredAy: number = 0;
+  private filteredAz: number = 0;
+  private hasFilteredAccel: boolean = false;
+  private pendingOrientation: number = 0;
+  private pendingOrientationSinceMs: number = 0;
+  private lastAx: number = 0;
+  private lastAy: number = -1;
+  private lastAz: number = 0;
+  private lastGx: number = 0;
+  private lastGy: number = 0;
+  private lastGz: number = 0;
+  private lastMotionEmitMs: number = 0;
+
+  private readonly onAccelData = (data: sensor.AccelerometerResponse): void => {
+    const g = 9.80665;
+    const rawAx = data.x / g;
+    const rawAy = data.y / g;
+    const rawAz = data.z / g;
+    if (!this.hasFilteredAccel) {
+      this.filteredAx = rawAx;
+      this.filteredAy = rawAy;
+      this.filteredAz = rawAz;
+      this.hasFilteredAccel = true;
+    } else {
+      const alpha = 0.2;
+      this.filteredAx += alpha * (rawAx - this.filteredAx);
+      this.filteredAy += alpha * (rawAy - this.filteredAy);
+      this.filteredAz += alpha * (rawAz - this.filteredAz);
+    }
+    this.lastAx = rawAx;
+    this.lastAy = rawAy;
+    this.lastAz = rawAz;
+    const ax = this.filteredAx;
+    const ay = this.filteredAy;
+    const az = this.filteredAz;
+    const derived = this.deriveDeviceOrientation(ax, ay, az);
+    if (derived !== 0 && derived !== this.lastOrientation) {
+      const now = Date.now();
+      if (derived !== this.pendingOrientation) {
+        this.pendingOrientation = derived;
+        this.pendingOrientationSinceMs = now;
+      } else if (now - this.pendingOrientationSinceMs >= 180) {
+        this.lastOrientation = derived;
+        this.pendingOrientation = 0;
+        hilog.info(DOMAIN, TAG, 'Orientation changed -> %{public}d (ax=%{public}s ay=%{public}s az=%{public}s)', derived, ax.toFixed(2), ay.toFixed(2), az.toFixed(2));
+        this.orientListener?.(derived);
+      }
+    } else {
+      this.pendingOrientation = 0;
+    }
+    this.emitMotionIfDue();
+  };
+
+  private readonly onGyroData = (data: sensor.GyroscopeResponse): void => {
+    this.lastGx = data.x;
+    this.lastGy = data.y;
+    this.lastGz = data.z;
+    this.emitMotionIfDue();
+  };
+
+  private deriveDeviceOrientation(ax: number, ay: number, az: number): number {
+    const absX = Math.abs(ax);
+    const absY = Math.abs(ay);
+    const absZ = Math.abs(az);
+    if (absZ > 0.90 && absX < 0.25 && absY < 0.25) {
+      return az > 0 ? 5 : 6; // face up / face down
+    }
+    if (absY >= absX * 1.15 && absY > 0.45) {
+      return ay > 0 ? 1 : 2; // portrait / portrait upside down
+    }
+    if (absX >= absY * 1.15 && absX > 0.45) {
+      return ax > 0 ? 3 : 4; // landscape right / landscape left
+    }
+    return 0;
+  }
+
+  private emitMotionIfDue(): void {
+    const now = Date.now();
+    if (now - this.lastMotionEmitMs < 50) {
+      return;
+    }
+    this.lastMotionEmitMs = now;
+    this.motionListener?.(this.lastAx, this.lastAy, this.lastAz, this.lastGx, this.lastGy, this.lastGz);
+  }
+
+  startMotionSensors(onOrientation: OrientationListener, onMotion: MotionListener): void {
+    this.orientListener = onOrientation;
+    this.motionListener = onMotion;
+    if (!this.accelSubscribed) {
+      try {
+        sensor.on(sensor.SensorId.ACCELEROMETER, this.onAccelData, { interval: 50000000 });
+        this.accelSubscribed = true;
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'ACCELEROMETER unavailable: %{public}s', String(err));
+      }
+    }
+    if (!this.gyroSubscribed) {
+      try {
+        sensor.on(sensor.SensorId.GYROSCOPE, this.onGyroData, { interval: 50000000 });
+        this.gyroSubscribed = true;
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'GYROSCOPE unavailable: %{public}s', String(err));
+      }
+    }
+  }
+
+  stopMotionSensors(): void {
+    this.orientListener = undefined;
+    this.motionListener = undefined;
+    if (this.accelSubscribed) {
+      try {
+        sensor.off(sensor.SensorId.ACCELEROMETER, this.onAccelData);
+      } catch (_) {}
+      this.accelSubscribed = false;
+    }
+    if (this.gyroSubscribed) {
+      try {
+        sensor.off(sensor.SensorId.GYROSCOPE, this.onGyroData);
+      } catch (_) {}
+      this.gyroSubscribed = false;
+    }
+  }
 
   private readonly onHostBtStateChange = (state: access.BluetoothState): void => {
     this.updateBluetoothFromHostState(state);

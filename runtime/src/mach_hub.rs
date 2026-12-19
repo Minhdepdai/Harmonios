@@ -2707,6 +2707,30 @@ impl MachHub {
         ok
     }
 
+    /// Send a kernel-originated Mach message directly to a registered guest Mach service
+    /// (e.g. `com.apple.system.notification_center`), patching `msgh_local_port` to the
+    /// service owner's receive port.
+    pub fn send_to_registered_service(&self, name: &str, mut msg_bytes: Vec<u8>) -> bool {
+        if msg_bytes.len() < 24 {
+            return false;
+        }
+        let target = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&gid) = state.services.get(name) else {
+                return false;
+            };
+            let Some(obj) = state.ports.get(&gid) else {
+                return false;
+            };
+            (obj.owner_pid, obj.owner_port)
+        };
+        if target.0 == 0 || target.1 == 0 {
+            return false;
+        }
+        write_u32(&mut msg_bytes, 12, target.1);
+        self.send_kernel_notification(target.0, target.1, msg_bytes)
+    }
+
     /// Quick check whether `(pid, local_port)` is a cross-virtual-process port
     /// whose receive owner is another live virtual process.
     pub fn is_remote_port(&self, pid: u32, local_port: u32) -> bool {
@@ -4153,6 +4177,33 @@ impl MachHub {
         } else {
             None
         };
+        let obs_msg_id = read_u32(&bytes, 20);
+        if matches!(
+            obs_msg_id,
+            1008 | 1108 | 1011 | 1012 | 1112 | 1013 | 1014 | 1015 | 1026 | 1027
+        ) {
+            let obs_port = if matches!(obs_msg_id, 1108 | 1112) {
+                dest_local_port
+            } else {
+                read_u32(&bytes, 8)
+            };
+            let obs_gid = if obs_port != 0 {
+                state
+                    .bindings
+                    .get(&(dest_pid, obs_port))
+                    .map(|b| b.global_id.0)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            crate::services::locationd::observe_notifyd_ipc(
+                obs_msg_id,
+                obs_gid,
+                dest_pid,
+                dest_local_port,
+                &bytes,
+            );
+        }
         let delivered = DeliveredMessage {
             dest_port: dest_local_port,
             bytes,

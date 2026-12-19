@@ -190,6 +190,7 @@ struct PresentCore {
     command_pool: vk::CommandPool,
     command_buffers: [vk::CommandBuffer; MAX_IN_FLIGHT],
     acquire_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     src_ready_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
     in_flight_fences: [vk::Fence; MAX_IN_FLIGHT],
     fence_needs_wait: [bool; MAX_IN_FLIGHT],
@@ -241,6 +242,7 @@ pub struct OhosSwapchain {
     device: Device,
     staging_textures: [Option<Texture>; MAX_IN_FLIGHT],
     staging_extent: (u32, u32),
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     src_ready_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
     shared: Arc<(Mutex<WorkerShared>, Condvar)>,
     worker: Option<JoinHandle<()>>,
@@ -358,12 +360,7 @@ impl OhosSwapchain {
                 .unwrap_or_else(|_| vec![vk::PresentModeKHR::FIFO])
         };
         let present_mode = choose_present_mode(&modes);
-        let extent = choose_extent(&caps, width, height);
-        if extent.width == 0 || extent.height == 0 {
-            return cleanup_surface("swapchain extent is zero".to_owned());
-        }
-        let image_count = choose_image_count(&caps);
-        let composite_alpha = choose_composite_alpha(caps.supported_composite_alpha);
+        let raw_extent = choose_extent(&caps, width, height);
         let pre_transform = if caps
             .supported_transforms
             .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
@@ -372,6 +369,27 @@ impl OhosSwapchain {
         } else {
             caps.current_transform
         };
+        let rotated_90_270 = pre_transform.intersects(
+            vk::SurfaceTransformFlagsKHR::ROTATE_90
+                | vk::SurfaceTransformFlagsKHR::ROTATE_270,
+        );
+        let extent = if rotated_90_270 && raw_extent.width > raw_extent.height {
+            vk::Extent2D {
+                width: raw_extent
+                    .height
+                    .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                height: raw_extent
+                    .width
+                    .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+            }
+        } else {
+            raw_extent
+        };
+        if extent.width == 0 || extent.height == 0 {
+            return cleanup_surface("swapchain extent is zero".to_owned());
+        }
+        let image_count = choose_image_count(&caps);
+        let composite_alpha = choose_composite_alpha(caps.supported_composite_alpha);
         let image_usage = vk::ImageUsageFlags::TRANSFER_DST
             | (caps.supported_usage_flags & vk::ImageUsageFlags::COLOR_ATTACHMENT);
 
@@ -1040,6 +1058,46 @@ impl PresentCore {
                     &[region],
                 );
             } else {
+                let dst_w = self.extent.width as f64;
+                let dst_h = self.extent.height as f64;
+                let src_aspect = (src_width as f64) / (src_height.max(1) as f64);
+                let dst_aspect = dst_w / dst_h.max(1.0);
+                let (fit_x0, fit_y0, fit_x1, fit_y1) =
+                    if (src_aspect - dst_aspect).abs() > 0.05 && dst_w > 0.0 && dst_h > 0.0 {
+                        let (w, h) = if src_aspect > dst_aspect {
+                            (dst_w, dst_w / src_aspect)
+                        } else {
+                            (dst_h * src_aspect, dst_h)
+                        };
+                        let x0 = ((dst_w - w) * 0.5).round() as i32;
+                        let y0 = ((dst_h - h) * 0.5).round() as i32;
+                        (x0, y0, x0 + w.round() as i32, y0 + h.round() as i32)
+                    } else {
+                        (0, 0, self.extent.width as i32, self.extent.height as i32)
+                    };
+                if fit_x0 > 0
+                    || fit_y0 > 0
+                    || fit_x1 < self.extent.width as i32
+                    || fit_y1 < self.extent.height as i32
+                {
+                    let black = vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    };
+                    let range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    vk_device.cmd_clear_color_image(
+                        cmd,
+                        dst_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &black,
+                        &[range],
+                    );
+                }
                 let region = vk::ImageBlit {
                     src_subresource: subresource_layers,
                     src_offsets: [
@@ -1054,18 +1112,26 @@ impl PresentCore {
                     dst_offsets: if flip_180 {
                         [
                             vk::Offset3D {
-                                x: self.extent.width as i32,
-                                y: self.extent.height as i32,
+                                x: fit_x1,
+                                y: fit_y1,
                                 z: 0,
                             },
-                            vk::Offset3D { x: 0, y: 0, z: 1 },
+                            vk::Offset3D {
+                                x: fit_x0,
+                                y: fit_y0,
+                                z: 1,
+                            },
                         ]
                     } else {
                         [
-                            vk::Offset3D { x: 0, y: 0, z: 0 },
                             vk::Offset3D {
-                                x: self.extent.width as i32,
-                                y: self.extent.height as i32,
+                                x: fit_x0,
+                                y: fit_y0,
+                                z: 0,
+                            },
+                            vk::Offset3D {
+                                x: fit_x1,
+                                y: fit_y1,
                                 z: 1,
                             },
                         ]

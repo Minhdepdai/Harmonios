@@ -1373,14 +1373,24 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     }
     // Trusted iOS system/app compositor: disable untrusted-guest in-shader
     // bounds checks and software vertex pulling for faster SPIR-V & GPU execution,
-    // use AtCall render lowering (backboardd emits 30-60 tiny 2-draw passes per
+    // and use AtCall render lowering (backboardd emits 30-60 tiny 2-draw passes per
     // frame where Worker's settle_end() ran 99.8% on the caller thread anyway
-    // while paying CallLog/Mutex/Condvar overhead), and let newRenderPipelineState
-    // return immediately so bursts of CA shader variants compile in parallel.
+    // while paying CallLog/Mutex/Condvar overhead).
+    //
+    // Keep metal2vulkan's default pipeline_creation_wait (4.5s) instead of ZERO:
+    // field logs on BRE-AL80 (Mali-G610, driver 54.2.0, harmonios-logs-20261219-015505.log)
+    // proved Duration::ZERO forced frame #1's cold draw into DrawPipeline::Making,
+    // splitting an inline pass into an empty Piece::Draws secondary command buffer
+    // that deterministically SIGSEGVs inside libGLES_mali.so+0x1fa0e74 (addr=0x18)
+    // on vkEndCommandBuffer.
     options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
     options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
     options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::AtCall;
-    options.policy.pipeline_creation_wait = Duration::ZERO;
+    let wait_ms = std::env::var("HM_VULKAN_PIPELINE_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(4500);
+    options.policy.pipeline_creation_wait = Duration::from_millis(wait_ms);
     apply_unverified_extension_workarounds(&mut options);
     options
 }

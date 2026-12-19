@@ -120,6 +120,9 @@ void hm_iokit_set_gpu_present_callback(HmPresentGpuSurfaceCallback cb);
 uint32_t hm_iokit_front_surface_id();
 void hm_iokit_hid_touch(uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns);
 void hm_iokit_hid_button(uint32_t usage_page, uint32_t usage, bool down, uint64_t time_ns);
+int32_t hm_iokit_hid_orientation(uint32_t orientation, uint64_t time_ns,
+                                 uint32_t *head_out, uint32_t *tail_out, uint32_t *pid_out);
+void hm_iokit_hid_motion(double ax, double ay, double az, double gx, double gy, double gz, uint64_t time_ns);
 void hm_iokit_set_battery(uint32_t percent, bool charging, bool external);
 bool hm_metal_objc_swapchain_is_landscape();
 }
@@ -3521,6 +3524,28 @@ void hm_ios_simulator_button(uint32_t usagePage, uint32_t usage, bool down, uint
         hm_guest_clock(nullptr, 0, &ts);
     }
     hm_iokit_hid_button(usagePage, usage, down, ts);
+}
+
+void hm_ios_simulator_orientation(uint32_t orientation, uint64_t timeNs)
+{
+    uint64_t ts = timeNs;
+    if (ts == 0) {
+        hm_guest_clock(nullptr, 0, &ts);
+    }
+    uint32_t qh = 0, qt = 0, qp = 0;
+    int32_t status = hm_iokit_hid_orientation(orientation, ts, &qh, &qt, &qp);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                 "SimHidOrientation orient=%{public}u ts=%{public}llu status=%{public}d head=%{public}u tail=%{public}u pid=%{public}u",
+                 orientation, static_cast<unsigned long long>(ts), status, qh, qt, qp);
+}
+
+void hm_ios_simulator_motion(double ax, double ay, double az, double gx, double gy, double gz, uint64_t timeNs)
+{
+    uint64_t ts = timeNs;
+    if (ts == 0) {
+        hm_guest_clock(nullptr, 0, &ts);
+    }
+    hm_iokit_hid_motion(ax, ay, az, gx, gy, gz, ts);
 }
 
 void hm_ios_simulator_set_battery(uint32_t percent, bool charging, bool external)

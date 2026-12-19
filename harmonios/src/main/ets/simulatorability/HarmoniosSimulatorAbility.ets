@@ -1,4 +1,6 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { i18n } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
 import { simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
@@ -66,8 +68,75 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
     this.updateSafeArea();
   }
 
+  private persistHostLocaleDefaults(): void {
+    try {
+      const appFilesDir = this.context.getApplicationContext().filesDir;
+      const cacheDir = `${appFilesDir}/ios-root/System/Library/Caches/harmonios`;
+      if (!fs.accessSync(cacheDir)) {
+        fs.mkdirSync(cacheDir, true);
+      }
+      const locale = i18n.System.getSystemLocale();
+      const region = i18n.System.getSystemRegion();
+      const rawLanguages = i18n.System.getSystemLanguages();
+      const languages = Array.isArray(rawLanguages) ? rawLanguages.slice(0, 2) : [];
+      const payload = JSON.stringify({
+        locale: locale ?? '',
+        region: region ?? '',
+        languages: languages
+      });
+      const file = fs.openSync(
+        `${cacheDir}/host_locale.json`,
+        fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY
+      );
+      try {
+        fs.writeSync(file.fd, payload);
+      } finally {
+        fs.closeSync(file);
+      }
+      hilog.info(DOMAIN, TAG, 'Synced host locale defaults: %{public}s', payload);
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'Failed to persist host locale defaults: %{public}s', String(error));
+    }
+  }
+
+  private syncActiveVmFromWant(want: Want): void {
+    const params = want.parameters;
+    if (!params) {
+      return;
+    }
+    const osType = params['vmOsType'] !== undefined ? String(params['vmOsType']) : '';
+    const rootDir = params['vmRootDir'] !== undefined ? String(params['vmRootDir']) : '';
+    if (osType.length === 0 && rootDir.length === 0) {
+      return;
+    }
+    try {
+      const appFilesDir = this.context.getApplicationContext().filesDir;
+      if (!fs.accessSync(appFilesDir)) {
+        fs.mkdirSync(appFilesDir, true);
+      }
+      const payload = JSON.stringify({
+        osType: osType,
+        rootDir: rootDir
+      });
+      const file = fs.openSync(
+        `${appFilesDir}/active_vm.json`,
+        fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY
+      );
+      try {
+        fs.writeSync(file.fd, payload);
+      } finally {
+        fs.closeSync(file);
+      }
+      hilog.info(DOMAIN, TAG, 'Synced active VM from want: %{public}s', payload);
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'Failed to persist active VM: %{public}s', String(error));
+    }
+  }
+
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSimulatorAbility onCreate: %{public}s', JSON.stringify(want.parameters));
+    this.persistHostLocaleDefaults();
+    this.syncActiveVmFromWant(want);
     this.localState.setOrCreate('simulatorWant', want);
     this.localState.setOrCreate('simulatorWantSeq', ++this.incomingWantSeq);
     this.localState.setOrCreate('simulatorActive', true);
@@ -106,6 +175,9 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
       mainWindow.on('avoidAreaChange', this.avoidAreaListener);
       mainWindow.setWindowKeepScreenOn(true).catch(() => {});
       mainWindow.setWindowSystemBarEnable([]).catch(() => {});
+      mainWindow.setPreferredOrientation(window.Orientation.PORTRAIT).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'setPreferredOrientation failed: %{public}s', String(err));
+      });
       this.applyEdgeAntiMistouch();
       mainWindow.setWindowLayoutFullScreen(true).then(() => {
         this.applyEdgeAntiMistouch();

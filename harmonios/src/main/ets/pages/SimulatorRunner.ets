@@ -246,11 +246,27 @@ struct SimulatorRunner {
   @LocalStorageProp('simulatorActive') @Watch('onSimulatorActiveChange') simulatorActive: boolean = true;
 
   @State firstFramePresented: boolean = false;
-  @State bootPhaseText: string = '正在加载 iOS 27 系统内核…';
+  @State bootPhaseText: string = '正在加载系统内核…';
   @State bootDetailText: string = '';
   @State bootErrorText: string = '';
   @State elapsedText: string = '0 ms';
   @State webViews: SimWebViewOverlay[] = [];
+  @State isWatchMode: boolean = false;
+  @State watchBandVisible: boolean = true;
+  @State watchBandColorIdx: number = 0;
+  @State watchCrownOffset: number = 0;
+  @State watchCrownPressed: boolean = false;
+  @State watchSideBtnPressed: boolean = false;
+
+  private readonly watchBandColors: string[] = [
+    '#20242E', // Midnight
+    '#19191B', // Black
+    '#21355A', // Navy
+    '#2E3B30', // Forest
+    '#4A2632', // Plum
+    '#E4DDCD', // Starlight
+    '#E2632B', // Orange
+  ];
 
   private runtime: RuntimeExports | undefined = undefined;
   private surfaceId: string = '';
@@ -350,6 +366,20 @@ struct SimulatorRunner {
   }
 
   private resolveIosRootDir(filesDir: string): string {
+    try {
+      const activeVmPath = `${filesDir}/active_vm.json`;
+      if (fs.accessSync(activeVmPath)) {
+        const raw = fs.readTextSync(activeVmPath);
+        const parsed = JSON.parse(raw) as Record<string, Object>;
+        const rootRel = String(parsed['rootDir'] ?? '');
+        if (rootRel.length > 0) {
+          const customDir = rootRel.startsWith('/') ? rootRel : `${filesDir}/${rootRel}`;
+          if (fs.accessSync(`${customDir}/sbin/launchd`)) {
+            return customDir;
+          }
+        }
+      }
+    } catch (_) {}
     const candidates: string[] = [
       `${filesDir}/ios-root`,
       '/data/storage/el2/base/files/ios-root',
@@ -362,6 +392,58 @@ struct SimulatorRunner {
       } catch (_) {}
     }
     return `${filesDir}/ios-root`;
+  }
+
+  private detectWatchModeFromRoot(iosRoot: string): void {
+    if (this.isWatchMode) {
+      return;
+    }
+    try {
+      const featPath = `${iosRoot}/System/Library/Caches/harmonios/features.json`;
+      if (fs.accessSync(featPath)) {
+        const parsed = JSON.parse(fs.readTextSync(featPath)) as Record<string, Object>;
+        const model = String(parsed['deviceModel'] ?? '');
+        if (model.startsWith('Watch')) {
+          this.isWatchMode = true;
+          return;
+        }
+      }
+    } catch (_) {}
+    try {
+      const svPath = `${iosRoot}/System/Library/CoreServices/SystemVersion.plist`;
+      if (fs.accessSync(svPath)) {
+        const content = fs.readTextSync(svPath);
+        if (content.indexOf('Watch OS') >= 0) {
+          this.isWatchMode = true;
+        }
+      }
+    } catch (_) {}
+  }
+
+  private triggerWatchCrownPress(): void {
+    this.watchCrownPressed = true;
+    try {
+      this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x40, true);
+    } catch (_) {}
+    setTimeout(() => {
+      this.watchCrownPressed = false;
+      try {
+        this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x40, false);
+      } catch (_) {}
+    }, 80);
+  }
+
+  private triggerWatchSideButton(): void {
+    this.watchSideBtnPressed = true;
+    try {
+      this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x30, true);
+    } catch (_) {}
+    setTimeout(() => {
+      this.watchSideBtnPressed = false;
+      try {
+        this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x30, false);
+      } catch (_) {}
+    }, 80);
   }
 
   private ensureSimulatorBooted(): void {
@@ -401,6 +483,7 @@ struct SimulatorRunner {
     const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
     const iosRoot = this.resolveIosRootDir(filesDir);
     this.iosRootDir = iosRoot;
+    this.detectWatchModeFromRoot(iosRoot);
     try {
       this.runtime.startIosAppBridgeServer?.(iosRoot, `${filesDir}/guest-icons`);
     } catch (_) {}
@@ -424,6 +507,8 @@ struct SimulatorRunner {
 
   private initHardwareBridges(ctx: common.UIAbilityContext | undefined): void {
     this.startHardwareSyncPoller();
+    // Motion/orientation sensors now run natively inside C++ (libohsensor.so /
+    // vpm_hardware_bridge.cpp) directly calling Rust HID queues with zero ArkTS/N-API overhead.
     // HTTP/HTTPS traffic now runs directly in the Rust Tokio+reqwest+rustls stack
     // inside hmruntime (zero ArkTS/N-API polling, HTTP/2 multiplexing + DNS cache).
     this.startWebViewBridgePoller();
@@ -479,15 +564,16 @@ struct SimulatorRunner {
           if (br && br.seq > 0) {
             simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
           }
-          if (br && typeof br.landscape === 'boolean' && br.landscape !== this.lastLandscape) {
-            this.lastLandscape = br.landscape;
-            const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-            if (hostCtx) {
-              const targetOrient = br.landscape
-                ? window.Orientation.LANDSCAPE
+          const guestLandscape = Boolean(br && br.landscape);
+          if (guestLandscape !== this.lastLandscape) {
+            this.lastLandscape = guestLandscape;
+            const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+            if (ctx) {
+              const target = guestLandscape
+                ? window.Orientation.AUTO_ROTATION_LANDSCAPE
                 : window.Orientation.PORTRAIT;
-              window.getLastWindow(hostCtx).then((win: window.Window) => {
-                win.setPreferredOrientation(targetOrient).catch(() => {});
+              window.getLastWindow(ctx).then((win) => {
+                win.setPreferredOrientation(target).catch(() => {});
               }).catch(() => {});
             }
           }
@@ -633,7 +719,7 @@ struct SimulatorRunner {
   private describeBootError(code: string, iosRoot: string): string {
     if (code.indexOf('simulator-ios-root-not-found') >= 0 ||
         code.indexOf('missing-ios-system-targets-manifest') >= 0) {
-      return `尚未准备完整 iOS 模拟器系统根目录（${iosRoot}）。请先在安装器或命令行完成 iOS 27 系统镜像准备。`;
+      return `尚未准备完整系统根目录（${iosRoot}）。请先在安装器或命令行完成系统镜像准备。`;
     }
     return `iOS 模拟器启动失败：${code}`;
   }
@@ -687,7 +773,7 @@ struct SimulatorRunner {
           const total = snap.unpackBytesTotal ?? 0;
           const done = snap.unpackBytesDone ?? 0;
           const pct = total > 0 ? Math.min(100, Math.round((done * 100) / total)) : 0;
-          this.bootPhaseText = `正在首次部署 iOS 27 系统根目录（${pct}%）…`;
+          this.bootPhaseText = `正在首次部署系统根目录（${pct}%）…`;
           const doneMb = Math.round(done / (1024 * 1024));
           const totalMb = Math.round(total / (1024 * 1024));
           this.bootDetailText = totalMb > 0
@@ -705,11 +791,11 @@ struct SimulatorRunner {
           if (p.executable.indexOf('SpringBoard') >= 0) hasSpringBoard = true;
         }
         if (hasSpringBoard) {
-          this.bootPhaseText = '正在启动 Apple SpringBoard 桌面…';
+          this.bootPhaseText = '正在启动系统界面…';
         } else if (hasBackboard) {
           this.bootPhaseText = '正在初始化 backboardd 与 CARenderServer…';
         } else if (hasLaunchd) {
-          this.bootPhaseText = 'launchd 正在拉起 iOS 系统守护进程…';
+          this.bootPhaseText = 'launchd 正在拉起系统守护进程…';
         }
         this.bootDetailText = `活跃虚拟进程 ${snap.liveProcessCount ?? 0} · 已拉起 ${snap.totalSpawns ?? 0}`;
       } catch (_) {}
@@ -723,98 +809,290 @@ struct SimulatorRunner {
     }
   }
 
-  build() {
-    Stack({ alignContent: Alignment.Center }) {
-      XComponent({
-        id: 'hm_sim_xc',
-        type: XComponentType.SURFACE,
-        libraryname: 'hm_load_probe',
-        controller: this.xController,
+  @Builder
+  private simulatorSurface() {
+    XComponent({
+      id: 'hm_sim_xc',
+      type: XComponentType.SURFACE,
+      libraryname: 'hm_load_probe',
+      controller: this.xController,
+    })
+      .onLoad(() => {
+        const sid = this.xController.getXComponentSurfaceId();
+        if (sid && sid.length > 0) {
+          this.surfaceId = sid;
+        }
+        const rect = this.xController.getXComponentSurfaceRect();
+        if (rect.surfaceWidth > 0 && rect.surfaceHeight > 0) {
+          this.surfaceWidthPx = Math.round(rect.surfaceWidth);
+          this.surfaceHeightPx = Math.round(rect.surfaceHeight);
+        }
+        this.ensureSimulatorBooted();
       })
-        .onLoad(() => {
-          const sid = this.xController.getXComponentSurfaceId();
-          if (sid && sid.length > 0) {
-            this.surfaceId = sid;
-          }
-          const rect = this.xController.getXComponentSurfaceRect();
-          if (rect.surfaceWidth > 0 && rect.surfaceHeight > 0) {
-            this.surfaceWidthPx = Math.round(rect.surfaceWidth);
-            this.surfaceHeightPx = Math.round(rect.surfaceHeight);
-          }
-          this.ensureSimulatorBooted();
-        })
-        .onAreaChange((_oldArea: Area, newArea: Area) => {
-          const w = Number(newArea.width);
-          const h = Number(newArea.height);
-          if (w > 0 && h > 0) {
-            this.surfaceWidthVp = w;
-            this.surfaceHeightVp = h;
-          }
-        })
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#000000')
-        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-          [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const w = Number(newArea.width);
+        const h = Number(newArea.height);
+        if (w > 0 && h > 0) {
+          this.surfaceWidthVp = w;
+          this.surfaceHeightVp = h;
+        }
+      })
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#000000')
+  }
 
-      ForEach(this.webViews, (wv: SimWebViewOverlay) => {
-        SimWebViewItem({
-          item: wv,
-          onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
-            try {
-              this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
-            } catch (_) {}
-          },
-          onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
-            this.executeSimWebViewCommand(item, cmd);
-          }
-        })
-      }, (wv: SimWebViewOverlay) => `${wv.id}`)
+  @Builder
+  private watchBootOverlay() {
+    if (!this.firstFramePresented) {
+      Column({ space: 10 }) {
+        if (this.bootErrorText.length === 0) {
+          LoadingProgress()
+            .width(30)
+            .height(30)
+            .color('#FFFFFF')
+          Text('正在启动系统')
+            .fontSize(17)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+          Text(this.bootPhaseText)
+            .fontSize(11.5)
+            .fontColor('#B8B8C0')
+            .textAlign(TextAlign.Center)
+            .padding({ left: 16, right: 16 })
+          Text(this.elapsedText)
+            .fontSize(11)
+            .fontColor('#6E6E77')
+        } else {
+          Text('系统模拟器')
+            .fontSize(16)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+          Text(this.bootErrorText)
+            .fontSize(11.5)
+            .fontColor('#FF6B6B')
+            .textAlign(TextAlign.Center)
+            .padding({ left: 14, right: 14 })
+        }
+      }
+      .hitTestBehavior(HitTestMode.None)
+    }
+  }
 
-      if (!this.firstFramePresented) {
-        Column({ space: 14 }) {
-          if (this.bootErrorText.length === 0) {
-            LoadingProgress()
-              .width(40)
-              .height(40)
-              .color('#FFFFFF')
-            Text('iOS 27')
-              .fontSize(22)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-            Text(this.bootPhaseText)
-              .fontSize(14)
-              .fontColor('#B8B8C0')
-              .textAlign(TextAlign.Center)
-            if (this.bootDetailText.length > 0) {
-              Text(this.bootDetailText)
-                .fontSize(12)
-                .fontColor('#787882')
-                .textAlign(TextAlign.Center)
+  @Builder
+  private watchCaseView() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column() {
+        Blank()
+
+        Column() {
+          // Upper Sport Band
+          if (this.watchBandVisible) {
+            Column()
+              .width(188)
+              .height(110)
+              .borderRadius({ topLeft: 26, topRight: 26, bottomLeft: 4, bottomRight: 4 })
+              .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
+              .border({ width: 1, color: '#2FFFFFFF' })
+              .margin({ bottom: -14 })
+          }
+
+          // Aluminum Case + Digital Crown + Side Button
+          Row({ space: 0 }) {
+            Stack({ alignContent: Alignment.Center }) {
+              // Watch Body Bezel
+              Column() {
+                Stack({ alignContent: Alignment.Center }) {
+                  this.simulatorSurface()
+                  this.watchBootOverlay()
+                }
+                .width(248)
+                .height(303)
+                .borderRadius(42)
+                .clip(true)
+                .backgroundColor('#000000')
+              }
+              .width(276)
+              .height(331)
+              .borderRadius(54)
+              .backgroundColor('#1C1E24')
+              .border({ width: 2.5, color: '#5A6070' })
+              .justifyContent(FlexAlign.Center)
+              .shadow({ radius: 32, color: '#99000000', offsetX: 0, offsetY: 16 })
             }
-            Text(this.elapsedText)
-              .fontSize(12)
-              .fontColor('#6E6E77')
-              .margin({ top: 6 })
-          } else {
-            Text('iOS 27 模拟器')
-              .fontSize(20)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-            Text(this.bootErrorText)
-              .fontSize(14)
-              .fontColor('#FF6B6B')
-              .textAlign(TextAlign.Center)
-              .padding({ left: 28, right: 28 })
+            .zIndex(2)
+
+            // Right hardware controls: Digital Crown + Side Button
+            Column({ space: 22 }) {
+              // Digital Crown (scrollable + pressable)
+              Column() {
+                Column({ space: 3 }) {
+                  ForEach([0, 1, 2, 3, 4], (idx: number) => {
+                    Row()
+                      .width(14)
+                      .height(2)
+                      .borderRadius(1)
+                      .backgroundColor(((idx + Math.round(this.watchCrownOffset)) % 2 === 0) ? '#9AA0AE' : '#404552')
+                  }, (idx: number) => `${idx}`)
+                }
+              }
+              .width(this.watchCrownPressed ? 16 : 20)
+              .height(54)
+              .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 9, bottomRight: 9 })
+              .backgroundColor('#2C303A')
+              .border({ width: 1, color: '#788094' })
+              .justifyContent(FlexAlign.Center)
+              .margin({ left: -2, top: 24 })
+              .onClick(() => this.triggerWatchCrownPress())
+              .gesture(
+                PanGesture({ direction: PanDirection.Vertical })
+                  .onActionUpdate((event: GestureEvent) => {
+                    this.watchCrownOffset = event.offsetY / 8;
+                  })
+              )
+
+              // Side Button
+              Column()
+                .width(this.watchSideBtnPressed ? 5 : 8)
+                .height(64)
+                .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 5, bottomRight: 5 })
+                .backgroundColor('#3A3F4D')
+                .border({ width: 1, color: '#6E7485' })
+                .margin({ left: -2 })
+                .onClick(() => this.triggerWatchSideButton())
+            }
+            .height(331)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Start)
+          }
+          .zIndex(2)
+
+          // Lower Sport Band
+          if (this.watchBandVisible) {
+            Column()
+              .width(188)
+              .height(110)
+              .borderRadius({ topLeft: 4, topRight: 4, bottomLeft: 26, bottomRight: 26 })
+              .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
+              .border({ width: 1, color: '#2FFFFFFF' })
+              .margin({ top: -14 })
           }
         }
-        .hitTestBehavior(HitTestMode.None)
+        .alignItems(HorizontalAlign.Center)
+
+        Blank()
+
+        // Bottom Watch Controls Bar
+        Row({ space: 12 }) {
+          Text('Apple Watch Series 9')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#B8BCC8')
+          Button(this.watchBandVisible ? '隐藏表带' : '显示表带')
+            .height(28)
+            .fontSize(11.5)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#252833')
+            .borderRadius(9)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              this.watchBandVisible = !this.watchBandVisible;
+            })
+          Button('换色')
+            .height(28)
+            .fontSize(11.5)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
+            .border({ width: 1, color: '#66FFFFFF' })
+            .borderRadius(9)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              this.watchBandColorIdx = (this.watchBandColorIdx + 1) % this.watchBandColors.length;
+            })
+        }
+        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+        .borderRadius(16)
+        .backgroundColor('#161820')
+        .border({ width: 1, color: '#26FFFFFF' })
+        .margin({ bottom: 32 })
       }
+      .width('100%')
+      .height('100%')
+      .alignItems(HorizontalAlign.Center)
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#000000')
+    .backgroundColor('#0B0D12')
     .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+  }
+
+  build() {
+    if (this.isWatchMode) {
+      this.watchCaseView()
+    } else {
+      Stack({ alignContent: Alignment.Center }) {
+        this.simulatorSurface()
+
+        ForEach(this.webViews, (wv: SimWebViewOverlay) => {
+          SimWebViewItem({
+            item: wv,
+            onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
+              try {
+                this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
+              } catch (_) {}
+            },
+            onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
+              this.executeSimWebViewCommand(item, cmd);
+            }
+          })
+        }, (wv: SimWebViewOverlay) => `${wv.id}`)
+
+        if (!this.firstFramePresented) {
+          Column({ space: 14 }) {
+            if (this.bootErrorText.length === 0) {
+              LoadingProgress()
+                .width(40)
+                .height(40)
+                .color('#FFFFFF')
+              Text('正在启动系统')
+                .fontSize(22)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+              Text(this.bootPhaseText)
+                .fontSize(14)
+                .fontColor('#B8B8C0')
+                .textAlign(TextAlign.Center)
+              if (this.bootDetailText.length > 0) {
+                Text(this.bootDetailText)
+                  .fontSize(12)
+                  .fontColor('#787882')
+                  .textAlign(TextAlign.Center)
+              }
+              Text(this.elapsedText)
+                .fontSize(12)
+                .fontColor('#6E6E77')
+                .margin({ top: 6 })
+            } else {
+              Text('系统模拟器')
+                .fontSize(20)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+              Text(this.bootErrorText)
+                .fontSize(14)
+                .fontColor('#FF6B6B')
+                .textAlign(TextAlign.Center)
+                .padding({ left: 28, right: 28 })
+            }
+          }
+          .hitTestBehavior(HitTestMode.None)
+        }
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#000000')
+      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+        [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+    }
   }
 }
