@@ -2360,49 +2360,82 @@ void RunVirtualProcessThread(SpawnJob job)
                     arg1.find("localizationswitcherd") != std::string::npos ||
                     arg1.find("iconservices") != std::string::npos ||
                     arg1.find("PosterBoard") != std::string::npos)));
-        if (isBackboard || isSpringBoard || isAssistiveTouch) {
-            (void)setpriority(PRIO_PROCESS, 0, 1);
+        auto pinCores = [](long startCore, long endCore) {
 #if defined(__linux__) || defined(__OHOS__)
             const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-            if (ncpus >= 8) {
+            if (ncpus >= 8 && startCore < endCore) {
                 cpu_set_t cpuset;
                 CPU_ZERO(&cpuset);
-                for (long c = 4; c < ncpus && c < CPU_SETSIZE; ++c) {
+                for (long c = startCore; c < endCore && c < ncpus && c < CPU_SETSIZE; ++c) {
                     CPU_SET(static_cast<int>(c), &cpuset);
                 }
                 (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
             }
+#else
+            (void)startCore;
+            (void)endCore;
 #endif
+        };
+        if (isBackboard || isSpringBoard || isAssistiveTouch) {
+            (void)setpriority(PRIO_PROCESS, 0, 1);
+            pinCores(4, CPU_SETSIZE);
         } else if (isLaunchd ||
             (isPromotedByXpc && !isSpotlight) || isBootCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
-#if defined(__linux__) || defined(__OHOS__)
-            const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-            if (ncpus >= 8) {
-                cpu_set_t cpuset;
-                CPU_ZERO(&cpuset);
-                for (long c = 4; c < ncpus && c < CPU_SETSIZE; ++c) {
-                    CPU_SET(static_cast<int>(c), &cpuset);
-                }
-                (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
-            }
-#endif
+            pinCores(4, CPU_SETSIZE);
         } else if (isSpotlight) {
-            // Spotlight runs background indexing at ~40% CPU; keep it below
-            // SpringBoard/backboardd and foreground user apps so it never
+            // Spotlight runs background indexing at ~40% CPU; keep it on
+            // efficiency cores below SpringBoard/backboardd so it never
             // steals perf cores during 120Hz animations.
             (void)setpriority(PRIO_PROCESS, 0, 10);
+            pinCores(0, 4);
         } else if (isInteractiveUserApp || isUiAppLauncher) {
-            // Keep launching/foreground user apps slightly below backboardd
-            // and SpringBoard (nice +4 vs +2) so 120Hz open/close animations
-            // are never starved by app dyld/shader startup.
-            (void)setpriority(PRIO_PROCESS, 0, 4);
+            // During home-screen launch animations (~450ms), run new user app
+            // startup on efficiency cores at nice +8 so backboardd and
+            // SpringBoard keep 100% uncontended perf cores for smooth zoom-in.
+            // After the grace window, restore the app root thread to nice +3
+            // across all cores for full foreground performance.
+            const bool homeReady = g_prewarmHomeReady.load(std::memory_order_acquire);
+            if (homeReady) {
+                (void)setpriority(PRIO_PROCESS, 0, 8);
+                pinCores(0, 4);
+                if (isInteractiveUserApp) {
+#if defined(__linux__) || defined(__OHOS__)
+                    const pid_t appTid = static_cast<pid_t>(syscall(SYS_gettid));
+                    const uint32_t appPid = job.pid;
+                    const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+                    std::thread([&sim, appPid, appTid, ncpus]() {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+                        {
+                            std::lock_guard<std::mutex> lock(sim.mutex);
+                            if (sim.liveProcs.find(appPid) == sim.liveProcs.end()) {
+                                return;
+                            }
+                        }
+                        (void)setpriority(PRIO_PROCESS, static_cast<id_t>(appTid), 3);
+                        if (ncpus >= 8) {
+                            cpu_set_t allCores;
+                            CPU_ZERO(&allCores);
+                            for (long c = 0; c < ncpus && c < CPU_SETSIZE; ++c) {
+                                CPU_SET(static_cast<int>(c), &allCores);
+                            }
+                            (void)sched_setaffinity(appTid, sizeof(allCores), &allCores);
+                        }
+                    }).detach();
+#endif
+                }
+            } else {
+                (void)setpriority(PRIO_PROCESS, 0, 4);
+            }
         } else if (isWallpaperOrWidget) {
             (void)setpriority(PRIO_PROCESS, 0, 6);
+            pinCores(0, 4);
         } else if (isAppex) {
             (void)setpriority(PRIO_PROCESS, 0, 14);
+            pinCores(0, 4);
         } else {
             (void)setpriority(PRIO_PROCESS, 0, 5);
+            pinCores(0, 4);
         }
         // Use configurable cluster size (default 128 pages = 2 MiB) for long-lived
         // processes to keep VMA count low, but use small 4-page (64 KiB) clusters

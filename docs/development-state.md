@@ -299,6 +299,23 @@
 3. **单测**：
    - `cargo test --manifest-path runtime/Cargo.toml --lib vpm_seed`：`4 passed, 0 failed`（含 `loctable_repair_handles_base_lproj_and_invalidates_ls_and_sb_caches` 与 `host_locale_defaults_inject_zh_hans_cn_and_preserve_existing_user_prefs`）。
 
+### 2026-12-20 真机实测与优化（`vCode 1000957`–`1000958`）：桌面启动 App / 打开文件夹动画调度隔离与管线编译瓶颈定位
+
+1. **调度优化（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+   - 抽出 `pinCores(startCore, endCore)` 辅助函数（仅在 `ncpus >= 8` 时启用）：
+     - `backboardd` / `SpringBoard` / `assistivetouchd` 维持 `nice=1` 并独占大核 `4..ncpus-1`；
+     - `launchd` / XPC 提权 / 启动关键进程维持 `nice=2`、大核 `4..ncpus-1`；
+     - 将 `Spotlight`（`nice=10`）、`Wallpaper/Widget`（`nice=6`）、后台 `.appex/`（`nice=14`）及常规后台守护进程（`nice=5`）绑定至小核 `0..3`，避免抢占合成与动画大核；
+     - 在桌面就绪（`g_prewarmHomeReady`）后，新启动的用户应用（`isInteractiveUserApp` / `isUiAppLauncher`）在启动动画保护窗（`600 ms`）内先运行于小核 `0..3`、`nice=8`；保护窗结束后校验进程仍存活再将该应用根线程恢复至 `nice=3` 全核运行。
+2. **真机 A/B 实测（`MRT-AL10`, 8 核, 120 Hz）**：
+   - `presentUs` 尾延迟显著下降：`p95` 从 **`13,975 us` → `960 us`（14.6×）**，`p99` 从 **`22,878 us` → `1,395 us`（16.4×）**；
+   - `Calculator` 启动窗口 `bbMs`：`n`（`EncEnd`）`68 → 8 ms`、`c`（`Commit`）`36 → 12 ms`、`d`（`Draw`）`37 → 14 ms`；
+   - 稳态单帧间隔 `dtUs p50 = 8.42–10.5 ms`（约 95–119 FPS）。
+3. **剩余卡顿根因定位（`SlowBbNewPipeline` 诊断）**：
+   - 打开文件夹及冷启动 App 瞬间仍出现 `0.73–2.34 s` 单帧停顿，实测 `bbMs r=`（`DeviceNewRenderPipeline` / `DeviceNewTexture`）占 `63–232 ms`：启动期单次 `SlowBbNewPipeline 181ms / 42ms / 11ms`，打开文件夹时 `18ms / 15ms / 14ms`；
+   - 同时确认 `runtime/src/metal_objc.rs` 中的 `SHARED_PIPELINE_CACHE` 虽在初始化时加载，但实际未被 `metal2vulkan` 消费（主动 flush 后生成的 `vk_pipeline_cache_19e5_20011000.bin` 仅为 `88 B` 空头），`metal2vulkan` 使用自身 `vk_cache/metal2vulkan/v1/` 目录缓存。
+   - 已移除临时诊断日志及无效的 `hm_vulkan_flush_pipeline_cache` 后台线程，后续迭代方向为在 `metal2vulkan` 侧实现启动预热/异步管线编译或修复 `VkPipelineCache` 透传。
+
 ### 2026-12-19 真机验证（`vCode 1000854`）：修复切换「模拟设备机型」后 `Settings -> About` 仍显示 `iPhone 14 Plus`
 
 1. **根因**：
