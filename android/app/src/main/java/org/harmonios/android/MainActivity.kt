@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PhoneIphone
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -51,11 +52,13 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -71,6 +74,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -98,6 +102,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private var pendingAutoLaunchId by mutableStateOf<String?>(null)
+    private var pendingAutoLaunchName by mutableStateOf<String?>(null)
+    private var pendingLaunchSimulator by mutableStateOf(false)
+    private var pendingInitialTab by mutableIntStateOf(0)
     private var pendingImportExternalIpa by mutableStateOf<String?>(null)
     private var pendingImportExternalIpsw by mutableStateOf<String?>(null)
 
@@ -105,6 +112,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.getStringExtra("launch_app_id")?.let { pendingAutoLaunchId = it }
+        intent.getStringExtra("launch_app_name")?.let { pendingAutoLaunchName = it }
+        if (intent.getBooleanExtra("launch_simulator", false)) pendingLaunchSimulator = true
+        if (intent.hasExtra("open_tab")) pendingInitialTab = intent.getIntExtra("open_tab", 0)
         intent.getStringExtra("import_external_ipa")?.let { pendingImportExternalIpa = it }
         intent.getStringExtra("import_external_ipsw")?.let { pendingImportExternalIpsw = it }
     }
@@ -113,12 +123,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val forceWizard = intent?.getBooleanExtra("open_wizard", false) == true
         pendingAutoLaunchId = intent?.getStringExtra("launch_app_id")
+        pendingAutoLaunchName = intent?.getStringExtra("launch_app_name")
+        pendingLaunchSimulator = intent?.getBooleanExtra("launch_simulator", false) == true
+        pendingInitialTab = intent?.getIntExtra("open_tab", 0) ?: 0
         pendingImportExternalIpa = intent?.getStringExtra("import_external_ipa")
         pendingImportExternalIpsw = intent?.getStringExtra("import_external_ipsw")
         enableEdgeToEdge()
+        val prefs = getSharedPreferences("harmonios_prefs", Context.MODE_PRIVATE)
+        HostConfigWriter.writeHostLocaleJson(File(filesDir, "guest/sysroot"))
         setContent {
             // 0 = Follow System, 1 = Light, 2 = Dark
-            var themeMode by remember { mutableIntStateOf(0) }
+            var themeMode by remember { mutableIntStateOf(prefs.getInt("theme_mode", 0)) }
             val isDark = when (themeMode) {
                 1 -> false
                 2 -> true
@@ -135,13 +150,21 @@ class MainActivity : ComponentActivity() {
                     initialShowWizard = forceWizard,
                     autoLaunchAppId = pendingAutoLaunchId,
                     onConsumeAutoLaunch = { pendingAutoLaunchId = null },
+                    autoLaunchAppName = pendingAutoLaunchName,
+                    onConsumeAutoLaunchName = { pendingAutoLaunchName = null },
+                    autoLaunchSimulator = pendingLaunchSimulator,
+                    onConsumeAutoLaunchSimulator = { pendingLaunchSimulator = false },
+                    requestedTab = pendingInitialTab,
                     importExternalIpaName = pendingImportExternalIpa,
                     onConsumeImportExternalIpa = { pendingImportExternalIpa = null },
                     importExternalIpswName = pendingImportExternalIpsw,
                     onConsumeImportExternalIpsw = { pendingImportExternalIpsw = null },
                     themeMode = themeMode,
                     isDarkResolved = isDark,
-                    onThemeModeChange = { themeMode = it },
+                    onThemeModeChange = {
+                        themeMode = it
+                        prefs.edit().putInt("theme_mode", it).apply()
+                    },
                     onLaunchGuest = { app, useTurnip, liquidGlass, dark ->
                         val slotClasses = arrayOf(
                             GuestSlot0Activity::class.java,
@@ -183,6 +206,11 @@ private fun HarmoniosLauncherApp(
     initialShowWizard: Boolean,
     autoLaunchAppId: String?,
     onConsumeAutoLaunch: () -> Unit,
+    autoLaunchAppName: String?,
+    onConsumeAutoLaunchName: () -> Unit,
+    autoLaunchSimulator: Boolean,
+    onConsumeAutoLaunchSimulator: () -> Unit,
+    requestedTab: Int,
     importExternalIpaName: String?,
     onConsumeImportExternalIpa: () -> Unit,
     importExternalIpswName: String?,
@@ -197,10 +225,14 @@ private fun HarmoniosLauncherApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val prefs = remember { context.getSharedPreferences("harmonios_prefs", Context.MODE_PRIVATE) }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(requestedTab.coerceIn(0, 1)) }
+    LaunchedEffect(requestedTab) {
+        selectedTab = requestedTab.coerceIn(0, 1)
+    }
     var apps by remember { mutableStateOf<List<GuestAppEntry>>(emptyList()) }
-    var useTurnip by remember { mutableStateOf(true) }
-    var liquidGlass by remember { mutableStateOf(false) }
+    var useTurnip by remember { mutableStateOf(prefs.getBoolean("use_turnip", true)) }
+    var liquidGlass by remember { mutableStateOf(prefs.getBoolean("liquid_glass", false)) }
+    var featureFlags by remember { mutableStateOf(HostConfigWriter.loadFeatureFlags(context)) }
     var wizardStatus by remember { mutableStateOf<String?>(null) }
     var ipswProgress by remember { mutableStateOf<IpswImportProgress?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
@@ -209,15 +241,22 @@ private fun HarmoniosLauncherApp(
         val dataPack = File(context.filesDir, "guest/sysroot/cache-data.pack")
         val iosCacheSplit = File(context.applicationInfo.nativeLibraryDir, "libhm_ioscache.so").exists()
         val iosCacheLocal = File(context.filesDir, "guest/sysroot/libhm_ioscache.so").exists()
+        val iosBootSplit = File(context.applicationInfo.nativeLibraryDir, "libhm_iosboot.so").exists()
+        val iosBootLocal = File(context.filesDir, "guest/sysroot/libhm_iosboot.so").exists()
         RuntimeReadiness(
             turnipPresent = File(context.applicationInfo.nativeLibraryDir, "libvulkan_turnip.so").exists(),
             iosCachePresent = iosCacheSplit || iosCacheLocal,
+            iosBootPresent = iosBootSplit || iosBootLocal,
             dataPackBytes = if (dataPack.exists()) dataPack.length() else 0L,
             metallibPresent = File(
                 context.filesDir,
                 "guest/sysroot/System/Library/Frameworks/QuartzCore.framework/default.metallib"
             ).exists(),
-            fontsPresent = File(context.filesDir, "guest/sysroot/System/Library/Fonts").exists()
+            fontsPresent = File(context.filesDir, "guest/sysroot/System/Library/Fonts").exists(),
+            springBoardPresent = File(
+                context.filesDir,
+                "guest/sysroot/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+            ).exists()
         )
     }
 
@@ -322,6 +361,28 @@ private fun HarmoniosLauncherApp(
                 onConsumeAutoLaunch()
                 onLaunchGuest(target, useTurnip, liquidGlass, isDarkResolved)
             }
+        }
+    }
+
+    LaunchedEffect(autoLaunchAppName, apps) {
+        if (autoLaunchAppName != null && apps.isNotEmpty()) {
+            apps.firstOrNull { it.name.equals(autoLaunchAppName, ignoreCase = true) }?.let { target ->
+                onConsumeAutoLaunchName()
+                onLaunchGuest(target, useTurnip, liquidGlass, isDarkResolved)
+            }
+        }
+    }
+
+    LaunchedEffect(autoLaunchSimulator) {
+        if (autoLaunchSimulator) {
+            onConsumeAutoLaunchSimulator()
+            context.startActivity(
+                SimulatorActivity.createIntent(
+                    context = context,
+                    useTurnip = useTurnip,
+                    liquidGlass = liquidGlass
+                )
+            )
         }
     }
 
@@ -461,7 +522,17 @@ private fun HarmoniosLauncherApp(
                     .fillMaxSize()
                     .padding(innerPadding),
                 apps = apps,
-                turnipActive = readiness.turnipPresent && useTurnip,
+                iosCacheReady = readiness.iosCachePresent,
+                devicePreset = DevicePresets.find(featureFlags.deviceModel),
+                onLaunchSimulator = {
+                    context.startActivity(
+                        SimulatorActivity.createIntent(
+                            context = context,
+                            useTurnip = useTurnip,
+                            liquidGlass = liquidGlass
+                        )
+                    )
+                },
                 onLaunch = { app -> onLaunchGuest(app, useTurnip, liquidGlass, isDarkResolved) },
                 onDelete = { app ->
                     scope.launch {
@@ -477,9 +548,20 @@ private fun HarmoniosLauncherApp(
                     .padding(innerPadding),
                 readiness = readiness,
                 useTurnip = useTurnip,
-                onUseTurnipChange = { useTurnip = it },
+                onUseTurnipChange = {
+                    useTurnip = it
+                    prefs.edit().putBoolean("use_turnip", it).apply()
+                },
                 liquidGlass = liquidGlass,
-                onLiquidGlassChange = { liquidGlass = it },
+                onLiquidGlassChange = {
+                    liquidGlass = it
+                    prefs.edit().putBoolean("liquid_glass", it).apply()
+                },
+                featureFlags = featureFlags,
+                onFeatureFlagsChange = { updated ->
+                    featureFlags = updated
+                    HostConfigWriter.saveFeatureFlags(context, updated)
+                },
                 themeMode = themeMode,
                 onThemeModeChange = onThemeModeChange,
                 onOpenWizard = { showWizard = true }
@@ -492,7 +574,9 @@ private fun HarmoniosLauncherApp(
 private fun AppsHomeTab(
     modifier: Modifier,
     apps: List<GuestAppEntry>,
-    turnipActive: Boolean,
+    iosCacheReady: Boolean,
+    devicePreset: DevicePreset,
+    onLaunchSimulator: () -> Unit,
     onLaunch: (GuestAppEntry) -> Unit,
     onDelete: (GuestAppEntry) -> Unit
 ) {
@@ -501,6 +585,66 @@ private fun AppsHomeTab(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (iosCacheReady) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onLaunchSimulator() }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MaterialTheme.colorScheme.primary),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PhoneIphone,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(16.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "iOS Simulator",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = devicePreset.name,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        androidx.compose.material3.Button(
+                            onClick = onLaunchSimulator,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Boot")
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Text(
                 text = "Installed apps",
@@ -527,13 +671,19 @@ private fun AppsHomeTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (app.icon != null) {
-                        Image(
-                            bitmap = app.icon.asImageBitmap(),
-                            contentDescription = app.name,
+                        Box(
                             modifier = Modifier
                                 .size(52.dp)
                                 .clip(RoundedCornerShape(14.dp))
-                        )
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                bitmap = app.icon.asImageBitmap(),
+                                contentDescription = app.name,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     } else {
                         Box(
                             modifier = Modifier
@@ -602,15 +752,199 @@ private fun RuntimeSettingsTab(
     onUseTurnipChange: (Boolean) -> Unit,
     liquidGlass: Boolean,
     onLiquidGlassChange: (Boolean) -> Unit,
+    featureFlags: SimFeatureFlags,
+    onFeatureFlagsChange: (SimFeatureFlags) -> Unit,
     themeMode: Int,
     onThemeModeChange: (Int) -> Unit,
     onOpenWizard: () -> Unit
 ) {
+    val context = LocalContext.current
+    var showDevicePicker by remember { mutableStateOf(false) }
+    var deviceFilter by remember { mutableStateOf<DeviceCategory?>(null) }
+    val selectedPreset = remember(featureFlags.deviceModel) {
+        DevicePresets.find(featureFlags.deviceModel)
+    }
+    val dm = context.resources.displayMetrics
+    val hostW = dm.widthPixels.coerceAtLeast(1)
+    val hostH = dm.heightPixels.coerceAtLeast(1)
+
+    if (showDevicePicker) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val ranked = remember(hostW, hostH, deviceFilter) {
+            DevicePresets.rankForHost(hostW, hostH, deviceFilter)
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showDevicePicker = false },
+            sheetState = sheetState
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp)
+            ) {
+                Text(
+                    text = "Simulated Device Model",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Host display: $hostW × $hostH (${DevicePresets.formatAspectRatio(hostW, hostH)})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = deviceFilter == null,
+                        onClick = { deviceFilter = null },
+                        label = { Text("All") }
+                    )
+                    FilterChip(
+                        selected = deviceFilter == DeviceCategory.IPHONE,
+                        onClick = { deviceFilter = DeviceCategory.IPHONE },
+                        label = { Text("iPhone") }
+                    )
+                    FilterChip(
+                        selected = deviceFilter == DeviceCategory.IPAD,
+                        onClick = { deviceFilter = DeviceCategory.IPAD },
+                        label = { Text("iPad") }
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(380.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(ranked, key = { it.preset.model }) { item ->
+                        val isSelected = item.preset.model == featureFlags.deviceModel
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceContainerLow
+                                )
+                                .clickable {
+                                    onFeatureFlagsChange(featureFlags.copy(deviceModel = item.preset.model))
+                                    showDevicePicker = false
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = item.preset.name,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    if (item.recommended) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "Recommended",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "${item.preset.width}×${item.preset.height} · ${item.aspectLabel} · ${item.preset.model}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = "Selected",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = "Performance & System Features",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    ToggleRow(
+                        title = "Dynamic Wallpapers",
+                        subtitle = "Enable PosterBoard / dynamic wallpapers (uses more RAM)",
+                        checked = featureFlags.wallpaperEnabled,
+                        enabled = true,
+                        onCheckedChange = {
+                            onFeatureFlagsChange(featureFlags.copy(wallpaperEnabled = it))
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    ToggleRow(
+                        title = "Home Screen Widgets",
+                        subtitle = "Enable chronod / WidgetRenderer extensions",
+                        checked = featureFlags.widgetsEnabled,
+                        enabled = true,
+                        onCheckedChange = {
+                            onFeatureFlagsChange(featureFlags.copy(widgetsEnabled = it))
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showDevicePicker = true }
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Simulated Device Model",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${selectedPreset.width}×${selectedPreset.height} · ${DevicePresets.formatAspectRatio(selectedPreset.width, selectedPreset.height)} · ${selectedPreset.model}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = selectedPreset.name,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
         item {
             Card(
                 shape = RoundedCornerShape(24.dp),
@@ -627,6 +961,8 @@ private fun RuntimeSettingsTab(
                     )
                     Spacer(Modifier.height(12.dp))
                     StatusRow("iOS Shared Cache", if (readiness.iosCachePresent) "Installed" else "Missing", readiness.iosCachePresent)
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    StatusRow("iOS Boot Loader", if (readiness.iosBootPresent) "Installed" else "Missing", readiness.iosBootPresent)
                     HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     StatusRow("Cache Data Pack", if (readiness.dataPackBytes > 0) formatByteSize(readiness.dataPackBytes) else "Missing", readiness.dataPackBytes > 0)
                     HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)

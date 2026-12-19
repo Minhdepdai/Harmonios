@@ -1,6 +1,7 @@
 package org.harmonios.android
 
 import android.app.ActivityManager
+import android.content.pm.ActivityInfo
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.net.Uri
@@ -47,6 +48,12 @@ open class GuestRunnerActivity : ComponentActivity() {
     private var pendingDocPickerReqId: Long = 0L
     @Volatile
     private var pendingDocPickerDataRoot: String = ""
+    @Volatile
+    private var lastLandscape: Boolean = false
+    @Volatile
+    private var currentSurfaceW: Int = 0
+    @Volatile
+    private var currentSurfaceH: Int = 0
     private var statusText by mutableStateOf("Launching iOS guest...")
     private var showOverlay by mutableStateOf(true)
     private var glesActive by mutableStateOf(false)
@@ -99,6 +106,9 @@ open class GuestRunnerActivity : ComponentActivity() {
         val targetElfPath = intent.getStringExtra(EXTRA_TARGET_ELF_PATH) ?: ""
         val iconPath = intent.getStringExtra(EXTRA_ICON_PATH) ?: ""
         val interfaceStyle = intent.getIntExtra(EXTRA_INTERFACE_STYLE, 1)
+        if (sysrootPath.isNotEmpty()) {
+            HostConfigWriter.syncAll(this, File(sysrootPath))
+        }
 
         // Set Document task label & icon in Android Recents (compatible with API 28-37).
         val iconBmp = if (iconPath.isNotEmpty() && File(iconPath).exists()) {
@@ -115,6 +125,7 @@ open class GuestRunnerActivity : ComponentActivity() {
         setTaskDescription(taskDesc)
 
         statusText = "Launching $appName..."
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge()
 
         setContent {
@@ -137,6 +148,8 @@ open class GuestRunnerActivity : ComponentActivity() {
                                         width: Int,
                                         height: Int
                                     ) {
+                                        currentSurfaceW = width
+                                        currentSurfaceH = height
                                         val existing = guestHandle
                                         if (existing != 0L) {
                                             NativeBridge.attachGuestSurface(
@@ -177,11 +190,15 @@ open class GuestRunnerActivity : ComponentActivity() {
                                             else -> -1
                                         }
                                         if (phase >= 0) {
+                                            val sw = currentSurfaceW.coerceAtLeast(1).toDouble()
+                                            val sh = currentSurfaceH.coerceAtLeast(1).toDouble()
+                                            val tx = if (sw > sh) (sh - event.y.toDouble()) / density else event.x.toDouble() / density
+                                            val ty = if (sw > sh) event.x.toDouble() / density else event.y.toDouble() / density
                                             NativeBridge.dispatchTouch(
                                                 handle,
                                                 phase,
-                                                event.x.toDouble() / density,
-                                                event.y.toDouble() / density
+                                                tx,
+                                                ty
                                             )
                                         }
                                     }
@@ -327,6 +344,19 @@ open class GuestRunnerActivity : ComponentActivity() {
                                 .onFailure {
                                     NativeBridge.postDocumentPickerResult(handle, reqId, true, "[]")
                                 }
+                        }
+                    }
+                    if (tick % 4 == 0) {
+                        val landscape = NativeBridge.isSwapchainLandscape()
+                        if (landscape != lastLandscape) {
+                            lastLandscape = landscape
+                            runOnUiThread {
+                                requestedOrientation = if (landscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                }
+                            }
                         }
                     }
                     if (tick % 8 == 0) {

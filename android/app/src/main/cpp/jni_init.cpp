@@ -9,6 +9,8 @@
 #include "android_wx_loader.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
+#include "vpm_simulator.h"
+#include "vpm_hardware_bridge.h"
 #include "kits/opengles/opengles_kit.h"
 #include "kits/document_picker/document_picker_kit.h"
 #include "kits/share/share_kit.h"
@@ -25,6 +27,13 @@
 #include <vector>
 
 extern "C" int32_t hm_metal_probe_render_json(char *output, size_t outputLen);
+extern "C" bool hm_metal_objc_swapchain_is_landscape();
+extern "C" void hm_ios_simulator_set_host_location(
+    double latitude, double longitude, double altitude, double accuracy,
+    double speed, double course, int64_t timestampMs,
+    const char *city, const char *state, const char *country,
+    const char *countryCode, const char *subLocality,
+    const char *street, const char *postalCode);
 
 namespace {
 std::string FromJString(JNIEnv *env, jstring value)
@@ -468,6 +477,145 @@ JNIEXPORT jint JNICALL
 Java_org_harmonios_android_NativeBridge_pollHapticsDurationMs(JNIEnv *, jobject)
 {
     return hm_haptics_poll_duration_ms();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_isSwapchainLandscape(JNIEnv *, jobject)
+{
+    return hm_metal_objc_swapchain_is_landscape() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_startIosSimulator(
+    JNIEnv *env, jobject, jstring jIosRoot, jstring jHostFilesDir,
+    jint width, jint height, jint ppi, jint refreshHz)
+{
+    HmIosSimulatorConfig cfg;
+    cfg.iosRoot = FromJString(env, jIosRoot);
+    cfg.hostFilesDir = FromJString(env, jHostFilesDir);
+    if (width > 0) cfg.width = static_cast<uint32_t>(width);
+    if (height > 0) cfg.height = static_cast<uint32_t>(height);
+    if (ppi > 0) cfg.ppi = static_cast<uint32_t>(ppi);
+    if (refreshHz > 0) cfg.refreshHz = static_cast<uint32_t>(refreshHz);
+    if (!cfg.iosRoot.empty()) {
+        setenv("HM_SYSROOT", cfg.iosRoot.c_str(), 1);
+    }
+    if (!cfg.hostFilesDir.empty()) {
+        std::string cacheDir = cfg.hostFilesDir + "/cache";
+        mkdir(cacheDir.c_str(), 0755);
+        setenv("XDG_CACHE_HOME", cacheDir.c_str(), 1);
+    }
+    std::string error;
+    const bool ok = hm_ios_simulator_start(cfg, error);
+    std::string out = "{\"success\":";
+    out += ok ? "true" : "false";
+    out += ",\"error\":\"";
+    for (char c : error) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    out += "\"}";
+    return env->NewStringUTF(out.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_stopIosSimulator(JNIEnv *, jobject)
+{
+    hm_ios_simulator_stop();
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_dispatchIosSimulatorTouch(
+    JNIEnv *, jobject, jint finger, jint phase, jfloat normX, jfloat normY, jlong timeNs)
+{
+    hm_ios_simulator_touch(
+        static_cast<uint32_t>(finger),
+        static_cast<uint32_t>(phase),
+        normX,
+        normY,
+        timeNs > 0 ? static_cast<uint64_t>(timeNs) : 0ULL);
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_dispatchIosSimulatorButton(
+    JNIEnv *, jobject, jint usagePage, jint usage, jboolean down, jlong timeNs)
+{
+    hm_ios_simulator_button(
+        static_cast<uint32_t>(usagePage),
+        static_cast<uint32_t>(usage),
+        down == JNI_TRUE,
+        timeNs > 0 ? static_cast<uint64_t>(timeNs) : 0ULL);
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_setIosSimulatorBattery(
+    JNIEnv *, jobject, jint percent, jboolean charging, jboolean external)
+{
+    if (percent > 0) {
+        hm_ios_simulator_set_battery(
+            static_cast<uint32_t>(percent),
+            charging == JNI_TRUE,
+            external == JNI_TRUE);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_setIosSimulatorMicPermission(
+    JNIEnv *, jobject, jboolean granted)
+{
+    hm_vpm_hw_set_mic_permission(granted == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_setIosSimulatorBluetoothState(
+    JNIEnv *, jobject, jint cbState, jboolean poweredOn)
+{
+    hm_vpm_hw_set_bluetooth_state(static_cast<uint32_t>(cbState), poweredOn == JNI_TRUE);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_org_harmonios_android_NativeBridge_getIosSimulatorBrightness(JNIEnv *, jobject)
+{
+    uint64_t seq = 0;
+    return hm_vpm_hw_get_brightness(&seq);
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_setIosSimulatorLocation(
+    JNIEnv *env, jobject, jdouble lat, jdouble lon, jdouble alt, jdouble acc,
+    jdouble speed, jdouble course, jlong timestampMs,
+    jstring jCity, jstring jState, jstring jCountry, jstring jCountryCode)
+{
+    const std::string city = FromJString(env, jCity);
+    const std::string state = FromJString(env, jState);
+    const std::string country = FromJString(env, jCountry);
+    const std::string countryCode = FromJString(env, jCountryCode);
+    hm_ios_simulator_set_host_location(
+        lat, lon, alt, acc, speed, course, static_cast<int64_t>(timestampMs),
+        city.c_str(), state.c_str(), country.c_str(), countryCode.c_str(),
+        "", "", "");
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_openIosSimulatorApp(
+    JNIEnv *env, jobject, jstring jBundleId)
+{
+    const std::string bundleId = FromJString(env, jBundleId);
+    if (bundleId.empty()) return JNI_FALSE;
+    return hm_ios_simulator_open_app(bundleId) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_getIosSimulatorStatus(JNIEnv *env, jobject)
+{
+    return env->NewStringUTF(hm_ios_simulator_status_json().c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_isIosSimulatorLandscape(JNIEnv *, jobject)
+{
+    return hm_ios_simulator_is_landscape() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL

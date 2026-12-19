@@ -25,6 +25,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Full iOS SpringBoard simulator host activity -->
+        <activity
+            android:name=".SimulatorActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:process=":simulator" />
+
         <!-- Document-centric multi-process guest slots so multiple iOS apps run simultaneously in Recents -->
         <activity
             android:name=".GuestSlot0Activity"

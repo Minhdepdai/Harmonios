@@ -18,6 +18,8 @@
 #include <vector>
 #if defined(__OHOS__)
 #include <ohaudio/native_audio_session_manager.h>
+#elif defined(__ANDROID__)
+#include <aaudio/AAudio.h>
 #endif
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
@@ -58,6 +60,162 @@ struct OhAudioBackend {
     void EnsureLoaded()
     {
         std::call_once(initOnce, [this]() {
+#if defined(__ANDROID__)
+            static struct AAudioShim {
+                using CreateBuilderFn = aaudio_result_t (*)(AAudioStreamBuilder **);
+                using DeleteBuilderFn = aaudio_result_t (*)(AAudioStreamBuilder *);
+                using SetIntFn = void (*)(AAudioStreamBuilder *, int32_t);
+                using SetDataCbFn = void (*)(AAudioStreamBuilder *, AAudioStream_dataCallback, void *);
+                using OpenStreamFn = aaudio_result_t (*)(AAudioStreamBuilder *, AAudioStream **);
+                using StreamCtrlFn = aaudio_result_t (*)(AAudioStream *);
+                using GetIntFn = int32_t (*)(AAudioStream *);
+
+                CreateBuilderFn createBuilder = nullptr;
+                DeleteBuilderFn deleteBuilder = nullptr;
+                SetIntFn setDirection = nullptr;
+                SetIntFn setSampleRate = nullptr;
+                SetIntFn setChannelCount = nullptr;
+                SetIntFn setFormat = nullptr;
+                SetIntFn setPerformanceMode = nullptr;
+                SetIntFn setUsage = nullptr;
+                SetDataCbFn setDataCb = nullptr;
+                OpenStreamFn openStream = nullptr;
+                StreamCtrlFn requestStart = nullptr;
+                StreamCtrlFn requestPause = nullptr;
+                StreamCtrlFn requestStop = nullptr;
+                StreamCtrlFn closeStream = nullptr;
+                GetIntFn getChannelCount = nullptr;
+
+                struct BuilderState {
+                    int32_t rate = 48000;
+                    int32_t channels = 2;
+                    AudioWriteDataCb cb = nullptr;
+                    void *userData = nullptr;
+                };
+                struct StreamState {
+                    AAudioStream *stream = nullptr;
+                    AudioWriteDataCb cb = nullptr;
+                    void *userData = nullptr;
+                    int32_t channels = 2;
+                };
+
+                static aaudio_data_callback_result_t DataCallback(
+                    AAudioStream *, void *userData, void *audioData, int32_t numFrames)
+                {
+                    auto *st = static_cast<StreamState *>(userData);
+                    if (!st || !audioData || numFrames <= 0) {
+                        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+                    }
+                    const int32_t byteCount = numFrames * st->channels * 2; // PCM S16LE
+                    if (st->cb) {
+                        st->cb(st, st->userData, audioData, byteCount);
+                    } else {
+                        std::memset(audioData, 0, static_cast<size_t>(byteCount));
+                    }
+                    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+                }
+            } sAAudio;
+
+            if (void *h = dlopen("libaaudio.so", RTLD_LAZY | RTLD_LOCAL)) {
+                sAAudio.createBuilder = reinterpret_cast<AAudioShim::CreateBuilderFn>(dlsym(h, "AAudio_createStreamBuilder"));
+                sAAudio.deleteBuilder = reinterpret_cast<AAudioShim::DeleteBuilderFn>(dlsym(h, "AAudioStreamBuilder_delete"));
+                sAAudio.setDirection = reinterpret_cast<AAudioShim::SetIntFn>(dlsym(h, "AAudioStreamBuilder_setDirection"));
+                sAAudio.setSampleRate = reinterpret_cast<AAudioShim::SetIntFn>(dlsym(h, "AAudioStreamBuilder_setSampleRate"));
+                sAAudio.setChannelCount = reinterpret_cast<AAudioShim::SetIntFn>(dlsym(h, "AAudioStreamBuilder_setChannelCount"));
+                sAAudio.setFormat = reinterpret_cast<AAudioShim::SetIntFn>(dlsym(h, "AAudioStreamBuilder_setFormat"));
+                sAAudio.setPerformanceMode = reinterpret_cast<AAudioShim::SetIntFn>(dlsym(h, "AAudioStreamBuilder_setPerformanceMode"));
+                sAAudio.setUsage = reinterpret_cast<AAudioShim::SetIntFn>(dlsym(h, "AAudioStreamBuilder_setUsage"));
+                sAAudio.setDataCb = reinterpret_cast<AAudioShim::SetDataCbFn>(dlsym(h, "AAudioStreamBuilder_setDataCallback"));
+                sAAudio.openStream = reinterpret_cast<AAudioShim::OpenStreamFn>(dlsym(h, "AAudioStreamBuilder_openStream"));
+                sAAudio.requestStart = reinterpret_cast<AAudioShim::StreamCtrlFn>(dlsym(h, "AAudioStream_requestStart"));
+                sAAudio.requestPause = reinterpret_cast<AAudioShim::StreamCtrlFn>(dlsym(h, "AAudioStream_requestPause"));
+                sAAudio.requestStop = reinterpret_cast<AAudioShim::StreamCtrlFn>(dlsym(h, "AAudioStream_requestStop"));
+                sAAudio.closeStream = reinterpret_cast<AAudioShim::StreamCtrlFn>(dlsym(h, "AAudioStream_close"));
+                sAAudio.getChannelCount = reinterpret_cast<AAudioShim::GetIntFn>(dlsym(h, "AAudioStream_getChannelCount"));
+
+                if (sAAudio.createBuilder && sAAudio.openStream && sAAudio.requestStart && sAAudio.closeStream) {
+                    audioBuilderCreate = [](void **out, int32_t) -> int32_t {
+                        if (!out) return -1;
+                        *out = new AAudioShim::BuilderState();
+                        return 0;
+                    };
+                    audioBuilderDestroy = [](void *builder) -> int32_t {
+                        delete static_cast<AAudioShim::BuilderState *>(builder);
+                        return 0;
+                    };
+                    audioBuilderSetRate = [](void *builder, int32_t rate) -> int32_t {
+                        if (builder && rate >= 8000) static_cast<AAudioShim::BuilderState *>(builder)->rate = rate;
+                        return 0;
+                    };
+                    audioBuilderSetChannels = [](void *builder, int32_t ch) -> int32_t {
+                        if (builder && ch >= 1) static_cast<AAudioShim::BuilderState *>(builder)->channels = ch;
+                        return 0;
+                    };
+                    audioBuilderSetFormat = [](void *, int32_t) -> int32_t { return 0; };
+                    audioBuilderSetRendererInfo = [](void *, int32_t) -> int32_t { return 0; };
+                    audioBuilderSetLatencyMode = [](void *, int32_t) -> int32_t { return 0; };
+                    audioBuilderSetWriteCb = [](void *builder, AudioWriteDataCb cb, void *userData) -> int32_t {
+                        if (!builder) return -1;
+                        auto *bs = static_cast<AAudioShim::BuilderState *>(builder);
+                        bs->cb = cb;
+                        bs->userData = userData;
+                        return 0;
+                    };
+                    audioBuilderGenRenderer = [](void *builder, void **out) -> int32_t {
+                        if (!builder || !out) return -1;
+                        auto *bs = static_cast<AAudioShim::BuilderState *>(builder);
+                        AAudioStreamBuilder *ab = nullptr;
+                        if (sAAudio.createBuilder(&ab) != AAUDIO_OK || !ab) return -1;
+                        auto *st = new AAudioShim::StreamState();
+                        st->cb = bs->cb;
+                        st->userData = bs->userData;
+                        st->channels = bs->channels > 0 ? bs->channels : 2;
+                        if (sAAudio.setDirection) sAAudio.setDirection(ab, AAUDIO_DIRECTION_OUTPUT);
+                        if (sAAudio.setSampleRate) sAAudio.setSampleRate(ab, bs->rate);
+                        if (sAAudio.setChannelCount) sAAudio.setChannelCount(ab, st->channels);
+                        if (sAAudio.setFormat) sAAudio.setFormat(ab, AAUDIO_FORMAT_PCM_I16);
+                        if (sAAudio.setPerformanceMode) sAAudio.setPerformanceMode(ab, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+                        if (sAAudio.setUsage) sAAudio.setUsage(ab, AAUDIO_USAGE_MEDIA);
+                        if (sAAudio.setDataCb) sAAudio.setDataCb(ab, &AAudioShim::DataCallback, st);
+                        AAudioStream *stream = nullptr;
+                        const aaudio_result_t rc = sAAudio.openStream(ab, &stream);
+                        if (sAAudio.deleteBuilder) sAAudio.deleteBuilder(ab);
+                        if (rc != AAUDIO_OK || !stream) {
+                            delete st;
+                            return static_cast<int32_t>(rc);
+                        }
+                        if (sAAudio.getChannelCount) {
+                            const int32_t actualCh = sAAudio.getChannelCount(stream);
+                            if (actualCh >= 1) st->channels = actualCh;
+                        }
+                        st->stream = stream;
+                        *out = st;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                            "AAudio output stream opened rate=%d ch=%d", bs->rate, st->channels);
+                        return 0;
+                    };
+                    audioRendererStart = [](void *renderer) -> int32_t {
+                        auto *st = static_cast<AAudioShim::StreamState *>(renderer);
+                        return (st && st->stream && sAAudio.requestStart) ? static_cast<int32_t>(sAAudio.requestStart(st->stream)) : -1;
+                    };
+                    audioRendererPause = [](void *renderer) -> int32_t {
+                        auto *st = static_cast<AAudioShim::StreamState *>(renderer);
+                        return (st && st->stream && sAAudio.requestPause) ? static_cast<int32_t>(sAAudio.requestPause(st->stream)) : -1;
+                    };
+                    audioRendererStop = [](void *renderer) -> int32_t {
+                        auto *st = static_cast<AAudioShim::StreamState *>(renderer);
+                        return (st && st->stream && sAAudio.requestStop) ? static_cast<int32_t>(sAAudio.requestStop(st->stream)) : -1;
+                    };
+                    audioRendererRelease = [](void *renderer) -> int32_t {
+                        auto *st = static_cast<AAudioShim::StreamState *>(renderer);
+                        if (!st) return 0;
+                        if (st->stream && sAAudio.closeStream) sAAudio.closeStream(st->stream);
+                        delete st;
+                        return 0;
+                    };
+                }
+            }
+#else
             if (void *h = dlopen("libohaudio.so", RTLD_LAZY | RTLD_LOCAL)) {
                 getAudioSessionMgr = reinterpret_cast<GetAudioSessionMgrFn>(
                     dlsym(h, "OH_AudioManager_GetAudioSessionManager"));
@@ -92,6 +250,7 @@ struct OhAudioBackend {
                 audioRendererRelease = reinterpret_cast<AudioRendererCtrlFn>(
                     dlsym(h, "OH_AudioRenderer_Release"));
             }
+#endif
         });
     }
 

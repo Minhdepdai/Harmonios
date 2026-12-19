@@ -1,4 +1,5 @@
 #include "ios_boot_loader.h"
+#include <cstdlib>
 #include <dlfcn.h>
 #include <mutex>
 
@@ -113,14 +114,25 @@ const HmResolvedIosBoot *hm_resolve_ios_boot(std::string &error)
 #endif
         valid = true;
 #elif defined(HM_HAS_DYNAMIC_IOS_BOOT)
+        void *handle = nullptr;
+#if defined(__ANDROID__)
+        if (const char *sysroot = std::getenv("HM_SYSROOT"); sysroot && sysroot[0]) {
+            const std::string localBoot = std::string(sysroot) + "/libhm_iosboot.so";
+            handle = dlopen(localBoot.c_str(), RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!handle) {
+            handle = dlopen("libhm_iosboot.so", RTLD_NOW | RTLD_LOCAL);
+        }
+#else
         static const char *const kBootCandidates[] = {
             "libhm_iosboot.so",
             "/data/storage/el1/bundle/libs/arm64/libhm_iosboot.so",
             "/data/storage/el1/bundle/ioscache/libs/arm64/libhm_iosboot.so",
             "/data/storage/el1/bundle/iossystm/libs/arm64/libhm_iosboot.so",
         };
-        void *handle = OpenCandidateLibrary(kBootCandidates, sizeof(kBootCandidates) / sizeof(kBootCandidates[0]),
+        handle = OpenCandidateLibrary(kBootCandidates, sizeof(kBootCandidates) / sizeof(kBootCandidates[0]),
             RTLD_NOW | RTLD_LOCAL);
+#endif
         if (!handle) {
             const char *dlErr = dlerror();
             cachedErr = dlErr && dlErr[0] ? std::string("dlopen-iosboot-failed:") + dlErr : "dlopen-iosboot-failed";

@@ -60,12 +60,14 @@ import androidx.compose.ui.unit.dp
 data class RuntimeReadiness(
     val turnipPresent: Boolean,
     val iosCachePresent: Boolean,
+    val iosBootPresent: Boolean,
     val dataPackBytes: Long,
     val metallibPresent: Boolean,
-    val fontsPresent: Boolean
+    val fontsPresent: Boolean,
+    val springBoardPresent: Boolean = false
 ) {
     val isReady: Boolean
-        get() = iosCachePresent && dataPackBytes > 0L && metallibPresent && fontsPresent
+        get() = iosCachePresent && iosBootPresent && dataPackBytes > 0L && metallibPresent && fontsPresent
 }
 
 @Composable

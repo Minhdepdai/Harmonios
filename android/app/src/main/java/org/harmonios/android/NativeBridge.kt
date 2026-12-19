@@ -75,6 +75,49 @@ object NativeBridge {
         errorMsg: String
     ): Boolean
     external fun pollHapticsDurationMs(): Int
+    external fun isSwapchainLandscape(): Boolean
+    external fun startIosSimulator(
+        iosRoot: String,
+        hostFilesDir: String,
+        width: Int,
+        height: Int,
+        ppi: Int,
+        refreshHz: Int
+    ): String
+    external fun stopIosSimulator(): Boolean
+    external fun dispatchIosSimulatorTouch(
+        finger: Int,
+        phase: Int,
+        normX: Float,
+        normY: Float,
+        timeNs: Long
+    )
+    external fun dispatchIosSimulatorButton(
+        usagePage: Int,
+        usage: Int,
+        down: Boolean,
+        timeNs: Long
+    )
+    external fun setIosSimulatorBattery(percent: Int, charging: Boolean, external: Boolean)
+    external fun setIosSimulatorMicPermission(granted: Boolean)
+    external fun setIosSimulatorBluetoothState(cbState: Int, poweredOn: Boolean)
+    external fun getIosSimulatorBrightness(): Float
+    external fun setIosSimulatorLocation(
+        lat: Double,
+        lon: Double,
+        alt: Double,
+        acc: Double,
+        speed: Double,
+        course: Double,
+        timestampMs: Long,
+        city: String,
+        state: String,
+        country: String,
+        countryCode: String
+    )
+    external fun openIosSimulatorApp(bundleId: String): Boolean
+    external fun getIosSimulatorStatus(): String
+    external fun isIosSimulatorLandscape(): Boolean
     external fun runConverterImportIpsw(
         cliPath: String,
         ipswFd: Int,
