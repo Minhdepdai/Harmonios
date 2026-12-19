@@ -796,10 +796,11 @@ struct SimulatorRunner {
       .map((e: SimulatorExitInfo) => `${e.executable}:${e.status}/${e.signal}`)
       .slice(0, 12)
       .join(',');
+    const sbFlagsHex = `0x${(snap?.springBoardBootFlags ?? 0).toString(16)}`;
     hilog.warn(DOMAIN, TAG,
-      'BOOT_TIMEOUT stage=%{public}s firstBoot=%{public}d elapsedMs=%{public}d prompt=%{public}d frames=%{public}d sbReady=%{public}d sbFlags=0x%{public}x live=[%{public}s] exits=[%{public}s]',
+      'BOOT_TIMEOUT stage=%{public}s firstBoot=%{public}d elapsedMs=%{public}d prompt=%{public}d frames=%{public}d sbReady=%{public}d sbFlags=%{public}s live=[%{public}s] exits=[%{public}s]',
       this.lastBootStage, this.isFirstBoot ? 1 : 0, elapsedMs, this.bootPromptCount,
-      snap?.presentedFrames ?? 0, snap?.springBoardReady ? 1 : 0, snap?.springBoardBootFlags ?? 0,
+      snap?.presentedFrames ?? 0, snap?.springBoardReady ? 1 : 0, sbFlagsHex,
       liveNames, exits);
   }
 
@@ -907,8 +908,9 @@ struct SimulatorRunner {
         if (sbReady) {
           this.bootCompleted = true;
           this.markBootCompleted();
-          hilog.info(DOMAIN, TAG, 'BOOT_READY firstBoot=%{public}d elapsedMs=%{public}d frames=%{public}d flags=0x%{public}x',
-            this.isFirstBoot ? 1 : 0, now - this.bootStartedMs, frames, snap.springBoardBootFlags ?? 0);
+          const readyFlagsHex = `0x${(snap.springBoardBootFlags ?? 0).toString(16)}`;
+          hilog.info(DOMAIN, TAG, 'BOOT_READY firstBoot=%{public}d elapsedMs=%{public}d frames=%{public}d flags=%{public}s',
+            this.isFirstBoot ? 1 : 0, now - this.bootStartedMs, frames, readyFlagsHex);
           this.stopBootStatusPoller();
           return;
         }

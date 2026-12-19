@@ -1,3 +1,15 @@
+### 2026-12-20 修复启动超时弹窗在已进系统后误报（`Post4` 字符串解析 bug）
+
+- **真机证据（`MRT-AL10` `10.0.0.140:37269`）**：
+  - `BOOT_TIMEOUT stage=SpringBoard firstBoot=1 elapsedMs=180890 prompt=1 frames=4417 sbReady=0 sbFlags=0x}x ...` —— 已出 `4417` 帧且用户已在使用其他 app，但 `sbFlags` 仍为 `0`。
+- **根因**：
+  1. [locationd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/locationd.rs#L219-L225)：`NotifyRoutine::Post4`（`1010` / `0x3f2`）的 MIG 载荷是 **C 字符串通知名**（见 `build_post_4_msg`：`offset(4) + count(4) + name`），原代码误用 `read_u64(bytes, 32)` 当作 `name_id` 查询 `boot_name_ids`，导致 `com.apple.springboard.*` 的 `Post4` 通知全部被忽略。
+  2. [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets#L799-L804)：`hilog` 中 `0x%{public}x` 输出异常（`0x}x`）导致后续 `live` / `exits` 参数错位。
+- **修复**：
+  - `NotifyRoutine::Post4` 改为调用 `parse_notify_name(bytes)` → `match_springboard_boot_name(name)`；补充单测 `observes_post_4_springboard_boot_notification`（`cargo test --lib locationd` 4/4 通过）。
+  - `SimulatorRunner.ets` 的 `BOOT_TIMEOUT` 与 `BOOT_READY` 日志改用 `sbFlagsHex` + `%{public}s`。
+- **待验证**：需重新编译打包 `libhmruntime.so` 并安装到真机验证 `BOOT_READY` 正常置位且不再误弹。
+
 ### 2026-12-20 新增启动超时（含卡白苹果）提示弹窗与一键导出日志（待真机打包验证）
 
 - **目标**：当 `backboardd` / `SpringBoard` 启动过慢，或已出首帧但仍停留在白苹果启动界面时，弹出对话框引导用户继续等待或一键导出日志。
