@@ -7,7 +7,9 @@ import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { curves, display, SymbolGlyphModifier, window } from '@kit.ArkUI';
 import {
   DEFAULT_DEVICE_MODEL,
+  DEVICE_PRESETS,
   DeviceCategory,
+  DevicePreset,
   findDevicePreset,
   formatAspectRatio,
   RankedDevicePreset,
@@ -34,9 +36,6 @@ import {
   launchApp,
   listRootfsDirs,
   parseSnapshot,
-  RECOMMENDED_IPSW_FILENAME,
-  RECOMMENDED_IPSW_TITLE,
-  RECOMMENDED_IPSW_URL,
   RootfsTreeEntry,
   setFeatureFlags,
   setSileoEnabled,
@@ -50,6 +49,34 @@ import {
   uninstallApp,
   UpdateComponentKind
 } from '../model/InstallerBridge';
+import {
+  DEFAULT_IPSW_FIRMWARE,
+  extractIpswFilename,
+  FALLBACK_IPSW_FIRMWARES,
+  FALLBACK_WATCH_FIRMWARES,
+  fetchIpswFirmwares,
+  formatIpswSize,
+  formatIpswTitle,
+  IPSW_DEVICE_PRESETS,
+  IpswDevicePreset,
+  IpswFirmwareItem
+} from '../model/IpswCatalog';
+import {
+  addVmInstance,
+  createDefaultVmRegistry,
+  getActiveVm,
+  loadVmRegistry,
+  orderedVmInstances,
+  removeVmInstance,
+  saveVmRegistry,
+  setActiveVm,
+  setPrimaryVm,
+  VmInstance,
+  vmOsDisplayName,
+  VmOsType,
+  VmRegistry,
+  vmRootLabel
+} from '../model/VmInstances';
 
 const DOMAIN = 0x484d;
 const AUTHOR_GITHUB_HANDLE = '@oboard';
@@ -118,6 +145,19 @@ struct Index {
   @State rootfsTreeSheetVisible: boolean = false;
   @State rootfsTreeLoading: boolean = false;
   @State rootfsTreeError: string = '';
+  @State selectedIpsw: IpswFirmwareItem = DEFAULT_IPSW_FIRMWARE;
+  @State ipswPickerVisible: boolean = false;
+  @State ipswDeviceId: string = 'iPhone14,8';
+  @State ipswList: IpswFirmwareItem[] = FALLBACK_IPSW_FIRMWARES;
+  @State ipswLoading: boolean = false;
+  @State ipswFromNetwork: boolean = false;
+  @State ipswError: string = '';
+  @State vmRegistry: VmRegistry = createDefaultVmRegistry();
+  @State vmManagerVisible: boolean = false;
+  @State vmCreateMode: boolean = false;
+  @State newVmOsType: VmOsType = 'ios';
+  @State newVmName: string = '';
+  @State newVmModel: string = DEFAULT_DEVICE_MODEL;
   @State rootfsTreeIpswName: string = '';
   @State rootfsTreeNodes: RootfsVisibleNode[] = [];
   @State rootfsSelectedPaths: string[] = [];
@@ -368,10 +408,14 @@ struct Index {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const baseFilesDir = context.getApplicationContext().filesDir;
       this.filesDir = baseFilesDir;
+      this.vmRegistry = loadVmRegistry(baseFilesDir, DEFAULT_DEVICE_MODEL);
       const templatesDir = await ensureTemplatesExtracted(context);
       const snap = await initEngine(baseFilesDir, templatesDir);
       this.engineReady = true;
       this.snapshot = snap;
+      if (snap.features?.deviceModel) {
+        this.vmRegistry = loadVmRegistry(baseFilesDir, snap.features.deviceModel);
+      }
       this.syncAppLists(snap);
       if (snap.device.addr && snap.device.addr.length > 0) {
         this.hdcAddrInput = snap.device.addr;
@@ -793,12 +837,136 @@ struct Index {
 
   private onCopyIpswUrl(): void {
     try {
-      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, RECOMMENDED_IPSW_URL);
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.selectedIpsw.url);
       pasteboard.getSystemPasteboard().setDataSync(data);
       this.showToast(this.tr($r('app.string.toast_ipsw_url_copied')));
     } catch (err) {
       this.showToast(this.tr($r('app.string.toast_copy_failed'), String(err)));
     }
+  }
+
+  private openIpswPicker(): void {
+    this.ipswPickerVisible = true;
+    this.loadIpswCatalog(this.ipswDeviceId, false);
+  }
+
+  private async loadIpswCatalog(deviceId: string, forceRefresh: boolean): Promise<void> {
+    this.ipswDeviceId = deviceId;
+    if (deviceId === 'Watch7,1') {
+      this.ipswList = FALLBACK_WATCH_FIRMWARES;
+      this.ipswFromNetwork = false;
+    } else if (deviceId === 'iPhone14,8') {
+      this.ipswList = FALLBACK_IPSW_FIRMWARES;
+      this.ipswFromNetwork = false;
+    } else {
+      this.ipswList = [];
+    }
+    this.ipswLoading = this.ipswList.length === 0;
+    this.ipswError = '';
+    try {
+      const res = await fetchIpswFirmwares(deviceId, forceRefresh);
+      if (this.ipswDeviceId !== deviceId) {
+        return;
+      }
+      if (res.items.length > 0) {
+        this.ipswList = res.items;
+        this.ipswFromNetwork = res.fromNetwork;
+      }
+      this.ipswError = res.error ?? '';
+    } catch (err) {
+      if (this.ipswDeviceId === deviceId) {
+        this.ipswError = String(err);
+      }
+    } finally {
+      if (this.ipswDeviceId === deviceId) {
+        this.ipswLoading = false;
+      }
+    }
+  }
+
+  private selectIpswFirmware(item: IpswFirmwareItem): void {
+    this.selectedIpsw = item;
+    this.ipswPickerVisible = false;
+  }
+
+  private persistVmRegistry(next: VmRegistry): void {
+    this.vmRegistry = next;
+    saveVmRegistry(this.filesDir, next);
+  }
+
+  private onSelectVm(vm: VmInstance): void {
+    this.persistVmRegistry(setActiveVm(this.vmRegistry, vm.id));
+    this.showToast(`已切换至：${vm.name}`);
+  }
+
+  private onSetPrimaryVm(vm: VmInstance): void {
+    this.persistVmRegistry(setPrimaryVm(this.vmRegistry, vm.id));
+    this.showToast(`已设为默认主模拟器：${vm.name}`);
+  }
+
+  private onRemoveVm(vm: VmInstance): void {
+    if (vm.isPrimary) {
+      this.showToast('默认主模拟器不可删除');
+      return;
+    }
+    this.persistVmRegistry(removeVmInstance(this.vmRegistry, vm.id));
+    this.showToast(`已移除模拟器配置：${vm.name}`);
+  }
+
+  private onCreateVm(): void {
+    let model = this.newVmModel;
+    if (this.newVmOsType === 'watch' && !model.startsWith('Watch')) {
+      model = 'Watch7,1';
+    } else if (this.newVmOsType === 'ipados' && !model.startsWith('iPad')) {
+      model = 'iPad16,1';
+    } else if (this.newVmOsType === 'ios' && !model.startsWith('iPhone')) {
+      model = DEFAULT_DEVICE_MODEL;
+    }
+    const isWatch = this.newVmOsType === 'watch';
+    const next = addVmInstance(
+      this.vmRegistry,
+      this.newVmName,
+      this.newVmOsType,
+      model,
+      isWatch ? '27.2' : this.selectedIpsw.version,
+      isWatch ? '24S118' : this.selectedIpsw.buildId
+    );
+    this.persistVmRegistry(next);
+    this.newVmName = '';
+    this.vmCreateMode = false;
+    this.showToast('已创建新模拟器并切换为当前选中');
+  }
+
+  private onInstallImageForVm(vm: VmInstance): void {
+    this.persistVmRegistry(setActiveVm(this.vmRegistry, vm.id));
+    this.vmManagerVisible = false;
+    this.activeTab = 1;
+    const targetDevice = vm.osType === 'watch'
+      ? 'Watch7,1'
+      : (vm.osType === 'ipados' ? 'iPad14,1' : 'iPhone14,8');
+    this.ipswDeviceId = targetDevice;
+    this.ipswPickerVisible = true;
+    this.loadIpswCatalog(targetDevice, false);
+  }
+
+  private async onLaunchVm(vm: VmInstance): Promise<void> {
+    this.persistVmRegistry(setActiveVm(this.vmRegistry, vm.id));
+    if (!vm.isPrimary && !vm.installed) {
+      this.onInstallImageForVm(vm);
+      return;
+    }
+    this.vmManagerVisible = false;
+    await this.onOpenHarmonios();
+  }
+
+  private newVmModelOptions(): DevicePreset[] {
+    if (this.newVmOsType === 'watch') {
+      return DEVICE_PRESETS.filter((p: DevicePreset) => p.category === 'watch');
+    }
+    if (this.newVmOsType === 'ipados') {
+      return DEVICE_PRESETS.filter((p: DevicePreset) => p.category === 'ipad');
+    }
+    return DEVICE_PRESETS.filter((p: DevicePreset) => p.category === 'iphone');
   }
 
   private onOpenUrl(url: string): void {
@@ -818,7 +986,7 @@ struct Index {
   }
 
   private onOpenIpswDownload(): void {
-    this.onOpenUrl(RECOMMENDED_IPSW_URL);
+    this.onOpenUrl(this.selectedIpsw.url);
   }
 
   private async onPickAndImportIpsw(): Promise<void> {
@@ -1372,10 +1540,11 @@ struct Index {
     }
   }
 
-  private displayTagLabel(tag: 'island' | 'notch' | 'home' | 'pad'): Resource {
+  private displayTagLabel(tag: 'island' | 'notch' | 'home' | 'pad' | 'watch'): Resource | string {
     if (tag === 'island') return $r('app.string.features_device_tag_island');
     if (tag === 'notch') return $r('app.string.features_device_tag_notch');
     if (tag === 'home') return $r('app.string.features_device_tag_home');
+    if (tag === 'watch') return 'Apple Watch · 实验性';
     return $r('app.string.features_device_tag_pad');
   }
 
@@ -2999,6 +3168,7 @@ struct Index {
   private appsTab() {
     if (this.snapshot) {
       Column({ space: 14 }) {
+        this.activeVmCard()
         // Optional runtime update banner
         if (this.snapshot.runtimeUpdateAvailable) {
           Column({ space: 10 }) {
@@ -3551,18 +3721,51 @@ struct Index {
       SectionHeader({ title: $r('app.string.ipsw_section_title') })
 
       Column({ space: 12 }) {
-        Column({ space: 3 }) {
-          Text(RECOMMENDED_IPSW_TITLE)
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_primary'))
-            .width('100%')
-          Text(this.tr($r('app.string.ipsw_file_size_hint'), RECOMMENDED_IPSW_FILENAME))
-            .fontSize(12)
-            .fontColor($r('app.color.text_secondary'))
-            .width('100%')
+        Column({ space: 4 }) {
+          Row({ space: 8 }) {
+            Text(formatIpswTitle(this.selectedIpsw))
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+            Button('切换版本')
+              .height(26)
+              .fontSize(12)
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              .backgroundColor($r('app.color.inset_background'))
+              .borderRadius(8)
+              .padding({ left: 10, right: 10 })
+              .enabled(!this.isCriticalJobLocked())
+              .onClick(() => this.openIpswPicker())
+          }
+          .width('100%')
+
+          Row({ space: 6 }) {
+            Text(extractIpswFilename(this.selectedIpsw.url))
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            if (this.selectedIpsw.filesize > 0) {
+              Text(formatIpswSize(this.selectedIpsw.filesize))
+                .fontSize(11.5)
+                .fontColor($r('app.color.text_secondary'))
+            }
+          }
+          .width('100%')
         }
         .width('100%')
+        .bindSheet(this.ipswPickerVisible, this.ipswPickerSheet(), {
+          height: SheetSize.LARGE,
+          showClose: true,
+          onDisappear: () => {
+            this.ipswPickerVisible = false;
+          }
+        })
 
         Row({ space: 10 }) {
           Button() {
@@ -3628,6 +3831,182 @@ struct Index {
   }
 
   @Builder
+  private ipswPickerSheet() {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text('选择系统镜像')
+            .fontSize(19)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Text('动态列表来自 api.ipsw.me，下载直链指向 Apple 官方 CDN')
+            .fontSize(11.5)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Button('刷新')
+          .height(30)
+          .fontSize(12.5)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.inset_background'))
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .enabled(!this.ipswLoading)
+          .onClick(() => this.loadIpswCatalog(this.ipswDeviceId, true))
+      }
+      .width('100%')
+
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(IPSW_DEVICE_PRESETS, (preset: IpswDevicePreset) => {
+            Column({ space: 1 }) {
+              Text(preset.label)
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.ipswDeviceId === preset.identifier ? '#FFFFFF' : $r('app.color.text_primary'))
+              Text(preset.rangeHint)
+                .fontSize(10.5)
+                .fontColor(this.ipswDeviceId === preset.identifier ? '#E6FFFFFF' : $r('app.color.text_secondary'))
+            }
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .borderRadius(11)
+            .backgroundColor(
+              this.ipswDeviceId === preset.identifier
+                ? $r('sys.color.ohos_id_color_emphasize')
+                : $r('app.color.inset_background')
+            )
+            .onClick(() => this.loadIpswCatalog(preset.identifier, false))
+          }, (preset: IpswDevicePreset) => preset.identifier)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+
+      Text('提示：当前真机已验证 iOS 27.0 (24A437)；提取器围绕 APFS + Cryptex1 (iOS 16+) + arm64e 构建，更老版本仅作下载归档。')
+        .fontSize(11)
+        .fontColor($r('app.color.text_secondary'))
+        .width('100%')
+
+      if (this.ipswLoading) {
+        Column({ space: 8 }) {
+          LoadingProgress()
+            .width(32)
+            .height(32)
+            .color($r('sys.color.ohos_id_color_emphasize'))
+          Text('正在获取可用镜像列表...')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else if (this.ipswList.length === 0) {
+        Column({ space: 8 }) {
+          Text(this.ipswError ? `获取失败：${this.ipswError}` : '暂无可用镜像')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+            .textAlign(TextAlign.Center)
+          Button('重试')
+            .height(34)
+            .fontSize(13)
+            .onClick(() => this.loadIpswCatalog(this.ipswDeviceId, true))
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else {
+        Row({ space: 6 }) {
+          Text(`共 ${this.ipswList.length} 个版本 · ${this.ipswFromNetwork ? '实时列表' : '离线缓存'}`)
+            .fontSize(11.5)
+            .fontColor($r('app.color.text_secondary'))
+          if (this.ipswError && !this.ipswFromNetwork) {
+            Text('(网络异常，已回退)')
+              .fontSize(11)
+              .fontColor('#D97706')
+          }
+        }
+        .width('100%')
+
+        List({ space: 6 }) {
+          ForEach(this.ipswList, (item: IpswFirmwareItem) => {
+            ListItem() {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Row({ space: 6 }) {
+                    Text(`iOS ${item.version}`)
+                      .fontSize(14.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('app.color.text_primary'))
+                    Text(item.buildId)
+                      .fontSize(12)
+                      .fontColor($r('app.color.text_secondary'))
+                    if (item.verified) {
+                      Text('已验证')
+                        .fontSize(10.5)
+                        .fontColor('#15803D')
+                        .backgroundColor('#DCFCE7')
+                        .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                        .borderRadius(6)
+                    } else if (item.signed) {
+                      Text('可签名')
+                        .fontSize(10.5)
+                        .fontColor('#1D4ED8')
+                        .backgroundColor('#DBEAFE')
+                        .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                        .borderRadius(6)
+                    }
+                  }
+                  Text([
+                    formatIpswSize(item.filesize),
+                    item.releaseDate
+                  ].filter((s: string) => s.length > 0).join(' · '))
+                    .fontSize(11.5)
+                    .fontColor($r('app.color.text_secondary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                if (this.selectedIpsw.identifier === item.identifier && this.selectedIpsw.buildId === item.buildId) {
+                  SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                    .fontSize(20)
+                    .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+                }
+              }
+              .width('100%')
+              .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+              .borderRadius(12)
+              .backgroundColor($r('app.color.inset_background'))
+              .onClick(() => this.selectIpswFirmware(item))
+            }
+          }, (item: IpswFirmwareItem) => `${item.identifier}-${item.buildId}`)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .edgeEffect(EdgeEffect.Spring)
+      }
+
+      Button('选择本地 .ipsw 镜像')
+        .width('100%')
+        .height(44)
+        .fontSize(14.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#FFFFFF')
+        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+        .borderRadius(12)
+        .onClick(() => {
+          this.ipswPickerVisible = false;
+          this.onPickAndImportIpsw();
+        })
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 16, right: 16, top: 16, bottom: 20 })
+  }
+
+  @Builder
   private featuresCard() {
     if (this.snapshot) {
       Column({ space: 6 }) {
@@ -3637,33 +4016,33 @@ struct Index {
         })
 
         Column({ space: 12 }) {
-          Row({ space: 10 }) {
-            Column({ space: 3 }) {
-              Row({ space: 8 }) {
-                Text($r('app.string.features_device_title'))
-                  .fontSize(14.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
-                Blank()
-                Text(findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).name)
-                  .fontSize(13.5)
-                  .fontColor($r('app.color.text_secondary'))
-                  .maxLines(1)
-              }
-              .width('100%')
-
-              Text(`${findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).width}×${findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).height} · ${formatAspectRatio(findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).width, findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).height)} · ${findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).model}`)
-                .fontSize(12)
-                .fontFamily('monospace')
-                .fontColor($r('app.color.text_secondary'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 12 }) {
+            Column() {
+              SymbolGlyph($r('sys.symbol.phone_1'))
+                .fontSize(17)
+                .fontColor(['#2563EB'])
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
+            .width(32)
+            .height(32)
+            .borderRadius(9)
+            .backgroundColor('#1A2563EB')
+            .justifyContent(FlexAlign.Center)
+
+            Text($r('app.string.features_device_title'))
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+
+            Text(findDevicePreset(this.snapshot.features?.deviceModel || DEFAULT_DEVICE_MODEL).name)
+              .fontSize(13)
+              .fontColor($r('app.color.text_secondary'))
+              .layoutWeight(1)
+              .textAlign(TextAlign.End)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
 
             SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(16)
+              .fontSize(15)
               .fontColor([$r('app.color.text_secondary')])
           }
           .width('100%')
@@ -3686,18 +4065,22 @@ struct Index {
           Divider().color($r('app.color.border_subtle'))
 
           Row({ space: 12 }) {
-            Column({ space: 2 }) {
-              Text($r('app.string.features_wallpaper_title'))
-                .fontSize(14.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_primary'))
-              Text($r('app.string.features_wallpaper_desc'))
-                .fontSize(12)
-                .fontColor($r('app.color.text_secondary'))
-                .maxLines(3)
+            Column() {
+              SymbolGlyph($r('sys.symbol.picture_fill'))
+                .fontSize(17)
+                .fontColor(['#7C3AED'])
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
+            .width(32)
+            .height(32)
+            .borderRadius(9)
+            .backgroundColor('#1A7C3AED')
+            .justifyContent(FlexAlign.Center)
+
+            Text($r('app.string.features_wallpaper_title'))
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
 
             Toggle({
               type: ToggleType.Switch,
@@ -3715,18 +4098,22 @@ struct Index {
           Divider().color($r('app.color.border_subtle'))
 
           Row({ space: 12 }) {
-            Column({ space: 2 }) {
-              Text($r('app.string.features_widgets_title'))
-                .fontSize(14.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_primary'))
-              Text($r('app.string.features_widgets_desc'))
-                .fontSize(12)
-                .fontColor($r('app.color.text_secondary'))
-                .maxLines(3)
+            Column() {
+              SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+                .fontSize(17)
+                .fontColor(['#059669'])
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
+            .width(32)
+            .height(32)
+            .borderRadius(9)
+            .backgroundColor('#1A059669')
+            .justifyContent(FlexAlign.Center)
+
+            Text($r('app.string.features_widgets_title'))
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
 
             Toggle({
               type: ToggleType.Switch,
@@ -3751,8 +4138,364 @@ struct Index {
   }
 
   @Builder
+  private activeVmCard() {
+    Row({ space: 12 }) {
+      Row({ space: 12 }) {
+        Column() {
+          SymbolGlyph(
+            getActiveVm(this.vmRegistry).osType === 'watch'
+              ? $r('sys.symbol.watch_fill')
+              : (getActiveVm(this.vmRegistry).osType === 'ipados' ? $r('sys.symbol.pad') : $r('sys.symbol.phone_1'))
+          )
+            .fontSize(20)
+            .fontColor(['#FFFFFF'])
+        }
+        .width(42)
+        .height(42)
+        .borderRadius(12)
+        .backgroundColor(
+          getActiveVm(this.vmRegistry).osType === 'watch'
+            ? '#0F766E'
+            : $r('sys.color.ohos_id_color_emphasize')
+        )
+        .justifyContent(FlexAlign.Center)
+
+        Column({ space: 2 }) {
+          Text(getActiveVm(this.vmRegistry).name)
+            .fontSize(15.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(
+            `${vmOsDisplayName(getActiveVm(this.vmRegistry).osType)} ${getActiveVm(this.vmRegistry).ipswVersion} · ${this.vmRegistry.instances.length} 台`
+          )
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        SymbolGlyph($r('sys.symbol.chevron_right'))
+          .fontSize(15)
+          .fontColor([$r('app.color.text_secondary')])
+      }
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.vmCreateMode = false;
+        this.vmManagerVisible = true;
+      })
+
+      Button(!getActiveVm(this.vmRegistry).isPrimary && !getActiveVm(this.vmRegistry).installed ? '安装镜像' : '启动')
+        .height(34)
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#FFFFFF')
+        .backgroundColor(
+          !getActiveVm(this.vmRegistry).isPrimary && !getActiveVm(this.vmRegistry).installed
+            ? '#D97706'
+            : $r('sys.color.ohos_id_color_emphasize')
+        )
+        .borderRadius(11)
+        .padding({ left: 16, right: 16 })
+        .onClick(() => this.onLaunchVm(getActiveVm(this.vmRegistry)))
+    }
+    .width('100%')
+    .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+    .backgroundColor($r('app.color.card_background'))
+    .borderRadius(18)
+    .alignItems(VerticalAlign.Center)
+    .bindSheet(this.vmManagerVisible, this.vmManagerSheet(), {
+      height: SheetSize.LARGE,
+      showClose: true,
+      onDisappear: () => {
+        this.vmManagerVisible = false;
+      }
+    })
+  }
+
+  @Builder
+  private vmCreateSheet() {
+    Column({ space: 12 }) {
+      Text('新建模拟器')
+        .fontSize(19)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+        .width('100%')
+        .padding({ right: 40 })
+
+      Row({ space: 8 }) {
+        Button('iPhone')
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(13)
+          .fontColor(this.newVmOsType === 'ios' ? '#FFFFFF' : $r('app.color.text_primary'))
+          .backgroundColor(
+            this.newVmOsType === 'ios'
+              ? $r('sys.color.ohos_id_color_emphasize')
+              : $r('app.color.inset_background')
+          )
+          .borderRadius(10)
+          .onClick(() => {
+            this.newVmOsType = 'ios';
+            this.newVmModel = DEFAULT_DEVICE_MODEL;
+          })
+
+        Button('iPad')
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(13)
+          .fontColor(this.newVmOsType === 'ipados' ? '#FFFFFF' : $r('app.color.text_primary'))
+          .backgroundColor(
+            this.newVmOsType === 'ipados'
+              ? '#4F46E5'
+              : $r('app.color.inset_background')
+          )
+          .borderRadius(10)
+          .onClick(() => {
+            this.newVmOsType = 'ipados';
+            this.newVmModel = 'iPad16,1';
+          })
+
+        Button('Watch')
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(13)
+          .fontColor(this.newVmOsType === 'watch' ? '#FFFFFF' : $r('app.color.text_primary'))
+          .backgroundColor(
+            this.newVmOsType === 'watch'
+              ? '#0F766E'
+              : $r('app.color.inset_background')
+          )
+          .borderRadius(10)
+          .onClick(() => {
+            this.newVmOsType = 'watch';
+            this.newVmModel = 'Watch7,1';
+          })
+      }
+      .width('100%')
+
+      TextInput({
+        placeholder: this.newVmOsType === 'watch'
+          ? '实例名称（如：Apple Watch S9）'
+          : (this.newVmOsType === 'ipados' ? '实例名称（如：iPad mini）' : '实例名称（如：主力手机 / 测试机）'),
+        text: this.newVmName
+      })
+        .height(42)
+        .borderRadius(10)
+        .backgroundColor($r('app.color.inset_background'))
+        .onChange((v: string) => {
+          this.newVmName = v;
+        })
+
+      List({ space: 6 }) {
+        ForEach(this.newVmModelOptions(), (preset: DevicePreset) => {
+          ListItem() {
+            Row({ space: 8 }) {
+              Column({ space: 1 }) {
+                Text(preset.name)
+                  .fontSize(13.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+                Text(`${preset.model} · ${preset.width}×${preset.height}`)
+                  .fontSize(11.5)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              if (this.newVmModel === preset.model) {
+                SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                  .fontSize(18)
+                  .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+              }
+            }
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .borderRadius(10)
+            .backgroundColor($r('app.color.inset_background'))
+            .onClick(() => {
+              this.newVmModel = preset.model;
+            })
+          }
+        }, (preset: DevicePreset) => preset.model)
+      }
+      .width('100%')
+      .layoutWeight(1)
+
+      Button('创建')
+        .width('100%')
+        .height(44)
+        .fontSize(15)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#FFFFFF')
+        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+        .borderRadius(12)
+        .onClick(() => this.onCreateVm())
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 16, right: 16, top: 18, bottom: 20 })
+  }
+
+  @Builder
+  private vmManagerSheet() {
+    Column({ space: 12 }) {
+      Text('模拟器实例')
+        .fontSize(19)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+        .width('100%')
+        .padding({ right: 40 })
+
+      List({ space: 8 }) {
+        ForEach(orderedVmInstances(this.vmRegistry), (vm: VmInstance) => {
+          ListItem() {
+            Column({ space: 8 }) {
+              Row({ space: 10 }) {
+                Column() {
+                  SymbolGlyph(
+                    vm.osType === 'watch'
+                      ? $r('sys.symbol.watch_fill')
+                      : (vm.osType === 'ipados' ? $r('sys.symbol.pad') : $r('sys.symbol.phone_1'))
+                  )
+                    .fontSize(18)
+                    .fontColor(['#FFFFFF'])
+                }
+                .width(36)
+                .height(36)
+                .borderRadius(10)
+                .backgroundColor(vm.osType === 'watch' ? '#0F766E' : $r('sys.color.ohos_id_color_emphasize'))
+                .justifyContent(FlexAlign.Center)
+
+                Column({ space: 2 }) {
+                  Row({ space: 6 }) {
+                    Text(vm.name)
+                      .fontSize(14.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('app.color.text_primary'))
+                    if (vm.isPrimary) {
+                      Text('默认')
+                        .fontSize(10.5)
+                        .fontColor('#1D4ED8')
+                        .backgroundColor('#DBEAFE')
+                        .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                        .borderRadius(6)
+                    }
+                    if (!vm.installed && !vm.isPrimary) {
+                      Text('待安装')
+                        .fontSize(10.5)
+                        .fontColor('#B45309')
+                        .backgroundColor('#FEF3C7')
+                        .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                        .borderRadius(6)
+                    }
+                  }
+                  Text(`${vmOsDisplayName(vm.osType)} ${vm.ipswVersion} (${vm.ipswBuild}) · ${vm.deviceModel}`)
+                    .fontSize(11.5)
+                    .fontColor($r('app.color.text_secondary'))
+                  Text(vmRootLabel(vm))
+                    .fontSize(10.5)
+                    .fontFamily('monospace')
+                    .fontColor($r('app.color.text_secondary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                if (this.vmRegistry.activeId === vm.id) {
+                  SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                    .fontSize(20)
+                    .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+                }
+              }
+              .width('100%')
+
+              Row({ space: 8 }) {
+                if (!vm.isPrimary && !vm.installed) {
+                  Button('安装镜像')
+                    .layoutWeight(1)
+                    .height(32)
+                    .fontSize(12.5)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor('#D97706')
+                    .borderRadius(9)
+                    .onClick(() => this.onInstallImageForVm(vm))
+                } else {
+                  Button('启动')
+                    .layoutWeight(1)
+                    .height(32)
+                    .fontSize(12.5)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+                    .borderRadius(9)
+                    .onClick(() => this.onLaunchVm(vm))
+                }
+
+                if (!vm.isPrimary) {
+                  Button('设为默认')
+                    .height(32)
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_primary'))
+                    .backgroundColor($r('app.color.card_background'))
+                    .borderRadius(9)
+                    .padding({ left: 10, right: 10 })
+                    .onClick(() => this.onSetPrimaryVm(vm))
+
+                  Button('删除')
+                    .height(32)
+                    .fontSize(12)
+                    .fontColor('#DC2626')
+                    .backgroundColor($r('app.color.card_background'))
+                    .borderRadius(9)
+                    .padding({ left: 10, right: 10 })
+                    .onClick(() => this.onRemoveVm(vm))
+                }
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(12)
+            .borderRadius(14)
+            .backgroundColor($r('app.color.inset_background'))
+            .onClick(() => this.onSelectVm(vm))
+          }
+        }, (vm: VmInstance) => vm.id)
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .edgeEffect(EdgeEffect.Spring)
+
+      Button('+ 新建模拟器')
+        .width('100%')
+        .height(44)
+        .fontSize(14.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#FFFFFF')
+        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+        .borderRadius(12)
+        .onClick(() => {
+          this.vmCreateMode = true;
+        })
+        .bindSheet(this.vmCreateMode, this.vmCreateSheet(), {
+          height: SheetSize.MEDIUM,
+          showClose: true,
+          onDisappear: () => {
+            this.vmCreateMode = false;
+          }
+        })
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 16, right: 16, top: 18, bottom: 20 })
+  }
+
+  @Builder
   private envTab() {
     Column({ space: 16 }) {
+      this.activeVmCard()
       this.featuresCard()
       this.jailbreakCard()
       this.componentGridCard()
@@ -3933,19 +4676,21 @@ struct Index {
 
             Divider().color($r('app.color.border_subtle'))
 
-            Row() {
+            Row({ space: 12 }) {
               Text($r('app.string.settings_runtime_version_code'))
                 .fontSize(14)
                 .fontColor($r('app.color.text_primary'))
-              Blank()
-              Text(this.tr(
-                $r('app.string.settings_runtime_version_detail'),
-                this.snapshot.device.versionCode > 0 ? String(this.snapshot.device.versionCode) : '-',
-                this.snapshot.bundledVersionCode > 0 ? String(this.snapshot.bundledVersionCode) : '-'
-              ))
+                .maxLines(1)
+              Text(
+                `${this.snapshot.device.versionCode > 0 ? this.snapshot.device.versionCode : '-'} / ${this.snapshot.bundledVersionCode > 0 ? this.snapshot.bundledVersionCode : '-'}`
+              )
                 .fontSize(13)
                 .fontFamily('monospace')
                 .fontColor($r('app.color.text_secondary'))
+                .layoutWeight(1)
+                .textAlign(TextAlign.End)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .width('100%')
             .padding({ top: 12, bottom: 12 })

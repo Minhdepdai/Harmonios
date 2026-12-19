@@ -1,3 +1,197 @@
+### 2026-12-19 原生 Rust `locationd` 替代打通真实横屏旋转（`MRT-AL10` `10.0.0.140:37269` `vCode 1000947`–`1000950`）
+
+- **根因定位（`vCode 1000947`）**：
+  - 在 [locationd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/locationd.rs) 与 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L4180-L4205) 中扩展 `observe_notifyd_ipc`（覆盖 `1008`/`1011`/`1012`/`1013`/`1014`/`1015`/`1026`/`1027` 及 complex 消息），并通过 [vpm_hardware_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.cpp#L481-L484) 单行输出 `loc=0x...`。
+  - 真机输出 `loc=0x77`（`ID_MASK=0x7`、`SEEN_MASK=0x7`、`LAST_SENT=0x0`），证实 3 个 `com.apple.backboardd.*Orientation` 的 `name_id` 已全部捕获，但 `MachHub::send_to_registered_service("com.apple.system.notification_center", ...)` 因真实服务由 guest `launchd` 管理而不在 `MachHub::state.services` 中，每次均返回 `false`。
+- **修复（`vCode 1000948`）**：
+  - 在 `observe_notifyd_ipc` 观察到发往 `notifyd` 的请求时直接缓存 `(dest_pid, dest_local_port)`，改用 `send_kernel_notification` 直投 `ROUTINE_SET_STATE_2` (`1019`) + `ROUTINE_POST_4` (`1010`)。
+  - **真机验证（`vCode 1000948`）**：`NativeSensor orientation -> 3 ... status=2 head=264 tail=396 pid=43 loc=0x677`（6 条全部投递成功）；`/tmp/rot1.jpeg` 证实 **guest iPadOS `SpringBoard` 自身已真正旋转为横屏**（`20:51 12月19日周六`、6 列图标布局、完整横向 Dock），仅因当时宿主机窗口仍为竖屏且 letterbox 未清黑屏而嵌在竖屏中间。
+- **宿主机跟随旋转与 Vulkan 显示修复（`vCode 1000949`–`1000950`）**：
+  - `vCode 1000949`：在 [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs#L1080-L1104) letterbox 分支清黑屏消除残留旧帧；在 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets#L564-L580) 依据 guest 帧宽高比 `br.landscape`（`LAST_SRC_LANDSCAPE`）调用 `setPreferredOrientation(AUTO_ROTATION_LANDSCAPE / PORTRAIT)`。真机 `/tmp/rot2.jpeg` 分辨率切换为 `2860x1272`，但因 `pre_transform` 使用了 `ROTATE_90/270` 而在窗口内歪了 90°。
+  - `vCode 1000950`：在 [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs#L364-L370) 创建 swapchain 时优先使用 `vk::SurfaceTransformFlagsKHR::IDENTITY`（交由 DPU 硬件旋转）。
+  - **真机验证（`MRT-AL10` `vCode 1000950`）**：`/tmp/rot3.jpeg` 为 **`2860x1272` 全屏、正向、清晰、无黑边残留的原生 iPadOS 横屏画面**（`21:04 12月19日周六`、电量 `82%`、6 列图标、横向 Dock、右侧 AssistiveTouch），且严格遵循「传感器 -> guest iOS/iPadOS 决定方向 -> 宿主机窗口跟随」架构。
+- **待跟进小项**：
+  - 控制中心 `OrientationLockModule`（及旁边的屏幕镜像按钮）在 `On` / `Off` 两种状态下均显示白底圆圈样式。
+  - 后续可继续测试横竖屏来回切换、iPhone 模式相册旋转以及 iPad 图标纵向间距微调。
+
+### 2026-12-19 旋转方向链路排查与 watchOS 固件列表修复（`MRT-AL10` `10.0.0.140:37269` `vCode 1000870`–`1000912`）
+
+0. **`locationd` 死锁根因彻底定位并修复（`vCode 1000903`–`1000912`）**：
+   - `vCode 1000903`：将 `locationd` workqueue workers 由 `12` 增至 `24`（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L2538-L2545)），但仍出现相同的 10 个 workloop 同时 leased（排除 worker 不足）。
+   - `vCode 1000904`–`1000907`：为 `locationd` 开启 `SimWorkerState`、`SimLocationdSync` 诊断并记录 worker `a1`/`a3`/`a4`/`a5`，证实 **9 个 worker + `locationd` 主线程全部通过 `kevent_id` (`sys=375`) 等待同一个 workloop**，而持有它的唯一 worker 停留在 `sys=-47` (`mach_msg2_trap`)，参数 `a1=0x503114207`（vector `SEND|RCV|MQ_CALL`）、`a4=0x40000324_00001803`（向 `launchd` `0x0f03` 发起 `bootstrap_look_up`）。
+   - `vCode 1000909`–`1000911`：发现 [audit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/audit.cpp#L113-L144) 中后台 daemon（`afterAppEntry == false`）走 `isEarlyVpmTrace`（而非 `isVpmTrace`），其前 32 条配额被 `objc[66]` 重复类警告耗尽导致 `SimLoc*` 全部被静默丢弃；补上 `SimLoc` 白名单后抓到实锤：
+     - **`locationd` (`pid=66`) 对缺失服务 `com.apple.aonsensed.xpc` 陷入无限 `0x40000324` 重试风暴**（被 `SimAbsentStorm` 节流成每 200ms 睡一次并一直持有 `wl=0x7f81580b80`），拖死自身 9 个 worker、主线程及 `SpringBoard` 的 `conn:com.apple.locationd.synchronous`。
+     - 顺带发现 `com.apple.geod`（`PARKED`）返回 `0x10004004` (`MACH_RCV_TOO_LARGE`)。
+   - **修复（`vCode 1000912`）**：在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2604-L2608) 将 `"com.apple.aonsensed.xpc"` 加入 `NativeServiceKind::Parked`。
+   - **真机验证（`MRT-AL10` `vCode 1000912`）**：
+     - `SimLocLookup#42: pid=66 PARKED svc=com.apple.aonsensed.xpc`
+     - `SpringBoard` 不再卡 `conn:com.apple.locationd.synchronous`。
+     - `SimRootState#3` 确认 `SpringBoard`（pid 25）、`backboardd`（pid 43）、`locationd`（pid 66）以及打开后的 `Photos`（pid 81）**全部正常停在 `CFRunLoopServiceMachPort`（`gateTid=0`）**。
+     - 控制中心真机点击确认：`Portrait Orientation Lock` 可在 `On` / `Off` 间真实切换（当前已设为 `Off`），但按钮外观在两种状态下均保持白底红锁。
+     - `vCode 1000913`–`1000914`：将 post-boot `resync=1` 延迟由 `12s` 调整为 `25s`（[vpm_hardware_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.cpp#L442-L445)），并在 [audit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/audit.cpp#L116-L142) 将 `SimRot` / `SimHidSetProp` 补入 `isEarlyVpmTrace` / `isVpmTrace`。真机确认：
+       - `locationd`（pid 66）于 `17:25:27` 查询 `com.apple.iohideventsystem` 3 次（`SimRotProbe#40, #71, #79`，`id=0x400000cf`），且打开了 `AppleKeyStore` 与 `IOPMrootDomain` x4。
+       - `resync=1` 于 `17:23:02.796`（`locationd` `17:23:01.013` 已进入 `CFRunLoop` 之后）送达 `backboardd`（`status=2 head=132 tail=396 pid=43`）。
+       - **`backboardd` 仍未收到任何 `ReportInterval` 设置**，且 `locationd` 未直接打开 `devicemotion`（`type=0x2` `FastPath`），`SimRotTex` 仍为 0。
+     - `vCode 1000915`：扩展 `SimRotProbe`（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L4185-L4215)）直接抓到 `locationd`（pid 66）与 `backboardd`（pid 43）已成功建立活跃的 `com.apple.iohideventsystem` MIG 通道（双向 `id=0x11170..0x11180` ↔ `0x111d4..0x111e3` 以及 `backboardd -> locationd id=0x124f8` 事件回调）；且 `HidOrientationHostPacket`（132B）与 `HidDeviceMotionEvent`（116B）字节布局与 `external_refs/iDroid/kernel/iokit.cpp` 完全一致。
+     - `vCode 1000916`–`1000917`：
+       - 将 `SimRotProbe` 聚焦到 `rawOrientation` / `unambiguousOrientation` 与 `backboardd(43) -> locationd(66) id=0x124f8`：证实 `backboardd` 以 50Hz 频率持续向 `locationd` 转发 `id=0x124f8` 回调，且 `backboardd`、`SpringBoard`、`InputUI`、`assistivetouchd`、`Spotlight`、`splashboardd`、`Photos(81)` 全部向 `notifyd(54)` 注册了 `com.apple.backboardd.rawOrientation` 与 `unambiguousOrientation`。
+       - 对照 `external_refs/iDroid` `f2adafd`（`MotionSensors.java`），将 [vpm_hardware_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.cpp#L444-L465) 的 `resync` 脉冲改为非阻塞 **250ms 间隔两段式**（`17:37:39.318 orientation -> 1` `head=264->396` → `17:37:39.595 orientation -> 3` `head=396->528`，均在 `Photos` 注册完成后送达）。
+       - **结论（`vCode 1000917`–`1000920`）**：
+          - `vCode 1000919`：确认 `backboardd(43)` 在 `17:48:31.587` 与 `17:48:34.586` 确实收到了 `accel` (`node=23`) 的 `ReportInterval=100000` 与 `0`（证明 `SimHidSetProp` / `io_registry_entry_set_properties` 通道本身工作正常），但从未在 `orientation` 或 `devicemotion` 上收到 `ReportInterval`。
+          - `vCode 1000920`：新增 `SimHidFastPath`、`SimHidCopyOrient` 并放宽 `SimRotProbe`（排除 `0x3f4`/`0x402`）与 `audit.cpp` `SimHid` 白名单后实锤：
+            1. iOS 27 `notify_post` 的 MIG msg id 是 **`0x3f2`**（此前误过滤 `0x3e8`/`0x3e9`），已见 `backboardd` 正常 post `DisplayChanged` / `DisplayPower` / `safetosetidletimer` / `accessibility.*`，但**从未 post** `com.apple.backboardd.rawOrientation` 或 `unambiguousOrientation`。
+            2. `backboardd(43)` 正常打开全部 8 个 HID 服务（含 `accel`/`gyro`/`compass`/`devicemotion`/`orientation`）并设置 `DeviceOpenedByEventSystem` 与 `LogLevel`；`locationd(66)` 两次查找 `com.apple.iohideventsystem` 且收到 `backboardd -> locationd id=0x124f8`。
+            3. **`SimHidFastPath` = 0**（`locationd` 从未打开 `devicemotion` 的 `FastPath` 客户端）、**`SimHidCopyOrient` = 0**（`backboardd` 从未对 `orientation` 调用 `copyEvent` `selector=2`）、`orientation`/`devicemotion` 上 `ReportInterval` = 0。
+            4. 当前 `iokit_sim.rs` 中的 `HidEventHeader`/`HidOrientationEventData`/`HidOrientationHostPacket`/`HidDeviceMotionEvent`/`HID_FAST_PATH_CLIENT_TYPE`/`IOHIDEventServiceUserClient selector=2`/`hid_enqueue_bytes`/`entry_matches`/`IOCFPlugInTypes` 均已与 `external_refs/iDroid` 逐字节核对一致。
+            5. 当前真机 `MRT-AL10` 处于平放状态（`ax=-0.03 ay=0.03 az=0.99`，`orientation -> 5` face up）。
+        - **`vCode 1000921`–`1000922`（修复 `IOPlatformExpertDevice` 缺失）**：
+          - 在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L5191-L5225) 新增 `SimLocMatch` 后立即抓到实锤：`locationd(66)` 启动时连续 **10 次查询 `IOProviderClass=IOPlatformExpertDevice` 全部返回 `found=0`**（[iokit_registry.rs](file:///Users/oboard/Development/Harmonios/crates/harmonios-format/src/iokit_registry.rs#L1708-L1715) 中 `AppleARMPE` 的 `chain` 缺少 `"IOPlatformExpertDevice"`）。
+          - 已在 `iokit_registry.rs` 与 `iokit_sim.rs`（运行时兼容已有 `registry.bin`）补齐 `"IOPlatformExpertDevice"`。真机 `vCode 1000922` 验证：**全部 10 次 `IOPlatformExpertDevice` 查询变为 `found=1`**，且 `vCode 1000921` 中出现的 `locationd` `SimXpcWait >=3s`（`conn:com.apple.locationd.synchronous`）消失。
+          - 但当前手机仍平放（`orientation=5`），`SimHidFastPath`、`SimHidCopyOrient`、`orientation`/`devicemotion` `ReportInterval` 与 `rawOrientation` (`0x3f2`) 仍为 0。
+          - 下一步：继续定位为何 `locationd` 未订阅 `orientation`/`devicemotion`（之后再接 Metal `RgfxRotatedSurface`、宿主窗口跟随 iOS 方向、以及控制中心旋转锁按钮外观）。
+        - **`vCode 1000930`–`1000934`（打通 `locationd` os_log，拿到决定性证据）**：
+          - 在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 为 `/locationd` 无条件注入 `OS_ACTIVITY_DT_MODE=1`，并在 [audit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/audit.cpp) 对 `locationd` 进程放行全部 stderr（高优先级配额 2048→30000），此前 `[Motion]/[Orientation]/[Gyro]/[AOP]` 正文被过滤器吞掉。
+          - **`locationd` 自述**：`[CLIoHidInterface] Service for device with usage pair {65292, 1} is not ready`、`{32, 138} is not ready`（后者即 `orientation`）、`IoHidDevice is not ready`、`Failed to configure motion coprocessor`、`[CLSPUDM6AlwaysOnServiceControl] Configure command failed`、`[CLIoHidInterface] Could not set all properties after too many retries. Giving up.`、`Failed to read GYTT key from gyro service`（`gyro-temp-table` 在 DT `gyro` 节点缺失，iDroid 同样没有）。
+          - 这解释了 `orientation`/`devicemotion` 永远收不到 `ReportInterval`：iOS 27 的 `locationd` 在 AOP 协处理器控制服务（`0xFF0C/1`）未就绪时不会启用任何传感器。
+          - 已在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 补充 `0xFF0C/{1,3,4,7,8,24,26}` 与 `0xFF00/50` 共 8 个 HID 服务（`backboardd` 已全部 `IOServiceOpen`，`SimHidMethod` 确认 16 个服务均 `sel=0` 打开成功）；**但 `locationd` 仍报 `{65292,1}` 与 `{32,138}` not ready**，`copyEvent` 仍无人调用。
+          - 其他已排除：`IOPlatformExpertDevice` 缺类（已修复）、`locationd` 只读 `gyro`/`pressure` 节点属性、`backboardd→locationd` 回调数量很少。
+          - 未解：`locationd` 的 event system client 为何看不到/判定这两个服务未就绪（疑为 `backboardd` 向该 client 暴露服务的过滤，或服务 property 校验）。需要 `locationd`/`backboardd` 二进制反汇编或继续对照 `iDroid` 的 `IOHIDEventSystem` 行为。
+          - 临时探针（`SimLocIok`/`SimLocProp`/`SimLocMatch`/`SimHidMethod`/`SimRotProbe`、`locationd` os_log）仍在树内，修复后需清理。
+        - **`vCode 1000945`–`1000946`（清理诊断探针 + Rust `locationd` 直连真实 guest `notifyd`）**：
+          - 已按用户要求移除全部临时诊断探针（`workers.cpp`、`darwin_dispatch.cpp`、`audit.cpp`、`session_state.h`、`metal_objc_bridge.cpp`、`csops.rs`、`kevent.rs`、`workloop_sync.rs`、`ipc.rs`、`xpc.rs`、`sandbox.rs`、`vpm_simulator.cpp` 中的临时日志，以及 `iokit_sim.rs` 中的 `SimLoc*`/`SimHidMethod`/`SimHidSetProp*`/`SimHidFastPath`/`SimHidCopyOrient` 与猜测性 AOP 服务）。
+          - 发现初版 [locationd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/locationd.rs) 误将方向状态写入 `NativeNotifydEngine`（而 `NATIVE_TIER1_INTERCEPTION_ENABLED` 默认 `false`，所有 iOS 进程实际连接的是真实 guest `notifyd`）。
+          - `vCode 1000945`：改由 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 通过 `GlobalPortId` 捕获三个方向通知的真实 `name_id`，并用 `send_to_registered_service` 向真实 guest `notifyd` 发送 `ROUTINE_SET_STATE_2` (1019) + `ROUTINE_POST_4` (1010)。
+          - `vCode 1000946`：修正 `locationd.rs` 投递后消息头 `msgh_bits`（`0x0000_0012` → `0x0000_1100`）。
+          - 真机验证（`MRT-AL10` 当前为 **iPad 模式**，控制中心 `Rotation Lock` 已确认并保持 `Off`，手机横持 `orientation -> 3`）：主屏与 `Photos` 仍未横屏旋转（`s6.jpeg`、`s11.jpeg`）。下一步需确认 `notifyd` 是否真正向 `SpringBoard`/`Photos` 派发了 `rawOrientation` / `unambiguousOrientation`（以及 `SpringBoard`/`Photos` 实际监听的是哪条方向通道与 Metal `setRotation:`）。
+
+1. **HDC 无线断开恢复命令**：
+   - 若 `hdc list targets` 返回 `[Empty]`，需先执行 `hdc kill -r && hdc tconn 10.0.0.140:37269` 恢复连接。
+2. **watchOS 固件列表修复（[IpswCatalog.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/IpswCatalog.ets)）**：
+   - 根因：`https://api.ipsw.me/v4/device/Watch7,1?type=ipsw` 返回 **HTTP 200** 但 body 为纯文本 `An error occurred.`，导致 `JSON.parse` 失败并显示「网络异常已回退」。
+   - 修复：`Watch*` 改从 `https://api.appledb.dev/ios/watchOS/main.json` 动态拉取 IPSW（过滤 `RC`/`beta`、按 `releaseDate` 倒序），并在 `FALLBACK_WATCH_FIRMWARES` 补齐 10 个 `Watch7,1` 官方 Apple CDN 镜像（`27.2.1`–`10.0.1`）；`formatIpswTitle` 按机型前缀显示 `watchOS` / `iPadOS` / `iOS`。已打包安装 `Installer-1000871-signed.hap` 至 `MRT-AL10`。
+3. **屏幕旋转与 `locationd` 排查（`vCode 1000870`–`1000874`）**：
+   - `vCode 1000870` 临时启用 `AUTO_ROTATION_RESTRICTED` 后确认鸿蒙窗口可旋转至 `2860x1272`，但因 guest 仍输出竖屏帧，导致画面被拉伸。
+   - 按「传感器 → iOS 决定方向 → 宿主跟随」架构回退宿主默认 `PORTRAIT`（[module.json5](file:///Users/oboard/Development/Harmonios/harmonios/src/main/module.json5)、[HarmoniosSimulatorAbility.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/simulatorability/HarmoniosSimulatorAbility.ets)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)），并在 [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs) 增加等比缩放居中 blit 保护。
+   - 发现 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 误将 `com.apple.locationd` 留在 `DISABLED_HARDWARE_OR_TELEMETRY_LABELS`（与顶部注释矛盾）；已移除并将 stamp 升至 `.launchd.compiled_only_v75`。真机确认 `pid=67 /usr/libexec/locationd` 成功启动并保持存活（`SimIOServiceOpen: pid=67 cls=IOPMrootDomain`）。
+   - 为 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) `hm_iokit_hid_orientation` 增加返回值（`0`=未找到服务，`1`=入队未通知，`2`=已入队并通知）并在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 以 `OH_LOG_Print`（`%{public}`）输出；`SimulatorHardwareBridge.ets` 改用 `toFixed(2)`。
+   - **真机证据（`vCode 1000874`–`1000878`）**：
+     - `vCode 1000875`：`backboardd`（pid 43）实时消费全部 `orientation` HID 事件（每次入队 132 字节，`head` 紧跟 `tail` 从 `0` 推进至 `6072`）。
+     - `vCode 1000876`：补齐 `inject_hid_motion` 对 `accel`（`event_type=13`，`-g`）与 `gyro`（`event_type=20`，`deg/s`）的 68 字节 `IOHIDMotionEventData` 真实入队（此前仅写入未读取的 `motion_snapshot_lock()`）。
+     - `vCode 1000877`：加入低通滤波（`alpha=0.2`）与 180ms 防抖后，`orient=3` 稳定保持 11s / 9s / 17s 无抖动。
+     - `vCode 1000878`：将加速度计/陀螺仪订阅迁入原生 C++ [vpm_hardware_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.cpp)（`dlopen("libohsensor.so")`，`OH_Sensor_Subscribe` 50ms 间隔，直调 Rust `hm_iokit_hid_motion`/`hm_iokit_hid_orientation`，移除 ArkTS `startMotionSensors`/`stopMotionSensors`）；真机确认 `Native OH_Sensor ACCELEROMETER subscribed (50ms)` 与 `Native OH_Sensor GYROSCOPE subscribed (50ms)`。
+     - `vCode 1000879`–`1000880`：在 [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs) 中将 `pre_transform` 改为跟随 `caps.current_transform`（`ROTATE_90`/`ROTATE_270` 时保持竖屏 swapchain 与 guest `IOSurface` 1:1 匹配，消除拉伸）；按用户要求将宿主窗口恢复锁定 `PORTRAIT`（方向由 iOS 控制）。
+     - `vCode 1000881`–`1000883`：修复启动竞态——手机横放开机时 `orientation -> 3` 在 `backboardd` 绑定 `notify_port` 前触发（`status=0`/`1`）导致被丢弃，且 `locationd` 晚 4.4s 启动；在 [vpm_hardware_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.cpp) 加入 `status < 2` 自动重试与首次送达 12s 后的 `portrait -> 当前横屏` 单次 `resync` 脉冲（真机日志确认 `resync=1 status=2 head=132 tail=396 pid=43`）。
+     - `vCode 1000884`：从 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2584-L2587) 的 `NativeServiceKind::Parked` 移除 `"com.apple.locationd.synchronous"`；真机 `hilog` 暴露核心阻塞：`SimXpcWait >=3s: pid=25(SpringBoard) ... holders=[peer=1(/sbin/launchd)] last=to=1(launchd)/svc=conn:com.apple.locationd.synchronous`，且 `com.apple.locationd.registration` 滞留在 `SimLaunchdInbox#2`——即 `locationd`（pid 66）打开 `IOPMrootDomain` 后停住，未完成向 `launchd` 注册/响应。
+     - **重大发现（Control Center）**：真机拉下 iOS 控制中心确认 `Portrait Orientation Lock: On`（且按钮在 `On`/`Off` 两种状态下均错误渲染为白底红锁，已点击切换为 `Off`）。
+   - **真机证据（`vCode 1000885`–`1000897`）**：
+     - `vCode 1000887`：将 `locationd` workqueue workers 由 `6` 增至 `12`（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)），`locationd`（pid 66）解除 `sys=515`（`ulock_wait`）死锁，进入 `sys=375`（`kevent_qos`）并打开 3 次 `IOPMrootDomain`。
+     - `vCode 1000888`：在 [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) 新增 `SimRotTex`（监测 `MTLTextureDescriptor.rotation != 0` 或大尺寸 `w > h` 纹理）——**真机触发次数为 0**，确认根本未走到 Metal/QuartzCore 旋转纹理层。
+     - `vCode 1000889`：补齐 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) `ensure_synthetic_services` 遗漏的 4 个 HID 服务（`accel` `0xFF00/0x03`、`gyro` `0xFF00/0x09`、`compass` `0xFF00/0x0A`、`devicemotion` `0xFF0C/0x05` 含 `IOCFPlugInTypes`）。真机确认 `backboardd`（pid 43）已全部打开 5 个运动/方向 HID 服务。
+     - `vCode 1000892`–`1000893`：修复 `mach_time_of` 严格递增（`at <= *floor` 时 `+1000ns`），并按 `iDroid` 字节布局补齐 116 字节 `HidDeviceMotionEvent`（含重力四元数 `attitude`，`status_high = 1`）与 `HID_FAST_PATH_CLIENT_TYPE` selector 2 拷贝。真机实测手机横竖旋转 `5→3→1→3→1→3→1→3→5` 时，`backboardd` 实时消费全部 12 个事件（`head`: `0 → 132 → ... → 1584`）。
+     - `vCode 1000890`–`1000896`：在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 和 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 的 `SimRotProbe` / `SimHidSetPropRaw` 验证：
+       - 开机时 `SpringBoard`（pid 25）和 `assistivetouchd`（pid 34）向 `notifyd` 注册/查询 `com.apple.backboardd.rawOrientation` 与 `com.apple.backboardd.unambiguousOrientation`。
+       - `backboardd` 对全部 8 个 HID 服务设置了 `DeviceOpenedByEventSystem` 与 `LogLevel`，但**从未收到任何 `ReportInterval` 设置**。
+       - **`locationd`（pid 66）→ `{SpringBoard, backboardd}` 与 `backboardd` → `locationd` 消息数为 0**，且**从未向 `notifyd` 发送 `rawOrientation` / `unambiguousOrientation` 通知**。
+       - 每次启动仍稳定出现 `SimXpcWait >=3s: pid=25(SpringBoard) -> pid=66(locationd) svc=conn:com.apple.locationd.synchronous`。
+     - 对照 `external_refs/iDroid/tools/fwprep/launchd.go:35-44`：已确认 `com.apple.fairplayd.H2`/`A2` 已在 `DISABLED_HARDWARE_OR_TELEMETRY_LABELS` 中移除。
+     - **重大根因定位（`vCode 1000898`，`MRT-AL10`）**：
+       - 在 `locationd`（pid 66）启动后 **1.7s**（`16:23:00.619`），其 `libdispatch` workqueue worker（`worker=65547`）发生致命 `SIGSEGV`（`signal=11`）退出，直接导致 `SpringBoard` 卡在 `conn:com.apple.locationd.synchronous`、`locationd` 永不与 `backboardd` 通信、永不设置 `ReportInterval`、永不发布 `rawOrientation`：
+         - `pc=0xabb1cb0f0`（`cacheBase=0xa8c6bc000` → **`c+0x2eb0f0f0`**），`lr=c+0x2eb0eed8`，`insn=0xb9403037`（`ldr w23, [x1, #0x30]`），`address=0x1ffe2400000031`。
+         - 寄存器：`x0=0x7ffd91ec60`、`x1=0x1ffe2400000001`、`x2=0x1ffe2400003901`、`x25=0x7ffd8b8498`、`x8=0x10600001`、`x11=0x8500003900`、`kevents dropped=18`。
+         - 反汇编（`libhm_ioscache.so` 偏移 `+0x18000` → `0x2eb270f0`）确认调用栈：`f0=c+0x2eb0eed8`（`bl 0x2eb0f0cc`）← `f1=c+0x2eb0db28` ← `f2=c+0x2eaf8710`，且 `0x2eb0ed30` 为 `ldp x1, x2, [x25, #48]`，即 `x25+0x30` 处的一对指针被损坏为 `0x1ffe2400000001` / `0x1ffe2400003901`（高 32 位同为 `0x001ffe24`）。
+         - 注：二次重启验证发现 `keybagd`（`pid=38`, `worker=65539`, `address=0x212aa7be40`）与 `nanoregistryd`（`pid=60`, `worker=65541`, `x10=0x1551691000528`, `address=0x1551691000600`）也崩溃在同一个 `libdispatch` `_dispatch_mach_msg_invoke` 调用链（`c+0x2eb0eed8 -> c+0x2eb0f0cc/0x2eb0f14c`）下；且这与 `vCode 1000549` 禁用 `com.apple.assistantd` 时记录的 `c+0x2eb0c178` 属于同一函数族/区域。
+         - 第二次启动中 `locationd`（`pid=66`）未触发 `Workqueue exit`（持续 `sys=375` `kevent_qos`），但 `SpringBoard`（`pid=25`）依然卡在 `conn:com.apple.locationd.synchronous`（`16:28:50.298`）。
+         - **`vCode 1000899` `mem_x25` 转储实锤（`workers.cpp`）**：`locationd` `worker=65545` 在 `c+0x2eb0ed7c`（`ldr x8, [x16, #40]`，`lr=c+0x2eb0f098`）连续两次 `SIGSEGV`：
+           - Fault 1：`x25=0x7f50fea840`（兄弟 worker 栈地址），`mem_x25` 中包含以 `0x0840`（u16）为间隔的 `[0x0840, ptr]` 10 字节记录（`0x14e239b9b0`, `0x7f7cd94810`）。
+           - Fault 2：`x25=0x7f516c2520`（**当前 `worker=65545` 自己的栈地址**，`x18=0x7f516c40e0`），`mem_x25[0]=0xffffffffffffffff`。
+           - 说明 `dmsr_send` 链表中混入了**悬空的 worker 栈地址**（极可能与 `workers.cpp` 每次 upcall 重置 `workerSp` 覆盖未完成的栈上 `dispatch` 节点有关）。
+   - **未完成/待继续**：
+     1. 修复 `locationd`（pid 66）`libdispatch` worker `c+0x2eb0f0f0` 的 `SIGSEGV`（追查 `[x25, #48]` 为何出现 `0x1ffe2400000001` / `0x1ffe2400003901`，并与 `assistantd` 的 `c+0x2eb0c178` 一并排查）。
+     2. 在 `locationd`/`backboardd` 真正发出 `rawOrientation` 后，按 `iDroid` `RgfxRotatedSurface` 实现 `MTLTextureDescriptor.setRotation:` 离屏旋转目标，并将 guest 决策方向回传 ArkTS 宿主窗口旋转。
+     3. 排查控制中心 `OrientationLockModule` 按钮在 `Off` 状态下仍保持白底红锁高亮的问题。
+     4. 排查结束后清理 `mach_hub.rs` / `iokit_sim.rs` / `metal_objc_bridge.cpp` 中的临时 `SimRotProbe` / `SimHidSetPropRaw` / `SimRotTex` 诊断日志。
+
+### 2026-12-19 Android 桥接更新与功能对齐（Xiaomi 12S `476081df` 编译与安装验证）
+
+1. **Android CMake 与共享原生内核同步（[CMakeLists.txt](file:///Users/oboard/Development/Harmonios/android/app/src/main/cpp/CMakeLists.txt)）**：
+   - 移除已删除的 `native/graphics/ca_renderer_probe.cpp`；
+   - 补齐 13 份共享原生源码与汇编（`metal_objc_bridge.cpp`、`ca_context_registry.cpp`、`vpm_hardware_bridge.cpp`、`mem_probe.cpp`、`ios_boot_loader.cpp`、`control_center_kit.cpp`、`execution/core/{code_registry,guest_semantics,execution_dispatcher}.cpp`、`execution/bridge/{signal_pivot,context_switch,native_call}.S`、`native/abi/fast_svc_entry.S`）以及 `crates/harmonios-format` 依赖追踪。
+2. **Rust 条件编译归属（零修改鸿蒙代码）**：
+   - [pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs)：将 `sim_send_touch`、`sim_open_app_bundle`、`sim_set_location` 的条件门控由 `target_env = "ohos"` 扩展为 `any(target_env = "ohos", target_os = "android")`（3 个 C 符号均已在共享 `native/` 层定义）；
+   - [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)：为 `src_ready_semaphores` 添加 `#[cfg_attr(target_os = "android", allow(dead_code))]` 消除 Android 编译告警，鸿蒙路径零改动。
+3. **Android ↔ Rust/C++ 全量模拟器桥接与功能对齐**：
+   - [jni_init.cpp](file:///Users/oboard/Development/Harmonios/android/app/src/main/cpp/jni_init.cpp) & [NativeBridge.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/NativeBridge.kt)：新增 `isSwapchainLandscape`、`startIosSimulator`、`stopIosSimulator`、`dispatchIosSimulatorTouch`、`dispatchIosSimulatorButton`、`setIosSimulatorBattery`、`setIosSimulatorMicPermission`、`setIosSimulatorBluetoothState`、`getIosSimulatorBrightness`、`setIosSimulatorLocation`、`openIosSimulatorApp`、`getIosSimulatorStatus`、`isIosSimulatorLandscape`。
+   - [DevicePresets.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/DevicePresets.kt)：内置与鸿蒙端一致的 29 款 iPhone/iPad 预设与本机宽高比推荐排序。
+   - [HostConfigWriter.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/HostConfigWriter.kt)：持久化并写入 `<iosRoot>/System/Library/Caches/harmonios/features.json`（`wallpaperEnabled`/`widgetsEnabled`/`deviceModel`）与 `host_locale.json`（`locale`/`region`/`languages`），与 Rust `vpm_seed.rs`/`sysctl.rs` 及 `vpm_simulator.cpp` 完全对齐。
+   - [SimulatorActivity.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/SimulatorActivity.kt) & [AndroidManifest.xml](file:///Users/oboard/Development/Harmonios/android/app/src/main/AndroidManifest.xml)：新增独立 `:simulator` 进程完整 iOS SpringBoard 模拟器宿主 Activity（含电池同步、横屏自动旋转、触摸旋转与 `0=Down/1=Move/2=Up/3=Cancel` 相位映射）。
+   - [GuestRunnerActivity.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/GuestRunnerActivity.kt)：接入 `HostConfigWriter.syncAll`、`NativeBridge.isSwapchainLandscape()` 自动横竖屏切换与横屏触摸坐标旋转。
+   - [MainActivity.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/MainActivity.kt)：持久化 `useTurnip`/`liquidGlass`/`themeMode`/`SimFeatureFlags`；首页新增 **iOS Simulator** 启动卡片；`Runtime` 页新增 **Performance & System Features** 卡片（动态壁纸/桌面小组件开关 + Material 3 模拟机型选择底部抽屉）。
+4. **构建与真机验证证据**：
+   - `cargo check --manifest-path runtime/Cargo.toml --target aarch64-linux-android --lib --locked`：通过；
+   - `cargo check --manifest-path runtime/Cargo.toml --features metal-renderer --lib --locked`（host 回归）：通过（6.26s）；
+   - `cd android && ./gradlew :app:externalNativeBuildDebug`：通过（5m15s）；
+   - `cd android && ./gradlew :app:assembleRelease`：通过（1m48s，产出 `app-release.apk` 64 MB）；
+   - 真机安装（`adb -s 476081df` Xiaomi 12S）：`MainActivity` 正常启动（`sysroot_overlay sync: dir=true copied=0 sfs=true emoji=true metal=true`），`GuestSlot0Activity` 正常加载 `libharmonios.so` 与 `libhm_vk_turnip.so`；因本机未放 `apps/guest_calculator_00f4e2fd` 与 `artifacts/ios27-aot`，打包 APK 不含 `libhm_target.so`，因此拉起内置 `bundled-calculator` 时按预期报 `dlopen(libhm_target.so) failed` / `guest-session-input`（无 JNI 缺失或崩溃）。完整模拟器和端侧转换应用待放入 `libhm_ioscache.so` / IPA 后复测。
+5. **第二轮真机迭代（`476081df`, Android 15 / API 35, `1080×2400`, 171 GB 可用）**：
+   - 首页实拍发现两处 UI 问题并修复（[MainActivity.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/MainActivity.kt)）：将 **iOS Simulator** 卡片 `Boot` 按钮改为高对比度 `Button`、移除过长分辨率避免截断；为应用图标容器增加 `surfaceContainerHighest` 底色避免透明/浅色图标不可见；新增 `open_tab` / `launch_simulator` / `launch_app_name` Intent extras 方便 MIUI 禁 `adb input tap` 下自动化测试。
+   - [SimulatorActivity.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/SimulatorActivity.kt)：新增启动前 `libhm_ioscache.so` 与 `SpringBoard.app` 存在性检查，并加入 `FLAG_KEEP_SCREEN_ON`（同步加入 [GuestRunnerActivity.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/GuestRunnerActivity.kt)）。
+   - [audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)：严格在 `#if defined(__ANDROID__)` 下新增 `dlopen("libaaudio.so")` 低延迟 **AAudio** 输出适配（复用同一 `OhAudioBackend` 接口，零修改鸿蒙路径），为 Android 端 `AVAudioEngine` / `AudioUnit` (RemoteIO) 提供真实硬件音频输出。
+   - `:app:assembleRelease` 构建成功（55s）并已安装至 `476081df`；当前手机屏幕处于息屏（`mWakefulness=Dozing`）且 MIUI 禁止 `adb input`，待用户亮屏解锁后复测 `Runtime` 页、`LBox` 与 `SimulatorActivity`。
+6. **第三轮真机验证（`476081df` 亮屏解锁后）**：
+   - 首页与 `Runtime` 页视觉验收通过（`iOS Shared Cache: Installed`、`Cache Data Pack: 2.17 GiB`、`QuartzCore default.metallib: Ready`、`iOS System Fonts: Ready`、`Mesa Turnip Driver: v26.0.0 R8`、`Performance & System Features` 开关与机型选择卡片均正常显示）。
+   - 拉起 `LBox` 实测定位 `startGuest failed: private-guest-not-packaged` 根因：Android [CMakeLists.txt](file:///Users/oboard/Development/Harmonios/android/app/src/main/cpp/CMakeLists.txt) 缺失 `HM_HAS_DYNAMIC_IOS_BOOT=1`、[ios_boot_loader.cpp](file:///Users/oboard/Development/Harmonios/native/platform/ios_boot_loader.cpp) 在 `__ANDROID__` 下未探测 `$HM_SYSROOT/libhm_iosboot.so`，且随包 `libhm_converter_cli.so` 停留在 12 月 9 日旧版（不含 `libhm_iosboot.so` 生成逻辑）。
+   - 修复以上 3 处并新增 `iosBootPresent` / `springBoardPresent` 状态检查（[SetupWizard.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/SetupWizard.kt) & [MainActivity.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/MainActivity.kt)），重新交叉编译 `libhm_converter_cli.so`（10 MB）并重打安装 `app-release.apk`。
+   - `SimulatorActivity` 启动前校验正常拦截缺失 RootFS（`cache=true springBoard=false sbPlist=false`），未崩溃。
+   - 触发手机端 `import_external_ipsw`：新版 `libhm_converter_cli.so` 在 Xiaomi 12S 上高速完成 `SystemOS` 解密（~230 MB/s）、`libhm_ioscache.so` 与 `cache-data.pack` 生成；至 **82% `Decrypting RootFS`** 时按已知问题命中手机内旧 `iPhone14,8_27.0_24A437_Restore.ipsw` 的 CRC-32/AEA 损坏（`Failed to decrypt AEA cluster #5: Integrity check failed: HMAC_AD mismatch`），故 `/usr/lib/dyld`、`libobjc-trampolines.dylib`、`libhm_iosboot.so` 与 `SpringBoard.app` 尚未提取，待替换完好 `.ipsw` 后完成端到端验收。
+   - 备注：MIUI 拒绝 `adb shell settings put global stay_on_while_plugged_in 7`（缺 `WRITE_SECURE_SETTINGS`），仅 `GuestRunnerActivity` / `SimulatorActivity` 已内置 `FLAG_KEEP_SCREEN_ON`。
+
+### 2026-12-19 GitHub Actions 全绿验证（commit `0c626d9`–`169532b`）：CLI 6 平台、HarmonyOS Installer HAP 与 Android APK 远端打包及 `v0.1.0` 发布
+
+1. **远端 GitHub Actions 实跑验证全部通过（`oboard/Harmonios` 公开仓库）**：
+   - **`Harmonios CLI Build & Release`**（`50366536142` / `50369387419` / `50438368694`）：全部 6/6 平台（`linux-x64`、`linux-arm64`、`windows-x64`、`windows-arm64`、`macos-x64`、`macos-arm64`）编译、测试并上传构建产物成功；
+   - **`Harmonios Package Installer (HarmonyOS HAP)`**（`50366537739` / `50369387405` / `50438368663`）：在 `ubuntu-22.04` 上通过 `ErBWs/setup-ohos@v2`（SDK `26.0.0.821`）从源码完整构建 `ioscache`、`guest_shell_00000000000`、`harmonios`、`hmruntime` 与 `ohos-installer`，通过 4 份模板 + `libhm_installer.so` 完整性校验并产出 `Installer-1000839-unsigned.hap`（`30.31 MB`）；
+   - **`Harmonios Android Build & Release`**（[android-release.yml](file:///Users/oboard/Development/Harmonios/.github/workflows/android-release.yml)，Run `50438368662`, commit `169532b`）：在 `ubuntu-latest` 上安装 Android SDK `37.1` / NDK `28.2.13676358` / CMake `3.22.1` + Rust `aarch64-linux-android` 构建 `app-release.apk`，校验内含 `lib/arm64-v8a/libharmonios.so` 后产出 `harmonios-android-arm64.apk`（`59 MB`），任意 tag 推送均自动汇总发布至对应 GitHub Release；
+   - **GitHub Release `v0.1.0`**（`https://github.com/oboard/Harmonios/releases/tag/v0.1.0`）：已发布全部 11 项附件（6 平台 CLI + HarmonyOS Installer HAP + Android arm64 APK + 3 份独立 `SHA256SUMS*.txt`）。
+2. **本轮远端实跑定位并修复的 3 处 CI 问题**：
+   - [installer-release.yml](file:///Users/oboard/Development/Harmonios/.github/workflows/installer-release.yml)：
+     - 移除 `paths:` 限制并改为 `push.branches: ['**']`、`push.tags: ['**']`，`release` job 条件改为 `startsWith(github.ref, 'refs/tags/')`，校验文件改为 `SHA256SUMS-installer.txt`（避免与 `cli.yml` 的 `SHA256SUMS.txt` 在同 tag Release 冲突）；
+     - 兼容 `6c60d0f` 删除 `templates/apphost` 后，CI 在生成 `guest_shell_00000000000` 前自动从 `45367d727fd1d77a4d75d849989102f2c1cf1335` 检出 `templates/apphost`，并在壳模板 CMakeLists 补齐 `libace_ndk.z.so` 链接（解决 `load_probe.cpp` `OH_NativeXComponent_*` 未定义符号）；
+   - [renderer.rs](file:///Users/oboard/Development/Harmonios/tools/converter/tests/renderer.rs)：补齐 `native/platform/execution/core/code_registry.cpp`（修复 Linux `InterpretedCodeRegistry` 未定义链接错误）与 macOS `-framework CoreFoundation`（修复 `runtime` 引入 `security-framework` 后的链接错误）。
+
+### 2026-12-19 watchOS `Watch7,1` (27.2 / 24S118) 真机 Watch UI 外壳验收 & 固件解包突破（`MRT-AL10`, `vCode 1000864`）
+
+1. **Watch UI 外壳与多实例启动（真机已验证，`vCode 1000864`）**：
+   - [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：新增 Apple Watch Series 9 外壳 UI（铝合金表壳、可交互 Digital Crown 按压+旋转纹理、侧边按钮、可隐藏/7 色切换运动表带、`watchOS 27.2` / `Carousel` 启动提示），并支持通过 `active_vm.json` 切换 `osType` 与独立 `rootDir`。
+   - [HarmoniosSimulatorAbility.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/simulatorability/HarmoniosSimulatorAbility.ets)：支持通过 `Want` 参数 `vmOsType` / `vmRootDir` 同步 `active_vm.json`（如 `aa start -b fun.oboard.harmonios -a HarmoniosAbility --ps vmOsType watch`）。
+   - 真机实拍（[watch_ui.jpeg](file:///Users/oboard/.gemini/antigravity/brain/3931996d-9f43-45d0-94a2-73d528aad5ca/scratch/watch_ui.jpeg)）：外壳、表带、表冠、侧键、底部控制栏正常渲染；本地已补 `zIndex(2)` 修复下表带轻微压盖下边框。
+2. **watchOS `Watch7,1_27.2_24S118_Restore.ipsw` 转换进展（`prepare-ios-system` 达 96%）**：
+   - 完整下载 `Watch7,1_27.2_24S118_Restore.ipsw`（`5,578,255,034` bytes，与 `iDroid` 逐字节一致）；
+   - [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)：支持无 `Cryptex1,SystemOS` 的单 DMG watchOS 镜像回退及 `launchd.plist` watchOS 裁剪；实测产物 `watchos_out/ios-root`（`7.7 GB`）含 `Carousel.app/Carousel`（`185 KB`）、`identity`（`Watch7,1` / `N207sAP` / `352×430 @ 2x` / `326 ppi`）、`registry.bin`（`217 KB`）、裁剪后 `launchd.plist`（`332` daemons，`Carousel: True`, `SpringBoard: False`）；
+   - `dyld_shared_cache_arm64e` UUID 实测为 `5d2c3c24243038ad87c8de1e45cab89c`（与 `external_refs/iDroid/tools/fwprep/cache.go` 完全一致）；
+   - 818 个 watchOS 系统 Mach-O 全部 AOT 编译完成（`.prep_work/so`，`1.1 GB`）；
+   - 仅最后一步打包 `iossystm-unsigned.hsp` 因旧默认 `--template-hsp` 路径报缺失，已在 [mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs) 修正为 `ohos-installer/entry/src/main/resources/rawfile/templates/ioscache-shell-unsigned.hsp`。
+3. **待完成（真正进入 watchOS `Carousel` 表盘）**：
+   - 基于 watchOS `dyld_shared_cache_arm64e`（UUID `5d2c3c24243038ad87c8de1e45cab89c`）应用 `watchCodePatches` 并构建 watchOS 专用 `ioscache`；
+   - 将 `watchos_out/ios-root` 与 `iossystm.hsp` 推入手机独立目录 `vms/watch-s9/ios-root`（避免覆盖当前 iOS 27 主实例）并实机启动 `Carousel`。
+
+### 2026-12-19 真机验证（`MRT-AL10`, `vCode 1000861`）：修复桌面图标标签仍为英文 & 宿主机语言/地区默认注入
+
+1. **桌面图标标签仍为英文（已根治并真机验收）**：
+   - **根因 A**：`repair_bundle_lproj_from_loctables`（`v1`）遇到仅包含 `Base.lproj`（非空、被流式解压保留）和 `InfoPlist.loctable` 的 bundle 时误判 `has_lproj = true` 并跳过，导致 `AppStore.app`、`Contacts.app`、`Maps.app`、`MobileSafari.app`、`Files.app`、`Reminders.app`、`Weather.app` 等 60+ 系统应用缺少 `zh_CN.lproj`。
+   - **根因 B**：即便 `MobileCal.app`、`Camera.app`、`MobileSlideShow.app` 已在 `v1` 补齐 `zh_CN.lproj`，`com.apple.LaunchServices-33554481-v2.csstore` 仍停留在补齐前的旧快照（`7,028,736` bytes），且 SpringBoard 的 `MappedImageCache/com.apple.springboard-ContentCache_*` 与 `LegibilityCache_*` 缓存了旧英文位图。
+   - **修复**（[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)）：
+     - `repair_bundle_lproj_from_loctables` 排除 `Base.lproj`；stamp 升级为 `.lproj_repaired_v2`，在新增目录或从 `v1` 升级时返回 `true`；
+     - 返回 `true` 时调用 `clear_springboard_label_caches(&var_dir)` 清理 `ContentCache_*` / `LegibilityCache_*`（保留 `Wallpaper`/`Persistent`/`Session`），并传 `force_rebuild = true` 给 `heal_stale_launchservices_csstore` 删除旧 `.csstore` 与 `.known_good`。
+   - **真机验收（`MRT-AL10`, `vCode 1000861`）**：
+     - `.lproj_repaired_v2`：`bundles_scanned=3900 created_lproj_dirs=5266`；`Maps.app/zh_CN.lproj` 与 `MobileSafari.app/zh_CN.lproj` 已创建；
+     - `lsd` 重建后 `com.apple.LaunchServices-33554481-v2.csstore` 从 `7,028,736` bytes 增长至 `10,387,456` bytes；
+     - 桌面实拍 `zh_home.jpeg` 确认全部图标标签均为简体中文：`天气`、`日历`（`周六 19`）、`FaceTime 通话`、`照片`、`相机`、`邮件`、`备忘录`、`时钟`、`地图`、`游戏`、`健康`、`钱包`、`设置`、`搜索`。
+2. **宿主机语言/地区默认注入（已真机验证，`MRT-AL10`, `vCode 1000863`）**：
+   - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：首次启动且 `.GlobalPreferences.plist` 缺失 `AppleLocale`/`AppleLanguages` 时，读取 `host_locale.json`（fallback 到 `HM_HOST_*` 环境变量或 `en_US`/`["en-US"]`）并仅取 `locale` + 前 2 个系统语言注入，绝不覆盖用户已在设置中修改的偏好。
+   - [HarmoniosSimulatorAbility.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/simulatorability/HarmoniosSimulatorAbility.ets)：`onCreate()` 使用 `this.context.getApplicationContext().filesDir` 并先判断 `fs.accessSync(cacheDir)` 再 `mkdirSync`；`vCode 1000863` 真机确认已写入 `host_locale.json`（74 bytes）：`{"locale":"zh-Hans-CN","region":"CN","languages":["zh-Hans","en-Latn-US"]}`。
+3. **单测**：
+   - `cargo test --manifest-path runtime/Cargo.toml --lib vpm_seed`：`4 passed, 0 failed`（含 `loctable_repair_handles_base_lproj_and_invalidates_ls_and_sb_caches` 与 `host_locale_defaults_inject_zh_hans_cn_and_preserve_existing_user_prefs`）。
+
 ### 2026-12-19 真机验证（`vCode 1000854`）：修复切换「模拟设备机型」后 `Settings -> About` 仍显示 `iPhone 14 Plus`
 
 1. **根因**：
@@ -11,6 +205,38 @@
 3. **真机验收（`MRT-AL10`, `vCode 1000854`）**：
    - `.mg_cache_mode_v1` 为 `804x1738@2x:287:iPhone18,1:sub2622_v5`；
    - 打开 `Settings -> General -> About` 实拍（`out_about3.jpeg`）确认 **`Model Name` 已更新为 `iPhone 17 Pro`**。
+
+### 2026-12-19 真机根治并验收（`MRT-AL10`, `vCode 1000859`）：修复 iOS 语言切换无效与国际化显示 raw key
+
+1. **根因**：
+   - 流式 RootFS 解压器 [ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)（`extract_volume_streaming`）只收集文件与符号链接，**丢弃了全部空目录**（包括现代 iOS 27 `.loctable` 包中无 `CFBundleLocalizations` 时用来声明支持语言的空 `<locale>.lproj/` 目录）；
+   - 真机 `HarmoniosLocale` 实证：即使 `AppleLanguages = ["zh-Hans-CN", "en"]` 且 `AppleLocale = "zh_CN"`，`SpringBoard.app` 与 `Preferences.app` 的 `NSBundle.localizations` / `preferredLocalizations` 仍只返回 `("en_US")` / `("en")`，`currentLocale` 被算成 `en_CN`，界面全面回退英文，缺失 `en` 条目处直接显示 raw key；
+   - 次要问题：[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 每次启动无条件将 `com.apple.purplebuddy.plist` 覆写为 `en-US` / `en_US`。
+2. **修复**：
+   - [ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs) & [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)：新增 `StreamedPayload::EmptyDir` 与 `write_tar_dir`，流式解压保留全部空 `.lproj` 目录。
+   - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：`com.apple.purplebuddy.plist` 改从 `.GlobalPreferences.plist` 继承语言与地区，并新增一次性自愈 `repair_missing_loctable_lproj_dirs`（stamp `.lproj_repaired_v1`），自动为存量已解压 `ios-root` 补齐缺失的 `.lproj` 目录，老用户无需重装 RootFS。
+3. **真机验收（`MRT-AL10`, `vCode 1000859`）**：
+   - 一次性自愈完成：`bundles_scanned=3900 created_lproj_dirs=36052`；
+   - `SpringBoard.app`：`curLocale=zh_CN`、`bundlePref=("zh_CN","zh_CN")`、`bundleLocs` 完整列出全部 50+ 语言（`dirCount=93`），桌面实拍显示 `周六 19`、`备忘录`、`搜索`（`locale_zh2.jpeg`）；
+   - `Preferences.app`：`curLocale=zh_CN`、`bundlePref=("zh_CN")`、`bundleLocs` 完整列出全部 50+ 语言（`dirCount=70`），设置页实拍全面切换为原生简体中文（`设置`、`Apple 账户`、`飞行模式`、`蓝牙`、`电池`、`通用`、`无障碍`、`待机显示`、`控制中心`、`墙纸`、`搜索`、`外观`，`locale_settings_zh.jpeg`）。
+   - 备注：桌面部分系统图标名（如 `Calendar`/`Photos`/`Settings`）因 LaunchServices 旧 `.csstore` 缓存尚未刷新，待 `.csstore` 重建后会同步切为中文；另外 `repair_missing_loctable_lproj_dirs` 首次补齐 36,052 个目录耗时约 15 秒，后续启动命中 `.lproj_repaired_v1` 零开销。
+4. **单测**：
+   - `cargo test --manifest-path runtime/Cargo.toml --lib vpm_seed`：`2 passed, 0 failed`；
+   - `cargo test --manifest-path tools/converter/Cargo.toml --lib toolkit::ios_system_prep::tests`：`10 passed, 0 failed`。
+
+### 2026-12-19 现场日志二次定位与根因修复（待 Mali-G610 真机复测）：`pipeline_creation_wait=0` 触发空二级 CB 崩溃
+
+1. **现场日志实锤（`1797616512509_1_harmonios-logs-20261219-015505.log`，`BRE-AL80` / `Mali-G610` `54.2.0` / `vCode 1000855`）**：
+   - 修复 `OH_LOG_Print` 的 `LOG_APP=0`（原误传 `3`）后，`HarmoniosVKDiag` 精确捕获崩溃前最后一条命令缓冲快照：
+     ```text
+     vkEndCB(sec) #0 kind=piece inst=1/2 inline=0 inlined=1 fetch_in=1 ds=0 samples=1 layers=1 ext=804x1774 called=1 drew=1 pend=1 exec=0 pieces=2 cfmts=[BGRA8Unorm/Clear/Store]
+     Dynamic worker exit: slot=2 first=1 retired=0 faults=1 signal=11 pc=0x5ba3fa0e74 addr=0x18 pcMod=libGLES_mali.so+0x1fa0e74
+     ```
+   - **真正根因**：[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs) 此前将 `options.policy.pipeline_creation_wait` 从 `metal2vulkan` 默认值 `4.5s` 覆写为 `Duration::ZERO`。首帧冷管线尚未编译完成即进入 `DrawPipeline::Making`（`pend=1`），将本已 `inline` 的单层 `BGRA8Unorm` Pass 拆分成 `inst=1/2`，并向 `pieces` 推入一个空的 `Piece::Draws(before)` 二级命令缓冲（`RENDER_PASS_CONTINUE`、`framebuffer=NULL`、0 条绘制命令）；`end_pass` 调用 `vkEndCommandBuffer(before)` 时，`libGLES_mali.so+0x1fa0e74` 确定性空指针解引用（`addr=0x18`）。
+2. **修复**：
+   - [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)：将 `pipeline_creation_wait` 恢复为 `metal2vulkan` 默认 `4500 ms`（支持 `HM_VULKAN_PIPELINE_WAIT_MS` 环境变量覆盖调试），避免首帧冷管线提前进入 `DrawPipeline::Making` 分裂出空二级 CB。
+   - 保留 `HarmoniosVKDiag` 轻量诊断日志（capped 16/24，稳态零开销）便于真机复测确认。
+3. **验证状态**：待打包新版本在 `BRE-AL80`（Mali-G610）真机复测过白苹果进入桌面。
 
 ### 2026-12-19 现场日志定位与修复（待 Mali-G610 真机复测）：`BRE-AL80`（Mali-G610）卡在白苹果前黑屏
 

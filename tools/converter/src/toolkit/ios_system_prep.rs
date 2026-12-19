@@ -19,6 +19,43 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v12\n";
 const REGISTRY_VERSION_PHONE: &str = "6\n";
 
+const WATCH_KEEP_LABELS: &[&str] = &["com.apple.Carousel"];
+
+const WATCH_OWN_LABELS: &[&str] = &[
+    "com.apple.nanoprefsyncd.2",
+    "com.apple.wcd",
+    "com.apple.pairedsyncd",
+    "com.apple.bulletindistributord",
+    "com.apple.nanophone",
+    "com.apple.companioninferenceserviced",
+    "com.apple.nanotimekitcompaniond",
+    "com.apple.watchpresenced",
+];
+
+const WATCH_DISABLED_LABELS: &[&str] = &[
+    "com.apple.accessoryd",
+    "com.apple.biomed",
+    "com.apple.searchd",
+    "com.apple.spotlight.IndexAgent",
+    "com.apple.homed",
+    "com.apple.rapportd",
+    "com.apple.healthlited",
+    "com.apple.locationd",
+];
+
+fn is_watchos_root(ios_root: &Path) -> bool {
+    let sv_path = ios_root.join("System/Library/CoreServices/SystemVersion.plist");
+    plist::Value::from_file(&sv_path)
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .and_then(|d| {
+            d.get("ProductName")
+                .and_then(plist::Value::as_string)
+                .map(|s| s == "Watch OS")
+        })
+        .unwrap_or(false)
+}
+
 /// Core system daemons whose `launchd.plist` definitions keep eager `RunAtLoad`/`KeepAlive`/`LaunchEvents`.
 pub const LAUNCHD_CORE_KEEP_LABELS: &[&str] = &[
     "com.apple.SpringBoard",
@@ -939,6 +976,15 @@ pub fn resolve_quartzcore_windowserver_patches_with_reader(
             branch_word: 0x140D_9AC5,
         });
     }
+    if cache_uuid == "5d2c3c24243038ad87c8de1e45cab89c" {
+        return Ok(QuartzCorePatchSpec {
+            cache_uuid,
+            accel_renderer_addr: 0x0001_83AC_A964,
+            sw_renderer_addr: 0x0001_83DB_7730,
+            metal_context_create_addr: 0x0001_83E0_8B14,
+            branch_word: 0x140B_B373,
+        });
+    }
     let qc_img =
         cache::find_image(&c, QC_PATH).ok_or("QuartzCore not found in dyld_shared_cache")?;
     let dylib_vm_off = qc_img.address - c.preferred_base;
@@ -1331,7 +1377,8 @@ pub fn prepare_ios_data_volume_and_launchd(
     mark_migrated(ios_root, &var_dir)?;
 
     // 6. Write disabled.plist & prune System/Library/xpc/launchd.plist
-    write_disabled_daemons(&var_dir.join("db/com.apple.xpc.launchd"))?;
+    let is_watch = is_watchos_root(ios_root);
+    write_disabled_daemons(&var_dir.join("db/com.apple.xpc.launchd"), is_watch)?;
     prune_launchd_cache_and_collect_programs(ios_root)
 }
 
@@ -1407,7 +1454,7 @@ fn mark_migrated(ios_root: &Path, var_dir: &Path) -> Result<()> {
     write_xml_plist(&mig_path, root)
 }
 
-fn write_disabled_daemons(launchd_db_dir: &Path) -> Result<()> {
+fn write_disabled_daemons(launchd_db_dir: &Path, is_watch: bool) -> Result<()> {
     fs::create_dir_all(launchd_db_dir).map_err(|e| e.to_string())?;
     let path = launchd_db_dir.join("disabled.plist");
     let mut disabled = plist::Value::from_file(&path)
@@ -1418,7 +1465,15 @@ fn write_disabled_daemons(launchd_db_dir: &Path) -> Result<()> {
         disabled.remove(label);
     }
     for &label in LAUNCHD_DISABLED_LABELS {
+        if is_watch && WATCH_OWN_LABELS.contains(&label) {
+            continue;
+        }
         disabled.insert(label.into(), plist::Value::Boolean(true));
+    }
+    if is_watch {
+        for &label in WATCH_DISABLED_LABELS {
+            disabled.insert(label.into(), plist::Value::Boolean(true));
+        }
     }
     write_xml_plist(&path, disabled)?;
     let migrated = launchd_db_dir.join("disabled.migrated");
@@ -1896,9 +1951,20 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
         .into_dictionary()
         .ok_or("launchd.plist root is not a dictionary")?;
 
-    let keep_set: BTreeSet<&str> = LAUNCHD_CORE_KEEP_LABELS.iter().copied().collect();
+    let is_watch = is_watchos_root(ios_root);
+    let mut keep_set: BTreeSet<&str> = LAUNCHD_CORE_KEEP_LABELS.iter().copied().collect();
+    if is_watch {
+        keep_set.extend(WATCH_KEEP_LABELS.iter().copied());
+    }
     let eager_set: BTreeSet<&str> = LAUNCHD_EAGER_LABELS.iter().copied().collect();
-    let disabled_set: BTreeSet<&str> = LAUNCHD_DISABLED_LABELS.iter().copied().collect();
+    let mut disabled_set: BTreeSet<&str> = LAUNCHD_DISABLED_LABELS
+        .iter()
+        .copied()
+        .filter(|l| !(is_watch && WATCH_OWN_LABELS.contains(l)))
+        .collect();
+    if is_watch {
+        disabled_set.extend(WATCH_DISABLED_LABELS.iter().copied());
+    }
 
     let mut core_programs = BTreeSet::new();
     for &extra in EXTRA_BOOT_DAEMON_PATHS {
@@ -2116,14 +2182,23 @@ pub fn prepare_ios_simulator_system(
     let cryptex_dmg_path = if let Some(existing) = opts.existing_cryptex_dmg.filter(|p| p.is_file())
     {
         existing.to_path_buf()
-    } else if let Some(sys_member) = summary.system_os_member.as_deref() {
+    } else if let Some(sys_member) = summary
+        .system_os_member
+        .as_deref()
+        .or(summary.rootfs_member.as_deref())
+    {
+        let label = if summary.system_os_member.is_some() {
+            "SystemOS Cryptex"
+        } else {
+            "OS RootFS"
+        };
         let leaf = Path::new(sys_member)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("SystemOS.dmg.aea");
         let dec_path = work_dir.join(leaf.trim_end_matches(".aea"));
         if !dec_path.is_file() {
-            super::emit_progress(10, "Streaming & decrypting SystemOS Cryptex DMG...");
+            super::emit_progress(10, &format!("Streaming & decrypting {label} DMG..."));
             super::aea_decrypt::decrypt_aea_from_ipsw_member(
                 opts.ipsw_path,
                 sys_member,
@@ -2135,7 +2210,7 @@ pub fn prepare_ios_simulator_system(
                         super::emit_progress(
                             pct,
                             &format!(
-                                "Decrypting SystemOS ({:.1}/{:.1} GB)...",
+                                "Decrypting {label} ({:.1}/{:.1} GB)...",
                                 w as f64 / 1e9,
                                 total as f64 / 1e9
                             ),
@@ -2146,7 +2221,7 @@ pub fn prepare_ios_simulator_system(
         }
         dec_path
     } else {
-        return Err("IPSW missing Cryptex1,SystemOS entry".into());
+        return Err("IPSW missing Cryptex1,SystemOS and OS entries".into());
     };
 
     super::emit_progress(23, "Opening SystemOS APFS volume (single-pass)...");
@@ -2611,7 +2686,7 @@ pub fn patch_ios_simulator_targets(
         if !extracted_new.is_empty() {
             let cryptex_ref = cryptex_dmg_path
                 .as_ref()
-                .ok_or("IPSW missing Cryptex1,SystemOS entry")?;
+                .ok_or("IPSW missing Cryptex1,SystemOS and OS entries")?;
             super::emit_progress(70, "Loading dyld_shared_cache AOT context...");
             let primary_cache =
                 if let Some(existing) = opts.existing_cache_primary.filter(|p| p.is_file()) {
@@ -3578,7 +3653,30 @@ impl<'a> StreamingTarShardWriter<'a> {
             ipsw_fs::StreamedPayload::Symlink(target) => {
                 self.write_virtual_symlink(guest_rel, target)
             }
+            ipsw_fs::StreamedPayload::EmptyDir => self.write_tar_dir(guest_rel, 0o755),
         }
+    }
+
+    fn write_tar_dir(&mut self, guest_rel: &str, mode: u32) -> Result<()> {
+        if !self.claim_dir_path(guest_rel) {
+            return Ok(());
+        }
+        const MAX_SHARD_ENTRIES: u64 = 10_000;
+        if self.cur_entries > 0 && self.cur_entries >= MAX_SHARD_ENTRIES {
+            self.flush_shard()?;
+        }
+        self.ensure_open()?;
+        let w = self.cur_writer.as_mut().unwrap();
+        let dir_rel = format!("{}/", guest_rel.trim_matches('/'));
+        let rb = dir_rel.as_bytes();
+        if rb.len() > 100 {
+            write_gnu_long_record(w, b'L', rb)?;
+        }
+        write_tar_header(w, rb, mode, 0, b'5', b"")?;
+        self.cur_entries += 1;
+        self.total_entries += 1;
+        self.cur_bytes += if rb.len() > 100 { 1536 } else { 512 };
+        Ok(())
     }
 
     fn write_virtual_symlink(&mut self, guest_rel: &str, target: &str) -> Result<()> {
@@ -4149,7 +4247,8 @@ pub fn extract_selected_rootfs_from_ipsw_streaming<'a>(
                                 ipsw_fs::StreamedPayload::SpillFile(p, _) => {
                                     let _ = fs::copy(p, &dst);
                                 }
-                                ipsw_fs::StreamedPayload::Symlink(_) => {}
+                                ipsw_fs::StreamedPayload::Symlink(_)
+                                | ipsw_fs::StreamedPayload::EmptyDir => {}
                             }
                         }
                     }
@@ -4733,7 +4832,8 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
                                     ipsw_fs::StreamedPayload::SpillFile(p, _) => {
                                         let _ = fs::copy(p, &dst);
                                     }
-                                    ipsw_fs::StreamedPayload::Symlink(_) => {}
+                                    ipsw_fs::StreamedPayload::Symlink(_)
+                                | ipsw_fs::StreamedPayload::EmptyDir => {}
                                 }
                             }
                         }

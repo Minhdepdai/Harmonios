@@ -470,8 +470,9 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             let ioscache_so = option(&a, "--ioscache-so")
                 .map(Path::new)
                 .unwrap_or(default_ioscache_so.as_path());
-            let default_tmpl_hsp =
-                root().join("tools/installer/.cache/templates/ioscache-shell-unsigned.hsp");
+            let default_tmpl_hsp = root().join(
+                "ohos-installer/entry/src/main/resources/rawfile/templates/ioscache-shell-unsigned.hsp",
+            );
             let template_hsp = option(&a, "--template-hsp")
                 .map(Path::new)
                 .unwrap_or(default_tmpl_hsp.as_path());

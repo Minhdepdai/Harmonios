@@ -1,4 +1,4 @@
-export type DeviceCategory = 'iphone' | 'ipad';
+export type DeviceCategory = 'iphone' | 'ipad' | 'watch';
 
 export interface DevicePreset {
   model: string;
@@ -7,7 +7,7 @@ export interface DevicePreset {
   width: number;
   height: number;
   ppi: number;
-  displayTag: 'island' | 'notch' | 'home' | 'pad';
+  displayTag: 'island' | 'notch' | 'home' | 'pad' | 'watch';
   genOrder: number; // higher = newer generation
 }
 
@@ -60,6 +60,11 @@ export const DEVICE_PRESETS: DevicePreset[] = [
   { model: 'iPad14,8', name: 'iPad Air 11" (M2)', category: 'ipad', width: 1640, height: 2360, ppi: 264, displayTag: 'pad', genOrder: 241 },
   { model: 'iPad16,1', name: 'iPad mini (A17 Pro)', category: 'ipad', width: 1488, height: 2266, ppi: 326, displayTag: 'pad', genOrder: 240 },
   { model: 'iPad13,18', name: 'iPad (10th gen)', category: 'ipad', width: 1640, height: 2360, ppi: 264, displayTag: 'pad', genOrder: 221 },
+
+  // Apple Watch series (experimental watchOS support)
+  { model: 'Watch7,5', name: 'Apple Watch Ultra 2', category: 'watch', width: 410, height: 502, ppi: 338, displayTag: 'watch', genOrder: 309 },
+  { model: 'Watch7,2', name: 'Apple Watch Series 9 (45mm)', category: 'watch', width: 396, height: 484, ppi: 326, displayTag: 'watch', genOrder: 308 },
+  { model: 'Watch7,1', name: 'Apple Watch Series 9 (41mm)', category: 'watch', width: 352, height: 430, ppi: 326, displayTag: 'watch', genOrder: 307 },
 ];
 
 export function findDevicePreset(model: string): DevicePreset {

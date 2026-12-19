@@ -949,6 +949,7 @@ pub enum StreamedPayload<'a> {
     Bytes(&'a [u8]),
     SpillFile(&'a Path, u64),
     Symlink(&'a str),
+    EmptyDir,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1548,6 +1549,7 @@ impl ApfsReader {
         let mut symlinks_supported = true;
         let mut all_symlinks: Vec<(u64, String, String)> = Vec::new();
         let mut all_files: Vec<(u64, u64, String, String)> = Vec::new();
+        let mut all_lproj_dirs: Vec<String> = Vec::new();
         let mut reusable_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
         let mut walked_entries = 0usize;
@@ -1602,6 +1604,19 @@ impl ApfsReader {
                 match entry.kind {
                     apfs::EntryKind::Directory => {
                         if visited_dirs.insert(entry.oid) {
+                            let is_empty = bulk
+                                .drecs
+                                .get(&entry.oid)
+                                .map(|children| children.is_empty())
+                                .unwrap_or(true);
+                            if is_empty
+                                && entry
+                                    .name
+                                    .to_ascii_lowercase()
+                                    .ends_with(".lproj")
+                            {
+                                all_lproj_dirs.push(guest_rel.to_string());
+                            }
                             stack.push((entry.oid, raw_rel));
                         }
                     }
@@ -1641,6 +1656,20 @@ impl ApfsReader {
         drop(visited_dirs);
         bulk.drecs.clear();
         bulk.drecs.shrink_to_fit();
+
+        // Phase 1b: Emit empty `.lproj` directories so CoreFoundation / NSBundle
+        // discovers all supported localizations for modern `.loctable`-based bundles
+        // (SpringBoard.app, Preferences.app, InternationalSettings.bundle, etc.).
+        for dir_rel in all_lproj_dirs {
+            if !should_stage_local(&dir_rel, "") {
+                on_stream_entry(&dir_rel, StreamedPayload::EmptyDir)?;
+            } else {
+                let dest = local_root.join(&dir_rel);
+                if overwrite_local || !dest.exists() {
+                    let _ = std::fs::create_dir_all(&dest);
+                }
+            }
+        }
 
         // Phase 2: Emit all symlinks directly from in-memory bulk xattr map (0 B-tree reads
         // for embedded symlinks; falls back to `read_symlink_by_inode` only if absent).
