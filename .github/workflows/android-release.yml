@@ -1,0 +1,112 @@
+name: Harmonios Android Build & Release
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tools/converter
+            runtime
+          key: android-arm64
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK 37.1, NDK 28.2, and CMake 3.22.1
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platforms;android-37.1" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+
+      - name: Build host harmonios converter CLI
+        run: |
+          cargo build --locked --release --manifest-path tools/converter/Cargo.toml --bin harmonios
+          echo "HARMONIOS_TOOLS_BINARY=$(pwd)/tools/converter/target/release/harmonios" >> "$GITHUB_ENV"
+
+      - name: Build Android release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Package & verify Android APK
+        run: |
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_SRC"
+          unzip -l "$APK_SRC" | grep -q "lib/arm64-v8a/libharmonios.so"
+          mkdir -p android-dist
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            APK_NAME="harmonios-${{ github.ref_name }}-android-arm64.apk"
+          else
+            APK_NAME="harmonios-android-arm64.apk"
+          fi
+          cp "$APK_SRC" "android-dist/${APK_NAME}"
+          (cd android-dist && sha256sum "${APK_NAME}" > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: harmonios-android-arm64
+          path: |
+            android-dist/*.apk
+            android-dist/SHA256SUMS-android.txt
+          if-no-files-found: error
+
+  release:
+    name: Publish Android Release
+    needs: [build-android]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          draft: false
