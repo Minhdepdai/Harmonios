@@ -3443,126 +3443,13 @@ pub(crate) fn user_client_trap(
     K_IO_RETURN_UNSUPPORTED as u32 as u64
 }
 
-// ---- HidEvent wire structures (`IOHIDEventCreateWithBytes`) ----
+use super::hid::{
+    self, HidDeviceMotionEvent, HidDigitizerElement, HidDigitizerEventData, HidEventHeader,
+    HidKeyboardElement, HidKeyboardEventData, HidOrientationElement, HidOrientationEventData,
+    HidWirePacket,
+};
 
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct HidEventHeader {
-    timestamp: u64,
-    sender: u64,
-    options: u32,
-    attribute_length: u32,
-    event_count: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct HidDigitizerEventData {
-    size: u32,
-    event_type: u32,
-    options: u32,
-    depth: u8,
-    reserved: [u8; 3],
-    x: f64,
-    y: f64,
-    z: f64,
-    transducer_index: u32,
-    transducer_type: u32,
-    identity: u32,
-    event_mask: u32,
-    child_event_mask: u32,
-    button_mask: u32,
-    tip_pressure: f64,
-    barrel_pressure: f64,
-    twist: f64,
-    orientation_type: u32,
-    pad: u32,
-    quality: f64,
-    density: f64,
-    irregularity: f64,
-    major_radius: f64,
-    minor_radius: f64,
-    accuracy: f64,
-    generation: u32,
-    will_update_mask: u32,
-    did_update_mask: u32,
-    pad2: u32,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct HidDigitizerElement {
-    h: HidEventHeader,
-    e: HidDigitizerEventData,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct HidKeyboardEventData {
-    size: u32,
-    event_type: u32,
-    options: u32,
-    depth: u8,
-    reserved: [u8; 3],
-    usage_page: u16,
-    usage: u16,
-    down: u32,
-    flags: u32,
-    press_count: u32,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct HidKeyboardElement {
-    h: HidEventHeader,
-    e: HidKeyboardEventData,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct HidOrientationEventData {
-    size: u32,
-    event_type: u32,
-    options: u32,
-    depth: u8,
-    reserved: [u8; 3],
-    usage: u32,
-    unused: [u32; 3],
-    orientation_type: u32,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct HidOrientationElement {
-    h: HidEventHeader,
-    e: HidOrientationEventData,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct HidOrientationHostPacket {
-    h: HidEventHeader,
-    e: HidOrientationEventData,
-    child_h: HidEventHeader,
-    size: u32,
-    event_type: u32,
-    options: u32,
-    depth: u8,
-    reserved: [u8; 3],
-    usage_page: u16,
-    usage: u16,
-    version: u32,
-    length: u32,
-    time: u64,
-}
-
-const _: [(); 28] = [(); std::mem::size_of::<HidEventHeader>()];
-const _: [(); 160] = [(); std::mem::size_of::<HidDigitizerEventData>()];
-const _: [(); 188] = [(); std::mem::size_of::<HidDigitizerElement>()];
-const _: [(); 32] = [(); std::mem::size_of::<HidKeyboardEventData>()];
-const _: [(); 60] = [(); std::mem::size_of::<HidKeyboardElement>()];
-const _: [(); 36] = [(); std::mem::size_of::<HidOrientationEventData>()];
-const _: [(); 64] = [(); std::mem::size_of::<HidOrientationElement>()];
+// ---- HidEvent wire structures (`IOHIDEventCreateWithBytes`) live in `super::hid` ----
 
 fn ensure_hid_service_locked<'a>(
     hid: &'a mut HidRuntime,
@@ -3694,50 +3581,8 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
                 let orient = CURRENT_ORIENTATION.load(Ordering::Acquire).clamp(1, 6);
                 let o_node_id = hid.services[o_idx].node_id;
                 let o_ts = mach_time_of(&mut hid.services[o_idx].input_time_ns, time_ns);
-                let hdr = HidEventHeader {
-                    timestamp: o_ts,
-                    sender: o_node_id,
-                    options: 0,
-                    attribute_length: 0,
-                    event_count: 2,
-                };
-                let child_hdr = HidEventHeader {
-                    event_count: 1,
-                    ..hdr
-                };
-                let pkt = HidOrientationHostPacket {
-                    h: hdr,
-                    e: HidOrientationEventData {
-                        size: std::mem::size_of::<HidOrientationEventData>() as u32,
-                        event_type: 10, // kIOHIDEventTypeOrientation
-                        options: 0,
-                        depth: 0,
-                        reserved: [0; 3],
-                        usage: 100 + orient,
-                        unused: [0; 3],
-                        orientation_type: 1,
-                    },
-                    child_h: child_hdr,
-                    size: (std::mem::size_of::<HidOrientationHostPacket>()
-                        - std::mem::size_of::<HidOrientationElement>()
-                        - std::mem::size_of::<HidEventHeader>()) as u32,
-                    event_type: 1, // kIOHIDEventTypeVendorDefined
-                    options: 0,
-                    depth: 1,
-                    reserved: [0; 3],
-                    usage_page: 0xFF15,
-                    usage: 2,
-                    version: 0,
-                    length: std::mem::size_of::<u64>() as u32,
-                    time: o_ts,
-                };
-                let raw = unsafe {
-                    std::slice::from_raw_parts(
-                        (&pkt as *const HidOrientationHostPacket).cast::<u8>(),
-                        std::mem::size_of::<HidOrientationHostPacket>(),
-                    )
-                };
-                hid_enqueue_bytes(&mut hid.services[o_idx], raw, true)
+                let pkt = hid::orientation::build_host_packet(o_ts, o_node_id, orient);
+                hid_enqueue_bytes(&mut hid.services[o_idx], pkt.as_wire_bytes(), true)
             } else {
                 None
             }
@@ -3941,34 +3786,8 @@ pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) 
             .map(|n| n.id)
             .unwrap_or(0x1_0000_0109);
         let ts = mach_time_of(&mut hid.services[svc_idx].input_time_ns, time_ns);
-        let elem = HidKeyboardElement {
-            h: HidEventHeader {
-                timestamp: ts,
-                sender: node_id,
-                options: 1,
-                attribute_length: 0,
-                event_count: 1,
-            },
-            e: HidKeyboardEventData {
-                size: std::mem::size_of::<HidKeyboardEventData>() as u32,
-                event_type: 3, // kIOHIDEventTypeKeyboard
-                options: 1,
-                depth: 0,
-                reserved: [0; 3],
-                usage_page: usage_page as u16,
-                usage: usage as u16,
-                down: u32::from(down),
-                flags: 0,
-                press_count: 1,
-            },
-        };
-        let raw_bytes = unsafe {
-            std::slice::from_raw_parts(
-                (&elem as *const HidKeyboardElement).cast::<u8>(),
-                std::mem::size_of::<HidKeyboardElement>(),
-            )
-        };
-        hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, true)
+        let elem = hid::keyboard::build_element(ts, node_id, usage_page, usage, down);
+        hid_enqueue_bytes(&mut hid.services[svc_idx], elem.as_wire_bytes(), true)
     };
     if let Some((owner_pid, notify_port, msg)) = pending_notify {
         let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
@@ -3999,50 +3818,8 @@ pub fn inject_hid_orientation(orientation: u32, time_ns: u64) -> (i32, u32, u32,
         };
         let o_node = hid.services[o_idx].node_id;
         let o_ts = mach_time_of(&mut hid.services[o_idx].input_time_ns, time_ns);
-        let hdr = HidEventHeader {
-            timestamp: o_ts,
-            sender: o_node,
-            options: 0,
-            attribute_length: 0,
-            event_count: 2,
-        };
-        let child_hdr = HidEventHeader {
-            event_count: 1,
-            ..hdr
-        };
-        let pkt = HidOrientationHostPacket {
-            h: hdr,
-            e: HidOrientationEventData {
-                size: std::mem::size_of::<HidOrientationEventData>() as u32,
-                event_type: 10, // kIOHIDEventTypeOrientation
-                options: 0,
-                depth: 0,
-                reserved: [0; 3],
-                usage: 100 + orient,
-                unused: [0; 3],
-                orientation_type: 1,
-            },
-            child_h: child_hdr,
-            size: (std::mem::size_of::<HidOrientationHostPacket>()
-                - std::mem::size_of::<HidOrientationElement>()
-                - std::mem::size_of::<HidEventHeader>()) as u32,
-            event_type: 1, // kIOHIDEventTypeVendorDefined
-            options: 0,
-            depth: 1,
-            reserved: [0; 3],
-            usage_page: 0xFF15,
-            usage: 2,
-            version: 0,
-            length: std::mem::size_of::<u64>() as u32,
-            time: o_ts,
-        };
-        let raw = unsafe {
-            std::slice::from_raw_parts(
-                (&pkt as *const HidOrientationHostPacket).cast::<u8>(),
-                std::mem::size_of::<HidOrientationHostPacket>(),
-            )
-        };
-        let notify = hid_enqueue_bytes(&mut hid.services[o_idx], raw, true);
+        let pkt = hid::orientation::build_host_packet(o_ts, o_node, orient);
+        let notify = hid_enqueue_bytes(&mut hid.services[o_idx], pkt.as_wire_bytes(), true);
         let svc = &hid.services[o_idx];
         let (qh, qt) = if !svc.host_queue.is_null() {
             unsafe {
@@ -4067,119 +3844,15 @@ pub fn inject_hid_orientation(orientation: u32, time_ns: u64) -> (i32, u32, u32,
     }
 }
 
-fn motion_snapshot_lock() -> &'static Mutex<(f64, f64, f64, f64, f64, f64, u64)> {
-    static LOCK: OnceLock<Mutex<(f64, f64, f64, f64, f64, f64, u64)>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new((0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0)))
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct HidMotionEventData {
-    size: u32,
-    event_type: u32,
-    options: u32,
-    depth: u8,
-    reserved: [u8; 3],
-    x: i32,
-    y: i32,
-    z: i32,
-    motion_type: u32,
-    motion_subtype: u32,
-    sequence: u32,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct HidMotionElement {
-    h: HidEventHeader,
-    e: HidMotionEventData,
-}
-
-const _: [(); 40] = [(); std::mem::size_of::<HidMotionEventData>()];
-const _: [(); 68] = [(); std::mem::size_of::<HidMotionElement>()];
-
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct DeviceMotionReport {
-    version: u8,
-    status_low: u8,
-    status_high: u8,
-    reserved: [u8; 9],
-    attitude: [f32; 4], // quaternion x, y, z, w
-    rotation_rate: [f32; 3],
-    user_acceleration: [f32; 3],
-    trailer: [u8; 8],
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct HidDeviceMotionEvent {
-    h: HidEventHeader,
-    size: u32,
-    event_type: u32,
-    options: u32,
-    depth: u8,
-    reserved: [u8; 3],
-    usage_page: u16,
-    usage: u16,
-    version: u32,
-    length: u32,
-    report: DeviceMotionReport,
-}
-
-const _: [(); 60] = [(); std::mem::size_of::<DeviceMotionReport>()];
-const _: [(); 116] = [(); std::mem::size_of::<HidDeviceMotionEvent>()];
-
-fn latest_device_motion_lock() -> &'static Mutex<(u64, HidDeviceMotionEvent)> {
-    static LOCK: OnceLock<Mutex<(u64, HidDeviceMotionEvent)>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new((0, HidDeviceMotionEvent::default())))
-}
-
-/// Compute a minimal-arc quaternion mapping device-frame gravity vector to `(0, 0, -1)`.
-fn quat_from_gravity(ax: f64, ay: f64, az: f64) -> [f32; 4] {
-    let norm = (ax * ax + ay * ay + az * az).sqrt();
-    if norm < 1e-3 {
-        return [0.0, 0.0, 0.0, 1.0];
-    }
-    // Gravity in iOS device coordinates points along (-ax, -ay, -az).
-    let gx = -ax / norm;
-    let gy = -ay / norm;
-    let gz = -az / norm;
-    // Rotate world down (0, 0, -1) into device gravity (gx, gy, gz) using half-angle quaternion.
-    let dot = -gz; // (0,0,-1) . (gx,gy,gz)
-    if dot < -0.9999 {
-        return [1.0, 0.0, 0.0, 0.0];
-    }
-    // cross((0,0,-1), (gx,gy,gz)) = (gy, -gx, 0)
-    let qx = gy;
-    let qy = -gx;
-    let qz = 0.0;
-    let qw = 1.0 + dot;
-    let qlen = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
-    if qlen < 1e-6 {
-        return [0.0, 0.0, 0.0, 1.0];
-    }
-    [
-        (qx / qlen) as f32,
-        (qy / qlen) as f32,
-        (qz / qlen) as f32,
-        (qw / qlen) as f32,
-    ]
-}
-
 /// Update live accelerometer (g) & gyroscope (rad/s) motion sample from host sensors
 /// and enqueue real `IOHIDMotionEventData` packets into `accel` / `gyro` / `devicemotion`
 /// HID services (plus the shared latest `DeviceMotion` snapshot for FastPath clients).
 pub fn inject_hid_motion(ax: f64, ay: f64, az: f64, gx: f64, gy: f64, gz: f64, time_ns: u64) {
     static MOTION_SEQ: AtomicU32 = AtomicU32::new(0);
-    if let Ok(mut guard) = motion_snapshot_lock().lock() {
-        *guard = (ax, ay, az, gx, gy, gz, time_ns);
-    }
+    hid::device_motion::record_sample((ax, ay, az, gx, gy, gz, time_ns));
     ensure_registry_loaded();
     let seq = MOTION_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let to_fixed = |v: f64| -> i32 { (v.clamp(-32767.0, 32767.0) * 65536.0) as i32 };
-    let rad_to_deg = 180.0 / std::f64::consts::PI;
-    let attitude = quat_from_gravity(ax, ay, az);
+    let attitude = hid::device_motion::quat_from_gravity(ax, ay, az);
     let sample_ns = if time_ns != 0 {
         time_ns
     } else {
@@ -4187,117 +3860,49 @@ pub fn inject_hid_motion(ax: f64, ay: f64, az: f64, gx: f64, gy: f64, gz: f64, t
     };
     let mut dm_ev_for_fast_path: Option<HidDeviceMotionEvent> = None;
     let notifications = {
-        let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut hid_state = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(3);
-        let push_sample = |svc: &mut HidServiceBinding, ev_type: u32, x: f64, y: f64, z: f64| {
-            let ts = mach_time_of(&mut svc.input_time_ns, time_ns);
-            let pkt = HidMotionElement {
-                h: HidEventHeader {
-                    timestamp: ts,
-                    sender: svc.node_id,
-                    options: 0,
-                    attribute_length: 0,
-                    event_count: 1,
-                },
-                e: HidMotionEventData {
-                    size: std::mem::size_of::<HidMotionEventData>() as u32,
-                    event_type: ev_type,
-                    options: 0,
-                    depth: 0,
-                    reserved: [0; 3],
-                    x: to_fixed(x),
-                    y: to_fixed(y),
-                    z: to_fixed(z),
-                    motion_type: 0,
-                    motion_subtype: 0,
-                    sequence: seq,
-                },
-            };
-            let raw = unsafe {
-                std::slice::from_raw_parts(
-                    (&pkt as *const HidMotionElement).cast::<u8>(),
-                    std::mem::size_of::<HidMotionElement>(),
-                )
-            };
-            hid_enqueue_bytes(svc, raw, false)
-        };
-        if let Some(a_idx) = hid
+        if let Some(a_idx) = hid_state
             .services
             .iter()
-            .position(|s| s.usage_page == USAGE_PAGE_APPLE_VENDOR && s.usage == USAGE_ACCEL)
+            .position(|s| hid::accelerometer::USAGE.matches(s.usage_page, s.usage))
         {
-            // HarmonyOS accelerometer reports reaction force (+g up); Apple HID uses -g down.
-            if let Some(n) = push_sample(&mut hid.services[a_idx], 13, -ax, -ay, -az) {
+            let svc = &mut hid_state.services[a_idx];
+            let ts = mach_time_of(&mut svc.input_time_ns, time_ns);
+            let pkt = hid::accelerometer::build_element(ts, svc.node_id, seq, ax, ay, az);
+            if let Some(n) = hid_enqueue_bytes(svc, pkt.as_wire_bytes(), false) {
                 out.push(n);
             }
         }
-        if let Some(g_idx) = hid
+        if let Some(g_idx) = hid_state
             .services
             .iter()
-            .position(|s| s.usage_page == USAGE_PAGE_APPLE_VENDOR && s.usage == USAGE_GYRO)
+            .position(|s| hid::gyroscope::USAGE.matches(s.usage_page, s.usage))
         {
-            // Apple HID gyro uses degrees/sec; HarmonyOS gyroscope reports rad/s.
-            if let Some(n) = push_sample(
-                &mut hid.services[g_idx],
-                20,
-                gx * rad_to_deg,
-                gy * rad_to_deg,
-                gz * rad_to_deg,
-            ) {
+            let svc = &mut hid_state.services[g_idx];
+            let ts = mach_time_of(&mut svc.input_time_ns, time_ns);
+            let pkt = hid::gyroscope::build_element(ts, svc.node_id, seq, gx, gy, gz);
+            if let Some(n) = hid_enqueue_bytes(svc, pkt.as_wire_bytes(), false) {
                 out.push(n);
             }
         }
-        if let Some(d_idx) = hid.services.iter().position(|s| {
-            s.usage_page == USAGE_PAGE_APPLE_VENDOR_MOTION && s.usage == USAGE_DEVICE_MOTION
-        }) {
-            let svc = &mut hid.services[d_idx];
+        if let Some(d_idx) = hid_state
+            .services
+            .iter()
+            .position(|s| hid::device_motion::USAGE.matches(s.usage_page, s.usage))
+        {
+            let svc = &mut hid_state.services[d_idx];
             let ts = mach_time_of(&mut svc.input_time_ns, time_ns);
-            let dm = HidDeviceMotionEvent {
-                h: HidEventHeader {
-                    timestamp: ts,
-                    sender: svc.node_id,
-                    options: 1,
-                    attribute_length: 0,
-                    event_count: 1,
-                },
-                size: (std::mem::size_of::<HidDeviceMotionEvent>()
-                    - std::mem::size_of::<HidEventHeader>()) as u32,
-                event_type: 1, // kIOHIDEventTypeVendorDefined
-                options: 1,
-                depth: 0,
-                reserved: [0; 3],
-                usage_page: USAGE_PAGE_APPLE_VENDOR_MOTION as u16,
-                usage: USAGE_DEVICE_MOTION as u16,
-                version: 0,
-                length: std::mem::size_of::<DeviceMotionReport>() as u32,
-                report: DeviceMotionReport {
-                    version: 3,
-                    status_low: 0,
-                    status_high: 1, // attitude is known
-                    reserved: [0; 9],
-                    attitude,
-                    rotation_rate: [gx as f32, gy as f32, gz as f32],
-                    user_acceleration: [0.0, 0.0, 0.0],
-                    trailer: [0; 8],
-                },
-            };
+            let dm = hid::device_motion::build_event(ts, svc.node_id, attitude, gx, gy, gz);
             dm_ev_for_fast_path = Some(dm);
-            let raw = unsafe {
-                std::slice::from_raw_parts(
-                    (&dm as *const HidDeviceMotionEvent).cast::<u8>(),
-                    std::mem::size_of::<HidDeviceMotionEvent>(),
-                )
-            };
-            if let Some(n) = hid_enqueue_bytes(svc, raw, false) {
+            if let Some(n) = hid_enqueue_bytes(svc, dm.as_wire_bytes(), false) {
                 out.push(n);
             }
         }
         out
     };
     if let Some(dm) = dm_ev_for_fast_path {
-        if let Ok(mut guard) = latest_device_motion_lock().lock() {
-            *guard = (sample_ns, dm);
-        }
+        hid::device_motion::record_latest_event(sample_ns, dm);
     }
     for (owner_pid, notify_port, msg) in notifications {
         let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
@@ -6373,25 +5978,17 @@ fn serve_iokit_request(
                 if selector == 2 && fast_path_addr != 0 {
                     if let Some(write_cb) = process.copy_out {
                         let now_ns = monotonic_now_ns();
-                        let latest = latest_device_motion_lock()
-                            .lock()
-                            .ok()
-                            .map(|g| *g)
-                            .unwrap_or((0, HidDeviceMotionEvent::default()));
+                        let latest = hid::device_motion::latest_event();
                         unsafe {
                             if latest.0 != 0 && now_ns.saturating_sub(latest.0) < 250_000_000 {
-                                let ev_size = std::mem::size_of::<HidDeviceMotionEvent>();
-                                let ev_bytes = std::slice::from_raw_parts(
-                                    (&latest.1 as *const HidDeviceMotionEvent).cast::<u8>(),
-                                    ev_size,
-                                );
+                                let ev_bytes = latest.1.as_wire_bytes();
                                 let _ = write_cb(
                                     process.host_context,
                                     fast_path_addr + 4,
                                     ev_bytes.as_ptr(),
-                                    ev_size,
+                                    ev_bytes.len(),
                                 );
-                                let sz_bytes = (ev_size as u32).to_le_bytes();
+                                let sz_bytes = (ev_bytes.len() as u32).to_le_bytes();
                                 let _ = write_cb(
                                     process.host_context,
                                     fast_path_addr,

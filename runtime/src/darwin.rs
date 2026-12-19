@@ -26,6 +26,7 @@ mod csops;
 mod display;
 mod fcntl_ops;
 mod files;
+pub mod hid;
 mod iokit;
 pub mod iokit_sim;
 pub(crate) mod ipc;
