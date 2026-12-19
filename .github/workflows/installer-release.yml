@@ -30,6 +30,10 @@ jobs:
   package-installer:
     name: Package On-Device Installer HAP
     runs-on: ubuntu-22.04
+    env:
+      # Reuse runtime/target so Swatinem/rust-cache actually caches hmruntime deps
+      HM_RUNTIME_CARGO_TARGET_DIR: ${{ github.workspace }}/runtime/target
+      HM_DISABLE_RUST_INCREMENTAL: '1'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -67,7 +71,7 @@ jobs:
             tools/converter
             runtime
             ohos-installer/rust
-          key: ohos-installer-aarch64
+          key: ohos-installer-aarch64-v2
 
       - name: Prepare CI build-profile.json5 and shell templates
         run: |
