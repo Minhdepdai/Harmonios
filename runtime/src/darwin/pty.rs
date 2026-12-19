@@ -801,7 +801,7 @@ impl DarwinFs {
 
 #[cfg(unix)]
 const SHELL_BUILTINS: &[&str] = &[
-    "basename", "cat", "cd", "clear", "cp", "cut", "date", "df", "dirname", "echo", "env", "exit",
+    "base64", "basename", "cat", "cd", "clear", "cp", "cut", "date", "df", "dirname", "echo", "env", "exit",
     "export", "false", "file", "find", "free", "grep", "head", "help", "hexdump", "history",
     "hostname", "id", "input", "kill", "killall", "launchctl", "log", "logout", "ls", "mkdir",
     "mv", "open", "pgrep", "pkill", "pmap", "printf", "ps", "pwd", "reset", "rm", "seq", "simctl",
@@ -1925,6 +1925,38 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
                 }
             }
         }
+        "base64" => {
+            // Binary-safe export for debugging: base64 <file> [offset] [len]
+            let Some(a) = args.get(1) else {
+                st.last_status = 1;
+                return (true, "usage: base64 <file> [offset] [len]\n".to_string());
+            };
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+            match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
+                Some(bytes) => {
+                    let off = args.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(bytes.len());
+                    let len = args.get(3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(bytes.len() - off).min(bytes.len() - off);
+                    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    let data = &bytes[off..off + len];
+                    let mut out = String::with_capacity(len / 3 * 4 + 8);
+                    for c in data.chunks(3) {
+                        let n = (u32::from(c[0]) << 16)
+                            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                            | u32::from(*c.get(2).unwrap_or(&0));
+                        out.push(T[(n >> 18) as usize & 63] as char);
+                        out.push(T[(n >> 12) as usize & 63] as char);
+                        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+                        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+                    }
+                    out.push('\n');
+                    (true, out)
+                }
+                None => {
+                    st.last_status = 1;
+                    (true, format!("base64: {a}: No such file or directory\n"))
+                }
+            }
+        }
         "cat" => {
             if args.len() == 1 {
                 return (true, stdin_buf.to_string());
@@ -2331,7 +2363,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
 
 #[cfg(unix)]
 fn sim_send_touch(finger: u32, phase: u32, x: f32, y: f32) {
-    #[cfg(target_env = "ohos")]
+    #[cfg(any(target_env = "ohos", target_os = "android"))]
     {
         extern "C" {
             fn hm_ios_simulator_touch_c(
@@ -2346,7 +2378,7 @@ fn sim_send_touch(finger: u32, phase: u32, x: f32, y: f32) {
             hm_ios_simulator_touch_c(finger, phase, x, y, 0);
         }
     }
-    #[cfg(not(target_env = "ohos"))]
+    #[cfg(not(any(target_env = "ohos", target_os = "android")))]
     {
         super::iokit_sim::inject_hid_touch(finger, phase, x, y, 0);
     }
@@ -2389,7 +2421,7 @@ fn sim_swipe(x1: f32, y1: f32, x2: f32, y2: f32, dur_ms: u64, hold_end_ms: u64) 
 
 #[cfg(unix)]
 fn sim_open_app_bundle(bundle_id: &str) -> bool {
-    #[cfg(target_env = "ohos")]
+    #[cfg(any(target_env = "ohos", target_os = "android"))]
     {
         extern "C" {
             fn hm_ios_simulator_open_app_c(bundle_id: *const std::ffi::c_char) -> bool;
@@ -2399,7 +2431,7 @@ fn sim_open_app_bundle(bundle_id: &str) -> bool {
         };
         unsafe { hm_ios_simulator_open_app_c(cstr.as_ptr()) }
     }
-    #[cfg(not(target_env = "ohos"))]
+    #[cfg(not(any(target_env = "ohos", target_os = "android")))]
     {
         !bundle_id.is_empty()
     }
@@ -2407,7 +2439,7 @@ fn sim_open_app_bundle(bundle_id: &str) -> bool {
 
 #[cfg(unix)]
 fn sim_set_location(lat: f64, lon: f64) {
-    #[cfg(target_env = "ohos")]
+    #[cfg(any(target_env = "ohos", target_os = "android"))]
     {
         extern "C" {
             fn hm_ios_simulator_set_host_location(
@@ -2450,7 +2482,7 @@ fn sim_set_location(lat: f64, lon: f64) {
             );
         }
     }
-    #[cfg(not(target_env = "ohos"))]
+    #[cfg(not(any(target_env = "ohos", target_os = "android")))]
     {
         let _ = (lat, lon);
     }

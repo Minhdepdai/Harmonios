@@ -503,6 +503,15 @@ fn sync_installed_guest_apps(ios_root: &Path, var_dir: &Path) -> bool {
     false
 }
 
+fn is_watchos_root(ios_root: &Path) -> bool {
+    let sv_path = ios_root.join("System/Library/CoreServices/SystemVersion.plist");
+    plist::Value::from_file(&sv_path)
+        .ok()
+        .and_then(|v| v.into_dictionary())
+        .and_then(|d| d.get("ProductName").and_then(plist::Value::as_string).map(|s| s == "Watch OS"))
+        .unwrap_or(false)
+}
+
 /// Heal stale/empty LaunchServices `.csstore` databases created before
 /// `installd` + `containermanagerd` (or ExtensionKit wallpaper `.appex`
 /// bundles) were present, or when installed user guest apps changed.
@@ -510,6 +519,7 @@ fn heal_stale_launchservices_csstore(
     var_dir: &Path,
     has_poster_appex_on_disk: bool,
     has_collections_poster: bool,
+    is_watchos: bool,
     force_rebuild: bool,
 ) {
     let mut candidate_cache_dirs: Vec<PathBuf> = vec![
@@ -528,7 +538,9 @@ fn heal_stale_launchservices_csstore(
         }
     }
 
-    let required_needles: &[&[u8]] = if !has_poster_appex_on_disk {
+    let required_needles: &[&[u8]] = if is_watchos {
+        &[b"com.apple.Carousel"]
+    } else if !has_poster_appex_on_disk {
         &[b"com.apple.springboard"]
     } else if has_collections_poster {
         &[
@@ -1092,16 +1104,19 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
         .and_then(|v| v.into_dictionary())
         .unwrap_or_default();
     let mut mobile_gp_changed = !mobile_gp_path.is_file();
-    if !mobile_gp.contains_key("AppleLocale") {
-        mobile_gp.insert("AppleLocale".into(), plist::Value::String("en_US".into()));
-        mobile_gp_changed = true;
-    }
-    if !mobile_gp.contains_key("AppleLanguages") {
-        mobile_gp.insert(
-            "AppleLanguages".into(),
-            plist::Value::Array(vec![plist::Value::String("en-US".into())]),
-        );
-        mobile_gp_changed = true;
+    if !mobile_gp.contains_key("AppleLocale") || !mobile_gp.contains_key("AppleLanguages") {
+        let (default_locale, default_langs) = resolve_default_host_locale_and_languages(ios_root);
+        if !mobile_gp.contains_key("AppleLocale") {
+            mobile_gp.insert("AppleLocale".into(), plist::Value::String(default_locale));
+            mobile_gp_changed = true;
+        }
+        if !mobile_gp.contains_key("AppleLanguages") {
+            mobile_gp.insert(
+                "AppleLanguages".into(),
+                plist::Value::Array(default_langs.into_iter().map(plist::Value::String).collect()),
+            );
+            mobile_gp_changed = true;
+        }
     }
     let has_keyboards = mobile_gp
         .get("AppleKeyboards")
@@ -1122,6 +1137,18 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
         );
         mobile_gp_changed = true;
     }
+    let buddy_lang = mobile_gp
+        .get("AppleLanguages")
+        .and_then(plist::Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(plist::Value::as_string)
+        .map(str::to_string)
+        .unwrap_or_else(|| "en-US".to_string());
+    let buddy_locale = mobile_gp
+        .get("AppleLocale")
+        .and_then(plist::Value::as_string)
+        .map(str::to_string)
+        .unwrap_or_else(|| "en_US".to_string());
     if mobile_gp_changed {
         let _ = plist::Value::Dictionary(mobile_gp).to_file_binary(&mobile_gp_path);
     }
@@ -1148,10 +1175,32 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     );
     buddy.insert("HSA2UpgradeMiniBuddy3Ran".into(), plist::Value::Boolean(true));
     buddy.insert("PaymentMiniBuddy4Ran".into(), plist::Value::Boolean(true));
-    buddy.insert("Language".into(), plist::Value::String("en-US".into()));
-    buddy.insert("Locale".into(), plist::Value::String("en_US".into()));
+    buddy.insert("Language".into(), plist::Value::String(buddy_lang));
+    buddy.insert("Locale".into(), plist::Value::String(buddy_locale));
     let _ = plist::Value::Dictionary(buddy)
         .to_file_binary(mobile_prefs.join("com.apple.purplebuddy.plist"));
+
+    // 3a. On watchOS, skip iPhone pairing setup via `com.apple.nanobuddy.plist`.
+    let is_watchos = is_watchos_root(ios_root);
+    if is_watchos {
+        let mut nanobuddy = plist::Dictionary::new();
+        nanobuddy.insert("ForceNoBuddy".into(), plist::Value::Boolean(true));
+        nanobuddy.insert("SetupDone".into(), plist::Value::Boolean(true));
+        let _ = plist::Value::Dictionary(nanobuddy)
+            .to_file_binary(mobile_prefs.join("com.apple.nanobuddy.plist"));
+    }
+
+    // 3b. One-time self-heal for existing RootFS extracts that missed empty `.lproj`
+    // directories (dropped by streaming extraction prior to this fix, or skipped by v1
+    // when a bundle already contained `Base.lproj`). Modern iOS 27 `.loctable` bundles
+    // omit `CFBundleLocalizations` from Info.plist and rely on empty `<locale>.lproj`
+    // dirs for `CFBundleCopyBundleLocalizations` discovery. When `.lproj` dirs are
+    // added (or when upgrading from v1), invalidate LaunchServices `.csstore` and
+    // SpringBoard's cached icon label bitmaps so Home Screen labels localize too.
+    let lproj_repaired = repair_missing_loctable_lproj_dirs(ios_root);
+    if lproj_repaired {
+        clear_springboard_label_caches(&var_dir);
+    }
 
     // 4. DataMigration completion plists (matching SystemVersion.plist ProductBuildVersion)
     seed_migration_plists(ios_root, &mobile_prefs);
@@ -1197,7 +1246,8 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
         &var_dir,
         has_poster_appex_on_disk,
         has_collections_poster,
-        guest_apps_changed,
+        is_watchos,
+        guest_apps_changed || lproj_repaired,
     );
 
     // 7. Ensure PosterBoard / wallpaper / statusbar daemons are not left disabled
@@ -1549,6 +1599,310 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     }
 }
 
+/// Normalize a BCP-47 host language tag (e.g. `zh-Hans-CN`, `zh_CN`, `en-Latn-US`)
+/// into the canonical Apple `AppleLanguages` tag format.
+fn normalize_apple_language_tag(raw: &str, host_region: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip POSIX encoding/modifiers such as `.UTF-8` or `@calendar=...`.
+    let base = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .split('@')
+        .next()
+        .unwrap_or(trimmed)
+        .replace('_', "-");
+    let parts: Vec<&str> = base.split('-').filter(|s| !s.is_empty()).collect();
+    let lang = parts.first()?.to_ascii_lowercase();
+    if !lang.chars().all(|c| c.is_ascii_alphabetic()) || lang.len() < 2 {
+        return None;
+    }
+    let mut script: Option<String> = None;
+    let mut region: Option<String> = None;
+    for part in &parts[1..] {
+        if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                let mut s = String::with_capacity(4);
+                s.push(first.to_ascii_uppercase());
+                for c in chars {
+                    s.push(c.to_ascii_lowercase());
+                }
+                script = Some(s);
+            }
+        } else if part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()) {
+            region = Some(part.to_ascii_uppercase());
+        }
+    }
+    let reg = region.or_else(|| {
+        let r = host_region.trim().to_ascii_uppercase();
+        (r.len() == 2 && r.chars().all(|c| c.is_ascii_alphabetic())).then_some(r)
+    });
+    if lang == "zh" {
+        let sc = script.unwrap_or_else(|| match reg.as_deref() {
+            Some("TW") | Some("HK") | Some("MO") => "Hant".to_string(),
+            _ => "Hans".to_string(),
+        });
+        return Some(match reg {
+            Some(r) => format!("zh-{sc}-{r}"),
+            None => format!("zh-{sc}"),
+        });
+    }
+    if let Some(r) = reg {
+        Some(format!("{lang}-{r}"))
+    } else {
+        Some(lang)
+    }
+}
+
+/// Derive a safe iOS `AppleLocale` identifier (e.g. `zh_CN`, `zh_TW`, `en_US`)
+/// from the host's primary language tag and region.
+fn derive_apple_locale(primary_lang: &str, host_region: &str) -> String {
+    let lang = primary_lang
+        .split('-')
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    let tag_region = primary_lang
+        .split('-')
+        .skip(1)
+        .find(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|p| p.to_ascii_uppercase());
+    let region = if host_region.len() == 2 && host_region.chars().all(|c| c.is_ascii_alphabetic()) {
+        host_region.to_ascii_uppercase()
+    } else if let Some(r) = tag_region {
+        r
+    } else if lang == "zh" {
+        if primary_lang.contains("Hant") {
+            "TW".to_string()
+        } else {
+            "CN".to_string()
+        }
+    } else {
+        "US".to_string()
+    };
+    format!("{lang}_{region}")
+}
+
+fn parse_host_locale_json(raw: &str) -> (String, String, Vec<String>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let locale = val
+        .get("locale")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let region = val
+        .get("region")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let languages = val
+        .get("languages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (locale, region, languages)
+}
+
+/// Resolve default `AppleLocale` and `AppleLanguages` for first boot from
+/// HarmonyOS host metadata (`host_locale.json` written by `HarmoniosSimulatorAbility`),
+/// falling back to `HM_HOST_LOCALE` / `HM_HOST_REGION` / `HM_HOST_LANGUAGES` env vars
+/// and finally `en_US` / `["en-US"]`.
+fn resolve_default_host_locale_and_languages(ios_root: &Path) -> (String, Vec<String>) {
+    let json_path = ios_root.join("System/Library/Caches/harmonios/host_locale.json");
+    let (mut locale_raw, mut region_raw, mut langs_raw) = std::fs::read_to_string(&json_path)
+        .ok()
+        .map(|s| parse_host_locale_json(&s))
+        .unwrap_or_default();
+
+    if locale_raw.is_empty() {
+        locale_raw = std::env::var("HM_HOST_LOCALE").unwrap_or_default();
+    }
+    if region_raw.is_empty() {
+        region_raw = std::env::var("HM_HOST_REGION").unwrap_or_default();
+    }
+    if langs_raw.is_empty() {
+        if let Ok(env_langs) = std::env::var("HM_HOST_LANGUAGES") {
+            langs_raw = env_langs
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+
+    let mut apple_langs: Vec<String> = Vec::new();
+    for raw in (!locale_raw.is_empty())
+        .then_some(locale_raw.as_str())
+        .into_iter()
+        .chain(langs_raw.iter().take(2).map(String::as_str))
+    {
+        if let Some(tag) = normalize_apple_language_tag(raw, &region_raw) {
+            if !apple_langs.iter().any(|existing| existing == &tag) {
+                apple_langs.push(tag);
+            }
+        }
+    }
+
+    if apple_langs.is_empty() {
+        return ("en_US".to_string(), vec!["en-US".to_string()]);
+    }
+    let apple_locale = derive_apple_locale(&apple_langs[0], &region_raw);
+    if !apple_langs.iter().any(|t| t == "en" || t.starts_with("en-")) {
+        apple_langs.push("en".to_string());
+    }
+    (apple_locale, apple_langs)
+}
+
+fn is_valid_locale_key(key: &str) -> bool {
+    if key.len() < 2 || key.len() > 16 || key == "LocProvenance" {
+        return false;
+    }
+    let bytes = key.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+fn repair_bundle_lproj_from_loctables(bundle_dir: &Path) -> u32 {
+    let mut created = 0u32;
+    let Ok(rd) = std::fs::read_dir(bundle_dir) else {
+        return 0;
+    };
+    let mut loctables = Vec::new();
+    let mut has_lproj = false;
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".lproj") && name_str != "Base.lproj" {
+            has_lproj = true;
+        } else if name_str.ends_with(".loctable") {
+            loctables.push(ent.path());
+        }
+    }
+    if has_lproj || loctables.is_empty() {
+        return 0;
+    }
+    // Prefer InfoPlist.loctable -> Localizable.loctable -> first remaining .loctable.
+    loctables.sort_by_key(|p| {
+        let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if n == "InfoPlist.loctable" {
+            0
+        } else if n == "Localizable.loctable" {
+            1
+        } else {
+            2
+        }
+    });
+    for lt in loctables {
+        let Ok(meta) = std::fs::metadata(&lt) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(val) = plist::Value::from_file(&lt) else {
+            continue;
+        };
+        let Some(dict) = val.as_dictionary() else {
+            continue;
+        };
+        let mut found_any = false;
+        for key in dict.keys() {
+            if !is_valid_locale_key(key) {
+                continue;
+            }
+            let lproj_dir = bundle_dir.join(format!("{key}.lproj"));
+            if !lproj_dir.exists() && std::fs::create_dir(&lproj_dir).is_ok() {
+                created += 1;
+                found_any = true;
+            }
+        }
+        if found_any {
+            break;
+        }
+    }
+    created
+}
+
+fn clear_springboard_label_caches(var_dir: &Path) {
+    let cache_dir = var_dir.join("mobile/Library/Caches/MappedImageCache");
+    let Ok(rd) = std::fs::read_dir(&cache_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with("com.apple.springboard-ContentCache_")
+            || name_str.starts_with("com.apple.springboard-LegibilityCache_")
+        {
+            let _ = std::fs::remove_dir_all(ent.path());
+        }
+    }
+}
+
+fn repair_missing_loctable_lproj_dirs(ios_root: &Path) -> bool {
+    let stamp_dir = ios_root.join("System/Library/Caches/harmonios");
+    let stamp = stamp_dir.join(".lproj_repaired_v2");
+    if stamp.is_file() {
+        return false;
+    }
+    let prev_v1_present = stamp_dir.join(".lproj_repaired_v1").is_file();
+    let containers = [
+        ("System/Library/CoreServices", ".app"),
+        ("System/Library/CoreServices", ".bundle"),
+        ("System/Library/PreferenceBundles", ".bundle"),
+        ("System/Library/PrivateFrameworks", ".framework"),
+        ("System/Library/Frameworks", ".framework"),
+        ("Applications", ".app"),
+    ];
+    let mut created_total = 0u32;
+    let mut bundles_scanned = 0u32;
+    for (rel, suffix) in containers {
+        let dir = ios_root.join(rel);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(suffix) {
+                continue;
+            }
+            let path = ent.path();
+            if !path.is_dir() {
+                continue;
+            }
+            bundles_scanned += 1;
+            created_total += repair_bundle_lproj_from_loctables(&path);
+        }
+    }
+    let _ = std::fs::create_dir_all(&stamp_dir);
+    let _ = std::fs::write(
+        &stamp,
+        format!("bundles_scanned={bundles_scanned} created_lproj_dirs={created_total}\n"),
+    );
+    created_total > 0 || prev_v1_present
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1735,6 +2089,163 @@ mod tests {
             !csstore.exists(),
             "csstore must be invalidated when guest HAP is uninstalled"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn host_locale_defaults_inject_zh_hans_cn_and_preserve_existing_user_prefs() {
+        let base = std::env::temp_dir().join(format!(
+            "hm_vpm_locale_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ios_root = base.join("ios-root");
+        let cache_dir = ios_root.join("System/Library/Caches/harmonios");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            cache_dir.join("host_locale.json"),
+            r#"{"locale":"zh-Hans-CN","region":"CN","languages":["zh-Hans-CN","en-Latn-US"]}"#,
+        )
+        .unwrap();
+
+        let (locale, langs) = resolve_default_host_locale_and_languages(&ios_root);
+        assert_eq!(locale, "zh_CN");
+        assert_eq!(langs, vec!["zh-Hans-CN", "en-US"]);
+
+        // First boot seeds host locale defaults.
+        seed_simulator_boot_preferences(&ios_root);
+        let gp_path = ios_root.join("private/var/mobile/Library/Preferences/.GlobalPreferences.plist");
+        let gp = plist::Value::from_file(&gp_path)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            gp.get("AppleLocale").and_then(plist::Value::as_string),
+            Some("zh_CN")
+        );
+        assert_eq!(
+            gp.get("AppleLanguages")
+                .and_then(plist::Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(plist::Value::as_string),
+            Some("zh-Hans-CN")
+        );
+
+        // User-chosen preference in Settings must NOT be overwritten on next boot.
+        let mut custom = gp;
+        custom.insert("AppleLocale".into(), plist::Value::String("ja_JP".into()));
+        custom.insert(
+            "AppleLanguages".into(),
+            plist::Value::Array(vec![plist::Value::String("ja-JP".into())]),
+        );
+        plist::Value::Dictionary(custom)
+            .to_file_binary(&gp_path)
+            .unwrap();
+        seed_simulator_boot_preferences(&ios_root);
+        let gp_after = plist::Value::from_file(&gp_path)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            gp_after.get("AppleLocale").and_then(plist::Value::as_string),
+            Some("ja_JP")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn loctable_repair_handles_base_lproj_and_invalidates_ls_and_sb_caches() {
+        let base = std::env::temp_dir().join(format!(
+            "hm_vpm_lproj_v2_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ios_root = base.join("ios-root");
+        let app_dir = ios_root.join("Applications/Maps.app");
+        std::fs::create_dir_all(app_dir.join("Base.lproj")).unwrap();
+        let mut lt = plist::Dictionary::new();
+        lt.insert("en".into(), plist::Value::Dictionary(plist::Dictionary::new()));
+        lt.insert("zh_CN".into(), plist::Value::Dictionary(plist::Dictionary::new()));
+        plist::Value::Dictionary(lt)
+            .to_file_binary(&app_dir.join("InfoPlist.loctable"))
+            .unwrap();
+
+        let stamp_dir = ios_root.join("System/Library/Caches/harmonios");
+        std::fs::create_dir_all(&stamp_dir).unwrap();
+        std::fs::write(stamp_dir.join(".lproj_repaired_v1"), "old\n").unwrap();
+
+        let var_dir = ios_root.join("private/var");
+        let ls_dir = var_dir.join("mobile/Containers/Data/InternalDaemon/ID/Library/Caches");
+        std::fs::create_dir_all(&ls_dir).unwrap();
+        let csstore = ls_dir.join("com.apple.LaunchServices-1-v2.csstore");
+        let known_good = ls_dir.join("com.apple.LaunchServices-1-v2.csstore.known_good");
+        std::fs::write(&csstore, b"stale").unwrap();
+        std::fs::write(&known_good, b"stale").unwrap();
+
+        let sb_cache = var_dir.join("mobile/Library/Caches/MappedImageCache");
+        let content_cache = sb_cache.join("com.apple.springboard-ContentCache_zh_CN_DefaultCache");
+        let legibility_cache = sb_cache.join("com.apple.springboard-LegibilityCache_zh_CN_DefaultCache");
+        let wallpaper_cache = sb_cache.join("Wallpaper");
+        std::fs::create_dir_all(&content_cache).unwrap();
+        std::fs::create_dir_all(&legibility_cache).unwrap();
+        std::fs::create_dir_all(&wallpaper_cache).unwrap();
+
+        assert!(repair_missing_loctable_lproj_dirs(&ios_root));
+        assert!(app_dir.join("zh_CN.lproj").is_dir());
+        assert!(app_dir.join("en.lproj").is_dir());
+
+        // Second run is a no-op.
+        assert!(!repair_missing_loctable_lproj_dirs(&ios_root));
+
+        // Cache invalidation clears ContentCache/LegibilityCache and preserves Wallpaper.
+        clear_springboard_label_caches(&var_dir);
+        assert!(!content_cache.exists());
+        assert!(!legibility_cache.exists());
+        assert!(wallpaper_cache.is_dir());
+
+        heal_stale_launchservices_csstore(&var_dir, false, false, false, true);
+        assert!(!csstore.exists());
+        assert!(!known_good.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watchos_boot_prep_seeds_nanobuddy_and_checks_carousel_csstore() {
+        let base = std::env::temp_dir().join(format!(
+            "hm_vpm_watchos_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ios_root = base.join("ios-root");
+        let core = ios_root.join("System/Library/CoreServices");
+        std::fs::create_dir_all(&core).unwrap();
+        let mut sv = plist::Dictionary::new();
+        sv.insert("ProductName".into(), plist::Value::String("Watch OS".into()));
+        sv.insert("ProductVersion".into(), plist::Value::String("27.2".into()));
+        sv.insert("ProductBuildVersion".into(), plist::Value::String("24S118".into()));
+        plist::Value::Dictionary(sv)
+            .to_file_binary(core.join("SystemVersion.plist"))
+            .unwrap();
+        assert!(is_watchos_root(&ios_root));
+
+        seed_simulator_boot_preferences(&ios_root);
+        let nb = plist::Value::from_file(
+            ios_root.join("private/var/mobile/Library/Preferences/com.apple.nanobuddy.plist"),
+        )
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
+        assert_eq!(nb.get("ForceNoBuddy").and_then(plist::Value::as_boolean), Some(true));
+        assert_eq!(nb.get("SetupDone").and_then(plist::Value::as_boolean), Some(true));
 
         let _ = std::fs::remove_dir_all(&base);
     }

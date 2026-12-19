@@ -4,7 +4,7 @@
 use super::vpm_proc;
 use super::{Process, TrapFrame};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const STAT64_SIZE: usize = 144;
 const MAX_PATH: usize = 1024;
@@ -191,8 +191,15 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
             None
         };
         if let Some(gp) = guest_path_slice {
-            let gp_str = String::from_utf8_lossy(gp);
-            let mnt = vpm_proc::mount_for_guest_path(&gp_str);
+            let gp_cow;
+            let gp_str = match std::str::from_utf8(gp) {
+                Ok(s) => s,
+                Err(_) => {
+                    gp_cow = String::from_utf8_lossy(gp);
+                    &gp_cow
+                }
+            };
+            let mnt = vpm_proc::mount_for_guest_path(gp_str);
             bytes[0..4].copy_from_slice(&(mnt.fsid as u32).to_le_bytes());
             let trimmed = gp_str.trim_end_matches('/');
             let is_vol_root = trimmed.is_empty() || trimmed == mnt.on || trimmed == "/var";
@@ -393,14 +400,14 @@ const MAX_INODE_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Default)]
 struct InodePathCache {
-    entries: HashMap<(i32, u64), String>,
-    path_to_ino: HashMap<(i32, String), u64>,
+    entries: HashMap<(i32, u64), Arc<str>>,
+    path_to_ino: HashMap<i32, HashMap<Arc<str>, u64>>,
     order: VecDeque<(i32, u64)>,
 }
 
-fn inode_path_cache() -> &'static Mutex<InodePathCache> {
-    static CACHE: OnceLock<Mutex<InodePathCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(InodePathCache::default()))
+fn inode_path_cache() -> &'static RwLock<InodePathCache> {
+    static CACHE: OnceLock<RwLock<InodePathCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(InodePathCache::default()))
 }
 
 pub(crate) fn record_inode_path(fsid: i32, ino: u64, guest_path: &str) {
@@ -415,28 +422,51 @@ pub(crate) fn record_inode_path(fsid: i32, ino: u64, guest_path: &str) {
     if trimmed.is_empty() || trimmed.len() >= MAX_PATH {
         return;
     }
-    let Ok(mut cache) = inode_path_cache().lock() else {
+    let key = (fsid, ino);
+    // Fast-path read lock: most repeated stat/getattrlist calls hit an unchanged entry.
+    if let Ok(cache) = inode_path_cache().read() {
+        if let Some(existing) = cache.entries.get(&key) {
+            if existing.as_ref() == trimmed {
+                return;
+            }
+        }
+    }
+    let Ok(mut cache) = inode_path_cache().write() else {
         return;
     };
-    let key = (fsid, ino);
-    if let Some(existing) = cache.entries.get_mut(&key) {
-        if existing != trimmed {
-            let old = std::mem::replace(existing, trimmed.to_string());
-            cache.path_to_ino.remove(&(fsid, old));
-            cache.path_to_ino.insert((fsid, trimmed.to_string()), ino);
+    if let Some(existing) = cache.entries.get(&key) {
+        if existing.as_ref() == trimmed {
+            return;
         }
+        let old = existing.clone();
+        if let Some(by_path) = cache.path_to_ino.get_mut(&fsid) {
+            by_path.remove(old.as_ref());
+        }
+        let owned: Arc<str> = Arc::from(trimmed);
+        cache
+            .path_to_ino
+            .entry(fsid)
+            .or_default()
+            .insert(owned.clone(), ino);
+        cache.entries.insert(key, owned);
         return;
     }
     if cache.entries.len() >= MAX_INODE_CACHE_ENTRIES {
         while let Some(evict_key) = cache.order.pop_front() {
             if let Some(evicted_path) = cache.entries.remove(&evict_key) {
-                cache.path_to_ino.remove(&(evict_key.0, evicted_path));
+                if let Some(by_path) = cache.path_to_ino.get_mut(&evict_key.0) {
+                    by_path.remove(evicted_path.as_ref());
+                }
                 break;
             }
         }
     }
-    let owned = trimmed.to_string();
-    cache.path_to_ino.insert((fsid, owned.clone()), ino);
+    let owned: Arc<str> = Arc::from(trimmed);
+    cache
+        .path_to_ino
+        .entry(fsid)
+        .or_default()
+        .insert(owned.clone(), ino);
     cache.entries.insert(key, owned);
     cache.order.push_back(key);
 }
@@ -448,16 +478,16 @@ pub(crate) fn lookup_inode_path(fsid: i32, ino: u64) -> Option<String> {
         }
     }
     inode_path_cache()
-        .lock()
+        .read()
         .ok()
-        .and_then(|cache| cache.entries.get(&(fsid, ino)).cloned())
+        .and_then(|cache| cache.entries.get(&(fsid, ino)).map(|s| s.to_string()))
 }
 
 fn lookup_path_inode(fsid: i32, guest_path: &str) -> Option<u64> {
     inode_path_cache()
-        .lock()
+        .read()
         .ok()
-        .and_then(|cache| cache.path_to_ino.get(&(fsid, guest_path.to_string())).copied())
+        .and_then(|cache| cache.path_to_ino.get(&fsid)?.get(guest_path).copied())
 }
 
 fn resolve_parent_inode(process: &Process, fsid: i32, trimmed: &[u8]) -> u64 {
@@ -538,6 +568,7 @@ fn pack_attrlist_record(
     list: &[u8; 24],
     flags: u64,
     is_bulk: bool,
+    precomputed_parent_ino: Option<u64>,
     out: &mut [u8],
 ) -> Result<usize, u32> {
     if u16::from_le_bytes(list[..2].try_into().unwrap()) != 5 {
@@ -724,8 +755,15 @@ fn pack_attrlist_record(
         return Err(45);
     }
 
-    let path_str = String::from_utf8_lossy(guest_path);
-    let mnt = vpm_proc::mount_for_guest_path(&path_str);
+    let path_cow;
+    let path_str = match std::str::from_utf8(guest_path) {
+        Ok(s) => s,
+        Err(_) => {
+            path_cow = String::from_utf8_lossy(guest_path);
+            &path_cow
+        }
+    };
+    let mnt = vpm_proc::mount_for_guest_path(path_str);
     let is_data_vol = path_str == "/private/var"
         || path_str.starts_with("/private/var/")
         || path_str == "/var"
@@ -832,6 +870,8 @@ fn pack_attrlist_record(
     }
     let parent_ino: u64 = if is_vol_root {
         1
+    } else if let Some(p_ino) = precomputed_parent_ino {
+        p_ino
     } else if (returned & (PAROBJID | PARENT_ID)) != 0 {
         resolve_parent_inode(process, mnt.fsid, trimmed)
     } else {
@@ -1078,7 +1118,7 @@ fn pack_attrlist_record(
                 };
                 if oerr == 0 && host_dir >= 0 {
                     let mut total = 0u32;
-                    let mut dir_buf = [0u8; 4096];
+                    let mut dir_buf = vec![0u8; 24576];
                     loop {
                         let mut nbytes = 0usize;
                         let mut pos = 0i64;
@@ -1272,6 +1312,7 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         &list,
         flags,
         false,
+        None,
         &mut bytes,
     ) {
         Ok(n) => n,
@@ -1357,6 +1398,7 @@ pub(super) fn fgetattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> 
         &list,
         flags,
         false,
+        None,
         &mut bytes,
     ) {
         Ok(n) => n,
@@ -1435,6 +1477,7 @@ pub(super) fn getattrlistat(process: &Process, frame: &TrapFrame) -> Option<u32>
         &list,
         flags,
         false,
+        None,
         &mut bytes,
     ) {
         Ok(n) => n,
@@ -1512,8 +1555,60 @@ pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Re
     let mut out_used = 0usize;
     let mut count = 0u64;
     let mut rec_buf = vec![0u8; MAX_PATH * 2 + 512];
-    let mut raw_dir = vec![0u8; 4096];
+    let mut raw_dir = vec![0u8; 24576];
+    let mut out_batch: Vec<u8> = Vec::with_capacity(cap.min(64 * 1024));
+    let mut child_path: Vec<u8> = Vec::with_capacity(dir_guest.len() + 64);
+    if dir_guest != b"/" {
+        child_path.extend_from_slice(dir_guest);
+    }
+    child_path.push(b'/');
+    let child_base_len = child_path.len();
     let rec_flags = 1u64 | (flags & 0x8); // FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS
+
+    let requested_cmn = u32::from_le_bytes(list[4..8].try_into().unwrap());
+    let precomputed_parent_ino = if (requested_cmn & (0x0000_0080 | 0x0400_0000)) != 0 {
+        // Resolve the shared parent directory inode once for the entire bulk batch.
+        let dir_cow;
+        let dir_str = match std::str::from_utf8(dir_guest) {
+            Ok(s) => s,
+            Err(_) => {
+                dir_cow = String::from_utf8_lossy(dir_guest);
+                &dir_cow
+            }
+        };
+        let dir_mnt = vpm_proc::mount_for_guest_path(dir_str);
+        if dir_guest == dir_mnt.on.as_bytes() || dir_guest == b"/var" {
+            Some(2)
+        } else if let Some(cached) = lookup_path_inode(dir_mnt.fsid, dir_str) {
+            Some(cached)
+        } else {
+            let mut parent_meta = [0u8; STAT64_SIZE];
+            let p_err = unsafe {
+                stat(
+                    process.host_context,
+                    host_fd,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    parent_meta.as_mut_ptr(),
+                    parent_meta.len(),
+                )
+            };
+            if p_err == 0 {
+                let p_ino = u64::from_le_bytes(parent_meta[8..16].try_into().unwrap());
+                if p_ino > 2 {
+                    record_inode_path(dir_mnt.fsid, p_ino, dir_str);
+                }
+                Some(if p_ino != 0 { p_ino } else { 2 })
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut deferred_err: Option<u32> = None;
 
     loop {
         if pending.is_empty() {
@@ -1561,11 +1656,7 @@ pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Re
         let Some(name) = pending.pop_front() else {
             break;
         };
-        let mut child_path = Vec::with_capacity(dir_guest.len() + 1 + name.len());
-        if dir_guest != b"/" {
-            child_path.extend_from_slice(dir_guest);
-        }
-        child_path.push(b'/');
+        child_path.truncate(child_base_len);
         child_path.extend_from_slice(&name);
         if child_path.len() >= MAX_PATH {
             continue;
@@ -1592,6 +1683,7 @@ pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Re
             &list,
             rec_flags,
             true,
+            precomputed_parent_ino,
             &mut rec_buf,
         ) else {
             continue;
@@ -1603,38 +1695,36 @@ pub(super) fn getattrlistbulk(process: &Process, frame: &TrapFrame) -> Option<Re
         if out_used + adv > cap {
             pending.push_front(name);
             if count == 0 {
-                if let Ok(mut map) = bulk_dir_cache().lock() {
-                    map.insert((process.pid, host_fd), pending);
-                }
-                return Some(Err(34)); // ERANGE
+                deferred_err = Some(34); // ERANGE
             }
             break;
         }
         rec_buf[len..adv].fill(0);
         rec_buf[..4].copy_from_slice(&(adv as u32).to_le_bytes());
-        if unsafe {
-            copy_out(
-                process.host_context,
-                output + out_used as u64,
-                rec_buf.as_ptr(),
-                adv,
-            )
-        } != 0
-        {
-            pending.push_front(name);
+        out_batch.extend_from_slice(&rec_buf[..adv]);
+        out_used += adv;
+        count += 1;
+    }
+
+    if !out_batch.is_empty()
+        && unsafe { copy_out(process.host_context, output, out_batch.as_ptr(), out_batch.len()) }
+            != 0
+    {
+        if !pending.is_empty() {
             if let Ok(mut map) = bulk_dir_cache().lock() {
                 map.insert((process.pid, host_fd), pending);
             }
-            return Some(Err(EFAULT));
         }
-        out_used += adv;
-        count += 1;
+        return Some(Err(EFAULT));
     }
 
     if !pending.is_empty() {
         if let Ok(mut map) = bulk_dir_cache().lock() {
             map.insert((process.pid, host_fd), pending);
         }
+    }
+    if let Some(err) = deferred_err {
+        return Some(Err(err));
     }
     Some(Ok(count))
 }
@@ -2018,7 +2108,7 @@ pub(super) fn write(
             }
             return Ok(0);
         }
-        let chunk_cap = total.min(16384);
+        let chunk_cap = total.min(65536);
         let mut bytes = vec![0u8; chunk_cap];
         let mut total_written = 0usize;
         while total_written < total {
@@ -3288,7 +3378,7 @@ mod tests {
         let cmn: u32 = 0x8000_0000 | 0x0000_0080 | 0x0200_0000 | 0x0400_0000;
         list[4..8].copy_from_slice(&cmn.to_le_bytes());
         let mut rec_buf = [0u8; 128];
-        let used = pack_attrlist_record(&process, child, &meta, &list, 0, true, &mut rec_buf)
+        let used = pack_attrlist_record(&process, child, &meta, &list, 0, true, None, &mut rec_buf)
             .expect("pack_attrlist_record succeeds");
         // Layout: 4B len + 20B returned set + 8B PAROBJID + 8B FILE_ID + 8B PARENT_ID = 48B
         assert_eq!(used, 48);
@@ -3312,6 +3402,7 @@ mod tests {
             &list,
             0,
             true,
+            None,
             &mut mobile_buf,
         )
         .expect("volume root child packs parent_ino=2");

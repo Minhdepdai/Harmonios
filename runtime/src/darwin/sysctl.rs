@@ -233,6 +233,9 @@ pub(crate) fn device_board_for_model(model: &str) -> (&'static str, &'static str
         "iPad14,8" => ("J607AP", "J607"),
         "iPad16,1" => ("J410AP", "J410"),
         "iPad13,18" => ("J271AP", "J271"),
+        "Watch7,1" | "Watch7,3" => ("N207sAP", "N207s"),
+        "Watch7,2" | "Watch7,4" => ("N208sAP", "N208s"),
+        "Watch7,5" => ("N210AP", "N210"),
         _ => ("", ""),
     }
 }
