@@ -12,6 +12,23 @@ export default class InstallerAbility extends UIAbility {
   private readonly avoidAreaListener = (): void => {
     this.updateAvoidArea();
   };
+  private readonly windowSizeListener = (size: window.Size): void => {
+    this.updateBreakpoint(size.width);
+  };
+
+  private updateBreakpoint(widthPx: number): void {
+    const mainWindow = this.mainWindow;
+    if (!mainWindow || widthPx <= 0) {
+      return;
+    }
+    try {
+      const uiCtx = mainWindow.getUIContext();
+      const widthVp = uiCtx.px2vp(widthPx);
+      const bp = widthVp >= 840 ? 'lg' : (widthVp >= 600 ? 'md' : 'sm');
+      AppStorage.setOrCreate('windowWidthVp', widthVp);
+      AppStorage.setOrCreate('currentBreakpoint', bp);
+    } catch (_) {}
+  }
 
   private updateAvoidArea(): void {
     const mainWindow = this.mainWindow;
@@ -232,7 +249,9 @@ export default class InstallerAbility extends UIAbility {
         mainWindow.setWindowLayoutFullScreen(true);
         this.updateSystemBars();
         this.updateAvoidArea();
+        this.updateBreakpoint(mainWindow.getWindowProperties().windowRect.width);
         mainWindow.on('avoidAreaChange', this.avoidAreaListener);
+        mainWindow.on('windowSizeChange', this.windowSizeListener);
       } catch (e) {
         hilog.warn(DOMAIN, 'HmInstaller', 'Window setup warning: %{public}s', String(e));
       }
@@ -241,6 +260,7 @@ export default class InstallerAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     this.mainWindow?.off('avoidAreaChange', this.avoidAreaListener);
+    this.mainWindow?.off('windowSizeChange', this.windowSizeListener);
     this.mainWindow = undefined;
   }
 

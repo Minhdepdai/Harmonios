@@ -95,6 +95,7 @@ import { EnvGridCell } from '../components/EnvGridCell';
 struct Index {
   @StorageLink('safeTop') safeTop: number = 0;
   @StorageLink('safeBottom') safeBottom: number = 0;
+  @StorageProp('currentBreakpoint') currentBreakpoint: string = 'sm';
   @StorageLink('incomingPkgSeq') @Watch('onIncomingPkgChanged') incomingPkgSeq: number = 0;
   @StorageProp('appLanguageMode') appLanguageMode: AppLanguageMode = 'default';
   @StorageProp('appLangSeq') @Watch('onAppLangChanged') appLangSeq: number = 0;
@@ -4922,6 +4923,316 @@ struct Index {
     })
   }
 
+  private isSplitLayout(): boolean {
+    return this.currentBreakpoint === 'md' || this.currentBreakpoint === 'lg';
+  }
+
+  private sidebarWidthVp(): number {
+    return this.currentBreakpoint === 'lg' ? 248 : 212;
+  }
+
+  @Builder
+  private sidebarNavItem(idx: number, label: ResourceStr, icon: Resource, activeIcon: Resource) {
+    Row({ space: 12 }) {
+      SymbolGlyph(this.activeTab === idx ? activeIcon : icon)
+        .fontSize(20)
+        .fontColor([this.activeTab === idx
+          ? $r('sys.color.ohos_id_color_emphasize')
+          : $r('app.color.text_secondary')])
+        .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_OPACITY)
+      Text(label)
+        .fontSize(15)
+        .fontWeight(this.activeTab === idx ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.activeTab === idx
+          ? $r('sys.color.ohos_id_color_emphasize')
+          : $r('app.color.text_primary'))
+        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .height(44)
+    .padding({ left: 14, right: 14 })
+    .borderRadius(12)
+    .backgroundColor(this.activeTab === idx ? $r('app.color.inset_background') : Color.Transparent)
+    .onClick(() => {
+      if (!this.isCriticalJobLocked()) {
+        this.activeTab = idx;
+      } else {
+        this.showToast(this.tr($r('app.string.toast_critical_job_switch_tab')));
+      }
+    })
+  }
+
+  @Builder
+  private sidebarWizardStepItem(idx: number, label: Resource) {
+    Row({ space: 10 }) {
+      Text(`${idx + 1}`)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.setupStep === idx
+          ? Color.White
+          : $r('app.color.text_secondary'))
+        .textAlign(TextAlign.Center)
+        .width(22)
+        .height(22)
+        .borderRadius(11)
+        .backgroundColor(this.setupStep === idx
+          ? $r('sys.color.ohos_id_color_emphasize')
+          : $r('app.color.inset_background'))
+      Text(label)
+        .fontSize(14.5)
+        .fontWeight(this.setupStep === idx ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.setupStep === idx
+          ? $r('app.color.text_primary')
+          : $r('app.color.text_secondary'))
+        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .height(42)
+    .padding({ left: 12, right: 12 })
+    .borderRadius(12)
+    .backgroundColor(this.setupStep === idx ? $r('app.color.inset_background') : Color.Transparent)
+    .onClick(() => this.tryNavigateSetupStep(idx))
+  }
+
+  @Builder
+  private splitSidebarPanel() {
+    Column({ space: 12 }) {
+      // Brand & Title
+      Column({ space: 8 }) {
+        Text($r('app.string.InstallerAbility_label'))
+          .fontSize(20)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+        // Device Connection Badge
+        Row({ space: 6 }) {
+          Row()
+            .width(7)
+            .height(7)
+            .borderRadius(4)
+            .backgroundColor(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
+          Text(this.connecting
+            ? $r('app.string.common_connecting')
+            : (this.isConnected()
+              ? (this.snapshot?.device.model || $r('app.string.common_connected'))
+              : $r('app.string.common_disconnected')))
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.isConnected() ? $r('app.color.status_success') : $r('app.color.status_warning'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .height(30)
+        .padding({ left: 10, right: 10 })
+        .backgroundColor($r('app.color.inset_background'))
+        .borderRadius(10)
+        .onClick(() => {
+          if (this.isDailyMode()) {
+            this.activeTab = 2;
+          } else {
+            this.tryNavigateSetupStep(0);
+          }
+        })
+      }
+      .width('100%')
+      .padding({ left: 4, right: 4, bottom: 6 })
+
+      // Primary Navigation / Wizard Steps
+      if (this.isDailyMode()) {
+        Column({ space: 4 }) {
+          this.sidebarNavItem(0, $r('app.string.tab_apps'), $r('sys.symbol.house'), $r('sys.symbol.house_fill'))
+          this.sidebarNavItem(1, $r('app.string.tab_env'), $r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_grid_2x2'))
+          this.sidebarNavItem(2, $r('app.string.tab_settings'), $r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'))
+        }
+        .width('100%')
+      } else {
+        Column({ space: 4 }) {
+          this.sidebarWizardStepItem(0, $r('app.string.wizard_step_connect'))
+          this.sidebarWizardStepItem(1, $r('app.string.wizard_step_sign'))
+          this.sidebarWizardStepItem(2, $r('app.string.wizard_step_env'))
+        }
+        .width('100%')
+      }
+
+      Blank()
+
+      // Bottom Task Dock & Primary Action inside sidebar
+      if (this.shouldShowTaskDock()) {
+        this.globalTaskDock()
+      }
+
+      if (this.isDailyMode()) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.play_fill'))
+              .fontSize(17)
+              .fontColor([Color.White])
+            Text('启动模拟器')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          }
+        }
+        .width('100%')
+        .height(44)
+        .borderRadius(12)
+        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+        .onClick(() => this.onOpenHarmonios())
+      } else {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 6 }) {
+            if (this.exportingLogs) {
+              LoadingProgress()
+                .width(14)
+                .height(14)
+                .color($r('app.color.text_secondary'))
+            }
+            Text(this.exportingLogs ? $r('app.string.topbar_collecting') : $r('app.string.topbar_logs'))
+              .fontSize(13.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_secondary'))
+          }
+        }
+        .width('100%')
+        .height(40)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.inset_background'))
+        .enabled(!this.exportingLogs)
+        .onClick(() => this.onExportAndShareLogs())
+      }
+    }
+    .width(this.sidebarWidthVp())
+    .height('100%')
+    .padding({
+      left: 14,
+      right: 14,
+      top: Math.max(18, this.safeTop + 12),
+      bottom: Math.max(18, this.safeBottom + 12)
+    })
+    .backgroundColor($r('app.color.card_background'))
+    .border({ width: { right: 0.5 }, color: $r('app.color.glass_rim') })
+    .bindSheet(this.taskSheetVisible, this.taskDetailSheet(), {
+      height: SheetSize.MEDIUM,
+      showClose: false,
+      dragBar: true,
+      blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+      onDisappear: () => {
+        this.taskSheetVisible = false;
+      }
+    })
+  }
+
+  @Builder
+  private splitMainLayout() {
+    Row({ space: 0 }) {
+      this.splitSidebarPanel()
+
+      Column({ space: 0 }) {
+        // Right Content Top Bar
+        Row({ space: 12 }) {
+          Text(this.isDailyMode() ? this.dailyTabTitle() : $r('app.string.InstallerAbility_label'))
+            .fontSize(26)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Blank()
+
+          if (this.isDailyMode() && this.activeTab === 0) {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              SymbolGlyph($r('sys.symbol.plus'))
+                .fontSize(20)
+                .fontColor([$r('app.color.text_primary')])
+            }
+            .width(36)
+            .height(36)
+            .backgroundColor($r('app.color.inset_background'))
+            .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
+            .onClick(() => this.onPickAndInstallIpa())
+          }
+        }
+        .width('100%')
+        .height(Math.max(60, this.safeTop + 56))
+        .padding({
+          left: this.currentBreakpoint === 'lg' ? 28 : 20,
+          right: this.currentBreakpoint === 'lg' ? 28 : 20,
+          top: Math.max(8, this.safeTop)
+        })
+        .alignItems(VerticalAlign.Center)
+
+        // Right Scrollable Detail Canvas (centered with maxWidth for wide 2-in-1 displays)
+        Scroll() {
+          Column({ space: 16 }) {
+            if (this.isDailyMode()) {
+              if (this.activeTab === 0) {
+                this.appsTab()
+              } else if (this.activeTab === 1) {
+                this.envTab()
+              } else {
+                this.settingsTab()
+              }
+            } else {
+              if (this.setupStep === 0) {
+                this.wizardConnectStep()
+              } else if (this.setupStep === 1) {
+                this.wizardSignStep()
+              } else {
+                this.wizardFirmwareStep()
+              }
+            }
+          }
+          .width('100%')
+          .constraintSize({ maxWidth: 960 })
+          .padding({
+            left: this.currentBreakpoint === 'lg' ? 28 : 20,
+            right: this.currentBreakpoint === 'lg' ? 28 : 20,
+            top: 4,
+            bottom: Math.max(28, this.safeBottom + 20)
+          })
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .scrollBar(BarState.Auto)
+        .align(Alignment.Top)
+        .bindSheet(this.rootfsTreeSheetVisible, this.rootfsTreePickerSheet(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          dragBar: true,
+          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+          onDisappear: () => {
+            if (this.rootfsTreeSheetVisible) {
+              this.onDismissRootfsTreePicker(true);
+            }
+          }
+        })
+      }
+      .layoutWeight(1)
+      .height('100%')
+      .backgroundColor($r('app.color.page_background'))
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor($r('app.color.page_background'))
+    .bindSheet(this.authSheetVisible, this.huaweiAuthSheet(), {
+      height: SheetSize.LARGE,
+      showClose: false,
+      onDisappear: () => {
+        if (this.authSheetVisible) {
+          cancelHuaweiSign();
+          this.authSheetVisible = false;
+          this.authUrl = '';
+        }
+      }
+    })
+  }
+
   private dailyTabTitle(): Resource {
     if (this.activeTab === 1) return $r('app.string.tab_env');
     if (this.activeTab === 2) return $r('app.string.tab_settings');
@@ -4929,6 +5240,9 @@ struct Index {
   }
 
   build() {
+    if (this.isSplitLayout()) {
+      this.splitMainLayout()
+    } else {
     Stack({ alignContent: Alignment.TopStart }) {
       // Layer 1: Full-bleed Scrollable Canvas (scrolls cleanly behind frosted top & bottom bars)
       Scroll() {
@@ -5165,5 +5479,6 @@ struct Index {
         }
       }
     })
+    }
   }
 }

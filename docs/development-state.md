@@ -1,3 +1,15 @@
+### 2026-12-20 适配平板与二合一电脑左右分栏布局（`ohos-installer`，待真机验证）
+
+- **参考鸿蒙官方「一次开发，多端部署」规范**：不按设备类型硬编码，统一按窗口宽度断点 `sm`（`< 600vp`）/ `md`（`600–839vp`）/ `lg`（`>= 840vp`）响应式切换布局。
+- **改动**：
+  - [module.json5](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/module.json5#L7-L11)：`deviceTypes` 新增 `"2in1"`。
+  - [InstallerAbility.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/entryability/InstallerAbility.ets)：注册/注销 `windowSizeChange` 监听，实时换算 `vp` 并写入 `AppStorage`（`currentBreakpoint`、`windowWidthVp`）。
+  - [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)：
+    - **`sm`（手机）**：保持现有悬浮毛玻璃底部 Dock + 圆形启动按钮布局完全不变。
+    - **`md` / `lg`（平板 / 折叠屏展开 / 二合一电脑）**：新增左右分栏 `splitMainLayout()`；左侧固定侧边栏（`md` `212vp` / `lg` `248vp`）包含标题、连接状态胶囊、垂直主导航（日常模式 `应用`/`环境`/`设置`）或垂直向导步骤（引导模式）、任务条与全宽「启动模拟器」按钮；右侧为带独立顶栏的滚动内容区（`maxWidth: 960` 居中适配宽屏）。
+- **已验证**：`ohos-installer` `assembleHap` `BUILD SUCCESSFUL`（注：`2in1` 上 `setWindowSystemBarProperties` 提示 API 不可用，已在 `try/catch` 内安全处理）。
+- **待验证**：尚未在平板 / 二合一真机或模拟器窗口上实测分栏与窗口缩放切换。
+
 ### 2026-12-20 修复安装 watchOS/非主模拟器固件未做目录隔离（严重防误删）
 
 - **严重问题**：`ohos-installer` 的 IPSW 导入流程（`startImportIpsw` → `hm_ohos_inst_start_import_ipsw` → `run_import_ipsw_and_install_env_inner`）未透传当前选中 VM 实例的 `rootDir` / `osType`，内部 `prepare_clean_ios_root_for_full_stream`、`spawn_double_buffered_shard_pusher` 与 `sync_ios_root_sharded` 全部硬编码操作 `data/storage/el2/base/files/ios-root`，安装 watchOS 等非主实例时会直接清理主模拟器 `ios-root` 并覆盖主 `sysroot` / `iossystm.hsp`。
