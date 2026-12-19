@@ -33,10 +33,10 @@ export default defineConfig({
       label: '简体中文',
       lang: 'zh-CN',
       title: 'Harmonios 果易通',
-      description: '在 HarmonyOS 6.0+ 设备上原生执行 ARM64 iOS 应用的开源兼容层运行时。',
+      description: '基于同一套原生 ARM64 核心架构，在 HarmonyOS 6.0+ 与 Android 上运行 iOS 应用的开源兼容层运行时。',
       head: [
         ['meta', { property: 'og:title', content: 'Harmonios 果易通 — 跨越系统，原生抵达' }],
-        ['meta', { property: 'og:description', content: '在 HarmonyOS 上原生运行 iOS 应用，加入「Swarm It」开源计划共建果易通。' }]
+        ['meta', { property: 'og:description', content: '一套底层核心同时驱动 HarmonyOS（主平台）与 Android（ARM64），原生运行 iOS 应用。' }]
       ],
       themeConfig: {
         nav: [
@@ -80,7 +80,7 @@ export default defineConfig({
         darkModeSwitchLabel: '外观',
         footer: {
           message: '「Swarm It」开源计划 · 加油华为，加油 China',
-          copyright: 'Copyright © 2026 Harmonios contributors'
+          copyright: 'Copyright (C) 2026 the Harmonios authors (each commit\'s author, in the git history).'
         }
       }
     },
@@ -90,10 +90,10 @@ export default defineConfig({
       lang: 'en-US',
       link: '/en/',
       title: 'Harmonios',
-      description: 'An open-source native ARM64 iOS compatibility runtime for HarmonyOS 6.0+.',
+      description: 'An open-source native ARM64 iOS compatibility runtime for HarmonyOS 6.0+ and Android on one shared core.',
       head: [
-        ['meta', { property: 'og:title', content: 'Harmonios — Native iOS Runtime for HarmonyOS' }],
-        ['meta', { property: 'og:description', content: 'Run ARM64 iOS apps natively on HarmonyOS. Join the Swarm It open-source initiative.' }]
+        ['meta', { property: 'og:title', content: 'Harmonios — Native iOS Runtime for HarmonyOS & Android' }],
+        ['meta', { property: 'og:description', content: 'Run ARM64 iOS apps natively on HarmonyOS (primary) and Android with one shared Rust/C++20 core.' }]
       ],
       themeConfig: {
         nav: [
@@ -133,7 +133,7 @@ export default defineConfig({
         },
         footer: {
           message: 'Built for the space between platforms · Swarm It Initiative',
-          copyright: 'Copyright © 2026 Harmonios contributors'
+          copyright: 'Copyright (C) 2026 the Harmonios authors (each commit\'s author, in the git history).'
         }
       }
     }

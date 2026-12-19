@@ -17,8 +17,8 @@ description: Join developers and AI coding agents to improve Harmonios compatibi
    Get more iOS apps and `.ipa` packages booting, rendering, and running reliably on HarmonyOS.
 2. **Performance (Top Priority)**
    Continuously optimize **graphics (Metal → Vulkan)**, **CPU scheduling**, and **memory usage (RSS / PSS / VMA / Swap)**.
-3. **More HarmonyOS 6.0+ Devices**
-   Even among HarmonyOS 6.0+ phones, CPU instruction sets and GPU Vulkan feature support differ significantly:
+3. **More Devices (HarmonyOS 6.0+ Primary, Android ARM64 Supported)**
+   One shared `runtime/` + `native/` core powers both **HarmonyOS 6.0+** and **Android (ARM64)**. Even across supported devices, CPU instruction sets and GPU Vulkan feature support differ significantly:
    - **Newer GPUs**: may opt into supported Vulkan extensions for higher performance.
    - **Older Device Compatibility**: every new feature **must be capability-gated** so older and baseline devices remain stable.
 

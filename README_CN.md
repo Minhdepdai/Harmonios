@@ -4,11 +4,11 @@
 
 # Harmonios（果易通）
 
-**在 HarmonyOS 上原生执行 ARM64 iOS 系统与应用的兼容层运行时**
+**基于同一套原生 ARM64 核心架构，运行在 HarmonyOS 与 Android 上的 iOS 兼容层运行时**
 
 [English](README.md) | **简体中文**
 
-[![Platform](https://img.shields.io/badge/Platform-HarmonyOS%206.0%2B%20(API%2020%2B)-0A59F7?style=flat-square)](https://developer.huawei.com/)
+[![Platform](https://img.shields.io/badge/Platform-HarmonyOS%206.0%2B%20%7C%20Android%20(ARM64)-0A59F7?style=flat-square)](https://github.com/oboard/Harmonios)
 [![Arch](https://img.shields.io/badge/Arch-ARM64%20%2F%20ARM64e-333333?style=flat-square)](#aot-与-pac-安全边界)
 [![Core](https://img.shields.io/badge/Core-Rust%20%2B%20C%2B%2B20%20%2B%20ArkTS-DEA584?style=flat-square)](#系统架构)
 [![Graphics](https://img.shields.io/badge/Graphics-Metal%20%E2%86%92%20Vulkan-AC162C?style=flat-square)](#真机性能实测)
@@ -23,14 +23,14 @@
 
 ## 简介
 
-**Harmonios（果易通）** 是一个面向 HarmonyOS 设备的 Darwin / iOS 原生兼容层与虚拟进程管理（VPM）运行时。它通过将用户合法持有的 iOS 系统镜像、共享缓存（`dyld_shared_cache`）与 ARM64 Mach-O 应用封装为 HarmonyOS 可执行的签名 ELF，在 ARM64 CPU 上**原生执行**（非指令解释器或动态二进制翻译），并借助 Rust 实现的 Darwin/XNU 内核兼容层与 Metal → Vulkan 图形转译管线，在鸿蒙设备上运行完整的 iOS 桌面环境（`SpringBoard` / `backboardd` / `PosterBoard`）与第三方应用。
+**Harmonios（果易通）** 是一个面向 **HarmonyOS（主平台）** 并同时支持 **Android（ARM64）** 的跨平台 Darwin / iOS 原生兼容层与虚拟进程管理（VPM）运行时。两端**共享同一套底层核心架构**（Rust Darwin/XNU 内核、`native/` C++20/ARM64 执行引擎与 Metal → Vulkan 图形转译管线），上层分别对接 **HarmonyOS 宿主**（`ArkUI` / `OHAudio` / `OHNativeWindow`）与 **Android 宿主**（`Kotlin Material You` / `AAudio` / `Vulkan & Turnip`），在 ARM64 CPU 上**原生执行** iOS 应用（非指令解释器或动态二进制翻译）。
 
 <p align="center">
   <img src="docs/public/showcase-grid.png" alt="Harmonios 果易通鸿蒙真机实拍展示" width="100%" />
 </p>
 
 > [!NOTE]
-> 本项目仍处于积极研发阶段。下方所有性能数据均基于 HarmonyOS 真机实测（`MRT-AL10` / Maleoon 920C），详见 [研发状态记录](docs/development-state.md)。
+> 本项目仍处于积极研发阶段。**HarmonyOS 6.0+** 为当前主力验证平台（下方性能数据均基于真机 `MRT-AL10` / Maleoon 920C 实测）；**Android（ARM64）** 已复用同一套底层核心、完整模拟器桥接、`DevicePresets` 与 `AAudio` 音频输出（已在 `Xiaomi 12S` / Android 15 API 35 完成 `app-release.apk` 编译与安装验证）。详见 [研发状态记录](docs/development-state.md)。
 
 ---
 
@@ -42,7 +42,7 @@
 - **原生系统与硬件桥接（`HarmoniosKits`）**：
   - 图形与媒体：`Metal` → `Vulkan`、`OpenGL ES` → `EGL/GLES`、`AudioUnit / AVAudioPlayer` → `OHAudio`（48 kHz 立体声 0 underruns）、`AVCodec`、`Haptics`。
   - 系统能力：`URLSession` / DNS（Rust 原生 HTTP + HarmonyOS 网络栈）、V8 `JSVM`、`CoreLocation`、`CoreMotion`、`UserNotifications`、`IconServices`、`DocumentPicker`、`Share`、`Security` 等。
-- **端上独立安装器（`ohos-installer`）**：纯端侧完成无线调试连接、华为签名管理、IPSW/RootFS 提取、IPA/TIPA/DEB 编译签名安装，并支持可选的 Rootless（Procursus / Sileo）环境配置。
+- **一套核心，双端宿主（HarmonyOS + Android）**：**HarmonyOS 6.0+**（主平台，配端上安装器 `ohos-installer`）与 **Android（ARM64）** 共享同一套 `runtime/` + `native/` 引擎——鸿蒙端对接 ArkUI / `OHAudio` / `OHNativeWindow`，安卓端对接 Kotlin Material You / `AAudio` / Vulkan（含 Turnip）与独立 `:simulator` 进程。
 - **兼容 macOS/iOS 习惯的虚拟 Shell**：内置 `harmonios shell`（支持 `open`、`simctl`、`log`、`input`、`wm`、`launchctl`、`vmmap` 等），便于真机调试与端到端自动化测试。
 
 ---
@@ -65,27 +65,26 @@
 
 ```mermaid
 flowchart TD
-    subgraph Host["HarmonyOS 宿主层 (ArkTS / ArkUI)"]
-        A1["HarmoniosAbility / SimulatorRunner<br/>全屏 VPM 模拟器容器"]
-        A2["HarmoniosSpecifiedAbility / AppRunner<br/>独立窗口投影容器"]
-        A3["ohos-installer<br/>端上安装器与签名/固件管理"]
+    subgraph Host["双端宿主层（共享同一套底层核心）"]
+        A1["HarmonyOS 宿主（主平台）<br/>harmonios / ohos-installer (ArkUI)"]
+        A2["Android 宿主<br/>android/ (Kotlin · Material You · :simulator)"]
     end
 
-    subgraph Native["平台执行与桥接层 (C++20 / ARM64 ASM)"]
+    subgraph Native["共享执行与桥接层 (C++20 / ARM64 ASM)"]
         B1["VPM 进程调度与预热池<br/>vpm_simulator / data_pager"]
         B2["信号枢轴与无锁 Syscall 分发<br/>execution_probe / darwin_dispatch / PAC"]
         B3["ObjC & Kit 桥接层<br/>metal_objc_bridge / HarmoniosKits / JSVM"]
     end
 
-    subgraph Kernel["Darwin / XNU 兼容内核 (Rust)"]
+    subgraph Kernel["共享 Darwin / XNU 兼容内核 (Rust)"]
         C1["Mach / MIG / XPC / Launchd<br/>mach_hub / mig / services"]
         C2["BSD Syscall & 虚拟文件系统<br/>darwin / vfs / net_http / pty"]
         C3["图形转译后端<br/>metal_objc / msl_compiler / metal2vulkan"]
     end
 
-    subgraph Platform["HarmonyOS NDK & 硬件"]
-        D1["Vulkan / OHNativeWindow"]
-        D2["OHAudio / Location / Network / V8 JSVM"]
+    subgraph Platform["平台 NDK & 硬件"]
+        D1["Vulkan / Turnip · OHNativeWindow / ANativeWindow"]
+        D2["OHAudio / AAudio · Location · Network · V8 JSVM"]
     end
 
     A1 & A2 --> B1
@@ -114,7 +113,7 @@ Harmonios/
 │   ├── converter/          # `harmonios` CLI 工具（IPA/IPSW 处理、ELF 打包、真机部署与 Shell）
 │   ├── inspector/          # Harmonios DeviceHub（帧率、CPU Profiler、性能监控与可触摸屏幕镜像）
 │   └── installer-core/     # 跨端签名、华为云 OAuth 与 AEA 解密核心库
-├── android/                # Android 平台实验性适配模块
+├── android/                # Android 宿主（Kotlin Material You、:simulator、Turnip/Vulkan、AAudio）
 ├── external_refs/          # Git submodules（如 metal2vulkan）
 ├── patches/ & scripts/     # 上游依赖补丁与应用脚本
 ├── tests/                  # 原生 ABI、渲染器与多 Guest 内核测试
@@ -161,8 +160,11 @@ cargo test --manifest-path runtime/Cargo.toml --lib
 # 1. 构建主应用 harmonios HAP 与运行时 hmruntime HSP
 hvigorw assembleHap -p product=default -p module=harmonios@default --no-daemon
 
-# 2. 打包端上独立安装器 ohos-installer（自动交叉编译 Rust 核心并组装 HAP）
+# 2. 打包鸿蒙端上独立安装器 ohos-installer（自动交叉编译 Rust 核心并组装 HAP）
 ./ohos-installer/scripts/package_installer.sh --no-daemon
+
+# 3. 构建 Android 宿主 APK（复用同一套 Rust + C++20 核心，ARM64）
+cd android && ./gradlew :app:assembleRelease
 ```
 
 ### 5. 使用 `harmonios` CLI 转换与调试
@@ -277,6 +279,7 @@ EOF
 
 ## 声明与许可
 
+- **版权所有**：`Copyright (C) 2026 the Harmonios authors (each commit's author, in the git history).`
 - 本项目采用 **双协议（Dual Licensing）** 模式：
   - **开源协议**：**[GNU Affero General Public License v3.0（`AGPL-3.0-only`）](LICENSE)** — 欢迎所有人使用、修改、贡献与 Fork，但任何衍生作品或网络服务都必须在 `AGPL-3.0` 下公开完整对应源码。
   - **署名与品牌保留（AGPLv3 第 7 条补充条款）**：开源使用时必须保留原作者署名（`oboard`）、项目名称（`Harmonios` / `果易通`）、Logo 及版权声明，不得冒用或虚假背书。详见 [TRADEMARK.md](TRADEMARK.md)。

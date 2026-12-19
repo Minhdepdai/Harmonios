@@ -17,8 +17,8 @@ description: 汇集开发者与 AI 算力共同建设果易通（Harmonios）：
    让更多 iOS App / `.ipa` 安装包能够顺利启动、正常渲染并稳定交互。
 2. **提升性能（最重要）**
    持续优化 **图形（Metal → Vulkan）**、**CPU 调度** 与 **内存占用（RSS / PSS / VMA / Swap）**，减少卡顿、掉帧与发热。
-3. **适配更多鸿蒙机型**
-   虽然目标设备都是 **HarmonyOS 6.0 及以上**，但不同手机的 **CPU 指令集** 与 **GPU 支持的 Vulkan 特性** 差距明显：
+3. **适配更多设备（HarmonyOS 6.0+ 为主，同时支持 Android ARM64）**
+   Harmonios 通过同一套 `runtime/` + `native/` 底层核心架构同时驱动 **HarmonyOS 6.0+** 与 **Android（ARM64）**。不同手机的 **CPU 指令集** 与 **GPU 支持的 Vulkan 特性** 差距明显：
    - **较新 GPU 机型**：可以通过探测并启用新的 Vulkan 特性进一步提升性能；
    - **老机型兼容红线**：所有新特性都必须通过能力探测与开关门控，**绝不能破坏老机型的兼容性**。
 

@@ -4,11 +4,11 @@
 
 # Harmonios
 
-**A native ARM64 iOS compatibility runtime and virtual process environment for HarmonyOS**
+**A native ARM64 iOS compatibility runtime and virtual process environment for HarmonyOS & Android**
 
 **English** | [简体中文](README_CN.md)
 
-[![Platform](https://img.shields.io/badge/Platform-HarmonyOS%206.0%2B%20(API%2020%2B)-0A59F7?style=flat-square)](https://developer.huawei.com/)
+[![Platform](https://img.shields.io/badge/Platform-HarmonyOS%206.0%2B%20%7C%20Android%20(ARM64)-0A59F7?style=flat-square)](https://github.com/oboard/Harmonios)
 [![Arch](https://img.shields.io/badge/Arch-ARM64%20%2F%20ARM64e-333333?style=flat-square)](#aot-and-pac-security-boundaries)
 [![Core](https://img.shields.io/badge/Core-Rust%20%2B%20C%2B%2B20%20%2B%20ArkTS-DEA584?style=flat-square)](#architecture)
 [![Graphics](https://img.shields.io/badge/Graphics-Metal%20%E2%86%92%20Vulkan-AC162C?style=flat-square)](#device-benchmarks)
@@ -23,14 +23,14 @@
 
 ## Overview
 
-**Harmonios** is a Darwin / iOS compatibility runtime and Virtual Process Manager (VPM) for HarmonyOS devices. By packaging user-supplied iOS system images, `dyld_shared_cache`, and ARM64 Mach-O binaries into HarmonyOS-signed ELF modules, Harmonios executes iOS code **natively on ARM64 CPUs** (without dynamic binary translation or interpretation). A Rust-based Darwin/XNU kernel layer and a Metal-to-Vulkan graphics pipeline power a full multi-process iOS environment (`SpringBoard`, `backboardd`, `PosterBoard`, and third-party apps) directly on HarmonyOS hardware.
+**Harmonios** is a **cross-platform** Darwin / iOS compatibility runtime and Virtual Process Manager (VPM) — built primarily for **HarmonyOS 6.0+**, and also supporting **Android (ARM64)** on the **exact same shared core**. By packaging user-supplied iOS system images, `dyld_shared_cache`, and ARM64 Mach-O binaries into platform-executable ELF modules, Harmonios executes iOS code **natively on ARM64 CPUs** (without dynamic binary translation or interpretation). A shared Rust Darwin/XNU kernel layer, C++20/ARM64 execution engine, and Metal-to-Vulkan graphics pipeline power both the **HarmonyOS** host (`ArkUI` / `OHAudio` / `OHNativeWindow`) and the **Android** host (`Kotlin Material You` / `AAudio` / `Vulkan & Turnip`).
 
 <p align="center">
   <img src="docs/public/showcase-grid.png" alt="Harmonios Real HarmonyOS Device Showcase" width="100%" />
 </p>
 
 > [!NOTE]
-> Harmonios is under active development. All benchmark figures below are measured on real HarmonyOS hardware (`MRT-AL10`, Maleoon 920C GPU); see [docs/development-state.md](docs/development-state.md) for verification logs.
+> Harmonios is under active development. **HarmonyOS 6.0+** is the primary validated platform (all benchmark figures below are measured on `MRT-AL10`, Maleoon 920C GPU); **Android (ARM64)** shares the same runtime core, simulator bridge, `DevicePresets`, and `AAudio` output (`app-release.apk` build/install verified on `Xiaomi 12S`, Android 15 / API 35). See [docs/development-state.md](docs/development-state.md) for verification logs.
 
 ---
 
@@ -42,7 +42,7 @@
 - **Native Hardware & System Bridges (`HarmoniosKits`)**:
   - Graphics & Media: `Metal` → `Vulkan`, `OpenGL ES` → `EGL/GLES`, `AudioUnit / AVAudioPlayer` → `OHAudio` (48 kHz stereo, 0 underruns), `AVCodec`, and `Haptics`.
   - Platform Services: Native Rust HTTP client & DNS for `URLSession`, V8 `JSVM`, `CoreLocation`, `CoreMotion`, `UserNotifications`, `IconServices`, `DocumentPicker`, `Share`, and `Security`.
-- **On-Device Standalone Installer (`ohos-installer`)**: Handles wireless debugging setup, Huawei signing management, IPSW / RootFS extraction, IPA / TIPA / DEB packaging & signing, and optional Rootless (Procursus / Sileo) bootstrapping directly on-device.
+- **One Core, Two Hosts (HarmonyOS & Android)**: Both **HarmonyOS 6.0+** (primary) and **Android (ARM64)** share the exact same `runtime/` + `native/` engine — with HarmonyOS hosting via ArkTS/ArkUI/`OHAudio`/`OHNativeWindow` and Android hosting via Kotlin Material You/`AAudio`/Vulkan (including Turnip) and a dedicated `:simulator` process.
 - **Built-in iOS Shell**: Provides a Darwin-compatible virtual PTY (`harmonios shell`) with familiar `open`, `simctl`, `log`, `input`, `wm`, `launchctl`, and `vmmap` commands for debugging and end-to-end automation.
 
 ---
@@ -65,27 +65,26 @@ Measured on **`MRT-AL10`** (HarmonyOS, Maleoon 920C GPU; see [docs/development-s
 
 ```mermaid
 flowchart TD
-    subgraph Host["HarmonyOS Host Layer (ArkTS / ArkUI)"]
-        A1["HarmoniosAbility / SimulatorRunner<br/>Fullscreen VPM Container"]
-        A2["HarmoniosSpecifiedAbility / AppRunner<br/>Projected App Window"]
-        A3["ohos-installer<br/>On-Device Installer & Signing"]
+    subgraph Host["Host Layers (One Shared Core)"]
+        A1["HarmonyOS Host (Primary)<br/>harmonios / ohos-installer (ArkUI)"]
+        A2["Android Host<br/>android/ (Kotlin · Material You · :simulator)"]
     end
 
-    subgraph Native["Platform Execution & Bridges (C++20 / ARM64 ASM)"]
+    subgraph Native["Shared Execution & Bridges (C++20 / ARM64 ASM)"]
         B1["VPM Scheduler & Prewarm Pool<br/>vpm_simulator / data_pager"]
         B2["Signal Pivot & Lock-Free Syscall Dispatch<br/>execution_probe / darwin_dispatch / PAC"]
         B3["ObjC & Kit Bridges<br/>metal_objc_bridge / HarmoniosKits / JSVM"]
     end
 
-    subgraph Kernel["Darwin / XNU Compatibility Kernel (Rust)"]
+    subgraph Kernel["Shared Darwin / XNU Kernel (Rust)"]
         C1["Mach / MIG / XPC / Launchd<br/>mach_hub / mig / services"]
         C2["BSD Syscalls & Virtual Filesystem<br/>darwin / vfs / net_http / pty"]
         C3["Graphics Translation Backend<br/>metal_objc / msl_compiler / metal2vulkan"]
     end
 
-    subgraph Platform["HarmonyOS NDK & Hardware"]
-        D1["Vulkan / OHNativeWindow"]
-        D2["OHAudio / Location / Network / V8 JSVM"]
+    subgraph Platform["Platform NDK & Hardware"]
+        D1["Vulkan / Turnip · OHNativeWindow / ANativeWindow"]
+        D2["OHAudio / AAudio · Location · Network · V8 JSVM"]
     end
 
     A1 & A2 --> B1
@@ -114,7 +113,7 @@ Harmonios/
 │   ├── converter/          # `harmonios` CLI (IPA/IPSW processing, ELF builder, device deploy & shell)
 │   ├── inspector/          # Harmonios DeviceHub (FPS, CPU profiler, telemetry & touch screen mirroring)
 │   └── installer-core/     # Shared signing, Huawei OAuth, and Apple AEA decryption core
-├── android/                # Experimental Android platform port
+├── android/                # Android host (Kotlin Material You, :simulator, Turnip/Vulkan, AAudio)
 ├── external_refs/          # Git submodules (e.g. metal2vulkan)
 ├── patches/ & scripts/     # Upstream dependency patches and helper scripts
 ├── tests/                  # Native ABI, renderer, and multi-guest kernel test suites
@@ -161,8 +160,11 @@ cargo test --manifest-path runtime/Cargo.toml --lib
 # Build main harmonios HAP and hmruntime HSP
 hvigorw assembleHap -p product=default -p module=harmonios@default --no-daemon
 
-# Build standalone on-device ohos-installer HAP
+# Build standalone on-device ohos-installer HAP (HarmonyOS)
 ./ohos-installer/scripts/package_installer.sh --no-daemon
+
+# Build Android host APK (shared Rust + C++20 core, ARM64)
+cd android && ./gradlew :app:assembleRelease
 ```
 
 ### 4. Convert and Deploy with `harmonios` CLI
@@ -277,6 +279,7 @@ Harmonios builds upon the work of open-source projects including:
 
 ## Legal Notice & License
 
+- **Copyright**: `Copyright (C) 2026 the Harmonios authors (each commit's author, in the git history).`
 - This repository is dual-licensed:
   - **Open-Source License**: **[GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE)** — anyone may use, modify, contribute, and fork this project, provided all derivative works and network-deployed versions keep their full corresponding source code open under `AGPL-3.0`.
   - **Section 7 Attribution & Branding Terms**: Under AGPLv3 Section 7, you must retain the original author attribution (`oboard`), project name (`Harmonios` / `果易通`), logo, and copyright notices. See [TRADEMARK.md](TRADEMARK.md).

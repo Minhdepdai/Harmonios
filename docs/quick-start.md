@@ -14,8 +14,9 @@ description: 下载果易通安装器（ohos-installer），开启鸿蒙无线�
 <InstallerMock lang="zh" />
 
 ::: tip 开始之前准备
-- 一台运行 **HarmonyOS 6.0 及以上** 的 ARM64 手机
-- 一个 **华为开发者账号**（用于给应用做本地个人调试签名）
+- **HarmonyOS 6.0 及以上** ARM64 手机（主平台，下方步骤以鸿蒙 `ohos-installer` 为主）
+- **使用 Android 手机？** `android/` 宿主已共享同一套底层核心（Kotlin Material You、`:simulator`、Turnip/Vulkan、`AAudio`），可从源码通过 `cd android && ./gradlew :app:assembleRelease` 构建 APK
+- 一个 **华为开发者账号**（鸿蒙端本地个人调试签名用）
 - 你自己合法获取的 iOS 固件或未加密 ARM64 `.ipa` 安装包（本仓库与官网不分发任何 Apple 专有文件）
 :::
 

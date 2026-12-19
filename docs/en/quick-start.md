@@ -14,8 +14,9 @@ Click through the interactive mock below to preview the full flow in seconds:
 <InstallerMock lang="en" />
 
 ::: tip Before you begin
-- An ARM64 phone running **HarmonyOS 6.0 or newer**
-- A **Huawei Developer account** (for local personal signing)
+- An ARM64 phone running **HarmonyOS 6.0 or newer** (primary platform; steps below follow `ohos-installer`)
+- **On Android?** The `android/` host shares the exact same core (Kotlin Material You, `:simulator`, Turnip/Vulkan, `AAudio`) and can be built from source with `cd android && ./gradlew :app:assembleRelease`
+- A **Huawei Developer account** (for local personal signing on HarmonyOS)
 - Legally obtained iOS firmware or unencrypted ARM64 `.ipa` files (this repository and site do not distribute Apple proprietary assets)
 :::
 

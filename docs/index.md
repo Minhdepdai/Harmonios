@@ -8,7 +8,7 @@ titleTemplate: 跨越系统，原生抵达
 hero:
   name: Harmonios · 果易通
   text: 跨越系统，<br>原生抵达。
-  tagline: 在 HarmonyOS 6.0+ 上原生运行 ARM64 iOS 应用。<br>下载果易通安装器（ohos-installer），其余步骤全部在手机上完成。
+  tagline: 基于同一套原生 ARM64 核心，同时支持 HarmonyOS 6.0+（主平台）与 Android。<br>鸿蒙端下载安装器（ohos-installer），其余步骤全部在手机上完成。
   actions:
     - theme: brand
       text: 下载安装器
@@ -23,8 +23,8 @@ hero:
 features:
   - title: 上手超简单：打开安装器就搞定
     details: 只需要把果易通安装器（ohos-installer）装到手机上，点开它，连接无线调试、签名、导入固件和 IPA 全程都在手机端完成。
-  - title: 原生 ARM64 执行，而非传统模拟
-    details: 将 Mach-O 与系统共享缓存封装为 HarmonyOS 签名 ELF，配合 Rust Darwin 内核与 Metal → Vulkan 管线直接跑在真机硬件上。
+  - title: 一套核心，同时支持鸿蒙与安卓
+    details: 共享同一套 Rust Darwin 内核、C++20/ARM64 执行引擎与 Metal → Vulkan 管线；HarmonyOS 6.0+ 为主平台，Android（ARM64）复用相同核心并支持 Turnip/Vulkan 与 AAudio。
   - title: 「Swarm It」开源共建
     details: 遇到卡顿、闪退或新 GPU 机型？复制我们的 AI 提示词，用 tools/converter 与 tools/inspector 定位并提交 PR，一起把果易通越做越强！
 ---

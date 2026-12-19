@@ -12,8 +12,8 @@
    让更多 iOS App / IPA 能够在 HarmonyOS 上完整启动、正常渲染并稳定交互。
 2. **提升性能（最高优先级）**
    持续优化 **图形（Metal → Vulkan）**、**CPU 调度** 与 **内存占用（RSS / PSS / VMA / Swap）**，减少卡顿、发热与掉帧。
-3. **适配更多鸿蒙机型**
-   虽然目标平台均为 **HarmonyOS 6.0 及以上**，但不同手机的 **CPU 指令集**、**SoC 性能** 与 **GPU 支持的 Vulkan 特性** 存在明显差异（例如 `Maleoon 920C` 与 `Mali-G610` 等不同 GPU 架构与驱动版本）：
+3. **适配更多设备（鸿蒙为主，同步支持 Android ARM64）**
+   虽然 **HarmonyOS 6.0 及以上** 是当前主力平台，但 **Android（ARM64）** 也共享同一套 `runtime/` + `native/` 底层核心架构（支持 Turnip/系统 Vulkan、`AAudio` 与独立 `:simulator` 进程）。不同手机的 **CPU 指令集**、**SoC 性能** 与 **GPU 支持的 Vulkan 特性** 存在明显差异（例如 `Maleoon 920C`、`Mali-G610` 或 Android 上的 Adreno/Turnip 等）：
    - 对较新的 GPU 机型，可以通过探测并启用新的 Vulkan 扩展/特性来进一步提升性能；
    - **同时必须保证老机型的兼容性**：任何新特性都必须通过能力探测与开关门控（参见 `runtime/src/metal_objc.rs` 中未验证扩展与特性门控机制），默认不影响基线设备启动，避免出现黑屏、驱动 `SIGSEGV` 或闪退。
 
