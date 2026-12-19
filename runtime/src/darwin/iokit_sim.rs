@@ -223,204 +223,35 @@ static BATTERY_ENV_LOADED: AtomicBool = AtomicBool::new(false);
 static PRESENT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 static PRESENT_GPU_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 
-// Screen brightness bridge state (`AppleARMBacklight` / `IOMobileFramebuffer` <-> HarmonyOS window)
-static DISPLAY_BRIGHTNESS_BITS: AtomicU32 = AtomicU32::new(0x3f00_0000); // 0.5f32
-static DISPLAY_BRIGHTNESS_SEQ: AtomicU64 = AtomicU64::new(0);
-static BRIGHTNESS_CALLBACK: AtomicUsize = AtomicUsize::new(0);
-
-// Audio Output & Microphone Input bridge state (`IOAudioEngine` <-> HarmonyOS OHAudio)
-static AUDIO_OUTPUT_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3f00_0000); // 0.5f32
-static AUDIO_OUTPUT_VOLUME_SEQ: AtomicU64 = AtomicU64::new(0);
-static AUDIO_OUTPUT_RUNNING: AtomicBool = AtomicBool::new(false);
-static AUDIO_INPUT_RUNNING: AtomicBool = AtomicBool::new(false);
-static AUDIO_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
-static AUDIO_OUTPUT_CHANNELS: AtomicU32 = AtomicU32::new(2);
-static AUDIO_INPUT_CHANNELS: AtomicU32 = AtomicU32::new(1);
-static MIC_PERMISSION_GRANTED: AtomicBool = AtomicBool::new(true);
-static AUDIO_OUT_CTRL_CALLBACK: AtomicUsize = AtomicUsize::new(0);
-static AUDIO_OUT_WRITE_CALLBACK: AtomicUsize = AtomicUsize::new(0);
-static AUDIO_IN_CTRL_CALLBACK: AtomicUsize = AtomicUsize::new(0);
-static AUDIO_IN_READ_CALLBACK: AtomicUsize = AtomicUsize::new(0);
-
-// Bluetooth & Virtual Radio Cutoff bridge state (`ConnectivityModule` / `CoreBluetooth` / `sim_socket`)
-static BT_STATE: AtomicU32 = AtomicU32::new(CB_MANAGER_STATE_POWERED_ON);
-static BT_POWERED_ON: AtomicBool = AtomicBool::new(true);
-static BT_SCANNING: AtomicBool = AtomicBool::new(false);
-static BT_USER_ENABLED: AtomicBool = AtomicBool::new(true);
-static WIFI_USER_ENABLED: AtomicBool = AtomicBool::new(true);
-static CELLULAR_USER_ENABLED: AtomicBool = AtomicBool::new(true);
-static AIRPLANE_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
-
-pub fn set_brightness_callback(cb: Option<SetBrightnessCallback>) {
-    BRIGHTNESS_CALLBACK.store(cb.map(|f| f as usize).unwrap_or(0), Ordering::Release);
-}
-
-pub fn display_brightness() -> f32 {
-    let v = f32::from_bits(DISPLAY_BRIGHTNESS_BITS.load(Ordering::Acquire));
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        0.5
-    }
-}
-
-pub fn display_brightness_seq() -> u64 {
-    DISPLAY_BRIGHTNESS_SEQ.load(Ordering::Acquire)
-}
+// Virtual backlight, audio, and radio state bridges live in `super::devices`.
+pub use super::devices::audio::{
+    input_control as audio_input_control, input_read as audio_input_read,
+    is_mic_permission_granted, output_control as audio_output_control,
+    output_write as audio_output_write, set_callbacks as set_audio_callbacks,
+    set_mic_permission, set_volume as set_audio_volume, volume as audio_volume,
+    volume_seq as audio_volume_seq,
+};
+pub use super::devices::backlight::{
+    brightness as display_brightness, sequence as display_brightness_seq,
+    set_callback as set_brightness_callback,
+};
+pub use super::devices::bluetooth::{
+    airplane_mode_enabled, bluetooth_effective_enabled, bluetooth_powered_on, bluetooth_state,
+    bt_user_enabled, cellular_effective_enabled, cellular_user_enabled, external_network_allowed,
+    set_cellular_user_enabled, set_wifi_user_enabled, wifi_effective_enabled, wifi_user_enabled,
+};
 
 pub fn set_display_brightness(brightness: f32, notify_host: bool) {
-    let clamped = if brightness.is_finite() {
-        brightness.clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    DISPLAY_BRIGHTNESS_BITS.store(clamped.to_bits(), Ordering::Release);
-    DISPLAY_BRIGHTNESS_SEQ.fetch_add(1, Ordering::AcqRel);
-
+    let clamped = super::devices::backlight::set_brightness(brightness, notify_host);
     if let Ok(mut reg) = registry_lock().try_write() {
         if reg.loaded {
             sync_backlight_properties(&mut reg, clamped);
         }
     }
-
-    if notify_host {
-        let raw_cb = BRIGHTNESS_CALLBACK.load(Ordering::Acquire);
-        if raw_cb != 0 {
-            let cb: SetBrightnessCallback = unsafe { std::mem::transmute(raw_cb) };
-            cb(clamped);
-        }
-    }
-}
-
-pub fn set_audio_callbacks(
-    out_ctrl: Option<AudioOutputControlCallback>,
-    out_write: Option<AudioOutputWriteCallback>,
-    in_ctrl: Option<AudioInputControlCallback>,
-    in_read: Option<AudioInputReadCallback>,
-) {
-    AUDIO_OUT_CTRL_CALLBACK.store(out_ctrl.map(|f| f as usize).unwrap_or(0), Ordering::Release);
-    AUDIO_OUT_WRITE_CALLBACK.store(out_write.map(|f| f as usize).unwrap_or(0), Ordering::Release);
-    AUDIO_IN_CTRL_CALLBACK.store(in_ctrl.map(|f| f as usize).unwrap_or(0), Ordering::Release);
-    AUDIO_IN_READ_CALLBACK.store(in_read.map(|f| f as usize).unwrap_or(0), Ordering::Release);
-}
-
-pub fn set_mic_permission(granted: bool) {
-    MIC_PERMISSION_GRANTED.store(granted, Ordering::Release);
-}
-
-pub fn is_mic_permission_granted() -> bool {
-    MIC_PERMISSION_GRANTED.load(Ordering::Acquire)
-}
-
-pub fn set_audio_volume(volume: f32) {
-    let clamped = if volume.is_finite() {
-        volume.clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    AUDIO_OUTPUT_VOLUME_BITS.store(clamped.to_bits(), Ordering::Release);
-    AUDIO_OUTPUT_VOLUME_SEQ.fetch_add(1, Ordering::AcqRel);
-}
-
-pub fn audio_volume_seq() -> u64 {
-    AUDIO_OUTPUT_VOLUME_SEQ.load(Ordering::Acquire)
-}
-
-pub fn audio_volume() -> f32 {
-    let v = f32::from_bits(AUDIO_OUTPUT_VOLUME_BITS.load(Ordering::Acquire));
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        1.0
-    }
-}
-
-pub fn audio_output_control(start: bool, sample_rate: u32, channels: u32) -> i32 {
-    let rate = if (8_000..=192_000).contains(&sample_rate) {
-        sample_rate
-    } else {
-        48_000
-    };
-    let ch = channels.clamp(1, 2);
-    AUDIO_SAMPLE_RATE.store(rate, Ordering::Release);
-    AUDIO_OUTPUT_CHANNELS.store(ch, Ordering::Release);
-    AUDIO_OUTPUT_RUNNING.store(start, Ordering::Release);
-    let raw_cb = AUDIO_OUT_CTRL_CALLBACK.load(Ordering::Acquire);
-    if raw_cb != 0 {
-        let cb: AudioOutputControlCallback = unsafe { std::mem::transmute(raw_cb) };
-        cb(start, rate, ch)
-    } else {
-        0
-    }
-}
-
-pub fn audio_output_write(pcm: &[u8], sample_rate: u32, channels: u32) -> i32 {
-    if pcm.is_empty() {
-        return 0;
-    }
-    let rate = if (8_000..=192_000).contains(&sample_rate) {
-        sample_rate
-    } else {
-        AUDIO_SAMPLE_RATE.load(Ordering::Acquire)
-    };
-    let ch = if (1..=2).contains(&channels) {
-        channels
-    } else {
-        AUDIO_OUTPUT_CHANNELS.load(Ordering::Acquire)
-    };
-    let raw_cb = AUDIO_OUT_WRITE_CALLBACK.load(Ordering::Acquire);
-    if raw_cb != 0 {
-        let cb: AudioOutputWriteCallback = unsafe { std::mem::transmute(raw_cb) };
-        cb(pcm.as_ptr(), pcm.len(), rate, ch)
-    } else {
-        pcm.len().min(i32::MAX as usize) as i32
-    }
-}
-
-pub fn audio_input_control(start: bool, sample_rate: u32, channels: u32) -> i32 {
-    if start && !is_mic_permission_granted() {
-        AUDIO_INPUT_RUNNING.store(false, Ordering::Release);
-        return K_IO_RETURN_NOT_PERMITTED;
-    }
-    let rate = if (8_000..=192_000).contains(&sample_rate) {
-        sample_rate
-    } else {
-        48_000
-    };
-    let ch = channels.clamp(1, 2);
-    AUDIO_SAMPLE_RATE.store(rate, Ordering::Release);
-    AUDIO_INPUT_CHANNELS.store(ch, Ordering::Release);
-    AUDIO_INPUT_RUNNING.store(start, Ordering::Release);
-    let raw_cb = AUDIO_IN_CTRL_CALLBACK.load(Ordering::Acquire);
-    if raw_cb != 0 {
-        let cb: AudioInputControlCallback = unsafe { std::mem::transmute(raw_cb) };
-        cb(start, rate, ch)
-    } else {
-        0
-    }
-}
-
-pub fn audio_input_read(out: &mut [u8]) -> i32 {
-    if !is_mic_permission_granted() {
-        return K_IO_RETURN_NOT_PERMITTED;
-    }
-    if out.is_empty() {
-        return 0;
-    }
-    let raw_cb = AUDIO_IN_READ_CALLBACK.load(Ordering::Acquire);
-    if raw_cb != 0 {
-        let cb: AudioInputReadCallback = unsafe { std::mem::transmute(raw_cb) };
-        cb(out.as_mut_ptr(), out.len())
-    } else {
-        out.fill(0);
-        0
-    }
 }
 
 pub fn set_bluetooth_state(cb_state: u32, powered_on: bool) {
-    let clamped_state = cb_state.min(CB_MANAGER_STATE_POWERED_ON);
-    BT_STATE.store(clamped_state, Ordering::Release);
-    BT_POWERED_ON.store(powered_on, Ordering::Release);
+    super::devices::bluetooth::set_bluetooth_state(cb_state, powered_on);
     if let Ok(mut reg) = registry_lock().try_write() {
         if reg.loaded {
             sync_bluetooth_properties(&mut reg, powered_on);
@@ -428,75 +259,22 @@ pub fn set_bluetooth_state(cb_state: u32, powered_on: bool) {
     }
 }
 
-pub fn bluetooth_state() -> u32 {
-    if !bluetooth_effective_enabled() {
-        return CB_MANAGER_STATE_POWERED_OFF;
-    }
-    BT_STATE.load(Ordering::Acquire)
-}
-
-pub fn bluetooth_powered_on() -> bool {
-    bluetooth_effective_enabled()
-}
-
-pub fn wifi_user_enabled() -> bool {
-    WIFI_USER_ENABLED.load(Ordering::Acquire)
-}
-
-pub fn set_wifi_user_enabled(enabled: bool) {
-    WIFI_USER_ENABLED.store(enabled, Ordering::Release);
-}
-
-pub fn cellular_user_enabled() -> bool {
-    CELLULAR_USER_ENABLED.load(Ordering::Acquire)
-}
-
-pub fn set_cellular_user_enabled(enabled: bool) {
-    CELLULAR_USER_ENABLED.store(enabled, Ordering::Release);
-}
-
-pub fn bt_user_enabled() -> bool {
-    BT_USER_ENABLED.load(Ordering::Acquire)
-}
-
 pub fn set_bt_user_enabled(enabled: bool) {
-    BT_USER_ENABLED.store(enabled, Ordering::Release);
+    super::devices::bluetooth::set_bt_user_enabled(enabled);
     if let Ok(mut reg) = registry_lock().try_write() {
         if reg.loaded {
             sync_bluetooth_properties(&mut reg, bluetooth_effective_enabled());
         }
     }
-}
-
-pub fn airplane_mode_enabled() -> bool {
-    AIRPLANE_MODE_ENABLED.load(Ordering::Acquire)
 }
 
 pub fn set_airplane_mode_enabled(enabled: bool) {
-    AIRPLANE_MODE_ENABLED.store(enabled, Ordering::Release);
+    super::devices::bluetooth::set_airplane_mode_enabled(enabled);
     if let Ok(mut reg) = registry_lock().try_write() {
         if reg.loaded {
             sync_bluetooth_properties(&mut reg, bluetooth_effective_enabled());
         }
     }
-}
-
-pub fn wifi_effective_enabled() -> bool {
-    !AIRPLANE_MODE_ENABLED.load(Ordering::Acquire) && WIFI_USER_ENABLED.load(Ordering::Acquire)
-}
-
-pub fn cellular_effective_enabled() -> bool {
-    !AIRPLANE_MODE_ENABLED.load(Ordering::Acquire) && CELLULAR_USER_ENABLED.load(Ordering::Acquire)
-}
-
-pub fn bluetooth_effective_enabled() -> bool {
-    !AIRPLANE_MODE_ENABLED.load(Ordering::Acquire)
-        && BT_USER_ENABLED.load(Ordering::Acquire)
-        && BT_POWERED_ON.load(Ordering::Acquire)
-}
-
-pub fn external_network_allowed() -> bool {
-    wifi_effective_enabled() || cellular_effective_enabled()
 }
 
 // Real 120Hz OH_NativeVSync pacing state (zero lock contention on read path)
@@ -6245,11 +6023,11 @@ fn serve_iokit_request(
                     }
                     1 => {
                         // Stop audio output or microphone input
-                        let rate = AUDIO_SAMPLE_RATE.load(Ordering::Acquire);
+                        let rate = super::devices::audio::sample_rate();
                         let ch = if is_input {
-                            AUDIO_INPUT_CHANNELS.load(Ordering::Acquire)
+                            super::devices::audio::input_channels()
                         } else {
-                            AUDIO_OUTPUT_CHANNELS.load(Ordering::Acquire)
+                            super::devices::audio::output_channels()
                         };
                         let _ = if is_input {
                             audio_input_control(false, rate, ch)
@@ -6262,12 +6040,12 @@ fn serve_iokit_request(
                         let rate = scalars
                             .first()
                             .copied()
-                            .unwrap_or(u64::from(AUDIO_SAMPLE_RATE.load(Ordering::Acquire)))
+                            .unwrap_or(u64::from(super::devices::audio::sample_rate()))
                             as u32;
                         let ch = scalars
                             .get(1)
                             .copied()
-                            .unwrap_or(u64::from(AUDIO_OUTPUT_CHANNELS.load(Ordering::Acquire)))
+                            .unwrap_or(u64::from(super::devices::audio::output_channels()))
                             as u32;
                         let written = audio_output_write(&inband, rate, ch);
                         if written < 0 {
@@ -6343,21 +6121,21 @@ fn serve_iokit_request(
                     5 => {
                         // Query audio engine status
                         let running = if is_input {
-                            AUDIO_INPUT_RUNNING.load(Ordering::Acquire)
+                            super::devices::audio::input_running()
                         } else {
-                            AUDIO_OUTPUT_RUNNING.load(Ordering::Acquire)
+                            super::devices::audio::output_running()
                         };
                         if scalar_out >= 1 {
                             oscal[0] = u64::from(running);
                         }
                         if scalar_out >= 2 {
-                            oscal[1] = u64::from(AUDIO_SAMPLE_RATE.load(Ordering::Acquire));
+                            oscal[1] = u64::from(super::devices::audio::sample_rate());
                         }
                         if scalar_out >= 3 {
                             oscal[2] = u64::from(if is_input {
-                                AUDIO_INPUT_CHANNELS.load(Ordering::Acquire)
+                                super::devices::audio::input_channels()
                             } else {
-                                AUDIO_OUTPUT_CHANNELS.load(Ordering::Acquire)
+                                super::devices::audio::output_channels()
                             });
                         }
                         if scalar_out >= 4 {
@@ -6397,7 +6175,7 @@ fn serve_iokit_request(
                     3 => {
                         // Toggle BLE/classic scan state
                         let scanning = scalars.first().copied().unwrap_or(0) != 0;
-                        BT_SCANNING.store(scanning, Ordering::Release);
+                        super::devices::bluetooth::set_bluetooth_scanning(scanning);
                         if scalar_out >= 1 {
                             oscal[0] = u64::from(scanning);
                         }
