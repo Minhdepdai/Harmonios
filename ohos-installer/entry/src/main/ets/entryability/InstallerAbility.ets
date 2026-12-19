@@ -106,6 +106,17 @@ export default class InstallerAbility extends UIAbility {
     const launchRaw = want.parameters?.['autoInstallLaunch'];
     const autoLaunch = launchRaw === true || launchRaw === 'true' || launchRaw === '1';
 
+    const autoExportRaw = want.parameters?.['autoExportLogs'];
+    const autoExportLogs = autoExportRaw === true || autoExportRaw === 'true' || autoExportRaw === '1';
+    if (autoExportLogs) {
+      const stage = (want.parameters?.['bootTimeoutStage'] as string | undefined) ?? '';
+      const elapsedMs = Number(want.parameters?.['bootTimeoutElapsedMs'] ?? 0);
+      hilog.info(DOMAIN, 'HmInstaller',
+        'Incoming autoExportLogs request stage=%{public}s elapsedMs=%{public}d', stage, elapsedMs);
+      this.publishIncomingTask('', false, cliJobId, 'exportLogs');
+      return;
+    }
+
     if (cliAction.length > 0) {
       if (cliAction === 'uninstall') {
         const mod = (want.parameters?.['uninstallModule'] as string | undefined) ?? '';

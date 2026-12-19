@@ -493,7 +493,8 @@ struct Index {
     const isNoPkgCliAction = cliAction === 'updateRuntime'
       || cliAction === 'updateRuntimeOnly'
       || cliAction === 'updateApp'
-      || cliAction === 'factoryReset';
+      || cliAction === 'factoryReset'
+      || cliAction === 'exportLogs';
     if (seq === 0 || seq === this.handledIncomingSeq ||
         (pkgPath.length === 0 && !isNoPkgCliAction && !hasUninstallTarget)) {
       return;
@@ -506,6 +507,11 @@ struct Index {
     AppStorage.setOrCreate('incomingUninstallAppName', '');
     AppStorage.setOrCreate('incomingUninstallBundleId', '');
     AppStorage.setOrCreate('incomingUninstallContainerUuid', '');
+
+    if (cliAction === 'exportLogs') {
+      await this.onExportAndShareLogs();
+      return;
+    }
 
     let snap = await this.refreshSnapshotNow() ?? await getSnapshot();
     if (!snap.device.connected && snap.device.addr && snap.device.addr.length > 0 && !this.connecting) {
@@ -2012,7 +2018,20 @@ struct Index {
   }
 
   private async onOpenHarmonios(): Promise<void> {
+    const vm = this.activeVm();
+    if (!vm.isPrimary && !vm.installed) {
+      this.onInstallImageForVm(vm);
+      return;
+    }
     try {
+      const targetModel = vm.deviceModel || DEFAULT_DEVICE_MODEL;
+      const curModel = this.snapshot?.features?.deviceModel || '';
+      if (this.snapshot && this.snapshot.device.connected && targetModel.length > 0 && targetModel !== curModel) {
+        const curWallpaper = vm.osType === 'watch' ? false : (this.snapshot.features?.wallpaperEnabled ?? false);
+        const curWidgets = vm.osType === 'watch' ? false : (this.snapshot.features?.widgetsEnabled ?? false);
+        await setFeatureFlags(curWallpaper, curWidgets, targetModel);
+        await this.refreshSnapshotNow();
+      }
       await launchApp('harmonios', 'HarmoniosAbility');
     } catch (err) {
       this.showToast(this.tr($r('app.string.toast_launch_harmonios_failed'), String(err)));

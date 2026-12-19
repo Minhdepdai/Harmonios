@@ -213,6 +213,8 @@ interface SimulatorStatusPayload {
   unpackBytesTotal?: number;
   unpackEntries?: number;
   presentedFrames?: number;
+  springBoardReady?: boolean;
+  springBoardBootFlags?: number;
   frontSurfaceId?: number;
   frameWidth?: number;
   frameHeight?: number;
@@ -283,6 +285,14 @@ struct SimulatorRunner {
   private webViewPollTimer: number = -1;
   private simulatorStarted: boolean = false;
   private iosRootDir: string = '';
+  private isFirstBoot: boolean = true;
+  private bootCompleted: boolean = false;
+  private bootWaitStartedMs: number = 0;
+  private nextBootPromptAtMs: number = 0;
+  private bootSlowDialogOpen: boolean = false;
+  private lastBootPollMs: number = 0;
+  private lastBootStage: string = 'launchd';
+  private bootPromptCount: number = 0;
 
   private readonly xController: SimulatorXComponentController =
     new SimulatorXComponentController((sid: string, rect: SurfaceRect) => {
@@ -483,6 +493,7 @@ struct SimulatorRunner {
     const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
     const iosRoot = this.resolveIosRootDir(filesDir);
     this.iosRootDir = iosRoot;
+    this.isFirstBoot = !this.hasCompletedBootMarker(iosRoot);
     this.detectWatchModeFromRoot(iosRoot);
     try {
       this.runtime.startIosAppBridgeServer?.(iosRoot, `${filesDir}/guest-icons`);
@@ -742,17 +753,144 @@ struct SimulatorRunner {
     }
   }
 
+  private bootMarkerPath(iosRoot: string): string {
+    return `${iosRoot}/System/Library/Caches/harmonios/.has_completed_boot`;
+  }
+
+  private hasCompletedBootMarker(iosRoot: string): boolean {
+    if (!iosRoot) {
+      return false;
+    }
+    try {
+      return fs.accessSync(this.bootMarkerPath(iosRoot));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  private markBootCompleted(): void {
+    if (!this.iosRootDir) {
+      return;
+    }
+    try {
+      const dir = `${this.iosRootDir}/System/Library/Caches/harmonios`;
+      if (!fs.accessSync(dir)) {
+        fs.mkdirSync(dir, true);
+      }
+      const f = fs.openSync(this.bootMarkerPath(this.iosRootDir),
+        fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, `${Date.now()}\n`);
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (_) {}
+  }
+
+  private logBootTimeoutSnapshot(snap: SimulatorStatusPayload | undefined, elapsedMs: number): void {
+    const liveNames = (snap?.liveProcesses ?? [])
+      .map((p: SimulatorLiveProcess) => `${p.executable}(${p.pid})`)
+      .slice(0, 24)
+      .join(',');
+    const exits = (snap?.recentExits ?? [])
+      .map((e: SimulatorExitInfo) => `${e.executable}:${e.status}/${e.signal}`)
+      .slice(0, 12)
+      .join(',');
+    hilog.warn(DOMAIN, TAG,
+      'BOOT_TIMEOUT stage=%{public}s firstBoot=%{public}d elapsedMs=%{public}d prompt=%{public}d frames=%{public}d sbReady=%{public}d sbFlags=0x%{public}x live=[%{public}s] exits=[%{public}s]',
+      this.lastBootStage, this.isFirstBoot ? 1 : 0, elapsedMs, this.bootPromptCount,
+      snap?.presentedFrames ?? 0, snap?.springBoardReady ? 1 : 0, snap?.springBoardBootFlags ?? 0,
+      liveNames, exits);
+  }
+
+  private launchInstallerExportLogs(snap: SimulatorStatusPayload | undefined, elapsedMs: number): void {
+    this.logBootTimeoutSnapshot(snap, elapsedMs);
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!ctx) {
+      return;
+    }
+    ctx.startAbility({
+      bundleName: 'fun.oboard.harmonios.installer',
+      abilityName: 'InstallerAbility',
+      parameters: {
+        autoExportLogs: true,
+        bootTimeoutStage: this.lastBootStage,
+        bootTimeoutElapsedMs: elapsedMs,
+        bootTimeoutFirstBoot: this.isFirstBoot,
+        bootTimeoutFrames: snap?.presentedFrames ?? 0
+      }
+    }).catch((err: Error) => {
+      hilog.error(DOMAIN, TAG, 'launchInstallerExportLogs failed: %{public}s', err?.message ?? String(err));
+    });
+  }
+
+  private showBootTimeoutDialog(snap: SimulatorStatusPayload | undefined, elapsedMs: number): void {
+    if (this.bootSlowDialogOpen || this.bootCompleted) {
+      return;
+    }
+    this.bootSlowDialogOpen = true;
+    this.bootPromptCount += 1;
+    this.logBootTimeoutSnapshot(snap, elapsedMs);
+    const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+    const stageDesc = this.firstFramePresented
+      ? `已显示启动画面，但 ${this.lastBootStage} 已等待 ${elapsedSec} 秒仍未进入系统`
+      : `${this.lastBootStage} 启动已超过 ${elapsedSec} 秒`;
+    const firstBootNote = this.isFirstBoot ? '首次启动通常需要更长时间。' : '';
+    const message = `${stageDesc}。${firstBootNote}您可以继续等待，或导出日志反馈给开发者。`;
+    try {
+      this.getUIContext().showAlertDialog({
+        title: '启动时间过长',
+        message: message,
+        autoCancel: false,
+        alignment: DialogAlignment.Center,
+        primaryButton: {
+          value: '继续等待',
+          fontColor: '#666666',
+          action: () => {
+            this.bootSlowDialogOpen = false;
+            this.nextBootPromptAtMs = Date.now() + 60_000;
+          }
+        },
+        secondaryButton: {
+          value: '导出日志',
+          fontColor: '#0A59F7',
+          action: () => {
+            this.bootSlowDialogOpen = false;
+            this.nextBootPromptAtMs = Date.now() + 60_000;
+            this.launchInstallerExportLogs(snap, elapsedMs);
+          }
+        },
+        cancel: () => {
+          this.bootSlowDialogOpen = false;
+          this.nextBootPromptAtMs = Date.now() + 60_000;
+        }
+      });
+    } catch (err) {
+      this.bootSlowDialogOpen = false;
+      hilog.error(DOMAIN, TAG, 'showBootTimeoutDialog failed: %{public}s', String(err));
+    }
+  }
+
   private startBootStatusPoller(): void {
     if (this.statusTimer !== -1) {
       return;
     }
     this.statusTimer = setInterval(() => {
-      if (this.firstFramePresented) {
+      if (this.bootCompleted) {
         this.stopBootStatusPoller();
         return;
       }
-      const elapsed = Date.now() - this.bootStartedMs;
-      this.elapsedText = elapsed < 1000 ? `${elapsed} ms` : `${(elapsed / 1000).toFixed(2)} s`;
+      const now = Date.now();
+      // Once the first frame is already visible, relax polling to 1 Hz to keep overhead near zero
+      // while still watching for a stuck white Apple logo until SpringBoard reports ready.
+      if (this.firstFramePresented && now - this.lastBootPollMs < 1000) {
+        return;
+      }
+      this.lastBootPollMs = now;
+      if (!this.firstFramePresented) {
+        const elapsed = now - this.bootStartedMs;
+        this.elapsedText = elapsed < 1000 ? `${elapsed} ms` : `${(elapsed / 1000).toFixed(2)} s`;
+      }
 
       const statusFn = this.runtime?.getIosSimulatorStatus;
       if (!statusFn) {
@@ -760,8 +898,17 @@ struct SimulatorRunner {
       }
       try {
         const snap = JSON.parse(statusFn()) as SimulatorStatusPayload;
-        if ((snap.presentedFrames ?? 0) > 0) {
+        const frames = snap.presentedFrames ?? 0;
+        if (frames > 0 && !this.firstFramePresented) {
           this.firstFramePresented = true;
+        }
+        const hasSbReadyField = typeof snap.springBoardReady === 'boolean';
+        const sbReady = hasSbReadyField ? Boolean(snap.springBoardReady) : (frames > 0);
+        if (sbReady) {
+          this.bootCompleted = true;
+          this.markBootCompleted();
+          hilog.info(DOMAIN, TAG, 'BOOT_READY firstBoot=%{public}d elapsedMs=%{public}d frames=%{public}d flags=0x%{public}x',
+            this.isFirstBoot ? 1 : 0, now - this.bootStartedMs, frames, snap.springBoardBootFlags ?? 0);
           this.stopBootStatusPoller();
           return;
         }
@@ -770,6 +917,8 @@ struct SimulatorRunner {
           return;
         }
         if (snap.unpackingRoot) {
+          this.bootWaitStartedMs = 0;
+          this.nextBootPromptAtMs = 0;
           const total = snap.unpackBytesTotal ?? 0;
           const done = snap.unpackBytesDone ?? 0;
           const pct = total > 0 ? Math.min(100, Math.round((done * 100) / total)) : 0;
@@ -788,16 +937,38 @@ struct SimulatorRunner {
         for (const p of live) {
           if (p.executable.indexOf('launchd') >= 0) hasLaunchd = true;
           if (p.executable.indexOf('backboardd') >= 0) hasBackboard = true;
-          if (p.executable.indexOf('SpringBoard') >= 0) hasSpringBoard = true;
+          if (p.executable.indexOf('SpringBoard') >= 0 || p.executable.indexOf('Carousel') >= 0) {
+            hasSpringBoard = true;
+          }
         }
         if (hasSpringBoard) {
-          this.bootPhaseText = '正在启动系统界面…';
+          this.lastBootStage = this.isWatchMode ? 'Carousel' : 'SpringBoard';
+          if (!this.firstFramePresented) {
+            this.bootPhaseText = '正在启动系统界面…';
+          }
         } else if (hasBackboard) {
-          this.bootPhaseText = '正在初始化 backboardd 与 CARenderServer…';
+          this.lastBootStage = 'backboardd';
+          if (!this.firstFramePresented) {
+            this.bootPhaseText = '正在初始化 backboardd 与 CARenderServer…';
+          }
         } else if (hasLaunchd) {
-          this.bootPhaseText = 'launchd 正在拉起系统守护进程…';
+          this.lastBootStage = 'launchd';
+          if (!this.firstFramePresented) {
+            this.bootPhaseText = 'launchd 正在拉起系统守护进程…';
+          }
         }
-        this.bootDetailText = `活跃虚拟进程 ${snap.liveProcessCount ?? 0} · 已拉起 ${snap.totalSpawns ?? 0}`;
+        if (!this.firstFramePresented) {
+          this.bootDetailText = `活跃虚拟进程 ${snap.liveProcessCount ?? 0} · 已拉起 ${snap.totalSpawns ?? 0}`;
+        }
+        if (this.simulatorStarted && (hasBackboard || hasSpringBoard || hasLaunchd)) {
+          if (this.bootWaitStartedMs === 0) {
+            this.bootWaitStartedMs = now;
+            const thresholdMs = this.isFirstBoot ? 180_000 : 60_000;
+            this.nextBootPromptAtMs = now + thresholdMs;
+          } else if (!this.bootSlowDialogOpen && this.nextBootPromptAtMs > 0 && now >= this.nextBootPromptAtMs) {
+            this.showBootTimeoutDialog(snap, now - this.bootWaitStartedMs);
+          }
+        }
       } catch (_) {}
     }, 100);
   }

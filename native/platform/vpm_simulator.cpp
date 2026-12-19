@@ -1419,6 +1419,7 @@ void hm_gpu_telemetry_snapshot(HmGpuTelemetry *out);
 void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap);
 void hm_gpu_glass_clear_pid(uint32_t pid);
 uint64_t hm_harmony_vsync_get_period_ns();
+uint32_t hm_springboard_boot_flags(void);
 }
 
 static std::atomic<uint64_t> g_pendingTouchDownNs {0};
@@ -3641,6 +3642,7 @@ std::string hm_ios_simulator_status_json()
     std::ostringstream out;
     uint64_t brSeq = 0;
     const float br = hm_vpm_hw_get_brightness(&brSeq);
+    const uint32_t sbBootFlags = hm_springboard_boot_flags();
     std::lock_guard<std::mutex> lock(sim.mutex);
     out << "{"
         << "\"running\":" << (sim.running ? "true" : "false")
@@ -3652,6 +3654,8 @@ std::string hm_ios_simulator_status_json()
         << ",\"unpackBytesTotal\":" << sim.unpackBytesTotal.load(std::memory_order_relaxed)
         << ",\"unpackEntries\":" << sim.unpackEntries.load(std::memory_order_relaxed)
         << ",\"presentedFrames\":" << sim.presentedFrames.load(std::memory_order_acquire)
+        << ",\"springBoardBootFlags\":" << sbBootFlags
+        << ",\"springBoardReady\":" << (sbBootFlags != 0 ? "true" : "false")
         << ",\"frontSurfaceId\":" << sim.frontSurfaceId.load(std::memory_order_relaxed)
         << ",\"frameWidth\":" << sim.frameWidth.load(std::memory_order_relaxed)
         << ",\"frameHeight\":" << sim.frameHeight.load(std::memory_order_relaxed)

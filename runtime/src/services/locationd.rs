@@ -39,6 +39,7 @@ static LAST_SENT: AtomicU32 = AtomicU32::new(0);
 static SEEN_MASK: AtomicU32 = AtomicU32::new(0);
 static ID_MASK: AtomicU32 = AtomicU32::new(0);
 static NOTIFYD_TARGET: AtomicU64 = AtomicU64::new(0);
+static SPRINGBOARD_BOOT_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Default)]
 struct NotifyNameTable {
@@ -46,11 +47,31 @@ struct NotifyNameTable {
     pending_regs: HashMap<u64, &'static str>,
     /// Resolved guest `notifyd` `name_id` for each orientation notification.
     name_ids: HashMap<&'static str, u64>,
+    /// Pending `notify_register_check_2` reply `GlobalPortId` -> boot-complete bit.
+    pending_boot_regs: HashMap<u64, u32>,
+    /// Resolved guest `notifyd` `name_id` -> boot-complete bit.
+    boot_name_ids: HashMap<u64, u32>,
 }
 
 fn name_table() -> &'static Mutex<NotifyNameTable> {
     static TABLE: OnceLock<Mutex<NotifyNameTable>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(NotifyNameTable::default()))
+}
+
+fn match_springboard_boot_name(name: &str) -> Option<u32> {
+    match name {
+        "com.apple.springboard.finishedstartup" => Some(1 << 0),
+        "com.apple.springboard.lockstate" => Some(1 << 1),
+        "com.apple.springboard.hasBlankedScreen" => Some(1 << 2),
+        "com.apple.springboard.booted" => Some(1 << 3),
+        "com.apple.carousel.finishedstartup" => Some(1 << 4),
+        "com.apple.carousel.lockstate" => Some(1 << 5),
+        _ => None,
+    }
+}
+
+pub fn springboard_boot_flags() -> u32 {
+    SPRINGBOARD_BOOT_FLAGS.load(Ordering::Acquire)
 }
 
 fn match_orientation_name(name: &str) -> Option<(&'static str, u32)> {
@@ -113,6 +134,16 @@ pub fn observe_notifyd_ipc(
         let Some(name) = parse_notify_name(bytes) else {
             return;
         };
+        if let Some(boot_bit) = match_springboard_boot_name(name) {
+            if msg_id == ROUTINE_POST_2 {
+                SPRINGBOARD_BOOT_FLAGS.fetch_or(boot_bit, Ordering::Release);
+            }
+            if is_reg_with_id && reply_global_id != 0 {
+                if let Ok(mut tbl) = name_table().lock() {
+                    tbl.pending_boot_regs.insert(reply_global_id, boot_bit);
+                }
+            }
+        }
         if let Some((canon, bit)) = match_orientation_name(name) {
             if dest_pid != 0 && dest_port != 0 {
                 NOTIFYD_TARGET.store(
@@ -127,21 +158,46 @@ pub fn observe_notifyd_ipc(
                 }
             }
         }
+    } else if msg_id == ROUTINE_POST_4 {
+        if let Some(name_id) = read_u64(bytes, 32) {
+            if name_id != 0 {
+                let boot_bit = name_table()
+                    .lock()
+                    .ok()
+                    .and_then(|tbl| tbl.boot_name_ids.get(&name_id).copied());
+                if let Some(bit) = boot_bit {
+                    SPRINGBOARD_BOOT_FLAGS.fetch_or(bit, Ordering::Release);
+                }
+            }
+        }
     } else if (msg_id == ROUTINE_REGISTER_CHECK_2 + 100 || msg_id == ROUTINE_POST_2 + 100)
         && reply_global_id != 0
     {
-        let canon = name_table()
+        let (canon, boot_bit) = name_table()
             .lock()
             .ok()
-            .and_then(|mut tbl| tbl.pending_regs.remove(&reply_global_id));
+            .map(|mut tbl| {
+                (
+                    tbl.pending_regs.remove(&reply_global_id),
+                    tbl.pending_boot_regs.remove(&reply_global_id),
+                )
+            })
+            .unwrap_or((None, None));
         let name_id_off = if msg_id == ROUTINE_POST_2 + 100 { 36 } else { 44 };
-        if let (Some(canon), Some(name_id)) = (canon, read_u64(bytes, name_id_off)) {
+        if let Some(name_id) = read_u64(bytes, name_id_off) {
             if name_id != 0 {
-                if let Some((_, bit)) = match_orientation_name(canon) {
-                    ID_MASK.fetch_or(bit, Ordering::Release);
+                if let Some(bit) = boot_bit {
+                    if let Ok(mut tbl) = name_table().lock() {
+                        tbl.boot_name_ids.insert(name_id, bit);
+                    }
                 }
-                if let Ok(mut tbl) = name_table().lock() {
-                    tbl.name_ids.insert(canon, name_id);
+                if let Some(canon) = canon {
+                    if let Some((_, bit)) = match_orientation_name(canon) {
+                        ID_MASK.fetch_or(bit, Ordering::Release);
+                    }
+                    if let Ok(mut tbl) = name_table().lock() {
+                        tbl.name_ids.insert(canon, name_id);
+                    }
                 }
             }
         }

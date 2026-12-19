@@ -1,3 +1,28 @@
+### 2026-12-20 新增启动超时（含卡白苹果）提示弹窗与一键导出日志（待真机打包验证）
+
+- **目标**：当 `backboardd` / `SpringBoard` 启动过慢，或已出首帧但仍停留在白苹果启动界面时，弹出对话框引导用户继续等待或一键导出日志。
+- **改动**：
+  - **Runtime 真实就绪判定（[locationd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/locationd.rs)、[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L3846-L3850)、[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L6704-L6712)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L3640-L3660)）**：
+    - 在 `observe_notifyd_ipc` 放行 `ROUTINE_POST_4` (`1010`) 并监听 `com.apple.springboard.{finishedstartup,lockstate,hasBlankedScreen,booted}` 与 `com.apple.carousel.{finishedstartup,lockstate}`，通过 `hm_springboard_boot_flags()` 导出。
+    - `hm_ios_simulator_status_json()` 新增 `springBoardBootFlags` 与 `springBoardReady` 字段（不再依赖帧数猜测）。
+  - **模拟器超时弹窗（[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）**：
+    - 按实例根目录 `.has_completed_boot` 标记区分：首次启动阈值 **3 分钟**，后续启动阈值 **1 分钟**；跳过 `unpackingRoot` 解压耗时。
+    - 首帧出现后轮询降频至 `1Hz` 继续监测 `springBoardReady`（覆盖“已出白苹果帧但卡死”场景）；兼容旧版未导出 `springBoardReady` 字段的 `.so`。
+    - 弹窗标题「启动时间过长」，左按钮「继续等待」（关闭后 **1 分钟**再提醒），右按钮「导出日志」（打 `BOOT_TIMEOUT` `hilog` 快照后拉起安装器 `autoExportLogs: true`，不杀模拟器进程）。
+  - **安装器自动导出入口（[InstallerAbility.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/entryability/InstallerAbility.ets#L109-L120)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets#L493-L515)）**：
+    - 接收 `autoExportLogs: true` 并派发 `exportLogs`（在 `!snap.device.connected` 检查之前直接调用 `onExportAndShareLogs()`，支持无 HDC 本地日志回退）。
+- **已验证**：`cargo test --lib locationd`（3/3 通过）、`harmonios` `default@CompileArkTS` 成功、`ohos-installer` `assembleHap` 成功。
+- **待验证**：尚未重新编译打包 `libhmruntime.so` 与签名安装至真机复现卡白苹果/正常启动流程。
+
+### 2026-12-19 修复右下角启动按钮未按当前选中实例启动（`MRT-AL10` `Installer-1000952`）
+
+- **根因（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets#L2014-L2033)）**：`onOpenHarmonios()` 直接调用 `launchApp('harmonios', 'HarmoniosAbility')`，未检查 `activeVm()` 是否已安装，也未同步该实例的 `deviceModel` 到 `features.json`。
+- **修复**：
+  - 未安装镜像的非主实例点击启动时直接跳转 `onInstallImageForVm(vm)`。
+  - 启动前若 `activeVm().deviceModel` 与 `features.json` 不一致，先调用 `setFeatureFlags` 同步目标机型，再启动 `HarmoniosAbility`（配合 `vCode 1000951` 的 `MobileGestalt` 自动失效逻辑）。
+  - 注：当前新建的 `iPad 模拟器`（`ipados-mxul570l`）与主实例共享基底 `ios-root`（`rootDir: ""`），启动时通过同步 `features.json` 切换为 `iPad16,1`；完全独立的 guest overlay 文件系统挂载仍待 runtime 层接入。
+- 已重新编译签名并安装 `Installer-1000952-signed.hap` 至 `MRT-AL10`（`10.0.0.140:37269`）。
+
 ### 2026-12-19 恢复出厂设置改为实例维度（`MRT-AL10` `vCode 1000951`）
 
 - **改动（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：

@@ -6707,6 +6707,11 @@ pub extern "C" fn hm_locationd_diag() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn hm_springboard_boot_flags() -> u32 {
+    crate::services::locationd::springboard_boot_flags()
+}
+
+#[no_mangle]
 pub extern "C" fn hm_iokit_hid_orientation(
     orientation: u32,
     time_ns: u64,

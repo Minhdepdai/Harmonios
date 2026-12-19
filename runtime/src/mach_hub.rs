@@ -3845,7 +3845,7 @@ impl MachHub {
         let obs_msg_id = read_u32(&bytes, 20);
         if matches!(
             obs_msg_id,
-            1008 | 1108 | 1011 | 1012 | 1112 | 1013 | 1014 | 1015 | 1026 | 1027
+            1008 | 1108 | 1010 | 1011 | 1012 | 1112 | 1013 | 1014 | 1015 | 1026 | 1027
         ) {
             let obs_port = if matches!(obs_msg_id, 1108 | 1112) {
                 dest_local_port
