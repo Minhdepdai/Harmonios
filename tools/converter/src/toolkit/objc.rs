@@ -21,7 +21,17 @@ pub fn inspect(b: &[u8]) -> Result<Value> {
         || m.encrypted
         || m.segments.len() != 2
     {
-        return Err("expected unencrypted iOS ARM64e trampoline dylib".into());
+        let seg_names: Vec<&str> = m.segments.iter().map(|s| s.name.as_str()).collect();
+        return Err(format!(
+            "expected unencrypted iOS ARM64e trampoline dylib (len={}, file_type={}, cpu_subtype=0x{:x}, platform={:?}, encrypted={}, segments={:?})",
+            b.len(),
+            m.file_type,
+            m.cpu_subtype,
+            m.platform,
+            m.encrypted,
+            seg_names
+        )
+        .into());
     }
     let (t, l) = (&m.segments[0], &m.segments[1]);
     if t.name != "__TEXT"
@@ -36,7 +46,20 @@ pub fn inspect(b: &[u8]) -> Result<Value> {
         || l.file_offset != 3 * PAGE
         || l.protection != 1
     {
-        return Err("unsupported trampoline layout".into());
+        return Err(format!(
+            "unsupported trampoline layout (TEXT={{vm:0x{:x}+0x{:x}, file:0x{:x}+0x{:x}, prot:{}}}, LINKEDIT={{vm:0x{:x}+0x{:x}, file:0x{:x}+0x{:x}, prot:{}}})",
+            t.vm_address,
+            t.vm_size,
+            t.file_offset,
+            t.file_size,
+            t.protection,
+            l.vm_address,
+            l.vm_size,
+            l.file_offset,
+            l.file_size,
+            l.protection
+        )
+        .into());
     }
     let mut p = 32;
     let end = 32 + u32le(b, 20)? as usize;

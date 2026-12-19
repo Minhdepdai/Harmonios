@@ -2663,15 +2663,29 @@ pub fn verify_ipsw_integrity(ipsw_path: &Path) -> Result<()> {
 pub fn inspect_ipsw(path: &Path) -> Result<IpswSummary> {
     let file = File::open(path).map_err(|e| format!("open IPSW {}: {e}", path.display()))?;
     let file_size = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("invalid IPSW zip: {e}"))?;
+    if file_size == 0 {
+        return Err(format!(
+            "IPSW 文件为空（0 字节），请重新下载: {}",
+            path.display()
+        )
+        .into());
+    }
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| {
+        format!(
+            "IPSW 压缩包损坏或下载不完整（ZIP 目录校验失败: {e}），请重新下载或核对文件 SHA-256: {}",
+            path.display()
+        )
+    })?;
 
     let mut product_version = String::new();
     let mut build_version = String::new();
     let mut system_os_member = None;
     let mut rootfs_member = None;
     let mut ramdisk_member = None;
+    let mut has_manifest = false;
 
     if let Ok(mut mf) = zip.by_name("BuildManifest.plist") {
+        has_manifest = true;
         let mut bytes = Vec::new();
         mf.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if let Ok(val) = plist::Value::from_reader(std::io::Cursor::new(&bytes)) {
@@ -2709,6 +2723,27 @@ pub fn inspect_ipsw(path: &Path) -> Result<IpswSummary> {
                         ramdisk_member = pick_path("RestoreRamDisk");
                     }
                 }
+            }
+        }
+    }
+
+    if !has_manifest {
+        return Err(format!(
+            "IPSW 缺少 BuildManifest.plist，可能不是有效固件或下载已损坏: {}",
+            path.display()
+        )
+        .into());
+    }
+    for (label, maybe_member) in [
+        ("Cryptex1,SystemOS", system_os_member.as_deref()),
+        ("RootFS (OS)", rootfs_member.as_deref()),
+    ] {
+        if let Some(member) = maybe_member {
+            let entry = zip.by_name(member).map_err(|e| {
+                format!("IPSW 清单声明的 {label} ({member}) 不存在或已损坏: {e}")
+            })?;
+            if entry.size() == 0 {
+                return Err(format!("IPSW 中的 {label} ({member}) 大小为 0 字节，固件不完整").into());
             }
         }
     }

@@ -668,7 +668,7 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
 
     let run = (|| -> Result<()> {
         check_cancelled()?;
-        emit_progress(3, "正在读取 IPSW 固件清单...");
+        emit_progress(3, "正在校验并读取 IPSW 固件清单...");
         let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
         let sys_member = summary
             .system_os_member
