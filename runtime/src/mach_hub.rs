@@ -3899,6 +3899,35 @@ impl MachHub {
                 dest_local_port,
                 &bytes,
             );
+            if matches!(
+                obs_routine,
+                NotifyRoutine::Post2 | NotifyRoutine::Post4 | NotifyRoutine::FilteredPost
+            ) && crate::services::locationd::springboard_boot_flags() == 0
+            {
+                static SB_NOTIFY_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let parsed = crate::services::locationd::parse_notify_name_pub(&bytes);
+                let is_interesting = parsed.is_none()
+                    || parsed.is_some_and(|n| {
+                        let l = n.to_ascii_lowercase();
+                        l.contains("springboard")
+                            || l.contains("carousel")
+                            || l.contains("boot")
+                            || l.contains("startup")
+                            || l.contains("lock")
+                            || l.contains("blank")
+                    });
+                if is_interesting && SB_NOTIFY_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 24 {
+                    let bits = read_u32(&bytes, 0);
+                    crate::darwin::xpc::console_line(
+                        sender,
+                        format_args!(
+                            "SimSbNotify: pid={} id={} bits=0x{:x} len={} name={:?}",
+                            sender.pid, obs_msg_id, bits, bytes.len(), parsed
+                        ),
+                    );
+                }
+            }
         }
         let delivered = DeliveredMessage {
             dest_port: dest_local_port,

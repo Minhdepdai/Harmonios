@@ -290,6 +290,7 @@ struct SimulatorRunner {
   private bootWaitStartedMs: number = 0;
   private nextBootPromptAtMs: number = 0;
   private bootSlowDialogOpen: boolean = false;
+  private bootSlowDismissed: boolean = false;
   private lastBootPollMs: number = 0;
   private lastBootStage: string = 'launchd';
   private bootPromptCount: number = 0;
@@ -826,7 +827,7 @@ struct SimulatorRunner {
   }
 
   private showBootTimeoutDialog(snap: SimulatorStatusPayload | undefined, elapsedMs: number): void {
-    if (this.bootSlowDialogOpen || this.bootCompleted) {
+    if (this.bootSlowDialogOpen || this.bootSlowDismissed || this.bootCompleted) {
       return;
     }
     this.bootSlowDialogOpen = true;
@@ -849,7 +850,8 @@ struct SimulatorRunner {
           fontColor: '#666666',
           action: () => {
             this.bootSlowDialogOpen = false;
-            this.nextBootPromptAtMs = Date.now() + 60_000;
+            this.bootSlowDismissed = true;
+            this.nextBootPromptAtMs = 0;
           }
         },
         secondaryButton: {
@@ -857,13 +859,15 @@ struct SimulatorRunner {
           fontColor: '#0A59F7',
           action: () => {
             this.bootSlowDialogOpen = false;
-            this.nextBootPromptAtMs = Date.now() + 60_000;
+            this.bootSlowDismissed = true;
+            this.nextBootPromptAtMs = 0;
             this.launchInstallerExportLogs(snap, elapsedMs);
           }
         },
         cancel: () => {
           this.bootSlowDialogOpen = false;
-          this.nextBootPromptAtMs = Date.now() + 60_000;
+          this.bootSlowDismissed = true;
+          this.nextBootPromptAtMs = 0;
         }
       });
     } catch (err) {
@@ -967,7 +971,7 @@ struct SimulatorRunner {
             this.bootWaitStartedMs = now;
             const thresholdMs = this.isFirstBoot ? 180_000 : 60_000;
             this.nextBootPromptAtMs = now + thresholdMs;
-          } else if (!this.bootSlowDialogOpen && this.nextBootPromptAtMs > 0 && now >= this.nextBootPromptAtMs) {
+          } else if (!this.bootSlowDialogOpen && !this.bootSlowDismissed && this.nextBootPromptAtMs > 0 && now >= this.nextBootPromptAtMs) {
             this.showBootTimeoutDialog(snap, now - this.bootWaitStartedMs);
           }
         }

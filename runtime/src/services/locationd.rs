@@ -38,6 +38,7 @@ pub enum NotifyRoutine {
     SetState2 = 1019,
     RegisterCommonPort = 1026,
     RegisterMachPort3 = 1027,
+    FilteredPost = 1029,
     Post2Reply = 1108,
     RegisterCheck2Reply = 1112,
 }
@@ -55,6 +56,7 @@ impl NotifyRoutine {
             1019 => Some(Self::SetState2),
             1026 => Some(Self::RegisterCommonPort),
             1027 => Some(Self::RegisterMachPort3),
+            1029 => Some(Self::FilteredPost),
             1108 => Some(Self::Post2Reply),
             1112 => Some(Self::RegisterCheck2Reply),
             _ => None,
@@ -132,12 +134,18 @@ fn match_springboard_boot_name(name: &str) -> Option<u32> {
         "com.apple.springboard.booted" => Some(1 << 3),
         "com.apple.carousel.finishedstartup" => Some(1 << 4),
         "com.apple.carousel.lockstate" => Some(1 << 5),
+        "com.apple.springboard.lockcomplete" => Some(1 << 6),
+        "com.apple.springboard.screenchanged" => Some(1 << 7),
         _ => None,
     }
 }
 
 pub fn springboard_boot_flags() -> u32 {
     SPRINGBOARD_BOOT_FLAGS.load(Ordering::Acquire)
+}
+
+pub fn parse_notify_name_pub(bytes: &[u8]) -> Option<&str> {
+    parse_notify_name(bytes)
 }
 
 fn match_orientation_name(name: &str) -> Option<(&'static str, u32)> {
@@ -216,7 +224,7 @@ pub fn observe_notifyd_ipc(
                 }
             }
         }
-    } else if routine == NotifyRoutine::Post4 {
+    } else if matches!(routine, NotifyRoutine::Post4 | NotifyRoutine::FilteredPost) {
         if let Some(name) = parse_notify_name(bytes) {
             if let Some(boot_bit) = match_springboard_boot_name(name) {
                 SPRINGBOARD_BOOT_FLAGS.fetch_or(boot_bit, Ordering::Release);
