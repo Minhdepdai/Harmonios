@@ -647,11 +647,16 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let remote_disp = bits_low & 0x1f;
         let local_disp = (bits_low >> 8) & 0x1f;
         let has_rcv = (a[1] & MACH_RCV_MSG) != 0;
+        let remote_ok =
+            PortDisposition::from_raw(remote_disp).is_some_and(PortDisposition::is_send_right);
+        let local_ok = match local_disp {
+            0 => !has_rcv,
+            raw => PortDisposition::from_raw(raw) == Some(PortDisposition::MakeSendOnce),
+        };
         if (a[1] & MACH_SEND_MSG) == 0
             || (a[1] & (MACH64_MSG_VECTOR | MACH64_SEND_MQ_CALL)) != 0
-            || !matches!(remote_disp, 0x11 | 0x13 | 0x14)
-            || (has_rcv && local_disp != 0x15)
-            || (!has_rcv && !matches!(local_disp, 0 | 0x15))
+            || !remote_ok
+            || !local_ok
             || a[5] as u32 > 64
         {
             return None;

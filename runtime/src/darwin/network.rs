@@ -1339,7 +1339,10 @@ pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     if process.files.kind(guest) != Some(DescriptorKind::Socket) {
         return None;
     }
-    if matches!(frame.number as i32, 153 | 414) {
+    if matches!(
+        super::abi::Syscall::from_raw(frame.number as i32),
+        Some(super::abi::Syscall::Pread | super::abi::Syscall::PreadNocancel)
+    ) {
         return Some(Err(ESPIPE));
     }
     Some(receive(process, frame, false))

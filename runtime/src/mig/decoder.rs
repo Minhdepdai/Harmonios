@@ -41,6 +41,18 @@ impl PortDisposition {
     pub const fn descriptor_word(self) -> u32 {
         (self as u32) << 16
     }
+
+    pub const fn is_send_right(self) -> bool {
+        matches!(self, Self::MoveSend | Self::CopySend | Self::MakeSend)
+    }
+}
+
+impl TryFrom<u32> for PortDisposition {
+    type Error = ();
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        Self::from_raw(raw).ok_or(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

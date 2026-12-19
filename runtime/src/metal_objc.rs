@@ -4049,8 +4049,35 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw_indexed(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+enum DepthStencilPixelFormat {
+    Depth16Unorm = 250,
+    Depth32Float = 252,
+    Stencil8 = 253,
+    Depth24UnormStencil8 = 255,
+    Depth32FloatStencil8 = 260,
+    X32Stencil8 = 261,
+    X24Stencil8 = 262,
+}
+
+impl DepthStencilPixelFormat {
+    const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            250 => Some(Self::Depth16Unorm),
+            252 => Some(Self::Depth32Float),
+            253 => Some(Self::Stencil8),
+            255 => Some(Self::Depth24UnormStencil8),
+            260 => Some(Self::Depth32FloatStencil8),
+            261 => Some(Self::X32Stencil8),
+            262 => Some(Self::X24Stencil8),
+            _ => None,
+        }
+    }
+}
+
 fn is_depth_or_stencil_format(raw_format: u32) -> bool {
-    matches!(raw_format, 250 | 252 | 253 | 255 | 260 | 261 | 262)
+    DepthStencilPixelFormat::from_raw(raw_format).is_some()
 }
 
 fn decode_swizzle(raw: u32) -> Result<TextureSwizzleChannels, String> {

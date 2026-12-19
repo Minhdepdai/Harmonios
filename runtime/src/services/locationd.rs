@@ -22,17 +22,83 @@ const UNAMBIGUOUS_ORIENTATION: &str = "com.apple.backboardd.unambiguousOrientati
 const ORIENTATION: &str = "com.apple.backboardd.orientation";
 
 const NOTIFY_SERVICE_NAME: &str = "com.apple.system.notification_center";
-const ROUTINE_POST_2: u32 = 1008;
-const ROUTINE_POST_4: u32 = 1010;
-const ROUTINE_REGISTER_PLAIN_2: u32 = 1011;
-const ROUTINE_REGISTER_CHECK_2: u32 = 1012;
-const ROUTINE_REGISTER_SIGNAL_2: u32 = 1013;
-const ROUTINE_REGISTER_FD_2: u32 = 1014;
-const ROUTINE_REGISTER_MACH_PORT_2: u32 = 1015;
-const ROUTINE_REGISTER_COMMON_PORT: u32 = 1026;
-const ROUTINE_REGISTER_MACH_PORT_3: u32 = 1027;
-const ROUTINE_SET_STATE_2: u32 = 1019;
 const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
+
+/// `com.apple.system.notification_center` MIG routine IDs observed/sent by `locationd`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
+pub enum NotifyRoutine {
+    Post2 = 1008,
+    Post4 = 1010,
+    RegisterPlain2 = 1011,
+    RegisterCheck2 = 1012,
+    RegisterSignal2 = 1013,
+    RegisterFd2 = 1014,
+    RegisterMachPort2 = 1015,
+    SetState2 = 1019,
+    RegisterCommonPort = 1026,
+    RegisterMachPort3 = 1027,
+    Post2Reply = 1108,
+    RegisterCheck2Reply = 1112,
+}
+
+impl NotifyRoutine {
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1008 => Some(Self::Post2),
+            1010 => Some(Self::Post4),
+            1011 => Some(Self::RegisterPlain2),
+            1012 => Some(Self::RegisterCheck2),
+            1013 => Some(Self::RegisterSignal2),
+            1014 => Some(Self::RegisterFd2),
+            1015 => Some(Self::RegisterMachPort2),
+            1019 => Some(Self::SetState2),
+            1026 => Some(Self::RegisterCommonPort),
+            1027 => Some(Self::RegisterMachPort3),
+            1108 => Some(Self::Post2Reply),
+            1112 => Some(Self::RegisterCheck2Reply),
+            _ => None,
+        }
+    }
+
+    pub const fn raw(self) -> u32 {
+        self as u32
+    }
+
+    /// Whether `MachHub` should forward this routine to `observe_notifyd_ipc`.
+    pub const fn is_observed(self) -> bool {
+        !matches!(self, Self::SetState2)
+    }
+
+    /// Reply routines carry the `name_id` correlation port on the destination local port.
+    pub const fn is_reply(self) -> bool {
+        matches!(self, Self::Post2Reply | Self::RegisterCheck2Reply)
+    }
+
+    pub const fn is_register_with_id(self) -> bool {
+        matches!(self, Self::RegisterCheck2 | Self::Post2)
+    }
+
+    pub const fn is_other_register(self) -> bool {
+        matches!(
+            self,
+            Self::RegisterPlain2
+                | Self::RegisterSignal2
+                | Self::RegisterFd2
+                | Self::RegisterMachPort2
+                | Self::RegisterCommonPort
+                | Self::RegisterMachPort3
+        )
+    }
+}
+
+impl TryFrom<u32> for NotifyRoutine {
+    type Error = ();
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        Self::from_raw(raw).ok_or(())
+    }
+}
 
 static LAST_PUBLISHED: AtomicU32 = AtomicU32::new(0);
 static LAST_SENT: AtomicU32 = AtomicU32::new(0);
@@ -114,28 +180,20 @@ fn parse_notify_name(bytes: &[u8]) -> Option<&str> {
 /// guest `name_id` assigned to the three `com.apple.backboardd.*Orientation` names so we
 /// can send `notify_set_state_2` + `notify_post_4` directly to the real `notifyd`.
 pub fn observe_notifyd_ipc(
-    msg_id: u32,
+    routine: NotifyRoutine,
     reply_global_id: u64,
     dest_pid: u32,
     dest_port: u32,
     bytes: &[u8],
 ) {
-    let is_reg_with_id = msg_id == ROUTINE_REGISTER_CHECK_2 || msg_id == ROUTINE_POST_2;
-    let is_any_reg = matches!(
-        msg_id,
-        ROUTINE_REGISTER_PLAIN_2
-            | ROUTINE_REGISTER_SIGNAL_2
-            | ROUTINE_REGISTER_FD_2
-            | ROUTINE_REGISTER_MACH_PORT_2
-            | ROUTINE_REGISTER_COMMON_PORT
-            | ROUTINE_REGISTER_MACH_PORT_3
-    );
+    let is_reg_with_id = routine.is_register_with_id();
+    let is_any_reg = routine.is_other_register();
     if is_reg_with_id || is_any_reg {
         let Some(name) = parse_notify_name(bytes) else {
             return;
         };
         if let Some(boot_bit) = match_springboard_boot_name(name) {
-            if msg_id == ROUTINE_POST_2 {
+            if routine == NotifyRoutine::Post2 {
                 SPRINGBOARD_BOOT_FLAGS.fetch_or(boot_bit, Ordering::Release);
             }
             if is_reg_with_id && reply_global_id != 0 {
@@ -158,21 +216,13 @@ pub fn observe_notifyd_ipc(
                 }
             }
         }
-    } else if msg_id == ROUTINE_POST_4 {
-        if let Some(name_id) = read_u64(bytes, 32) {
-            if name_id != 0 {
-                let boot_bit = name_table()
-                    .lock()
-                    .ok()
-                    .and_then(|tbl| tbl.boot_name_ids.get(&name_id).copied());
-                if let Some(bit) = boot_bit {
-                    SPRINGBOARD_BOOT_FLAGS.fetch_or(bit, Ordering::Release);
-                }
+    } else if routine == NotifyRoutine::Post4 {
+        if let Some(name) = parse_notify_name(bytes) {
+            if let Some(boot_bit) = match_springboard_boot_name(name) {
+                SPRINGBOARD_BOOT_FLAGS.fetch_or(boot_bit, Ordering::Release);
             }
         }
-    } else if (msg_id == ROUTINE_REGISTER_CHECK_2 + 100 || msg_id == ROUTINE_POST_2 + 100)
-        && reply_global_id != 0
-    {
+    } else if routine.is_reply() && reply_global_id != 0 {
         let (canon, boot_bit) = name_table()
             .lock()
             .ok()
@@ -183,7 +233,11 @@ pub fn observe_notifyd_ipc(
                 )
             })
             .unwrap_or((None, None));
-        let name_id_off = if msg_id == ROUTINE_POST_2 + 100 { 36 } else { 44 };
+        let name_id_off = if routine == NotifyRoutine::Post2Reply {
+            36
+        } else {
+            44
+        };
         if let Some(name_id) = read_u64(bytes, name_id_off) {
             if name_id != 0 {
                 if let Some(bit) = boot_bit {
@@ -209,7 +263,7 @@ fn build_set_state_2_msg(name_id: u64, value: u64) -> Vec<u8> {
     let mut msg = vec![0u8; 52];
     msg[0..4].copy_from_slice(&0x0000_1100u32.to_le_bytes()); // post-delivery local=MOVE_SEND
     msg[4..8].copy_from_slice(&52u32.to_le_bytes());
-    msg[20..24].copy_from_slice(&ROUTINE_SET_STATE_2.to_le_bytes());
+    msg[20..24].copy_from_slice(&NotifyRoutine::SetState2.raw().to_le_bytes());
     msg[24..32].copy_from_slice(&NDR);
     msg[32..40].copy_from_slice(&name_id.to_le_bytes());
     msg[40..48].copy_from_slice(&value.to_le_bytes());
@@ -225,7 +279,7 @@ fn build_post_4_msg(name: &str) -> Vec<u8> {
     let mut msg = vec![0u8; total_len];
     msg[0..4].copy_from_slice(&0x0000_1100u32.to_le_bytes());
     msg[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
-    msg[20..24].copy_from_slice(&ROUTINE_POST_4.to_le_bytes());
+    msg[20..24].copy_from_slice(&NotifyRoutine::Post4.raw().to_le_bytes());
     msg[24..32].copy_from_slice(&NDR);
     msg[32..36].copy_from_slice(&0u32.to_le_bytes()); // offset
     msg[36..40].copy_from_slice(&(count as u32).to_le_bytes());
@@ -328,7 +382,7 @@ mod tests {
         let bits = if complex { 0x8000_1100u32 } else { 0x0000_1100u32 };
         msg[0..4].copy_from_slice(&bits.to_le_bytes());
         msg[4..8].copy_from_slice(&(total as u32).to_le_bytes());
-        msg[20..24].copy_from_slice(&ROUTINE_REGISTER_CHECK_2.to_le_bytes());
+        msg[20..24].copy_from_slice(&NotifyRoutine::RegisterCheck2.raw().to_le_bytes());
         let ndr_off = 24 + desc_bytes;
         if complex {
             msg[24..28].copy_from_slice(&1u32.to_le_bytes());
@@ -353,25 +407,34 @@ mod tests {
         assert_eq!(set_msg.len(), 52);
         assert_eq!(read_u32(&set_msg, 0), Some(0x0000_1100));
         assert_eq!(read_u32(&set_msg, 4), Some(52));
-        assert_eq!(read_u32(&set_msg, 20), Some(ROUTINE_SET_STATE_2));
+        assert_eq!(read_u32(&set_msg, 20), Some(NotifyRoutine::SetState2.raw()));
         assert_eq!(read_u64(&set_msg, 32), Some(0x1234_5678));
         assert_eq!(read_u64(&set_msg, 40), Some(3));
 
         let post_msg = build_post_4_msg(ORIENTATION);
         assert_eq!(read_u32(&post_msg, 0), Some(0x0000_1100));
         assert_eq!(read_u32(&post_msg, 4), Some(post_msg.len() as u32));
-        assert_eq!(read_u32(&post_msg, 20), Some(ROUTINE_POST_4));
+        assert_eq!(read_u32(&post_msg, 20), Some(NotifyRoutine::Post4.raw()));
         assert_eq!(parse_notify_name(&post_msg), Some(ORIENTATION));
+    }
+
+    #[test]
+    fn observes_post_4_springboard_boot_notification() {
+        let before = springboard_boot_flags();
+        let post_msg = build_post_4_msg("com.apple.springboard.finishedstartup");
+        observe_notifyd_ipc(NotifyRoutine::Post4, 0, 54, 0x1a03, &post_msg);
+        assert_ne!(springboard_boot_flags() & (1 << 0), 0);
+        SPRINGBOARD_BOOT_FLAGS.store(before, Ordering::Release);
     }
 
     #[test]
     fn observes_register_check_reply_and_captures_notifyd_endpoint() {
         let req = build_register_check_2(RAW_ORIENTATION, false);
-        observe_notifyd_ipc(ROUTINE_REGISTER_CHECK_2, 999_001, 54, 0x1a03, &req);
+        observe_notifyd_ipc(NotifyRoutine::RegisterCheck2, 999_001, 54, 0x1a03, &req);
         let mut reply = vec![0u8; 56];
-        reply[20..24].copy_from_slice(&(ROUTINE_REGISTER_CHECK_2 + 100).to_le_bytes());
+        reply[20..24].copy_from_slice(&NotifyRoutine::RegisterCheck2Reply.raw().to_le_bytes());
         reply[44..52].copy_from_slice(&0x42u64.to_le_bytes());
-        observe_notifyd_ipc(ROUTINE_REGISTER_CHECK_2 + 100, 999_001, 25, 0x2b03, &reply);
+        observe_notifyd_ipc(NotifyRoutine::RegisterCheck2Reply, 999_001, 25, 0x2b03, &reply);
         assert_eq!(NOTIFYD_TARGET.load(Ordering::Acquire), (54u64 << 32) | 0x1a03);
         let bits = diag_bits();
         assert_ne!(bits & 0x1, 0);

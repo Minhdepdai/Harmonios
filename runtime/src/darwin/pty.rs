@@ -554,6 +554,10 @@ pub(crate) fn wait4(process: &Process, frame: &mut TrapFrame) -> bool {
 }
 
 pub(crate) fn kill(process: &Process, frame: &mut TrapFrame) -> bool {
+    const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
+    const SIGKILL: i32 = 9;
+    const SIGTERM: i32 = 15;
     let pid = frame.arguments[0] as i32;
     let sig = frame.arguments[1] as i32;
     let target = pid.unsigned_abs();
@@ -563,7 +567,7 @@ pub(crate) fn kill(process: &Process, frame: &mut TrapFrame) -> bool {
             if entry.child_exited.load(Ordering::Acquire) {
                 return process.complete_bsd_errno(frame, Errno::Esrch);
             }
-            if matches!(sig, 1 | 2 | 9 | 15) {
+            if matches!(sig, SIGHUP | SIGINT | SIGKILL | SIGTERM) {
                 entry.child_kill.store(true, Ordering::Release);
             }
             return process.complete_bsd_ok(frame, 0);

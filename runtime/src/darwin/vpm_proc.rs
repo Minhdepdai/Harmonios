@@ -1275,6 +1275,10 @@ fn copy_in_string_array(process: &Process, arr_ptr: u64, max_items: usize) -> Re
 // ============================================================================
 
 pub fn dispatch_setcred(process: &Process, frame: &mut TrapFrame, syscall_num: i32) -> bool {
+    const SYS_SETREUID: i32 = 126;
+    const SYS_SETREGID: i32 = 127;
+    const SYS_SETGID: i32 = 181;
+    const SYS_SETEGID: i32 = 182;
     let a0 = frame.arguments[0] as u32;
     let a1 = frame.arguments[1] as u32;
     let mut t = kernel()
@@ -1289,7 +1293,7 @@ pub fn dispatch_setcred(process: &Process, frame: &mut TrapFrame, syscall_num: i
         };
         VpmProcEntry::new(process.pid, process.parent_pid, init, "guest")
     });
-    let is_gid = matches!(syscall_num, 181 | 182 | 127);
+    let is_gid = matches!(syscall_num, SYS_SETGID | SYS_SETEGID | SYS_SETREGID);
     let is_root = entry.cred.euid == 0;
     let (r, e, sv) = if is_gid {
         (&mut entry.cred.rgid, &mut entry.cred.egid, &mut entry.cred.svgid)
@@ -1298,7 +1302,7 @@ pub fn dispatch_setcred(process: &Process, frame: &mut TrapFrame, syscall_num: i
     };
     let allowed = |v: u32, cur_r: u32, cur_sv: u32| is_root || v == cur_r || v == cur_sv;
     match syscall_num {
-        126 | 127 => {
+        SYS_SETREUID | SYS_SETREGID => {
             // setreuid / setregid
             if (a0 != u32::MAX && !allowed(a0, *r, *sv))
                 || (a1 != u32::MAX && !allowed(a1, *r, *sv))

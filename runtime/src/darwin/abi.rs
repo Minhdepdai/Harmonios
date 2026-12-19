@@ -88,12 +88,29 @@ pub(crate) enum IdentityPort {
 }
 
 impl IdentityPort {
+    pub(crate) const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0x103 => Some(Self::Task),
+            0x203 => Some(Self::Thread),
+            0x303 => Some(Self::Host),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn raw(self) -> u32 {
         self as u32
     }
 
     pub(crate) const fn as_u64(self) -> u64 {
         self as u32 as u64
+    }
+}
+
+impl TryFrom<u32> for IdentityPort {
+    type Error = ();
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        Self::from_raw(raw).ok_or(())
     }
 }
 

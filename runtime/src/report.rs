@@ -104,8 +104,10 @@ pub fn inspect(executable: &Path, sysroot: &Path) -> Value {
                 .is_ok()
                 && header[..4] == [0xcf, 0xfa, 0xed, 0xfe]
             {
+                const CPU_SUBTYPE_ARM64_V8: u32 = 2;
+                const CPU_SUBTYPE_ARM64E: u32 = 12;
                 let subtype = u32::from_le_bytes(header[8..12].try_into().unwrap()) & 0x00ff_ffff;
-                if matches!(subtype, 2 | 12) {
+                if matches!(subtype, CPU_SUBTYPE_ARM64_V8 | CPU_SUBTYPE_ARM64E) {
                     pac_images.push(guest.clone());
                 }
             }

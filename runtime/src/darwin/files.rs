@@ -87,6 +87,35 @@ pub(super) fn fstatat_path(
 pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<u32> {
     let callback = process.file_stat?;
     let copy_out = process.copy_out?;
+    let is_lstat = matches!(
+        super::abi::Syscall::from_raw(number),
+        Some(
+            super::abi::Syscall::Lstat
+                | super::abi::Syscall::LstatExtended
+                | super::abi::Syscall::Lstat64
+                | super::abi::Syscall::Lstat64Extended
+        )
+    );
+    let is_fstat = matches!(
+        super::abi::Syscall::from_raw(number),
+        Some(
+            super::abi::Syscall::Fstat
+                | super::abi::Syscall::FstatExtended
+                | super::abi::Syscall::Fstat64
+                | super::abi::Syscall::Fstat64Extended
+        )
+    );
+    let is_stat_extended = matches!(
+        super::abi::Syscall::from_raw(number),
+        Some(
+            super::abi::Syscall::StatExtended
+                | super::abi::Syscall::LstatExtended
+                | super::abi::Syscall::FstatExtended
+                | super::abi::Syscall::Stat64Extended
+                | super::abi::Syscall::Lstat64Extended
+                | super::abi::Syscall::Fstat64Extended
+        )
+    );
     let (parent, path, flags, output) = match number {
         // Confined native lookup rejects symlinks; in full simulator mode,
         // lstat* variants pass flags=1 (AT_SYMLINK_NOFOLLOW) to the chroot VFS.
@@ -105,7 +134,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
                     Err(error) => return Some(error),
                 }
             }
-            let stat_flags = if matches!(number, 190 | 280 | 340 | 342) {
+            let stat_flags = if is_lstat {
                 1
             } else {
                 0
@@ -152,7 +181,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
                 unsafe { copy_out(process.host_context, output, bytes.as_ptr(), bytes.len()) };
             return Some(if error == 0 { 0 } else { EFAULT });
         }
-    } else if matches!(number, 189 | 281 | 339 | 343) {
+    } else if is_fstat {
         if let Ok(guest) = u32::try_from(frame.arguments[0]) {
             if super::pty::stat_tty_fd(process, guest, &mut bytes) {
                 let error =
@@ -182,7 +211,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
         let mut fd_path_buf = [0u8; MAX_PATH];
         let guest_path_slice: Option<&[u8]> = if let Some((ref p, size)) = path {
             Some(&p[..size])
-        } else if matches!(number, 189 | 281 | 339 | 343) {
+        } else if is_fstat {
             u32::try_from(frame.arguments[0])
                 .ok()
                 .and_then(|g| process.files.path(g, &mut fd_path_buf))
@@ -212,7 +241,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     if error != 0 {
         return Some(EFAULT);
     }
-    if matches!(number, 279 | 280 | 281 | 341 | 342 | 343) && frame.arguments[3] != 0 {
+    if is_stat_extended && frame.arguments[3] != 0 {
         // Extended stat variants take (..., void *xsecurity, size_t *xsecurity_size).
         // Report 0 bytes of ACL/security metadata so copyfile() proceeds cleanly.
         let zero = 0u64.to_le_bytes();
@@ -1990,7 +2019,10 @@ pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     if length != 0 && frame.arguments[1] == 0 {
         return Some(Err(EFAULT));
     }
-    let offset = if matches!(frame.number as i32, 153 | 414) {
+    let offset = if matches!(
+        super::abi::Syscall::from_raw(frame.number as i32),
+        Some(super::abi::Syscall::Pread | super::abi::Syscall::PreadNocancel)
+    ) {
         if frame.arguments[3] > i64::MAX as u64 {
             return Some(Err(EINVAL));
         }

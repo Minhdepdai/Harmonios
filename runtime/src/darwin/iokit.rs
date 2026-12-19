@@ -115,7 +115,14 @@ fn matching(bytes: &[u8]) -> Option<Matching> {
                 1
             }
             b"DeviceUsagePage\0" | b"DeviceUsage\0" => {
-                if value & 0x7f000000 != 0x04000000 || !matches!(value & 0xffffff, 32 | 64) {
+                const OS_SERIALIZE_NUMBER_32: u32 = 32;
+                const OS_SERIALIZE_NUMBER_64: u32 = 64;
+                if value & 0x7f000000 != 0x04000000
+                    || !matches!(
+                        value & 0xffffff,
+                        OS_SERIALIZE_NUMBER_32 | OS_SERIALIZE_NUMBER_64
+                    )
+                {
                     return None;
                 }
                 let number = u32::try_from(quad(bytes, at + 4)?).ok()?;

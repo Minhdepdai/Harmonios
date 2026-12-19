@@ -605,23 +605,54 @@ pub(crate) fn build_net_if_mib(info: &WifiInterfaceInfo, oids: &[u32]) -> Result
     Err(2)
 }
 
+/// XNU `bsd/sys/socket.h` `NET_RT_*` routing table MIB operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+enum NetRtOp {
+    Dump = 1,
+    Flags = 2,
+    IfList = 3,
+    IfList2 = 6,
+    Dump2 = 7,
+    Trashed = 10,
+}
+
+impl NetRtOp {
+    const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Dump),
+            2 => Some(Self::Flags),
+            3 => Some(Self::IfList),
+            6 => Some(Self::IfList2),
+            7 => Some(Self::Dump2),
+            10 => Some(Self::Trashed),
+            _ => None,
+        }
+    }
+}
+
 /// Top-level `CTL_NET (4)` MIB dispatcher for `sysctl.rs`.
 /// Returns `Ok(bytes)` for handled `PF_ROUTE (17)` / `PF_LINK (18)` queries, or `Err(errno)`.
 pub(crate) fn query_ctl_net_mib(oids: &[u32]) -> Result<Vec<u8>, u32> {
-    if oids.len() < 2 || oids[0] != 4 {
+    const CTL_NET: u32 = 4;
+    const PF_ROUTE: u32 = 17;
+    const PF_LINK: u32 = 18;
+    if oids.len() < 2 || oids[0] != CTL_NET {
         return Err(2);
     }
     let info = current_info();
-    if oids.len() == 6 && oids[1] == 17 && oids[2] == 0 {
+    if oids.len() == 6 && oids[1] == PF_ROUTE && oids[2] == 0 {
         let (af, op, arg) = (oids[3], oids[4], oids[5]);
-        if op == 3 || op == 6 {
-            return Ok(build_net_rt_iflist(&info, af, op, arg));
-        }
-        if matches!(op, 1 | 2 | 7 | 10) {
-            return Ok(build_net_rt_dump(&info, af, op, arg));
+        if let Some(rt_op) = NetRtOp::from_raw(op) {
+            return Ok(match rt_op {
+                NetRtOp::IfList | NetRtOp::IfList2 => build_net_rt_iflist(&info, af, op, arg),
+                NetRtOp::Dump | NetRtOp::Flags | NetRtOp::Dump2 | NetRtOp::Trashed => {
+                    build_net_rt_dump(&info, af, op, arg)
+                }
+            });
         }
     }
-    if oids.len() >= 5 && oids[1] == 18 {
+    if oids.len() >= 5 && oids[1] == PF_LINK {
         return build_net_if_mib(&info, oids);
     }
     Err(2)

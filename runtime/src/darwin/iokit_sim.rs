@@ -4584,15 +4584,28 @@ fn serve_iokit_request(
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
                 match_all(&reg, &m)
             };
-            if matches!(rq.id, 2873 | 2880 | 2874) {
+            const IO_SERVICE_GET_MATCHING_SERVICE: u32 =
+                crate::mig::ids::IOKitRoutine::ServiceGetMatchingService.raw();
+            const IO_SERVICE_GET_MATCHING_SERVICE_BIN: u32 =
+                crate::mig::ids::IOKitRoutine::ServiceGetMatchingServiceBin.raw();
+            const IO_SERVICE_GET_MATCHING_SERVICE_OOL: u32 =
+                crate::mig::ids::IOKitRoutine::ServiceGetMatchingServiceOol.raw();
+            const IO_SERVICE_GET_MATCHING_SERVICES_OOL: u32 =
+                crate::mig::ids::IOKitRoutine::ServiceGetMatchingServicesOol.raw();
+            if matches!(
+                rq.id,
+                IO_SERVICE_GET_MATCHING_SERVICE
+                    | IO_SERVICE_GET_MATCHING_SERVICE_BIN
+                    | IO_SERVICE_GET_MATCHING_SERVICE_OOL
+            ) {
                 out.ports
                     .push(alloc_object_port(process, found.first().copied()));
-                if rq.id == 2874 {
+                if rq.id == IO_SERVICE_GET_MATCHING_SERVICE_OOL {
                     out.push_u32(0); // result
                 }
             } else {
                 out.ports.push(alloc_iterator_port(process, found));
-                if rq.id == 2857 {
+                if rq.id == IO_SERVICE_GET_MATCHING_SERVICES_OOL {
                     out.push_u32(0); // result
                 }
             }
@@ -4664,7 +4677,13 @@ fn serve_iokit_request(
                 Vec::new()
             };
             out.ports.push(alloc_iterator_port(process, found));
-            if matches!(rq.id, 2859 | 2870) {
+            const IO_SERVICE_ADD_NOTIFICATION_OOL_LEGACY: u32 = 2859;
+            const IO_SERVICE_ADD_NOTIFICATION_OOL: u32 =
+                crate::mig::ids::IOKitRoutine::ServiceAddNotificationOol.raw();
+            if matches!(
+                rq.id,
+                IO_SERVICE_ADD_NOTIFICATION_OOL_LEGACY | IO_SERVICE_ADD_NOTIFICATION_OOL
+            ) {
                 out.push_u32(0);
             }
             Some(out)
@@ -5825,7 +5844,19 @@ fn serve_iokit_request(
                     if so.len() > inband_out {
                         so.truncate(inband_out);
                     }
-                    if !so.is_empty() || matches!(selector, 0 | 4 | 13 | 34) {
+                    const IOSURFACE_SEL_CREATE: u32 = 0;
+                    const IOSURFACE_SEL_LOOKUP_BY_ID: u32 = 4;
+                    const IOSURFACE_SEL_GET_LIMITS: u32 = 13;
+                    const IOSURFACE_SEL_LOOKUP_FROM_MACH_PORT: u32 = 34;
+                    if !so.is_empty()
+                        || matches!(
+                            selector,
+                            IOSURFACE_SEL_CREATE
+                                | IOSURFACE_SEL_LOOKUP_BY_ID
+                                | IOSURFACE_SEL_GET_LIMITS
+                                | IOSURFACE_SEL_LOOKUP_FROM_MACH_PORT
+                        )
+                    {
                         inband_out = so.len();
                         obytes.set_from_vec(so);
                     }

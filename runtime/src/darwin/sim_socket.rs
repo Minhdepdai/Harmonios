@@ -41,6 +41,13 @@ const DARWIN_UNIX_ADDR_MAX: usize = 2 + DARWIN_UNIX_PATH_MAX;
 const DARWIN_SOL_SOCKET: i32 = 0xffff;
 const DARWIN_SOL_LOCAL: i32 = 0;
 const DARWIN_SCM_RIGHTS: i32 = 1;
+const DARWIN_IPPROTO_IP: i32 = 0;
+const DARWIN_IPPROTO_IPV6: i32 = 41;
+const DARWIN_IP_OUTIF: i32 = 0x25e0;
+const DARWIN_SO_SNDBUF: i32 = 0x1001;
+const DARWIN_SO_RCVBUF: i32 = 0x1002;
+const DARWIN_SO_TYPE: i32 = 0x1008;
+const DARWIN_SO_NOSIGPIPE: i32 = 0x1022;
 const DARWIN_CMSG_HDR_LEN: usize = 12;
 const MAX_PASSED_FDS: usize = 64;
 
@@ -1929,8 +1936,13 @@ pub fn try_getsockopt(process: &Process, frame: &TrapFrame) -> Option<Result<u64
     // (`IP_OUTIF = 0x25e0`, `SO_NOSIGPIPE = 0x1022`, `SO_TYPE = 0x1008`, `SO_SNDBUF/RCVBUF`).
     let sim = lease_sim_socket(process, frame.arguments[0]);
     if sim.is_none() {
-        let is_inet_opt = ((level == 0 || level == 41) && optname == 0x25e0)
-            || (level == DARWIN_SOL_SOCKET && matches!(optname, 0x1022 | 0x1008 | 0x1001 | 0x1002));
+        let is_inet_opt = (matches!(level, DARWIN_IPPROTO_IP | DARWIN_IPPROTO_IPV6)
+            && optname == DARWIN_IP_OUTIF)
+            || (level == DARWIN_SOL_SOCKET
+                && matches!(
+                    optname,
+                    DARWIN_SO_NOSIGPIPE | DARWIN_SO_TYPE | DARWIN_SO_SNDBUF | DARWIN_SO_RCVBUF
+                ));
         if !is_inet_opt {
             return None;
         }

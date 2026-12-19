@@ -12,8 +12,11 @@
 //!      memory / OOL port-array descriptors, audit trailers, and both
 //!      `mach_msg` + `kevent(EVFILT_MACHPORT)` wakeups.
 
+use crate::darwin::abi::IdentityPort;
 use crate::darwin::Process;
 use crate::fast_hash::FxHashMap;
+use crate::mig::ids::MiscMachRoutine;
+use crate::services::locationd::NotifyRoutine;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -200,6 +203,35 @@ pub unsafe extern "C" fn hm_vpm_is_service_promoted(
         }
     }
     false
+}
+
+/// `launchd` XPC dictionary `"routine"` IDs that claim/check in a service
+/// rather than looking one up as a client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+enum LaunchdXpcRoutine {
+    BootstrapCheckIn = 206,
+    DomainCheckIn = 805,
+}
+
+impl LaunchdXpcRoutine {
+    const fn from_raw(raw: u64) -> Option<Self> {
+        match raw {
+            206 => Some(Self::BootstrapCheckIn),
+            805 => Some(Self::DomainCheckIn),
+            _ => None,
+        }
+    }
+
+    const fn is_check_in(self) -> bool {
+        matches!(self, Self::BootstrapCheckIn | Self::DomainCheckIn)
+    }
+}
+
+fn is_launchd_check_in_routine(routine: Option<u64>) -> bool {
+    routine
+        .and_then(LaunchdXpcRoutine::from_raw)
+        .is_some_and(LaunchdXpcRoutine::is_check_in)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2154,7 +2186,7 @@ impl MachHub {
         let root = crate::xpc::XpcDecoder::parse_root(payload)?;
         let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
             .and_then(crate::xpc::XpcDecoder::integer);
-        if matches!(routine, Some(206 | 805)) {
+        if is_launchd_check_in_routine(routine) {
             return None;
         }
         let name = crate::xpc::XpcDecoder::dictionary_get(root, b"name")
@@ -2191,7 +2223,7 @@ impl MachHub {
         let root = crate::xpc::XpcDecoder::parse_root(payload)?;
         let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
             .and_then(crate::xpc::XpcDecoder::integer);
-        if matches!(routine, Some(206 | 805)) {
+        if is_launchd_check_in_routine(routine) {
             return None;
         }
         let name = crate::xpc::XpcDecoder::dictionary_get(root, b"name")
@@ -2501,7 +2533,7 @@ impl MachHub {
             // never get routed into user message queues. Check live `state.bindings` BEFORE
             // `is_iokit_port` so a recycled port slot previously used as an IOKit handle can
             // never shadow a bound cross-VPM Mach service port.
-            if matches!(remote_port, 0x103 | 0x203 | 0x303)
+            if IdentityPort::from_raw(remote_port).is_some()
                 || remote_port == sender.clock_port.load(Ordering::Acquire)
                 || remote_port == sender.io_main_port.load(Ordering::Acquire)
                 || remote_port == sender.io_registry_port.load(Ordering::Acquire)
@@ -3777,14 +3809,14 @@ impl MachHub {
             == 1
             && sender.pid > 1
             && bytes.len() >= 48
-            && read_u32(&bytes, 20) == 0x4000_0324
+            && read_u32(&bytes, 20) == MiscMachRoutine::DomainLookupEndpointPipe.raw()
         {
             let maybe_name = Self::extract_xpc_payload(&bytes, complex)
                 .and_then(crate::xpc::XpcDecoder::parse_root)
                 .and_then(|root| {
                     let routine = crate::xpc::XpcDecoder::dictionary_get(root, b"routine")
                         .and_then(crate::xpc::XpcDecoder::integer);
-                    if matches!(routine, Some(206 | 805)) {
+                    if is_launchd_check_in_routine(routine) {
                         return None;
                     }
                     crate::xpc::XpcDecoder::dictionary_get(root, b"name")
@@ -3843,11 +3875,10 @@ impl MachHub {
             None
         };
         let obs_msg_id = read_u32(&bytes, 20);
-        if matches!(
-            obs_msg_id,
-            1008 | 1108 | 1010 | 1011 | 1012 | 1112 | 1013 | 1014 | 1015 | 1026 | 1027
-        ) {
-            let obs_port = if matches!(obs_msg_id, 1108 | 1112) {
+        if let Some(obs_routine) =
+            NotifyRoutine::from_raw(obs_msg_id).filter(|r| r.is_observed())
+        {
+            let obs_port = if obs_routine.is_reply() {
                 dest_local_port
             } else {
                 read_u32(&bytes, 8)
@@ -3862,7 +3893,7 @@ impl MachHub {
                 0
             };
             crate::services::locationd::observe_notifyd_ipc(
-                obs_msg_id,
+                obs_routine,
                 obs_gid,
                 dest_pid,
                 dest_local_port,

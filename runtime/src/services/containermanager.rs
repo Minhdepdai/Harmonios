@@ -46,9 +46,10 @@ impl ContainerManagerService {
 
     fn format_uuid_component(uuid: &[u8; 16], out: &mut [u8; 36]) {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        const UUID_DASH_BYTE_INDICES: [usize; 4] = [4, 6, 8, 10];
         let mut pos = 0;
         for (i, &b) in uuid.iter().enumerate() {
-            if matches!(i, 4 | 6 | 8 | 10) {
+            if UUID_DASH_BYTE_INDICES.contains(&i) {
                 out[pos] = b'-';
                 pos += 1;
             }
