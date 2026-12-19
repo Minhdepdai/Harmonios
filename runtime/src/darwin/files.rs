@@ -400,7 +400,7 @@ const MAX_INODE_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Default)]
 struct InodePathCache {
-    entries: HashMap<(i32, u64), Arc<str>>,
+    entries: crate::fast_hash::FxHashMap<(i32, u64), Arc<str>>,
     path_to_ino: HashMap<i32, HashMap<Arc<str>, u64>>,
     order: VecDeque<(i32, u64)>,
 }
@@ -538,11 +538,11 @@ fn resolve_parent_inode(process: &Process, fsid: i32, trimmed: &[u8]) -> u64 {
     2
 }
 
-type BulkDirMap = HashMap<(u32, i32), VecDeque<Vec<u8>>>;
+type BulkDirMap = crate::fast_hash::FxHashMap<(u32, i32), VecDeque<Vec<u8>>>;
 
 fn bulk_dir_cache() -> &'static Mutex<BulkDirMap> {
     static CACHE: OnceLock<Mutex<BulkDirMap>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| Mutex::new(crate::fast_hash::FxHashMap::default()))
 }
 
 pub(super) fn on_close_host_fd(pid: u32, host_fd: i32) {

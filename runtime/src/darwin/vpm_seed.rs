@@ -1431,7 +1431,7 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
         "{}x{}@{}x:{}:",
         dm.render_width, dm.render_height, dm.display_scale, dm.effective_ppi
     );
-    let expected_mode = format!("{}{}:sub{}_v5\n", display_key, machine, subtype);
+    let expected_mode = format!("{}{}:sub{}_v6\n", display_key, machine, subtype);
     let mg_mode_stamp = var_dir.join(".mg_cache_mode_v1");
     let prev_mode = std::fs::read_to_string(&mg_mode_stamp).unwrap_or_default();
 
@@ -1447,11 +1447,11 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     }
 
     if prev_mode != expected_mode {
-        if !prev_mode.starts_with(&display_key) {
-            for path in &mg_files {
-                if path.is_file() {
-                    let _ = std::fs::remove_file(path);
-                }
+        // Invalidate stale MobileGestalt caches whenever display geometry, scale,
+        // or the simulated device model (e.g. iPad -> iPhone) changes.
+        for path in &mg_files {
+            if path.is_file() {
+                let _ = std::fs::remove_file(path);
             }
         }
         let _ = std::fs::write(&mg_mode_stamp, expected_mode.as_bytes());

@@ -2,6 +2,7 @@ mod bgra_frame;
 pub mod bootstrap;
 pub use harmonios_format::{cache, iokit_registry, macho};
 pub mod darwin;
+pub mod fast_hash;
 pub mod frame_diagnostics;
 mod frame_schedule;
 pub mod ios_apps;

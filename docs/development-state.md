@@ -1,3 +1,49 @@
+### 2026-12-19 恢复出厂设置改为实例维度（`MRT-AL10` `vCode 1000951`）
+
+- **改动（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+  - 将「危险操作 / 恢复出厂设置」卡片从全局 `settingsTab()` 移入 `envTab()` 底部，明确绑定当前选中的模拟器实例（标题右侧显示实例名，按钮文案为 `恢复「实例名」出厂设置`）。
+  - 确认弹窗显式提示目标实例名称与系统版本；未安装镜像的实例禁用该按钮并给出提示。
+  - `onFactoryReset` 按实例隔离：主实例调用既有 `startFactoryReset()` 重置 `ios-root` 数据；非主实例仅清理自身 `overlayDir`，绝不误删主实例数据。
+- 已重新编译签名并安装 `Installer-1000951-signed.hap` 至 `MRT-AL10`（`10.0.0.140:37269`）。
+
+### 2026-12-19 修复模拟设备机型从 iPad 切回 iPhone 不生效（`MRT-AL10` `vCode 1000951`）
+
+- **根因（[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs#L1434-L1459)）**：
+  - 真机 `features.json` 与 `vm_instances.json` 已正确写入 `"deviceModel": "iPhone18,2"`，但 `vpm_seed.rs` 在 `prev_mode != expected_mode` 分支内多了一层 `if !prev_mode.starts_with(&display_key)` 守卫；由于同一宿主机分辨率下 `iPad16,1` 与 `iPhone18,2` 的 `display_key`（`804x1738@2x:287:`）完全相同，切换机型时 `com.apple.MobileGestalt.plist` 从未被删除，仅覆盖了 `.mg_cache_mode_v1` 戳，导致系统持续读取旧 iPad 缓存。
+- **修复**：移除 `starts_with(&display_key)` 限制，改为任意 `prev_mode != expected_mode`（含机型/subtype 变化）均无条件删除 `com.apple.MobileGestalt.plist` 并重建；同时将戳后缀由 `_v5` 升至 `_v6` 自动清理真机残留缓存。
+- **真机验证（`MRT-AL10` `vCode 1000951`）**：
+  - `updateRuntime` 更新后启动模拟器，`.mg_cache_mode_v1` 更新为 `804x1738@2x:287:iPhone18,2:sub2868_v6`。
+  - `/tmp/iphone_back2.jpeg` 确认 **SpringBoard 已完整恢复原生 iPhone 模式**（4 列图标、底部 `搜索` 胶囊、4 图标 Dock、iPhone 状态栏 `23:26` / `80%`）。
+
+### 2026-12-19 模拟器实例隔离与 VM Sheet 交互简化（`MRT-AL10` `10.0.0.140:37269`）
+
+- **改动（[VmInstances.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/VmInstances.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+  - `VmInstances.ets`：新增 `updateVmDeviceModel`，并修复 `normalizeRegistry` / `setPrimaryVm` 丢失 `baseRootKey`、`overlayDir` 的问题。
+  - 首页（`appsTab`）：应用列表、数量、徽章、搜索框及空状态均按当前实例隔离；非主实例未安装镜像时左侧卡片显示 `待安装镜像` + `安装镜像` 按钮，且不再显示主实例 iOS 应用。
+  - 环境页（`envTab`）：未安装镜像时将 `ipswImportCard` 置顶，标题随实例 OS 显示 `watchOS / iPadOS / iOS 系统固件`；非主实例未安装时 `ioscache` / `iossystm` / `sysapps` / `fonts` / RootFS 均为未安装（不打勾）。
+  - 特性与机型（`featuresCard` / `devicePickerSheet`）：按实例隔离并读写 `deviceModel`；`watchOS` 实例仅列出 `Watch` 型号，隐藏 `动态壁纸`、`桌面小组件` 与 `越狱环境`。
+  - 模拟器实例 Sheet（`vmManagerSheet`）：移除 `启动` 与大号 `安装镜像` 按钮，保留非默认实例的 `设为默认` / `删除`；点击实例卡片直接切换并关闭 Sheet，同时同步 `selectedIpsw` 与清空搜索词。
+  - **真机验证（`MRT-AL10`）**：
+    - `v_home.jpeg`：选中 Apple Watch 时显示 `watchOS 环境 · 待安装镜像`、`0 用户 · 0 系统`、隔离空状态提示（无 Minecraft / 44 个 iOS 系统应用）。
+    - `v_env.jpeg`：`watchOS 系统固件` 置顶、`模拟设备机型` 显示 `Apple Watch Series ...`、无动态壁纸/小组件/越狱卡片、组件 4 项均显示 `未安装`（未打勾）。
+    - 已补上冷启动加载 `vmRegistry` 时调用 `syncIpswSelectionForVm`（修复 `watchOS 系统固件` 卡片冷启动仍显示 `iOS 27.0`）并重新编译签名安装成功；因用户正在操作通知栏/其他应用未再强行注入点击截最终图。
+
+### 2026-12-19 「选择系统镜像」页面修复与 watchOS 超时根因定位（`MRT-AL10` `10.0.0.140:37269`）
+
+- **UI 修复（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)、[IpswCatalog.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/IpswCatalog.ets)）**：
+  - 移除标题下方 `动态列表来自 api.ipsw.me...` 描述文案。
+  - 移除 `提示：当前真机已验证 iOS 27.0 (24A437)...` 提示文案。
+  - 将右上角与系统 `×` 关闭按钮重叠的 `刷新` 按钮移至版本计数行右侧，标题行右侧预留 `44vp`。
+  - 新增 `formatIpswOsName(identifier)` 修复列表中 `watchOS` / `iPadOS` 前缀被硬编码为 `iOS` 的问题。
+  - **真机验证（`MRT-AL10`）**：`iPad mini 6` 在 `977ms` 内拉取 `api.ipsw.me`（`11,833 B`），显示 `共 78 个版本 · 实时列表`（`iPadOS 27.3 24C69 可签名`）；`Apple Watch S9` 页面布局整洁无遮挡，显示 `watchOS 27.2.1` 等正确前缀。
+- **watchOS 实时列表回退的真实根因（`hilog` 实锤）**：
+  - `IpswCatalog.ets` 补充 `formatHttpError` 与 `hilog` 日志后，真机抓取到 `api.appledb.dev/ios/watchOS/main.json` 实际返回 **HTTP 200**，但因真机直连 Cloudflare 极慢导致超时回退（`code=2300028 Operation timeout`）：
+    - 未加压缩请求：`daddr=104.21.**.***`, `dlSpeed=15836 B/s`, 30s 仅收 `475136 B`（总计 `3,468,523 B`）。
+    - 加 `Accept-Encoding: gzip` 请求：`daddr=172.67.**.**`, `dlSpeed=1550 B/s`, 60s 仅收 `93032 B`（gzip 体积 `791,191 B`）。
+  - 单版本 `api.appledb.dev/ios/watchOS;24S132.json` 同样达 `572 KB`（内含全部 OTA URL）；`api.ipsw.me/v4/device/Watch7,1?type=ipsw` 与 `?type=ota` 仍返回 `An error occurred.`。
+  - 当前内置 `FALLBACK_WATCH_FIRMWARES` 已与 `api.appledb.dev/ios/watchOS/main.json` 核对一致（10 个 `Watch7,1` Apple CDN 镜像，`27.2.1` `24S132` – `10.0.1` `21R360`）。
+  - 注：直接打包签名时发现 `optimize-installer-hap` 重压后的 HAP 会触发 `hapsigner` 报 `IO error: incomplete deflate stream`；跳过该步骤直接 `hvigorw default@PackageHap` + `sign_ohos_installer` 可正常使用缓存证书签名安装。
+
 ### 2026-12-19 原生 Rust `locationd` 替代打通真实横屏旋转（`MRT-AL10` `10.0.0.140:37269` `vCode 1000947`–`1000950`）
 
 - **根因定位（`vCode 1000947`）**：

@@ -13,6 +13,7 @@
 //!      `mach_msg` + `kevent(EVFILT_MACHPORT)` wakeups.
 
 use crate::darwin::Process;
+use crate::fast_hash::FxHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -216,11 +217,11 @@ struct HubState {
     /// Registered live virtual processes (`pid -> *const Process`).
     /// Every access to a peer `*const Process` occurs while holding `inner`
     /// so `unregister_process` in `Process::drop` is fully synchronized.
-    processes: HashMap<u32, usize>,
+    processes: FxHashMap<u32, usize>,
     /// Global Mach port objects indexed by `GlobalPortId`.
-    ports: HashMap<GlobalPortId, PortObject>,
+    ports: FxHashMap<GlobalPortId, PortObject>,
     /// Per-process port-name bindings `(pid, local_port_name) -> PortBinding`.
-    bindings: HashMap<(u32, u32), PortBinding>,
+    bindings: FxHashMap<(u32, u32), PortBinding>,
     /// Shared `launchd` bootstrap service table `service_name -> GlobalPortId`.
     services: HashMap<String, GlobalPortId>,
     /// Virtual kernel-parked services for optional daemons whose binary is
@@ -230,7 +231,7 @@ struct HubState {
     /// service replacement rather than a live virtual daemon.
     parked_ports: HashSet<GlobalPortId>,
     /// Native in-process service handler kind associated with each parked/native port.
-    native_port_kinds: HashMap<GlobalPortId, NativeServiceKind>,
+    native_port_kinds: FxHashMap<GlobalPortId, NativeServiceKind>,
     /// Optional on-demand daemon spawner hook (registered by native host).
     spawner: Option<OnDemandSpawner>,
     /// Optional executable spawner hook for Darwin `posix_spawn`.
@@ -250,32 +251,32 @@ struct HubState {
     fileports: HashMap<GlobalPortId, FileportEntry>,
     /// Cross-process `IOSurface` Mach ports (`IOSurfaceCreateMachPort` /
     /// `IOSurfaceLookupFromMachPort`) keyed by `GlobalPortId -> surface_id`.
-    iosurface_ports: HashMap<GlobalPortId, u32>,
+    iosurface_ports: FxHashMap<GlobalPortId, u32>,
     /// Cross-process Mach semaphores (`semaphore_create`) keyed by `GlobalPortId`
     /// so WebKit's `IPC::StreamClientConnection` / `IPC::StreamServerConnection`
     /// (`WebContent` <-> `GPU`) can signal and wait across virtual processes.
     semaphores: HashMap<GlobalPortId, Arc<SharedSemaphore>>,
     /// Remote task ports (`task_for_pid` / `task_name_for_pid` / `pid_for_task`)
     /// keyed by `target_pid -> GlobalPortId` and `GlobalPortId -> target_pid`.
-    task_ports_by_pid: HashMap<u32, GlobalPortId>,
-    task_pids_by_port: HashMap<GlobalPortId, u32>,
+    task_ports_by_pid: FxHashMap<u32, GlobalPortId>,
+    task_pids_by_port: FxHashMap<GlobalPortId, u32>,
     /// Host special ports (`host_set_special_port` / `host_get_special_port`).
-    host_special_ports: HashMap<u32, GlobalPortId>,
+    host_special_ports: FxHashMap<u32, GlobalPortId>,
     /// Diagnostic service names inferred from `launchd` `bootstrap_look_up` requests/replies.
     pending_lookups: HashMap<GlobalPortId, String>,
     port_lookup_names: HashMap<GlobalPortId, String>,
     /// Diagnostic last routed send summary keyed by `(sender_pid, reply_port)`.
-    last_reply_context: HashMap<(u32, u32), ReplyContext>,
+    last_reply_context: FxHashMap<(u32, u32), ReplyContext>,
     /// Bounded 2s hot-pair sampler for diagnosing simulator daemon loops.
     hot_pair_window_start: Option<std::time::Instant>,
-    hot_pair_counts: HashMap<(u32, u32), u32>,
+    hot_pair_counts: FxHashMap<(u32, u32), u32>,
     hot_pair_logged: u8,
     /// Cached per-PID process role bitmask so hot-path Mach sends avoid
     /// repeated `vpm_proc::executable_of` lock + `String` allocations.
-    process_roles: HashMap<u32, u8>,
+    process_roles: FxHashMap<u32, u8>,
     /// Generic sliding-window rate tracker for repeated `launchd` lookups of
     /// unregistered/pruned services: `(sender_pid, fnv1a(service_name)) -> (window_start, count)`.
-    absent_lookup_rates: HashMap<(u32, u64), (std::time::Instant, u32)>,
+    absent_lookup_rates: FxHashMap<(u32, u64), (std::time::Instant, u32)>,
     system_status_pid: u32,
     springboard_pid: u32,
     posterboard_pid: u32,

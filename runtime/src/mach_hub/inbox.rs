@@ -1,12 +1,15 @@
 //! Per-process Mach message inbox and global port identity types.
 
 use super::read_u32;
+use crate::fast_hash::FxHashMap;
 use crate::mach::Space;
-use std::collections::{HashMap, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 const MAX_INBOX_CAPACITY: usize = 16_384;
 pub(super) const MAX_PORT_INBOX_CAPACITY: usize = 512;
+const MAX_FREE_DEQUES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GlobalPortId(pub u64);
@@ -31,7 +34,8 @@ pub struct DeliveredMessage {
 }
 
 pub(super) struct InboxInner {
-    pub(super) buckets: HashMap<u32, VecDeque<(u64, DeliveredMessage)>>,
+    pub(super) buckets: FxHashMap<u32, VecDeque<(u64, DeliveredMessage)>>,
+    free_deques: Vec<VecDeque<(u64, DeliveredMessage)>>,
     total_len: usize,
     head_seq: u64,
     tail_seq: u64,
@@ -40,7 +44,8 @@ pub(super) struct InboxInner {
 impl Default for InboxInner {
     fn default() -> Self {
         Self {
-            buckets: HashMap::new(),
+            buckets: FxHashMap::default(),
+            free_deques: Vec::new(),
             total_len: 0,
             head_seq: u64::MAX / 2,
             tail_seq: (u64::MAX / 2) + 1,
@@ -59,29 +64,40 @@ impl ProcessInbox {
         Self::default()
     }
 
+    #[inline]
     pub fn push(&self, msg: DeliveredMessage) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.total_len >= MAX_INBOX_CAPACITY
-            || inner
-                .buckets
-                .get(&msg.dest_port)
-                .is_some_and(|b| b.len() >= MAX_PORT_INBOX_CAPACITY)
-        {
+        if inner.total_len >= MAX_INBOX_CAPACITY {
             return false;
         }
+        let inner = &mut *inner;
         let seq = inner.tail_seq;
-        inner.tail_seq = inner.tail_seq.wrapping_add(1);
+        let dest_port = msg.dest_port;
+        match inner.buckets.entry(dest_port) {
+            Entry::Occupied(mut occ) => {
+                let q = occ.get_mut();
+                if q.len() >= MAX_PORT_INBOX_CAPACITY {
+                    return false;
+                }
+                q.push_back((seq, msg));
+            }
+            Entry::Vacant(vac) => {
+                let mut q = inner.free_deques.pop().unwrap_or_default();
+                q.push_back((seq, msg));
+                vac.insert(q);
+            }
+        }
+        inner.tail_seq = seq.wrapping_add(1);
         inner.total_len += 1;
-        inner
-            .buckets
-            .entry(msg.dest_port)
-            .or_default()
-            .push_back((seq, msg));
         true
     }
 
+    #[inline]
     pub fn has_pending_for(&self, ports: &Space, receiver: u32) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.total_len == 0 {
+            return false;
+        }
         if inner
             .buckets
             .get(&receiver)
@@ -121,35 +137,57 @@ impl ProcessInbox {
             .map(|(_, m)| (m.dest_port, m.bytes.len(), m.auxiliary.len()))
     }
 
+    #[inline]
     pub fn pop_matching(&self, ports: &Space, receiver: u32) -> Option<DeliveredMessage> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let target_port = if inner
-            .buckets
-            .get(&receiver)
-            .is_some_and(|q| !q.is_empty())
-        {
-            receiver
-        } else if ports.has_port_set(receiver) {
-            inner
-                .buckets
-                .iter()
-                .filter_map(|(&port, q)| {
-                    let (seq, _) = q.front()?;
-                    ports
-                        .port_set_contains(receiver, port)
-                        .then_some((*seq, port))
-                })
-                .min_by_key(|(seq, _)| *seq)
-                .map(|(_, port)| port)?
-        } else {
+        if inner.total_len == 0 {
             return None;
+        }
+        // Fast path: single hash lookup when messages are queued directly on `receiver`.
+        if let Entry::Occupied(mut occ) = inner.buckets.entry(receiver) {
+            let popped = occ.get_mut().pop_front();
+            let empty = occ.get().is_empty();
+            if empty {
+                let recycled = occ.remove();
+                if inner.free_deques.len() < MAX_FREE_DEQUES {
+                    inner.free_deques.push(recycled);
+                }
+            }
+            if let Some((_, m)) = popped {
+                inner.total_len = inner.total_len.saturating_sub(1);
+                return Some(m);
+            }
+        }
+        if !ports.has_port_set(receiver) {
+            return None;
+        }
+        let target_port = inner
+            .buckets
+            .iter()
+            .filter_map(|(&port, q)| {
+                let (seq, _) = q.front()?;
+                ports
+                    .port_set_contains(receiver, port)
+                    .then_some((*seq, port))
+            })
+            .min_by_key(|(seq, _)| *seq)
+            .map(|(_, port)| port)?;
+        let (popped, recycled) = match inner.buckets.entry(target_port) {
+            Entry::Occupied(mut occ) => {
+                let p = occ.get_mut().pop_front();
+                let r = if occ.get().is_empty() {
+                    Some(occ.remove())
+                } else {
+                    None
+                };
+                (p, r)
+            }
+            Entry::Vacant(_) => return None,
         };
-        let (popped, empty) = {
-            let q = inner.buckets.get_mut(&target_port)?;
-            (q.pop_front(), q.is_empty())
-        };
-        if empty {
-            inner.buckets.remove(&target_port);
+        if let Some(q) = recycled {
+            if inner.free_deques.len() < MAX_FREE_DEQUES {
+                inner.free_deques.push(q);
+            }
         }
         if popped.is_some() {
             inner.total_len = inner.total_len.saturating_sub(1);
@@ -159,16 +197,22 @@ impl ProcessInbox {
 
     /// Re-insert a message at the front if copyout failed due to a too-small
     /// receiver buffer.
+    #[inline]
     pub fn push_front(&self, msg: DeliveredMessage) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *inner;
         let seq = inner.head_seq;
-        inner.head_seq = inner.head_seq.wrapping_sub(1);
+        inner.head_seq = seq.wrapping_sub(1);
         inner.total_len += 1;
-        inner
-            .buckets
-            .entry(msg.dest_port)
-            .or_default()
-            .push_front((seq, msg));
+        let dest_port = msg.dest_port;
+        match inner.buckets.entry(dest_port) {
+            Entry::Occupied(mut occ) => occ.get_mut().push_front((seq, msg)),
+            Entry::Vacant(vac) => {
+                let mut q = inner.free_deques.pop().unwrap_or_default();
+                q.push_front((seq, msg));
+                vac.insert(q);
+            }
+        }
     }
 
     /// Drain all queued messages destined for a receive port being transferred

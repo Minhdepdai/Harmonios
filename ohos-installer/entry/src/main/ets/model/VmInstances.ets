@@ -77,6 +77,8 @@ function normalizeRegistry(raw: Partial<VmRegistry>, defaultModel: string): VmRe
     ipswVersion: vm.ipswVersion || (vm.osType === 'watch' ? '27.2' : '27.0'),
     ipswBuild: vm.ipswBuild || (vm.osType === 'watch' ? '24S118' : '24A437'),
     rootDir: typeof vm.rootDir === 'string' ? vm.rootDir : (vm.id === 'default' ? '' : `vms/${vm.id}/ios-root`),
+    baseRootKey: vm.baseRootKey,
+    overlayDir: vm.overlayDir,
     isPrimary: vm.id === primaryId,
     installed: vm.installed === true,
     createdAt: typeof vm.createdAt === 'number' ? vm.createdAt : Date.now()
@@ -216,7 +218,33 @@ export function setPrimaryVm(registry: VmRegistry, id: string): VmRegistry {
       ipswVersion: vm.ipswVersion,
       ipswBuild: vm.ipswBuild,
       rootDir: vm.rootDir,
+      baseRootKey: vm.baseRootKey,
+      overlayDir: vm.overlayDir,
       isPrimary: vm.id === id,
+      installed: vm.installed,
+      createdAt: vm.createdAt
+    }))
+  };
+}
+
+export function updateVmDeviceModel(registry: VmRegistry, id: string, deviceModel: string): VmRegistry {
+  if (!registry.instances.some((vm: VmInstance) => vm.id === id)) {
+    return registry;
+  }
+  return {
+    activeId: registry.activeId,
+    primaryId: registry.primaryId,
+    instances: registry.instances.map((vm: VmInstance): VmInstance => ({
+      id: vm.id,
+      name: vm.name,
+      osType: vm.osType,
+      deviceModel: vm.id === id ? deviceModel : vm.deviceModel,
+      ipswVersion: vm.ipswVersion,
+      ipswBuild: vm.ipswBuild,
+      rootDir: vm.rootDir,
+      baseRootKey: vm.baseRootKey,
+      overlayDir: vm.overlayDir,
+      isPrimary: vm.isPrimary,
       installed: vm.installed,
       createdAt: vm.createdAt
     }))
