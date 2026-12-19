@@ -55,6 +55,7 @@ import {
   FALLBACK_IPSW_FIRMWARES,
   FALLBACK_WATCH_FIRMWARES,
   fetchIpswFirmwares,
+  formatIpswOsName,
   formatIpswSize,
   formatIpswTitle,
   IPSW_DEVICE_PRESETS,
@@ -77,34 +78,16 @@ import {
   VmRegistry,
   vmRootLabel
 } from '../model/VmInstances';
-
-const DOMAIN = 0x484d;
-const AUTHOR_GITHUB_HANDLE = '@oboard';
-const AUTHOR_GITHUB_URL = 'https://github.com/oboard';
-
-type QueueItemStatus = 'pending' | 'copying' | 'installing' | 'done' | 'failed';
-
-interface QueuedInstallItem {
-  id: number;
-  name: string;
-  sourceUri: string;
-  localPath: string;
-  status: QueueItemStatus;
-  error: string;
-}
-
-type RootfsCheckState = 'checked' | 'partial' | 'unchecked';
-
-interface RootfsVisibleNode {
-  path: string;
-  name: string;
-  depth: number;
-  hasChildren: boolean;
-  expanded: boolean;
-  loading: boolean;
-  checkState: RootfsCheckState;
-  hint: string;
-}
+import {
+  AUTHOR_GITHUB_HANDLE,
+  AUTHOR_GITHUB_URL,
+  INSTALLER_DOMAIN as DOMAIN,
+  QueuedInstallItem,
+  QueueItemStatus,
+  RootfsCheckState,
+  RootfsVisibleNode
+} from '../model/InstallerTypes';
+import { EnvGridCell } from '../components/EnvGridCell';
 
 @Entry
 @Component
@@ -2375,48 +2358,14 @@ struct Index {
     canUpdate: boolean,
     onUpdate: () => void
   ) {
-    Column({ space: 6 }) {
-      Row({ space: 6 }) {
-        SymbolGlyph(ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
-          .fontSize(16)
-          .fontColor([ok ? $r('app.color.status_success') : $r('app.color.status_warning')])
-        Text(title)
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_primary'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Text(detail)
-        .fontSize(11.5)
-        .fontColor($r('app.color.text_secondary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-
-      Button(actionLabel)
-        .width('100%')
-        .height(30)
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(canUpdate ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(9)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
-        .enabled(canUpdate)
-        .opacity(canUpdate ? 1 : 0.45)
-        .margin({ top: 2 })
-        .onClick(() => onUpdate())
-    }
-    .alignItems(HorizontalAlign.Start)
-    .layoutWeight(1)
-    .padding({ left: 12, right: 12, top: 11, bottom: 11 })
-    .backgroundColor($r('app.color.inset_background'))
-    .borderRadius(14)
+    EnvGridCell({
+      title: title,
+      detail: detail,
+      ok: ok,
+      actionLabel: actionLabel,
+      canUpdate: canUpdate,
+      onUpdate: onUpdate
+    })
   }
 
   @Builder
@@ -3833,30 +3782,12 @@ struct Index {
   @Builder
   private ipswPickerSheet() {
     Column({ space: 12 }) {
-      Row({ space: 8 }) {
-        Column({ space: 2 }) {
-          Text('选择系统镜像')
-            .fontSize(19)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-          Text('动态列表来自 api.ipsw.me，下载直链指向 Apple 官方 CDN')
-            .fontSize(11.5)
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
-        Button('刷新')
-          .height(30)
-          .fontSize(12.5)
-          .fontColor($r('app.color.text_primary'))
-          .backgroundColor($r('app.color.inset_background'))
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .enabled(!this.ipswLoading)
-          .onClick(() => this.loadIpswCatalog(this.ipswDeviceId, true))
-      }
-      .width('100%')
+      Text('选择系统镜像')
+        .fontSize(19)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+        .width('100%')
+        .padding({ right: 44, top: 4 })
 
       Scroll() {
         Row({ space: 8 }) {
@@ -3884,11 +3815,6 @@ struct Index {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .width('100%')
-
-      Text('提示：当前真机已验证 iOS 27.0 (24A437)；提取器围绕 APFS + Cryptex1 (iOS 16+) + arm64e 构建，更老版本仅作下载归档。')
-        .fontSize(11)
-        .fontColor($r('app.color.text_secondary'))
-        .width('100%')
 
       if (this.ipswLoading) {
         Column({ space: 8 }) {
@@ -3927,8 +3853,19 @@ struct Index {
               .fontSize(11)
               .fontColor('#D97706')
           }
+          Blank()
+          Button('刷新')
+            .height(26)
+            .fontSize(11.5)
+            .fontColor($r('app.color.text_primary'))
+            .backgroundColor($r('app.color.inset_background'))
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .enabled(!this.ipswLoading)
+            .onClick(() => this.loadIpswCatalog(this.ipswDeviceId, true))
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         List({ space: 6 }) {
           ForEach(this.ipswList, (item: IpswFirmwareItem) => {
@@ -3936,7 +3873,7 @@ struct Index {
               Row({ space: 10 }) {
                 Column({ space: 2 }) {
                   Row({ space: 6 }) {
-                    Text(`iOS ${item.version}`)
+                    Text(`${formatIpswOsName(item.identifier)} ${item.version}`)
                       .fontSize(14.5)
                       .fontWeight(FontWeight.Medium)
                       .fontColor($r('app.color.text_primary'))
