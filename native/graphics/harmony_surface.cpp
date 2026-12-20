@@ -173,6 +173,8 @@ void DestroySwapchainLocked(hm::graphics::GuestSurfaceState &surface) {
     }
 }
 
+extern "C" bool hm_gpu_iosurface_get_extent(uint32_t surface_id, uint32_t *out_width, uint32_t *out_height);
+
 uint64_t EnsureSwapchainLocked(hm::graphics::GuestSurfaceState &surface,
     uint64_t device, uint64_t queue, uint32_t width, uint32_t height)
 {
@@ -190,6 +192,12 @@ uint64_t EnsureSwapchainLocked(hm::graphics::GuestSurfaceState &surface,
     }
     CleanHostWindowCache(surface.window.get());
     surface.clearMappedBuffers();
+#if defined(__OHOS__)
+    if (OHNativeWindow *win = WindowOf(surface)) {
+        (void)OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
+            static_cast<int32_t>(width), static_cast<int32_t>(height));
+    }
+#endif
     char info[256] {};
     const uint64_t sc = hm_metal_objc_swapchain_create(
         device, queue, surface.window.get(), width, height, info, sizeof(info));
@@ -491,8 +499,27 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
         return false;
     }
 
+    uint32_t swW = w, swH = h;
+    uint32_t srcW = 0, srcH = 0;
+    const bool hasSrcExtent = hm_gpu_iosurface_get_extent(base_surface_id, &srcW, &srcH) &&
+        srcW > 0 && srcH > 0;
+    if (hasSrcExtent && srcW <= srcH && w <= h && srcW < w && srcH < h) {
+        const double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
+        const double dstAspect = static_cast<double>(w) / static_cast<double>(h);
+        if (std::abs(srcAspect - dstAspect) <= 0.05) {
+            swW = srcW;
+            swH = srcH;
+        }
+    } else if (hasSrcExtent && ((srcW > srcH && w < h) || (srcW < srcH && w > h))) {
+        // Guest switched orientation while XComponent still reports the old
+        // orientation (e.g. during window rotation after SET_BUFFER_GEOMETRY
+        // pinned the previous buffer geometry). Swap to match guest orientation
+        // so the swapchain fills the rotated display instead of letterboxing.
+        swW = h;
+        swH = w;
+    }
     std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
-    const uint64_t sc = EnsureSwapchainLocked(surface, dev, q, w, h);
+    const uint64_t sc = EnsureSwapchainLocked(surface, dev, q, swW, swH);
     if (!sc) {
         logFail("ensure-swapchain-failed");
         return false;

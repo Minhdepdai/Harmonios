@@ -1541,13 +1541,24 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
         if (elapsedNs >= 1000000000ULL) {
             const double fps = (static_cast<double>(s_winFrames) * 1e9) / static_cast<double>(elapsedNs);
             uint32_t dtP50 = 0, dtP95 = 0, dtP99 = 0;
+            uint32_t activeCount = 0;
+            uint64_t activeSumUs = 0;
             if (!s_dtUs.empty()) {
+                for (uint32_t dt : s_dtUs) {
+                    if (dt < 100000U) {
+                        ++activeCount;
+                        activeSumUs += dt;
+                    }
+                }
                 std::sort(s_dtUs.begin(), s_dtUs.end());
                 const size_t n = s_dtUs.size();
                 dtP50 = s_dtUs[n / 2];
                 dtP95 = s_dtUs[(n * 95) / 100];
                 dtP99 = s_dtUs[(n * 99) / 100];
             }
+            const double animFps = (activeCount > 0 && activeSumUs > 0)
+                ? (static_cast<double>(activeCount) * 1e6) / static_cast<double>(activeSumUs)
+                : 0.0;
             HmGpuTelemetry tel {};
             hm_gpu_telemetry_snapshot(&tel);
             const uint64_t dDraws = tel.total_draws - s_winPrevDraws;
@@ -1559,8 +1570,8 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
             char topGpu[256] {};
             hm_metal_objc_gpu_pid_stats_delta(topGpu, sizeof(topGpu));
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                "SimFps1s frames=%{public}u fps=%{public}.1f vsyncHz=%{public}u vsyncPeriodUs=%{public}llu dtUs(p50=%{public}u p95=%{public}u p99=%{public}u) presentUs(p50=%{public}u p95=%{public}u p99=%{public}u) draws=+%{public}llu passes=+%{public}llu topGpu=[%{public}s]",
-                s_winFrames, fps, vsyncHz,
+                "SimFps1s frames=%{public}u fps=%{public}.1f anim=%{public}u/%{public}.1ffps vsyncHz=%{public}u vsyncPeriodUs=%{public}llu dtUs(p50=%{public}u p95=%{public}u p99=%{public}u) presentUs(p50=%{public}u p95=%{public}u p99=%{public}u) draws=+%{public}llu passes=+%{public}llu topGpu=[%{public}s]",
+                s_winFrames, fps, activeCount, animFps, vsyncHz,
                 static_cast<unsigned long long>(vsyncPeriodNs / 1000ULL),
                 dtP50, dtP95, dtP99,
                 tel.p50_us, tel.p95_us, tel.p99_us,
@@ -2379,6 +2390,20 @@ void RunVirtualProcessThread(SpawnJob job)
         if (isBackboard || isSpringBoard || isAssistiveTouch) {
             (void)setpriority(PRIO_PROCESS, 0, 1);
             pinCores(4, CPU_SETSIZE);
+            // Match Metal/CADisplayLink threads (QOS_USER_INTERACTIVE=5) so
+            // p25:SpringBoard is never preempted by its own w25 workers.
+            if (isBackboard || isSpringBoard) {
+                using SetQosFn = int (*)(int);
+                static SetQosFn s_setQos = []() -> SetQosFn {
+                    if (void *lib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+                        return reinterpret_cast<SetQosFn>(dlsym(lib, "OH_QoS_SetThreadQoS"));
+                    }
+                    return nullptr;
+                }();
+                if (s_setQos) {
+                    (void)s_setQos(5);
+                }
+            }
         } else if (isLaunchd ||
             (isPromotedByXpc && !isSpotlight) || isBootCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 2);

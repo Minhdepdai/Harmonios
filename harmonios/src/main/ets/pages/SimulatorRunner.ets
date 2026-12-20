@@ -582,11 +582,18 @@ struct SimulatorRunner {
             const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
             if (ctx) {
               const target = guestLandscape
-                ? window.Orientation.AUTO_ROTATION_LANDSCAPE
+                ? window.Orientation.LANDSCAPE
                 : window.Orientation.PORTRAIT;
               window.getLastWindow(ctx).then((win) => {
-                win.setPreferredOrientation(target).catch(() => {});
-              }).catch(() => {});
+                hilog.info(DOMAIN, TAG,
+                  'setPreferredOrientation -> %{public}d (guestLandscape=%{public}s)',
+                  target, String(guestLandscape));
+                win.setPreferredOrientation(target).catch((err: Error) => {
+                  hilog.warn(DOMAIN, TAG, 'setPreferredOrientation failed: %{public}s', String(err));
+                });
+              }).catch((err: Error) => {
+                hilog.warn(DOMAIN, TAG, 'getLastWindow failed: %{public}s', String(err));
+              });
             }
           }
           return;

@@ -438,6 +438,8 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         return DispatchGuestTlsBreakpoint(context, instruction);
     const uint32_t curLogicalPid = CurrentSession().logicalPid;
     auto recordSyscallPerf = [fromFastSvc, curLogicalPid](int64_t num, bool isFast, uint64_t a1, uint64_t a3, uint64_t res) {
+        thread_local uint32_t t_sample = 0;
+        if ((++t_sample & 63U) != 0) return;
         static constexpr size_t kHistSize = 768; // maps syscall [-128 .. 639] -> [0 .. 767]
         static constexpr size_t kPidHistSize = 128;
         static std::atomic<uint32_t> sHist[kHistSize] {};
@@ -630,7 +632,11 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastNum == 470 || fastNum == 472 || fastNum == 476 ||
             fastNum == 484 || fastNum == 485 || fastNum == 486 || fastNum == 502 ||
             fastNum == 515 || fastNum == 516 || fastNum == 544 ||
-            fastNum == -36 || fastNum == -35 || fastNum == -34 || fastNum == -33;
+            fastNum == -36 || fastNum == -35 || fastNum == -34 || fastNum == -33 ||
+            fastNum == -18 ||
+            (fastNum == -47 && (guestWorker || (isHeadless &&
+                (!CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) ||
+                 CurrentSession().simMetalDeviceRegistered.load(std::memory_order_acquire)))));
         if (isParallelSyscall) {
             HmDarwinTrap fastFrame {};
             fastFrame.number = fastNum;

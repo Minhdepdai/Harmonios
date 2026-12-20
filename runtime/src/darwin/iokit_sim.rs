@@ -4236,7 +4236,9 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
                         while guard.is_empty() {
                             guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
-                        guard.pop_front().unwrap()
+                        let popped = guard.pop_front().unwrap();
+                        cv.notify_all();
+                        popped
                     };
                     // On the unified FIFO Vulkan queue (`SHARED_QUEUE`), `OhosSwapchain`
                     // encodes a GPU-side copy(target -> staging[slot]) strictly ordered
@@ -4266,7 +4268,20 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
     let mut dropped_signals: Vec<(u64, u64)> = Vec::new();
     {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.len() >= 3 {
+        // Apply brief backpressure when `hm-swap-worker` is still submitting an
+        // earlier frame so `backboardd` does not pile dozens of unpresented
+        // 25-pass render CBs onto the single FIFO Vulkan queue (which starved
+        // `sync_cmd.wait_until_scheduled()` up to 12.4 ms and wasted ~46% GPU
+        // bandwidth on frames popped & discarded here during folder open).
+        if !guard.is_empty() {
+            let (g, _) = cv
+                .wait_timeout_while(guard, std::time::Duration::from_millis(24), |q| {
+                    !q.is_empty()
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        while guard.len() >= 2 {
             if let Some(old) = guard.pop_front() {
                 dropped_signals.extend(old.signals);
             }

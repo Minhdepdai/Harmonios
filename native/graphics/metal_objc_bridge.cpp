@@ -3464,7 +3464,7 @@ void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap) {
         if (w > 0) pos = std::min(cap - 1, pos + static_cast<size_t>(w));
     }
     extern size_t hm_metal_objc_work_counts_delta(char *buf, size_t cap);
-    if (encMs >= 50) {
+    if (encMs >= 10) {
         char wcBuf[256] {};
         if (hm_metal_objc_work_counts_delta(wcBuf, sizeof(wcBuf)) > 0) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosM2vPerf", "M2vCounts %{public}s", wcBuf);

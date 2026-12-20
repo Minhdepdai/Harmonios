@@ -1499,6 +1499,29 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
     })
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn hm_gpu_iosurface_get_extent(
+    surface_id: u32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+) -> bool {
+    let Some(tex) = lookup_iosurface_texture(surface_id) else {
+        return false;
+    };
+    let w = u32::try_from(tex.width()).unwrap_or(0);
+    let h = u32::try_from(tex.height()).unwrap_or(0);
+    if w == 0 || h == 0 {
+        return false;
+    }
+    if !out_width.is_null() {
+        unsafe { *out_width = w };
+    }
+    if !out_height.is_null() {
+        unsafe { *out_height = h };
+    }
+    true
+}
+
 /// # Safety
 /// `swapchain` must be 0 or a valid handle returned by `hm_metal_objc_swapchain_create` not yet destroyed.
 #[no_mangle]

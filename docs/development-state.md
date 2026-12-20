@@ -1,3 +1,98 @@
+### 2026-12-20 修复 Minecraft 横屏不旋转及 Swapchain 竖屏锁死（`MRT-AL10`, `vCode 1000988`）
+
+- **根因（两层叠加）**：
+  1. Commit `50e47b0` 将 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets#L585) 的 `window.Orientation.LANDSCAPE`（`8099730` 已验证可用）改为了 `window.Orientation.AUTO_ROTATION_LANDSCAPE`，受系统旋转锁/传感器影响，导致竖屏下窗口不旋转、横屏帧被 `ohos_swapchain.rs` letterbox 进竖屏中间条带，而触摸仍按横屏映射。
+  2. `vCode 1000976` 在 `EnsureSwapchainLocked` 中加入 `SET_BUFFER_GEOMETRY` 固定竖屏 `804×1808` 后，旋转到 `2860×1272` 时 `XComponent` 仍报告旧竖屏尺寸，导致 Swapchain 被锁在 `1272×2860`（横屏帧先被 letterbox 进竖屏缓冲再横向拉伸成窄条）。
+- **同时修复**：回退 `vCode 1000986` 中导致启动期 `SimXpcWait >=3s` 卡死的 `kevent_id (375)` 并行化（[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp#L627)）。
+- **修复**：
+  - [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets#L580-L598)：恢复 `window.Orientation.LANDSCAPE`，并补齐 `setPreferredOrientation` / `getLastWindow` 错误日志。
+  - [harmony_surface.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/harmony_surface.cpp#L502-L520)：当 guest 帧方向与 `surface` 尺寸方向不一致时（横↔竖切换），立即交换 `swW`/`swH` 重建 Swapchain。
+- **真机验证（`MRT-AL10`, `vCode 1000988`）**：
+  - 竖屏桌面：`extent=804x1808`，`setPreferredOrientation -> 1 (guestLandscape=false)`，`1272×2860` 正常。
+  - 启动 Minecraft：`extent=2860x1272`，`setPreferredOrientation -> 2 (guestLandscape=true)`，`display 0: 2860×1272` 全屏横屏，AssistiveTouch 圆形比例完全正常。
+
+### 2026-12-20 单独拆测文件夹 `OPEN` vs `CLOSE`：并行 `-47`/`-18`/`375` + `QOS_USER_INTERACTIVE`（`MRT-AL10`, `vCode 1000977–1000986`）
+
+- **重要修正**：此前 `vCode 1000976` 的 `58.0–60.6 FPS` 为 `OPEN + CLOSE` 合并窗口，实际由流畅的 **`CLOSE`**（34–38 帧）主导；**单独 `OPEN`** 在点击后稳定冻结 **`669–728 ms`**（期间 `t250.jpeg` 仍为关闭，`t450.jpeg` 已完全打开，跳过中间动画帧）。
+- **根因定位（`25 × 25ms` `SIGUSR2` 火焰图对比 `OPEN` vs `CLOSE`）**：
+  - `backboardd` / GPU **不是瓶颈**：整个 `669 ms` `OPEN` 窗口内 GPU 仅提交 `4` 帧（`0 ms` wait，`e=2ms d=19ms n=4ms s=6ms`），无 `SlowTex` / `SlowPipe`。
+  - **线程优先级倒挂**：`p25:SpringBoard` 主线程为 `PR=21 NI=1`，低于 `w25:SpringBoard` / `d43:backboardd`（`PR=RT NI=-10`）。
+  - **`guestGate` 全局锁竞争占 24% 采样（6/25 次）**：`mach_msg2_trap (-47)`（`18,442/2s`）、`mach_port_deallocate (-18)`（`4,701/2s`）、`kevent_id (375)`（`6,369/2s`）未走 `isParallelSyscall`，导致 `SpringBoard` 主线程与工作线程在 `GuestWaitEnter`（`pthread_mutex_lock` + `futex`）频繁串行阻塞。
+  - **`OPEN` 独有的重型初始化路径**：`OPEN` vs `CLOSE` 采样对比显示 `OPEN` 额外执行了 ~3× 的 `SpringBoard` 代码（`64 vs 25`）及 `SpringBoardHome (8 vs 0)`、`libicucore (7 vs 0)`、`CoreText (6 vs 0)`、`BacklightServicesHost (10 vs 4)`、`ShellSceneKit (5 vs 0)`、`SpringBoardFoundation (4 vs 0)`、`PrototypeTools (3 vs 0)`。
+- **已合入优化（均已移除临时 `AnimF`/`SbStall`/`SlowTex`/`SlowPipe` 探针，`vCode 1000986`）**：
+  - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L2449-L2465)：通过 `dlopen("libqos.so")` / `dlsym("OH_QoS_SetThreadQoS")` 动态探测，将 `SpringBoard` / `backboardd` 主线程提升至 `QOS_USER_INTERACTIVE (5)`（与 Metal/CADisplayLink 线程同级，保留 `setpriority` 兼容老机型）。
+  - [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp#L440-L443)：`recordSyscallPerf` 改为 `1/64` 线程局部采样，消除每条 syscall 对 5 个全局原子变量的跨核缓存行抖动。
+  - [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp#L625-L637)：将线程安全的 `kevent_id (375)`、`mach_port_deallocate (-18)` 及安全条件下的 `mach_msg2_trap (-47)` 纳入 `isParallelSyscall` 绕过全局 `guestGate`（`slow` 系统调用比例从 **35%** 降至 **9%**，**下降 3.7×**）。
+- **真机验证（`MRT-AL10`, `vCode 1000984–1000985`）**：
+  - **`QOS_USER_INTERACTIVE (5)`**：`SpringBoard` 吞吐量 `42.8k → 58.2k traps/s`（**+35%**）。
+  - **并行 `-47`/`-18`**：`slow` 系统调用从 `15k/s (35%)` 降至 `4–5.7k/s (9%)`；`CLOSE` 帧间隔从 `12–17 ms (~62 FPS)` 提升至 **`7.6–8.6 ms (~120 FPS)`**。
+  - **稳态 `vCode 1000985`**：`SimFps1s frames=57 fps=53.9 anim=56/71.9fps vsyncHz=120 dtUs(p50=8591)`；单独 `OPEN` 后半段 `40` 帧（`dt p50 = 8.4 ms`），单独 `CLOSE` `38` 帧（`dt = 8.0–15 ms`）。
+  - **遗留差距**：单独 `OPEN` 仍存在约 **`669–709 ms`** 的首次提交前延迟（`SpringBoard` 在 `openFolder:` 期间执行 `SpringBoardHome`/`CoreText`/`BacklightServicesHost`/`FrontBoard`/`libicucore` 等初始化工作，导致动画起播偏晚、前端跃迁感明显）。
+
+### 2026-12-20 启用 `804×1808` 1:1 Swapchain + DPU 硬件缩放（`MRT-AL10`, `vCode 1000976`）
+
+- **优化**：
+  - [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs#L1502-L1524)：导出 `hm_gpu_iosurface_get_extent(sid, out_w, out_h)`。
+  - [harmony_surface.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/harmony_surface.cpp#L195-L202)：当竖屏 guest 渲染目标宽高比与物理面板差异 `<= 5%` 时，通过 `SET_BUFFER_GEOMETRY` 将 Swapchain 创建为 `804×1808`（保持 `surface.width`/`surface.height` 不变，触摸坐标完全不受影响），由鸿蒙 DPU 硬件免费缩放到 `1272×2860`，并让 `vkCmdBlitImage` 从 `LINEAR` 缩放降为 `NEAREST` 1:1 `BGRA→RGBA` 通道转换（`MRT-AL10` WSI 仅暴露 `R8G8B8A8_UNORM`，暂不能直走 `vkCmdCopyImage`）。
+  - 收益：4 缓冲 Swapchain 显存从 `58.2 MB` 降至 **`23.2 MB`（-35 MB）**，每帧节省 **`8.75 MB` DRAM 写入带宽**（`60 FPS` 下 `525 MB/s`）。
+- **真机验证（`MRT-AL10`, `vCode 1000976`, `extent=804x1808`, 135,272 bytes 截图确认完整 Liquid Glass 零伪影）**：
+  - 首轮 3 次预热开合（`实用工具`）：`58.5 FPS`（`p50=14.60 ms`）、`59.1 FPS`（`p50=15.29 ms`）、`59.7 FPS`（`p50=14.46 ms`）。
+  - 稳态连续 4 次预热开合（`实用工具`）：
+    - Cycle 1：`frames=35`, `anim=34/59.4fps`, `dtUs(p50=14603 p95=40476)`, `43:35/813/4580`, `sw=11494/232/1623`
+    - Cycle 2：`frames=36`, `anim=35/58.0fps`, `dtUs(p50=14763 p95=40843)`, `43:36/831/4695`, `sw=10743/364/833`
+    - Cycle 3：`frames=37`, `anim=36/58.5fps`, `dtUs(p50=13948 p95=37154)`, `43:37/863/4915`, `sw=9889/430/983`
+    - Cycle 4：`frames=36`, **`anim=35/60.6fps`**, `dtUs(p50=14535 p95=36636)`, `43:36/836/4693`, `sw=11375/311/1163`
+  - **结论**：中位帧率稳定在 **`67.8–71.7 FPS`（`dtUs p50 = 13.95–14.76 ms`）**，稳态 `animFps` 已达到 **`60.6 FPS`**（4 次均值 `59.1 FPS`，较 `vCode 1000972` `32.1–40.2 FPS` 提升 **+18 ~ +28.5 FPS**），CB/呈现帧数 **1:1 零浪费**（`35/35`, `36/36`, `37/37`, `36/36`），`swS` 稳定 **`232–430 us`**（较修复前下降 **最高 53×**），Swapchain 显存 **`58.2 MB → 23.2 MB`（-35 MB）**，完整 Liquid Glass 效果零伪影。
+
+### 2026-12-20 修复 `enqueue_async_swap` 丢帧导致 `backboardd` 堆积 46% 无效 GPU 帧（`MRT-AL10`, `vCode 1000973`）
+
+- **根因**：[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L4265-L4293) 的 `enqueue_async_swap` 在 `guard.len() >= 3` 时直接丢弃旧帧并立即 signal `old.signals`，让 `backboardd` 误以为 GPU 跟得上，从而在单条 FIFO Vulkan 队列（`SHARED_QUEUE`）上疯狂堆积未呈现的 25-pass CB（实测 `vCode 1000972` 打开文件夹时 `43` 个 CB 仅呈现 `23` 帧，**46.5% GPU 渲染被白白丢弃**，并将 `sync_cmd.wait_until_scheduled()` `swS` 拖慢至 **`11.8–12.4 ms`**）。
+- **修复**：
+  - `enqueue_async_swap` 队列非空时先 `wait_timeout_while(..., 24ms, |q| !q.is_empty())` 施加轻量反压（防止死锁，超时仍兜底丢帧并 signal）。
+  - `hm-swap-worker` 在 `pop_front()` 后立即 `cv.notify_all()` 秒唤醒 `backboardd`。
+- **真机验证（`MRT-AL10`, `vCode 1000973`, 完整 Liquid Glass 零伪影，135,367 bytes 截图确认）**：
+  - **连续 3 次干净预热开合（`实用工具`）**：
+    - Cycle 1：`frames=36`, **`anim=35/56.7fps`**, `dtUs(p50=15052 p95=41695)`, `43:36/823/4653`, `sw=11776/303/1335`
+    - Cycle 2：`frames=35`, **`anim=34/56.5fps`**, `dtUs(p50=15222 p95=37001)`, `43:35/811/4582`, `sw=10426/413/1239`
+    - Cycle 3：`frames=35`, **`anim=34/56.5fps`**, `dtUs(p50=15552 p95=37828)`, `43:35/809/4576`, `sw=11954/263/1260`
+  - **CB 与呈现帧数完全 1:1 对齐**：`36/36`, `35/35`, `35/35`（**0% 丢弃/浪费**，对比修复前 `43/23`）。
+  - **`swS` (`wait_until_scheduled`)**：从 **`11,834–12,431 us` 骤降至 `263–413 us`**（**最高 47× 下降**）。
+  - **`presentUs p95 / p99`**：从 `13,415 / 23,400 us` 降至 **`2,990–7,279 / 9,277–10,543 us`**。
+  - **帧率提升**：`folder OPEN` 从 `32.1–40.2 FPS` 拉升至 **`56.5–56.7 FPS`**（中位帧时间 `15.05–15.55 ms`，即 **`64.3–66.4 FPS` 中位**），`backboardd` CPU `9.1 ms/frame`。
+- **当前距离目标**：中位已稳超 `64–66 FPS`，均值 `56.5–56.7 FPS` 仅差 `~3.3 FPS`（`~0.9 ms/frame`），且无任何画质妥协。
+
+### 2026-12-20 文件夹打开动画性能定位与 `RGBA16F` 带宽瓶颈实测（`MRT-AL10`, `vCode 1000963–1000972`）
+
+- **目标**：`/goal 打开文件夹帧率达到 60fps以上`（`实用工具` 文件夹开合，`MRT-AL10` `804×1808@2x` / `Maleoon 920C` / `120Hz`）。
+- **已合入优化（保留）**：
+  - `external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/tracker.rs`：`UnorderedWrites::written`、`IndirectReads::written_in`、`GeometryWrites::barrier_before` 增加空表早退。
+  - `external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs`：`draw_resident` 的 `before_instance` 与 `mesh_before` 在无 `index/indirect/bounds/rewrite` 与 `mesh_uses.is_empty()` 时跳过遍历与 `written/accessed` 查询。
+  - `vCode 1000964` 实测：`backboardd` CPU `d`（`draw_resident`）约 `5.2 ms/frame`（`39 µs/draw`），整体 CPU 仅 `~10.5 ms/frame`（可撑 `~95 FPS`），但 `sw`（GPU fence wait on `PresentCore`）仍达 **`8.4–11.9 ms/frame`**，`presentUs p95` 飙到 **`12.7–13.4 ms`**，实测文件夹开合仍被 GPU 卡在 **`38.0–52.2 FPS`**（均值 `~44 FPS`）。
+- **关键根因定位（`vCode 1000967` `FpPass#0..#23` 单帧全量 dump）**：
+  - 打开文件夹的单个 `commandBuffer` 内，`CoreAnimation` / `backboardd`（`pid=43`）除了对主帧缓冲 `804×1808 BGRA8 (fmt=80)` 反复 `load=1(Load), store=1(Store)` **6+ 次**（`#1, #6, #11, #13, #15, #23`）外，还将全屏毛玻璃/模糊 scratch target 分配为 **`MTLPixelFormatRGBA16Float (fmt=115, 8 bytes/px)`**：
+    - `FpPass#2/#5`：`832×1856 fmt=115`（各 `12.35 MB` 写入）
+    - `FpPass#3/#4`：`448×960 fmt=115`（各 `3.44 MB` 写入）
+    - 另含 `768×256`、`384×192`、`192×128`、`128×128` 的 `fmt=115` 中间 pass。
+- **`RGBA16F (115) -> BGRA8Unorm (80) / RGBA8Unorm (70)` A/B 实验（`vCode 1000968–1000971`，已完整回退至 `vCode 1000972`）**：
+  - `vCode 1000969`（`115 -> 80`）曾测得 `anim=21/66.4fps`（`sw=1,782 us`，`43:26/568/3000`），但打开文件夹黑屏、返回桌面瞬间 `TV` 图标被矩形裁剪。
+  - `vCode 1000971`（`115 -> 70`，仅映射 `storage=2` 私有纹理，且确认所有 `BbF16Dev` 均为 `storage=2`、`BbF16IOS` 为 `0`）视觉截图证实：文件夹卡片背景使用了 **`RGBA16Float` 的有符号/负值 SDF/折射数据**，`UNORM` 截断导致卡片内部出现对角/金字塔伪影；且预热后 3 次开合仍测得 `sw=12,583 us` / **`49.0 fps`**。
+  - 已在 `vCode 1000972` 完整回退 `MaybeMapBackboardFloatFmt`，恢复 `vCode 1000970` 验证过的干净渲染（打开 `实用工具` 文件夹截图无伪影，3 次干净预热基线：`52.1 fps` / `42.2 fps` / `32.5 fps`，`swF=6.6–10.5 ms`、`swS=1.5–11.8 ms`、`backboardd` CPU `9.4–10.4 ms/frame`）。
+- **结论与下一步**：
+  - `backboardd` CPU 已达 `9.4–10.4 ms/frame`（`~96–106 FPS` 能力），瓶颈在于 `Maleoon 920C` 执行单帧 `26` 个 pass（`6+×` `804×1808` `BGRA8` `ld=1,st=1` + `2×` `832×1856` `RGBA16F` + `2×` `448×960` `RGBA16F`）以及 `PresentCore` 上 `swF`/`swS` 队列背压。
+  - 在不破坏 Liquid Glass SDF 视觉正确性的前提下，后续需从 **GPU/渲染管线架构** 切入：(1) 降低/合并 `QuartzCore` `CABackdropLayer` 的 `load=1,store=1` 全屏 ping-pong 与模糊开销（或提供类似壁纸/小组件的可选降效开关）；(2) 优化 `ohos_swapchain.rs` / `metal2vulkan` 提交调度导致的 `swS=1.5–11.8 ms` 等待。
+
+### 2026-12-20 定位 iOS 27 `SpringBoard` 真实启动完成通知并修复白苹果超时误报
+
+- **真机实锤（`MRT-AL10` `10.0.0.140:37269` `pid=37892`）**：
+  - 通过临时 `SimSbNotify` 探针抓到 iOS 27 启动 15 秒后 `SpringBoard`（`pid=25`）实际通过 `Post4`（`1010` / `0x3f2`）发出的通知名：
+    - `SBSpringBoardDidLaunchNotification`（`13:54:21.865 pid=25 id=1010 bits=0x1100 len=80`）
+    - `com.apple.springboard.appIconVisibilityPreferencesChanged`（`13:54:21.133`）
+  - 此前监听的 `com.apple.springboard.{finishedstartup,lockstate,hasBlankedScreen,booted}` 在 iOS 27 启动期间从未出现，导致 `springBoardReady` 始终为 `false`、`BOOT_TIMEOUT` 必弹。
+- **修复**：
+  - [locationd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/locationd.rs)：将 `SBSpringBoardDidLaunchNotification` 设为 bit 0（保留既有通知名做老版本/watchOS 兼容），并补充 `observes_post_4_springboard_boot_notification` 断言。
+  - [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) & [audit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/audit.cpp) & [locationd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/locationd.rs)：已清理全部临时 `SimSbNotify` 探针代码。
+  - 同时保留此前改动：[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 点「继续等待」后本次启动不再重复弹出；[server.rs](file:///Users/oboard/Development/Harmonios/crates/muka_rust_hdc/hdc/src/server.rs#L3301) `AppFinish` 超时调大至 300s。
+
 ### 2026-12-20 适配平板与二合一电脑左右分栏布局（`ohos-installer`，待真机验证）
 
 - **参考鸿蒙官方「一次开发，多端部署」规范**：不按设备类型硬编码，统一按窗口宽度断点 `sm`（`< 600vp`）/ `md`（`600–839vp`）/ `lg`（`>= 840vp`）响应式切换布局。
@@ -298,6 +393,23 @@
    - [HarmoniosSimulatorAbility.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/simulatorability/HarmoniosSimulatorAbility.ets)：`onCreate()` 使用 `this.context.getApplicationContext().filesDir` 并先判断 `fs.accessSync(cacheDir)` 再 `mkdirSync`；`vCode 1000863` 真机确认已写入 `host_locale.json`（74 bytes）：`{"locale":"zh-Hans-CN","region":"CN","languages":["zh-Hans","en-Latn-US"]}`。
 3. **单测**：
    - `cargo test --manifest-path runtime/Cargo.toml --lib vpm_seed`：`4 passed, 0 failed`（含 `loctable_repair_handles_base_lproj_and_invalidates_ls_and_sb_caches` 与 `host_locale_defaults_inject_zh_hans_cn_and_preserve_existing_user_prefs`）。
+
+### 2026-12-20 真机剖析与阶段优化（`vCode 1000959`–`1000963`）：打开文件夹动画帧率剖析（`31.2–52.4 FPS` → `55.2 FPS`，距 `>=60 FPS` 差最后一步）
+
+1. **遥测与 `BbPass` 全量剖析（`MRT-AL10`, `Maleoon 920C`, `804×1808`, `120 Hz`）**：
+   - 在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 的 `SimFps1s` 新增 `anim=<activeCount>/<animFps>fps`（仅统计 `dtUs < 100 ms` 活跃帧），并将 [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) 中 `M2vCounts` 触发阈值下调至 `encMs >= 10`；
+   - 抓包 `BbPass#600..#634` 确认打开「实用工具」文件夹时**单帧产生 `26–31` 个内联 render pass（`100% inline`，`ni=0`）、`135–152` 个 draw**：其中 **`9` 次全屏 `804×1808`（`load=1, store=1`）**、`12` 次 `192×192` mip `0..4`、`3` 次 `128×128`、`3` 次 `448×640` mip `0..1`（iOS 27 Liquid Glass 实时折射与模糊金字塔）；
+   - `draw_resident` CPU 耗时拆分（`vCode 1000961`–`1000962`）：`settle_draw` 10–12%、`instantiate_draw_into` 4–5%、`command_uses_into` 11–12%、`bind_into` 4–5%、其余（`record_in` / `degrade_*` / `drawn.add` / `coverage.add` / `set_zero` / `vkCmd*`）占 **~70%**（`~27 µs/draw`）。
+2. **已落地优化（`vCode 1000963`）**：
+   - 在 `external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs` 移除 `draw_resident` 中 3 处无条件 `Vec` 分配/遍历（`blobs`、`root_tables`、`heap_writes`），并清理临时 `DRAW_PROF_*` 与 `BbPass` 探针。
+3. **真机实测结果（`MRT-AL10`）**：
+   - 非模糊动画（切页/图标落位）：**`82.9–118.4 FPS`**（`dtUs p50 = 8.3–8.9 ms`）；
+   - 文件夹开合基线（`vCode 1000959`）：打开 `38.5–49.9 FPS`、关闭 `45.7–52.4 FPS`；
+   - `vCode 1000963`：活跃帧率提升至 **`55.2 FPS`**（`dtUs p50 = 17.2 ms`, `p95 = p99 = 37.4 ms`, `s = 8 ms`, `sw = 0.25 ms` fence wait）。
+4. **未达成说明**：尚未稳定达到 `>= 60 FPS`（尤其冷启动/首次打开文件夹仍受 `backboardd` `r=19–83 ms` 管线编译与 `9` 次全屏 `804×1808` TBDR `load+store` 带宽制约）。后续突破方向：
+   - 对 `render.rs` `post` 剩余 ~70%（`record_in` / `drawn.add` / `coverage.add` / `degrade_*`）做进一步剖析与裁剪；
+   - 为文件夹模糊/Liquid Glass 离屏 pass 降低内部渲染分辨率或减少全屏 ping-pong；
+   - 将 `SHARED_PIPELINE_CACHE` 或异步预热真正接入 `metal2vulkan` 以消除 `r=19–83 ms` 首次打开卡顿。
 
 ### 2026-12-20 真机实测与优化（`vCode 1000957`–`1000958`）：桌面启动 App / 打开文件夹动画调度隔离与管线编译瓶颈定位
 
