@@ -804,7 +804,7 @@ impl MachHub {
             sender_uid: 0,
             sender_tid: 0,
         }) {
-            notifier.workqueue.machport_message_arrived(notify_port);
+            notifier.workqueue.machport_message_arrived(&notifier.ports, notify_port);
             notifier.workqueue.dispatch_manager_message_arrived();
             notifier.xpc.notify();
         }
@@ -960,25 +960,27 @@ impl MachHub {
         for (notifier_addr, notify_port, new_recv) in pd_notifications {
             static PORT_DESTROYED_LOG_COUNT: std::sync::atomic::AtomicU32 =
                 std::sync::atomic::AtomicU32::new(0);
-            if notifier_addr != 0 && PORT_DESTROYED_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
+            if notifier_addr != 0 {
                 let notifier = unsafe { &*(notifier_addr as *const Process) };
-                crate::darwin::xpc::console_line(
-                    notifier,
-                    format_args!(
-                        "SimPortDestroyed: dead_pid={pid} -> notifier={} notify_port=0x{notify_port:x} recv_port=0x{new_recv:x}",
-                        notifier.pid
-                    ),
-                );
+                if notifier.pid == 1 && PORT_DESTROYED_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 32
+                {
+                    crate::darwin::xpc::console_line(
+                        notifier,
+                        format_args!(
+                            "SimPortDestroyed: dead_pid={pid} -> notifier=1 notify_port=0x{notify_port:x} recv_port=0x{new_recv:x}"
+                        ),
+                    );
+                }
             }
             Self::enqueue_port_destroyed_notification(notifier_addr, notify_port, new_recv);
         }
         for (notifier_addr, new_recv) in rescued_wakes {
             let notifier = unsafe { &*(notifier_addr as *const Process) };
-            notifier.workqueue.machport_message_arrived(new_recv);
+            notifier.workqueue.machport_message_arrived(&notifier.ports, new_recv);
             notifier.workqueue.dispatch_manager_message_arrived();
             notifier.xpc.notify();
         }
-        for (proc_addr, dead_port, dead_pid) in dead_notifications {
+        for (proc_addr, dead_port, _dead_pid) in dead_notifications {
             let holder = unsafe { &*(proc_addr as *const Process) };
             if let Some(notify_port) = holder.ports.mark_remote_dead(dead_port) {
                 let mut msg = vec![0u8; 36];
@@ -996,11 +998,11 @@ impl MachHub {
                     bytes: msg,
                     ool_segments: Vec::new(),
                     auxiliary: Vec::new(),
-                    sender_pid: dead_pid,
+                    sender_pid: 0,
                     sender_uid: 0,
                     sender_tid: 0,
                 });
-                holder.workqueue.machport_message_arrived(notify_port);
+                holder.workqueue.machport_message_arrived(&holder.ports, notify_port);
                 holder.workqueue.dispatch_manager_message_arrived();
                 holder.xpc.notify();
             }
@@ -1072,7 +1074,7 @@ impl MachHub {
             sender_uid: 0,
             sender_tid: 0,
         }) {
-            owner.workqueue.machport_message_arrived(owner_port);
+            owner.workqueue.machport_message_arrived(&owner.ports, owner_port);
             owner.xpc.notify();
         }
     }
@@ -1299,7 +1301,7 @@ impl MachHub {
                         new_recv,
                     );
                     if had_queued {
-                        notifier.workqueue.machport_message_arrived(new_recv);
+                        notifier.workqueue.machport_message_arrived(&notifier.ports, new_recv);
                         notifier.workqueue.dispatch_manager_message_arrived();
                         notifier.xpc.notify();
                     }
@@ -1351,7 +1353,7 @@ impl MachHub {
                     }
                 }
             }
-            for (proc_addr, dead_port, dead_pid) in dead_notifications {
+            for (proc_addr, dead_port, _dead_pid) in dead_notifications {
                 let holder = unsafe { &*(proc_addr as *const Process) };
                 if let Some(notify_port) = holder.ports.mark_remote_dead(dead_port) {
                     let mut msg = vec![0u8; 36];
@@ -1368,11 +1370,11 @@ impl MachHub {
                         bytes: msg,
                         ool_segments: Vec::new(),
                         auxiliary: Vec::new(),
-                        sender_pid: dead_pid,
+                        sender_pid: 0,
                         sender_uid: 0,
                         sender_tid: 0,
                     });
-                    holder.workqueue.machport_message_arrived(notify_port);
+                    holder.workqueue.machport_message_arrived(&holder.ports, notify_port);
                     holder.workqueue.dispatch_manager_message_arrived();
                     holder.xpc.notify();
                 }
@@ -2425,7 +2427,7 @@ impl MachHub {
         if !sender.vpm_inbox.push(delivered) {
             return false;
         }
-        sender.workqueue.machport_message_arrived(reply_port);
+        sender.workqueue.machport_message_arrived(&sender.ports, reply_port);
         sender.workqueue.dispatch_manager_message_arrived();
         sender.xpc.notify();
         true
@@ -2463,7 +2465,7 @@ impl MachHub {
             sender_tid: 0,
         });
         if ok {
-            receiver.workqueue.machport_message_arrived(dest_local_port);
+            receiver.workqueue.machport_message_arrived(&receiver.ports, dest_local_port);
             receiver.workqueue.dispatch_manager_message_arrived();
             receiver.xpc.notify();
         }
@@ -3823,7 +3825,7 @@ impl MachHub {
                     first_translated_rx_port,
                 );
             }
-            if (0x9d64..=0x9dff).contains(&msg_id) && bytes.len() >= 36 {
+            if (0x9d6c..=0x9dce).contains(&msg_id) && bytes.len() >= 36 {
                 let retcode = read_u32(&bytes, 32) as i32;
                 if retcode != 0 {
                     crate::darwin::xpc::console_line(
@@ -3979,7 +3981,7 @@ impl MachHub {
             Self::rollback_translated_ports_locked(&mut state, receiver, &rollback_ports);
             return Some(0x1000_0004); // MACH_SEND_TIMED_OUT (queue full)
         }
-        receiver.workqueue.machport_message_arrived(dest_local_port);
+        receiver.workqueue.machport_message_arrived(&receiver.ports, dest_local_port);
         receiver.workqueue.dispatch_manager_message_arrived();
         receiver.xpc.notify();
         drop(state);
@@ -4034,7 +4036,9 @@ impl MachHub {
             }
             let proc_ref = unsafe { &*(ptr as *const Process) };
             proc_ref.workqueue.dispatch_manager_message_arrived();
+            proc_ref.workqueue.wake_workers();
             if is_exit && parent_pid != 0 && pid == parent_pid {
+                proc_ref.workqueue.deliver_signal(20); // SIGCHLD
                 crate::darwin::semwait::notify_signal(proc_ref);
             } else {
                 proc_ref.xpc.notify();
@@ -4286,7 +4290,7 @@ impl MachHub {
                     let _ = receiver.vpm_inbox.push(queued);
                 }
                 if had_queued {
-                    receiver.workqueue.machport_message_arrived(new_recv);
+                    receiver.workqueue.machport_message_arrived(&receiver.ports, new_recv);
                     receiver.xpc.notify();
                 }
                 Ok((new_recv, MACH_MSG_TYPE_MOVE_RECEIVE))

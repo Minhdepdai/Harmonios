@@ -1931,7 +1931,7 @@ impl Process {
             Syscall::Fork | Syscall::Vfork => self.complete_bsd_errno(frame, Errno::Eperm),
             Syscall::Exit => vpm_proc::dispatch_exit(self, frame),
             Syscall::Wait4 => vpm_proc::dispatch_wait4(self, frame),
-            Syscall::Waitid => self.complete_bsd_errno(frame, Errno::Echild),
+            Syscall::Waitid => vpm_proc::dispatch_waitid(self, frame),
             Syscall::Kill => vpm_proc::dispatch_kill(self, frame),
             Syscall::Ptrace => {
                 if frame.arguments[0] == 31 {

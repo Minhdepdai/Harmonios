@@ -256,7 +256,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 const bool inEarlyBoot = (hm_vpm_presented_frame_count() < 100);
                 const uint32_t sleepMs = inEarlyBoot
                     ? (idleSpins <= 16 ? 2 : 10)
-                    : (interactive ? 25 : 50);
+                    : (interactive ? 250 : 500);
                 hm_process_wait_workqueue(process, wqEpoch, sleepMs);
                 continue;
             }
@@ -608,7 +608,7 @@ void GuestWorkers::RunDynamic() {
                 if (hm_process_pop_dynamic_thread(process, slot, &start)) break;
             }
             if (slot == DynamicSlots) {
-                hm_process_wait_dynamic_thread(process, 100);
+                hm_process_wait_dynamic_thread(process, 500);
                 continue;
             }
             GuestWaitEnter();

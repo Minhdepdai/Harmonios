@@ -524,6 +524,7 @@ struct SurfaceEntry {
     host_ptr: usize,
     values: BTreeMap<String, OsValue>,
     gpu: Option<GpuBacking>,
+    gpu_dirty: bool,
     purgeable_state: u32,
 }
 
@@ -865,6 +866,7 @@ impl IoSurfaceTable {
                             host_ptr: host_ptr as usize,
                             values: BTreeMap::new(),
                             gpu: None,
+                            gpu_dirty: false,
                             purgeable_state: 0,
                         },
                     );
@@ -933,14 +935,15 @@ impl IoSurfaceTable {
                 } else {
                     false
                 };
-                let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(surf) = st.surfaces.get(&id) else {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(surf) = st.surfaces.get_mut(&id) else {
                     return (K_IORETURN_NOT_FOUND, Vec::new(), Vec::new());
                 };
                 let seed = if surf.host_ptr != 0 {
                     let seed_atom =
                         unsafe { &*((surf.host_ptr + ST_SEED) as *const AtomicU32) };
                     if selector == 3 && !read_only {
+                        surf.gpu_dirty = false;
                         seed_atom.fetch_add(1, Ordering::AcqRel) + 1
                     } else {
                         seed_atom.load(Ordering::Acquire)
@@ -948,6 +951,33 @@ impl IoSurfaceTable {
                 } else {
                     1
                 };
+                let readback = if selector == 2 && surf.gpu_dirty && surf.host_ptr != 0 {
+                    surf.gpu_dirty = false;
+                    Some((
+                        surf.host_ptr + STATE_PAGE_SIZE as usize,
+                        surf.props.alloc_size as usize,
+                        surf.props.width as u32,
+                        surf.props.height as u32,
+                        surf.props.bytes_per_row as u32,
+                    ))
+                } else {
+                    None
+                };
+                drop(st);
+                #[cfg(all(feature = "metal-renderer", not(windows)))]
+                if let Some((dst_addr, alloc_size, width, height, bytes_per_row)) = readback {
+                    let _ = crate::metal_objc::sync_gpu_iosurface_to_cpu(
+                        id,
+                        dst_addr as *mut u8,
+                        alloc_size,
+                        width,
+                        height,
+                        bytes_per_row,
+                        seed,
+                    );
+                }
+                #[cfg(not(all(feature = "metal-renderer", not(windows))))]
+                let _ = readback;
                 (
                     K_IORETURN_SUCCESS,
                     vec![u64::from(seed)],
@@ -1244,26 +1274,54 @@ impl IoSurfaceTable {
                 // lock (2) / unlock (3) (id, options, seed_out*)
                 let read_only = (args[1] & 1) != 0;
                 let seed_ptr = args[2];
-                let seed = {
-                    let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let (seed, readback) = {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if !st.local_maps.contains_key(&(process.pid, id)) {
                         return K_IORETURN_NOT_FOUND as u32 as u64;
                     }
-                    let Some(surf) = st.surfaces.get(&id) else {
+                    let Some(surf) = st.surfaces.get_mut(&id) else {
                         return K_IORETURN_NOT_FOUND as u32 as u64;
                     };
-                    if surf.host_ptr != 0 {
+                    let seed = if surf.host_ptr != 0 {
                         let atom =
                             unsafe { &*((surf.host_ptr + ST_SEED) as *const AtomicU32) };
                         if index == 3 && !read_only {
+                            surf.gpu_dirty = false;
                             atom.fetch_add(1, Ordering::AcqRel) + 1
                         } else {
                             atom.load(Ordering::Acquire)
                         }
                     } else {
                         1
-                    }
+                    };
+                    let readback = if index == 2 && surf.gpu_dirty && surf.host_ptr != 0 {
+                        surf.gpu_dirty = false;
+                        Some((
+                            surf.host_ptr + STATE_PAGE_SIZE as usize,
+                            surf.props.alloc_size as usize,
+                            surf.props.width as u32,
+                            surf.props.height as u32,
+                            surf.props.bytes_per_row as u32,
+                        ))
+                    } else {
+                        None
+                    };
+                    (seed, readback)
                 };
+                #[cfg(all(feature = "metal-renderer", not(windows)))]
+                if let Some((dst_addr, alloc_size, width, height, bytes_per_row)) = readback {
+                    let _ = crate::metal_objc::sync_gpu_iosurface_to_cpu(
+                        id,
+                        dst_addr as *mut u8,
+                        alloc_size,
+                        width,
+                        height,
+                        bytes_per_row,
+                        seed,
+                    );
+                }
+                #[cfg(not(all(feature = "metal-renderer", not(windows))))]
+                let _ = readback;
                 if seed_ptr != 0 {
                     if let Some(write) = process.copy_out {
                         let _ = unsafe {
@@ -1489,10 +1547,21 @@ impl IoSurfaceTable {
                 host_ptr: 0,
                 values: BTreeMap::new(),
                 gpu: None,
+                gpu_dirty: false,
                 purgeable_state: 0,
             },
         );
         id
+    }
+
+    pub fn mark_gpu_dirty(&self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(surf) = st.surfaces.get_mut(&id) {
+            surf.gpu_dirty = true;
+        }
     }
 }
 

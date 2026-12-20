@@ -1056,6 +1056,61 @@ fn iosurface_glass_ids() -> &'static Mutex<HashMap<u32, u8>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn pixel_format_block_height(pf: PixelFormat) -> usize {
+    use PixelFormat as P;
+    match pf {
+        P::ASTC4x2SRGB | P::ASTC4x2LDR => 2,
+        P::ASTC4x4SRGB
+        | P::ASTC4x4LDR
+        | P::ASTC5x4SRGB
+        | P::ASTC5x4LDR
+        | P::ASTC8x4SRGB
+        | P::ASTC8x4LDR
+        | P::BC1RGBA
+        | P::BC1RGBASRGB
+        | P::BC2RGBA
+        | P::BC2RGBASRGB
+        | P::BC3RGBA
+        | P::BC3RGBASRGB
+        | P::BC4RUnorm
+        | P::BC4RSnorm
+        | P::BC5RGUnorm
+        | P::BC5RGSnorm
+        | P::BC6HRGBFloat
+        | P::BC6HRGBUfloat
+        | P::BC7RGBAUnorm
+        | P::BC7RGBAUnormSRGB
+        | P::EACR11Unorm
+        | P::EACR11Snorm
+        | P::EACRG11Unorm
+        | P::EACRG11Snorm
+        | P::EACRGBA8
+        | P::EACRGBA8SRGB
+        | P::ETC2RGB8
+        | P::ETC2RGB8SRGB
+        | P::ETC2RGB8A1
+        | P::ETC2RGB8A1SRGB => 4,
+        P::ASTC5x5SRGB
+        | P::ASTC5x5LDR
+        | P::ASTC6x5SRGB
+        | P::ASTC6x5LDR
+        | P::ASTC8x5SRGB
+        | P::ASTC8x5LDR
+        | P::ASTC10x5SRGB
+        | P::ASTC10x5LDR => 5,
+        P::ASTC6x6SRGB
+        | P::ASTC6x6LDR
+        | P::ASTC8x6SRGB
+        | P::ASTC8x6LDR
+        | P::ASTC10x6SRGB
+        | P::ASTC10x6LDR => 6,
+        P::ASTC8x8SRGB | P::ASTC8x8LDR | P::ASTC10x8SRGB | P::ASTC10x8LDR => 8,
+        P::ASTC10x10SRGB | P::ASTC10x10LDR | P::ASTC12x10SRGB | P::ASTC12x10LDR => 10,
+        P::ASTC12x12SRGB | P::ASTC12x12LDR => 12,
+        _ => 1,
+    }
+}
+
 fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_handle: u64) {
     if tex_handle != 0 {
         if let Some(&gid) = iosurface_glass_ids()
@@ -1097,7 +1152,11 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_h
             {
                 return false;
             }
-            let needed = (props.bytes_per_row as usize).saturating_mul(props.height as usize);
+            let block_h = (props.element_height as usize)
+                .max(pixel_format_block_height(texture.pixel_format()))
+                .max(1);
+            let rows = (props.height as usize).div_ceil(block_h);
+            let needed = (props.bytes_per_row as usize).saturating_mul(rows);
             if pixels.len() < needed {
                 return false;
             }
@@ -1139,6 +1198,102 @@ pub(crate) fn lookup_iosurface_texture(surface_id: u32) -> Option<Texture> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     map.get(&surface_id).cloned()
+}
+
+fn mark_tex_iosurface_gpu_dirty(tex_handle: u64) {
+    if tex_handle == 0 {
+        return;
+    }
+    let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(tex_handle);
+    if sid != 0 {
+        crate::iosurface::table().mark_gpu_dirty(sid);
+    }
+}
+
+/// Synchronize a GPU-rendered `IOSurface` back into its CPU shared-memory pixel
+/// buffer when a guest process (e.g. `SpringBoard` / `SplashBoard` capturing an
+/// App Switcher snapshot) calls `IOSurfaceLock`.
+pub(crate) fn sync_gpu_iosurface_to_cpu(
+    surface_id: u32,
+    dst_ptr: *mut u8,
+    alloc_size: usize,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    current_seed: u32,
+) -> bool {
+    if surface_id == 0 || dst_ptr.is_null() || width == 0 || height == 0 || bytes_per_row == 0 {
+        return false;
+    }
+    let need = (bytes_per_row as usize).saturating_mul(height as usize);
+    if need == 0 || need > alloc_size {
+        return false;
+    }
+    let Some(texture) = lookup_iosurface_texture(surface_id) else {
+        return false;
+    };
+    let queue = {
+        let q = SHARED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.clone()
+    };
+    let Some(queue) = queue else {
+        return false;
+    };
+    let copy_w = (width as u64).min(texture.width());
+    let copy_h = (height as u64).min(texture.height());
+    if copy_w == 0 || copy_h == 0 {
+        return false;
+    }
+    let device = texture.device();
+    let Ok(options) = ResourceOptions::from_raw(0) else {
+        return false;
+    };
+    let Ok(staging) = device.new_buffer(need as u64, options) else {
+        return false;
+    };
+    let Ok(cmd) = queue.command_buffer() else {
+        return false;
+    };
+    let Ok(mut blit) = cmd.blit_command_encoder() else {
+        return false;
+    };
+    if blit
+        .copy_from_texture_to_buffer(
+            &texture,
+            0,
+            0,
+            Origin::new(0, 0, 0),
+            Size::new(copy_w, copy_h, 1),
+            &staging,
+            0,
+            bytes_per_row as u64,
+            need as u64,
+            BlitOption::None,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    if blit.end_encoding().is_err() || cmd.commit().is_err() {
+        return false;
+    }
+    if cmd.wait_until_completed_for(Duration::from_secs(3)).is_err() {
+        return false;
+    }
+    if cmd.status() != CommandBufferStatus::Completed {
+        return false;
+    }
+    let Some(contents) = staging.contents() else {
+        return false;
+    };
+    unsafe {
+        ptr::copy_nonoverlapping(contents.as_ptr().cast::<u8>(), dst_ptr, need);
+    }
+    iosurface_cpu_seeds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(surface_id, current_seed);
+    true
 }
 
 #[allow(dead_code)]
@@ -1587,16 +1742,21 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
 
         let mut descriptor = TextureDescriptor::texture_2d(pf, width, height, false);
         let parsed_usage = TextureUsage::try_from(usage).unwrap_or(TextureUsage::empty());
-        descriptor.usage = parsed_usage | TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        let is_compressed = pixel_format_block_height(pf) > 1;
+        descriptor.usage = if is_compressed {
+            parsed_usage | TextureUsage::SHADER_READ
+        } else {
+            parsed_usage | TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ
+        };
         // Respect MTLStorageModePrivate (2) for pure GPU render-target IOSurfaces
         // (AFBC-ready, zero CPU overhead), and keep MTLStorageModeShared (0) — or
-        // CPU-seeded read-only IOSurfaces (e.g. CGContext icon/text layers) — as
-        // Shared so `maybe_sync_cpu_iosurface_to_texture` can upload CPU pixels
-        // without hitting CpuAccessPrivate.
+        // CPU-seeded read-only IOSurfaces (e.g. CGContext icon/text layers and
+        // ASTC snapshot surfaces) — as Shared so `maybe_sync_cpu_iosurface_to_texture`
+        // can upload CPU pixels without hitting CpuAccessPrivate.
         let has_cpu_pixels = crate::iosurface::table().surface_seed(surface_id) > 1;
         let requested_rt = parsed_usage.contains(TextureUsage::RENDER_TARGET);
         let is_fullscreen_rt = requested_rt && width >= 800 && height >= 800;
-        let sm = if storage_mode == 2 && is_fullscreen_rt && !has_cpu_pixels {
+        let sm = if !is_compressed && storage_mode == 2 && is_fullscreen_rt && !has_cpu_pixels {
             StorageMode::Private
         } else {
             StorageMode::Shared
@@ -3761,6 +3921,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
             }
             color.texture =
                 Some(unsafe { handle_ref::<Texture>(slot.texture, "texture")? }.clone());
+            mark_tex_iosurface_gpu_dirty(slot.texture);
             color.level = slot.level;
             color.slice = slot.slice;
             color.depth_plane = slot.depth_plane;
@@ -4726,11 +4887,15 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder_ex(
             }
             let tex = unsafe { handle_ref::<Texture>(slot.base.texture, "texture")? }.clone();
             let is_memoryless = tex.storage_mode() == StorageMode::Memoryless;
+            if !is_memoryless {
+                mark_tex_iosurface_gpu_dirty(slot.base.texture);
+            }
             color.texture = Some(tex);
             color.level = slot.base.level;
             color.slice = slot.base.slice;
             color.depth_plane = slot.base.depth_plane;
             if slot.resolve_texture != 0 {
+                mark_tex_iosurface_gpu_dirty(slot.resolve_texture);
                 color.resolve_texture = Some(
                     unsafe { handle_ref::<Texture>(slot.resolve_texture, "resolve texture")? }
                         .clone(),
@@ -5186,6 +5351,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_texture_to_texture(
                 Origin::new(dst_x, dst_y, dst_z),
             )
             .map_err(|e| e.to_string())?;
+        mark_tex_iosurface_gpu_dirty(dst_texture);
         Ok(0)
     })
 }

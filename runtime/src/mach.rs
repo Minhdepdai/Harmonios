@@ -1127,6 +1127,21 @@ impl Space {
         })
     }
 
+    #[allow(dead_code)]
+    pub fn next_timer_deadline(&self) -> Option<u64> {
+        if self.active_timers.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut earliest: Option<u64> = None;
+        for deadline in &self.timers {
+            let d = deadline.load(Ordering::Acquire);
+            if d != 0 {
+                earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+            }
+        }
+        earliest
+    }
+
     /// Select a due timer addressed directly or through this process's port
     /// set. Unrelated timers must never wake a receiver on another port/set.
     pub fn expired_timer_for_receive(&self, receive: u32, now: u64) -> Option<u32> {
@@ -1440,6 +1455,10 @@ impl Space {
         }
         self.port_set_count.store(sets.len(), Ordering::Release);
         KernReturn::Success.code()
+    }
+
+    pub fn has_any_port_sets(&self) -> bool {
+        self.port_set_count.load(Ordering::Acquire) != 0
     }
 
     pub fn port_set_contains(&self, port_set: u32, member: u32) -> bool {

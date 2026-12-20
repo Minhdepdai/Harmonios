@@ -2621,6 +2621,134 @@ pub fn dispatch_wait4(process: &Process, frame: &mut TrapFrame) -> bool {
     }
 }
 
+pub fn dispatch_waitid(process: &Process, frame: &mut TrapFrame) -> bool {
+    const P_ALL: u32 = 0;
+    const P_PID: u32 = 1;
+    const P_PGID: u32 = 2;
+    const WNOHANG: u32 = 0x1;
+    const WEXITED: u32 = 0x4;
+    const WNOWAIT: u32 = 0x20;
+    const SIGCHLD: i32 = 20;
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    const CLD_DUMPED: i32 = 3;
+
+    let idtype = frame.arguments[0] as u32;
+    let id = frame.arguments[1] as u32;
+    let infop = frame.arguments[2];
+    let options = frame.arguments[3] as u32;
+
+    if !matches!(idtype, P_ALL | P_PID | P_PGID) {
+        return process.complete_bsd_errno(frame, Errno::Einval);
+    }
+
+    let k = kernel();
+    loop {
+        let (matched, has_matching_child) = {
+            let mut t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_child = false;
+            let mut found: Option<(u32, u32, i32)> = None;
+            for entry in t.procs.values() {
+                if entry.reaped || entry.ppid != process.pid {
+                    continue;
+                }
+                let id_ok = match idtype {
+                    P_ALL => true,
+                    P_PID => entry.pid == id,
+                    P_PGID => entry.pgid == id,
+                    _ => false,
+                };
+                if !id_ok {
+                    continue;
+                }
+                any_child = true;
+                if (options & WEXITED) != 0 && entry.exited {
+                    found = Some((entry.pid, entry.cred.ruid, entry.exit_status));
+                    break;
+                }
+            }
+            if let Some((cpid, _, _)) = found {
+                if (options & WNOWAIT) == 0 {
+                    t.procs.remove(&cpid);
+                }
+            }
+            (found, any_child)
+        };
+
+        if let Some((cpid, uid, st)) = matched {
+            if process.pid == 1 {
+                static LAUNCHD_WAITID_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if LAUNCHD_WAITID_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
+                    super::xpc::console_line(
+                        process,
+                        format_args!(
+                            "SimLaunchdReap(waitid): cpid={cpid} status=0x{st:x} opts=0x{options:x}"
+                        ),
+                    );
+                }
+            }
+            if infop != 0 {
+                // Darwin arm64 `siginfo_t` (104 bytes):
+                //   0..4:   si_signo (SIGCHLD = 20)
+                //   4..8:   si_errno (0)
+                //   8..12:  si_code  (CLD_EXITED / CLD_KILLED / CLD_DUMPED)
+                //   12..16: si_pid
+                //   16..20: si_uid
+                //   20..24: si_status (exit code or signal number)
+                let mut si = [0u8; 104];
+                let sig = st & 0x7f;
+                let (si_code, si_status) = if sig == 0 {
+                    (CLD_EXITED, (st >> 8) & 0xff)
+                } else if (st & 0x80) != 0 {
+                    (CLD_DUMPED, sig)
+                } else {
+                    (CLD_KILLED, sig)
+                };
+                si[0..4].copy_from_slice(&SIGCHLD.to_le_bytes());
+                si[8..12].copy_from_slice(&si_code.to_le_bytes());
+                si[12..16].copy_from_slice(&(cpid as i32).to_le_bytes());
+                si[16..20].copy_from_slice(&uid.to_le_bytes());
+                si[20..24].copy_from_slice(&si_status.to_le_bytes());
+                if copy_out_bytes(process, infop, &si).is_err() {
+                    return process.complete_bsd_errno(frame, Errno::Efault);
+                }
+            }
+            return process.complete_bsd_ok(frame, 0);
+        }
+
+        if !has_matching_child {
+            return process.complete_bsd_errno(frame, Errno::Echild);
+        }
+
+        if (options & WNOHANG) != 0 {
+            if infop != 0 {
+                let zeros = [0u8; 104];
+                if copy_out_bytes(process, infop, &zeros).is_err() {
+                    return process.complete_bsd_errno(frame, Errno::Efault);
+                }
+            }
+            return process.complete_bsd_ok(frame, 0);
+        }
+
+        if process.stopping.load(Ordering::Acquire) {
+            return process.complete_bsd_errno(frame, Errno::Eintr);
+        }
+
+        let hooks = process.wait_leave.zip(process.wait_enter);
+        if let Some((leave, _)) = hooks {
+            unsafe { leave() };
+        }
+        {
+            let t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = k.proc_cv.wait_timeout(t, std::time::Duration::from_millis(50));
+        }
+        if let Some((_, enter)) = hooks {
+            unsafe { enter() };
+        }
+    }
+}
+
 pub fn dispatch_kill(process: &Process, frame: &mut TrapFrame) -> bool {
     let gpid = frame.arguments[0] as i32;
     let sig = frame.arguments[1] as i32;

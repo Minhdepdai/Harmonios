@@ -433,6 +433,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Syscall::MachPortInsertMember => {
             let pset = frame.arguments[2] as u32;
             let res = process.ports.insert_member(name, pset);
+            if res == 0 && pset != 0 && process.vpm_inbox.has_pending_for(&process.ports, name) {
+                process.workqueue.machport_message_arrived(&process.ports, name);
+            }
             if res != 0 {
                 let mraw = process.ports.debug_slot_raw(name);
                 let sraw = process.ports.debug_slot_raw(pset);
@@ -457,7 +460,15 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             Some(res)
         }
         Syscall::MachPortMoveMember => {
-            Some(process.ports.move_member(name, frame.arguments[2] as u32))
+            let after = frame.arguments[2] as u32;
+            let res = process.ports.move_member(name, after);
+            if res == 0
+                && after != 0
+                && process.vpm_inbox.has_pending_for(&process.ports, name)
+            {
+                process.workqueue.machport_message_arrived(&process.ports, name);
+            }
+            Some(res)
         }
         Syscall::MachPortExtractMember => Some(
             process

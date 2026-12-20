@@ -5,6 +5,7 @@ use crate::fast_hash::FxHashMap;
 use crate::mach::Space;
 use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const MAX_INBOX_CAPACITY: usize = 16_384;
@@ -57,6 +58,7 @@ impl Default for InboxInner {
 #[derive(Default)]
 pub struct ProcessInbox {
     pub(super) inner: Mutex<InboxInner>,
+    total_len: AtomicUsize,
 }
 
 impl ProcessInbox {
@@ -89,11 +91,15 @@ impl ProcessInbox {
         }
         inner.tail_seq = seq.wrapping_add(1);
         inner.total_len += 1;
+        self.total_len.store(inner.total_len, Ordering::Release);
         true
     }
 
     #[inline]
     pub fn has_pending_for(&self, ports: &Space, receiver: u32) -> bool {
+        if self.total_len.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.total_len == 0 {
             return false;
@@ -139,6 +145,9 @@ impl ProcessInbox {
 
     #[inline]
     pub fn pop_matching(&self, ports: &Space, receiver: u32) -> Option<DeliveredMessage> {
+        if self.total_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.total_len == 0 {
             return None;
@@ -155,6 +164,7 @@ impl ProcessInbox {
             }
             if let Some((_, m)) = popped {
                 inner.total_len = inner.total_len.saturating_sub(1);
+                self.total_len.store(inner.total_len, Ordering::Release);
                 return Some(m);
             }
         }
@@ -191,6 +201,7 @@ impl ProcessInbox {
         }
         if popped.is_some() {
             inner.total_len = inner.total_len.saturating_sub(1);
+            self.total_len.store(inner.total_len, Ordering::Release);
         }
         popped.map(|(_, m)| m)
     }
@@ -204,6 +215,7 @@ impl ProcessInbox {
         let seq = inner.head_seq;
         inner.head_seq = seq.wrapping_sub(1);
         inner.total_len += 1;
+        self.total_len.store(inner.total_len, Ordering::Release);
         let dest_port = msg.dest_port;
         match inner.buckets.entry(dest_port) {
             Entry::Occupied(mut occ) => occ.get_mut().push_front((seq, msg)),
@@ -223,14 +235,23 @@ impl ProcessInbox {
             return Vec::new();
         };
         inner.total_len = inner.total_len.saturating_sub(q.len());
+        self.total_len.store(inner.total_len, Ordering::Release);
         q.into_iter().map(|(_, m)| m).collect()
     }
 
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .total_len
+        self.total_len.load(Ordering::Acquire)
+    }
+
+    pub fn count_for_port(&self, port: u32) -> u32 {
+        if self.total_len.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .buckets
+            .get(&port)
+            .map_or(0, |q| q.len().min(u32::MAX as usize) as u32)
     }
 
     pub fn is_empty(&self) -> bool {

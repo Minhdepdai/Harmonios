@@ -1,3 +1,20 @@
+### 2026-12-21 修复 `launchd[1]` 唤醒/子进程回收丢失、`0x9dd1` 误报、闲置 CPU 空转与 App Switcher 空白快照（MRT-AL10，1001067）
+
+- **1. `launchd[1]` 唤醒丢失与按需重启守护进程（彻底解决用久后 App 打不开 / `lsd` 死亡不拉起）**：
+  - **根因 A**：[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) 的 `EVFILT_PROC`/`EVFILT_SIGNAL`/`EVFILT_READ` 注册忽略了 `EV_UDATA_SPECIFIC`（`note.udata`）。`launchd` 启动服务时在同一 workloop 对同一 PID 先后注册 job 退出监听（`SOURCE_ATTACH`）和 `pid/<N>` exec source，后者覆盖了前者导致 `launchd` 永远收不到子进程退出事件，从不 `wait4` 也不重臂服务端口。已补齐 `udata_matches()`、port-set `EVFILT_MACHPORT` 唤醒（[ports.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ports.rs)、[port.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mig/interfaces/port.rs)）、`waitid(2)`（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）、`EVFILT_SIGNAL` + 子进程退出 `SIGCHLD` 与 `mps_msgcount`。
+  - **根因 B**：[xpc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc.rs) `encode_trailer_explicit` 在 `pid == 0`（内核通知）时未写入 XNU `KERNEL_AUDIT_TOKEN = {0; 8}` 与 `KERNEL_SECURITY_TOKEN = {0, 1}`，且 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) `MACH_NOTIFY_DEAD_NAME` 传入了 `sender_pid: dead_pid` 而非 `0`，导致 `launchd` 校验内核 audit token 失败并拒绝 `MACH_NOTIFY_PORT_DESTROYED`。
+- **2. `0x9dd1` 误报与闲置 CPU 空转**：
+  - 经 24A437 `QuartzCore` 确认 `0x9dd1` 属于正常 `CARenderClient` 回调（`0x9dd0..0x9de2`），收窄 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) `SimCARenderReply err` 范围至 `0x9d6c..=0x9dce`。
+  - [inbox.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/inbox.rs) 新增无锁 `total_len: AtomicUsize` 快路径，[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) `compute_idle_wait_ms` 仅按未来 `self.timers`（`>= 10 ms`）计算休眠，[workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp) 调高稳态轮询间隔至 `250/500 ms`，消除 `157%` 闲置 CPU 自旋。
+- **3. App Switcher 空白/黑屏快照（3 环完整链路修复）**：
+  - **GPU→CPU 回读**：`IOSurfaceLock` 在 iOS 走 `iokit_user_client_trap`（`-100`, `index == 2`）而非 `IOConnectCallMethod`（`selector == 2`）。在 [iosurface.rs](file:///Users/oboard/Development/Harmonios/runtime/src/iosurface.rs)（`trap` 与 `method`）和 [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs) 补齐 `gpu_dirty` 追踪与 `sync_gpu_iosurface_to_cpu` Vulkan blit 回读，使 `SpringBoard` 锁快照 `IOSurface` 时读到真实渲染像素。
+  - **ASTC `.ktx` 编码写入**：反汇编 `ImageIO` `ATXWritePlugin::writeASTCData` / `ASTCTwiddler` 发现其调用 `-[MTLDevice newTextureLayoutWithDescriptor:isHeapOrBufferBacked:]`（此前在 [metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp) stub 为 `RetNil`），导致 `ASTCTwiddler` 对 `[nil size]` 得到 `0`、`malloc(0)` 返回非空指针跳过线性回退，所有应用 `.ktx` 快照均截断为 `16,392 B`（0 字节 ASTC 数据）。已实现线性 `HMRealMetalTextureLayout`（`size`/`alignment`/`watermark`/`initializeTextureMemory:`/`finalizeTextureMemory:`/`copyFromLinearBytes:...`/`copyFromTextureMemory:...`），实测天气快照 `.ktx` 恢复为完整 `1,470,024 B`（`16,392 + 201×452×16`）。
+  - **ASTC `IOSurface` 纹理上传**：[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs) `maybe_sync_cpu_iosurface_to_texture` 原按 `bytes_per_row * height` 校验大小导致 ASTC 4×4 表面（`alloc_size = bytes_per_row * ceil(height/4)`）静默跳过上传，且对压缩格式附加了非法 `TextureUsage::RENDER_TARGET`。已按块高计算行数并在压缩格式上移除 `RENDER_TARGET`、保持 `StorageMode::Shared`。
+- **真机实测（`MRT-AL10`, 干净版 `vCode 1001067`）**：
+  - `kill 45`（`lsd`）后点击时钟立即由 `launchd[1]` 按需重启为 `lsd[75]`；`SimCARenderReply` 错误 `0` 条；`top -H` 闲置 `SpringBoard` `~8.3%`、`backboardd` `~5.5%`。
+  - App Switcher 实机截屏验证天气（蓝色渐变界面）与时钟（`00:00.00` 秒表界面）卡片均清晰显示真实画面快照。
+- **单测**：`mach_hub::tests`（17/17）、`iosurface::tests`（4/4）、`evfilt_proc_udata_specific_coexists_on_same_workloop_and_pid`（1/1）全部通过。
+
 ### 2026-12-21 修复桌面静态应用图标过亮的白圈（MRT-AL10，1001059）
 
 - [诊断、失败对照、复测与恢复](experiments/2026-12-21-icon-rim.md)。24A437 上即使 ISDefaults 已禁用 Solarium，iconservicesagent 仍为静态栈请求底板镜面高光。仅对符合条件的静态图标复制合成描述符，选用排除该高光的 full bleed 分支。动态栈继续使用原遮罩，否则日历、时钟会变成方角。未修改通用渲染器。

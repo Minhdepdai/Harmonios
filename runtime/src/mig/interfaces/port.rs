@@ -36,6 +36,7 @@ impl PortSubsystem {
         MigEncoder::write_word(buf, base + 4, seqno); // mps_seqno
         MigEncoder::write_word(buf, base + 8, mscount); // mps_mscount
         MigEncoder::write_word(buf, base + 12, qlimit); // mps_qlimit
+        MigEncoder::write_word(buf, base + 16, process.vpm_inbox.count_for_port(name)); // mps_msgcount
         MigEncoder::write_word(buf, base + 20, sorights); // mps_sorights
         MigEncoder::write_word(buf, base + 24, srights); // mps_srights
         MigEncoder::write_word(buf, base + 28, pdrequest); // mps_pdrequest
@@ -456,9 +457,17 @@ impl MigSubsystem for PortSubsystem {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
-                let ret = process
-                    .ports
-                    .move_member(request.word(32)?, request.word(36)?);
+                let member = request.word(32)?;
+                let after = request.word(36)?;
+                let ret = process.ports.move_member(member, after);
+                if ret == 0
+                    && after != 0
+                    && process.vpm_inbox.has_pending_for(&process.ports, member)
+                {
+                    process
+                        .workqueue
+                        .machport_message_arrived(&process.ports, member);
+                }
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::RequestNotification => {
@@ -983,9 +992,17 @@ impl MigSubsystem for PortSubsystem {
                 if rcv_cap < 36 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
-                let ret = process
-                    .ports
-                    .insert_member(request.word(32)?, request.word(36)?);
+                let member = request.word(32)?;
+                let pset = request.word(36)?;
+                let ret = process.ports.insert_member(member, pset);
+                if ret == 0
+                    && pset != 0
+                    && process.vpm_inbox.has_pending_for(&process.ports, member)
+                {
+                    process
+                        .workqueue
+                        .machport_message_arrived(&process.ports, member);
+                }
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::ExtractMember => {

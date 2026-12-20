@@ -1062,7 +1062,7 @@ pub(super) fn send_local_unrouted_with_auxiliary(
         0
     });
     if result == Some(0) {
-        process.workqueue.machport_message_arrived(port);
+        process.workqueue.machport_message_arrived(&process.ports, port);
         process.workqueue.dispatch_manager_message_arrived();
         process.xpc.notify();
     }
@@ -1102,7 +1102,7 @@ pub(crate) fn enqueue_kernel_notification(
         sender_tid: 0,
     });
     if ok {
-        process.workqueue.machport_message_arrived(target);
+        process.workqueue.machport_message_arrived(&process.ports, target);
         process.workqueue.dispatch_manager_message_arrived();
         process.xpc.notify();
     }
@@ -1675,6 +1675,20 @@ fn encode_trailer_explicit(
 ) {
     bytes[length..length + trailer].fill(0);
     put(bytes, length + 4, trailer as u32);
+    if trailer >= 60 {
+        bytes[length + 52..length + 60].copy_from_slice(&context.to_le_bytes());
+    }
+    if pid == 0 {
+        // XNU kernel-originated notifications (`MACH_NOTIFY_PORT_DESTROYED`,
+        // `MACH_NOTIFY_DEAD_NAME`, `MACH_NOTIFY_NO_SENDERS`, `MACH_NOTIFY_SEND_ONCE`)
+        // carry `KERNEL_SECURITY_TOKEN = {0, 1}` and `KERNEL_AUDIT_TOKEN = {0; 8}`.
+        // `launchd` validates `audit_token == KERNEL_AUDIT_TOKEN` before accepting
+        // returned receive rights!
+        if trailer >= 20 {
+            put(bytes, length + 16, 1);
+        }
+        return;
+    }
     if trailer >= 20 {
         put(bytes, length + 12, uid);
         put(bytes, length + 16, uid);
@@ -1694,9 +1708,6 @@ fn encode_trailer_explicit(
             {
                 put(bytes, length + 20 + field * 4, value);
             }
-        }
-        if trailer >= 60 {
-            bytes[length + 52..length + 60].copy_from_slice(&context.to_le_bytes());
         }
     }
 }

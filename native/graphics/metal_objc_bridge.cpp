@@ -647,6 +647,211 @@ void ReadTextureDescriptor(void *desc, uint64_t &w, uint64_t &h, uint64_t &d, ui
     }
 }
 
+struct TextureLayoutInfo {
+    uint64_t width = 1;
+    uint64_t height = 1;
+    uint64_t mipLevels = 1;
+    uint64_t arrayLength = 1;
+    uint64_t blockW = 1;
+    uint64_t blockH = 1;
+    uint64_t blockBytes = 4;
+    uint64_t sliceBytes = 0;
+    uint64_t totalSize = 0;
+};
+
+struct MTLTextureLayoutWatermark {
+    uint64_t lo;
+    uint64_t hi;
+};
+
+static std::mutex g_texLayoutMu;
+static std::unordered_map<void *, TextureLayoutInfo> g_texLayouts;
+
+static void PixelFormatBlockInfo(uint64_t fmt, uint64_t &bw, uint64_t &bh, uint64_t &bpb) {
+    switch (fmt) {
+        // ASTC sRGB (186..200), LDR (204..218), HDR (222..236)
+        case 186: case 204: case 222: bw = 4; bh = 4; bpb = 16; return;
+        case 187: case 205: case 223: bw = 5; bh = 4; bpb = 16; return;
+        case 188: case 206: case 224: bw = 5; bh = 5; bpb = 16; return;
+        case 189: case 207: case 225: bw = 6; bh = 5; bpb = 16; return;
+        case 190: case 208: case 226: bw = 6; bh = 6; bpb = 16; return;
+        case 192: case 210: case 228: bw = 8; bh = 5; bpb = 16; return;
+        case 193: case 211: case 229: bw = 8; bh = 6; bpb = 16; return;
+        case 194: case 212: case 230: bw = 8; bh = 8; bpb = 16; return;
+        case 195: case 213: case 231: bw = 10; bh = 5; bpb = 16; return;
+        case 196: case 214: case 232: bw = 10; bh = 6; bpb = 16; return;
+        case 197: case 215: case 233: bw = 10; bh = 8; bpb = 16; return;
+        case 198: case 216: case 234: bw = 10; bh = 10; bpb = 16; return;
+        case 199: case 217: case 235: bw = 12; bh = 10; bpb = 16; return;
+        case 200: case 218: case 236: bw = 12; bh = 12; bpb = 16; return;
+        // ETC2 / EAC / BC
+        case 130: case 131: case 140: case 141: case 142: case 143: case 170: case 171: case 180: case 181:
+            bw = 4; bh = 4; bpb = 8; return;
+        case 132: case 133: case 134: case 135: case 144: case 145: case 150: case 151: case 152: case 153:
+        case 172: case 173: case 174: case 175: case 176: case 177: case 178: case 179: case 182: case 183:
+            bw = 4; bh = 4; bpb = 16; return;
+        default: break;
+    }
+    bw = 1;
+    bh = 1;
+    if (fmt >= 1 && fmt <= 14) bpb = 1;
+    else if (fmt >= 20 && fmt <= 43) bpb = 2;
+    else if (fmt >= 100 && fmt <= 119) bpb = 8;
+    else if (fmt >= 120 && fmt <= 126) bpb = 16;
+    else bpb = 4;
+}
+
+static bool TexLayoutMipParams(const TextureLayoutInfo &info, uint64_t slice, uint64_t level,
+                               uint64_t &outOffset, uint64_t &outRowBytes, uint64_t &outLevelBytes) {
+    if (slice >= info.arrayLength || level >= info.mipLevels) return false;
+    uint64_t off = slice * info.sliceBytes;
+    for (uint64_t l = 0; l <= level; ++l) {
+        const uint64_t mw = std::max<uint64_t>(1, info.width >> l);
+        const uint64_t mh = std::max<uint64_t>(1, info.height >> l);
+        const uint64_t bx = (mw + info.blockW - 1) / info.blockW;
+        const uint64_t by = (mh + info.blockH - 1) / info.blockH;
+        const uint64_t bpr = bx * info.blockBytes;
+        const uint64_t sz = by * bpr;
+        if (l == level) {
+            outOffset = off;
+            outRowBytes = bpr;
+            outLevelBytes = sz;
+            return true;
+        }
+        off += sz;
+    }
+    return false;
+}
+
+static uint64_t TexLayoutSize(void *self, void *) {
+    std::lock_guard<std::mutex> lock(g_texLayoutMu);
+    auto it = g_texLayouts.find(self);
+    return it != g_texLayouts.end() ? it->second.totalSize : 0;
+}
+
+static uint64_t TexLayoutAlignment(void *, void *) { return 16; }
+
+static MTLTextureLayoutWatermark TexLayoutWatermark(void *, void *) {
+    return {0x484d5f4c494e4541ULL, 0x525f4c41594f5554ULL};
+}
+
+static void TexLayoutInitialize(void *self, void *, void *mem) {
+    if (!mem) return;
+    uint64_t sz = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_texLayoutMu);
+        auto it = g_texLayouts.find(self);
+        if (it != g_texLayouts.end()) sz = it->second.totalSize;
+    }
+    if (sz > 0) std::memset(mem, 0, static_cast<size_t>(sz));
+}
+
+static void TexLayoutFinalize(void *, void *, void *) {}
+
+static void TexLayoutCopyFromLinear(void *self, void *,
+                                    const void *linearBytes, uint64_t linearOffset,
+                                    uint64_t linearBpr, uint64_t /*linearBpi*/,
+                                    void *textureMemory, uint64_t slice, uint64_t level,
+                                    MTLRegion region) {
+    if (!linearBytes || !textureMemory || region.size.width == 0 || region.size.height == 0) return;
+    TextureLayoutInfo info {};
+    {
+        std::lock_guard<std::mutex> lock(g_texLayoutMu);
+        auto it = g_texLayouts.find(self);
+        if (it == g_texLayouts.end()) return;
+        info = it->second;
+    }
+    uint64_t mipOff = 0, dstBpr = 0, mipBytes = 0;
+    if (!TexLayoutMipParams(info, slice, level, mipOff, dstBpr, mipBytes)) return;
+    const uint64_t rx = region.origin.x / info.blockW;
+    const uint64_t ry = region.origin.y / info.blockH;
+    const uint64_t cols = (region.size.width + info.blockW - 1) / info.blockW;
+    const uint64_t rows = (region.size.height + info.blockH - 1) / info.blockH;
+    const uint64_t copyBpr = std::min(cols * info.blockBytes, dstBpr > rx * info.blockBytes ? dstBpr - rx * info.blockBytes : 0);
+    const uint64_t srcStride = linearBpr ? linearBpr : copyBpr;
+    if (copyBpr == 0) return;
+    const auto *srcBase = static_cast<const uint8_t *>(linearBytes) + linearOffset;
+    auto *dstBase = static_cast<uint8_t *>(textureMemory) + mipOff;
+    for (uint64_t r = 0; r < rows; ++r) {
+        const uint64_t dOff = (ry + r) * dstBpr + rx * info.blockBytes;
+        if (dOff + copyBpr > mipBytes || mipOff + dOff + copyBpr > info.totalSize) break;
+        std::memcpy(dstBase + dOff, srcBase + r * srcStride, static_cast<size_t>(copyBpr));
+    }
+}
+
+static void TexLayoutCopyFromTexture(void *self, void *,
+                                     const void *textureMemory, uint64_t slice, uint64_t level,
+                                     MTLRegion region,
+                                     void *linearBytes, uint64_t linearOffset,
+                                     uint64_t linearBpr, uint64_t /*linearBpi*/) {
+    if (!linearBytes || !textureMemory || region.size.width == 0 || region.size.height == 0) return;
+    TextureLayoutInfo info {};
+    {
+        std::lock_guard<std::mutex> lock(g_texLayoutMu);
+        auto it = g_texLayouts.find(self);
+        if (it == g_texLayouts.end()) return;
+        info = it->second;
+    }
+    uint64_t mipOff = 0, srcBpr = 0, mipBytes = 0;
+    if (!TexLayoutMipParams(info, slice, level, mipOff, srcBpr, mipBytes)) return;
+    const uint64_t rx = region.origin.x / info.blockW;
+    const uint64_t ry = region.origin.y / info.blockH;
+    const uint64_t cols = (region.size.width + info.blockW - 1) / info.blockW;
+    const uint64_t rows = (region.size.height + info.blockH - 1) / info.blockH;
+    const uint64_t copyBpr = std::min(cols * info.blockBytes, srcBpr > rx * info.blockBytes ? srcBpr - rx * info.blockBytes : 0);
+    const uint64_t dstStride = linearBpr ? linearBpr : copyBpr;
+    if (copyBpr == 0) return;
+    const auto *srcBase = static_cast<const uint8_t *>(textureMemory) + mipOff;
+    auto *dstBase = static_cast<uint8_t *>(linearBytes) + linearOffset;
+    for (uint64_t r = 0; r < rows; ++r) {
+        const uint64_t sOff = (ry + r) * srcBpr + rx * info.blockBytes;
+        if (sOff + copyBpr > mipBytes || mipOff + sOff + copyBpr > info.totalSize) break;
+        std::memcpy(dstBase + r * dstStride, srcBase + sOff, static_cast<size_t>(copyBpr));
+    }
+}
+
+static void TexLayoutDealloc(void *self, void *) {
+    {
+        std::lock_guard<std::mutex> lock(g_texLayoutMu);
+        g_texLayouts.erase(self);
+    }
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+
+static void *DeviceNewTextureLayout(void *, void *, void *desc, bool /*isHeapOrBuffer*/) {
+    if (!desc) return nullptr;
+    void *cls = Cls("HMRealMetalTextureLayout");
+    if (!cls) return nullptr;
+    uint64_t w, h, d, mips, arr, samples, type, fmt, storage;
+    uint32_t usage, swizzle;
+    ReadTextureDescriptor(desc, w, h, d, mips, arr, samples, type, usage, fmt, storage, swizzle);
+    if (w == 0 || h == 0) return nullptr;
+    TextureLayoutInfo info {};
+    info.width = w;
+    info.height = h;
+    info.mipLevels = std::max<uint64_t>(1, mips);
+    info.arrayLength = std::max<uint64_t>(1, arr);
+    PixelFormatBlockInfo(fmt, info.blockW, info.blockH, info.blockBytes);
+    uint64_t sliceSz = 0;
+    for (uint64_t l = 0; l < info.mipLevels; ++l) {
+        const uint64_t mw = std::max<uint64_t>(1, info.width >> l);
+        const uint64_t mh = std::max<uint64_t>(1, info.height >> l);
+        const uint64_t bx = (mw + info.blockW - 1) / info.blockW;
+        const uint64_t by = (mh + info.blockH - 1) / info.blockH;
+        sliceSz += bx * by * info.blockBytes;
+    }
+    info.sliceBytes = sliceSz;
+    info.totalSize = sliceSz * info.arrayLength;
+    if (info.totalSize == 0) return nullptr;
+    void *obj = Msg<void *>(cls, "alloc");
+    if (!obj) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_texLayoutMu);
+        g_texLayouts[obj] = info;
+    }
+    return obj;
+}
+
 void *DeviceNewTexture(void *self, void *, void *desc) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
     if (!desc) return nullptr;
@@ -2750,7 +2955,7 @@ bool EnsureFacades() {
         {"currentAllocatedSize", (void *)&DeviceCurrentAllocatedSize, "Q16@0:8"},
         {"sharedMemorySize", (void *)&DeviceSharedMemSize, "Q16@0:8"},
         {"dedicatedMemorySize", (void *)&DeviceDedicatedMemSize, "Q16@0:8"},
-        {"newTextureLayoutWithDescriptor:isHeapOrBufferBacked:", (void *)&RetNil, "@28@0:8@16B24"},
+        {"newTextureLayoutWithDescriptor:isHeapOrBufferBacked:", (void *)&DeviceNewTextureLayout, "@28@0:8@16B24"},
         {"minimumLinearTextureAlignmentForPixelFormat:", (void *)&DeviceMinLinearTexAlign, "Q24@0:8Q16"},
         {"minimumTextureBufferAlignmentForPixelFormat:", (void *)&DeviceMinLinearTexAlign, "Q24@0:8Q16"},
         {"minBufferNoCopyAlignmentBytes", (void *)&DeviceMinBufferNoCopyAlign, "Q16@0:8"},
@@ -3189,6 +3394,22 @@ bool EnsureFacades() {
         r.facadeClasses[i] = cls;
     }
 
+    if (!Cls("HMRealMetalTextureLayout")) {
+        if (void *tlCls = r.runtime.objc_allocateClassPair(nsobj, "HMRealMetalTextureLayout", 0)) {
+            const MethodEntry tlM[] = {
+                {"size", (void *)&TexLayoutSize, "Q16@0:8"},
+                {"alignment", (void *)&TexLayoutAlignment, "Q16@0:8"},
+                {"watermark", (void *)&TexLayoutWatermark, "{?=QQ}16@0:8"},
+                {"initializeTextureMemory:", (void *)&TexLayoutInitialize, "v24@0:8^v16"},
+                {"finalizeTextureMemory:", (void *)&TexLayoutFinalize, "v24@0:8^v16"},
+                {"copyFromLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:toTextureMemory:textureSlice:textureLevel:textureRegion:", (void *)&TexLayoutCopyFromLinear, "v112@0:8r^v16Q24Q32Q40^v48Q56Q64{{?=QQQ}{?=QQQ}}72"},
+                {"copyFromTextureMemory:textureSlice:textureLevel:textureRegion:toLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:", (void *)&TexLayoutCopyFromTexture, "v112@0:8r^v16Q24Q32{{?=QQQ}{?=QQQ}}40^v88Q96Q104Q112"},
+                {"dealloc", (void *)&TexLayoutDealloc, "v16@0:8"},
+            };
+            for (const auto &m : tlM) r.runtime.class_addMethod(tlCls, Sel(m.sel), m.imp, m.types);
+            r.runtime.objc_registerClassPair(tlCls);
+        }
+    }
     if (!Cls("HarmoniosMetalSharedEvent")) {
         if (void *evCls = r.runtime.objc_allocateClassPair(nsobj, "HarmoniosMetalSharedEvent", 0)) {
             const MethodEntry evM[] = {
