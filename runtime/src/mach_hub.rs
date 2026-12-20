@@ -4334,12 +4334,15 @@ impl MachHub {
                 }
                 if disposition == MACH_MSG_TYPE_MOVE_SEND {
                     let _ = sender.ports.deallocate(sender_port);
-                    if !sender.ports.has_send(sender_port) && !sender.ports.has_receive(sender_port)
-                    {
-                        state.bindings.remove(&(sender.pid, sender_port));
-                        if let Some(o) = state.ports.get_mut(&global_id) {
-                            o.send_holders
-                                .retain(|&(p, n)| !(p == sender.pid && n == sender_port));
+                    if !sender.ports.has_send(sender_port) {
+                        if !sender.ports.has_receive(sender_port) {
+                            state.bindings.remove(&(sender.pid, sender_port));
+                            if let Some(o) = state.ports.get_mut(&global_id) {
+                                o.send_holders
+                                    .retain(|&(p, n)| !(p == sender.pid && n == sender_port));
+                            }
+                        } else {
+                            Self::check_no_senders_locked(state, sender, sender_port, 0);
                         }
                     }
                 }
