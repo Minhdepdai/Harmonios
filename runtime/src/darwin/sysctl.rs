@@ -176,6 +176,119 @@ const PRIV_MEMORY_PRESSURE: [u32; 2] = [PRIV_DOMAIN, 27];
 const DYN_DOMAIN: u32 = 0x484d_0002;
 const MAX_DYN_SYSCTLS: usize = 64;
 
+const HWCAP_FP: u64 = 1 << 0;
+const HWCAP_ASIMD: u64 = 1 << 1;
+const HWCAP_AES: u64 = 1 << 3;
+const HWCAP_PMULL: u64 = 1 << 4;
+const HWCAP_SHA1: u64 = 1 << 5;
+const HWCAP_SHA2: u64 = 1 << 6;
+const HWCAP_CRC32: u64 = 1 << 7;
+const HWCAP_ATOMICS: u64 = 1 << 8;
+const HWCAP_FPHP: u64 = 1 << 9;
+const HWCAP_ASIMDHP: u64 = 1 << 10;
+const HWCAP_ASIMDRDM: u64 = 1 << 12;
+const HWCAP_JSCVT: u64 = 1 << 13;
+const HWCAP_FCMA: u64 = 1 << 14;
+const HWCAP_LRCPC: u64 = 1 << 15;
+const HWCAP_DCPOP: u64 = 1 << 16;
+const HWCAP_SHA3: u64 = 1 << 17;
+const HWCAP_ASIMDDP: u64 = 1 << 20;
+const HWCAP_SHA512: u64 = 1 << 21;
+const HWCAP_ASIMDFHM: u64 = 1 << 23;
+const HWCAP_DIT: u64 = 1 << 24;
+const HWCAP_ILRCPC: u64 = 1 << 26;
+const HWCAP_FLAGM: u64 = 1 << 27;
+const HWCAP_SSBS: u64 = 1 << 28;
+const HWCAP_SB: u64 = 1 << 29;
+
+const HWCAP2_DCPODP: u64 = 1 << 0;
+const HWCAP2_FLAGM2: u64 = 1 << 7;
+const HWCAP2_FRINT: u64 = 1 << 8;
+const HWCAP2_I8MM: u64 = 1 << 13;
+const HWCAP2_BF16: u64 = 1 << 14;
+const HWCAP2_ECV: u64 = 1 << 19;
+const HWCAP2_AFP: u64 = 1 << 20;
+const HWCAP2_RPRES: u64 = 1 << 21;
+const HWCAP2_WFXT: u64 = 1 << 31;
+
+fn host_arm64_hwcaps() -> (u64, u64) {
+    static CAPS: OnceLock<(u64, u64)> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            extern "C" {
+                fn getauxval(kind: std::ffi::c_ulong) -> std::ffi::c_ulong;
+            }
+            const AT_HWCAP: std::ffi::c_ulong = 16;
+            const AT_HWCAP2: std::ffi::c_ulong = 26;
+            let hc = unsafe { getauxval(AT_HWCAP) } as u64;
+            let hc2 = unsafe { getauxval(AT_HWCAP2) } as u64;
+            (hc, hc2)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        {
+            // Conservative baseline for host unit tests on non-Linux/non-aarch64.
+            (
+                HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_FPHP | HWCAP_ASIMDHP,
+                0,
+            )
+        }
+    })
+}
+
+/// Map Darwin `hw.optional.*` CPU feature sysctls to host `AT_HWCAP` / `AT_HWCAP2`
+/// bits so Apple frameworks (`Accelerate`, `vImage`, `CoreML`, `WebKit`, `corecrypto`)
+/// automatically unlock hardware extensions on newer SoCs (e.g. Kirin 9020/9030/9050 Pro)
+/// without forking AOT binaries.
+///
+/// Features requiring kernel/ABI support we intentionally do not expose (`FEAT_BTI`,
+/// `FEAT_SME*`, `FEAT_SVE*`, `FEAT_MTE*`) fall through to `None` (-> 0).
+fn optional_arm_feature_supported(name: &[u8], hc: u64, hc2: u64) -> Option<bool> {
+    let has = |bit: u64| (hc & bit) != 0;
+    let has2 = |bit: u64| (hc2 & bit) != 0;
+    match name {
+        b"hw.optional.arm64" | b"hw.optional.arm.FEAT_PAuth" => Some(true),
+        b"hw.optional.floatingpoint" | b"hw.optional.arm.FEAT_FP" => Some(has(HWCAP_FP)),
+        b"hw.optional.neon" | b"hw.optional.AdvSIMD" | b"hw.optional.arm.FEAT_AdvSIMD" => {
+            Some(has(HWCAP_ASIMD))
+        }
+        b"hw.optional.neon_fp16" | b"hw.optional.arm.FEAT_FP16" => {
+            Some(has(HWCAP_FPHP) && has(HWCAP_ASIMDHP))
+        }
+        b"hw.optional.neon_hpfp" | b"hw.optional.AdvSIMD_HPFPCvt" => Some(has(HWCAP_ASIMDHP)),
+        b"hw.optional.armv8_crc32" | b"hw.optional.arm.FEAT_CRC32" => Some(has(HWCAP_CRC32)),
+        b"hw.optional.armv8_1_atomics" | b"hw.optional.arm.FEAT_LSE" => Some(has(HWCAP_ATOMICS)),
+        b"hw.optional.arm.FEAT_AES" => Some(has(HWCAP_AES)),
+        b"hw.optional.arm.FEAT_PMULL" => Some(has(HWCAP_PMULL)),
+        b"hw.optional.arm.FEAT_SHA1" => Some(has(HWCAP_SHA1)),
+        b"hw.optional.arm.FEAT_SHA256" => Some(has(HWCAP_SHA2)),
+        b"hw.optional.arm.FEAT_SHA3" => Some(has(HWCAP_SHA3)),
+        b"hw.optional.arm.FEAT_SHA512" => Some(has(HWCAP_SHA512)),
+        b"hw.optional.arm.FEAT_RDM" => Some(has(HWCAP_ASIMDRDM)),
+        b"hw.optional.arm.FEAT_JSCVT" => Some(has(HWCAP_JSCVT)),
+        b"hw.optional.arm.FEAT_FCMA" => Some(has(HWCAP_FCMA)),
+        b"hw.optional.arm.FEAT_LRCPC" => Some(has(HWCAP_LRCPC)),
+        b"hw.optional.arm.FEAT_LRCPC2" => Some(has(HWCAP_ILRCPC)),
+        b"hw.optional.arm.FEAT_DPB" => Some(has(HWCAP_DCPOP)),
+        b"hw.optional.arm.FEAT_DPB2" => Some(has2(HWCAP2_DCPODP)),
+        b"hw.optional.arm.FEAT_DotProd" => Some(has(HWCAP_ASIMDDP)),
+        b"hw.optional.armv8_2_fhm" | b"hw.optional.arm.FEAT_FHM" => Some(has(HWCAP_ASIMDFHM)),
+        b"hw.optional.arm.FEAT_DIT" => Some(has(HWCAP_DIT)),
+        b"hw.optional.arm.FEAT_FlagM" => Some(has(HWCAP_FLAGM)),
+        b"hw.optional.arm.FEAT_FlagM2" => Some(has2(HWCAP2_FLAGM2)),
+        b"hw.optional.arm.FEAT_FRINTTS" => Some(has2(HWCAP2_FRINT)),
+        b"hw.optional.arm.FEAT_I8MM" => Some(has2(HWCAP2_I8MM)),
+        b"hw.optional.arm.FEAT_BF16" => Some(has2(HWCAP2_BF16)),
+        b"hw.optional.arm.FEAT_ECV" => Some(has2(HWCAP2_ECV)),
+        b"hw.optional.arm.FEAT_AFP" => Some(has2(HWCAP2_AFP)),
+        b"hw.optional.arm.FEAT_RPRES" => Some(has2(HWCAP2_RPRES)),
+        b"hw.optional.arm.FEAT_WFxT" => Some(has2(HWCAP2_WFXT)),
+        b"hw.optional.arm.FEAT_SSBS" => Some(has(HWCAP_SSBS)),
+        b"hw.optional.arm.FEAT_SB" => Some(has(HWCAP_SB)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DeviceIdentity {
     machine: Vec<u8>,
@@ -786,15 +899,15 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
         b"hw.cpu64bit_capable" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
         b"hw.cpufamily" => Some(NameLookup::Oid(PRIV_CPUFAMILY)),
         b"hw.cpusubfamily" => Some(NameLookup::Oid(PRIV_CPUSUBFAMILY)),
-        b"hw.optional.arm64"
-        | b"hw.optional.floatingpoint"
-        | b"hw.optional.neon"
-        | b"hw.optional.neon_fp16"
-        | b"hw.optional.armv8_crc32"
-        | b"hw.optional.arm.FEAT_LSE"
-        | b"hw.optional.arm.FEAT_PAuth"
-        | b"net.link.generic.system.ifcount" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
-        _ if name.starts_with(b"hw.optional.") => Some(NameLookup::Oid(PRIV_OPT_ZERO)),
+        b"net.link.generic.system.ifcount" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
+        _ if name.starts_with(b"hw.optional.") => {
+            let (hc, hc2) = host_arm64_hwcaps();
+            if optional_arm_feature_supported(name, hc, hc2).unwrap_or(false) {
+                Some(NameLookup::Oid(PRIV_OPT_ONE))
+            } else {
+                Some(NameLookup::Oid(PRIV_OPT_ZERO))
+            }
+        }
         b"vm.ecc.enabled" | b"vm.shared_region_pager_reclaimed" => {
             Some(NameLookup::Oid(PRIV_OPT_ZERO))
         }
@@ -1228,5 +1341,63 @@ mod tests {
         assert_eq!(loaded.target_type, b"D28\0");
         assert_eq!(loaded.os_version, b"27.0\0");
         assert_eq!(loaded.os_build, b"24A437\0");
+    }
+
+    #[test]
+    fn optional_arm_features_reflect_host_hwcaps() {
+        // Legacy baseline (ARMv8.1 + FP16, no DotProd/FRINT/BF16/I8MM)
+        let legacy_hc =
+            HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_FPHP | HWCAP_ASIMDHP;
+        assert_eq!(
+            optional_arm_feature_supported(b"hw.optional.arm.FEAT_LSE", legacy_hc, 0),
+            Some(true)
+        );
+        assert_eq!(
+            optional_arm_feature_supported(b"hw.optional.arm.FEAT_DotProd", legacy_hc, 0),
+            Some(false)
+        );
+        assert_eq!(
+            optional_arm_feature_supported(b"hw.optional.arm.FEAT_FRINTTS", legacy_hc, 0),
+            Some(false)
+        );
+        assert_eq!(
+            optional_arm_feature_supported(b"hw.optional.arm.FEAT_BF16", legacy_hc, 0),
+            Some(false)
+        );
+
+        // Kirin 9050 Pro real-device mask (LAP-AL10): AT_HWCAP=0xffffffff, AT_HWCAP2=0x1008803af381
+        let k9050_hc = 0xffff_ffffu64;
+        let k9050_hc2 = 0x1008_803a_f381u64;
+        for feat in [
+            b"hw.optional.arm.FEAT_DotProd".as_slice(),
+            b"hw.optional.arm.FEAT_JSCVT",
+            b"hw.optional.arm.FEAT_FCMA",
+            b"hw.optional.arm.FEAT_LRCPC",
+            b"hw.optional.arm.FEAT_LRCPC2",
+            b"hw.optional.arm.FEAT_FlagM",
+            b"hw.optional.arm.FEAT_FlagM2",
+            b"hw.optional.arm.FEAT_FRINTTS",
+            b"hw.optional.arm.FEAT_I8MM",
+            b"hw.optional.arm.FEAT_BF16",
+            b"hw.optional.arm.FEAT_SHA3",
+            b"hw.optional.arm.FEAT_AFP",
+            b"hw.optional.arm.FEAT_WFxT",
+        ] {
+            assert_eq!(
+                optional_arm_feature_supported(feat, k9050_hc, k9050_hc2),
+                Some(true),
+                "expected {} to be supported on Kirin 9050 Pro",
+                String::from_utf8_lossy(feat)
+            );
+        }
+        // BTI / SME / SVE stay unexposed (None -> 0) even if host sets BTI/SVE bits.
+        assert_eq!(
+            optional_arm_feature_supported(b"hw.optional.arm.FEAT_BTI", k9050_hc, k9050_hc2),
+            None
+        );
+        assert_eq!(
+            optional_arm_feature_supported(b"hw.optional.arm.FEAT_SME", k9050_hc, k9050_hc2),
+            None
+        );
     }
 }

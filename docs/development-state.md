@@ -1,3 +1,25 @@
+### 2026-12-21 修复桌面静态应用图标过亮的白圈（MRT-AL10，1001059）
+
+- [诊断、失败对照、复测与恢复](experiments/2026-12-21-icon-rim.md)。24A437 上即使 ISDefaults 已禁用 Solarium，iconservicesagent 仍为静态栈请求底板镜面高光。仅对符合条件的静态图标复制合成描述符，选用排除该高光的 full bleed 分支。动态栈继续使用原遮罩，否则日历、时钟会变成方角。未修改通用渲染器。
+- 运行时 1001059，宿主 PID 36025，guest PID 41，`staticIcons=1`。邮件和 App Store 四角 R P99 从 1001049 的 194、194 降至 87、97，iPhone 参考为 35、51。已复测首屏、Dock、第二页和文件夹。翻页动画样本 58.8 FPS，SimMemStats#8 PSS 2174 MB、VMA 40319。其他固件和着色外观未验证。
+
+### 2026-12-21 根治跨机型 IPSW 启动 `launchd` `SIGSEGV`（通用重写 `mrs xN, TPIDR_EL0` → `mov xN, #0`）
+
+- **用户日志根因（`LAP-AL10`, `HarmonyOS 7.0.0.130`, `Maleoon 955`, `vCode 1000956`）**：
+  - 用户反馈停在启动阶段未进 SpringBoard，日志实锤 `/sbin/launchd`（PID 1）启动 113 ms 即 `SIGSEGV`（`PC=cache+0x2f73ad18`, `fault=0x7089400640`, `x0=0x6fe7c00000`, `x10=0xa1800000`），此后 `procs=0`（`backboardd`/`SpringBoard` 未拉起）。
+  - 崩溃点位于 `libdispatch.dylib + 0x36c80`，前序 `mrs x8, TPIDR_EL0`（`0xd53bd048`，Darwin CPU 编号）未被 patch，在鸿蒙上读到宿主 musl TLS 指针低 12 位 `0xa18`，左移 20 位偏移 `+2.52 GiB` 越界访问刚映射的 16 MiB 缓冲。
+  - 原仅在 [tools/cache-demand-overrides.json](file:///Users/oboard/Development/Harmonios/tools/cache-demand-overrides.json#L57-L75) 中按参考机型 UUID（`55c72a0a0bfa3cd1b18ca83ff3411ac3`）硬编码了 3 处 `libdispatch` 偏移，任意其他机型/版本 IPSW 的 `dyld_shared_cache` 因 UUID 不匹配被剥离 `instructionPatches`，导致 `launchd` 必崩。
+- **修复**：
+  - [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs#L1116-L1152)（主缓存打包 + 两处 overlay 提取）、[device.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/device.rs#L185-L195)、[macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L1118-L1125)、[image.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/image.rs#L242-L250)：通用重写所有 `mrs xN, TPIDR_EL0`（`w & !31 == 0xd53bd040`）为 `mov xN, #0`（`0xd280_0000 | reg`）；同时为 [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs#L1116-L1120) 中 3 处硬编码 `dispatch-void-stub-brk` 加上 `w == 0xd420_0020 && image == "/usr/lib/system/libdispatch.dylib"` 保护，避免跨机型误改其他 dylib 指令。
+  - [mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs#L604-L654) & [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs#L4929-L4934)：将 `IOSCACHE_STAMP_NAME` 升级为 `.ioscache_overrides_v6_tpidr_16k`；`is_ioscache_so_current` 仅对 `cache-info.json` 命中参考 UUID 的旧 v5/v4 缓存免重编，非参考机型 IPSW 自动判定需重编 `libhm_ioscache.so`。
+  - [sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs#L179-L295)：保持 AOT 产物全机型统一，新增 `host_arm64_hwcaps()`（运行时 `getauxval(AT_HWCAP / AT_HWCAP2)`）与 `optional_arm_feature_supported()`，按宿主实际 ISA 动态回报 `hw.optional.arm.FEAT_*`（`DotProd`/`JSCVT`/`FCMA`/`LRCPC`/`LRCPC2`/`FlagM`/`FlagM2`/`FRINTTS`/`I8MM`/`BF16`/`SHA3`/`AES`/`PMULL`/`FHM`/`DIT`/`AFP`/`WFxT` 等），并明确隐藏 `BTI`/`SME*`/`SVE*`/`MTE*`。
+- **已验证（宿主机）**：
+  - `cargo test --manifest-path tools/converter/Cargo.toml --lib is_ioscache_so_current`（1 passed）与 `cache_pack`（8 passed, 1 ignored）。
+  - `cargo test --manifest-path tools/emulator/Cargo.toml bridges_svc_and_tls_sites`（1 passed）。
+  - `cargo test --manifest-path runtime/Cargo.toml --lib optional_arm_features_reflect_host_hwcaps`（1 passed）。
+  - `cargo check --manifest-path ohos-installer/rust/Cargo.toml` 编译通过。
+- **待验证**：需使用非参考机型 IPSW 在真机重新构建 `libhm_ioscache.so` 并验证启动进入 SpringBoard。
+
 ### 2026-12-20 `set_zero` 单次哈希与缓存扩容 + 拆解 `draw_resident` 耗时：孤立 `OPEN` 实测达 `60.2 FPS`（`MRT-AL10`, `vCode 1001033–1001037`）
 
 - **细粒度拆解（`M2vDrawPerf`, `vCode 1001034–1001036`, 临时探针已移除）**：
