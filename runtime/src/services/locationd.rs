@@ -128,24 +128,21 @@ fn name_table() -> &'static Mutex<NotifyNameTable> {
 
 fn match_springboard_boot_name(name: &str) -> Option<u32> {
     match name {
-        "com.apple.springboard.finishedstartup" => Some(1 << 0),
-        "com.apple.springboard.lockstate" => Some(1 << 1),
-        "com.apple.springboard.hasBlankedScreen" => Some(1 << 2),
-        "com.apple.springboard.booted" => Some(1 << 3),
-        "com.apple.carousel.finishedstartup" => Some(1 << 4),
-        "com.apple.carousel.lockstate" => Some(1 << 5),
-        "com.apple.springboard.lockcomplete" => Some(1 << 6),
-        "com.apple.springboard.screenchanged" => Some(1 << 7),
+        "SBSpringBoardDidLaunchNotification" => Some(1 << 0),
+        "com.apple.springboard.finishedstartup" => Some(1 << 1),
+        "com.apple.springboard.lockstate" => Some(1 << 2),
+        "com.apple.springboard.hasBlankedScreen" => Some(1 << 3),
+        "com.apple.springboard.booted" => Some(1 << 4),
+        "com.apple.carousel.finishedstartup" => Some(1 << 5),
+        "com.apple.carousel.lockstate" => Some(1 << 6),
+        "com.apple.springboard.lockcomplete" => Some(1 << 7),
+        "com.apple.springboard.screenchanged" => Some(1 << 8),
         _ => None,
     }
 }
 
 pub fn springboard_boot_flags() -> u32 {
     SPRINGBOARD_BOOT_FLAGS.load(Ordering::Acquire)
-}
-
-pub fn parse_notify_name_pub(bytes: &[u8]) -> Option<&str> {
-    parse_notify_name(bytes)
 }
 
 fn match_orientation_name(name: &str) -> Option<(&'static str, u32)> {
@@ -429,9 +426,14 @@ mod tests {
     #[test]
     fn observes_post_4_springboard_boot_notification() {
         let before = springboard_boot_flags();
+        let launch_msg = build_post_4_msg("SBSpringBoardDidLaunchNotification");
+        observe_notifyd_ipc(NotifyRoutine::Post4, 0, 54, 0x1a03, &launch_msg);
+        assert_ne!(springboard_boot_flags() & (1 << 0), 0);
+        SPRINGBOARD_BOOT_FLAGS.store(before, Ordering::Release);
+
         let post_msg = build_post_4_msg("com.apple.springboard.finishedstartup");
         observe_notifyd_ipc(NotifyRoutine::Post4, 0, 54, 0x1a03, &post_msg);
-        assert_ne!(springboard_boot_flags() & (1 << 0), 0);
+        assert_ne!(springboard_boot_flags() & (1 << 1), 0);
         SPRINGBOARD_BOOT_FLAGS.store(before, Ordering::Release);
     }
 

@@ -3298,7 +3298,7 @@ async fn install_single_hap(
 
     // Step 4: Wait for daemon install result (AppFinish).
     info!("App data sent, waiting for daemon install result...");
-    let timeout = tokio::time::Duration::from_secs(120);
+    let timeout = tokio::time::Duration::from_secs(300);
     let install_result = tokio::time::timeout(timeout, async {
         loop {
             match rx.recv().await {

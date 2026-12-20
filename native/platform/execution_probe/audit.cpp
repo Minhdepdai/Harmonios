@@ -113,7 +113,6 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     const bool isEarlyVpmTrace = (fd == 2) && (
         memmem(bytes, size, "VPM ", 4) != nullptr ||
         memmem(bytes, size, "SimFB", 5) != nullptr ||
-        memmem(bytes, size, "SimSbNotify", 11) != nullptr ||
         memmem(bytes, size, "SimIOServiceOpen", 16) != nullptr ||
         memmem(bytes, size, "SimXpcWait", 10) != nullptr ||
         memmem(bytes, size, "SimSendFail", 11) != nullptr ||
@@ -131,7 +130,6 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
         const bool isVpmTrace = (fd == 2) && (
             memmem(bytes, size, "VPM ", 4) != nullptr ||
             memmem(bytes, size, "SimFB", 5) != nullptr ||
-            memmem(bytes, size, "SimSbNotify", 11) != nullptr ||
             memmem(bytes, size, "SimIOServiceOpen", 16) != nullptr ||
             memmem(bytes, size, "SimXpcWait", 10) != nullptr ||
             memmem(bytes, size, "SimLaunchd", 10) != nullptr ||

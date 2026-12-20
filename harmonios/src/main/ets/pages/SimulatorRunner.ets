@@ -294,6 +294,13 @@ struct SimulatorRunner {
   private lastBootPollMs: number = 0;
   private lastBootStage: string = 'launchd';
   private bootPromptCount: number = 0;
+  private bootLogPath: string = '';
+  private bootLogLines: number = 0;
+  private loggedExitKeys: Set<string> = new Set<string>();
+  private lastLoggedStage: string = '';
+  private lastBootErrorLogged: string = '';
+  private deadLaunchdSinceMs: number = 0;
+  private deadLaunchdReported: boolean = false;
 
   private readonly xController: SimulatorXComponentController =
     new SimulatorXComponentController((sid: string, rect: SurfaceRect) => {
@@ -496,6 +503,7 @@ struct SimulatorRunner {
     this.iosRootDir = iosRoot;
     this.isFirstBoot = !this.hasCompletedBootMarker(iosRoot);
     this.detectWatchModeFromRoot(iosRoot);
+    this.initBootLog(filesDir, iosRoot);
     try {
       this.runtime.startIosAppBridgeServer?.(iosRoot, `${filesDir}/guest-icons`);
     } catch (_) {}
@@ -509,11 +517,13 @@ struct SimulatorRunner {
     );
     if (!res.success) {
       this.bootErrorText = this.describeBootError(res.error, iosRoot);
+      this.appendBootLog(`START_FAIL error=${res.error}`);
       hilog.error(DOMAIN, TAG, 'startIosSimulator failed: %{public}s', res.error);
       return;
     }
     this.simulatorStarted = true;
     this.bootErrorText = '';
+    this.appendBootLog('START_OK');
     this.initHardwareBridges(ctx);
   }
 
@@ -795,16 +805,88 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
+  private initBootLog(filesDir: string, iosRoot: string): void {
+    try {
+      const dir = `${filesDir}/crash-logs`;
+      if (!fs.accessSync(dir)) {
+        fs.mkdirSync(dir, true);
+      }
+      const latest = `${dir}/boot-latest.log`;
+      const prev = `${dir}/boot-prev.log`;
+      try {
+        if (fs.accessSync(latest)) {
+          try {
+            if (fs.accessSync(prev)) {
+              fs.unlinkSync(prev);
+            }
+          } catch (_) {}
+          fs.renameSync(latest, prev);
+        }
+      } catch (_) {}
+      this.bootLogPath = latest;
+      this.bootLogLines = 0;
+      this.loggedExitKeys.clear();
+      this.lastLoggedStage = '';
+      this.lastBootErrorLogged = '';
+      const f = fs.openSync(latest, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        const header = `=== Harmonios Boot Log ===\n` +
+          `timeMs=${Date.now()} firstBoot=${this.isFirstBoot ? 1 : 0} watchMode=${this.isWatchMode ? 1 : 0}\n` +
+          `iosRoot=${iosRoot}\n` +
+          `surface=${this.surfaceWidthPx}x${this.surfaceHeightPx} ppi=${this.displayPpi}\n`;
+        fs.writeSync(f.fd, header);
+      } finally {
+        fs.closeSync(f);
+      }
+      this.bootLogLines = 4;
+    } catch (_) {
+      this.bootLogPath = '';
+    }
+  }
+
+  private appendBootLog(line: string): void {
+    if (!this.bootLogPath || this.bootLogLines >= 180) {
+      return;
+    }
+    try {
+      const elapsed = this.bootStartedMs > 0 ? Date.now() - this.bootStartedMs : 0;
+      const f = fs.openSync(this.bootLogPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.APPEND);
+      try {
+        fs.writeSync(f.fd, `[+${elapsed}ms] ${line}\n`);
+      } finally {
+        fs.closeSync(f);
+      }
+      this.bootLogLines += 1;
+    } catch (_) {}
+  }
+
+  private recordRecentExits(snap: SimulatorStatusPayload): void {
+    const exits = snap.recentExits ?? [];
+    for (const e of exits) {
+      const key = `${e.pid}:${e.executable}:${e.status}:${e.signal}:${e.syscall}`;
+      if (this.loggedExitKeys.has(key)) {
+        continue;
+      }
+      this.loggedExitKeys.add(key);
+      this.appendBootLog(
+        `EXIT pid=${e.pid} exe=${e.executable} status=${e.status} signal=${e.signal} syscall=${e.syscall}`
+      );
+    }
+  }
+
   private logBootTimeoutSnapshot(snap: SimulatorStatusPayload | undefined, elapsedMs: number): void {
     const liveNames = (snap?.liveProcesses ?? [])
       .map((p: SimulatorLiveProcess) => `${p.executable}(${p.pid})`)
       .slice(0, 24)
       .join(',');
     const exits = (snap?.recentExits ?? [])
-      .map((e: SimulatorExitInfo) => `${e.executable}:${e.status}/${e.signal}`)
+      .map((e: SimulatorExitInfo) => `${e.executable}:${e.status}/${e.signal}/sys=${e.syscall}`)
       .slice(0, 12)
       .join(',');
     const sbFlagsHex = `0x${(snap?.springBoardBootFlags ?? 0).toString(16)}`;
+    this.appendBootLog(
+      `BOOT_TIMEOUT stage=${this.lastBootStage} firstBoot=${this.isFirstBoot ? 1 : 0} elapsedMs=${elapsedMs} prompt=${this.bootPromptCount} frames=${snap?.presentedFrames ?? 0} sbReady=${snap?.springBoardReady ? 1 : 0} sbFlags=${sbFlagsHex} spawns=${snap?.totalSpawns ?? 0} liveCount=${snap?.liveProcessCount ?? 0} live=[${liveNames}] exits=[${exits}]`
+    );
     hilog.warn(DOMAIN, TAG,
       'BOOT_TIMEOUT stage=%{public}s firstBoot=%{public}d elapsedMs=%{public}d prompt=%{public}d frames=%{public}d sbReady=%{public}d sbFlags=%{public}s live=[%{public}s] exits=[%{public}s]',
       this.lastBootStage, this.isFirstBoot ? 1 : 0, elapsedMs, this.bootPromptCount,
@@ -913,13 +995,18 @@ struct SimulatorRunner {
         const frames = snap.presentedFrames ?? 0;
         if (frames > 0 && !this.firstFramePresented) {
           this.firstFramePresented = true;
+          this.appendBootLog(`FIRST_FRAME frames=${frames}`);
         }
+        this.recordRecentExits(snap);
         const hasSbReadyField = typeof snap.springBoardReady === 'boolean';
         const sbReady = hasSbReadyField ? Boolean(snap.springBoardReady) : (frames > 0);
         if (sbReady) {
           this.bootCompleted = true;
           this.markBootCompleted();
           const readyFlagsHex = `0x${(snap.springBoardBootFlags ?? 0).toString(16)}`;
+          this.appendBootLog(
+            `BOOT_READY firstBoot=${this.isFirstBoot ? 1 : 0} elapsedMs=${now - this.bootStartedMs} frames=${frames} flags=${readyFlagsHex}`
+          );
           hilog.info(DOMAIN, TAG, 'BOOT_READY firstBoot=%{public}d elapsedMs=%{public}d frames=%{public}d flags=%{public}s',
             this.isFirstBoot ? 1 : 0, now - this.bootStartedMs, frames, readyFlagsHex);
           this.stopBootStatusPoller();
@@ -927,6 +1014,10 @@ struct SimulatorRunner {
         }
         if (snap.bootError && snap.bootError.length > 0) {
           this.bootErrorText = this.describeBootError(snap.bootError, this.iosRootDir);
+          if (snap.bootError !== this.lastBootErrorLogged) {
+            this.lastBootErrorLogged = snap.bootError;
+            this.appendBootLog(`BOOT_ERROR code=${snap.bootError}`);
+          }
           return;
         }
         if (snap.unpackingRoot) {
@@ -973,6 +1064,32 @@ struct SimulatorRunner {
         if (!this.firstFramePresented) {
           this.bootDetailText = `活跃虚拟进程 ${snap.liveProcessCount ?? 0} · 已拉起 ${snap.totalSpawns ?? 0}`;
         }
+        if (this.lastBootStage !== this.lastLoggedStage) {
+          this.lastLoggedStage = this.lastBootStage;
+          this.appendBootLog(
+            `STAGE=${this.lastBootStage} live=${snap.liveProcessCount ?? 0} spawns=${snap.totalSpawns ?? 0}`
+          );
+        }
+        const totalSpawns = snap.totalSpawns ?? 0;
+        const liveCount = snap.liveProcessCount ?? 0;
+        if (this.simulatorStarted && !this.firstFramePresented && totalSpawns >= 1 && liveCount === 0) {
+          if (this.deadLaunchdSinceMs === 0) {
+            this.deadLaunchdSinceMs = now;
+          } else if (!this.deadLaunchdReported && now - this.deadLaunchdSinceMs >= 2000) {
+            this.deadLaunchdReported = true;
+            const exits = snap.recentExits ?? [];
+            const summary = exits.length > 0
+              ? exits.slice(-2).map((e: SimulatorExitInfo) =>
+                `${e.executable.split('/').pop() ?? e.executable}:${e.status}/${e.signal}`
+              ).join(', ')
+              : '未知原因';
+            this.bootErrorText = `系统引导进程已退出（${summary}），无法继续启动。请导出日志反馈给开发者。`;
+            this.appendBootLog(`LAUNCHD_EXITED spawns=${totalSpawns} liveCount=0 summary=${summary}`);
+            this.showBootTimeoutDialog(snap, now - this.bootStartedMs);
+          }
+          return;
+        }
+        this.deadLaunchdSinceMs = 0;
         if (this.simulatorStarted && (hasBackboard || hasSpringBoard || hasLaunchd)) {
           if (this.bootWaitStartedMs === 0) {
             this.bootWaitStartedMs = now;
