@@ -342,6 +342,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -356,97 +358,226 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Generate Bilingual Release Notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
-          TAG="${{ github.ref_name }}"
-          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
-          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
-          cat > release-notes.md <<EOF
-          ## 中文说明
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
 
-          > **普通用户直接下载并安装 HarmonyOS 安装器 HAP（\`Installer-*-unsigned.hap\`）即可**，无需下载下方的桌面端工具。
-          > 安装器已内置运行时环境，可在鸿蒙设备上直接完成安装与更新。
-          > （由于 HAP 文件名包含自动递增的版本号，请在下方 **Assets** 列表中点击 \`Installer-*-unsigned.hap\` 下载：[查看本版本 Assets](${RELEASE_URL}#assets)）
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          sha = os.environ["SHA"]
+          short_sha = sha[:7]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+          commit_url = f"https://github.com/{repo}/commit"
 
-          ### 本版本包含的内容
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
 
-          | 组件 | 说明 | 适用对象 |
-          |---|---|---|
-          | **Installer HAP**（\`Installer-*-unsigned.hap\`） | 鸿蒙端一键安装器（含内置 runtime 模板） | **普通用户推荐直接安装** |
-          | **Android APK**（\`harmonios-${TAG}-android-arm64.apk\`） | Android 端安装包（ARM64） | Android 设备用户 |
-          | **Harmonios DeviceHub / Inspector**（\`harmonios-inspector-${TAG}-*\`） | 桌面端 GUI 调试工具（含鸿蒙屏幕镜像、FPS/CPU/内存/网络监测与日志） | 开发者 / 调试用户 |
-          | **Harmonios CLI / Converter**（\`harmonios-${TAG}-*\`） | 命令行工具（IPA/IPSW 检查、转换、部署与虚拟终端） | 开发者 / 高级用户 |
-          | **SHA256SUMS*.txt** | 文件校验和 | 校验下载完整性 |
+          # Find previous tag before current tag
+          prev_tag = ""
+          try:
+              prev_tag = git("describe", "--tags", "--abbrev=0", f"{tag}^")
+          except subprocess.CalledProcessError:
+              prev_tag = ""
 
-          ### 直接下载链接（${TAG}）
+          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+          log_out = git("log", "--no-merges", "--format=%H%x1f%h%x1f%an%x1f%s", rev_range)
 
-          #### 1. 设备安装包
-          - **HarmonyOS 安装器（推荐普通用户）**：[前往 Assets 下载 \`Installer-*-unsigned.hap\`](${RELEASE_URL}#assets)
-          - **Android (ARM64)**：[harmonios-${TAG}-android-arm64.apk](${BASE_URL}/harmonios-${TAG}-android-arm64.apk)
+          categories = [
+              ("feat", "Added", "新增"),
+              ("perf", "Faster", "性能"),
+              ("fix", "Fixed", "修复"),
+              ("refactor", "Changed", "变更"),
+              ("ci", "Build & CI", "构建与 CI"),
+              ("docs", "Docs", "文档"),
+              ("other", "Other", "其他"),
+          ]
+          buckets = {k: [] for k, _, _ in categories}
+          contributors = set()
+          commit_count = 0
 
-          #### 2. Harmonios DeviceHub（Inspector 桌面 GUI）
-          | 平台 | 架构 | 下载 |
-          |---|---|---|
-          | Windows | x64 | [harmonios-inspector-${TAG}-windows-x64.zip](${BASE_URL}/harmonios-inspector-${TAG}-windows-x64.zip) |
-          | Windows | ARM64 | [harmonios-inspector-${TAG}-windows-arm64.zip](${BASE_URL}/harmonios-inspector-${TAG}-windows-arm64.zip) |
-          | macOS | Apple Silicon (ARM64) | [harmonios-inspector-${TAG}-macos-arm64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-macos-arm64.tar.gz) |
-          | macOS | Intel (x64) | [harmonios-inspector-${TAG}-macos-x64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-macos-x64.tar.gz) |
-          | Linux | x64 | [harmonios-inspector-${TAG}-linux-x64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-linux-x64.tar.gz) |
-          | Linux | ARM64 | [harmonios-inspector-${TAG}-linux-arm64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-linux-arm64.tar.gz) |
+          conv_re = re.compile(r"^([a-zA-Z]+)(?:\(([^)]*)\))?!?:\s*(.+)$")
 
-          #### 3. Harmonios CLI（Converter 命令行工具）
-          | 平台 | 架构 | 下载 |
-          |---|---|---|
-          | Windows | x64 | [harmonios-${TAG}-windows-x64.zip](${BASE_URL}/harmonios-${TAG}-windows-x64.zip) |
-          | Windows | ARM64 | [harmonios-${TAG}-windows-arm64.zip](${BASE_URL}/harmonios-${TAG}-windows-arm64.zip) |
-          | macOS | Apple Silicon (ARM64) | [harmonios-${TAG}-macos-arm64.tar.gz](${BASE_URL}/harmonios-${TAG}-macos-arm64.tar.gz) |
-          | macOS | Intel (x64) | [harmonios-${TAG}-macos-x64.tar.gz](${BASE_URL}/harmonios-${TAG}-macos-x64.tar.gz) |
-          | Linux | x64 | [harmonios-${TAG}-linux-x64.tar.gz](${BASE_URL}/harmonios-${TAG}-linux-x64.tar.gz) |
-          | Linux | ARM64 | [harmonios-${TAG}-linux-arm64.tar.gz](${BASE_URL}/harmonios-${TAG}-linux-arm64.tar.gz) |
+          for line in log_out.splitlines():
+              if not line.strip():
+                  continue
+              parts = line.split("\x1f", 3)
+              if len(parts) != 4:
+                  continue
+              full_h, short_h, author, subject = parts
+              commit_count += 1
+              if author:
+                  contributors.add(author)
 
-          ---
+              m = conv_re.match(subject)
+              if m:
+                  ctype, scope, desc = m.group(1).lower(), (m.group(2) or "").strip(), m.group(3).strip()
+                  if ctype == "feat":
+                      key = "feat"
+                  elif ctype == "perf":
+                      key = "perf"
+                  elif ctype == "fix":
+                      key = "fix"
+                  elif ctype in ("refactor", "style"):
+                      key = "refactor"
+                  elif ctype in ("ci", "build", "chore", "test"):
+                      key = "ci"
+                  elif ctype == "docs":
+                      key = "docs"
+                  else:
+                      key = "other"
+                  prefix = f"**{scope}**: " if scope else ""
+                  item = f"- {prefix}{desc} ([`{short_h}`]({commit_url}/{full_h}))"
+              else:
+                  item = f"- {subject} ([`{short_h}`]({commit_url}/{full_h}))"
+                  key = "other"
 
-          ## English
+              buckets[key].append(item)
 
-          > **For regular users: just download and install the HarmonyOS Installer HAP (\`Installer-*-unsigned.hap\`).** You do not need the desktop tools below.
-          > The installer bundles the runtime templates and handles setup and updates directly on your HarmonyOS device.
-          > (Because the HAP filename includes an auto-incremented version code, please grab \`Installer-*-unsigned.hap\` from the **Assets** list below: [View Assets](${RELEASE_URL}#assets))
+          contrib_list = sorted(contributors, key=lambda s: s.lower())
+          compare_line_en = (
+              f"Changes since [{prev_tag}](https://github.com/{repo}/compare/{prev_tag}...{tag}) ({commit_count} commits)."
+              if prev_tag
+              else f"All changes in this release ({commit_count} commits)."
+          )
+          compare_line_zh = (
+              f"自 [{prev_tag}](https://github.com/{repo}/compare/{prev_tag}...{tag}) 以来的全部变更（共 {commit_count} 个提交）。"
+              if prev_tag
+              else f"本版本包含的全部变更（共 {commit_count} 个提交）。"
+          )
 
-          ### What's Included
+          def render_sections(lang):
+              out = []
+              for key, en_title, zh_title in categories:
+                  items = buckets[key]
+                  if not items:
+                      continue
+                  title = en_title if lang == "en" else zh_title
+                  out.append(f"### {title}\n")
+                  out.extend(items)
+                  out.append("")
+              return "\n".join(out).rstrip()
+
+          en_changes = render_sections("en") or "- No commits found in this range."
+          zh_changes = render_sections("zh") or "- 本区间内无提交记录。"
+          en_contrib = ", ".join(contrib_list) if contrib_list else "Harmonios contributors"
+          zh_contrib = "、".join(contrib_list) if contrib_list else "Harmonios 贡献者"
+
+          body = f"""# Harmonios {tag}
+
+          > [!IMPORTANT]
+          > **For regular users: just download and install the HarmonyOS Installer HAP (`Installer-*-unsigned.hap`).**
+          > You do not need the desktop tools below. The installer bundles the runtime templates and handles setup and updates directly on your HarmonyOS device.
+          > (Because the HAP filename includes an auto-incremented version code, download `Installer-*-unsigned.hap` from the **Assets** section below: [View Assets]({release_url}#assets))
+
+          > [!NOTE]
+          > {compare_line_en}
+          > Full Chinese notes are available below under **中文说明**.
+
+          ### Downloads
 
           | Artifact | Description | Audience |
           |---|---|---|
-          | **Installer HAP** (\`Installer-*-unsigned.hap\`) | On-device HarmonyOS installer with bundled runtime templates | **Recommended for regular users** |
-          | **Android APK** (\`harmonios-${TAG}-android-arm64.apk\`) | Android package (ARM64) | Android users |
-          | **Harmonios DeviceHub / Inspector** (\`harmonios-inspector-${TAG}-*\`) | Desktop GUI workbench (screen mirroring, FPS/CPU/memory/network telemetry, logs) | Developers / debugging |
-          | **Harmonios CLI / Converter** (\`harmonios-${TAG}-*\`) | Command-line tool (IPA/IPSW inspection, conversion, deployment, shell) | Developers / power users |
+          | **Installer HAP** ([`Installer-*-unsigned.hap`]({release_url}#assets)) | On-device HarmonyOS installer with bundled runtime templates | **Recommended for regular users** |
+          | **Android APK** ([`harmonios-{tag}-android-arm64.apk`]({base_url}/harmonios-{tag}-android-arm64.apk)) | Android package (ARM64) | Android users |
           | **SHA256SUMS*.txt** | Checksums for verifying downloads | Verification |
 
-          ### Direct Downloads (${TAG})
+          #### Harmonios DeviceHub (Inspector Desktop GUI)
 
-          #### 1. Device Packages
-          - **HarmonyOS Installer (Recommended for regular users)**: [Download \`Installer-*-unsigned.hap\` from Assets](${RELEASE_URL}#assets)
-          - **Android (ARM64)**: [harmonios-${TAG}-android-arm64.apk](${BASE_URL}/harmonios-${TAG}-android-arm64.apk)
-
-          #### 2. Harmonios DeviceHub (Inspector Desktop GUI)
           | OS | Arch | Download |
           |---|---|---|
-          | Windows | x64 | [harmonios-inspector-${TAG}-windows-x64.zip](${BASE_URL}/harmonios-inspector-${TAG}-windows-x64.zip) |
-          | Windows | ARM64 | [harmonios-inspector-${TAG}-windows-arm64.zip](${BASE_URL}/harmonios-inspector-${TAG}-windows-arm64.zip) |
-          | macOS | Apple Silicon (ARM64) | [harmonios-inspector-${TAG}-macos-arm64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-macos-arm64.tar.gz) |
-          | macOS | Intel (x64) | [harmonios-inspector-${TAG}-macos-x64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-macos-x64.tar.gz) |
-          | Linux | x64 | [harmonios-inspector-${TAG}-linux-x64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-linux-x64.tar.gz) |
-          | Linux | ARM64 | [harmonios-inspector-${TAG}-linux-arm64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-linux-arm64.tar.gz) |
+          | Windows | x64 | [harmonios-inspector-{tag}-windows-x64.zip]({base_url}/harmonios-inspector-{tag}-windows-x64.zip) |
+          | Windows | ARM64 | [harmonios-inspector-{tag}-windows-arm64.zip]({base_url}/harmonios-inspector-{tag}-windows-arm64.zip) |
+          | macOS | Apple Silicon (ARM64) | [harmonios-inspector-{tag}-macos-arm64.tar.gz]({base_url}/harmonios-inspector-{tag}-macos-arm64.tar.gz) |
+          | macOS | Intel (x64) | [harmonios-inspector-{tag}-macos-x64.tar.gz]({base_url}/harmonios-inspector-{tag}-macos-x64.tar.gz) |
+          | Linux | x64 | [harmonios-inspector-{tag}-linux-x64.tar.gz]({base_url}/harmonios-inspector-{tag}-linux-x64.tar.gz) |
+          | Linux | ARM64 | [harmonios-inspector-{tag}-linux-arm64.tar.gz]({base_url}/harmonios-inspector-{tag}-linux-arm64.tar.gz) |
 
-          #### 3. Harmonios CLI (Converter)
+          #### Harmonios CLI (Converter)
+
           | OS | Arch | Download |
           |---|---|---|
-          | Windows | x64 | [harmonios-${TAG}-windows-x64.zip](${BASE_URL}/harmonios-${TAG}-windows-x64.zip) |
-          | Windows | ARM64 | [harmonios-${TAG}-windows-arm64.zip](${BASE_URL}/harmonios-${TAG}-windows-arm64.zip) |
-          | macOS | Apple Silicon (ARM64) | [harmonios-${TAG}-macos-arm64.tar.gz](${BASE_URL}/harmonios-${TAG}-macos-arm64.tar.gz) |
-          | macOS | Intel (x64) | [harmonios-${TAG}-macos-x64.tar.gz](${BASE_URL}/harmonios-${TAG}-macos-x64.tar.gz) |
-          | Linux | x64 | [harmonios-${TAG}-linux-x64.tar.gz](${BASE_URL}/harmonios-${TAG}-linux-x64.tar.gz) |
-          | Linux | ARM64 | [harmonios-${TAG}-linux-arm64.tar.gz](${BASE_URL}/harmonios-${TAG}-linux-arm64.tar.gz) |
-          EOF
+          | Windows | x64 | [harmonios-{tag}-windows-x64.zip]({base_url}/harmonios-{tag}-windows-x64.zip) |
+          | Windows | ARM64 | [harmonios-{tag}-windows-arm64.zip]({base_url}/harmonios-{tag}-windows-arm64.zip) |
+          | macOS | Apple Silicon (ARM64) | [harmonios-{tag}-macos-arm64.tar.gz]({base_url}/harmonios-{tag}-macos-arm64.tar.gz) |
+          | macOS | Intel (x64) | [harmonios-{tag}-macos-x64.tar.gz]({base_url}/harmonios-{tag}-macos-x64.tar.gz) |
+          | Linux | x64 | [harmonios-{tag}-linux-x64.tar.gz]({base_url}/harmonios-{tag}-linux-x64.tar.gz) |
+          | Linux | ARM64 | [harmonios-{tag}-linux-arm64.tar.gz]({base_url}/harmonios-{tag}-linux-arm64.tar.gz) |
+
+          {en_changes}
+
+          ### Contributors
+
+          Thanks to {en_contrib} for contributing to this release.
+
+          ### Notes
+
+          - Built from [`{short_sha}`]({commit_url}/{sha}).
+          - Firmware / IPSW files and third-party closed-source IPAs are Apple / third-party software and are not included in Harmonios releases.
+
+          ---
+
+          ## 中文说明
+
+          > [!IMPORTANT]
+          > **普通用户直接下载并安装 HarmonyOS 安装器 HAP（`Installer-*-unsigned.hap`）即可。**
+          > 无需下载下方的桌面端工具。安装器已内置运行时模板，可在鸿蒙设备上直接完成安装与更新。
+          > （由于 HAP 文件名包含自动递增的版本号，请在下方 **Assets** 列表中点击 `Installer-*-unsigned.hap` 下载：[查看本版本 Assets]({release_url}#assets)）
+
+          > [!NOTE]
+          > {compare_line_zh}
+
+          ### 下载说明
+
+          | 组件 | 说明 | 适用对象 |
+          |---|---|---|
+          | **Installer HAP**（[`Installer-*-unsigned.hap`]({release_url}#assets)） | 鸿蒙端一键安装器（含内置 runtime 模板） | **普通用户推荐直接安装** |
+          | **Android APK**（[`harmonios-{tag}-android-arm64.apk`]({base_url}/harmonios-{tag}-android-arm64.apk)） | Android 端安装包（ARM64） | Android 设备用户 |
+          | **SHA256SUMS*.txt** | 文件校验和 | 校验下载完整性 |
+
+          #### Harmonios DeviceHub（Inspector 桌面 GUI 调试工具）
+
+          | 平台 | 架构 | 下载 |
+          |---|---|---|
+          | Windows | x64 | [harmonios-inspector-{tag}-windows-x64.zip]({base_url}/harmonios-inspector-{tag}-windows-x64.zip) |
+          | Windows | ARM64 | [harmonios-inspector-{tag}-windows-arm64.zip]({base_url}/harmonios-inspector-{tag}-windows-arm64.zip) |
+          | macOS | Apple Silicon (ARM64) | [harmonios-inspector-{tag}-macos-arm64.tar.gz]({base_url}/harmonios-inspector-{tag}-macos-arm64.tar.gz) |
+          | macOS | Intel (x64) | [harmonios-inspector-{tag}-macos-x64.tar.gz]({base_url}/harmonios-inspector-{tag}-macos-x64.tar.gz) |
+          | Linux | x64 | [harmonios-inspector-{tag}-linux-x64.tar.gz]({base_url}/harmonios-inspector-{tag}-linux-x64.tar.gz) |
+          | Linux | ARM64 | [harmonios-inspector-{tag}-linux-arm64.tar.gz]({base_url}/harmonios-inspector-{tag}-linux-arm64.tar.gz) |
+
+          #### Harmonios CLI（Converter 命令行工具）
+
+          | 平台 | 架构 | 下载 |
+          |---|---|---|
+          | Windows | x64 | [harmonios-{tag}-windows-x64.zip]({base_url}/harmonios-{tag}-windows-x64.zip) |
+          | Windows | ARM64 | [harmonios-{tag}-windows-arm64.zip]({base_url}/harmonios-{tag}-windows-arm64.zip) |
+          | macOS | Apple Silicon (ARM64) | [harmonios-{tag}-macos-arm64.tar.gz]({base_url}/harmonios-{tag}-macos-arm64.tar.gz) |
+          | macOS | Intel (x64) | [harmonios-{tag}-macos-x64.tar.gz]({base_url}/harmonios-{tag}-macos-x64.tar.gz) |
+          | Linux | x64 | [harmonios-{tag}-linux-x64.tar.gz]({base_url}/harmonios-{tag}-linux-x64.tar.gz) |
+          | Linux | ARM64 | [harmonios-{tag}-linux-arm64.tar.gz]({base_url}/harmonios-{tag}-linux-arm64.tar.gz) |
+
+          {zh_changes}
+
+          ### 致谢
+
+          感谢 {zh_contrib} 为本版本做出的贡献。
+
+          ### 说明
+
+          - 构建自 [`{short_sha}`]({commit_url}/{sha})。
+          - Apple 固件 / IPSW 镜像及第三方闭源 IPA 归各自权利人所有，Harmonios 发布包不包含任何固件或闭源应用内容。
+          """
+
+          Path("release-notes.md").write_text("\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines()) + "\n", encoding="utf-8")
+          PY
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
@@ -454,5 +585,5 @@ jobs:
           files: |
             release-assets/*
           body_path: release-notes.md
-          generate_release_notes: true
+          generate_release_notes: false
           draft: false
