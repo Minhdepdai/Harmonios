@@ -243,6 +243,8 @@ impl Image {
                     Some((BRK_SVC, "svc #0x80"))
                 } else if word & !31 == 0xd53bd060 {
                     Some((BRK_TLS_PREFIX | ((word & 31) << 5), "mrs tpidrro_el0"))
+                } else if word & !31 == 0xd53bd040 {
+                    Some((0xd280_0000 | (word & 31), "mrs tpidr_el0"))
                 } else {
                     None
                 };
@@ -652,12 +654,12 @@ mod tests {
 
     #[test]
     fn bridges_svc_and_tls_sites() {
-        let words = [0xd4001001u32, 0xd53bd060, 0xd65f03c0, 0xd65f03c0];
+        let words = [0xd4001001u32, 0xd53bd060, 0xd53bd048, 0xd65f03c0];
         let bytes = probe_with(&words);
         let path = write_temporary("bridge", &bytes);
         let image = Image::load(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!(image.rewrites.len(), 2, "both bridgeable sites must be rewritten");
+        assert_eq!(image.rewrites.len(), 3, "all bridgeable sites must be rewritten");
         let svc = image.rewrites.iter().find(|r| r.reason == "svc #0x80").unwrap();
         assert_eq!(svc.replacement, BRK_SVC);
         let tls = image
@@ -666,6 +668,12 @@ mod tests {
             .find(|r| r.reason == "mrs tpidrro_el0")
             .unwrap();
         assert_eq!(tls.replacement, BRK_TLS_PREFIX);
+        let cpu = image
+            .rewrites
+            .iter()
+            .find(|r| r.reason == "mrs tpidr_el0")
+            .unwrap();
+        assert_eq!(cpu.replacement, 0xd280_0008);
         // __PAGEZERO must not be part of the reservation.
         assert!(image.segments.iter().all(|s| s.name != "__PAGEZERO"));
         assert_eq!(image.entry_address, image.host_address(0x1_0000_1000));

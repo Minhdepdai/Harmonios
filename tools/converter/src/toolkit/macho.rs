@@ -1342,6 +1342,9 @@ fn collect_embedded_dylibs_for_elf(
                             // so embedded frameworks (e.g. UnityFramework) read guest Darwin TLS
                             // in a single cycle without SIGTRAP overhead.
                             Some(0xaa12_03e0 | (w & 31))
+                        } else if (w & !31) == 0xd53b_d040 {
+                            // Rewrite `mrs xN, TPIDR_EL0` -> `mov xN, #0` (Darwin CPU number).
+                            Some(0xd280_0000 | (w & 31))
                         } else if is_arm64e_dylib {
                             super::pacstrip::rewrite_word(w).0
                         } else {
@@ -1983,6 +1986,8 @@ pub fn build_target_elf_bytes(
                             Some(HARMONIOS_SVC_BRK)
                         } else if (w & !31) == 0xd53b_d060 {
                             Some(0xd429_4000 | ((w & 31) << 5))
+                        } else if (w & !31) == 0xd53b_d040 {
+                            Some(0xd280_0000 | (w & 31))
                         } else {
                             None
                         };
@@ -2506,6 +2511,8 @@ pub fn build_arm64e_system_target_elf_bytes(
                             Some(HARMONIOS_SVC_BRK)
                         } else if (w & !31) == 0xd53b_d060 {
                             Some(0xd429_4000 | ((w & 31) << 5))
+                        } else if (w & !31) == 0xd53b_d040 {
+                            Some(0xd280_0000 | (w & 31))
                         } else {
                             None
                         };
@@ -2650,6 +2657,8 @@ pub fn bootstrap(input: &Path, primary: &Path, out: &Path) -> Result<()> {
                 Some(0xd42909a0)
             } else if w & !31 == 0xd53bd060 {
                 Some(0xd4294000 | ((w & 31) << 5))
+            } else if w & !31 == 0xd53bd040 {
+                Some(0xd280_0000 | (w & 31))
             } else {
                 None
             };
@@ -2742,6 +2751,8 @@ pub fn build_iosboot_so(
                 Some(0xd429_09a0)
             } else if w & !31 == 0xd53b_d060 {
                 Some(0xd429_4000 | ((w & 31) << 5))
+            } else if w & !31 == 0xd53b_d040 {
+                Some(0xd280_0000 | (w & 31))
             } else {
                 None
             };

@@ -1119,6 +1119,8 @@ std::string ExpectedTargetBytes(const HmTargetDescriptor &d, const std::string &
                                     repl = 0xd42909a0U;
                                 } else if ((w & ~31U) == 0xd53bd060U) {
                                     repl = 0xd4294000U | ((w & 31U) << 5);
+                                } else if ((w & ~31U) == 0xd53bd040U) {
+                                    repl = 0xd2800000U | (w & 31U);
                                 }
                                 if (repl != 0) {
                                     std::memcpy(expected.data() + at, &repl, 4);

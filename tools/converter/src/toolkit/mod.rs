@@ -602,16 +602,39 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
 }
 
 /// Marker written after `libhm_ioscache.so` is built with the full 56-framework
-/// simulator closure (SpringBoard/PosterBoard/ControlCenter/AssistiveTouch/HID)
-/// and `fast_svc` 16 KiB trampoline overrides.
-pub const IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v5_sim56_16k";
+/// simulator closure (SpringBoard/PosterBoard/ControlCenter/AssistiveTouch/HID),
+/// `fast_svc` 16 KiB trampoline overrides, and universal `mrs xN, TPIDR_EL0` ->
+/// `mov xN, #0` rewriting (required for all non-reference IPSW models/builds).
+pub const IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v6_tpidr_16k";
+
+/// Previous v5 stamp (only had hardcoded `libdispatch` `TPIDR_EL0` offsets for
+/// `CACHE_DEMAND_OVERRIDES_UUID`).
+const LEGACY_V5_IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v5_sim56_16k";
 
 /// Minimum size (bytes) of a v4 `libhm_ioscache.so` that already contains the
 /// expanded 56-framework simulator closure (~2.80 GB vs legacy ~2.55 GB).
 const MIN_COMPLETE_V4_IOSCACHE_BYTES: u64 = 2_750_000_000;
 
-/// Returns `true` if `sysroot_dir` holds an up-to-date `libhm_ioscache.so`
-/// (either stamped with `IOSCACHE_STAMP_NAME`, or a complete 2.80 GB v4 build).
+fn cache_info_matches_reference_uuid(sysroot_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(sysroot_dir.join("cache-info.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    val.get("files")
+        .and_then(|f| f.as_array())
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("uuid"))
+        .and_then(|u| u.as_str())
+        .is_some_and(|u| u.eq_ignore_ascii_case(CACHE_DEMAND_OVERRIDES_UUID))
+}
+
+/// Returns `true` if `sysroot_dir` holds an up-to-date `libhm_ioscache.so`:
+/// - v6 stamp: always current (universal `TPIDR_EL0` rewrite for any IPSW),
+/// - legacy v5 / complete v4: current only if `cache-info.json` matches the
+///   reference UUID whose `libdispatch` `TPIDR_EL0` sites were already patched
+///   via `cache-demand-overrides.json`.
 pub fn is_ioscache_so_current(sysroot_dir: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(sysroot_dir.join("libhm_ioscache.so")) else {
         return false;
@@ -622,8 +645,10 @@ pub fn is_ioscache_so_current(sysroot_dir: &Path) -> bool {
     if sysroot_dir.join(IOSCACHE_STAMP_NAME).is_file() {
         return true;
     }
-    sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
-        && meta.len() >= MIN_COMPLETE_V4_IOSCACHE_BYTES
+    let has_legacy_sim56 = sysroot_dir.join(LEGACY_V5_IOSCACHE_STAMP_NAME).is_file()
+        || (sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k").is_file()
+            && meta.len() >= MIN_COMPLETE_V4_IOSCACHE_BYTES);
+    has_legacy_sim56 && cache_info_matches_reference_uuid(sysroot_dir)
 }
 
 fn build_ioscache_and_data_pack_from_primary_inner(
@@ -652,7 +677,8 @@ fn build_ioscache_and_data_pack_from_primary_inner(
     let info = harmonios_format::cache::read(primary)?;
     write_json(&sysroot_dir.join("cache-info.json"), &info)?;
     let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k"), b"4");
-    let _ = std::fs::write(sysroot_dir.join(IOSCACHE_STAMP_NAME), b"5");
+    let _ = std::fs::write(sysroot_dir.join(LEGACY_V5_IOSCACHE_STAMP_NAME), b"5");
+    let _ = std::fs::write(sysroot_dir.join(IOSCACHE_STAMP_NAME), b"6");
     Ok(())
 }
 
@@ -1000,4 +1026,48 @@ pub fn extract_system_apps_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Re
     let _ = std::fs::remove_dir_all(&work_dir);
     emit_progress(100, &format!("已提取 {count} 个 iOS 系统应用"));
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_ioscache_so_current_requires_v6_for_non_reference_uuid() {
+        let dir = std::env::temp_dir().join(format!(
+            "harmonios_ioscache_stamp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libhm_ioscache.so"), b"fake").unwrap();
+        std::fs::write(dir.join(LEGACY_V5_IOSCACHE_STAMP_NAME), b"5").unwrap();
+
+        // Non-reference IPSW UUID with only v5 stamp must trigger rebuild.
+        std::fs::write(
+            dir.join("cache-info.json"),
+            r#"{"files":[{"uuid":"deadbeef000011112222333344445555"}]}"#,
+        )
+        .unwrap();
+        assert!(!is_ioscache_so_current(&dir));
+
+        // Reference IPSW UUID with v5 stamp remains current without forced rebuild.
+        std::fs::write(
+            dir.join("cache-info.json"),
+            format!(r#"{{"files":[{{"uuid":"{CACHE_DEMAND_OVERRIDES_UUID}"}}]}}"#),
+        )
+        .unwrap();
+        assert!(is_ioscache_so_current(&dir));
+
+        // Non-reference IPSW UUID with v6 stamp is current.
+        std::fs::write(
+            dir.join("cache-info.json"),
+            r#"{"files":[{"uuid":"deadbeef000011112222333344445555"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(IOSCACHE_STAMP_NAME), b"6").unwrap();
+        assert!(is_ioscache_so_current(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

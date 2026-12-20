@@ -190,6 +190,8 @@ pub fn audit(primary: &Path, package: &Path, out: &Path) -> Result<Value> {
                     } else {
                         0xd4294000 | (reg << 5)
                     }
+                } else if w & !31 == 0xd53bd040 {
+                    0xd280_0000 | (w & 31)
                 } else if pacstrip::may_contain_pac(w) {
                     match pacstrip::rewrite_word(w) {
                         (Some(replacement), Some(_)) => {

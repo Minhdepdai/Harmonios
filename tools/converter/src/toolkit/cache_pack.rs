@@ -1113,31 +1113,45 @@ pub fn pack(
                         patches.push(j!({"offset":at-c.preferred_base,"original":format!("{w:#010x}"),"replacement":format!("hlt #{im:#x}")}));
                         handled = true;
                     }
-                    let replacement =
-                        if matches!(at - c.preferred_base, 0x2eb28e60 | 0x2eb28eb0 | 0x2eb28edc) {
-                            Some((0xd65f03c0, "dispatch-void-stub-brk".into(), "ret".into()))
-                        } else if w == 0xd4001001 {
-                            if let Some((branch_insn, stub_off)) =
-                                fast_svc_pool.alloc_stub(at - c.preferred_base)
-                            {
-                                Some((
-                                    branch_insn,
-                                    "svc #0x80".into(),
-                                    format!("b fast_svc@{stub_off:#x}"),
-                                ))
-                            } else {
-                                Some((0xd42909a0, "svc #0x80".into(), "brk #0x484d".into()))
-                            }
-                        } else if w & !31 == 0xd53bd060 {
-                            let reg = w & 31;
+                    let replacement = if w == 0xd420_0020
+                        && image.as_deref() == Some("/usr/lib/system/libdispatch.dylib")
+                        && matches!(at - c.preferred_base, 0x2eb28e60 | 0x2eb28eb0 | 0x2eb28edc)
+                    {
+                        Some((0xd65f03c0, "dispatch-void-stub-brk".into(), "ret".into()))
+                    } else if w == 0xd4001001 {
+                        if let Some((branch_insn, stub_off)) =
+                            fast_svc_pool.alloc_stub(at - c.preferred_base)
+                        {
                             Some((
-                                0xaa1203e0 | reg,
-                                format!("mrs x{reg}, tpidrro_el0"),
-                                format!("mov x{reg}, x18"),
+                                branch_insn,
+                                "svc #0x80".into(),
+                                format!("b fast_svc@{stub_off:#x}"),
                             ))
                         } else {
-                            None
-                        };
+                            Some((0xd42909a0, "svc #0x80".into(), "brk #0x484d".into()))
+                        }
+                    } else if w & !31 == 0xd53bd060 {
+                        let reg = w & 31;
+                        Some((
+                            0xaa1203e0 | reg,
+                            format!("mrs x{reg}, tpidrro_el0"),
+                            format!("mov x{reg}, x18"),
+                        ))
+                    } else if w & !31 == 0xd53bd040 {
+                        // Darwin ARM64 stores the CPU/cluster number in TPIDR_EL0, whereas
+                        // Linux/HarmonyOS stores the host musl pthread TLS pointer there.
+                        // Rewriting universally to `mov xN, #0` (CPU 0) prevents libdispatch
+                        // / libmalloc / libpthread from indexing per-CPU arrays with host
+                        // TLS low bits on any IPSW build or iPhone model.
+                        let reg = w & 31;
+                        Some((
+                            0xd280_0000 | reg,
+                            format!("mrs x{reg}, tpidr_el0"),
+                            format!("mov x{reg}, #0"),
+                        ))
+                    } else {
+                        None
+                    };
                     if let Some((v, original, desc)) = replacement {
                         b[p..p + 4].copy_from_slice(&v.to_le_bytes());
                         patches.push(j!({"offset":at-c.preferred_base,"original":original,"replacement":desc}));
@@ -1807,6 +1821,10 @@ pub fn compute_merged_missing_cache_overlays(
                     let reg = w & 31;
                     bytes[p..p + 4].copy_from_slice(&(0xaa12_03e0u32 | reg).to_le_bytes());
                     handled = true;
+                } else if (w & !31) == 0xd53b_d040 {
+                    let reg = w & 31;
+                    bytes[p..p + 4].copy_from_slice(&(0xd280_0000u32 | reg).to_le_bytes());
+                    handled = true;
                 }
                 if !handled && pacstrip::may_contain_pac(w) {
                     if let (Some(rep), Some(class)) = pacstrip::rewrite_word(w) {
@@ -1922,6 +1940,10 @@ pub fn extract_patched_cache_overlay_pages(
                 } else if (w & !31) == 0xd53b_d060 {
                     let reg = w & 31;
                     bytes[p..p + 4].copy_from_slice(&(0xaa12_03e0u32 | reg).to_le_bytes());
+                    handled = true;
+                } else if (w & !31) == 0xd53b_d040 {
+                    let reg = w & 31;
+                    bytes[p..p + 4].copy_from_slice(&(0xd280_0000u32 | reg).to_le_bytes());
                     handled = true;
                 }
                 if !handled && pacstrip::may_contain_pac(w) {

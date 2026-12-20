@@ -4928,6 +4928,7 @@ impl OhosInstallerEngine {
             "cache-data.pack",
             "cache-info.json",
             IOSCACHE_STAMP_NAME,
+            ".ioscache_overrides_v5_sim56_16k",
             ".ioscache_overrides_v4_fast_svc_16k",
             ".ioscache_overrides_v2",
             ".ioscache_has_fast_svc_v1",
