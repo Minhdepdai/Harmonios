@@ -89,6 +89,13 @@ import {
   RootfsVisibleNode
 } from '../model/InstallerTypes';
 import { EnvGridCell } from '../components/EnvGridCell';
+import {
+  formatBytes as dlFormatBytes,
+  formatEta as dlFormatEta,
+  formatSpeed as dlFormatSpeed,
+  ipswDownloader,
+  IpswDownloadSnapshot
+} from '../model/IpswDownloader';
 
 @Entry
 @Component
@@ -132,6 +139,7 @@ struct Index {
   @State rootfsTreeError: string = '';
   @State selectedIpsw: IpswFirmwareItem = DEFAULT_IPSW_FIRMWARE;
   @State ipswPickerVisible: boolean = false;
+  @State dlSnap: IpswDownloadSnapshot = ipswDownloader.getSnapshot();
   @State ipswDeviceId: string = 'iPhone14,8';
   @State ipswList: IpswFirmwareItem[] = FALLBACK_IPSW_FIRMWARES;
   @State ipswLoading: boolean = false;
@@ -188,6 +196,12 @@ struct Index {
 
   aboutToAppear(): void {
     this.pageVisible = true;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (context) {
+      ipswDownloader.attach(context, (snap: IpswDownloadSnapshot) => {
+        this.dlSnap = snap;
+      });
+    }
     this.bootstrap();
   }
 
@@ -1034,6 +1048,44 @@ struct Index {
 
   private onOpenIpswDownload(): void {
     this.onOpenUrl(this.selectedIpsw.url);
+  }
+
+  private onSetDownloadConnections(count: number): void {
+    ipswDownloader.setConnections(count);
+  }
+
+  private onStartBuiltInDownload(): void {
+    if (!this.selectedIpsw.url) {
+      this.showToast('当前固件缺少下载地址');
+      return;
+    }
+    ipswDownloader.start(
+      this.selectedIpsw.url,
+      this.selectedIpsw.filesize,
+      this.dlSnap.connections
+    ).catch((err: Error) => {
+      this.showToast(`启动下载失败: ${String(err)}`);
+    });
+  }
+
+  private async onInstallDownloadedIpsw(): Promise<void> {
+    if (!this.dlSnap.localPath) return;
+    try {
+      this.closeActiveIpswFd();
+      const opened = fs.openSync(this.dlSnap.localPath, fs.OpenMode.READ_ONLY);
+      this.activeIpswFile = opened;
+      const fdPath = `/proc/self/fd/${opened.fd}`;
+      this.jobCancelling = false;
+      this.taskDockDismissed = false;
+      const vm = this.activeVm();
+      const targetRootDir = vm.isPrimary ? '' : (vm.rootDir || `vms/${vm.id}/ios-root`);
+      const targetLabel = vm.osType === 'watch' ? 'watchOS' : (vm.osType === 'ipados' ? 'iPadOS' : 'iOS');
+      startImportIpsw(fdPath, targetRootDir, targetLabel);
+      await this.refreshSnapshotNow();
+    } catch (err) {
+      this.closeActiveIpswFd();
+      this.showToast(this.tr($r('app.string.toast_import_ipsw_failed'), String(err)));
+    }
   }
 
   private async onPickAndImportIpsw(): Promise<void> {
@@ -3869,60 +3921,249 @@ struct Index {
           }
         })
 
-        Row({ space: 10 }) {
-          Button() {
+        // Built-in verified resumable downloader panel (default path)
+        if (this.dlSnap.phase !== 'idle') {
+          Column({ space: 8 }) {
+            Row({ space: 8 }) {
+              Text(this.dlSnap.statusText)
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(
+                  this.dlSnap.phase === 'error'
+                    ? $r('app.color.status_danger')
+                    : (this.dlSnap.phase === 'completed'
+                      ? $r('app.color.status_success')
+                      : $r('app.color.text_primary'))
+                )
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              if (this.dlSnap.bgActive) {
+                Text('后台保活中')
+                  .fontSize(10.5)
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(6)
+              }
+            }
+            .width('100%')
+
+            Progress({
+              value: this.dlSnap.progress,
+              total: 100,
+              type: ProgressType.Linear
+            })
+              .width('100%')
+              .height(6)
+              .color(
+                this.dlSnap.phase === 'completed'
+                  ? $r('app.color.status_success')
+                  : (this.dlSnap.phase === 'error'
+                    ? $r('app.color.status_danger')
+                    : $r('sys.color.ohos_id_color_emphasize'))
+              )
+              .backgroundColor($r('app.color.card_background'))
+
+            Row() {
+              Text(`${dlFormatBytes(this.dlSnap.downloadedBytes)} / ${this.dlSnap.totalBytes > 0 ? dlFormatBytes(this.dlSnap.totalBytes) : '--'} (${this.dlSnap.progress}%)`)
+                .fontSize(11.5)
+                .fontColor($r('app.color.text_secondary'))
+                .layoutWeight(1)
+              if (this.dlSnap.phase === 'downloading') {
+                Text(`${dlFormatSpeed(this.dlSnap.speedBytesPerSec)} · ${dlFormatEta(this.dlSnap.etaSeconds)}`)
+                  .fontSize(11.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              }
+            }
+            .width('100%')
+
+            // Active connections info & control buttons
+            Row({ space: 8 }) {
+              if (this.dlSnap.phase === 'downloading' || this.dlSnap.phase === 'probing') {
+                Text(`连接 ${this.dlSnap.activeConnections}/${this.dlSnap.connections}`)
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_secondary'))
+                  .layoutWeight(1)
+                Button('暂停')
+                  .height(32)
+                  .fontSize(12.5)
+                  .fontColor($r('app.color.text_primary'))
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(9)
+                  .padding({ left: 14, right: 14 })
+                  .onClick(() => ipswDownloader.pause())
+                Button('取消')
+                  .height(32)
+                  .fontSize(12.5)
+                  .fontColor($r('app.color.status_danger'))
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(9)
+                  .padding({ left: 14, right: 14 })
+                  .onClick(() => {
+                    ipswDownloader.cancel().catch(() => {});
+                  })
+              } else if (this.dlSnap.phase === 'paused' || this.dlSnap.phase === 'error') {
+                Text(`已保存断点 · ${this.dlSnap.connections} 连接`)
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_secondary'))
+                  .layoutWeight(1)
+                Button('继续下载')
+                  .height(32)
+                  .fontSize(12.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+                  .borderRadius(9)
+                  .padding({ left: 14, right: 14 })
+                  .onClick(() => {
+                    ipswDownloader.resume().catch(() => {});
+                  })
+                Button('取消')
+                  .height(32)
+                  .fontSize(12.5)
+                  .fontColor($r('app.color.status_danger'))
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(9)
+                  .padding({ left: 14, right: 14 })
+                  .onClick(() => {
+                    ipswDownloader.cancel().catch(() => {});
+                  })
+              } else if (this.dlSnap.phase === 'completed' && this.dlSnap.verified) {
+                Text('完整性校验通过')
+                  .fontSize(11.5)
+                  .fontColor($r('app.color.status_success'))
+                  .layoutWeight(1)
+                Button('立即安装')
+                  .height(34)
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+                  .borderRadius(9)
+                  .padding({ left: 16, right: 16 })
+                  .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+                  .onClick(() => this.onInstallDownloadedIpsw())
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor($r('app.color.inset_background'))
+          .borderRadius(14)
+        } else {
+          // Connection count selector shown before download starts
+          Column({ space: 6 }) {
             Row({ space: 6 }) {
+              Text('下载连接数')
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .layoutWeight(1)
+              ForEach([1, 2, 4, 8], (cnt: number) => {
+                Button(`${cnt}`)
+                  .height(26)
+                  .fontSize(12)
+                  .fontWeight(this.dlSnap.connections === cnt ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.dlSnap.connections === cnt ? '#FFFFFF' : $r('app.color.text_primary'))
+                  .backgroundColor(
+                    this.dlSnap.connections === cnt
+                      ? $r('sys.color.ohos_id_color_emphasize')
+                      : $r('app.color.card_background')
+                  )
+                  .borderRadius(8)
+                  .padding({ left: 10, right: 10 })
+                  .onClick(() => this.onSetDownloadConnections(cnt))
+              })
+            }
+            .width('100%')
+            Text('多连接分段下载支持断点续传、后台保活与系统通知；完成后自动校验文件大小与 ZIP 结构，默认 4 连接。')
+              .fontSize(11)
+              .lineHeight(16)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
+          }
+          .width('100%')
+          .padding(11)
+          .backgroundColor($r('app.color.inset_background'))
+          .borderRadius(12)
+
+          Button() {
+            Row({ space: 7 }) {
               SymbolGlyph($r('sys.symbol.arrow_down_circle'))
-                .fontSize(15)
+                .fontSize(16)
+                .fontColor(['#FFFFFF'])
+              Text('内置下载并自动校验（推荐）')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+            }
+          }
+            .width('100%')
+            .height(44)
+            .borderRadius(12)
+            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .enabled(!this.isCriticalJobLocked())
+            .onClick(() => this.onStartBuiltInDownload())
+        }
+
+        // Secondary row: keep user's manual download / copy link / local picker entry points
+        Row({ space: 8 }) {
+          Button() {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.arrow_down_circle'))
+                .fontSize(14)
                 .fontColor([$r('app.color.text_primary')])
-              Text($r('app.string.ipsw_btn_download'))
-                .fontSize(13.5)
+              Text('外部下载')
+                .fontSize(12.5)
                 .fontColor($r('app.color.text_primary'))
             }
           }
             .layoutWeight(1)
-            .height(38)
-            .borderRadius(11)
+            .height(36)
+            .borderRadius(10)
             .backgroundColor($r('app.color.inset_background'))
             .enabled(!this.isCriticalJobLocked())
             .onClick(() => this.onOpenIpswDownload())
 
           Button() {
-            Row({ space: 6 }) {
+            Row({ space: 4 }) {
               SymbolGlyph($r('sys.symbol.link'))
-                .fontSize(15)
+                .fontSize(14)
                 .fontColor([$r('app.color.text_primary')])
               Text($r('app.string.ipsw_btn_copy_link'))
-                .fontSize(13.5)
+                .fontSize(12.5)
                 .fontColor($r('app.color.text_primary'))
             }
           }
             .layoutWeight(1)
-            .height(38)
-            .borderRadius(11)
+            .height(36)
+            .borderRadius(10)
             .backgroundColor($r('app.color.inset_background'))
             .enabled(!this.isCriticalJobLocked())
             .onClick(() => this.onCopyIpswUrl())
+
+          Button() {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.folder_fill'))
+                .fontSize(14)
+                .fontColor([$r('app.color.text_primary')])
+              Text('本地 .ipsw')
+                .fontSize(12.5)
+                .fontColor($r('app.color.text_primary'))
+            }
+          }
+            .layoutWeight(1)
+            .height(36)
+            .borderRadius(10)
+            .backgroundColor($r('app.color.inset_background'))
+            .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+            .onClick(() => this.onPickAndImportIpsw())
         }
         .width('100%')
-
-        Button() {
-          Row({ space: 7 }) {
-            SymbolGlyph($r('sys.symbol.folder_fill'))
-              .fontSize(16)
-              .fontColor(['#FFFFFF'])
-            Text(this.isCriticalJobLocked() ? $r('app.string.ipsw_btn_installing') : $r('app.string.ipsw_btn_select'))
-              .fontSize(14.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-          }
-        }
-          .width('100%')
-          .height(44)
-          .borderRadius(12)
-          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-          .onClick(() => this.onPickAndImportIpsw())
       }
       .width('100%')
       .padding(16)

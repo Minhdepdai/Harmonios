@@ -101,10 +101,10 @@ interface NativeEnvelope<T> {
   error?: string;
 }
 
-export const RECOMMENDED_IPSW_TITLE = 'iOS 27.0 (24A437) · iPhone 14 Plus';
-export const RECOMMENDED_IPSW_FILENAME = 'iPhone14,8_27.0_24A437_Restore.ipsw';
+export const RECOMMENDED_IPSW_TITLE = 'iOS 27.3 (24C69) · iPhone 14 Plus';
+export const RECOMMENDED_IPSW_FILENAME = 'iPhone14,8_27.3_24C69_Restore.ipsw';
 export const RECOMMENDED_IPSW_URL =
-  'https://updates.cdn-apple.com/2026FallFCS/5a9846a4-a676-4a3a-baa3-e8aa88bbe6bc/iPhone14,8_27.0_24A437_Restore.ipsw';
+  'https://updates.cdn-apple.com/2026FallFCS/b7ee7ad4-0319-44db-97b7-fdb37260f630/iPhone14,8_27.3_24C69_Restore.ipsw';
 
 const TEMPLATE_FILES: string[] = [
   'harmonios-unsigned.hap',

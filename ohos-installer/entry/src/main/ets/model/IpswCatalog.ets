@@ -106,7 +106,7 @@ export const IPSW_DEVICE_PRESETS: IpswDevicePreset[] = [
   }
 ];
 
-export const VERIFIED_IPSW_BUILD = '24A437';
+export const VERIFIED_IPSW_BUILD = '24C69';
 
 export const FALLBACK_IPSW_FIRMWARES: IpswFirmwareItem[] = [
   {
@@ -279,7 +279,7 @@ export const FALLBACK_WATCH_FIRMWARES: IpswFirmwareItem[] = [
   }
 ];
 
-export const DEFAULT_IPSW_FIRMWARE: IpswFirmwareItem = FALLBACK_IPSW_FIRMWARES[2]; // iOS 27.0 (24A437)
+export const DEFAULT_IPSW_FIRMWARE: IpswFirmwareItem = FALLBACK_IPSW_FIRMWARES[0]; // iOS 27.3 (24C69)
 
 const catalogCache: Map<string, IpswFirmwareItem[]> = new Map();
 
