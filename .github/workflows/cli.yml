@@ -161,9 +161,180 @@ jobs:
           path: ${{ env.ARCHIVE_PATH }}
           if-no-files-found: error
 
+  build-inspector:
+    name: Build Inspector (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            name: windows-x64
+            nsh_target: windows
+            archive: zip
+          - os: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            name: windows-arm64
+            nsh_target: windows
+            archive: zip
+
+          # Linux (GTK 4.14+ on Ubuntu 24.04)
+          - os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            name: linux-x64
+            nsh_target: linux
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            name: linux-arm64
+            nsh_target: linux
+            archive: tar.gz
+
+          # macOS
+          - os: macos-latest
+            rust_target: x86_64-apple-darwin
+            name: macos-x64
+            nsh_target: macos
+            nsh_arch: x86_64
+            archive: tar.gz
+          - os: macos-latest
+            rust_target: aarch64-apple-darwin
+            name: macos-arm64
+            nsh_target: macos
+            nsh_arch: arm64
+            archive: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Linux GTK 4 build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libgdk-pixbuf-2.0-dev \
+            libglib2.0-dev \
+            libgraphene-1.0-dev \
+            pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Setup Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tools/inspector/ext/harmonios-inspector-native
+          key: inspector-${{ matrix.rust_target }}
+
+      - name: Cache NSH CLI and runtime
+        uses: actions/cache@v4
+        with:
+          path: ~/.nsh
+          key: nsh-${{ runner.os }}-${{ runner.arch }}-v1
+          restore-keys: |
+            nsh-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install NSH CLI (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          if [ ! -x "$HOME/.nsh/bin/nsh" ]; then
+            curl -fsSL https://nsh.dev/install.sh | sh
+          fi
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          "$HOME/.nsh/bin/nsh" --version
+
+      - name: Install NSH CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $nshBin = Join-Path $env:USERPROFILE ".nsh\bin"
+          if (-not (Test-Path (Join-Path $nshBin "nsh.exe"))) {
+            irm https://nsh.dev/install.ps1 | iex
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "NSH_BIN=$nshBin"
+          $nshBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $nshBin "nsh.exe") --version
+
+      - name: Package Inspector GUI (macOS)
+        if: runner.os == 'macOS'
+        working-directory: tools/inspector
+        run: |
+          rm -rf dist-inspector
+          nsh package --target macos --arch "${{ matrix.nsh_arch }}" --sign - -o dist-inspector
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            PKG_NAME="harmonios-inspector-${{ github.ref_name }}-${{ matrix.name }}"
+          else
+            PKG_NAME="harmonios-inspector-${{ matrix.name }}"
+          fi
+          APP_BUNDLE="$(find dist-inspector -maxdepth 2 -name '*.app' -print -quit)"
+          if [ -n "$APP_BUNDLE" ]; then
+            tar -czf "${{ github.workspace }}/${PKG_NAME}.tar.gz" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+          else
+            FOUND_TGZ="$(find dist-inspector -maxdepth 2 -name '*.tar.gz' -print -quit)"
+            test -n "$FOUND_TGZ"
+            cp "$FOUND_TGZ" "${{ github.workspace }}/${PKG_NAME}.tar.gz"
+          fi
+          echo "ARCHIVE_PATH=${PKG_NAME}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Package Inspector GUI (Linux)
+        if: runner.os == 'Linux'
+        working-directory: tools/inspector
+        run: |
+          rm -rf dist-inspector
+          nsh package --target linux -o dist-inspector
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            PKG_NAME="harmonios-inspector-${{ github.ref_name }}-${{ matrix.name }}"
+          else
+            PKG_NAME="harmonios-inspector-${{ matrix.name }}"
+          fi
+          FOUND_TGZ="$(find dist-inspector -maxdepth 2 -name '*.tar.gz' -print -quit)"
+          if [ -n "$FOUND_TGZ" ]; then
+            cp "$FOUND_TGZ" "${{ github.workspace }}/${PKG_NAME}.tar.gz"
+          else
+            tar -czf "${{ github.workspace }}/${PKG_NAME}.tar.gz" -C dist-inspector .
+          fi
+          echo "ARCHIVE_PATH=${PKG_NAME}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Package Inspector GUI (Windows)
+        if: runner.os == 'Windows'
+        working-directory: tools/inspector
+        shell: pwsh
+        run: |
+          if (Test-Path "dist-inspector") { Remove-Item -Recurse -Force "dist-inspector" }
+          nsh package --target windows -o dist-inspector
+          $tag = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' } else { '' }
+          $pkgName = if ($tag) { "harmonios-inspector-$tag-${{ matrix.name }}" } else { "harmonios-inspector-${{ matrix.name }}" }
+          $outZip = Join-Path "${{ github.workspace }}" "$pkgName.zip"
+          $foundZip = Get-ChildItem -Path "dist-inspector" -Filter "*.zip" -File | Select-Object -First 1
+          if ($foundZip) {
+            Copy-Item $foundZip.FullName -Destination $outZip -Force
+          } else {
+            Compress-Archive -Path "dist-inspector\*" -DestinationPath $outZip -Force
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "ARCHIVE_PATH=$pkgName.zip"
+
+      - name: Upload Inspector artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspector-${{ matrix.name }}
+          path: ${{ env.ARCHIVE_PATH }}
+          if-no-files-found: error
+
   release:
     name: Create GitHub Release
-    needs: build
+    needs: [build, build-inspector]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -184,10 +355,104 @@ jobs:
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate Bilingual Release Notes
+        run: |
+          TAG="${{ github.ref_name }}"
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
+          cat > release-notes.md <<EOF
+          ## 中文说明
+
+          > **普通用户直接下载并安装 HarmonyOS 安装器 HAP（\`Installer-*-unsigned.hap\`）即可**，无需下载下方的桌面端工具。
+          > 安装器已内置运行时环境，可在鸿蒙设备上直接完成安装与更新。
+          > （由于 HAP 文件名包含自动递增的版本号，请在下方 **Assets** 列表中点击 \`Installer-*-unsigned.hap\` 下载：[查看本版本 Assets](${RELEASE_URL}#assets)）
+
+          ### 本版本包含的内容
+
+          | 组件 | 说明 | 适用对象 |
+          |---|---|---|
+          | **Installer HAP**（\`Installer-*-unsigned.hap\`） | 鸿蒙端一键安装器（含内置 runtime 模板） | **普通用户推荐直接安装** |
+          | **Android APK**（\`harmonios-${TAG}-android-arm64.apk\`） | Android 端安装包（ARM64） | Android 设备用户 |
+          | **Harmonios DeviceHub / Inspector**（\`harmonios-inspector-${TAG}-*\`） | 桌面端 GUI 调试工具（含鸿蒙屏幕镜像、FPS/CPU/内存/网络监测与日志） | 开发者 / 调试用户 |
+          | **Harmonios CLI / Converter**（\`harmonios-${TAG}-*\`） | 命令行工具（IPA/IPSW 检查、转换、部署与虚拟终端） | 开发者 / 高级用户 |
+          | **SHA256SUMS*.txt** | 文件校验和 | 校验下载完整性 |
+
+          ### 直接下载链接（${TAG}）
+
+          #### 1. 设备安装包
+          - **HarmonyOS 安装器（推荐普通用户）**：[前往 Assets 下载 \`Installer-*-unsigned.hap\`](${RELEASE_URL}#assets)
+          - **Android (ARM64)**：[harmonios-${TAG}-android-arm64.apk](${BASE_URL}/harmonios-${TAG}-android-arm64.apk)
+
+          #### 2. Harmonios DeviceHub（Inspector 桌面 GUI）
+          | 平台 | 架构 | 下载 |
+          |---|---|---|
+          | Windows | x64 | [harmonios-inspector-${TAG}-windows-x64.zip](${BASE_URL}/harmonios-inspector-${TAG}-windows-x64.zip) |
+          | Windows | ARM64 | [harmonios-inspector-${TAG}-windows-arm64.zip](${BASE_URL}/harmonios-inspector-${TAG}-windows-arm64.zip) |
+          | macOS | Apple Silicon (ARM64) | [harmonios-inspector-${TAG}-macos-arm64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-macos-arm64.tar.gz) |
+          | macOS | Intel (x64) | [harmonios-inspector-${TAG}-macos-x64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-macos-x64.tar.gz) |
+          | Linux | x64 | [harmonios-inspector-${TAG}-linux-x64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-linux-x64.tar.gz) |
+          | Linux | ARM64 | [harmonios-inspector-${TAG}-linux-arm64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-linux-arm64.tar.gz) |
+
+          #### 3. Harmonios CLI（Converter 命令行工具）
+          | 平台 | 架构 | 下载 |
+          |---|---|---|
+          | Windows | x64 | [harmonios-${TAG}-windows-x64.zip](${BASE_URL}/harmonios-${TAG}-windows-x64.zip) |
+          | Windows | ARM64 | [harmonios-${TAG}-windows-arm64.zip](${BASE_URL}/harmonios-${TAG}-windows-arm64.zip) |
+          | macOS | Apple Silicon (ARM64) | [harmonios-${TAG}-macos-arm64.tar.gz](${BASE_URL}/harmonios-${TAG}-macos-arm64.tar.gz) |
+          | macOS | Intel (x64) | [harmonios-${TAG}-macos-x64.tar.gz](${BASE_URL}/harmonios-${TAG}-macos-x64.tar.gz) |
+          | Linux | x64 | [harmonios-${TAG}-linux-x64.tar.gz](${BASE_URL}/harmonios-${TAG}-linux-x64.tar.gz) |
+          | Linux | ARM64 | [harmonios-${TAG}-linux-arm64.tar.gz](${BASE_URL}/harmonios-${TAG}-linux-arm64.tar.gz) |
+
+          ---
+
+          ## English
+
+          > **For regular users: just download and install the HarmonyOS Installer HAP (\`Installer-*-unsigned.hap\`).** You do not need the desktop tools below.
+          > The installer bundles the runtime templates and handles setup and updates directly on your HarmonyOS device.
+          > (Because the HAP filename includes an auto-incremented version code, please grab \`Installer-*-unsigned.hap\` from the **Assets** list below: [View Assets](${RELEASE_URL}#assets))
+
+          ### What's Included
+
+          | Artifact | Description | Audience |
+          |---|---|---|
+          | **Installer HAP** (\`Installer-*-unsigned.hap\`) | On-device HarmonyOS installer with bundled runtime templates | **Recommended for regular users** |
+          | **Android APK** (\`harmonios-${TAG}-android-arm64.apk\`) | Android package (ARM64) | Android users |
+          | **Harmonios DeviceHub / Inspector** (\`harmonios-inspector-${TAG}-*\`) | Desktop GUI workbench (screen mirroring, FPS/CPU/memory/network telemetry, logs) | Developers / debugging |
+          | **Harmonios CLI / Converter** (\`harmonios-${TAG}-*\`) | Command-line tool (IPA/IPSW inspection, conversion, deployment, shell) | Developers / power users |
+          | **SHA256SUMS*.txt** | Checksums for verifying downloads | Verification |
+
+          ### Direct Downloads (${TAG})
+
+          #### 1. Device Packages
+          - **HarmonyOS Installer (Recommended for regular users)**: [Download \`Installer-*-unsigned.hap\` from Assets](${RELEASE_URL}#assets)
+          - **Android (ARM64)**: [harmonios-${TAG}-android-arm64.apk](${BASE_URL}/harmonios-${TAG}-android-arm64.apk)
+
+          #### 2. Harmonios DeviceHub (Inspector Desktop GUI)
+          | OS | Arch | Download |
+          |---|---|---|
+          | Windows | x64 | [harmonios-inspector-${TAG}-windows-x64.zip](${BASE_URL}/harmonios-inspector-${TAG}-windows-x64.zip) |
+          | Windows | ARM64 | [harmonios-inspector-${TAG}-windows-arm64.zip](${BASE_URL}/harmonios-inspector-${TAG}-windows-arm64.zip) |
+          | macOS | Apple Silicon (ARM64) | [harmonios-inspector-${TAG}-macos-arm64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-macos-arm64.tar.gz) |
+          | macOS | Intel (x64) | [harmonios-inspector-${TAG}-macos-x64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-macos-x64.tar.gz) |
+          | Linux | x64 | [harmonios-inspector-${TAG}-linux-x64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-linux-x64.tar.gz) |
+          | Linux | ARM64 | [harmonios-inspector-${TAG}-linux-arm64.tar.gz](${BASE_URL}/harmonios-inspector-${TAG}-linux-arm64.tar.gz) |
+
+          #### 3. Harmonios CLI (Converter)
+          | OS | Arch | Download |
+          |---|---|---|
+          | Windows | x64 | [harmonios-${TAG}-windows-x64.zip](${BASE_URL}/harmonios-${TAG}-windows-x64.zip) |
+          | Windows | ARM64 | [harmonios-${TAG}-windows-arm64.zip](${BASE_URL}/harmonios-${TAG}-windows-arm64.zip) |
+          | macOS | Apple Silicon (ARM64) | [harmonios-${TAG}-macos-arm64.tar.gz](${BASE_URL}/harmonios-${TAG}-macos-arm64.tar.gz) |
+          | macOS | Intel (x64) | [harmonios-${TAG}-macos-x64.tar.gz](${BASE_URL}/harmonios-${TAG}-macos-x64.tar.gz) |
+          | Linux | x64 | [harmonios-${TAG}-linux-x64.tar.gz](${BASE_URL}/harmonios-${TAG}-linux-x64.tar.gz) |
+          | Linux | ARM64 | [harmonios-${TAG}-linux-arm64.tar.gz](${BASE_URL}/harmonios-${TAG}-linux-arm64.tar.gz) |
+          EOF
+
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             release-assets/*
+          body_path: release-notes.md
           generate_release_notes: true
           draft: false
