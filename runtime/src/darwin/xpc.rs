@@ -1276,7 +1276,9 @@ pub(crate) fn request_notification_sim(
         }
     };
 
-    if msgid == 69 {
+    if msgid == 70 && swap_notify != 0 {
+        process.mach_hub.check_no_senders(process, target_name, sync);
+    } else if msgid == 69 {
         if let Some(hub_prev) = process.mach_hub.set_port_destroyed_notify(
             process,
             target_name,

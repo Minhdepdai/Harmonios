@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <chrono>
 #include "jsvm_bridge.h"
 #include "scene.h"
 #include "webkit_bridge.h"
@@ -279,6 +280,73 @@ int DisableIconServicesGlassInGuest()
     return swizzled;
 }
 
+// SpringBoard clears the pending mask before applying preferences. Applying
+// a backlight-only pair can acquire a fresh assertion, whose release before
+// the next validation recreates exactly the same pair on an idle desktop.
+constexpr uint32_t kBacklightBegin = 0x800;
+constexpr uint32_t kBacklightEnd = 0x1000;
+constexpr uint32_t kBacklightPair = kBacklightBegin | kBacklightEnd;
+using PrefsImp = void (*)(void *, void *, uint32_t);
+PrefsImp gApplyPreferences = nullptr;
+PrefsImp gInvalidatePreferences = nullptr;
+
+struct BacklightValidation {
+    void *controller = nullptr;
+    bool applying = false;
+    uint32_t invalidations = 0;
+    std::chrono::steady_clock::time_point started {};
+};
+thread_local BacklightValidation backlightValidation;
+
+void HookInvalidatePreferences(void *self, void *cmd, uint32_t reason)
+{
+    GuestX18Guard x18Guard;
+    auto &cycle = backlightValidation;
+    if (cycle.controller == self) {
+        // Only a begin from inside validation followed by an external end
+        // qualifies. Unrelated invalidations always reach the next update.
+        if ((cycle.applying && cycle.invalidations == 0 && reason == kBacklightBegin) ||
+            (!cycle.applying && cycle.invalidations == kBacklightBegin && reason == kBacklightEnd)) {
+            cycle.invalidations |= reason;
+        } else {
+            cycle = {};
+        }
+    }
+    SyncCurrentGuestX18();
+    gInvalidatePreferences(self, cmd, reason);
+}
+
+void HookApplyPreferences(void *self, void *cmd, uint32_t reason)
+{
+    GuestX18Guard x18Guard;
+    auto &cycle = backlightValidation;
+    const auto now = std::chrono::steady_clock::now();
+    const bool echo = reason == kBacklightPair && cycle.controller == self &&
+        cycle.invalidations == kBacklightPair && now - cycle.started < std::chrono::milliseconds(50);
+    cycle = {};
+    if (echo) return;
+    if (reason == kBacklightPair) {
+        cycle = {self, true, 0, now};
+    }
+    SyncCurrentGuestX18();
+    gApplyPreferences(self, cmd, reason);
+    cycle.applying = false;
+}
+
+void InstallAperturePreferenceGuard(GuestSceneCalls &calls)
+{
+    void *cls = calls.getClass("SBSystemApertureViewController");
+    if (!cls || gApplyPreferences) return;
+    if (!gInvalidatePreferences) {
+        gInvalidatePreferences = reinterpret_cast<PrefsImp>(hm::probe::kits::SwizzleInstanceMethod(
+            calls, cls, "_invalidatePreferencesForReason:", reinterpret_cast<void *>(&HookInvalidatePreferences)));
+    }
+    if (gInvalidatePreferences) {
+        gApplyPreferences = reinterpret_cast<PrefsImp>(hm::probe::kits::SwizzleInstanceMethod(
+            calls, cls, "_updateWithPreferencesFromStackForValidationReason:",
+            reinterpret_cast<void *>(&HookApplyPreferences)));
+    }
+}
 } // namespace
 #endif
 
@@ -413,6 +481,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 if (guestExe.find("/SpringBoard") != std::string::npos) {
                     InstallSystemApertureDiag(ccCalls);
+                    InstallAperturePreferenceGuard(ccCalls);
                 }
                 }
             }

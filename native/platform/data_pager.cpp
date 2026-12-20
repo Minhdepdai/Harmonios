@@ -377,19 +377,34 @@ uint64_t MonotonicSec() {
     return static_cast<uint64_t>(ts.tv_sec);
 }
 
-uint64_t ParseProcKb(const char *path, const char *key) {
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    char buf[4096];
-    const ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = '\0';
+uint64_t ParseBufKb(const char *buf, const char *key) {
     const char *p = std::strstr(buf, key);
     if (!p) return 0;
     p += std::strlen(key);
     while (*p == ' ' || *p == '\t') ++p;
     return std::strtoull(p, nullptr, 10);
+}
+
+bool ReadProcFile(const char *path, char *buf, size_t cap) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        buf[0] = '\0';
+        return false;
+    }
+    const ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[n] = '\0';
+    return true;
+}
+
+uint64_t ParseProcKb(const char *path, const char *key) {
+    char buf[4096];
+    if (!ReadProcFile(path, buf, sizeof(buf))) return 0;
+    return ParseBufKb(buf, key);
 }
 
 const char *BackingModeStr(HmPagerBackingMode m) {
@@ -559,18 +574,24 @@ uint64_t HmDataPager::CurrentMemAvailMb() {
 }
 
 void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
-    const uint64_t vmSizeGb = ParseProcKb("/proc/self/status", "VmSize:") / (1024 * 1024);
-    const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
-    const uint64_t rssAnonMb = ParseProcKb("/proc/self/status", "RssAnon:") / 1024;
-    const uint64_t rssFileMb = ParseProcKb("/proc/self/status", "RssFile:") / 1024;
-    const uint64_t rssShmemMb = ParseProcKb("/proc/self/status", "RssShmem:") / 1024;
-    const uint64_t vmSwapMb = ParseProcKb("/proc/self/status", "VmSwap:") / 1024;
-    const uint64_t threads = ParseProcKb("/proc/self/status", "Threads:");
-    const uint64_t pssMb = ParseProcKb("/proc/self/smaps_rollup", "Pss:") / 1024;
-    const uint64_t swapPssMb = ParseProcKb("/proc/self/smaps_rollup", "SwapPss:") / 1024;
-    const uint64_t memAvailMb = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
-    const uint64_t swapFreeMb = ParseProcKb("/proc/meminfo", "SwapFree:") / 1024;
-    const size_t vmas = CountSelfVmas();
+    char statusBuf[4096];
+    char smapsBuf[4096];
+    char meminfoBuf[4096];
+    ReadProcFile("/proc/self/status", statusBuf, sizeof(statusBuf));
+    ReadProcFile("/proc/self/smaps_rollup", smapsBuf, sizeof(smapsBuf));
+    ReadProcFile("/proc/meminfo", meminfoBuf, sizeof(meminfoBuf));
+    const uint64_t vmSizeGb = ParseBufKb(statusBuf, "VmSize:") / (1024 * 1024);
+    const uint64_t vmRssMb = ParseBufKb(statusBuf, "VmRSS:") / 1024;
+    const uint64_t rssAnonMb = ParseBufKb(statusBuf, "RssAnon:") / 1024;
+    const uint64_t rssFileMb = ParseBufKb(statusBuf, "RssFile:") / 1024;
+    const uint64_t rssShmemMb = ParseBufKb(statusBuf, "RssShmem:") / 1024;
+    const uint64_t vmSwapMb = ParseBufKb(statusBuf, "VmSwap:") / 1024;
+    const uint64_t threads = ParseBufKb(statusBuf, "Threads:");
+    const uint64_t pssMb = ParseBufKb(smapsBuf, "Pss:") / 1024;
+    const uint64_t swapPssMb = ParseBufKb(smapsBuf, "SwapPss:") / 1024;
+    const uint64_t memAvailMb = ParseBufKb(meminfoBuf, "MemAvailable:") / 1024;
+    const uint64_t swapFreeMb = ParseBufKb(meminfoBuf, "SwapFree:") / 1024;
+    const size_t vmas = CachedSelfVmaCount(true);
     const uint64_t cleanMb = (gSharedCleanPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);
     const uint64_t rebasedMb = (gRebasedMemfdPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);
     const uint64_t anonMb = (gAnonFallbackPages.load(std::memory_order_relaxed) * PAGE) / (1024 * 1024);
@@ -757,11 +778,19 @@ void HmDataPager::SetRecordHotClusters(bool record) {
     recordHotClusters_ = record;
 }
 
-size_t HmDataPager::CachedSelfVmaCount() {
+size_t HmDataPager::CachedSelfVmaCount(bool backgroundSweep) {
     static std::atomic<uint64_t> sLastCheckSec {0};
     static std::atomic<size_t> sCachedVmas {0};
     const uint64_t now = MonotonicSec();
     uint64_t prev = sLastCheckSec.load(std::memory_order_relaxed);
+    // Only the 8 s lifecycle sweep may reuse a recent, low-pressure snapshot.
+    // Refresh on the next sweep even during continuous input. Launch guards
+    // retain their normal one-second cadence.
+    const size_t cached = sCachedVmas.load(std::memory_order_relaxed);
+    if (backgroundSweep && cached != 0 && cached < 44000 && now - prev < 16 &&
+        IsInInteractionQuietWindow()) {
+        return cached;
+    }
     if (now != prev && sLastCheckSec.compare_exchange_strong(
             prev, now, std::memory_order_relaxed)) {
         const size_t v = CountSelfVmas();

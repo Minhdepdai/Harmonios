@@ -18,7 +18,7 @@ impl PortSubsystem {
         let seqno = process.ports.seqno(name).unwrap_or(0);
         let mscount = process.ports.mscount(name).unwrap_or(0);
         let sorights = process.ports.self_send_once_refs(name);
-        let srights = u32::from(process.ports.has_send(name));
+        let srights = u32::from(process.mach_hub.has_senders(process, name));
         let (mut pdrequest, nsrequest) = match process.ports.notification_info(name) {
             Some((id, _)) if id == NotifyRoutine::PortDestroyed.raw() => (1, 0),
             Some((id, _)) if id == NotifyRoutine::NoSenders.raw() => (0, 1),
@@ -340,10 +340,7 @@ impl MigSubsystem for PortSubsystem {
                         r
                     }
                 };
-                if !process.ports.has_send(name) && !process.ports.has_receive(name) {
-                    crate::darwin::iokit_sim::remove_port(process.pid, name);
-                    process.mach_hub.unbind_deallocated_port(process.pid, name);
-                }
+                process.finish_send_release(name, ret);
                 Some(MigReply::success_scalar(ret))
             }
             MachPortRoutine::GetRefs => {
@@ -387,10 +384,7 @@ impl MigSubsystem for PortSubsystem {
                 let ret = match right {
                     MachPortRight::Send => {
                         let res = process.ports.modify_send_refs(name, delta);
-                        if !process.ports.has_send(name) && !process.ports.has_receive(name) {
-                            crate::darwin::iokit_sim::remove_port(process.pid, name);
-                            process.mach_hub.unbind_deallocated_port(process.pid, name);
-                        }
+                        process.finish_send_release(name, res);
                         res
                     }
                     MachPortRight::Receive => match delta {

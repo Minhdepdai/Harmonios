@@ -385,6 +385,19 @@ impl Process {
         Self::new_with_hub(pid, parent_pid, thread_id, crate::mach_hub::MachHub::global())
     }
 
+    /// Common post-release handling for the fast traps and their MIG equivalents.
+    pub(crate) fn finish_send_release(&self, name: u32, result: u32) {
+        if self.ports.has_send(name) {
+            return;
+        }
+        if !self.ports.has_receive(name) {
+            iokit_sim::remove_port(self.pid, name);
+            self.mach_hub.unbind_deallocated_port(self.pid, name);
+        } else if result == 0 {
+            self.mach_hub.check_no_senders(self, name, 0);
+        }
+    }
+
     pub fn new_with_hub(
         pid: u32,
         parent_pid: u32,
@@ -2884,10 +2897,7 @@ impl Process {
                         r
                     }
                 };
-                if !self.ports.has_send(name) && !self.ports.has_receive(name) {
-                    iokit_sim::remove_port(self.pid, name);
-                    self.mach_hub.unbind_deallocated_port(self.pid, name);
-                }
+                self.finish_send_release(name, result);
                 self.iokit.reap(self);
                 self.complete_mach(frame, u64::from(result))
             }

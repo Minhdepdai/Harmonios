@@ -86,10 +86,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                             return Some(KernReturn::Success.code());
                         }
                     }
-                    if !process.ports.has_send(name) && !process.ports.has_receive(name) {
-                        super::iokit_sim::remove_port(process.pid, name);
-                        process.mach_hub.unbind_deallocated_port(process.pid, name);
-                    }
+                    process.finish_send_release(name, res);
                     process.iokit.reap(process);
                     res
                 }
@@ -302,7 +299,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                         };
                         let mut out = [0u8; 68];
                         let pset_present = u32::from(process.ports.member_pset_count(name) > 0);
-                        let srights = u32::from(process.ports.has_send(name));
+                        let srights = u32::from(process.mach_hub.has_senders(process, name));
                         let (mut pdreq, nsreq) = match process.ports.notification_info(name) {
                             Some((id, _)) if id == NotifyRoutine::PortDestroyed.raw() => (1u32, 0u32),
                             Some((id, _)) if id == NotifyRoutine::NoSenders.raw() => (0u32, 1u32),
@@ -312,6 +309,8 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                             pdreq = 1;
                         }
                         out[0..4].copy_from_slice(&pset_present.to_le_bytes());
+                        let mscount = process.ports.mscount(name).unwrap_or(0);
+                        out[8..12].copy_from_slice(&mscount.to_le_bytes());
                         out[12..16].copy_from_slice(&qlimit.to_le_bytes());
                         out[24..28].copy_from_slice(&srights.to_le_bytes());
                         out[28..32].copy_from_slice(&pdreq.to_le_bytes());

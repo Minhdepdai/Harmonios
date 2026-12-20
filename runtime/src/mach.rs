@@ -192,7 +192,7 @@ impl Space {
             self.slots[(name >> 8) as usize - 1].fetch_or(REPLY, Ordering::Release);
         }
         if flags & MPO_INSERT_SEND_RIGHT != 0 {
-            self.acquire_send(name);
+            self.insert_send(name, true);
         }
         Ok(name)
     }
@@ -291,14 +291,17 @@ impl Space {
         }
         if self.acquire_send(name) {
             if make {
-                let index = (name >> 8).wrapping_sub(1) as usize;
-                if let Some(ms) = self.mscounts.get(index) {
-                    ms.fetch_add(1, Ordering::AcqRel);
-                }
+                self.note_make_send(name);
             }
             KernReturn::Success.code()
         } else {
             KernReturn::UrefsOverflow.code()
+        }
+    }
+
+    pub(crate) fn note_make_send(&self, name: u32) {
+        if self.has_receive(name) {
+            self.mscounts[(name >> 8) as usize - 1].fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -1486,8 +1489,17 @@ impl Space {
         })
     }
 
-    /// Bind or cancel a port-notification target. Notifications themselves are
-    /// not delivered until the compatibility kernel models port destruction.
+    /// Consume a one-shot registration without clearing a replacement request.
+    pub(crate) fn take_no_senders(&self, name: u32, notify: u32) -> bool {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let expected = ((MachNotifyId::NoSenders as u64) << 32) | u64::from(notify);
+        self.has_receive(name)
+            && self.notifications[index]
+                .compare_exchange(expected, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    /// Bind or cancel a port-notification target.
     pub fn request_notification(
         &self,
         name: u32,

@@ -1212,3 +1212,77 @@ fn native_tier1_services_route_end_to_end_without_waking_launchd() {
         .pop_matching(&launchd.ports, launchd_recv)
         .is_none());
 }
+
+fn release_send(process: &Process, port: u32, mod_refs: bool) {
+    let mut frame = TrapFrame {
+        number: if mod_refs { -19 } else { -18 },
+        arguments: [IdentityPort::Task.as_u64(), u64::from(port), 0, u64::MAX, 0, 0, 0, 0],
+        ..Default::default()
+    };
+    assert!(process.dispatch(&mut frame));
+    assert_eq!(frame.result[0], 0);
+}
+
+#[test]
+fn no_senders_waits_for_last_peer_and_ignores_send_once() {
+    let hub = Arc::new(MachHub::new());
+    let (mut a, mut b, mut c) = (FakeVm::new(), FakeVm::new(), FakeVm::new());
+    let owner = make_virtual_process(2011, hub.clone(), &mut a);
+    let first = make_virtual_process(2012, hub.clone(), &mut b);
+    let last = make_virtual_process(2013, hub.clone(), &mut c);
+    let port = owner.ports.construct(0).unwrap();
+    let notify = owner.ports.construct(0).unwrap();
+    assert_eq!(owner.ports.insert_send(port, true), 0);
+    let gid = hub.export_port_for_spawn(&owner, port).unwrap();
+    let send1 = hub.import_port_from_spawn(&first, gid).unwrap();
+    let send2 = hub.import_port_from_spawn(&last, gid).unwrap();
+    assert_eq!(hub.import_port_from_spawn(&last, gid), Some(send2));
+    {
+        let mut state = hub.inner.lock().unwrap();
+        hub.translate_port_right_locked(&mut state, &owner, &first, port, MACH_MSG_TYPE_MAKE_SEND_ONCE)
+            .unwrap();
+    }
+    let request = crate::darwin::xpc::request_notification_sim;
+    assert_eq!(request(&owner, port, 70, 0, notify, 21), Ok(0));
+    release_send(&owner, port, false);
+    release_send(&first, send1, true);
+    release_send(&last, send2, false);
+    assert!(hub.has_senders(&owner, port));
+    assert!(owner.vpm_inbox.is_empty());
+    release_send(&last, send2, false);
+    assert!(!hub.has_senders(&owner, port));
+    let msg = owner.vpm_inbox.pop_matching(&owner.ports, notify).unwrap();
+    assert_eq!(msg.sender_pid, 0);
+    assert_eq!(msg.bytes.len(), 36);
+    assert_eq!(read_u32(&msg.bytes, 20), 70);
+    assert_eq!(read_u32(&msg.bytes, 32), 1);
+    assert_eq!(owner.ports.notification_info(port), None);
+    assert_eq!(owner.ports.insert_send(port, true), 0);
+    release_send(&owner, port, true);
+    assert!(owner.vpm_inbox.is_empty());
+}
+
+#[test]
+fn no_senders_honors_sync_cancellation_and_client_exit() {
+    let hub = Arc::new(MachHub::new());
+    let (mut a, mut b) = (FakeVm::new(), FakeVm::new());
+    let owner = make_virtual_process(2021, hub.clone(), &mut a);
+    let client = make_virtual_process(2022, hub.clone(), &mut b);
+    let port = owner.ports.construct(0).unwrap();
+    let notify = owner.ports.construct(0).unwrap();
+    let request = crate::darwin::xpc::request_notification_sim;
+    assert_eq!(request(&owner, port, 70, 1, notify, 21), Ok(0));
+    assert!(owner.vpm_inbox.is_empty());
+    assert_ne!(request(&owner, port, 70, 0, 0, 21).unwrap(), 0);
+    assert_eq!(owner.ports.insert_send(port, true), 0);
+    release_send(&owner, port, true);
+    assert!(owner.vpm_inbox.is_empty());
+    assert_eq!(request(&owner, port, 70, 1, notify, 21), Ok(0));
+    assert!(owner.vpm_inbox.pop_matching(&owner.ports, notify).is_some());
+    let gid = hub.export_port_for_spawn(&owner, port).unwrap();
+    hub.import_port_from_spawn(&client, gid).unwrap();
+    assert_eq!(request(&owner, port, 70, 0, notify, 21), Ok(0));
+    assert!(owner.vpm_inbox.is_empty());
+    hub.unregister_process(client.pid);
+    assert!(owner.vpm_inbox.pop_matching(&owner.ports, notify).is_some());
+}

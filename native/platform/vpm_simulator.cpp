@@ -3210,7 +3210,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     liveCount = s.liveProcs.size();
                 }
                 // Never hold Sim().mutex while reading /proc/self/smaps_rollup or /proc/self/maps!
-                if (round <= 20 || (round % 4) == 0) {
+                if ((round <= 20 || (round % 4) == 0) && !HmDataPager::IsInInteractionQuietWindow()) {
                     HmDataPager::LogGlobalMemStats(round, liveCount);
                 }
 
@@ -3220,7 +3220,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 // 3) Under RSS/VMA/slot pressure, proactively reclaim idle extensions / bg apps
                 {
                     const uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-                    const size_t vmas = HmDataPager::CachedSelfVmaCount();
+                    const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
                     constexpr uint64_t kGraceNs = 15ULL * 1000000000ULL;
@@ -3490,6 +3490,7 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
             ts = timeNs;
         }
     }
+    HmDataPager::NotifyUserInteraction(2500);
     if (phase == 0) {
         g_pendingTouchDownNs.store(nowNs, std::memory_order_release);
     }
@@ -3551,7 +3552,6 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
     // phase == 2 (UP) or 3 (CANCEL): flush the latest coalesced MOVE first so
     // UIScrollView / UIPanGestureRecognizer sees the exact pre-lift velocity,
     // then deliver UP/CANCEL immediately with zero backlog.
-    HmDataPager::NotifyUserInteraction(2500);
     PendingTouchMove finalMove {};
     {
         std::lock_guard<std::mutex> lock(g_touchCoalesceMutex);
@@ -3570,9 +3570,6 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
 
 extern "C" void hm_ios_simulator_touch_c(uint32_t finger, uint32_t phase, float normX, float normY, uint64_t timeNs)
 {
-    if (phase == 0 || phase == 2) {
-        HmDataPager::NotifyUserInteraction(2500);
-    }
     hm_ios_simulator_touch(finger, phase, normX, normY, timeNs);
 }
 

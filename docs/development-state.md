@@ -1,3 +1,72 @@
+### 2026-12-20 `set_zero` 单次哈希与缓存扩容 + 拆解 `draw_resident` 耗时：孤立 `OPEN` 实测达 `60.2 FPS`（`MRT-AL10`, `vCode 1001033–1001037`）
+
+- **细粒度拆解（`M2vDrawPerf`, `vCode 1001034–1001036`, 临时探针已移除）**：
+  - `OPEN`（34 帧，4,548 draws，~134 draws/frame）下 `bbMs(e=28/21 d=168 n=55 c=9 s=69 r=3)`，其中 `d = 168 ms`（`4.94 ms/frame`）拆解为：`set0 = 30 ms`（18%）、`rec = 25 ms`（15%）、`settle = 18 ms`（11%）、`post1 = 10 ms`（6%）、`bind = 7 ms`（4%）、`pre = 7 ms`（4%）、`inst = 7 ms`（4%）、`uses = 3 ms`（2%）、`mid = 2 ms`（1%），其余 `59 ms`（35%）。
+  - `set0`（`30–38 ms`）经单次哈希 A/B 确认主要来自 `Maleoon 920C` 驱动的 `vkAllocateDescriptorSets` + `vkUpdateDescriptorSets`；同时验证 `Page 1` 等较轻场景稳定跑满 **`118–120.3 FPS`（`dtUs p50 = 8.31 ms`）**。
+- **已合入优化（`external_refs/metal2vulkan`，无设备兼容性风险）**：
+  - `binding.rs` / `descriptor_arena.rs` / `encoder.rs`：`set_zero` 预计算 `set_key` 一次并透传给 `LastSetZero::holds_key` / `SetCache::find_key` / `keep_key`（消除每次 miss 最多 4× 重复哈希），并将 `LAST_SET_ZERO_SLOTS` 扩至 `32`（原 `16`）、`SETS_KEPT` 扩至 `512`（原 `128`）。
+- **真机验证（`MRT-AL10`, 干净版 `vCode 1001037`，PID `49148`，严格 3 s 间隔孤立开合）**：
+  - **孤立 `OPEN 3`（`20:24:15.368`）**：`frames=36`, **`anim=34/60.2fps`**, **`dtUs p50=13.45 ms`（中位 `74.3 FPS`）**, `bbMs(e=32/25 d=181 n=59 c=11 s=73 r=2)`。
+  - **其余窗口**：`OPEN 1` `82/101.8fps`（`p50=8.37 ms`），`OPEN 2` `64/77.4fps`（`p50=10.31 ms`），`CLOSE 1` `34/57.5fps`（`p50=14.78 ms`），`CLOSE 2` `35/58.1fps`（`p50=15.36 ms`）。
+  - **连拍视觉验证**：`m37_0`（171,693 B 桌面第 2 页）→ `m37_1`（132,776 B 标题半透明、文件夹缩放中间态）→ `m37_2`（135,378 B 完全展开），Liquid Glass 渲染完整无伪影。
+  - **已清理**：全部临时 `M2vDrawPerf` / `SimDtTail` 探针已移除。
+
+### 2026-12-20 实用工具冷态 OPEN 的 500 ms 栅栏等待已修复，秒表灵动岛真机通过（MRT-AL10，1001029 → 1001032）
+
+- [当日实验记录](experiments/2026-12-20-folder-open.md)。以 Zoom 为零点，1001029 复测早期 82/82 条消息最晚 +21.17 ms 完成接收，+124.65～441.44 ms 还有 160 条发送，首帧却到 +555.3 ms。先前逐条 hilog 的缺行不能当作 IPC 静默证据。单次读取 proc 后问题仍在。
+- 本地 24A437 QuartzCore 确认 0x9d11 = ApplyFenceTransaction，创建 fence 时注册 MACH_NOTIFY_NO_SENDERS (70)，事务设有 0.5 s 超时。原模拟器登记后未在最后一个发送权释放时投递，查询 mps_srights 也漏掉了跨进程持有者。1001030 补通知与状态查询，未改动画时长。首开 +158.9 ms，静置 2 s 后两次 OPEN +40.2/+39.3 ms，CLOSE +34.0/+31.6/+38.8 ms。另一次连拍确认有放大和标题渐显。以上是模拟器 present 回调，未测物理扫描输出。
+- 1001031 确认灵动岛应用偏好时再次请求背光 assertion（0x800），返回后释放（0x1000），下一轮重新出现 0x1800。1001032 保留首次更新，只过滤同线程、同控制器在 50 ms 内由上述顺序产生的纯重复更新。50 ms 为经验值，未证实几何 clamp 触发此循环。秒表退到桌面后灵动岛从约 10 s 走到 14 s，点击可返回，归零后消失。回到第 2 页，p25 两次空闲采样为 3.5% 和 3.3%。
+- 1001032（PID 48941）移除临时探针后，实用工具连拍仍有放大与标题渐显。交互后 2.5 s 内跳过诊断性 PSS 扫描，低压力后台巡检限时复用 VMA。SimMemStats#8 为 1568 MB / 37248 VMA，交互时未见 #9，#10 恢复为 1415 MB / 37575 VMA。开发包编号取 runtime-version.json 与打包日志，设备 bm dump 中外壳版本可能仍为 1000840。
+- MachHub 17 项全部通过。Rust 库串行对照排除两版都会等待不返回的 XPC 用例后，改前 428 项通过，改后 430 项通过，失败的 91 项名称相同，两版各忽略 5 项。构建、恢复与用例名见当日记录。
+
+### 2026-12-20 根治 `SpringBoard` 稳态 `~191%` CPU 空转与 `data_pager` 重复锁扫描；精确定位文件夹 `OPEN` `+571 ms` 静音区间（`MRT-AL10`, `vCode 1001000–1001019`）
+
+- **突破 1（已验证，闲置 CPU `191% → 0%`）**：
+  - `SbHotSym`（`vCode 1001000`）定位 `Foundation (+0x40c0)`（`+[NSUUID UUID]`）之上的完整 `SpringBoard` 栈为 **`SBSystemApertureViewController _updatePreferencesIfNecessary` → `_updateWithPreferencesFromStackForValidationReason:` → `SBSARootPreferencesProvider preferencesFromContext:` → `SBSAPreferences finalizePreferencesForApplication:` → `_effectiveTransitionDescriptionForPropertyForProperty:...` → `SBSAAnimatedTransitionDescription copyWithBlock:`**。
+  - `SbPrefsRate`（`vCode 1001002`）实测闲置纯黑桌面 Page 2 上 **`reason=0x1800`** 以 **`255–371 次/2s`（130–185 Hz）** 疯狂触发。
+  - 跳过 `reason == 0x1800`（`vCode 1001003`）后：
+    - `p25:SpringBoard` 闲置 CPU **`87.5–91.4% → 0%`**，`w25:SpringBoard` **`42.8% → 0%`**，`4×d25` **`56.8% → 0%`**（不再出现在 `top -H` 前 10）。
+    - `SyscallPerf` `traps/s` 从 **`827–878/s` 降至 `126–162/s`（下降 `-84% ~ -86%`）**，`SbPrefsRate` 归零。
+    - *注：提交前需补验灵动岛（Clock 秒表）功能正常，并进一步查明 `0x1800` 持续重算的根源。*
+- **突破 2（已合入，`data_pager.cpp` 单次 proc 读取）**：
+  - 全进程 `hiperf` 采样 `all_open.perf`（`20,025` 样本，0 丢失）发现 `hm:reclaim`（**`20.4%`**，`ParseProcKb`）+ `hm:simmon`（**`9.7%`**，`CachedSelfVmaCount`）占宿主 **30.1% CPU**；根因为 `LogGlobalMemStats` 对 `/proc/self/smaps_rollup` 重复读取 2 次（每次持有内核 `mmap_lock` 扫描 32,825 个 VMA）、对 `/proc/self/status` 重复读取 7 次。
+  - 已在 [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp#L380-L600) 新增 `ReadProcFile` + `ParseBufKb`，合并为每个 proc 文件仅打开读取 1 次。
+- **文件夹 `OPEN` `+571 ms` 静音区间已精确到 `0.4 ms`（`vCode 1001004–1001019`）**：
+  - 实测冷态孤立 `OPEN` 完整时间线（`vCode 1001019`）：
+    - `+0.0 ms` `OpenFolderEnter animated=1`
+    - `+48.8 ms` `ZoomFracEnter frac=1.000` → `+49.1 ms` `ZoomFracExit`（**`0.3 ms`**）
+    - `+55.9 ms` `OpenFolderExit`
+    - `+61.2 ms` `SbCaCommit`（`dur=0.0 ms`）
+    - **`+61.2 ms → +571.0 ms`（`510 ms` 静音）**：
+      - `SpringBoard` 主线程无任何 `>= 2 ms` 阻塞 syscall（`SbMainPar` 显示以 **120 Hz / `8.3 ms`** 周期唤醒，每帧休眠 `5.9 ms` = **71% 空闲**）。
+      - `d43:backboardd` 在 `bb_open.perf`（`b=1..5`：`10, 5, 12, 1, 4` 样本）处于 **`DarwinWaitEnter` 休眠**，期间收到 **0 次** `CBCommit`。
+    - **`+571.0 ms` `SbCompleteTrans didComplete=1`**（`SBViewControllerTransitionContext completeTransition:` 在首帧前 **46.9 ms** 触发！）
+    - **`+617.9 ms` `BbOpenCB#1`** → **`+618.3 ms` `OpenFrame#1`（仅 `0.4 ms`！）**，随后 `OpenFrame#2..#40` 以 **`101–118 FPS`**（`dt=8.3 ms`）运行。
+  - 对照：`CLOSE` 稳定 **`30 帧 / 56.5 FPS`（`p50=16.3 ms`）**；`OPEN` 仅在 `UISDFBackdropView didMoveToWindow` 耗时 **`0.0 ms`**。
+  - **关键对称对比（`vCode 1001020–1001022`）**：
+    - `OPEN`（`frac=1.000`）与 `CLOSE`（`frac=0.000`）在 `ZoomFracEnter` 时动画标志完全一致：`delay=0.000, already=0, uiAnim=1, caDis=0, caDur=0.250`，且过渡总时长完全一致（`+520.3 ms` vs `+513.8 ms`）。
+    - **`CLOSE`**：`+0.7 ms ZoomFracExit` → **`+36.4 ms BbOpenCB#1`** → 持续 `60–72 FPS` 至 `+513.8 ms SbCompleteTrans`。
+    - **`OPEN`**：`+0.6 ms ZoomFracExit` →（即使强行调用 `[CATransaction flush]`，`dur=11.9 ms`，`vCode 1001021`）仍静音至 **`+520.3 ms SbCompleteTrans`** → **`+544.2 ms BbOpenCB#1`** → 随后 `BbOpenCB#10..#14` 跑在 **`120 Hz`（`7.8–8.9 ms`）**。
+    - 结论：**根因不在 `CATransaction flush`、不在 `uiAnim`/`disableActions`、不在 `SpringBoard` CPU 或 GPU 渲染性能、也不在 `meshTransform`**；而是 `OPEN` 提交的 `CA::Transaction` / 图层树在 `completeTransition:` 之前未触发 `backboardd` 启动动画帧。
+  - **IPC 级精确证据（`SbToBb`, `vCode 1001026–1001027`）**：
+    - `OPEN`：`+17.4 ms` 起 `SpringBoard` 已立即发出 **`id=0x9d11 len=84 ool=2`**、`id=0x9c44`、`id=0x9c45`，并于 `+22.4–22.9 ms` 发出 **`id=0x9c42 len=104`**；此后至 `+523.6 ms SbCompleteTrans` 之间**无新 `SbToBb`**，`backboardd` 直至 **`+581.2 ms`** 才首次触发 `BbOpenCB#1`。
+    - `CLOSE`：`+16.8–20.4 ms` 仅发出 **`id=0x9c42 len=360/412`** 与 **`id=0x9c43 len=56 ool=1`**（无 `0x9d11`/`0x9c44`/`0x9c45`），`backboardd` 在 **`+45.6 ms`** 即启动 `BbOpenCB#1`（`60–72 FPS`）。
+- **下一步**：检查 `backboardd` 收到 `0x9d11 (ool=2)` / `0x9c44` / `0x9c45` 时的入队/接收时机与 `SbCompleteTrans (+523.6 ms)` 后的 `SbToBb` 消息，定位为何 `backboardd` 未在 `+23 ms` 启动渲染帧；修复后移除全部临时探针并复验灵动岛。
+
+### 2026-12-20 定位 `SpringBoard` 稳态桌面 `~191%` CPU / `667 Hz` `BacklightServicesHost <-> FrontBoard` 自唤醒循环（`MRT-AL10`, `vCode 1000989–1000998`）
+
+- **已提交**：`538cfd4`（Minecraft 横屏修复 + `enqueue_async_swap` 反压 + `804×1808` DPU 缩放 + `QOS_USER_INTERACTIVE` + 并行 `-47`/`-18` + `1/64` `SyscallPerf` 采样；已回退导致启动 `SimXpcWait >=3s` 卡死的 `375` 并行化）。
+- **关键新发现（解释文件夹 `OPEN` 600–700 ms 卡顿的深层根因）**：
+  - 即使在**纯黑、无壁纸、无小组件、0 帧**的静态桌面 Page 2，`SpringBoard` 仍持续占用 **`~191%` CPU**（`p25:SpringBoard` **91.4%**、`w25:SpringBoard` **42.8%**、`4×d25` **56.8%**），并产生 **`~58,816 traps/s`**。
+  - `SbMsgTop` + `SbMsgDump` 实测发往 `SpringBoard` 的消息中 **`76.6%` 为 `msgh_id=0x4e`（24 字节空消息，发往自身 `port=0x1a03`）**，频率高达 **`635–667 次/秒`**，从进入桌面瞬间开始持续增长。
+  - 14 层 `Msg4eFull` 调用栈 + `BlshSym` ObjC 解析确认：
+    1. **`BLSHLocalCountingSceneAssertionAttributeHandler activateWithFirstEntry:` / `deactivateWithFinalEntry:`** → `BaseBoard (+0x4430)`。
+    2. **`CALayer setNeedsDisplay`** → `UIKitCore (+0xa5c78 / +0xa5d1c)` → `BaseBoard (+0x25780)` → `FrontBoardServices (+0xc018)` → **`FBProcess _configureIntrinsicsFromHandle:`**。
+  - **`BlshGuard` 空操作 A/B（`vCode 1000997`，已回退）**：用 `SwizzleInstanceMethod` + `HookNoopArg` 空操作化 `activateWithFirstEntry:` / `deactivateWithFinalEntry:` 后，`SpringBoard` `traps/s` 反而从 `885 → 1,211`（`pids[25]` 从 `1,482 → 3,303`，`gettimeofday (116)` 暴涨 **2.75×**），且文件夹 `OPEN` 仍为 `718 ms`。证明 `BLSH` 只是被外层循环高频调用的一环，去掉其耗时后外层循环跑得更快。
+  - **`Gt116`（`gettimeofday`）稳态栈（`vCode 1000998`）**：全部 6 次采样落在同一微秒、同一 10 帧：`libsystem_c (+0x4d08/+0x4b98) ← libcorecrypto (+0x1450/+0xc3c/+0xcc4/+0xd50/+0xf3c) ← libsystem_c (+0x5018) ← Foundation (+0x4290/+0x40c0)`（即 `+[NSUUID UUID]` / `arc4random_buf` 熵采样风暴）。
+- **已清理**：`Msg4eFull`、`SbMsgTop`/`SbMsgDump`、`BlshSym`、`BlshGuard`、`Gt116` 全部临时探针均已移除/回退。
+- **下一步**：抓取 `Foundation (+0x40c0)`（`NSUUID`）之上的 10–14 层调用栈定位真正的外层循环源头，同时评估 `fast_svc_entry.S` 针对 `-3`/`-4`/`75` 跳过 512B NEON 寄存器保存恢复的收益。
+
 ### 2026-12-20 修复 Minecraft 横屏不旋转及 Swapchain 竖屏锁死（`MRT-AL10`, `vCode 1000988`）
 
 - **根因（两层叠加）**：
@@ -80,6 +149,16 @@
 - **结论与下一步**：
   - `backboardd` CPU 已达 `9.4–10.4 ms/frame`（`~96–106 FPS` 能力），瓶颈在于 `Maleoon 920C` 执行单帧 `26` 个 pass（`6+×` `804×1808` `BGRA8` `ld=1,st=1` + `2×` `832×1856` `RGBA16F` + `2×` `448×960` `RGBA16F`）以及 `PresentCore` 上 `swF`/`swS` 队列背压。
   - 在不破坏 Liquid Glass SDF 视觉正确性的前提下，后续需从 **GPU/渲染管线架构** 切入：(1) 降低/合并 `QuartzCore` `CABackdropLayer` 的 `load=1,store=1` 全屏 ping-pong 与模糊开销（或提供类似壁纸/小组件的可选降效开关）；(2) 优化 `ohos_swapchain.rs` / `metal2vulkan` 提交调度导致的 `swS=1.5–11.8 ms` 等待。
+
+### 2026-12-20 模拟器主动落盘 `crash-logs/boot-latest.log` 与 `launchd` 退出检测（解决 `SGT-AL10` 无启动日志问题）
+
+- **背景（`SGT-AL10` `iOS 27.3 24C69` `1000956` 用户导出日志）**：
+  - 截图显示停在 `launchd 正在拉起系统守护进程…`、`活跃虚拟进程 0 · 已拉起 1`、`2190.09 s`；因模拟器未主动落盘日志，用户 7 分钟后划掉重导时 `hilog` 仅剩最后 3 条 `NativeSensor`。
+  - 且原 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 仅在 `hasBackboard || hasSpringBoard || hasLaunchd` 时计时，`launchd` 挂掉后永不弹超时框。
+- **改动（[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）**：
+  - 启动时在 `${filesDir}/crash-logs/boot-latest.log`（自动轮转保留一份 `boot-prev.log`，上限 180 行）主动记录：`START_OK/START_FAIL`、`STAGE` 阶段变化、去重后的全部 `recentExits`（`pid/exe/status/signal/syscall`）、`FIRST_FRAME`、`BOOT_ERROR`、`BOOT_READY`、`BOOT_TIMEOUT`、`LAUNCHD_EXITED`。安装器既有 `export_recent_logs` 会自动读取 `crash-logs/`，无需改安装器。
+  - 新增 `totalSpawns >= 1 && liveProcessCount === 0`（持续 2 秒）检测：立刻写 `LAUNCHD_EXITED` 到 `boot-latest.log`、在页面显示退出摘要（`executable:status/signal`），并弹出「导出日志」对话框。
+- **已验证**：`harmonios` `default@CompileArkTS` `BUILD SUCCESSFUL`。
 
 ### 2026-12-20 定位 iOS 27 `SpringBoard` 真实启动完成通知并修复白苹果超时误报
 

@@ -12,7 +12,7 @@
 //!      memory / OOL port-array descriptors, audit trailers, and both
 //!      `mach_msg` + `kevent(EVFILT_MACHPORT)` wakeups.
 
-use crate::darwin::abi::IdentityPort;
+use crate::darwin::abi::{IdentityPort, MachNotifyId};
 use crate::darwin::Process;
 use crate::fast_hash::FxHashMap;
 use crate::mig::ids::MiscMachRoutine;
@@ -919,8 +919,12 @@ impl MachHub {
 
         // Also collect any unused cross-process SEND_ONCE rights held by `pid` so
         // waiting callers receive `MACH_NOTIFY_SEND_ONCE` (71) instead of hanging.
+        let mut released = HashSet::new();
         let mut send_once_notifications: Vec<(usize, u32)> = Vec::new();
         for (&(holder_pid, _), binding) in &state.bindings {
+            if holder_pid == pid && !binding.is_send_once && !destroyed_set.contains(&binding.global_id) {
+                released.insert(binding.global_id);
+            }
             if holder_pid == pid
                 && binding.is_send_once
                 && !destroyed_set.contains(&binding.global_id)
@@ -1011,6 +1015,9 @@ impl MachHub {
         for obj in state.ports.values_mut() {
             obj.send_holders.retain(|(p, _)| *p != pid);
         }
+        for gid in released {
+            Self::check_owner_no_senders(&state, gid);
+        }
         let orphan_kobjects: Vec<GlobalPortId> = state
             .ports
             .iter()
@@ -1070,6 +1077,62 @@ impl MachHub {
         }
     }
 
+    // SEND_ONCE rights are independent of the ordinary send rights counted by
+    // MACH_PORT_RECEIVE_STATUS and MACH_NOTIFY_NO_SENDERS.
+    fn has_remote_senders(state: &HubState, owner: &Process, port: u32) -> bool {
+        let Some(binding) = state.bindings.get(&(owner.pid, port)) else {
+            return false;
+        };
+        state.ports.get(&binding.global_id).is_some_and(|obj| {
+            obj.send_holders.iter().any(|&(pid, name)| {
+                pid != owner.pid && state.bindings.get(&(pid, name)).is_some_and(|right| {
+                    !right.is_send_once && right.global_id == binding.global_id
+                })
+            })
+        })
+    }
+
+    pub(crate) fn has_senders(&self, owner: &Process, port: u32) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        owner.ports.has_send(port) || Self::has_remote_senders(&state, owner, port)
+    }
+
+    fn check_no_senders_locked(state: &HubState, owner: &Process, port: u32, sync: u32) {
+        let Some((id, notify)) = owner.ports.notification_info(port) else { return };
+        if id != MachNotifyId::NoSenders as u32
+            || owner.ports.has_send(port)
+            || Self::has_remote_senders(state, owner, port)
+        {
+            return;
+        }
+        let count = owner.ports.mscount(port).unwrap_or(0);
+        if count >= sync && owner.ports.take_no_senders(port, notify) {
+            crate::darwin::xpc::enqueue_kernel_notification(owner, notify, id, Some(count));
+        }
+    }
+
+    pub(crate) fn check_no_senders(&self, owner: &Process, port: u32, sync: u32) {
+        if !matches!(owner.ports.notification_info(port),
+            Some((id, _)) if id == MachNotifyId::NoSenders as u32)
+        {
+            return;
+        }
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::check_no_senders_locked(&state, owner, port, sync);
+    }
+
+    fn check_owner_no_senders(state: &HubState, gid: GlobalPortId) {
+        let Some(obj) = state.ports.get(&gid) else { return };
+        let Some(&addr) = state.processes.get(&obj.owner_pid) else { return };
+        if addr != 0 {
+            // Registration pins the process while the hub lock is held.
+            let owner = unsafe { &*(addr as *const Process) };
+            if owner.ports.has_receive(obj.owner_port) {
+                Self::check_no_senders_locked(state, owner, obj.owner_port, 0);
+            }
+        }
+    }
+
     /// Clean up stale `MachHub` send/binding entries when a process releases its
     /// last right on `port` so recycled `PortTable` names never collide with old
     /// `iokit_sim` or XPC bindings.
@@ -1092,6 +1155,9 @@ impl MachHub {
             }
         }
         state.bindings.remove(&(pid, port));
+        if !binding.is_send_once {
+            Self::check_owner_no_senders(&state, binding.global_id);
+        }
         if let Some((owner_pid, owner_port)) = notify_target {
             if let Some(&owner_addr) = state.processes.get(&owner_pid) {
                 if owner_addr != 0 {
@@ -3899,35 +3965,6 @@ impl MachHub {
                 dest_local_port,
                 &bytes,
             );
-            if matches!(
-                obs_routine,
-                NotifyRoutine::Post2 | NotifyRoutine::Post4 | NotifyRoutine::FilteredPost
-            ) && crate::services::locationd::springboard_boot_flags() == 0
-            {
-                static SB_NOTIFY_LOG_COUNT: std::sync::atomic::AtomicU32 =
-                    std::sync::atomic::AtomicU32::new(0);
-                let parsed = crate::services::locationd::parse_notify_name_pub(&bytes);
-                let is_interesting = parsed.is_none()
-                    || parsed.is_some_and(|n| {
-                        let l = n.to_ascii_lowercase();
-                        l.contains("springboard")
-                            || l.contains("carousel")
-                            || l.contains("boot")
-                            || l.contains("startup")
-                            || l.contains("lock")
-                            || l.contains("blank")
-                    });
-                if is_interesting && SB_NOTIFY_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 24 {
-                    let bits = read_u32(&bytes, 0);
-                    crate::darwin::xpc::console_line(
-                        sender,
-                        format_args!(
-                            "SimSbNotify: pid={} id={} bits=0x{:x} len={} name={:?}",
-                            sender.pid, obs_msg_id, bits, bytes.len(), parsed
-                        ),
-                    );
-                }
-            }
         }
         let delivered = DeliveredMessage {
             dest_port: dest_local_port,
@@ -4292,6 +4329,9 @@ impl MachHub {
                     }
                     new_send
                 };
+                if disposition == MACH_MSG_TYPE_MAKE_SEND {
+                    sender.ports.note_make_send(sender_port);
+                }
                 if disposition == MACH_MSG_TYPE_MOVE_SEND {
                     let _ = sender.ports.deallocate(sender_port);
                     if !sender.ports.has_send(sender_port) && !sender.ports.has_receive(sender_port)
