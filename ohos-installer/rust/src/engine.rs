@@ -3578,6 +3578,20 @@ impl OhosInstallerEngine {
                                 } else {
                                     trimmed.to_string()
                                 };
+                                let conflicts = Self::extract_tar_dir_conflicts(trimmed);
+                                if attempt == 1 && !conflicts.is_empty() {
+                                    unpack_engine.push_log(format!(
+                                        "[WARN] 分片 #{shard_idx} 解压遇到目录/符号链接冲突 ({})，正在清理后重试...",
+                                        conflicts.join(", ")
+                                    ));
+                                    unpack_engine.remove_tar_dir_conflicts(
+                                        &unpack_addr,
+                                        &unpack_bundle,
+                                        &unpack_root,
+                                        &conflicts,
+                                    );
+                                    continue;
+                                }
                                 if attempt == 1 && empty_or_drop {
                                     unpack_engine.push_log(format!(
                                         "[WARN] 分片 #{shard_idx} 解压通信中断 ({last_err})，正在重试..."
@@ -3718,6 +3732,20 @@ impl OhosInstallerEngine {
                     } else {
                         trimmed.to_string()
                     };
+                    let conflicts = Self::extract_tar_dir_conflicts(trimmed);
+                    if attempt == 1 && !conflicts.is_empty() {
+                        self.push_log(format!(
+                            "[WARN] 分片 #{shard_idx} 解压遇到目录/符号链接冲突 ({})，正在清理后重试...",
+                            conflicts.join(", ")
+                        ));
+                        self.remove_tar_dir_conflicts(
+                            addr,
+                            bundle,
+                            "data/storage/el2/base/files/ios-root",
+                            &conflicts,
+                        );
+                        continue;
+                    }
                     if attempt == 1 && retryable {
                         std::thread::sleep(Duration::from_millis(600));
                         continue;
@@ -3745,6 +3773,59 @@ impl OhosInstallerEngine {
         Ok(())
     }
 
+    /// Parse toybox/busybox `tar` directory-vs-symlink conflict lines such as:
+    /// `tar: can't remove: Library/Application Support: Is a directory`
+    /// and return validated relative paths safe for `rm -rf` under `unpack_root`.
+    fn extract_tar_dir_conflicts(output: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in output.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_suffix(": Is a directory") else {
+                continue;
+            };
+            let rel = rest
+                .strip_prefix("tar: can't remove: ")
+                .or_else(|| rest.strip_prefix("tar: can't remove old file "))
+                .map(str::trim)
+                .unwrap_or("");
+            let rel = rel.trim_start_matches("./");
+            if rel.is_empty()
+                || rel.starts_with('/')
+                || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                || rel.chars().any(|c| {
+                    matches!(
+                        c,
+                        '\'' | '"' | '\\' | '\n' | '\r' | '\0' | '$' | '`' | ';' | '|' | '&'
+                    )
+                })
+            {
+                continue;
+            }
+            if !out.iter().any(|p| p == rel) {
+                out.push(rel.to_string());
+            }
+        }
+        out
+    }
+
+    fn remove_tar_dir_conflicts(
+        &self,
+        addr: &str,
+        bundle: &str,
+        unpack_root: &str,
+        conflicts: &[String],
+    ) {
+        if conflicts.is_empty() {
+            return;
+        }
+        let mut cmd = String::new();
+        for rel in conflicts {
+            cmd.push_str(&format!("rm -rf '{unpack_root}/{rel}'; "));
+        }
+        cmd.push_str("true");
+        let _ = self.run_hdc(Some(addr), &["shell", "-b", bundle, &cmd]);
+    }
+
     /// Clear stale LaunchServices `.csstore` caches and any legacy stranded
     /// `private/var/staged_system_apps/*.app` after a full/rootfs-only update so
     /// `lsd` rebuilds a complete index of all `/Applications/*.app` on next boot.
@@ -3755,6 +3836,7 @@ impl OhosInstallerEngine {
             "data/storage/el2/base/files/ios-root/private/var/db/lsd/*.csstore ",
             "data/storage/el2/base/files/ios-root/private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore ",
             "data/storage/el2/base/files/ios-root/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist ",
+            "data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios/.has_completed_boot ",
             "2>/dev/null; ",
             "rm -rf data/storage/el2/base/files/ios-root/private/var/staged_system_apps/*.app 2>/dev/null; ",
             "true"
@@ -6049,4 +6131,27 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool) {
         has_ioscache,
         has_iossystm,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OhosInstallerEngine;
+
+    #[test]
+    fn extract_tar_dir_conflicts_parses_and_validates_paths() {
+        let out = "tar: can't remove: Library/Application Support: Is a directory\n\
+                   tar: can't remove: ./var/mobile/Library: Is a directory\n\
+                   tar: can't remove: ../escape: Is a directory\n\
+                   tar: can't remove: /abs/path: Is a directory\n\
+                   tar: can't remove: bad'quote: Is a directory\n\
+                   tar: had errors\n\
+                   HM_TAR_ERR rc=1\n";
+        assert_eq!(
+            OhosInstallerEngine::extract_tar_dir_conflicts(out),
+            vec![
+                "Library/Application Support".to_string(),
+                "var/mobile/Library".to_string(),
+            ]
+        );
+    }
 }
