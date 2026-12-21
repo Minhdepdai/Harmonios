@@ -1765,7 +1765,9 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
         }
         if (guestPath.find("/Support/") != std::string::npos ||
             guestPath.find("/Executables/") != std::string::npos ||
-            guestPath.find("/XPCServices/") != std::string::npos) {
+            guestPath.find("/XPCServices/") != std::string::npos ||
+            guestPath.find(".appex/") != std::string::npos ||
+            guestPath.find(".app/") != std::string::npos) {
             return false;
         }
         if (guestPath.find(".bundle/") == std::string::npos &&
@@ -1773,6 +1775,15 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
             guestPath.find(".framework/") == std::string::npos &&
             guestPath.find(".dylib") == std::string::npos) {
             return false;
+        }
+        // Standalone Mach-O executables (MH_EXECUTE = 2) are never dlopen()'d
+        // into another process (e.g. lsd scanning .appex/app binaries via
+        // read-only mmap). Only MH_DYLIB (6) / MH_BUNDLE (8) can be lazy-loaded.
+        uint32_t mhHdr[4] {};
+        if (pread(fd, mhHdr, sizeof(mhHdr), 0) == static_cast<ssize_t>(sizeof(mhHdr))) {
+            if (mhHdr[0] == 0xfeedfacfU && mhHdr[3] == 2U /* MH_EXECUTE */) {
+                return false;
+            }
         }
         auto it = sim.targetByGuestPath.find(guestPath);
         if (it == sim.targetByGuestPath.end()) return false;
@@ -3363,6 +3374,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                rec.executable.find("/Applications/") != std::string::npos ||
                                rec.executable.find("com.apple.WebKit.") != std::string::npos ||
                                rec.executable.find("MobileGestaltHelper") != std::string::npos ||
+                               rec.executable.find("/wifid") != std::string::npos ||
+                               rec.executable.find("/bluetoothd") != std::string::npos ||
                                rec.executable.find("/lsd") != std::string::npos);
                     if (!interesting) continue;
                     auto oit = s.activeOwnersByPid.find(pid);
@@ -3424,6 +3437,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                         rec.executable.find("/configd") != std::string::npos ||
                                         rec.executable.find("/securityd") != std::string::npos ||
                                         rec.executable.find("/assistantd") != std::string::npos ||
+                                        rec.executable.find("/wifid") != std::string::npos ||
+                                        rec.executable.find("/bluetoothd") != std::string::npos ||
                                         rec.executable.find("InputUI") != std::string::npos ||
                                         rec.executable.find("Spotlight") != std::string::npos ||
                                         rec.executable.find("PosterBoard") != std::string::npos ||

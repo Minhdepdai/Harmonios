@@ -264,7 +264,11 @@ void hm_objc_aot_note_mapped_fd(const void *context, int32_t descriptor)
 #if defined(HM_HAS_OBJC_AOT) || defined(HM_HAS_DYNAMIC_IOS_BOOT)
     auto *state = State(context);
     if (!state) return;
-    const int idx = ResolveOrMatchEmbeddedFd(state, descriptor);
+    // Only match already-loaded embedded dylibs here; never trigger lazy
+    // dlopen() from a read-only mmap(offset=0) scan (e.g. lsd indexing
+    // bundles/plugins). Real dyld loads always pass through F_ADDFILESIGS /
+    // hm_objc_aot_verify_signature or hm_objc_aot_map_file first.
+    const int idx = MatchEmbeddedFd(state, descriptor);
     if (idx >= 0 && !state->embedded[idx].reserved) {
         state->pendingEmbedded = idx;
     }
