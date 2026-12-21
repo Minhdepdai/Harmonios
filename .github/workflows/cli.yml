@@ -241,8 +241,10 @@ jobs:
       - name: Cache NSH CLI and runtime
         uses: actions/cache@v4
         with:
-          path: ~/.nsh
-          key: nsh-${{ runner.os }}-${{ runner.arch }}-v1
+          path: |
+            ~/.nsh
+            ~/AppData/Local/nsh
+          key: nsh-${{ runner.os }}-${{ runner.arch }}-v2
           restore-keys: |
             nsh-${{ runner.os }}-${{ runner.arch }}-
 
@@ -259,9 +261,17 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $nshBin = Join-Path $env:USERPROFILE ".nsh\bin"
-          if (-not (Test-Path (Join-Path $nshBin "nsh.exe"))) {
+          $candidates = @(
+            (Join-Path $env:LOCALAPPDATA "nsh\bin"),
+            (Join-Path $env:USERPROFILE ".nsh\bin")
+          )
+          $nshBin = $candidates | Where-Object { Test-Path (Join-Path $_ "nsh.exe") } | Select-Object -First 1
+          if (-not $nshBin) {
             irm https://nsh.dev/install.ps1 | iex
+            $nshBin = $candidates | Where-Object { Test-Path (Join-Path $_ "nsh.exe") } | Select-Object -First 1
+          }
+          if (-not $nshBin) {
+            throw "nsh.exe not found after installation in: $($candidates -join ', ')"
           }
           Add-Content -Path $env:GITHUB_ENV -Value "NSH_BIN=$nshBin"
           $nshBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
