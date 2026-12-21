@@ -370,9 +370,11 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 // our Metal facade triggers a CoreImage internal SIGSEGV at +0x28 across
                 // all workqueue workers, stalling SpringBoard & Settings icon queries.
                 const int swizzled = DisableIconServicesGlassInGuest();
+                GuestSceneCalls iconCalls;
+                const bool staticIcons = kits::InstallStaticIconCompositor(iconCalls);
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                    "Disabled IconServices EnhancedGlass/Solarium/CoreImage for pid=%{public}llu swizzled=%{public}d (CPU icon path)",
-                    static_cast<unsigned long long>(CurrentSession().logicalPid), swizzled);
+                    "Disabled IconServices EnhancedGlass/Solarium/CoreImage for pid=%{public}llu swizzled=%{public}d staticIcons=%{public}d (CPU icon path)",
+                    static_cast<unsigned long long>(CurrentSession().logicalPid), swizzled, staticIcons ? 1 : 0);
             } else {
                 const std::string &guestExe = CurrentSession().customArgv.empty()
                     ? std::string()

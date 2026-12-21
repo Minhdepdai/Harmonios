@@ -38,6 +38,7 @@ struct IconServicesState {
     GuestSceneCalls calls {};
 
     // Original IMPs (saved per-selector; guarded against double-swizzle)
+    void *origCompositeImage = nullptr;
     void *origImageForDesc = nullptr;
     void *origImageForImageDesc = nullptr;
     void *origPrepareImageForDesc = nullptr;
@@ -695,6 +696,60 @@ void HookGetCGImageForImageDescComp(void *self, void *sel, void *descriptor, voi
     }
 }
 
+// On iOS 27 the CPU compositor still adds a bright chiclet highlight to
+// system-glass requests after ISDefaults has disabled Solarium. Static stacks
+// already have rounded artwork. Dynamic stacks need the original mask.
+bool IsStaticAppIcon(const GuestSceneCalls &calls, void *compositor, void *descriptor)
+{
+    constexpr unsigned long kSystemGlass = 1;
+    constexpr unsigned long kIOS = 4;
+    return calls.callCount(descriptor, "background") == kSystemGlass &&
+           (calls.callCount(descriptor, "shouldApplyMask") & 1) &&
+           calls.callCount(descriptor, "platform") == kIOS &&
+           calls.callCount(descriptor, "shape") == 0 &&
+           calls.callCount(descriptor, "appearance") <= 1 &&
+           calls.callCount(descriptor, "appearanceVariant") == 0 &&
+           !calls.callObject(descriptor, "tintColor") &&
+           GuestStringToUtf8(calls, calls.callObject(compositor, "assetDescription")) ==
+               "MultisizeImageCompositeStack";
+}
+
+void *HookCompositeImage(void *self, void *sel, void *descriptor)
+{
+    GuestX18Guard guard;
+    auto &st = gState.current();
+    const auto &calls = st.calls;
+    using Draw = void *(*)(void *, void *, void *);
+    const auto draw = reinterpret_cast<Draw>(st.origCompositeImage);
+    if (!draw) return nullptr;
+
+    if (IsStaticAppIcon(calls, self, descriptor)) {
+        // Keep the caller's descriptor and its cache key intact. In IconServices
+        // background=0 + mask=false selects full bleed without chiclet specular.
+        if (void *copy = calls.callObject(descriptor, "copy")) {
+            void *image = nullptr;
+            if (copy != descriptor) {
+                using SetBackground = void (*)(void *, void *, unsigned long);
+                using SetMask = void (*)(void *, void *, bool);
+                auto setBackground = reinterpret_cast<SetBackground>(calls.lookup(copy, "setBackground:"));
+                auto setMask = reinterpret_cast<SetMask>(calls.lookup(copy, "setShouldApplyMask:"));
+                if (setBackground && setMask) {
+                    SyncCurrentGuestX18();
+                    setBackground(copy, calls.selector("setBackground:"), 0);
+                    SyncCurrentGuestX18();
+                    setMask(copy, calls.selector("setShouldApplyMask:"), false);
+                    SyncCurrentGuestX18();
+                    image = draw(self, sel, copy);
+                }
+            }
+            calls.callObject(copy, "release");
+            if (image) return image;
+        }
+    }
+    SyncCurrentGuestX18();
+    return draw(self, sel, descriptor);
+}
+
 const char *HookFileSystemRepresentationWithPath(void *self, void *sel, void *path)
 {
     GuestX18Guard guard;
@@ -710,6 +765,28 @@ const char *HookFileSystemRepresentationWithPath(void *self, void *sel, void *pa
 } // namespace
 
 void ResetIconServicesKit() { gState.eraseCurrent(); }
+
+bool InstallStaticIconCompositor(GuestSceneCalls &calls)
+{
+    auto &st = gState.current();
+    if (st.origCompositeImage) return true;
+    void *compositor = calls.getClass("ISICRCompositor");
+    void *descriptor = calls.getClass("ISCompositingDescriptor");
+    void *icon = calls.getClass("ICRFinalizedIcon");
+    if (!compositor || !descriptor || !icon ||
+        !calls.lookupClassSelector(compositor, calls.selector("assetDescription")) ||
+        !calls.lookupClassSelector(icon, calls.selector(
+            "renderedFullBleedIconWithConfiguration:excludeChicletSpecularHighlights:"))) return false;
+    for (const char *name : {"background", "shouldApplyMask", "platform", "shape",
+                             "appearance", "appearanceVariant", "tintColor", "copy",
+                             "setBackground:", "setShouldApplyMask:"}) {
+        if (!calls.lookupClassSelector(descriptor, calls.selector(name))) return false;
+    }
+    st.calls = calls;
+    st.origCompositeImage = SwizzleInstanceMethod(calls, compositor, "imageForCompositingDescriptor:",
+                                                 reinterpret_cast<void *>(HookCompositeImage));
+    return st.origCompositeImage != nullptr;
+}
 
 bool InstallIconServicesKit(GuestSceneCalls &calls)
 {
