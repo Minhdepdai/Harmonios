@@ -22,7 +22,7 @@ fn span(a: u64, n: u64, b: u64, len: u64) -> bool {
 }
 fn section<'a>(m: &'a Image, a: u64, n: u64, name: &str) -> Option<&'a macho::Section> {
     m.sections.iter().find(|s| {
-        s.segment_name == "__TEXT"
+        (s.segment_name == "__TEXT" || s.segment_name == "__RODATA")
             && (s.name == name || (name == "__constg_swiftt" && s.name == "__const"))
             && span(a, n, s.vm_address, s.size)
     })
@@ -249,11 +249,10 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                     return Err("invalid conformance reference".into());
                 }
                 let h = bytes(b, m, target, 16, "__const")?;
-                if !m
-                    .segments
-                    .iter()
-                    .any(|s| s.protection & 7 == 5 && span(target, 16, s.vm_address, s.vm_size))
-                {
+                if !m.segments.iter().any(|s| {
+                    (s.protection & 7 == 5 || s.name == "__RODATA")
+                        && span(target, 16, s.vm_address, s.vm_size)
+                }) {
                     return Err("writable conformance descriptor".into());
                 }
                 out.local.push((target - base, u64le(h, 0)?, u64le(h, 8)?))

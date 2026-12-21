@@ -2,12 +2,12 @@
 //! No dependency loading or Objective-C/Swift initialization occurs here.
 use super::{range, string, u32le, u64le, DyldInfoData, Image};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Upper bound on fixup/import counts to reject malformed or looping chains
-/// while accommodating large C++/Unity/Bedrock binaries (e.g. Minecraft has
-/// >1,030,000 chained fixups).
-const MAX_FIXUP_LOCATIONS: usize = 4_000_000;
+/// while accommodating large C++/Unity/app binaries (e.g. Minecraft has
+/// >1,030,000 chained fixups; QQMusic 20.2.1 has >4,910,000 legacy fixups).
+const MAX_FIXUP_LOCATIONS: usize = 16_000_000;
 
 fn build_mapped_ranges(segments: &[super::Segment]) -> Vec<(u64, u64)> {
     let mut ranges: Vec<(u64, u64)> = segments
@@ -439,7 +439,7 @@ fn parse_legacy_dyld_info(
         preferred_base: base,
         ..Default::default()
     };
-    let mut slot_index: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut slot_index: HashMap<u64, usize> = HashMap::new();
     let mut import_index: BTreeMap<(i32, String, bool), usize> = BTreeMap::new();
     let mapped_ranges = build_mapped_ranges(&image.segments);
 
@@ -495,9 +495,6 @@ fn parse_legacy_dyld_info(
             if !mapped_ranges_contain(&mapped_ranges, addr) {
                 return Err("legacy rebase target outside mapped image".into());
             }
-            if plan.fixups.len() >= MAX_FIXUP_LOCATIONS {
-                return Err("excessive legacy fixup locations".into());
-            }
             let fixup = Fixup {
                 vm_offset,
                 file_offset,
@@ -508,6 +505,9 @@ fn parse_legacy_dyld_info(
             if let Some(&idx) = slot_index.get(&vm_offset) {
                 plan.fixups[idx] = fixup;
             } else {
+                if plan.fixups.len() >= MAX_FIXUP_LOCATIONS {
+                    return Err("excessive legacy fixup locations".into());
+                }
                 let idx = plan.fixups.len();
                 plan.fixups.push(fixup);
                 slot_index.insert(vm_offset, idx);
