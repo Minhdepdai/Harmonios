@@ -1975,7 +1975,21 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             }
         }
         if (!mappedViaBacking) {
-            if (mprotect(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE)) {
+            if (m.sparseMemfdMapped) {
+                if (mmap(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                    const int err = errno;
+                    static std::atomic<uint32_t> sMapErrLogs {0};
+                    if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                        const size_t vmas = CountSelfVmas();
+                        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
+                            "Load anon mmap(RW) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu",
+                            err, vmas, static_cast<void *>(clusterAddr), static_cast<unsigned long long>(clusterBytes));
+                    }
+                    error_ = "cache-data-page-map-failed";
+                    return false;
+                }
+            } else if (mprotect(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE)) {
                 const int err = errno;
                 static std::atomic<uint32_t> sMapErrLogs {0};
                 if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {

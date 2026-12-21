@@ -2361,6 +2361,20 @@ impl MachHub {
                 Some((name.to_string(), NativeServiceKind::Parked))
             }
             _ if name.starts_with("com.apple.coremedia.") => {
+                let is_cam_service = matches!(
+                    name,
+                    "com.apple.coremedia.cameraviewfinder"
+                        | "com.apple.coremedia.capturesession"
+                        | "com.apple.coremedia.capturesource"
+                        | "com.apple.coremedia.flashlight"
+                        | "com.apple.coremedia.capture.deferred.containermanager.xpc"
+                        | "com.apple.coremedia.externalstoragedevicemanager.xpc"
+                        | "com.apple.coremedia.figvirtualcapturecard.xpc"
+                        | "com.apple.coremedia.sandboxserver.xpc"
+                );
+                if is_cam_service && crate::darwin::vpm_proc::is_camera_provider_enabled() {
+                    return None;
+                }
                 Some((name.to_string(), NativeServiceKind::FigXpc))
             }
             _ => None,
@@ -2745,22 +2759,34 @@ impl MachHub {
                         }
                         let ool_addr = read_u64(&bytes, offset);
                         let ool_dealloc = bytes[offset + 8] != 0;
-                        let ool_size = read_u32(&bytes, offset + 12) as usize;
+                        let mut ool_size = read_u32(&bytes, offset + 12) as usize;
+                        // Some iOS 27 MIG servers (notably wifid reply 0x110a2 for 0x1103e)
+                        // zero `ool.address` when returning no payload but leave `ool.size`
+                        // at MIG's 0xAAAAAAAA fill pattern. Normalize it to an empty OOL
+                        // descriptor instead of failing mach_msg2_trap with
+                        // MACH_SEND_INVALID_DATA (which aborts _dispatch_mach_mig_demux).
+                        if ool_addr == 0 && ool_size == 0xaaaa_aaaa {
+                            write_u32(&mut bytes, offset + 12, 0);
+                            ool_size = 0;
+                        }
                         if ool_size > MAX_VPM_OOL_BYTES {
                             return Some(MACH_SEND_INVALID_DATA);
                         }
                         let mut ool_data = vec![0u8; ool_size];
                         if ool_size > 0 {
-                            if ool_addr == 0
-                                || unsafe {
+                            let rc = if ool_addr == 0 {
+                                0xffff
+                            } else {
+                                unsafe {
                                     read(
                                         sender.host_context,
                                         ool_addr,
                                         ool_data.as_mut_ptr(),
                                         ool_size,
                                     )
-                                } != 0
-                            {
+                                }
+                            };
+                            if rc != 0 {
                                 return Some(MACH_SEND_INVALID_DATA);
                             }
                             if ool_dealloc {
@@ -2783,16 +2809,19 @@ impl MachHub {
                         }
                         let mut raw_ports = vec![0u8; byte_len];
                         if byte_len > 0 {
-                            if ool_addr == 0
-                                || unsafe {
+                            let rc = if ool_addr == 0 {
+                                0xffff
+                            } else {
+                                unsafe {
                                     read(
                                         sender.host_context,
                                         ool_addr,
                                         raw_ports.as_mut_ptr(),
                                         byte_len,
                                     )
-                                } != 0
-                            {
+                                }
+                            };
+                            if rc != 0 {
                                 return Some(MACH_SEND_INVALID_DATA);
                             }
                             if ool_dealloc {

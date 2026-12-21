@@ -2607,6 +2607,12 @@ void RunVirtualProcessThread(SpawnJob job)
         // PosterBoard fans out concurrent AppStoreDaemon/PosterFoundation tasks
         // alongside its store refresh queue and deadlocks with <= 8 workers.
         const bool isPosterBoard = job.guestExecutable.find("PosterBoard") != std::string::npos;
+        // Explicit VPM counts take precedence over GuestWorkers' fallback.
+        // CoreWiFi can block all six default workers on nested dispatch waits.
+        const bool needsRadioWorkers =
+            job.guestExecutable == "/usr/sbin/wifid" ||
+            job.guestExecutable == "/usr/sbin/bluetoothd" ||
+            job.guestExecutable == "/usr/libexec/securityd";
         const bool isLsdCore =
             job.guestExecutable.find("/lsd") != std::string::npos ||
             job.guestExecutable.find("coreservicesd") != std::string::npos ||
@@ -2614,7 +2620,7 @@ void RunVirtualProcessThread(SpawnJob job)
         owner->session.workqueueWorkerCount.store(
             isXpcProxy ? 1
             : (isSpringBoard || isBackboard) ? 24
-            : (isLaunchd || isChronod || isDasd || isRunningboard || isPosterBoard) ? 16
+            : (isLaunchd || isChronod || isDasd || isRunningboard || isPosterBoard || needsRadioWorkers) ? 16
             : (isForegroundApp || isLsdCore) ? 12
             : isIconServices ? 8
             : (isHeavyDaemon || isWallpaperService) ? 8

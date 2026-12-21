@@ -11,6 +11,7 @@
 
 2. **`tools/converter`（`harmonios` CLI）**
    电脑端用于果易通（Harmonios）调试、IPA/IPSW 检查与转换、应用安装、真机部署以及操控果易通的工具。常用子命令包括 `inspect`、`convert`、`prepare-ipa`、`install`、`run`、`debug`、`run-device` 与交互式虚拟 PTY `harmonios shell`（支持 `open`、`simctl`、`input`、`log`、`wm`、`launchctl`、`vmmap` 等）。
+   - **强制约束：操控 iOS 模拟器内部界面（点击、滑动、长按、打开应用等）必须使用 `harmonios shell`（如 `input tap` / `input swipe` / `open` / `simctl`），禁止使用宿主侧 `hdc shell uitest uiInput` 操作模拟器画面，以免误点到鸿蒙宿主机的 UI 元素。**
 
 3. **`tools/inspector`（Harmonios DeviceHub）**
    用于监测果易通运行中的性能指标、CPU profiler、帧率（FPS）、内存/PSS/GPU 与控制台日志的桌面端工具。最重要的是它内置了**可触摸交互的鸿蒙屏幕镜像**（支持点击、滑动、长按、Home/App Switcher/Spotlight 快捷操作、截图与紧凑悬浮窗模式），方便开发者直接复现问题与调试。

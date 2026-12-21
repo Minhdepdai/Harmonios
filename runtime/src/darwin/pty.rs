@@ -1680,6 +1680,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
         "free" => cmd_free(args),
         "vm_stat" => cmd_vm_stat(),
         "vmmap" | "pmap" => cmd_vmmap(cmd, st),
+        "peek" => cmd_peek(args, st),
         "wm" => cmd_wm(args, st),
         "input" => cmd_input(args, st),
         "open" | "uiopen" => cmd_open_app(cmd, args, st),
@@ -3376,6 +3377,70 @@ fn cmd_vm_stat() -> (bool, String) {
 }
 
 #[cfg(unix)]
+/// `peek <hexaddr | cache+hexoff> [len]` dumps live host-process memory
+/// so shared-cache pages served by libhm_ioscache.so or cache-data.pack can be
+/// compared with the on-disk cache. Reads go through `/proc/self/mem` and never
+/// fault unmapped pages.
+fn cmd_peek(args: &[String], st: &mut ShellState) -> (bool, String) {
+    use std::os::unix::fs::FileExt;
+    let rest: Vec<&String> = args.iter().skip(1).filter(|a| !a.starts_with('-')).collect();
+    let Some(spec) = rest.first() else {
+        st.last_status = 1;
+        return (true, "usage: peek <0xaddr|cache+0xoff> [len]\n".to_string());
+    };
+    let parse = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    let base = crate::darwin::SHARED_CACHE_BASE.load(Ordering::Relaxed);
+    let addr = if let Some(off) = spec.strip_prefix("cache+") {
+        match parse(off) {
+            Some(o) if base != 0 => base.wrapping_add(o),
+            _ => {
+                st.last_status = 1;
+                return (true, format!("peek: bad offset or cache base unknown (base=0x{base:x})\n"));
+            }
+        }
+    } else {
+        match parse(spec) {
+            Some(a) => a,
+            None => {
+                st.last_status = 1;
+                return (true, format!("peek: bad address {spec}\n"));
+            }
+        }
+    };
+    let len = rest.get(1).and_then(|s| parse(s)).unwrap_or(0x40).clamp(1, 0x1000) as usize;
+    let mut out = format!(
+        "cacheBase=0x{base:x} addr=0x{addr:x} cacheOff=0x{:x}\n",
+        addr.wrapping_sub(base)
+    );
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            let Some((range, _)) = line.split_once(' ') else { continue };
+            let Some((lo, hi)) = range.split_once('-') else { continue };
+            let (Some(lo), Some(hi)) = (parse(lo), parse(hi)) else { continue };
+            if (lo..hi).contains(&addr) {
+                out.push_str(&format!("vma: {line}\n"));
+            }
+        }
+    }
+    let mut buf = vec![0u8; len];
+    match std::fs::File::open("/proc/self/mem").and_then(|f| f.read_at(&mut buf, addr)) {
+        Ok(n) => buf.truncate(n),
+        Err(e) => {
+            st.last_status = 1;
+            out.push_str(&format!("peek: read failed: {e}\n"));
+            return (true, out);
+        }
+    }
+    for (row, chunk) in buf.chunks(16).enumerate() {
+        out.push_str(&format!("{:016x}  ", addr + (row * 16) as u64));
+        for b in chunk {
+            out.push_str(&format!("{b:02x} "));
+        }
+        out.push('\n');
+    }
+    (true, out)
+}
+
 fn cmd_vmmap(cmd: &str, st: &mut ShellState) -> (bool, String) {
     match std::fs::read_to_string("/proc/self/maps") {
         Ok(maps) => {

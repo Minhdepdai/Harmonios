@@ -1554,9 +1554,13 @@ pub fn derive_standard_demand(primary: &Path, overrides: Option<&Value>) -> Resu
         }
     }
     // Include all ControlCenter module bundles (~650 KiB total) so SpringBoard's
-    // ControlCenterUI instantiates real modules without hitting stripped code.
+    // ControlCenterUI instantiates real modules without hitting stripped code,
+    // and all PreferenceBundles (e.g. AirPortSettings, BluetoothSettings) so
+    // Settings opens Wi-Fi / Bluetooth plugins without hitting stripped Swift
+    // metadata accessors.
     for img in &c.images {
-        if img.path.starts_with("/System/Library/ControlCenter/Bundles/")
+        if (img.path.starts_with("/System/Library/ControlCenter/Bundles/")
+            || img.path.starts_with("/System/Library/PreferenceBundles/"))
             && !images.iter().any(|p| p == &img.path)
         {
             images.push(img.path.clone());

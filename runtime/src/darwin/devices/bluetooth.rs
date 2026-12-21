@@ -1,5 +1,8 @@
 //! Lock-free radio policy state for Bluetooth, Wi-Fi, Cellular, and Airplane Mode.
 
+#[path = "bluetooth_hci.rs"]
+pub mod hci;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const CB_MANAGER_STATE_POWERED_OFF: u32 = 4;

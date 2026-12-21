@@ -188,6 +188,8 @@ pub struct StateTables {
     machport_lease_hwm: AtomicUsize,
     timer_hwm: AtomicUsize,
     pub(super) workloop_requests: [AtomicU64; WORKLOOP_CAPACITY],
+    // Protected by workloop_lock. A reissue can repeat both ident and event bytes.
+    workloop_generations: [AtomicU64; WORKLOOP_CAPACITY],
     workloop_events: [[AtomicU64; 9]; WORKLOOP_CAPACITY],
     machports: [MachportRegistration; MACHPORT_CAPACITY],
     machport_leases: [AtomicU64; MACHPORT_CAPACITY],
@@ -1217,6 +1219,8 @@ impl State {
                 return Err(35);
             };
             let previous = self.workloop_requests[index].load(Ordering::Acquire);
+            let generation = &self.workloop_generations[index];
+            generation.store(generation.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
             for (i, word) in self.workloop_events[index].iter().enumerate() {
                 word.store(read_u64(event, i * 8), Ordering::Relaxed);
             }
@@ -1861,12 +1865,15 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
         // Re-validate libdispatch's userspace workloop state (`EV_EXTIDX_WL_ADDR`
         // at offset 48, `WL_MASK` at 56, `WL_VALUE` at 64) before delivering a
         // queued or redriven `EVFILT_WORKLOOP` upcall. Drop `workloop_lock` before
-        // invoking guest `copy_in` FFI and re-verify slot identity on re-acquire.
+        // invoking guest `copy_in` FFI. A concurrent poke of the same workloop
+        // invalidates this sample even if it reused the same slot and QoS.
         let wl_addr = read_u64(&bytes, 48);
         let wl_mask = read_u64(&bytes, 56);
         let wl_value = read_u64(&bytes, 64);
         if wl_addr != 0 && wl_addr.is_multiple_of(8) && wl_mask & 1 != 0 {
             if let Some(read) = process.copy_in {
+                let generation = &process.workqueue.workloop_generations[index];
+                let observed = generation.load(Ordering::Relaxed);
                 drop(guard);
                 let mut state_bytes = [0u8; 8];
                 let read_rc =
@@ -1882,6 +1889,7 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
                     .load(Ordering::Acquire)
                     .min(MACHPORT_CAPACITY);
                 if slot.load(Ordering::Acquire) != ident
+                    || generation.load(Ordering::Relaxed) != observed
                     || process.workqueue.machport_leases[..cur_lease_hwm]
                         .iter()
                         .any(|lease| lease.load(Ordering::Acquire) == (ident & IDENT_MASK))
@@ -3459,6 +3467,70 @@ mod tests {
         assert!(unsafe { hm_process_pop_workloop_event(&process, event2.as_mut_ptr()) });
         assert_eq!(read_u64(&event2, 0), workloop);
         unsafe { hm_process_finish_workloop(&process, workloop) };
+    }
+
+    #[test]
+    fn stale_copy_in_cannot_discard_a_reissued_workloop_request() {
+        const WL: u64 = 0x6000;
+        const ENQUEUED: u64 = 0x001f_fea5_0000_0001;
+        struct Race<'a> {
+            queue: &'a State,
+            event: [u8; KEVENT_QOS_SIZE],
+            reissued: std::cell::Cell<bool>,
+        }
+
+        unsafe extern "C" fn read_state(
+            context: *const c_void,
+            address: u64,
+            output: *mut u8,
+            size: usize,
+        ) -> u32 {
+            let race = &*context.cast::<Race>();
+            if address != WL + 0x38 || size != 8 {
+                return EFAULT;
+            }
+            let mut state = ENQUEUED;
+            if !race.reissued.replace(true) {
+                // The old drain completed. Re-enqueue the very same event
+                // between sampling dq_state and reacquiring workloop_lock.
+                state = 0;
+                let note = UserNote::from_bytes(&race.event).unwrap();
+                if race.queue.apply_event(WL, note, &race.event).is_err() {
+                    return EFAULT;
+                }
+            }
+            std::ptr::copy_nonoverlapping(state.to_le_bytes().as_ptr(), output, size);
+            0
+        }
+
+        let mut process = Process::new(1, 0, 2);
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        write_u64(&mut event, 0, WL);
+        event[8..10].copy_from_slice(&EVFILT_WORKLOOP.to_le_bytes());
+        event[10..12].copy_from_slice(&(EV_ADD | EV_ENABLE).to_le_bytes());
+        event[12..16].copy_from_slice(&0x8000_10ffu32.to_le_bytes());
+        event[24..28].copy_from_slice(&0x111u32.to_le_bytes());
+        write_u64(&mut event, 48, WL + 0x38);
+        write_u64(&mut event, 56, 0x0000_0067_0000_0001);
+        write_u64(&mut event, 64, ENQUEUED);
+        let race = Race {
+            queue: &process.workqueue,
+            event,
+            reissued: std::cell::Cell::new(false),
+        };
+        process.host_context = std::ptr::from_ref(&race).cast();
+        process.copy_in = Some(read_state);
+        let note = UserNote::from_bytes(&event).unwrap();
+        process.workqueue.apply_event(WL, note, &event).unwrap();
+        let mut out = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            assert!(!hm_process_pop_workloop_event(&process, out.as_mut_ptr()));
+            assert!(race.reissued.get());
+            assert!(hm_process_pop_workloop_event(&process, out.as_mut_ptr()));
+            assert_eq!(read_u64(&out, 0), WL);
+            hm_process_finish_workloop(&process, WL);
+            assert!(!hm_process_pop_workloop_event(&process, out.as_mut_ptr()));
+        }
     }
 
     #[test]

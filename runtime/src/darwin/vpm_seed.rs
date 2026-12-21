@@ -1027,6 +1027,44 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     let _ = std::fs::create_dir_all(&managed);
     let _ = std::fs::create_dir_all(&mobile_prefs);
     let _ = std::fs::create_dir_all(&keybags);
+    // Register en0 as an AirPort/Wi-Fi service in SystemConfiguration preferences.plist
+    // (mirrors external_refs/iDroid/tools/fwprep/wifi.go) so wifid/configd recognize en0.
+    let sc_dir = var_dir.join("preferences/SystemConfiguration");
+    let _ = std::fs::create_dir_all(&sc_dir);
+    let sc_prefs = sc_dir.join("preferences.plist");
+    if !sc_prefs.exists() {
+        const WIFI_SVC_ID: &str = "fun.oboard.harmonios.en0";
+        let mut iface = plist::Dictionary::new();
+        iface.insert("DeviceName".into(), plist::Value::String("en0".into()));
+        iface.insert("Hardware".into(), plist::Value::String("AirPort".into()));
+        iface.insert("Type".into(), plist::Value::String("Ethernet".into()));
+        iface.insert("UserDefinedName".into(), plist::Value::String("Wi-Fi".into()));
+        let mut svc = plist::Dictionary::new();
+        svc.insert("Interface".into(), plist::Value::Dictionary(iface));
+        svc.insert("UserDefinedName".into(), plist::Value::String("Wi-Fi".into()));
+        let mut services = plist::Dictionary::new();
+        services.insert(WIFI_SVC_ID.into(), plist::Value::Dictionary(svc));
+        let mut link = plist::Dictionary::new();
+        link.insert("__LINK__".into(), plist::Value::String(format!("/NetworkServices/{WIFI_SVC_ID}")));
+        let mut set_svc = plist::Dictionary::new();
+        set_svc.insert(WIFI_SVC_ID.into(), plist::Value::Dictionary(link));
+        let mut ipv4 = plist::Dictionary::new();
+        ipv4.insert("ServiceOrder".into(), plist::Value::Array(vec![plist::Value::String(WIFI_SVC_ID.into())]));
+        let mut global = plist::Dictionary::new();
+        global.insert("IPv4".into(), plist::Value::Dictionary(ipv4));
+        let mut net = plist::Dictionary::new();
+        net.insert("Service".into(), plist::Value::Dictionary(set_svc));
+        net.insert("Global".into(), plist::Value::Dictionary(global));
+        let mut set0 = plist::Dictionary::new();
+        set0.insert("Network".into(), plist::Value::Dictionary(net));
+        let mut sets = plist::Dictionary::new();
+        sets.insert("00000000-0000-0000-0000-000000000000".into(), plist::Value::Dictionary(set0));
+        let mut doc = plist::Dictionary::new();
+        doc.insert("CurrentSet".into(), plist::Value::String("/Sets/00000000-0000-0000-0000-000000000000".into()));
+        doc.insert("NetworkServices".into(), plist::Value::Dictionary(services));
+        doc.insert("Sets".into(), plist::Value::Dictionary(sets));
+        let _ = plist::Value::Dictionary(doc).to_file_xml(&sc_prefs);
+    }
     for rel in [
         "Library",
         "private/preboot",

@@ -61,6 +61,9 @@ bool NeedsDeepWorkerPool(const GuestSessionState *session) {
            exe.find("/chronod") != std::string::npos ||
            exe.find("/cfprefsd") != std::string::npos ||
            exe.find("/lsd") != std::string::npos ||
+           exe.find("/wifid") != std::string::npos ||
+           exe.find("/bluetoothd") != std::string::npos ||
+           exe.find("/securityd") != std::string::npos ||
            exe.find("PosterBoard") != std::string::npos;
 }
 } // namespace
@@ -909,6 +912,9 @@ bool NeedsDeepWorkerPool(const GuestSessionState *session) {
            exe.find("/chronod") != std::string::npos ||
            exe.find("/cfprefsd") != std::string::npos ||
            exe.find("/lsd") != std::string::npos ||
+           exe.find("/wifid") != std::string::npos ||
+           exe.find("/bluetoothd") != std::string::npos ||
+           exe.find("/securityd") != std::string::npos ||
            exe.find("PosterBoard") != std::string::npos;
 }
 } // namespace hm::probe

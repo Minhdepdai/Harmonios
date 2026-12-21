@@ -9,6 +9,9 @@
 //!   and `PF_LINK` `IFMIB_*`)
 //! - Guest `/private/etc/resolv.conf` seeding at simulator boot.
 
+#[path = "wifi_control.rs"]
+pub mod control;
+
 #[path = "status_bar.rs"]
 pub mod status_bar;
 

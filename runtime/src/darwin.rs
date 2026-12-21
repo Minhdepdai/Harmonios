@@ -3594,6 +3594,9 @@ pub unsafe extern "C" fn hm_process_set_getentropy(
     }
 }
 
+/// Host address of the shared cache reservation, shared by every VPM process.
+pub(crate) static SHARED_CACHE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// # Safety
 /// Configure before guest execution with a live cache reservation and a
 /// callback that checks every write against guest memory and current protections.
@@ -3608,6 +3611,9 @@ pub unsafe extern "C" fn hm_process_set_memory(
         process.copy_out = callback;
         process.copy_in = read;
         process.shared_region_base = cache_base;
+        if cache_base != 0 {
+            SHARED_CACHE_BASE.store(cache_base, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 

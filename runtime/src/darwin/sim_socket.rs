@@ -404,6 +404,7 @@ pub fn on_close_host_fd(host_fd: i32) {
         guard.non_sim_fds.remove(&host_fd);
         guard.route_peers.remove(&host_fd);
         guard.bound_paths.remove(&host_fd);
+        super::wifi::control::unregister_kev_socket(host_fd);
         guard.held_peers.remove(&host_fd)
     } else {
         None
@@ -581,7 +582,7 @@ fn last_darwin_errno() -> u32 {
     host_errno_to_darwin(raw)
 }
 
-fn copy_in_bytes(process: &Process, addr: u64, dst: &mut [u8]) -> Result<(), u32> {
+pub(super) fn copy_in_bytes(process: &Process, addr: u64, dst: &mut [u8]) -> Result<(), u32> {
     if dst.is_empty() {
         return Ok(());
     }
@@ -594,7 +595,7 @@ fn copy_in_bytes(process: &Process, addr: u64, dst: &mut [u8]) -> Result<(), u32
     }
 }
 
-fn copy_out_bytes(process: &Process, addr: u64, src: &[u8]) -> Result<(), u32> {
+pub(super) fn copy_out_bytes(process: &Process, addr: u64, src: &[u8]) -> Result<(), u32> {
     if src.is_empty() {
         return Ok(());
     }
@@ -931,23 +932,28 @@ pub fn try_create(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u3
             }
             DARWIN_PF_SYSTEM => {
                 if protocol == 1 {
-                    let mut pfds = [-1i32; 2];
-                    if unsafe { pipe(pfds.as_mut_ptr()) } != 0 {
+                    let mut sv = [-1i32; 2];
+                    #[cfg(not(target_os = "macos"))]
+                    let ty = SOCK_DGRAM_KIND | sys::SOCK_CLOEXEC;
+                    #[cfg(target_os = "macos")]
+                    let ty = SOCK_DGRAM_KIND;
+                    if unsafe { socketpair(sys::AF_UNIX, ty, 0, sv.as_mut_ptr()) } != 0 {
                         return Err(last_darwin_errno());
                     }
+                    configure_new_fd(sv[0]);
+                    configure_new_fd(sv[1]);
                     unsafe {
-                        let _ = fcntl(pfds[0], sys::F_SETFD, sys::FD_CLOEXEC);
-                        let _ = fcntl(pfds[1], sys::F_SETFD, sys::FD_CLOEXEC);
-                        let fl = fcntl(pfds[0], sys::F_GETFL);
+                        let fl = fcntl(sv[0], sys::F_GETFL);
                         if fl >= 0 {
-                            let _ = fcntl(pfds[0], sys::F_SETFL, fl | sys::O_NONBLOCK);
+                            let _ = fcntl(sv[0], sys::F_SETFL, fl | sys::O_NONBLOCK);
                         }
                     }
                     {
                         let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-                        guard.held_peers.insert(pfds[0], pfds[1]);
+                        guard.held_peers.insert(sv[0], sv[1]);
                     }
-                    (pfds[0], SimSockKind::SysEvent)
+                    super::wifi::control::register_kev_socket(sv[0], sv[1]);
+                    (sv[0], SimSockKind::SysEvent)
                 } else if protocol == 2 || protocol == 0 {
                     let mut sv = [-1i32; 2];
                     #[cfg(not(target_os = "macos"))]
@@ -2185,7 +2191,18 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame) -> Option<bool> {
 
     match req {
         // SIOCSKEVFILT (PF_SYSTEM event filter)
-        0x800c_6502 => return Some(process.complete_bsd_ok(frame, 0)),
+        0x800c_6502 => {
+            if let Some(host_fd) = process.files.host(guest_fd) {
+                let mut fbuf = [0u8; 12];
+                if arg != 0 && copy_in_bytes(process, arg, &mut fbuf).is_ok() {
+                    let vendor = u32::from_le_bytes(fbuf[0..4].try_into().unwrap());
+                    let kev_class = u32::from_le_bytes(fbuf[4..8].try_into().unwrap());
+                    let kev_subclass = u32::from_le_bytes(fbuf[8..12].try_into().unwrap());
+                    super::wifi::control::set_kev_filter(host_fd, vendor, kev_class, kev_subclass);
+                }
+            }
+            return Some(process.complete_bsd_ok(frame, 0));
+        }
         // SIOCGKEVID
         0x4004_6501 => {
             if arg != 0 && copy_out_bytes(process, arg, &0u32.to_le_bytes()).is_err() {
@@ -2345,6 +2362,11 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame) -> Option<bool> {
             return Some(process.complete_bsd_errno(frame, Errno::Efault));
         }
         return Some(process.complete_bsd_ok(frame, 0));
+    }
+
+    // Apple80211 Wi-Fi control plane (`SIOCGA80211` / `SIOCSA80211`) & interface write acks.
+    if let Some(handled) = super::wifi::control::try_ioctl(process, frame, req, arg) {
+        return Some(handled);
     }
 
     // Common `SIOCGIF*` interface queries on sockets (`lo0` / `en0`) for `configd` & `Network.framework`.

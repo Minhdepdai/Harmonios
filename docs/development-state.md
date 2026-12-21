@@ -1,3 +1,139 @@
+### 2026-12-21 蓝牙页与真实设备发现打通（1001120 + 新 `ioscache.hsp`，MRT-AL10），Wi-Fi 扫描列表待收尾
+
+- **已打通并真机验证（`MRT-AL10`, `10.0.0.140:37269`, 运行时 `1001120`, 宿主 `PID=64400`, `BOOT_READY 32.549s`）**：
+  - **Settings → 蓝牙彻底修复 `sig=5` 崩溃并扫出真实设备**：
+    - 根因：`BluetoothSettings.bundle` 的 metadata accessor `0xceab58a0` 及其依赖框架未包含在旧 `libhm_ioscache.so` 中，触发 `Stripped dyld subcache function recovered` 返回 `NULL` metadata。
+    - 修复：在 [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs) 的 `derive_standard_demand` 加入 `/System/Library/PreferenceBundles/`（覆盖 `AirPortSettings` / `BluetoothSettings` 等 8 个偏好设置 bundle）；重编签名安装 `ioscache.hsp`（`versionCode=1000840`，`2.6G`）。
+    - 证据：真机点击 **蓝牙** 后页面正常打开无崩溃（`/tmp/hm_bt_new.jpeg`），开关为开启状态，且 **「设备」列表已实时显示真实发现的附近蓝牙设备 `Headphones` 与 `Headset`**（`/tmp/hm_wifi_new.jpeg`）。仓库内无任何硬编码名称，完全由 `@kit.ConnectivityKit` → [bluetooth_hci.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/devices/bluetooth_hci.rs) → `bluetoothd` 驱动。
+  - **`wifid` `0x110a2` 崩溃修复**：[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 将 `ool_addr == 0 && ool_size == 0xaaaa_aaaa` 规整为 `ool_size = 0`，`wifid` 零崩溃且 `0x1103e` 零超时。
+  - **`WirelessRadioManager` / `aonsensed` 恢复启用**：[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 移除禁用项（`.launchd.compiled_only_v79`）；[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) 修复 `ENOSPC` 下 `sparseMemfdMapped` 的 `SIGSEGV`。
+- **Settings → Wi-Fi 状态与剩余阻塞点**：
+  - 截图 `/tmp/hm_wifi_new2.jpeg` 正常显示已连接的宿主网络 **`✓ Cinnamoroll_5G`**（带锁与信号格），全部 31 次 `WIFI_A80211` 查询（`GET type=12/96/97/4/19/15/103/1/9/51/27`）均 `ok=true`、`scans=23`、零 `NON-EN0`。
+  - 「其他网络」仍转圈为空：`WiFiSettings.bundle` 加载后，`wifid`（`pid=62`）依次调用 `GET 19/51/27` 后 0.7s 回复 3 笔空 `0x110a2`（`ool_addr=0, ool_size=0xAAAA_AAAA`），**未发出 `SET type=10/86` (`SCAN_REQ`) 或 `GET type=11` (`SCAN_RESULT`)**，也未订阅 `KEV_CLASS_IEEE80211`（`c=6, sc=1`，仅订阅 `c=1, sc=2`）。同时 `wifid` 每 10s 重试 `conn:com.apple.security.octagon`（`fetchUserControllableViewsSyncStatus:reply:`）。
+  - 状态栏右上角仍仅显示 `[76]` 电量（未改 `status_bar.rs`）；临时诊断日志与 `/tmp/ioscache-bt` 待全部验收后清理。
+
+### 2026-12-21 无线联调 1001112（MRT-AL10，两次启动成功，扫描和蓝牙页未闭环）
+
+- [实验记录、失败对照与恢复步骤](experiments/2026-12-21-radio.md)。纠正旧结论：1001111 宿主 PID 1653 的 wifid / bluetoothd / securityd 实际只有 6 / 6 / 8 个 worker，VPM 显式设置覆盖 fallback。1001112 修正显式配置并防止 kevent 旧快照误删同 ident 新请求。真机两次均确认 16 / 16 / 16，BOOT_READY 26.717 s、24.464 s。定向测试 28 过，扩大测试仍有与基线相同的 7 项失败。
+- 已连接 Wi-Fi 正常，其他网络仍空，追踪 Preferences → wifid 的 MobileWiFi 消息 0x1103e。Octagon 约 5 s 后有 NSError 结构回复。aonsensed 和 WirelessRadioManagerd 在目标清单内但被禁用。蓝牙页仍 sig=5，Body 引用 01 c1 02 与原始日志吻合，所在 48 KiB 真机 pack 与同 UUID 缓存 SHA-256 相同，下一步核对运行时 metadata accessor。未完成双列表和状态栏验收，保留诊断。
+
+### 2026-12-21 修复 QQ音乐（20.2.1）安装报错 `excessive legacy fixup locations` 与 `__RODATA` Swift 引用
+
+- **根因（实测 `QQMusic-20.2.1.ipa` 主二进制 `288.32 MB`）**：
+  1. `LC_DYLD_INFO_ONLY` 含 **4,917,895** 个 legacy fixups（`rebase=4,907,718`、`bind=6,886`、`lazy_bind=3,291`），超过 [fixups.rs](file:///Users/oboard/Development/Harmonios/crates/harmonios-format/src/macho/fixups.rs) 原上限 `MAX_FIXUP_LOCATIONS = 4_000_000`；且 `emit_rebase` 在查重 `slot_index` 之前就触发了上限检查。
+  2. 大体积应用将 `__const` / `__cstring` / `__objc_classname` / `__objc_methname` / `__objc_methtype` 拆至自定义 `__RODATA` 段（`0x10faf8000`–`0x11187c000`，`maxprot=3, initprot=3`），[macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs) `section()` 与 conformance descriptor 校验仅认 `__TEXT`（`prot & 7 == 5`），导致后续报 `Swift reference outside __const: 0x1112bab60`。
+- **修复**：
+  - [fixups.rs](file:///Users/oboard/Development/Harmonios/crates/harmonios-format/src/macho/fixups.rs)：`MAX_FIXUP_LOCATIONS` 扩至 `16_000_000`；`parse_legacy_dyld_info` 的 `slot_index` 由 `BTreeMap` 改为 `HashMap`；`emit_rebase` 查重后再检查上限。
+  - [macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)：`section()` 与 conformance descriptor 保护校验放行 `__RODATA`。
+- **已验证（宿主机）**：
+  - `cargo test --manifest-path crates/harmonios-format/Cargo.toml`：`17 passed; 0 failed`。
+  - `cargo check --manifest-path ohos-installer/rust/Cargo.toml`：通过。
+  - `harmonios convert /Users/oboard/Downloads/QQMusic-20.2.1.ipa`（release）已通过 legacy fixups 解码与 Swift `__const`（`0x1112bab60`）解析，推进至缺少本地 `artifacts/cache-info-current.json` 处。
+- **待验证**：需重新打包部署 `ohos-installer`（或带新 `harmonios-format` / `harmonios-converter` 的安装器）并在真机复测 QQ音乐 20.2.1 完整安装与启动。
+
+### 2026-12-21 新增相机支持骨架与 OHOS 原生桥接（参考 `external_refs/iDroid`，`MRT-AL10` 首轮真机部署完成，取景框待打通 `cameracaptured`）
+
+- **真机实测结果（`MRT-AL10`, `10.0.0.140:37269`, `vCode 1001115`, `iPhone14,8` / `24A437`）**：
+  - **已发现并修复 3 个真实问题**：
+    1. **板型目录 `D28` 适配**：`iPhone14,8` 的 `CMCapture.framework` 目录为 `D28/`（非 iDroid 的 `D27/`）。已在 [provider.m](file:///Users/oboard/Development/Harmonios/guest/camera/provider.m) 与 [camera_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/camera_prep.rs) 改为自动探测 `D28`/`D27`/`J310` 并重新构建签名 `ISP.mediacapture`（`95,664 B`）。
+    2. **自动内置安装 `ISP.mediacapture`**：`hdc` shell 无法直接写入沙盒 `ios-root/System/Library/`；已将 `ISP.mediacapture` 放入 `harmonios/src/main/resources/rawfile/`，在 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 启动前自动写入 `ios-root/System/Library/MediaCapture/ISP.mediacapture`（真机已确认 `Installed ISP.mediacapture (95664 bytes)`）。
+    3. **`RwLock` 自死锁修复**：[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) `add_camera_services` 原调用 `current_ios_root()`（在 `post_process_registry` 持有写锁时再次请求读锁）导致卡在 `STAGE=launchd`；已改为直接读取 `reg.ios_root`。另确认 `harmonios installer update-runtime` 使用 `fun.oboard.harmonios.installer` 沙盒内 `templates/hmruntime-unsigned.hsp`，已通过 `hdc shell -b` 同步新模板后成功升级运行。
+  - **启动与 `Camera.app` 实测**：
+    - `Hardware permissions: mic=true bt=true loc=true cam=true`、`Camera permission updated -> 1`。
+    - `STAGE=SpringBoard live=33 spawns=37`（`+3.7s`），`BOOT_READY elapsedMs=32540`。
+    - 通过虚拟 PTY shell（`tcp:48492`）点击打开 `Camera.app`（PID 88），「摄影风格」引导页、照片模式（`1` / `2x` / 闪光灯 / Live Photo）与视频模式（`高清 30` / `.5 1x 2 5` / `电影效果`）UI 均正常渲染。
+  - **已打通 `cameracaptured` 按需拉起（核心根因修复）**：
+    - 通过 `launchctl list cam` 查明 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2363-L2380) 原先拦截全部 `com.apple.coremedia.*` 为 `NativeServiceKind::FigXpc`，吞掉了 `com.apple.coremedia.cameraviewfinder` 等全部 `cameracaptured` MachService。
+    - 已改为在 `ISP.mediacapture` 存在时（通过 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 新增的无锁 `AtomicBool` `is_camera_provider_enabled()`，避免锁冲突）放行 `cameraviewfinder`/`capturesession`/`capturesource`/`flashlight` 等 8 个服务到 `launchd`。
+    - 真机复测确认：`launchctl list cam` 显示 `1 live(launchd) com.apple.coremedia.cameraviewfinder`，**`/usr/libexec/cameracaptured` 已成功经 `xpcproxy` 自动拉起**并常驻 `dispatch_main`，`backboardd` 也已成功打开 `HarmoniosPreviewScaler`（`AppleM2ScalerCSCDriver`）。
+  - **剩余待验证 / 阻塞点**：
+    - 在本轮最后一次点击 `Camera` 时触发宿主 `Level-1 backing pwrite failed errno=28`（`demoting to anon`）随后进程退出（无 `cppcrash`），尚未完整采到 `Camera.app` 连接 `cameracaptured` → `ISPCaptureDeviceCreate` → `/dev/harmonios-camera-stream` 的取景/拍照/录像日志。
+    - 下一步：在无后台轮询压力的情况下重测 `Camera.app` → `cameracaptured` 的 `ISP.mediacapture` 加载路径（确认 dyld/AOT 是否成功加载 `ISP.mediacapture` 并调用 `ISPCaptureDeviceCreate`），以及照片/视频取景框出图。
+
+- **已实现（宿主机编译与签名全部通过）**：
+  - **Guest `ISP.mediacapture` 提供者**：参考 `external_refs/iDroid/guest/camera/{base.h,provider.m,preview-layer.m}` 新增 [guest/camera/base.h](file:///Users/oboard/Development/Harmonios/guest/camera/base.h)、[guest/camera/provider.m](file:///Users/oboard/Development/Harmonios/guest/camera/provider.m)、[guest/camera/preview-layer.m](file:///Users/oboard/Development/Harmonios/guest/camera/preview-layer.m) 与构建脚本 [scripts/build-camera.sh](file:///Users/oboard/Development/Harmonios/scripts/build-camera.sh)。使用 `/dev/harmonios-camera-{,ultrawide-,front-}stream` 传输 NV12 帧与 `StillImageCaptureNow` 拍照触发，并在 `BWImageQueueSinkNode` 用 vImage 将 NV12 转为 `32BGRA` 防止取景框黑屏。
+  - **原生 OHOS 相机桥接（零硬链接依赖）**：新增 [vpm_camera_bridge.h](file:///Users/oboard/Development/Harmonios/native/platform/vpm_camera_bridge.h) 与 [vpm_camera_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_camera_bridge.cpp)，运行时 `dlopen` `libohcamera.so` / `libimage_receiver.so` / `libohimage.so` / `libnative_buffer.so`（兼容无相机 NDK 符号的老机型），通过 `socketpair(AF_UNIX, SOCK_STREAM)` 返回 guest fd，支持 NV12/NV21 转换与拍照触发；已接入 [guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp)（`fullSimulatorRoot` 的 `open`/`stat`）、[CMakeLists.txt](file:///Users/oboard/Development/Harmonios/hmruntime/src/main/cpp/CMakeLists.txt) 与 [vpm_hardware_bridge.h](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.h)。
+  - **权限与 N-API**：在 [module.json5](file:///Users/oboard/Development/Harmonios/harmonios/src/main/module.json5) 与 [string.json](file:///Users/oboard/Development/Harmonios/harmonios/src/main/resources/base/element/string.json) 声明 `ohos.permission.CAMERA`，在 [SimulatorHardwareBridge.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/model/SimulatorHardwareBridge.ets)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 与 [napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp) 打通运行时权限申请与 `setIosSimulatorCameraPermission`。
+  - **Registry、`cameracaptured` 门控与 Profile 配置**：新增 [camera_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/camera_prep.rs)（配置 `AVCaptureSession.plist`、禁用苹果 ISP/Neural 特效并种子化 JPEG 默认编码与 `robustPano.enable=false`）；在 [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs) 仅当存在 `ISP.mediacapture` 时启用 `build_registry(&dt, include_camera)`；在 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 仅当存在 `ISP.mediacapture` 时放行按需启动 `com.apple.cameracaptured`（stamp 升至 `.launchd.compiled_only_v77`）。
+  - **原生 OHOS 硬件 H.264 编码器桥接（零硬链接依赖）**：新增 [guest/camera/encoder.m](file:///Users/oboard/Development/Harmonios/guest/camera/encoder.m)（注册 `VTRegisterVideoEncoderWithInfo` 硬件 H.264 编码器并对接 `/dev/harmonios-camera-encoder`）与 [vpm_camera_encoder.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_camera_encoder.cpp)（运行时 `dlopen` `libnative_media_venc.so` / `libnative_media_codecbase.so` / `libnative_media_core.so`，仅选择 `HARDWARE` 分类且支持 `NV12` 与目标分辨率的 AVC 编码器，读取 `VIDEO_STRIDE`/`VIDEO_SLICE_HEIGHT` 对齐拷贝，预发送黑帧提取 SPS/PPS，并在首帧及 `forceSync` 时通过 `OH_MD_KEY_REQUEST_I_FRAME` 请求关键帧；老机型/不支持时返回 `ENODEV` 触发 VideoToolbox 软编回退）。
+- **已验证（宿主机）**：
+  - `sh scripts/build-camera.sh`：`build/camera/ISP.mediacapture`（含 `encoder.m`，`93K`, `Mach-O 64-bit arm64e`，已签名）。
+  - `cargo test --manifest-path tools/converter/Cargo.toml --lib camera_prep`：`1 passed; 0 failed`。
+  - `hvigorw --no-daemon -p module=hmruntime@default assembleHsp`：`BUILD SUCCESSFUL`（已签名 HSP，18.9s）。
+  - `hvigorw --no-daemon -p module=harmonios@default assembleHap`：`BUILD SUCCESSFUL`（已签名 HAP）。
+- **待真机验证 / 后续步骤**：
+  - 将 `build/camera/ISP.mediacapture` 与配置好的 `AVCaptureSession.plist` 安装到目标 iOS root（调用 `camera_prep::install_camera_provider_to_root` 或 CLI 集成）。
+  - 真机验证 `cameracaptured` 拉起、`ISPCaptureDeviceCreate` 成功返回流、相机 App 取景框出图、前后置切换及硬件 H.264 录像编码（含 SPS/PPS 握手、关键帧与 stride 对齐）；如遇旋转/镜像方向偏差，需在 `PackNv12` 中补齐传感器方向旋转。
+
+### 2026-12-21 Wi-Fi / 蓝牙扫描桥接联调进展（MRT-AL10，`1001068`–`1001110`，进行中）
+
+- **最新真机实测（`1001110` 解锁复测：`BOOT_READY 26.7s`，定位 3 个精确剩余阻塞）**：
+  - 设备解锁并设置 `power-shell timeout -o 86400000` 后，`1001110` 在 **`26.7s`** 达成 `BOOT_READY`（`firstBoot=0`, `elapsedMs=26759`）。
+  - **蓝牙 HCI 初始化正常**：`bluetoothd`（`pid=62`）打开 `/dev/harmonios-hci-{in,out}` 并完成 H4 HCI 初始化指令流，常驻 `CFRunLoopRun`。
+  - **Settings → Wi-Fi（`/tmp/hm_1110_wifi.jpeg`）**：真实显示已连接的宿主网络 **`✓ Cinnamoroll_5G`**（带锁与信号格），状态栏右上角仍仅显示 `[78]` 电量（无 Wi-Fi 图标）；「其他网络」持续转圈。
+  - **精确阻塞点 1（Wi-Fi 扫描与 `securityd`）**：`wifid`（`pid=61`）调用 `GET type=12/96/97/103/19/15/51/27`（全部 `ok=true`, `scans=21`）后未发出 `SET type=10/86`（`SCAN_REQ`）或 `GET type=11`（`SCAN_RESULT`）；随后每 10s 重试 `securityd`（`pid=45`）的 `conn:com.apple.security.octagon`（`SimXpcWait >=3s`），而 `securityd` 多个工作线程持续停在 `sys=-38`（`semaphore_timedwait`），连带阻塞 `configd`（`pid=31` `conn:com.apple.private.corewifi-xpc`）。
+  - **精确阻塞点 2（Settings → 蓝牙崩溃）**：通过 `harmonios shell` 点击「蓝牙」后，`Preferences`（`pid=89`）在 `libsystem_c.dylib+0x79a08`（`Settings+0x2214c` → `libswiftCore.dylib+0x697c0` → `+0x199438`，`Settings+0x22148` 调用 `swift_getAssociatedTypeWitness`）触发 `sig=5` 崩溃，日志实锤：`failed to demangle witness for associated type 'Body' in conformance 'BluetoothSettings.BluetoothSettingsPluginLoader: _SettingsExperiencePluginLoading' from mangled name '??' - unknown error`（`BluetoothSettings.bundle` 位于共享缓存 `0x24ea93000` / 偏移 `0xcea93000`，紧邻正常工作的 `AirPortSettings.bundle` `0xcea91000`；两者均位于 `libhm_ioscache.so` `.hm_cache_152` `0xce46c000` 与 `.hm_cache_153` `0xceb44000` 之间的非 `.hm_cache_*` 区间）。
+  - **精确阻塞点 3（底层状态栏 Wi-Fi 图标）**：当前状态栏未显示 Wi-Fi 图标，待随 `wifid`/`configd` 链路继续打通（不魔改 `status_bar.rs`）。
+  - **`1001111`（`securityd` `[XPC_RADIO]` 追踪）**：`securityd`（`pid=45`）已正常 check-in `com.apple.security.octagon`（`id=0x40000325`），对 `profiled` 与 `bluetoothd` 的钥匙串查询均在 `<20ms` 内正常回复，仅周期性查询被禁用的 `com.apple.cloudd` 与 `com.apple.apsd`（`launchd` 立即返回 `error=0`）；说明 `securityd` 本身并非全局卡死，而是 `octagon` 特定调用链在 `sys=-38`（`semaphore_timedwait`）挂起。该次启动中 `wifid`（`pid=62`）再次命中启动竞态（`bluetoothd`/`SpringBoard` 等待 `wifid` `id=0x1103a`），而蓝牙仍稳定打开 `/dev/harmonios-hci-{in,out}`。
+
+- **前期诊断结论（`1001107`–`1001110`：实锤 `com.apple.corewifi.xpcproxy` 队列状态与 `dispatch_block_wait` 卡死）**：
+  - `1001107`：`SimWifidF1/F2` 明确捕获 `lbl=checkinWithRequestParams:reply:` 与 `lbl=com.apple.corewifi.xpcproxy`，同时 `w=5`（`tid=14651`, `0x2603`）在 `containermanagerd_system` 后 4s `ULOCK_STALL` 超时并停在 `MDMClientLibrary+0x16ec`（`dispatch_sync(self.memberQueue)` → `kevent_id NOTE_WL_SYNC_WAIT wl=0x7f5640f300 id=0x2603`）；期间 `worker=65541` 曾发生 `libdispatch+0x39568`（`_voucher_retain(cacheBase)`）`SIGSEGV` 与 `libdispatch+0x5be0`（`API MISUSE: Voucher resurrection`）`SIGTRAP`。
+  - `20265`（无 `wifid` 崩溃干净复现）：`w=0`（`0x2203`）卡在 `CoreWiFi+0x2fcfc`（`com.apple.corewifi.xpcproxy`），`w=5`（`0x2d03`）卡在 `CoreWiFi+0x7a0c0`（`com.apple.corewifi.private-mac.target`），两者同在 `dispatch_async(q, B)` + `dispatch_block_wait(done, -1)`；`[WL_SKIP] reason=owner ident=0x7eed461500 cur=0x6000a500002203 owner=0x2200` 触发 14 次。
+  - `1001108`：零 `WL_SKIP`、零 `wifid` `Workqueue exit` 下 `w=4`（`tid=52739`）仍稳定卡死在 `CoreWiFi+0x2fcfc`（`com.apple.corewifi.xpcproxy`），且 `w=6..15` 全程空闲，排除 `WL_SKIP` 与 worker 崩溃作为主因。
+  - `1001109`：`SimWifidQ` 完整 dump 出 `com.apple.corewifi.xpcproxy`（`0x7f563df900`）的队列结构：`w0=0xaf357d180`（`OS_dispatch_queue_serial`）、`w2=0xffffffff89abcdef`（`DISPATCH_OBJECT_LISTLESS`）、`w3=0xaf357e540`、`w6(+0x30)=0x7f5c803980`（`do_targetq` 候选）、`w7(+0x38)=0x001ffea500000001`（`dq_state`：`lock_owner=0`, `ENQUEUED=1`）、`w8=0xad`、`w10=0x800005ff00010001`（`width=1`）。
+  - `1001110`：已编包签名并安装（`SimWifidTQ` 递归追踪 `w6`/`+0x30` target-queue 链），触发 `updateRuntime` 时设备锁屏（`10106102`），待用户解锁屏幕后继续采集。
+
+- **前期诊断结论（`1001101`–`1001106`：定位 `wifid` 启动死锁精确栈并排除所有内核误判）**：
+  - `1001101`：收窄 `XPC_RADIO` 仅记录 `wifid`（排除 `logd`/`notifyd`/`cfprefsd`/`distnoted`，上限 400，实际仅 130 条无丢弃），证实 `wifid` 最后一条 XPC 为 `profiled checkInWithCompletion:`（`<1ms` 回复），此后零 XPC 调用并立即内部卡死。
+  - `1001102`：在 [ulock.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ulock.rs) 与 [darwin.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin.rs) 新增 3s `[ULOCK_STALL]` 诊断，实锤 `wifid` 卡死参数为 `sys=515 op=0x1000001 (UL_COMPARE_AND_WAIT | ULF_NO_ERRNO) exp=0x0 cur=Ok(0) to=0 dl=false`（无限等待 `0 -> 1`）。
+  - `1001103`：在 [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp) 的 `NeedsDeepWorkerPool` 加入 `/wifid`、`/bluetoothd`、`/securityd`（均扩至 16 个 worker）。真机 `w=6..15` 全程空闲，排除线程池饥饿；该次运行推进至 `WIFI_A80211 GET type=12/96/97` 与 `WIFI_KEV filter v=1 c=6 sc=1` 后再次卡死，并捕获 `wifid` `worker=65538` 与 `bluetoothd` `worker=65539` 在 `libdispatch.dylib+0x210f0`（`c+0x2eb0f0f0`，同 `1000898`）触发 `SIGSEGV`。
+  - `1001104`：测试 `4×32KB` 栈帧轮转未消除 `libdispatch` `SIGSEGV`，已回退该临时改动；使用 `/tmp/cache-info.json` 映射出 `wifid` 全部 6 个 worker 调用栈，确认卡死线程 `w=0` 位于 **`libdispatch.dylib+0x40a8 <- libdispatch.dylib+0x70cc <- CoreWiFi+0x2fcfc <- CoreFoundation+0x53b28 <- CoreFoundation+0x53bb0 <- CoreWiFi+0x188e94 <- CoreWiFi+0x162d04 <- CoreWiFi+0x11ff4 <- CoreWiFi+0x1a061c <- CoreWiFi+0xc124c`**（其余 worker 分别为 `w=1/3` `IDS+0x5234`、`w=2` `NanoRegistry+0x33d8`、`w=4` `WiFiPolicy+0x92b0`、`w=5` `CoreTelephony+0x2394`）。无改动冷重启动对照 8/8 复现同一 `CoreWiFi+0x2fcfc` 卡死；同时蓝牙 H4 HCI 在 `1001099`–`1001106` 连续 100% 正常打开 `/dev/harmonios-hci-{in,out}` 并完成初始化命令流。
+  - `1001105`–`1001106`：在 [kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) 与 [ulock.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ulock.rs) 补充 `[WL_SKIP]`、`[ULOCK_WT]` 与 `[WSYNC]` 诊断，证实：`[WL_SKIP]=0`、`[ULOCK_WT]=0`、`wifid` 无 dynamic 线程；`w=0,1,2,3,5` 均正常停在 `NOTE_WL_SYNC_WAIT`（`cmd=4`，分别等待 `0x2003`/`0x2103`/`0x2303`/`0x2403`/`0x2c03` 回复），而 `w=4` 在收到 `profiled checkInWithCompletion:` 回复后立即进入 `CoreWiFi+0x2fcfc` 的 `ulock_wait(0x1000001, exp=0, cur=0, to=0)`。此外对照确认 `com.apple.wifi.plist` 与 `NetworkInterfaces.plist` 均完整有效，`ulock.rs` 语义与 `external_refs/iDroid/kernel/bsd.cpp:2678-2715` 一致。
+  - **离线反汇编锁定精确死锁方法（基于本机 `ioscache/libs/arm64-v8a/libhm_ioscache.so` + `cache-data.pack` `HMDATA01` 80B 表项解码）**：
+    - `CoreWiFi+0xc124c`：`[self->_interface activate]` 后调用 `[self __stopMonitoringKeybagLockStatus]`
+    - `CoreWiFi+0x1a061c`：`setCancelWiFiNetworkSharingAuthorizationProxCardHandler:` 后启动 `checkin`
+    - `CoreWiFi+0x11ff4` → `CoreWiFi+0x162d04` → `CoreWiFi+0x188e94`：`synchronousRemoteObjectProxyWithErrorHandler:` 调用 **`checkinWithRequestParams:reply:`**
+    - `CoreWiFi+0x2fcfc`（`-[CWFXPCProxyConnection forwardInvocation:]`）：检查 `isSynchronous`，调用 `__copyReplyBlockFromInvocation:` 将完成哨兵 `x22`（`dispatch_block_create(0, ...)`）包入 `reply`，`dispatch_async(self.queue, ^{ [inv invoke]; })` 后无限等待 **`dispatch_block_wait(x22, DISPATCH_TIME_FOREVER)`**（即 `libdispatch.dylib+0x70cc` → `libdispatch.dylib+0x40a8` `ulock_wait(0x1000001, exp=0, cur=0, to=0)`）。
+    - 因 `XPC_RADIO` 在 `profiled` 回复后零出站 XPC 消息，`dispatch_async(self.queue, ^{ [inv invoke]; })` 要么未在 `self.queue` 调度执行，要么执行时未回调 `reply` 完成哨兵 `x22`。
+  - **单测回归**：`cargo test --manifest-path runtime/Cargo.toml --lib -- wifi bluetooth::hci` → **`25 passed; 0 failed`**。
+
+- **最新真机重大突破（`1001099`：蓝牙虚拟 H4 HCI 全链路打通！）**：
+  - 实查 `MRT-AL10` 设备端 `/usr/share/firmware/bluetooth/` 目录发现，`iPhone14,8`（`24A437`）的蓝牙固件名为 **`BCM4387C2_*_PCIE_Oakley_*_USI_*.bin`**（平台代号为 **`Oakley`**，而非 `iDroid` `iPhone14,7` 的 `Koa`）。此前 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L2797-L2805) 误填 `"P": "Koa"` 导致 `bluetoothd` 在 `0x1004d3914` 查找 `.bin` 失败并报 `x19=0x4be ctx=chip boot failure`。
+  - `1001099` 将 `HWIdentifiers["P"]` 改为 `"Oakley"` 且 `transport-encoding=7`（保留顶层 `AppleBluetoothModule`）后，真机 `hilog` **首次完整打通**：
+    - `[BT_HCI] sim_open path=/dev/harmonios-hci-in flags=0x20001 -> fd=400`
+    - `[BT_HCI] sim_open path=/dev/harmonios-hci-out flags=0x20004 -> fd=402`
+    - 连续执行完整 H4 HCI 初始化（`0xfc01`、`0x0c03` Reset、`0x1001`..`0x1009`、`0x2001`..`0x201c`、`0x0c13`/`0x0c52`/`0x0c24` 以及厂商命令 `0xfce2`/`0xfd23`/`0xfce9`/`0xfd47`），**零 `0x4be` 崩溃、零 `BlueTool` 轮询风暴**！
+- **Wi-Fi 启动阻塞与 `1001100` 计划**：
+  - **`1001095` 干净启动（`39.4s`）与 Wi-Fi 开关隔离验证**：移除 `update_report` 中的 `KEV_INET_NEW_ADDR` 后，`1001095` 在 `39.4s` 达成 `BOOT_READY`，无启动超时弹窗。设置 → Wi-Fi 显示已连接的真实宿主网络 **`✓ Cinnamoroll_5G`**（带锁与信号格），`Host Wi-Fi scan list count=32` 持续流入 Rust，`WIFI_A80211 GET type=12/96/97/19/15/4/1/9/103/51/27` 全部 `ok=true` 且无 `NON-EN0` 请求。通过 `harmonios shell`（`input tap 1015 1125`）切换 Wi-Fi 开关，UI 开关正常关闭并停止「其他网络」转圈，**鸿蒙宿主 Wi-Fi 保持连接（`connState:4`）**，但未捕获到 `SIOCSA80211`（`SET`）。
+  - **定位 `wifid` / `Preferences` / `bluetoothd` 共同阻塞链（`1001095`、`1001097`）**：`hilog` 证实 `wifid`（`pid=62`）每 10 s 持续超时重试 `securityd`（`pid=45`）的 `svc=conn:com.apple.security.octagon`（`SimXpcWait >=3s`），而 `securityd` 的工作线程稳定停在 `sys=-38`（`SemaphoreTimedwait`，`dispatch_semaphore_wait`）；同时 `Preferences`（`pid=90`）、`bluetoothd`（`pid=61`）与 `WirelessRadioManagerd`（`pid=68`）均卡在等待 `wifid`（`id=0x1103e` / `0x1103a` / `0x1104d`）。
+  - **修复 `PF_SYSTEM` `SYSPROTO_EVENT` 丢失 `O_NONBLOCK` 回归（`1001097`）**：排查 `1001096`（2/2 卡死且零 `WIFI_A80211` 调用）发现，[sim_socket.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sim_socket.rs#L934-L958) 将 `PF_SYSTEM` `SYSPROTO_EVENT` 从 `pipe()` 改为 `socketpair()` 时漏掉了 `sv[0]` 的 `O_NONBLOCK`（`configure_new_fd` 仅设置 `FD_CLOEXEC`）。已在 `1001097` 恢复 `O_NONBLOCK`（25/25 单测通过，`wifi` 23/23 + `bluetooth::hci` 2/2）；真机 `1001097` 立即越过死锁发出 `GET type=12/96/97`、注册 `c=6 sc=1` 并随后调用 `GET type=19/15` 与 `SIOCGIFMEDIA`，但仍在 `14:57:10 -> 14:57:57` 卡顿约 47 s 并在 `14:58:00` 再次卡入 `com.apple.security.octagon` 与 `self:corewifi-xpc`。同时通过 `SOCK_IOCTL_I` 抓到 `configd`（`pid=31`）发出未处理的 `0xc0186955` 与 `0xc02069b5`。
+  - **反汇编确认 `bluetoothd`（`24A437`）VIRT 打开路径与 `1001098` 验证**：`/tmp/bt_24a437` 中 `0x1002ea020` 直接打开 `<prefix>-in`（`O_WRONLY | O_NOCTTY`）与 `<prefix>-out`（`O_NONBLOCK | O_RDWR`），由 `0x1004d33dc` → `0x1003082cc` → `0x10036f8ac`（解析 `BT_HCI_TRANSPORT=VIRT:VIRT:/dev/harmonios-hci`）触发，且 `0x1004d33dc` 仅在 `transport-encoding` 为 `7`/`8`/`9` 时进入该分支（当前 `10` 会跳过）；`0x1000aa348` 读取前还支持 `kern.bootargs` 中的 `bt-transport-override`。`1001098` 对齐 iDroid 补齐顶层 `AppleBluetoothModule` 节点并将 `transport-encoding` 切回 `7` 后，真机仍于 `sim_stat(/dev/uart.bluetooth)` 后 `0.9s` 以 `x19=0x4be ctx=chip boot failure` 每 10 s 崩溃重启且未打开 `/dev/harmonios-hci-{in,out}`（因 `0x1004d3830` ChipBoot 在 `0x100312700` `OI_Init` 之前失败）；工作区已回退 `transport-encoding=10`（保留顶层 `AppleBluetoothModule`）。同时 `1001097`–`1001098` 均稳定复现 `wifid` 卡在 `w=5 sys=515 __ulock_wait`（`c+0xc275ecfc <- c+0x64eb28 <- c+0x64ebb0`）。
+- **最新真机突破（`1001085`–`1001090`）**：
+  - **SpringBoard 与 Wi-Fi 设置页已打通当前连接网络**：`1001088`（`BOOT_READY elapsedMs=69435`）与 `1001089`（`BOOT_READY elapsedMs=73812`）成功进入设置 → Wi-Fi，界面**真实显示当前连接的宿主 Wi-Fi `✓ Cinnamoroll_5G`（带锁图标与信号格）**；`1001089` 实测 `SIOCSKEVFILT` 已订阅 `c=1 sc=0`、`c=1 sc=2`、`c=6 sc=1`（`KEV_CLASS_IEEE80211`），`Host Wi-Fi scan list count=22` 已进入 Rust（`scans=22`），`GET type=12/96/97/19/15/4/103/51/27` 全部 `ok=true`。
+  - **Bluetooth 进展**：`1001086` 将 `bluetooth` 节点 `transport-encoding` 从默认 `7`（`PCIE Skywalk`）改为 `10`（`virtual`）后，`bluetoothd` 消除 `0x4be chip boot failure` 并进入 `CFRunLoopRun` 常驻；`1001087` 禁用 `com.apple.BlueTool` 后仍轮询 `SimAbsentStorm: svc=com.apple.BlueTool` 约 40 s 后转入 idle；`1001090` 对照测试 `transport-encoding=8`（`PCIE SRS`）发现虽会进入 `parse_hci_transport`（`0x1004d33dc`），但仍在 ~22 s 后以 `0x4be chip boot failure` 崩溃重启，已将工作区回退为 `10`。
+  - **操作规范更新**：已按用户要求在 [AGENTS.md](file:///Users/oboard/Development/Harmonios/AGENTS.md) 明确写入强制约束——操控 iOS 模拟器内部界面必须使用 `harmonios shell`（`input tap` / `open` / `simctl`），禁止使用宿主侧 `hdc shell uitest uiInput` 操作模拟器画面。
+  - **启用 `WirelessRadioManager` 与 `aonsensed`（`1001094`）**：对照 `external_refs/iDroid/tools/fwprep/launchd.go:492-495`，从 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs#L3096-L3105) 移除禁用项 `com.apple.WirelessRadioManager` 与 `com.apple.aonsensed`。真机 `1001094` 实测 `WirelessRadioManagerd`（`pid=68`）正常拉起、`SimAbsentStorm(aonsensed)` 消失、`wifid` 成功推进到 `GET type=12/96/97/103`（`scans=23`）并订阅 `WIFI_KEV`（`c=6 sc=1`），且此前 `w=1/3/4` 的 `kevent_id` 阻塞已全部消除，仅剩 `w=0`（`sys=544 UlockWait2`）与 `w=2`（`sys=515 UlockWait` at `c+0xc275ecfc <- c+0x64eb28 <- c+0x64ebb0`）。
+  - **状态栏 Wi-Fi 底层事件验证（`1001091`–`1001092`）**：对照 `external_refs/iDroid/kernel/wifi.cpp` 在 [wifi_control.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/wifi_control.rs) 新增 `make_inet_payload`（Darwin `struct kev_in_data`），在 `update_report` 与 `SIOCSA80211 POWER` 状态切换时投递 `KEV_DL_LINK_ON`/`OFF` 与 `KEV_INET_NEW_ADDR`/`ADDR_DELETED`（不魔改状态栏，并将 `super::current_info()` 移出 `state().lock()`）。实测 `1001091` 在 `set_kev_filter` 同步推送会竞态卡住，已回退；`1001092`–`1001093` 复现 `wifid` 卡死在 `sys=515` `__ulock_wait`（`c+0xc275ecfc <- c+0x64eb28 <- c+0x64ebb0`）与 `w=0/1/2/4/5` `sys=375` `kevent_id`（已确认 `activeWorkers[64]` 非线程池上限）。反汇编 `/tmp/wifid_24a437` 定位 `wifid+0x13f59c`（`w=4`）位于 `-[WiFiUserInteractionMonitor _startIntelligentConnectivityMonitoring]`（创建 `CoreTelephonyClient` 查询初始 IC 状态，`CommCenter` 被禁用）；`wifid+0x140538`（`w=1`）紧邻 `WiFiIDSSyncEngine` 初始化路径。
+- **剩余 2 个精确阻塞点（需继续排查闭环）**：
+  1. **Wi-Fi「其他网络」扫描列表**：`1001089` 证实 `wifid` 调用 `GET type=51`（`COUNTRY_CODE`）与 `GET type=27`（`SUPPORTED_CHANNELS`）后未发出 `en0` 的 `SET type=10/86`（`SCAN_REQ` / `SCAN_REQ_MULTIPLE`）或 `GET type=11`（`SCAN_RESULT`），导致「其他网络」保持转圈。已在 `1001090` 增加非 `en0` 的 `SIOCGA80211`/`SIOCSA80211` 日志待下轮验证。
+  2. **Bluetooth 虚拟 HCI 打开**：`transport-encoding=10` 下 `bluetoothd` 未调用 `0x1003082cc` / `0x100373128`（`open_transport` → `/dev/harmonios-hci-{in,out}`），而 `7`/`8` 均触发 `0x4be`；需继续确认 `24A437` 下 `VIRT:VIRT:/dev/harmonios-hci` 的完整触发路径。
+  3. 临时诊断探针（`darwin_dispatch.cpp` `exitCtx`、`sysctl.rs` `SYSCTL_RADIO`、`mach_hub.rs` `XPC_RADIO`、`iokit_sim.rs` / `sim_socket.rs` / `wifi_control.rs` / `bluetooth_hci.rs` / `guest_files.cpp` 日志及 `vpm_simulator.cpp` 额外白名单）在双列表真机闭环后需统一清理。
+
+- **已打通并真机验证（宿主 → Runtime）**：
+  - 实查本机 DevEco SDK 原生头（`libwifi_ndk.so` 仅 3 符号、`libbluetooth_ndk.so` 仅 1 符号），确认鸿蒙 Native C NDK 无扫描接口，必须走 ArkTS `@kit.ConnectivityKit` + N-API。
+  - [module.json5](file:///Users/oboard/Development/Harmonios/harmonios/src/main/module.json5) 新增 `GET_WIFI_INFO` / `SET_WIFI_INFO`；[SimulatorHardwareBridge.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/model/SimulatorHardwareBridge.ets) 接入 `wifiManager` / `ble` / `connection` 并通过 [napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp) + [vpm_hardware_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.cpp) 推送到 Rust。**Wi-Fi 开关仅改模拟器内部 `guest_off` 状态，绝不调用宿主 `enableWifi`/`disableWifi`。**
+  - 真机 `MRT-AL10`（`10.0.0.140:37269`）实测：`Hardware permissions: mic=true bt=true loc=true`，`Bluetooth state updated cbState=5 poweredOn=1`，`Host Wi-Fi scan list count=37~41`（真实扫描列表持续流入），`[WIFI_KEV] register`（`PF_SYSTEM` 事件 socket 已建立）。
+  - 新建 [wifi_control.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/wifi_control.rs)（`SIOCGA80211`/`SIOCSA80211`、`PF_SYSTEM` `KEV_IEEE80211_CLASS`、自动合成 IE、`guest_off` 模拟开关）和 [bluetooth_hci.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/devices/bluetooth_hci.rs)（虚拟 H4 HCI 控制器）；单测 `wifi`（23/23）与 `bluetooth::hci`（2/2）全部通过。
+  - **已修复的真实路径缺陷（`1001078`–`1001082`）**：
+    1. [guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp)：此前 `/dev/harmonios-hci-{in,out}` 仅 hook 在 `OpenConfined`，而 VPM 进程全部走 `hm_guest_open` / `hm_guest_file_stat` 的 `fullSimulatorRoot` 分支，已将 hook 移入 `fullSimulatorRoot`（含 `S_IFCHR | 0666` stat）。
+    2. [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)：**实测必须移除 `BT_DEVICE_ADDRESS=` 环境变量**（与 `external_refs/iDroid` 一致）。注入 `02:d2:7a:00:00:02` 或 `02-d2-7a-00-00-02` 会让 `bluetoothd` 误走 ENV 分支并报 `com.apple.server.bluetooth: Not a valid MAC address (all 00s).` → `No bluetooth on this device.`；移除后 `bluetoothd` 自动回退匹配 `bluetooth` 节点、读取 `local-mac-address`（`found=true`）与 `transport-encoding`（`found=true`），继续打开 `IOPMrootDomain`、匹配 `AppleOLYHAL` 并读取 `HWIdentifiers`（`found=true`）。
+- **尚未闭环（真机 `1001082`–`1001084` 实测定位到的 2 个精确阻塞点）**：
+  1. **`bluetoothd`（`1001081`–`1001084`）**：已越过 all-00s MAC 退出；目前在读取 `local-mac-address` 后会 `sim_stat` `/dev/cu.bluetooth` 与 `/dev/uart.bluetooth`（`1001083` 实测伪造 `cu.bluetooth` stat 为 `ok` 后跳过 `uart.bluetooth` 但仍未 `open`），随后匹配 `AppleOLYHAL`（`HWIdentifiers` found，已对齐 `num32(0x4387)` 且 `AppleConvergedIPCOLYBTControl` 补齐 `IOProviderClass=AppleOLYHAL`）、查 `wlan`/`wifi-antenna-sku-info`/`centauri`、`kern.boottime` 后以 `syscall 1 (status=1)` 退出；期间还向 `launchd` 高频查询被禁用的 `com.apple.commcenter.xpc`（2000 次）。`/dev/{cu,uart}.bluetooth` 临时 stat 伪造已在 `1001084` 回退。
+  2. **`wifid`（`1001079`–`1001084`）**：已匹配 `IOServiceMatched(IO80211InterfaceRole=Infrastructure)`（`found=1`）、注册 `WIFI_KEV`、读写 `/Library/Preferences/SystemConfiguration/com.apple.wifi.plist`、打开 `ThreeBars.sqlite` / `DeviceAnalyticsModel.sqlite`、查询 `ApplePPM`（`found=0`），已与 `accountsd` / `configd` / `runningboardd` / `MobileGestaltHelper` / `usernotificationsd` 正常通信，但未到达 `SIOCSKEVFILT` / `SIOCGA80211`，持续持有 `SpringBoard` 的 XPC reply port（`holders=[peer=61/62(/usr/sbin/wifid)]`, `id=0x1103a`）导致 `SpringBoard` 卡在启动画面（>60s 超时弹窗）。
+  3. 临时诊断探针（`IOKIT_MATCH`/`IOKIT_NOTIF`/`IOKIT_PROP`/`IOKIT_PROPS`/`SYSCTL_RADIO`/`XPC_RADIO`/`BT_DEV`/`GF_RADIO`）仍在代码中，闭环后需统一清理。
+- **签名/IPSW 状态**：华为签名已恢复，`1001076`–`1001084` 均正常签名部署到 `MRT-AL10`。单测 `wifi`（23/23）与 `bluetooth::hci`（2/2）保持通过。本地 `iPhone14,8_27.0_24A437_Restore.ipsw` 的 `043-69946-658.dmg.aea` 仍有 zip CRC 损坏，`harmonios shell` 的 `log show` 仅包含 runtime 控制台缓冲（`native_logd xpc: 0 messages`），无法读取 Apple `logd` 内部 Firehose 日志。
+- **恢复提示**：无线 HDC 需执行 `hdc kill -r && hdc tconn 10.0.0.140:37269`。
+
 ### 2026-12-21 修复 `launchd[1]` 唤醒/子进程回收丢失、`0x9dd1` 误报、闲置 CPU 空转与 App Switcher 空白快照（MRT-AL10，1001067）
 
 - **1. `launchd[1]` 唤醒丢失与按需重启守护进程（彻底解决用久后 App 打不开 / `lsd` 死亡不拉起）**：
@@ -19,6 +155,20 @@
 
 - [诊断、失败对照、复测与恢复](experiments/2026-12-21-icon-rim.md)。24A437 上即使 ISDefaults 已禁用 Solarium，iconservicesagent 仍为静态栈请求底板镜面高光。仅对符合条件的静态图标复制合成描述符，选用排除该高光的 full bleed 分支。动态栈继续使用原遮罩，否则日历、时钟会变成方角。未修改通用渲染器。
 - 运行时 1001059，宿主 PID 36025，guest PID 41，`staticIcons=1`。邮件和 App Store 四角 R P99 从 1001049 的 194、194 降至 87、97，iPhone 参考为 35、51。已复测首屏、Dock、第二页和文件夹。翻页动画样本 58.8 FPS，SimMemStats#8 PSS 2174 MB、VMA 40319。其他固件和着色外观未验证。
+
+### 2026-12-21 修复 `lsd` 扫 `.appex` 触发 330+ 次无效 `dlopen`、覆盖更新 `tar` 目录冲突与 `firstBoot` 误判（`CMM-AL10` / `LAP-AL10` iOS 27.3）
+
+- **真机日志反馈（`CMM-AL10` & `LAP-AL10`, `vCode 1001068`, 麒麟 9050 Pro / Maleoon 955, iOS 27.3 `24C69`）**：
+  - `v6_tpidr_16k` 已彻底消除 `launchd` 秒崩（0 `VPM fault`，正常拉起 46 个守护进程进 `STAGE=SpringBoard`）。
+  - 但 `CMM-AL10` 日志暴露 `/usr/libexec/lsd` 在冷建 LaunchServices 数据库时仅 `mmap(PROT_READ)` 扫描 `.appex`，却因 `*.framework/PlugIns/*.appex/*` 命中 `.framework/` 规则 + `hm_objc_aot_note_mapped_fd` 急切 `dlopen`，触发 330+ 次 `Lazy-loaded signed AOT bundle`（拖慢 40–60s，VMA 暴涨至 `33,724`），并叠加 `firstBoot=0`（60s 短超时）循环打断。另 `update-iossystm` 解压 RootFS 分片 #11 时遇到 `tar: can't remove: Library/Application Support: Is a directory`。
+- **修复**：
+  - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L1766-L1786)（`TryLazyLoadSystemAotBundle`）：排除 `.appex/` 与 `.app/` 路径，并 `pread` 校验 Mach-O 头 `filetype`，拒绝 `MH_EXECUTE (2)` 独立可执行文件被懒加载为嵌入式 dylib。
+  - [objc_aot.cpp](file:///Users/oboard/Development/Harmonios/native/platform/objc_aot.cpp#L262-L276)（`hm_objc_aot_note_mapped_fd`）：仅匹配已加载的 `MatchEmbeddedFd`，不再在只读 `mmap(offset=0)` 时触发 `dlopen()`（真实 `dyld` 加载仍经 `hm_objc_aot_verify_signature` / `hm_objc_aot_map_file` 触发）。
+  - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs#L3796-L3856)：(1) 新增 `extract_tar_dir_conflicts` + `remove_tar_dir_conflicts`，解压 RootFS 分片遇 `Is a directory` 冲突时安全清理冲突目录并重试；(2) `invalidate_device_lsd_and_legacy_staged_apps` 同步删除 `System/Library/Caches/harmonios/.has_completed_boot`，保证清理 `.csstore` 后下次启动享有完整 `firstBoot`（180s）建库窗口。
+- **已验证**：
+  - `hvigorw :hmruntime:default@assembleHsp`：`BUILD SUCCESSFUL`（`BuildNativeWithNinja` 通过）。
+  - `cargo test --manifest-path ohos-installer/rust/Cargo.toml --lib extract_tar_dir_conflicts`：1 passed。
+- **待验证**：需在 `CMM-AL10` / `LAP-AL10`（iOS 27.3 `24C69`）真机实测重新打包后的启动耗时与首帧出图。
 
 ### 2026-12-21 根治跨机型 IPSW 启动 `launchd` `SIGSEGV`（通用重写 `mrs xN, TPIDR_EL0` → `mov xN, #0`）
 
