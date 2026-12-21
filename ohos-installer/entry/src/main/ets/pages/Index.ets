@@ -1054,9 +1054,29 @@ struct Index {
     ipswDownloader.setConnections(count);
   }
 
+  private isDownloadingSelectedIpsw(): boolean {
+    return this.dlSnap.phase !== 'idle' && this.dlSnap.url.length > 0 &&
+      this.dlSnap.url === this.selectedIpsw.url;
+  }
+
+  private isDownloadingOtherIpsw(): boolean {
+    return this.dlSnap.phase !== 'idle' && this.dlSnap.url.length > 0 &&
+      this.dlSnap.url !== this.selectedIpsw.url;
+  }
+
+  private isOtherDownloadBusy(): boolean {
+    return this.isDownloadingOtherIpsw() &&
+      (this.dlSnap.phase === 'downloading' || this.dlSnap.phase === 'probing' ||
+        this.dlSnap.phase === 'verifying');
+  }
+
   private onStartBuiltInDownload(): void {
     if (!this.selectedIpsw.url) {
       this.showToast('当前固件缺少下载地址');
+      return;
+    }
+    if (this.isOtherDownloadBusy()) {
+      this.showToast(`当前正在下载 ${this.dlSnap.fileName}，请先暂停或取消`);
       return;
     }
     ipswDownloader.start(
@@ -3872,6 +3892,81 @@ struct Index {
   @Builder
   private ipswImportCard() {
     Column({ space: 6 }) {
+      if (this.isDownloadingOtherIpsw()) {
+        Column({ space: 6 }) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.arrow_down_circle'))
+              .fontSize(15)
+              .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+            Column({ space: 1 }) {
+              Text(`其他固件下载任务 · ${this.dlSnap.fileName}`)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(
+                this.dlSnap.phase === 'downloading'
+                  ? `${this.dlSnap.progress}% · ${dlFormatSpeed(this.dlSnap.speedBytesPerSec)} · ${dlFormatEta(this.dlSnap.etaSeconds)}`
+                  : `${this.dlSnap.progress}% · ${this.dlSnap.statusText}`
+              )
+                .fontSize(11)
+                .fontColor($r('app.color.text_secondary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            if (this.dlSnap.phase === 'downloading' || this.dlSnap.phase === 'probing') {
+              Button('暂停')
+                .height(26)
+                .fontSize(11.5)
+                .fontColor($r('app.color.text_primary'))
+                .backgroundColor($r('app.color.inset_background'))
+                .borderRadius(8)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => ipswDownloader.pause())
+            } else if (this.dlSnap.phase === 'paused' || this.dlSnap.phase === 'error') {
+              Button('继续')
+                .height(26)
+                .fontSize(11.5)
+                .fontColor('#FFFFFF')
+                .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+                .borderRadius(8)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => {
+                  ipswDownloader.resume().catch(() => {});
+                })
+            }
+            Button('取消')
+              .height(26)
+              .fontSize(11.5)
+              .fontColor($r('app.color.status_danger'))
+              .backgroundColor($r('app.color.inset_background'))
+              .borderRadius(8)
+              .padding({ left: 10, right: 10 })
+              .onClick(() => {
+                ipswDownloader.cancel().catch(() => {});
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Progress({ value: this.dlSnap.progress, total: 100, type: ProgressType.Linear })
+            .width('100%')
+            .height(4)
+            .color($r('sys.color.ohos_id_color_emphasize'))
+            .backgroundColor($r('app.color.inset_background'))
+        }
+        .width('100%')
+        .padding(12)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(16)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        .margin({ bottom: 4 })
+      }
+
       SectionHeader({ title: `${this.activeVmOsName()} 系统固件` })
 
       Column({ space: 12 }) {
@@ -3921,8 +4016,8 @@ struct Index {
           }
         })
 
-        // Built-in verified resumable downloader panel (default path)
-        if (this.dlSnap.phase !== 'idle') {
+        // Built-in verified resumable downloader panel (ONLY when it matches the selected firmware)
+        if (this.isDownloadingSelectedIpsw()) {
           Column({ space: 8 }) {
             Row({ space: 8 }) {
               Text(this.dlSnap.statusText)
@@ -4106,8 +4201,16 @@ struct Index {
             .height(44)
             .borderRadius(12)
             .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-            .enabled(!this.isCriticalJobLocked())
+            .enabled(!this.isCriticalJobLocked() && !this.isOtherDownloadBusy())
+            .opacity((!this.isCriticalJobLocked() && !this.isOtherDownloadBusy()) ? 1 : 0.45)
             .onClick(() => this.onStartBuiltInDownload())
+          if (this.isOtherDownloadBusy()) {
+            Text(`当前有其他固件正在下载（${this.dlSnap.fileName} · ${this.dlSnap.progress}%），请先暂停或等待完成。`)
+              .fontSize(11)
+              .lineHeight(16)
+              .fontColor($r('app.color.status_warning'))
+              .width('100%')
+          }
         }
 
         // Secondary row: keep user's manual download / copy link / local picker entry points
