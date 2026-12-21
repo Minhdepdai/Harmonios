@@ -89,13 +89,14 @@ import {
   RootfsVisibleNode
 } from '../model/InstallerTypes';
 import { EnvGridCell } from '../components/EnvGridCell';
+import { ActiveVmCard } from '../components/ActiveVmCard';
+import { BottomTabItem, SidebarNavItem, SidebarWizardStepItem } from '../components/NavItems';
 import {
-  formatBytes as dlFormatBytes,
-  formatEta as dlFormatEta,
-  formatSpeed as dlFormatSpeed,
-  ipswDownloader,
-  IpswDownloadSnapshot
-} from '../model/IpswDownloader';
+  IpswDownloadProgressCard,
+  IpswDownloadStartControls,
+  IpswOtherDownloadBanner
+} from '../components/IpswDownloadPanel';
+import { ipswDownloader, IpswDownloadSnapshot } from '../model/IpswDownloader';
 
 @Entry
 @Component
@@ -3893,78 +3894,12 @@ struct Index {
   private ipswImportCard() {
     Column({ space: 6 }) {
       if (this.isDownloadingOtherIpsw()) {
-        Column({ space: 6 }) {
-          Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.arrow_down_circle'))
-              .fontSize(15)
-              .fontColor([$r('sys.color.ohos_id_color_emphasize')])
-            Column({ space: 1 }) {
-              Text(`其他固件下载任务 · ${this.dlSnap.fileName}`)
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_primary'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(
-                this.dlSnap.phase === 'downloading'
-                  ? `${this.dlSnap.progress}% · ${dlFormatSpeed(this.dlSnap.speedBytesPerSec)} · ${dlFormatEta(this.dlSnap.etaSeconds)}`
-                  : `${this.dlSnap.progress}% · ${this.dlSnap.statusText}`
-              )
-                .fontSize(11)
-                .fontColor($r('app.color.text_secondary'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-
-            if (this.dlSnap.phase === 'downloading' || this.dlSnap.phase === 'probing') {
-              Button('暂停')
-                .height(26)
-                .fontSize(11.5)
-                .fontColor($r('app.color.text_primary'))
-                .backgroundColor($r('app.color.inset_background'))
-                .borderRadius(8)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => ipswDownloader.pause())
-            } else if (this.dlSnap.phase === 'paused' || this.dlSnap.phase === 'error') {
-              Button('继续')
-                .height(26)
-                .fontSize(11.5)
-                .fontColor('#FFFFFF')
-                .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-                .borderRadius(8)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => {
-                  ipswDownloader.resume().catch(() => {});
-                })
-            }
-            Button('取消')
-              .height(26)
-              .fontSize(11.5)
-              .fontColor($r('app.color.status_danger'))
-              .backgroundColor($r('app.color.inset_background'))
-              .borderRadius(8)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => {
-                ipswDownloader.cancel().catch(() => {});
-              })
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          Progress({ value: this.dlSnap.progress, total: 100, type: ProgressType.Linear })
-            .width('100%')
-            .height(4)
-            .color($r('sys.color.ohos_id_color_emphasize'))
-            .backgroundColor($r('app.color.inset_background'))
-        }
-        .width('100%')
-        .padding(12)
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(16)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
-        .margin({ bottom: 4 })
+        IpswOtherDownloadBanner({
+          dlSnap: this.dlSnap,
+          onPause: () => ipswDownloader.pause(),
+          onResume: () => { ipswDownloader.resume().catch(() => {}); },
+          onCancel: () => { ipswDownloader.cancel().catch(() => {}); }
+        })
       }
 
       SectionHeader({ title: `${this.activeVmOsName()} 系统固件` })
@@ -4016,201 +3951,26 @@ struct Index {
           }
         })
 
-        // Built-in verified resumable downloader panel (ONLY when it matches the selected firmware)
         if (this.isDownloadingSelectedIpsw()) {
-          Column({ space: 8 }) {
-            Row({ space: 8 }) {
-              Text(this.dlSnap.statusText)
-                .fontSize(12.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(
-                  this.dlSnap.phase === 'error'
-                    ? $r('app.color.status_danger')
-                    : (this.dlSnap.phase === 'completed'
-                      ? $r('app.color.status_success')
-                      : $r('app.color.text_primary'))
-                )
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-              if (this.dlSnap.bgActive) {
-                Text('后台保活中')
-                  .fontSize(10.5)
-                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
-                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                  .backgroundColor($r('app.color.card_background'))
-                  .borderRadius(6)
-              }
-            }
-            .width('100%')
-
-            Progress({
-              value: this.dlSnap.progress,
-              total: 100,
-              type: ProgressType.Linear
-            })
-              .width('100%')
-              .height(6)
-              .color(
-                this.dlSnap.phase === 'completed'
-                  ? $r('app.color.status_success')
-                  : (this.dlSnap.phase === 'error'
-                    ? $r('app.color.status_danger')
-                    : $r('sys.color.ohos_id_color_emphasize'))
-              )
-              .backgroundColor($r('app.color.card_background'))
-
-            Row() {
-              Text(`${dlFormatBytes(this.dlSnap.downloadedBytes)} / ${this.dlSnap.totalBytes > 0 ? dlFormatBytes(this.dlSnap.totalBytes) : '--'} (${this.dlSnap.progress}%)`)
-                .fontSize(11.5)
-                .fontColor($r('app.color.text_secondary'))
-                .layoutWeight(1)
-              if (this.dlSnap.phase === 'downloading') {
-                Text(`${dlFormatSpeed(this.dlSnap.speedBytesPerSec)} · ${dlFormatEta(this.dlSnap.etaSeconds)}`)
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
-              }
-            }
-            .width('100%')
-
-            // Active connections info & control buttons
-            Row({ space: 8 }) {
-              if (this.dlSnap.phase === 'downloading' || this.dlSnap.phase === 'probing') {
-                Text(`连接 ${this.dlSnap.activeConnections}/${this.dlSnap.connections}`)
-                  .fontSize(11)
-                  .fontColor($r('app.color.text_secondary'))
-                  .layoutWeight(1)
-                Button('暂停')
-                  .height(32)
-                  .fontSize(12.5)
-                  .fontColor($r('app.color.text_primary'))
-                  .backgroundColor($r('app.color.card_background'))
-                  .borderRadius(9)
-                  .padding({ left: 14, right: 14 })
-                  .onClick(() => ipswDownloader.pause())
-                Button('取消')
-                  .height(32)
-                  .fontSize(12.5)
-                  .fontColor($r('app.color.status_danger'))
-                  .backgroundColor($r('app.color.card_background'))
-                  .borderRadius(9)
-                  .padding({ left: 14, right: 14 })
-                  .onClick(() => {
-                    ipswDownloader.cancel().catch(() => {});
-                  })
-              } else if (this.dlSnap.phase === 'paused' || this.dlSnap.phase === 'error') {
-                Text(`已保存断点 · ${this.dlSnap.connections} 连接`)
-                  .fontSize(11)
-                  .fontColor($r('app.color.text_secondary'))
-                  .layoutWeight(1)
-                Button('继续下载')
-                  .height(32)
-                  .fontSize(12.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-                  .borderRadius(9)
-                  .padding({ left: 14, right: 14 })
-                  .onClick(() => {
-                    ipswDownloader.resume().catch(() => {});
-                  })
-                Button('取消')
-                  .height(32)
-                  .fontSize(12.5)
-                  .fontColor($r('app.color.status_danger'))
-                  .backgroundColor($r('app.color.card_background'))
-                  .borderRadius(9)
-                  .padding({ left: 14, right: 14 })
-                  .onClick(() => {
-                    ipswDownloader.cancel().catch(() => {});
-                  })
-              } else if (this.dlSnap.phase === 'completed' && this.dlSnap.verified) {
-                Text('完整性校验通过')
-                  .fontSize(11.5)
-                  .fontColor($r('app.color.status_success'))
-                  .layoutWeight(1)
-                Button('立即安装')
-                  .height(34)
-                  .fontSize(13)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-                  .borderRadius(9)
-                  .padding({ left: 16, right: 16 })
-                  .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-                  .onClick(() => this.onInstallDownloadedIpsw())
-              }
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-          }
-          .width('100%')
-          .padding(12)
-          .backgroundColor($r('app.color.inset_background'))
-          .borderRadius(14)
+          IpswDownloadProgressCard({
+            dlSnap: this.dlSnap,
+            installEnabled: this.snapshot !== undefined && this.snapshot.device.connected &&
+              this.snapshot.signingReady && !this.snapshot.job.running,
+            onPause: () => ipswDownloader.pause(),
+            onResume: () => { ipswDownloader.resume().catch(() => {}); },
+            onCancel: () => { ipswDownloader.cancel().catch(() => {}); },
+            onInstall: () => this.onInstallDownloadedIpsw()
+          })
         } else {
-          // Connection count selector shown before download starts
-          Column({ space: 6 }) {
-            Row({ space: 6 }) {
-              Text('下载连接数')
-                .fontSize(12.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_primary'))
-                .layoutWeight(1)
-              ForEach([1, 2, 4, 8], (cnt: number) => {
-                Button(`${cnt}`)
-                  .height(26)
-                  .fontSize(12)
-                  .fontWeight(this.dlSnap.connections === cnt ? FontWeight.Bold : FontWeight.Normal)
-                  .fontColor(this.dlSnap.connections === cnt ? '#FFFFFF' : $r('app.color.text_primary'))
-                  .backgroundColor(
-                    this.dlSnap.connections === cnt
-                      ? $r('sys.color.ohos_id_color_emphasize')
-                      : $r('app.color.card_background')
-                  )
-                  .borderRadius(8)
-                  .padding({ left: 10, right: 10 })
-                  .onClick(() => this.onSetDownloadConnections(cnt))
-              })
-            }
-            .width('100%')
-            Text('多连接分段下载支持断点续传、后台保活与系统通知；完成后自动校验文件大小与 ZIP 结构，默认 4 连接。')
-              .fontSize(11)
-              .lineHeight(16)
-              .fontColor($r('app.color.text_secondary'))
-              .width('100%')
-          }
-          .width('100%')
-          .padding(11)
-          .backgroundColor($r('app.color.inset_background'))
-          .borderRadius(12)
-
-          Button() {
-            Row({ space: 7 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_circle'))
-                .fontSize(16)
-                .fontColor(['#FFFFFF'])
-              Text('内置下载并自动校验（推荐）')
-                .fontSize(14.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
-            }
-          }
-            .width('100%')
-            .height(44)
-            .borderRadius(12)
-            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-            .enabled(!this.isCriticalJobLocked() && !this.isOtherDownloadBusy())
-            .opacity((!this.isCriticalJobLocked() && !this.isOtherDownloadBusy()) ? 1 : 0.45)
-            .onClick(() => this.onStartBuiltInDownload())
-          if (this.isOtherDownloadBusy()) {
-            Text(`当前有其他固件正在下载（${this.dlSnap.fileName} · ${this.dlSnap.progress}%），请先暂停或等待完成。`)
-              .fontSize(11)
-              .lineHeight(16)
-              .fontColor($r('app.color.status_warning'))
-              .width('100%')
-          }
+          IpswDownloadStartControls({
+            connections: this.dlSnap.connections,
+            startEnabled: !this.isCriticalJobLocked() && !this.isOtherDownloadBusy(),
+            otherBusy: this.isOtherDownloadBusy(),
+            otherFileName: this.dlSnap.fileName,
+            otherProgress: this.dlSnap.progress,
+            onSelectConnections: (cnt: number) => this.onSetDownloadConnections(cnt),
+            onStart: () => this.onStartBuiltInDownload()
+          })
         }
 
         // Secondary row: keep user's manual download / copy link / local picker entry points
@@ -4579,75 +4339,20 @@ struct Index {
 
   @Builder
   private activeVmCard() {
-    Row({ space: 12 }) {
-      Row({ space: 12 }) {
-        Column() {
-          SymbolGlyph(
-            getActiveVm(this.vmRegistry).osType === 'watch'
-              ? $r('sys.symbol.watch_fill')
-              : (getActiveVm(this.vmRegistry).osType === 'ipados' ? $r('sys.symbol.pad') : $r('sys.symbol.phone_1'))
-          )
-            .fontSize(20)
-            .fontColor(['#FFFFFF'])
-        }
-        .width(42)
-        .height(42)
-        .borderRadius(12)
-        .backgroundColor(
-          getActiveVm(this.vmRegistry).osType === 'watch'
-            ? '#0F766E'
-            : $r('sys.color.ohos_id_color_emphasize')
-        )
-        .justifyContent(FlexAlign.Center)
-
-        Column({ space: 2 }) {
-          Text(getActiveVm(this.vmRegistry).name)
-            .fontSize(15.5)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(
-            `${vmOsDisplayName(getActiveVm(this.vmRegistry).osType)} ${getActiveVm(this.vmRegistry).ipswVersion} · ${this.vmRegistry.instances.length} 台`
-          )
-            .fontSize(12)
-            .fontColor($r('app.color.text_secondary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(15)
-          .fontColor([$r('app.color.text_secondary')])
-      }
-      .layoutWeight(1)
-      .alignItems(VerticalAlign.Center)
-      .onClick(() => {
-        this.vmCreateMode = false;
-        this.vmManagerVisible = true;
+    Column() {
+      ActiveVmCard({
+        vmName: getActiveVm(this.vmRegistry).name,
+        osType: getActiveVm(this.vmRegistry).osType,
+        subtitle: `${vmOsDisplayName(getActiveVm(this.vmRegistry).osType)} ${getActiveVm(this.vmRegistry).ipswVersion} · ${this.vmRegistry.instances.length} 台`,
+        needsInstall: !getActiveVm(this.vmRegistry).isPrimary && !getActiveVm(this.vmRegistry).installed,
+        onOpenManager: () => {
+          this.vmCreateMode = false;
+          this.vmManagerVisible = true;
+        },
+        onLaunch: () => this.onLaunchVm(getActiveVm(this.vmRegistry))
       })
-
-      Button(!getActiveVm(this.vmRegistry).isPrimary && !getActiveVm(this.vmRegistry).installed ? '安装镜像' : '启动')
-        .height(34)
-        .fontSize(13)
-        .fontWeight(FontWeight.Medium)
-        .fontColor('#FFFFFF')
-        .backgroundColor(
-          !getActiveVm(this.vmRegistry).isPrimary && !getActiveVm(this.vmRegistry).installed
-            ? '#D97706'
-            : $r('sys.color.ohos_id_color_emphasize')
-        )
-        .borderRadius(11)
-        .padding({ left: 16, right: 16 })
-        .onClick(() => this.onLaunchVm(getActiveVm(this.vmRegistry)))
     }
     .width('100%')
-    .padding({ left: 14, right: 12, top: 12, bottom: 12 })
-    .backgroundColor($r('app.color.card_background'))
-    .borderRadius(18)
-    .alignItems(VerticalAlign.Center)
     .bindSheet(this.vmManagerVisible, this.vmManagerSheet(), {
       height: SheetSize.LARGE,
       showClose: true,
@@ -5238,31 +4943,17 @@ struct Index {
 
   @Builder
   private bottomTabItem(idx: number, label: ResourceStr, icon: Resource, activeIcon: Resource) {
-    Column({ space: 3 }) {
-      SymbolGlyph(this.activeTab === idx ? activeIcon : icon)
-        .fontSize(22)
-        .fontColor([this.activeTab === idx
-          ? $r('sys.color.ohos_id_color_emphasize')
-          : $r('app.color.text_secondary')])
-        .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_OPACITY)
-        .translate({ y: this.activeTab === idx ? -2 : 0 })
-        .animation({ curve: curves.springMotion(0.32, 0.85) })
-      Text(label)
-        .fontSize(10.5)
-        .fontWeight(this.activeTab === idx ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.activeTab === idx
-          ? $r('sys.color.ohos_id_color_emphasize')
-          : $r('app.color.text_secondary'))
-    }
-    .layoutWeight(1)
-    .height(60)
-    .justifyContent(FlexAlign.Center)
-    .alignItems(HorizontalAlign.Center)
-    .onClick(() => {
-      if (!this.isCriticalJobLocked()) {
-        this.activeTab = idx;
-      } else {
-        this.showToast(this.tr($r('app.string.toast_critical_job_switch_tab')));
+    BottomTabItem({
+      active: this.activeTab === idx,
+      label: label,
+      icon: icon,
+      activeIcon: activeIcon,
+      onSelect: () => {
+        if (!this.isCriticalJobLocked()) {
+          this.activeTab = idx;
+        } else {
+          this.showToast(this.tr($r('app.string.toast_critical_job_switch_tab')));
+        }
       }
     })
   }
@@ -5277,69 +4968,29 @@ struct Index {
 
   @Builder
   private sidebarNavItem(idx: number, label: ResourceStr, icon: Resource, activeIcon: Resource) {
-    Row({ space: 12 }) {
-      SymbolGlyph(this.activeTab === idx ? activeIcon : icon)
-        .fontSize(20)
-        .fontColor([this.activeTab === idx
-          ? $r('sys.color.ohos_id_color_emphasize')
-          : $r('app.color.text_secondary')])
-        .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_OPACITY)
-      Text(label)
-        .fontSize(15)
-        .fontWeight(this.activeTab === idx ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.activeTab === idx
-          ? $r('sys.color.ohos_id_color_emphasize')
-          : $r('app.color.text_primary'))
-        .layoutWeight(1)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .width('100%')
-    .height(44)
-    .padding({ left: 14, right: 14 })
-    .borderRadius(12)
-    .backgroundColor(this.activeTab === idx ? $r('app.color.inset_background') : Color.Transparent)
-    .onClick(() => {
-      if (!this.isCriticalJobLocked()) {
-        this.activeTab = idx;
-      } else {
-        this.showToast(this.tr($r('app.string.toast_critical_job_switch_tab')));
+    SidebarNavItem({
+      active: this.activeTab === idx,
+      label: label,
+      icon: icon,
+      activeIcon: activeIcon,
+      onSelect: () => {
+        if (!this.isCriticalJobLocked()) {
+          this.activeTab = idx;
+        } else {
+          this.showToast(this.tr($r('app.string.toast_critical_job_switch_tab')));
+        }
       }
     })
   }
 
   @Builder
   private sidebarWizardStepItem(idx: number, label: Resource) {
-    Row({ space: 10 }) {
-      Text(`${idx + 1}`)
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.setupStep === idx
-          ? Color.White
-          : $r('app.color.text_secondary'))
-        .textAlign(TextAlign.Center)
-        .width(22)
-        .height(22)
-        .borderRadius(11)
-        .backgroundColor(this.setupStep === idx
-          ? $r('sys.color.ohos_id_color_emphasize')
-          : $r('app.color.inset_background'))
-      Text(label)
-        .fontSize(14.5)
-        .fontWeight(this.setupStep === idx ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.setupStep === idx
-          ? $r('app.color.text_primary')
-          : $r('app.color.text_secondary'))
-        .layoutWeight(1)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .width('100%')
-    .height(42)
-    .padding({ left: 12, right: 12 })
-    .borderRadius(12)
-    .backgroundColor(this.setupStep === idx ? $r('app.color.inset_background') : Color.Transparent)
-    .onClick(() => this.tryNavigateSetupStep(idx))
+    SidebarWizardStepItem({
+      stepIndex: idx,
+      active: this.setupStep === idx,
+      label: label,
+      onSelect: () => this.tryNavigateSetupStep(idx)
+    })
   }
 
   @Builder
