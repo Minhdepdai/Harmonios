@@ -1,3 +1,18 @@
+### 2026-12-22 修复 `net_http.rs` HTTP/2 大文件下载断流与报错链（`MRT-AL10` `v1001268`–`v1001269`, `ee224ed`）
+
+- **定位根因（`v1001268`, `hmruntime payloadSha256=312e0cffd7cf1e41`）**：
+  - 补充 `format_reqwest_error` 保留 `source()` 错误链并细分 `is_decode()`（`-1015`）/ `is_body()`（`-1005`）后，真机实证腾讯 CDN 下载报错全部来自 `hyper`/`h2` 协议层：
+    - `https://music-file6.y.qq.com/iosodr/pp/cafe3/*.mp4`：`stream error detected: flow-control protocol violated`。
+    - `https://music-file6.y.qq.com/iosodr/pp/109f5e/*.pag`（5 个）及 `https://wa.gtimg.com/website/202611/o4_AQS_20261120201409422388.zip`（3 个）：`stream closed because of a broken pipe`。
+  - 同时捕获 HTTPDNS 直连 IP 证书不匹配：`https://157.148.41.154/maproxy/getPbCompressAd`（证书仅匹配 `*.ias.tencent-cloud.net`）。
+- **已修复并真机验证（`ee224ed`, `v1001269`, `hmruntime payloadSha256=0c9c9df2a63ad5c1`）**：
+  - 在 [net_http.rs](file:///Users/oboard/Development/Harmonios/runtime/src/net_http.rs) 移除 `.http2_adaptive_window(true)`，新增独立 HTTP/1.1 回退客户端，并在 `GET`/`HEAD` 遇 `is_body()`/`is_decode()` 时自动重试一次。
+  - **真机验证**：`BOOT_READY firstBoot=0 elapsedMs=27086`；`QQMusic`（`pid=96`）`2.46MB` `.zip`（`id=463/465`）与全部 `.mp4` 分段下载（`id=458/460/474/480/484`）均返回 **`status=206 err=0`**，**`0` 条 `err=-1015`/`-1005`/`flow-control`/`broken pipe`**。
+- **待续接（未完成）**：
+  1. 点击播放器 `▶` 后仍停在 `00:00` 波形加载态（触发 `SetAudioSessionActive active=1`、`u6.y.qq.com` `200 OK` 与 `GLDevice::onLockContext(): Error on creating GLInterface!` 14 次），尚未调用 `AudioOutputUnitStart`。
+  2. 封面白带、歌词白框（`哥舒夜带刀`/`一时之念`/`静音恋人`）、`首页` 缺失歌名与封面图、`推荐` 胶囊文字仍待根治。
+  3. 仍观察到 `qqm_1269_main.jpeg` 左下角圆角浮窗后存在亮洋红（`#FF00FF`）边角伪影，待查 `cornerRadius`/mask 或纹理格式。
+
 ### 2026-12-22 扩容用户 App GCD 线程池至 32，打通 `QQMusic` 全屏播放器与切歌交互（`MRT-AL10` `v1001267`, `f8d6066`）
 
 - **已修复并提交（`f8d6066`, `hmruntime payloadSha256=4f448db81afa3962`）**：
