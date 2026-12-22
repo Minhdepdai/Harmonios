@@ -20,8 +20,17 @@
     - 真机渲染出 `QQMusic` 主界面框架：状态栏、搜索框（`葡萄成熟时 社媒爆款 BGM`）、听歌识曲图标、波形加载动画（`30fps`）、底部 mini 播放器与全部 5 个 Tab（`首页`/`直播`/`雷达`/`星光`/`我的`）。
     - **新暴露的下一处异常（已精确定位）**：0.6s 后在 `-[QMGuessYouLikeAlbumInfoView updateConstraints]`（`app+0x7586368`）调用 `[self.albumDiskView mas_remakeConstraints:]` 时，`CoreAutoLayout` 抛 `NSInvalidArgumentException: A multiplier of 0 or a nil second item together with a location for the first attribute creates an illegal constraint`（因 `MASViewConstraint -install` 回退 `firstItem.superview` 时为 `nil`）。
 - **待续接（未完成）**：
-  1. 排查 `-[QMGuessYouLikeAlbumInfoView updateConstraints]` 中 `self.albumDiskView.superview == nil` 的根因（为何 `albumDiskView` 未处于父视图中就触发了 `updateConstraints`）。
-  2. 定位并修复 `QQMusic` 的 `libmalloc`（`xzone`）堆损坏（`cache+0x54b150` `memory corruption of free block`、`cache+0x5b3d60` `x22=0`、`cache+0x5bbb14`）及宿主 `memfd` `ENOSPC`（`errno=28`）。
+  1. **最高优先：定位并修复两处跨进程系统级崩溃（非 `QQMusic` 业务代码）**：
+     - **`v1001257 pid=86` 与 `v1001258 pid=85` 完全一致的 worker 崩溃（发生在 QQMusic 业务代码执行之前）**：
+       - `v1001258`（`payloadSha256=7ade5a05626f32b4`）仅对第三方 App 关闭 `MallocXzoneDeferTiny/Small/Large`、`MallocXzoneHugeCacheSize`、`MallocProbGuard` **未消除崩溃**，已回退 `vpm_simulator.cpp`。
+       - 两次崩溃均为 `sig=11`，`pc == lr == <堆指针>`（`0x7dcb2fe280` / `0x7e10b92c60`，`bytes@pc` 为指针数据而非指令）。
+       - 共同寄存器签名：`x26=0x2900004d`、`x14=0x4000000001`、`x15=0x1ffe8400000001`、`x16=cache+0x549490`（已确认是 `free()`）、`x17=cache+0x61f2b4d0`、`x18=cache+0x6de0e960`、`stack@sp[1]=cache+0xafc808`（`CFDictionaryCreateMutable` + `CFDictionaryGetValue` 返回点）。
+       - `v1001258 pid=85` 明确标注 `Apple dyld was entered; original App code did not execute.`。
+     - **`v1001259`（`payloadSha256=1b22049f4e7c2c49`）新捕获 `Spotlight` / `installcoordinationd` / `mobilerepaird` 三进程一致的 `0x5b9xxxxxxx` 崩溃**：
+       - `Args 0x5b9... <src> 0x4000`（16KB 拷贝/映射目标页），`lr=0x6096779840`、`bt=0x6096a46234 <- ... <- cache+0xbfd8671c <- cache+0x2f72f8a8`。
+       - 已在 [signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp#L1351-L1372) 增加 `x29` 损坏时的 `sp` 回溯 `bt=` 诊断回退。
+  2. 排查 `-[QMGuessYouLikeAlbumInfoView updateConstraints]` 中 `self.albumDiskView.superview == nil` 的根因（为何 `albumDiskView` 未处于父视图中就触发了 `updateConstraints`）。
+  3. 继续排查 `QQMusic` 的 `libmalloc`（`xzone`）堆损坏（`cache+0x54b150` `memory corruption of free block`、`cache+0x5b3d60` `x22=0`、`cache+0x5bbb14`）及宿主 `memfd` `ENOSPC`（`errno=28`）。
   3. 排查 `QQMusic` 启动后偶发停留在黑屏+AssistiveTouch 圆点（`59057`–`59121` 字节）的问题。
   4. 验证 `QQMusic` 全部功能与 `60fps+` 帧率。
 

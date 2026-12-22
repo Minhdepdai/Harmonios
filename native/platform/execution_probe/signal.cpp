@@ -1348,19 +1348,27 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     if (!byte) break;
                     faultFormat[i] = byte >= 32 && byte < 127 ? byte : '?';
                 }
-                uint64_t frame = state.regs[29];
-                for (size_t i = 0; i < sizeof(faultFrames) / sizeof(faultFrames[0]); ++i) {
-                    uint64_t record[2];
-                    if (frame & 15 || hm_guest_copy_in(activeGuest, frame,
-                        reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
-                    constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
-                    const uint64_t returnAddress = record[1] & pointerMask;
-                    const uint64_t nextFrame = record[0] & pointerMask;
-                    if (!returnAddress) break;
-                    MarkAppCodeExecuted(returnAddress);
-                    faultFrames[faultFrameCount++] = returnAddress;
-                    if (nextFrame <= frame) break;
-                    frame = nextFrame;
+                auto walkFrames = [&](uint64_t startFrame, bool markApp) {
+                    uint64_t frame = startFrame;
+                    for (size_t i = 0; i < sizeof(faultFrames) / sizeof(faultFrames[0]); ++i) {
+                        uint64_t record[2];
+                        if (frame & 15 || hm_guest_copy_in(activeGuest, frame,
+                            reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
+                        constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
+                        const uint64_t returnAddress = record[1] & pointerMask;
+                        const uint64_t nextFrame = record[0] & pointerMask;
+                        if (!returnAddress) break;
+                        if (markApp) MarkAppCodeExecuted(returnAddress);
+                        faultFrames[faultFrameCount++] = returnAddress;
+                        if (nextFrame <= frame) break;
+                        frame = nextFrame;
+                    }
+                };
+                walkFrames(state.regs[29], true);
+                if (faultFrameCount == 0 && (state.sp & 15) == 0) {
+                    // When x29 is clobbered / non-stack (e.g. pc==lr heap jump),
+                    // walk the live frame chain rooted at sp so bt= is populated.
+                    walkFrames(state.sp, false);
                 }
             }
             if (activeGuest && unsupportedDarwinCall) {
