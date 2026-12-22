@@ -48,15 +48,10 @@ jobs:
             bin: harmonios
             archive: tar.gz
 
-          # macOS
-          - os: macos-14
-            target: x86_64-apple-darwin
-            name: macos-x64
-            bin: harmonios
-            archive: tar.gz
+          # macOS (build both arm64 and x64 on one macos-15 runner)
           - os: macos-15
-            target: aarch64-apple-darwin
-            name: macos-arm64
+            target: aarch64-apple-darwin,x86_64-apple-darwin
+            name: macos
             bin: harmonios
             archive: tar.gz
 
@@ -117,7 +112,7 @@ jobs:
         run: cargo check --locked --lib --manifest-path runtime/Cargo.toml
 
       - name: Run unit tests (native hosts only)
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.name == 'macos' || matrix.target == 'x86_64-pc-windows-msvc'
         run: |
           cargo test --locked --manifest-path tools/converter/Cargo.toml
 
@@ -127,21 +122,44 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
-          cargo build --locked --release --target ${{ matrix.target }} --manifest-path tools/converter/Cargo.toml
+          if [ "${{ matrix.name }}" = "macos" ]; then
+            cargo build --locked --release --target aarch64-apple-darwin --manifest-path tools/converter/Cargo.toml
+            cargo build --locked --release --target x86_64-apple-darwin --manifest-path tools/converter/Cargo.toml
+          else
+            cargo build --locked --release --target ${{ matrix.target }} --manifest-path tools/converter/Cargo.toml
+          fi
 
       - name: Package binary (Unix)
         if: runner.os != 'Windows'
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            PKG_NAME="harmonios-${{ github.ref_name }}-${{ matrix.name }}"
+          if [ "${{ matrix.name }}" = "macos" ]; then
+            mkdir -p macos-dist
+            for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x64"; do
+              RUST_T="${pair%%:*}"
+              DIST_N="${pair##*:}"
+              if [ "${{ github.ref_type }}" = "tag" ]; then
+                PKG_NAME="harmonios-${{ github.ref_name }}-${DIST_N}"
+              else
+                PKG_NAME="harmonios-${DIST_N}"
+              fi
+              rm -rf dist && mkdir -p dist
+              cp "tools/converter/target/${RUST_T}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+              chmod +x "dist/${{ matrix.bin }}"
+              tar -czvf "macos-dist/${PKG_NAME}.tar.gz" -C dist "${{ matrix.bin }}"
+            done
+            echo "ARCHIVE_PATH=macos-dist/*.tar.gz" >> $GITHUB_ENV
           else
-            PKG_NAME="harmonios-${{ matrix.name }}"
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              PKG_NAME="harmonios-${{ github.ref_name }}-${{ matrix.name }}"
+            else
+              PKG_NAME="harmonios-${{ matrix.name }}"
+            fi
+            mkdir -p dist
+            cp "tools/converter/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+            chmod +x "dist/${{ matrix.bin }}"
+            tar -czvf "${PKG_NAME}.tar.gz" -C dist "${{ matrix.bin }}"
+            echo "ARCHIVE_PATH=${PKG_NAME}.tar.gz" >> $GITHUB_ENV
           fi
-          mkdir -p dist
-          cp "tools/converter/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          chmod +x "dist/${{ matrix.bin }}"
-          tar -czvf "${PKG_NAME}.tar.gz" -C dist "${{ matrix.bin }}"
-          echo "ARCHIVE_PATH=${PKG_NAME}.tar.gz" >> $GITHUB_ENV
 
       - name: Package binary (Windows)
         if: runner.os == 'Windows'
@@ -192,8 +210,8 @@ jobs:
             nsh_target: linux
             archive: tar.gz
 
-          # macOS (build both arm64 and x64 on one runner to avoid macos-latest pool contention)
-          - os: macos-14
+          # macOS (build both arm64 and x64 on one macos-15 runner)
+          - os: macos-15
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             name: macos
             nsh_target: macos
