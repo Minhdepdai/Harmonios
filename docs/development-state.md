@@ -1,3 +1,10 @@
+### 2026-12-22 新增 `audio_kit.cpp` `AudioQueue` 输出桥接（`OH_AudioRenderer`）（`MRT-AL10` `v1001273`）
+
+- **已实现并部署（`v1001273`, `hmruntime payloadSha256=68852f261c8ed8ce`）**：
+  - 在 [audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp) 新增 `AudioQueue` 输出桥接（`NewOutput` / `AllocateBuffer` / `AllocateBufferWithPacketDescriptions` / `FreeBuffer` / `EnqueueBuffer` / `Start` / `Pause` / `Stop` / `Flush` / `Reset` / `Dispose` / `GetCurrentTime` / Property / Parameter / Listener），后端接入 `OH_AudioRenderer`（`48000 Hz`, `S16LE`, `AUDIOSTREAM_USAGE_MUSIC`, `FAST`）与独立回调线程。
+  - **真机验证（`QQMusic` `pid=88`）**：`Patched 28 AudioUnit GOT entries`（原 `11` + 新增 `17` 个 `AudioQueue*` 入口全部成功挂载）；点击播放后仍触发 `SetAudioSessionActive active=1`（3 次），但 `AudioQueueNewOutput` / `AudioQueueStart` / `AudioOutputUnitStart` / `AVPlayer play` 均未被调用，播放器保持暂停并在 ~43s 后自动从 `爱情废柴 - 周杰伦 [VIP]` 切换至 `几分之几 - 卢广仲 [VIP]`（期间已成功收到 `GetEVkey.CgiGetTempVkey104` `200 OK`）。
+  - 同时发现 `QQMusic` 内部上报 `dns_request_v2 music.y.qq.com -1004 ip_connect_error 112.90.80.82`（以及后续 `getaddrinfo(gd.unicommusic.gtimg.com, null) -> ok count=2`）。
+
 ### 2026-12-22 修复 `opengles_kit.cpp` 多上下文共享 PBuffer 与 `dlsym` 拦截，消除 `libpag` `GLInterface` 报错（`MRT-AL10` `v1001272`）
 
 - **已修复并真机验证（`v1001272`, `hmruntime payloadSha256=e0099faecb2af869`）**：

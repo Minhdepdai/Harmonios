@@ -15,6 +15,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #if defined(__OHOS__)
 #include <ohaudio/native_audio_session_manager.h>
@@ -2308,6 +2309,515 @@ void HookAvAudioPlayerDealloc(void *self, void *)
     }
 }
 
+// ---------------------------------------------------------------------------
+// AudioQueue output bridge (backed by OH_AudioRenderer)
+// ---------------------------------------------------------------------------
+
+struct CaAudioQueueBuffer {
+    uint32_t mAudioDataBytesCapacity;
+    uint32_t mPad0;
+    void    *mAudioData;
+    uint32_t mAudioDataByteSize;
+    uint32_t mPad1;
+    void    *mUserData;
+    uint32_t mPacketDescriptionCapacity;
+    uint32_t mPad2;
+    void    *mPacketDescriptions;
+    uint32_t mPacketDescriptionCount;
+    uint32_t mPad3;
+};
+static_assert(offsetof(CaAudioQueueBuffer, mAudioData) == 8, "AQB mAudioData");
+static_assert(offsetof(CaAudioQueueBuffer, mAudioDataByteSize) == 16, "AQB mAudioDataByteSize");
+static_assert(offsetof(CaAudioQueueBuffer, mUserData) == 24, "AQB mUserData");
+
+using CaAudioQueueOutputCb = void (*)(void *inUserData, void *inAQ, CaAudioQueueBuffer *inBuffer);
+
+constexpr uint32_t kHmAudioQueueMagic = 0x484d4151U; // 'HMAQ'
+constexpr uint32_t kAqPropIsRunning = 0x6171726eU;   // 'aqrn'
+constexpr uint32_t kAqPropCurrentLevelMeter = 0x61716c6dU; // 'aqlm'
+constexpr uint32_t kAqPropStreamDesc = 0x61716674U;  // 'aqft'
+
+struct HmAudioQueue {
+    uint32_t magic = kHmAudioQueueMagic;
+    uint64_t guestBegin = 0;
+    CaAudioStreamBasicDescription format {};
+    CaAudioQueueOutputCb callback = nullptr;
+    void *userData = nullptr;
+    void *ohRenderer = nullptr;
+    int32_t ohRate = 48000;
+    int32_t ohChannels = 2;
+    float volume = 1.0f;
+    bool running = false;
+    bool paused = false;
+    std::atomic<bool> stopFlag {false};
+    std::atomic<bool> cbThreadRunning {false};
+    bool cbThreadExited = true;
+    uint64_t playedGuestFrames = 0;
+    double resampleFrac = 0.0;
+    int16_t resamplePrev[2] {0, 0};
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::vector<CaAudioQueueBuffer *> queued;
+    std::vector<CaAudioQueueBuffer *> completed;
+    std::vector<CaAudioQueueBuffer *> ownedBuffers;
+    std::vector<int16_t> pcmQueue;
+    size_t pcmRead = 0;
+};
+
+std::mutex gAudioQueuesMutex;
+std::unordered_set<HmAudioQueue *> gAudioQueues;
+
+bool IsHmAudioQueue(void *aq)
+{
+    if (!aq) return false;
+    std::lock_guard<std::mutex> lock(gAudioQueuesMutex);
+    return gAudioQueues.count(static_cast<HmAudioQueue *>(aq)) > 0;
+}
+
+void AppendAqBufferPcmLocked(HmAudioQueue *q, const CaAudioQueueBuffer *buf)
+{
+    if (!buf || !buf->mAudioData || buf->mAudioDataByteSize == 0) return;
+    if (q->format.mFormatID != kCaAudioFormatLinearPCM) return;
+    const uint32_t srcCh = q->format.mChannelsPerFrame > 0 ? q->format.mChannelsPerFrame : 2;
+    const uint32_t dstCh = static_cast<uint32_t>(q->ohChannels);
+    const uint32_t bits = q->format.mBitsPerChannel;
+    const bool isFloat = (q->format.mFormatFlags & kCaFormatFlagIsFloat) != 0;
+    const bool isNonInterleaved = (q->format.mFormatFlags & kCaFormatFlagIsNonInterleaved) != 0;
+    const uint32_t sampleBytes = (bits == 32) ? 4 : (bits == 16 ? 2 : 0);
+    if (sampleBytes == 0 || isNonInterleaved) return;
+    const size_t frameBytes = static_cast<size_t>(sampleBytes) * srcCh;
+    const size_t frames = buf->mAudioDataByteSize / frameBytes;
+    if (frames == 0) return;
+
+    const uint8_t *raw = static_cast<const uint8_t *>(buf->mAudioData);
+    auto readSample = [&](size_t frame, uint32_t ch) -> int16_t {
+        const size_t idx = (frame * srcCh + std::min(ch, srcCh - 1)) * sampleBytes;
+        if (isFloat && bits == 32) {
+            float f = 0.0f;
+            std::memcpy(&f, raw + idx, 4);
+            f *= q->volume;
+            if (f > 1.0f) f = 1.0f;
+            if (f < -1.0f) f = -1.0f;
+            return static_cast<int16_t>(f * 32767.0f);
+        }
+        if (!isFloat && bits == 16) {
+            int16_t s = 0;
+            std::memcpy(&s, raw + idx, 2);
+            if (q->volume < 0.999f || q->volume > 1.001f) {
+                float f = static_cast<float>(s) * q->volume;
+                if (f > 32767.0f) f = 32767.0f;
+                if (f < -32768.0f) f = -32768.0f;
+                return static_cast<int16_t>(f);
+            }
+            return s;
+        }
+        return 0;
+    };
+
+    if (q->pcmRead > 0 && q->pcmRead >= q->pcmQueue.size()) {
+        q->pcmQueue.clear();
+        q->pcmRead = 0;
+    } else if (q->pcmRead > 16384U) {
+        q->pcmQueue.erase(q->pcmQueue.begin(), q->pcmQueue.begin() + static_cast<ptrdiff_t>(q->pcmRead));
+        q->pcmRead = 0;
+    }
+    const double srcRate = q->format.mSampleRate >= 8000.0 ? q->format.mSampleRate : 44100.0;
+    const double step = srcRate / static_cast<double>(q->ohRate);
+    if (std::fabs(step - 1.0) < 0.001) {
+        const size_t oldSz = q->pcmQueue.size();
+        q->pcmQueue.resize(oldSz + frames * dstCh);
+        for (size_t i = 0; i < frames; ++i) {
+            for (uint32_t c = 0; c < dstCh; ++c) {
+                q->pcmQueue[oldSz + i * dstCh + c] = readSample(i, c);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < frames; ++i) {
+            int16_t cur[2] { readSample(i, 0), readSample(i, dstCh > 1 ? 1 : 0) };
+            while (q->resampleFrac < 1.0) {
+                const float t = static_cast<float>(q->resampleFrac);
+                for (uint32_t c = 0; c < dstCh; ++c) {
+                    const float v = static_cast<float>(q->resamplePrev[c]) * (1.0f - t) +
+                                    static_cast<float>(cur[c]) * t;
+                    q->pcmQueue.push_back(static_cast<int16_t>(v));
+                }
+                q->resampleFrac += step;
+            }
+            q->resampleFrac -= 1.0;
+            q->resamplePrev[0] = cur[0];
+            q->resamplePrev[1] = cur[1];
+        }
+    }
+    q->playedGuestFrames += frames;
+}
+
+int32_t OhAudioAqWriteDataCb(void *, void *userData, void *buffer, int32_t length)
+{
+    if (!userData || !buffer || length <= 0) return 0;
+    auto *q = static_cast<HmAudioQueue *>(userData);
+    int16_t *dst = static_cast<int16_t *>(buffer);
+    const size_t wantSamples = static_cast<size_t>(length) / sizeof(int16_t);
+    size_t written = 0;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(q->mtx);
+        while (written < wantSamples) {
+            const size_t avail = q->pcmQueue.size() > q->pcmRead ? (q->pcmQueue.size() - q->pcmRead) : 0;
+            if (avail > 0) {
+                const size_t take = std::min(avail, wantSamples - written);
+                std::memcpy(dst + written, q->pcmQueue.data() + q->pcmRead, take * sizeof(int16_t));
+                q->pcmRead += take;
+                written += take;
+                if (q->pcmRead >= q->pcmQueue.size()) {
+                    q->pcmQueue.clear();
+                    q->pcmRead = 0;
+                }
+                continue;
+            }
+            if (!q->running || q->paused || q->queued.empty()) {
+                break;
+            }
+            CaAudioQueueBuffer *nextBuf = q->queued.front();
+            q->queued.erase(q->queued.begin());
+            AppendAqBufferPcmLocked(q, nextBuf);
+            q->completed.push_back(nextBuf);
+            notify = true;
+        }
+    }
+    if (written < wantSamples) {
+        std::memset(dst + written, 0, (wantSamples - written) * sizeof(int16_t));
+    }
+    if (notify) q->cv.notify_all();
+    return 0;
+}
+
+void *AudioQueueCbThreadMain(void *arg)
+{
+    auto *q = static_cast<HmAudioQueue *>(arg);
+    if (!q) return nullptr;
+    for (;;) {
+        CaAudioQueueBuffer *buf = nullptr;
+        CaAudioQueueOutputCb cb = nullptr;
+        void *ud = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(q->mtx);
+            q->cv.wait_for(lock, std::chrono::milliseconds(50), [&] {
+                return q->stopFlag.load(std::memory_order_acquire) || !q->completed.empty();
+            });
+            if (q->stopFlag.load(std::memory_order_acquire) && q->completed.empty()) {
+                q->cbThreadRunning.store(false, std::memory_order_release);
+                q->cbThreadExited = true;
+                return nullptr;
+            }
+            if (!q->completed.empty()) {
+                buf = q->completed.front();
+                q->completed.erase(q->completed.begin());
+                cb = q->callback;
+                ud = q->userData;
+            }
+        }
+        if (buf && cb) {
+            cb(ud, q, buf);
+        }
+    }
+}
+
+int32_t HookAudioQueueNewOutput(
+    const CaAudioStreamBasicDescription *inFormat,
+    CaAudioQueueOutputCb inCallbackProc,
+    void *inUserData,
+    void *,
+    void *,
+    uint32_t,
+    void **outAQ)
+{
+    GuestX18Guard guard;
+    if (!inFormat || !outAQ) return -50;
+    auto *q = new HmAudioQueue();
+    q->guestBegin = CurrentSession().g_guestBegin;
+    q->format = *inFormat;
+    q->callback = inCallbackProc;
+    q->userData = inUserData;
+    q->ohChannels = (inFormat->mChannelsPerFrame == 1) ? 1 : 2;
+    {
+        std::lock_guard<std::mutex> lock(gAudioQueuesMutex);
+        gAudioQueues.insert(q);
+    }
+    *outAQ = q;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+        "AudioQueueNewOutput aq=%{public}p fmt=0x%{public}x rate=%{public}.0f ch=%{public}u bits=%{public}u flags=0x%{public}x",
+        q, inFormat->mFormatID, inFormat->mSampleRate, inFormat->mChannelsPerFrame,
+        inFormat->mBitsPerChannel, inFormat->mFormatFlags);
+    return 0;
+}
+
+int32_t HookAudioQueueAllocateBuffer(void *inAQ, uint32_t inBufferByteSize, CaAudioQueueBuffer **outBuffer)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ) || !outBuffer || inBufferByteSize == 0) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    auto *buf = new CaAudioQueueBuffer {};
+    buf->mAudioDataBytesCapacity = inBufferByteSize;
+    buf->mAudioData = std::calloc(1, inBufferByteSize);
+    if (!buf->mAudioData) {
+        delete buf;
+        return -108;
+    }
+    {
+        std::lock_guard<std::mutex> lock(q->mtx);
+        q->ownedBuffers.push_back(buf);
+    }
+    *outBuffer = buf;
+    return 0;
+}
+
+int32_t HookAudioQueueAllocateBufferWithPacketDescriptions(
+    void *inAQ, uint32_t inBufferByteSize, uint32_t inNumberPacketDescriptions, CaAudioQueueBuffer **outBuffer)
+{
+    const int32_t rc = HookAudioQueueAllocateBuffer(inAQ, inBufferByteSize, outBuffer);
+    if (rc == 0 && outBuffer && *outBuffer && inNumberPacketDescriptions > 0) {
+        (*outBuffer)->mPacketDescriptionCapacity = inNumberPacketDescriptions;
+        (*outBuffer)->mPacketDescriptions = std::calloc(inNumberPacketDescriptions, 16);
+    }
+    return rc;
+}
+
+int32_t HookAudioQueueFreeBuffer(void *inAQ, CaAudioQueueBuffer *inBuffer)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ) || !inBuffer) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    {
+        std::lock_guard<std::mutex> lock(q->mtx);
+        auto it = std::find(q->ownedBuffers.begin(), q->ownedBuffers.end(), inBuffer);
+        if (it == q->ownedBuffers.end()) return 0;
+        q->ownedBuffers.erase(it);
+    }
+    std::free(inBuffer->mAudioData);
+    std::free(inBuffer->mPacketDescriptions);
+    delete inBuffer;
+    return 0;
+}
+
+int32_t HookAudioQueueEnqueueBuffer(
+    void *inAQ, CaAudioQueueBuffer *inBuffer, uint32_t, const void *)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ) || !inBuffer) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    static std::atomic<uint32_t> enqLogs {0};
+    if (enqLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+            "AudioQueueEnqueueBuffer aq=%{public}p buf=%{public}p bytes=%{public}u",
+            q, inBuffer, inBuffer->mAudioDataByteSize);
+    }
+    {
+        std::lock_guard<std::mutex> lock(q->mtx);
+        q->queued.push_back(inBuffer);
+    }
+    q->cv.notify_all();
+    return 0;
+}
+
+int32_t HookAudioQueueStart(void *inAQ, const CaAudioTimeStamp *)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ)) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    q->paused = false;
+    q->running = true;
+    q->stopFlag.store(false, std::memory_order_release);
+
+    if (q->cbThreadExited && q->callback) {
+        using DlsymFn = void *(*)(void *, const char *);
+        using PthreadCreateFn = int (*)(void **, const void *, void *(*)(void *), void *);
+        using PthreadDetachFn = int (*)(void *);
+        if (const auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"))) {
+            void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+            const auto ptCreate = reinterpret_cast<PthreadCreateFn>(
+                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "pthread_create"))));
+            const auto ptDetach = reinterpret_cast<PthreadDetachFn>(
+                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "pthread_detach"))));
+            if (ptCreate) {
+                q->cbThreadExited = false;
+                q->cbThreadRunning.store(true, std::memory_order_release);
+                void *guestTid = nullptr;
+                SyncCurrentGuestX18();
+                if (ptCreate(&guestTid, nullptr, &AudioQueueCbThreadMain, q) == 0) {
+                    if (ptDetach && guestTid) {
+                        SyncCurrentGuestX18();
+                        ptDetach(guestTid);
+                    }
+                } else {
+                    q->cbThreadRunning.store(false, std::memory_order_release);
+                    q->cbThreadExited = true;
+                }
+            }
+        }
+    }
+
+    int32_t genRes = -1, startRes = -1;
+    auto &b = AudioBackend();
+    b.EnsureLoaded();
+    if (!q->ohRenderer && b.audioBuilderCreate && b.audioBuilderGenRenderer &&
+        b.audioRendererStart && b.audioBuilderSetWriteCb) {
+        void *builder = nullptr;
+        if (b.audioBuilderCreate(&builder, 1 /* AUDIOSTREAM_TYPE_RENDERER */) == 0 && builder) {
+            if (b.audioBuilderSetRate) b.audioBuilderSetRate(builder, q->ohRate);
+            if (b.audioBuilderSetChannels) b.audioBuilderSetChannels(builder, q->ohChannels);
+            if (b.audioBuilderSetFormat) b.audioBuilderSetFormat(builder, 1 /* AUDIOSTREAM_SAMPLE_S16LE */);
+            if (b.audioBuilderSetRendererInfo) b.audioBuilderSetRendererInfo(builder, 2 /* AUDIOSTREAM_USAGE_MUSIC */);
+            if (b.audioBuilderSetLatencyMode) b.audioBuilderSetLatencyMode(builder, 1 /* AUDIOSTREAM_LATENCY_MODE_FAST */);
+            b.audioBuilderSetWriteCb(builder, OhAudioAqWriteDataCb, q);
+            void *renderer = nullptr;
+            genRes = b.audioBuilderGenRenderer(builder, &renderer);
+            if (b.audioBuilderDestroy) b.audioBuilderDestroy(builder);
+            if (genRes == 0 && renderer) {
+                q->ohRenderer = renderer;
+                startRes = b.audioRendererStart(renderer);
+            }
+        }
+    } else if (q->ohRenderer && b.audioRendererStart) {
+        startRes = b.audioRendererStart(q->ohRenderer);
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+        "AudioQueueStart aq=%{public}p rate=%{public}.0f ohRate=%{public}d ch=%{public}d gen=%{public}d start=%{public}d",
+        q, q->format.mSampleRate, q->ohRate, q->ohChannels, genRes, startRes);
+    return 0;
+}
+
+int32_t HookAudioQueuePause(void *inAQ)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ)) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    q->paused = true;
+    auto &b = AudioBackend();
+    if (q->ohRenderer && b.audioRendererPause) b.audioRendererPause(q->ohRenderer);
+    return 0;
+}
+
+int32_t HookAudioQueueStop(void *inAQ, uint8_t)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ)) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    q->running = false;
+    q->paused = false;
+    q->stopFlag.store(true, std::memory_order_release);
+    auto &b = AudioBackend();
+    if (q->ohRenderer && b.audioRendererStop) b.audioRendererStop(q->ohRenderer);
+    {
+        std::lock_guard<std::mutex> lock(q->mtx);
+        q->pcmQueue.clear();
+        q->pcmRead = 0;
+        for (auto *buf : q->queued) q->completed.push_back(buf);
+        q->queued.clear();
+    }
+    q->cv.notify_all();
+    return 0;
+}
+
+int32_t HookAudioQueueFlush(void *) { return 0; }
+
+int32_t HookAudioQueueReset(void *inAQ)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ)) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    {
+        std::lock_guard<std::mutex> lock(q->mtx);
+        q->pcmQueue.clear();
+        q->pcmRead = 0;
+        q->queued.clear();
+        q->playedGuestFrames = 0;
+    }
+    return 0;
+}
+
+int32_t HookAudioQueueDispose(void *inAQ, uint8_t)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ)) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    HookAudioQueueStop(inAQ, 1);
+    auto &b = AudioBackend();
+    if (q->ohRenderer && b.audioRendererRelease) {
+        b.audioRendererRelease(q->ohRenderer);
+        q->ohRenderer = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gAudioQueuesMutex);
+        gAudioQueues.erase(q);
+    }
+    for (auto *buf : q->ownedBuffers) {
+        std::free(buf->mAudioData);
+        std::free(buf->mPacketDescriptions);
+        delete buf;
+    }
+    q->ownedBuffers.clear();
+    delete q;
+    return 0;
+}
+
+int32_t HookAudioQueueGetCurrentTime(void *inAQ, void *, CaAudioTimeStamp *outTimeStamp, uint8_t *)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ) || !outTimeStamp) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    std::memset(outTimeStamp, 0, sizeof(*outTimeStamp));
+    outTimeStamp->mSampleTime = static_cast<double>(q->playedGuestFrames);
+    outTimeStamp->mFlags = 1U; // kAudioTimeStampSampleTimeValid
+    return 0;
+}
+
+int32_t HookAudioQueueGetProperty(void *inAQ, uint32_t inID, void *outData, uint32_t *ioDataSize)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ) || !outData || !ioDataSize) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    if (inID == kAqPropIsRunning && *ioDataSize >= 4) {
+        const uint32_t v = (q->running && !q->paused) ? 1U : 0U;
+        std::memcpy(outData, &v, 4);
+        *ioDataSize = 4;
+        return 0;
+    }
+    if (inID == kAqPropStreamDesc && *ioDataSize >= sizeof(q->format)) {
+        std::memcpy(outData, &q->format, sizeof(q->format));
+        *ioDataSize = sizeof(q->format);
+        return 0;
+    }
+    if (inID == kAqPropCurrentLevelMeter && *ioDataSize >= 8) {
+        std::memset(outData, 0, *ioDataSize);
+        return 0;
+    }
+    return 0;
+}
+
+int32_t HookAudioQueueSetProperty(void *, uint32_t, const void *, uint32_t) { return 0; }
+
+int32_t HookAudioQueueGetParameter(void *inAQ, uint32_t inParamID, float *outValue)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ) || !outValue) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    *outValue = (inParamID == 1U) ? q->volume : 0.0f;
+    return 0;
+}
+
+int32_t HookAudioQueueSetParameter(void *inAQ, uint32_t inParamID, float inValue)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioQueue(inAQ)) return -50;
+    auto *q = static_cast<HmAudioQueue *>(inAQ);
+    if (inParamID == 1U) q->volume = std::max(0.0f, std::min(inValue, 2.0f));
+    return 0;
+}
+
+int32_t HookAudioQueueAddPropertyListener(void *, uint32_t, void *, void *) { return 0; }
+int32_t HookAudioQueueRemovePropertyListener(void *, uint32_t, void *, void *) { return 0; }
+
 void InstallAudioUnitGotHooks()
 {
     auto &ag = gAudioGuest.current();
@@ -2354,6 +2864,31 @@ void InstallAudioUnitGotHooks()
     reg("AudioUnitReset", reinterpret_cast<void *>(&HookAudioUnitReset), ag.origAudioUnitReset);
     reg("AudioOutputUnitStart", reinterpret_cast<void *>(&HookAudioOutputUnitStart), ag.origAudioOutputStart);
     reg("AudioOutputUnitStop", reinterpret_cast<void *>(&HookAudioOutputUnitStop), ag.origAudioOutputStop);
+
+    auto regAq = [&](const char *sym, void *hook) {
+        if (void *p = dlsymFn(rtldDefault, sym)) {
+            const uint64_t addr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(p));
+            if (addr) patchMap[addr] = hook;
+        }
+    };
+    regAq("AudioQueueNewOutput", reinterpret_cast<void *>(&HookAudioQueueNewOutput));
+    regAq("AudioQueueAllocateBuffer", reinterpret_cast<void *>(&HookAudioQueueAllocateBuffer));
+    regAq("AudioQueueAllocateBufferWithPacketDescriptions", reinterpret_cast<void *>(&HookAudioQueueAllocateBufferWithPacketDescriptions));
+    regAq("AudioQueueFreeBuffer", reinterpret_cast<void *>(&HookAudioQueueFreeBuffer));
+    regAq("AudioQueueEnqueueBuffer", reinterpret_cast<void *>(&HookAudioQueueEnqueueBuffer));
+    regAq("AudioQueueStart", reinterpret_cast<void *>(&HookAudioQueueStart));
+    regAq("AudioQueuePause", reinterpret_cast<void *>(&HookAudioQueuePause));
+    regAq("AudioQueueStop", reinterpret_cast<void *>(&HookAudioQueueStop));
+    regAq("AudioQueueFlush", reinterpret_cast<void *>(&HookAudioQueueFlush));
+    regAq("AudioQueueReset", reinterpret_cast<void *>(&HookAudioQueueReset));
+    regAq("AudioQueueDispose", reinterpret_cast<void *>(&HookAudioQueueDispose));
+    regAq("AudioQueueGetCurrentTime", reinterpret_cast<void *>(&HookAudioQueueGetCurrentTime));
+    regAq("AudioQueueGetProperty", reinterpret_cast<void *>(&HookAudioQueueGetProperty));
+    regAq("AudioQueueSetProperty", reinterpret_cast<void *>(&HookAudioQueueSetProperty));
+    regAq("AudioQueueGetParameter", reinterpret_cast<void *>(&HookAudioQueueGetParameter));
+    regAq("AudioQueueSetParameter", reinterpret_cast<void *>(&HookAudioQueueSetParameter));
+    regAq("AudioQueueAddPropertyListener", reinterpret_cast<void *>(&HookAudioQueueAddPropertyListener));
+    regAq("AudioQueueRemovePropertyListener", reinterpret_cast<void *>(&HookAudioQueueRemovePropertyListener));
 
     if (patchMap.empty()) return;
     const uint32_t count = imgCountFn();
