@@ -808,7 +808,7 @@ const SHELL_BUILTINS: &[&str] = &[
     "base64", "basename", "cat", "cd", "clear", "cp", "cut", "date", "df", "dirname", "echo", "env", "exit",
     "export", "false", "file", "find", "free", "grep", "head", "help", "hexdump", "history",
     "hostname", "id", "input", "kill", "killall", "launchctl", "log", "logout", "ls", "mkdir",
-    "mv", "open", "pgrep", "pkill", "pmap", "printf", "ps", "pwd", "reset", "rm", "seq", "simctl",
+    "mv", "open", "pgrep", "pkill", "pmap", "printf", "probe", "ps", "pwd", "reset", "rm", "seq", "simctl",
     "sleep", "sort", "stat", "stty", "sw_vers", "sysctl", "tail", "top", "touch", "tr", "true",
     "uiopen", "uname", "uniq", "unset", "uptime", "vm_stat", "vmmap", "wc", "which", "whoami",
     "wm", "xcrun",
@@ -1523,49 +1523,59 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
                 .to_string(),
         ),
         "sw_vers" => {
+            let ver = super::sysctl::current_os_version();
+            let build = super::sysctl::current_os_build();
             if args.iter().any(|a| a == "-productName") {
                 (true, "iPhone OS\n".to_string())
             } else if args.iter().any(|a| a == "-productVersion") {
-                (true, "27.0\n".to_string())
+                (true, format!("{ver}\n"))
             } else if args.iter().any(|a| a == "-buildVersion") {
-                (true, "24A437\n".to_string())
+                (true, format!("{build}\n"))
             } else {
                 (
                     true,
-                    "ProductName:\t\tiPhone OS\nProductVersion:\t\t27.0\nBuildVersion:\t\t24A437\n"
-                        .to_string(),
+                    format!(
+                        "ProductName:\t\tiPhone OS\nProductVersion:\t\t{ver}\nBuildVersion:\t\t{build}\n"
+                    ),
                 )
             }
         }
         "uname" => {
+            let rel = super::sysctl::current_os_release();
+            let machine = super::sysctl::current_machine();
+            let kver = super::sysctl::current_kernel_version();
             let flags: String = args[1..]
                 .iter()
                 .filter(|a| a.starts_with('-'))
                 .cloned()
                 .collect();
             let out = if flags.contains('a') {
-                "Darwin iPhone 27.0.0 Darwin Kernel Version 27.0.0: Thu Sep 10 13:05:00 PDT 2026; root:xnu-11417.0.0~1/RELEASE_ARM64_T8130 iPhone17,1\n"
+                format!("Darwin iPhone {rel} {kver} {machine}\n")
             } else if flags.contains('m') {
-                "iPhone17,1\n"
+                format!("{machine}\n")
             } else if flags.contains('p') {
-                "arm\n"
+                "arm\n".to_string()
             } else if flags.contains('r') {
-                "27.0.0\n"
+                format!("{rel}\n")
             } else if flags.contains('n') {
-                "iPhone\n"
+                "iPhone\n".to_string()
             } else {
-                "Darwin\n"
+                "Darwin\n".to_string()
             };
-            (true, out.to_string())
+            (true, out)
         }
         "sysctl" => {
+            let rel = super::sysctl::current_os_release();
+            let build = super::sysctl::current_os_build();
+            let machine = super::sysctl::current_machine();
+            let board = super::sysctl::current_board();
             let table: &[(&str, &str)] = &[
                 ("kern.ostype", "Darwin"),
-                ("kern.osrelease", "27.0.0"),
-                ("kern.osversion", "24A437"),
+                ("kern.osrelease", rel.as_str()),
+                ("kern.osversion", build.as_str()),
                 ("kern.hostname", "iPhone"),
-                ("hw.machine", "iPhone17,1"),
-                ("hw.model", "D93AP"),
+                ("hw.machine", machine.as_str()),
+                ("hw.model", board.as_str()),
                 ("hw.ncpu", "8"),
                 ("hw.activecpu", "8"),
                 ("hw.pagesize", "16384"),
@@ -1681,6 +1691,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
         "vm_stat" => cmd_vm_stat(),
         "vmmap" | "pmap" => cmd_vmmap(cmd, st),
         "peek" => cmd_peek(args, st),
+        "probe" => cmd_probe(args, st),
         "wm" => cmd_wm(args, st),
         "input" => cmd_input(args, st),
         "open" | "uiopen" => cmd_open_app(cmd, args, st),
@@ -2844,10 +2855,12 @@ fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String) {
             let mem = super::sysctl::host_memory_pressure_snapshot();
             let dm = super::iokit_sim::render_display_metrics();
             let ios_root = super::vpm_proc::ios_root();
+            let os_ver = super::sysctl::current_os_version();
+            let machine = super::sysctl::current_machine();
             (
                 true,
                 format!(
-                    "device:         iPhone (iOS 27.0 / iPhone17,1)\n\
+                    "device:         iPhone (iOS {os_ver} / {machine})\n\
                      display:        {}x{} px (render {}x{}, @{}x, {} ppi)\n\
                      ios_root:       {}\n\
                      live_procs:     {}\n\
@@ -3438,6 +3451,237 @@ fn cmd_peek(args: &[String], st: &mut ShellState) -> (bool, String) {
         }
         out.push('\n');
     }
+    (true, out)
+}
+
+#[cfg(unix)]
+fn probe_shell_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:=+*?[]@".contains(c))
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+fn probe_exec_native(pid: u32, cmdline: &str) -> (i32, String) {
+    #[cfg(any(target_env = "ohos", target_os = "android"))]
+    unsafe {
+        extern "C" {
+            fn hm_probe_exec(
+                pid: u32,
+                cmdline: *const std::os::raw::c_char,
+                out: *mut std::os::raw::c_char,
+                out_cap: usize,
+            ) -> i32;
+        }
+        let c_cmd = std::ffi::CString::new(cmdline).unwrap_or_default();
+        let mut buf = vec![0u8; 65536];
+        let rc = hm_probe_exec(
+            pid,
+            c_cmd.as_ptr(),
+            buf.as_mut_ptr() as *mut std::os::raw::c_char,
+            buf.len(),
+        );
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..nul]).into_owned();
+        (rc, text)
+    }
+    #[cfg(not(any(target_env = "ohos", target_os = "android")))]
+    {
+        let _ = (pid, cmdline);
+        (1, "probe: native agent unavailable on this target\n".to_string())
+    }
+}
+
+#[cfg(unix)]
+fn probe_resolve_target(spec: &str) -> Result<u32, String> {
+    if let Ok(pid) = spec.parse::<u32>() {
+        return Ok(pid);
+    }
+    let needle = spec.to_ascii_lowercase();
+    let procs = super::vpm_proc::snapshot_processes();
+    let mut exact = Vec::new();
+    let mut fuzzy = Vec::new();
+    for p in &procs {
+        let base = p.executable.rsplit('/').next().unwrap_or(&p.executable);
+        if base.eq_ignore_ascii_case(&needle) {
+            exact.push((p.pid, base.to_string(), p.executable.clone()));
+        } else if base.to_ascii_lowercase().contains(&needle)
+            || p.executable.to_ascii_lowercase().contains(&needle)
+        {
+            fuzzy.push((p.pid, base.to_string(), p.executable.clone()));
+        }
+    }
+    if exact.len() == 1 {
+        return Ok(exact[0].0);
+    }
+    if exact.is_empty() && fuzzy.len() == 1 {
+        return Ok(fuzzy[0].0);
+    }
+    let mut matches = if !exact.is_empty() { exact } else { fuzzy };
+    if matches.is_empty() {
+        let mut msg = format!("probe: no live process matches '{spec}'.");
+        if !procs.is_empty() {
+            let sample: Vec<String> = procs
+                .iter()
+                .take(8)
+                .map(|p| format!("{}({})", p.executable.rsplit('/').next().unwrap_or(&p.executable), p.pid))
+                .collect();
+            msg.push_str(&format!(" live: {}", sample.join(", ")));
+        }
+        msg.push('\n');
+        return Err(msg);
+    }
+    matches.truncate(8);
+    let list: Vec<String> = matches.iter().map(|(pid, base, _)| format!("{pid} {base}")).collect();
+    Err(format!("probe: ambiguous target '{spec}': {}\n", list.join(", ")))
+}
+
+#[cfg(unix)]
+fn cmd_probe(args: &[String], st: &mut ShellState) -> (bool, String) {
+    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("help");
+    let json = args.iter().any(|a| a == "--json");
+    if sub == "help" || sub == "-h" || sub == "--help" {
+        let (rc, out) = probe_exec_native(0, "help");
+        st.last_status = rc;
+        return (true, out);
+    }
+    if sub == "ps" {
+        let filter = args
+            .iter()
+            .skip(2)
+            .find(|a| !a.starts_with('-'))
+            .map(|s| s.to_ascii_lowercase());
+        let mut procs = super::vpm_proc::snapshot_processes();
+        procs.sort_by_key(|p| p.pid);
+        if let Some(ref f) = filter {
+            procs.retain(|p| {
+                p.executable.to_ascii_lowercase().contains(f)
+                    || p.pid.to_string().contains(f)
+            });
+        }
+        if json {
+            let items: Vec<String> = procs
+                .iter()
+                .map(|p| {
+                    let base = p.executable.rsplit('/').next().unwrap_or(&p.executable);
+                    let esc_name = base.replace('\\', "\\\\").replace('"', "\\\"");
+                    let esc_exe = p.executable.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("{{\"pid\":{},\"ppid\":{},\"name\":\"{esc_name}\",\"exe\":\"{esc_exe}\"}}", p.pid, p.ppid)
+                })
+                .collect();
+            return (true, format!("{{\"processes\":[{}]}}\n", items.join(",")));
+        }
+        let mut out = String::new();
+        for p in &procs {
+            let base = p.executable.rsplit('/').next().unwrap_or(&p.executable);
+            out.push_str(&format!("{:>5} {:>5} {} ({})\n", p.pid, p.ppid, base, p.executable));
+        }
+        if out.is_empty() {
+            out.push_str("(no matching processes)\n");
+        }
+        return (true, out);
+    }
+    if sub == "rm" || sub == "clear" {
+        let cmdline = args[1..]
+            .iter()
+            .map(|a| probe_shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (rc, out) = probe_exec_native(0, &cmdline);
+        st.last_status = rc;
+        return (true, out);
+    }
+    if sub == "list" {
+        let target_arg = args.iter().skip(2).find(|a| !a.starts_with('-'));
+        let pid = match target_arg {
+            Some(spec) => match probe_resolve_target(spec) {
+                Ok(p) => p,
+                Err(e) => {
+                    st.last_status = 1;
+                    return (true, e);
+                }
+            },
+            None => 0,
+        };
+        let cmdline = if json { "list --json" } else { "list" };
+        let (rc, out) = probe_exec_native(pid, cmdline);
+        st.last_status = rc;
+        return (true, out);
+    }
+    if sub == "log" {
+        let follow = args.iter().any(|a| a == "--follow" || a == "-f");
+        let base_cmd = args[1..]
+            .iter()
+            .filter(|a| a.as_str() != "--follow" && a.as_str() != "-f")
+            .map(|a| probe_shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (rc, out) = probe_exec_native(0, &base_cmd);
+        st.last_status = rc;
+        if !follow {
+            return (true, out);
+        }
+        // Snapshot up to 2s of follow updates so non-interactive shells return cleanly.
+        let mut combined = out;
+        #[cfg(any(target_env = "ohos", target_os = "android"))]
+        unsafe {
+            extern "C" {
+                fn hm_probe_log_seq() -> u64;
+            }
+            let mut last_seq = hm_probe_log_seq();
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let cur = hm_probe_log_seq();
+                if cur > last_seq {
+                    let (_, chunk) = probe_exec_native(0, &format!("{base_cmd} --since {last_seq}"));
+                    combined.push_str(&chunk);
+                    last_seq = cur;
+                }
+            }
+        }
+        return (true, combined);
+    }
+
+    // Target-scoped commands: classes, methods, ivars, sym, dump, po, trace, stub.
+    let Some(target_spec) = args.get(2) else {
+        st.last_status = 1;
+        return (true, format!("usage: probe {sub} <target> ...\n(run `probe help` for examples)\n"));
+    };
+    let pid = match probe_resolve_target(target_spec) {
+        Ok(p) => p,
+        Err(e) => {
+            st.last_status = 1;
+            return (true, e);
+        }
+    };
+
+    // Expand `cache+0xoff` for sym/dump using the live shared cache base.
+    let mut forwarded: Vec<String> = args[1..].to_vec();
+    if (sub == "sym" || sub == "dump") && forwarded.len() >= 3 {
+        if let Some(off_str) = forwarded[2].strip_prefix("cache+") {
+            let base = crate::darwin::SHARED_CACHE_BASE.load(Ordering::Relaxed);
+            if let Ok(off) = u64::from_str_radix(off_str.trim_start_matches("0x"), 16) {
+                if base != 0 {
+                    forwarded[2] = format!("0x{:x}", base.wrapping_add(off));
+                }
+            }
+        }
+    }
+
+    let cmdline = forwarded
+        .iter()
+        .map(|a| probe_shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (rc, out) = probe_exec_native(pid, &cmdline);
+    st.last_status = rc;
     (true, out)
 }
 

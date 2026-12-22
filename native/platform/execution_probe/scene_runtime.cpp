@@ -32,10 +32,19 @@ uint64_t GuestObjcRuntimeSymbol(const char *name)
         const auto &symbol = HM_TARGET_OBJC_RUNTIME_SYMBOLS[i];
         if (!std::strcmp(name, symbol.name)) return base + symbol.offset;
     }
-    if (!std::strcmp(name, "_method_setImplementation")) return base + 4394028ULL;
-    // UIKit's objc_direct hit-test method is outside the selector table.
-    if (!std::strcmp(name, "UITouch.rehitTest")) return base + 0x5ea7010ULL;
-    if (!std::strcmp(name, "UIGestureEnvironment.update")) return base + 0x565ea70ULL;
+    static constexpr uint8_t kRef270CacheUuid[16] = {
+        0x55, 0xc7, 0x2a, 0x0a, 0x0b, 0xfa, 0x3c, 0xd1,
+        0xb1, 0x8c, 0xa8, 0x3f, 0xf3, 0x41, 0x1a, 0xc3
+    };
+    const bool isRef270 = std::memcmp(guest->base + 88, kRef270CacheUuid, 16) == 0;
+    // Only apply hardcoded iOS 27.0 (24A437) offsets on the matching cache UUID;
+    // on other builds (e.g. iOS 27.3), fall through to dynamic guest `_dlsym`.
+    if (isRef270) {
+        if (!std::strcmp(name, "_method_setImplementation")) return base + 4394028ULL;
+        // UIKit's objc_direct hit-test method is outside the selector table.
+        if (!std::strcmp(name, "UITouch.rehitTest")) return base + 0x5ea7010ULL;
+        if (!std::strcmp(name, "UIGestureEnvironment.update")) return base + 0x565ea70ULL;
+    }
     // Dynamic fallback via guest _dlsym for ObjC runtime helpers not in the
     // static descriptor table (e.g. _class_getClassMethod, _objc_allocateClassPair,
     // _class_addMethod, _objc_registerClassPair, _method_getTypeEncoding).

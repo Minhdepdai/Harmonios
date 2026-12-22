@@ -3,6 +3,7 @@ pub mod apps;
 pub mod cache;
 mod cache_debug;
 pub mod cache_pack;
+pub mod camera_prep;
 pub mod data_pack;
 mod device;
 pub mod download;
@@ -333,6 +334,15 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&meta).unwrap_or_default());
             Ok(())
         }
+        "build-dylib-elf" => {
+            let meta = macho::build_standalone_dylib_elf_file(
+                Path::new(arg(&a, 1)?),
+                arg(&a, 2)?,
+                Path::new(arg(&a, 3)?),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&meta).unwrap_or_default());
+            Ok(())
+        }
         "prepare-ipa" => fixtures::prepare_ipa(a.get(1).map(Path::new)),
         "pack-probe" => fixtures::pack_probe(Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?)),
         "pack-cache-overlay" => fixtures::pack_cache_overlay(Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?)),
@@ -615,18 +625,19 @@ const LEGACY_V5_IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v5_sim56_16k";
 /// expanded 56-framework simulator closure (~2.80 GB vs legacy ~2.55 GB).
 const MIN_COMPLETE_V4_IOSCACHE_BYTES: u64 = 2_750_000_000;
 
+fn cache_info_primary_uuid(sysroot_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(sysroot_dir.join("cache-info.json")).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    val.get("files")?
+        .as_array()?
+        .first()?
+        .get("uuid")?
+        .as_str()
+        .map(|s| s.to_ascii_lowercase())
+}
+
 fn cache_info_matches_reference_uuid(sysroot_dir: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(sysroot_dir.join("cache-info.json")) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    val.get("files")
-        .and_then(|f| f.as_array())
-        .and_then(|a| a.first())
-        .and_then(|f| f.get("uuid"))
-        .and_then(|u| u.as_str())
+    cache_info_primary_uuid(sysroot_dir)
         .is_some_and(|u| u.eq_ignore_ascii_case(CACHE_DEMAND_OVERRIDES_UUID))
 }
 
@@ -656,7 +667,15 @@ fn build_ioscache_and_data_pack_from_primary_inner(
     sysroot_dir: &Path,
     force: bool,
 ) -> Result<()> {
+    let info = harmonios_format::cache::read(primary)?;
+    let primary_uuid = info.files.first().map(|f| f.uuid.to_ascii_lowercase());
+    let cached_uuid = cache_info_primary_uuid(sysroot_dir);
+    let uuid_matches = match (primary_uuid.as_deref(), cached_uuid.as_deref()) {
+        (Some(p), Some(c)) => p == c,
+        _ => false,
+    };
     let cache_ready = !force
+        && uuid_matches
         && is_ioscache_so_current(sysroot_dir)
         && sysroot_dir.join("cache-data.pack").is_file()
         && sysroot_dir.join("cache-info.json").is_file();
@@ -674,7 +693,6 @@ fn build_ioscache_and_data_pack_from_primary_inner(
     let _pack_rep = data_pack::pack(primary, &data_pack_path)?;
 
     emit_progress(76, "Writing cache-info.json...");
-    let info = harmonios_format::cache::read(primary)?;
     write_json(&sysroot_dir.join("cache-info.json"), &info)?;
     let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k"), b"4");
     let _ = std::fs::write(sysroot_dir.join(LEGACY_V5_IOSCACHE_STAMP_NAME), b"5");
@@ -731,15 +749,19 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
             .or_else(|| extracted_cache.values().next().cloned())
             .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
 
+        let mut missing_boot_inputs: Vec<&str> = Vec::new();
         for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
             let dst = sysroot_dir.join(rel);
             let src = cache_dir.join(rel);
-            if !dst.is_file() && src.is_file() {
+            if src.is_file() {
                 if let Some(parent) = dst.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let _ = std::fs::copy(&src, &dst);
+                if std::fs::copy(&src, &dst).is_ok() {
+                    continue;
+                }
             }
+            missing_boot_inputs.push(rel);
         }
         drop(sys_reader);
         if let Some(tmp) = sys_tmp_dmg {
@@ -754,15 +776,10 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
         ipsw_fs::drop_path_page_cache(&sysroot_dir.join("cache-data.pack"));
         let _ = std::fs::remove_dir_all(&cache_dir);
 
-        // If dyld / libobjc-trampolines.dylib are still missing locally, pull only those
-        // two small files on-demand from RootFS (takes <1s, zero 6 GB DMG).
-        let need_boot_inputs = !std::fs::metadata(sysroot_dir.join("usr/lib/dyld"))
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
-            || !std::fs::metadata(sysroot_dir.join("usr/lib/libobjc-trampolines.dylib"))
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
-        if need_boot_inputs {
+        // Always refresh whichever of dyld / libobjc-trampolines.dylib SystemOS did not
+        // provide directly, so switching iOS versions (e.g. 27.0 -> 27.3) never keeps a
+        // stale file inside libhm_iosboot.so.
+        if !missing_boot_inputs.is_empty() {
             if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
                 if rootfs_member != sys_member {
                     emit_progress(84, "正在按需提取 dyld 与 libobjc-trampolines.dylib...");
@@ -773,18 +790,15 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
                         &work_dir,
                         |_, _| {},
                     ) {
-                        for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+                        for rel in &missing_boot_inputs {
                             let dst = sysroot_dir.join(rel);
-                            let ok = std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false);
-                            if !ok {
-                                let cryptex_rel = format!("System/Cryptexes/OS/{rel}");
-                                'vol_loop: for vol_idx in 0..rf_reader.volumes().len() {
-                                    for cand in [rel, cryptex_rel.as_str()] {
-                                        if rf_reader.extract_file_to_path(vol_idx, cand, &dst).unwrap_or(false)
-                                            && std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false)
-                                        {
-                                            break 'vol_loop;
-                                        }
+                            let cryptex_rel = format!("System/Cryptexes/OS/{rel}");
+                            'vol_loop: for vol_idx in 0..rf_reader.volumes().len() {
+                                for cand in [*rel, cryptex_rel.as_str()] {
+                                    if rf_reader.extract_file_to_path(vol_idx, cand, &dst).unwrap_or(false)
+                                        && std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false)
+                                    {
+                                        break 'vol_loop;
                                     }
                                 }
                             }
@@ -890,25 +904,28 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
         );
         let _ = std::fs::remove_file(&sys_dmg);
 
+        let mut refreshed_boot_inputs = false;
         for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
             let dst = sysroot_dir.join(rel);
             let src = cache_dir.join(rel);
-            if !dst.is_file() && src.is_file() {
+            if src.is_file() {
                 if let Some(parent) = dst.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = std::fs::copy(&src, &dst);
+                refreshed_boot_inputs = true;
             }
         }
 
         // 3. Build libhm_ioscache.so (pure Rust, no clang) + cache-data.pack + cache-info.json
         build_ioscache_and_data_pack_from_primary(&primary, sysroot_dir)?;
         let boot_so = sysroot_dir.join("libhm_iosboot.so");
-        if !boot_so.is_file() {
+        if refreshed_boot_inputs || !boot_so.is_file() {
             let dyld_bin = sysroot_dir.join("usr/lib/dyld");
             let objc_bin = sysroot_dir.join("usr/lib/libobjc-trampolines.dylib");
             if dyld_bin.is_file() && objc_bin.is_file() {
                 macho::build_iosboot_so(&dyld_bin, &objc_bin, &boot_so, true, 8)?;
+                let _ = std::fs::write(sysroot_dir.join(".iosboot_v2"), b"1");
             }
         }
 

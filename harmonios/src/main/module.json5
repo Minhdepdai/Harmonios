@@ -20,6 +20,12 @@
         "name": "ohos.permission.GET_NETWORK_INFO"
       },
       {
+        "name": "ohos.permission.GET_WIFI_INFO"
+      },
+      {
+        "name": "ohos.permission.SET_WIFI_INFO"
+      },
+      {
         "name": "ohos.permission.VIBRATE"
       },
       {
@@ -64,6 +70,17 @@
       {
         "name": "ohos.permission.LOCATION",
         "reason": "$string:permission_location_reason",
+        "usedScene": {
+          "abilities": [
+            "HarmoniosAbility",
+            "HarmoniosSpecifiedAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.CAMERA",
+        "reason": "$string:permission_camera_reason",
         "usedScene": {
           "abilities": [
             "HarmoniosAbility",

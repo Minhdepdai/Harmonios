@@ -1,5 +1,5 @@
 //! Opt-in Procursus rootless bootstrap, Sileo, and tweak-injection management
-//! for Harmonios, mirroring iDroid's rootless jailbreak architecture
+//! for Harmonios rootless jailbreak architecture
 //! (`SileoDownload.java`, `SileoBootstrap.java`, `tools/fwprep/sileo.go`,
 //! `tools/fwprep/pkgjobs.go`).
 //!
@@ -41,7 +41,6 @@ pub struct SileoInput {
 }
 
 /// Pinned upstream rootless Procursus bootstrap and Sileo release artifacts
-/// (identical to iDroid's `tools/fwprep/sileo.go`).
 pub const SILEO_INPUTS: [SileoInput; 2] = [
     SileoInput {
         name: "bootstrap-iphoneos-arm64.tar.zst",
@@ -1108,7 +1107,6 @@ pub fn collect_tweak_daemons(tweak_plists: &[(String, Vec<u8>)]) -> Vec<String> 
                 || exe.contains('\n')
                 || exe.len() >= TWEAK_DAEMON_NAME_MAX
                 || exe == "launchd"
-                || exe.starts_with("idroid-")
                 || exe.starts_with("harmonios-")
             {
                 continue;

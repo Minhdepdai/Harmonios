@@ -196,7 +196,34 @@ struct SimWebViewItem {
 
 interface SimulatorHwRuntimeExports extends RuntimeExports {
   setIosSimulatorMicPermission?: (granted: boolean) => boolean;
+  setIosSimulatorCameraPermission?: (granted: boolean) => boolean;
   setIosSimulatorBluetoothState?: (cbState: number, poweredOn: boolean) => boolean;
+  setIosSimulatorWifiReport?: (
+    powered: boolean,
+    associated: boolean,
+    rssi: number,
+    frequency: number,
+    linkSpeed: number,
+    security: number,
+    ssid: string,
+    bssid: string
+  ) => boolean;
+  setIosSimulatorWifiScanLines?: (lines: string) => boolean;
+  getIosSimulatorWifiScanRequestSeq?: () => number;
+  addIosSimulatorBtLeAdv?: (
+    addr: string,
+    addrType: number,
+    connectable: boolean,
+    rssi: number,
+    data: ArrayBuffer
+  ) => boolean;
+  addIosSimulatorBtClassicDevice?: (
+    addr: string,
+    cod: number,
+    rssi: number,
+    name: string
+  ) => boolean;
+  getIosSimulatorBtScanWantState?: () => number;
   setIosSimulatorLocation?: (
     lat: number, lon: number, alt: number, accuracy: number, speed: number, course: number,
     timestampMs: number, city: string, state: string, country: string, countryCode: string,
@@ -281,6 +308,8 @@ struct SimulatorRunner {
   private bootStartedMs: number = 0;
   private statusTimer: number = -1;
   private hwSyncTimer: number = -1;
+  private lastWifiScanRequestSeq: number = 0;
+  private lastBtScanWantBits: number = 0;
   private lastLandscape: boolean = false;
   private webViewPollTimer: number = -1;
   private simulatorStarted: boolean = false;
@@ -318,6 +347,7 @@ struct SimulatorRunner {
     this.stopHardwareSyncPoller();
     this.stopWebViewBridgePoller();
     simulatorHardwareBridge.stopBluetoothObserver();
+    simulatorHardwareBridge.stopWifiObserver();
     simulatorHardwareBridge.stopLocationObserver();
     try {
       this.runtime?.detachRenderSurface();
@@ -507,6 +537,7 @@ struct SimulatorRunner {
     try {
       this.runtime.startIosAppBridgeServer?.(iosRoot, `${filesDir}/guest-icons`);
     } catch (_) {}
+    this.ensureCameraProviderInstalled(ctx, iosRoot);
     const res = startFn(
       iosRoot,
       filesDir,
@@ -527,6 +558,41 @@ struct SimulatorRunner {
     this.initHardwareBridges(ctx);
   }
 
+  private ensureCameraProviderInstalled(ctx: common.UIAbilityContext | undefined, iosRoot: string): void {
+    if (!ctx || !iosRoot) {
+      return;
+    }
+    try {
+      const dir = `${iosRoot}/System/Library/MediaCapture`;
+      const dst = `${dir}/ISP.mediacapture`;
+      const bytes = ctx.resourceManager.getRawFileContentSync('ISP.mediacapture');
+      if (!bytes || bytes.byteLength === 0) {
+        return;
+      }
+      if (!fs.accessSync(dir)) {
+        fs.mkdirSync(dir, true);
+      }
+      let needWrite = true;
+      try {
+        const st = fs.statSync(dst);
+        if (st.size === bytes.byteLength) {
+          needWrite = false;
+        }
+      } catch (_) {}
+      if (needWrite) {
+        const f = fs.openSync(dst, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(f.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        } finally {
+          fs.closeSync(f);
+        }
+        hilog.info(DOMAIN, TAG, 'Installed ISP.mediacapture (%{public}d bytes) -> %{public}s', bytes.byteLength, dst);
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'ensureCameraProviderInstalled failed: %{public}s', String(err));
+    }
+  }
+
   private initHardwareBridges(ctx: common.UIAbilityContext | undefined): void {
     this.startHardwareSyncPoller();
     // Motion/orientation sensors now run natively inside C++ (libohsensor.so /
@@ -538,10 +604,41 @@ struct SimulatorRunner {
       return;
     }
     simulatorHardwareBridge.requestHardwarePermissions(ctx).then((state) => {
-      this.syncHostHardwareState(state.microphoneGranted, state.bluetoothCbState, state.bluetoothPoweredOn);
+      this.syncHostHardwareState(state.microphoneGranted, state.cameraGranted, state.bluetoothCbState, state.bluetoothPoweredOn);
       simulatorHardwareBridge.startBluetoothObserver((cbState: number, poweredOn: boolean) => {
-        this.syncHostHardwareState(state.microphoneGranted, cbState, poweredOn);
+        this.syncHostHardwareState(state.microphoneGranted, state.cameraGranted, cbState, poweredOn);
       });
+      simulatorHardwareBridge.setBluetoothScanCallbacks(
+        (deviceId, addrType, connectable, rssi, data) => {
+          const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+          try {
+            rt?.addIosSimulatorBtLeAdv?.(deviceId, addrType, connectable, rssi, data);
+          } catch (_) {}
+        },
+        (deviceId, cod, rssi, name) => {
+          const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+          try {
+            rt?.addIosSimulatorBtClassicDevice?.(deviceId, cod, rssi, name);
+          } catch (_) {}
+        }
+      );
+      simulatorHardwareBridge.startWifiObserver(
+        (report) => {
+          const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+          try {
+            rt?.setIosSimulatorWifiReport?.(
+              report.powered, report.associated, report.rssi, report.frequency,
+              report.linkSpeed, report.security, report.ssid, report.bssid
+            );
+          } catch (_) {}
+        },
+        (lines: string) => {
+          const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+          try {
+            rt?.setIosSimulatorWifiScanLines?.(lines);
+          } catch (_) {}
+        }
+      );
       simulatorHardwareBridge.startLocationObserver((fix: HostLocationFix) => {
         const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
         try {
@@ -556,13 +653,16 @@ struct SimulatorRunner {
     }).catch(() => {});
   }
 
-  private syncHostHardwareState(micGranted: boolean, btCbState: number, btPoweredOn: boolean): void {
+  private syncHostHardwareState(micGranted: boolean, cameraGranted: boolean, btCbState: number, btPoweredOn: boolean): void {
     const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
     if (!rt) {
       return;
     }
     try {
       rt.setIosSimulatorMicPermission?.(micGranted);
+    } catch (_) {}
+    try {
+      rt.setIosSimulatorCameraPermission?.(cameraGranted);
     } catch (_) {}
     try {
       rt.setIosSimulatorBluetoothState?.(btCbState, btPoweredOn);
@@ -605,6 +705,16 @@ struct SimulatorRunner {
                 hilog.warn(DOMAIN, TAG, 'getLastWindow failed: %{public}s', String(err));
               });
             }
+          }
+          const wifiReqSeq = rt.getIosSimulatorWifiScanRequestSeq?.() ?? 0;
+          if (wifiReqSeq > this.lastWifiScanRequestSeq) {
+            this.lastWifiScanRequestSeq = wifiReqSeq;
+            simulatorHardwareBridge.triggerWifiScanIfAllowed(true);
+          }
+          const btWant = rt.getIosSimulatorBtScanWantState?.() ?? 0;
+          if (btWant !== this.lastBtScanWantBits) {
+            this.lastBtScanWantBits = btWant;
+            simulatorHardwareBridge.setBluetoothScanDemand(btWant);
           }
           return;
         }
@@ -1152,10 +1262,6 @@ struct SimulatorRunner {
             .width(30)
             .height(30)
             .color('#FFFFFF')
-          Text('正在启动系统')
-            .fontSize(17)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
           Text(this.bootPhaseText)
             .fontSize(11.5)
             .fontColor('#B8B8C0')
@@ -1356,10 +1462,6 @@ struct SimulatorRunner {
                 .width(40)
                 .height(40)
                 .color('#FFFFFF')
-              Text('正在启动系统')
-                .fontSize(22)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
               Text(this.bootPhaseText)
                 .fontSize(14)
                 .fontColor('#B8B8C0')

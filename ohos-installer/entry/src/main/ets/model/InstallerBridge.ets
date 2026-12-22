@@ -30,6 +30,8 @@ export interface DeviceStatus {
   hasIoscache: boolean;
   hasIossystm?: boolean;
   jbBootstrapInstalled?: boolean;
+  installedOsVersion?: string;
+  installedOsBuild?: string;
   installedApps: InstalledGuestItem[];
   lastError: string;
 }

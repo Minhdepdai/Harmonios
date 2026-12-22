@@ -16,8 +16,6 @@ const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
 const CPU_SUBTYPE_ARM64E: u32 = 2;
 const GUEST_PAGE_SIZE: u64 = 16384;
-const KERNEL_VERSION: &[u8] =
-    b"Darwin Kernel Version 26.0.0: Harmonios ARM64 Compatibility Kernel\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HostExceptionEntry {
@@ -403,7 +401,9 @@ impl MigSubsystem for HostSubsystem {
                 if request.size != 24 || request.is_complex() {
                     return None;
                 }
-                let cnt = KERNEL_VERSION.len();
+                let mut version = crate::darwin::sysctl::current_kernel_version().into_bytes();
+                version.push(0);
+                let cnt = version.len();
                 let padded = (cnt + 3) & !3;
                 let size = 44 + padded;
                 if rcv_cap < size as u32 {
@@ -414,7 +414,7 @@ impl MigSubsystem for HostSubsystem {
                 MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
                 MigEncoder::write_word(&mut reply, 36, 0);
                 MigEncoder::write_word(&mut reply, 40, cnt as u32);
-                reply[44..44 + cnt].copy_from_slice(KERNEL_VERSION);
+                reply[44..44 + cnt].copy_from_slice(&version);
                 Some(MigReply::LargeBuffer {
                     bytes: reply,
                     complex: false,

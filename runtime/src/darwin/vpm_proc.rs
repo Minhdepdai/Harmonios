@@ -2051,6 +2051,13 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         }
     }
 
+    if gpath == "/usr/sbin/bluetoothd" {
+        const BT_KEY: &str = "BT_HCI_TRANSPORT=";
+        if !envp.iter().any(|e| e.starts_with(BT_KEY)) {
+            envp.push(super::devices::bluetooth::hci::BT_TRANSPORT_ENV.to_string());
+        }
+    }
+
     let mut flags: u16 = 0;
     let mut spawn_pgroup: i32 = 0;
     let mut have_persona = false;
@@ -2910,6 +2917,13 @@ pub(crate) use vpm_seed::seed_simulator_boot_preferences;
 ///
 /// # Safety
 /// `ios_root_c` must be a valid NUL-terminated C string or null.
+static CAMERA_PROVIDER_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_camera_provider_enabled() -> bool {
+    CAMERA_PROVIDER_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const c_char) -> u32 {
     if ios_root_c.is_null() {
@@ -2989,15 +3003,20 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             .unwrap_or(false);
         (wp, wg)
     };
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v76");
+    let camera_enabled = ios_root
+        .join("System/Library/MediaCapture/ISP.mediacapture")
+        .is_file();
+    CAMERA_PROVIDER_ENABLED.store(camera_enabled, std::sync::atomic::Ordering::Relaxed);
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v79");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities=1;wallpaper={};widgets={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities=1;wallpaper={};widgets={};camera={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
         u8::from(wallpaper_enabled),
-        u8::from(widgets_enabled)
+        u8::from(widgets_enabled),
+        u8::from(camera_enabled)
     );
     if std::fs::read_to_string(&stamp_path)
         .map(|s| s == stamp_expected)
@@ -3040,6 +3059,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.watchdogd",
         "com.apple.DumpPanic",
         "com.apple.dt.remotepairingdeviced",
+        "com.apple.BlueTool",
         // Apple Watch / Vision / companion sync.
         "com.apple.nanoprefsyncd.2",
         "com.apple.wcd",
@@ -3065,7 +3085,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.driverkitd",
         "com.apple.appleh13camerad",
         "com.apple.dietappleh13camerad",
-        "com.apple.cameracaptured",
         "com.apple.uarpassetmanagerd",
         "com.apple.uarpd",
         "com.apple.uarphidd",
@@ -3089,13 +3108,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         // leaving `biometrickitd.pearl` registered stalls SpringBoard main thread on `com.apple.pearld`.
         "com.apple.biometrickitd.pearl",
         "com.apple.biometrickitd",
-        "com.apple.WirelessRadioManager",
+        // WirelessRadioManager and aonsensed stay enableds:
+        // wifid storms on com.apple.aonsensed.xpc and defers scans without
+        // the radio coex manager, leaving Settings' "Other Networks" empty.
         "com.apple.seld",
-        "com.apple.aonsensed",
-        "com.apple.bluetoothd",
         "com.apple.PerfPowerServices",
         "com.apple.powerexceptionsd",
-        "com.apple.wifid",
         "com.apple.dhcp6d",
         "com.apple.sntpd",
         "com.apple.ClarityBoard",
@@ -3345,9 +3363,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     || key.contains("WidgetRenderer")
                     || key.contains("WeatherWidget")
                     || key.contains("CalendarWidgetExtension");
+                let is_camera_job = label == "com.apple.cameracaptured"
+                    || key.contains("com.apple.cameracaptured");
                 let key_disabled = (!pkd_daemon_ready && is_pkd)
                     || (!wallpaper_enabled && is_wallpaper_job)
                     || (!widgets_enabled && is_widget_job)
+                    || (!camera_enabled && is_camera_job)
                     || (section != "XPCServices"
                         && DISABLED_HARDWARE_OR_TELEMETRY_LABELS.contains(&label));
                 if key_disabled {
@@ -3672,6 +3693,13 @@ pub unsafe extern "C" fn hm_vpm_wait_if_suspended(process: *const Process) {
 
 #[no_mangle]
 pub extern "C" fn hm_vpm_mark_process_exited(pid: u32, status: i32) {
+    #[cfg(any(target_env = "ohos", target_os = "android"))]
+    unsafe {
+        extern "C" {
+            fn hm_probe_cleanup_pid(pid: u32);
+        }
+        hm_probe_cleanup_pid(pid);
+    }
     mark_process_exited(pid, status);
 }
 
@@ -4320,7 +4348,7 @@ mod tests {
         let disabled_path = disabled_dir.join("disabled.plist");
         let mut dis = plist::Dictionary::new();
         dis.insert("com.apple.dasd".into(), plist::Value::Boolean(true));
-        dis.insert("com.apple.wifid".into(), plist::Value::Boolean(true));
+        dis.insert("com.apple.seld".into(), plist::Value::Boolean(true));
         plist::Value::Dictionary(dis).to_file_xml(&disabled_path).unwrap();
 
         seed_simulator_boot_preferences(&root);
@@ -4342,7 +4370,7 @@ mod tests {
             .unwrap();
         assert!(!dis_after.contains_key("com.apple.dasd"));
         assert_eq!(
-            dis_after.get("com.apple.wifid").and_then(plist::Value::as_boolean),
+            dis_after.get("com.apple.seld").and_then(plist::Value::as_boolean),
             Some(true)
         );
 

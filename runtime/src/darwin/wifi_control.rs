@@ -1,7 +1,6 @@
 //! Host Wi-Fi control-plane bridge (`Apple80211` ioctls and `PF_SYSTEM`
 //! `SYSPROTO_EVENT` delivery) for Full iOS Simulator Mode.
 //!
-//! Clean-room Rust port inspired by `external_refs/iDroid/kernel/wifi.cpp`:
 //! - Mirrors live host Wi-Fi state and nearby AP scan results supplied from
 //!   HarmonyOS `@kit.ConnectivityKit` (`wifiManager`) over N-API.
 //! - Answers `SIOCGA80211` (`0xc028_69c9`) and `SIOCSA80211` (`0x8028_69c8`)
@@ -56,7 +55,6 @@ const CHAN_FLAG_5GHZ: u32 = 0x0010;
 const CHAN_FLAG_ACTIVE: u32 = 0x0080;
 const CHAN_FLAG_80MHZ: u32 = 0x0400;
 
-/// Host-reported Wi-Fi security classification (matches iDroid `wifi::Security`).
 pub const SEC_UNKNOWN: u8 = 0;
 pub const SEC_OPEN: u8 = 1;
 pub const SEC_WEP: u8 = 2;

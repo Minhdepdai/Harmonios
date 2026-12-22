@@ -39,6 +39,10 @@
     {
       "name": "permission_location_reason",
       "value": "用于将鸿蒙设备定位与地理编码信息桥接至运行中的 iOS 应用"
+    },
+    {
+      "name": "permission_camera_reason",
+      "value": "用于将鸿蒙相机画面桥接至运行中的 iOS 模拟器与应用"
     }
   ]
 }

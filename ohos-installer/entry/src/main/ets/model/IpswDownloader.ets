@@ -530,7 +530,7 @@ export class IpswDownloader {
       if (this.pauseRequested || this.cancelRequested) {
         return { totalBytes: 0, supportsRange: false, error: '' };
       }
-      return { totalBytes: 0, supportsRange: false, error: String(err) };
+      return { totalBytes: 0, supportsRange: false, error: this.formatHttpError(err) };
     } finally {
       this.activeRequests = this.activeRequests.filter((r) => r !== req);
       try {
@@ -595,17 +595,44 @@ export class IpswDownloader {
     await this.verifyAndFinalize();
   }
 
+  private formatHttpError(err: Object): string {
+    const e = err as Record<string, Object>;
+    const code = e['code'];
+    const msg = e['message'];
+    if (code !== undefined || msg !== undefined) {
+      return `code=${String(code ?? '?')} ${String(msg ?? '')}`.trim();
+    }
+    try {
+      const j = JSON.stringify(err);
+      if (j && j !== '{}') return j;
+    } catch (_) {}
+    return String(err);
+  }
+
   private async downloadChunkWithRetry(chunk: IpswDownloadChunk): Promise<string> {
     let lastErr = '';
-    for (let attempt = 0; attempt < 3; attempt++) {
+    let consecutiveFails = 0;
+    const maxConsecutiveFails = 20;
+    const maxTotalRetries = 60;
+    for (let attempt = 0; attempt < maxTotalRetries; attempt++) {
       if (this.pauseRequested || this.cancelRequested) return '';
       if (chunk.start + chunk.downloaded > chunk.end) return '';
+      const before = chunk.downloaded;
       lastErr = await this.downloadChunkOnce(chunk);
       if (lastErr.length === 0 || this.pauseRequested || this.cancelRequested) {
         return lastErr;
       }
-      // Back off briefly before retry
-      await new Promise<void>((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+      if (chunk.downloaded > before) {
+        consecutiveFails = 0;
+      } else {
+        consecutiveFails += 1;
+        if (consecutiveFails >= maxConsecutiveFails) {
+          return lastErr;
+        }
+      }
+      this.saveState();
+      const delayMs = Math.min(10000, 1000 * Math.max(1, consecutiveFails));
+      await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
     }
     return lastErr;
   }
@@ -650,8 +677,8 @@ export class IpswDownloader {
       const code = await req.requestInStream(this.snap.url, {
         method: http.RequestMethod.GET,
         header: headers,
-        connectTimeout: 25000,
-        readTimeout: 60000
+        connectTimeout: 30000,
+        readTimeout: 90000
       });
       if (writeErr.length > 0) return writeErr;
       if (this.pauseRequested || this.cancelRequested) return '';
@@ -664,7 +691,7 @@ export class IpswDownloader {
       return '';
     } catch (err) {
       if (this.pauseRequested || this.cancelRequested) return '';
-      return String(err);
+      return this.formatHttpError(err as Object);
     } finally {
       this.snap.activeConnections = Math.max(0, this.snap.activeConnections - 1);
       this.activeRequests = this.activeRequests.filter((r) => r !== req);

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "probe_agent.h"
 #include <chrono>
 #include "jsvm_bridge.h"
 #include "scene.h"
@@ -392,8 +393,20 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         static_cast<unsigned long long>(CurrentSession().logicalPid),
                         guestExe.c_str());
                 } else {
-                const bool ok = hm_ca_renderer_register_default_metal_device();
-                const char *err = ok ? "" : hm_metal_objc_last_error();
+                bool ok = false;
+                const char *err = "";
+                {
+                    auto *outerProbe = activeProbe;
+                    sigjmp_buf innerMtlJump;
+                    if (sigsetjmp(innerMtlJump, 1) == 0) {
+                        activeProbe = &innerMtlJump;
+                        ok = hm_ca_renderer_register_default_metal_device();
+                        err = ok ? "" : hm_metal_objc_last_error();
+                    } else {
+                        err = "sigjmp during metal register";
+                    }
+                    activeProbe = outerProbe;
+                }
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                     "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d err=%{public}s",
                     static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0,
@@ -494,6 +507,25 @@ extern "C" uint64_t hm_scene_probe_from_guest()
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
                 "Shared Vulkan MTLDevice registration faulted for pid=%{public}llu",
                 static_cast<unsigned long long>(CurrentSession().logicalPid));
+        }
+        activeProbe = previousProbe;
+        inspectingUiSnapshot = previousInspecting;
+        return savedResumePc;
+    }
+    if (probeDrainPending) {
+        probeDrainPending = false;
+        const uint64_t savedResumePc = sceneResumePc;
+        const uint32_t pid = static_cast<uint32_t>(CurrentSession().logicalPid);
+        auto *previousProbe = activeProbe;
+        const bool previousInspecting = inspectingUiSnapshot;
+        sigjmp_buf probeJump;
+        if (sigsetjmp(probeJump, 1) == 0) {
+            activeProbe = &probeJump;
+            inspectingUiSnapshot = true;
+            hm::probe::DrainProbeQueue(pid);
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                "probe drain faulted for pid=%{public}u", pid);
         }
         activeProbe = previousProbe;
         inspectingUiSnapshot = previousInspecting;

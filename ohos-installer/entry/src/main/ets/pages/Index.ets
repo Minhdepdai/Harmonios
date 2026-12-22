@@ -72,6 +72,7 @@ import {
   saveVmRegistry,
   setActiveVm,
   setPrimaryVm,
+  syncPrimaryVmVersion,
   updateVmDeviceModel,
   VmInstance,
   vmOsDisplayName,
@@ -702,6 +703,15 @@ struct Index {
     const snap = parseSnapshot(raw);
     this.lastSnapshotRaw = raw;
     this.snapshot = snap;
+    const syncedVm = syncPrimaryVmVersion(
+      this.vmRegistry,
+      snap.device.installedOsVersion,
+      snap.device.installedOsBuild
+    );
+    if (syncedVm) {
+      this.persistVmRegistry(syncedVm);
+      this.syncIpswSelectionForVm(this.activeVm());
+    }
     this.syncAppLists(snap);
     this.syncKeepScreenOn(snap.job.running || this.hasActiveInstallQueue());
 

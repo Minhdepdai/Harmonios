@@ -150,6 +150,158 @@ fn cmd_remove(target_app: &str, device_opt: Option<&str>) -> Result<(), String> 
     Ok(())
 }
 
+fn probe_cli_quote(a: &str) -> String {
+    if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+        format!("'{}'", a.replace('\'', "'\\''"))
+    } else {
+        a.to_string()
+    }
+}
+
+fn resolve_host_dyld_sym(spec: &str) -> Option<String> {
+    let hex_str = spec
+        .strip_prefix("cache+")
+        .unwrap_or(spec)
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    let raw = u64::from_str_radix(hex_str, 16).ok()?;
+    let target_va = if spec.starts_with("cache+") || raw < 0x180000000 {
+        0x180000000u64.wrapping_add(raw)
+    } else {
+        raw
+    };
+    let home = std::env::var("HOME").ok()?;
+    let cache_dir = PathBuf::from(home).join(".harmonios-installer/firmware-extracted/cache");
+    let main_cache = cache_dir.join("dyld_shared_cache_arm64e");
+    let data = std::fs::read(&main_cache).ok()?;
+    if data.len() < 0x200 {
+        return None;
+    }
+    let u32_at = |buf: &[u8], off: usize| -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]))
+    };
+    let u64_at = |buf: &[u8], off: usize| -> u64 {
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap_or([0; 8]))
+    };
+    let img_off = u32_at(&data, 0x1c0) as usize;
+    let img_cnt = u32_at(&data, 0x1c4) as usize;
+    let mut best: Option<(u64, String)> = None;
+    for i in 0..img_cnt {
+        let entry = img_off + i * 32;
+        if entry + 32 > data.len() {
+            break;
+        }
+        let addr = u64_at(&data, entry);
+        let path_off = u32_at(&data, entry + 24) as usize;
+        if addr <= target_va && path_off < data.len() {
+            if best.as_ref().map_or(true, |(b, _)| addr >= *b) {
+                let end = data[path_off..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|p| path_off + p)
+                    .unwrap_or(data.len());
+                let path = String::from_utf8_lossy(&data[path_off..end]).into_owned();
+                best = Some((addr, path));
+            }
+        }
+    }
+    let (img_addr, img_path) = best?;
+    let name = img_path.rsplit('/').next().unwrap_or(&img_path);
+    Some(format!(
+        "host-dyld: cache+0x{:x} (va=0x{:x}) -> {}+0x{:x} ({})",
+        target_va.wrapping_sub(0x180000000),
+        target_va,
+        name,
+        target_va.wrapping_sub(img_addr),
+        img_path
+    ))
+}
+
+fn cmd_probe_cli(raw_args: &[String]) -> Result<(), String> {
+    let mut device_opt: Option<String> = std::env::var("HARMONIOS_DEVICE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        if raw_args[i] == "--device" && i + 1 < raw_args.len() {
+            device_opt = Some(raw_args[i + 1].clone());
+            i += 2;
+        } else {
+            rest.push(raw_args[i].clone());
+            i += 1;
+        }
+    }
+
+    // Host-side dyld_shared_cache image/offset fallback for `probe sym`.
+    if rest.first().map(|s| s.as_str()) == Some("sym") {
+        let sym_spec = rest.get(2).or_else(|| rest.get(1));
+        if let Some(spec) = sym_spec {
+            if let Some(line) = resolve_host_dyld_sym(spec) {
+                println!("{line}");
+                if spec.starts_with("cache+") && rest.len() == 2 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let mut shell_args: Vec<String> = Vec::new();
+    if let Some(dev) = device_opt {
+        shell_args.push("--device".to_string());
+        shell_args.push(dev);
+    }
+
+    // Batch mode: `harmonios probe batch -f script.probe` or `harmonios probe batch "cmd1; cmd2"`
+    if rest.first().map(|s| s.as_str()) == Some("batch") {
+        let mut lines: Vec<String> = Vec::new();
+        if rest.get(1).map(|s| s.as_str()) == Some("-f") {
+            let path = rest
+                .get(2)
+                .ok_or_else(|| "usage: harmonios probe batch -f <script.probe>".to_string())?;
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read {path}: {e}"))?;
+            for l in content.lines() {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                lines.push(if t.starts_with("probe ") {
+                    t.to_string()
+                } else {
+                    format!("probe {t}")
+                });
+            }
+        } else if let Some(joined) = rest.get(1) {
+            for part in joined.split(';') {
+                let t = part.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                lines.push(if t.starts_with("probe ") {
+                    t.to_string()
+                } else {
+                    format!("probe {t}")
+                });
+            }
+        } else {
+            return Err("usage: harmonios probe batch <-f file | \"cmd1; cmd2\">".to_string());
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        shell_args.push(lines.join("; "));
+        return shell::cmd_shell(&shell_args);
+    }
+
+    let mut probe_parts: Vec<String> = vec!["probe".to_string()];
+    for a in &rest {
+        probe_parts.push(probe_cli_quote(a));
+    }
+    shell_args.push(probe_parts.join(" "));
+    shell::cmd_shell(&shell_args)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -191,6 +343,7 @@ fn main() {
             toolkit::app_command(&args[1..])
         }
         "shell" => shell::cmd_shell(&args[2..]),
+        "probe" => cmd_probe_cli(&args[2..]),
         "performance" => {
             let status = std::process::Command::new("python3")
                 .arg("-c")
@@ -253,6 +406,7 @@ fn main() {
         | "prepare-ipa"
         | "pack-macho"
         | "build-target-elf"
+        | "build-dylib-elf"
         | "import-ipsw"
         | "slim-installer-templates"
         | "optimize-installer-hap"

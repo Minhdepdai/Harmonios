@@ -441,7 +441,6 @@ fn parse_legacy_dyld_info(
     };
     let mut slot_index: HashMap<u64, usize> = HashMap::new();
     let mut import_index: BTreeMap<(i32, String, bool), usize> = BTreeMap::new();
-    let mapped_ranges = build_mapped_ranges(&image.segments);
 
     let mut intern_import = |plan: &mut Plan, ordinal: i32, name: String, weak: bool| -> Result<usize, String> {
         if ordinal > image.dependencies.len() as i32 || ordinal < -3 {
@@ -492,9 +491,10 @@ fn parse_legacy_dyld_info(
             let offset = addr
                 .checked_sub(base)
                 .ok_or("legacy rebase target below image")?;
-            if !mapped_ranges_contain(&mapped_ranges, addr) {
-                return Err("legacy rebase target outside mapped image".into());
-            }
+            // Match Apple dyld: legacy REBASE_TYPE_POINTER applies `*slot += slide`
+            // without requiring the unslid target to fall inside mapped segments.
+            // Some commercial/obfuscated binaries (e.g. iBox Player, AliyunPlayer)
+            // contain such rebase entries.
             let fixup = Fixup {
                 vm_offset,
                 file_offset,

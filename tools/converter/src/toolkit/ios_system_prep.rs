@@ -1084,7 +1084,10 @@ pub fn decode_device_tree_bytes(raw: &[u8]) -> Result<Vec<u8>> {
 pub fn install_iokit_registry_to_root(raw_im4p_or_dt: &[u8], ios_root: &Path) -> Result<PathBuf> {
     let dt_bytes = decode_device_tree_bytes(raw_im4p_or_dt)?;
     let dt = parse_device_tree(&dt_bytes)?;
-    let reg = build_registry(&dt, false);
+    let include_camera = ios_root
+        .join("System/Library/MediaCapture/ISP.mediacapture")
+        .is_file();
+    let reg = build_registry(&dt, include_camera);
     let bin = serialize_os_binary(&reg.to_os_value());
 
     let reg_dir = ios_root.join("System/Library/Caches/harmonios");
@@ -4675,14 +4678,17 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
         false,
         sysroot_dir,
     );
+    let mut refreshed_boot_inputs = false;
     for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
         let dst = sysroot_dir.join(rel);
         let src = cache_dir.join(rel);
-        if !dst.is_file() && src.is_file() {
+        if src.is_file() && (!skip_ioscache_build || !dst.is_file()) {
             if let Some(parent) = dst.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = fs::copy(&src, &dst);
+            if fs::copy(&src, &dst).is_ok() {
+                refreshed_boot_inputs = true;
+            }
         }
     }
 
@@ -4887,7 +4893,7 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
     for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
         let dst = sysroot_dir.join(rel);
         let dst_ok = fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false);
-        if !dst_ok {
+        if !dst_ok || (!skip_ioscache_build && !refreshed_boot_inputs) {
             let mut copied = false;
             let resolved_ios = ipsw_fs::resolve_virtual_file(&ios_root, &ios_root.join(rel));
             let cands = [

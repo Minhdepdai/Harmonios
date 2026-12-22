@@ -1659,6 +1659,7 @@ const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int fl
     if (!h && soname[0] != '/') {
         const char *prefixes[] = {
             "/data/storage/el1/bundle/libs/arm64/",
+            "/data/storage/el1/bundle/hmruntime/libs/arm64/",
             "/data/storage/el1/bundle/iossystm/libs/arm64/",
         };
         for (const char *prefix : prefixes) {
@@ -1747,7 +1748,7 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
         auto &sim = Sim();
         std::lock_guard<std::mutex> lock(sim.mutex);
         const std::string &root = sim.config.iosRoot;
-        if (root.empty() || sim.targetByGuestPath.empty()) return false;
+        if (root.empty()) return false;
         std::string hp(hostPath);
         std::string normRoot = root;
         while (normRoot.size() > 1 && normRoot.back() == '/') normRoot.pop_back();
@@ -1770,7 +1771,9 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
             guestPath.find(".app/") != std::string::npos) {
             return false;
         }
-        if (guestPath.find(".bundle/") == std::string::npos &&
+        const bool isCameraProvider = (guestPath == "/System/Library/MediaCapture/ISP.mediacapture");
+        if (!isCameraProvider &&
+            guestPath.find(".bundle/") == std::string::npos &&
             guestPath.find(".plugin/") == std::string::npos &&
             guestPath.find(".framework/") == std::string::npos &&
             guestPath.find(".dylib") == std::string::npos) {
@@ -1785,9 +1788,13 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
                 return false;
             }
         }
-        auto it = sim.targetByGuestPath.find(guestPath);
-        if (it == sim.targetByGuestPath.end()) return false;
-        soname = it->second;
+        if (isCameraProvider) {
+            soname = "libhm_sys_isp_mediacapture.so";
+        } else {
+            auto it = sim.targetByGuestPath.find(guestPath);
+            if (it == sim.targetByGuestPath.end()) return false;
+            soname = it->second;
+        }
     }
     const HmTargetDescriptor *desc = OpenBundleDescriptor(soname, RTLD_NOW | RTLD_LOCAL);
     if (!desc || desc->abiVersion != HM_TARGET_DESCRIPTOR_ABI_VERSION ||
@@ -1903,7 +1910,6 @@ void RunVirtualProcessThread(SpawnJob job)
             job.argv.size() >= 2 ? job.argv[1].c_str() : "");
 
         // Start chronod immediately in parallel with backboardd/SpringBoard
-        // (matching iDroid's eager chronod policy) without an artificial display-gate sleep.
 
         const bool isAppex = job.guestExecutable.find(".appex/") != std::string::npos;
         const bool isWallpaperPosterAppex =
@@ -2004,6 +2010,8 @@ void RunVirtualProcessThread(SpawnJob job)
             (job.guestExecutable.find("remindd") != std::string::npos) ||
             (job.guestExecutable.find("/chronod") != std::string::npos) ||
             (job.guestExecutable.find("WidgetRenderer_Default") != std::string::npos) ||
+            (job.guestExecutable.find("liveactivitiesd") != std::string::npos) ||
+            (job.guestExecutable.find("donotdisturbd") != std::string::npos) ||
             (job.guestExecutable.find("coreauthd") != std::string::npos) ||
             (job.guestExecutable.find("AppSSODaemon") != std::string::npos) ||
             (job.guestExecutable.find("/profiled") != std::string::npos) ||
@@ -2028,6 +2036,8 @@ void RunVirtualProcessThread(SpawnJob job)
             (arg1.find("remindd") != std::string::npos) ||
             (arg1.find("com.apple.chronod") != std::string::npos) ||
             (arg1.find("WidgetRenderer") != std::string::npos) ||
+            (arg1.find("liveactivitiesd") != std::string::npos) ||
+            (arg1.find("donotdisturbd") != std::string::npos) ||
             (arg1.find("CoreAuthentication") != std::string::npos) ||
             (arg1.find("AppSSO") != std::string::npos) ||
             (arg1.find("com.apple.dasd") != std::string::npos) ||

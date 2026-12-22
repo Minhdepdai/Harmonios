@@ -43,6 +43,32 @@ float hm_iokit_get_audio_volume();
 
 void hm_iokit_set_bluetooth_state(uint32_t cbState, bool poweredOn);
 uint32_t hm_iokit_get_bluetooth_state();
+void hm_bt_add_le_adv(
+    const uint8_t *addrPtr,
+    uint8_t addrType,
+    bool connectable,
+    int32_t rssi,
+    const uint8_t *dataPtr,
+    size_t dataLen);
+void hm_bt_add_classic_device(
+    const uint8_t *addrPtr,
+    uint32_t cod,
+    int32_t rssi,
+    const uint8_t *namePtr,
+    size_t nameLen);
+uint32_t hm_bt_scan_want_state();
+void hm_wifi_set_report(
+    bool powered,
+    bool associated,
+    int32_t rssi,
+    uint32_t frequency,
+    uint32_t linkSpeed,
+    uint8_t security,
+    const uint8_t *ssidPtr,
+    size_t ssidLen,
+    const uint8_t *bssidPtr);
+void hm_wifi_set_scan_lines(const uint8_t *ptr, size_t len);
+uint64_t hm_wifi_scan_request_seq();
 
 uint32_t hm_locationd_diag(void);
 int32_t hm_iokit_hid_orientation(uint32_t orientation, uint64_t time_ns,
@@ -451,7 +477,6 @@ void OnNativeAccelEvent(Sensor_Event *event)
             gLastOrient >= 2 && gLastOrient <= 4 &&
             (tsNs - gFirstDeliverNs) >= 25000000000LL) {
             // Pulse portrait first and complete to landscape 250ms later on the next sample
-            // (matching iDroid's 200ms pulseFollowup) so SpringBoard/locationd don't coalesce them.
             gPostBootResyncDone = true;
             gResyncTargetOrient = gLastOrient;
             gResyncFollowupAtNs = tsNs + 250000000LL;
@@ -867,6 +892,72 @@ void hm_vpm_hw_set_bluetooth_state(uint32_t cbManagerState, bool poweredOn)
 uint32_t hm_vpm_hw_get_bluetooth_state()
 {
     return hm_iokit_get_bluetooth_state();
+}
+
+void hm_vpm_hw_bt_add_le_adv(
+    const uint8_t *addr6,
+    uint8_t addrType,
+    bool connectable,
+    int32_t rssi,
+    const uint8_t *data,
+    size_t dataLen)
+{
+    hm_bt_add_le_adv(addr6, addrType, connectable, rssi, data, dataLen);
+}
+
+void hm_vpm_hw_bt_add_classic_device(
+    const uint8_t *addr6,
+    uint32_t cod,
+    int32_t rssi,
+    const char *name,
+    size_t nameLen)
+{
+    hm_bt_add_classic_device(addr6, cod, rssi, reinterpret_cast<const uint8_t *>(name), nameLen);
+}
+
+uint32_t hm_vpm_hw_bt_scan_want_state()
+{
+    return hm_bt_scan_want_state();
+}
+
+extern "C" void hm_hw_log_str(const char *msg)
+{
+    if (msg && msg[0]) {
+        VPM_HW_LOGI("%{public}s", msg);
+    }
+}
+
+void hm_vpm_hw_set_wifi_report(
+    bool powered,
+    bool associated,
+    int32_t rssi,
+    uint32_t frequency,
+    uint32_t linkSpeed,
+    uint8_t security,
+    const char *ssid,
+    const uint8_t *bssid6)
+{
+    const size_t ssidLen = ssid ? std::strlen(ssid) : 0;
+    hm_wifi_set_report(
+        powered,
+        associated,
+        rssi,
+        frequency,
+        linkSpeed,
+        security,
+        reinterpret_cast<const uint8_t *>(ssid),
+        ssidLen,
+        bssid6);
+}
+
+void hm_vpm_hw_set_wifi_scan_lines(const char *lines, size_t len)
+{
+    hm_wifi_set_scan_lines(reinterpret_cast<const uint8_t *>(lines), len);
+}
+
+uint64_t hm_vpm_hw_wifi_scan_request_seq()
+{
+    return hm_wifi_scan_request_seq();
 }
 
 std::string hm_vpm_hw_status_json()

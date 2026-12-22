@@ -553,8 +553,43 @@ void EnsureSyntheticSystemResources(const HmCacheImage *image)
     for (const char *name : kDarkRecipes) WriteSyntheticFileIfChanged(cmDir + "/" + name, kDarkRecipe);
 }
 
+extern "C" int hm_bt_hci_open_endpoint(bool commands, int flags);
+extern "C" int hm_camera_open_stream(int kind, int flags);
+extern "C" int hm_camera_open_encoder(int flags);
+extern "C" void hm_hw_log_str(const char *msg);
+
+static int CameraStreamKindForPath(std::string_view path)
+{
+    if (path == "/dev/harmonios-camera-stream") return 5;
+    if (path == "/dev/harmonios-camera-ultrawide-stream") return 6;
+    if (path == "/dev/harmonios-camera-front-stream") return 7;
+    if (path == "/dev/harmonios-camera-encoder") return 8;
+    return 0;
+}
+
 uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, int *descriptor)
 {
+    if (!std::strcmp(guest, "/dev/harmonios-hci-in") || !std::strcmp(guest, "/dev/harmonios-hci-out")) {
+        const bool isCommands = !std::strcmp(guest, "/dev/harmonios-hci-in");
+        const int fd = hm_bt_hci_open_endpoint(isCommands, flags);
+        if (fd < 0) return DarwinError(errno ? errno : ENXIO);
+        *descriptor = fd;
+        return 0;
+    }
+    if (!std::strncmp(guest, "/dev/", 5) &&
+            (std::strstr(guest, "bt") || std::strstr(guest, "hci") || std::strstr(guest, "uart") || std::strstr(guest, "cu.") || std::strstr(guest, "tty"))) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "[BT_DEV] open attempt path=%s flags=0x%x", guest, flags);
+        hm_hw_log_str(msg);
+    }
+    if (std::strstr(guest, "SystemConfiguration") || std::strstr(guest, "syscfg") || std::strstr(guest, "bluetooth") || std::strstr(guest, "MobileBluetooth") || std::strstr(guest, "com.apple.wifi")) {
+        static std::atomic<int> sLogCnt{0};
+        if (sLogCnt.fetch_add(1, std::memory_order_relaxed) < 80) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[GF_RADIO] open path=%s flags=0x%x", guest, flags);
+            hm_hw_log_str(msg);
+        }
+    }
     if (!std::strcmp(guest, "/dev/urandom") || !std::strcmp(guest, "/dev/random") || !std::strcmp(guest, "/dev/null")) {
         const char *dev = !std::strcmp(guest, "/dev/null") ? "/dev/null" : "/dev/urandom";
         const int fd = open(dev, O_RDONLY | O_CLOEXEC);
@@ -1108,11 +1143,44 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
     return 0;
 }
 
+static bool TryFallbackCMCaptureModelPlist(const char *sysroot, std::string_view guestPath, SimResolvedPath &out)
+{
+    static constexpr std::string_view kPrefix = "/System/Library/PrivateFrameworks/CMCapture.framework/";
+    if (guestPath.size() <= kPrefix.size()) return false;
+    if (guestPath.substr(0, kPrefix.size()) != kPrefix) return false;
+    std::string_view rest = guestPath.substr(kPrefix.size());
+    const size_t slash = rest.find('/');
+    const std::string_view model = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+    const std::string_view tail = (slash == std::string_view::npos) ? std::string_view{} : rest.substr(slash);
+    // Match board/target model dirs like D27, D28, D74, D84, D94, J310 (3-5 alnum starting with D/J/N/V/K).
+    if (model.size() < 3 || model.size() > 5) return false;
+    const char c0 = model[0];
+    if (c0 != 'D' && c0 != 'J' && c0 != 'N' && c0 != 'V' && c0 != 'K') return false;
+    for (size_t i = 1; i < model.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(model[i]))) return false;
+    }
+    struct stat st {};
+    if (lstat(out.hostPath.c_str(), &st) == 0) return false;
+    static const char *const kFallbackModels[] = { "D28", "D27", "D74", "D84", "D94", "J310" };
+    for (const char *m : kFallbackModels) {
+        std::string cand = std::string(sysroot) + std::string(kPrefix) + m + std::string(tail);
+        if (lstat(cand.c_str(), &st) == 0) {
+            out.hostPath = std::move(cand);
+            return true;
+        }
+    }
+    return false;
+}
+
 uint32_t ResolveSimPath(const HmCacheImage *image, std::string_view guestPath,
     bool followFinalSymlink, SimResolvedPath &out)
 {
     if (!image || !image->sysroot || !image->sysroot[0]) return 2;
-    return ResolveSimPathRoot(image->sysroot, guestPath, followFinalSymlink, out);
+    const uint32_t err = ResolveSimPathRoot(image->sysroot, guestPath, followFinalSymlink, out);
+    if (err == 0) {
+        TryFallbackCMCaptureModelPlist(image->sysroot, guestPath, out);
+    }
+    return err;
 }
 
 bool HasGuestPrefix(std::string_view path, std::string_view prefix)
@@ -1247,6 +1315,47 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
     if (!image || !image->executable) return 2;
     if (image->fullSimulatorRoot) {
         if ((flags & 3U) == 3U) return 22; // EINVAL
+        if (const int camKind = CameraStreamKindForPath(path); camKind != 0) {
+            const int fd = (camKind == 8)
+                ? hm_camera_open_encoder(static_cast<int>(flags))
+                : hm_camera_open_stream(camKind, static_cast<int>(flags));
+            char msg[192];
+            std::snprintf(msg, sizeof(msg), "[CAM_GF] open dev=%s kind=%d fd=%d errno=%d", path, camKind, fd, fd < 0 ? errno : 0);
+            hm_hw_log_str(msg);
+            if (fd < 0) return DarwinError(errno ? errno : ENODEV);
+            *descriptor = fd;
+            return 0;
+        }
+        if (std::strstr(path, "MediaCapture") || std::strstr(path, "ISP.mediacapture") ||
+            std::strstr(path, "AVCaptureSession") || std::strstr(path, "com.apple.camera.plist")) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[CAM_GF] open path=%s flags=0x%x", path, flags);
+            hm_hw_log_str(msg);
+        }
+        if (!std::strcmp(path, "/dev/harmonios-hci-in") || !std::strcmp(path, "/dev/harmonios-hci-out")) {
+            const bool isCommands = !std::strcmp(path, "/dev/harmonios-hci-in");
+            const int fd = hm_bt_hci_open_endpoint(isCommands, static_cast<int>(flags));
+            if (fd < 0) return DarwinError(errno ? errno : ENXIO);
+            *descriptor = fd;
+            return 0;
+        }
+        if (!std::strncmp(path, "/dev/", 5) &&
+            std::strcmp(path, "/dev/null") && std::strcmp(path, "/dev/urandom") && std::strcmp(path, "/dev/random")) {
+            char msg[192];
+            std::snprintf(msg, sizeof(msg), "[BT_DEV] sim_open path=%s flags=0x%x", path, flags);
+            hm_hw_log_str(msg);
+        }
+        if (!std::strstr(path, ".bundle") && !std::strstr(path, "Logging/Subsystems") &&
+            (std::strstr(path, "SystemConfiguration") || std::strstr(path, "syscfg") ||
+             std::strstr(path, "bluetooth") || std::strstr(path, "MobileBluetooth") ||
+             std::strstr(path, "com.apple.wifi"))) {
+            static std::atomic<int> sSimRadioCnt{0};
+            if (sSimRadioCnt.fetch_add(1, std::memory_order_relaxed) < 80) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg), "[GF_RADIO] sim_open path=%s flags=0x%x", path, flags);
+                hm_hw_log_str(msg);
+            }
+        }
         const bool isKeychain =
             std::string_view(path, length).find("Keychains") != std::string_view::npos;
         static std::atomic<int> kKeychainLogCount {0};
@@ -1443,6 +1552,41 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
             return 0;
         }
         if (length >= 1024) return 63;
+        std::string_view sv(reinterpret_cast<const char *>(bytes), length);
+        if (CameraStreamKindForPath(sv) != 0) {
+            char msg[192];
+            std::snprintf(msg, sizeof(msg), "[CAM_GF] stat dev=%.*s", static_cast<int>(sv.size()), sv.data());
+            hm_hw_log_str(msg);
+            std::memset(&info, 0, sizeof(info));
+            info.st_mode = static_cast<mode_t>(S_IFCHR | 0666);
+            info.st_nlink = 1;
+            info.st_blksize = 4096;
+            FillDarwinStatSim(info, std::string(sv), output);
+            return 0;
+        }
+        if (sv.find("MediaCapture") != std::string_view::npos ||
+            sv.find("ISP.mediacapture") != std::string_view::npos ||
+            sv.find("AVCaptureSession") != std::string_view::npos) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[CAM_GF] stat path=%.*s", static_cast<int>(sv.size()), sv.data());
+            hm_hw_log_str(msg);
+        }
+        if (sv == "/dev/harmonios-hci-in" || sv == "/dev/harmonios-hci-out") {
+            std::memset(&info, 0, sizeof(info));
+            info.st_mode = static_cast<mode_t>(S_IFCHR | 0666);
+            info.st_nlink = 1;
+            info.st_blksize = 4096;
+            FillDarwinStatSim(info, std::string(sv), output);
+            return 0;
+        }
+        if (sv.size() >= 5 && sv.substr(0, 5) == "/dev/" &&
+            sv != "/dev/null" && sv != "/dev/urandom" && sv != "/dev/random" &&
+            sv != "/dev/console" && sv != "/dev/oslog" && sv != "/dev/fsevents") {
+            char msg[192];
+            std::snprintf(msg, sizeof(msg), "[BT_DEV] sim_stat path=%.*s",
+                static_cast<int>(sv.size()), sv.data());
+            hm_hw_log_str(msg);
+        }
         SimResolvedPath resolved {};
         const bool followFinal = (flags & 1U) == 0;
         if (const uint32_t rErr = ResolveSimPath(

@@ -146,6 +146,53 @@ export function getPrimaryVm(registry: VmRegistry): VmInstance {
   return found ?? registry.instances[0];
 }
 
+export function syncPrimaryVmVersion(
+  registry: VmRegistry,
+  osVersion?: string,
+  osBuild?: string
+): VmRegistry | undefined {
+  const ver = (osVersion ?? '').trim();
+  const build = (osBuild ?? '').trim();
+  if (!ver && !build) {
+    return undefined;
+  }
+  let changed = false;
+  const instances = registry.instances.map((vm: VmInstance): VmInstance => {
+    if (!(vm.id === registry.primaryId || vm.isPrimary)) {
+      return vm;
+    }
+    const nextVer = ver || vm.ipswVersion;
+    const nextBuild = build || vm.ipswBuild;
+    const nextKey = nextVer && nextBuild ? `${vm.osType}-${nextVer}-${nextBuild}` : vm.baseRootKey;
+    if (nextVer === vm.ipswVersion && nextBuild === vm.ipswBuild && nextKey === vm.baseRootKey) {
+      return vm;
+    }
+    changed = true;
+    return {
+      id: vm.id,
+      name: vm.name,
+      osType: vm.osType,
+      deviceModel: vm.deviceModel,
+      ipswVersion: nextVer,
+      ipswBuild: nextBuild,
+      rootDir: vm.rootDir,
+      baseRootKey: nextKey,
+      overlayDir: vm.overlayDir,
+      isPrimary: vm.isPrimary,
+      installed: vm.installed,
+      createdAt: vm.createdAt
+    };
+  });
+  if (!changed) {
+    return undefined;
+  }
+  return {
+    activeId: registry.activeId,
+    primaryId: registry.primaryId,
+    instances: instances
+  };
+}
+
 export function orderedVmInstances(registry: VmRegistry): VmInstance[] {
   return registry.instances.slice().sort((a: VmInstance, b: VmInstance) => {
     if (a.isPrimary !== b.isPrimary) {

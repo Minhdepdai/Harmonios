@@ -1527,6 +1527,21 @@ napi_value SetIosSimulatorMicPermission(napi_env env, napi_callback_info info)
     return result;
 }
 
+napi_value SetIosSimulatorCameraPermission(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool granted = false;
+    if (argc >= 1) {
+        (void)napi_get_value_bool(env, args[0], &granted);
+    }
+    hm_vpm_hw_set_camera_permission(granted);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
 extern "C" void hm_ios_simulator_set_host_location(
     double latitude, double longitude, double altitude, double accuracy,
     double speed, double course, int64_t timestampMs,
@@ -1585,6 +1600,134 @@ napi_value SetIosSimulatorBluetoothState(napi_env env, napi_callback_info info)
     hm_vpm_hw_set_bluetooth_state(cbState, poweredOn);
     napi_value result;
     napi_get_boolean(env, true, &result);
+    return result;
+}
+
+static bool ParseMacHex6(const std::string &mac, uint8_t out[6])
+{
+    std::memset(out, 0, 6);
+    if (mac.empty()) {
+        return false;
+    }
+    unsigned int b[6] {};
+    if (std::sscanf(mac.c_str(), "%x:%x:%x:%x:%x:%x",
+                    &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+        for (int i = 0; i < 6; ++i) {
+            out[i] = static_cast<uint8_t>(b[i] & 0xffu);
+        }
+        return true;
+    }
+    return false;
+}
+
+napi_value SetIosSimulatorWifiReport(napi_env env, napi_callback_info info)
+{
+    size_t argc = 8;
+    napi_value args[8] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool powered = true;
+    bool associated = false;
+    int32_t rssi = -55;
+    uint32_t frequency = 5180;
+    uint32_t linkSpeed = 0;
+    uint32_t security = 0;
+    std::string ssid;
+    std::string bssidStr;
+    if (argc >= 1) (void)napi_get_value_bool(env, args[0], &powered);
+    if (argc >= 2) (void)napi_get_value_bool(env, args[1], &associated);
+    if (argc >= 3) (void)napi_get_value_int32(env, args[2], &rssi);
+    if (argc >= 4) (void)napi_get_value_uint32(env, args[3], &frequency);
+    if (argc >= 5) (void)napi_get_value_uint32(env, args[4], &linkSpeed);
+    if (argc >= 6) (void)napi_get_value_uint32(env, args[5], &security);
+    if (argc >= 7) (void)ReadString(env, args[6], ssid);
+    if (argc >= 8) (void)ReadString(env, args[7], bssidStr);
+    uint8_t bssid[6] {};
+    ParseMacHex6(bssidStr, bssid);
+    hm_vpm_hw_set_wifi_report(
+        powered, associated, rssi, frequency, linkSpeed,
+        static_cast<uint8_t>(security & 0xffu), ssid.c_str(), bssid);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value SetIosSimulatorWifiScanLines(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string lines;
+    if (argc >= 1) {
+        (void)ReadString(env, args[0], lines);
+    }
+    hm_vpm_hw_set_wifi_scan_lines(lines.c_str(), lines.size());
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value GetIosSimulatorWifiScanRequestSeq(napi_env env, napi_callback_info /*info*/)
+{
+    napi_value result;
+    napi_create_int64(env, static_cast<int64_t>(hm_vpm_hw_wifi_scan_request_seq()), &result);
+    return result;
+}
+
+napi_value AddIosSimulatorBtLeAdv(napi_env env, napi_callback_info info)
+{
+    size_t argc = 5;
+    napi_value args[5] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string addrStr;
+    uint32_t addrType = 0;
+    bool connectable = true;
+    int32_t rssi = -60;
+    if (argc >= 1) (void)ReadString(env, args[0], addrStr);
+    if (argc >= 2) (void)napi_get_value_uint32(env, args[1], &addrType);
+    if (argc >= 3) (void)napi_get_value_bool(env, args[2], &connectable);
+    if (argc >= 4) (void)napi_get_value_int32(env, args[3], &rssi);
+    uint8_t addr[6] {};
+    if (ParseMacHex6(addrStr, addr)) {
+        const uint8_t *dataPtr = nullptr;
+        size_t dataLen = 0;
+        void *abPtr = nullptr;
+        if (argc >= 5 && napi_get_arraybuffer_info(env, args[4], &abPtr, &dataLen) == napi_ok) {
+            dataPtr = static_cast<const uint8_t *>(abPtr);
+        }
+        hm_vpm_hw_bt_add_le_adv(
+            addr, static_cast<uint8_t>(addrType & 1u), connectable, rssi, dataPtr, dataLen);
+    }
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value AddIosSimulatorBtClassicDevice(napi_env env, napi_callback_info info)
+{
+    size_t argc = 4;
+    napi_value args[4] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string addrStr;
+    uint32_t cod = 0;
+    int32_t rssi = -60;
+    std::string name;
+    if (argc >= 1) (void)ReadString(env, args[0], addrStr);
+    if (argc >= 2) (void)napi_get_value_uint32(env, args[1], &cod);
+    if (argc >= 3) (void)napi_get_value_int32(env, args[2], &rssi);
+    if (argc >= 4) (void)ReadString(env, args[3], name);
+    uint8_t addr[6] {};
+    if (ParseMacHex6(addrStr, addr) && !name.empty()) {
+        hm_vpm_hw_bt_add_classic_device(addr, cod, rssi, name.c_str(), name.size());
+    }
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value GetIosSimulatorBtScanWantState(napi_env env, napi_callback_info /*info*/)
+{
+    napi_value result;
+    napi_create_uint32(env, hm_vpm_hw_bt_scan_want_state(), &result);
     return result;
 }
 
@@ -1786,7 +1929,14 @@ napi_value Init(napi_env env, napi_value exports)
         {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorBrightness",nullptr,GetIosSimulatorBrightness,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorMicPermission",nullptr,SetIosSimulatorMicPermission,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorCameraPermission",nullptr,SetIosSimulatorCameraPermission,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorBluetoothState",nullptr,SetIosSimulatorBluetoothState,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorWifiReport",nullptr,SetIosSimulatorWifiReport,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorWifiScanLines",nullptr,SetIosSimulatorWifiScanLines,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getIosSimulatorWifiScanRequestSeq",nullptr,GetIosSimulatorWifiScanRequestSeq,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"addIosSimulatorBtLeAdv",nullptr,AddIosSimulatorBtLeAdv,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"addIosSimulatorBtClassicDevice",nullptr,AddIosSimulatorBtClassicDevice,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getIosSimulatorBtScanWantState",nullptr,GetIosSimulatorBtScanWantState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorLocation",nullptr,SetIosSimulatorLocation,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"attachIosSimulatorAppWindow",nullptr,AttachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"detachIosSimulatorAppWindow",nullptr,DetachIosSimulatorAppWindow,nullptr,nullptr,nullptr,napi_default,nullptr},

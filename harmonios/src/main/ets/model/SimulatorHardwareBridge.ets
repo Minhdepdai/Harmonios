@@ -1,6 +1,6 @@
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
-import { access } from '@kit.ConnectivityKit';
+import { access, ble, connection, wifiManager } from '@kit.ConnectivityKit';
 import { geoLocationManager } from '@kit.LocationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { sensor } from '@kit.SensorServiceKit';
@@ -20,6 +20,7 @@ export interface HardwarePermissionState {
   microphoneGranted: boolean;
   bluetoothGranted: boolean;
   locationGranted: boolean;
+  cameraGranted: boolean;
   bluetoothCbState: number;
   bluetoothPoweredOn: boolean;
 }
@@ -41,7 +42,22 @@ export interface HostLocationFix {
   postalCode: string;
 }
 
+export interface HostWifiReport {
+  powered: boolean;
+  associated: boolean;
+  rssi: number;
+  frequency: number;
+  linkSpeed: number;
+  security: number;
+  ssid: string;
+  bssid: string;
+}
+
 type BluetoothStateListener = (cbState: number, poweredOn: boolean) => void;
+type BtLeAdvListener = (deviceId: string, addrType: number, connectable: boolean, rssi: number, data: ArrayBuffer) => void;
+type BtClassicDeviceListener = (deviceId: string, cod: number, rssi: number, name: string) => void;
+type WifiReportListener = (report: HostWifiReport) => void;
+type WifiScanLinesListener = (lines: string) => void;
 type LocationFixListener = (fix: HostLocationFix) => void;
 type OrientationListener = (orientation: number) => void;
 type MotionListener = (ax: number, ay: number, az: number, gx: number, gy: number, gz: number) => void;
@@ -53,10 +69,19 @@ class SimulatorHardwareBridgeImpl {
   private micGranted: boolean = false;
   private btGranted: boolean = false;
   private locGranted: boolean = false;
+  private camGranted: boolean = false;
   private btCbState: number = CB_STATE_POWERED_ON;
   private btPoweredOn: boolean = true;
   private btListener: BluetoothStateListener | undefined = undefined;
   private btSubscribed: boolean = false;
+  private btLeAdvListener: BtLeAdvListener | undefined = undefined;
+  private btClassicListener: BtClassicDeviceListener | undefined = undefined;
+  private btLeScanning: boolean = false;
+  private btClassicScanning: boolean = false;
+  private wifiReportListener: WifiReportListener | undefined = undefined;
+  private wifiScanListener: WifiScanLinesListener | undefined = undefined;
+  private wifiSubscribed: boolean = false;
+  private lastWifiScanMs: number = 0;
   private locListener: LocationFixListener | undefined = undefined;
   private locSubscribed: boolean = false;
   private lastGeocodedLat: number = 0;
@@ -196,6 +221,70 @@ class SimulatorHardwareBridgeImpl {
     this.updateBluetoothFromHostState(state);
   };
 
+  private readonly onHostBleDeviceFind = (results: Array<ble.ScanResult>): void => {
+    if (!this.btLeAdvListener || !results) {
+      return;
+    }
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (!r || !r.deviceId) {
+        continue;
+      }
+      const rssi = Number.isFinite(r.rssi) ? Math.round(r.rssi) : -60;
+      const connectable = r.connectable !== false;
+      const data = r.data ?? new ArrayBuffer(0);
+      this.btLeAdvListener(r.deviceId, 0, connectable, rssi, data);
+    }
+  };
+
+  private readonly onHostClassicDiscovery = (results: Array<connection.DiscoveryResult>): void => {
+    if (!this.btClassicListener || !results) {
+      return;
+    }
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (!r || !r.deviceId || !r.deviceName) {
+        continue;
+      }
+      const rssi = Number.isFinite(r.rssi) ? Math.round(r.rssi) : -60;
+      const cod = r.deviceClass?.classOfDevice ?? 0;
+      this.btClassicListener(r.deviceId, cod, rssi, r.deviceName);
+    }
+  };
+
+  private readonly onHostClassicDeviceFindFallback = (deviceIds: Array<string>): void => {
+    if (!this.btClassicListener || !deviceIds) {
+      return;
+    }
+    for (let i = 0; i < deviceIds.length; i++) {
+      const id = deviceIds[i];
+      if (!id) {
+        continue;
+      }
+      try {
+        const name = connection.getRemoteDeviceName(id);
+        if (!name) {
+          continue;
+        }
+        let cod = 0;
+        try {
+          cod = connection.getRemoteDeviceClass(id)?.classOfDevice ?? 0;
+        } catch (_) {}
+        this.btClassicListener(id, cod, -60, name);
+      } catch (_) {}
+    }
+  };
+
+  private readonly onHostWifiStateChange = (_state: number): void => {
+    this.refreshHostWifiState();
+    this.refreshHostWifiScans();
+  };
+
+  private readonly onHostWifiConnChange = (_state: number): void => {
+    this.refreshHostWifiState();
+    this.refreshHostWifiScans();
+  };
+
   private readonly onHostLocationChange = (loc: geoLocationManager.Location): void => {
     this.handleHostLocation(loc);
   };
@@ -255,6 +344,7 @@ class SimulatorHardwareBridgeImpl {
       'ohos.permission.ACCESS_BLUETOOTH',
       'ohos.permission.APPROXIMATELY_LOCATION',
       'ohos.permission.LOCATION',
+      'ohos.permission.CAMERA',
     ];
     try {
       const atManager = abilityAccessCtrl.createAtManager();
@@ -263,8 +353,9 @@ class SimulatorHardwareBridgeImpl {
       this.micGranted = auth.length > 0 && auth[0] === 0;
       this.btGranted = auth.length > 1 && auth[1] === 0;
       this.locGranted = (auth.length > 2 && auth[2] === 0) || (auth.length > 3 && auth[3] === 0);
-      hilog.info(DOMAIN, TAG, 'Hardware permissions: mic=%{public}s bt=%{public}s loc=%{public}s',
-        String(this.micGranted), String(this.btGranted), String(this.locGranted));
+      this.camGranted = auth.length > 4 && auth[4] === 0;
+      hilog.info(DOMAIN, TAG, 'Hardware permissions: mic=%{public}s bt=%{public}s loc=%{public}s cam=%{public}s',
+        String(this.micGranted), String(this.btGranted), String(this.locGranted), String(this.camGranted));
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'requestPermissionsFromUser failed: %{public}s', String(err));
     }
@@ -273,6 +364,7 @@ class SimulatorHardwareBridgeImpl {
       microphoneGranted: this.micGranted,
       bluetoothGranted: this.btGranted,
       locationGranted: this.locGranted,
+      cameraGranted: this.camGranted,
       bluetoothCbState: this.btCbState,
       bluetoothPoweredOn: this.btPoweredOn,
     };
@@ -423,12 +515,233 @@ class SimulatorHardwareBridgeImpl {
 
   stopBluetoothObserver(): void {
     this.btListener = undefined;
+    this.setBluetoothScanDemand(0);
+    this.btLeAdvListener = undefined;
+    this.btClassicListener = undefined;
     if (this.btSubscribed) {
       try {
         access.off('stateChange', this.onHostBtStateChange);
       } catch (_) {}
       this.btSubscribed = false;
     }
+  }
+
+  setBluetoothScanCallbacks(
+    onLeAdv: BtLeAdvListener,
+    onClassicDevice: BtClassicDeviceListener
+  ): void {
+    this.btLeAdvListener = onLeAdv;
+    this.btClassicListener = onClassicDevice;
+  }
+
+  setBluetoothScanDemand(wantBits: number): void {
+    const wantLe = (wantBits & 1) !== 0 && this.btGranted && this.btPoweredOn;
+    const wantClassic = (wantBits & 2) !== 0 && this.btGranted && this.btPoweredOn;
+    if (wantLe !== this.btLeScanning) {
+      if (wantLe) {
+        try {
+          ble.on('BLEDeviceFind', this.onHostBleDeviceFind);
+          ble.startBLEScan([], {
+            interval: 500,
+            dutyMode: ble.ScanDuty.SCAN_MODE_LOW_LATENCY,
+            matchMode: ble.MatchMode.MATCH_MODE_AGGRESSIVE,
+          });
+          this.btLeScanning = true;
+          hilog.info(DOMAIN, TAG, 'BLE scan started');
+        } catch (err) {
+          hilog.warn(DOMAIN, TAG, 'ble.startBLEScan failed: %{public}s', String(err));
+        }
+      } else {
+        try {
+          ble.stopBLEScan();
+          ble.off('BLEDeviceFind', this.onHostBleDeviceFind);
+        } catch (_) {}
+        this.btLeScanning = false;
+        hilog.info(DOMAIN, TAG, 'BLE scan stopped');
+      }
+    }
+    if (wantClassic !== this.btClassicScanning) {
+      if (wantClassic) {
+        let subscribed = false;
+        try {
+          connection.on('discoveryResult', this.onHostClassicDiscovery);
+          subscribed = true;
+        } catch (_) {
+          try {
+            connection.on('bluetoothDeviceFind', this.onHostClassicDeviceFindFallback);
+            subscribed = true;
+          } catch (err2) {
+            hilog.warn(DOMAIN, TAG, 'classic discovery subscribe failed: %{public}s', String(err2));
+          }
+        }
+        if (subscribed) {
+          try {
+            connection.startBluetoothDiscovery();
+            this.btClassicScanning = true;
+            hilog.info(DOMAIN, TAG, 'Classic Bluetooth discovery started');
+          } catch (err) {
+            hilog.warn(DOMAIN, TAG, 'startBluetoothDiscovery failed: %{public}s', String(err));
+          }
+        }
+      } else {
+        try {
+          connection.stopBluetoothDiscovery();
+        } catch (_) {}
+        try {
+          connection.off('discoveryResult', this.onHostClassicDiscovery);
+        } catch (_) {}
+        try {
+          connection.off('bluetoothDeviceFind', this.onHostClassicDeviceFindFallback);
+        } catch (_) {}
+        this.btClassicScanning = false;
+        hilog.info(DOMAIN, TAG, 'Classic Bluetooth discovery stopped');
+      }
+    }
+  }
+
+  private mapWifiSecurity(secType: number): number {
+    switch (secType) {
+      case wifiManager.WifiSecurityType.WIFI_SEC_TYPE_OPEN:
+        return 1; // SEC_OPEN
+      case wifiManager.WifiSecurityType.WIFI_SEC_TYPE_WEP:
+        return 2; // SEC_WEP
+      case wifiManager.WifiSecurityType.WIFI_SEC_TYPE_PSK:
+        return 3; // SEC_WPA2_PSK
+      case wifiManager.WifiSecurityType.WIFI_SEC_TYPE_SAE:
+        return 4; // SEC_WPA3_SAE
+      case wifiManager.WifiSecurityType.WIFI_SEC_TYPE_EAP:
+      case wifiManager.WifiSecurityType.WIFI_SEC_TYPE_EAP_SUITE_B:
+        return 5; // SEC_EAP
+      default:
+        return 3;
+    }
+  }
+
+  startWifiObserver(onReport: WifiReportListener, onScanLines: WifiScanLinesListener): void {
+    this.wifiReportListener = onReport;
+    this.wifiScanListener = onScanLines;
+    this.refreshHostWifiState();
+    this.refreshHostWifiScans();
+    this.triggerWifiScanIfAllowed(false);
+    if (!this.wifiSubscribed) {
+      try {
+        wifiManager.on('wifiStateChange', this.onHostWifiStateChange);
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'wifiStateChange subscribe failed: %{public}s', String(err));
+      }
+      try {
+        wifiManager.on('wifiConnectionChange', this.onHostWifiConnChange);
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'wifiConnectionChange subscribe failed: %{public}s', String(err));
+      }
+      this.wifiSubscribed = true;
+    }
+  }
+
+  stopWifiObserver(): void {
+    this.wifiReportListener = undefined;
+    this.wifiScanListener = undefined;
+    if (this.wifiSubscribed) {
+      try {
+        wifiManager.off('wifiStateChange', this.onHostWifiStateChange);
+      } catch (_) {}
+      try {
+        wifiManager.off('wifiConnectionChange', this.onHostWifiConnChange);
+      } catch (_) {}
+      this.wifiSubscribed = false;
+    }
+  }
+
+  refreshHostWifiState(): void {
+    let powered = false;
+    try {
+      powered = wifiManager.isWifiActive();
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'wifiManager.isWifiActive failed: %{public}s', String(err));
+      return;
+    }
+    let associated = false;
+    let rssi = -55;
+    let frequency = 5180;
+    let linkSpeed = 0;
+    let security = 0;
+    let ssid = '';
+    let bssid = '';
+    if (powered) {
+      try {
+        const info = wifiManager.getLinkedInfoSync();
+        associated = info.connState === wifiManager.ConnState.CONNECTED;
+        if (associated) {
+          rssi = Number.isFinite(info.rssi) ? info.rssi : -55;
+          frequency = Number.isFinite(info.frequency) && info.frequency > 0 ? info.frequency : 5180;
+          linkSpeed = Number.isFinite(info.linkSpeed) && info.linkSpeed > 0 ? info.linkSpeed : 0;
+          ssid = info.ssid ?? '';
+          bssid = info.bssid ?? '';
+          security = 3;
+        }
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'wifiManager.getLinkedInfoSync failed: %{public}s', String(err));
+      }
+    }
+    this.wifiReportListener?.({
+      powered,
+      associated,
+      rssi,
+      frequency,
+      linkSpeed,
+      security,
+      ssid,
+      bssid,
+    });
+  }
+
+  refreshHostWifiScans(): void {
+    try {
+      if (!wifiManager.isWifiActive()) {
+        this.wifiScanListener?.('');
+        return;
+      }
+      const list = wifiManager.getScanInfoList();
+      const lines: Array<string> = [];
+      for (let i = 0; i < list.length && lines.length < 64; i++) {
+        const ap = list[i];
+        const cleanSsid = (ap.ssid ?? '').replace(/[\t\r\n]/g, ' ').trim();
+        if (cleanSsid.length === 0) {
+          continue;
+        }
+        const rssi = Math.round(Number.isFinite(ap.rssi) ? ap.rssi : -70);
+        const freq = Math.round(Number.isFinite(ap.frequency) && ap.frequency > 0 ? ap.frequency : 2437);
+        const sec = this.mapWifiSecurity(ap.securityType);
+        const bssid = ap.bssid ?? '00:00:00:00:00:00';
+        lines.push(`${rssi}\t${freq}\t${sec}\t${bssid}\t${cleanSsid}`);
+      }
+      hilog.info(DOMAIN, TAG, 'Host Wi-Fi scan list count=%{public}d', lines.length);
+      this.wifiScanListener?.(lines.join('\n'));
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'wifiManager.getScanInfoList failed: %{public}s', String(err));
+    }
+  }
+
+  triggerWifiScanIfAllowed(forceRefreshAfter: boolean): void {
+    const now = Date.now();
+    // Respect HarmonyOS foreground Wi-Fi scan quota (~4 scans / 2 minutes).
+    if (this.lastWifiScanMs > 0 && now - this.lastWifiScanMs < 32000) {
+      if (forceRefreshAfter) {
+        this.refreshHostWifiScans();
+      }
+      return;
+    }
+    this.lastWifiScanMs = now;
+    try {
+      if (wifiManager.isWifiActive()) {
+        wifiManager.startScan();
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'wifiManager.startScan failed: %{public}s', String(err));
+    }
+    setTimeout(() => {
+      this.refreshHostWifiScans();
+    }, 2500);
   }
 
   refreshHostBluetoothState(): void {

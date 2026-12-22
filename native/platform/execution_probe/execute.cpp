@@ -143,6 +143,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     earlyHooksPending = false;
     simMetalRegisterPending = false;
     simExceptionObserverPending = false;
+    probeDrainPending = false;
     idleMachReceiveCount = 0;
     lastIdleMachReceivePort = 0;
     lastIdleTrapCount = 0;

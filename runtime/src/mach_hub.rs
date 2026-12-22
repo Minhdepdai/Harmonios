@@ -2908,6 +2908,11 @@ impl MachHub {
                 .get(&remote_binding.global_id)
                 .copied()
                 .unwrap_or(NativeServiceKind::Parked);
+            let parked_svc_name = state
+                .port_lookup_names
+                .get(&remote_binding.global_id)
+                .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
+                .cloned();
             let remote_disp = orig_bits & 0x1f;
             let local_disp = (orig_bits >> 8) & 0x1f;
             let orig_local_port = read_u32(&bytes, 12);
@@ -2947,6 +2952,14 @@ impl MachHub {
                     );
                     state.parked_ports.insert(conn_gid);
                     state.native_port_kinds.insert(conn_gid, svc_kind);
+                    if let Some(svc_name) = state
+                        .port_lookup_names
+                        .get(&remote_binding.global_id)
+                        .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
+                        .cloned()
+                    {
+                        state.port_lookup_names.insert(conn_gid, format!("conn:{}", svc_name));
+                    }
                     if kept_send {
                         state.bindings.insert(
                             (sender.pid, conn_port),
@@ -3010,14 +3023,49 @@ impl MachHub {
                 }
                 NativeServiceKind::FigXpc => {
                     if reply_port != 0 {
-                        let is_ping = Self::extract_xpc_payload(&bytes, complex)
+                        let op = Self::extract_xpc_payload(&bytes, complex)
                             .and_then(crate::xpc::XpcDecoder::parse_root)
                             .and_then(|root| {
                                 crate::xpc::XpcDecoder::dictionary_get(root, b".Operation")
                             })
                             .and_then(crate::xpc::XpcDecoder::integer)
-                            .map(|op| op == 0x2e70_6e67) // FourCC '.png' handshake
-                            .unwrap_or(false);
+                            .unwrap_or(0);
+                        let is_ping = op == 0x2e70_6e67; // FourCC '.png' handshake
+                        let is_cre8 = op == 0x6372_6538; // FourCC 'cre8' client create
+                        static FIG_LOG_CNT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if !is_ping
+                            && sender.pid != 25
+                            && sender.pid != 33
+                            && sender.pid != 61
+                            && sender.pid != 62
+                            && sender.pid != 71
+                            && sender.pid != 72
+                            && FIG_LOG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40
+                        {
+                            let b = (op as u32).to_be_bytes();
+                            let c = |x: u8| {
+                                if x.is_ascii_graphic() {
+                                    x as char
+                                } else {
+                                    '.'
+                                }
+                            };
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!(
+                                    "FIG_XPC: pid={} svc={} op=0x{:x} ({}{}{}{}) len={}",
+                                    sender.pid,
+                                    parked_svc_name.as_deref().unwrap_or("?"),
+                                    op,
+                                    c(b[0]),
+                                    c(b[1]),
+                                    c(b[2]),
+                                    c(b[3]),
+                                    bytes.len(),
+                                ),
+                            );
+                        }
                         let mut reply_buf = [0u8; 256];
                         if let Some(mut builder) =
                             crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)
@@ -3026,13 +3074,13 @@ impl MachHub {
                             // FigXPCRemoteClient validates `.ServerCapabilities` bit 0
                             // to skip secondary server-endpoint setup, reads `.Token`,
                             // and returns `.ErrorReturn`. Succeed on '.png' handshake
-                            // so MediaExperience caches the client instead of looping,
-                            // and return kFigBaseObjectError_ParamErr (-12780) for RPCs.
+                            // and 'cre8' client create so clients proceed instead of
+                            // aborting early with -12780.
                             let _ = builder.put_uint64(b".ServerCapabilities", 1);
                             let _ = builder.put_int64(b".Token", 1);
                             let _ = builder.put_int64(
                                 b".ErrorReturn",
-                                if is_ping { 0 } else { -12780 },
+                                if is_ping || is_cre8 { 0 } else { -12780 },
                             );
                             if let Some(len) = builder.finish() {
                                 Self::queue_parked_xpc_reply(
@@ -3107,6 +3155,7 @@ impl MachHub {
                             );
                             state.parked_ports.insert(gid);
                             state.native_port_kinds.insert(gid, svc_kind);
+                            state.port_lookup_names.insert(gid, parked_name.clone());
                             state.parked_services.insert(parked_name, gid);
                         gid
                     };
@@ -3864,6 +3913,131 @@ impl MachHub {
                             sender.pid, dest_pid, msg_id, retcode, bytes.len()
                         ),
                     );
+                }
+            }
+            if dest_pid > 1 && sender.pid > 1 {
+                let svc_name = state
+                    .port_lookup_names
+                    .get(&remote_binding.global_id)
+                    .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
+                    .map(String::as_str)
+                    .unwrap_or("?");
+                let is_cam_pair = svc_name.starts_with("com.apple.coremedia.")
+                    || {
+                        let se = crate::darwin::vpm_proc::executable_of(sender.pid);
+                        let de = crate::darwin::vpm_proc::executable_of(dest_pid);
+                        (se.ends_with("/Camera") && de.ends_with("/cameracaptured"))
+                            || (se.ends_with("/cameracaptured") && de.ends_with("/Camera"))
+                    };
+                if is_cam_pair {
+                    let root = Self::extract_xpc_payload(&bytes, complex)
+                        .and_then(crate::xpc::XpcDecoder::parse_root);
+                    let op = root
+                        .and_then(|r| crate::xpc::XpcDecoder::dictionary_get(r, b".Operation"))
+                        .and_then(crate::xpc::XpcDecoder::integer)
+                        .unwrap_or(0);
+                    let err = root
+                        .and_then(|r| crate::xpc::XpcDecoder::dictionary_get(r, b".ErrorReturn"))
+                        .and_then(crate::xpc::XpcDecoder::integer);
+                    let is_rnpd = (op as u32) == 0x726e_7064; // 'rnpd'
+                    let is_cppd = (op as u32) == 0x6370_7064; // 'cppd'
+                    let is_noisy = is_rnpd || is_cppd;
+                    if is_cppd {
+                        static CPPD_CNT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if CPPD_CNT.fetch_add(1, Ordering::Relaxed) < 35 {
+                            let end = bytes.len().min(220);
+                            let mut s = String::with_capacity(end.saturating_sub(24));
+                            for &b in bytes.get(24..end).unwrap_or(&[]) {
+                                s.push(if (0x20..=0x7e).contains(&b) { b as char } else { '.' });
+                            }
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!("CAM_CPPD: {}->{} ascii={}", sender.pid, dest_pid, s),
+                            );
+                        }
+                    }
+                    let is_cpy = (op as u32) == 0x2e63_7079; // '.cpy'
+                    static CAM_XPC_CNT: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    let is_key_op = matches!(
+                        op as u32,
+                        0x636e_6667 // 'cnfg'
+                            | 0x6272_756e // 'brun'
+                            | 0x2e6e_6f74 // '.not'
+                            | 0x6373_7263 // 'csrc'
+                    ) || (err.is_some() && err != Some(0));
+                    if !is_noisy
+                        && !is_cpy
+                        && (is_key_op || CAM_XPC_CNT.fetch_add(1, Ordering::Relaxed) < 120)
+                    {
+                        let ob = (op as u32).to_be_bytes();
+                        let ch = |x: u8| if x.is_ascii_graphic() { x as char } else { '.' };
+                        let se = crate::darwin::vpm_proc::executable_of(sender.pid);
+                        let de = crate::darwin::vpm_proc::executable_of(dest_pid);
+                        let want_ascii = op == 0x2e6e_6f74
+                            || (op as u32) == 0x636e_6667 // 'cnfg'
+                            || (op as u32) == 0x6373_7263 // 'csrc'
+                            || (op as u32) == 0x7373_7072 // 'sspr'
+                            || (op as u32) == 0x6272_756e // 'brun'
+                            || (op as u32) == 0x7064_6174 // 'pdat'
+                            || (op as u32) == 0x6368_646f // 'chdo'
+                            || (op as u32) == 0x7374_7064 // 'stpd'
+                            || (op as u32) == 0x6372_6561 // 'crea'
+                            || (op as u32) == 0x2e73_6574 // '.set'
+                            || bytes.len() > 500
+                            || (err.is_some() && err != Some(0));
+                        let extra = if want_ascii {
+                            let end = bytes.len().min(360);
+                            let mut s = String::with_capacity(end.saturating_sub(24));
+                            for &b in bytes.get(24..end).unwrap_or(&[]) {
+                                s.push(if (0x20..=0x7e).contains(&b) { b as char } else { '.' });
+                            }
+                            format!(" ascii={}", s)
+                        } else {
+                            String::new()
+                        };
+                        crate::darwin::xpc::console_line(
+                            sender,
+                            format_args!(
+                                "CAM_XPC: {}({})->{}({}) svc={} op={}{}{}{} err={:?} len={}{}",
+                                sender.pid,
+                                se.rsplit('/').next().unwrap_or(&se),
+                                dest_pid,
+                                de.rsplit('/').next().unwrap_or(&de),
+                                svc_name,
+                                ch(ob[0]),
+                                ch(ob[1]),
+                                ch(ob[2]),
+                                ch(ob[3]),
+                                err,
+                                bytes.len(),
+                                extra,
+                            ),
+                        );
+                        if bytes.len() > 360 {
+                            let end = bytes.len().min(720);
+                            let mut s = String::with_capacity(end - 360);
+                            for &b in bytes.get(360..end).unwrap_or(&[]) {
+                                s.push(if (0x20..=0x7e).contains(&b) { b as char } else { '.' });
+                            }
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!("CAM_XPC_CONT1: {}", s),
+                            );
+                        }
+                        if bytes.len() > 720 {
+                            let end = bytes.len().min(1024);
+                            let mut s = String::with_capacity(end - 720);
+                            for &b in bytes.get(720..end).unwrap_or(&[]) {
+                                s.push(if (0x20..=0x7e).contains(&b) { b as char } else { '.' });
+                            }
+                            crate::darwin::xpc::console_line(
+                                sender,
+                                format_args!("CAM_XPC_CONT2: {}", s),
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -1,3 +1,127 @@
+### 2026-12-22 修复安装器动态读取 iOS 版本与 iOS 27.3 相机黑屏（`MRT-AL10` 日光前后摄实画面验证通过）
+
+- **1. 安装器动态同步真实已装 iOS 版本（禁止写死）**：
+  - 根因：设备端 `vm_instances.json` 中 `default` 仍残留旧值 `"ipswVersion": "27.0", "ipswBuild": "24A437"`，且安装器未从 `fun.oboard.harmonios` 的 `ios-root` 动态探测实际安装版本。
+  - 修复：
+    - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：在 `DeviceStatus` 增加 `installed_os_version` / `installed_os_build`，新增 `probe_installed_ios_version()` 读取 `System/Library/Caches/harmonios/identity`（缺失时回退 `System/Library/CoreServices/SystemVersion.plist`）。
+    - [InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)、[VmInstances.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/VmInstances.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)：新增 `syncPrimaryVmVersion()`，在 `applySnapshotRaw()` 收到设备状态时自动将主模拟器 `ipswVersion`/`ipswBuild`/`baseRootKey` 同步为真机实际版本并持久化 `vm_instances.json`。
+  - 真机验证（`Installer-1001213-signed.hap` 起，`MRT-AL10`）：启动后无需手动修改，`vm_instances.json` 自动更新为 `27.3` / `24C69` / `ios-27.3-24C69`，首页主虚拟机卡片实显 **`iOS 27.3 · 3 台`**（`inst_273.jpeg`）。
+- **2. iOS 27.3 相机取景框黑屏修复（前后摄实画面均已出图）**：
+  - 根因（通过原生 `probe` + `hilog` 逐层定位）：
+    1. `cameracaptured` 持续向 `CAImageQueue` 渲染真实彩色帧（如 `slot=1037267271`, `srcY=105`, `dst=101,103,111,255`），但早期 `/tmp/hm_cam_slot` 仅在 `hookedIQPayload` 写入且非原子。
+    2. `Camera.app` 的 `AVSpatialOverCaptureVideoPreviewLayer` 子层 `CALayer` 处于 `bounds=(0,0; 0,0)`、`contents=nil`。原因是 iOS 27.3 上 `Camera.app` 在 `scene_guard.cpp` 外层 `sigsetjmp` 内调用 `hm_ca_renderer_register_default_metal_device()` 触发 `SIGTRAP` (`signo=5`)，直接 `siglongjmp` 跳过了后续 `InstallAudioKit()`（因此 `AVCaptureSession._handleNotification:payload:` 未被 swizzle）；同时旧逻辑还强依赖 `layerDidBecomeVisible:1` 设置的 `sLastPreviewLayer`（未在 iOS 27.3 触发）。
+  - 修复：
+    - [preview-layer.m](file:///Users/oboard/Development/Harmonios/guest/camera/preview-layer.m)：新增原子写入 helper `writeActiveCamSlot()`（`/tmp/hm_cam_slot.tmp` -> `rename`），在 `renderPreview()` 与 `hookedIQPayload` 双处实时同步活跃 `slot`；已重编 `ISP.mediacapture` 与 `libhm_sys_isp_mediacapture.so`（`330` PAC sites）。
+    - [audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)：`previewLayer` 改为优先直接从 `[self connections]` 的 `videoPreviewLayer` 获取（回退 `sLastPreviewLayer`）；子层 `bounds` 为空时设为 `1280x720`（保留原 90° 旋转/缩放 transform）。
+    - [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)：`isUserAppProc` 在空闲 `mach_msg` 或 `trapCount >= 600` 时也触发 kit 安装。
+    - [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)：将 `hm_ca_renderer_register_default_metal_device()` 包裹在独立内层 `sigsetjmp` 中，避免 Metal 注册异常中断 `InstallAudioKit()` 等后续桥接安装。
+  - 真机验证证据（`Installer-1001216-signed.hap`，`hmruntime` `payloadSha256=b437cd40de299502`，`MRT-AL10`，`10.0.0.140:37269`）：
+    - `Registered shared Vulkan MTLDevice for pid=87 ok=0 err=sigjmp during metal register` -> 随即成功 `Installed Audio kit bridge count=3 for simulator pid=87 exe=/Applications/Camera.app/Camera`。
+    - 后摄：`Opened camera stream kind=5 1280x720`，`direct bind notif=ConfigurationDidBecomeLive slot=2692385453 slotObj=<CASlotProxy> L=(402x904 h=0 o=1.00) S=(-53,0 508x904 h=0 o=1.00)`，截屏 `cam_BOOM.jpeg` 显示真实桌面暖色调后摄画面（不再黑屏）。
+    - 前摄切换：`Opened camera stream kind=7 1280x720`，`direct bind ... S=(-0,95 402x715 h=0 o=1.00)`，截屏 `cam_BOOM_front.jpeg` 清晰显示室内天花板与墙角实景画面。
+- **后续可优化项**：可进一步排查 `Camera.app` 在 iOS 27.3 下 `hm_ca_renderer_register_default_metal_device()` 触发 `SIGTRAP` (`0x1ca8bc4e8`) 的具体原因以恢复硬件 Metal 渲染路径。
+
+### 2026-12-22 iOS 27.3 (`24C69`) 完整重装并修复全部 4 个启动/渲染阻断问题（`MRT-AL10` 真机进入 SpringBoard）
+
+- **复现与验证环境**：卸载 `fun.oboard.harmonios` 后经 `fun.oboard.harmonios.installer` 完整重装 `iPhone14,8_27.3_24C69_Restore.ipsw`（`vCode 1001212`，`MRT-AL10`，`10.0.0.140:37269`）；`sw_vers` / `uname -a` / `identity` 均实测为 `27.3` (`24C69`)。
+- **定位并修复的 4 个根因**：
+  1. **缓存与引导库跨版本静默复用**：[mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs) 与 [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs) 未校验 `cache-info.json` 的 `files[0].uuid` 且跳过覆盖 `usr/lib/dyld` / `usr/lib/libobjc-trampolines.dylib`，导致重装 iOS 27.3 后复用旧版 iOS 27.0 `libhm_ioscache.so`（`osVersion=1769472`）和 `libhm_iosboot.so`（`launchd` 与 `lockdownd` 均报 `built for iOS 27.3 which is newer than running OS`）。修复为：比对 `primary` UUID、按文件逐个从 `SystemOS`/`RootFS` 刷新缺失的 `dyld`/`libobjc-trampolines.dylib` 并强制重建 `libhm_iosboot.so`；真机重建后 `osVersion=1770240` (`0x1B0300`, `uuid=3530c0a00a3e381199eee499e34f2e4c`)，`dyld` 与 `libobjc-trampolines.dylib` 均确认 `minos 27.3 / sdk 27.3`，零 `SimAbortWithPayload`。
+  2. **硬编码 iOS 27.0 `_method_setImplementation` 偏移导致全部 GUI 进程崩溃**：[scene_runtime.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_runtime.cpp) 未校验 `kRef270CacheUuid` 直接返回 `base + 4394028ULL` (`0x430c2c`)，导致 `SpringBoard`/`backboardd`/`assistivetouchd`/`Spotlight` 在 `EnsureFacades()` 处固定于 `pcOff=0x430c44` 触发 SIGSEGV、`hm_ca_renderer_register_default_metal_device()` 失败。修复为对 `kRef270CacheUuid` (`55c72a0a0bfa3cd1b18ca83ff3411ac3`) 加门控（[scene_events.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_events.cpp) 同步门控 `CARenderServerGetServerPort`/`CASGetDisplays`），iOS 27.3 回退至动态 guest `_dlsym`；修复后 `pid=25`/`43`/`34` 均打印 `Registered shared Vulkan MTLDevice ... ok=1` 并成功加载 `QuartzCore/default.metallib`。
+  3. **`liveactivitiesd` / `donotdisturbd` 被 `fg-reserved` 延迟导致 `SpringBoard` 死锁**：iOS 27.3 `dyld_shared_cache` 增至 ~6.95 GB，VA 槽位更紧张，`xpcproxy` 拉起 `com.apple.liveactivitiesd` 每 10 秒被 `private-cache-reserve-alias-fg-reserved` 推迟（退出码 `0x7e00`），而 `SpringBoard` 同步等待 `com.apple.sessionservices` 与 `com.apple.donotdisturb.service`。在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 的 `isForegroundPriority` 中加入 `liveactivitiesd` 与 `donotdisturbd`（匹配 `guestExecutable` 与 `arg1`）；修复后二者正常启动进入 `dyld`，`SpringBoard` 在 30.5s 达到 `BOOT_READY flags=0x1`。
+  4. **`IOMobileFramebuffer` `SwapEnd` 结构体偏移后移 `+0x40`**：iOS 27.3 (`in_b=2096`) 中 `swap_id`/`layers[0..4]` 从 `0x98..0xac` 移至 **`0xd8..0xec`**（实测 `SwapBegin sid=1/2/3 -> 0xd8:1/2/3, 0xdc:1/2/1`），导致 `frames=0` 停留在启动菊花。在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 增加 `0x98..0xac` 全零时自动回退读取 `0xd8..0xec` 的兼容逻辑，同时保留 iOS 27.0 兼容性。
+- **真机验证证据（`MRT-AL10`，`vCode 1001212`）**：
+  - `SimFB SwapEnd: pid=43 swap=1 off=0xd8 in_b=2096 layers=[1, 0, 0, 0]`、`swap=2 layers=[2, 0, 0, 0]`、`swap=3 layers=[1, 0, 0, 0]`；正确渲染 Apple 启动 Logo（`boot_273_WORKS.jpeg`）。
+  - `BOOT_READY firstBoot=0 elapsedMs=32932 frames=98 flags=0x1`，`SimMemStats#7`: `procs=50 thr=660 VmRSS=2883MB PSS=1898MB MemAvail=1162MB`。
+  - 主屏截屏 `boot_273_HOME.jpeg` 正常显示 `4:50` 状态栏、电池、Dock、搜索与全部系统图标（`FaceTime`/`Calendar`/`Photos`/`Camera`/`Mail`/`Notes`/`Clock`/`Maps`/`TV`/`News`/`App Store`/`Games`/`Health`/`Wallet`/`Settings`）。
+- **iOS 27.3 相机复测与修复（已全链路跑通）**：
+  - 重装后 `D28/AVCaptureSession.plist` 被重置为原始 Apple plist（`formats: 12/13/14`），`provider.m` 要求 `formats.count == 1`，已补装 `AVCaptureSession.configured.plist` 至 `D28/` 与 `D74/`。
+  - 在 [preview-layer.m](file:///Users/oboard/Development/Harmonios/guest/camera/preview-layer.m) 为 `-[BWGraph connectOutput:toInput:pipelineStage:]` 增加 `!output` 保护（定位到 `CONNECT NIL_OUTPUT` 来自 `com.apple.coremedia.capture.preview.thumbnails.back-wide` 的 `BWPixelTransferNode`），通过 `harmonios build-dylib-elf` 重编 `hmruntime/libs/arm64-v8a/libhm_sys_isp_mediacapture.so`（`328` PAC sites）并更新 `hmruntime.hsp`。
+  - 重装后鸿蒙侧 `ohos.permission.CAMERA` 与 `MICROPHONE` 默认为关闭（报 `hm_camera_open_stream denied: no CAMERA permission`, `errno=13`），在系统设置开启权限后：`Camera permission updated -> 1`、`BWGraph start=1 err=(nil)`。
+  - **真机实测证据（`MRT-AL10`, iOS `27.3 / 24C69`）**：
+    - 后摄预览：`Opened camera stream kind=5 1280x720`，`fd=752 errno=0`，持续推帧 `#1..#540`（`cam_273_OK2.jpeg`，iOS 绿点与鸿蒙橙点均亮起）。
+    - 前摄切换：`Opened camera stream kind=7 1280x720`，`fd=776 / fd=802 errno=0`，持续推帧 `#600..#660`（`cam_273_FINAL_front.jpeg`）。
+    - 视频录像：`[CAM_GF] open dev=/dev/harmonios-camera-encoder kind=8 fd=735 errno=0`（`cam_273_FINAL_video.jpeg`）。
+- **待同步项**：本次 `hmruntime.hsp`（含 27.3 启动修复与 `libhm_sys_isp_mediacapture.so`）与 `harmonios.hap` 改动尚未重新打包进 `Installer-1001212-signed.hap`；安装器 `vm_instances.json` 主虚拟机卡片仍显示 `27.0`；另可见两个占位桌面小组件（`widgets` 关闭）与两条非阻断日志提示（`newHeapWithDescriptor:` / `protectionOptions`）。
+
+### 2026-12-22 相机实时预览、前后摄切换与录像编码链路在真机跑通（1001181–1001211，MRT-AL10）
+
+- **核心根因与修复**：
+  1. **`activateVideoSources:` `err=-12787`**：[provider.m](file:///Users/oboard/Development/Harmonios/guest/camera/provider.m) 为 `PixelSize`/`FocalLength`/`LensFNumber`/`ModuleInfo` 补齐默认值后返回 `err=0`。
+  2. **`NSInternalInconsistencyException`（`output pixel format () != 420f`）**：[provider.m](file:///Users/oboard/Development/Harmonios/guest/camera/provider.m) 在 `stream_set("VideoOutputConfigurations")` 中将缺失或 `0` 的 `PixelFormat` 规范化为 `'420f'` (`0x34323066`)。
+  3. **`BWImageQueueSinkNode` 未创建/未连线**：[preview-layer.m](file:///Users/oboard/Development/Harmonios/guest/camera/preview-layer.m) 在 `-[FigCapturePreviewSinkPipeline initWithConfiguration:...]` 中于 `imgQ==nil` 时创建 `BWImageQueueSinkNode`（实测生成有效 `CAImageQueue` 与非零 `slot`），并在前后摄重建 graph 时通过 `BWGraph addNode:error:` + `connectOutput:toInput:pipelineStage:` 完成 `PrimaryScaler -> BWImageQueueSinkNode` 连接，同时在 `imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration` 返回标准 `{SinkID, ImageQueueSlot, ImageQueueWidth, ImageQueueHeight, RotationDegrees}` payload。
+  4. **预览层跨进程槽位绑定**：实测 `cameracaptured` 已调用 `setImageQueueUpdatedNotificationSent:1` 与 `setPreviewRunning:1`，但 `Camera.app` 的 `-[AVCaptureSession _handleNotification:payload:]` 未收到 `ImageQueueUpdated`；当前在 [audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp) 监听 `ConfigurationDidBecomeLive` / `DidStartRunning`，从 guest `/tmp/hm_cam_slot` 读取 `slot`，向 `AVCaptureVideoPreviewLayer` 回调 `didUpdatePreviewImageQueueSlot:...`，并将 `[CAContext objectForSlot:slot]` 绑定至 `sub0`（尺寸对齐 `previewLayer.bounds` `402x904`，`resizeAspectFill`）。
+- **真机验证证据（`vCode 1001211`，`MRT-AL10`，`10.0.0.140:37269`）**：
+  - **实时预览像素级匹配**：`renderPreview()` 持续将 NV12 转为 `32BGRA` 并写入 `CAImageQueue`（`cap=3 w=1280 h=720 free=1~2 nfr=120+`），前摄暗光实测 `srcY=11 -> dst=(13,9,14,255)`，真机截屏取景框中心实测 RGB `(14,8,12)`（`cam_1211_front.jpeg`，提亮后 `cam_1211_front_boosted.png` 可见真实传感器画面；临时绿色背景完全被不透明相机帧遮盖）。后摄 `02:39 AM` 暗环境下 `Y=[0..2 avg=0]`。
+  - **前后摄切换**：点击 `1075 2680` 干净关闭 `kind=5` 打开 `kind=7 1280x720`，`Front Camera Preview Sink Pipeline` 成功 `MANUAL_WIRE conn=1` 并重新绑定 `<CASlotProxy>`。
+  - **录像链路**：切至「视频」显示 `720P 30`，点击录制后 `[CAM_GF] open dev=/dev/harmonios-camera-encoder kind=8 fd=789 errno=0`，界面计时至 `00:00:05`（`fps=29.7`），点击停止正常回到待机。
+- **清理与后续**：已移除 `audio_kit.cpp` 临时绿色背景、`vpm_camera_bridge.cpp` 每 60 帧 Y 扫描及 `mach_hub.rs` 通知全量打印；后续可在正常光照下复核画面旋转/镜像/UV 顺序并验证保存的照片/视频缩略图与播放，同时按用户要求推进 iOS 27.3 全新重装与启动问题修复。
+
+### 2026-12-21 实现原生 `probe` 调试器并用它秒破相机 `D94 -> D28` 根因（1001156–1001166，MRT-AL10）
+
+- **原生 `probe` 工具落地并真机验证（零 JS / 零 JIT / 64 槽静态 trampoline 池）**：
+  - 新增 [probe_agent.h](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/probe_agent.h) / [probe_agent.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/probe_agent.cpp)，接入 `CMakeLists.txt`、[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)（单次 relaxed atomic 检查）与 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)（`sigsetjmp` 保护）、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)（`hm_vpm_mark_process_exited` 自动 `hm_probe_cleanup_pid`）、[pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs)（`probe` 内建命令）。
+  - 支持 `ps` / `classes` / `methods` / `ivars` / `po`（含 `class_getInstanceMethod` fallback）/ `trace` / `stub` / `list` / `rm` / `log` / `clear` / `sym` / `dump`（绕过鸿蒙 SELinux `/proc/self/mem` `EACCES` 改用受保护直接读取）。
+  - 电脑端 [main.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/main.rs) 新增 `harmonios probe ...` 顶层别名、`HARMONIOS_DEVICE`、宿主机 `dyld_shared_cache` 符号反查（`harmonios probe sym cache+0x...`）与 `batch` 批量模式。
+- **用 `probe` 秒破 `csrc` 返回 0 的根因**：
+  - `probe po cameracaptured "[FigCaptureSourceBackingsProvider sharedCaptureSourceBackingsProvider]"` 返回 `nil`。
+  - 定位到 `features.json` 配置 `"deviceModel": "iPhone18,2"`（映射到 `D94AP`/`D94`），而导入的 `iPhone14,8` 固件仅含 `CMCapture.framework/D28/`。
+  - `hm_diagCsu` 实证返回：`model=D94 plistPath=(nil) plist=0x0 keys=(not-dict) err=-12780 src=0`。
+  - 在 [sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs) 读取 `features.json` 后自动为缺失的 `CMCapture.framework/<target>` 建立指向现有板型目录（如 `D28`）的符号链接（失败时回退复制），并在 [guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp) 增加板型目录/plist 兜底。
+- **真机验证结果（`vCode 1001166`，`MRT-AL10`）**：
+  - `D94` 目录就绪，`[FigCaptureSourceBackingsProvider sharedCaptureSourceBackingsProvider]` 返回有效对象，含 2 个 `FigCaptureSourceBacking`（`420v`/`420f` `1280x720`）。
+  - `+[AVCaptureFigVideoDevice _devices]` 返回 **`count=2`**：`[后置相机][built-in_video:0]` 与 `[前置相机][built-in_video:1]`。
+  - `Camera.app`：`AVCaptureDeviceInput initWithDevice:` 返回 `err=(nil)`，`isRunning=1`，已建立 3 条 active 连接（`PreviewLayer` / `PhotoOutput` / `MetadataOutput`），UI 显示 `1x`/`2`/闪光/实况/前后摄切换按钮（`cam_live_1166b.jpeg`）。
+  - **待续**：真机锁屏前观察到 `cameracaptured` 已命中 `-[FigCaptureSourceManager activateVideoSources:...]`，但 `-[BWFigCaptureDevice copyStreamWithPortType:error:]`、`-[BWGraph start:]`、`-[BWImageQueueSinkNode renderSampleBuffer:forInput:]` 仍为 `0` hits（`activeDeviceClients`/`registeredDeviceClients` 为空）。解锁屏幕后用 `probe` 直接查看 `[FigCaptureSessionObservatory sharedObservatory]` 与 `osStatePropertyList` 即可继续定位。
+
+### 2026-12-21 实锤 `Camera.app` 侧 `+[AVCaptureFigVideoDevice _devices]` 返回 0（1001146–1001151，MRT-AL10）
+
+- **真机双端实证**：
+  1. **`Camera.app` 内部（`[CAM_APP]` hook，[audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)）**：
+     - `+[AVCaptureFigVideoDevice _devices]` 直接返回 **`count=0`**（紧跟在 `capturesource op=csrc` 请求之后）。
+     - `AVCaptureDeviceDiscoverySession.devices` 返回 **`count=0`**。
+     - `defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera mediaType:vide position:1` 与 `DualCamera pos=0` 均返回 `nil`，导致 `AVCaptureDeviceInput initWithDevice:nil` 失败，`Camera.app` 只添加了 2 个输出、0 个输入/连接即调用 `commitConfiguration` + `startRunning`（空 `cnfg` 988 B）。
+  2. **`cameracaptured` 内部（[preview-layer.m](file:///Users/oboard/Development/Harmonios/guest/camera/preview-layer.m)）**：
+     - `Vendor copyDevForPub id=Default err=0 -> 0x7edf896e00 [PortTypeBack:Back Camera][PortTypeFront:Front Camera]`，证明 `ISP.mediacapture`、`D28/AVCaptureSession.plist` 与 `BWFigCaptureDevice` 内部双流均已就绪。
+     - 但 `Camera.app` 打开时第二次 `ISPCaptureDeviceCreate`（`21:55:48.837`）仅查询到 `SupportedPropertiesDictionary` 后未再进入 `stream_copy` / `SupportedFormatsArray` / `start_stream`。
+  3. **排除了 `ioscache.hsp` 缺失 `CMCapture` / `AVFCapture`**：
+     - 对照本机 `/Users/oboard/.harmonios-installer/firmware-extracted/cache/dyld_shared_cache_arm64e` 映射确认：`cameracaptured` 启动时的 `Stripped dyld subcache function recovered`（`0x13d293e34` / `0xc23d140c` / `0x13d685f48` / `0xc25922c4` / `0x13da3d720`）全部位于 `ave.videoencoder`、`H264SW.videocodec`、`AV1SW.videoencoder`、`VCPHEVC.videocodec`、`JPEGH1.videoencoder` 等编解码器，非 `CMCapture`/`AVFCapture`。
+  4. **核对 `com.apple.cameracaptured.plist`**：全部 8 个 `com.apple.coremedia.*` MachServices 均已在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 放行直连 `cameracaptured`。
+- **下一步**：
+  - 定位 `cameracaptured` 在 `copyDevForPub` 已持有 `[PortTypeBack:Back Camera][PortTypeFront:Front Camera]` 的前提下，为何在 `csrc` 路径返回空列表导致 `+[AVCaptureFigVideoDevice _devices]` 为 `0`；重点检查 `cameracaptured` 处理 `csrc` 的 `FigCaptureSourceServer` / `AVCaptureSession.plist` / 设备可见性条件。
+
+### 2026-12-21 定位相机取景框黑屏根因：`Camera.app` 提交空 `cnfg` 会话（1001136–1001145，MRT-AL10）
+
+- **真机验证链路（`MRT-AL10`, `vCode 1001136`–`1001145`）**：
+  - `Camera.app`（`pid=86`）与 `cameracaptured`（`pid=64`）已通过 `com.apple.coremedia.capturesource` / `com.apple.coremedia.capturesession` 正常直连通信，全部 `CAM_XPC` 请求均返回 `err=Some(0)`：
+    - `capturesession crea` → `.set(CaptureSession_RemoteVideoPreviewEnabled)` → `cnfg`（`988 B`）→ `brun` → `sspr(PrimaryCaptureRect)`。
+    - `capturesource csrc`×3（`AbortActionID` 0/1/2）→ `pdat` → `chdo`×2 → `stpd`（`videoeffects/.../reaction`, `gestures`）→ `cppd`（`camera-history/...`, `videoeffects/...`）。
+    - `cameracaptured` 完整返回 `WillStartRunning` → `ConfigurationCommitted (ConfigurationID=0)` → `ConfigurationDidBecomeLive (ConfigurationID=0)` → `DidStartRunning`。
+  - `Camera.app` UI 交互正常：从「照片」切换至「视频」（`cam_vid_1145.jpeg` 显示 `高清 30` 与红键），并平滑发出 12 帧 `sspr(PrimaryCaptureRect)`（`SmartFramingTransitionPercentComplete`）动画更新。
+  - 查明 `FIG_XPC cre8` 的目标服务为 `conn:com.apple.coremedia.systemcontroller.xpc`（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 补齐 `parked_services` 的 `port_lookup_names` 映射后确认）。
+  - 确认 `com.apple.audiomxd` 不可盲目开启（`vCode 1001128` 实测自死锁在 `conn:com.apple.audio.AudioComponentRegistrar` 并卡住开机 Apple logo，已回退）。
+- **精确阻塞点（为何无画面）**：
+  - `Camera.app` 发送的 `cnfg`（`988 B`）仅含 `sessionPreset = AVCaptureSessionPresetHigh`、`smartStyleControlMode`、`usesAppAudioSession` 等会话级字段，**不包含任何 `sources` / `sinks` / `connectionConfigurations`**；因此 `cameracaptured` 诚实地启动了空会话（`BWGraph addNode:error:` 与 `BWGraph start:` 均未被调用，`BWFigCaptureDeviceVendor copyStreams*`、`SupportedFormatsArray`、`start_stream` 与 `/dev/harmonios-camera-*` 均未触发）。
+- **下一步**：
+  - 排查 `Camera.app`（`CAMCaptureEngine` / `AVCaptureSession`）在 `csrc`×3 之后为何未向会话添加输入/输出连接（重点核对 `csrc` / `cppd` / `systemcontroller.xpc` 应答以及 `tccd` 授权状态与 `D28/AVCaptureSession.plist` 格式匹配）。
+  - 待预览出图、前后摄切换、拍照与录像（`vpm_camera_encoder.cpp`）均在真机验收通过后，清理临时 `CAM_XPC`/`CAM_CPPD`/`FIG_XPC`/`[CAM_GF]`/`camera-provider`/`preview-layer.m` 诊断日志与 hook。
+
+### 2026-12-21 相机 `ISP.mediacapture` 懒加载 AOT 与 `cameracaptured` 调用链打通（1001126，MRT-AL10），取景框待出图
+
+- **已定位并修复两大根因**：
+  1. **`ISP.mediacapture` 未编译为签名 ELF 导致 `dlopen` 静默失败**：[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp) `[CAM_GF]` 实测 `cameracaptured` 连续 4 次 `stat`/`open` `/System/Library/MediaCapture/ISP.mediacapture`，因缺少对应 AOT `.so` 被拒绝。
+     - 修复：在 [macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs) / [mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs) / [main.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/main.rs) 新增 `harmonios build-dylib-elf <mach-o> <soname> <out_so>`（调用 `pacstrip::strip_macho_code` 剥离 169 处 PAC 指令并打包为纯 ELF64，无需 `dyld_shared_cache` 或 `cache-info-current.json`）；产出 `hmruntime/libs/arm64-v8a/libhm_sys_isp_mediacapture.so`（`115,944 B`）。
+     - 在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 的 `OpenBundleDescriptor` 增加 `/data/storage/el1/bundle/hmruntime/libs/arm64/` 搜索路径，在 `TryLazyLoadSystemAotBundle` 放行 `/System/Library/MediaCapture/ISP.mediacapture` → `libhm_sys_isp_mediacapture.so`。
+  2. **`ohos-installer` 启动时回写旧模板覆盖新构建**：`ensureTemplatesExtracted`（[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)）每次 `update-runtime` 会用 `ohos-installer/entry/src/main/resources/rawfile/templates/` 中的旧 `hmruntime-unsigned.hsp`/`harmonios-unsigned.hap` 覆盖设备沙盒模板。已改为同步两模板后执行 `ohos-installer/scripts/package_installer.sh --install 10.0.0.140:37269 --no-daemon` 再 `update-runtime`。
+- **真机已验证（`MRT-AL10`, `vCode 1001126`）**：
+  - `Lazy-loaded signed AOT bundle System/Library/MediaCapture/ISP.mediacapture at 0x60da8b4000 (span=0x18000, idx=0)`。
+  - `preview-ctor sink=0x7f9849f80 render=0x7c2aef7e1`（[preview-layer.m](file:///Users/oboard/Development/Harmonios/guest/camera/preview-layer.m) 构造函数已成功 swizzle `BWImageQueueSinkNode renderSampleBuffer:forInput:`）。
+  - `ISPCaptureDeviceCreate` 成功返回 `camera-provider create 0 streams=2`（`Back Camera` + `Front Camera`），正确应答 `SupportedPropertiesDictionary`、`StreamArray`、`PortType`、`UniqueID`。
+  - `Camera.app` 照片 / 视频 / 人像 UI 均可正常交互切换（视频页显示 `高清 30` 与红键，实测已持久化至 `com.apple.camera.plist`）。
+- **剩余阻塞点**：
+  - `cameracaptured` 在查询完双流 `UniqueID` 后约 2s（`Camera.app` 打开场景）或 6s（启动场景）触发 `device_stop` → `device_dispose` → `stream_dispose`×2，尚未请求 `SupportedFormatsArray`、`stream_set` 或 `start_stream`，也未打开 `/dev/harmonios-camera-*`。
+  - `device_stop` 栈偏移（相对 `cameracaptured` `cacheBase=0x792054000`）：`+0x30847540` ← `+0x30998fa4` ← `+0x2ead5fb4` ← `+0x2eac0700` ← `+0x004fb238`（libdispatch）。
+  - 下一步：核对上述 `CMCapture` 调用点为何提前销毁设备，并验证开启 `com.apple.audiomxd`（当前在 `vpm_proc.rs:3129` 禁用，iDroid `launchd.go:485` 要求启用）后是否进入 `start_stream` 出图；待拍照/录像闭环后清理临时 `[CAM_GF]`/`[FIG_XPC]`/`camera-provider` 诊断日志。
+
 ### 2026-12-21 蓝牙页与真实设备发现打通（1001120 + 新 `ioscache.hsp`，MRT-AL10），Wi-Fi 扫描列表待收尾
 
 - **已打通并真机验证（`MRT-AL10`, `10.0.0.140:37269`, 运行时 `1001120`, 宿主 `PID=64400`, `BOOT_READY 32.549s`）**：

@@ -33,9 +33,40 @@ int32_t hm_vpm_audio_input_start(uint32_t sampleRate, uint32_t channels);
 void hm_vpm_audio_input_stop();
 int32_t hm_vpm_audio_input_read(uint8_t *outBuf, size_t capBytes);
 
+// ---- Camera (OHOS Camera NDK) ----
+void hm_vpm_hw_set_camera_permission(bool granted);
+bool hm_vpm_hw_is_camera_permission_granted();
+
 // ---- Bluetooth ----
 void hm_vpm_hw_set_bluetooth_state(uint32_t cbManagerState, bool poweredOn);
 uint32_t hm_vpm_hw_get_bluetooth_state();
+void hm_vpm_hw_bt_add_le_adv(
+    const uint8_t *addr6,
+    uint8_t addrType,
+    bool connectable,
+    int32_t rssi,
+    const uint8_t *data,
+    size_t dataLen);
+void hm_vpm_hw_bt_add_classic_device(
+    const uint8_t *addr6,
+    uint32_t cod,
+    int32_t rssi,
+    const char *name,
+    size_t nameLen);
+uint32_t hm_vpm_hw_bt_scan_want_state();
+
+// ---- Wi-Fi ----
+void hm_vpm_hw_set_wifi_report(
+    bool powered,
+    bool associated,
+    int32_t rssi,
+    uint32_t frequency,
+    uint32_t linkSpeed,
+    uint8_t security,
+    const char *ssid,
+    const uint8_t *bssid6);
+void hm_vpm_hw_set_wifi_scan_lines(const char *lines, size_t len);
+uint64_t hm_vpm_hw_wifi_scan_request_seq();
 
 /// Returns a JSON object fragment describing current hardware bridge state.
 std::string hm_vpm_hw_status_json();

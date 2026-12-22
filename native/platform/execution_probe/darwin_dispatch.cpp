@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "probe_agent.h"
 #include "guest_registry.h"
 #include "kits/audio/audio_kit.h"
 #include "../objc_aot.h"
@@ -1195,10 +1196,15 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     const bool isWebKitExt =
         !CurrentSession().customArgv.empty() &&
         CurrentSession().customArgv[0].find("com.apple.WebKit.") != std::string::npos;
+    const bool isUserAppProc =
+        !CurrentSession().customArgv.empty() &&
+        CurrentSession().customArgv[0].find(".app/") != std::string::npos &&
+        CurrentSession().customArgv[0].find(".appex/") == std::string::npos &&
+        CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos;
     if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
             ((frame.arguments[4] >> 32) == 2862 ||
-             (isWebKitExt && (idleMachReceive ||
+             ((isWebKitExt || isUserAppProc) && (idleMachReceive ||
                  ((frame.arguments[1] & 3) == 2 &&
                   trapCount.load(std::memory_order_relaxed) >= 600)))) &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
@@ -1216,6 +1222,14 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 CurrentSession().customArgv[0].size() - 5, 5, "/dasd") == 0 &&
             !CurrentSession().simExceptionObserverAttempted.exchange(true, std::memory_order_acq_rel)) {
         simExceptionObserverPending = true;
+        sceneResumePc = resumePc;
+        state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+    } else if (!inspectingUiSnapshot && !earlyHooksPending &&
+               !simExceptionObserverPending && !simMetalRegisterPending &&
+               !probeDrainPending &&
+               hm::probe::HasPendingProbeForPid(
+                   static_cast<uint32_t>(CurrentSession().logicalPid))) {
+        probeDrainPending = true;
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
     } else {

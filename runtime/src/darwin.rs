@@ -49,7 +49,7 @@ pub(crate) mod semwait;
 mod signals;
 #[cfg(unix)]
 mod sim_socket;
-mod sysctl;
+pub(crate) mod sysctl;
 pub(crate) mod threads;
 mod time;
 pub use threads::{

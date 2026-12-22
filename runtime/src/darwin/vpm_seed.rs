@@ -1028,7 +1028,6 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     let _ = std::fs::create_dir_all(&mobile_prefs);
     let _ = std::fs::create_dir_all(&keybags);
     // Register en0 as an AirPort/Wi-Fi service in SystemConfiguration preferences.plist
-    // (mirrors external_refs/iDroid/tools/fwprep/wifi.go) so wifid/configd recognize en0.
     let sc_dir = var_dir.join("preferences/SystemConfiguration");
     let _ = std::fs::create_dir_all(&sc_dir);
     let sc_prefs = sc_dir.join("preferences.plist");
@@ -1450,8 +1449,7 @@ pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
     seed_control_center(&var_dir);
 
     // 10. Automatically invalidate `com.apple.MobileGestalt.plist` whenever the
-    // active virtual display geometry or `@2x`/`@3x` backing scale changes
-    // (matching iDroid's `kernel/main.cpp:219-251`), so SpringBoard/UIKit never
+    // active virtual display geometry or `@2x`/`@3x` backing scale changess
     // reads stale `@3x` cached metrics on an `@2x` framebuffer.
     let dm = crate::darwin::iokit_sim::render_display_metrics();
     let machine = crate::darwin::sysctl::current_machine();

@@ -1,6 +1,5 @@
 //! Virtual H4 HCI controller for iOS `/usr/sbin/bluetoothd` (`VIRT` transport).
 //!
-//! Clean-room Rust port inspired by `external_refs/iDroid/kernel/bluetooth.cpp`:
 //! - Injected via `BT_HCI_TRANSPORT=VIRT:VIRT:/dev/harmonios-hci`.
 //! - `native/platform/guest_files.cpp` intercepts `/dev/harmonios-hci-in` (commands)
 //!   and `/dev/harmonios-hci-out` (events) and routes them to `hm_bt_hci_open_endpoint`.
@@ -285,7 +284,6 @@ impl Controller {
                 }
             }
             0x1002 => {
-                // Supported Commands (64-byte mask matching iDroid)
                 if n != 0 {
                     err(0x12);
                 } else {

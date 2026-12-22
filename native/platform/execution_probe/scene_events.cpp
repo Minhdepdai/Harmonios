@@ -42,8 +42,16 @@ void ProbeRenderServerDisplayQuery(GuestSessionState &session)
     uint64_t getPortAddr = GuestObjcRuntimeSymbol("CARenderServerGetServerPort");
     uint64_t getDisplaysAddr = GuestObjcRuntimeSymbol("CASGetDisplays");
     const auto base = session.g_guestBegin;
-    if (!getPortAddr && base) getPortAddr = base + 0x43ff1e0ULL;
-    if (!getDisplaysAddr && base) getDisplaysAddr = base + 0x441232cULL;
+    const auto *guest = session.g_activeGuest;
+    static constexpr uint8_t kRef270CacheUuid[16] = {
+        0x55, 0xc7, 0x2a, 0x0a, 0x0b, 0xfa, 0x3c, 0xd1,
+        0xb1, 0x8c, 0xa8, 0x3f, 0xf3, 0x41, 0x1a, 0xc3
+    };
+    const bool isRef270 = guest && std::memcmp(guest->base + 88, kRef270CacheUuid, 16) == 0;
+    if (isRef270) {
+        if (!getPortAddr && base) getPortAddr = base + 0x43ff1e0ULL;
+        if (!getDisplaysAddr && base) getDisplaysAddr = base + 0x441232cULL;
+    }
     const auto getPort = reinterpret_cast<GetPort>(getPortAddr);
     const auto getDisplays = reinterpret_cast<GetDisplays>(getDisplaysAddr);
     if (!getPort || !getDisplays) return;

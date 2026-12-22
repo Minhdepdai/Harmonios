@@ -1931,6 +1931,81 @@ fn post_process_registry(reg: &mut SimRegistry) {
     add_bluetooth_service(reg);
     add_smc(reg);
     add_haptics(reg);
+    add_camera_services(reg);
+}
+
+fn add_camera_services(reg: &mut SimRegistry) {
+    let has_provider = reg
+        .ios_root
+        .as_ref()
+        .is_some_and(|r| r.join("System/Library/MediaCapture/ISP.mediacapture").is_file());
+    if !has_provider {
+        return;
+    }
+    let Some(parent) = reg.nodes.iter().position(|n| n.cls == "AppleARMPE") else {
+        return;
+    };
+    let mut next_id = max_entry_id(reg) + 1;
+    if !reg.nodes.iter().any(|n| n.cls == "AppleM2ScalerCSCDriver") {
+        let id = next_id;
+        next_id += 1;
+        let idx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "HarmoniosPreviewScaler".to_string(),
+            cls: "AppleM2ScalerCSCDriver".to_string(),
+            chain: vec![
+                "AppleM2ScalerCSCDriver".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::dict(vec![(
+                "IOSurfaceAcceleratorCapabilitiesDict",
+                OsValue::dict(vec![
+                    ("IOSurfaceAcceleratorFilterHorizontalTapsCount", OsValue::num64(2)),
+                    ("IOSurfaceAcceleratorFilterVerticalTapsCount", OsValue::num64(2)),
+                    ("IOSurfaceAcceleratorFilterHorizontalPhasesCount", OsValue::num64(256)),
+                    ("IOSurfaceAcceleratorFilterVerticalPhasesCount", OsValue::num64(256)),
+                    ("IOSurfaceAcceleratorFilterCoefficientsPrePointBits", OsValue::num64(2)),
+                    ("IOSurfaceAcceleratorFilterCoefficientsPostPointBits", OsValue::num64(8)),
+                    ("IOSurfaceAcceleratorCapabilitiesSymmetricScaling", OsValue::Bool(false)),
+                    ("IOSurfaceAcceleratorCapabilitiesMaxHUpscale", OsValue::num64(4)),
+                    ("IOSurfaceAcceleratorCapabilitiesMaxVUpscale", OsValue::num64(4)),
+                    ("IOSurfaceAcceleratorCapabilitiesMaxHDownscale", OsValue::num64(4)),
+                    ("IOSurfaceAcceleratorCapabilitiesMaxVDownscale", OsValue::num64(4)),
+                    ("IOSurfaceAcceleratorCapabilitiesMinSourceWidth", OsValue::num64(2)),
+                    ("IOSurfaceAcceleratorCapabilitiesMinSourceHeight", OsValue::num64(2)),
+                    ("IOSurfaceAcceleratorCapabilitiesMinDestWidth", OsValue::num64(2)),
+                    ("IOSurfaceAcceleratorCapabilitiesMinDestHeight", OsValue::num64(2)),
+                ]),
+            )]),
+            parent: Some(parent),
+            children: Vec::new(),
+        });
+        reg.nodes[parent].children.push(idx);
+    }
+    if !reg.nodes.iter().any(|n| n.cls == "AppleCamera") {
+        let id = next_id;
+        let idx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "HarmoniosCamera".to_string(),
+            cls: "AppleCamera".to_string(),
+            chain: vec![
+                "AppleCamera".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::dict(vec![("FirmwareLoaded", OsValue::Bool(true))]),
+            parent: Some(parent),
+            children: Vec::new(),
+        });
+        reg.nodes[parent].children.push(idx);
+    }
 }
 
 fn sync_display_timing(reg: &mut SimRegistry) {
@@ -2372,78 +2447,192 @@ fn add_network_stack(reg: &mut SimRegistry) {
     if !have_iface {
         if let Some(plat_idx) = platform {
             const EN0_MAC: [u8; 6] = [0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01];
-            top += 1;
-            let bus_idx = reg.nodes.len();
-            reg.nodes.push(RegNode {
-                name: "harmonios-net".to_string(),
-                cls: "IOService".to_string(),
-                chain: vec![
-                    "IOService".to_string(),
-                    "IORegistryEntry".to_string(),
-                    "OSObject".to_string(),
-                ],
-                id: top,
-                planes: PLANE_IO_SERVICE,
-                props: OsValue::dict(vec![("name", OsValue::str("ethernet"))]),
-                parent: Some(plat_idx),
-                children: Vec::new(),
-            });
-            reg.nodes[plat_idx].children.push(bus_idx);
+            if super::wifi::control::is_enabled() {
+                if entry_from_path(reg, "IODeviceTree:/wlan").is_none() {
+                    if let Some(dt_root) = reg
+                        .nodes
+                        .iter()
+                        .position(|n| (n.planes & PLANE_IO_DEVICE_TREE) != 0 && n.parent.is_none())
+                    {
+                        top += 1;
+                        let dt_idx = reg.nodes.len();
+                        reg.nodes.push(RegNode {
+                            name: "wlan".to_string(),
+                            cls: "IOPlatformDevice".to_string(),
+                            chain: vec![
+                                "IOPlatformDevice".to_string(),
+                                "IOService".to_string(),
+                                "IORegistryEntry".to_string(),
+                                "OSObject".to_string(),
+                            ],
+                            id: top,
+                            planes: PLANE_IO_DEVICE_TREE,
+                            props: OsValue::dict(vec![
+                                ("name", OsValue::data(b"wlan\0".to_vec())),
+                                ("compatible", OsValue::data(b"wlan\0".to_vec())),
+                                ("device_type", OsValue::data(b"network\0".to_vec())),
+                                ("mac-address-wifi0", OsValue::data(EN0_MAC.to_vec())),
+                            ]),
+                            parent: Some(dt_root),
+                            children: Vec::new(),
+                        });
+                        reg.nodes[dt_root].children.push(dt_idx);
+                    }
+                }
+                top += 1;
+                let bus_idx = reg.nodes.len();
+                reg.nodes.push(RegNode {
+                    name: "wlan".to_string(),
+                    cls: "AppleARMIODevice".to_string(),
+                    chain: vec![
+                        "AppleARMIODevice".to_string(),
+                        "IOService".to_string(),
+                        "IORegistryEntry".to_string(),
+                        "OSObject".to_string(),
+                    ],
+                    id: top,
+                    planes: PLANE_IO_SERVICE,
+                    props: OsValue::dict(vec![
+                        ("name", OsValue::str("wlan")),
+                        ("IOClass", OsValue::str("AppleARMIODevice")),
+                    ]),
+                    parent: Some(plat_idx),
+                    children: Vec::new(),
+                });
+                reg.nodes[plat_idx].children.push(bus_idx);
 
-            top += 1;
-            let ctl_idx = reg.nodes.len();
-            reg.nodes.push(RegNode {
-                name: "IOEthernetController".to_string(),
-                cls: "IOEthernetController".to_string(),
-                chain: vec![
-                    "IOEthernetController".to_string(),
-                    "IONetworkController".to_string(),
-                    "IOService".to_string(),
-                    "IORegistryEntry".to_string(),
-                    "OSObject".to_string(),
-                ],
-                id: top,
-                planes: PLANE_IO_SERVICE,
-                props: OsValue::dict(vec![
-                    ("IOClass", OsValue::str("IOEthernetController")),
-                    ("IOProviderClass", OsValue::str("IOService")),
-                    ("IOMACAddress", OsValue::data(EN0_MAC.to_vec())),
-                    ("IOBuiltin", OsValue::Bool(true)),
-                ]),
-                parent: Some(bus_idx),
-                children: Vec::new(),
-            });
-            reg.nodes[bus_idx].children.push(ctl_idx);
+                top += 1;
+                let ctl_idx = reg.nodes.len();
+                reg.nodes.push(RegNode {
+                    name: "HarmoniosWLANController".to_string(),
+                    cls: "IO80211Controller".to_string(),
+                    chain: vec![
+                        "IO80211Controller".to_string(),
+                        "IOEthernetController".to_string(),
+                        "IONetworkController".to_string(),
+                        "IOService".to_string(),
+                        "IORegistryEntry".to_string(),
+                        "OSObject".to_string(),
+                    ],
+                    id: top,
+                    planes: PLANE_IO_SERVICE,
+                    props: OsValue::dict(vec![
+                        ("IOClass", OsValue::str("IO80211Controller")),
+                        ("IOProviderClass", OsValue::str("AppleARMIODevice")),
+                        ("IOMACAddress", OsValue::data(EN0_MAC.to_vec())),
+                        ("IOBuiltin", OsValue::Bool(true)),
+                    ]),
+                    parent: Some(bus_idx),
+                    children: Vec::new(),
+                });
+                reg.nodes[bus_idx].children.push(ctl_idx);
 
-            top += 1;
-            let if_idx = reg.nodes.len();
-            reg.nodes.push(RegNode {
-                name: "en0".to_string(),
-                cls: "IOEthernetInterface".to_string(),
-                chain: vec![
-                    "IOEthernetInterface".to_string(),
-                    "IONetworkInterface".to_string(),
-                    "IOService".to_string(),
-                    "IORegistryEntry".to_string(),
-                    "OSObject".to_string(),
-                ],
-                id: top,
-                planes: PLANE_IO_SERVICE,
-                props: OsValue::dict(vec![
-                    ("IOClass", OsValue::str("IOEthernetInterface")),
-                    ("IOProviderClass", OsValue::str("IOEthernetController")),
-                    ("BSD Name", OsValue::str("en0")),
-                    ("IOInterfaceNamePrefix", OsValue::str("en")),
-                    ("IOInterfaceUnit", OsValue::num64(0)),
-                    ("IOInterfaceType", OsValue::num64(6)),
-                    ("IOBuiltin", OsValue::Bool(true)),
-                    ("IOPrimaryInterface", OsValue::Bool(true)),
-                    ("IOMACAddress", OsValue::data(EN0_MAC.to_vec())),
-                ]),
-                parent: Some(ctl_idx),
-                children: Vec::new(),
-            });
-            reg.nodes[ctl_idx].children.push(if_idx);
+                top += 1;
+                let if_idx = reg.nodes.len();
+                reg.nodes.push(RegNode {
+                    name: "en0".to_string(),
+                    cls: "IO80211Interface".to_string(),
+                    chain: vec![
+                        "IO80211Interface".to_string(),
+                        "IOEthernetInterface".to_string(),
+                        "IONetworkInterface".to_string(),
+                        "IOService".to_string(),
+                        "IORegistryEntry".to_string(),
+                        "OSObject".to_string(),
+                    ],
+                    id: top,
+                    planes: PLANE_IO_SERVICE,
+                    props: OsValue::dict(vec![
+                        ("IOClass", OsValue::str("IO80211Interface")),
+                        ("IOProviderClass", OsValue::str("IO80211Controller")),
+                        ("IOInterfaceName", OsValue::str("en0")),
+                        ("BSD Name", OsValue::str("en0")),
+                        ("IOInterfaceNamePrefix", OsValue::str("en")),
+                        ("IOInterfaceUnit", OsValue::num32(0)),
+                        ("IOInterfaceType", OsValue::num32(6)),
+                        ("IOBuiltin", OsValue::Bool(true)),
+                        ("IOPrimaryInterface", OsValue::Bool(true)),
+                        ("IO80211InterfaceRole", OsValue::str("Infrastructure")),
+                        ("IOMACAddress", OsValue::data(EN0_MAC.to_vec())),
+                    ]),
+                    parent: Some(ctl_idx),
+                    children: Vec::new(),
+                });
+                reg.nodes[ctl_idx].children.push(if_idx);
+            } else {
+                top += 1;
+                let bus_idx = reg.nodes.len();
+                reg.nodes.push(RegNode {
+                    name: "harmonios-net".to_string(),
+                    cls: "IOService".to_string(),
+                    chain: vec![
+                        "IOService".to_string(),
+                        "IORegistryEntry".to_string(),
+                        "OSObject".to_string(),
+                    ],
+                    id: top,
+                    planes: PLANE_IO_SERVICE,
+                    props: OsValue::dict(vec![("name", OsValue::str("ethernet"))]),
+                    parent: Some(plat_idx),
+                    children: Vec::new(),
+                });
+                reg.nodes[plat_idx].children.push(bus_idx);
+
+                top += 1;
+                let ctl_idx = reg.nodes.len();
+                reg.nodes.push(RegNode {
+                    name: "IOEthernetController".to_string(),
+                    cls: "IOEthernetController".to_string(),
+                    chain: vec![
+                        "IOEthernetController".to_string(),
+                        "IONetworkController".to_string(),
+                        "IOService".to_string(),
+                        "IORegistryEntry".to_string(),
+                        "OSObject".to_string(),
+                    ],
+                    id: top,
+                    planes: PLANE_IO_SERVICE,
+                    props: OsValue::dict(vec![
+                        ("IOClass", OsValue::str("IOEthernetController")),
+                        ("IOProviderClass", OsValue::str("IOService")),
+                        ("IOMACAddress", OsValue::data(EN0_MAC.to_vec())),
+                        ("IOBuiltin", OsValue::Bool(true)),
+                    ]),
+                    parent: Some(bus_idx),
+                    children: Vec::new(),
+                });
+                reg.nodes[bus_idx].children.push(ctl_idx);
+
+                top += 1;
+                let if_idx = reg.nodes.len();
+                reg.nodes.push(RegNode {
+                    name: "en0".to_string(),
+                    cls: "IOEthernetInterface".to_string(),
+                    chain: vec![
+                        "IOEthernetInterface".to_string(),
+                        "IONetworkInterface".to_string(),
+                        "IOService".to_string(),
+                        "IORegistryEntry".to_string(),
+                        "OSObject".to_string(),
+                    ],
+                    id: top,
+                    planes: PLANE_IO_SERVICE,
+                    props: OsValue::dict(vec![
+                        ("IOClass", OsValue::str("IOEthernetInterface")),
+                        ("IOProviderClass", OsValue::str("IOEthernetController")),
+                        ("BSD Name", OsValue::str("en0")),
+                        ("IOInterfaceNamePrefix", OsValue::str("en")),
+                        ("IOInterfaceUnit", OsValue::num32(0)),
+                        ("IOInterfaceType", OsValue::num32(6)),
+                        ("IOBuiltin", OsValue::Bool(true)),
+                        ("IOPrimaryInterface", OsValue::Bool(true)),
+                        ("IOMACAddress", OsValue::data(EN0_MAC.to_vec())),
+                    ]),
+                    parent: Some(ctl_idx),
+                    children: Vec::new(),
+                });
+                reg.nodes[ctl_idx].children.push(if_idx);
+            }
         }
     }
 }
@@ -2635,7 +2824,161 @@ fn add_audio_services(reg: &mut SimRegistry) {
     }
 }
 
+fn parse_bt_firmware_filename(name: &str) -> Option<(u32, String, String, String)> {
+    let stem = name.strip_suffix(".bin")?;
+    let rest = stem.strip_prefix("BCM")?;
+    if rest.len() < 6 || !rest[..4].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let chip = u32::from_str_radix(&rest[..4], 16).ok()?;
+    let after_chip = &rest[4..];
+    let step_end = after_chip.find('_')?;
+    let step = &after_chip[..step_end];
+    if step.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = stem.split('_').collect();
+    let pcie_idx = parts.iter().position(|&p| p.eq_ignore_ascii_case("PCIE"))?;
+    let project = *parts.get(pcie_idx + 1)?;
+    if project.is_empty() {
+        return None;
+    }
+    let vendor = parts
+        .iter()
+        .skip(pcie_idx + 2)
+        .find(|p| matches!(p.to_ascii_uppercase().as_str(), "USI" | "MUR" | "AMK" | "WCN"))
+        .copied()
+        .unwrap_or("USI");
+    Some((chip, step.to_string(), project.to_string(), vendor.to_string()))
+}
+
+fn detect_bt_hw_identifiers(ios_root: Option<&Path>) -> (u32, String, String, String) {
+    if let Some(root) = ios_root {
+        let fw_dir = root.join("usr/share/firmware/bluetooth");
+        if let Ok(entries) = std::fs::read_dir(&fw_dir) {
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            for name in names {
+                if let Some(parsed) = parse_bt_firmware_filename(&name) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    (0x4387, "C2".to_string(), "Oakley".to_string(), "USI".to_string())
+}
+
 fn add_bluetooth_service(reg: &mut SimRegistry) {
+    // Ensure IODeviceTree:/chosen (and any existing bluetooth nodes) carry a non-zero
+    // mac-address-bluetooth0 so bluetoothd does not abort with "Not a valid MAC address (all 00s)".
+    for node in &mut reg.nodes {
+        if node.name == "chosen" || node.name.contains("bluetooth") || node.name == "bt" {
+            if let Some(props) = node.props.as_dict_mut() {
+                dict_set(
+                    props,
+                    "mac-address-bluetooth0",
+                    OsValue::Data(BT_LOCAL_MAC_ADDR.to_vec()),
+                );
+                if node.name.contains("bluetooth") || node.name == "bt" {
+                    dict_set(
+                        props,
+                        "local-mac-address",
+                        OsValue::Data(BT_LOCAL_MAC_ADDR.to_vec()),
+                    );
+                    dict_set(
+                        props,
+                        "transport-encoding",
+                        OsValue::Data(7u32.to_le_bytes().to_vec()),
+                    );
+                }
+            }
+        }
+    }
+
+    // Publish the three services bluetoothd matches for VIRT transport.
+    let root_idx = reg.nodes.iter().position(|n| n.parent.is_none()).unwrap_or(0);
+    if !reg.nodes.iter().any(|n| n.cls == "AppleOLYHAL") {
+        let (chip, step, project, vendor) = detect_bt_hw_identifiers(reg.ios_root.as_deref());
+        let oid = max_entry_id(reg) + 1;
+        let oidx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "AppleOLYHAL".to_string(),
+            cls: "AppleOLYHAL".to_string(),
+            chain: vec![
+                "AppleOLYHAL".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id: oid,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::dict(vec![
+                ("IOClass", OsValue::str("AppleOLYHAL")),
+                (
+                    "HWIdentifiers",
+                    OsValue::dict(vec![
+                        ("C", OsValue::num32(chip)),
+                        ("s", OsValue::str(&step)),
+                        ("P", OsValue::str(&project)),
+                        ("V", OsValue::str(&vendor)),
+                    ]),
+                ),
+            ]),
+            parent: Some(root_idx),
+            children: Vec::new(),
+        });
+        reg.nodes[root_idx].children.push(oidx);
+    }
+    if !reg.nodes.iter().any(|n| n.cls == "AppleBluetoothModule") {
+        let mid = max_entry_id(reg) + 1;
+        let midx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "AppleBluetoothModule".to_string(),
+            cls: "AppleBluetoothModule".to_string(),
+            chain: vec![
+                "AppleBluetoothModule".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id: mid,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::dict(vec![
+                ("IOClass", OsValue::str("AppleBluetoothModule")),
+            ]),
+            parent: Some(root_idx),
+            children: Vec::new(),
+        });
+        reg.nodes[root_idx].children.push(midx);
+    }
+    if !reg.nodes.iter().any(|n| n.cls == "AppleConvergedIPCOLYBTControl") {
+        let cid = max_entry_id(reg) + 1;
+        let cidx = reg.nodes.len();
+        reg.nodes.push(RegNode {
+            name: "AppleConvergedIPCOLYBTControl".to_string(),
+            cls: "AppleConvergedIPCOLYBTControl".to_string(),
+            chain: vec![
+                "AppleConvergedIPCOLYBTControl".to_string(),
+                "AppleConvergedIPCControl".to_string(),
+                "IOService".to_string(),
+                "IORegistryEntry".to_string(),
+                "OSObject".to_string(),
+            ],
+            id: cid,
+            planes: PLANE_IO_SERVICE,
+            props: OsValue::dict(vec![
+                ("IOClass", OsValue::str("AppleConvergedIPCOLYBTControl")),
+                ("IOProviderClass", OsValue::str("AppleOLYHAL")),
+            ]),
+            parent: Some(root_idx),
+            children: Vec::new(),
+        });
+        reg.nodes[root_idx].children.push(cidx);
+    }
+
     if reg.nodes.iter().any(|n| n.cls == "IOBluetoothHCIController") {
         return;
     }
@@ -4505,6 +4848,16 @@ fn serve_iokit_request(
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            {
+                let exe = super::vpm_proc::executable_of(process.pid);
+                if exe.ends_with("/wifid") {
+                    extern "C" { fn hm_hw_log_str(msg: *const std::ffi::c_char); }
+                    if let Ok(cs) = std::ffi::CString::new(format!("[IOKIT_ITER] pid={} next={next_node:?}", process.pid)) {
+                        unsafe { hm_hw_log_str(cs.as_ptr()); }
+                    }
+                }
+            }
             out.ports.push(alloc_object_port(process, next_node));
             Some(out)
         }
@@ -4684,6 +5037,19 @@ fn serve_iokit_request(
                             ),
                         );
                     }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let m_xml = serialize_os_xml(&m);
+                        let low = m_xml.to_ascii_lowercase();
+                        if low.contains("blue") || low.contains("oly") || low.contains("wifi") || low.contains("80211") || low.contains("wlan") || low.contains("marconi") || low.contains("centauri") || low.contains("bt") || process.pid == 61 || process.pid == 62 {
+                            extern "C" { fn hm_hw_log_str(msg: *const std::ffi::c_char); }
+                            let short = if m_xml.len() > 220 { &m_xml[..220] } else { &m_xml };
+                            let clean: String = short.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+                            if let Ok(cs) = std::ffi::CString::new(format!("[IOKIT_NOTIF] pid={} type={notif_type} found={} match={clean}", process.pid, matches.len())) {
+                                unsafe { hm_hw_log_str(cs.as_ptr()); }
+                            }
+                        }
+                    }
                     matches
                 } else {
                     Vec::new()
@@ -4745,6 +5111,16 @@ fn serve_iokit_request(
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
                 entry_from_path(&reg, &path)
             };
+            #[cfg(target_os = "linux")]
+            {
+                let low = path.to_ascii_lowercase();
+                if low.contains("wlan") || low.contains("wifi") || low.contains("blue") || low.contains("bt") || low.contains("chosen") || low.contains("oly") {
+                    extern "C" { fn hm_hw_log_str(msg: *const std::ffi::c_char); }
+                    if let Ok(cs) = std::ffi::CString::new(format!("[IOKIT_PATH] pid={} path={path} found={found:?}", process.pid)) {
+                        unsafe { hm_hw_log_str(cs.as_ptr()); }
+                    }
+                }
+            }
             out.ports.push(alloc_object_port(process, found));
             if rq.id == 2886 {
                 out.push_u32(0);
@@ -4764,6 +5140,16 @@ fn serve_iokit_request(
                 .nodes
                 .iter()
                 .any(|n| (n.planes & PLANE_IO_DEVICE_TREE) != 0 && n.name == nm);
+            #[cfg(target_os = "linux")]
+            {
+                let low = nm.to_ascii_lowercase();
+                if low.contains("wlan") || low.contains("wifi") || low.contains("blue") || low.contains("bt") || low.contains("oly") || low.contains("centauri") || low.contains("marconi") {
+                    extern "C" { fn hm_hw_log_str(msg: *const std::ffi::c_char); }
+                    if let Ok(cs) = std::ffi::CString::new(format!("[IOKIT_DT_EXISTS] pid={} name={nm} exists={exists}", process.pid)) {
+                        unsafe { hm_hw_log_str(cs.as_ptr()); }
+                    }
+                }
+            }
             out.push_u32(u32::from(exists));
             Some(out)
         }
@@ -4916,7 +5302,33 @@ fn serve_iokit_request(
                 let snap = node_props_snapshot(&reg, idx);
                 snap.get(&nm).cloned()
             };
-            let Some(val) = prop_opt else {
+            let mut bytes_val = None;
+            if let Some(val) = prop_opt {
+                bytes_val = Some(val);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if process.pid >= 60 {
+                    static B_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if B_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 80 {
+                        extern "C" { fn hm_hw_log_str(msg: *const std::ffi::c_char); }
+                        if let Ok(cs) = std::ffi::CString::new(format!("[IOKIT_BYTES] pid={} idx={idx} key={nm} hit={}", process.pid, bytes_val.is_some())) {
+                            unsafe { hm_hw_log_str(cs.as_ptr()); }
+                        }
+                    }
+                }
+            }
+            let Some(val) = bytes_val else {
+                #[cfg(target_os = "linux")]
+                {
+                    let low = nm.to_ascii_lowercase();
+                    if low.contains("mac") || low.contains("bluetooth") || low.contains("bt") || low.contains("wifi") || low.contains("80211") || low.contains("oly") {
+                        extern "C" { fn hm_hw_log_str(msg: *const std::ffi::c_char); }
+                        if let Ok(cs) = std::ffi::CString::new(format!("[IOKIT_MISS] bytes idx={idx} key={nm}")) {
+                            unsafe { hm_hw_log_str(cs.as_ptr()); }
+                        }
+                    }
+                }
                 out.ret = K_IO_RETURN_NO_RESOURCES;
                 return Some(out);
             };
@@ -4964,6 +5376,19 @@ fn serve_iokit_request(
                 }
                 got
             };
+            #[cfg(target_os = "linux")]
+            {
+                let low = nm.to_ascii_lowercase();
+                if process.pid >= 60 || low.contains("mac") || low.contains("bluetooth") || low.contains("bt-") || low.contains("wifi") || low.contains("80211") || low.contains("hwident") {
+                    static P_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if P_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 120 {
+                        extern "C" { fn hm_hw_log_str(msg: *const std::ffi::c_char); }
+                        if let Ok(cs) = std::ffi::CString::new(format!("[IOKIT_PROP] pid={} id={} idx={idx} key={nm} found={}", process.pid, rq.id, found_val.is_some())) {
+                            unsafe { hm_hw_log_str(cs.as_ptr()); }
+                        }
+                    }
+                }
+            }
             let Some(val) = found_val else {
                 out.ret = K_IO_RETURN_NOT_FOUND;
                 return Some(out);
@@ -5022,6 +5447,15 @@ fn serve_iokit_request(
                     OsValue::Dict(Vec::new())
                 }
             };
+            #[cfg(target_os = "linux")]
+            {
+                if process.pid >= 60 {
+                    extern "C" { fn hm_hw_log_str(msg: *const std::ffi::c_char); }
+                    if let Ok(cs) = std::ffi::CString::new(format!("[IOKIT_PROPS] pid={} id={} idx={idx}", process.pid, rq.id)) {
+                        unsafe { hm_hw_log_str(cs.as_ptr()); }
+                    }
+                }
+            }
             let bytes = if rq.id == 2811 {
                 let mut x = serialize_os_xml(&all).into_bytes();
                 x.push(0);
@@ -5086,6 +5520,15 @@ fn serve_iokit_request(
                     page == USAGE_PAGE_APPLE_VENDOR_MOTION && usage == USAGE_DEVICE_MOTION,
                 )
             };
+            {
+                let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
+                if reg.nodes.get(idx).is_some_and(|n| {
+                    node_conforms(n, "IO80211Controller") || node_conforms(n, "IO80211Interface")
+                }) {
+                    out.ret = K_IO_RETURN_UNSUPPORTED;
+                    return Some(out);
+                }
+            }
             if is_hid_event {
                 if connect_type == HID_FAST_PATH_CLIENT_TYPE {
                     if !is_motion {
@@ -5951,24 +6394,45 @@ fn serve_iokit_request(
                 } else if selector == 5 {
                     static SWAP_END_LOGS: AtomicU32 = AtomicU32::new(0);
                     if inband.len() >= 0xac {
-                        let swap_id = u32::from_le_bytes(inband[0x98..0x9c].try_into().unwrap());
+                        let mut base_off = 0x98usize;
+                        let mut swap_id =
+                            u32::from_le_bytes(inband[base_off..base_off + 4].try_into().unwrap());
                         let mut layers = [0u32; 4];
                         for (idx, layer) in (1..=4usize).enumerate() {
-                            let off = 0x98 + layer * 4;
+                            let off = base_off + layer * 4;
                             layers[idx] =
                                 u32::from_le_bytes(inband[off..off + 4].try_into().unwrap());
+                        }
+                        // iOS 27.3 (24C69) shifts IOMobileFramebuffer SwapEnd swap_id/layers
+                        // by +0x40 (from 0x98 to 0xd8) inside the 2096-byte struct.
+                        if swap_id == 0 && layers == [0; 4] && inband.len() >= 0xec {
+                            let alt_off = 0xd8usize;
+                            let alt_swap_id = u32::from_le_bytes(
+                                inband[alt_off..alt_off + 4].try_into().unwrap(),
+                            );
+                            let mut alt_layers = [0u32; 4];
+                            for (idx, layer) in (1..=4usize).enumerate() {
+                                let off = alt_off + layer * 4;
+                                alt_layers[idx] =
+                                    u32::from_le_bytes(inband[off..off + 4].try_into().unwrap());
+                            }
+                            if alt_swap_id != 0 || alt_layers != [0; 4] {
+                                base_off = alt_off;
+                                swap_id = alt_swap_id;
+                                layers = alt_layers;
+                            }
                         }
                         let (waits, signals) = parse_swap_end_events(process.pid, &inband);
                         if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
                             super::xpc::console_line(
                                 process,
                                 format_args!(
-                                    "SimFB SwapEnd: pid={} swap={swap_id} in_b={} layers={:?} waits={} signals={}",
+                                    "SimFB SwapEnd: pid={} swap={swap_id} off={base_off:#x} in_b={} layers={:?} waits={} signals={}",
                                     process.pid,
                                     inband.len(),
                                     layers,
                                     waits.len(),
-                                    signals.len()
+                                    signals.len(),
                                 ),
                             );
                         }

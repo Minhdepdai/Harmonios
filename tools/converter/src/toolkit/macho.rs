@@ -2610,6 +2610,110 @@ pub fn build_target_elf_file(
     info["output"] = serde_json::json!(out_so);
     Ok(info)
 }
+
+/// Directly compile a standalone ARM64/ARM64e Mach-O dylib/bundle (such as
+/// `ISP.mediacapture`) into a HarmonyOS AArch64 ELF64 shared library without
+/// requiring a `dyld_shared_cache` or `cache-info-current.json`.
+pub fn build_standalone_dylib_elf_file(
+    input: &Path,
+    soname: &str,
+    out_so: &Path,
+) -> Result<serde_json::Value> {
+    let path = input.canonicalize().map_err(|e| e.to_string())?;
+    let mut b = read(&path)?;
+    let mut m = macho::parse(&b)?;
+    let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    if m.architecture != "arm64" || m.encrypted || !matches!(m.file_type, 6 | 8) {
+        return Err(format!(
+            "standalone dylib ELF requires unencrypted ARM64/ARM64e MH_DYLIB/MH_BUNDLE (type={})",
+            m.file_type
+        ));
+    }
+    let mut pac_sites = 0u64;
+    if is_arm64e {
+        let pac = super::pacstrip::strip_macho_code(&mut b)?;
+        if !pac.left.is_empty() {
+            return Err(format!(
+                "unrewritable PAC instructions remain in arm64e dylib ({} sites)",
+                pac.left.len()
+            ));
+        }
+        pac_sites = pac.rewritten.values().sum();
+        let subtype_off = m.slice_offset + 8;
+        if subtype_off + 4 <= b.len() {
+            b[subtype_off..subtype_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        m = macho::parse(&b)?;
+    }
+    let mut segs = m
+        .segments
+        .iter()
+        .filter(|seg| seg.protection != 0 && seg.vm_size != 0)
+        .collect::<Vec<_>>();
+    segs.sort_by_key(|seg| seg.vm_address);
+    let text = segs.first().ok_or("missing segments")?;
+    if text.name != "__TEXT" || text.file_offset != 0 {
+        return Err("expected __TEXT first at file zero".into());
+    }
+    let base = text.vm_address;
+    let end = segs
+        .iter()
+        .map(|seg| seg.vm_address + seg.vm_size)
+        .max()
+        .unwrap();
+    let mut elf_segments = Vec::with_capacity(segs.len());
+    for seg in &segs {
+        let start = m.slice_offset + seg.file_offset as usize;
+        let len = seg.file_size as usize;
+        let bytes = if len > 0 {
+            b.get(start..start + len)
+                .ok_or_else(|| format!("segment {} exceeds file size", seg.name))?
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        elf_segments.push(super::elf_builder::TargetSegmentData {
+            offset: seg.vm_address - base,
+            vm_size: seg.vm_size,
+            protection: u64::from(seg.protection),
+            bytes,
+        });
+    }
+    let elf_input = super::elf_builder::TargetElfInput {
+        span: end - base,
+        entry_offset: 0,
+        entry_original_word: 0,
+        entry_replay_kind: 0,
+        entry_witness_installed: 0,
+        entry_witness_instruction: 0xd43f_ffc0,
+        swift_vwt_address_brk: VWT_ADDRESS_BRK,
+        segments: elf_segments,
+        swift_vwt_address_sites: Vec::new(),
+        swift_local_types: Vec::new(),
+        swift_local_conformances: Vec::new(),
+        swift_value_witness_loads: Vec::new(),
+        swift_opaques: Vec::new(),
+        swift_witnesses: Vec::new(),
+        swift_abi_references: Vec::new(),
+        objc_runtime_symbols: Vec::new(),
+        scene_idle_ranges: Vec::new(),
+        swift_abi_auth_sites: Vec::new(),
+        objc_cache_uuid: [0u8; 16],
+        objc_pointers: Vec::new(),
+        embedded_dylibs: Vec::new(),
+        cache_overlays: Vec::new(),
+    };
+    let elf_bytes = super::elf_builder::build_target_elf(soname, &elf_input)?;
+    write(out_so, &elf_bytes)?;
+    Ok(serde_json::json!({
+        "soname": soname,
+        "output": out_so,
+        "elfBytes": elf_bytes.len(),
+        "imageSHA256": hash(&b),
+        "span": end - base,
+        "pacSitesRewritten": pac_sites,
+    }))
+}
 pub(super) fn uuid(b: &[u8]) -> Result<String> {
     let n = u32le(b, 16)?;
     let mut p = 32;

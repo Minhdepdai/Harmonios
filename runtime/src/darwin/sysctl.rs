@@ -365,6 +365,51 @@ fn cstr_bytes(s: &str) -> Vec<u8> {
 /// (with fallback to `SystemVersion.plist` for `os_build`/`os_version`) so
 /// `MobileGestalt`, `ControlCenterServices`, and `WallpaperKit` (`CollectionsPoster`)
 /// observe a consistent device & build identity matching `registry.bin`.
+pub(crate) fn current_os_version() -> String {
+    let guard = identity_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let v = String::from_utf8_lossy(&guard.os_version)
+        .trim_end_matches('\0')
+        .to_string();
+    if v.is_empty() {
+        "27.0".to_string()
+    } else {
+        v
+    }
+}
+
+pub(crate) fn current_os_build() -> String {
+    let guard = identity_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let b = String::from_utf8_lossy(&guard.os_build)
+        .trim_end_matches('\0')
+        .to_string();
+    if b.is_empty() {
+        "24A335".to_string()
+    } else {
+        b
+    }
+}
+
+pub(crate) fn current_os_release() -> String {
+    let ver = current_os_version();
+    let dots = ver.bytes().filter(|&b| b == b'.').count();
+    match dots {
+        0 => format!("{ver}.0.0"),
+        1 => format!("{ver}.0"),
+        _ => ver,
+    }
+}
+
+pub(crate) fn current_kernel_version() -> String {
+    format!(
+        "Darwin Kernel Version {}: root:xnu-11417.0.0/RELEASE_ARM64_T8130",
+        current_os_release()
+    )
+}
+
 pub(crate) fn current_machine() -> String {
     let guard = identity_store()
         .read()
@@ -443,6 +488,57 @@ pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
                 }
                 if !target.is_empty() {
                     id.target_type = cstr_bytes(target);
+                }
+            }
+        }
+    }
+
+    // When `features.json` spoofs a newer device model (e.g. iPhone18,2 -> D94),
+    // `CMCapture.framework/<target>` may not exist in the imported IPSW (e.g. D28).
+    // Link `<target>` to the firmware's existing board directory so `CFBundle`
+    // directory scans and `AVCaptureSession.plist` lookups succeed for any model.
+    #[cfg(unix)]
+    {
+        let target_str = String::from_utf8_lossy(
+            id.target_type.split(|&b| b == 0).next().unwrap_or(&[]),
+        )
+        .into_owned();
+        let cm_dir = ios_root.join("System/Library/PrivateFrameworks/CMCapture.framework");
+        if !target_str.is_empty() && cm_dir.is_dir() {
+            let want = cm_dir.join(&target_str);
+            if !want.exists() {
+                if let Ok(entries) = std::fs::read_dir(&cm_dir) {
+                    let mut fallback: Option<String> = None;
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() && p.join("AVCaptureSession.plist").is_file() {
+                            if let Some(name) = entry.file_name().to_str() {
+                                if name == "D28" {
+                                    fallback = Some(name.to_string());
+                                    break;
+                                }
+                                if fallback.is_none() {
+                                    fallback = Some(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(src_name) = fallback {
+                        let _ = std::os::unix::fs::symlink(&src_name, &want);
+                        if !want.exists() {
+                            let src_dir = cm_dir.join(&src_name);
+                            if std::fs::create_dir_all(&want).is_ok() {
+                                if let Ok(files) = std::fs::read_dir(&src_dir) {
+                                    for f in files.flatten() {
+                                        let fp = f.path();
+                                        if fp.is_file() {
+                                            let _ = std::fs::copy(&fp, want.join(f.file_name()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -689,11 +785,11 @@ fn emit_value(process: &Process, frame: &TrapFrame, value: SysctlValue) -> Optio
 fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
     match mib {
         [CTL_KERN, KERN_OSTYPE] => Some(SysctlValue::Bytes(b"Darwin\0")),
-        [CTL_KERN, KERN_OSRELEASE] => Some(SysctlValue::Bytes(b"26.0.0\0")),
+        [CTL_KERN, KERN_OSRELEASE] => Some(SysctlValue::OwnedBytes(cstr_bytes(&current_os_release()))),
         [CTL_KERN, KERN_OSREVISION] => Some(SysctlValue::Int(199506)),
-        [CTL_KERN, KERN_VERSION] => Some(SysctlValue::Bytes(
-            b"Darwin Kernel Version 26.0.0: root:xnu-11417.0.0/RELEASE_ARM64_T8130\0",
-        )),
+        [CTL_KERN, KERN_VERSION] => {
+            Some(SysctlValue::OwnedBytes(cstr_bytes(&current_kernel_version())))
+        }
         [CTL_KERN, KERN_MAXVNODES] => Some(SysctlValue::Int(150_000)),
         [CTL_KERN, KERN_MAXPROC] => Some(SysctlValue::Int(2048)),
         [CTL_KERN, KERN_MAXFILES] => Some(SysctlValue::Int(10240)),

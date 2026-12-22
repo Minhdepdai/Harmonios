@@ -118,6 +118,10 @@ pub struct DeviceStatus {
     pub has_iossystm: bool,
     #[serde(default)]
     pub jb_bootstrap_installed: bool,
+    #[serde(default)]
+    pub installed_os_version: String,
+    #[serde(default)]
+    pub installed_os_build: String,
     pub installed_apps: Vec<InstalledGuestItem>,
     pub last_error: String,
 }
@@ -755,6 +759,11 @@ impl OhosInstallerEngine {
         } else {
             false
         };
+        let (installed_os_version, installed_os_build) = if has_launcher {
+            self.probe_installed_ios_version(addr, &bundle)
+        } else {
+            (String::new(), String::new())
+        };
 
         let status = DeviceStatus {
             connected: true,
@@ -768,6 +777,8 @@ impl OhosInstallerEngine {
             has_ioscache,
             has_iossystm,
             jb_bootstrap_installed,
+            installed_os_version,
+            installed_os_build,
             installed_apps,
             last_error: String::new(),
         };
@@ -775,6 +786,72 @@ impl OhosInstallerEngine {
             *d = status.clone();
         }
         Ok(status)
+    }
+
+    fn probe_installed_ios_version(&self, addr: &str, bundle: &str) -> (String, String) {
+        let mut version = String::new();
+        let mut build = String::new();
+
+        if let Ok(out) = self.run_hdc(
+            Some(addr),
+            &[
+                "shell",
+                "-b",
+                bundle,
+                "cat data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios/identity 2>/dev/null",
+            ],
+        ) {
+            for line in out.lines() {
+                let line = line.trim();
+                if let Some(v) = line.strip_prefix("os_version=") {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        version = v.to_string();
+                    }
+                } else if let Some(b) = line.strip_prefix("os_build=") {
+                    let b = b.trim();
+                    if !b.is_empty() {
+                        build = b.to_string();
+                    }
+                }
+            }
+        }
+
+        if version.is_empty() || build.is_empty() {
+            if let Ok(out) = self.run_hdc(
+                Some(addr),
+                &[
+                    "shell",
+                    "-b",
+                    bundle,
+                    "cat data/storage/el2/base/files/ios-root/System/Library/CoreServices/SystemVersion.plist 2>/dev/null",
+                ],
+            ) {
+                let mut key: Option<&str> = None;
+                for line in out.lines() {
+                    let t = line.trim();
+                    if t == "<key>ProductVersion</key>" {
+                        key = Some("ver");
+                    } else if t == "<key>ProductBuildVersion</key>" {
+                        key = Some("build");
+                    } else if let Some(k) = key {
+                        if let Some(rest) = t.strip_prefix("<string>") {
+                            if let Some(val) = rest.strip_suffix("</string>") {
+                                let val = val.trim();
+                                if k == "ver" && version.is_empty() && !val.is_empty() {
+                                    version = val.to_string();
+                                } else if k == "build" && build.is_empty() && !val.is_empty() {
+                                    build = val.to_string();
+                                }
+                            }
+                        }
+                        key = None;
+                    }
+                }
+            }
+        }
+
+        (version, build)
     }
 
     /// Discover installed iOS apps live from `ios-root`:
