@@ -1,22 +1,44 @@
 #include "ca_context_registry.h"
-#include <atomic>
-#include <cstring>
-#include <mutex>
-#include <unordered_map>
 
-extern "C" uint32_t hm_rust_ca_context_alloc_id();
+struct RustCaHostedSurfaceHeader {
+    uint32_t contextId;
+    uint32_t ownerLogicalPid;
+    uint32_t width;
+    uint32_t height;
+    double scale;
+    uint64_t generation;
+    size_t pixelLen;
+};
+
+using RustBufferAllocFn = uint8_t *(*)(void *ctx, size_t len);
+
+extern "C" {
+uint32_t hm_rust_ca_context_alloc_id();
+void hm_rust_ca_context_publish(
+    uint32_t contextId,
+    uint32_t ownerLogicalPid,
+    uint32_t width,
+    uint32_t height,
+    double scale,
+    const uint8_t *bgraPixels,
+    size_t byteSize);
+bool hm_rust_ca_context_snapshot(
+    uint32_t contextId,
+    uint64_t knownGeneration,
+    RustCaHostedSurfaceHeader *outHeader,
+    RustBufferAllocFn allocFn,
+    void *allocCtx);
+bool hm_rust_ca_context_exists(uint32_t contextId);
+void hm_rust_ca_context_remove_owner(uint32_t ownerLogicalPid);
+}
 
 namespace hm::graphics {
 namespace {
 
-struct Registry {
-    std::mutex mutex;
-    std::unordered_map<uint32_t, CaHostedSurfaceSnapshot> contexts;
-};
-
-Registry &GlobalRegistry() {
-    static auto *instance = new Registry();
-    return *instance;
+uint8_t *ResizeVectorBuffer(void *ctx, size_t len) {
+    auto *vec = static_cast<std::vector<uint8_t> *>(ctx);
+    vec->resize(len);
+    return vec->empty() ? nullptr : vec->data();
 }
 
 } // namespace
@@ -33,55 +55,34 @@ void hm_ca_context_publish(
     double scale,
     const uint8_t *bgraPixels,
     size_t byteSize) {
-    if (!contextId || !width || !height || !bgraPixels) return;
-    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-    if (byteSize < expected) return;
-
-    auto &reg = GlobalRegistry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    auto &entry = reg.contexts[contextId];
-    entry.contextId = contextId;
-    entry.ownerLogicalPid = ownerLogicalPid;
-    entry.width = width;
-    entry.height = height;
-    entry.scale = scale > 0.0 ? scale : 1.0;
-    entry.bgraPixels.resize(expected);
-    std::memcpy(entry.bgraPixels.data(), bgraPixels, expected);
-    entry.generation++;
+    hm_rust_ca_context_publish(
+        contextId, ownerLogicalPid, width, height, scale, bgraPixels, byteSize);
 }
 
 bool hm_ca_context_snapshot(
     uint32_t contextId,
     uint64_t knownGeneration,
     CaHostedSurfaceSnapshot &out) {
-    if (!contextId) return false;
-    auto &reg = GlobalRegistry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    auto it = reg.contexts.find(contextId);
-    if (it == reg.contexts.end() || it->second.generation == 0) return false;
-    if (knownGeneration != 0 && it->second.generation == knownGeneration) return false;
-    out = it->second;
+    RustCaHostedSurfaceHeader header {};
+    if (!hm_rust_ca_context_snapshot(
+            contextId, knownGeneration, &header, &ResizeVectorBuffer, &out.bgraPixels)) {
+        return false;
+    }
+    out.contextId = header.contextId;
+    out.ownerLogicalPid = header.ownerLogicalPid;
+    out.width = header.width;
+    out.height = header.height;
+    out.scale = header.scale;
+    out.generation = header.generation;
     return true;
 }
 
 bool hm_ca_context_exists(uint32_t contextId) {
-    if (!contextId) return false;
-    auto &reg = GlobalRegistry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    return reg.contexts.find(contextId) != reg.contexts.end();
+    return hm_rust_ca_context_exists(contextId);
 }
 
 void hm_ca_context_remove_owner(uint32_t ownerLogicalPid) {
-    if (!ownerLogicalPid) return;
-    auto &reg = GlobalRegistry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    for (auto it = reg.contexts.begin(); it != reg.contexts.end();) {
-        if (it->second.ownerLogicalPid == ownerLogicalPid) {
-            it = reg.contexts.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    hm_rust_ca_context_remove_owner(ownerLogicalPid);
 }
 
 } // namespace hm::graphics

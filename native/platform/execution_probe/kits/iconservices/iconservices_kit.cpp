@@ -1,5 +1,4 @@
 #include "iconservices_kit.h"
-#include "graphic_icon_table.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,9 +9,21 @@
 #include <unordered_map>
 #include <vector>
 
+struct HmRustGraphicIconSpec {
+    const char *uti;
+    const char *symbolName;
+    const char *enclosureColor;
+    const char *symbolColor;
+    const char *renderingMode;
+};
+
+extern "C" const HmRustGraphicIconSpec *hm_rust_graphic_icon_find(const char *uti);
+
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe::kits {
 namespace {
+
+using GraphicIconSpec = HmRustGraphicIconSpec;
 
 struct IconCGSize {
     double width;
@@ -102,16 +113,7 @@ void *ResolveGuestSym(const char *name)
 
 const GraphicIconSpec *FindGraphicIconSpec(const std::string &uti)
 {
-    size_t lo = 0;
-    size_t hi = kGraphicIconSpecCount;
-    while (lo < hi) {
-        const size_t mid = lo + (hi - lo) / 2;
-        const int cmp = std::strcmp(kGraphicIconSpecs[mid].uti, uti.c_str());
-        if (cmp == 0) return &kGraphicIconSpecs[mid];
-        if (cmp < 0) lo = mid + 1;
-        else hi = mid;
-    }
-    return nullptr;
+    return hm_rust_graphic_icon_find(uti.c_str());
 }
 
 IconRGBA ParseColorName(const char *name, bool isEnclosure)

@@ -1,10 +1,15 @@
 mod bgra_frame;
 pub mod bootstrap;
+pub mod ca_context_registry;
 pub use harmonios_format::{cache, iokit_registry, macho};
+pub mod code_registry;
+pub mod code_signature;
 pub mod darwin;
 pub mod fast_hash;
 pub mod frame_diagnostics;
 mod frame_schedule;
+pub mod graphic_icon_table;
+pub mod guest_semantics;
 pub mod ios_apps;
 pub mod iosurface;
 pub mod mach;
@@ -25,11 +30,13 @@ pub mod vk_probe;
 #[cfg(not(windows))]
 pub mod net_http;
 pub mod mig;
+pub mod process_profile;
 pub mod relocation;
 pub mod report;
 pub mod services;
 pub mod touch_queue;
 pub mod vfs;
+pub mod weatherkit_bridge;
 pub mod xpc;
 
 use std::ffi::{c_char, CStr, CString};
