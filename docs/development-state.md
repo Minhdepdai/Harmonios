@@ -4,8 +4,10 @@
   - `18:40:52` 并非 `SIGSEGV`，而是 HarmonyOS watchdog 因 **`THREAD_BLOCK_6S`** 杀死 `fun.oboard.harmonios`（`pid=61659`, `signal:9`）。
   - 冻结栈显示：**HarmonyOS 主线程 `61659`**（`hm_ios_simulator_touch` → `inject_hid_touch` → **`MachHub::send_kernel_notification`**）、传感器线程 `17306`（`inject_hid_motion`）、`runningboardd`（`18080`）、`coreservicesd`（`18275`）、`gamecontrollerd`（`28003`）、`lsd`（`18188`）、`dasd`（`18236` `notify_receive_port_destroyed`）共 20+ 线程全部阻塞在 `MachHub::inner` 互斥锁；同时 `trustdFileHelper`（`25977` `cleanup_process`）和 `powerd`（`18477` `lookup_handle`）阻塞在 `iokit_sim::handles_lock()`。
   - 这同时解释了此前 `input tap`/`input swipe` 无响应与最终 `THREAD_BLOCK_6S` 闪退。后续需继续排查持有 `MachHub::inner` / `handles_lock()` 的源头，并避免 `hm_ios_simulator_touch` 在 UI 主线程无界阻塞等待 `MachHub::inner`。
-- **已排除 `fontWithName:size:` 缺失 `PingFangSC`（`v1001266`, `hmruntime payloadSha256=3efc8c0a65868834`）**：
+- **已排除 `fontWithName:size:` 缺失 `PingFangSC` 并真机验证「我的」Tab（`v1001266`, `hmruntime payloadSha256=3efc8c0a65868834`）**：
   - `QQMusic`（`pid=90`）`11s` 内进入主界面（热词 `滚滚红尘` → `小熊 (依然依然)`，`0` 条 `VPM fault`）；`Hooked_fontWithNameSize` 诊断仅捕获 1 个 `nil`：**`DFPLiJinHeiW8 size=10.0`**，说明 `PingFangSC-Medium`/`Semibold`/`Bold` 均未在 `fontWithName:size:` 处返回 `nil`；临时诊断已回退。
+  - **「我的」Tab 交互验证通过（`qqm_tap_test.jpeg`）**：通过 `harmonios shell` `input tap 1140 2710` 成功切换至「我的」Tab，清晰渲染搜索框（`白日梦醒 陈小春 社媒爆款 BGM`）、绿色 `立即登录` 按钮、`登录后云同步账号资产`、`金币`、`会员中心 > 查看会员权益`、`装扮`/`日签`/`关注` 图标及全部 5 个底部 Tab；期间 `SimFps1s` 达 `120.1–124.4 fps`。
+  - **新捕获切页后卡顿栈（`SimRootState#28`）**：切至「我的」Tab 后 `pid=90` 主线程停在 `sys=375`（`kevent_qos`），`w=0`/`w=1` 仍卡在 `libsystem_info!getaddrinfo` → `sys=409`/`301`，`w=6/7/10/11` 全部卡在 `sys=515`（`0x556c659ac0`）；同时 `SimXpcWait >=3s`（`port=0x17003 local-only`, `mpAct=139/139`）。
 
 - **已修复并真机验证**：
   1. **早期安装用户 App Kit（`540ce32`, `v1001263`, `hmruntime payloadSha256=4c012f86b57e454a`）**：
