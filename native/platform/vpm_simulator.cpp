@@ -2578,6 +2578,10 @@ void RunVirtualProcessThread(SpawnJob job)
         if (profile.has(hm::probe::kProfNeedsGlassAndCorners)) {
             owner->session.simEnableGlassAndCorners.store(true, std::memory_order_release);
         }
+        if (isAssistiveTouch) {
+            owner->session.customEnvp.push_back(
+                "FEATUREFLAGS_DISABLED=UIKit/Solarium:SwiftUI/Solarium");
+        }
         // Trim idle workqueue worker counts to cut host thread stacks, guard
         // VMAs, and CPU contention while keeping every service deadlock-free.
         owner->session.workqueueWorkerCount.store(
