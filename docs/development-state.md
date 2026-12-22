@@ -1,3 +1,19 @@
+### 2026-12-22 扩容用户 App GCD 线程池至 32，打通 `QQMusic` 全屏播放器与切歌交互（`MRT-AL10` `v1001267`, `f8d6066`）
+
+- **已修复并提交（`f8d6066`, `hmruntime payloadSha256=4f448db81afa3962`）**：
+  - 在 [process_profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/process_profile.rs#L239-L241) 将 `PROF_USER_APP` 的 `compute_worker_count` 从 `12` 提升至 `32`（不影响系统守护进程，在 `activeWorkers[64]` 安全范围内）。
+  - **根因**：`v1001266` 切换 Tab 后 `QQMusic` 的 12 个 GCD worker 被 `dispatch_sync(main_queue)`、`getaddrinfo` 与 XPC 等待占满，导致主线程 `dispatch_sync` 饿死死锁。
+- **真机验证证据（`MRT-AL10`, iOS `27.3 / 24C69`）**：
+  - 首次重启后 `BOOT_READY firstBoot=0 elapsedMs=30368 frames=97 flags=0x1`；`QQMusic`（`pid=96`）`8s` 内完成按需 Kit 安装与 `InstallButtonFontGuard`（命中 `4` 次）。
+  - **已打通交互**：
+    - `首页`（`qqm_home_now.jpeg`、`qqm_scroll.jpeg`）：热词搜索框、绿色胶囊、`大家都在听`（`林俊杰`/`陈奕迅`/`谭松韵`）、`你的私荐歌单 >`、`沉浸一下，把时间留给好内容 >`、mini 播放器（`静音恋人`）、全部 5 个底部 Tab，列表滑动正常。
+    - `我的` Tab（`qqm_1267_me.jpeg`）：`立即登录`、`领现金`、`会员中心`、`装扮`/`日签`/`关注` 等完整渲染。
+    - **全屏播放器与切歌**：成功打开全屏播放器，响应通知权限弹窗（`允许`），切歌流畅（`Lighters` → `一时之念` → `Destined to Be Yours` → `静音恋人`），歌词与翻译提示（`To Be Yours I'm Destined` / `以下歌词翻译由文曲大模型提供`）正常渲染，`SimFps1s` 跑马灯/动画达 **`119.4–120.7 fps`**（`presentUs p50=0.44–0.58ms`）。
+- **新定位的 3 处待解问题**：
+  1. **音频播放停在 `00:00`（波形加载态）**：`SetAudioSessionActive active=1` 成功且已 patch `11` 个 `AudioUnit` GOT 项，但未触发 `AudioOutputUnitStart`。检查 `QQMusic` 符号表确认其同时导入 **`AudioQueue`**（`AudioQueueNewOutput`/`Start`/`EnqueueBuffer`），而 [audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp) 尚未桥接 `AudioQueue`；且其导入 `_CFHostCreateWithName`/`_CFHostStartInfoResolution`/`_gethostbyname`/`_res_9_ninit` 未被 [dns_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/dns_kit.cpp) hook，`w=1/5/8` 仍阻塞在 `libsystem_info`（`c+0x1e76bf68` → `sys=409`/`301`）。
+  2. **封面白带 / 歌词白框 / `首页` 缺歌名与 `推荐` 文字**：网络 `PNG`/`JPG` 均返回 `200 OK`，但全屏播放器打开时出现 `GLDevice::onLockContext(): Error on creating GLInterface!`；且 `net_http.rs` 中部分 `.webp`/`.mp4` 报 `error decoding response body`（被映射为 `-1009`：`id=891` `5807973.webp`、`id=834`、`id=843`）。
+  3. **调试器注意**：在 `QQMusic` 上执行 `probe classes 88 Audio` 时触发宿主 `SIGSEGV`（`pid=40809`, `19:16:22`, `pc=0x5aea1fb5ec`，寄存器含 Swift 类型名 `_TtCVVNetwork12`）；暂避免在 `QQMusic` 上执行 `probe classes`。
+
 ### 2026-12-22 消除 `QQMusic` 启动死锁与 `NSLayoutConstraint` 崩溃，成功稳定运行主界面（`MRT-AL10` `v1001263`–`v1001265`）
 
 - **已定位宿主闪退根因（`hiappevent-APP_FREEZE-1797936088222.log`）**：
