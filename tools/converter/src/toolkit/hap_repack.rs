@@ -255,6 +255,62 @@ pub fn rewrite_resources_index(
     Ok(out)
 }
 
+/// Rewrite exact `"果易通"` / `"Harmonios"` app & ability label entries in a
+/// `RestoolV2` `resources.index` binary table to `new_label` (e.g. primary VM name).
+pub fn rewrite_harmonios_app_label(res_bytes: &[u8], new_label: &str) -> Result<Vec<u8>> {
+    if res_bytes.len() < 152 || !res_bytes.starts_with(b"RestoolV2") {
+        return Err("unsupported resources.index format (expected RestoolV2)".into());
+    }
+    let data_off = u32::from_le_bytes(res_bytes[136..140].try_into().unwrap()) as usize;
+    if data_off + 12 > res_bytes.len() || &res_bytes[data_off..data_off + 4] != b"DATA" {
+        return Err("missing DATA block in resources.index".into());
+    }
+    let data_block_size =
+        u32::from_le_bytes(res_bytes[data_off + 4..data_off + 8].try_into().unwrap()) as usize;
+    let entry_count =
+        u32::from_le_bytes(res_bytes[data_off + 8..data_off + 12].try_into().unwrap()) as usize;
+    let pool_start = data_off + data_block_size;
+    if data_off + 12 + entry_count * 20 > pool_start || pool_start > res_bytes.len() {
+        return Err("invalid RestoolV2 DATA table bounds".into());
+    }
+
+    let mut out = res_bytes[..pool_start].to_vec();
+    let mut entries = Vec::with_capacity(entry_count);
+    for i in 0..entry_count {
+        let pos = data_off + 12 + i * 20;
+        let old_str_off =
+            u32::from_le_bytes(res_bytes[pos + 16..pos + 20].try_into().unwrap()) as usize;
+        if old_str_off + 2 > res_bytes.len() {
+            return Err("resources.index string offset out of bounds".into());
+        }
+        let slen = u16::from_le_bytes(res_bytes[old_str_off..old_str_off + 2].try_into().unwrap())
+            as usize;
+        if old_str_off + 2 + slen > res_bytes.len() {
+            return Err("resources.index string truncated".into());
+        }
+        let s = String::from_utf8_lossy(&res_bytes[old_str_off + 2..old_str_off + 2 + slen])
+            .into_owned();
+        entries.push((pos, old_str_off, s));
+    }
+
+    entries.sort_by_key(|e| e.1);
+    for (pos, _, mut val) in entries {
+        if val == "果易通" || val == "Harmonios" {
+            val = new_label.to_string();
+        }
+        let new_off = out.len() as u32;
+        let bytes = val.as_bytes();
+        let len_u16 = u16::try_from(bytes.len()).map_err(|_| "resource string exceeds 64 KiB")?;
+        out.extend_from_slice(&len_u16.to_le_bytes());
+        out.extend_from_slice(bytes);
+        out[pos + 16..pos + 20].copy_from_slice(&new_off.to_le_bytes());
+    }
+
+    let final_len = out.len() as u32;
+    out[128..132].copy_from_slice(&final_len.to_le_bytes());
+    Ok(out)
+}
+
 // ============================================================================
 // 2. IPA & `.app` Deep Inspector (Icon Data URI, Encryption, Platform Check)
 // ============================================================================
@@ -1590,6 +1646,16 @@ pub fn repack_base_hap_or_hsp(
     version_code: u32,
     output_unsigned: &Path,
 ) -> Result<()> {
+    repack_base_hap_with_label(template_pkg, host_bundle_name, version_code, None, output_unsigned)
+}
+
+pub fn repack_base_hap_with_label(
+    template_pkg: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    app_label: Option<&str>,
+    output_unsigned: &Path,
+) -> Result<()> {
     let mut build_info = read_package_build_info(template_pkg)?;
     build_info.version_code = version_code;
 
@@ -1648,6 +1714,13 @@ pub fn repack_base_hap_or_hsp(
                 .map_err(|e| e.to_string())?;
             out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
         } else {
+            if name == "resources.index" {
+                if let Some(lbl) = app_label.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(patched) = rewrite_harmonios_app_label(&raw, lbl) {
+                        raw = patched;
+                    }
+                }
+            }
             let method = if name == "resources.index"
                 || name.starts_with("resources/base/media/")
                 || name.ends_with(".so")

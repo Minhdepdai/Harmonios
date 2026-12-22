@@ -2340,7 +2340,18 @@ struct Index {
     const updated = renameVmInstance(this.vmRegistry, vm.id, trimmed);
     if (updated) {
       this.persistVmRegistry(updated);
-      this.showToast(`已重命名为「${trimmed}」`);
+      if (vm.isPrimary && this.snapshot && this.snapshot.device.connected &&
+          this.snapshot.signingReady && !this.snapshot.job.running) {
+        try {
+          startUpdateComponent('app', '');
+          this.refreshSnapshotNow();
+          this.showToast(`已重命名为「${trimmed}」，正在同步桌面应用名称...`);
+        } catch (_) {
+          this.showToast(`已重命名为「${trimmed}」`);
+        }
+      } else {
+        this.showToast(`已重命名为「${trimmed}」`);
+      }
     }
     this.renamingVmId = '';
     this.renamingVmDraft = '';

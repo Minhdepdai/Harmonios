@@ -13,7 +13,7 @@ use harmonios_installer_core::native_sign::{generate_keystore_and_csr, sign_hap_
 use harmonios_converter::toolkit::apps::FACTORY_RESET_SANDBOX_SCRIPT;
 use harmonios_converter::toolkit::hap_repack::{
     fast_file_fingerprint, inspect_p7b_profile, read_guest_hap_identity,
-    read_package_version_code, repack_base_hap_or_hsp, repack_guest_hap,
+    read_package_version_code, repack_base_hap_or_hsp, repack_base_hap_with_label, repack_guest_hap,
     repack_ioscache_hsp_for_module, repack_ioscache_hsp_with_boot, vm_slot_hsp_modules,
     SigningMaterial,
 };
@@ -498,6 +498,30 @@ impl OhosInstallerEngine {
                 }
             })
             .unwrap_or_else(|_| DEFAULT_TARGET_BUNDLE.to_string())
+    }
+
+    /// Read the primary VM's custom display name from `vm_instances.json` so
+    /// `fun.oboard.harmonios`'s HarmonyOS desktop icon label matches the primary device name.
+    fn primary_vm_display_name(&self) -> Option<String> {
+        let raw = fs::read_to_string(self.files_dir.join("vm_instances.json")).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let primary_id = val.get("primaryId").and_then(|v| v.as_str()).unwrap_or("");
+        let instances = val.get("instances")?.as_array()?;
+        let found = instances
+            .iter()
+            .find(|it| it.get("isPrimary").and_then(|v| v.as_bool()) == Some(true))
+            .or_else(|| {
+                instances
+                    .iter()
+                    .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(primary_id))
+            })
+            .or_else(|| instances.first())?;
+        let name = found.get("name")?.as_str()?.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
     }
 
     fn signing_material(&self) -> Result<SigningMaterial, String> {
@@ -2020,7 +2044,14 @@ impl OhosInstallerEngine {
 
         self.set_progress(58, "正在准备并签名新版果易通主程序 (harmonios.hap)...");
         let entry_src = if target_bms_vc != bundled_vc {
-            repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_bms_vc, &entry_unsigned)?;
+            let primary_label = self.primary_vm_display_name();
+            repack_base_hap_with_label(
+                &tmpl_entry,
+                &bundle,
+                target_bms_vc,
+                primary_label.as_deref(),
+                &entry_unsigned,
+            )?;
             entry_unsigned.as_path()
         } else {
             tmpl_entry.as_path()
@@ -2079,7 +2110,14 @@ impl OhosInstallerEngine {
 
         self.set_progress(25, "正在准备果易通主程序 (harmonios.hap)...");
         let entry_src = if target_bms_vc != bundled_vc {
-            repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_bms_vc, &entry_unsigned)?;
+            let primary_label = self.primary_vm_display_name();
+            repack_base_hap_with_label(
+                &tmpl_entry,
+                &bundle,
+                target_bms_vc,
+                primary_label.as_deref(),
+                &entry_unsigned,
+            )?;
             entry_unsigned.as_path()
         } else {
             tmpl_entry.as_path()
@@ -3193,13 +3231,16 @@ impl OhosInstallerEngine {
                 } else {
                     tmpl_runtime.as_path()
                 };
+                let primary_label = self.primary_vm_display_name();
                 let entry_src = if target_version_code != bundled_version_code
                     || bundle != "fun.oboard.harmonios"
+                    || primary_label.is_some()
                 {
-                    repack_base_hap_or_hsp(
+                    repack_base_hap_with_label(
                         &tmpl_entry,
                         &bundle,
                         target_version_code,
+                        primary_label.as_deref(),
                         &entry_unsigned_boot,
                     )?;
                     entry_unsigned_boot.as_path()
@@ -3451,7 +3492,14 @@ impl OhosInstallerEngine {
                 tmpl_runtime.as_path()
             };
             let entry_src = if target_version_code != bundled_version_code {
-                repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_version_code, &entry_unsigned)?;
+                let primary_label = self.primary_vm_display_name();
+                repack_base_hap_with_label(
+                    &tmpl_entry,
+                    &bundle,
+                    target_version_code,
+                    primary_label.as_deref(),
+                    &entry_unsigned,
+                )?;
                 entry_unsigned.as_path()
             } else {
                 tmpl_entry.as_path()
