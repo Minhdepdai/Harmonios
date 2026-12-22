@@ -264,6 +264,20 @@ pub(super) fn wait_controlled(
                         .wait_timeout(woken, Duration::from_millis(250))
                         .unwrap_or_else(|error| error.into_inner())
                         .0;
+                    if !*woken
+                        && (opcode == UL_UNFAIR_LOCK || opcode == UL_UNFAIR_LOCK64_SHARED)
+                        && matches!(read_lock_value(copy_in, context, address, size), Ok(0))
+                    {
+                        static LOGS: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                            eprintln!(
+                                "SimUlockLostWake: owner={owner} op=0x{operation:x} addr=0x{address:x} expected=0x{expected:x} now=0"
+                            );
+                        }
+                        drop(woken);
+                        return finish(Ok(0));
+                    }
                 } else {
                     woken = slot
                         .cond
