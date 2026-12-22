@@ -5806,6 +5806,16 @@ fn serve_iokit_request(
                 }
                 svc.shared_fd = fd;
                 svc.host_queue = q_ptr;
+                eprintln!(
+                    "SimHidQueueMap: pid={} node={} usage={:#x}/{:#x} fd={} host_queue={:p}..{:p}",
+                    process.pid,
+                    node,
+                    svc.usage_page,
+                    svc.usage,
+                    fd,
+                    q_ptr,
+                    unsafe { q_ptr.cast::<u8>().add(HID_QUEUE_BYTES as usize) }
+                );
             }
             let mut guest_addr = 0u64;
             if let Some(map_file) = process.map_file {

@@ -460,8 +460,18 @@ bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexc
 #endif
 }
 
+extern "C" void hm_set_in_signal_handler(bool enter);
+
+namespace {
+struct SignalHandlerGuard {
+    SignalHandlerGuard() { hm_set_in_signal_handler(true); }
+    ~SignalHandlerGuard() { hm_set_in_signal_handler(false); }
+};
+} // namespace
+
 void ProbeSignal(int number, siginfo_t *info, void *context)
 {
+    SignalHandlerGuard signalDepthGuard;
 #if defined(__aarch64__)
     if (number == SIGTRAP && context && IsGuestCacheTlsBreakpoint(info, context)) {
         // The outer route has already matched the active guest and code range.

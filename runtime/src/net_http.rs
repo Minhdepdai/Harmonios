@@ -6,12 +6,12 @@
 
 use std::collections::HashMap;
 use std::ffi::c_char;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HOST, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method};
 
 #[repr(C)]
@@ -93,6 +93,7 @@ struct HttpEngine {
     rt: tokio::runtime::Runtime,
     client: Client,
     http1_client: Client,
+    tls_cfg_h1: rustls::ClientConfig,
 }
 
 static HTTP_ENGINE: OnceLock<Option<HttpEngine>> = OnceLock::new();
@@ -155,7 +156,63 @@ fn build_engine() -> Option<HttpEngine> {
         rt,
         client,
         http1_client,
+        tls_cfg_h1: {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .ok()?
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            cfg
+        },
     })
+}
+
+/// Detect HTTPDNS requests targeting `https://<ip>[:port]/...` with a domain `Host:` header.
+/// Returns `(rewritten_url, domain_host, target_socket_addr)` so `reqwest` validates TLS
+/// against the real hostname while still connecting to the HTTPDNS IP.
+fn rewrite_httpdns_target(url: &str, headers: &HeaderMap) -> Option<(String, String, SocketAddr)> {
+    let rest = url.strip_prefix("https://")?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let tail = &rest[auth_end..];
+    let (ip_str, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let close = after_bracket.find(']')?;
+        let ip_part = &after_bracket[..close];
+        let port_part = &after_bracket[close + 1..];
+        let port = if port_part.is_empty() {
+            443u16
+        } else {
+            port_part.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (ip_part, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p.parse::<u16>().ok()?)
+    } else {
+        (authority, 443u16)
+    };
+    let ip: IpAddr = ip_str.parse().ok()?;
+    let host_val = headers.get(HOST)?.to_str().ok()?.trim();
+    if host_val.is_empty() || host_val.contains(['/', ' ', '\t', '@']) {
+        return None;
+    }
+    let domain = if let Some((d, _)) = host_val.rsplit_once(':') {
+        d
+    } else {
+        host_val
+    };
+    if domain.is_empty() || domain.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let rewritten = if port == 443 {
+        format!("https://{domain}{tail}")
+    } else {
+        format!("https://{domain}:{port}{tail}")
+    };
+    Some((rewritten, domain.to_string(), SocketAddr::new(ip, port)))
 }
 
 fn engine() -> Option<&'static HttpEngine> {
@@ -281,15 +338,41 @@ pub unsafe extern "C" fn hm_rust_http_submit(
     let req_timeout = Duration::from_millis(if timeout_ms > 0 { timeout_ms as u64 } else { 30_000 });
     let client = eng.client.clone();
     let http1_client = eng.http1_client.clone();
+    let httpdns = rewrite_httpdns_target(&url_str, &hdr_map);
+    let tls_cfg_h1 = if httpdns.is_some() {
+        Some(eng.tls_cfg_h1.clone())
+    } else {
+        None
+    };
 
     eng.rt.spawn(async move {
         let parsed_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(Method::GET);
         let can_retry_h1 = parsed_method == Method::GET || parsed_method == Method::HEAD;
 
+        let (eff_url, eff_headers, httpdns_client) =
+            if let (Some((rewritten, domain, addr)), Some(tls_cfg)) = (httpdns, tls_cfg_h1) {
+                let mut h = hdr_map.clone();
+                h.remove(HOST);
+                let c = Client::builder()
+                    .use_preconfigured_tls(tls_cfg)
+                    .resolve(&domain, addr)
+                    .tcp_nodelay(true)
+                    .connect_timeout(Duration::from_secs(15))
+                    .build()
+                    .ok();
+                if let Some(c) = c {
+                    (rewritten, h, Some(c))
+                } else {
+                    (url_str, hdr_map, None)
+                }
+            } else {
+                (url_str, hdr_map, None)
+            };
+
         let exec_once = |c: &Client| {
             let mut builder = c
-                .request(parsed_method.clone(), &url_str)
-                .headers(hdr_map.clone())
+                .request(parsed_method.clone(), &eff_url)
+                .headers(eff_headers.clone())
                 .timeout(req_timeout);
             if !body_vec.is_empty() {
                 builder = builder.body(body_vec.clone());
@@ -303,12 +386,16 @@ pub unsafe extern "C" fn hm_rust_http_submit(
             }
         };
 
-        let result = match exec_once(&client).await {
-            Ok(ok) => Ok(ok),
-            Err(e) if can_retry_h1 && (e.is_body() || e.is_decode()) => {
-                exec_once(&http1_client).await
+        let result = if let Some(ref pinned) = httpdns_client {
+            exec_once(pinned).await
+        } else {
+            match exec_once(&client).await {
+                Ok(ok) => Ok(ok),
+                Err(e) if can_retry_h1 && (e.is_body() || e.is_decode()) => {
+                    exec_once(&http1_client).await
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
         };
 
         match result {

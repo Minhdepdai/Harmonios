@@ -19,6 +19,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #if defined(__ANDROID__)
 #include "android_wx_loader.h"
 #endif
@@ -1392,11 +1393,31 @@ extern "C" uint32_t hm_guest_copy_out(const void *context, uint64_t address, con
 #endif
 }
 
+namespace {
+thread_local uint32_t gInSignalDepth = 0;
+}
+
+extern "C" void hm_set_in_signal_handler(bool enter)
+{
+    if (enter) {
+        ++gInSignalDepth;
+    } else if (gInSignalDepth > 0) {
+        --gInSignalDepth;
+    }
+}
+
 extern "C" uint32_t hm_guest_copy_in(const void *context, uint64_t address, uint8_t *bytes, size_t size)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     if (!CanAccess(static_cast<const HmCacheImage *>(context), address, size, 1)) return 14;
-    if (size) std::memcpy(bytes, reinterpret_cast<const void *>(address), size);
+    if (!size) return 0;
+    if (gInSignalDepth > 0) {
+        struct iovec local { bytes, size };
+        struct iovec remote { reinterpret_cast<void *>(address), size };
+        const ssize_t n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+        return (n == static_cast<ssize_t>(size)) ? 0 : 14;
+    }
+    std::memcpy(bytes, reinterpret_cast<const void *>(address), size);
     return 0;
 #else
     return 78;

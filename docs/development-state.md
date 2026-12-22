@@ -1,3 +1,11 @@
+### 2026-12-22 修复 `net_http.rs` HTTPDNS 证书校验与 `ProbeSignal` `hm_guest_copy_in` 崩溃（`MRT-AL10` `v1001274`–`v1001275`）
+
+- **已修复并真机验证（`v1001275`, `hmruntime payloadSha256=5c15bb952a41429e`）**：
+  - 在 [net_http.rs](file:///Users/oboard/Development/Harmonios/runtime/src/net_http.rs) 新增 `rewrite_httpdns_target()`：当请求为 `https://<ip>[:port]/...` 且带域名 `Host:` 请求头时，改写 URL 为真实域名并通过 `.resolve(domain, SocketAddr::new(ip, port))` 固定连接目标 IP，保持严格 TLS 证书校验。
+  - **真机验证（`QQMusic`）**：`id=82` `POST https://112.90.80.82/maproxy/getPbCompressAd`（`Host: music.y.qq.com`）从 `err=-1004 invalid peer certificate` 变为 **`status=200 err=0`**（`184 B`）；`ReportSimpleBatch` 上报 `music.y.qq.com` 与 `us.l.qq.com` 均转为 `0|success`；全程 **`0` 条 `err=-1004`/`-1005`/`-1015`/`invalid peer certificate`**。
+  - 在 [cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp#L1395-L1424) 与 [signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp#L463-L474) 新增 `gInSignalDepth`，在 `ProbeSignal` 内改用异步信号安全的 `process_vm_readv` 替代直接 `memcpy`，修复 `ProbeSignal → hm_guest_copy_in → memcpy` 宿主崩溃（`hiappevent-APP_CRASH-1797942547202.log` / `hiappevent-APP_CRASH-1797943756688.log`）。
+  - 在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L5807-L5818) 增加一次性 `SimHidQueueMap` 日志，用于后续复现定位 `SensorAgentProxy::HandleSensorData → memcpy (x2=0x44)` 的 `SEGV_ACCERR`。
+
 ### 2026-12-22 新增 `audio_kit.cpp` `AudioQueue` 输出桥接（`OH_AudioRenderer`）（`MRT-AL10` `v1001273`）
 
 - **已实现并部署（`v1001273`, `hmruntime payloadSha256=68852f261c8ed8ce`）**：
