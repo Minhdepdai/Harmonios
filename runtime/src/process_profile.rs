@@ -236,6 +236,9 @@ pub fn compute_worker_count(flags: u32, is_heavy_daemon: bool, is_wallpaper_serv
     {
         return 16;
     }
+    if (flags & PROF_USER_APP) != 0 {
+        return 32;
+    }
     if (flags & (PROF_FOREGROUND_APP | PROF_LSD_CORE | PROF_ICON_SERVICES)) != 0 {
         return 12;
     }
