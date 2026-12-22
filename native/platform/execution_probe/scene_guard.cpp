@@ -26,6 +26,127 @@ namespace hm::probe {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace {
 
+enum LinkedKitFlag : uint32_t {
+    kLinkedNone      = 0,
+    kLinkedAudio     = 1u << 0,
+    kLinkedOpenGLES  = 1u << 1,
+    kLinkedLocation  = 1u << 2,
+    kLinkedStore     = 1u << 3,
+    kLinkedATT       = 1u << 4,
+    kLinkedTelephony = 1u << 5,
+    kLinkedBluetooth = 1u << 6,
+    kLinkedNetwork   = 1u << 7,
+    kLinkedSecurity  = 1u << 8,
+    kLinkedHaptics   = 1u << 9,
+};
+
+uint32_t ScanLinkedKits()
+{
+    using DlsymFn = void *(*)(void *, const char *);
+    using ImageCountFn = uint32_t (*)();
+    using ImageHeaderFn = const uint8_t *(*)(uint32_t);
+    using ImageNameFn = const char *(*)(uint32_t);
+
+    const auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsymFn) return ~0u;
+    void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+    const auto imgCountFn = reinterpret_cast<ImageCountFn>(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_image_count"))));
+    const auto imgHdrFn = reinterpret_cast<ImageHeaderFn>(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_get_image_header"))));
+    const auto imgNameFn = reinterpret_cast<ImageNameFn>(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_get_image_name"))));
+    if (!imgCountFn || !imgHdrFn || !imgNameFn) return ~0u;
+
+    struct MachHeader64Min {
+        uint32_t magic;
+        uint32_t cputype;
+        uint32_t cpusubtype;
+        uint32_t filetype;
+        uint32_t ncmds;
+        uint32_t sizeofcmds;
+        uint32_t flags;
+        uint32_t reserved;
+    };
+    struct LoadCmdMin {
+        uint32_t cmd;
+        uint32_t cmdsize;
+    };
+
+    constexpr uint32_t kMhMagic64 = 0xfeedfacfU;
+    constexpr uint32_t kLcReqDylib = 0x80000000U;
+    constexpr uint32_t kLcLoadDylib = 0x0cU;
+    constexpr uint32_t kLcLoadWeakDylib = 0x18U | kLcReqDylib;
+    constexpr uint32_t kLcReexportDylib = 0x1fU | kLcReqDylib;
+
+    uint32_t mask = kLinkedNone;
+    const uint32_t count = imgCountFn();
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *name = imgNameFn(i);
+        if (!name || std::strstr(name, ".app/") == nullptr) continue;
+        const uint8_t *hdrBytes = imgHdrFn(i);
+        if (!hdrBytes) continue;
+        MachHeader64Min mh {};
+        std::memcpy(&mh, hdrBytes, sizeof(mh));
+        if (mh.magic != kMhMagic64 || mh.ncmds > 4096 || mh.sizeofcmds > (4u << 20)) continue;
+        const uint8_t *cursor = hdrBytes + sizeof(MachHeader64Min);
+        const uint8_t *end = cursor + mh.sizeofcmds;
+        for (uint32_t c = 0; c < mh.ncmds && cursor + sizeof(LoadCmdMin) <= end; ++c) {
+            LoadCmdMin lc {};
+            std::memcpy(&lc, cursor, sizeof(lc));
+            if (lc.cmdsize < sizeof(LoadCmdMin) || cursor + lc.cmdsize > end) break;
+            if ((lc.cmd == kLcLoadDylib || lc.cmd == kLcLoadWeakDylib || lc.cmd == kLcReexportDylib) &&
+                lc.cmdsize >= 24) {
+                uint32_t strOff = 0;
+                std::memcpy(&strOff, cursor + 8, sizeof(strOff));
+                if (strOff >= 24 && strOff < lc.cmdsize) {
+                    const char *lib = reinterpret_cast<const char *>(cursor + strOff);
+                    const size_t maxLen = lc.cmdsize - strOff;
+                    auto has = [&](const char *needle) {
+                        const size_t nlen = std::strlen(needle);
+                        if (nlen > maxLen) return false;
+                        return std::strstr(lib, needle) != nullptr;
+                    };
+                    if (has("/AVFAudio.framework/") || has("/AVFoundation.framework/") ||
+                        has("/AudioToolbox.framework/") || has("/MediaPlayer.framework/")) {
+                        mask |= kLinkedAudio;
+                    }
+                    if (has("/OpenGLES.framework/") || has("/GLKit.framework/")) {
+                        mask |= kLinkedOpenGLES;
+                    }
+                    if (has("/CoreLocation.framework/") || has("/MapKit.framework/")) {
+                        mask |= kLinkedLocation;
+                    }
+                    if (has("/StoreKit.framework/")) {
+                        mask |= kLinkedStore;
+                    }
+                    if (has("/AppTrackingTransparency.framework/")) {
+                        mask |= kLinkedATT;
+                    }
+                    if (has("/CoreTelephony.framework/")) {
+                        mask |= kLinkedTelephony;
+                    }
+                    if (has("/CoreBluetooth.framework/")) {
+                        mask |= kLinkedBluetooth;
+                    }
+                    if (has("/CFNetwork.framework/") || has("/Network.framework/") ||
+                        has("/WebKit.framework/") || has("/Foundation.framework/")) {
+                        mask |= kLinkedNetwork;
+                    }
+                    if (has("/Security.framework/")) {
+                        mask |= kLinkedSecurity;
+                    }
+                    if (has("/CoreHaptics.framework/") || has("/UIKit.framework/")) {
+                        mask |= kLinkedHaptics;
+                    }
+                }
+            }
+            cursor += lc.cmdsize;
+        }
+    }
+    return mask;
+}
+
 // Pure leaf IMP (`mov w0, #0; ret`): safe to invoke directly from guest ARM64
 // code with guest x18 active (touches no host TLS or libc state).
 bool SimIconServicesReturnFalse(void *, void *)
@@ -423,37 +544,51 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 GuestSceneCalls ccCalls;
                 CacheGuestStubSelectors(ccCalls);
-                const bool btOk = hm::probe::kits::InstallBluetoothKit(ccCalls);
-                const bool ccOk = hm::probe::kits::InstallControlCenterKit(ccCalls);
+                const bool isSpringBoard = profile.has(hm::probe::kProfSpringBoard);
+                const bool isUserApp = profile.has(hm::probe::kProfUserApp);
+                const bool isThirdPartyApp =
+                    guestExe.find("/Bundle/Application/") != std::string::npos;
+                const bool isWeatherWidgetOrDaemon = profile.has(hm::probe::kProfWeatherWidgetOrDaemon);
+                const uint32_t linkedKits = isUserApp ? ScanLinkedKits() : kLinkedNone;
+                if (isUserApp) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+                        "Scanned linked kits=0x%{public}x for pid=%{public}llu thirdParty=%{public}d exe=%{public}s",
+                        linkedKits,
+                        static_cast<unsigned long long>(CurrentSession().logicalPid),
+                        isThirdPartyApp ? 1 : 0,
+                        guestExe.c_str());
+                }
+                const bool btOk = (!isUserApp || (linkedKits & kLinkedBluetooth)) &&
+                    hm::probe::kits::InstallBluetoothKit(ccCalls);
+                const bool ccOk = !isThirdPartyApp && hm::probe::kits::InstallControlCenterKit(ccCalls);
                 if (btOk || ccOk) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCC",
                         "Installed ControlCenter/Bluetooth IOKit bridge hooks for pid=%{public}llu",
                         static_cast<unsigned long long>(CurrentSession().logicalPid));
                 }
-                const bool isSpringBoard = profile.has(hm::probe::kProfSpringBoard);
-                const bool isUserApp = profile.has(hm::probe::kProfUserApp);
-                if (isUserApp || isSpringBoard) {
+                if (isSpringBoard || (isUserApp && (linkedKits & kLinkedHaptics))) {
                     (void)hm::probe::kits::InstallHapticsKit(ccCalls);
                 }
-                const bool isWeatherWidgetOrDaemon = profile.has(hm::probe::kProfWeatherWidgetOrDaemon);
                 if (isUserApp) {
                     (void)hm::probe::kits::InstallIconServicesKit(ccCalls);
-                    if (hm::probe::kits::InstallOpenGLESKit(ccCalls)) {
+                    if ((linkedKits & kLinkedOpenGLES) && hm::probe::kits::InstallOpenGLESKit(ccCalls)) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
                             "Installed OpenGL ES kit bridge for simulator pid=%{public}llu exe=%{public}s",
                             static_cast<unsigned long long>(CurrentSession().logicalPid),
                             guestExe.c_str());
                     }
-                    const int audioInstalled = hm::probe::kits::InstallAudioKit(ccCalls);
-                    if (audioInstalled > 0) {
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
-                            "Installed Audio kit bridge count=%{public}d for simulator pid=%{public}llu exe=%{public}s",
-                            audioInstalled,
-                            static_cast<unsigned long long>(CurrentSession().logicalPid),
-                            guestExe.c_str());
+                    if (linkedKits & kLinkedAudio) {
+                        const int audioInstalled = hm::probe::kits::InstallAudioKit(ccCalls);
+                        if (audioInstalled > 0) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                                "Installed Audio kit bridge count=%{public}d for simulator pid=%{public}llu exe=%{public}s",
+                                audioInstalled,
+                                static_cast<unsigned long long>(CurrentSession().logicalPid),
+                                guestExe.c_str());
+                        }
                     }
                 }
-                if (isUserApp || isWeatherWidgetOrDaemon) {
+                if (isWeatherWidgetOrDaemon || (isUserApp && (linkedKits & kLinkedNetwork))) {
                     const bool dnsOk = hm::probe::kits::InstallDnsKit(ccCalls);
                     const bool urlOk = hm::probe::kits::InstallUrlSessionKit(ccCalls);
                     if (dnsOk || urlOk) {
@@ -463,6 +598,8 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                             static_cast<unsigned long long>(CurrentSession().logicalPid),
                             guestExe.c_str());
                     }
+                }
+                if (isWeatherWidgetOrDaemon || (isUserApp && (linkedKits & kLinkedLocation))) {
                     const bool locOk = hm::probe::kits::InstallLocationKit(ccCalls);
                     if (locOk) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
@@ -472,14 +609,21 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     }
                 }
                 if (isUserApp) {
+                    if (isThirdPartyApp) {
+                        ccCalls.EnsureFontsInitialized(CurrentSession().g_guestBegin);
+                    }
                     InstallExceptionObserver();
                     InstallKeyboardNotifDiag(ccCalls);
-                    // Native JavaScriptCore LLInt runs without JIT and preserves
-                    // ObjC block / JSExport bindings (e.g. `require`), whereas the
-                    // JSVM bridge currently drops non-JSON bindings.
-                    (void)hm::probe::kits::InstallAppTrackingKit(ccCalls);
-                    (void)hm::probe::kits::InstallStoreKit(ccCalls);
-                    if (hm::probe::kits::InstallSecurityKit(ccCalls)) {
+                    if (linkedKits & kLinkedATT) {
+                        (void)hm::probe::kits::InstallAppTrackingKit(ccCalls);
+                    }
+                    if (isThirdPartyApp && (linkedKits & kLinkedTelephony)) {
+                        (void)hm::probe::kits::InstallTelephonyKit(ccCalls);
+                    }
+                    if (linkedKits & kLinkedStore) {
+                        (void)hm::probe::kits::InstallStoreKit(ccCalls);
+                    }
+                    if ((linkedKits & kLinkedSecurity) && hm::probe::kits::InstallSecurityKit(ccCalls)) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSecurity",
                             "Installed SecurityKit bridge for simulator pid=%{public}llu exe=%{public}s",
                             static_cast<unsigned long long>(CurrentSession().logicalPid),

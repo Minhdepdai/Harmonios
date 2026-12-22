@@ -254,6 +254,32 @@ void *HookCtSubscriberCellularProvider(void *, void *)
     return obj;
 }
 
+void *HookCtTelephonyInit(void *self, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (void *nsObj = calls.getClass("NSObject")) {
+        void *sel = calls.selector("init");
+        using GetMethodFn = void *(*)(void *, void *);
+        using GetImpFn = void *(*)(void *);
+        const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+        const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+        if (getMethod && getImp) {
+            if (void *m = getMethod(nsObj, sel)) {
+                if (void *imp = getImp(m)) {
+                    using InitFn = void *(*)(void *, void *);
+                    SyncCurrentGuestX18();
+                    return reinterpret_cast<InitFn>(imp)(self, sel);
+                }
+            }
+        }
+    }
+    return self;
+}
+
+void *HookCtTelephonyNil(void *, void *) { return nullptr; }
+void HookCtTelephonyNoop(void *, void *, void *) {}
+
 void *HookCtServiceSubscriberCellularProviders(void *, void *)
 {
     GuestX18Guard guard;
@@ -1709,27 +1735,8 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             ++installed;
         }
     }
-    if (!fg.ctCarrierInstalled) {
-        if (void *ctCls = calls.getClass("CTCarrier")) {
-            SwizzleInstanceMethod(calls, ctCls, "mobileCountryCode",
-                reinterpret_cast<void *>(HookCtCarrierNumericCode));
-            SwizzleInstanceMethod(calls, ctCls, "mobileNetworkCode",
-                reinterpret_cast<void *>(HookCtCarrierNumericCode));
-            SwizzleInstanceMethod(calls, ctCls, "isoCountryCode",
-                reinterpret_cast<void *>(HookCtCarrierIsoCode));
-            SwizzleInstanceMethod(calls, ctCls, "carrierName",
-                reinterpret_cast<void *>(HookCtCarrierIsoCode));
-            if (void *netInfoCls = calls.getClass("CTTelephonyNetworkInfo")) {
-                SwizzleInstanceMethod(calls, netInfoCls, "subscriberCellularProvider",
-                    reinterpret_cast<void *>(HookCtSubscriberCellularProvider));
-                SwizzleInstanceMethod(calls, netInfoCls, "serviceSubscriberCellularProviders",
-                    reinterpret_cast<void *>(HookCtServiceSubscriberCellularProviders));
-            }
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-                "Swizzled CTCarrier + CTTelephonyNetworkInfo.subscriberCellularProvider");
-            fg.ctCarrierInstalled = true;
-            ++installed;
-        }
+    if (InstallTelephonyKit(calls)) {
+        ++installed;
     }
     if (!fg.numberFormatterInstalled) {
         if (void *nfCls = calls.getClass("NSNumberFormatter")) {
@@ -1832,6 +1839,49 @@ bool DispatchFoundationEvents(GuestSceneCalls &)
         reinterpret_cast<MainQDrainFn>(fg.mainQueueDrainFn)(dummyMsg);
     }
     return delivered;
+}
+
+bool InstallTelephonyKit(GuestSceneCalls &calls)
+{
+    auto &fg = gFoundationGuest.current();
+    if (fg.ctCarrierInstalled) return false;
+    bool installed = false;
+    if (void *ctCls = calls.getClass("CTCarrier")) {
+        SwizzleInstanceMethod(calls, ctCls, "mobileCountryCode",
+            reinterpret_cast<void *>(HookCtCarrierNumericCode));
+        SwizzleInstanceMethod(calls, ctCls, "mobileNetworkCode",
+            reinterpret_cast<void *>(HookCtCarrierNumericCode));
+        SwizzleInstanceMethod(calls, ctCls, "isoCountryCode",
+            reinterpret_cast<void *>(HookCtCarrierIsoCode));
+        SwizzleInstanceMethod(calls, ctCls, "carrierName",
+            reinterpret_cast<void *>(HookCtCarrierIsoCode));
+        if (void *netInfoCls = calls.getClass("CTTelephonyNetworkInfo")) {
+            SwizzleInstanceMethod(calls, netInfoCls, "init",
+                reinterpret_cast<void *>(HookCtTelephonyInit));
+            SwizzleInstanceMethod(calls, netInfoCls, "subscriberCellularProvider",
+                reinterpret_cast<void *>(HookCtSubscriberCellularProvider));
+            SwizzleInstanceMethod(calls, netInfoCls, "serviceSubscriberCellularProviders",
+                reinterpret_cast<void *>(HookCtServiceSubscriberCellularProviders));
+            SwizzleInstanceMethod(calls, netInfoCls, "currentRadioAccessTechnology",
+                reinterpret_cast<void *>(HookCtTelephonyNil));
+            SwizzleInstanceMethod(calls, netInfoCls, "serviceCurrentRadioAccessTechnology",
+                reinterpret_cast<void *>(HookCtTelephonyNil));
+            SwizzleInstanceMethod(calls, netInfoCls, "dataServiceIdentifier",
+                reinterpret_cast<void *>(HookCtTelephonyNil));
+            SwizzleInstanceMethod(calls, netInfoCls, "setDelegate:",
+                reinterpret_cast<void *>(HookCtTelephonyNoop));
+            SwizzleInstanceMethod(calls, netInfoCls, "setSubscriberCellularProviderDidUpdateNotifier:",
+                reinterpret_cast<void *>(HookCtTelephonyNoop));
+            SwizzleInstanceMethod(calls, netInfoCls, "setServiceSubscriberCellularProvidersDidUpdateNotifier:",
+                reinterpret_cast<void *>(HookCtTelephonyNoop));
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "Swizzled CTCarrier + CTTelephonyNetworkInfo for pid=%{public}llu",
+            static_cast<unsigned long long>(CurrentSession().logicalPid));
+        fg.ctCarrierInstalled = true;
+        installed = true;
+    }
+    return installed;
 }
 
 } // namespace hm::probe::kits

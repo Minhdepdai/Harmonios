@@ -705,8 +705,22 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     if (instruction == 0xd4360020) {
         if (inspectingUiSnapshot) return false;
         // brk #0xb001: __os_unfair_lock_recursive_abort / corruption abort in libsystem_platform.
-        // Recover from redundant lock aborts in interrupted guest threads by returning to caller.
-        state.pc = state.regs[30];
+        // Recover from redundant lock aborts in interrupted guest threads by returning to caller,
+        // unless returning to LR loops straight back to the same trap site.
+        thread_local uint64_t lastBrkB001Pc = 0;
+        thread_local uint32_t sameBrkB001Count = 0;
+        if (pc == lastBrkB001Pc) {
+            ++sameBrkB001Count;
+        } else {
+            lastBrkB001Pc = pc;
+            sameBrkB001Count = 1;
+        }
+        if (sameBrkB001Count >= 2) {
+            state.pc = pc + 4;
+            sameBrkB001Count = 0;
+        } else {
+            state.pc = state.regs[30];
+        }
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }

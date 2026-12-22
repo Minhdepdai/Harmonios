@@ -39,8 +39,8 @@ void ProbeRenderServerDisplayQuery(GuestSessionState &session)
     session.displayQueryProbeAttempted = true;
     using GetPort = uint32_t (*)(uint32_t);
     using GetDisplays = int32_t (*)(uint32_t, void **, uint32_t *);
-    uint64_t getPortAddr = GuestObjcRuntimeSymbol("CARenderServerGetServerPort");
-    uint64_t getDisplaysAddr = GuestObjcRuntimeSymbol("CASGetDisplays");
+    uint64_t getPortAddr = GuestObjcRuntimeSymbol("_CARenderServerGetServerPort");
+    uint64_t getDisplaysAddr = GuestObjcRuntimeSymbol("_CASGetDisplays");
     const auto base = session.g_guestBegin;
     const auto *guest = session.g_activeGuest;
     static constexpr uint8_t kRef270CacheUuid[16] = {

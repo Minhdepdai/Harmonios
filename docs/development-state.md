@@ -1,3 +1,53 @@
+### 2026-12-22 定位 `QQMusic` 未提前初始化 `UIFont` 钩子并排查 `UIButton titleLabel` `NSFont=nil` 异常（`MRT-AL10` `v1001244`–`v1001252`）
+
+- **已修复并验证**：
+  1. **`EnsureFontsInitialized` 未在用户 App 启动早期调用（`v1001246`）**：在 `v1001244`/`v1001245` 上 `QQMusic` 触发 `ObserveSceneException` 前零 `Swizzled [UIFont ...]` 日志；已在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp#L611-L615) 的 `if (isUserApp)` 中补充 `ccCalls.EnsureFontsInitialized(CurrentSession().g_guestBegin)`，真机确认 `Swizzled [UIFont systemFontOfSize:]`、`systemFontOfSize:weight:`、`[NSLocale preferredLanguages]` 均在崩溃前正常安装。
+  2. **按 PID 隔离扩展 `UIFont` 回退钩子（`v1001247`–`v1001252`）**：在 [scene_render.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_render.cpp) 新增 `ExtraUiFontOrig`（按 `logicalPid` 隔离，避免 `assistivetouchd` 重启污染原 IMP），覆盖 `boldSystemFontOfSize:`、`italicSystemFontOfSize:`、`preferredFontForTextStyle:`、`preferredFontForTextStyle:compatibleWithTraitCollection:`、`systemFontOfSize:traits:`、`-[UIFont fontWithSize:]`。
+  3. **已排除项与踩坑记录**：
+     - `v1001248` 验证：`Hooked_fontWithNameSize` 曾对 `DFPLiJinHeiW8 size=10.0` 返回 `nil`，但强制回退到 `Hooked_systemFontOfSize` 后**仍**在完全相同栈（`UIKitCore cache+0x49fd2e8` ← `cache+0x4b26c64` `-[UIButton titleLabel]` ← `QQMusic app+0x9ecabc8` `QMGuessYouLikeSceneInfoView`）抛 `NSInvalidArgumentException: *** -[__NSPlaceholderDictionary initWithObjects:forKeys:count:]: attempt to insert nil object from objects[0]`；已撤回过宽的 `fontWithName:size:` 回退。
+     - `v1001249` 验证：上述 11 个 `UIFont` 方法均未返回 `nil`，iOS 27.3 `UIFont` metaclass 不存在 `_systemFontOfSize:weight:traits:`。
+     - `v1001250` 探测确认 iOS 27.3 `UIFont` metaclass 还存在：`fontWithName:size:traits:`、`monospacedDigitSystemFontOfSize:weight:`、`_preferredFontForTextStyle:variant:`、`_preferredFontForTextStyle:maximumContentSizeCategory:`。
+     - `v1001251` 一次性同时 hook 这 4 个方法后 `SpringBoard` 启动卡死在 `kevent_qos`（`sys=375`）并黑屏（仅显示 AssistiveTouch 圆点）；已在 `v1001252` 回退这 4 个 hook，恢复可启动状态。
+     - `v1001253`（`hmruntime payloadSha256=a7f2766265256633`）单独启用 `fontWithName:size:traits:` 钩子后可正常启动（`BOOT_READY` `22s`–`27s`），但 `QQMusic`（`pid=87`）在 `16:11:06.620` 被 `status=dyld-execution-cancelled` 取消，尚未完成对 `NSFont=nil` 异常的最终判定；此外真机偶发 `57907`–`59865` 字节黑屏（尽管 `PowerManagerService` 显示 `AWAKE`）且 `hdc` 无线连接曾短暂断开后重连。
+     - 离线反汇编 `QQMusic` 确认：`app+0x9ecabc8` 调用 `+[ComHelper regularSystemFontOfSize:10.0]` → `+[QMFontManager regularFontOfSize:10.0]` → `[UIFont systemFontOfSize:10.0 weight:Regular]`（未返回 `nil`），异常发生在随后的 `[button titleLabel]` 内部（`UIKitCore cache+0x49fd2e8`）。
+- **待续接（未完成）**：
+  1. 逐个二分验证 `fontWithName:size:traits:` 与 `monospacedDigitSystemFontOfSize:weight:`（勿与 `_preferredFontForTextStyle:variant:` 一起 hook），或在 `UIKitCore` / `UILabel` 侧定位 `cache+0x49fd2e8` 传入 `NSFont=nil` 的实际来源（例如 `fontWithName:size:traits:`）。
+  2. 解决 `assistivetouchd` 每 ~2s 崩溃重启循环（`cache+0x499c09c`, `fault address 0x10`）及偶发 `iokit_sim::hid_enqueue_bytes`（`0xb87dac`, `SEGV_ACCERR`）宿主崩溃。
+  3. 验证 `QQMusic` 全部功能（推荐/乐馆/搜索/直播/雷达/星光/我的、音频播放）并优化流畅度至 `60fps+`。
+
+### 2026-12-22 修复 `PerGuestState` 键冲突并接入按需 Kit 门控，打通 QQ音乐 真实网络与热词数据（`MRT-AL10` `v1001240`）
+
+- **已定位并修复的根因**：
+  1. **`workers.cpp` `SIGTRAP` 诊断空指针宿主崩溃（`v1001223`）**：改为 `hm_guest_copy_in` 安全读取 guest 参数；同时修复 `iconservices_kit.cpp` 缺失 `kGraphicIconSpecCount` 的编译错误。
+  2. **`libdispatch` TSD `0xb0` 脏指针循环崩溃（`v1001224`）**：在 `kDispatchTransientTsds` 中补齐 `0xb0`，消除 `0x800000000` worker `SIGSEGV` 循环。
+  3. **`MPVolumeView` 初始化崩溃（`v1001228`）**：在用户 App 的 `AudioKit` 中将 `MPVolumeView` init 委托给 `UIView initWithFrame:`（避免影响 `SpringBoard`），消除 `HMStubAudioSession.sessionCore` 空指针崩溃。
+  4. **`PerGuestState` 使用 `g_guestBegin`（dyld cache 基址）导致跳过 Kit 安装（`v1001230`）**：`assistivetouchd` 重启后 `QQMusic` 复用同一 `cacheBase=0x1be348000`，跳过 `AudioKit` / `DnsKit` / `UrlSessionKit` / `LocationKit`。已在 [kit_common.h](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/common/kit_common.h#L44-L77) 改为优先按 `logicalPid` 隔离（`0` 时回退 `g_guestBegin`）。
+  5. **按需 Kit 安装门控（`v1001240`）**：在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp#L33-L147) 新增 `ScanLinkedKits()` 扫描主程序及 `.app/` 内嵌 framework 的 `LC_LOAD_DYLIB` / `LC_LOAD_WEAK_DYLIB` / `LC_REEXPORT_DYLIB`，按位掩码门控各 Kit；`ControlCenterKit` 不再注入第三方 App，`InstallTelephonyKit`（[foundation_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/foundation/foundation_kit.cpp#L1844-L1885)）仅对链接 `CoreTelephony` 的第三方 App 启用。
+  6. **调试能力增强**：[scene_runtime.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_runtime.cpp#L1519-L1543) 在 `ObserveSceneException` 中加入 guest `_dladdr` 符号化输出（已清理全部临时 `NSDictionary` hook）；[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp#L509-L518) 在 `ProbeSignal entry` 补充 `code/addr/x0/x1/x2`。
+- **真机验证证据（`MRT-AL10`, iOS `27.3 / 24C69`）**：
+  - `v1001232`（`hmruntime payloadSha256=ff2cec82892f3f6f`）：`QQMusic`（`pid=89`）成功收到多条真实 `200 OK` HTTP 响应（`GetSession4`、`querySafeMode`、`QueryLegato` 等），首页搜索框拉取并轮播真实热词（`葡萄成熟时 社媒爆款BGM` → `NOT YOUR TYPE 巅峰少年新歌空...`），底部播放器栏 `QQ音乐 听我想听` 与 5 个 Tab 正常渲染。
+  - `v1001240`（`hmruntime payloadSha256=94089c981adc86d4`）：`BOOT_READY` 耗时缩短；`assistivetouchd` `Scanned linked kits=0x281`（仅 `Audio | Network | Haptics`），自动跳过其余 7 个无关 Kit。
+  - 已清理设备端 `/data/local/tmp/*.jpeg`（`df -h /data` 剩余 `309G`）。
+- **待续接（未完成）**：
+  1. `QQMusic` 主界面 `UIKitCore`（`cache+0x49fd2e8`..`cache+0x4b26c64`）← `QMGuessYouLikeSceneInfoView`（`app+0x9ecabc8`，`[button titleLabel]`）抛 `NSInvalidArgumentException: -[__NSPlaceholderDictionary initWithObjects:forKeys:count:]: attempt to insert nil object from objects[0]`，且绿色胶囊 `推荐` 文字缺失。
+  2. `assistivetouchd` 每 ~2s 崩溃重启循环（`cache+0x499c09c`, `fault address 0x10`），需修复以免争抢 CPU/内存导致 `QQMusic` 启动被 `runningboardd` 取消（`dyld-execution-cancelled`）。
+  3. 偶发宿主 `SIGSEGV`（`OS_FFRT` 线程，`SEGV_ACCERR`）：`iokit_sim::hid_enqueue_bytes`（`runtime/src/darwin/iokit_sim.rs` `0xb87dac`, `bl memcpy@plt`）。
+  4. `probe dump` 读取已退出 guest 地址（如 `app header`）未受 `hm_guest_copy_in` 保护。
+  5. 全部功能（推荐/乐馆/搜索/直播/雷达/星光/我的、音频播放）与 `60fps+` 帧率验证尚未完成。
+
+### 2026-12-22 打通 QQ音乐 20.2.1 模拟器启动、硬件 Vulkan Metal 注册与用户协议交互（`MRT-AL10` `v1001221`）
+
+- **已定位并修复 3 个阻断根因（均未新增 `isForegroundPriority` 硬编码白名单）**：
+  1. **装完 QQ音乐后 `SpringBoard` 启动超时 60s（与 `SGT-AL10` 日志同因）**：`lsd` → `installd`（校验 QQ音乐 ~75s）→ `com.apple.trustd` 链条上，`mach_hub.rs` 原动态提升不支持传递提升、TTL 仅 `20s` 且跳过 `len < 4` 名称（漏掉 3 字母 `lsd`）。已在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 补齐 `is_promoted_service_exe` 传递提升、`120s` TTL 与 `len >= 3` 匹配；[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp) 实测保留 `kArenaForegroundReserve = 6`（防止后台守护进程占满全部 VA 槽导致 QQ音乐 `private-cache-reserve-alias`）。
+  2. **QQ音乐启动 14s 退出（228–238 万次 `brk #0xb001` 死循环）& `Camera.app`/用户 App Metal 注册 `sigjmp`**：[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp) 在 `trapCount >= 600` 时抢先注入 `hm_scene_trampoline`（此时 `appCodeExecuted == false`，App 仍在 `dyld` 初始化），导致 `hm_ca_renderer_register_default_metal_device()` 与 `InstallLocationKit`（`[NSBundle mainBundle]`）触发 `brk #0x1` → `siglongjmp` 跳过解锁 → `brk #0xb001` 跳回 `lr` 死循环。已将 `isUserAppProc` 门控至 `CurrentSession().appCodeExecuted == true`，并对同 `pc` 连续触发的 `brk #0xb001` 改为 `pc + 4` 退出。
+  3. **`QQMusic-20.2.1.ipa` 与 `iBox_2.5.2` 安装解析**：`QQMusic` 含 4,917,895 legacy fixups 及 `__RODATA` 段（已提交 `8ff140a`）；`iBox_2.5.2` 含越界 legacy rebase 目标（[fixups.rs](file:///Users/oboard/Development/Harmonios/crates/harmonios-format/src/macho/fixups.rs) 工作区改动）。
+- **真机验证证据（`MRT-AL10`, iOS `27.3 / 24C69`, `v1001221`）**：
+  - `BOOT_READY firstBoot=0 elapsedMs=28323 frames=96 flags=0x1`（无超时弹窗）。
+  - QQ音乐（`pid=89`）：`Registered shared Vulkan MTLDevice for pid=89 ok=1 err=`，Audio / OpenGL ES / Network / Location / Security 桥接全部安装成功，零 `brk #0x1` / `brk #0xb001` 死循环；真机截屏清晰渲染启动页与「用户协议和隐私政策概要」弹窗（`qqm_ui2.jpeg`），点击「同意」后成功发出 `gatherer.m.qq.com/gatherer_conf/GetConf` 与 `tangram.e.qq.com/updateSetting` HTTPS 请求。
+- **待续接（未完成）**：
+  - 点击「同意」后 `12:00:51.764` 捕获一处 worker `SIGSEGV`（`pc=0xd30a41908 addr=0x0`），随后 `12:01:03` 宿主 `sceneboard` 重启并锁屏，`fun.oboard.harmonios` 退出；需继续验证进入 QQ音乐主界面后的各 Tab 功能、音乐播放与 FPS 优化至 `60fps+`。
+  - 另需进一步优化 VA 槽位不足时（56–59 槽满）的按需回收，避免 QQ音乐依赖的 `mDNSResponder`/`AppSSODaemon`/`fontservicesd`/`trustd` 在后台守护进程占满槽位时报 `private-cache-reserve-alias`。
+
 ### 2026-12-22 修复 iOS 27.3 `iconservicesagent` 未禁用玻璃效果导致的启动/图标慢与翻页掉帧（`MRT-AL10` `v1001217`）
 
 - **根因**：

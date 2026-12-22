@@ -1522,6 +1522,25 @@ void *ObserveSceneException(void *exception)
     const std::string framesText = observedFrames.str();
     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosException",
         "Exception frames:%{public}s", framesText.c_str());
+    using DlInfo = struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; };
+    using DlAddrFn = int (*)(const void *, DlInfo *);
+    if (const auto dladdrFn = reinterpret_cast<DlAddrFn>(GuestObjcRuntimeSymbol("_dladdr"))) {
+        for (size_t index = 0; index < uiSnapshot.exceptionFrameCount && index < 12; ++index) {
+            DlInfo info {};
+            const uint64_t addr = uiSnapshot.exceptionFrames[index];
+            SyncCurrentGuestX18();
+            if (dladdrFn(reinterpret_cast<const void *>(addr), &info) && (info.dli_sname || info.dli_fname)) {
+                const char *fname = info.dli_fname ? info.dli_fname : "?";
+                if (const char *slash = std::strrchr(fname, '/')) fname = slash + 1;
+                const uint64_t symOff = info.dli_saddr ? (addr - reinterpret_cast<uint64_t>(info.dli_saddr)) : 0;
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosException",
+                    "  #%{public}zu %{public}s %{public}s+0x%{public}llx (0x%{public}llx)",
+                    index, fname, info.dli_sname ? info.dli_sname : "?",
+                    static_cast<unsigned long long>(symOff),
+                    static_cast<unsigned long long>(addr));
+            }
+        }
+    }
     {
         timespec ts {};
         clock_gettime(CLOCK_MONOTONIC, &ts);

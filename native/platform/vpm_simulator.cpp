@@ -2215,6 +2215,38 @@ void RunVirtualProcessThread(SpawnJob job)
                             }
                         }
                     }
+                    // Third pass: when all VA slots are occupied by daemons (no .appex victims),
+                    // evict the single oldest non-UI/non-core daemon (p >= 60) so foreground apps
+                    // and their transitively promoted XPC dependencies can always start.
+                    if (victimPid == 0) {
+                        for (const auto &kv : sim.liveProcs) {
+                            const uint32_t p = kv.first;
+                            const auto &rec = kv.second;
+                            if (p == job.pid || p < 60) continue;
+                            const auto &e = rec.executable;
+                            if (e == job.guestExecutable) continue;
+                            if (e.find(".app/") != std::string::npos &&
+                                e.find(".appex/") == std::string::npos) continue;
+                            if (e.find("/launchd") != std::string::npos ||
+                                e.find("/lsd") != std::string::npos ||
+                                e.find("/logd") != std::string::npos ||
+                                e.find("/cfprefsd") != std::string::npos ||
+                                e.find("/notifyd") != std::string::npos ||
+                                e.find("/distnoted") != std::string::npos ||
+                                e.find("/runningboardd") != std::string::npos ||
+                                e.find("/backboardd") != std::string::npos ||
+                                e.find("/securityd") != std::string::npos ||
+                                e.find("/containermanagerd") != std::string::npos ||
+                                e.find("/pkd") != std::string::npos ||
+                                e.find("assistivetouchd") != std::string::npos ||
+                                e.find("iconservicesagent") != std::string::npos) continue;
+                            if (rec.startedNs < oldestNs) {
+                                oldestNs = rec.startedNs;
+                                victimPid = p;
+                                victimExe = e;
+                            }
+                        }
+                    }
                 }
                 if (victimPid == 0) break;
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
@@ -2893,12 +2925,14 @@ extern "C" int32_t OnVpmFullSpawn(
     return 0;
 }
 
-extern "C" void OnVpmKillProcess(uint32_t pid, int32_t /*sig*/)
+extern "C" void OnVpmKillProcess(uint32_t pid, int32_t sig)
 {
     auto &sim = Sim();
     std::lock_guard<std::mutex> lock(sim.mutex);
     auto it = sim.activeOwnersByPid.find(pid);
     if (it != sim.activeOwnersByPid.end() && it->second) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+            "OnVpmKillProcess pid=%{public}u sig=%{public}d", pid, sig);
         it->second->session.stopRequested.store(true, std::memory_order_release);
         if (auto *proc = it->second->session.g_activeProcess) {
             hm_process_stop_threads(proc);

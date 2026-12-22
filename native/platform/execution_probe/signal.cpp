@@ -507,8 +507,12 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             uint32_t insn = 0;
             if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "ProbeSignal entry: signo=%{public}d pc=0x%{public}llx lr=0x%{public}llx insn=0x%{public}08x activeProbe=%{public}p",
-                number, (unsigned long long)state.pc, (unsigned long long)state.regs[30],
+                "ProbeSignal entry: signo=%{public}d code=%{public}d addr=0x%{public}llx pc=0x%{public}llx lr=0x%{public}llx x0=0x%{public}llx x1=0x%{public}llx x2=0x%{public}llx insn=0x%{public}08x activeProbe=%{public}p",
+                number, info ? info->si_code : 0,
+                (unsigned long long)(info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0),
+                (unsigned long long)state.pc, (unsigned long long)state.regs[30],
+                (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                (unsigned long long)state.regs[2],
                 insn, activeProbe);
         }
         // A trap storm that repeats one site hides behind the capped-entry log.

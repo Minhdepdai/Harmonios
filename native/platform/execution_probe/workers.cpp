@@ -427,13 +427,13 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                         faultFrameCount > 1 ? (unsigned long long)(faultFrames[1] - guestBegin) : 0ULL,
                         faultFrameCount > 2 ? (unsigned long long)(faultFrames[2] - guestBegin) : 0ULL,
                         faultFrameCount > 3 ? (unsigned long long)(faultFrames[3] - guestBegin) : 0ULL);
-                } else if (worker.signal == 5 && faultArguments[0] >= 0x10000ULL) {
+                } else if (worker.signal == 5 && activeGuest && faultArguments[0] >= 0x10000ULL) {
                     // Log BSInvalidParameterAssert / __bs_set_crash_log_message string in x0.
                     char trapMsg[256] = {};
-                    const char *src = reinterpret_cast<const char *>(faultArguments[0]);
                     for (size_t i = 0; i + 1 < sizeof(trapMsg); ++i) {
-                        const char byte = src[i];
-                        if (!byte) break;
+                        char byte = 0;
+                        if (hm_guest_copy_in(activeGuest, faultArguments[0] + i,
+                                reinterpret_cast<uint8_t *>(&byte), 1) || !byte) break;
                         trapMsg[i] = byte >= 32 && byte < 127 ? byte : '?';
                     }
                     if (trapMsg[0]) {
@@ -568,7 +568,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 {
                     const uint64_t zero = 0;
                     static constexpr uint64_t kDispatchTransientTsds[] = {
-                        0x28, 0xa0, 0xa8, 0xb8, 0xc8, 0xd8, 0xe0, 0xe8, 0xf0
+                        0x28, 0xa0, 0xa8, 0xb0, 0xb8, 0xc8, 0xd8, 0xe0, 0xe8, 0xf0
                     };
                     for (uint64_t offset : kDispatchTransientTsds) {
                         std::memcpy(reinterpret_cast<void *>(self + tsd + offset),

@@ -846,8 +846,7 @@ bool InstallIconServicesKit(GuestSceneCalls &calls)
 
     st.installed = true;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-        "Installed IconServices kit (table=%{public}zu img=%{public}p/%{public}p prep=%{public}p/%{public}p cg=%{public}p/%{public}p async=%{public}p)",
-        kGraphicIconSpecCount,
+        "Installed IconServices kit (table=rust img=%{public}p/%{public}p prep=%{public}p/%{public}p cg=%{public}p/%{public}p async=%{public}p)",
         st.origImageForDesc, st.origImageForImageDesc,
         st.origPrepareImageForDesc, st.origPrepareImageForImageDesc,
         st.origCGImageForDesc, st.origCGImageForImageDesc,

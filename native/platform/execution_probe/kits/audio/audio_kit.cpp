@@ -639,6 +639,9 @@ void *HookAudioSessionSharedInstance(void *, void *)
         addMethod(cls, calls.selector("promptStyle"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
         addMethod(cls, calls.selector("availableOutputs"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
         addMethod(cls, calls.selector("setAggregatedIOPreference:error:"), reinterpret_cast<void *>(&HookAudioSessionSetIntErr), "B@:Q^@");
+        addMethod(cls, calls.selector("sessionCore"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "@@:");
+        addMethod(cls, calls.selector("sessionIDs"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
+        addMethod(cls, calls.selector("setActive:withFlags:error:"), reinterpret_cast<void *>(&HookAudioSessionSetActiveOpts), "B@:BQ^@");
         regCls(cls);
     }
     void *obj = calls.callObject(calls.callObject(cls, "alloc"), "init");
@@ -2512,6 +2515,77 @@ int InstallAudioKit(GuestSceneCalls &calls)
             SwizzleInstanceMethod(calls, cls, "setCategory:mode:routeSharingPolicy:options:error:", reinterpret_cast<void *>(HookAudioSessionSetCategory4));
             SwizzleInstanceMethod(calls, cls, "setMode:error:", reinterpret_cast<void *>(HookAudioSessionSetMode));
             SwizzleInstanceMethod(calls, cls, "overrideOutputAudioPort:error:", reinterpret_cast<void *>(HookAudioSessionOverridePort));
+            // MediaPlayer's MPVolumeView reads AVAudioSession.sharedInstance.sessionCore during init;
+            // since user apps receive HMStubAudioSession (no AVAudioSessionCore _impl ivar), delegate
+            // MPVolumeView init to UIView's initWithFrame: to avoid NULL dereference at cache+0x1f60687c.
+            if (void *mvCls = calls.getClass("MPVolumeView")) {
+                struct CgRect4 { double x, y, w, h; };
+                auto initFn = +[](void *self, void *, CgRect4 frame, int64_t) -> void * {
+                    GuestX18Guard guard;
+                    GuestSceneCalls c;
+                    if (void *uiView = c.getClass("UIView")) {
+                        void *sel = c.selector("initWithFrame:");
+                        using GetMethodFn = void *(*)(void *, void *);
+                        using GetImpFn = void *(*)(void *);
+                        const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+                        const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+                        if (getMethod && getImp) {
+                            if (void *m = getMethod(uiView, sel)) {
+                                if (void *imp = getImp(m)) {
+                                    using InitFrameFn = void *(*)(void *, void *, CgRect4);
+                                    SyncCurrentGuestX18();
+                                    return reinterpret_cast<InitFrameFn>(imp)(self, sel, frame);
+                                }
+                            }
+                        }
+                    }
+                    return self;
+                };
+                SwizzleInstanceMethod(calls, mvCls, "initWithFrame:style:", reinterpret_cast<void *>(initFn));
+                SwizzleInstanceMethod(calls, mvCls, "initWithFrame:", reinterpret_cast<void *>(+[](void *self, void *, CgRect4 frame) -> void * {
+                    GuestX18Guard guard;
+                    GuestSceneCalls c;
+                    if (void *uiView = c.getClass("UIView")) {
+                        void *sel = c.selector("initWithFrame:");
+                        using GetMethodFn = void *(*)(void *, void *);
+                        using GetImpFn = void *(*)(void *);
+                        const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+                        const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+                        if (getMethod && getImp) {
+                            if (void *m = getMethod(uiView, sel)) {
+                                if (void *imp = getImp(m)) {
+                                    using InitFrameFn = void *(*)(void *, void *, CgRect4);
+                                    SyncCurrentGuestX18();
+                                    return reinterpret_cast<InitFrameFn>(imp)(self, sel, frame);
+                                }
+                            }
+                        }
+                    }
+                    return self;
+                }));
+                SwizzleInstanceMethod(calls, mvCls, "init", reinterpret_cast<void *>(+[](void *self, void *) -> void * {
+                    GuestX18Guard guard;
+                    GuestSceneCalls c;
+                    if (void *uiView = c.getClass("UIView")) {
+                        void *sel = c.selector("initWithFrame:");
+                        using GetMethodFn = void *(*)(void *, void *);
+                        using GetImpFn = void *(*)(void *);
+                        const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+                        const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+                        if (getMethod && getImp) {
+                            if (void *m = getMethod(uiView, sel)) {
+                                if (void *imp = getImp(m)) {
+                                    using InitFrameFn = void *(*)(void *, void *, CgRect4);
+                                    SyncCurrentGuestX18();
+                                    return reinterpret_cast<InitFrameFn>(imp)(self, sel, CgRect4{0.0, 0.0, 0.0, 0.0});
+                                }
+                            }
+                        }
+                    }
+                    return self;
+                }));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio", "Hooked MPVolumeView init -> UIView super");
+            }
             ag.sessionInstalled = true;
             ++installed;
         }

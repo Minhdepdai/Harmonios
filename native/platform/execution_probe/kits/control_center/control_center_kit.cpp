@@ -281,6 +281,10 @@ void HookVolumeDsSetVolumeDelay(void *self, void *, float vol, double) {
     NotifyVolumeDsDelegate(self, hm_iokit_get_audio_volume());
 }
 
+void HookVolumeDsNoop(void *, void *) {}
+
+bool HookVolumeDsReturnFalse(void *, void *) { return false; }
+
 void HookMruSliderValueDidChange(void *self, void *cmd, void *slider) {
     GuestX18Guard guard;
     if (slider) {
@@ -388,6 +392,13 @@ bool InstallControlCenterKit(GuestSceneCalls &calls)
             SwizzleInstanceMethod(calls, cls, "setVolume:", reinterpret_cast<void *>(HookVolumeDsSetVolume));
             SwizzleInstanceMethod(
                 calls, cls, "setVolume:withNotificationDelay:", reinterpret_cast<void *>(HookVolumeDsSetVolumeDelay));
+            SwizzleInstanceMethod(calls, cls, "_setup", reinterpret_cast<void *>(HookVolumeDsNoop));
+            SwizzleInstanceMethod(calls, cls, "_reload", reinterpret_cast<void *>(HookVolumeDsNoop));
+            SwizzleInstanceMethod(calls, cls, "reload", reinterpret_cast<void *>(HookVolumeDsNoop));
+            SwizzleInstanceMethod(calls, cls, "initializeVolume", reinterpret_cast<void *>(HookVolumeDsNoop));
+            SwizzleInstanceMethod(calls, cls, "_tearDown", reinterpret_cast<void *>(HookVolumeDsNoop));
+            SwizzleInstanceMethod(calls, cls, "isMuted", reinterpret_cast<void *>(HookVolumeDsReturnFalse));
+            SwizzleInstanceMethod(calls, cls, "_supportsNativeMute", reinterpret_cast<void *>(HookVolumeDsReturnFalse));
             st.volumeDsInstalled = true;
             installedAny = true;
         }
@@ -400,6 +411,11 @@ bool InstallControlCenterKit(GuestSceneCalls &calls)
             SwizzleInstanceMethod(calls, cls, "setVolume:", reinterpret_cast<void *>(HookVolumeDsSetVolume));
             SwizzleInstanceMethod(
                 calls, cls, "setVolume:withNotificationDelay:", reinterpret_cast<void *>(HookVolumeDsSetVolumeDelay));
+            SwizzleInstanceMethod(calls, cls, "_initializeVolume", reinterpret_cast<void *>(HookVolumeDsNoop));
+            SwizzleInstanceMethod(calls, cls, "initializeVolume", reinterpret_cast<void *>(HookVolumeDsNoop));
+            SwizzleInstanceMethod(calls, cls, "reload", reinterpret_cast<void *>(HookVolumeDsNoop));
+            SwizzleInstanceMethod(calls, cls, "isMuted", reinterpret_cast<void *>(HookVolumeDsReturnFalse));
+            SwizzleInstanceMethod(calls, cls, "_supportsNativeMute", reinterpret_cast<void *>(HookVolumeDsReturnFalse));
             st.volumeRouteDsInstalled = true;
             installedAny = true;
         }

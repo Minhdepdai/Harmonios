@@ -119,7 +119,7 @@ fn record_promoted_fg_service(name: &str) {
     }
     let map = PROMOTED_FG_SERVICES.get_or_init(|| Mutex::new(HashMap::new()));
     let now = std::time::Instant::now();
-    let expiry = now + std::time::Duration::from_secs(20);
+    let expiry = now + std::time::Duration::from_secs(120);
     let Ok(mut guard) = map.try_lock() else {
         return;
     };
@@ -152,6 +152,32 @@ fn is_generic_service_token(tok: &str) -> bool {
             | "helper"
             | "proxy"
     )
+}
+
+fn is_promoted_service_exe(exe_str: &str) -> bool {
+    let Some(map) = PROMOTED_FG_SERVICES.get() else {
+        return false;
+    };
+    let exe_base = exe_str.rsplit('/').next().unwrap_or("");
+    if exe_base.len() < 3 {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let Ok(guard) = map.try_lock() else {
+        return false;
+    };
+    guard.iter().any(|(svc, exp)| {
+        *exp > now
+            && svc.split('.').any(|tok| {
+                tok.len() >= 3
+                    && !is_generic_service_token(tok)
+                    && (exe_base.eq_ignore_ascii_case(tok)
+                        || tok.eq_ignore_ascii_case(exe_base)
+                        || exe_base
+                            .to_ascii_lowercase()
+                            .starts_with(&tok.to_ascii_lowercase()))
+            })
+    })
 }
 
 /// Returns true if `arg1` (launchd job label) or `exe` (guest executable path)
@@ -191,9 +217,9 @@ pub unsafe extern "C" fn hm_vpm_is_service_promoted(
         {
             return true;
         }
-        if exe_base.len() >= 4 {
+        if exe_base.len() >= 3 {
             for tok in svc.split('.') {
-                if tok.len() >= 4
+                if tok.len() >= 3
                     && !is_generic_service_token(tok)
                     && tok.eq_ignore_ascii_case(exe_base)
                 {
@@ -2281,6 +2307,7 @@ impl MachHub {
             || exe.contains("InputUI")
             || exe.contains("Spotlight.app/")
             || (exe.contains(".app/") && !exe.contains(".appex/"))
+            || is_promoted_service_exe(&exe)
     }
 
     fn parked_bootstrap_lookup_service(

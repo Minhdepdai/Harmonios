@@ -683,7 +683,8 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
             const std::string rel = ".hm_sys/Metal.framework" + std::string(gv.substr(kMetalFwPrefix.size()));
             return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
         }
-        if (gv == kAppSupportPrefix || (gv.size() > kAppSupportPrefix.size() && gv.substr(0, kAppSupportPrefix.size()) == kAppSupportPrefix && gv[kAppSupportPrefix.size()] == '/')) {
+        if (!image->fullSimulatorRoot &&
+                (gv == kAppSupportPrefix || (gv.size() > kAppSupportPrefix.size() && gv.substr(0, kAppSupportPrefix.size()) == kAppSupportPrefix && gv[kAppSupportPrefix.size()] == '/'))) {
             EnsureSyntheticSystemResources(image);
             const std::string asDir = image->dataRoot + "/.hm_sys/AppSupport.framework";
             (void)mkdir(asDir.c_str(), 0755);

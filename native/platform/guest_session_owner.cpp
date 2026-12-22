@@ -173,7 +173,16 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     }
     if(hm_reset_app_data(expected,expectedSize,const_cast<uint8_t *>(descriptor.image),descriptor.span))return "private-target-data-reset";
     uint64_t entry=0;
-    if(hm_validate_aot_image(expected,expectedSize,descriptor.image,descriptor.span,&entry)||entry!=descriptor.entryOffset)return "private-target-byte-validation";
+    const int32_t valRc = hm_validate_aot_image(expected,expectedSize,descriptor.image,descriptor.span,&entry);
+    if(valRc || entry!=descriptor.entryOffset) {
+        std::ostringstream os;
+        os << "private-target-byte-validation(rc=" << valRc
+           << ",entry=0x" << std::hex << entry
+           << ",desc=0x" << descriptor.entryOffset
+           << ",span=0x" << descriptor.span
+           << ",exp=0x" << expectedSize << ")";
+        return os.str();
+    }
     auto *bootstrap=static_cast<uint8_t *>(runtimeView.entry);
     for(const auto &s:boot->dyldSegments) {
         uint32_t flags=(s.protection&1?PF_R:0)|(s.protection&2?PF_W:0)|(s.protection&4?PF_X:0);

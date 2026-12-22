@@ -1,4 +1,5 @@
 #include "probe_agent.h"
+#include "internal.h"
 #include "scene.h"
 
 #include <algorithm>
@@ -271,10 +272,18 @@ ssize_t SafeReadMem(uint64_t addr, void *buf, size_t len) {
         close(fd);
         if (n > 0) return n;
     }
-    // Fallback: direct read inside caller's activeProbe fault guard if set.
+    // Fallback: direct read guarded by a local sigsetjmp so torn-down guest
+    // addresses never take down the host process when activeProbe is unset.
     if (addr < 0x0000ffffffffffffULL) {
-        memcpy(buf, reinterpret_cast<const void *>(addr), len);
-        return static_cast<ssize_t>(len);
+        sigjmp_buf jump {};
+        auto *previous = activeProbe;
+        if (sigsetjmp(jump, 1) == 0) {
+            activeProbe = &jump;
+            memcpy(buf, reinterpret_cast<const void *>(addr), len);
+            activeProbe = previous;
+            return static_cast<ssize_t>(len);
+        }
+        activeProbe = previous;
     }
     return -1;
 }

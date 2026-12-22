@@ -41,28 +41,35 @@ void HookNoopVoid(void *, void *);
 void HookNoopArg(void *, void *, void *);
 bool HookReturnFalse(void *, void *);
 
-// Process-safe per-guest state map keyed by CurrentSession().g_guestBegin so
-// concurrent iOS guests sharing a single HarmonyOS host process never clobber
-// each other's swizzled original IMPs, stubs, or kit installation flags.
+// Process-safe per-guest state map keyed by logicalPid (falling back to
+// g_guestBegin when logicalPid is 0) so sequential or concurrent iOS guests
+// sharing a host process or reusing a dyld cache base VA never clobber each
+// other's swizzled original IMPs, stubs, or kit installation flags.
 template <typename T>
 class PerGuestState {
 public:
     T &current()
     {
-        const uint64_t key = CurrentSession().g_guestBegin;
+        const uint64_t key = currentKey();
         std::lock_guard<std::mutex> lock(mu_);
         return map_[key];
     }
 
     void eraseCurrent()
     {
-        const uint64_t key = CurrentSession().g_guestBegin;
+        const uint64_t key = currentKey();
         std::lock_guard<std::mutex> lock(mu_);
         if (key) map_.erase(key);
         else map_.clear();
     }
 
 private:
+    static uint64_t currentKey()
+    {
+        const auto &session = CurrentSession();
+        return session.logicalPid ? session.logicalPid : session.g_guestBegin;
+    }
+
     std::mutex mu_;
     std::unordered_map<uint64_t, T> map_;
 };
