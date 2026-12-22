@@ -9,6 +9,8 @@
 #include <thread>
 #include <vector>
 
+extern "C" void hm_hw_log_str(const char *) {}
+
 int main()
 {
     // Mode 2 keeps every presented frame for precise interaction timing.

@@ -7,6 +7,8 @@
 #include <limits>
 #include <vector>
 
+extern "C" void hm_hw_log_str(const char *) {}
+
 int main()
 {
     constexpr uint32_t width = 2, height = 2, sourceStride = 8, destinationStride = 12;
