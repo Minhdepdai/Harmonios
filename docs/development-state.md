@@ -1,3 +1,12 @@
+### 2026-12-22 修复 `EVFILT_EXCEPT` `libdispatch` 崩溃与 `data_pager.cpp` 匿名降级竞态（`MRT-AL10` `v1001279`–`v1001280`, `64320cb`）
+
+- **已修复并真机验证（`64320cb`, `v1001280`, `hmruntime payloadSha256=81b2811eabc52658`）**：
+  1. **`EVFILT_EXCEPT` (`-13`) `libdispatch` `SIGTRAP`**：在 `v1001278` 捕获 `QQMusic` `worker=65565` 打印 `KVW2d ... f3 ff ...` 并触发 `BUG IN CLIENT OF LIBDISPATCH: Unexpected error from kevent`（`ENOTSUP`）。在 [kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) 与 [ordinary_kqueue.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ordinary_kqueue.rs) 补齐 `EVFILT_EXCEPT` 控制 knote 支持。
+     - **真机验证（`pid=42149`）**：`QQMusic` 启动期 **`0` 条 `KVW2d` / `KVQ2d` / `Workqueue exit` 崩溃**。
+  2. **`data_pager.cpp` 匿名页降级竞态（偶发 `SpringBoard` 白苹果 `SIGSEGV`）**：在 `v1001279`（`pid=18406`）现场抓到 `21:57:18.149`/`.315` `Level-1 backing pwrite failed errno=28; demoting to anon` 后 `282ms` `SpringBoard` 即在 `cache+0x1cd2ca0` 崩溃。在 [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp#L1977-L2015) 改为在私有临时映射中完成填充与 `mprotect` 后，通过 `mremap(..., MREMAP_MAYMOVE | MREMAP_FIXED, clusterAddr)` 原子发布。
+     - **真机 5 轮冷启压测（`v1001280`）**：**5/5 全部 `vf25=0 hidFault=0`**（`BOOT_READY` `30.3–32.9s`；第 1/5 轮 `42s` 达 `164 KB` 桌面，第 2/3/4 轮仍在 `60 KB` 首帧过渡），`0` 条 `VPM fault pid=25`、`0` 条 `SimHidQueueFault`。
+- 另在 `v1001279`（`pid=17592`）曾捕获 1 次 `SpringBoard` 卡在 `pc=c+0xbfd8cb90`（`lr=c+0xaa2a4190`, `a0=0xffffffff`, `syscall 435 PidHibernate`），待后续继续观察。
+
 ### 2026-12-22 保留 `systemFontOfSize:weight:` 字重并捕获 `QQMusic` 首页 3 个后台 worker 崩溃（`MRT-AL10` `v1001278`, `93c404a`）
 
 - **已提交并真机验证（`93c404a`, `v1001278`, `hmruntime payloadSha256=b4bbc7ca732617f1`）**：
