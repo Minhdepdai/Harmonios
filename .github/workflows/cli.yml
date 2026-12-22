@@ -49,12 +49,12 @@ jobs:
             archive: tar.gz
 
           # macOS
-          - os: macos-latest
+          - os: macos-14
             target: x86_64-apple-darwin
             name: macos-x64
             bin: harmonios
             archive: tar.gz
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             name: macos-arm64
             bin: harmonios
@@ -192,18 +192,11 @@ jobs:
             nsh_target: linux
             archive: tar.gz
 
-          # macOS
-          - os: macos-latest
-            rust_target: x86_64-apple-darwin
-            name: macos-x64
+          # macOS (build both arm64 and x64 on one runner to avoid macos-latest pool contention)
+          - os: macos-14
+            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
+            name: macos
             nsh_target: macos
-            nsh_arch: x86_64
-            archive: tar.gz
-          - os: macos-latest
-            rust_target: aarch64-apple-darwin
-            name: macos-arm64
-            nsh_target: macos
-            nsh_arch: arm64
             archive: tar.gz
 
     steps:
@@ -281,22 +274,27 @@ jobs:
         if: runner.os == 'macOS'
         working-directory: tools/inspector
         run: |
-          rm -rf dist-inspector
-          nsh package --target macos --arch "${{ matrix.nsh_arch }}" --sign - -o dist-inspector
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            PKG_NAME="harmonios-inspector-${{ github.ref_name }}-${{ matrix.name }}"
-          else
-            PKG_NAME="harmonios-inspector-${{ matrix.name }}"
-          fi
-          APP_BUNDLE="$(find dist-inspector -maxdepth 2 -name '*.app' -print -quit)"
-          if [ -n "$APP_BUNDLE" ]; then
-            tar -czf "${{ github.workspace }}/${PKG_NAME}.tar.gz" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
-          else
-            FOUND_TGZ="$(find dist-inspector -maxdepth 2 -name '*.tar.gz' -print -quit)"
-            test -n "$FOUND_TGZ"
-            cp "$FOUND_TGZ" "${{ github.workspace }}/${PKG_NAME}.tar.gz"
-          fi
-          echo "ARCHIVE_PATH=${PKG_NAME}.tar.gz" >> "$GITHUB_ENV"
+          mkdir -p "${{ github.workspace }}/inspector-macos-dist"
+          for pair in "arm64:macos-arm64" "x86_64:macos-x64"; do
+            NSH_ARCH="${pair%%:*}"
+            DIST_NAME="${pair##*:}"
+            rm -rf dist-inspector
+            nsh package --target macos --arch "$NSH_ARCH" --sign - -o dist-inspector
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              PKG_NAME="harmonios-inspector-${{ github.ref_name }}-${DIST_NAME}"
+            else
+              PKG_NAME="harmonios-inspector-${DIST_NAME}"
+            fi
+            APP_BUNDLE="$(find dist-inspector -maxdepth 2 -name '*.app' -print -quit)"
+            if [ -n "$APP_BUNDLE" ]; then
+              tar -czf "${{ github.workspace }}/inspector-macos-dist/${PKG_NAME}.tar.gz" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+            else
+              FOUND_TGZ="$(find dist-inspector -maxdepth 2 -name '*.tar.gz' -print -quit)"
+              test -n "$FOUND_TGZ"
+              cp "$FOUND_TGZ" "${{ github.workspace }}/inspector-macos-dist/${PKG_NAME}.tar.gz"
+            fi
+          done
+          echo "ARCHIVE_PATH=inspector-macos-dist/*.tar.gz" >> "$GITHUB_ENV"
 
       - name: Package Inspector GUI (Linux)
         if: runner.os == 'Linux'

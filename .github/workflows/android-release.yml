@@ -4,9 +4,15 @@ on:
   push:
     branches:
       - '**'
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-release.yml'
     tags:
       - '**'
   pull_request:
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-release.yml'
   workflow_dispatch:
 
 concurrency:
