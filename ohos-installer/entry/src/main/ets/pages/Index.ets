@@ -69,6 +69,7 @@ import {
   createDefaultVmRegistry,
   getActiveVm,
   loadVmRegistry,
+  markVmInstalled,
   orderedVmInstances,
   removeVmInstance,
   saveVmRegistry,
@@ -326,7 +327,9 @@ struct Index {
   }
 
   private isDailyMode(): boolean {
-    return this.snapshot !== undefined && this.isEnvironmentReady(this.snapshot);
+    // Unified multi-VM layout: always show the main 3-tab console with the VM switcher
+    // at the top instead of flipping into a separate setup wizard layout.
+    return true;
   }
 
   private recommendedSetupStep(snap: InstallerSnapshot): number {
@@ -714,6 +717,16 @@ struct Index {
       this.persistVmRegistry(syncedVm);
       this.syncIpswSelectionForVm(this.activeVm());
     }
+    const curActiveVm = this.activeVm();
+    if (!curActiveVm.isPrimary && !curActiveVm.installed) {
+      const envJustFinished = snap.job.kind === 'ipsw-env' && !snap.job.running && snap.job.done && snap.job.ok;
+      if (snap.ioscacheSoReady || envJustFinished) {
+        const marked = markVmInstalled(this.vmRegistry, curActiveVm.id, true);
+        if (marked) {
+          this.persistVmRegistry(marked);
+        }
+      }
+    }
     this.syncAppLists(snap);
     this.syncKeepScreenOn(snap.job.running || this.hasActiveInstallQueue());
 
@@ -924,7 +937,17 @@ struct Index {
 
   private isActiveVmInstalled(): boolean {
     const vm = this.activeVm();
-    return vm.isPrimary || vm.installed;
+    if (vm.isPrimary) {
+      if (this.snapshot && this.snapshot.device.connected) {
+        return this.snapshot.device.hasLauncher
+          && this.snapshot.device.hasRuntime
+          && this.snapshot.device.hasIoscache
+          && (this.snapshot.device.hasIossystm ?? false)
+          && this.snapshot.ioscacheSoReady;
+      }
+      return vm.installed || (this.snapshot?.ioscacheSoReady === true);
+    }
+    return vm.installed || (this.snapshot?.ioscacheSoReady === true);
   }
 
   private isActiveVmWatch(): boolean {
@@ -2125,9 +2148,14 @@ struct Index {
   }
 
   private async onOpenHarmonios(): Promise<void> {
+    if (!this.snapshot || !this.snapshot.device.connected) {
+      this.activeTab = 2;
+      this.showToast(this.tr($r('app.string.toast_connect_hdc_first')));
+      return;
+    }
     const vm = this.activeVm();
     await this.syncActiveVmToEngine(vm);
-    if (!vm.isPrimary && !vm.installed) {
+    if (!this.isActiveVmInstalled()) {
       this.onInstallImageForVm(vm);
       return;
     }
@@ -3339,10 +3367,92 @@ struct Index {
   // =========================================================================
 
   @Builder
+  private setupChecklistBanner() {
+    if (this.snapshot && (!this.snapshot.device.connected || !this.snapshot.signingReady)) {
+      Column({ space: 10 }) {
+        if (!this.snapshot.device.connected) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.link'))
+              .fontSize(17)
+              .fontColor([$r('app.color.status_warning')])
+            Text($r('app.string.wizard_connect_title'))
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            Text($r('app.string.common_disconnected'))
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.status_warning'))
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .backgroundColor($r('app.color.inset_background'))
+              .borderRadius(6)
+          }
+          .width('100%')
+
+          Row({ space: 8 }) {
+            TextInput({ placeholder: $r('app.string.settings_hdc_placeholder'), text: this.hdcAddrInput })
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13.5)
+              .fontColor($r('app.color.text_primary'))
+              .placeholderColor($r('app.color.text_secondary'))
+              .backgroundColor($r('app.color.inset_background'))
+              .borderRadius(10)
+              .onChange((val: string) => {
+                this.hdcAddrInput = val;
+              })
+            Button(this.connecting ? $r('app.string.common_connecting') : $r('app.string.wizard_connect_btn_connect'))
+              .height(38)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .borderRadius(10)
+              .padding({ left: 14, right: 14 })
+              .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+              .fontColor('#FFFFFF')
+              .enabled(!this.connecting)
+              .onClick(() => this.onConnectHdc())
+          }
+          .width('100%')
+        } else if (!this.snapshot.signingReady) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.key_shield'))
+              .fontSize(17)
+              .fontColor([$r('app.color.status_warning')])
+            Text($r('app.string.wizard_sign_title'))
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+          }
+          .width('100%')
+
+          Button($r('app.string.btn_sign_in_huawei'))
+            .width('100%')
+            .height(38)
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .borderRadius(10)
+            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .fontColor('#FFFFFF')
+            .enabled(!this.snapshot.job.running)
+            .onClick(() => this.onStartHuaweiSign())
+        }
+      }
+      .width('100%')
+      .padding(14)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(18)
+      .border({ width: 1, color: $r('app.color.status_warning') })
+    }
+  }
+
+  @Builder
   private appsTab() {
     if (this.snapshot) {
       Column({ space: 14 }) {
         this.activeVmCard()
+        this.setupChecklistBanner()
         // Optional runtime update banner
         if (this.snapshot.runtimeUpdateAvailable) {
           Column({ space: 10 }) {
@@ -4702,6 +4812,7 @@ struct Index {
   private envTab() {
     Column({ space: 16 }) {
       this.activeVmCard()
+      this.setupChecklistBanner()
       if (!this.isActiveVmInstalled()) {
         this.ipswImportCard()
       }
