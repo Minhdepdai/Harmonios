@@ -1,3 +1,20 @@
+### 2026-12-22 消除 `QQMusic` 启动死锁与 `NSLayoutConstraint` 崩溃，成功稳定运行主界面（`MRT-AL10` `v1001263`–`v1001265`）
+
+- **已修复并真机验证**：
+  1. **早期安装用户 App Kit（`540ce32`, `v1001263`, `hmruntime payloadSha256=4c012f86b57e454a`）**：
+     - 定位 `v1001262` `QQMusic`（`pid=88`）卡在启动页 10+ 分钟根因：后台工作线程 `w=1`/`w=6` 在 `InstallDnsKit` 执行前调用了 `QQMusic` `_getaddrinfo`（`app+0x5beded0`），进入 Apple 原生 `libsystem_info!getaddrinfo` → `c+0xac080f00` → **`connect()`（`sys=409` `ConnectNocancel`）** 永久阻塞（`SimWorkerState#60..#100`）；3 个嵌套 `dispatch_once` token（`0x54f5d0c6c0`/`0x54f5d0c850`/`0x54f5d0c9d8`）全部停留在 `0x3101`。
+     - 在 [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp#L1216-L1229) 对已 `appCodeExecuted` 的 `kProfUserApp` 移除 `trapCount >= 600` 延迟。
+     - **真机验证**：`BOOT_READY 28157ms`；`QQMusic`（`pid=90`）`8s` 内完成 `InstallDnsKit` + `InstallButtonFontGuard` 并穿过启动页，不再发生 `dispatch_once` 死锁。
+  2. **定位并临时保护 `QMGuessYouLikeAlbumInfoView` `NSLayoutConstraint` 异常（`v1001264`–`v1001265`, `hmruntime payloadSha256=9d6abc5f640e8b38`）**：
+     - `v1001264` `InstallLayoutConstraintDiag` 实测捕获：`IllegalConstraint pid=90 item=0x5606107c00 cls=UIImageView superview=(nil) attr1=1 rel=0 toItem=(nil) attr2=1 mult=1.000 const=30.231`（非 `multiplier==0`，确实是 `superview==nil`；且 `albumDiskView` 和 `coverImageView`（`QMGulrCardCoverView`）均为 `superview=(nil)`）。
+     - `v1001265` 在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp#L352-L415) 对第三方 App 的非法非尺寸约束（`toItem == nil`）回退 `toItem = item, attr2 = attr1, mult = 1.0, constant = 0.0`（待进一步定位 `superview == nil` 根因后改为根治方案）。
+     - **真机验证**：`BOOT_READY 29112ms`；`QQMusic`（`pid=91`）**稳定停留在主界面不崩溃**，**`0` 条 `ObserveSceneException`、`0` 条 `VPM fault pid=91`**；`HarmoniosNetTrace` 持续成功 `383+` 次真实 `200 OK` HTTPS 请求（`image/png`、`u6.y.qq.com/cgi-bin/musics.fcg` 28KB、`stat6.y.qq.com`）；搜索热词实时轮播（`滚滚红尘 本周热搜` → `新！团！驾！到！...` → `慌啥子嘛 街头巷尾都在放` → `葡萄成熟时 朋友圈刷屏神曲` → `嘘!!!!!! 点击体验：你的男友是...`）；`SimFps1s` 达 **`120.0–120.6 fps`**（`dtUs p50=8.22ms`, `presentUs p50=0.46ms`）。
+- **待续接（未完成）**：
+  1. `首页` 部分元素缺失：绿色胶囊（`推荐`）文字、歌单标题（`胖猫`/`Matilda`/`张梦弘` 上方）、封面图（`Jike_Player_Disk` 及网络封面）未显示，且 `albumDiskView`/`QMGulrCardCoverView` 出现 `superview=(nil)`。
+  2. `harmonios shell` 发送的 `input tap`/`input swipe` 未触发 `QQMusic` 页面切换/滚动，需排查触摸路由。
+  3. 仍有后台线程（`v1001265` `w=8`/`w=10`/`w=11`）在 `InstallDnsKit` 生效前进入 `libsystem_info!getaddrinfo` → `sys=409` 阻塞。
+  4. 全功能（各 Tab、搜索、播放与 `OHAudio` 输出）及真实交互 `60fps+` 验证尚未完成。
+
 ### 2026-12-22 回退猜测性 `UIFont` swizzle、修复 `assistivetouchd` 崩溃循环并精确定位 `UIKitCore cache+0x49fd2e8`（`MRT-AL10` `v1001254`）
 
 - **已提交基线快照（`1aa53f6`）**：已回退 `v1001247`–`v1001253` 在 `scene_render.cpp` 的猜测性 `UIFont` swizzle，仅保留已验证修复（`PerGuestState` 改按 `logicalPid`、`ScanLinkedKits()`、`workers.cpp` `0xb0`、`AudioKit`、`EnsureFontsInitialized` 仅对第三方 App 提前调用）。

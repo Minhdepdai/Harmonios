@@ -349,6 +349,73 @@ static void InstallButtonFontGuard(GuestSceneCalls &calls)
         static_cast<unsigned long long>(pidKey), orig);
 }
 
+static void InstallLayoutConstraintDiag(GuestSceneCalls &calls)
+{
+    static std::mutex s_mu;
+    using ConstraintFn = void *(*)(void *, void *, void *, long, long, void *, long, double, double);
+    static std::unordered_map<uint64_t, ConstraintFn> s_origByPid;
+    void *cls = calls.getClass("NSLayoutConstraint");
+    if (!cls) return;
+    using GetClassMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getClassMethod = reinterpret_cast<GetClassMethodFn>(GuestObjcRuntimeSymbol("_class_getClassMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getClassMethod || !getImp || !setImp) return;
+    void *sel = calls.selector("constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:");
+    if (!sel) return;
+    SyncCurrentGuestX18();
+    void *m = getClassMethod(cls, sel);
+    if (!m) return;
+    const uint64_t pidKey = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+    void *prevImp = getImp(m);
+    if (!prevImp) return;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_origByPid[pidKey] = reinterpret_cast<ConstraintFn>(prevImp);
+    }
+    struct Holder {
+        static void *Hook(void *self, void *_cmd, void *item, long attr1, long rel,
+                          void *toItem, long attr2, double mult, double constant) {
+            GuestX18Guard x18Guard;
+            const uint64_t key = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+            ConstraintFn orig = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(s_mu);
+                auto it = s_origByPid.find(key);
+                if (it != s_origByPid.end()) orig = it->second;
+            }
+            if (!orig) return nullptr;
+            const bool isSize = (attr1 == 7 || attr1 == 8); // NSLayoutAttributeWidth / Height
+            if (item && !isSize && (!toItem || mult == 0.0)) {
+                static std::atomic<int> s_logs {0};
+                if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    GuestSceneCalls c;
+                    void *superview = c.callObject(item, "superview");
+                    using ClassGetNameFn = const char *(*)(void *);
+                    const auto classGetName = reinterpret_cast<ClassGetNameFn>(GuestObjcRuntimeSymbol("_object_getClassName"));
+                    const char *clsName = classGetName ? classGetName(item) : "?";
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosLayoutDiag",
+                        "IllegalConstraint pid=%{public}llu item=%{public}p cls=%{public}s superview=%{public}p attr1=%{public}ld rel=%{public}ld toItem=%{public}p attr2=%{public}ld mult=%{public}.3f const=%{public}.3f",
+                        static_cast<unsigned long long>(key), item, clsName ? clsName : "?", superview,
+                        attr1, rel, toItem, attr2, mult, constant);
+                }
+                if (!toItem) {
+                    toItem = item;
+                    attr2 = attr1;
+                    mult = 1.0;
+                    constant = 0.0;
+                }
+            }
+            SyncCurrentGuestX18();
+            return orig(self, _cmd, item, attr1, rel, toItem, attr2, mult, constant);
+        }
+    };
+    SyncCurrentGuestX18();
+    (void)setImp(m, reinterpret_cast<void *>(&Holder::Hook));
+}
+
 void InstallKeyboardNotifDiag(GuestSceneCalls &calls)
 {
     using GetMethodFn = void *(*)(void *, void *);
@@ -740,6 +807,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     if (isThirdPartyApp) {
                         ccCalls.EnsureFontsInitialized(CurrentSession().g_guestBegin);
                         InstallButtonFontGuard(ccCalls);
+                        InstallLayoutConstraintDiag(ccCalls);
                     }
                     InstallExceptionObserver();
                     InstallKeyboardNotifDiag(ccCalls);
