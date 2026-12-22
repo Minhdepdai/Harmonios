@@ -181,6 +181,57 @@ jobs:
           path: ${{ env.ARCHIVE_PATH }}
           if-no-files-found: error
 
+      - name: Cache NSH CLI and runtime (macOS)
+        if: matrix.name == 'macos'
+        uses: actions/cache@v4
+        with:
+          path: ~/.nsh
+          key: nsh-${{ runner.os }}-${{ runner.arch }}-v2
+          restore-keys: |
+            nsh-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install NSH CLI (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          if [ ! -x "$HOME/.nsh/bin/nsh" ]; then
+            curl -fsSL https://nsh.dev/install.sh | sh
+          fi
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          "$HOME/.nsh/bin/nsh" --version
+
+      - name: Package Inspector GUI (macOS)
+        if: matrix.name == 'macos'
+        working-directory: tools/inspector
+        run: |
+          mkdir -p "${{ github.workspace }}/inspector-macos-dist"
+          for pair in "arm64:macos-arm64" "x86_64:macos-x64"; do
+            NSH_ARCH="${pair%%:*}"
+            DIST_NAME="${pair##*:}"
+            rm -rf dist-inspector
+            nsh package --target macos --arch "$NSH_ARCH" --sign - -o dist-inspector
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              PKG_NAME="harmonios-inspector-${{ github.ref_name }}-${DIST_NAME}"
+            else
+              PKG_NAME="harmonios-inspector-${DIST_NAME}"
+            fi
+            APP_BUNDLE="$(find dist-inspector -maxdepth 2 -name '*.app' -print -quit)"
+            if [ -n "$APP_BUNDLE" ]; then
+              tar -czf "${{ github.workspace }}/inspector-macos-dist/${PKG_NAME}.tar.gz" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+            else
+              FOUND_TGZ="$(find dist-inspector -maxdepth 2 -name '*.tar.gz' -print -quit)"
+              test -n "$FOUND_TGZ"
+              cp "$FOUND_TGZ" "${{ github.workspace }}/inspector-macos-dist/${PKG_NAME}.tar.gz"
+            fi
+          done
+
+      - name: Upload Inspector artifact (macOS)
+        if: matrix.name == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspector-macos
+          path: inspector-macos-dist/*.tar.gz
+          if-no-files-found: error
+
   build-inspector:
     name: Build Inspector (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -210,13 +261,6 @@ jobs:
             rust_target: aarch64-unknown-linux-gnu
             name: linux-arm64
             nsh_target: linux
-            archive: tar.gz
-
-          # macOS (build both arm64 and x64 on one macos-15 runner)
-          - os: macos-15
-            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
-            name: macos
-            nsh_target: macos
             archive: tar.gz
 
     steps:
