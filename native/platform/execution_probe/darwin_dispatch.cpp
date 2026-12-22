@@ -1213,15 +1213,16 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         : CurrentSession().customArgv[0];
     const auto profile = hm::probe::ResolveProcessProfile(
         CurrentSession().profileFlags.load(std::memory_order_relaxed), curExe);
+    const bool isUserApp = profile.has(hm::probe::kProfUserApp);
     const bool idleKitEligible =
         profile.has(hm::probe::kProfIdleKitTrigger) &&
-        (!profile.has(hm::probe::kProfUserApp) || CurrentSession().appCodeExecuted);
+        (!isUserApp || CurrentSession().appCodeExecuted);
     if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
             ((frame.arguments[4] >> 32) == 2862 ||
              (idleKitEligible && (idleMachReceive ||
                  ((frame.arguments[1] & 3) == 2 &&
-                  trapCount.load(std::memory_order_relaxed) >= 600)))) &&
+                  (isUserApp || trapCount.load(std::memory_order_relaxed) >= 600))))) &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
         simMetalRegisterPending = true;
