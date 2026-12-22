@@ -17,6 +17,10 @@
     - `hilog` 确认：`Mounted standard EROFS: /data/storage/el2/base/files/ios-root/rootfs.erofs inos=424043 blk=4096 size=14063MB`。
     - `BOOT_READY firstBoot=1 elapsedMs=92838 frames=96 flags=0x1`，`SimFps1s frames=56 fps=55.5`，完整渲染 iOS 27.3 桌面（`erofs_desktop2.jpeg`, `165,697 B`），0 崩溃。
   - **已安装模块哈希（`v1001285`）**：`ioscache=2978e324cbb01569+6135454274723f3a`，`iossystm=7acab0cf53708342`。
+- **同日跟进修复（`v1001286`, `runtime hash 0e78b577ab33`）**：
+  1. **`SpringBoard` 崩溃后无法重拉死循环（[process_profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/process_profile.rs)）**：在 `BOOT_CORE_ARG1_SUBSTRS` 补齐 `SpringBoard`/`backboardd`/`Carousel`（单测 `xpcproxy_springboard_respawn_is_foreground_priority` 通过），避免 `xpcproxy com.apple.SpringBoard` 因缺少 `PROF_FOREGROUND_PRIORITY` 在 62 槽位满时陷入 `private-cache-reserve-alias` 死循环。
+  2. **全新安装默认简体中文（[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)）**：首次安装预写 `mobile` 与 `root` 的 `.GlobalPreferences.plist`（`zh-Hans-CN` / `zh_CN` + 中文拼音键盘）；真机冷启 `BOOT_READY firstBoot=0 elapsedMs=32753 frames=95` 验证完整简体中文桌面（`erofs_zh6.jpeg`, `159,912 B`）。
+  3. **内置 IPSW 下载器改至手机公共下载目录（[IpswDownloader.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/IpswDownloader.ets)）**：接入 `DocumentPickerMode.DOWNLOAD` 存至 `Download/fun.oboard.harmonios.installer/`，并在授权后自动将旧私有目录内的 `.ipsw`/`.part`/`.dlstate.json` 迁移出来。
 
 ### 2026-12-22 实现并真机验证多模拟器实例全链路数据与 `ioscache`/`iossystm` 隔离（`MRT-AL10` `v1001282`）
 

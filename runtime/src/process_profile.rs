@@ -37,6 +37,7 @@ pub const PROF_FOREGROUND_PRIORITY: u32 = 1 << 25;
 const BOOT_CORE_EXE_SUBSTRS: &[&str] = &[
     "/launchd",
     "SpringBoard",
+    "Carousel",
     "backboardd",
     "runningboardd",
     "splashboard",
@@ -63,6 +64,9 @@ const BOOT_CORE_EXE_SUBSTRS: &[&str] = &[
 ];
 
 const BOOT_CORE_ARG1_SUBSTRS: &[&str] = &[
+    "SpringBoard",
+    "Carousel",
+    "backboardd",
     "runningboardd",
     "UIKitApplication:",
     "profiled",
@@ -317,5 +321,16 @@ mod tests {
         let radio = classify_process("/usr/sbin/wifid", "", 55, false, false);
         assert_ne!(radio & PROF_RADIO_DAEMON, 0);
         assert_eq!(compute_worker_count(radio, false, false), 16);
+    }
+
+    #[test]
+    fn xpcproxy_springboard_respawn_is_foreground_priority() {
+        for arg1 in ["com.apple.SpringBoard", "com.apple.backboardd", "com.apple.Carousel"] {
+            let f = classify_process("/usr/libexec/xpcproxy", arg1, 95, false, false);
+            assert_ne!(f & PROF_XPC_PROXY, 0);
+            assert_ne!(f & PROF_BOOT_CORE_SERVICE, 0);
+            assert_ne!(f & PROF_FOREGROUND_PRIORITY, 0);
+            assert_eq!(compute_worker_count(f, false, false), 1);
+        }
     }
 }

@@ -1,6 +1,6 @@
 import { common, wantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -193,12 +193,130 @@ export class IpswDownloader {
   private statePath: string = '';
   private finalPath: string = '';
   private fileFd: number = -1;
+  private publicDownloadDir: string = '';
 
   public attach(context: common.UIAbilityContext, listener: IpswDownloadListener): void {
     this.context = context;
     this.listener = listener;
+    this.loadSavedPublicDownloadDir();
     this.restorePendingState();
     this.emit();
+  }
+
+  private getDownloadDirPrefPath(): string {
+    if (!this.context) return '';
+    return `${this.context.filesDir}/ipsw_download_dir.txt`;
+  }
+
+  private loadSavedPublicDownloadDir(): void {
+    const prefPath = this.getDownloadDirPrefPath();
+    if (!prefPath) return;
+    const saved = safeReadText(prefPath).trim();
+    if (!saved) return;
+    try {
+      if (fs.accessSync(saved)) {
+        fs.listFileSync(saved);
+        this.publicDownloadDir = saved;
+      }
+    } catch (_) {
+      this.publicDownloadDir = '';
+    }
+  }
+
+  private getFallbackPrivateDownloadDir(): string {
+    if (!this.context) return '';
+    const dir = `${this.context.filesDir}/ipsw_downloads`;
+    try {
+      if (!fs.accessSync(dir)) {
+        fs.mkdirSync(dir, true);
+      }
+    } catch (_) {
+      try {
+        fs.mkdirSync(dir, true);
+      } catch (_) {}
+    }
+    return dir;
+  }
+
+  private async migrateLegacyPrivateDownloads(targetDir: string): Promise<void> {
+    if (!this.context || !targetDir) return;
+    const legacyDir = `${this.context.filesDir}/ipsw_downloads`;
+    if (legacyDir === targetDir) return;
+    let names: string[] = [];
+    try {
+      if (!fs.accessSync(legacyDir)) return;
+      names = fs.listFileSync(legacyDir);
+    } catch (_) {
+      return;
+    }
+    if (names.length === 0) return;
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (!name.endsWith('.ipsw') && !name.endsWith('.part') && !name.endsWith('.dlstate.json')) {
+        continue;
+      }
+      const src = `${legacyDir}/${name}`;
+      const dst = `${targetDir}/${name}`;
+      try {
+        const srcStat = fs.statSync(src);
+        if (fs.accessSync(dst)) {
+          const dstStat = fs.statSync(dst);
+          if (dstStat.size === srcStat.size) {
+            safeUnlink(src);
+            continue;
+          }
+        }
+        this.snap.statusText = `正在将旧固件 ${name} 迁移到手机下载目录...`;
+        this.emit();
+        try {
+          fs.moveFileSync(src, dst, 0);
+        } catch (_) {
+          // Cross-filesystem move (EXDEV): stream copy asynchronously then delete private copy.
+          await fs.copyFile(src, dst, 0);
+          const dstStat = fs.statSync(dst);
+          if (dstStat.size === srcStat.size) {
+            safeUnlink(src);
+          }
+        }
+        hilog.info(DL_DOMAIN, DL_TAG, 'Migrated legacy IPSW file to public Download dir: %{public}s', name);
+      } catch (err) {
+        hilog.warn(DL_DOMAIN, DL_TAG, 'Legacy IPSW migration skipped for %{public}s: %{public}s', name, String(err));
+      }
+    }
+  }
+
+  private async ensurePublicDownloadDir(): Promise<string> {
+    if (!this.context) return '';
+    if (this.publicDownloadDir) {
+      try {
+        if (fs.accessSync(this.publicDownloadDir)) {
+          fs.listFileSync(this.publicDownloadDir);
+          await this.migrateLegacyPrivateDownloads(this.publicDownloadDir);
+          return this.publicDownloadDir;
+        }
+      } catch (_) {
+        this.publicDownloadDir = '';
+      }
+    }
+    try {
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.pickerMode = picker.DocumentPickerMode.DOWNLOAD;
+      const docPicker = new picker.DocumentViewPicker(this.context);
+      const uris = await docPicker.save(saveOpts);
+      if (uris && uris.length > 0 && uris[0]) {
+        const resolved = new fileUri.FileUri(uris[0]).path;
+        if (resolved && resolved.length > 0) {
+          this.publicDownloadDir = resolved;
+          safeWriteText(this.getDownloadDirPrefPath(), resolved);
+          hilog.info(DL_DOMAIN, DL_TAG, 'Using public Download dir: %{public}s', resolved);
+          await this.migrateLegacyPrivateDownloads(resolved);
+          return resolved;
+        }
+      }
+    } catch (err) {
+      hilog.warn(DL_DOMAIN, DL_TAG, 'DocumentPickerMode.DOWNLOAD unavailable, falling back to private dir: %{public}s', String(err));
+    }
+    return this.getFallbackPrivateDownloadDir();
   }
 
   public getSnapshot(): IpswDownloadSnapshot {
@@ -230,64 +348,66 @@ export class IpswDownloader {
   }
 
   private getDownloadDir(): string {
-    if (!this.context) return '';
-    const dir = `${this.context.filesDir}/ipsw_downloads`;
-    try {
-      if (!fs.accessSync(dir)) {
-        fs.mkdirSync(dir, true);
-      }
-    } catch (_) {
-      try {
-        fs.mkdirSync(dir, true);
-      } catch (_) {}
+    if (this.publicDownloadDir) {
+      return this.publicDownloadDir;
     }
-    return dir;
+    return this.getFallbackPrivateDownloadDir();
   }
 
-  private pathsFor(fileName: string): void {
-    const dir = this.getDownloadDir();
+  private pathsFor(fileName: string, dirOverride?: string): void {
+    const dir = dirOverride && dirOverride.length > 0 ? dirOverride : this.getDownloadDir();
     this.finalPath = `${dir}/${fileName}`;
     this.partPath = `${dir}/${fileName}.part`;
     this.statePath = `${dir}/${fileName}.dlstate.json`;
   }
 
   private restorePendingState(): void {
-    const dir = this.getDownloadDir();
-    if (!dir) return;
-    try {
-      const files = fs.listFileSync(dir);
-      for (let i = 0; i < files.length; i++) {
-        const name = files[i];
-        if (!name.endsWith('.dlstate.json')) continue;
-        const raw = safeReadText(`${dir}/${name}`);
-        if (!raw) continue;
-        const st = JSON.parse(raw) as IpswDownloadStateFile;
-        if (!st || !st.url || !st.fileName || st.totalBytes <= 0 || !Array.isArray(st.chunks)) continue;
-        this.pathsFor(st.fileName);
-        if (!fs.accessSync(this.partPath)) continue;
-        this.chunks = st.chunks;
-        this.supportsRange = st.supportsRange;
-        const done = this.sumDownloaded();
-        this.snap = {
-          phase: 'paused',
-          url: st.url,
-          fileName: st.fileName,
-          localPath: this.finalPath,
-          totalBytes: st.totalBytes,
-          downloadedBytes: done,
-          progress: st.totalBytes > 0 ? Math.min(99, Math.round((done * 100) / st.totalBytes)) : 0,
-          speedBytesPerSec: 0,
-          etaSeconds: -1,
-          connections: st.connections || 4,
-          activeConnections: 0,
-          statusText: '发现未完成的下载任务，可点击继续（断点续传）',
-          error: '',
-          verified: false,
-          bgActive: false
-        };
-        return;
-      }
-    } catch (_) {}
+    const dirs: string[] = [];
+    if (this.publicDownloadDir) {
+      dirs.push(this.publicDownloadDir);
+    }
+    const fallback = this.getFallbackPrivateDownloadDir();
+    if (fallback && fallback !== this.publicDownloadDir) {
+      dirs.push(fallback);
+    }
+    for (let d = 0; d < dirs.length; d++) {
+      const dir = dirs[d];
+      if (!dir) continue;
+      try {
+        const files = fs.listFileSync(dir);
+        for (let i = 0; i < files.length; i++) {
+          const name = files[i];
+          if (!name.endsWith('.dlstate.json')) continue;
+          const raw = safeReadText(`${dir}/${name}`);
+          if (!raw) continue;
+          const st = JSON.parse(raw) as IpswDownloadStateFile;
+          if (!st || !st.url || !st.fileName || st.totalBytes <= 0 || !Array.isArray(st.chunks)) continue;
+          this.pathsFor(st.fileName, dir);
+          if (!fs.accessSync(this.partPath)) continue;
+          this.chunks = st.chunks;
+          this.supportsRange = st.supportsRange;
+          const done = this.sumDownloaded();
+          this.snap = {
+            phase: 'paused',
+            url: st.url,
+            fileName: st.fileName,
+            localPath: this.finalPath,
+            totalBytes: st.totalBytes,
+            downloadedBytes: done,
+            progress: st.totalBytes > 0 ? Math.min(99, Math.round((done * 100) / st.totalBytes)) : 0,
+            speedBytesPerSec: 0,
+            etaSeconds: -1,
+            connections: st.connections || 4,
+            activeConnections: 0,
+            statusText: '发现未完成的下载任务，可点击继续（断点续传）',
+            error: '',
+            verified: false,
+            bgActive: false
+          };
+          return;
+        }
+      } catch (_) {}
+    }
   }
 
   private sumDownloaded(): number {
@@ -324,7 +444,8 @@ export class IpswDownloader {
     }
     this.setConnections(connections);
     const fileName = extractFileName(url);
-    this.pathsFor(fileName);
+    const targetDir = await this.ensurePublicDownloadDir();
+    this.pathsFor(fileName, targetDir);
     this.pauseRequested = false;
     this.cancelRequested = false;
     this.snap.url = url;

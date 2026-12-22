@@ -1356,6 +1356,41 @@ pub fn prepare_ios_data_volume_and_launchd(
         )?;
     }
 
+    // 2b. Seed .GlobalPreferences.plist with Simplified Chinese (zh-Hans-CN / zh_CN) on first install
+    // so SpringBoard, LaunchServices (lsd), and system apps boot in Chinese instead of falling back to en_US.
+    for pref_rel in [
+        "mobile/Library/Preferences/.GlobalPreferences.plist",
+        "root/Library/Preferences/.GlobalPreferences.plist",
+    ] {
+        let gp_path = var_dir.join(pref_rel);
+        if !gp_path.exists() {
+            let mut d = plist::Dictionary::new();
+            d.insert(
+                "AppleLanguages".into(),
+                plist::Value::Array(vec![
+                    plist::Value::String("zh-Hans-CN".into()),
+                    plist::Value::String("en".into()),
+                ]),
+            );
+            d.insert("AppleLocale".into(), plist::Value::String("zh_CN".into()));
+            d.insert(
+                "AppleKeyboards".into(),
+                plist::Value::Array(vec![
+                    plist::Value::String(
+                        "zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=Automatic".into(),
+                    ),
+                    plist::Value::String("en_US@sw=QWERTY;hw=Automatic".into()),
+                    plist::Value::String("emoji@sw=Emoji".into()),
+                ]),
+            );
+            d.insert(
+                "AppleKeyboardsExpanded".into(),
+                plist::Value::Integer(1.into()),
+            );
+            write_xml_plist(&gp_path, d)?;
+        }
+    }
+
     // 3. Managed Preferences: SBDontLockEver=true & CAEnableDeepFramebuffer=false (8-bit BGRA8)
     let managed = var_dir.join("Managed Preferences/mobile");
     fs::create_dir_all(&managed).map_err(|e| e.to_string())?;
