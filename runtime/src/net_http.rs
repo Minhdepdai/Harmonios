@@ -92,11 +92,12 @@ impl Resolve for CachedDnsResolver {
 struct HttpEngine {
     rt: tokio::runtime::Runtime,
     client: Client,
+    http1_client: Client,
 }
 
 static HTTP_ENGINE: OnceLock<Option<HttpEngine>> = OnceLock::new();
 
-fn build_engine() -> Option<HttpEngine> {
+fn build_tls_config(alpn: Vec<Vec<u8>>) -> Option<rustls::ClientConfig> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
@@ -108,7 +109,13 @@ fn build_engine() -> Option<HttpEngine> {
         .ok()?
         .with_root_certificates(root_store)
         .with_no_client_auth();
-    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    tls_cfg.alpn_protocols = alpn;
+    Some(tls_cfg)
+}
+
+fn build_engine() -> Option<HttpEngine> {
+    let tls_cfg = build_tls_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
+    let tls_cfg_h1 = build_tls_config(vec![b"http/1.1".to_vec()])?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -117,29 +124,63 @@ fn build_engine() -> Option<HttpEngine> {
         .build()
         .ok()?;
 
+    let dns = Arc::new(CachedDnsResolver::new());
     let client = Client::builder()
         .use_preconfigured_tls(tls_cfg)
-        .dns_resolver(Arc::new(CachedDnsResolver::new()))
+        .dns_resolver(dns.clone())
         .pool_max_idle_per_host(16)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30))
-        .http2_adaptive_window(true)
         .http2_keep_alive_interval(Duration::from_secs(20))
         .http2_keep_alive_while_idle(true)
         .connect_timeout(Duration::from_secs(15))
         .build()
         .ok()?;
 
-    Some(HttpEngine { rt, client })
+    // Fallback HTTP/1.1 client for CDNs whose HTTP/2 stack trips hyper's strict
+    // flow-control / stream-reset checks on large media/resource downloads.
+    let http1_client = Client::builder()
+        .use_preconfigured_tls(tls_cfg_h1)
+        .dns_resolver(dns)
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .ok()?;
+
+    Some(HttpEngine {
+        rt,
+        client,
+        http1_client,
+    })
 }
 
 fn engine() -> Option<&'static HttpEngine> {
     HTTP_ENGINE.get_or_init(build_engine).as_ref()
 }
 
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error;
+    let mut msg = err.to_string();
+    let mut src = err.source();
+    let mut depth = 0;
+    while let Some(cause) = src {
+        if depth >= 3 {
+            break;
+        }
+        msg.push_str(" | cause: ");
+        msg.push_str(&cause.to_string());
+        src = cause.source();
+        depth += 1;
+    }
+    msg
+}
+
 fn map_reqwest_error(err: &reqwest::Error) -> (i32, String) {
-    let msg = err.to_string();
+    let msg = format_reqwest_error(err);
     let code = if err.is_timeout() {
         -1001 // NSURLErrorTimedOut
     } else if err.is_connect() {
@@ -150,6 +191,10 @@ fn map_reqwest_error(err: &reqwest::Error) -> (i32, String) {
         }
     } else if msg.contains("tls") || msg.contains("certificate") || msg.contains("handshake") {
         -1200 // NSURLErrorSecureConnectionFailed
+    } else if err.is_decode() {
+        -1015 // NSURLErrorCannotDecodeRawData
+    } else if err.is_body() {
+        -1005 // NSURLErrorNetworkConnectionLost
     } else {
         -1009 // NSURLErrorNotConnectedToInternet
     };
@@ -235,50 +280,50 @@ pub unsafe extern "C" fn hm_rust_http_submit(
 
     let req_timeout = Duration::from_millis(if timeout_ms > 0 { timeout_ms as u64 } else { 30_000 });
     let client = eng.client.clone();
+    let http1_client = eng.http1_client.clone();
 
     eng.rt.spawn(async move {
         let parsed_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(Method::GET);
-        let mut builder = client
-            .request(parsed_method, &url_str)
-            .headers(hdr_map)
-            .timeout(req_timeout);
-        if !body_vec.is_empty() {
-            builder = builder.body(body_vec);
-        }
+        let can_retry_h1 = parsed_method == Method::GET || parsed_method == Method::HEAD;
 
-        match builder.send().await {
-            Ok(resp) => {
+        let exec_once = |c: &Client| {
+            let mut builder = c
+                .request(parsed_method.clone(), &url_str)
+                .headers(hdr_map.clone())
+                .timeout(req_timeout);
+            if !body_vec.is_empty() {
+                builder = builder.body(body_vec.clone());
+            }
+            async move {
+                let resp = builder.send().await?;
                 let status = resp.status().as_u16() as i32;
                 let hdrs_json = headers_to_json(resp.headers());
-                match resp.bytes().await {
-                    Ok(bytes) => {
-                        cb(
-                            request_id,
-                            status,
-                            hdrs_json.as_ptr() as *const c_char,
-                            hdrs_json.len(),
-                            bytes.as_ptr(),
-                            bytes.len(),
-                            0,
-                            std::ptr::null(),
-                            0,
-                        );
-                    }
-                    Err(e) => {
-                        let (code, msg) = map_reqwest_error(&e);
-                        cb(
-                            request_id,
-                            0,
-                            b"{}".as_ptr() as *const c_char,
-                            2,
-                            std::ptr::null(),
-                            0,
-                            code,
-                            msg.as_ptr() as *const c_char,
-                            msg.len(),
-                        );
-                    }
-                }
+                let bytes = resp.bytes().await?;
+                Ok::<_, reqwest::Error>((status, hdrs_json, bytes))
+            }
+        };
+
+        let result = match exec_once(&client).await {
+            Ok(ok) => Ok(ok),
+            Err(e) if can_retry_h1 && (e.is_body() || e.is_decode()) => {
+                exec_once(&http1_client).await
+            }
+            Err(e) => Err(e),
+        };
+
+        match result {
+            Ok((status, hdrs_json, bytes)) => {
+                cb(
+                    request_id,
+                    status,
+                    hdrs_json.as_ptr() as *const c_char,
+                    hdrs_json.len(),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                );
             }
             Err(e) => {
                 let (code, msg) = map_reqwest_error(&e);
