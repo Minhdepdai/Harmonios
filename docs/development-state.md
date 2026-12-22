@@ -1,5 +1,12 @@
 ### 2026-12-22 消除 `QQMusic` 启动死锁与 `NSLayoutConstraint` 崩溃，成功稳定运行主界面（`MRT-AL10` `v1001263`–`v1001265`）
 
+- **已定位宿主闪退根因（`hiappevent-APP_FREEZE-1797936088222.log`）**：
+  - `18:40:52` 并非 `SIGSEGV`，而是 HarmonyOS watchdog 因 **`THREAD_BLOCK_6S`** 杀死 `fun.oboard.harmonios`（`pid=61659`, `signal:9`）。
+  - 冻结栈显示：**HarmonyOS 主线程 `61659`**（`hm_ios_simulator_touch` → `inject_hid_touch` → **`MachHub::send_kernel_notification`**）、传感器线程 `17306`（`inject_hid_motion`）、`runningboardd`（`18080`）、`coreservicesd`（`18275`）、`gamecontrollerd`（`28003`）、`lsd`（`18188`）、`dasd`（`18236` `notify_receive_port_destroyed`）共 20+ 线程全部阻塞在 `MachHub::inner` 互斥锁；同时 `trustdFileHelper`（`25977` `cleanup_process`）和 `powerd`（`18477` `lookup_handle`）阻塞在 `iokit_sim::handles_lock()`。
+  - 这同时解释了此前 `input tap`/`input swipe` 无响应与最终 `THREAD_BLOCK_6S` 闪退。后续需继续排查持有 `MachHub::inner` / `handles_lock()` 的源头，并避免 `hm_ios_simulator_touch` 在 UI 主线程无界阻塞等待 `MachHub::inner`。
+- **已排除 `fontWithName:size:` 缺失 `PingFangSC`（`v1001266`, `hmruntime payloadSha256=3efc8c0a65868834`）**：
+  - `QQMusic`（`pid=90`）`11s` 内进入主界面（热词 `滚滚红尘` → `小熊 (依然依然)`，`0` 条 `VPM fault`）；`Hooked_fontWithNameSize` 诊断仅捕获 1 个 `nil`：**`DFPLiJinHeiW8 size=10.0`**，说明 `PingFangSC-Medium`/`Semibold`/`Bold` 均未在 `fontWithName:size:` 处返回 `nil`；临时诊断已回退。
+
 - **已修复并真机验证**：
   1. **早期安装用户 App Kit（`540ce32`, `v1001263`, `hmruntime payloadSha256=4c012f86b57e454a`）**：
      - 定位 `v1001262` `QQMusic`（`pid=88`）卡在启动页 10+ 分钟根因：后台工作线程 `w=1`/`w=6` 在 `InstallDnsKit` 执行前调用了 `QQMusic` `_getaddrinfo`（`app+0x5beded0`），进入 Apple 原生 `libsystem_info!getaddrinfo` → `c+0xac080f00` → **`connect()`（`sys=409` `ConnectNocancel`）** 永久阻塞（`SimWorkerState#60..#100`）；3 个嵌套 `dispatch_once` token（`0x54f5d0c6c0`/`0x54f5d0c850`/`0x54f5d0c9d8`）全部停留在 `0x3101`。
