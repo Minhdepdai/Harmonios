@@ -1,3 +1,13 @@
+### 2026-12-22 保留 `systemFontOfSize:weight:` 字重并捕获 `QQMusic` 首页 3 个后台 worker 崩溃（`MRT-AL10` `v1001278`, `93c404a`）
+
+- **已提交并真机验证（`93c404a`, `v1001278`, `hmruntime payloadSha256=b4bbc7ca732617f1`）**：
+  - 在 [scene_render.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_render.cpp) 将 `Hooked_systemFontOfSizeWeight` 移至 `IsLastResortGuestFont` 之后，优先调用 `g_orig_systemFontOfSizeWeight` 保留原生 `Medium`/`Semibold`/`Bold` 字重，仅在返回 `nil`/`LastResort` 时回退。
+  - **真机验证（`pid=48501`）**：`BOOT_READY firstBoot=0 elapsedMs=37959 frames=97 flags=0x1`，桌面 `sb_1278_2.jpeg` = `164,056 B`；`0` 条 `SimHidQueueFault` / `SimUlockLostWake` / `VPM fault`；`QQMusic`（`pid=87`）`大家都在听` 等标题字重正常，但未填充元素（`推荐` 胶囊文字、顶部大卡、`大家都在听` 歌名与封面图）仍一致。
+- **新捕获 `QQMusic` `pid=87` 首页启动期 3 次 `SimWorkqueue` 崩溃（`21:43:43..21:43:45`）**：
+  - `worker=65564`：`SIGSEGV addr=0x0 pc=0x856159908`（`insn=0xf9400010`, `ldr x16, [x0]`）。
+  - `worker=65565`：`SIGTRAP signal=5 pc=0x866651830`（`libdispatch` 栈 `0x866651228 <- 0x8666505f0 <- 0x866644488 <- 0x866636008`）。
+  - `worker=65551`：`SIGSEGV addr=0x2a0 pc=0x580ba2ddb4`（`insn=0xb942a008`, `ldr w8, [x0, #0x2a0]`，位于 `QQMusic` 主程序内）。
+
 ### 2026-12-22 定位 `QQMusic` 首页缺失元素真实层级（`UIKit` 视图/文本未填充），部署 `v1001277` `process_vm_writev` 保护（`MRT-AL10`）
 
 - **已部署并真机验证（`v1001277`, `hmruntime payloadSha256=1fcf1ba82e0cabf2`）**：
