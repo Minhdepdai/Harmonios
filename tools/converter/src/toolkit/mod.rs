@@ -19,6 +19,7 @@ pub mod native_install;
 mod objc;
 mod pacstrip;
 mod reports;
+pub mod rootfs_pack;
 mod staging;
 use serde_json::Value;
 use std::{
@@ -1041,7 +1042,7 @@ pub fn extract_system_apps_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Re
     let count = ipsw_fs::extract_system_apps_from_dmg(&rf_dmg, &sysroot_dir.join("system_apps"))?;
     let _ = std::fs::remove_file(&rf_dmg);
     let _ = std::fs::remove_dir_all(&work_dir);
-    emit_progress(100, &format!("已提取 {count} 个 iOS 系统应用"));
+    emit_progress(100, &format!("已提取 {count} 个系统应用"));
     Ok(count)
 }
 

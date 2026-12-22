@@ -14,12 +14,15 @@ use harmonios_converter::toolkit::apps::FACTORY_RESET_SANDBOX_SCRIPT;
 use harmonios_converter::toolkit::hap_repack::{
     fast_file_fingerprint, inspect_p7b_profile, read_guest_hap_identity,
     read_package_version_code, repack_base_hap_or_hsp, repack_guest_hap,
-    repack_ioscache_hsp_with_boot, SigningMaterial,
+    repack_ioscache_hsp_for_module, repack_ioscache_hsp_with_boot, vm_slot_hsp_modules,
+    SigningMaterial,
 };
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
 use harmonios_converter::toolkit::ios_system_prep::{
-    build_iossystm_only_from_ipsw_streaming, build_rootfs_only_from_ipsw_streaming,
-    build_unified_environment_from_ipsw_streaming, extract_incremental_rootfs_from_ipsw,
+    build_iossystm_only_from_ipsw_streaming_for_module,
+    build_rootfs_only_from_ipsw_streaming_for_module,
+    build_unified_environment_from_ipsw_streaming_for_module,
+    extract_incremental_rootfs_from_ipsw,
     extract_selected_rootfs_from_ipsw_streaming, normalize_selected_rootfs_prefixes,
     sync_directory_sharded_tars, RootfsBrowser, RootfsTreeEntry, ROOTFS_EXTRACT_STAMP_REL,
     ROOTFS_EXTRACT_VERSION,
@@ -69,6 +72,10 @@ pub struct PersistedState {
     pub widgets_enabled: bool,
     #[serde(default)]
     pub device_model: String,
+    #[serde(default)]
+    pub active_vm_root_rel: String,
+    #[serde(default)]
+    pub active_vm_os_type: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -293,7 +300,179 @@ impl OhosInstallerEngine {
     }
 
     fn sysroot_dir(&self) -> PathBuf {
-        self.files_dir.join("sysroot")
+        self.local_sysroot_dir_for(&self.active_vm_root_rel())
+    }
+
+    fn active_vm_root_rel(&self) -> String {
+        let raw = self
+            .persisted
+            .lock()
+            .map(|p| p.active_vm_root_rel.clone())
+            .unwrap_or_default();
+        Self::normalize_vm_root_rel(&raw)
+    }
+
+    fn active_vm_os_type(&self) -> String {
+        let raw = self
+            .persisted
+            .lock()
+            .map(|p| p.active_vm_os_type.clone())
+            .unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "ios".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn normalize_vm_root_rel(raw: &str) -> String {
+        let trimmed = raw.trim().trim_matches('/');
+        if trimmed.is_empty() || trimmed == "ios-root" || trimmed.contains("..") {
+            "ios-root".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn is_primary_root_rel(root_rel: &str) -> bool {
+        Self::normalize_vm_root_rel(root_rel) == "ios-root"
+    }
+
+    fn device_root_path(root_rel: &str) -> String {
+        let norm = Self::normalize_vm_root_rel(root_rel);
+        format!("data/storage/el2/base/files/{norm}")
+    }
+
+    fn device_sysroot_path(root_rel: &str) -> String {
+        let norm = Self::normalize_vm_root_rel(root_rel);
+        if norm == "ios-root" {
+            "data/storage/el2/base/files/sysroot".to_string()
+        } else {
+            let (cache_mod, _) = vm_slot_hsp_modules(&norm);
+            format!("data/storage/el2/base/files/sysroot-{cache_mod}")
+        }
+    }
+
+    fn device_icons_path(root_rel: &str) -> String {
+        let norm = Self::normalize_vm_root_rel(root_rel);
+        if norm == "ios-root" {
+            "data/storage/el2/base/files/guest-icons".to_string()
+        } else {
+            let (cache_mod, _) = vm_slot_hsp_modules(&norm);
+            format!("data/storage/el2/base/files/guest-icons-{cache_mod}")
+        }
+    }
+
+    fn local_sysroot_dir_for(&self, root_rel: &str) -> PathBuf {
+        let norm = Self::normalize_vm_root_rel(root_rel);
+        if norm == "ios-root" {
+            self.files_dir.join("sysroot")
+        } else {
+            let safe_key = norm.replace('/', "_");
+            let dir = self.work_dir().join("vm_sysroot").join(safe_key);
+            let _ = fs::create_dir_all(&dir);
+            dir
+        }
+    }
+
+    fn local_icons_dir_for(&self, root_rel: &str) -> PathBuf {
+        let norm = Self::normalize_vm_root_rel(root_rel);
+        if norm == "ios-root" {
+            self.files_dir.join("guest-icons")
+        } else {
+            let safe_key = norm.replace('/', "_");
+            self.files_dir.join("vm-guest-icons").join(safe_key)
+        }
+    }
+
+    pub fn set_active_vm(&self, root_rel: String, os_type: String) -> Result<DeviceStatus, String> {
+        let norm_root = Self::normalize_vm_root_rel(&root_rel);
+        let norm_os = if os_type.trim().is_empty() {
+            "ios".to_string()
+        } else {
+            os_type.trim().to_string()
+        };
+        if let Ok(mut p) = self.persisted.lock() {
+            p.active_vm_root_rel = norm_root.clone();
+            p.active_vm_os_type = norm_os.clone();
+        }
+        self.save_persisted();
+        self.refresh_disk_status();
+        let (connected, addr) = self
+            .device
+            .lock()
+            .ok()
+            .map(|d| (d.connected, d.addr.clone()))
+            .unwrap_or((false, String::new()));
+        if connected && !addr.is_empty() {
+            self.refresh_device(&addr)
+        } else {
+            Ok(self
+                .device
+                .lock()
+                .map(|d| d.clone())
+                .unwrap_or_default())
+        }
+    }
+
+    pub fn remove_vm_data(&self, root_rel: String) -> Result<String, String> {
+        let norm_root = Self::normalize_vm_root_rel(&root_rel);
+        if norm_root == "ios-root" {
+            return Err("主模拟器不可删除".into());
+        }
+        let (cache_mod, systm_mod) = vm_slot_hsp_modules(&norm_root);
+        let local_sysroot = self.local_sysroot_dir_for(&norm_root);
+        let _ = fs::remove_dir_all(&local_sysroot);
+        let _ = fs::remove_dir_all(self.local_icons_dir_for(&norm_root));
+
+        let (connected, addr) = self
+            .device
+            .lock()
+            .ok()
+            .map(|d| (d.connected, d.addr.clone()))
+            .unwrap_or((false, String::new()));
+        if connected && !addr.is_empty() {
+            let bundle = self.target_bundle();
+            self.force_stop_target_bundle(&addr);
+            for mod_name in [&cache_mod, &systm_mod] {
+                let out = self
+                    .run_hdc(
+                        Some(&addr),
+                        &["shell", "bm", "uninstall", "-n", &bundle, "-m", mod_name],
+                    )
+                    .unwrap_or_default();
+                self.push_log(format!("uninstall VM HSP {mod_name}: {}", out.trim()));
+            }
+            let remote_sysroot = Self::device_sysroot_path(&norm_root);
+            let remote_icons = Self::device_icons_path(&norm_root);
+            let remote_root = Self::device_root_path(&norm_root);
+            let mut rm_targets = vec![
+                format!("'{remote_sysroot}'"),
+                format!("'{remote_icons}'"),
+                format!("'{remote_root}'"),
+            ];
+            if let Some((parent, _)) = norm_root.rsplit_once('/') {
+                if parent.starts_with("vms/") && !parent.contains("..") {
+                    rm_targets.push(format!("'data/storage/el2/base/files/{parent}'"));
+                }
+            }
+            let _ = self.run_hdc(
+                Some(&addr),
+                &[
+                    "shell",
+                    "-b",
+                    &bundle,
+                    &format!("rm -rf {}", rm_targets.join(" ")),
+                ],
+            );
+        }
+        if self.active_vm_root_rel() == norm_root {
+            let _ = self.set_active_vm("ios-root".into(), "ios".into());
+        } else {
+            self.refresh_disk_status();
+        }
+        Ok(format!("已清理实例数据与缓存模块 ({cache_mod}, {systm_mod})"))
     }
 
     fn work_dir(&self) -> PathBuf {
@@ -500,8 +679,8 @@ impl OhosInstallerEngine {
     }
 
     fn is_repetitive_progress_line(line: &str) -> bool {
-        line.contains("流式解密解压写入 RootFS (")
-            || line.contains("流式解密解压 SystemOS (")
+        line.contains("写入 RootFS (")
+            || line.contains("解压 SystemOS (")
             || line.contains("解密 SystemOS (")
             || line.contains("解密 RootFS (")
     }
@@ -739,6 +918,8 @@ impl OhosInstallerEngine {
             .unwrap_or(0);
 
         let bundle = self.target_bundle();
+        let active_root = self.active_vm_root_rel();
+        let (expected_cache_mod, expected_systm_mod) = vm_slot_hsp_modules(&active_root);
         let dump = self
             .run_hdc(Some(addr), &["shell", "bm", "dump", "-n", &bundle])
             .unwrap_or_default();
@@ -748,7 +929,7 @@ impl OhosInstallerEngine {
             has_runtime,
             has_ioscache,
             has_iossystm,
-        ) = parse_bm_dump(&dump);
+        ) = parse_bm_dump(&dump, &expected_cache_mod, &expected_systm_mod);
         let installed_apps = if has_launcher {
             self.discover_ios_root_apps(addr, &bundle)
         } else {
@@ -791,6 +972,7 @@ impl OhosInstallerEngine {
     fn probe_installed_ios_version(&self, addr: &str, bundle: &str) -> (String, String) {
         let mut version = String::new();
         let mut build = String::new();
+        let active_root = Self::device_root_path(&self.active_vm_root_rel());
 
         if let Ok(out) = self.run_hdc(
             Some(addr),
@@ -798,7 +980,7 @@ impl OhosInstallerEngine {
                 "shell",
                 "-b",
                 bundle,
-                "cat data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios/identity 2>/dev/null",
+                &format!("cat '{active_root}/System/Library/Caches/harmonios/identity' 2>/dev/null"),
             ],
         ) {
             for line in out.lines() {
@@ -824,7 +1006,7 @@ impl OhosInstallerEngine {
                     "shell",
                     "-b",
                     bundle,
-                    "cat data/storage/el2/base/files/ios-root/System/Library/CoreServices/SystemVersion.plist 2>/dev/null",
+                    &format!("cat '{active_root}/System/Library/CoreServices/SystemVersion.plist' 2>/dev/null"),
                 ],
             ) {
                 let mut key: Option<&str> = None;
@@ -861,48 +1043,54 @@ impl OhosInstallerEngine {
     ///    (user apps) and `ios-root/Applications` (system apps) directly via
     ///    `hdc shell -b fun.oboard.harmonios` when Harmonios is not running.
     fn discover_ios_root_apps(&self, addr: &str, bundle: &str) -> Vec<InstalledGuestItem> {
-        let icons_dir = self.files_dir.join("guest-icons");
+        let active_root_rel = self.active_vm_root_rel();
+        let active_root_dev = Self::device_root_path(&active_root_rel);
+        let icons_dir = self.local_icons_dir_for(&active_root_rel);
         let _ = fs::create_dir_all(&icons_dir);
 
-        // Primary path: communicate directly with Harmonios main app over localhost IPC.
-        if let Some(apps) = crate::ios_root_apps::query_harmonios_bridge_apps(&icons_dir) {
-            return apps;
+        // Primary path: communicate directly with Harmonios main app over localhost IPC
+        // only when inspecting the primary VM (secondary VMs scan their isolated root directly
+        // so we never display another running VM's apps).
+        if Self::is_primary_root_rel(&active_root_rel) {
+            if let Some(apps) = crate::ios_root_apps::query_harmonios_bridge_apps(&icons_dir) {
+                return apps;
+            }
         }
 
-        // Fallback path: scan Harmonios's `ios-root` directly via `hdc shell -b`.
+        // Fallback path: scan the active VM's `ios-root` directly via `hdc shell -b`.
         let mut apps: Vec<InstalledGuestItem> = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
-        // 1. User apps: `ios-root/private/var/containers/Bundle/Application/<UUID>/*.app`
+        // 1. User apps: `<active_root>/private/var/containers/Bundle/Application/<UUID>/*.app`
         // Note: HarmonyOS sandbox toybox does not ship `tr`, so emit line-delimited
         // blocks and let `decode_base64_loose` strip whitespace directly in Rust.
-        let user_script = concat!(
-            "sh -c '",
-            "BASE=data/storage/el2/base/files/ios-root/private/var/containers/Bundle/Application; ",
-            "for udir in \"$BASE\"/*; do ",
-            "  [ -d \"$udir\" ] || continue; ",
-            "  uuid=${udir##*/}; ",
-            "  for ap in \"$udir\"/*.app; do ",
-            "    [ -e \"$ap\" ] || continue; ",
-            "    aname=${ap##*/}; ",
-            "    [ \"$aname\" = \"HarmoniosHome.app\" ] && continue; ",
-            "    target=\"\"; real=\"$ap\"; ",
-            "    if [ -f \"$ap\" ]; then ",
-            "      target=$(tail -n +2 \"$ap\" 2>/dev/null | head -n 1); ",
-            "      case \"$target\" in /data/storage/el2/base/*) real=${target#/} ;; *) real=\"$target\" ;; esac; ",
-            "    fi; ",
-            "    plist=\"$real/Info.plist\"; ",
-            "    [ -f \"$plist\" ] || continue; ",
-            "    echo \"===HMUSER===\"; ",
-            "    echo \"$uuid\"; ",
-            "    echo \"$aname\"; ",
-            "    echo \"$target\"; ",
-            "    base64 \"$plist\" 2>/dev/null; ",
-            "    echo \"===HMEND===\"; ",
-            "  done; ",
-            "done'"
+        let user_script = format!(
+            "sh -c '\
+            BASE={active_root_dev}/private/var/containers/Bundle/Application; \
+            for udir in \"$BASE\"/*; do \
+              [ -d \"$udir\" ] || continue; \
+              uuid=${{udir##*/}}; \
+              for ap in \"$udir\"/*.app; do \
+                [ -e \"$ap\" ] || continue; \
+                aname=${{ap##*/}}; \
+                [ \"$aname\" = \"HarmoniosHome.app\" ] && continue; \
+                target=\"\"; real=\"$ap\"; \
+                if [ -f \"$ap\" ]; then \
+                  target=$(tail -n +2 \"$ap\" 2>/dev/null | head -n 1); \
+                  case \"$target\" in /data/storage/el2/base/*) real=${{target#/}} ;; *) real=\"$target\" ;; esac; \
+                fi; \
+                plist=\"$real/Info.plist\"; \
+                [ -f \"$plist\" ] || continue; \
+                echo \"===HMUSER===\"; \
+                echo \"$uuid\"; \
+                echo \"$aname\"; \
+                echo \"$target\"; \
+                base64 \"$plist\" 2>/dev/null; \
+                echo \"===HMEND===\"; \
+              done; \
+            done'"
         );
-        if let Ok(out) = self.run_hdc(Some(addr), &["shell", "-b", bundle, user_script]) {
+        if let Ok(out) = self.run_hdc(Some(addr), &["shell", "-b", bundle, &user_script]) {
             let mut lines = out.lines();
             while let Some(line) = lines.next() {
                 if line.trim() != "===HMUSER===" {
@@ -941,10 +1129,11 @@ impl OhosInstallerEngine {
             }
         }
 
-        // 2. System apps: `ios-root/Applications/*.app`
-        let sys_script =
-            "sh -c 'cd data/storage/el2/base/files/ios-root && tar -cf - Applications/*.app/Info.plist 2>/dev/null | base64'";
-        if let Ok(b64) = self.run_hdc(Some(addr), &["shell", "-b", bundle, sys_script]) {
+        // 2. System apps: `<active_root>/Applications/*.app`
+        let sys_script = format!(
+            "sh -c 'cd {active_root_dev} && tar -cf - Applications/*.app/Info.plist 2>/dev/null | base64'"
+        );
+        if let Ok(b64) = self.run_hdc(Some(addr), &["shell", "-b", bundle, &sys_script]) {
             let tar_bytes = decode_base64_loose(&b64);
             for (rel_path, plist_bytes) in crate::ios_root_apps::iter_ustar_entries(&tar_bytes) {
                 let trimmed = rel_path.trim_start_matches("./");
@@ -1689,10 +1878,13 @@ impl OhosInstallerEngine {
         self.force_stop_target_bundle(&dev.addr);
         std::thread::sleep(Duration::from_millis(400));
 
-        self.set_progress(45, "正在清理 iOS 用户数据、应用容器与系统缓存...");
+        self.set_progress(45, "正在清理当前模拟器用户数据、应用容器与系统缓存...");
+        let active_root_dev = Self::device_root_path(&self.active_vm_root_rel());
+        let reset_script = FACTORY_RESET_SANDBOX_SCRIPT
+            .replace("data/storage/el2/base/files/ios-root", &active_root_dev);
         let out = self.run_hdc(
             Some(&dev.addr),
-            &["shell", "-b", &bundle, FACTORY_RESET_SANDBOX_SCRIPT],
+            &["shell", "-b", &bundle, &reset_script],
         )?;
         let trimmed = out.trim();
         if !trimmed.is_empty() {
@@ -1984,7 +2176,9 @@ impl OhosInstallerEngine {
 
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
-        let sysroot = self.sysroot_dir();
+        let active_root = self.active_vm_root_rel();
+        let (cache_mod, _) = vm_slot_hsp_modules(&active_root);
+        let sysroot = self.local_sysroot_dir_for(&active_root);
         let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
         if !tmpl_ioscache.is_file() {
             return Err(format!("缺少内置缓存模板: {}", tmpl_ioscache.display()));
@@ -2049,16 +2243,17 @@ impl OhosInstallerEngine {
         let cache_so = sysroot.join("libhm_ioscache.so");
         let boot_so = self.ensure_iosboot_so(Some(&dev.addr))?;
 
-        self.set_progress(73, "正在打包 ioscache.hsp...");
-        repack_ioscache_hsp_with_boot(
+        self.set_progress(73, format!("正在打包 {cache_mod}.hsp..."));
+        repack_ioscache_hsp_for_module(
             &tmpl_ioscache,
             &cache_so,
             Some(&boot_so),
             &bundle,
             target_bms_vc,
+            &cache_mod,
             &ioscache_unsigned,
         )?;
-        self.set_progress(80, "正在签名 ioscache.hsp...");
+        self.set_progress(80, format!("正在签名 {cache_mod}.hsp..."));
         sign_hap_native(&signing, &ioscache_unsigned, &ioscache_signed)?;
         let _ = fs::remove_file(&ioscache_unsigned);
 
@@ -2066,21 +2261,21 @@ impl OhosInstallerEngine {
             let _ = fs::remove_file(&ioscache_signed);
         })?;
         self.force_stop_target_bundle(&dev.addr);
-        self.set_progress(88, "正在安装 ioscache.hsp...");
+        self.set_progress(88, format!("正在安装 {cache_mod}.hsp..."));
         let pstr = ioscache_signed.to_string_lossy().to_string();
         let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
         let _ = fs::remove_file(&ioscache_signed);
-        self.push_log(format!("install ioscache.hsp (only): {}", out.trim()));
+        self.push_log(format!("install {cache_mod}.hsp (only): {}", out.trim()));
         if !out.to_ascii_lowercase().contains("install bundle successfully") {
-            return Err(format!("安装 ioscache.hsp 失败: {}", out.trim()));
+            return Err(format!("安装 {cache_mod}.hsp 失败: {}", out.trim()));
         }
         let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
 
         self.set_progress(94, "正在同步 cache-data.pack 与缓存元数据至果易通沙箱...");
         self.ensure_target_sandbox_dir(&dev.addr, &bundle);
-        self.sync_sysroot_to_sandbox(&dev.addr, &bundle, &sysroot)?;
+        self.sync_sysroot_to_sandbox(&dev.addr, &bundle, &sysroot, &active_root)?;
         let _ = self.refresh_device(&dev.addr);
-        let msg = "已单独更新 iOS 共享缓存 (ioscache.hsp + cache-data.pack)".to_string();
+        let msg = format!("已单独更新 iOS 共享缓存 ({cache_mod}.hsp + cache-data.pack)");
         self.set_progress(100, msg.clone());
         Ok(msg)
     }
@@ -2103,7 +2298,10 @@ impl OhosInstallerEngine {
 
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
-        let sysroot = self.sysroot_dir();
+        let active_root = self.active_vm_root_rel();
+        let (_, systm_mod) = vm_slot_hsp_modules(&active_root);
+        let active_root_dev = Self::device_root_path(&active_root);
+        let sysroot = self.local_sysroot_dir_for(&active_root);
         if !sysroot.join("libhm_ioscache.so").is_file() {
             return Err("本地缺少 libhm_ioscache.so，请先重建「共享缓存 (ioscache)」或执行完整安装".into());
         }
@@ -2131,7 +2329,7 @@ impl OhosInstallerEngine {
                 "shell",
                 "-b",
                 &bundle,
-                "mkdir -p data/storage/el2/base/files/ios-root && rm -f data/storage/el2/base/files/.ios-root-shard.tar",
+                &format!("mkdir -p '{active_root_dev}' && rm -f data/storage/el2/base/files/.ios-root-shard.tar"),
             ],
         );
 
@@ -2140,17 +2338,17 @@ impl OhosInstallerEngine {
             &bundle,
             "iossystm-overlay",
             4,
-            "ios-root",
+            &active_root,
         );
 
-        self.set_progress(2, "正在仅重构系统守护进程 (iossystm.hsp，跳过 RootFS)...");
+        self.set_progress(2, format!("正在仅重构系统守护进程 ({systm_mod}.hsp，跳过 RootFS)..."));
         let engine_for_cb = Arc::clone(self);
         set_progress_hook(Some(Arc::new(move |pct, msg| {
             let mapped = 2u8.saturating_add(((pct.min(100) * 78) / 100) as u8);
             engine_for_cb.set_progress(mapped, msg);
         })));
 
-        let build_res = build_iossystm_only_from_ipsw_streaming(
+        let build_res = build_iossystm_only_from_ipsw_streaming_for_module(
             ipsw_path,
             &sysroot,
             &sim_work,
@@ -2164,6 +2362,7 @@ impl OhosInstallerEngine {
                         .map_err(|_| "后台沙箱写入线程异常终止".to_string())
                 }),
             )),
+            &systm_mod,
         );
         set_progress_hook(None);
         let built = match build_res {
@@ -2332,8 +2531,9 @@ impl OhosInstallerEngine {
 
         let _ = fs::remove_dir_all(&work);
         if sync_sysroot {
+            let active_root = self.active_vm_root_rel();
             self.set_progress(95, "正在同步字体与系统资源至果易通沙箱...");
-            self.sync_sysroot_to_sandbox(&dev.addr, &bundle, &sysroot)?;
+            self.sync_sysroot_to_sandbox(&dev.addr, &bundle, &sysroot, &active_root)?;
         }
         if invalidate_lsd {
             self.set_progress(97, "正在刷新系统应用注册缓存...");
@@ -2465,7 +2665,9 @@ impl OhosInstallerEngine {
 
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
-        let sysroot = self.sysroot_dir();
+        let active_root = self.active_vm_root_rel();
+        let (_, systm_mod) = vm_slot_hsp_modules(&active_root);
+        let sysroot = self.local_sysroot_dir_for(&active_root);
         if !sysroot.join("libhm_ioscache.so").is_file() {
             return Err("本地缺少 libhm_ioscache.so，请先单独更新「iOS 共享缓存」或执行完整安装".into());
         }
@@ -2490,7 +2692,7 @@ impl OhosInstallerEngine {
         if dev.has_launcher || dev.version_code > 0 {
             self.ensure_target_sandbox_dir(&dev.addr, &bundle);
             if self
-                .prepare_clean_ios_root_for_full_stream(&dev.addr, &bundle, "ios-root")
+                .prepare_clean_ios_root_for_full_stream(&dev.addr, &bundle, &active_root)
                 .is_ok()
             {
                 live_sandbox_stream = true;
@@ -2521,10 +2723,10 @@ impl OhosInstallerEngine {
                 &bundle,
                 "rootfs-only",
                 6,
-                "ios-root",
+                &active_root,
             );
             pusher_handle = Some(handle);
-            build_rootfs_only_from_ipsw_streaming(
+            build_rootfs_only_from_ipsw_streaming_for_module(
                 ipsw_path,
                 &sysroot,
                 &sim_work,
@@ -2538,10 +2740,11 @@ impl OhosInstallerEngine {
                             .map_err(|_| "后台沙箱写入线程异常终止".to_string())
                     }),
                 )),
+                &systm_mod,
             )
         } else {
             let pending_ref = Arc::clone(&pending_shards);
-            build_rootfs_only_from_ipsw_streaming(
+            build_rootfs_only_from_ipsw_streaming_for_module(
                 ipsw_path,
                 &sysroot,
                 &sim_work,
@@ -2557,6 +2760,7 @@ impl OhosInstallerEngine {
                         Ok(())
                     }),
                 )),
+                &systm_mod,
             )
         };
         set_progress_hook(None);
@@ -2677,7 +2881,7 @@ impl OhosInstallerEngine {
         let _ = fs::remove_dir_all(&sim_work);
         self.set_progress(97, "正在同步字体与系统资源至果易通沙箱...");
         self.ensure_target_sandbox_dir(&dev.addr, &bundle);
-        self.sync_sysroot_to_sandbox(&dev.addr, &bundle, &sysroot)?;
+        self.sync_sysroot_to_sandbox(&dev.addr, &bundle, &sysroot, &active_root)?;
         self.invalidate_device_lsd_and_legacy_staged_apps(&dev.addr, &bundle);
         let _ = self.refresh_device(&dev.addr);
         let msg = format!(
@@ -2710,14 +2914,8 @@ impl OhosInstallerEngine {
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
         let is_primary_root = target_root_rel == "ios-root";
-        let sysroot = if is_primary_root {
-            self.sysroot_dir()
-        } else {
-            let safe_key = target_root_rel.replace('/', "_");
-            let dir = self.work_dir().join("vm_sysroot").join(safe_key);
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            dir
-        };
+        let (cache_mod, systm_mod) = vm_slot_hsp_modules(target_root_rel);
+        let sysroot = self.local_sysroot_dir_for(target_root_rel);
         let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
         let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
         let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
@@ -2811,7 +3009,7 @@ impl OhosInstallerEngine {
                     return Err(format!("安装 ioscache.hsp 失败: {}", out.trim()));
                 }
                 let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
-                let _ = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot);
+                let _ = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot, target_root_rel);
                 let msg = "已快速重建并安装 fast_svc 版 ioscache.hsp（跳过重复 RootFS 解压与拷贝），可直接启动模拟器。".to_string();
                 self.set_progress(100, msg.clone());
                 return Ok(msg);
@@ -3084,7 +3282,7 @@ impl OhosInstallerEngine {
                 target_root_rel,
             );
             pusher_handle = Some(handle);
-            build_unified_environment_from_ipsw_streaming(
+            build_unified_environment_from_ipsw_streaming_for_module(
                 ipsw_path,
                 &sysroot,
                 &sim_work,
@@ -3098,10 +3296,11 @@ impl OhosInstallerEngine {
                             .map_err(|_| "后台沙箱写入线程异常终止".to_string())
                     }),
                 )),
+                &systm_mod,
             )
         } else {
             let pending_ref = Arc::clone(&pending_shards);
-            build_unified_environment_from_ipsw_streaming(
+            build_unified_environment_from_ipsw_streaming_for_module(
                 ipsw_path,
                 &sysroot,
                 &sim_work,
@@ -3117,6 +3316,7 @@ impl OhosInstallerEngine {
                         Ok(())
                     }),
                 )),
+                &systm_mod,
             )
         };
         set_progress_hook(None);
@@ -3175,13 +3375,14 @@ impl OhosInstallerEngine {
         let runtime_signed = work.join("hmruntime-signed.hsp");
         let entry_signed = work.join("harmonios-signed.hap");
 
-        self.set_progress(67, "正在打包并签名共享缓存 (ioscache.hsp)...");
-        if let Err(e) = repack_ioscache_hsp_with_boot(
+        self.set_progress(67, format!("正在打包并签名共享缓存 ({cache_mod}.hsp)..."));
+        if let Err(e) = repack_ioscache_hsp_for_module(
             &tmpl_ioscache,
             &cache_so,
             Some(&boot_so),
             &bundle,
             target_version_code,
+            &cache_mod,
             &ioscache_unsigned,
         ) {
             if let Some(h) = pusher_handle.take() {
@@ -3237,15 +3438,11 @@ impl OhosInstallerEngine {
         }
         harmonios_converter::toolkit::cache::clear_memo();
 
-        // Install iossystm.hsp (and hmruntime/harmonios if not already bootstrapped).
-        // Non-primary VMs (e.g. watchOS / alternate OS versions) keep their own isolated
-        // rootDir and must NOT overwrite the primary iOS iossystm.hsp or primary sysroot.
-        let mut remaining_installs: Vec<(u8, &str, PathBuf)> = if is_primary_root {
-            vec![(74u8, "iossystm.hsp", iossystm_signed.clone())]
-        } else {
-            let _ = fs::remove_file(&iossystm_signed);
-            Vec::new()
-        };
+        // Install the instance's own isolated system HSP (`iossystm` for primary,
+        // `hms_<slot>` for secondary VMs — never overwrites the primary HSP!).
+        let systm_label = format!("{systm_mod}.hsp");
+        let mut remaining_installs: Vec<(u8, String, PathBuf)> =
+            vec![(74u8, systm_label, iossystm_signed.clone())];
         if !bootstrapped_runtime_and_app {
             let runtime_src = if target_version_code != bundled_version_code {
                 repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_version_code, &runtime_unsigned)?;
@@ -3264,8 +3461,8 @@ impl OhosInstallerEngine {
             sign_hap_native(&signing, entry_src, &entry_signed)?;
             let _ = fs::remove_file(&runtime_unsigned);
             let _ = fs::remove_file(&entry_unsigned);
-            remaining_installs.push((76u8, "hmruntime.hsp", runtime_signed.clone()));
-            remaining_installs.push((78u8, "harmonios.hap", entry_signed.clone()));
+            remaining_installs.push((76u8, "hmruntime.hsp".into(), runtime_signed.clone()));
+            remaining_installs.push((78u8, "harmonios.hap".into(), entry_signed.clone()));
         }
 
         for (pct, label, path) in remaining_installs {
@@ -3319,14 +3516,12 @@ impl OhosInstallerEngine {
         self.set_progress(80, "正在初始化运行环境沙箱...");
         self.ensure_target_sandbox_dir(addr, &bundle);
 
-        if is_primary_root {
-            if let Err(e) = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot) {
-                if let Some(h) = pusher_handle.take() {
-                    let _ = h.join();
-                }
-                let _ = fs::remove_dir_all(&sim_work);
-                return Err(e);
+        if let Err(e) = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot, target_root_rel) {
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
             }
+            let _ = fs::remove_dir_all(&sim_work);
+            return Err(e);
         }
 
         if let Some(h) = pusher_handle.take() {
@@ -3495,9 +3690,12 @@ impl OhosInstallerEngine {
                         let _ = fs::create_dir_all(parent);
                     }
                     let local_str = local_dst.to_string_lossy().to_string();
+                    let active_root = self.active_vm_root_rel();
+                    let active_root_dev = Self::device_root_path(&active_root);
+                    let active_sysroot_dev = Self::device_sysroot_path(&active_root);
                     for remote_prefix in [
-                        "data/storage/el2/base/files/ios-root",
-                        "data/storage/el2/base/files/sysroot",
+                        active_root_dev.as_str(),
+                        active_sysroot_dev.as_str(),
                     ] {
                         let remote = format!("{remote_prefix}/{rel}");
                         let _ = self.run_hdc(Some(a), &["file", "recv", "-b", &bundle, &remote, &local_str]);
@@ -3585,6 +3783,8 @@ impl OhosInstallerEngine {
             '{remote_root}/sbin' \
             '{remote_root}/Developer' \
             '{remote_root}/var' \
+            '{remote_root}/rootfs.erofs' \
+            '{remote_root}/rootfs.pack' \
             '{remote_root}/tmp' \
             '{remote_root}/etc' \
             '{remote_root}/private/var/staged_system_apps' \
@@ -3636,7 +3836,7 @@ impl OhosInstallerEngine {
                     );
                     let mut last_err = String::new();
                     let mut unpacked = false;
-                    for attempt in 1..=2 {
+                    for attempt in 1..=5 {
                         let unpack_out = unpack_engine.run_hdc(
                             Some(&unpack_addr),
                             &["shell", "-b", &unpack_bundle, &tar_cmd],
@@ -3656,7 +3856,7 @@ impl OhosInstallerEngine {
                                     trimmed.to_string()
                                 };
                                 let conflicts = Self::extract_tar_dir_conflicts(trimmed);
-                                if attempt == 1 && !conflicts.is_empty() {
+                                if attempt < 5 && !conflicts.is_empty() {
                                     unpack_engine.push_log(format!(
                                         "[WARN] 分片 #{shard_idx} 解压遇到目录/符号链接冲突 ({})，正在清理后重试...",
                                         conflicts.join(", ")
@@ -3716,6 +3916,44 @@ impl OhosInstallerEngine {
             for (shard_idx, shard_path, entries, bytes) in rx {
                 if upload_err.is_some() {
                     let _ = fs::remove_file(&shard_path);
+                    continue;
+                }
+                // Fast single-file standard EROFS path: push directly into `<remote_root>/rootfs.erofs`
+                // in one `hdc file send` with zero `tar -xmof` and zero small-file creation!
+                if shard_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "rootfs.erofs")
+                {
+                    let remote_pack = format!("{remote_root_owned}/rootfs.erofs");
+                    let shard_str = shard_path.to_string_lossy().to_string();
+                    let _ = engine.run_hdc(
+                        Some(&addr_owned),
+                        &["shell", "-b", &bundle_owned, &format!("mkdir -p '{remote_root_owned}'")],
+                    );
+                    let send_res = engine.run_hdc(
+                        Some(&addr_owned),
+                        &["file", "send", "-b", &bundle_owned, &shard_str, &remote_pack],
+                    );
+                    let _ = fs::remove_file(&shard_path);
+                    match send_res {
+                        Ok(out) if !out.contains("[Fail]") => {
+                            engine.push_log(format!(
+                                "synced standard EROFS {log_tag} -> {remote_pack} ({entries} entries, {:.1} MB)",
+                                bytes as f64 / (1024.0 * 1024.0)
+                            ));
+                        }
+                        Ok(out) => {
+                            let err = format!("推送 rootfs.erofs 失败: {}", out.trim());
+                            engine.push_log(format!("[ERROR] {err}"));
+                            upload_err = Some(err);
+                        }
+                        Err(e) => {
+                            let err = format!("推送 rootfs.erofs 失败: {e}");
+                            engine.push_log(format!("[ERROR] {err}"));
+                            upload_err = Some(err);
+                        }
+                    }
                     continue;
                 }
                 let Ok(slot) = slot_rx.recv() else {
@@ -3778,8 +4016,28 @@ impl OhosInstallerEngine {
         shard_idx: usize,
         shard_path: &Path,
     ) -> Result<(), String> {
-        let remote_shard = "data/storage/el2/base/files/.ios-root-shard.tar";
+        let active_root_dev = Self::device_root_path(&self.active_vm_root_rel());
+        let is_erofs = shard_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.ends_with(".erofs"))
+            .unwrap_or(false);
         let shard_str = shard_path.to_string_lossy().to_string();
+        if is_erofs {
+            let remote_erofs = format!("{active_root_dev}/rootfs.erofs");
+            let send_out = self.run_hdc(
+                Some(addr),
+                &["file", "send", "-b", bundle, &shard_str, &remote_erofs],
+            )?;
+            if send_out.contains("[Fail]") {
+                return Err(format!(
+                    "推送 EROFS 只读镜像 (rootfs.erofs) 失败: {}",
+                    send_out.trim()
+                ));
+            }
+            return Ok(());
+        }
+        let remote_shard = "data/storage/el2/base/files/.ios-root-shard.tar";
         let send_out = self.run_hdc(
             Some(addr),
             &["file", "send", "-b", bundle, &shard_str, remote_shard],
@@ -3791,11 +4049,11 @@ impl OhosInstallerEngine {
             ));
         }
         let tar_cmd = format!(
-            "tar -xmof '{remote_shard}' -C data/storage/el2/base/files/ios-root 2>&1; rc=$?; if [ $rc -eq 0 ]; then rm -f '{remote_shard}' && echo HM_TAR_OK; else echo \"HM_TAR_ERR rc=$rc\"; fi"
+            "tar -xmof '{remote_shard}' -C '{active_root_dev}' 2>&1; rc=$?; if [ $rc -eq 0 ]; then rm -f '{remote_shard}' && echo HM_TAR_OK; else echo \"HM_TAR_ERR rc=$rc\"; fi"
         );
         let mut last_err = String::new();
         let mut unpacked = false;
-        for attempt in 1..=2 {
+        for attempt in 1..=5 {
             match self.run_hdc(Some(addr), &["shell", "-b", bundle, &tar_cmd]) {
                 Ok(out) if !out.contains("[Fail]") && out.contains("HM_TAR_OK") => {
                     unpacked = true;
@@ -3810,7 +4068,7 @@ impl OhosInstallerEngine {
                         trimmed.to_string()
                     };
                     let conflicts = Self::extract_tar_dir_conflicts(trimmed);
-                    if attempt == 1 && !conflicts.is_empty() {
+                    if attempt < 5 && !conflicts.is_empty() {
                         self.push_log(format!(
                             "[WARN] 分片 #{shard_idx} 解压遇到目录/符号链接冲突 ({})，正在清理后重试...",
                             conflicts.join(", ")
@@ -3818,7 +4076,7 @@ impl OhosInstallerEngine {
                         self.remove_tar_dir_conflicts(
                             addr,
                             bundle,
-                            "data/storage/el2/base/files/ios-root",
+                            &active_root_dev,
                             &conflicts,
                         );
                         continue;
@@ -3992,7 +4250,14 @@ impl OhosInstallerEngine {
         )
     }
 
-    fn sync_sysroot_to_sandbox(&self, addr: &str, bundle: &str, sysroot: &Path) -> Result<(), String> {
+    fn sync_sysroot_to_sandbox(
+        &self,
+        addr: &str,
+        bundle: &str,
+        sysroot: &Path,
+        target_root_rel: &str,
+    ) -> Result<(), String> {
+        let remote_sysroot = Self::device_sysroot_path(target_root_rel);
         let mut small_files: Vec<(PathBuf, String)> = Vec::new();
         for name in ["cache-data.pack.json", "cache-info.json"] {
             let p = sysroot.join(name);
@@ -4023,7 +4288,7 @@ impl OhosInstallerEngine {
 
         let _ = self.run_hdc(
             Some(addr),
-            &["shell", "-b", bundle, "mkdir", "-p", "data/storage/el2/base/files/sysroot"],
+            &["shell", "-b", bundle, "mkdir", "-p", &remote_sysroot],
         );
 
         // 1. Push large cache-data.pack directly with exact byte-size verification,
@@ -4033,18 +4298,18 @@ impl OhosInstallerEngine {
         let data_pack = sysroot.join("cache-data.pack");
         if data_pack.is_file() {
             let local_size = fs::metadata(&data_pack).map(|m| m.len()).unwrap_or(0);
-            let remote = "data/storage/el2/base/files/sysroot/cache-data.pack";
+            let remote = format!("{remote_sysroot}/cache-data.pack");
             let _ = self.run_hdc(
                 Some(addr),
                 &[
                     "shell",
                     "-b",
                     bundle,
-                    "rm -f data/storage/el2/base/files/sysroot/cache-data.pack.tmp",
+                    &format!("rm -f '{remote_sysroot}/cache-data.pack.tmp'"),
                 ],
             );
             let local_meta = fs::read_to_string(sysroot.join("cache-data.pack.json")).ok();
-            let remote_size = self.remote_file_size(addr, bundle, remote);
+            let remote_size = self.remote_file_size(addr, bundle, &remote);
             let remote_meta = self
                 .run_hdc(
                     Some(addr),
@@ -4052,7 +4317,7 @@ impl OhosInstallerEngine {
                         "shell",
                         "-b",
                         bundle,
-                        "cat data/storage/el2/base/files/sysroot/cache-data.pack.json 2>/dev/null",
+                        &format!("cat '{remote_sysroot}/cache-data.pack.json' 2>/dev/null"),
                     ],
                 )
                 .ok();
@@ -4065,23 +4330,23 @@ impl OhosInstallerEngine {
                 };
             if already_intact {
                 self.push_log(format!(
-                    "cache-data.pack already intact ({local_size} bytes), skipping re-transfer"
+                    "cache-data.pack already intact in {remote_sysroot} ({local_size} bytes), skipping re-transfer"
                 ));
             } else {
                 self.set_progress(96, "正在同步 cache-data.pack...");
                 let lstr = data_pack.to_string_lossy().to_string();
                 let out =
-                    self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, remote])?;
+                    self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, &remote])?;
                 if out.contains("[Fail]") {
                     return Err(format!("推送 {remote} 失败: {}", out.trim()));
                 }
-                let got_size = self.remote_file_size(addr, bundle, remote).unwrap_or(0);
+                let got_size = self.remote_file_size(addr, bundle, &remote).unwrap_or(0);
                 if local_size == 0 || got_size != local_size {
                     return Err(format!(
                         "推送 cache-data.pack 不完整（预期 {local_size} 字节，实际 {got_size} 字节），请重试"
                     ));
                 }
-                self.push_log(format!("synced cache-data.pack ({got_size} bytes verified)"));
+                self.push_log(format!("synced {remote} ({got_size} bytes verified)"));
             }
         }
 
@@ -4100,20 +4365,18 @@ impl OhosInstallerEngine {
             if tar_ok {
                 self.set_progress(98, "正在推送并解压系统资源包...");
                 let lstr = tar_local.to_string_lossy().to_string();
-                let remote_tar = "data/storage/el2/base/files/sysroot/sysroot-files.tar";
+                let remote_tar = format!("{remote_sysroot}/sysroot-files.tar");
                 let send_out =
-                    self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, remote_tar]);
+                    self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, &remote_tar]);
                 let _ = fs::remove_file(&tar_local);
                 if let Ok(out) = send_out {
                     if !out.contains("[Fail]") {
+                        let untar_cmd = format!(
+                            "tar -xmof '{remote_tar}' -C '{remote_sysroot}' 2>&1 && rm -f '{remote_tar}' && echo HM_TAR_OK"
+                        );
                         let untar = self.run_hdc(
                             Some(addr),
-                            &[
-                                "shell",
-                                "-b",
-                                bundle,
-                                "tar -xmof data/storage/el2/base/files/sysroot/sysroot-files.tar -C data/storage/el2/base/files/sysroot 2>&1 && rm -f data/storage/el2/base/files/sysroot/sysroot-files.tar && echo HM_TAR_OK",
-                            ],
+                            &["shell", "-b", bundle, &untar_cmd],
                         );
                         if let Ok(u) = untar {
                             if !u.contains("[Fail]") && u.contains("HM_TAR_OK") {
@@ -4123,7 +4386,7 @@ impl OhosInstallerEngine {
                         if !extracted {
                             let _ = self.run_hdc(
                                 Some(addr),
-                                &["shell", "-b", bundle, "rm -f data/storage/el2/base/files/sysroot/sysroot-files.tar"],
+                                &["shell", "-b", bundle, &format!("rm -f '{remote_tar}'")],
                             );
                         }
                     }
@@ -4140,7 +4403,7 @@ impl OhosInstallerEngine {
                             .unwrap_or("file");
                         self.set_progress(pct, format!("正在同步系统资源 ({}/{total}): {leaf}", idx + 1));
                     }
-                    let remote = format!("data/storage/el2/base/files/sysroot/{rel}");
+                    let remote = format!("{remote_sysroot}/{rel}");
                     if let Some(parent) = Path::new(&remote).parent() {
                         let pstr = parent.to_string_lossy().to_string();
                         let _ = self.run_hdc(Some(addr), &["shell", "-b", bundle, "mkdir", "-p", &pstr]);
@@ -4840,12 +5103,13 @@ impl OhosInstallerEngine {
                 let _ = fs::remove_file(&ctr_tar);
                 if let Ok(out) = send_ctr {
                     if !out.contains("[Fail]") {
+                        let active_root_dev = Self::device_root_path(&self.active_vm_root_rel());
                         let cmd = format!(
-                            "mkdir -p 'data/storage/el2/base/files/ios-root/{b_rel}' 'data/storage/el2/base/files/ios-root/{d_rel}/Documents' 'data/storage/el2/base/files/ios-root/{d_rel}/Library/Caches' 'data/storage/el2/base/files/ios-root/{d_rel}/Library/Preferences' 'data/storage/el2/base/files/ios-root/{d_rel}/tmp' && tar -xmof '{remote_ctr_tar}' -C data/storage/el2/base/files/ios-root && rm -f '{remote_ctr_tar}' data/storage/el2/base/files/ios-root/private/var/mobile/Library/Caches/*.csstore data/storage/el2/base/files/ios-root/private/var/db/lsd/*.csstore"
+                            "mkdir -p '{active_root_dev}/{b_rel}' '{active_root_dev}/{d_rel}/Documents' '{active_root_dev}/{d_rel}/Library/Caches' '{active_root_dev}/{d_rel}/Library/Preferences' '{active_root_dev}/{d_rel}/tmp' && tar -xmof '{remote_ctr_tar}' -C '{active_root_dev}' && rm -f '{remote_ctr_tar}' '{active_root_dev}'/private/var/mobile/Library/Caches/*.csstore '{active_root_dev}'/private/var/db/lsd/*.csstore"
                         );
                         let _ = self.run_hdc(Some(addr), &["shell", "-b", host_bundle, &cmd]);
                         self.push_log(format!(
-                            "registered ios-root user container -> {b_rel}/{bundle_directory}"
+                            "registered {active_root_dev} user container -> {b_rel}/{bundle_directory}"
                         ));
                     }
                 }
@@ -4893,6 +5157,59 @@ impl OhosInstallerEngine {
             return self.run_hdc(Some(&dev.addr), &args);
         }
         if !module_name.is_empty() && !ability_name.is_empty() {
+            if module_name == "harmonios" && ability_name == "HarmoniosAbility" {
+                let active_root = self.active_vm_root_rel();
+                let active_os = self.active_vm_os_type();
+                let (cache_mod, systm_mod) = vm_slot_hsp_modules(&active_root);
+                // Force-stop before switching VM instances so the host process loads
+                // the target VM's isolated `ioscache` / `iossystm` HSP cleanly.
+                let cur_vm_json = self
+                    .run_hdc(
+                        Some(&dev.addr),
+                        &[
+                            "shell",
+                            "-b",
+                            &bundle,
+                            "cat data/storage/el2/base/files/active_vm.json 2>/dev/null",
+                        ],
+                    )
+                    .unwrap_or_default();
+                let desired_root_param = if Self::is_primary_root_rel(&active_root) {
+                    String::new()
+                } else {
+                    active_root.clone()
+                };
+                if !cur_vm_json.is_empty()
+                    && (!cur_vm_json.contains(&format!("\"cacheModule\":\"{cache_mod}\""))
+                        || !cur_vm_json.contains(&format!("\"rootDir\":\"{desired_root_param}\"")))
+                {
+                    self.force_stop_target_bundle(&dev.addr);
+                }
+                let args = vec![
+                    "shell",
+                    "aa",
+                    "start",
+                    "-b",
+                    &bundle,
+                    "-m",
+                    module_name,
+                    "-a",
+                    ability_name,
+                    "--ps",
+                    "vmOsType",
+                    &active_os,
+                    "--ps",
+                    "vmRootDir",
+                    &desired_root_param,
+                    "--ps",
+                    "vmCacheModule",
+                    &cache_mod,
+                    "--ps",
+                    "vmSystmModule",
+                    &systm_mod,
+                ];
+                return self.run_hdc(Some(&dev.addr), &args);
+            }
             let args = vec![
                 "shell",
                 "aa",
@@ -4990,25 +5307,28 @@ impl OhosInstallerEngine {
 
         // 2. Remove the user app's container under `ios-root/private/var/containers/Bundle/Application/<UUID>`
         //    and clear LaunchServices `.csstore` caches so iOS SpringBoard updates immediately.
+        let active_root_rel = self.active_vm_root_rel();
+        let active_root_dev = Self::device_root_path(&active_root_rel);
+        let active_icons_dev = Self::device_icons_path(&active_root_rel);
         if !resolved_uuid.is_empty()
             && !resolved_uuid.contains('/')
             && !resolved_uuid.contains("..")
         {
             let rm_cmd = format!(
-                "rm -rf 'data/storage/el2/base/files/ios-root/private/var/containers/Bundle/Application/{resolved_uuid}' && rm -f data/storage/el2/base/files/ios-root/private/var/mobile/Library/Caches/*.csstore data/storage/el2/base/files/ios-root/private/var/db/lsd/*.csstore"
+                "rm -rf '{active_root_dev}/private/var/containers/Bundle/Application/{resolved_uuid}' && rm -f '{active_root_dev}'/private/var/mobile/Library/Caches/*.csstore '{active_root_dev}'/private/var/db/lsd/*.csstore"
             );
             let _ = self.run_hdc(Some(&dev.addr), &["shell", "-b", &bundle, &rm_cmd]);
         }
         if !resolved_bid.is_empty() {
             let icon_file = crate::ios_root_apps::sanitize_icon_filename(&resolved_bid);
-            let _ = fs::remove_file(self.files_dir.join("guest-icons").join(&icon_file));
+            let _ = fs::remove_file(self.local_icons_dir_for(&active_root_rel).join(&icon_file));
             let _ = self.run_hdc(
                 Some(&dev.addr),
                 &[
                     "shell",
                     "-b",
                     &bundle,
-                    &format!("rm -f 'data/storage/el2/base/files/guest-icons/{icon_file}'"),
+                    &format!("rm -f '{active_icons_dev}/{icon_file}'"),
                 ],
             );
         }
@@ -5735,20 +6055,21 @@ impl OhosInstallerEngine {
         let cfg_local = feat_dir.join("features.json");
         let cfg_json = serde_json::to_string_pretty(flags).map_err(|e| e.to_string())?;
         fs::write(&cfg_local, cfg_json).map_err(|e| e.to_string())?;
+        let active_root_dev = Self::device_root_path(&self.active_vm_root_rel());
         let _ = self.run_hdc(
             Some(addr),
             &[
                 "shell",
                 "-b",
                 bundle,
-                "mkdir -p data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios",
+                &format!("mkdir -p '{active_root_dev}/System/Library/Caches/harmonios'"),
             ],
         );
-        let cfg_remote = "data/storage/el2/base/files/ios-root/System/Library/Caches/harmonios/features.json";
+        let cfg_remote = format!("{active_root_dev}/System/Library/Caches/harmonios/features.json");
         let cfg_local_str = cfg_local.to_string_lossy().to_string();
         let send_cfg = self.run_hdc(
             Some(addr),
-            &["file", "send", "-b", bundle, &cfg_local_str, cfg_remote],
+            &["file", "send", "-b", bundle, &cfg_local_str, &cfg_remote],
         )?;
         let _ = fs::remove_file(&cfg_local);
         if send_cfg.contains("[Fail]") {
@@ -6167,7 +6488,11 @@ fn parse_all_guest_bundle_modules(dump: &str) -> Vec<(String, String)> {
     out
 }
 
-fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool) {
+fn parse_bm_dump(
+    dump: &str,
+    expected_cache_mod: &str,
+    expected_systm_mod: &str,
+) -> (u32, bool, bool, bool, bool) {
     let start = match dump.find('{') {
         Some(idx) => idx,
         None => return (0, false, false, false, false),
@@ -6192,12 +6517,16 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, bool) {
     if let Some(modules) = root.get("hapModuleInfos").and_then(|v| v.as_array()) {
         for m in modules {
             let name = m.get("moduleName").and_then(|v| v.as_str()).unwrap_or("");
-            match name {
-                "harmonios" => has_launcher = true,
-                "hmruntime" => has_runtime = true,
-                "ioscache" => has_ioscache = true,
-                "iossystm" => has_iossystm = true,
-                _ => {}
+            if name == "harmonios" {
+                has_launcher = true;
+            } else if name == "hmruntime" {
+                has_runtime = true;
+            }
+            if name == expected_cache_mod {
+                has_ioscache = true;
+            }
+            if name == expected_systm_mod {
+                has_iossystm = true;
             }
         }
     }

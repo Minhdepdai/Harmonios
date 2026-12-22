@@ -34,13 +34,28 @@ bool hm_resolve_ios_cache(HmResolvedIosCache &out, std::string &error)
     static HmResolvedIosCache cached {};
     static std::string cachedErr;
     std::call_once(once, [] {
-        static const char *const kCacheCandidates[] = {
-            "libhm_ioscache.so",
-            "/data/storage/el1/bundle/libs/arm64/libhm_ioscache.so",
-            "/data/storage/el1/bundle/ioscache/libs/arm64/libhm_ioscache.so",
-        };
-        void *handle = OpenCandidateLibrary(kCacheCandidates, sizeof(kCacheCandidates) / sizeof(kCacheCandidates[0]),
-            RTLD_NOW | RTLD_GLOBAL);
+        void *handle = nullptr;
+        const char *envSlot = std::getenv("HM_VM_SLOT");
+        if (envSlot && envSlot[0]) {
+            const std::string soname = std::string("libhm_ioscache_") + envSlot + ".so";
+            const std::string absPath = std::string("/data/storage/el1/bundle/libs/arm64/") + soname;
+            const char *cands[] = { soname.c_str(), absPath.c_str() };
+            handle = OpenCandidateLibrary(cands, 2, RTLD_NOW | RTLD_GLOBAL);
+            if (!handle) {
+                const char *dlErr = dlerror();
+                cachedErr = std::string("dlopen-ioscache-scoped-failed(") + soname + "):" +
+                    (dlErr && dlErr[0] ? dlErr : "unknown");
+                return;
+            }
+        } else {
+            static const char *const kCacheCandidates[] = {
+                "libhm_ioscache.so",
+                "/data/storage/el1/bundle/libs/arm64/libhm_ioscache.so",
+                "/data/storage/el1/bundle/ioscache/libs/arm64/libhm_ioscache.so",
+            };
+            handle = OpenCandidateLibrary(kCacheCandidates, sizeof(kCacheCandidates) / sizeof(kCacheCandidates[0]),
+                RTLD_NOW | RTLD_GLOBAL);
+        }
         if (!handle) {
             const char *dlErr = dlerror();
             cachedErr = dlErr && dlErr[0] ? std::string("dlopen-ioscache-failed:") + dlErr : "dlopen-ioscache-failed";
@@ -124,14 +139,22 @@ const HmResolvedIosBoot *hm_resolve_ios_boot(std::string &error)
             handle = dlopen("libhm_iosboot.so", RTLD_NOW | RTLD_LOCAL);
         }
 #else
-        static const char *const kBootCandidates[] = {
-            "libhm_iosboot.so",
-            "/data/storage/el1/bundle/libs/arm64/libhm_iosboot.so",
-            "/data/storage/el1/bundle/ioscache/libs/arm64/libhm_iosboot.so",
-            "/data/storage/el1/bundle/iossystm/libs/arm64/libhm_iosboot.so",
-        };
-        handle = OpenCandidateLibrary(kBootCandidates, sizeof(kBootCandidates) / sizeof(kBootCandidates[0]),
-            RTLD_NOW | RTLD_LOCAL);
+        const char *envSlot = std::getenv("HM_VM_SLOT");
+        if (envSlot && envSlot[0]) {
+            const std::string soname = std::string("libhm_iosboot_") + envSlot + ".so";
+            const std::string absPath = std::string("/data/storage/el1/bundle/libs/arm64/") + soname;
+            const char *cands[] = { soname.c_str(), absPath.c_str() };
+            handle = OpenCandidateLibrary(cands, 2, RTLD_NOW | RTLD_LOCAL);
+        } else {
+            static const char *const kBootCandidates[] = {
+                "libhm_iosboot.so",
+                "/data/storage/el1/bundle/libs/arm64/libhm_iosboot.so",
+                "/data/storage/el1/bundle/ioscache/libs/arm64/libhm_iosboot.so",
+                "/data/storage/el1/bundle/iossystm/libs/arm64/libhm_iosboot.so",
+            };
+            handle = OpenCandidateLibrary(kBootCandidates, sizeof(kBootCandidates) / sizeof(kBootCandidates[0]),
+                RTLD_NOW | RTLD_LOCAL);
+        }
 #endif
         if (!handle) {
             const char *dlErr = dlerror();

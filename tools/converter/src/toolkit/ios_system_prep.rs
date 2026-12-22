@@ -2565,7 +2565,7 @@ pub fn patch_ios_simulator_targets(
         let mut extracted_new: Vec<(String, PathBuf)> = Vec::new();
         let mut seen_new_paths: BTreeSet<String> = existing_guest_paths.clone();
         if wants_full_rootfs {
-            super::emit_progress(45, "全量补齐 RootFS 系统目录（跳过重复/体积黑名单）...");
+            super::emit_progress(45, "全量补齐 RootFS 系统目录...");
             let _ = extract_full_rootfs_from_readers(
                 &mut root_readers,
                 &ios_root,
@@ -3155,7 +3155,7 @@ pub fn extract_incremental_rootfs_from_ipsw(
             .and_then(|n| n.to_str())
             .unwrap_or("image.dmg.aea");
         let dmg_path = work_dir.join(leaf.trim_end_matches(".aea"));
-        super::emit_progress(base_pct, &format!("正在流式解密 {label} 镜像（增量比对）..."));
+        super::emit_progress(base_pct, &format!("正在解密 {label} 镜像（增量比对）..."));
         super::aea_decrypt::decrypt_aea_from_ipsw_member(
             ipsw_path,
             &member,
@@ -3391,7 +3391,38 @@ struct StreamingTarShardWriter<'a> {
     manifest_out: Option<std::io::BufWriter<File>>,
     manifest_count: u64,
     copy_buf: Vec<u8>,
+    pack_writer: Option<super::rootfs_pack::RootfsPackWriter>,
+    force_tar_mode: bool,
     on_shard: RootfsShardCallback<'a>,
+}
+
+/// Files that host-side ArkTS / C++ / installer inspect directly on host disk
+/// (outside guest VFS). Everything else (~350k+ read-only system files) is packed
+/// sequentially into single-file `rootfs.pack` with zero small-file creation!
+fn needs_host_disk_file(guest_rel: &str) -> bool {
+    let rel = guest_rel.trim_matches('/');
+    if rel == "sbin/launchd"
+        || rel == "var"
+        || rel == "etc"
+        || rel == "tmp"
+        || rel == "System/Library/CoreServices/SystemVersion.plist"
+        || rel == "System/Library/xpc/launchd.plist"
+        || rel.starts_with("System/Library/Caches/harmonios/")
+        || rel.starts_with("System/Library/MediaCapture/")
+        || rel.starts_with("private/var/")
+    {
+        return true;
+    }
+    // Keep top-level `/Applications/*.app/Info.plist` on host disk so the installer's
+    // `discover_ios_root_apps` can list system apps quickly without parsing `rootfs.pack`.
+    if let Some(rest) = rel.strip_prefix("Applications/") {
+        if let Some((app_dir, leaf)) = rest.split_once('/') {
+            if app_dir.ends_with(".app") && leaf == "Info.plist" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl<'a> StreamingTarShardWriter<'a> {
@@ -3440,8 +3471,16 @@ impl<'a> StreamingTarShardWriter<'a> {
             manifest_out,
             manifest_count: 0,
             copy_buf: vec![0u8; 256 * 1024],
+            pack_writer: None,
+            force_tar_mode: false,
             on_shard,
         })
+    }
+
+    fn enable_rootfs_pack(&mut self) -> Result<()> {
+        let pack_path = self.shard_dir.join("rootfs.erofs");
+        self.pack_writer = Some(super::rootfs_pack::RootfsPackWriter::create(&pack_path)?);
+        Ok(())
     }
 
     /// Check whether writing a regular file or virtual symlink at `guest_rel` is
@@ -3556,6 +3595,15 @@ impl<'a> StreamingTarShardWriter<'a> {
     }
 
     fn write_tar_bytes(&mut self, guest_rel: &str, mode: u32, data: &[u8]) -> Result<()> {
+        if !self.force_tar_mode && !needs_host_disk_file(guest_rel) {
+            if let Some(ref mut pw) = self.pack_writer {
+                pw.add_file_bytes(guest_rel, data, mode, 0)?;
+                self.total_entries += 1;
+                self.total_bytes += data.len() as u64;
+                self.record_manifest(guest_rel);
+                return Ok(());
+            }
+        }
         if !self.claim_file_path(guest_rel) {
             return Ok(());
         }
@@ -3597,6 +3645,16 @@ impl<'a> StreamingTarShardWriter<'a> {
     }
 
     fn write_tar_spill_file(&mut self, guest_rel: &str, mode: u32, path: &Path, size: u64) -> Result<()> {
+        if !self.force_tar_mode && !needs_host_disk_file(guest_rel) {
+            if let Some(ref mut pw) = self.pack_writer {
+                let mut src = File::open(path).map_err(|e| format!("open spill {}: {e}", path.display()))?;
+                pw.add_file_from_reader(guest_rel, &mut src, mode, 0)?;
+                self.total_entries += 1;
+                self.total_bytes += size;
+                self.record_manifest(guest_rel);
+                return Ok(());
+            }
+        }
         if !self.claim_file_path(guest_rel) {
             return Ok(());
         }
@@ -3661,6 +3719,13 @@ impl<'a> StreamingTarShardWriter<'a> {
     }
 
     fn write_tar_dir(&mut self, guest_rel: &str, mode: u32) -> Result<()> {
+        if !self.force_tar_mode && !needs_host_disk_file(guest_rel) {
+            if let Some(ref mut pw) = self.pack_writer {
+                pw.add_dir(guest_rel, mode, 0)?;
+                self.total_entries += 1;
+                return Ok(());
+            }
+        }
         if !self.claim_dir_path(guest_rel) {
             return Ok(());
         }
@@ -3683,6 +3748,14 @@ impl<'a> StreamingTarShardWriter<'a> {
     }
 
     fn write_virtual_symlink(&mut self, guest_rel: &str, target: &str) -> Result<()> {
+        if !self.force_tar_mode && !needs_host_disk_file(guest_rel) {
+            if let Some(ref mut pw) = self.pack_writer {
+                pw.add_symlink(guest_rel, target, 0)?;
+                self.total_entries += 1;
+                self.record_manifest(guest_rel);
+                return Ok(());
+            }
+        }
         let mut payload =
             Vec::with_capacity(ipsw_fs::HM_VIRTUAL_SYMLINK_MAGIC.len() + target.len());
         payload.extend_from_slice(ipsw_fs::HM_VIRTUAL_SYMLINK_MAGIC);
@@ -3697,6 +3770,14 @@ impl<'a> StreamingTarShardWriter<'a> {
         if !base.is_dir() {
             return Ok(());
         }
+        let prev_force = self.force_tar_mode;
+        self.force_tar_mode = true;
+        let res = self.pack_local_dir_inner(base);
+        self.force_tar_mode = prev_force;
+        res
+    }
+
+    fn pack_local_dir_inner(&mut self, base: &Path) -> Result<()> {
         let mut stack = vec![(base.to_path_buf(), String::new())];
         while let Some((dir, prefix)) = stack.pop() {
             super::check_cancelled()?;
@@ -3763,6 +3844,11 @@ impl<'a> StreamingTarShardWriter<'a> {
 
     fn finish(mut self) -> Result<(u64, u64)> {
         self.flush_shard()?;
+        if let Some(pw) = self.pack_writer.take() {
+            super::emit_progress(96, "正在封装标准只读 EROFS 镜像 (rootfs.erofs)...");
+            let stats = pw.finish()?;
+            (self.on_shard)(0, stats.path, stats.entry_count as u64, stats.total_bytes)?;
+        }
         if let Some(mut mw) = self.manifest_out.take() {
             if self.manifest_count > 0 && mw.flush().is_ok() {
                 ipsw_fs::drop_file_page_cache(mw.get_ref());
@@ -3824,6 +3910,33 @@ pub fn build_unified_environment_from_ipsw_streaming<'a>(
         version_code,
         shard_pipeline,
         false,
+        "iossystm",
+    )
+}
+
+/// Variant of [`build_unified_environment_from_ipsw_streaming`] targeting a custom
+/// 8-byte system HSP module name (e.g. `"hms_a3f2"` for an isolated secondary VM).
+#[allow(clippy::too_many_arguments)]
+pub fn build_unified_environment_from_ipsw_streaming_for_module<'a>(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    sim_out_dir: &Path,
+    template_ioscache_hsp: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
+    systm_module_name: &str,
+) -> Result<UnifiedEnvBuildResult> {
+    build_unified_environment_from_ipsw_streaming_impl(
+        ipsw_path,
+        sysroot_dir,
+        sim_out_dir,
+        template_ioscache_hsp,
+        host_bundle_name,
+        version_code,
+        shard_pipeline,
+        false,
+        systm_module_name,
     )
 }
 
@@ -4146,7 +4259,7 @@ pub fn extract_selected_rootfs_from_ipsw_streaming<'a>(
     if need_system_os {
         if let Some(sys_member) = summary.system_os_member.as_deref() {
             super::check_cancelled()?;
-            super::emit_progress(8, "正在挂载 SystemOS 镜像（按需块解密）...");
+            super::emit_progress(8, "正在挂载 SystemOS 镜像...");
             let (mut sys_reader, sys_tmp) = ipsw_fs::ApfsReader::open_ipsw_member(
                 ipsw_path,
                 sys_member,
@@ -4312,6 +4425,29 @@ pub fn build_iossystm_only_from_ipsw_streaming<'a>(
     version_code: u32,
     shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
 ) -> Result<UnifiedEnvBuildResult> {
+    build_iossystm_only_from_ipsw_streaming_for_module(
+        ipsw_path,
+        sysroot_dir,
+        sim_out_dir,
+        template_ioscache_hsp,
+        host_bundle_name,
+        version_code,
+        shard_pipeline,
+        "iossystm",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_iossystm_only_from_ipsw_streaming_for_module<'a>(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    sim_out_dir: &Path,
+    template_ioscache_hsp: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
+    systm_module_name: &str,
+) -> Result<UnifiedEnvBuildResult> {
     if !sysroot_dir.join("libhm_ioscache.so").is_file() {
         return Err("本地缺少 libhm_ioscache.so，请先单独更新「共享缓存 (ioscache)」或执行完整安装".into());
     }
@@ -4334,6 +4470,7 @@ pub fn build_iossystm_only_from_ipsw_streaming<'a>(
         .clone()
         .or_else(|| summary.rootfs_member.clone())
         .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
+    let rootfs_same_as_sys = summary.rootfs_member.as_deref() == Some(sys_member.as_str());
 
     // Pass 1: Mount SystemOS on-demand, extract dyld_shared_cache + minimal staged binaries only.
     super::emit_progress(6, "正在挂载 SystemOS 提取共享缓存与符号...");
@@ -4365,9 +4502,16 @@ pub fn build_iossystm_only_from_ipsw_streaming<'a>(
         &primary_cache,
         Some(&mut sys_readers[0]),
     )?;
-    drop(sys_readers);
-    if let Some(tmp_dmg) = sys_tmp_dmg {
-        let _ = fs::remove_file(&tmp_dmg);
+    let mut rf_readers: Vec<ipsw_fs::ApfsReader> = Vec::new();
+    let mut rf_dmg_opt: Option<PathBuf> = None;
+    if rootfs_same_as_sys {
+        rf_readers.extend(sys_readers);
+        rf_dmg_opt = sys_tmp_dmg;
+    } else {
+        drop(sys_readers);
+        if let Some(tmp_dmg) = sys_tmp_dmg {
+            let _ = fs::remove_file(&tmp_dmg);
+        }
     }
 
     super::check_cancelled()?;
@@ -4376,31 +4520,34 @@ pub fn build_iossystm_only_from_ipsw_streaming<'a>(
     // Pass 2: Mount RootFS and ONLY extract Mach-O executables + plists needed for AOT compilation.
     let mut extracted_execs: Vec<(String, PathBuf)> = Vec::new();
     let mut system_apps_extracted = 0usize;
-    let mut rf_readers: Vec<ipsw_fs::ApfsReader> = Vec::new();
-    let mut rf_dmg_opt: Option<PathBuf> = None;
 
     if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
         super::emit_progress(30, "正在按需提取系统守护进程与扩展可执行文件...");
-        let (mut rf_reader, tmp_rf) = ipsw_fs::ApfsReader::open_ipsw_member(
-            ipsw_path,
-            rootfs_member,
-            &fcs_cache,
-            &work_dir,
-            |_, _| {},
-        )?;
-        let sys_apps_dir = sysroot_dir.join("system_apps");
-        let has_cached_sys_apps = sys_apps_dir.is_dir()
-            && fs::read_dir(&sys_apps_dir)
-                .map(|mut rd| rd.next().is_some())
-                .unwrap_or(false);
-        if !has_cached_sys_apps {
-            super::emit_progress(34, "正在提取系统应用可执行文件...");
-            system_apps_extracted =
-                ipsw_fs::extract_system_apps_from_reader(&mut rf_reader, &sys_apps_dir)?;
+        if !rootfs_same_as_sys {
+            let (rf_reader, tmp_rf) = ipsw_fs::ApfsReader::open_ipsw_member(
+                ipsw_path,
+                rootfs_member,
+                &fcs_cache,
+                &work_dir,
+                |_, _| {},
+            )?;
+            rf_readers.push(rf_reader);
+            rf_dmg_opt = tmp_rf;
         }
-        // Extract ONLY files matching `needs_local_ios_root_stage` (skips ~99.5% of RootFS!).
-        for vol_idx in 0..rf_reader.volumes().len() {
-            let _ = rf_reader.extract_volume_streaming(
+        if let Some(rf_reader) = rf_readers.first_mut() {
+            let sys_apps_dir = sysroot_dir.join("system_apps");
+            let has_cached_sys_apps = sys_apps_dir.is_dir()
+                && fs::read_dir(&sys_apps_dir)
+                    .map(|mut rd| rd.next().is_some())
+                    .unwrap_or(false);
+            if !has_cached_sys_apps {
+                super::emit_progress(34, "正在提取系统应用可执行文件...");
+                system_apps_extracted =
+                    ipsw_fs::extract_system_apps_from_reader(rf_reader, &sys_apps_dir)?;
+            }
+            // Extract ONLY files matching `needs_local_ios_root_stage` (skips ~99.5% of RootFS!).
+            for vol_idx in 0..rf_reader.volumes().len() {
+                let _ = rf_reader.extract_volume_streaming(
                 vol_idx,
                 &ios_root,
                 &spill_path,
@@ -4424,10 +4571,9 @@ pub fn build_iossystm_only_from_ipsw_streaming<'a>(
                         &format!("正在按需提取系统二进制 ({} 个)...", s.files),
                     );
                 },
-            )?;
+                )?;
+            }
         }
-        rf_readers.push(rf_reader);
-        rf_dmg_opt = tmp_rf;
     }
 
     for &rel in &unresolved_root_files {
@@ -4549,14 +4695,15 @@ pub fn build_iossystm_only_from_ipsw_streaming<'a>(
         };
 
     super::check_cancelled()?;
-    super::emit_progress(97, "正在打包系统守护进程包 iossystm.hsp...");
+    super::emit_progress(97, &format!("正在打包系统守护进程包 {systm_module_name}.hsp..."));
     let unsigned_hsp = sim_out_dir.join("iossystm-unsigned.hsp");
-    hap_repack::repack_iossystem_hsp(
+    hap_repack::repack_iossystem_hsp_for_module(
         template_ioscache_hsp,
         &so_files,
         Some(&manifest_bytes),
         host_bundle_name,
         version_code,
+        systm_module_name,
         &unsigned_hsp,
     )?;
     let _ = fs::remove_dir_all(&work_dir);
@@ -4582,6 +4729,29 @@ pub fn build_rootfs_only_from_ipsw_streaming<'a>(
     version_code: u32,
     shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
 ) -> Result<UnifiedEnvBuildResult> {
+    build_rootfs_only_from_ipsw_streaming_for_module(
+        ipsw_path,
+        sysroot_dir,
+        sim_out_dir,
+        template_ioscache_hsp,
+        host_bundle_name,
+        version_code,
+        shard_pipeline,
+        "iossystm",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_rootfs_only_from_ipsw_streaming_for_module<'a>(
+    ipsw_path: &Path,
+    sysroot_dir: &Path,
+    sim_out_dir: &Path,
+    template_ioscache_hsp: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
+    systm_module_name: &str,
+) -> Result<UnifiedEnvBuildResult> {
     if !sysroot_dir.join("libhm_ioscache.so").is_file() {
         return Err("本地缺少 libhm_ioscache.so，请先单独更新「iOS 共享缓存」或执行完整安装".into());
     }
@@ -4594,6 +4764,7 @@ pub fn build_rootfs_only_from_ipsw_streaming<'a>(
         version_code,
         shard_pipeline,
         true,
+        systm_module_name,
     )
 }
 
@@ -4607,6 +4778,7 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
     version_code: u32,
     shard_pipeline: Option<(&Path, RootfsShardCallback<'a>)>,
     skip_ioscache_build: bool,
+    systm_module_name: &str,
 ) -> Result<UnifiedEnvBuildResult> {
     fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(sim_out_dir).map_err(|e| e.to_string())?;
@@ -4618,12 +4790,16 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
     let fcs_cache = sysroot_dir.join(".fcs_keys");
 
     let mut shard_writer = match shard_pipeline {
-        Some((sdir, cb)) => Some(StreamingTarShardWriter::new(
-            sysroot_dir,
-            sdir,
-            128 * 1024 * 1024,
-            cb,
-        )?),
+        Some((sdir, cb)) => {
+            let mut sw = StreamingTarShardWriter::new(
+                sysroot_dir,
+                sdir,
+                128 * 1024 * 1024,
+                cb,
+            )?;
+            sw.enable_rootfs_pack()?;
+            Some(sw)
+        }
         None => None,
     };
     let spill_path = work_dir.join(".stream_entry.tmp");
@@ -4636,11 +4812,12 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
         .clone()
         .or_else(|| summary.rootfs_member.clone())
         .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
+    let rootfs_same_as_sys = summary.rootfs_member.as_deref() == Some(sys_member.as_str());
 
     // ------------------------------------------------------------------------
     // Pass 1: Mount SystemOS directly from IPSW via on-demand AEA (zero 6 GB DMG!)
     // ------------------------------------------------------------------------
-    super::emit_progress(5, "正在直连挂载 SystemOS 加密镜像（零大文件落盘）...");
+    super::emit_progress(5, "正在直连挂载 SystemOS 加密镜像...");
     let (mut sys_reader, sys_tmp_dmg) = ipsw_fs::ApfsReader::open_ipsw_member(
         ipsw_path,
         &sys_member,
@@ -4662,7 +4839,7 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
     )?;
 
     let cache_dir = work_dir.join("extracted_cache");
-    super::emit_progress(12, "正在流式解密并提取 dyld 共享缓存...");
+    super::emit_progress(12, "正在提取 dyld 共享缓存...");
     let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
     let primary_cache = extracted_cache
         .get("dyld_shared_cache_arm64e")
@@ -4692,6 +4869,13 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
         }
     }
 
+    let mut system_apps_extracted = 0usize;
+    if rootfs_same_as_sys {
+        super::emit_progress(22, "正在扫描镜像内置系统应用...");
+        system_apps_extracted =
+            ipsw_fs::extract_system_apps_from_reader(&mut sys_reader, &sysroot_dir.join("system_apps"))?;
+    }
+
     let mut sys_readers = [sys_reader];
     if let Some(ref mut sw) = shard_writer {
         let mut total_files = 0usize;
@@ -4705,13 +4889,38 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
                 should_skip_rootfs_entry,
                 max_bytes_for_rootfs_entry,
                 needs_local_ios_root_stage,
-                |rel, payload| sw.write_streamed_payload(rel, payload),
+                |rel, payload| {
+                    if rootfs_same_as_sys && ipsw_fs::should_mirror_to_sysroot(rel) {
+                        let dst = sysroot_dir.join(rel);
+                        if !dst.is_file() {
+                            if let Some(parent) = dst.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            match payload {
+                                ipsw_fs::StreamedPayload::Bytes(b) => {
+                                    let _ = fs::write(&dst, b);
+                                }
+                                ipsw_fs::StreamedPayload::SpillFile(p, _) => {
+                                    let _ = fs::copy(p, &dst);
+                                }
+                                ipsw_fs::StreamedPayload::Symlink(_)
+                                | ipsw_fs::StreamedPayload::EmptyDir => {}
+                            }
+                        }
+                    }
+                    sw.write_streamed_payload(rel, payload)
+                },
                 |s| {
-                    let pct = (24 + (((s.files + s.symlinks) as u32) / 512).min(6)).min(30);
+                    let pct = if rootfs_same_as_sys {
+                        (24 + (((s.files + s.symlinks) as u32) / 10000).min(48)).min(72)
+                    } else {
+                        (24 + (((s.files + s.symlinks) as u32) / 512).min(6)).min(30)
+                    };
                     super::emit_progress(
                         pct,
                         &format!(
-                            "流式解密解压 SystemOS ({} 文件 / {:.1} MB)...",
+                            "解压 {} ({} 文件 / {:.1} MB)...",
+                            if rootfs_same_as_sys { "RootFS" } else { "SystemOS" },
                             total_files + s.files,
                             (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
                         ),
@@ -4727,8 +4936,8 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
             &ios_root,
             true,
             24,
-            30,
-            "全量解压 SystemOS",
+            if rootfs_same_as_sys { 72 } else { 30 },
+            if rootfs_same_as_sys { "全量解压 RootFS" } else { "全量解压 SystemOS" },
         )?;
     }
     let mut unresolved_root_files: Vec<&str> = Vec::new();
@@ -4740,9 +4949,18 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
     super::emit_progress(31, "正在解析 WindowServer 符号补丁...");
     let qc_patch =
         resolve_quartzcore_windowserver_patches_with_reader(&primary_cache, Some(&mut sys_readers[0]))?;
-    drop(sys_readers);
-    if let Some(tmp_dmg) = sys_tmp_dmg {
-        let _ = fs::remove_file(&tmp_dmg);
+    let mut rf_readers: Vec<ipsw_fs::ApfsReader> = Vec::new();
+    let mut rf_dmg_opt: Option<PathBuf> = None;
+    if rootfs_same_as_sys {
+        // Reuse the already-open APFS reader for Pass 3 core daemon lookups without
+        // re-opening or re-extracting the exact same RootFS DMG a second time!
+        rf_readers.extend(sys_readers);
+        rf_dmg_opt = sys_tmp_dmg;
+    } else {
+        drop(sys_readers);
+        if let Some(tmp_dmg) = sys_tmp_dmg {
+            let _ = fs::remove_file(&tmp_dmg);
+        }
     }
 
     super::check_cancelled()?;
@@ -4764,104 +4982,115 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
 
     // ------------------------------------------------------------------------
     // Pass 2: Mount RootFS directly from IPSW via on-demand AEA -> stream shards!
+    // (Skipped when SystemOS and RootFS are the exact same DMG, e.g. watchOS.)
     // ------------------------------------------------------------------------
     let mut extracted_execs: Vec<(String, PathBuf)> = Vec::new();
-    let mut system_apps_extracted = 0usize;
-    let mut rf_readers: Vec<ipsw_fs::ApfsReader> = Vec::new();
-    let mut rf_dmg_opt: Option<PathBuf> = None;
 
-    if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
-        super::emit_progress(45, "正在直连挂载 RootFS 加密镜像（边解密边解压写入）...");
-        let (mut rf_reader, tmp_rf) = ipsw_fs::ApfsReader::open_ipsw_member(
-            ipsw_path,
-            rootfs_member,
-            &fcs_cache,
-            &work_dir,
-            |w, total| {
-                if let Some(scaled) = w.saturating_mul(12).checked_div(total) {
-                    let pct = 45 + scaled.min(12) as u32;
-                    super::emit_progress(
-                        pct,
-                        &format!(
-                            "解密 RootFS ({:.1}/{:.1} GB)...",
-                            w as f64 / 1e9,
-                            total as f64 / 1e9
-                        ),
-                    );
-                }
-            },
-        )?;
-        // Always extract curated sysroot fonts (`System/Library/Fonts/*`,
-        // `PingFangUI.ttc`, `UnicodeSupport`) directly from `rf_reader`:
-        // `extract_volume_streaming` skips `System/Library/Fonts` and caps
-        // large `.ttc` files, so in-flight mirroring never sees them.
-        // Already-cached files in `sysroot_dir` are skipped in O(1).
-        super::emit_progress(48, "正在提取字体、Metal 着色器与系统应用...");
-        let _ = ipsw_fs::extract_sysroot_resources_with_reader(
-            &summary.build_version,
-            Some(&mut rf_reader),
-            None,
-            None,
-            false,
-            sysroot_dir,
-        );
-        system_apps_extracted =
-            ipsw_fs::extract_system_apps_from_reader(&mut rf_reader, &sysroot_dir.join("system_apps"))?;
-        rf_readers.push(rf_reader);
-        rf_dmg_opt = tmp_rf;
-    }
-
-    if let Some(ref mut sw) = shard_writer {
-        let mut total_files = 0usize;
-        let mut total_bytes = 0u64;
-        for reader in rf_readers.iter_mut() {
-            for vol_idx in 0..reader.volumes().len() {
-                let st = reader.extract_volume_streaming(
-                    vol_idx,
-                    &ios_root,
-                    &spill_path,
-                    true,
-                    should_skip_rootfs_entry,
-                    max_bytes_for_rootfs_entry,
-                    needs_local_ios_root_stage,
-                    |rel, payload| {
-                        if ipsw_fs::should_mirror_to_sysroot(rel) {
-                            let dst = sysroot_dir.join(rel);
-                            if !dst.is_file() {
-                                if let Some(parent) = dst.parent() {
-                                    let _ = fs::create_dir_all(parent);
-                                }
-                                match payload {
-                                    ipsw_fs::StreamedPayload::Bytes(b) => {
-                                        let _ = fs::write(&dst, b);
-                                    }
-                                    ipsw_fs::StreamedPayload::SpillFile(p, _) => {
-                                        let _ = fs::copy(p, &dst);
-                                    }
-                                    ipsw_fs::StreamedPayload::Symlink(_)
-                                | ipsw_fs::StreamedPayload::EmptyDir => {}
-                                }
-                            }
-                        }
-                        sw.write_streamed_payload(rel, payload)
-                    },
-                    |s| {
-                        // Spread 50..=73 smoothly over ~120k–250k RootFS entries
-                        let pct = (50 + (((s.files + s.symlinks) as u32) / 6000).min(23)).min(73);
+    if !rootfs_same_as_sys {
+        if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
+            super::emit_progress(45, "正在直连挂载 RootFS 加密镜像...");
+            let (mut rf_reader, tmp_rf) = ipsw_fs::ApfsReader::open_ipsw_member(
+                ipsw_path,
+                rootfs_member,
+                &fcs_cache,
+                &work_dir,
+                |w, total| {
+                    if let Some(scaled) = w.saturating_mul(12).checked_div(total) {
+                        let pct = 45 + scaled.min(12) as u32;
                         super::emit_progress(
                             pct,
                             &format!(
-                                "流式解密解压写入 RootFS ({} 文件 / {:.1} MB)...",
-                                total_files + s.files,
-                                (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
+                                "解密 RootFS ({:.1}/{:.1} GB)...",
+                                w as f64 / 1e9,
+                                total as f64 / 1e9
                             ),
                         );
-                    },
-                )?;
-                total_files += st.files;
-                total_bytes += st.bytes;
-            }
+                    }
+                },
+            )?;
+            // Always extract curated sysroot fonts (`System/Library/Fonts/*`,
+            // `PingFangUI.ttc`, `UnicodeSupport`) directly from `rf_reader`:
+            // `extract_volume_streaming` skips `System/Library/Fonts` and caps
+            // large `.ttc` files, so in-flight mirroring never sees them.
+            // Already-cached files in `sysroot_dir` are skipped in O(1).
+            super::emit_progress(48, "正在提取字体、Metal 着色器与系统应用...");
+            let _ = ipsw_fs::extract_sysroot_resources_with_reader(
+                &summary.build_version,
+                Some(&mut rf_reader),
+                None,
+                None,
+                false,
+                sysroot_dir,
+            );
+            system_apps_extracted =
+                ipsw_fs::extract_system_apps_from_reader(&mut rf_reader, &sysroot_dir.join("system_apps"))?;
+            rf_readers.push(rf_reader);
+            rf_dmg_opt = tmp_rf;
         }
+
+        if let Some(ref mut sw) = shard_writer {
+            let mut total_files = 0usize;
+            let mut total_bytes = 0u64;
+            for reader in rf_readers.iter_mut() {
+                for vol_idx in 0..reader.volumes().len() {
+                    let st = reader.extract_volume_streaming(
+                        vol_idx,
+                        &ios_root,
+                        &spill_path,
+                        true,
+                        should_skip_rootfs_entry,
+                        max_bytes_for_rootfs_entry,
+                        needs_local_ios_root_stage,
+                        |rel, payload| {
+                            if ipsw_fs::should_mirror_to_sysroot(rel) {
+                                let dst = sysroot_dir.join(rel);
+                                if !dst.is_file() {
+                                    if let Some(parent) = dst.parent() {
+                                        let _ = fs::create_dir_all(parent);
+                                    }
+                                    match payload {
+                                        ipsw_fs::StreamedPayload::Bytes(b) => {
+                                            let _ = fs::write(&dst, b);
+                                        }
+                                        ipsw_fs::StreamedPayload::SpillFile(p, _) => {
+                                            let _ = fs::copy(p, &dst);
+                                        }
+                                        ipsw_fs::StreamedPayload::Symlink(_)
+                                        | ipsw_fs::StreamedPayload::EmptyDir => {}
+                                    }
+                                }
+                            }
+                            sw.write_streamed_payload(rel, payload)
+                        },
+                        |s| {
+                            // Spread 50..=73 smoothly over ~120k–250k RootFS entries
+                            let pct = (50 + (((s.files + s.symlinks) as u32) / 6000).min(23)).min(73);
+                            super::emit_progress(
+                                pct,
+                                &format!(
+                                    "解压写入 RootFS ({} 文件 / {:.1} MB)...",
+                                    total_files + s.files,
+                                    (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
+                                ),
+                            );
+                        },
+                    )?;
+                    total_files += st.files;
+                    total_bytes += st.bytes;
+                }
+            }
+        } else {
+            let _ = extract_full_rootfs_from_readers(
+                &mut rf_readers,
+                &ios_root,
+                true,
+                50,
+                73,
+                "全量解压 RootFS",
+            )?;
+        }
+    }
+    if shard_writer.is_some() {
         // Mirror any remaining sysroot resource files that were staged into local `ios_root`
         // (zero APFS/AEA reads — pure local copy from `ios_root`).
         let _ = ipsw_fs::extract_sysroot_resources_with_reader(
@@ -4872,15 +5101,6 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
             false,
             sysroot_dir,
         );
-    } else {
-        let _ = extract_full_rootfs_from_readers(
-            &mut rf_readers,
-            &ios_root,
-            true,
-            50,
-            73,
-            "全量解压 RootFS",
-        )?;
     }
     for &rel in &unresolved_root_files {
         if try_extract_from_readers(&ios_root, &mut rf_readers, rel)?.is_none() {
@@ -5056,14 +5276,15 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
     };
 
     super::check_cancelled()?;
-    super::emit_progress(97, "正在打包系统守护进程包 iossystm.hsp...");
+    super::emit_progress(97, &format!("正在打包系统守护进程包 {systm_module_name}.hsp..."));
     let unsigned_hsp = sim_out_dir.join("iossystm-unsigned.hsp");
-    hap_repack::repack_iossystem_hsp(
+    hap_repack::repack_iossystem_hsp_for_module(
         template_ioscache_hsp,
         &so_files,
         Some(&manifest_bytes),
         host_bundle_name,
         version_code,
+        systm_module_name,
         &unsigned_hsp,
     )?;
     let _ = fs::remove_dir_all(&work_dir);

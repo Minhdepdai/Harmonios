@@ -76,7 +76,11 @@ function normalizeRegistry(raw: Partial<VmRegistry>, defaultModel: string): VmRe
     deviceModel: vm.deviceModel || DEFAULT_DEVICE_MODEL,
     ipswVersion: vm.ipswVersion || (vm.osType === 'watch' ? '27.2' : '27.3'),
     ipswBuild: vm.ipswBuild || (vm.osType === 'watch' ? '24S118' : '24C69'),
-    rootDir: typeof vm.rootDir === 'string' ? vm.rootDir : (vm.id === 'default' ? '' : `vms/${vm.id}/ios-root`),
+    rootDir: vm.id === primaryId
+      ? ''
+      : (typeof vm.rootDir === 'string' && vm.rootDir.length > 0 && vm.rootDir !== 'ios-root'
+          ? vm.rootDir
+          : `vms/${vm.id}/ios-root`),
     baseRootKey: vm.baseRootKey,
     overlayDir: vm.overlayDir,
     isPrimary: vm.id === primaryId,
@@ -215,9 +219,8 @@ export function addVmInstance(
     ? name.trim()
     : (osType === 'watch' ? 'Apple Watch' : (osType === 'ipados' ? 'iPad 模拟器' : 'iPhone 模拟器'));
   const baseKey = `${osType}-${ipswVersion}-${ipswBuild}`;
-  const sharesPrimaryBase = (osType === 'ios' || osType === 'ipados') && registry.instances.some(
-    (v: VmInstance) => v.baseRootKey === baseKey || (v.isPrimary && v.ipswBuild === ipswBuild)
-  );
+  // Every secondary VM instance gets its own fully isolated rootDir, sysroot,
+  // and dedicated 8-byte ioscache/iossystm HSP slots (`hmc_<slot>`, `hms_<slot>`).
   const instance: VmInstance = {
     id: slug,
     name: trimmedName,
@@ -225,11 +228,11 @@ export function addVmInstance(
     deviceModel: deviceModel,
     ipswVersion: ipswVersion,
     ipswBuild: ipswBuild,
-    rootDir: sharesPrimaryBase ? '' : `base/${baseKey}`,
+    rootDir: `vms/${slug}/ios-root`,
     baseRootKey: baseKey,
-    overlayDir: `vms/${slug}/overlay`,
+    overlayDir: '',
     isPrimary: false,
-    installed: sharesPrimaryBase,
+    installed: false,
     createdAt: Date.now()
   };
   return {
@@ -319,8 +322,8 @@ export function vmOsDisplayName(osType: VmOsType): string {
 }
 
 export function vmRootLabel(vm: VmInstance): string {
-  if (vm.overlayDir && vm.overlayDir.length > 0) {
-    return `共享 ${vm.baseRootKey || 'base'} · 增量 ${vm.overlayDir}`;
+  if (vm.rootDir && vm.rootDir.length > 0 && vm.rootDir !== 'ios-root') {
+    return `${vm.rootDir}（独立根与缓存）`;
   }
-  return vm.rootDir && vm.rootDir.length > 0 ? vm.rootDir : 'ios-root（共享基底）';
+  return 'ios-root（主实例独立根与缓存）';
 }

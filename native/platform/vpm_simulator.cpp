@@ -805,7 +805,19 @@ void EnsureCacheLinksInIosRoot(const std::string &iosRoot, const std::string &ho
     SyncGuestTimeZone(iosRoot);
 
     if (hostFilesDir.empty()) return;
-    const std::string hostSysroot = hostFilesDir + "/sysroot";
+    // Derive per-VM sysroot from `HM_IOSCACHE_MODULE` when running a secondary VM
+    // instance (`sysroot-<cacheMod>`), so secondary instances never share
+    // `cache-data.pack` or `dyld_shared_cache` with primary `<hostFilesDir>/sysroot`.
+    std::string hostSysroot = hostFilesDir + "/sysroot";
+    const char *envCacheMod = std::getenv("HM_IOSCACHE_MODULE");
+    if (envCacheMod && envCacheMod[0] && std::string(envCacheMod) != "ioscache") {
+        hostSysroot = hostFilesDir + "/sysroot-" + envCacheMod;
+    } else if (iosRoot.find("/vms/") != std::string::npos) {
+        const size_t slash = iosRoot.rfind('/');
+        if (slash != std::string::npos) {
+            hostSysroot = iosRoot.substr(0, slash) + "/sysroot";
+        }
+    }
 
     const std::string dstPack = iosRoot + "/cache-data.pack";
     const std::string srcPack = hostSysroot + "/cache-data.pack";
@@ -1656,15 +1668,24 @@ const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int fl
     if (it != s_cachedDescs.end() && it->second) {
         return it->second;
     }
-    void *h = dlopen(soname.c_str(), flags);
-    if (!h && soname[0] != '/') {
+    const char *envSlot = std::getenv("HM_VM_SLOT");
+    const bool hasSlot = envSlot && envSlot[0];
+    const bool isSysBinary = soname.rfind("libhm_sys_", 0) == 0;
+    std::string effectiveSoname = soname;
+    if (hasSlot && isSysBinary && soname[0] != '/') {
+        // Secondary VM instance: map `libhm_sys_<name>.so` -> `libhm_<slot>_sys_<name>.so`
+        // so it lives alongside primary `libhm_sys_*.so` in flat `libs/arm64/` with zero collision.
+        effectiveSoname = std::string("libhm_") + envSlot + "_sys_" + soname.substr(10);
+    }
+    void *h = dlopen(effectiveSoname.c_str(), flags);
+    if (!h && effectiveSoname[0] != '/') {
         const char *prefixes[] = {
             "/data/storage/el1/bundle/libs/arm64/",
             "/data/storage/el1/bundle/hmruntime/libs/arm64/",
             "/data/storage/el1/bundle/iossystm/libs/arm64/",
         };
         for (const char *prefix : prefixes) {
-            const std::string full = std::string(prefix) + soname;
+            const std::string full = std::string(prefix) + effectiveSoname;
             if ((h = dlopen(full.c_str(), flags)) != nullptr) {
                 break;
             }

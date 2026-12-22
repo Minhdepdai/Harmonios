@@ -30,6 +30,8 @@ char *hm_ohos_inst_set_sileo_enabled(bool enabled);
 char *hm_ohos_inst_set_tweaks_enabled(bool enabled);
 char *hm_ohos_inst_import_sileo_deb(const char *deb_path);
 char *hm_ohos_inst_set_feature_flags(bool wallpaper_enabled, bool widgets_enabled, const char *device_model);
+char *hm_ohos_inst_set_active_vm(const char *root_dir, const char *os_type);
+char *hm_ohos_inst_remove_vm_data(const char *root_dir);
 }
 
 namespace {
@@ -284,6 +286,27 @@ napi_value NapiSetFeatureFlags(napi_env env, napi_callback_info info) {
     });
 }
 
+napi_value NapiSetActiveVm(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string rootDir = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    std::string osType = argc >= 2 ? ReadStringArg(env, argv[1]) : "ios";
+    return QueueAsyncRustString(env, "hm_inst_set_active_vm", [rootDir, osType]() {
+        return hm_ohos_inst_set_active_vm(rootDir.c_str(), osType.c_str());
+    });
+}
+
+napi_value NapiRemoveVmData(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string rootDir = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    return QueueAsyncRustString(env, "hm_inst_remove_vm_data", [rootDir]() {
+        return hm_ohos_inst_remove_vm_data(rootDir.c_str());
+    });
+}
+
 napi_value RegisterModule(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"init", nullptr, NapiInit, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -306,6 +329,8 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"setTweaksEnabled", nullptr, NapiSetTweaksEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"importSileoDeb", nullptr, NapiImportSileoDeb, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setFeatureFlags", nullptr, NapiSetFeatureFlags, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setActiveVm", nullptr, NapiSetActiveVm, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"removeVmData", nullptr, NapiRemoveVmData, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

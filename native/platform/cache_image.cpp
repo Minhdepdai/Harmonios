@@ -1,4 +1,5 @@
 #include "cache_image.h"
+#include "rootfs_pack.h"
 #include "guest_files.h"
 #include "harmonios.h"
 #include "hm_log.h"
@@ -1042,9 +1043,26 @@ std::unique_ptr<HmDataPager> hm_build_prewarmed_pager(
         }
         struct stat st {};
         if (stat(path.c_str(), &st) != 0) {
-            const std::string fallback = "/data/storage/el2/base/files/sysroot/cache-data.pack";
-            if (stat(fallback.c_str(), &st) == 0) {
-                path = fallback;
+            const char *envCacheMod = std::getenv("HM_IOSCACHE_MODULE");
+            if (envCacheMod && envCacheMod[0] && std::string(envCacheMod) != "ioscache") {
+                const std::string vmPack =
+                    std::string("/data/storage/el2/base/files/sysroot-") + envCacheMod + "/cache-data.pack";
+                if (stat(vmPack.c_str(), &st) == 0) {
+                    path = vmPack;
+                }
+            } else if (sysroot.find("/vms/") != std::string::npos) {
+                const size_t slash = sysroot.rfind('/');
+                if (slash != std::string::npos) {
+                    const std::string vmPack = sysroot.substr(0, slash) + "/sysroot/cache-data.pack";
+                    if (stat(vmPack.c_str(), &st) == 0) {
+                        path = vmPack;
+                    }
+                }
+            } else {
+                const std::string fallback = "/data/storage/el2/base/files/sysroot/cache-data.pack";
+                if (stat(fallback.c_str(), &st) == 0) {
+                    path = fallback;
+                }
             }
         }
     }
@@ -1097,9 +1115,27 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
         }
         struct stat st {};
         if (stat(path.c_str(), &st) != 0) {
-            const std::string fallback = "/data/storage/el2/base/files/sysroot/cache-data.pack";
-            if (stat(fallback.c_str(), &st) == 0) {
-                path = fallback;
+            const std::string rootStr(image.sysroot);
+            const char *envCacheMod = std::getenv("HM_IOSCACHE_MODULE");
+            if (envCacheMod && envCacheMod[0] && std::string(envCacheMod) != "ioscache") {
+                const std::string vmPack =
+                    std::string("/data/storage/el2/base/files/sysroot-") + envCacheMod + "/cache-data.pack";
+                if (stat(vmPack.c_str(), &st) == 0) {
+                    path = vmPack;
+                }
+            } else if (rootStr.find("/vms/") != std::string::npos) {
+                const size_t slash = rootStr.rfind('/');
+                if (slash != std::string::npos) {
+                    const std::string vmPack = rootStr.substr(0, slash) + "/sysroot/cache-data.pack";
+                    if (stat(vmPack.c_str(), &st) == 0) {
+                        path = vmPack;
+                    }
+                }
+            } else {
+                const std::string fallback = "/data/storage/el2/base/files/sysroot/cache-data.pack";
+                if (stat(fallback.c_str(), &st) == 0) {
+                    path = fallback;
+                }
             }
         }
     }
@@ -1723,24 +1759,62 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     if (prefix) munmap(raw, prefix);
     if (suffix) munmap(reinterpret_cast<void *>(aligned + rounded), suffix);
     const uint64_t hostPage = static_cast<uint64_t>(std::max<long>(4096L, sysconf(_SC_PAGESIZE)));
+    int mapFd = descriptor;
+    uint64_t mapFileOffset = offset;
     uint64_t fileMappedLen = rounded;
-    struct stat fdStat {};
-    if (fstat(descriptor, &fdStat) == 0 && S_ISREG(fdStat.st_mode)) {
-        const uint64_t fileSize = fdStat.st_size > 0 ? static_cast<uint64_t>(fdStat.st_size) : 0ULL;
-        const uint64_t fileEnd = fileSize > offset ? (fileSize - offset) : 0ULL;
-        fileMappedLen = std::min<uint64_t>(rounded, (fileEnd + hostPage - 1) & ~(hostPage - 1));
-        if (flags == 1 && fileMappedLen < rounded) {
-            // Match XNU memory-object rounding: grow writable MAP_SHARED objects
-            // so the full 16 KiB Darwin page is backed instead of raising SIGBUS.
-            if (ftruncate(descriptor, static_cast<off_t>(offset + rounded)) == 0) {
-                fileMappedLen = rounded;
+    bool erofsInlineMapped = false;
+    if (hm_rootfs_pack_is_fd(descriptor)) {
+        int backingFd = -1;
+        uint64_t dataOff = 0, dataLen = 0;
+        if (hm_rootfs_pack_get_extent(descriptor, &backingFd, &dataOff, &dataLen)) {
+            // Standard EROFS flatplain blocks are 4 KiB-aligned -> direct zero-copy mmap!
+            mapFd = backingFd;
+            mapFileOffset = dataOff + offset;
+            const uint64_t fileEnd = dataLen > offset ? (dataLen - offset) : 0ULL;
+            fileMappedLen = std::min<uint64_t>(rounded, (fileEnd + hostPage - 1) & ~(hostPage - 1));
+        } else {
+            // Standard EROFS FLAT_INLINE small file (<= 4032 bytes): materialize into
+            // anonymous pages, read via hm_rootfs_pack_read, then apply `protection`.
+            void *anonMap = mmap(reinterpret_cast<void *>(aligned), rounded,
+                PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (anonMap == MAP_FAILED) {
+                munmap(reinterpret_cast<void *>(aligned), rounded);
+                return 12; // ENOMEM
+            }
+            size_t got = 0;
+            const uint32_t readErr = hm_rootfs_pack_read(
+                descriptor, reinterpret_cast<uint8_t *>(aligned), rounded,
+                static_cast<int64_t>(offset), &got);
+            if (readErr != 0) {
+                munmap(reinterpret_cast<void *>(aligned), rounded);
+                return readErr;
+            }
+            if (protection != (PROT_READ | PROT_WRITE)) {
+                mprotect(reinterpret_cast<void *>(aligned), rounded, protection);
+            }
+            erofsInlineMapped = true;
+            fileMappedLen = rounded;
+        }
+    } else {
+        struct stat fdStat {};
+        if (fstat(descriptor, &fdStat) == 0 && S_ISREG(fdStat.st_mode)) {
+            const uint64_t fileSize = fdStat.st_size > 0 ? static_cast<uint64_t>(fdStat.st_size) : 0ULL;
+            const uint64_t fileEnd = fileSize > offset ? (fileSize - offset) : 0ULL;
+            fileMappedLen = std::min<uint64_t>(rounded, (fileEnd + hostPage - 1) & ~(hostPage - 1));
+            if (flags == 1 && fileMappedLen < rounded) {
+                // Match XNU memory-object rounding: grow writable MAP_SHARED objects
+                // so the full 16 KiB Darwin page is backed instead of raising SIGBUS.
+                if (ftruncate(descriptor, static_cast<off_t>(offset + rounded)) == 0) {
+                    fileMappedLen = rounded;
+                }
             }
         }
     }
     void *mapped = reinterpret_cast<void *>(aligned);
-    if (fileMappedLen > 0) {
+    if (!erofsInlineMapped && fileMappedLen > 0) {
+        const int mapFlags = (hm_rootfs_pack_is_fd(descriptor) ? MAP_PRIVATE : (flags == 1 ? MAP_SHARED : MAP_PRIVATE)) | MAP_FIXED;
         void *fileMap = mmap(reinterpret_cast<void *>(aligned), fileMappedLen, protection,
-            (flags == 1 ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED, descriptor, static_cast<off_t>(offset));
+            mapFlags, mapFd, static_cast<off_t>(mapFileOffset));
         if (fileMap == MAP_FAILED) {
             const int error = errno;
             munmap(reinterpret_cast<void *>(aligned), rounded);
@@ -1755,7 +1829,7 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
             }
         }
     }
-    if (fileMappedLen < rounded) {
+    if (!erofsInlineMapped && fileMappedLen < rounded) {
         // On a 4 KiB host kernel, tail subpages between ceil_4k(EOF) and the
         // 16 KiB Darwin page boundary would raise SIGBUS(BUS_OBJERR) on reads or
         // hm_guest_copy_in; back them with zero-filled anonymous pages.

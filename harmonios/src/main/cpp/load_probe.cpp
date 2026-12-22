@@ -270,15 +270,53 @@ bool MapCacheShards(void *handle, std::string &error)
 
 napi_value Load(napi_env env, napi_callback_info info)
 {
-    size_t argc = 1, size = 0;
-    napi_value argument;
+    size_t argc = 2, size = 0;
+    napi_value args[2] {nullptr, nullptr};
     void *mode=nullptr;
-    napi_get_cb_info(env, info, &argc, &argument, nullptr, &mode);
-    char name[64] {};
-    if (argc != 1 || napi_get_value_string_utf8(env, argument, name, sizeof(name), &size) != napi_ok ||
-        std::string(name) != HM_CACHE_LIBRARY_NAME) {
+    napi_get_cb_info(env, info, &argc, args, nullptr, &mode);
+    char name[256] {};
+    if (argc < 1 || argc > 2 ||
+        napi_get_value_string_utf8(env, args[0], name, sizeof(name), &size) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected the ioscache HSP library name or path");
+        return nullptr;
+    }
+    const std::string libSpec(name);
+    const bool validSimple = (libSpec == HM_CACHE_LIBRARY_NAME);
+    // Allow per-VM flat soname `libhm_ioscache_<4hex>.so` (installed into
+    // `/data/storage/el1/bundle/libs/arm64/` without colliding with primary `libhm_ioscache.so`).
+    bool validSlotted = false;
+    std::string vmSlot;
+    const std::string slotPrefix = "libhm_ioscache_";
+    if (libSpec.rfind(slotPrefix, 0) == 0 && libSpec.size() == slotPrefix.size() + 4 + 3 &&
+        libSpec.compare(libSpec.size() - 3, 3, ".so") == 0) {
+        vmSlot = libSpec.substr(slotPrefix.size(), 4);
+        validSlotted = true;
+        for (char ch : vmSlot) {
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+                validSlotted = false;
+                break;
+            }
+        }
+    }
+    if (!validSimple && !validSlotted) {
         napi_throw_type_error(env, nullptr, "Expected the ioscache HSP library name");
         return nullptr;
+    }
+    if (validSlotted) {
+        const std::string cacheMod = "hmc_" + vmSlot;
+        setenv("HM_IOSCACHE_MODULE", cacheMod.c_str(), 1);
+        setenv("HM_VM_SLOT", vmSlot.c_str(), 1);
+    } else {
+        setenv("HM_IOSCACHE_MODULE", "ioscache", 1);
+        unsetenv("HM_VM_SLOT");
+    }
+    if (argc >= 2 && args[1]) {
+        char systmMod[64] {};
+        size_t systmLen = 0;
+        if (napi_get_value_string_utf8(env, args[1], systmMod, sizeof(systmMod), &systmLen) == napi_ok &&
+            systmLen > 0 && std::strchr(systmMod, '/') == nullptr && std::strstr(systmMod, "..") == nullptr) {
+            setenv("HM_IOSSYSTM_MODULE", systmMod, 1);
+        }
     }
     dlerror();
     if (!cacheHandle) cacheHandle = dlopen(name, RTLD_NOW | RTLD_GLOBAL);

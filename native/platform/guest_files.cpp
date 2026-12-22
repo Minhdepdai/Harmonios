@@ -1,4 +1,5 @@
 #include "guest_files.h"
+#include "rootfs_pack.h"
 #include "city_info_db.h"
 #include "cache_image.h"
 #include "darwin_errno.h"
@@ -1409,6 +1410,36 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         }
         mode_t hostMode = static_cast<mode_t>(mode & 07777U);
         if ((native & O_CREAT) && (hostMode & 0600) == 0) hostMode |= 0600;
+        const bool hasPack = image->sysroot && hm_rootfs_pack_ensure_mounted(image->sysroot);
+        // When `rootfs.pack` is mounted and opening a directory read-only, prefer a
+        // merged pack+host directory descriptor so `readdir` sees both upperdir and lowerdir.
+        if (hasPack && !wantsWrite && resolved.kind == SimResolvedPath::Kind::Normal && !openSymlink) {
+            struct stat hst {};
+            const bool hostExists = (stat(resolved.hostPath.c_str(), &hst) == 0);
+            if (hostExists && S_ISDIR(hst.st_mode)) {
+                int32_t packFd = -1;
+                if (hm_rootfs_pack_open(
+                        image->sysroot, resolved.canonicalGuest, flags,
+                        resolved.hostPath.c_str(), &packFd) == 0) {
+                    *descriptor = packFd;
+                    return 0;
+                }
+            } else if (!hostExists) {
+                int32_t packFd = -1;
+                const uint32_t pErr = hm_rootfs_pack_open(
+                    image->sysroot, resolved.canonicalGuest, flags, nullptr, &packFd);
+                if (pErr == 0) {
+                    *descriptor = packFd;
+                    return 0;
+                }
+            }
+        } else if (hasPack && wantsWrite && resolved.kind == SimResolvedPath::Kind::Normal) {
+            struct stat hst {};
+            if (stat(resolved.hostPath.c_str(), &hst) != 0) {
+                (void)hm_rootfs_pack_materialize(
+                    image->sysroot, resolved.canonicalGuest, resolved.hostPath);
+            }
+        }
         const int fd = open(resolved.hostPath.c_str(), native, hostMode);
         if (fd < 0) {
             const int err = errno;
@@ -1517,11 +1548,17 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
 
 extern "C" uint32_t hm_guest_close(const void *, int32_t descriptor)
 {
+    if (hm_rootfs_pack_is_fd(descriptor)) {
+        return hm_rootfs_pack_close(descriptor);
+    }
     return close(descriptor) ? DarwinError(errno) : 0;
 }
 
 extern "C" uint32_t hm_guest_duplicate(const void *, int32_t descriptor, int32_t *output)
 {
+    if (hm_rootfs_pack_is_fd(descriptor)) {
+        return hm_rootfs_pack_dup(descriptor, output);
+    }
     const int fd = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
     if (fd < 0) return DarwinError(errno);
     *output = fd;
@@ -1538,6 +1575,14 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
         struct stat info {};
         if (!bytes || length == 0) {
             if (parent < 0) return 9;
+            if (hm_rootfs_pack_is_fd(parent)) {
+                std::string guestPath;
+                if (const uint32_t pErr = hm_rootfs_pack_fstat(parent, info, guestPath)) {
+                    return pErr;
+                }
+                FillDarwinStatSim(info, guestPath, output);
+                return 0;
+            }
             if (fstat(parent, &info)) return DarwinError(errno);
             const std::string guestPath = CanonicalGuestPathFromFd(image, parent);
             FillDarwinStatSim(info, guestPath, output);
@@ -1591,7 +1636,16 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
         const int rc = followFinal
             ? stat(resolved.hostPath.c_str(), &info)
             : lstat(resolved.hostPath.c_str(), &info);
-        if (rc != 0) return DarwinError(errno);
+        if (rc != 0) {
+            if (errno == ENOENT && image->sysroot && hm_rootfs_pack_ensure_mounted(image->sysroot)) {
+                std::string packCanon;
+                if (hm_rootfs_pack_stat(image->sysroot, resolved.canonicalGuest, followFinal, info, packCanon) == 0) {
+                    FillDarwinStatSim(info, packCanon, output);
+                    return 0;
+                }
+            }
+            return DarwinError(errno);
+        }
         if (!followFinal && resolved.isVirtualSymlink) {
             info.st_mode = static_cast<mode_t>(S_IFLNK | 0777);
             info.st_size = static_cast<off_t>(resolved.virtualSymlinkTarget.size());
@@ -1653,6 +1707,9 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
 extern "C" uint32_t hm_guest_file_read(const void *, int32_t descriptor,
     uint8_t *output, size_t size, int64_t offset, size_t *count)
 {
+    if (hm_rootfs_pack_is_fd(descriptor)) {
+        return hm_rootfs_pack_read(descriptor, output, size, offset, count);
+    }
     if (!count || (!output && size)) return 14;
     if (offset < -1) return 22;
     const ssize_t result = offset == -1 ? read(descriptor, output, size) :
@@ -1677,6 +1734,9 @@ extern "C" uint32_t hm_guest_file_read_into(const void *context, int32_t descrip
     }
     if (!size) return 14;
     auto *output = reinterpret_cast<uint8_t *>(address);
+    if (hm_rootfs_pack_is_fd(descriptor)) {
+        return hm_rootfs_pack_read(descriptor, output, size, offset, count);
+    }
     const ssize_t result = offset == -1 ? read(descriptor, output, size) :
         pread(descriptor, output, size, static_cast<off_t>(offset));
     if (result < 0) return DarwinError(errno);
@@ -1687,6 +1747,7 @@ extern "C" uint32_t hm_guest_file_read_into(const void *context, int32_t descrip
 extern "C" uint32_t hm_guest_file_write(const void *, int32_t descriptor,
     const uint8_t *input, size_t size, int64_t offset, size_t *count)
 {
+    if (hm_rootfs_pack_is_fd(descriptor)) return 30; // EROFS
     if (!count || (!input && size)) return 14;
     if (offset < -1) return 22;
     const ssize_t result = offset == -1 ? write(descriptor, input, size) :
@@ -1698,6 +1759,7 @@ extern "C" uint32_t hm_guest_file_write(const void *, int32_t descriptor,
 
 extern "C" uint32_t hm_guest_file_sync(const void *context, int32_t descriptor)
 {
+    if (hm_rootfs_pack_is_fd(descriptor)) return 0;
     const auto *image = static_cast<const HmCacheImage *>(context);
     if (image && image->fullSimulatorRoot) {
         // Validate descriptor without blocking on F2FS/UFS write barriers:
@@ -1909,7 +1971,20 @@ extern "C" uint32_t hm_guest_file_readlink(const void *context, const uint8_t *p
             return 0;
         }
         const ssize_t n = readlink(resolved.hostPath.c_str(), reinterpret_cast<char *>(output), capacity);
-        if (n < 0) return DarwinError(errno);
+        if (n < 0) {
+            if (errno == ENOENT && image->sysroot && hm_rootfs_pack_ensure_mounted(image->sysroot)) {
+                std::string target;
+                const uint32_t pErr = hm_rootfs_pack_readlink(image->sysroot, resolved.canonicalGuest, target);
+                if (pErr == 0) {
+                    const size_t copyLen = std::min(capacity, target.size());
+                    if (copyLen > 0) std::memcpy(output, target.data(), copyLen);
+                    *count = copyLen;
+                    return 0;
+                }
+                return pErr;
+            }
+            return DarwinError(errno);
+        }
         *count = static_cast<size_t>(n);
         return 0;
     }
@@ -1929,6 +2004,9 @@ extern "C" uint32_t hm_guest_file_readlink(const void *context, const uint8_t *p
 extern "C" uint32_t hm_guest_file_seek(const void *, int32_t descriptor,
     int64_t offset, uint32_t whence, int64_t *position)
 {
+    if (hm_rootfs_pack_is_fd(descriptor)) {
+        return hm_rootfs_pack_seek(descriptor, offset, whence, position);
+    }
     if (!position) return 14;
     if (whence > 2) return 22;
     const off_t result = lseek(descriptor, static_cast<off_t>(offset), static_cast<int>(whence));
@@ -1975,6 +2053,9 @@ extern "C" uint32_t hm_convert_linux_dirents(const uint8_t *input, size_t inputS
 extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descriptor,
     uint8_t *output, size_t size, size_t *count, int64_t *position)
 {
+    if (hm_rootfs_pack_is_fd(descriptor)) {
+        return hm_rootfs_pack_readdir(descriptor, output, size, count, position);
+    }
     const auto *image = static_cast<const HmCacheImage *>(context);
     const bool isSim = image && image->fullSimulatorRoot;
     (void)isSim;

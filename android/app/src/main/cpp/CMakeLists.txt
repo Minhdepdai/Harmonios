@@ -113,6 +113,7 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/cache_image.cpp"
     "${HM_ROOT}/native/platform/code_signature.cpp"
     "${HM_ROOT}/native/platform/guest_files.cpp"
+    "${HM_ROOT}/native/platform/rootfs_pack.cpp"
     "${HM_ROOT}/native/platform/signed_guest_view.cpp"
     "${HM_ROOT}/native/platform/guest_session_owner.cpp"
     "${HM_ROOT}/native/platform/guest_registry.cpp"

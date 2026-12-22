@@ -2471,7 +2471,7 @@ pub fn extract_system_apps_from_reader(reader: &mut ApfsReader, output_dir: &Pat
         }
         super::emit_progress(
             95 + ((idx * 4) / total).min(4) as u32,
-            &format!("提取 iOS 系统应用 ({}/{total}): {}...", idx + 1, spec.display_name),
+            &format!("扫描镜像内置系统应用 ({}/{total})...", idx + 1),
         );
         let mut found = false;
         'cand: for &rel in spec.apfs_candidates {
@@ -2483,6 +2483,10 @@ pub fn extract_system_apps_from_reader(reader: &mut ApfsReader, output_dir: &Pat
             }
         }
         if found {
+            super::emit_progress(
+                95 + ((idx * 4) / total).min(4) as u32,
+                &format!("已提取系统应用 ({}/{total}): {}", idx + 1, spec.display_name),
+            );
             extracted += 1;
         } else {
             let _ = std::fs::remove_dir_all(&dest);

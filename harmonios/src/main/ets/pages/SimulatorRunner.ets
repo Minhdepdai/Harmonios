@@ -10,6 +10,13 @@ import { HostLocationFix, simulatorHardwareBridge } from '../model/SimulatorHard
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSimulator';
 
+interface ActiveVmRuntimeConfig {
+  iosRoot: string;
+  iconsDir: string;
+  cacheLibPath: string;
+  systmModule: string;
+}
+
 interface SimulatorLiveProcess {
   pid: number;
   ppid: number;
@@ -413,33 +420,64 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
-  private resolveIosRootDir(filesDir: string): string {
+  private resolveActiveVmConfig(filesDir: string): ActiveVmRuntimeConfig {
+    let cacheModule = 'ioscache';
+    let systmModule = 'iossystm';
+    let iosRoot = '';
     try {
       const activeVmPath = `${filesDir}/active_vm.json`;
       if (fs.accessSync(activeVmPath)) {
         const raw = fs.readTextSync(activeVmPath);
         const parsed = JSON.parse(raw) as Record<string, Object>;
-        const rootRel = String(parsed['rootDir'] ?? '');
-        if (rootRel.length > 0) {
-          const customDir = rootRel.startsWith('/') ? rootRel : `${filesDir}/${rootRel}`;
-          if (fs.accessSync(`${customDir}/sbin/launchd`)) {
-            return customDir;
-          }
+        const rootRel = String(parsed['rootDir'] ?? '').trim();
+        const parsedCache = String(parsed['cacheModule'] ?? '').trim();
+        const parsedSystm = String(parsed['systmModule'] ?? '').trim();
+        if (parsedCache.length === 8) {
+          cacheModule = parsedCache;
+        }
+        if (parsedSystm.length === 8) {
+          systmModule = parsedSystm;
+        }
+        if (rootRel.length > 0 && rootRel !== 'ios-root') {
+          iosRoot = rootRel.startsWith('/') ? rootRel : `${filesDir}/${rootRel}`;
         }
       }
     } catch (_) {}
-    const candidates: string[] = [
-      `${filesDir}/ios-root`,
-      '/data/storage/el2/base/files/ios-root',
-    ];
-    for (const dir of candidates) {
-      try {
-        if (fs.accessSync(`${dir}/sbin/launchd`)) {
-          return dir;
-        }
-      } catch (_) {}
+
+    if (iosRoot.length === 0) {
+      const candidates: string[] = [
+        `${filesDir}/ios-root`,
+        '/data/storage/el2/base/files/ios-root',
+      ];
+      for (const dir of candidates) {
+        try {
+          if (fs.accessSync(`${dir}/sbin/launchd`)) {
+            iosRoot = dir;
+            break;
+          }
+        } catch (_) {}
+      }
+      if (iosRoot.length === 0) {
+        iosRoot = `${filesDir}/ios-root`;
+      }
     }
-    return `${filesDir}/ios-root`;
+
+    const iconsDir = cacheModule !== 'ioscache'
+      ? `${filesDir}/guest-icons-${cacheModule}`
+      : `${filesDir}/guest-icons`;
+    const cacheLibPath = cacheModule.startsWith('hmc_') && cacheModule.length === 8
+      ? `libhm_ioscache_${cacheModule.substring(4)}.so`
+      : cacheLibraryName;
+    return {
+      iosRoot: iosRoot,
+      iconsDir: iconsDir,
+      cacheLibPath: cacheLibPath,
+      systmModule: systmModule,
+    };
+  }
+
+  private resolveIosRootDir(filesDir: string): string {
+    return this.resolveActiveVmConfig(filesDir).iosRoot;
   }
 
   private detectWatchModeFromRoot(iosRoot: string): void {
@@ -495,9 +533,15 @@ struct SimulatorRunner {
   }
 
   private ensureSimulatorBooted(): void {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+    const vmCfg = this.resolveActiveVmConfig(filesDir);
+
     if (!this.runtime) {
       try {
-        this.runtime = loadRuntime(cacheLibraryName);
+        hilog.info(DOMAIN, TAG, 'Loading VM runtime cache=%{public}s systm=%{public}s root=%{public}s',
+          vmCfg.cacheLibPath, vmCfg.systmModule, vmCfg.iosRoot);
+        this.runtime = loadRuntime(vmCfg.cacheLibPath, vmCfg.systmModule);
       } catch (err) {
         this.bootErrorText = `加载运行时失败：${String(err)}`;
         hilog.error(DOMAIN, TAG, '%{public}s', this.bootErrorText);
@@ -527,15 +571,13 @@ struct SimulatorRunner {
       return;
     }
 
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-    const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
-    const iosRoot = this.resolveIosRootDir(filesDir);
+    const iosRoot = vmCfg.iosRoot;
     this.iosRootDir = iosRoot;
     this.isFirstBoot = !this.hasCompletedBootMarker(iosRoot);
     this.detectWatchModeFromRoot(iosRoot);
     this.initBootLog(filesDir, iosRoot);
     try {
-      this.runtime.startIosAppBridgeServer?.(iosRoot, `${filesDir}/guest-icons`);
+      this.runtime.startIosAppBridgeServer?.(iosRoot, vmCfg.iconsDir);
     } catch (_) {}
     this.ensureCameraProviderInstalled(ctx, iosRoot);
     const res = startFn(

@@ -19,7 +19,8 @@ add_library(multiguest_kernel SHARED
     "${HM_ROOT}/tests/multiguest_kernel/signed_probe_mapping.cpp"
     "${HM_ROOT}/native/platform/signed_guest_view.cpp"
     "${HM_ROOT}/native/platform/guest_network.cpp"
-    "${HM_ROOT}/native/platform/guest_files.cpp")
+    "${HM_ROOT}/native/platform/guest_files.cpp"
+    "${HM_ROOT}/native/platform/rootfs_pack.cpp")
 target_compile_definitions(multiguest_kernel PRIVATE HM_MULTIGUEST_NAPI=1 HM_SIGNAL_ROUTER_PIN_MODULE=1)
 target_include_directories(multiguest_kernel PRIVATE
     "${HM_ROOT}/native/include" "${HM_ROOT}/native/platform")

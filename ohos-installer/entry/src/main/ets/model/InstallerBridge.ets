@@ -302,6 +302,20 @@ export async function setFeatureFlags(
   return parseEnvelope<SimFeatureFlags>(raw);
 }
 
+export async function setActiveVmContext(
+  rootDir: string,
+  osType: string = 'ios'
+): Promise<DeviceStatus> {
+  const raw = await native.setActiveVm(rootDir, osType);
+  return parseEnvelope<DeviceStatus>(raw);
+}
+
+export async function removeVmData(rootDir: string): Promise<string> {
+  const raw = await native.removeVmData(rootDir);
+  const res = parseEnvelope<Record<string, Object>>(raw);
+  return String(res['message'] ?? '');
+}
+
 export function formatBytes(bytes: number, unknownLabel: string = 'Unknown'): string {
   if (!bytes || bytes <= 0) {
     return unknownLabel;

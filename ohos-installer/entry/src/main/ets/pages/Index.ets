@@ -36,7 +36,9 @@ import {
   launchApp,
   listRootfsDirs,
   parseSnapshot,
+  removeVmData,
   RootfsTreeEntry,
+  setActiveVmContext,
   setFeatureFlags,
   setSileoEnabled,
   setTweaksEnabled,
@@ -942,11 +944,18 @@ struct Index {
   }
 
   private activeVmUserApps(): InstalledGuestItem[] {
-    return this.isActiveVmPrimary() ? this.userApps : [];
+    return this.isActiveVmInstalled() ? this.userApps : [];
   }
 
   private activeVmSystemApps(): InstalledGuestItem[] {
-    return this.isActiveVmPrimary() ? this.systemApps : [];
+    return this.isActiveVmInstalled() ? this.systemApps : [];
+  }
+
+  private async syncActiveVmToEngine(vm: VmInstance): Promise<void> {
+    try {
+      await setActiveVmContext(vm.isPrimary ? 'ios-root' : (vm.rootDir || `vms/${vm.id}/ios-root`), vm.osType);
+      await this.refreshSnapshotNow();
+    } catch (_) {}
   }
 
   private syncIpswSelectionForVm(vm: VmInstance): void {
@@ -968,6 +977,7 @@ struct Index {
     this.syncIpswSelectionForVm(vm);
     this.appSearchQuery = '';
     this.vmManagerVisible = false;
+    this.syncActiveVmToEngine(vm);
     this.showToast(`已切换至：${vm.name}`);
   }
 
@@ -981,8 +991,15 @@ struct Index {
       this.showToast('默认主模拟器不可删除');
       return;
     }
-    this.persistVmRegistry(removeVmInstance(this.vmRegistry, vm.id));
-    this.showToast(`已移除模拟器配置：${vm.name}`);
+    const targetRoot = vm.rootDir || `vms/${vm.id}/ios-root`;
+    const next = removeVmInstance(this.vmRegistry, vm.id);
+    this.persistVmRegistry(next);
+    removeVmData(targetRoot).then(() => {
+      this.syncActiveVmToEngine(getActiveVm(next));
+    }).catch(() => {
+      this.syncActiveVmToEngine(getActiveVm(next));
+    });
+    this.showToast(`已移除模拟器并清理独立数据：${vm.name}`);
   }
 
   private onCreateVm(): void {
@@ -1004,13 +1021,15 @@ struct Index {
       isWatch ? '24S118' : this.selectedIpsw.buildId
     );
     this.persistVmRegistry(next);
+    this.syncActiveVmToEngine(getActiveVm(next));
     this.newVmName = '';
     this.vmCreateMode = false;
-    this.showToast('已创建新模拟器并切换为当前选中');
+    this.showToast('已创建独立模拟器并切换为当前选中');
   }
 
   private onInstallImageForVm(vm: VmInstance): void {
     this.persistVmRegistry(setActiveVm(this.vmRegistry, vm.id));
+    this.syncActiveVmToEngine(vm);
     this.vmManagerVisible = false;
     this.activeTab = 1;
     const targetDevice = vm.osType === 'watch'
@@ -1023,6 +1042,7 @@ struct Index {
 
   private async onLaunchVm(vm: VmInstance): Promise<void> {
     this.persistVmRegistry(setActiveVm(this.vmRegistry, vm.id));
+    await this.syncActiveVmToEngine(vm);
     if (!vm.isPrimary && !vm.installed) {
       this.onInstallImageForVm(vm);
       return;
@@ -2106,6 +2126,7 @@ struct Index {
 
   private async onOpenHarmonios(): Promise<void> {
     const vm = this.activeVm();
+    await this.syncActiveVmToEngine(vm);
     if (!vm.isPrimary && !vm.installed) {
       this.onInstallImageForVm(vm);
       return;

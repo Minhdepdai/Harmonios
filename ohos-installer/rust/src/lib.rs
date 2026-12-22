@@ -278,3 +278,25 @@ pub extern "C" fn hm_ohos_inst_set_feature_flags(
         Err(e) => err_json(e),
     }
 }
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_set_active_vm(
+    root_dir: *const c_char,
+    os_type: *const c_char,
+) -> *mut c_char {
+    let root = cstr(root_dir);
+    let os = cstr(os_type);
+    match OhosInstallerEngine::get().and_then(|eng| eng.set_active_vm(root, os)) {
+        Ok(dev) => ok_json(serde_json::to_value(dev).unwrap_or_default()),
+        Err(e) => err_json(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_remove_vm_data(root_dir: *const c_char) -> *mut c_char {
+    let root = cstr(root_dir);
+    match OhosInstallerEngine::get().and_then(|eng| eng.remove_vm_data(root)) {
+        Ok(msg) => ok_json(json!({ "message": msg })),
+        Err(e) => err_json(e),
+    }
+}

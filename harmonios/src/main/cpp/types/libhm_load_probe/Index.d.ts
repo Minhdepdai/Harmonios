@@ -89,7 +89,7 @@ export interface GuestSurfaceOptions {
 }
 export interface GuestTargetDescriptor { readonly __nativeGuestTarget: boolean; }
 export interface LoadedGuestRuntime { runtime: RuntimeExports; descriptor: GuestTargetDescriptor; }
-export const loadRuntimeSession: (cacheLibraryName: string) => LoadedGuestRuntime;
+export const loadRuntimeSession: (cacheLibraryName: string, systmModuleName?: string) => LoadedGuestRuntime;
 
 export interface IosSimulatorStartResult {
   success: boolean;
@@ -158,4 +158,4 @@ export interface RuntimeExports {
   setLiquidGlassEnabled: (enabled: boolean) => boolean;
   resetFrameDiagnostics: () => string;
 }
-export const loadRuntime: (cacheLibraryName: string) => RuntimeExports;
+export const loadRuntime: (cacheLibraryName: string, systmModuleName?: string) => RuntimeExports;

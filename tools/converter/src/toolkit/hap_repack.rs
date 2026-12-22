@@ -1669,6 +1669,45 @@ pub fn repack_base_hap_or_hsp(
     Ok(())
 }
 
+/// Validate an 8-byte HarmonyOS shared HSP module name that matches the exact
+/// byte length of `"ioscache"` (so `ets/modules.abc` and `resources.index` can
+/// be patched in-place without invoking `hvigorw`).
+pub fn validate_8byte_hsp_module_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.len() != 8 {
+        return Err(format!(
+            "invalid HSP module name '{name}': must be exactly 8 ASCII bytes"
+        ));
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return Err(format!(
+            "invalid HSP module name '{name}': must start with a lowercase ASCII letter"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return Err(format!(
+            "invalid HSP module name '{name}': only [a-z0-9_] characters are allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// Deterministically derive the `(cache_module, systm_module)` 8-byte HSP names
+/// for a VM instance root path (`""` or `"ios-root"` -> `("ioscache", "iossystm")`,
+/// otherwise `("hmc_<4hex>", "hms_<4hex>")`).
+pub fn vm_slot_hsp_modules(root_rel: &str) -> (String, String) {
+    let norm = root_rel.trim().trim_matches('/');
+    if norm.is_empty() || norm == "ios-root" {
+        return ("ioscache".to_string(), "iossystm".to_string());
+    }
+    let digest = Sha256::digest(norm.as_bytes());
+    let slot = format!("{:02x}{:02x}", digest[0], digest[1]);
+    (format!("hmc_{slot}"), format!("hms_{slot}"))
+}
+
 /// Repack a prebuilt `ioscache-shell-unsigned.hsp` template into the `iossystm`
 /// shared HSP (`moduleName: "iossystm"`, 8-byte exact parity with `"ioscache"`
 /// so `ets/modules.abc` + `resources.index` patch cleanly with zero `hvigorw`),
@@ -1681,8 +1720,31 @@ pub fn repack_iossystem_hsp(
     version_code: u32,
     output_unsigned_hsp: &Path,
 ) -> Result<()> {
+    repack_iossystem_hsp_for_module(
+        template_hsp,
+        so_files,
+        manifest_json,
+        host_bundle_name,
+        version_code,
+        "iossystm",
+        output_unsigned_hsp,
+    )
+}
+
+/// Variant of [`repack_iossystem_hsp`] targeting a custom 8-byte HSP module name
+/// (e.g. `"hms_a3f2"` for an isolated secondary VM instance).
+pub fn repack_iossystem_hsp_for_module(
+    template_hsp: &Path,
+    so_files: &[(String, PathBuf)],
+    manifest_json: Option<&[u8]>,
+    host_bundle_name: &str,
+    version_code: u32,
+    module_name: &str,
+    output_unsigned_hsp: &Path,
+) -> Result<()> {
     const OLD_MOD: &str = "ioscache";
-    const NEW_MOD: &str = "iossystm";
+    validate_8byte_hsp_module_name(module_name)?;
+    let new_mod = module_name;
     let mut h = Sha256::new();
     for (soname, p) in so_files {
         h.update(soname.as_bytes());
@@ -1728,15 +1790,15 @@ pub fn repack_iossystem_hsp(
                 .to_string();
             mj["app"]["bundleName"] = json!(host_bundle_name);
             mj["app"]["versionCode"] = json!(version_code);
-            mj["module"]["name"] = json!(NEW_MOD);
-            mj["module"]["packageName"] = json!(NEW_MOD);
+            mj["module"]["name"] = json!(new_mod);
+            mj["module"]["packageName"] = json!(new_mod);
             if let Some(devs) = mj["module"]["deviceTypes"].as_array_mut() {
                 devs.retain(|d| d.as_str() != Some("2in1"));
             }
             upsert_build_metadata(
                 &mut mj,
                 &ModuleBuildInfo {
-                    module: NEW_MOD.into(),
+                    module: new_mod.into(),
                     version_code,
                     version_name,
                     payload_sha256: payload_fp.clone(),
@@ -1753,7 +1815,7 @@ pub fn repack_iossystem_hsp(
             pi["summary"]["app"]["version"]["code"] = json!(version_code);
             if let Some(mods) = pi["summary"]["modules"].as_array_mut() {
                 for m in mods {
-                    m["distro"]["moduleName"] = json!(NEW_MOD);
+                    m["distro"]["moduleName"] = json!(new_mod);
                     if let Some(devs) = m["deviceType"].as_array_mut() {
                         devs.retain(|d| d.as_str() != Some("2in1"));
                     }
@@ -1761,7 +1823,7 @@ pub fn repack_iossystem_hsp(
             }
             if let Some(pkgs) = pi["packages"].as_array_mut() {
                 for p in pkgs {
-                    p["name"] = json!(format!("{NEW_MOD}-default"));
+                    p["name"] = json!(format!("{new_mod}-default"));
                     if let Some(devs) = p["deviceType"].as_array_mut() {
                         devs.retain(|d| d.as_str() != Some("2in1"));
                     }
@@ -1778,26 +1840,36 @@ pub fn repack_iossystem_hsp(
             ctx_obj.remove(OLD_MOD);
             ctx_obj.remove("libhm_ioscache.so");
             ctx_obj.insert(
-                NEW_MOD.into(),
+                new_mod.into(),
                 json!({
                     "isSO": false,
                     "moduleName": "",
                     "bundleName": "",
                     "dependencyAlias": "",
-                    "packageName": NEW_MOD,
+                    "packageName": new_mod,
                     "entryPath": "",
                     "version": ""
                 }),
             );
+            let slot_suffix = new_mod.strip_prefix("hms_");
             for (soname, _) in so_files {
+                let packaged_name = if let Some(slot) = slot_suffix {
+                    if let Some(rest) = soname.strip_prefix("libhm_sys_") {
+                        format!("libhm_{slot}_sys_{rest}")
+                    } else {
+                        soname.clone()
+                    }
+                } else {
+                    soname.clone()
+                };
                 ctx_obj.insert(
-                    soname.clone(),
+                    packaged_name.clone(),
                     json!({
                         "isSO": true,
                         "moduleName": "",
                         "bundleName": "",
                         "dependencyAlias": "",
-                        "packageName": soname,
+                        "packageName": packaged_name,
                         "entryPath": "",
                         "version": ""
                     }),
@@ -1814,14 +1886,14 @@ pub fn repack_iossystem_hsp(
             } else {
                 (None, None)
             };
-            let patched = patch_abc_bytes(&raw, OLD_MOD, NEW_MOD, bundle_pair.0, bundle_pair.1)
+            let patched = patch_abc_bytes(&raw, OLD_MOD, new_mod, bundle_pair.0, bundle_pair.1)
                 .unwrap_or(raw);
             out_zip
                 .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
                 .map_err(|e| e.to_string())?;
             out_zip.write_all(&patched).map_err(|e| e.to_string())?;
         } else if name == "resources.index" {
-            let _ = replace_exact_bytes(&mut raw, OLD_MOD.as_bytes(), NEW_MOD.as_bytes());
+            let _ = replace_exact_bytes(&mut raw, OLD_MOD.as_bytes(), new_mod.as_bytes());
             out_zip
                 .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
                 .map_err(|e| e.to_string())?;
@@ -1849,14 +1921,24 @@ pub fn repack_iossystem_hsp(
         out_zip.write_all(mj_bytes).map_err(|e| e.to_string())?;
     }
 
+    let slot_suffix = new_mod.strip_prefix("hms_");
     let mut buf = vec![0u8; 2 * 1024 * 1024];
     for (soname, so_path) in so_files {
+        let packaged_name = if let Some(slot) = slot_suffix {
+            if let Some(rest) = soname.strip_prefix("libhm_sys_") {
+                format!("libhm_{slot}_sys_{rest}")
+            } else {
+                soname.clone()
+            }
+        } else {
+            soname.clone()
+        };
         let so_len = fs::metadata(so_path).map_err(|e| e.to_string())?.len();
         let opts = FileOptions::default()
             .compression_method(CompressionMethod::Stored)
             .large_file(so_len > 0xffff_ffff);
         out_zip
-            .start_file(format!("libs/arm64-v8a/{soname}"), opts)
+            .start_file(format!("libs/arm64-v8a/{packaged_name}"), opts)
             .map_err(|e| e.to_string())?;
         let mut src = File::open(so_path).map_err(|e| e.to_string())?;
         loop {
@@ -1901,6 +1983,43 @@ pub fn repack_ioscache_hsp_with_boot(
     version_code: u32,
     output_unsigned_hsp: &Path,
 ) -> Result<()> {
+    repack_ioscache_hsp_for_module(
+        template_hsp,
+        cache_so,
+        boot_so,
+        host_bundle_name,
+        version_code,
+        "ioscache",
+        output_unsigned_hsp,
+    )
+}
+
+/// Variant of [`repack_ioscache_hsp_with_boot`] targeting a custom 8-byte HSP module name
+/// (e.g. `"hmc_a3f2"` for an isolated secondary VM instance, keeping primary `"ioscache"`
+/// completely untouched on device).
+pub fn repack_ioscache_hsp_for_module(
+    template_hsp: &Path,
+    cache_so: &Path,
+    boot_so: Option<&Path>,
+    host_bundle_name: &str,
+    version_code: u32,
+    module_name: &str,
+    output_unsigned_hsp: &Path,
+) -> Result<()> {
+    const OLD_MOD: &str = "ioscache";
+    validate_8byte_hsp_module_name(module_name)?;
+    let custom_mod = module_name != OLD_MOD;
+    let cache_soname = if let Some(slot) = module_name.strip_prefix("hmc_") {
+        format!("libhm_ioscache_{slot}.so")
+    } else {
+        "libhm_ioscache.so".to_string()
+    };
+    let boot_soname = if let Some(slot) = module_name.strip_prefix("hmc_") {
+        format!("libhm_iosboot_{slot}.so")
+    } else {
+        "libhm_iosboot.so".to_string()
+    };
+
     let mut cache_fp = fast_file_fingerprint(cache_so)?;
     if let Some(b) = boot_so {
         let boot_fp = fast_file_fingerprint(b)?;
@@ -1914,6 +2033,20 @@ pub fn repack_ioscache_hsp_with_boot(
     }
     let out_file = File::create(output_unsigned_hsp).map_err(|e| e.to_string())?;
     let mut out_zip = ZipWriter::new(out_file);
+
+    let mut old_bundle = String::from("fun.oboard.harmonios");
+    if custom_mod {
+        if let Ok(mut mf) = tmpl_zip.by_name("module.json") {
+            let mut s = String::new();
+            if mf.read_to_string(&mut s).is_ok() {
+                if let Ok(mj) = serde_json::from_str::<Value>(&s) {
+                    if let Some(b) = mj["app"]["bundleName"].as_str() {
+                        old_bundle = b.to_string();
+                    }
+                }
+            }
+        }
+    }
 
     for i in 0..tmpl_zip.len() {
         let mut entry = tmpl_zip.by_index(i).map_err(|e| e.to_string())?;
@@ -1935,10 +2068,17 @@ pub fn repack_ioscache_hsp_with_boot(
                 .to_string();
             mj["app"]["bundleName"] = json!(host_bundle_name);
             mj["app"]["versionCode"] = json!(version_code);
+            if custom_mod {
+                mj["module"]["name"] = json!(module_name);
+                mj["module"]["packageName"] = json!(module_name);
+                if let Some(devs) = mj["module"]["deviceTypes"].as_array_mut() {
+                    devs.retain(|d| d.as_str() != Some("2in1"));
+                }
+            }
             upsert_build_metadata(
                 &mut mj,
                 &ModuleBuildInfo {
-                    module: "ioscache".into(),
+                    module: module_name.into(),
                     version_code,
                     version_name,
                     payload_sha256: cache_fp.clone(),
@@ -1953,11 +2093,96 @@ pub fn repack_ioscache_hsp_with_boot(
             let mut pi: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
             pi["summary"]["app"]["bundleName"] = json!(host_bundle_name);
             pi["summary"]["app"]["version"]["code"] = json!(version_code);
+            if custom_mod {
+                if let Some(mods) = pi["summary"]["modules"].as_array_mut() {
+                    for m in mods {
+                        m["distro"]["moduleName"] = json!(module_name);
+                        if let Some(devs) = m["deviceType"].as_array_mut() {
+                            devs.retain(|d| d.as_str() != Some("2in1"));
+                        }
+                    }
+                }
+                if let Some(pkgs) = pi["packages"].as_array_mut() {
+                    for p in pkgs {
+                        p["name"] = json!(format!("{module_name}-default"));
+                        if let Some(devs) = p["deviceType"].as_array_mut() {
+                            devs.retain(|d| d.as_str() != Some("2in1"));
+                        }
+                    }
+                }
+            }
             let bytes = serde_json::to_vec(&pi).map_err(|e| e.to_string())?;
             out_zip
                 .start_file(&name, FileOptions::default().compression_method(orig_compression))
                 .map_err(|e| e.to_string())?;
             out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if custom_mod && name == "pkgContextInfo.json" {
+            let mut ctx_obj: serde_json::Map<String, Value> =
+                serde_json::from_slice(&raw).unwrap_or_default();
+            ctx_obj.remove(OLD_MOD);
+            ctx_obj.remove("libhm_ioscache.so");
+            ctx_obj.remove("libhm_iosboot.so");
+            ctx_obj.insert(
+                module_name.into(),
+                json!({
+                    "isSO": false,
+                    "moduleName": "",
+                    "bundleName": "",
+                    "dependencyAlias": "",
+                    "packageName": module_name,
+                    "entryPath": "",
+                    "version": ""
+                }),
+            );
+            ctx_obj.insert(
+                cache_soname.clone(),
+                json!({
+                    "isSO": true,
+                    "moduleName": "",
+                    "bundleName": "",
+                    "dependencyAlias": "",
+                    "packageName": cache_soname,
+                    "entryPath": "",
+                    "version": ""
+                }),
+            );
+            if boot_so.is_some() {
+                ctx_obj.insert(
+                    boot_soname.clone(),
+                    json!({
+                        "isSO": true,
+                        "moduleName": "",
+                        "bundleName": "",
+                        "dependencyAlias": "",
+                        "packageName": boot_soname,
+                        "entryPath": "",
+                        "version": ""
+                    }),
+                );
+            }
+            let bytes = serde_json::to_vec(&Value::Object(ctx_obj)).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(orig_compression))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if custom_mod && name == "ets/modules.abc" {
+            let bundle_pair = if old_bundle.len() == host_bundle_name.len() && old_bundle != host_bundle_name {
+                (Some(old_bundle.as_str()), Some(host_bundle_name))
+            } else {
+                (None, None)
+            };
+            let patched = patch_abc_bytes(&raw, OLD_MOD, module_name, bundle_pair.0, bundle_pair.1)
+                .unwrap_or(raw);
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&patched).map_err(|e| e.to_string())?;
+        } else if custom_mod && name == "resources.index" {
+            let _ = replace_exact_bytes(&mut raw, OLD_MOD.as_bytes(), module_name.as_bytes());
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&raw).map_err(|e| e.to_string())?;
         } else {
             let method = if name == "resources.index"
                 || name.starts_with("resources/base/media/")
@@ -1981,7 +2206,7 @@ pub fn repack_ioscache_hsp_with_boot(
         .compression_method(CompressionMethod::Stored)
         .large_file(so_len > 0xffff_ffff);
     out_zip
-        .start_file("libs/arm64-v8a/libhm_ioscache.so", opts)
+        .start_file(format!("libs/arm64-v8a/{cache_soname}"), opts)
         .map_err(|e| e.to_string())?;
     let mut src = File::open(cache_so).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 4 * 1024 * 1024];
@@ -1995,7 +2220,7 @@ pub fn repack_ioscache_hsp_with_boot(
     if let Some(b_so) = boot_so {
         let b_opts = FileOptions::default().compression_method(CompressionMethod::Stored);
         out_zip
-            .start_file("libs/arm64-v8a/libhm_iosboot.so", b_opts)
+            .start_file(format!("libs/arm64-v8a/{boot_soname}"), b_opts)
             .map_err(|e| e.to_string())?;
         let mut b_src = File::open(b_so).map_err(|e| format!("open {}: {e}", b_so.display()))?;
         loop {
@@ -2732,5 +2957,100 @@ mod tests {
             fs::write(dump, &target_so).unwrap();
         }
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn vm_slot_hsp_modules_and_custom_ioscache_repack_isolate_modules() {
+        assert_eq!(
+            vm_slot_hsp_modules(""),
+            ("ioscache".to_string(), "iossystm".to_string())
+        );
+        assert_eq!(
+            vm_slot_hsp_modules("ios-root"),
+            ("ioscache".to_string(), "iossystm".to_string())
+        );
+        let (c1, s1) = vm_slot_hsp_modules("vms/watch-abc/ios-root");
+        let (c2, s2) = vm_slot_hsp_modules("vms/ipados-def/ios-root");
+        assert_eq!(c1.len(), 8);
+        assert_eq!(s1.len(), 8);
+        assert!(c1.starts_with("hmc_"));
+        assert!(s1.starts_with("hms_"));
+        assert_ne!(c1, c2);
+        assert_ne!(s1, s2);
+
+        let dir = std::env::temp_dir().join(format!("hm_ioscache_mod_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tmpl = dir.join("ioscache-shell-unsigned.hsp");
+        let cache_so = dir.join("libhm_ioscache.so");
+        let boot_so = dir.join("libhm_iosboot.so");
+        let out_hsp = dir.join("custom-ioscache.hsp");
+        fs::write(&cache_so, b"\x7fELFfake-cache").unwrap();
+        fs::write(&boot_so, b"\x7fELFfake-boot").unwrap();
+
+        {
+            let mut zw = ZipWriter::new(File::create(&tmpl).unwrap());
+            let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("module.json", opts).unwrap();
+            zw.write_all(
+                br#"{"app":{"bundleName":"fun.oboard.harmonios","versionCode":1000001,"versionName":"1.0.0"},"module":{"name":"ioscache","packageName":"ioscache","deviceTypes":["phone","tablet","2in1"]}}"#,
+            )
+            .unwrap();
+            zw.start_file("pack.info", opts).unwrap();
+            zw.write_all(
+                br#"{"summary":{"app":{"bundleName":"fun.oboard.harmonios","version":{"code":1000001}},"modules":[{"distro":{"moduleName":"ioscache"},"deviceType":["phone","2in1"]}]},"packages":[{"name":"ioscache-default","deviceType":["phone","2in1"]}]}"#,
+            )
+            .unwrap();
+            zw.start_file("pkgContextInfo.json", opts).unwrap();
+            zw.write_all(br#"{"ioscache":{"isSO":false,"packageName":"ioscache"}}"#)
+                .unwrap();
+            zw.start_file("resources.index", opts).unwrap();
+            zw.write_all(b"RES\0ioscache\0END").unwrap();
+            zw.finish().unwrap();
+        }
+
+        repack_ioscache_hsp_for_module(
+            &tmpl,
+            &cache_so,
+            Some(&boot_so),
+            "fun.oboard.harmonios",
+            1001281,
+            &c1,
+            &out_hsp,
+        )
+        .unwrap();
+
+        let mut zr = ZipArchive::new(File::open(&out_hsp).unwrap()).unwrap();
+        let mut mj_raw = String::new();
+        zr.by_name("module.json").unwrap().read_to_string(&mut mj_raw).unwrap();
+        let mj: Value = serde_json::from_str(&mj_raw).unwrap();
+        assert_eq!(mj["module"]["name"], c1);
+        assert_eq!(mj["module"]["packageName"], c1);
+        assert_eq!(mj["app"]["versionCode"], 1001281);
+
+        let mut pi_raw = String::new();
+        zr.by_name("pack.info").unwrap().read_to_string(&mut pi_raw).unwrap();
+        let pi: Value = serde_json::from_str(&pi_raw).unwrap();
+        assert_eq!(pi["summary"]["modules"][0]["distro"]["moduleName"], c1);
+        assert_eq!(pi["packages"][0]["name"], format!("{c1}-default"));
+
+        let mut pkg_raw = String::new();
+        zr.by_name("pkgContextInfo.json").unwrap().read_to_string(&mut pkg_raw).unwrap();
+        let pkg: Value = serde_json::from_str(&pkg_raw).unwrap();
+        assert!(pkg.get(&c1).is_some());
+        assert!(pkg.get("ioscache").is_none());
+        let expected_cache_so = format!("libhm_ioscache_{}.so", &c1[4..]);
+        let expected_boot_so = format!("libhm_iosboot_{}.so", &c1[4..]);
+        assert!(pkg.get(&expected_cache_so).is_some());
+        assert!(pkg.get(&expected_boot_so).is_some());
+
+        let mut res_idx = Vec::new();
+        zr.by_name("resources.index").unwrap().read_to_end(&mut res_idx).unwrap();
+        assert!(res_idx.windows(8).any(|w| w == c1.as_bytes()));
+        assert!(!res_idx.windows(8).any(|w| w == b"ioscache"));
+        assert!(zr.by_name(&format!("libs/arm64-v8a/{expected_cache_so}")).is_ok());
+        assert!(zr.by_name(&format!("libs/arm64-v8a/{expected_boot_so}")).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

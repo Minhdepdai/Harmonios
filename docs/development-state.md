@@ -1,3 +1,39 @@
+### 2026-12-23 实现并真机验证标准 Linux EROFS v1 只读 RootFS 镜像（`rootfs.erofs`，`MRT-AL10` `v1001285`）
+
+- **背景**：此前通过 `hdc shell -b` + `tar -xmof` 往 HarmonyOS `sharefs` 解包 25–36 万个小文件，受限于 `sharefs`/`file_monitor_service`（~250 文件/秒），单 RootFS 阶段需 22–35 分钟，整套 IPSW 安装需 35–45 分钟。
+- **已实现并真机端到端验证**：
+  1. **标准 Linux EROFS v1 流式写入器（[rootfs_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/rootfs_pack.rs)）**：
+     - 严格遵循 Linux 5.4+ 标准 EROFS v1 磁盘格式（`magic=0xE0F5E1E2`，4 KiB 块，超级块在偏移 1024，`erofs_inode_extended` 64B，排序 12B `erofs_dirent` 目录块）。
+     - 小文件与符号链接（`1..=4032 B`）使用标准 **`FLAT_INLINE`**（`i_format=5`）内联写入 inode 紧后（流式期通过临时 spill 文件顺序追加，零内存膨胀；严格保证不跨 4 KiB 块边界），将约 20 万个小文件从 ~800 MB 压缩至 **111 MB**；大文件使用 4 KiB 对齐 `FLAT_PLAIN` 支持零拷贝 `mmap`。
+     - 单元测试 `writes_and_parses_standard_erofs_v1_image` 通过（同时覆盖 `FLAT_INLINE` 与 `FLAT_PLAIN`）。
+  2. **用户态 EROFS 只读挂载与合并 VFS（[rootfs_pack.h](file:///Users/oboard/Development/Harmonios/native/platform/rootfs_pack.h)、[rootfs_pack.cpp](file:///Users/oboard/Development/Harmonios/native/platform/rootfs_pack.cpp)、[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）**：
+     - 支持 `FLAT_PLAIN` 零拷贝 `mmap` 与 `FLAT_INLINE` 匿名页回退 `mmap`、虚拟 fd（`>= 0x40000000`）、宿主可写覆盖层与 EROFS 合并 `readdir`、以及按需写时复制（`hm_rootfs_pack_materialize`）。
+  3. **安装器直传与单 DMG 去重（[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)）**：
+     - 流式与离线两种推送路径均直接 `hdc file send` 推送 `rootfs.erofs` 到当前激活 VM 目录，完全跳过 `tar -xmof`；同时对 watchOS 等 `SystemOS == RootFS` 固件跳过重复的二次 APFS 解密与解压。
+- **真机卸载重装实测证据（`MRT-AL10`, `v1001285`, `iPhone14,8_27.3_24C69_Restore.ipsw` 全量未裁剪）**：
+  - **总耗时**：`00:52:43` → `01:06:33` = **13 分 50 秒（830s）**（含 `libhm_ioscache.so` + 1,943 个系统守护进程 AOT 编译 + 14 GB 全量 `rootfs.erofs` 封包与直传 + 全模块签名安装），较原先 35–45 分钟大幅提速。
+  - **RootFS 写入阶段**：`00:56:26` → `01:02:00` ≈ **5 分 34 秒**（写入 ~25 万文件 / 13.3 GB，持续 ~45 MB/s，彻底消除 `sharefs` 小文件瓶颈；`rootfs.erofs` 最终 `14,063 MB`，`424,043` inodes，其中 20 万个小文件 `FLAT_INLINE` 仅占 `111 MB`）。
+  - **首次启动验证**：
+    - `hilog` 确认：`Mounted standard EROFS: /data/storage/el2/base/files/ios-root/rootfs.erofs inos=424043 blk=4096 size=14063MB`。
+    - `BOOT_READY firstBoot=1 elapsedMs=92838 frames=96 flags=0x1`，`SimFps1s frames=56 fps=55.5`，完整渲染 iOS 27.3 桌面（`erofs_desktop2.jpeg`, `165,697 B`），0 崩溃。
+  - **已安装模块哈希（`v1001285`）**：`ioscache=2978e324cbb01569+6135454274723f3a`，`iossystm=7acab0cf53708342`。
+
+### 2026-12-22 实现并真机验证多模拟器实例全链路数据与 `ioscache`/`iossystm` 隔离（`MRT-AL10` `v1001282`）
+
+- **已实现并真机验证（iOS 27.3 + watchOS 27.2 同机共存）**：
+  1. **8 字节动态 HSP 模块 + 槽位唯一 `.so` 隔离（[hap_repack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/hap_repack.rs)、[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)、[macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)、[objc.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/objc.rs)）**：
+     - 真机踩坑实证：HarmonyOS BMS 会将所有 `compressNativeLibs: true` 的 HSP 内 `.so` **扁平解压到同一个 `/data/storage/el1/bundle/libs/arm64/`**；且 `build_iosboot_so` / `objc::inspect` 原先仅放行 `PLATFORM_IOS (2)` 拒绝了 `PLATFORM_WATCHOS (4)`。
+     - 修复：主实例沿用 `ioscache` (`libhm_ioscache.so`/`libhm_iosboot.so`) + `iossystm` (`libhm_sys_*.so`)；非主实例确定性派生 8 字节模块名 `hmc_<slot>` (`libhm_ioscache_<slot>.so`/`libhm_iosboot_<slot>.so`) + `hms_<slot>` (`libhm_<slot>_sys_*.so`)，同时放行 `PLATFORM_WATCHOS (4)`。
+  2. **Native 运行时与沙箱目录严格隔离（[load_probe.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/load_probe.cpp)、[ios_boot_loader.cpp](file:///Users/oboard/Development/Harmonios/native/platform/ios_boot_loader.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）**：
+     - `loadRuntime(cacheLibName, systmModule)` 设置 `HM_VM_SLOT` 与 `HM_IOSCACHE_MODULE`；非主实例严格加载 `libhm_ioscache_<slot>.so`、`libhm_iosboot_<slot>.so`、`libhm_<slot>_sys_*.so` 及独立 `files/sysroot-hmc_<slot>/cache-data.pack`，禁止回退到主实例全局目录。
+  3. **运行端与安装器全链路按实例路由（[HarmoniosSimulatorAbility.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/simulatorability/HarmoniosSimulatorAbility.ets)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)、[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)、[VmInstances.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/VmInstances.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+     - 取消同版本共享可写 `ios-root`，新增 `setActiveVm` / `removeVmData` NAPI，所有操作按当前实例隔离；提升 tar 目录/符号链接冲突自动清理重试上限至 5 次；修正 [ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs) 进度文案为中性的「扫描镜像内置系统应用」。
+- **真机验证证据（`MRT-AL10`, `v1001282`, `harmonios=9dd01d391088e2f5`, `hmruntime=5e08f534e64778e6`）**：
+  - **`bm dump` 双系统 6 模块同机并存**：`ioscache` (`2978e324cbb01569+6135454274723f3a`) + `iossystm` (`ffaa29bdbeceedbe`) 与 Watch `hmc_e663` (`19439ca415e9ea32+f2129dfc17b11c0a`) + `hms_e663` (`964e3b4e0e86a375`) 同时存在，数据目录 `ios-root` + `sysroot` 与 `base/watch-27.2-24S118` + `sysroot-hmc_e663` 完全独立。
+  - **Apple Watch 27.2 启动验证**：成功加载 `/data/storage/el1/bundle/libs/arm64/libhm_ioscache_e663.so` 与 `libhm_e663_sys_launchd.so`，自动切至 Apple Watch Series 9 表盘壳 `868×1061` 视口，成功拉起 watchOS `launchd` → `xpcproxy` → `backboardd` → `/System/Library/CoreServices/Carousel.app/Carousel`（注：watchOS `backboardd` 自身周期重启待后续专项适配，隔离加载链路已 100% 打通）。
+  - **主实例 iOS 27.3 共存验证**：加载 `libhm_ioscache.so` + `libhm_sys_launchd.so`，`BOOT_READY firstBoot=0 elapsedMs=39864 frames=97 flags=0x1`，完整进入桌面（`164,353 B`）。
+- **已定位安装慢瓶颈（待优化）**：真机 `top` 实测 `fun.oboard.harmonios.installer` 仅占 `7.4%` CPU，而 `tar -xmof` 占 `77.7%` + 内核 `sysmgr-main`/`devhost`/`file_monitor_service` 合计 `241%sys`，瓶颈 100% 在通过 `hdc shell -b` 往 `sharefs` 写 35 万个小文件；后续可改用 Want 授权直传或单文件只读 `rootfs.pack` 将总安装压至 1–2 分钟。
+
 ### 2026-12-22 修复 `EVFILT_EXCEPT` `libdispatch` 崩溃与 `data_pager.cpp` 匿名降级竞态（`MRT-AL10` `v1001279`–`v1001280`, `64320cb`）
 
 - **已修复并真机验证（`64320cb`, `v1001280`, `hmruntime payloadSha256=81b2811eabc52658`）**：

@@ -104,11 +104,18 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
     if (!params) {
       return;
     }
-    const osType = params['vmOsType'] !== undefined ? String(params['vmOsType']) : '';
-    const rootDir = params['vmRootDir'] !== undefined ? String(params['vmRootDir']) : '';
-    if (osType.length === 0 && rootDir.length === 0) {
+    const hasVmParam =
+      params['vmOsType'] !== undefined ||
+      params['vmRootDir'] !== undefined ||
+      params['vmCacheModule'] !== undefined ||
+      params['vmSystmModule'] !== undefined;
+    if (!hasVmParam) {
       return;
     }
+    const osType = params['vmOsType'] !== undefined ? String(params['vmOsType']) : 'ios';
+    const rootDir = params['vmRootDir'] !== undefined ? String(params['vmRootDir']) : '';
+    const cacheModule = params['vmCacheModule'] !== undefined ? String(params['vmCacheModule']) : '';
+    const systmModule = params['vmSystmModule'] !== undefined ? String(params['vmSystmModule']) : '';
     try {
       const appFilesDir = this.context.getApplicationContext().filesDir;
       if (!fs.accessSync(appFilesDir)) {
@@ -116,7 +123,9 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
       }
       const payload = JSON.stringify({
         osType: osType,
-        rootDir: rootDir
+        rootDir: rootDir,
+        cacheModule: cacheModule,
+        systmModule: systmModule
       });
       const file = fs.openSync(
         `${appFilesDir}/active_vm.json`,
@@ -145,6 +154,7 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSimulatorAbility onNewWant: %{public}s', JSON.stringify(want.parameters));
+    this.syncActiveVmFromWant(want);
     this.localState.setOrCreate('simulatorWant', want);
     this.localState.setOrCreate('simulatorWantSeq', ++this.incomingWantSeq);
   }
