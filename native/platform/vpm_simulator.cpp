@@ -2631,8 +2631,7 @@ void RunVirtualProcessThread(SpawnJob job)
             isXpcProxy ? 1
             : (isSpringBoard || isBackboard) ? 24
             : (isLaunchd || isChronod || isDasd || isRunningboard || isPosterBoard || needsRadioWorkers) ? 16
-            : (isForegroundApp || isLsdCore) ? 12
-            : isIconServices ? 8
+            : (isForegroundApp || isLsdCore || isIconServices) ? 12
             : (isHeavyDaemon || isWallpaperService) ? 8
             : 6,
             std::memory_order_release);

@@ -1201,10 +1201,13 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         CurrentSession().customArgv[0].find(".app/") != std::string::npos &&
         CurrentSession().customArgv[0].find(".appex/") == std::string::npos &&
         CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos;
+    const bool isIconServicesProc =
+        !CurrentSession().customArgv.empty() &&
+        CurrentSession().customArgv[0].find("iconservicesagent") != std::string::npos;
     if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
             ((frame.arguments[4] >> 32) == 2862 ||
-             ((isWebKitExt || isUserAppProc) && (idleMachReceive ||
+             ((isWebKitExt || isUserAppProc || isIconServicesProc) && (idleMachReceive ||
                  ((frame.arguments[1] & 3) == 2 &&
                   trapCount.load(std::memory_order_relaxed) >= 600)))) &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&

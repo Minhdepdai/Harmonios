@@ -1,3 +1,19 @@
+### 2026-12-22 修复 iOS 27.3 `iconservicesagent` 未禁用玻璃效果导致的启动/图标慢与翻页掉帧（`MRT-AL10` `v1001217`）
+
+- **根因**：
+  1. [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp) 的 `simMetalRegisterPending` 触发条件仅覆盖 `msgh_id == 2862`、`isWebKitExt` 与 `isUserAppProc`，未包含 `iconservicesagent`；导致 iOS 27.3 下 `iconservicesagent`（`pid=40`）从未执行 `scene_guard.cpp` 的 `DisableIconServicesGlassInGuest()` 与 `InstallStaticIconCompositor()`，启动阶段 `SpringBoard` 两次 `SimXpcWait >= 3s` 卡在等 `iconservicesagent`，且 `iconservicesagent` 持续高负载渲染图标。
+  2. `iconservicesagent` 仅配置 `8` 个 workqueue worker，启动并发请求易排队。
+  3. 设备端仍运行着 `9fbde16`（清理 `CAM_XPC`/`CAM_GF`/`CAM_APP` 调试日志）之前的旧 `hmruntime`。
+- **修复**：
+  - [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)：加入 `isIconServicesProc`，确保 `iconservicesagent` 触发 `scene_guard.cpp` 禁用 EnhancedGlass/Solarium/CoreImage 并启用 `staticIcons`。
+  - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：将 `iconservicesagent` 的 `workqueueWorkerCount` 从 `8` 提至 `12`。
+- **真机前后对比（`MRT-AL10`，iOS `27.3 / 24C69`）**：
+  - **IconServices 旁路**：`v1001216` 从未打印 → `v1001217` 实测 `Disabled IconServices EnhancedGlass/Solarium/CoreImage for pid=40 swizzled=8 staticIcons=1 (CPU icon path)`，**零** `SpringBoard -> iconservicesagent` `SimXpcWait >= 3s`。
+  - **SpringBoard 翻页 FPS**：
+    - 优化前（`v1001216`）：`anim=53.0–69.4 fps`，`dtUs p50=12.75–18.11 ms`，`p95=34.5–42.1 ms`，`bbMs c=48–61 ms`。
+    - 优化后（`v1001217`）：首轮翻页 **`anim=78.6–93.4 fps`**（`dtUs p50=9.25–9.69 ms`，`p95=21.2 ms`），稳态 **`anim=73.5 fps`**（`p50=10.17 ms`），`bbMs c=6–12 ms`（下降 **5–8×**）。
+  - **启动**：`BOOT_READY firstBoot=0 elapsedMs=32276 frames=95 flags=0x1`，桌面图标完整清晰（`home_1217_settled.jpeg`）。
+
 ### 2026-12-22 修复安装器动态读取 iOS 版本与 iOS 27.3 相机黑屏（`MRT-AL10` 日光前后摄实画面验证通过）
 
 - **1. 安装器动态同步真实已装 iOS 版本（禁止写死）**：
