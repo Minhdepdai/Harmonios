@@ -1975,43 +1975,83 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             }
         }
         if (!mappedViaBacking) {
-            if (m.sparseMemfdMapped) {
-                if (mmap(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            bool publishedAtomically = false;
+#if defined(__linux__) || defined(__OHOS__)
+            // Populate and protect a private anonymous mapping BEFORE publishing
+            // it at `clusterAddr` via atomic `mremap(MREMAP_FIXED)`. Doing
+            // `mprotect(RW)` or `mmap(MAP_FIXED)` followed by `memcpy` exposes
+            // zero-filled or half-copied pages to sibling threads in the same
+            // process (causing intermittent SpringBoard SIGSEGV on demotion).
+            void *tmp = mmap(nullptr, static_cast<size_t>(clusterBytes),
+                PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (tmp != MAP_FAILED) {
+                bool copiedOk = true;
+                auto *tmpBytes = static_cast<uint8_t *>(tmp);
+                for (uint64_t offPages = 0; offPages < clusterCount; offPages += kStagingChunkPages) {
+                    const uint64_t chunkPages = std::min<uint64_t>(kStagingChunkPages, clusterCount - offPages);
+                    if (!prepareChunk(clusterStart + offPages, chunkPages)) {
+                        munmap(tmp, static_cast<size_t>(clusterBytes));
+                        return false;
+                    }
+                    std::memcpy(tmpBytes + offPages * PAGE, stagingBase, chunkPages * PAGE);
+                }
+                if (targetPerm != (PROT_READ | PROT_WRITE) &&
+                    mprotect(tmp, static_cast<size_t>(clusterBytes), targetPerm) != 0) {
+                    copiedOk = false;
+                }
+                if (copiedOk) {
+                    void *remapped = mremap(tmp, static_cast<size_t>(clusterBytes),
+                        static_cast<size_t>(clusterBytes),
+                        MREMAP_MAYMOVE | MREMAP_FIXED, clusterAddr);
+                    if (remapped == clusterAddr) {
+                        publishedAtomically = true;
+                    } else {
+                        munmap(tmp, static_cast<size_t>(clusterBytes));
+                    }
+                } else {
+                    munmap(tmp, static_cast<size_t>(clusterBytes));
+                }
+            }
+#endif
+            if (!publishedAtomically) {
+                if (m.sparseMemfdMapped) {
+                    if (mmap(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                        const int err = errno;
+                        static std::atomic<uint32_t> sMapErrLogs {0};
+                        if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                            const size_t vmas = CountSelfVmas();
+                            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
+                                "Load anon mmap(RW) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu",
+                                err, vmas, static_cast<void *>(clusterAddr), static_cast<unsigned long long>(clusterBytes));
+                        }
+                        error_ = "cache-data-page-map-failed";
+                        return false;
+                    }
+                } else if (mprotect(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE)) {
                     const int err = errno;
                     static std::atomic<uint32_t> sMapErrLogs {0};
                     if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
                         const size_t vmas = CountSelfVmas();
                         OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                            "Load anon mmap(RW) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu",
+                            "Load mprotect(RW) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu",
                             err, vmas, static_cast<void *>(clusterAddr), static_cast<unsigned long long>(clusterBytes));
                     }
                     error_ = "cache-data-page-map-failed";
                     return false;
                 }
-            } else if (mprotect(clusterAddr, clusterBytes, PROT_READ | PROT_WRITE)) {
-                const int err = errno;
-                static std::atomic<uint32_t> sMapErrLogs {0};
-                if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    const size_t vmas = CountSelfVmas();
-                    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                        "Load mprotect(RW) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu",
-                        err, vmas, static_cast<void *>(clusterAddr), static_cast<unsigned long long>(clusterBytes));
+                for (uint64_t offPages = 0; offPages < clusterCount; offPages += kStagingChunkPages) {
+                    const uint64_t chunkPages = std::min<uint64_t>(kStagingChunkPages, clusterCount - offPages);
+                    if (!prepareChunk(clusterStart + offPages, chunkPages)) {
+                        return false;
+                    }
+                    std::memcpy(clusterAddr + offPages * PAGE, stagingBase, chunkPages * PAGE);
                 }
-                error_ = "cache-data-page-map-failed";
-                return false;
-            }
-            for (uint64_t offPages = 0; offPages < clusterCount; offPages += kStagingChunkPages) {
-                const uint64_t chunkPages = std::min<uint64_t>(kStagingChunkPages, clusterCount - offPages);
-                if (!prepareChunk(clusterStart + offPages, chunkPages)) {
+                if (targetPerm != (PROT_READ | PROT_WRITE) &&
+                    mprotect(clusterAddr, clusterBytes, targetPerm)) {
+                    error_ = "cache-data-page-protection-failed";
                     return false;
                 }
-                std::memcpy(clusterAddr + offPages * PAGE, stagingBase, chunkPages * PAGE);
-            }
-            if (targetPerm != (PROT_READ | PROT_WRITE) &&
-                mprotect(clusterAddr, clusterBytes, targetPerm)) {
-                error_ = "cache-data-page-protection-failed";
-                return false;
             }
         }
     }

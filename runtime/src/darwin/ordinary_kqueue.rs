@@ -37,6 +37,7 @@ const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_FS: i16 = -9;
 const EVFILT_USER: i16 = -10;
+const EVFILT_EXCEPT: i16 = -13;
 const EVFILT_MEMORYSTATUS: i16 = -14;
 const NOTE_TRIGGER: u32 = 0x0100_0000;
 const KEVENT_FLAG_IMMEDIATE: u32 = 0x0001;
@@ -638,7 +639,12 @@ impl State {
             }
             if matches!(
                 filter,
-                EVFILT_VNODE | EVFILT_SIGNAL | EVFILT_MACHPORT | EVFILT_FS | EVFILT_MEMORYSTATUS
+                EVFILT_VNODE
+                    | EVFILT_SIGNAL
+                    | EVFILT_MACHPORT
+                    | EVFILT_FS
+                    | EVFILT_EXCEPT
+                    | EVFILT_MEMORYSTATUS
             ) {
                 return Ok(());
             }

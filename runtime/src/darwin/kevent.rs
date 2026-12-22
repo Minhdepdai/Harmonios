@@ -73,6 +73,7 @@ const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_FS: i16 = -9;
 const EVFILT_USER: i16 = -10;
+const EVFILT_EXCEPT: i16 = -13;
 const EVFILT_MEMORYSTATUS: i16 = -14;
 const EVFILT_WORKLOOP: i16 = -17;
 const NOTE_TRIGGER: u32 = 0x0100_0000;
@@ -372,6 +373,7 @@ impl UserNote {
                 | EVFILT_MACHPORT
                 | EVFILT_FS
                 | EVFILT_USER
+                | EVFILT_EXCEPT
                 | EVFILT_MEMORYSTATUS
                 | EVFILT_WORKLOOP
         ) {
