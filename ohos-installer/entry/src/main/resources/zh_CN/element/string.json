@@ -2,7 +2,7 @@
   "string": [
     { "name": "module_desc", "value": "果易通本机安装器" },
     { "name": "InstallerAbility_desc", "value": "在设备上安装果易通运行环境与 iOS IPA 应用" },
-    { "name": "InstallerAbility_label", "value": "果易通安装器" },
+    { "name": "InstallerAbility_label", "value": "果易通" },
 
     { "name": "common_cancel", "value": "取消" },
     { "name": "common_close", "value": "关闭" },

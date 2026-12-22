@@ -2,7 +2,7 @@
   "string": [
     { "name": "module_desc", "value": "Harmonios On-Device Installer" },
     { "name": "InstallerAbility_desc", "value": "Install Harmonios runtime and iOS IPA packages on-device" },
-    { "name": "InstallerAbility_label", "value": "Harmonios Installer" },
+    { "name": "InstallerAbility_label", "value": "Harmonios" },
 
     { "name": "common_cancel", "value": "Cancel" },
     { "name": "common_close", "value": "Close" },

@@ -93,6 +93,18 @@ export default class InstallerAbility extends UIAbility {
     const isShortcutLaunch = want.parameters?.['shortcutLaunch'] === true ||
       want.parameters?.['shortcutLaunch'] === 'true';
     if (isShortcutLaunch) {
+      const isVmShortcut = want.parameters?.['vmShortcut'] === true ||
+        want.parameters?.['vmShortcut'] === 'true';
+      if (isVmShortcut) {
+        const vmId = (want.parameters?.['vmId'] as string | undefined) ?? '';
+        if (vmId.length > 0) {
+          AppStorage.setOrCreate('incomingVmLaunchId', vmId);
+          const seq = (AppStorage.get<number>('incomingVmLaunchSeq') ?? 0) + 1;
+          AppStorage.setOrCreate('incomingVmLaunchSeq', seq);
+          hilog.info(DOMAIN, 'HmInstaller', 'VM shortcut launch queued vmId=%{public}s', vmId);
+          return;
+        }
+      }
       const targetBundle = (want.parameters?.['targetBundle'] as string | undefined) || 'fun.oboard.harmonios';
       const bundleId = (want.parameters?.['bundleId'] as string | undefined) ?? '';
       const appName = (want.parameters?.['appName'] as string | undefined) ?? '';

@@ -289,6 +289,46 @@ export function markVmInstalled(
   };
 }
 
+export function renameVmInstance(
+  registry: VmRegistry,
+  id: string,
+  newName: string
+): VmRegistry | undefined {
+  const trimmed = newName.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  let changed = false;
+  const instances = registry.instances.map((vm: VmInstance): VmInstance => {
+    if (vm.id !== id || vm.name === trimmed) {
+      return vm;
+    }
+    changed = true;
+    return {
+      id: vm.id,
+      name: trimmed,
+      osType: vm.osType,
+      deviceModel: vm.deviceModel,
+      ipswVersion: vm.ipswVersion,
+      ipswBuild: vm.ipswBuild,
+      rootDir: vm.rootDir,
+      baseRootKey: vm.baseRootKey,
+      overlayDir: vm.overlayDir,
+      isPrimary: vm.isPrimary,
+      installed: vm.installed,
+      createdAt: vm.createdAt
+    };
+  });
+  if (!changed) {
+    return undefined;
+  }
+  return {
+    activeId: registry.activeId,
+    primaryId: registry.primaryId,
+    instances: instances
+  };
+}
+
 export function setPrimaryVm(registry: VmRegistry, id: string): VmRegistry {
   if (!registry.instances.some((vm: VmInstance) => vm.id === id)) {
     return registry;

@@ -72,6 +72,7 @@ import {
   markVmInstalled,
   orderedVmInstances,
   removeVmInstance,
+  renameVmInstance,
   saveVmRegistry,
   setActiveVm,
   setPrimaryVm,
@@ -109,8 +110,11 @@ struct Index {
   @StorageLink('safeBottom') safeBottom: number = 0;
   @StorageProp('currentBreakpoint') currentBreakpoint: string = 'sm';
   @StorageLink('incomingPkgSeq') @Watch('onIncomingPkgChanged') incomingPkgSeq: number = 0;
+  @StorageLink('incomingVmLaunchSeq') @Watch('onIncomingVmLaunchChanged') incomingVmLaunchSeq: number = 0;
   @StorageProp('appLanguageMode') appLanguageMode: AppLanguageMode = 'default';
   @StorageProp('appLangSeq') @Watch('onAppLangChanged') appLangSeq: number = 0;
+  @State renamingVmId: string = '';
+  @State renamingVmDraft: string = '';
 
   // Dual-mode navigation:
   // - Setup wizard (when not yet ready): setupStep 0 = 连接, 1 = 签名, 2 = 环境
@@ -448,6 +452,7 @@ struct Index {
       }
 
       await this.consumePendingIncomingPackage();
+      await this.consumePendingVmLaunch();
     } catch (err) {
       hilog.error(DOMAIN, 'HmInstaller', 'Bootstrap error: %{public}s', String(err));
     }
@@ -457,6 +462,29 @@ struct Index {
     if (this.engineReady) {
       this.consumePendingIncomingPackage();
     }
+  }
+
+  private onIncomingVmLaunchChanged(): void {
+    if (this.engineReady) {
+      this.consumePendingVmLaunch();
+    }
+  }
+
+  private async consumePendingVmLaunch(): Promise<void> {
+    const vmId = AppStorage.get<string>('incomingVmLaunchId') ?? '';
+    if (!vmId || vmId.length === 0) {
+      return;
+    }
+    AppStorage.setOrCreate('incomingVmLaunchId', '');
+    const target = this.vmRegistry.instances.find((vm: VmInstance) => vm.id === vmId);
+    if (!target) {
+      this.showToast('未找到对应的设备实例');
+      return;
+    }
+    const nextReg = setActiveVm(this.vmRegistry, target.id);
+    this.persistVmRegistry(nextReg);
+    this.syncIpswSelectionForVm(target);
+    await this.onOpenHarmonios();
   }
 
   private stageCliJobId(jobId: string): void {
@@ -2298,6 +2326,69 @@ struct Index {
       const err = error as BusinessError;
       const code = err.code || -1;
       this.showToast(this.shortcutErrorMessage(app.name, code));
+    } finally {
+      this.shortcutBusyId = '';
+    }
+  }
+
+  private onCommitRenameVm(vm: VmInstance): void {
+    const trimmed = this.renamingVmDraft.trim();
+    if (!trimmed) {
+      this.showToast('设备名称不能为空');
+      return;
+    }
+    const updated = renameVmInstance(this.vmRegistry, vm.id, trimmed);
+    if (updated) {
+      this.persistVmRegistry(updated);
+      this.showToast(`已重命名为「${trimmed}」`);
+    }
+    this.renamingVmId = '';
+    this.renamingVmDraft = '';
+  }
+
+  private async addVmToHomeScreen(vm: VmInstance): Promise<void> {
+    if (this.shortcutBusyId.length > 0) {
+      return;
+    }
+    this.shortcutBusyId = `vm:${vm.id}`;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const iconPath = await this.resolveShortcutIcon({
+        moduleName: '',
+        abilityName: '',
+        bundleId: '',
+        name: vm.name,
+        version: vm.ipswVersion,
+        iconPath: '',
+        category: 'system',
+        removable: false,
+        containerUuid: ''
+      }, context);
+      const shortcutId = `vm_${vm.id}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 48);
+      const trampolineWant: Want = {
+        bundleName: context.abilityInfo.bundleName,
+        moduleName: 'entry',
+        abilityName: 'InstallerAbility',
+        parameters: {
+          'shortcutLaunch': true,
+          'vmShortcut': true,
+          'vmId': vm.id,
+          'vmName': vm.name,
+          'vmOsType': vm.osType,
+          'vmRootDir': vm.isPrimary ? 'ios-root' : vm.rootDir
+        }
+      };
+      const res = await productViewManager.checkPinShortcutPermitted(
+        context, shortcutId, trampolineWant, vm.name, iconPath, '');
+      if (res.code !== 0 || !res.tid) {
+        this.showToast(this.shortcutErrorMessage(vm.name, res.code || -1));
+        return;
+      }
+      await productViewManager.requestNewPinShortcut(context, res.tid);
+      this.showToast(`已将「${vm.name}」添加到桌面`);
+    } catch (error) {
+      const err = error as BusinessError;
+      this.showToast(this.shortcutErrorMessage(vm.name, err.code || -1));
     } finally {
       this.shortcutBusyId = '';
     }
@@ -4699,9 +4790,66 @@ struct Index {
               }
               .width('100%')
 
-              if (!vm.isPrimary) {
+              if (this.renamingVmId === vm.id) {
                 Row({ space: 8 }) {
-                  Blank()
+                  TextInput({ placeholder: '输入新设备名', text: this.renamingVmDraft })
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(13)
+                    .borderRadius(9)
+                    .backgroundColor($r('app.color.card_background'))
+                    .onChange((v: string) => {
+                      this.renamingVmDraft = v;
+                    })
+                  Button('保存')
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+                    .borderRadius(9)
+                    .padding({ left: 12, right: 12 })
+                    .onClick(() => this.onCommitRenameVm(vm))
+                  Button('取消')
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_secondary'))
+                    .backgroundColor($r('app.color.card_background'))
+                    .borderRadius(9)
+                    .padding({ left: 10, right: 10 })
+                    .onClick(() => {
+                      this.renamingVmId = '';
+                      this.renamingVmDraft = '';
+                    })
+                }
+                .width('100%')
+              }
+
+              Row({ space: 8 }) {
+                Button('重命名')
+                  .height(30)
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_primary'))
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(9)
+                  .padding({ left: 10, right: 10 })
+                  .onClick(() => {
+                    this.renamingVmId = vm.id;
+                    this.renamingVmDraft = vm.name;
+                  })
+
+                Button('桌面图标')
+                  .height(30)
+                  .fontSize(12)
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                  .backgroundColor($r('app.color.card_background'))
+                  .borderRadius(9)
+                  .padding({ left: 10, right: 10 })
+                  .enabled(this.shortcutBusyId.length === 0)
+                  .onClick(() => this.addVmToHomeScreen(vm))
+
+                Blank()
+
+                if (!vm.isPrimary) {
                   Button('设为默认')
                     .height(30)
                     .fontSize(12)
@@ -4720,8 +4868,8 @@ struct Index {
                     .padding({ left: 10, right: 10 })
                     .onClick(() => this.onRemoveVm(vm))
                 }
-                .width('100%')
               }
+              .width('100%')
             }
             .width('100%')
             .padding(12)
