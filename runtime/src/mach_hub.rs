@@ -1630,55 +1630,87 @@ impl MachHub {
                             ) -> isize;
                         }
                         let mut all_pages_valid = false;
+                        let mut pwrite_failed = false;
+                        let mut active_fd = fd;
+                        let mut retried_disk = false;
                         if let Some(read_cb) = process.copy_in {
                             // Copy through a 16 KiB bounce buffer + pwrite() instead of
                             // memcpy'ing directly into a lazy-backed memfd mmap: on ENOSPC
                             // (tmpfs/memfd pressure), a direct memcpy crashes inside
                             // libharmonios.so!hm_guest_copy_in with SIGSEGV/SIGBUS.
                             let mut bounce = [0u8; 0x4000];
-                            all_pages_valid = true;
-                            let mut off = 0u64;
-                            while off < alloc_len {
-                                let rc = read_cb(
-                                    process.host_context,
-                                    aligned_addr + off,
-                                    bounce.as_mut_ptr(),
-                                    bounce.len(),
-                                );
-                                if rc != 0 {
-                                    all_pages_valid = false;
-                                    break;
-                                }
-                                let mut written = 0usize;
-                                while written < bounce.len() {
-                                    let n = pwrite(
-                                        fd,
-                                        bounce.as_ptr().add(written).cast(),
-                                        bounce.len() - written,
-                                        (off + written as u64) as i64,
+                            loop {
+                                all_pages_valid = true;
+                                pwrite_failed = false;
+                                let mut hit_enospc = false;
+                                let mut off = 0u64;
+                                while off < alloc_len {
+                                    let rc = read_cb(
+                                        process.host_context,
+                                        aligned_addr + off,
+                                        bounce.as_mut_ptr(),
+                                        bounce.len(),
                                     );
-                                    if n <= 0 {
-                                        if n < 0 {
-                                            let err = std::io::Error::last_os_error();
-                                            if err.kind() == std::io::ErrorKind::Interrupted {
-                                                continue;
-                                            }
-                                        }
+                                    if rc != 0 {
                                         all_pages_valid = false;
+                                        off += 0x4000;
+                                        continue;
+                                    }
+                                    let mut written = 0usize;
+                                    while written < bounce.len() {
+                                        let n = pwrite(
+                                            active_fd,
+                                            bounce.as_ptr().add(written).cast(),
+                                            bounce.len() - written,
+                                            (off + written as u64) as i64,
+                                        );
+                                        if n <= 0 {
+                                            if n < 0 {
+                                                let err = std::io::Error::last_os_error();
+                                                if err.kind() == std::io::ErrorKind::Interrupted {
+                                                    continue;
+                                                }
+                                                if err.raw_os_error() == Some(28) {
+                                                    hit_enospc = true;
+                                                } else {
+                                                    crate::darwin::xpc::console_line(
+                                                        process,
+                                                        format_args!(
+                                                            "MachHub: pwrite failed off={off:#x} len={alloc_len:#x} err={err}"
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            all_pages_valid = false;
+                                            pwrite_failed = true;
+                                            break;
+                                        }
+                                        written += n as usize;
+                                    }
+                                    if pwrite_failed {
                                         break;
                                     }
-                                    written += n as usize;
+                                    off += 0x4000;
                                 }
-                                if !all_pages_valid {
-                                    break;
+                                if pwrite_failed && hit_enospc && !retried_disk {
+                                    if let Some(disk_fd) =
+                                        crate::iosurface::create_shared_fd_disk(alloc_len)
+                                    {
+                                        host_close_fd(active_fd);
+                                        active_fd = disk_fd;
+                                        retried_disk = true;
+                                        continue;
+                                    }
                                 }
-                                off += 0x4000;
+                                break;
                             }
                         }
-                        if true {
-
+                        if pwrite_failed {
+                            host_close_fd(active_fd);
+                            backing_fd = -1;
+                        } else {
                             // For live shared entries (`CA::Render::Shmem` / `VM_SHARE`),
-                            // remap the creator's own pages `MAP_SHARED | MAP_FIXED` onto `fd`
+                            // remap the creator's own pages `MAP_SHARED | MAP_FIXED` onto `active_fd`
                             // ONLY when every page in `aligned_addr..aligned_addr + alloc_len`
                             // was validated as readable guest memory.
                             if !want_copy && all_pages_valid && process.map_file.is_some() {
@@ -1689,7 +1721,7 @@ impl MachHub {
                                     alloc_len as usize,
                                     PROT_RW,
                                     MAP_SHARED_FIXED,
-                                    fd,
+                                    active_fd,
                                     0,
                                 );
                                 if mapped.is_null() || (mapped as isize) == -1 {
@@ -1701,10 +1733,12 @@ impl MachHub {
                                     );
                                 }
                             }
+                            backing_fd = active_fd;
                         }
                     }
+                } else {
+                    backing_fd = fd;
                 }
-                backing_fd = fd;
             }
         }
 

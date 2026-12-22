@@ -364,6 +364,21 @@ pub fn create_shared_fd(size: u64) -> Option<i32> {
         }
     }
 
+    create_shared_fd_disk(size)
+}
+
+#[cfg(unix)]
+pub fn create_shared_fd_disk(size: u64) -> Option<i32> {
+    use std::ffi::CString;
+    extern "C" {
+        fn open(path: *const c_char, oflag: i32, ...) -> i32;
+        fn unlink(path: *const c_char) -> i32;
+        fn ftruncate(fd: i32, length: i64) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    if size == 0 || size > (1u64 << 32) {
+        return None;
+    }
     let base_dir = {
         let g = SHARED_FD_DIR.lock().unwrap_or_else(|e| e.into_inner());
         g.clone()
@@ -392,6 +407,11 @@ pub fn create_shared_fd(size: u64) -> Option<i32> {
         }
         Some(fd)
     }
+}
+
+#[cfg(not(unix))]
+pub fn create_shared_fd_disk(_size: u64) -> Option<i32> {
+    None
 }
 
 #[cfg(not(unix))]

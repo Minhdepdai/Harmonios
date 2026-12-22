@@ -29,7 +29,9 @@
      - **已修复并真机验证（`v1001260`, `hmruntime payloadSha256=f74aa883aa0da672`）**：
        - 通过 `probe sym 34 0x6096779800` 确认 3 个进程（`Spotlight`、`installcoordinationd`、`mobilerepaird`）均崩在 **`libharmonios.so!hm_guest_copy_in`**（调用点 `libharmonios.so+0xc86234`）：`mach_hub.rs` 将懒分配 `memfd`（`hm_shmem`）直接 `mmap` 后作为 `dst` 传给 `hm_guest_copy_in` 的 `memcpy`，在 `tmpfs`/`memfd` 压力（`ENOSPC`）下写入 `dst`（`0x5b9...000`）直接触发 `SIGSEGV`/`SIGBUS`。
        - 在 [runtime/src/mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L1614-L1677) 改为 `16 KiB` 栈中转缓冲区 + `pwrite(fd, ...)` 写入，失败时安全置 `all_pages_valid = false`。
-       - **真机验证**：`BOOT_READY at 29414ms`；`mobilerepaird`（`pid=71`）、`installcoordinationd`（`pid=80`）、`assistivetouchd`（`pid=34`）、`SpringBoard`（`pid=25`）稳定存活，**`0` 条 `0x5b9xxxxxxx` / `hm_guest_copy_in` 崩溃**。
+       - `v1001261`（`payloadSha256=3e0a8a8009d0f394`）修复了 `pwrite` 失败/单页不可读时仍保留半成品 `backing_fd` 引发的 `NSXPCDecoder`（`encoded data has been corrupted, there is no payload`）回归，并 **100% 实证** `memfd` `ENOSPC`：连续出现 10 条 `MachHub: pwrite failed ... err=No space left on device (os error 28)`（含 `len=0x40000`）。
+       - `v1001262`（`payloadSha256=900bd2d60bafbdc3`）在 [runtime/src/iosurface.rs](file:///Users/oboard/Development/Harmonios/runtime/src/iosurface.rs#L367-L415) 提取 `create_shared_fd_disk(size)`（使用 `/data`，剩余 `309G`），并在 [runtime/src/mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L1632-L1735) 遇到 `os error 28`（`ENOSPC`）时自动无缝回退到磁盘文件。
+       - **真机验证（`v1001262`）**：连续两轮 `BOOT_READY`（`33208ms`、`28021ms`），**`0` 条 `MachHub: pwrite` / `NSXPCDecoder` / `hm_guest_copy_in` / `VPM fault` 报错**（但观察到宿主 RAM 紧张时 `appspawn` 触发了 `signal:9` 清理后台进程及一次 `pid=38050` 宿主 `SIGSEGV`）。
   2. 排查 `-[QMGuessYouLikeAlbumInfoView updateConstraints]` 中 `self.albumDiskView.superview == nil` 的根因（为何 `albumDiskView` 未处于父视图中就触发了 `updateConstraints`）。
   3. 继续排查 `QQMusic` 的 `libmalloc`（`xzone`）堆损坏（`cache+0x54b150` `memory corruption of free block`、`cache+0x5b3d60` `x22=0`、`cache+0x5bbb14`）及宿主 `memfd` `ENOSPC`（`errno=28`）。
   3. 排查 `QQMusic` 启动后偶发停留在黑屏+AssistiveTouch 圆点（`59057`–`59121` 字节）的问题。
