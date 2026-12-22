@@ -1278,10 +1278,6 @@ static void *Hooked_preferredLanguagesForCurrentUser(void *self, void *_cmd, boo
     return Hooked_preferredLanguages(self, _cmd);
 }
 
-static void *Hooked_systemFontOfSizeWeight(void *self, void *_cmd, double size, double weight) {
-    return Hooked_systemFontOfSize(self, _cmd, size);
-}
-
 static bool IsLastResortGuestFont(void *font) {
     if (!font) return false;
     GuestSceneCalls calls;
@@ -1376,6 +1372,17 @@ static double GuestFontPointSize(void *font, double fallback) {
         if (pt > 0.0) return pt;
     }
     return 14.0;
+}
+
+static void *Hooked_systemFontOfSizeWeight(void *self, void *_cmd, double size, double weight) {
+    GuestX18Guard x18Guard;
+    void *font = nullptr;
+    if (CurrentSession().g_orig_systemFontOfSizeWeight) {
+        SyncCurrentGuestX18();
+        font = CurrentSession().g_orig_systemFontOfSizeWeight(self, _cmd, size, weight);
+    }
+    if (font && !IsLastResortGuestFont(font)) return font;
+    return Hooked_systemFontOfSize(self, _cmd, size);
 }
 
 static void *Hooked_fontWithNameSize(void *self, void *_cmd, void *nameObj, double size) {
