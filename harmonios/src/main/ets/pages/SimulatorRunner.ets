@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -280,6 +280,8 @@ class SimulatorXComponentController extends XComponentController {
 @Component
 struct SimulatorRunner {
   @LocalStorageProp('simulatorActive') @Watch('onSimulatorActiveChange') simulatorActive: boolean = true;
+  @LocalStorageProp('simulatorWant') simulatorWant: Want | undefined = undefined;
+  @LocalStorageProp('simulatorWantSeq') @Watch('onSimulatorWantChange') simulatorWantSeq: number = 0;
 
   @State firstFramePresented: boolean = false;
   @State bootPhaseText: string = '正在加载系统内核…';
@@ -320,6 +322,7 @@ struct SimulatorRunner {
   private lastLandscape: boolean = false;
   private webViewPollTimer: number = -1;
   private simulatorStarted: boolean = false;
+  private pendingOpenBundleId: string = '';
   private iosRootDir: string = '';
   private isFirstBoot: boolean = true;
   private bootCompleted: boolean = false;
@@ -346,7 +349,39 @@ struct SimulatorRunner {
   aboutToAppear(): void {
     this.bootStartedMs = Date.now();
     this.readHostDisplayMetrics();
+    this.capturePendingOpenAppFromWant();
     this.startBootStatusPoller();
+  }
+
+  private capturePendingOpenAppFromWant(): void {
+    const params = this.simulatorWant?.parameters;
+    if (!params) {
+      return;
+    }
+    const raw = params['targetBundleId'] ?? params['bundleId'];
+    const bid = raw !== undefined ? String(raw).trim() : '';
+    if (bid.length > 0) {
+      this.pendingOpenBundleId = bid;
+      this.flushPendingOpenApp();
+    }
+  }
+
+  private onSimulatorWantChange(): void {
+    this.capturePendingOpenAppFromWant();
+  }
+
+  private flushPendingOpenApp(): void {
+    if (this.pendingOpenBundleId.length === 0 || !this.simulatorStarted || !this.runtime) {
+      return;
+    }
+    const bid = this.pendingOpenBundleId;
+    this.pendingOpenBundleId = '';
+    try {
+      this.runtime.openIosSimulatorApp?.(bid);
+      hilog.info(DOMAIN, TAG, 'Opened target app inside SimulatorRunner bundleId=%{public}s', bid);
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'openIosSimulatorApp failed for %{public}s: %{public}s', bid, String(err));
+    }
   }
 
   aboutToDisappear(): void {
@@ -598,6 +633,7 @@ struct SimulatorRunner {
     this.bootErrorText = '';
     this.appendBootLog('START_OK');
     this.initHardwareBridges(ctx);
+    this.flushPendingOpenApp();
   }
 
   private ensureCameraProviderInstalled(ctx: common.UIAbilityContext | undefined, iosRoot: string): void {
@@ -1161,6 +1197,7 @@ struct SimulatorRunner {
           );
           hilog.info(DOMAIN, TAG, 'BOOT_READY firstBoot=%{public}d elapsedMs=%{public}d frames=%{public}d flags=%{public}s',
             this.isFirstBoot ? 1 : 0, now - this.bootStartedMs, frames, readyFlagsHex);
+          this.flushPendingOpenApp();
           this.stopBootStatusPoller();
           return;
         }

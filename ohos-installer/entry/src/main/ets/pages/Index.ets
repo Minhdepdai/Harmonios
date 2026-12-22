@@ -2266,7 +2266,7 @@ struct Index {
       const shortcutId = this.shortcutIdFor(app);
       const targetBundle = this.snapshot?.targetBundle || 'fun.oboard.harmonios';
       const launchModule = 'harmonios';
-      const launchAbility = app.bundleId.length > 0 ? 'HarmoniosSpecifiedAbility' : 'HarmoniosAbility';
+      const launchAbility = 'HarmoniosAbility';
       const directWant: Want = {
         bundleName: targetBundle,
         moduleName: launchModule,
@@ -2274,8 +2274,7 @@ struct Index {
         parameters: {
           'bundleId': app.bundleId,
           'targetBundleId': app.bundleId,
-          'appName': app.name,
-          'simulatorProjectedApp': true
+          'appName': app.name
         }
       };
       const trampolineWant: Want = {

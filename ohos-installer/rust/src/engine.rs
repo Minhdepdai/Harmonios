@@ -5179,33 +5179,18 @@ impl OhosInstallerEngine {
             return Err("无线调试未连接".into());
         }
         let bundle = self.target_bundle();
-        if !bundle_id.is_empty() {
-            // Project any iOS app (third-party IPA or system app) inside its own
-            // HarmoniosSpecifiedAbility window backed by the full VPM simulator.
-            let args = vec![
-                "shell",
-                "aa",
-                "start",
-                "-b",
-                &bundle,
-                "-m",
-                "harmonios",
-                "-a",
-                "HarmoniosSpecifiedAbility",
-                "--ps",
-                "bundleId",
-                bundle_id,
-                "--ps",
-                "targetBundleId",
-                bundle_id,
-                "--ps",
-                "simulatorProjectedApp",
-                "true",
-            ];
-            return self.run_hdc(Some(&dev.addr), &args);
-        }
-        if !module_name.is_empty() && !ability_name.is_empty() {
-            if module_name == "harmonios" && ability_name == "HarmoniosAbility" {
+        let target_module = if !bundle_id.is_empty() {
+            "harmonios"
+        } else {
+            module_name
+        };
+        let target_ability = if !bundle_id.is_empty() {
+            "HarmoniosAbility"
+        } else {
+            ability_name
+        };
+        if !target_module.is_empty() && !target_ability.is_empty() {
+            if target_module == "harmonios" && target_ability == "HarmoniosAbility" {
                 let active_root = self.active_vm_root_rel();
                 let active_os = self.active_vm_os_type();
                 let (cache_mod, systm_mod) = vm_slot_hsp_modules(&active_root);
@@ -5233,16 +5218,16 @@ impl OhosInstallerEngine {
                 {
                     self.force_stop_target_bundle(&dev.addr);
                 }
-                let args = vec![
+                let mut args = vec![
                     "shell",
                     "aa",
                     "start",
                     "-b",
                     &bundle,
                     "-m",
-                    module_name,
+                    target_module,
                     "-a",
-                    ability_name,
+                    target_ability,
                     "--ps",
                     "vmOsType",
                     &active_os,
@@ -5256,6 +5241,14 @@ impl OhosInstallerEngine {
                     "vmSystmModule",
                     &systm_mod,
                 ];
+                if !bundle_id.is_empty() {
+                    args.push("--ps");
+                    args.push("bundleId");
+                    args.push(bundle_id);
+                    args.push("--ps");
+                    args.push("targetBundleId");
+                    args.push(bundle_id);
+                }
                 return self.run_hdc(Some(&dev.addr), &args);
             }
             let args = vec![
@@ -5265,9 +5258,9 @@ impl OhosInstallerEngine {
                 "-b",
                 &bundle,
                 "-m",
-                module_name,
+                target_module,
                 "-a",
-                ability_name,
+                target_ability,
             ];
             return self.run_hdc(Some(&dev.addr), &args);
         }

@@ -108,19 +108,16 @@ export default class InstallerAbility extends UIAbility {
       const targetBundle = (want.parameters?.['targetBundle'] as string | undefined) || 'fun.oboard.harmonios';
       const bundleId = (want.parameters?.['bundleId'] as string | undefined) ?? '';
       const appName = (want.parameters?.['appName'] as string | undefined) ?? '';
-      const launchModule = bundleId.length > 0 ? 'harmonios' : ((want.parameters?.['launchModule'] as string | undefined) ?? '');
-      const launchAbility = bundleId.length > 0
-        ? 'HarmoniosSpecifiedAbility'
-        : ((want.parameters?.['launchAbility'] as string | undefined) || 'HarmoniosAbility');
+      const launchModule = 'harmonios';
+      const launchAbility = 'HarmoniosAbility';
       const targetWant: Want = {
         bundleName: targetBundle,
-        moduleName: launchModule.length > 0 ? launchModule : 'harmonios',
+        moduleName: launchModule,
         abilityName: launchAbility,
         parameters: {
           'bundleId': bundleId,
           'targetBundleId': bundleId,
-          'appName': appName,
-          'simulatorProjectedApp': bundleId.length > 0
+          'appName': appName
         }
       };
       this.context.startAbility(targetWant).then(() => {
