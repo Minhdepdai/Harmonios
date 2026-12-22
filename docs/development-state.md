@@ -1,3 +1,11 @@
+### 2026-12-22 修复 `opengles_kit.cpp` 多上下文共享 PBuffer 与 `dlsym` 拦截，消除 `libpag` `GLInterface` 报错（`MRT-AL10` `v1001272`）
+
+- **已修复并真机验证（`v1001272`, `hmruntime payloadSha256=e0099faecb2af869`）**：
+  - 在 [opengles_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/opengles/opengles_kit.cpp) 为每个 `EaglContextState` 创建独立的 `1x1` `EGLSurface pbufferSurface`（避免多线程并发 `eglMakeCurrent` 共享单个 `gEgl.dummySurface` 导致 `EGL_BAD_ACCESS`），并在 `PatchAllGuestGlGots()` 中拦截 `dlsym` 将 `gl*` 动态符号解析转发至宿主 GLES thunk（同时记录 `eglMakeCurrent` 失败日志）。
+  - **真机验证（`QQMusic` `pid=90`）**：`libpag.framework/libpag` 补丁数从 `1` 增至 **`2`**；`EAGLContext initWithAPI:3` 初始化后（`Maleoon 920C` / `OpenGL ES 3.2`）**`0` 条 `GLDevice::onLockContext(): Error on creating GLInterface!`、`0` 条 `eglMakeCurrent failed`**。
+  - **音频确认**：点击 `▶` 触发 3 次 `SetAudioSessionActive active=1`，`probe trace` 证实 `-[AVPlayer play]` / `setRate:` / `-[AVPlayerItem initWithURL:]` 均未调用，`AudioOutputUnitStart` 也未调用；`nm -u` 确认 `QQMusic` 导入完整 `AudioQueue*` API（当前 `audio_kit.cpp` 尚未桥接）。
+  - **另捕获宿主崩溃（未解决）**：`v1001272` 连续两次启动（`pid=11452`、`pid=12306`）在 `OHOS::Sensors::SensorAgentProxy::HandleSensorData` → `libharmonios.so` → `ld-musl memcpy+236` 处触发 `SEGV_ACCERR`（`code=2`, `addr=0x5b7dd19000` / `0x5b7daa2000`, `x2=0x100030000003c`）；另有一次 `ProbeSignal` → `hm_guest_copy_in` → `memcpy` 崩溃（`hiappevent-APP_CRASH-1797942547202.log`）。
+
 ### 2026-12-22 排查偶发 `SpringBoard` 白苹果，修复 `iokit_sim::message2` `remote=0` 回退（`MRT-AL10` `v1001270`–`v1001271`）
 
 - **已修复并真机验证（`v1001271`, `hmruntime payloadSha256=17e12b47c73e04ec`）**：

@@ -150,6 +150,7 @@ uint64_t gFpsSwapNsAcc = 0;
 struct EaglContextState {
     uint64_t api = 2;
     EGLContext eglCtx = nullptr;
+    EGLSurface pbufferSurface = nullptr;
     void *drawableLayer = nullptr;
     int32_t drawableW = 0;
     int32_t drawableH = 0;
@@ -827,6 +828,38 @@ void PatchAllGuestGlGots()
             patchMap[hm_pac_strip_instruction(reinterpret_cast<uint64_t>(guestFn))] = a.thunk;
         }
     }
+    using DlsymFn = void *(*)(void *, const char *);
+    static DlsymFn gGuestDlsym = nullptr;
+    static std::unordered_map<std::string, void *> gGlThunkByName;
+    if (!gGuestDlsym) {
+        gGuestDlsym = dlsymFn;
+    }
+    if (gGlThunkByName.empty()) {
+        for (const auto &e : kGlEntries) {
+            if (*e.hostSlot) {
+                gGlThunkByName[e.name] = e.thunk;
+            }
+        }
+        for (const auto &a : kExtAliases) {
+            if (a.available) {
+                gGlThunkByName[a.guestName] = a.thunk;
+            }
+        }
+    }
+    if (void *guestDlsym = dlsymFn(rtld, "dlsym")) {
+        auto thunkDlsym = +[](void *handle, const char *symbol) -> void * {
+            GuestX18Guard guard;
+            if (symbol && symbol[0] == 'g' && symbol[1] == 'l') {
+                auto it = gGlThunkByName.find(symbol);
+                if (it != gGlThunkByName.end()) {
+                    return it->second;
+                }
+            }
+            return gGuestDlsym ? gGuestDlsym(handle, symbol) : nullptr;
+        };
+        patchMap[hm_pac_strip_instruction(reinterpret_cast<uint64_t>(guestDlsym))] =
+            reinterpret_cast<void *>(thunkDlsym);
+    }
     const uint32_t count = imgCountFn();
     for (uint32_t i = 0; i < count; ++i) {
         const char *name = imgNameFn(i);
@@ -993,13 +1026,17 @@ bool MakeEaglCurrentInternal(void *ctx)
         return true;
     }
     EGLContext eglCtx = nullptr;
+    EGLSurface pbSurf = nullptr;
     {
         std::lock_guard<std::mutex> lock(gEaglMutex);
         auto it = gEaglContexts.find(ctx);
-        if (it != gEaglContexts.end()) eglCtx = it->second.eglCtx;
+        if (it != gEaglContexts.end()) {
+            eglCtx = it->second.eglCtx;
+            pbSurf = it->second.pbufferSurface;
+        }
     }
     if (!eglCtx) return false;
-    EGLSurface surf = gEgl.windowSurface ? gEgl.windowSurface : gEgl.dummySurface;
+    EGLSurface surf = gEgl.windowSurface ? gEgl.windowSurface : (pbSurf ? pbSurf : gEgl.dummySurface);
     if (gThreadEglContext == eglCtx && gThreadEglSurface == surf) {
         gCurrentEaglContext = ctx;
         return true;
@@ -1012,6 +1049,13 @@ bool MakeEaglCurrentInternal(void *ctx)
         if (gEgl.windowSurface && !gEgl.swapIntervalApplied && gEgl.swapInterval) {
             gEgl.swapInterval(gEgl.display, 0);
             gEgl.swapIntervalApplied = true;
+        }
+    } else {
+        static std::atomic<unsigned> errLogs {0};
+        if (errLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGLES",
+                "eglMakeCurrent failed ctx=%{public}p surf=%{public}p err=0x%{public}x",
+                eglCtx, surf, gEgl.getError ? gEgl.getError() : 0);
         }
     }
     return ok != 0;
@@ -1040,10 +1084,15 @@ void *HookEaglInitWithApi(void *self, void *, uint64_t api)
             eglCtx = gEgl.createContext(gEgl.display, gEgl.config, gSharedEglContext, ctx2);
         }
         if (eglCtx && !gSharedEglContext) gSharedEglContext = eglCtx;
-        gEaglContexts[self] = EaglContextState { api ? api : 2, eglCtx, nullptr, 0, 0 };
+        EGLSurface pbSurf = nullptr;
+        if (gEgl.createPbufferSurface) {
+            const EGLint pbAttribs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+            pbSurf = gEgl.createPbufferSurface(gEgl.display, gEgl.config, pbAttribs);
+        }
+        gEaglContexts[self] = EaglContextState { api ? api : 2, eglCtx, pbSurf, nullptr, 0, 0 };
     } else {
         std::lock_guard<std::mutex> lock(gEaglMutex);
-        gEaglContexts[self] = EaglContextState { api ? api : 2, nullptr, nullptr, 0, 0 };
+        gEaglContexts[self] = EaglContextState { api ? api : 2, nullptr, nullptr, nullptr, 0, 0 };
     }
     static std::atomic<unsigned> logs {0};
     if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
