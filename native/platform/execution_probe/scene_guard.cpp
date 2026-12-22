@@ -2,6 +2,7 @@
 #include "probe_agent.h"
 #include <chrono>
 #include "jsvm_bridge.h"
+#include "process_profile.h"
 #include "scene.h"
 #include "webkit_bridge.h"
 #include "kits/audio/audio_kit.h"
@@ -380,8 +381,9 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 const std::string &guestExe = CurrentSession().customArgv.empty()
                     ? std::string()
                     : CurrentSession().customArgv[0];
-                const bool isWebKitNetworking =
-                    guestExe.find("com.apple.WebKit.Networking") != std::string::npos;
+                const auto profile = hm::probe::ResolveProcessProfile(
+                    CurrentSession().profileFlags.load(std::memory_order_relaxed), guestExe);
+                const bool isWebKitNetworking = profile.has(hm::probe::kProfWebKitNetworking);
                 if (isWebKitNetworking) {
                     GuestSceneCalls netCalls;
                     CacheGuestStubSelectors(netCalls);
@@ -428,19 +430,12 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         "Installed ControlCenter/Bluetooth IOKit bridge hooks for pid=%{public}llu",
                         static_cast<unsigned long long>(CurrentSession().logicalPid));
                 }
-                const bool isSpringBoard =
-                    guestExe.find("/SpringBoard") != std::string::npos;
-                const bool isUserApp =
-                    guestExe.find(".app/") != std::string::npos &&
-                    guestExe.find(".appex/") == std::string::npos &&
-                    guestExe.find("SpringBoard") == std::string::npos;
+                const bool isSpringBoard = profile.has(hm::probe::kProfSpringBoard);
+                const bool isUserApp = profile.has(hm::probe::kProfUserApp);
                 if (isUserApp || isSpringBoard) {
                     (void)hm::probe::kits::InstallHapticsKit(ccCalls);
                 }
-                const bool isWeatherWidgetOrDaemon =
-                    guestExe.find("WeatherWidget.appex/") != std::string::npos ||
-                    guestExe.find("/weatherd") != std::string::npos ||
-                    guestExe.find("com.apple.WebKit.WebContent") != std::string::npos;
+                const bool isWeatherWidgetOrDaemon = profile.has(hm::probe::kProfWeatherWidgetOrDaemon);
                 if (isUserApp) {
                     (void)hm::probe::kits::InstallIconServicesKit(ccCalls);
                     if (hm::probe::kits::InstallOpenGLESKit(ccCalls)) {

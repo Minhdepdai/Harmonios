@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "probe_agent.h"
+#include "process_profile.h"
 #include "guest_registry.h"
 #include "kits/audio/audio_kit.h"
 #include "../objc_aot.h"
@@ -1193,21 +1194,18 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 (unsigned long long)lastIdleTrapCount);
         }
     }
-    const bool isWebKitExt =
-        !CurrentSession().customArgv.empty() &&
-        CurrentSession().customArgv[0].find("com.apple.WebKit.") != std::string::npos;
-    const bool isUserAppProc =
-        !CurrentSession().customArgv.empty() &&
-        CurrentSession().customArgv[0].find(".app/") != std::string::npos &&
-        CurrentSession().customArgv[0].find(".appex/") == std::string::npos &&
-        CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos;
-    const bool isIconServicesProc =
-        !CurrentSession().customArgv.empty() &&
-        CurrentSession().customArgv[0].find("iconservicesagent") != std::string::npos;
+    const auto &curExe = CurrentSession().customArgv.empty()
+        ? std::string()
+        : CurrentSession().customArgv[0];
+    const auto profile = hm::probe::ResolveProcessProfile(
+        CurrentSession().profileFlags.load(std::memory_order_relaxed), curExe);
+    const bool idleKitEligible =
+        profile.has(hm::probe::kProfIdleKitTrigger) &&
+        (!profile.has(hm::probe::kProfUserApp) || CurrentSession().appCodeExecuted);
     if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
             ((frame.arguments[4] >> 32) == 2862 ||
-             ((isWebKitExt || isUserAppProc || isIconServicesProc) && (idleMachReceive ||
+             (idleKitEligible && (idleMachReceive ||
                  ((frame.arguments[1] & 3) == 2 &&
                   trapCount.load(std::memory_order_relaxed) >= 600)))) &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&

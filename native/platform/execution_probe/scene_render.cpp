@@ -2105,10 +2105,14 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 using ReleaseColorSpace = void (*)(void *);
                 using CreateBitmapContext = void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
                 using ReleaseContext = void (*)(void *);
-                const auto createColorSpace = reinterpret_cast<CreateColorSpace>(hm_pac_sign_pointer(base + 0x3c434d4, 0, 0));
-                const auto releaseColorSpace = reinterpret_cast<ReleaseColorSpace>(hm_pac_sign_pointer(base + 0x3c31b80, 0, 0));
-                const auto createBitmapCtx = reinterpret_cast<CreateBitmapContext>(hm_pac_sign_pointer(base + 0x3c49148, 0, 0));
-                const auto releaseCtx = reinterpret_cast<ReleaseContext>(hm_pac_sign_pointer(base + 0x3fed2f8, 0, 0));
+                const auto createColorSpace = dlsym ? reinterpret_cast<CreateColorSpace>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorSpaceCreateDeviceRGB")) : nullptr;
+                const auto releaseColorSpace = dlsym ? reinterpret_cast<ReleaseColorSpace>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorSpaceRelease")) : nullptr;
+                const auto createBitmapCtx = dlsym ? reinterpret_cast<CreateBitmapContext>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGBitmapContextCreate")) : nullptr;
+                const auto releaseCtx = dlsym ? reinterpret_cast<ReleaseContext>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGContextRelease")) : nullptr;
                 using MakeImage = void *(*)(void *);
                 const auto makeImg = dlsym ? reinterpret_cast<MakeImage>(
                     dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGBitmapContextCreateImage")) : nullptr;
@@ -2133,7 +2137,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             }
                         }
                         using ScaleContext = void (*)(void *, double, double);
-                        const auto scale = reinterpret_cast<ScaleContext>(hm_pac_sign_pointer(base + 0x3d31514, 0, 0));
+                        const auto scale = dlsym ? reinterpret_cast<ScaleContext>(
+                            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGContextScaleCTM")) : nullptr;
                         if (scale) scale(bctx, 2.0, 2.0);
                         callObjects(curLayer, "renderInContext:", bctx);
 
@@ -2280,7 +2285,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             const auto cgImgCreate = dlsymLocal ? reinterpret_cast<CGImageCreateFn>(
                 dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageCreate")) : nullptr;
             using CreateColorSpace = void *(*)();
-            const auto createCS = reinterpret_cast<CreateColorSpace>(hm_pac_sign_pointer(base + 0x3c434d4, 0, 0));
+            const auto createCS = dlsymLocal ? reinterpret_cast<CreateColorSpace>(
+                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorSpaceCreateDeviceRGB")) : nullptr;
 
             // Generate the canonical 96x96 6x6 color checkerboard raw RGBA texels
             static const std::vector<uint8_t> checkerRgba = [] {
@@ -2380,19 +2386,21 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Surface geometry: got=%{public}d w=%{public}u h=%{public}u", gotGeom ? 1 : 0, width, height);
             if (gotGeom && width > 0 && height > 0) {
+                using Dlsym = void *(*)(void *, const char *);
+                const auto cgDlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
                 using CreateColorSpace = void *(*)();
                 using ReleaseColorSpace = void (*)(void *);
                 using CreateBitmapContext = void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
                 using ReleaseContext = void (*)(void *);
 
-                const auto createColorSpace = reinterpret_cast<CreateColorSpace>(
-                    hm_pac_sign_pointer(base + 0x3c434d4, 0, 0));
-                const auto releaseColorSpace = reinterpret_cast<ReleaseColorSpace>(
-                    hm_pac_sign_pointer(base + 0x3c31b80, 0, 0));
-                const auto createBitmapCtx = reinterpret_cast<CreateBitmapContext>(
-                    hm_pac_sign_pointer(base + 0x3c49148, 0, 0));
-                const auto releaseCtx = reinterpret_cast<ReleaseContext>(
-                    hm_pac_sign_pointer(base + 0x3fed2f8, 0, 0));
+                const auto createColorSpace = cgDlsym ? reinterpret_cast<CreateColorSpace>(
+                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorSpaceCreateDeviceRGB")) : nullptr;
+                const auto releaseColorSpace = cgDlsym ? reinterpret_cast<ReleaseColorSpace>(
+                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorSpaceRelease")) : nullptr;
+                const auto createBitmapCtx = cgDlsym ? reinterpret_cast<CreateBitmapContext>(
+                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGBitmapContextCreate")) : nullptr;
+                const auto releaseCtx = cgDlsym ? reinterpret_cast<ReleaseContext>(
+                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGContextRelease")) : nullptr;
 
                 std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
                 void *colorSpace = createColorSpace ? createColorSpace() : nullptr;
@@ -2419,7 +2427,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Bitmap format probe 0x%{public}x: ctx=%{public}p BGRA=%{public}u,%{public}u,%{public}u,%{public}u",
                                 info, probeCtx, bytes[0], bytes[1], bytes[2], bytes[3]);
-                            if (probeCtx) releaseCtx(probeCtx);
+                            if (probeCtx && releaseCtx) releaseCtx(probeCtx);
                         }
                     }
                     inspectMark("snapshotContext", inspectContentStartedNs);
@@ -2531,8 +2539,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             double scaleX = 1, scaleY = 1;
                             if (hm_snapshot_scale(width, height, windowBounds.w, windowBounds.h, &scaleX, &scaleY)) {
                                 using ScaleContext = void (*)(void *, double, double);
-                                const auto scale = reinterpret_cast<ScaleContext>(
-                                    hm_pac_sign_pointer(base + 0x3d31514, 0, 0));
+                                const auto scale = cgDlsym ? reinterpret_cast<ScaleContext>(
+                                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGContextScaleCTM")) : nullptr;
                                 if (scale) {
                                     scale(ctx, scaleX, scaleY);
                                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -2558,7 +2566,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                                     x, y, pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]);
                             }
                         }
-                        releaseCtx(ctx);
+                        if (releaseCtx) releaseCtx(ctx);
                         if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
                         inspectMark("convert", inspectContentStartedNs);
                         inspectMark("presentBegin", inspectContentStartedNs);
@@ -2602,7 +2610,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         }
                     } else {
                         activeProbe = prevProbe;
-                        releaseCtx(ctx);
+                        if (releaseCtx) releaseCtx(ctx);
                         if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
                         // A partial tree is diagnostic evidence of a render fault,
                         // never a valid SwiftUI frame. Keep the original fault and

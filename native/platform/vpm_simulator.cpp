@@ -1,4 +1,5 @@
 #include "execution_probe/jsvm_bridge.h"
+#include "execution_probe/process_profile.h"
 #include "execution_probe/webkit_bridge.h"
 #include "vpm_simulator.h"
 #include "../graphics/metal_objc_ffi.h"
@@ -1995,69 +1996,11 @@ void RunVirtualProcessThread(SpawnJob job)
         // Never sleep-gate runningboardd-launched .appex/xpcproxy processes here:
         // runningboardd holds its launch queue lock waiting for launchd to report
         // spawn completion, so sleeping here stalls SpringBoard and PosterBoard.
-        const bool isXpcProxy = job.guestExecutable.find("xpcproxy") != std::string::npos;
+        const hm::probe::ProcessProfile profile = hm::probe::ClassifyProcess(
+            job.guestExecutable, arg1, job.pid, isWallpaperPosterAppex, isControlCenter);
+        const bool isXpcProxy = profile.has(hm::probe::kProfXpcProxy);
         const bool isForegroundPriority =
-            (job.pid == 1) ||
-            isWallpaperPosterAppex ||
-            (job.guestExecutable.find("/launchd") != std::string::npos) ||
-            (job.guestExecutable.find("SpringBoard") != std::string::npos) ||
-            (job.guestExecutable.find("backboardd") != std::string::npos) ||
-            (job.guestExecutable.find("runningboardd") != std::string::npos) ||
-            (job.guestExecutable.find("splashboard") != std::string::npos) ||
-            (job.guestExecutable.find("fontservicesd") != std::string::npos) ||
-            (job.guestExecutable.find("iconservicesagent") != std::string::npos) ||
-            (job.guestExecutable.find("calaccessd") != std::string::npos) ||
-            (job.guestExecutable.find("remindd") != std::string::npos) ||
-            (job.guestExecutable.find("/chronod") != std::string::npos) ||
-            (job.guestExecutable.find("WidgetRenderer_Default") != std::string::npos) ||
-            (job.guestExecutable.find("liveactivitiesd") != std::string::npos) ||
-            (job.guestExecutable.find("donotdisturbd") != std::string::npos) ||
-            (job.guestExecutable.find("coreauthd") != std::string::npos) ||
-            (job.guestExecutable.find("AppSSODaemon") != std::string::npos) ||
-            (job.guestExecutable.find("/profiled") != std::string::npos) ||
-            (job.guestExecutable.find("/dasd") != std::string::npos) ||
-            (job.guestExecutable.find("InputUI") != std::string::npos) ||
-            (job.guestExecutable.find("/TextInput/") != std::string::npos) ||
-            (job.guestExecutable.find("/pasted") != std::string::npos) ||
-            (job.guestExecutable.find("Spotlight.app/") != std::string::npos) ||
-            (job.guestExecutable.find("/assistantd") != std::string::npos) ||
-            (arg1.find("runningboardd") != std::string::npos) ||
-            (arg1.find("UIKitApplication:") != std::string::npos) ||
-            (arg1.find("profiled") != std::string::npos) ||
-            (arg1.find("InputUI") != std::string::npos) ||
-            (arg1.find("TextInput") != std::string::npos) ||
-            (arg1.find("pasteboard") != std::string::npos) ||
-            (arg1.find("Spotlight") != std::string::npos) ||
-            (arg1.find("assistantd") != std::string::npos) ||
-            (arg1.find("splashboard") != std::string::npos) ||
-            (arg1.find("fontservicesd") != std::string::npos) ||
-            (arg1.find("iconservices") != std::string::npos) ||
-            (arg1.find("calaccessd") != std::string::npos) ||
-            (arg1.find("remindd") != std::string::npos) ||
-            (arg1.find("com.apple.chronod") != std::string::npos) ||
-            (arg1.find("WidgetRenderer") != std::string::npos) ||
-            (arg1.find("liveactivitiesd") != std::string::npos) ||
-            (arg1.find("donotdisturbd") != std::string::npos) ||
-            (arg1.find("CoreAuthentication") != std::string::npos) ||
-            (arg1.find("AppSSO") != std::string::npos) ||
-            (arg1.find("com.apple.dasd") != std::string::npos) ||
-            (arg1.find("assistivetouchd") != std::string::npos) ||
-            (arg1.find("PosterBoard") != std::string::npos) ||
-            (arg1.find("CollectionsPoster") != std::string::npos) ||
-            (arg1.find("MercuryPoster") != std::string::npos) ||
-            (arg1.find("InfographPoster") != std::string::npos) ||
-            (arg1.find("PhotosPoster") != std::string::npos) ||
-            (arg1.find("LoadingPoster") != std::string::npos) ||
-            (arg1.find("NullPoster") != std::string::npos) ||
-            (arg1.find("weather.widget") != std::string::npos) ||
-            (arg1.find("WeatherWidget") != std::string::npos) ||
-            (arg1.find("com.apple.WebKit.") != std::string::npos) ||
-            (job.guestExecutable.find("com.apple.WebKit.") != std::string::npos) ||
-            (arg1.find("CalendarWidgetExtension") != std::string::npos) ||
-            (job.guestExecutable.find("WeatherWidget.appex/") != std::string::npos) ||
-            (job.guestExecutable.find("CalendarWidgetExtension.appex/") != std::string::npos) ||
-            ((job.guestExecutable.find(".app/") != std::string::npos) &&
-             (job.guestExecutable.find(".appex/") == std::string::npos)) ||
+            profile.has(hm::probe::kProfForegroundPriority) ||
             hm_vpm_is_service_promoted(arg1.c_str(), job.guestExecutable.c_str());
         if (isForegroundPriority) {
             HmDataPager::NotifyUserInteraction(2500);
@@ -2582,9 +2525,8 @@ void RunVirtualProcessThread(SpawnJob job)
              job.guestExecutable.find("coreservicesd") != std::string::npos)) {
             owner->session.customEnvp.push_back("OS_ACTIVITY_DT_MODE=1");
         }
-        const bool isIconServices =
-            job.guestExecutable.find("iconservicesagent") != std::string::npos;
-        if (isIconServices) {
+        owner->session.profileFlags.store(profile.flags, std::memory_order_release);
+        if (profile.has(hm::probe::kProfDisableIconGlass)) {
             // In iOS 27 IconServices (792.102), `isEnhancedGlassEnabled`,
             // `isSolariumEnabled`, and `isSolariumCornerRadiusEnabled` are
             // compiled to hardcoded `mov w0, #1; ret` (bypassing both
@@ -2598,42 +2540,16 @@ void RunVirtualProcessThread(SpawnJob job)
                 "FEATUREFLAGS_DISABLED=IconServices/EnhancedGlass:IconServices/OverrideSolarium:IconServices/SolariumCornerRadius:IconServices/dark_icon_segmentation:IconServices/dark_icon_segmentation_color_enhancement:IconServices/dim_dark_icons:IconServices/dim_dedicated_dark_assets:IconServices/icon_segmentation_analytics_for_all_icons:SwiftUI/Solarium");
             owner->session.simDisableIconGlass.store(true, std::memory_order_release);
         }
-        if (isBackboard || isSpringBoard || isIconServices ||
-            job.guestExecutable.find(".app/") != std::string::npos ||
-            isWallpaperPosterAppex ||
-            isControlCenter ||
-            job.guestExecutable.find("SBRendererService") != std::string::npos ||
-            job.guestExecutable.find("/weatherd") != std::string::npos ||
-            job.guestExecutable.find("com.apple.WebKit.") != std::string::npos) {
+        if (profile.has(hm::probe::kProfNeedsMetalDevice)) {
             owner->session.simNeedsMetalDevice.store(true, std::memory_order_release);
         }
-        if (isSpringBoard ||
-            job.guestExecutable.find(".app/") != std::string::npos ||
-            isControlCenter) {
+        if (profile.has(hm::probe::kProfNeedsGlassAndCorners)) {
             owner->session.simEnableGlassAndCorners.store(true, std::memory_order_release);
         }
         // Trim idle workqueue worker counts to cut host thread stacks, guard
         // VMAs, and CPU contention while keeping every service deadlock-free.
-        // PosterBoard fans out concurrent AppStoreDaemon/PosterFoundation tasks
-        // alongside its store refresh queue and deadlocks with <= 8 workers.
-        const bool isPosterBoard = job.guestExecutable.find("PosterBoard") != std::string::npos;
-        // Explicit VPM counts take precedence over GuestWorkers' fallback.
-        // CoreWiFi can block all six default workers on nested dispatch waits.
-        const bool needsRadioWorkers =
-            job.guestExecutable == "/usr/sbin/wifid" ||
-            job.guestExecutable == "/usr/sbin/bluetoothd" ||
-            job.guestExecutable == "/usr/libexec/securityd";
-        const bool isLsdCore =
-            job.guestExecutable.find("/lsd") != std::string::npos ||
-            job.guestExecutable.find("coreservicesd") != std::string::npos ||
-            job.guestExecutable.find("containermanagerd") != std::string::npos;
         owner->session.workqueueWorkerCount.store(
-            isXpcProxy ? 1
-            : (isSpringBoard || isBackboard) ? 24
-            : (isLaunchd || isChronod || isDasd || isRunningboard || isPosterBoard || needsRadioWorkers) ? 16
-            : (isForegroundApp || isLsdCore || isIconServices) ? 12
-            : (isHeavyDaemon || isWallpaperService) ? 8
-            : 6,
+            hm::probe::ComputeWorkerCount(profile, isHeavyDaemon, isWallpaperService),
             std::memory_order_release);
         owner->session.rootTid.store(static_cast<uint64_t>(gettid()), std::memory_order_release);
         {
