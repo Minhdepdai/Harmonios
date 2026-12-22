@@ -579,14 +579,14 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
     if (!std::strncmp(guest, "/dev/", 5) &&
             (std::strstr(guest, "bt") || std::strstr(guest, "hci") || std::strstr(guest, "uart") || std::strstr(guest, "cu.") || std::strstr(guest, "tty"))) {
         char msg[192];
-        std::snprintf(msg, sizeof(msg), "[BT_DEV] open attempt path=%s flags=0x%x", guest, flags);
+        std::snprintf(msg, sizeof(msg), "[BT_DEV] open attempt path=%.140s flags=0x%x", guest, flags);
         hm_hw_log_str(msg);
     }
     if (std::strstr(guest, "SystemConfiguration") || std::strstr(guest, "syscfg") || std::strstr(guest, "bluetooth") || std::strstr(guest, "MobileBluetooth") || std::strstr(guest, "com.apple.wifi")) {
         static std::atomic<int> sLogCnt{0};
         if (sLogCnt.fetch_add(1, std::memory_order_relaxed) < 80) {
             char msg[256];
-            std::snprintf(msg, sizeof(msg), "[GF_RADIO] open path=%s flags=0x%x", guest, flags);
+            std::snprintf(msg, sizeof(msg), "[GF_RADIO] open path=%.200s flags=0x%x", guest, flags);
             hm_hw_log_str(msg);
         }
     }
@@ -1333,7 +1333,7 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (!std::strncmp(path, "/dev/", 5) &&
             std::strcmp(path, "/dev/null") && std::strcmp(path, "/dev/urandom") && std::strcmp(path, "/dev/random")) {
             char msg[192];
-            std::snprintf(msg, sizeof(msg), "[BT_DEV] sim_open path=%s flags=0x%x", path, flags);
+            std::snprintf(msg, sizeof(msg), "[BT_DEV] sim_open path=%.140s flags=0x%x", path, flags);
             hm_hw_log_str(msg);
         }
         if (!std::strstr(path, ".bundle") && !std::strstr(path, "Logging/Subsystems") &&
@@ -1343,7 +1343,7 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
             static std::atomic<int> sSimRadioCnt{0};
             if (sSimRadioCnt.fetch_add(1, std::memory_order_relaxed) < 80) {
                 char msg[256];
-                std::snprintf(msg, sizeof(msg), "[GF_RADIO] sim_open path=%s flags=0x%x", path, flags);
+                std::snprintf(msg, sizeof(msg), "[GF_RADIO] sim_open path=%.200s flags=0x%x", path, flags);
                 hm_hw_log_str(msg);
             }
         }

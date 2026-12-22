@@ -26,6 +26,10 @@
 
 // guest_files.cpp also supplies the descriptor close callback under test.
 extern "C" void hm_guest_console(const void *, uint32_t, const uint8_t *, size_t) {}
+extern "C" void hm_hw_log_str(const char *) {}
+extern "C" int hm_bt_hci_open_endpoint(bool, int) { return -1; }
+extern "C" int hm_camera_open_stream(int, int) { return -1; }
+extern "C" int hm_camera_open_encoder(int) { return -1; }
 extern "C" bool hm_iokit_resolve_disk_node(const char *, bool *, uint32_t *, uint8_t *, size_t)
 {
     return false;
