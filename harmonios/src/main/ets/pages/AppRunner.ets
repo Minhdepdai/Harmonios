@@ -59,6 +59,16 @@ interface SysrootManifest {
   contentId?: string;
 }
 
+interface ProjectedBrightnessInfo {
+  brightness: number;
+  seq: number;
+  landscape?: boolean;
+}
+
+interface ProjectedBrightnessRuntime {
+  getIosSimulatorBrightness?: () => ProjectedBrightnessInfo;
+}
+
 interface CompatReport {
   appExecuted?: boolean;
 }
@@ -123,6 +133,8 @@ struct AppRunner {
   private projectedBundleId: string = '';
   private isProjectedMode: boolean = false;
   private projectedStatusTimer: number = -1;
+  private projectedOrientTimer: number = -1;
+  private lastProjectedLandscape: boolean = false;
   private projectedVpmRequested: boolean = false;
   private projectedFingerSlots: Array<number | undefined> = [undefined, undefined, undefined, undefined, undefined];
   private lastStatusBarHidden: number = -1;
@@ -300,6 +312,8 @@ struct AppRunner {
     this.managedStateTimer = -1;
     if (this.projectedStatusTimer >= 0) clearInterval(this.projectedStatusTimer);
     this.projectedStatusTimer = -1;
+    if (this.projectedOrientTimer >= 0) clearInterval(this.projectedOrientTimer);
+    this.projectedOrientTimer = -1;
     this.releaseProjectedWindow();
     this.releaseSplashImages();
   }
@@ -374,6 +388,8 @@ struct AppRunner {
       hilog.info(0x484d, 'AppRunner', 'Requested VPM openIosSimulatorApp bundleId=%{public}s', this.projectedBundleId);
     }
 
+    this.startProjectedOrientationPoller();
+
     if (initialFrames > 0) {
       this.frameVisible = true;
       this.stopLaunchTimer();
@@ -406,6 +422,39 @@ struct AppRunner {
         } catch (_) {}
       }, 150);
     }
+  }
+
+  private startProjectedOrientationPoller(): void {
+    if (this.projectedOrientTimer >= 0) {
+      return;
+    }
+    this.projectedOrientTimer = setInterval(() => {
+      if (!this.isProjectedMode || !this.guestActive) {
+        return;
+      }
+      try {
+        const rt = this.runtime as ProjectedBrightnessRuntime | undefined;
+        const br = rt?.getIosSimulatorBrightness?.();
+        const guestLandscape = Boolean(br && br.landscape);
+        if (guestLandscape !== this.lastProjectedLandscape) {
+          this.lastProjectedLandscape = guestLandscape;
+          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+          if (ctx) {
+            const target = guestLandscape
+              ? window.Orientation.LANDSCAPE
+              : window.Orientation.PORTRAIT;
+            window.getLastWindow(ctx).then((win: window.Window) => {
+              hilog.info(0x484d, 'AppRunner',
+                'Projected setPreferredOrientation -> %{public}d (guestLandscape=%{public}s)',
+                target, String(guestLandscape));
+              win.setPreferredOrientation(target).catch((err: Error) => {
+                hilog.warn(0x484d, 'AppRunner', 'Projected setPreferredOrientation failed: %{public}s', String(err));
+              });
+            }).catch(() => {});
+          }
+        }
+      } catch (_) {}
+    }, 250);
   }
 
   private syncProjectedModeFromWant(): boolean {
@@ -551,6 +600,7 @@ struct AppRunner {
       if (this.guestActive && this.projectedHandle > 0) {
         this.attachRenderSurface(true);
         this.ensureRuntime().setActiveProjectedWindow?.(this.projectedHandle);
+        this.startProjectedOrientationPoller();
         if (this.projectedBundleId.length > 0) {
           this.ensureRuntime().openIosSimulatorApp?.(this.projectedBundleId);
         }
