@@ -15,6 +15,11 @@
 [![GitHub Repo](https://img.shields.io/badge/GitHub-oboard%2FHarmonios-181717?style=flat-square&logo=github)](https://github.com/oboard/Harmonios)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-22C55E?style=flat-square)](LICENSE)
 
+[![文档](https://img.shields.io/badge/docs-harmonios.oboard.fun-2A5BD7?style=flat-square&logo=readthedocs&logoColor=white)](https://harmonios.oboard.fun)
+[![QQ 群](https://img.shields.io/badge/QQ%20%E7%BE%A4-Harmonios%20CN-12B7F5?style=flat-square&logo=qq&logoColor=white)](https://qm.qq.com/q/HN3PKWF2cQ)
+[![Bilibili](https://img.shields.io/badge/Bilibili-%40%E4%B8%80%E5%9D%97%E5%B0%8F%E6%9D%BF%E5%AD%90-FB7299?style=flat-square&logo=bilibili&logoColor=white)](https://space.bilibili.com/36757915)
+[![X](https://img.shields.io/badge/X-%40oboardream-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/oboardream)
+
 [核心特性](#核心特性) · [真机性能实测](#真机性能实测) · [系统架构](#系统架构) · [目录结构](#目录结构) · [快速开始](#快速开始) · [iOS Shell](#ios-shell-与自动化测试) · [文档索引](#文档索引) · [贡献指南](#贡献指南)
 
 </div>
