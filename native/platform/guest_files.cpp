@@ -1319,18 +1319,9 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
             const int fd = (camKind == 8)
                 ? hm_camera_open_encoder(static_cast<int>(flags))
                 : hm_camera_open_stream(camKind, static_cast<int>(flags));
-            char msg[192];
-            std::snprintf(msg, sizeof(msg), "[CAM_GF] open dev=%s kind=%d fd=%d errno=%d", path, camKind, fd, fd < 0 ? errno : 0);
-            hm_hw_log_str(msg);
             if (fd < 0) return DarwinError(errno ? errno : ENODEV);
             *descriptor = fd;
             return 0;
-        }
-        if (std::strstr(path, "MediaCapture") || std::strstr(path, "ISP.mediacapture") ||
-            std::strstr(path, "AVCaptureSession") || std::strstr(path, "com.apple.camera.plist")) {
-            char msg[256];
-            std::snprintf(msg, sizeof(msg), "[CAM_GF] open path=%s flags=0x%x", path, flags);
-            hm_hw_log_str(msg);
         }
         if (!std::strcmp(path, "/dev/harmonios-hci-in") || !std::strcmp(path, "/dev/harmonios-hci-out")) {
             const bool isCommands = !std::strcmp(path, "/dev/harmonios-hci-in");
@@ -1554,22 +1545,12 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
         if (length >= 1024) return 63;
         std::string_view sv(reinterpret_cast<const char *>(bytes), length);
         if (CameraStreamKindForPath(sv) != 0) {
-            char msg[192];
-            std::snprintf(msg, sizeof(msg), "[CAM_GF] stat dev=%.*s", static_cast<int>(sv.size()), sv.data());
-            hm_hw_log_str(msg);
             std::memset(&info, 0, sizeof(info));
             info.st_mode = static_cast<mode_t>(S_IFCHR | 0666);
             info.st_nlink = 1;
             info.st_blksize = 4096;
             FillDarwinStatSim(info, std::string(sv), output);
             return 0;
-        }
-        if (sv.find("MediaCapture") != std::string_view::npos ||
-            sv.find("ISP.mediacapture") != std::string_view::npos ||
-            sv.find("AVCaptureSession") != std::string_view::npos) {
-            char msg[256];
-            std::snprintf(msg, sizeof(msg), "[CAM_GF] stat path=%.*s", static_cast<int>(sv.size()), sv.data());
-            hm_hw_log_str(msg);
         }
         if (sv == "/dev/harmonios-hci-in" || sv == "/dev/harmonios-hci-out") {
             std::memset(&info, 0, sizeof(info));

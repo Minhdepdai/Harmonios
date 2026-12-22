@@ -2647,69 +2647,21 @@ int InstallAudioKit(GuestSceneCalls &calls)
     }
     InstallAudioUnitGotHooks();
 
-    // Temporary [CAM_APP] diagnostics for Camera.app empty cnfg investigation
+    // Bind Camera.app's preview layer to the active CAImageQueue slot written
+    // by cameracaptured whenever a capture session starts or reconfigures.
     if (camDiagFirst) {
         static void *sLastPreviewLayer = nullptr;
-        static std::atomic<uint32_t> sCamIqSlot{0};
         if (void *sCls = calls.getClass("AVCaptureSession")) {
-            static void (*origAddIn)(void *, void *, void *) = nullptr;
-            static void (*origAddOut)(void *, void *, void *) = nullptr;
-            static void (*origCommit)(void *, void *) = nullptr;
-            static void (*origStart)(void *, void *) = nullptr;
-            static bool (*origCanAddIn)(void *, void *, void *) = nullptr;
-            static bool (*origCanAddOut)(void *, void *, void *) = nullptr;
-            if (void *orig = SwizzleInstanceMethod(calls, sCls, "addInput:", reinterpret_cast<void *>(+[](void *self, void *sel, void *in) {
-                static int c = 0;
-                if (c++ < 20) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] addInput self=%{public}p in=%{public}p", self, in);
-                if (origAddIn) origAddIn(self, sel, in);
-            }))) origAddIn = reinterpret_cast<decltype(origAddIn)>(orig);
-            if (void *orig = SwizzleInstanceMethod(calls, sCls, "addOutput:", reinterpret_cast<void *>(+[](void *self, void *sel, void *out) {
-                static int c = 0;
-                if (c++ < 20) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] addOutput self=%{public}p out=%{public}p", self, out);
-                if (origAddOut) origAddOut(self, sel, out);
-            }))) origAddOut = reinterpret_cast<decltype(origAddOut)>(orig);
-            if (void *orig = SwizzleInstanceMethod(calls, sCls, "canAddInput:", reinterpret_cast<void *>(+[](void *self, void *sel, void *in) -> bool {
-                bool ok = origCanAddIn ? origCanAddIn(self, sel, in) : false;
-                static int c = 0;
-                if (c++ < 20) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] canAddInput self=%{public}p in=%{public}p -> %{public}d", self, in, ok ? 1 : 0);
-                return ok;
-            }))) origCanAddIn = reinterpret_cast<decltype(origCanAddIn)>(orig);
-            if (void *orig = SwizzleInstanceMethod(calls, sCls, "canAddOutput:", reinterpret_cast<void *>(+[](void *self, void *sel, void *out) -> bool {
-                bool ok = origCanAddOut ? origCanAddOut(self, sel, out) : false;
-                static int c = 0;
-                if (c++ < 20) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] canAddOutput self=%{public}p out=%{public}p -> %{public}d", self, out, ok ? 1 : 0);
-                return ok;
-            }))) origCanAddOut = reinterpret_cast<decltype(origCanAddOut)>(orig);
-            if (void *orig = SwizzleInstanceMethod(calls, sCls, "commitConfiguration", reinterpret_cast<void *>(+[](void *self, void *sel) {
-                if (origCommit) origCommit(self, sel);
-                static int c = 0;
-                if (c++ < 20) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] commitConfiguration self=%{public}p", self);
-            }))) origCommit = reinterpret_cast<decltype(origCommit)>(orig);
-            if (void *orig = SwizzleInstanceMethod(calls, sCls, "startRunning", reinterpret_cast<void *>(+[](void *self, void *sel) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] startRunning self=%{public}p", self);
-                if (origStart) origStart(self, sel);
-            }))) origStart = reinterpret_cast<decltype(origStart)>(orig);
             static void (*origHandleNotif)(void *, void *, void *, void *) = nullptr;
             static GuestSceneCalls sNotifCalls{};
             sNotifCalls = calls;
             if (void *orig = SwizzleInstanceMethod(calls, sCls, "_handleNotification:payload:", reinterpret_cast<void *>(+[](void *self, void *sel, void *notif, void *payload) {
                 using Utf8Fn = const char *(*)(void *, void *);
-                using DescFn = void *(*)(void *, void *);
-                const char *ns = "(nil)";
+                const char *ns = nullptr;
                 if (notif) {
                     if (auto fn = reinterpret_cast<Utf8Fn>(sNotifCalls.lookup(notif, "UTF8String")))
-                        if (const char *s = fn(notif, sNotifCalls.selector("UTF8String"))) ns = s;
+                        ns = fn(notif, sNotifCalls.selector("UTF8String"));
                 }
-                const char *ps = "(nil)";
-                if (payload) {
-                    if (auto dfn = reinterpret_cast<DescFn>(sNotifCalls.lookup(payload, "description"))) {
-                        if (void *desc = dfn(payload, sNotifCalls.selector("description"))) {
-                            if (auto fn = reinterpret_cast<Utf8Fn>(sNotifCalls.lookup(desc, "UTF8String")))
-                                if (const char *s = fn(desc, sNotifCalls.selector("UTF8String"))) ps = s;
-                        }
-                    }
-                }
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] _handleNotif=%{public}s payload=%{public}.240s", ns, ps);
                 if (origHandleNotif) origHandleNotif(self, sel, notif, payload);
                 if (ns && (strcmp(ns, "DidStartRunning") == 0 || strcmp(ns, "ConfigurationDidBecomeLive") == 0)) {
                     void *previewLayer = sLastPreviewLayer;
@@ -2759,20 +2711,17 @@ int InstallAudioKit(GuestSceneCalls &calls)
                             }
                         }
                     }
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] slot test slot=%{public}u layer=%{public}p", slot, previewLayer);
                     if (slot) {
                         struct HMSize { double w; double h; };
                         using UpdateFn = void (*)(void *, void *, unsigned int, void *, float, HMSize);
                         if (auto ufn = reinterpret_cast<UpdateFn>(sNotifCalls.lookup(previewLayer, "didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size:"))) {
                             ufn(previewLayer, sNotifCalls.selector("didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size:"), slot, nullptr, 90.0f, HMSize{1280.0, 720.0});
                         }
-                        using U32Fn = unsigned int (*)(void *, void *);
                         using DescFn = void *(*)(void *, void *);
                         using ObjForSlotFn = void *(*)(void *, void *, unsigned int);
                         using SetObjFn = void (*)(void *, void *, void *);
                         using VoidFn = void (*)(void *, void *);
                         using FirstObjFn = void *(*)(void *, void *);
-                        using Utf8Fn = const char *(*)(void *, void *);
                         void *slotObj = nullptr;
                         if (void *caCtxCls = sNotifCalls.getClass("CAContext")) {
                             if (auto osf = reinterpret_cast<ObjForSlotFn>(sNotifCalls.lookup(caCtxCls, "objectForSlot:"))) {
@@ -2790,15 +2739,7 @@ int InstallAudioKit(GuestSceneCalls &calls)
                         struct HMRect { double x, y, w, h; };
                         using RectFn = HMRect (*)(void *, void *);
                         using SetRectFn = void (*)(void *, void *, HMRect);
-                        using BoolFn = bool (*)(void *, void *);
-                        using FloatFn = float (*)(void *, void *);
                         using StrWithUtf8Fn = void *(*)(void *, void *, const char *);
-                        HMRect lb{0,0,0,0}, sb{0,0,0,0};
-                        bool lh = false, sh = false;
-                        float lo = -1.f, so = -1.f;
-                        if (auto rf = reinterpret_cast<RectFn>(sNotifCalls.lookup(previewLayer, "bounds"))) lb = rf(previewLayer, sNotifCalls.selector("bounds"));
-                        if (auto bf = reinterpret_cast<BoolFn>(sNotifCalls.lookup(previewLayer, "isHidden"))) lh = bf(previewLayer, sNotifCalls.selector("isHidden"));
-                        if (auto ff = reinterpret_cast<FloatFn>(sNotifCalls.lookup(previewLayer, "opacity"))) lo = ff(previewLayer, sNotifCalls.selector("opacity"));
                         if (sub0 && slotObj) {
                             HMRect curSb{0, 0, 0, 0};
                             if (auto rf = reinterpret_cast<RectFn>(sNotifCalls.lookup(sub0, "bounds"))) {
@@ -2826,192 +2767,16 @@ int InstallAudioKit(GuestSceneCalls &calls)
                                 }
                             }
                         }
-                        const char *slotDesc = "(nil)";
-                        if (slotObj) {
-                            if (auto dfn = reinterpret_cast<DescFn>(sNotifCalls.lookup(slotObj, "description"))) {
-                                if (void *d = dfn(slotObj, sNotifCalls.selector("description"))) {
-                                    if (auto u = reinterpret_cast<Utf8Fn>(sNotifCalls.lookup(d, "UTF8String")))
-                                        if (const char *s = u(d, sNotifCalls.selector("UTF8String"))) slotDesc = s;
-                                }
-                            }
-                        }
-                        if (sub0) {
-                            if (auto rf = reinterpret_cast<RectFn>(sNotifCalls.lookup(sub0, "frame"))) sb = rf(sub0, sNotifCalls.selector("frame"));
-                            if (auto bf = reinterpret_cast<BoolFn>(sNotifCalls.lookup(sub0, "isHidden"))) sh = bf(sub0, sNotifCalls.selector("isHidden"));
-                            if (auto ff = reinterpret_cast<FloatFn>(sNotifCalls.lookup(sub0, "opacity"))) so = ff(sub0, sNotifCalls.selector("opacity"));
-                        }
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] direct bind notif=%{public}s slot=%{public}u slotObj=%{public}s L=(%{public}.0fx%{public}.0f h=%{public}d o=%{public}.2f) S=(%{public}.0f,%{public}.0f %{public}.0fx%{public}.0f h=%{public}d o=%{public}.2f)", ns, slot, slotDesc, lb.w, lb.h, lh ? 1 : 0, lo, sb.x, sb.y, sb.w, sb.h, sh ? 1 : 0, so);
-                        (void)sizeof(Utf8Fn);
                     }
                 }
             }))) origHandleNotif = reinterpret_cast<decltype(origHandleNotif)>(orig);
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] hooked AVCaptureSession");
         }
         if (void *plCls = calls.getClass("AVCaptureVideoPreviewLayer")) {
-            struct HMSize { double w; double h; };
-            static void (*origDidUpdateIQ)(void *, void *, unsigned int, void *, float, HMSize) = nullptr;
             static void (*origDidBecomeVis)(void *, void *, bool) = nullptr;
-            if (void *orig = SwizzleInstanceMethod(calls, plCls, "didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size:", reinterpret_cast<void *>(+[](void *self, void *sel, unsigned int slot, void *iq, float rot, HMSize sz) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] didUpdatePreviewImageQueueSlot slot=%{public}u iq=%{public}p rot=%{public}f sz=%{public}fx%{public}f", slot, iq, rot, sz.w, sz.h);
-                if (origDidUpdateIQ) origDidUpdateIQ(self, sel, slot, iq, rot, sz);
-            }))) origDidUpdateIQ = reinterpret_cast<decltype(origDidUpdateIQ)>(orig);
             if (void *orig = SwizzleInstanceMethod(calls, plCls, "layerDidBecomeVisible:", reinterpret_cast<void *>(+[](void *self, void *sel, bool vis) {
                 if (vis) sLastPreviewLayer = self;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] previewLayer didBecomeVisible=%{public}d self=%{public}p", vis ? 1 : 0, self);
                 if (origDidBecomeVis) origDidBecomeVis(self, sel, vis);
             }))) origDidBecomeVis = reinterpret_cast<decltype(origDidBecomeVis)>(orig);
-            (void)sCamIqSlot;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] hooked AVCaptureVideoPreviewLayer");
-        }
-        if (void *dCls = calls.getClass("AVCaptureDevice")) {
-            static int64_t (*origAuth)(void *, void *, void *) = nullptr;
-            static void *(*origDef)(void *, void *, void *, void *, int64_t) = nullptr;
-            static void *(*origDevices)(void *, void *) = nullptr;
-            static GuestSceneCalls sCalls{};
-            sCalls = calls;
-            if (void *orig = SwizzleClassMethod(calls, dCls, "authorizationStatusForMediaType:", reinterpret_cast<void *>(+[](void *self, void *sel, void *mt) -> int64_t {
-                int64_t st = origAuth ? origAuth(self, sel, mt) : -1;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] authStatus -> %{public}lld", static_cast<long long>(st));
-                return st;
-            }))) origAuth = reinterpret_cast<decltype(origAuth)>(orig);
-            if (void *orig = SwizzleClassMethod(calls, dCls, "defaultDeviceWithDeviceType:mediaType:position:", reinterpret_cast<void *>(+[](void *self, void *sel, void *dt, void *mt, int64_t pos) -> void * {
-                void *dev = origDef ? origDef(self, sel, dt, mt, pos) : nullptr;
-                static int c = 0;
-                if (c++ < 30) {
-                    using Utf8Fn = const char *(*)(void *, void *);
-                    const char *dts = "(nil)";
-                    const char *mts = "(nil)";
-                    if (dt) {
-                        if (auto fn = reinterpret_cast<Utf8Fn>(sCalls.lookup(dt, "UTF8String")))
-                            if (const char *s = fn(dt, sCalls.selector("UTF8String"))) dts = s;
-                    }
-                    if (mt) {
-                        if (auto fn = reinterpret_cast<Utf8Fn>(sCalls.lookup(mt, "UTF8String")))
-                            if (const char *s = fn(mt, sCalls.selector("UTF8String"))) mts = s;
-                    }
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] defaultDevice dt=%{public}s mt=%{public}s pos=%{public}lld -> %{public}p", dts, mts, static_cast<long long>(pos), dev);
-                }
-                return dev;
-            }))) origDef = reinterpret_cast<decltype(origDef)>(orig);
-            if (void *orig = SwizzleClassMethod(calls, dCls, "devices", reinterpret_cast<void *>(+[](void *self, void *sel) -> void * {
-                void *arr = origDevices ? origDevices(self, sel) : nullptr;
-                static int c = 0;
-                if (c++ < 10 && arr) {
-                    using CountFn = uint64_t (*)(void *, void *);
-                    if (auto fn = reinterpret_cast<CountFn>(sCalls.lookup(arr, "count"))) {
-                        uint64_t n = fn(arr, sCalls.selector("count"));
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] +[AVCaptureDevice devices] count=%{public}llu", static_cast<unsigned long long>(n));
-                    }
-                }
-                return arr;
-            }))) origDevices = reinterpret_cast<decltype(origDevices)>(orig);
-            static void *(*origDevsMT)(void *, void *, void *) = nullptr;
-            if (void *orig = SwizzleClassMethod(calls, dCls, "devicesWithMediaType:", reinterpret_cast<void *>(+[](void *self, void *sel, void *mt) -> void * {
-                void *arr = origDevsMT ? origDevsMT(self, sel, mt) : nullptr;
-                static int c = 0;
-                if (c++ < 15) {
-                    using CountFn = uint64_t (*)(void *, void *);
-                    using Utf8Fn = const char *(*)(void *, void *);
-                    uint64_t n = 0;
-                    if (arr) {
-                        if (auto fn = reinterpret_cast<CountFn>(sCalls.lookup(arr, "count")))
-                            n = fn(arr, sCalls.selector("count"));
-                    }
-                    const char *mts = "(nil)";
-                    if (mt) {
-                        if (auto fn = reinterpret_cast<Utf8Fn>(sCalls.lookup(mt, "UTF8String")))
-                            if (const char *s = fn(mt, sCalls.selector("UTF8String"))) mts = s;
-                    }
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] devicesWithMediaType=%{public}s count=%{public}llu", mts, static_cast<unsigned long long>(n));
-                }
-                return arr;
-            }))) origDevsMT = reinterpret_cast<decltype(origDevsMT)>(orig);
-            if (void *fvCls = calls.getClass("AVCaptureFigVideoDevice")) {
-                static void *(*origFvDevs)(void *, void *) = nullptr;
-                if (void *orig = SwizzleClassMethod(calls, fvCls, "_devices", reinterpret_cast<void *>(+[](void *self, void *sel) -> void * {
-                    void *arr = origFvDevs ? origFvDevs(self, sel) : nullptr;
-                    static int c = 0;
-                    if (c++ < 10) {
-                        using CountFn = uint64_t (*)(void *, void *);
-                        uint64_t n = 0;
-                        if (arr) {
-                            if (auto fn = reinterpret_cast<CountFn>(sCalls.lookup(arr, "count")))
-                                n = fn(arr, sCalls.selector("count"));
-                        }
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] +[AVCaptureFigVideoDevice _devices] count=%{public}llu", static_cast<unsigned long long>(n));
-                    }
-                    return arr;
-                }))) origFvDevs = reinterpret_cast<decltype(origFvDevs)>(orig);
-                static void *(*origNewSources)(void *, void *) = nullptr;
-                if (void *orig = SwizzleClassMethod(calls, fvCls, "_newFigCaptureSources", reinterpret_cast<void *>(+[](void *self, void *sel) -> void * {
-                    void *arr = origNewSources ? origNewSources(self, sel) : nullptr;
-                    using CountFn = uint64_t (*)(void *, void *);
-                    uint64_t n = 0;
-                    if (arr) {
-                        if (auto fn = reinterpret_cast<CountFn>(sCalls.lookup(arr, "count")))
-                            n = fn(arr, sCalls.selector("count"));
-                    }
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] +[FVD _newFigCaptureSources] arr=%{public}p count=%{public}llu", arr, static_cast<unsigned long long>(n));
-                    return arr;
-                }))) origNewSources = reinterpret_cast<decltype(origNewSources)>(orig);
-                static void *(*origDevsPrior)(void *, void *, void *) = nullptr;
-                if (void *orig = SwizzleClassMethod(calls, fvCls, "_devicesWithPriorRegisteredDevices:", reinterpret_cast<void *>(+[](void *self, void *sel, void *prior) -> void * {
-                    void *arr = origDevsPrior ? origDevsPrior(self, sel, prior) : nullptr;
-                    using CountFn = uint64_t (*)(void *, void *);
-                    uint64_t n = 0;
-                    if (arr) {
-                        if (auto fn = reinterpret_cast<CountFn>(sCalls.lookup(arr, "count")))
-                            n = fn(arr, sCalls.selector("count"));
-                    }
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] +[FVD _devicesWithPrior] count=%{public}llu", static_cast<unsigned long long>(n));
-                    return arr;
-                }))) origDevsPrior = reinterpret_cast<decltype(origDevsPrior)>(orig);
-            }
-        }
-        if (void *dsCls = calls.getClass("AVCaptureDeviceDiscoverySession")) {
-            static void *(*origDsDevs)(void *, void *) = nullptr;
-            static GuestSceneCalls sDsCalls{};
-            sDsCalls = calls;
-            if (void *orig = SwizzleInstanceMethod(calls, dsCls, "devices", reinterpret_cast<void *>(+[](void *self, void *sel) -> void * {
-                void *arr = origDsDevs ? origDsDevs(self, sel) : nullptr;
-                static int c = 0;
-                if (c++ < 30) {
-                    using CountFn = uint64_t (*)(void *, void *);
-                    using ObjFn = void *(*)(void *, void *, uint64_t);
-                    using Utf8Fn = const char *(*)(void *, void *);
-                    using UnaryFn = void *(*)(void *, void *);
-                    uint64_t n = 0;
-                    if (arr) {
-                        if (auto fn = reinterpret_cast<CountFn>(sDsCalls.lookup(arr, "count")))
-                            n = fn(arr, sDsCalls.selector("count"));
-                    }
-                    const char *first = "";
-                    if (n > 0) {
-                        if (auto oFn = reinterpret_cast<ObjFn>(sDsCalls.lookup(arr, "objectAtIndex:"))) {
-                            void *d0 = oFn(arr, sDsCalls.selector("objectAtIndex:"), 0);
-                            if (d0) {
-                                if (auto uFn = reinterpret_cast<UnaryFn>(sDsCalls.lookup(d0, "uniqueID"))) {
-                                    void *uid = uFn(d0, sDsCalls.selector("uniqueID"));
-                                    if (uid) {
-                                        if (auto sFn = reinterpret_cast<Utf8Fn>(sDsCalls.lookup(uid, "UTF8String")))
-                                            if (const char *s = sFn(uid, sDsCalls.selector("UTF8String"))) first = s;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] DiscoverySession.devices count=%{public}llu first=%{public}s", static_cast<unsigned long long>(n), first);
-                }
-                return arr;
-            }))) origDsDevs = reinterpret_cast<decltype(origDsDevs)>(orig);
-        }
-        if (void *iCls = calls.getClass("AVCaptureDeviceInput")) {
-            static void *(*origInit)(void *, void *, void *, void **) = nullptr;
-            if (void *orig = SwizzleInstanceMethod(calls, iCls, "initWithDevice:error:", reinterpret_cast<void *>(+[](void *self, void *sel, void *dev, void **err) -> void * {
-                void *r = origInit ? origInit(self, sel, dev, err) : nullptr;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCamDiag", "[CAM_APP] input initWithDevice dev=%{public}p -> %{public}p err=%{public}p", dev, r, err ? *err : nullptr);
-                return r;
-            }))) origInit = reinterpret_cast<decltype(origInit)>(orig);
         }
     }
     return installed;

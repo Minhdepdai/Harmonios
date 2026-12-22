@@ -244,12 +244,6 @@ static void hookedVendorInvalidate(id self, SEL _cmd, id dev, int pid) {
   if (origVendorInvalidate) origVendorInvalidate(self, _cmd, dev, pid);
 }
 
-static void (*origFigSessionStart)(id, SEL);
-static void hookedFigSessionStart(id self, SEL _cmd) {
-  fprintf(stderr, "camera-provider FigCaptureSession start self=%p\n", self);
-  if (origFigSessionStart) origFigSessionStart(self, _cmd);
-}
-
 static id (*origDevCopyProp)(id, SEL, id, int *);
 static id hookedDevCopyProp(id self, SEL _cmd, id prop, int *err) {
   id r = origDevCopyProp ? origDevCopyProp(self, _cmd, prop, err) : nil;
@@ -283,62 +277,6 @@ static id hookedCopyStreamPT(id self, SEL _cmd, id pt, int *err) {
   id r = origCopyStreamPT ? origCopyStreamPT(self, _cmd, pt, err) : nil;
   fprintf(stderr, "camera-provider DevCopyStreamPT pt=%s err=%d -> %p\n",
           pt ? [[pt description] UTF8String] : "(null)", err ? *err : -999, r);
-  return r;
-}
-
-static id (*origCopyStreams)(id, SEL, id, id, id, int, BOOL, id *);
-static id hookedCopyStreams(id self, SEL _cmd, id dev, id positions, id types,
-                            int prio, BOOL allowsLoss, id *err) {
-  id r = origCopyStreams
-             ? origCopyStreams(self, _cmd, dev, positions, types, prio, allowsLoss, err)
-             : nil;
-  fprintf(stderr, "camera-provider Vendor copyStreams pos=%s types=%s prio=%d err=%s -> %p\n",
-          positions ? [[positions description] UTF8String] : "(null)",
-          types ? [[types description] UTF8String] : "(null)", prio,
-          (err && *err) ? [[*err description] UTF8String] : "nil", r);
-  return r;
-}
-
-static id (*origCopyDevForPub)(id, SEL, id, int *);
-static id hookedCopyDevForPub(id self, SEL _cmd, id devID, int *err) {
-  id r = origCopyDevForPub ? origCopyDevForPub(self, _cmd, devID, err) : nil;
-  NSMutableString *info = [NSMutableString string];
-  if (r && [r respondsToSelector:@selector(streams)]) {
-    id arr = [r performSelector:@selector(streams)];
-    if ([arr isKindOfClass:[NSArray class]]) {
-      for (id s in (NSArray *)arr) {
-        id pt = [s respondsToSelector:@selector(portType)] ? [s performSelector:@selector(portType)] : nil;
-        id uid = [s respondsToSelector:@selector(uniqueID)] ? [s performSelector:@selector(uniqueID)] : nil;
-        [info appendFormat:@"[%s:%s]", pt ? [[pt description] UTF8String] : "?", uid ? [[uid description] UTF8String] : "?"];
-      }
-    }
-  }
-  fprintf(stderr, "camera-provider Vendor copyDevForPub id=%s err=%d -> %p %s\n",
-          devID ? [[devID description] UTF8String] : "(null)", err ? *err : -999, r,
-          [info UTF8String]);
-  return r;
-}
-
-static id (*origCopyDeviceWithID)(id, SEL, id, id *);
-static id hookedCopyDeviceWithID(id self, SEL _cmd, id devID, id *outErr) {
-  id r = origCopyDeviceWithID ? origCopyDeviceWithID(self, _cmd, devID, outErr) : nil;
-  fprintf(stderr, "camera-provider Vendor copyDevWithID id=%s -> %p\n",
-          devID ? [[devID description] UTF8String] : "(null)", r);
-  return r;
-}
-
-static id (*origCopyStreamNoCtrl)(id, SEL, id, int, int, id *);
-static id hookedCopyStreamNoCtrl(id self, SEL _cmd, id dev, int pos, int dt, id *err) {
-  id r = origCopyStreamNoCtrl ? origCopyStreamNoCtrl(self, _cmd, dev, pos, dt, err) : nil;
-  fprintf(stderr, "camera-provider Vendor copyStreamNoCtrl pos=%d dt=%d -> %p\n", pos, dt, r);
-  return r;
-}
-
-static id (*origVendorTakeBack)(id, SEL, int, id, int *);
-static id hookedVendorTakeBack(id self, SEL _cmd, int pid, id clientAppID, int *err) {
-  id r = origVendorTakeBack ? origVendorTakeBack(self, _cmd, pid, clientAppID, err) : nil;
-  fprintf(stderr, "camera-provider Vendor takeControl pid=%d err=%d -> %p\n",
-          pid, err ? *err : -999, r);
   return r;
 }
 
@@ -794,11 +732,4 @@ __attribute__((constructor)) static void installPreviewConversion(void) {
       NSSelectorFromString(@"invalidateVideoDevice:forPID:"));
   if (mVInv)
     origVendorInvalidate = (void *)method_setImplementation(mVInv, (IMP)hookedVendorInvalidate);
-
-  (void)hookedCopyDeviceWithID;
-  (void)hookedVendorTakeBack;
-  (void)hookedFigSessionStart;
-  (void)hookedCopyDevForPub;
-  (void)hookedCopyStreamNoCtrl;
-  (void)hookedCopyStreams;
 }
