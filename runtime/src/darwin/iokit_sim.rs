@@ -6953,11 +6953,10 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return None;
     }
     let id = (a[4] >> 32) as u32;
-    let remote = a[3] as u32;
+    let mut remote = a[3] as u32;
     if !(2800..=2899).contains(&id) && IOKitRoutine::from_raw(id).is_none() {
         return None;
     }
-    let handle = lookup_handle(process, remote)?;
     let (read_cb, write_cb) = (process.copy_in?, process.copy_out?);
 
     let (send_addr, rcv_addr, send_size, rcv_cap) = if (options & 0x1_0000_0000) != 0 {
@@ -6981,6 +6980,32 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let lo = (a[2] & 0xffff_ffff) as usize;
         let s_sz = if (24..=16384).contains(&hi) { hi } else { lo };
         (a[0], a[0], s_sz, (a[6] as u32) as usize)
+    };
+
+    if remote == 0 && (24..=16384).contains(&send_size) {
+        let mut hdr = [0u8; 16];
+        if unsafe { read_cb(process.host_context, send_addr, hdr.as_mut_ptr(), hdr.len()) } == 0 {
+            let hdr_remote = read_u32(&hdr, 8).unwrap_or(0);
+            if hdr_remote != 0 {
+                remote = hdr_remote;
+            }
+        }
+    }
+    if remote == 0 {
+        return Some(MachMsgReturn::SendInvalidDest.code());
+    }
+    let Some(handle) = lookup_handle(process, remote) else {
+        static MISS_LOGS: AtomicU32 = AtomicU32::new(0);
+        if MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+            super::xpc::console_line(
+                process,
+                format_args!(
+                    "SimIOKitMiss: pid={} id={id} remote=0x{remote:x} opts=0x{options:x}",
+                    process.pid
+                ),
+            );
+        }
+        return None;
     };
 
     if !(24..=16384).contains(&send_size) {
@@ -7007,7 +7032,18 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(MachMsgReturn::SendInvalidData.code());
     }
 
+    let t0 = std::time::Instant::now();
     let spec = serve_iokit_request(process, handle, &parsed)?;
+    let elapsed_ms = t0.elapsed().as_millis();
+    if elapsed_ms >= 500 {
+        super::xpc::console_line(
+            process,
+            format_args!(
+                "SimIOKitSlow: pid={} id={id} remote=0x{remote:x} ms={elapsed_ms}",
+                process.pid
+            ),
+        );
+    }
     let trailer_len = requested_trailer_len(options);
     let reply_bytes = match spec.encode(process, id, local, trailer_len) {
         Ok(b) => b,

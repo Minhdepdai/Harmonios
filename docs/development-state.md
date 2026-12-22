@@ -1,3 +1,17 @@
+### 2026-12-22 排查偶发 `SpringBoard` 白苹果，修复 `iokit_sim::message2` `remote=0` 回退（`MRT-AL10` `v1001270`–`v1001271`）
+
+- **已修复并真机验证（`v1001271`, `hmruntime payloadSha256=17e12b47c73e04ec`）**：
+  - `v1001270`（`payloadSha256=eff6078d441c9ebe`）实测捕获 `SimIOKitMiss: pid=25 id=2865 remote=0x0 opts=0x200000003` 与 `pid=63 id=2862 remote=0x0 opts=0x200000003`（`a[3]` 为 `0` 时未回退读取消息头 `send_addr+8` 且未返回 `MACH_SEND_INVALID_DEST`，而是落入 `complete_unsupported`）。
+  - 在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L6955-L7046) 先解析 `send_addr`/`send_size`，当 `remote == 0` 时回退读取 `send_addr + 8`，仍为 `0` 则返回 `MACH_SEND_INVALID_DEST`（与 XNU 一致），并保留 `SimIOKitMiss` / `SimIOKitSlow`（`>=500ms`）告警。`darwin::iokit_sim::tests` 16/16 通过。
+  - **真机验证（`v1001271`）**：连续 4 轮启动全部 `diag=0`（`0` 条 `SimIOKitMiss` / `SimIOKitSlow` / `SimIOSurfaceProtect`）。
+- **定位剩余偶发白苹果根因（未解决，持续复现 ~20%）**：
+  1. **`SpringBoard` (`pid=25`) 自身 `SIGSEGV`（`VPM fault pid=25`）导致永久停留在白苹果（`60,252` B）**：
+     - `v1001270` Boot #5（`pid=11932`）：`PC=cache+0x8000808`（`objc_msgSend`），`fault addr=0x5652735530`，`x1=@selector(unsafeUnretainedDelegate)`，`x25=0x5552735590`，`x8=0x5552735598`（`x0` 相比 `x25-0x60` 多出 `0x1_0000_0000`）。
+     - `v1001271` Boot #3（`pid=7342`）：`PC=cache+0x43e074`（`ldrh w8, [x24, #0x1e]`），`fault addr=0x8008001e`，`x0=x24=x28=0x80080000`，`bt=[cache+0x421354 <- cache+0x4235f4 <- cache+0x4307b0 <- 0x6096d43030 ...]`。
+     - `v1001270`（4/5 进桌面 `141–260 KB`）、`v1001271`（3/4 进桌面 `163–260 KB`），失败轮次均因 `SpringBoard` 崩溃退出而非 IOKit 卡死。
+  2. **`iconservicesagent` (`pid=40`) 写 `IOSurface` 触发 `SIGSEGV`（`v1001269` Boot #1 `pid=43844`）**：
+     - `SimIOServiceOpen: pid=40 cls=IOSurfaceRoot` 后 `125ms`，`worker=65539/65545` 连续 4 次在 `0x703cc7dda8`（`str s0, [x8]`）写 `IOSurface id=10`（`0x5b903d0000..0x5b903f4000`, `192×192×4`, 状态页 `0x5b903cc000`）时 `SIGSEGV`（`probe dump` 全零可读）；`38s` 仍为白苹果，`80s` 才进桌面且非 Dock/时钟图标全为深灰占位块（`129,953` B）。`v1001270`–`v1001271` 期间未复现 `SimIOSurfaceProtect`，排除 `hm_cache_vm_protect` 降权。
+
 ### 2026-12-22 修复 `net_http.rs` HTTP/2 大文件下载断流与报错链（`MRT-AL10` `v1001268`–`v1001269`, `ee224ed`）
 
 - **定位根因（`v1001268`, `hmruntime payloadSha256=312e0cffd7cf1e41`）**：
