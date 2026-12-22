@@ -3605,6 +3605,111 @@ fn ensure_hid_service_locked<'a>(
     hid.services.last_mut().unwrap()
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn hid_log_maps_for_addr(addr: usize, queue_base: usize, fd: i32, len: usize) {
+    let end = addr.saturating_add(len);
+    let q_end = queue_base.saturating_add(HID_QUEUE_BYTES as usize);
+    let mut matches = String::new();
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            let Some((range, _)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some((s, e)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(stop)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+            else {
+                continue;
+            };
+            let hits_dst = start < end && stop > addr;
+            let hits_q = start < q_end && stop > queue_base;
+            if hits_dst || hits_q {
+                if !matches.is_empty() {
+                    matches.push_str(" | ");
+                }
+                matches.push_str(line);
+                if matches.len() > 700 {
+                    break;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "SimHidQueueFault: dst={:#x}..{:#x} len={} queue={:#x}..{:#x} fd={} maps=[{}]",
+        addr, end, len, queue_base, q_end, fd, matches
+    );
+}
+
+/// Write `data` to `dst` in `svc.host_queue`.
+///
+/// Uses `process_vm_writev` on Linux/HarmonyOS so an unexpected `SEGV_ACCERR`
+/// on the shared queue page logs `/proc/self/maps` and drops the sample
+/// instead of crashing the entire host process from `SensorAgentProxy`.
+#[inline]
+unsafe fn hid_queue_write_bytes(
+    dst: *mut u8,
+    src: &[u8],
+    queue_base: *mut u32,
+    fd: i32,
+) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        #[repr(C)]
+        struct IoVec {
+            iov_base: *mut c_void,
+            iov_len: usize,
+        }
+        extern "C" {
+            fn getpid() -> i32;
+            fn process_vm_writev(
+                pid: i32,
+                local_iov: *const IoVec,
+                liovcnt: usize,
+                remote_iov: *const IoVec,
+                riovcnt: usize,
+                flags: usize,
+            ) -> isize;
+            fn __errno_location() -> *mut i32;
+        }
+        let local = IoVec {
+            iov_base: src.as_ptr() as *mut c_void,
+            iov_len: src.len(),
+        };
+        let remote = IoVec {
+            iov_base: dst as *mut c_void,
+            iov_len: src.len(),
+        };
+        let written = process_vm_writev(getpid(), &local, 1, &remote, 1, 0);
+        if written == src.len() as isize {
+            return true;
+        }
+        let err = if written < 0 {
+            let p = __errno_location();
+            if p.is_null() { 0 } else { *p }
+        } else {
+            0
+        };
+        // EFAULT (14): page is unmapped or non-writable; log and drop instead of crashing.
+        if err == 14 || (written >= 0 && written != src.len() as isize) {
+            static FAULT_LOGS: AtomicU32 = AtomicU32::new(0);
+            if FAULT_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                hid_log_maps_for_addr(dst as usize, queue_base as usize, fd, src.len());
+            }
+            return false;
+        }
+        // Fallback if process_vm_writev is blocked by seccomp/kernel (ENOSYS/EPERM).
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        return true;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (queue_base, fd);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        true
+    }
+}
+
 fn hid_enqueue_bytes(
     svc: &mut HidServiceBinding,
     data: &[u8],
@@ -3627,45 +3732,40 @@ fn hid_enqueue_bytes(
             return None;
         }
         let entries_base = svc.host_queue.add(3) as *mut u8;
+        let size_bytes = size.to_le_bytes();
+        let q_base = svc.host_queue;
+        let q_fd = svc.shared_fd;
 
         let new_tail = if tail >= head {
             if tail.checked_add(entry).is_some_and(|end| end <= HID_QUEUE_SIZE) {
-                std::ptr::copy_nonoverlapping(
-                    size.to_le_bytes().as_ptr(),
-                    entries_base.add(tail as usize),
-                    4,
-                );
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    entries_base.add(tail as usize + 4),
-                    data.len(),
-                );
+                if !hid_queue_write_bytes(entries_base.add(tail as usize), &size_bytes, q_base, q_fd)
+                    || !hid_queue_write_bytes(entries_base.add(tail as usize + 4), data, q_base, q_fd)
+                {
+                    return None;
+                }
                 tail + entry
             } else if head > entry {
-                std::ptr::copy_nonoverlapping(size.to_le_bytes().as_ptr(), entries_base, 4);
-                if HID_QUEUE_SIZE - tail >= 4 {
-                    std::ptr::copy_nonoverlapping(
-                        size.to_le_bytes().as_ptr(),
-                        entries_base.add(tail as usize),
-                        4,
-                    );
+                if !hid_queue_write_bytes(entries_base, &size_bytes, q_base, q_fd) {
+                    return None;
                 }
-                std::ptr::copy_nonoverlapping(data.as_ptr(), entries_base.add(4), data.len());
+                if HID_QUEUE_SIZE - tail >= 4 {
+                    if !hid_queue_write_bytes(entries_base.add(tail as usize), &size_bytes, q_base, q_fd) {
+                        return None;
+                    }
+                }
+                if !hid_queue_write_bytes(entries_base.add(4), data, q_base, q_fd) {
+                    return None;
+                }
                 entry
             } else {
                 return None;
             }
         } else if head - tail > entry {
-            std::ptr::copy_nonoverlapping(
-                size.to_le_bytes().as_ptr(),
-                entries_base.add(tail as usize),
-                4,
-            );
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                entries_base.add(tail as usize + 4),
-                data.len(),
-            );
+            if !hid_queue_write_bytes(entries_base.add(tail as usize), &size_bytes, q_base, q_fd)
+                || !hid_queue_write_bytes(entries_base.add(tail as usize + 4), data, q_base, q_fd)
+            {
+                return None;
+            }
             tail + entry
         } else {
             return None;

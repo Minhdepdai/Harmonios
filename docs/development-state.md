@@ -1,3 +1,28 @@
+### 2026-12-22 定位 `QQMusic` 首页缺失元素真实层级（`UIKit` 视图/文本未填充），部署 `v1001277` `process_vm_writev` 保护（`MRT-AL10`）
+
+- **已部署并真机验证（`v1001277`, `hmruntime payloadSha256=1fcf1ba82e0cabf2`）**：
+  - 在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 将 `hid_enqueue_bytes` 队列写入替换为 `hid_queue_write_bytes()`（Linux/HarmonyOS 走 `process_vm_writev`，遇 `EFAULT` 打印 `/proc/self/maps` 的 `SimHidQueueFault` 并丢弃采样，避免 `SensorAgentProxy::HandleSensorData` 触发 `SEGV_ACCERR` 直接崩溃宿主；`darwin::iokit_sim::tests` 16/16 通过）。
+  - **真机冷启验证（`pid=60954`）**：`BOOT_READY firstBoot=0 elapsedMs=31958 frames=92 flags=0x1`，桌面 `sb_1277_2.jpeg` = `163,627` B，`0` 条 `VPM fault pid=25`，`0` 条 `SimHidQueueFault`。
+- **重大根因突破（`probe po` 实测 `QQMusic` `pid=93` `keyWindow=0x55910a4000`）—— 首页缺失元素 *不是* Metal/Vulkan 渲染问题**：
+  - 导出完整 `recursiveDescription`（[qqm_93_views.txt](file:///Users/oboard/.gemini/antigravity/brain/5f8cb58e-c0c9-4642-b2b7-5236843d0d56/scratch/qqm_93_views.txt)）并逐项 `probe po` 验证：
+    1. **`QMMultipleTabTitleBtn`（`0x559107ed00`，顶部绿色胶囊 `推荐` 及全部 10 个 Tab）**：其子 `UILabel`（`0x54e5be2a00`）frame 已按真实文字宽度布局（`32, 32, 32, 32, 49, 33, 108, 64, 85, 48`），但 **`text = nil` 且 `attributedText = nil`**（无 `<_UILabelContentLayer>`）。
+    2. **`QMSNCCardNewSongFeedView`（`0x54eb1ee400`，`大家都在听` 单行歌曲）**：`subviews` 和 `layer.sublayers` 均仅有 `[QMSNCFavSongButton, 歌手 UILabel('杨...嬅'), 隐藏 UIView]`，**不存在歌名 `UILabel` 也不存在封面 `UIImageView`**，且 **`layer.contents = nil`**。
+    3. **顶部大卡（`QMSNCUserInfoCardView` / `QMChannelPersonalRadioCardViewV3` / `QMSNCCardRecommendForYouView`）与 `ChannelPreferenceSettingEntryView`**：`subviews` 为空且 `layer.sublayers = nil`（仅 `RecommendForYou` 含 1 个隐藏 `UILabel`）。
+    4. 顶部居中的 5 根黑色竖条为 `QMDragDownRefreshView`（`0x54eb04b700`, `frame = (183 15; 27 20)`）的刷新指示器，而非卡片内容。
+  - **结论**：排除 Metal/Vulkan/Display P3 渲染管线故障，下一步需定位为何 `QQMusic` 的 `QMMultipleTabTitleBtn` / `QMSNCCardNewSongFeedView` / `ChannelAdvanceBaseTileView` 计算了正确 `frame` 却未填充子视图/文本。
+  - 另观察到 [scene_render.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_render.cpp#L1281-L1283) 的 `Hooked_systemFontOfSizeWeight` 直接丢弃 `weight` 参数，后续可改为先调 `g_orig_systemFontOfSizeWeight` 仅在返回 `nil`/`LastResort` 时回退。
+
+### 2026-12-22 确认 `SensorAgentProxy` 崩溃位于 `hid_enqueue_bytes`，提交 `ulock.rs` 丢唤醒恢复（`MRT-AL10` `v1001276`, `efe06c7`）
+
+- **已提交并部署（`efe06c7`, `v1001276`, `hmruntime payloadSha256=b2a9ea8f2024d659`）**：
+  - 在 [ulock.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ulock.rs#L264-L280) 的 250ms `wait_timeout` 上新增 `UL_UNFAIR_LOCK` / `UL_UNFAIR_LOCK64_SHARED` 锁字复查：若 `!*woken && read_lock_value == Ok(0)` 则记录 `SimUlockLostWake` 并返回 `Ok(0)`（`darwin::ulock::tests` 10/10 通过）。
+- **已确认宿主崩溃汇总（`crash-logs/` 共 9 份 `APP_CRASH`）**：
+  - **6/9** 为 `OHOS::Sensors::SensorAgentProxy::HandleSensorData` → `OnNativeAccelEvent`（[vpm_hardware_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.cpp#L419)）→ `hid_enqueue_bytes`（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L3608-L3685)）→ `ld-musl memcpy` 写 `SEGV_ACCERR`（`code=2`），故障地址均为 `4KB` 对齐（`0x5b7b563000` / `0x5b7aef1000` / `0x5b7b575000` / `0x5b7dd19000` / `0x5b7daa2000` / `0x5b7ddd1000`），且反汇编确认 `hid_enqueue_bytes` 本身已严格校验 `head <= 65496 && tail <= 65496`；**3/9** 为此前已在 `e84bce1` 修复的 `ProbeSignal → hm_guest_copy_in`。
+- **真机实测新现象（`pid=302` / `QQMusic` `pid=96`）**：
+  - `QQMusic` 运行期间 `hilog` 大量出现 `VPM Prepare failed pid=125..151 exe=/usr/libexec/xpcproxy err=private-cache-reserve-alias`（`CacheVaArena` 62 槽位占满）。
+  - `SpringBoard openApp bundleId=com.tencent.QQMusic lsOk=0 uiOk=1`（`SimXpcWait >=3s` 等待 `lsd` `conn:com.apple.lsd.open`），且在空页滑动时曾短暂出现仅保留 AssistiveTouch 浮球的黑屏（`sb_p2.jpeg` / `sb_back.jpeg`, `59 KB`）；重启 `HarmoniosAbility` 后恢复。
+  - `QQMusic` 首页对照参考图（`Mskin/white skinid[902]` 浅色模式）：`推荐` 绿色胶囊无文字、顶部其余 Tab 与 `For You`/`Daily 30`/天气卡片空白、`大家都在听` 缺失歌名与封面图（仅歌手名/标题/心形渲染）、mini 播放器封面灰占位图；`qqm_after_swipe.jpeg` 中底部 Tab 图标消失仅剩文字（`qqm_1276_radar.jpeg` 中存在）。
+
 ### 2026-12-22 修复 `net_http.rs` HTTPDNS 证书校验与 `ProbeSignal` `hm_guest_copy_in` 崩溃（`MRT-AL10` `v1001274`–`v1001275`）
 
 - **已修复并真机验证（`v1001275`, `hmruntime payloadSha256=5c15bb952a41429e`）**：
