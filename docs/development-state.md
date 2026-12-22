@@ -26,9 +26,10 @@
        - 两次崩溃均为 `sig=11`，`pc == lr == <堆指针>`（`0x7dcb2fe280` / `0x7e10b92c60`，`bytes@pc` 为指针数据而非指令）。
        - 共同寄存器签名：`x26=0x2900004d`、`x14=0x4000000001`、`x15=0x1ffe8400000001`、`x16=cache+0x549490`（已确认是 `free()`）、`x17=cache+0x61f2b4d0`、`x18=cache+0x6de0e960`、`stack@sp[1]=cache+0xafc808`（`CFDictionaryCreateMutable` + `CFDictionaryGetValue` 返回点）。
        - `v1001258 pid=85` 明确标注 `Apple dyld was entered; original App code did not execute.`。
-     - **`v1001259`（`payloadSha256=1b22049f4e7c2c49`）新捕获 `Spotlight` / `installcoordinationd` / `mobilerepaird` 三进程一致的 `0x5b9xxxxxxx` 崩溃**：
-       - `Args 0x5b9... <src> 0x4000`（16KB 拷贝/映射目标页），`lr=0x6096779840`、`bt=0x6096a46234 <- ... <- cache+0xbfd8671c <- cache+0x2f72f8a8`。
-       - 已在 [signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp#L1351-L1372) 增加 `x29` 损坏时的 `sp` 回溯 `bt=` 诊断回退。
+     - **已修复并真机验证（`v1001260`, `hmruntime payloadSha256=f74aa883aa0da672`）**：
+       - 通过 `probe sym 34 0x6096779800` 确认 3 个进程（`Spotlight`、`installcoordinationd`、`mobilerepaird`）均崩在 **`libharmonios.so!hm_guest_copy_in`**（调用点 `libharmonios.so+0xc86234`）：`mach_hub.rs` 将懒分配 `memfd`（`hm_shmem`）直接 `mmap` 后作为 `dst` 传给 `hm_guest_copy_in` 的 `memcpy`，在 `tmpfs`/`memfd` 压力（`ENOSPC`）下写入 `dst`（`0x5b9...000`）直接触发 `SIGSEGV`/`SIGBUS`。
+       - 在 [runtime/src/mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L1614-L1677) 改为 `16 KiB` 栈中转缓冲区 + `pwrite(fd, ...)` 写入，失败时安全置 `all_pages_valid = false`。
+       - **真机验证**：`BOOT_READY at 29414ms`；`mobilerepaird`（`pid=71`）、`installcoordinationd`（`pid=80`）、`assistivetouchd`（`pid=34`）、`SpringBoard`（`pid=25`）稳定存活，**`0` 条 `0x5b9xxxxxxx` / `hm_guest_copy_in` 崩溃**。
   2. 排查 `-[QMGuessYouLikeAlbumInfoView updateConstraints]` 中 `self.albumDiskView.superview == nil` 的根因（为何 `albumDiskView` 未处于父视图中就触发了 `updateConstraints`）。
   3. 继续排查 `QQMusic` 的 `libmalloc`（`xzone`）堆损坏（`cache+0x54b150` `memory corruption of free block`、`cache+0x5b3d60` `x22=0`、`cache+0x5bbb14`）及宿主 `memfd` `ENOSPC`（`errno=28`）。
   3. 排查 `QQMusic` 启动后偶发停留在黑屏+AssistiveTouch 圆点（`59057`–`59121` 字节）的问题。

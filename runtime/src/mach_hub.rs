@@ -1613,40 +1613,69 @@ impl MachHub {
                 {
                     #[cfg(unix)]
                     unsafe {
+                        extern "C" {
+                            fn mmap(
+                                addr: *mut std::ffi::c_void,
+                                len: usize,
+                                prot: i32,
+                                flags: i32,
+                                fd: i32,
+                                off: i64,
+                            ) -> *mut std::ffi::c_void;
+                            fn pwrite(
+                                fd: i32,
+                                buf: *const std::ffi::c_void,
+                                count: usize,
+                                offset: i64,
+                            ) -> isize;
+                        }
                         let mut all_pages_valid = false;
-                        if let Some(tmp) =
-                            crate::iosurface::host_mmap_shared_rw(fd, alloc_len as usize)
-                        {
-                            if let Some(read_cb) = process.copy_in {
-                                // Validate and copy every page in `alloc_len` so host
-                                // `MAP_FIXED` can never clobber unmapped/OOB host memory.
-                                all_pages_valid = true;
-                                let mut off = 0u64;
-                                while off < alloc_len {
-                                    let rc = read_cb(
-                                        process.host_context,
-                                        aligned_addr + off,
-                                        tmp.add(off as usize),
-                                        0x4000,
-                                    );
-                                    if rc != 0 {
-                                        all_pages_valid = false;
-                                    }
-                                    off += 0x4000;
+                        if let Some(read_cb) = process.copy_in {
+                            // Copy through a 16 KiB bounce buffer + pwrite() instead of
+                            // memcpy'ing directly into a lazy-backed memfd mmap: on ENOSPC
+                            // (tmpfs/memfd pressure), a direct memcpy crashes inside
+                            // libharmonios.so!hm_guest_copy_in with SIGSEGV/SIGBUS.
+                            let mut bounce = [0u8; 0x4000];
+                            all_pages_valid = true;
+                            let mut off = 0u64;
+                            while off < alloc_len {
+                                let rc = read_cb(
+                                    process.host_context,
+                                    aligned_addr + off,
+                                    bounce.as_mut_ptr(),
+                                    bounce.len(),
+                                );
+                                if rc != 0 {
+                                    all_pages_valid = false;
+                                    break;
                                 }
+                                let mut written = 0usize;
+                                while written < bounce.len() {
+                                    let n = pwrite(
+                                        fd,
+                                        bounce.as_ptr().add(written).cast(),
+                                        bounce.len() - written,
+                                        (off + written as u64) as i64,
+                                    );
+                                    if n <= 0 {
+                                        if n < 0 {
+                                            let err = std::io::Error::last_os_error();
+                                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                                continue;
+                                            }
+                                        }
+                                        all_pages_valid = false;
+                                        break;
+                                    }
+                                    written += n as usize;
+                                }
+                                if !all_pages_valid {
+                                    break;
+                                }
+                                off += 0x4000;
                             }
-                            extern "C" {
-                                fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
-                                fn mmap(
-                                    addr: *mut std::ffi::c_void,
-                                    len: usize,
-                                    prot: i32,
-                                    flags: i32,
-                                    fd: i32,
-                                    off: i64,
-                                ) -> *mut std::ffi::c_void;
-                            }
-                            let _ = munmap(tmp.cast(), alloc_len as usize);
+                        }
+                        if true {
 
                             // For live shared entries (`CA::Render::Shmem` / `VM_SHARE`),
                             // remap the creator's own pages `MAP_SHARED | MAP_FIXED` onto `fd`
