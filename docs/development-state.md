@@ -1,3 +1,30 @@
+### 2026-12-22 回退猜测性 `UIFont` swizzle、修复 `assistivetouchd` 崩溃循环并精确定位 `UIKitCore cache+0x49fd2e8`（`MRT-AL10` `v1001254`）
+
+- **已提交基线快照（`1aa53f6`）**：已回退 `v1001247`–`v1001253` 在 `scene_render.cpp` 的猜测性 `UIFont` swizzle，仅保留已验证修复（`PerGuestState` 改按 `logicalPid`、`ScanLinkedKits()`、`workers.cpp` `0xb0`、`AudioKit`、`EnsureFontsInitialized` 仅对第三方 App 提前调用）。
+- **已修复并真机验证 `assistivetouchd` 崩溃重启循环（`cb99418`, `v1001254`, `hmruntime payloadSha256=7d05493b4dee4094`）**：
+  - 通过 `probe dump` + OHOS `llvm-objdump` 反汇编 `cache+0x499c09c` 并解码 Swift 符号描述符，确认崩溃位于 `UIKit._Glass`（`_GlassVariant` / `InteractionState`）：从 `x20 + 0x1d8` 读取的 Swift `Array` storage 为 `0x0`，随后 `ldr x26, [x8, #16]` 触发 `fault address 0x10`。
+  - 在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L2578-L2584) 仅对 `assistivetouchd` 注入 `FEATUREFLAGS_DISABLED=UIKit/Solarium:SwiftUI/Solarium`。
+  - **真机验证**：`BOOT_READY at 24s`；`assistivetouchd`（`pid=34`）持续存活 4+ 分钟，**`0` 条 `VPM fault`**（修复前每 ~2s 崩溃重启，`pid=203..256+`），空闲 `SimFps1s` 降至 `1fps`（`bbMs=1ms`）。
+- **已精确定位并加入修复的 `UIKitCore cache+0x49fd2e8` `NSFont=nil` 根因（`v1001255`–`v1001256`）**：
+  - 通过 `probe dump` + `llvm-objdump` 反汇编 `0x1b04a08c20..0x1b04a092fc` 并解码 stub：`_UIButtonLegacyVisualProvider`（`[x21, #8]` 为 `UIButton *`）调用 **`[button _font]`**（stub `0x1b08045260` → `"_font"`）作为 `NSFontAttributeName` 构造 2 键字典。
+  - `v1001255`（`hmruntime payloadSha256=f1ab25f2c903a65b`）真机捕获实证：`-[UIButton _font] returned nil pid=84 cls=UIButton title=+ 此刻状态 _titleView=(nil) tv.font=(nil)`，0.6s 后即在同一 `cache+0x49fd2e8` 抛 `NSInvalidArgumentException`。
+  - 反汇编 `-[UIButton _font]`（`cache+0x4a583a0`）证实：当 `_buttonFlags` bit 5 未置位（`_titleView` 尚未创建）时直接 `return nil`。
+  - `v1001256`（`hmruntime payloadSha256=772394635176b9d4`）在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp#L224-L290) 将诊断改为 `InstallButtonFontGuard`（仅第三方 App、按 `logicalPid` 隔离原 IMP）：仅当 `orig` 返回 `nil` 时回退 `[UIFont systemFontOfSize:15.0]`。首轮 `QQMusic`（`pid=85`）未再报 `NSInvalidArgumentException`，但出现三类 **`libmalloc`（`xzone`）堆损坏/崩溃**：
+    - `cache+0x54b150`（`pid=87`, `brk #1`）：解码 `0x1b005a0dd8` 字符串确认是 **`BUG IN CLIENT OF LIBMALLOC: memory corruption of free block`**（调用栈 `cache+0x4068e0 <- cache+0x47b83f0 <- ... <- app+0x7a37f7c` `[UIImage imageNamed:@"launch_support_info_outside_v2_no_compress"]` -> `initWithImage:`）。
+    - `cache+0x5b3d60`（`pid=85`, `fault address 0x60`）：同一 `libmalloc` `__TEXT` 区间（`0x1b005bfd54: add x8, x22, #96; ldapr x8, [x8]`，`x22 == 0x0`）。
+    - `cache+0x5bbb14`（`pid=85`, `fault address 0xf8f80005`）：同样位于 `libmalloc` 区间。
+  - **额外发现宿主 `memfd`/`tmpfs` `ENOSPC`**：`v1001256` 复测中 `HarmoniosPager` 在 `16:57:21.930`–`16:57:22.813` 连续 3 次报 `Level-1 backing pwrite failed errno=28 len=262144; demoting to anon`，0.6s 后 `SpringBoard`（`pid=25`）在 `cache+0x42dc18`（`fault address 0x3685c41d58`）崩溃；`/data` 余量 `309G`，系 `memfd_create` tmpfs/RAM 受限所致（当时 `MemAvail=1430MB`）。
+  - **真机验证通过（`v1001257`, `hmruntime payloadSha256=79e5d2d99316df74`）**：
+    - `UpstreamFontDiag pid=85 labelDefault=0x55909be300 defaultSize=17.0 buttonSize=18.0 optical15=0x55909bf480 btnDefaultIdiom0=0x550341c000` — 证实上游默认字体链全部非 `nil`、字号正常。
+    - `InstallButtonFontGuard` 在 `QQMusic`（`pid=85`）命中 4 次（`UIButton` x3、`QMPointInsideButton` x1），彻底消除 `UIKitCore cache+0x49fd2e8` `NSFont=nil` 异常！
+    - 真机渲染出 `QQMusic` 主界面框架：状态栏、搜索框（`葡萄成熟时 社媒爆款 BGM`）、听歌识曲图标、波形加载动画（`30fps`）、底部 mini 播放器与全部 5 个 Tab（`首页`/`直播`/`雷达`/`星光`/`我的`）。
+    - **新暴露的下一处异常（已精确定位）**：0.6s 后在 `-[QMGuessYouLikeAlbumInfoView updateConstraints]`（`app+0x7586368`）调用 `[self.albumDiskView mas_remakeConstraints:]` 时，`CoreAutoLayout` 抛 `NSInvalidArgumentException: A multiplier of 0 or a nil second item together with a location for the first attribute creates an illegal constraint`（因 `MASViewConstraint -install` 回退 `firstItem.superview` 时为 `nil`）。
+- **待续接（未完成）**：
+  1. 排查 `-[QMGuessYouLikeAlbumInfoView updateConstraints]` 中 `self.albumDiskView.superview == nil` 的根因（为何 `albumDiskView` 未处于父视图中就触发了 `updateConstraints`）。
+  2. 定位并修复 `QQMusic` 的 `libmalloc`（`xzone`）堆损坏（`cache+0x54b150` `memory corruption of free block`、`cache+0x5b3d60` `x22=0`、`cache+0x5bbb14`）及宿主 `memfd` `ENOSPC`（`errno=28`）。
+  3. 排查 `QQMusic` 启动后偶发停留在黑屏+AssistiveTouch 圆点（`59057`–`59121` 字节）的问题。
+  4. 验证 `QQMusic` 全部功能与 `60fps+` 帧率。
+
 ### 2026-12-22 定位 `QQMusic` 未提前初始化 `UIFont` 钩子并排查 `UIButton titleLabel` `NSFont=nil` 异常（`MRT-AL10` `v1001244`–`v1001252`）
 
 - **已修复并验证**：

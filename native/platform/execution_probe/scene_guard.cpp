@@ -221,6 +221,134 @@ void HookPostNotificationName(void *self, void *sel, void *name, void *obj, void
     orig(self, sel, name, obj, userInfo);
 }
 
+static void LogDefaultFontChainDiag(GuestSceneCalls &calls, uint64_t pidKey)
+{
+    static std::atomic<bool> s_logged {false};
+    if (s_logged.exchange(true, std::memory_order_acq_rel)) return;
+    void *labelCls = calls.getClass("UILabel");
+    void *fontCls = calls.getClass("UIFont");
+    void *btnCls = calls.getClass("UIButton");
+    void *labelDefault = nullptr;
+    void *opticalFont = nullptr;
+    void *btnDefault = nullptr;
+    double defaultFontSize = 0.0;
+    double buttonFontSize = 0.0;
+    if (labelCls) {
+        if (void *imp = calls.lookup(labelCls, "defaultFont")) {
+            SyncCurrentGuestX18();
+            labelDefault = reinterpret_cast<void *(*)(void *, void *)>(imp)(labelCls, calls.selector("defaultFont"));
+        }
+    }
+    if (fontCls) {
+        if (void *imp = calls.lookup(fontCls, "defaultFontSize")) {
+            SyncCurrentGuestX18();
+            defaultFontSize = reinterpret_cast<double (*)(void *, void *)>(imp)(fontCls, calls.selector("defaultFontSize"));
+        }
+        if (void *imp = calls.lookup(fontCls, "buttonFontSize")) {
+            SyncCurrentGuestX18();
+            buttonFontSize = reinterpret_cast<double (*)(void *, void *)>(imp)(fontCls, calls.selector("buttonFontSize"));
+        }
+        if (void *imp = calls.lookup(fontCls, "_opticalSystemFontOfSize:")) {
+            SyncCurrentGuestX18();
+            opticalFont = reinterpret_cast<void *(*)(void *, void *, double)>(imp)(fontCls, calls.selector("_opticalSystemFontOfSize:"), 15.0);
+        }
+    }
+    if (btnCls) {
+        using GetMethodFn = void *(*)(void *, void *);
+        using GetImpFn = void *(*)(void *);
+        const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+        const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+        void *sel = calls.selector("_defaultFontForIdiom:");
+        if (getMethod && getImp && sel) {
+            SyncCurrentGuestX18();
+            if (void *m = getMethod(btnCls, sel)) {
+                if (void *imp = getImp(m)) {
+                    void *alloc = calls.callObject(btnCls, "alloc");
+                    if (alloc) {
+                        SyncCurrentGuestX18();
+                        btnDefault = reinterpret_cast<void *(*)(void *, void *, long)>(imp)(alloc, sel, 0);
+                    }
+                }
+            }
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosFontGuard",
+        "UpstreamFontDiag pid=%{public}llu labelDefault=%{public}p defaultSize=%{public}.1f buttonSize=%{public}.1f optical15=%{public}p btnDefaultIdiom0=%{public}p",
+        static_cast<unsigned long long>(pidKey), labelDefault, defaultFontSize, buttonFontSize, opticalFont, btnDefault);
+}
+
+static void InstallButtonFontGuard(GuestSceneCalls &calls)
+{
+    static std::mutex s_mu;
+    static std::unordered_map<uint64_t, void *(*)(void *, void *)> s_origByPid;
+    void *btnCls = calls.getClass("UIButton");
+    if (!btnCls) return;
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !getImp || !setImp) return;
+    void *sel = calls.selector("_font");
+    if (!sel) return;
+    SyncCurrentGuestX18();
+    void *m = getMethod(btnCls, sel);
+    if (!m) return;
+    const uint64_t pidKey = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+    LogDefaultFontChainDiag(calls, pidKey);
+    void *prevImp = getImp(m);
+    if (!prevImp) return;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_origByPid[pidKey] = reinterpret_cast<void *(*)(void *, void *)>(prevImp);
+    }
+    struct Holder {
+        static void *Hook(void *self, void *_cmd) {
+            GuestX18Guard x18Guard;
+            const uint64_t key = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+            void *(*orig)(void *, void *) = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(s_mu);
+                auto it = s_origByPid.find(key);
+                if (it != s_origByPid.end()) orig = it->second;
+            }
+            if (!orig) return nullptr;
+            SyncCurrentGuestX18();
+            void *res = orig(self, _cmd);
+            if (!res) {
+                // iOS 27 UIButton._font can return nil before _titleView is created
+                // (when _buttonFlags bit 5 is clear), which causes
+                // _UIButtonLegacyVisualProvider (cache+0x49fd2e8) to throw
+                // @{NSFontAttributeName: nil, NSParagraphStyleAttributeName: ps}.
+                GuestSceneCalls c;
+                if (void *fontCls = c.getClass("UIFont")) {
+                    void *sysSel = c.selector("systemFontOfSize:");
+                    if (void *imp = c.lookup(fontCls, "systemFontOfSize:")) {
+                        SyncCurrentGuestX18();
+                        res = reinterpret_cast<void *(*)(void *, void *, double)>(imp)(fontCls, sysSel, 15.0);
+                    }
+                }
+                static std::atomic<int> s_logs {0};
+                if (s_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+                    using ClassGetNameFn = const char *(*)(void *);
+                    const auto classGetName = reinterpret_cast<ClassGetNameFn>(GuestObjcRuntimeSymbol("_object_getClassName"));
+                    const char *clsName = (self && classGetName) ? classGetName(self) : "<nil>";
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFontGuard",
+                        "-[UIButton _font] was nil pid=%{public}llu cls=%{public}s -> fallback=%{public}p",
+                        static_cast<unsigned long long>(key), clsName ? clsName : "<null>", res);
+                }
+            }
+            return res;
+        }
+    };
+    SyncCurrentGuestX18();
+    void *orig = setImp(m, reinterpret_cast<void *>(&Holder::Hook));
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosFontGuard",
+        "Installed -[UIButton _font] guard for pid=%{public}llu orig=%{public}p",
+        static_cast<unsigned long long>(pidKey), orig);
+}
+
 void InstallKeyboardNotifDiag(GuestSceneCalls &calls)
 {
     using GetMethodFn = void *(*)(void *, void *);
@@ -611,6 +739,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 if (isUserApp) {
                     if (isThirdPartyApp) {
                         ccCalls.EnsureFontsInitialized(CurrentSession().g_guestBegin);
+                        InstallButtonFontGuard(ccCalls);
                     }
                     InstallExceptionObserver();
                     InstallKeyboardNotifDiag(ccCalls);
