@@ -1709,11 +1709,23 @@ impl MachHub {
                             host_close_fd(active_fd);
                             backing_fd = -1;
                         } else {
-                            // For live shared entries (`CA::Render::Shmem` / `VM_SHARE`),
-                            // remap the creator's own pages `MAP_SHARED | MAP_FIXED` onto `active_fd`
-                            // ONLY when every page in `aligned_addr..aligned_addr + alloc_len`
-                            // was validated as readable guest memory.
-                            if !want_copy && all_pages_valid && process.map_file.is_some() {
+                            // For live shared entries (`CA::Render::Shmem` / `VM_SHARE`, which
+                            // often pass `VM_PROT_READ` for the peer while the creator keeps
+                            // writing to its own anonymous pages), remap the creator's own pages
+                            // `MAP_SHARED | MAP_FIXED` onto `active_fd` ONLY when outside the
+                            // `dyld_shared_cache` slot and every page in
+                            // `aligned_addr..aligned_addr + alloc_len` was validated as readable
+                            // guest memory. Remapping inside `dyld_shared_cache` would clobber
+                            // executable `r-x` code pages (e.g. libmalloc/libdispatch) with `rw-s`.
+                            let in_shared_region = process.shared_region_base != 0
+                                && aligned_addr >= process.shared_region_base
+                                && aligned_addr
+                                    < process.shared_region_base.saturating_add(0x1_8000_0000);
+                            if !want_copy
+                                && !in_shared_region
+                                && all_pages_valid
+                                && process.map_file.is_some()
+                            {
                                 const PROT_RW: i32 = 0x1 | 0x2;
                                 const MAP_SHARED_FIXED: i32 = 0x01 | 0x10;
                                 let mapped = mmap(

@@ -1,3 +1,32 @@
+### 2026-12-23 修复《捣蛋猪》（Bad Piggies / Unity 2020）全链路启动崩溃、完成实机通关并优化至满帧 60 FPS（`MRT-AL10` `v1001304`）
+
+- **背景**：第三方 Unity 2020.3.39f1 商业游戏 `com.rovio.BadPiggies`（thin-shell + `UnityFramework.framework`）在 iOS 27.3（`24C69`）上连续暴露 4 个运行时阻塞问题，启动后崩溃或卡死；修复后首关实机帧率仅 31–39 fps，需排查并提升至 60fps+。
+- **根因定位与修复**：
+  1. **Thin-shell / `UnityFramework` 应用提前触发 Metal/Kit 注册（[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)）**：
+     - 根因：主二进制为极薄壳，真正逻辑在 `UnityFramework` 中，导致 `appCodeExecuted` 未及时置位，`simMetalRegisterPending` 错过 `SelectRenderingAPIImpl`，触发 `UnityAppController+Rendering.mm:203` 断言失败；若在 `CFBundleLoadExecutable` 持有 `os_unfair_lock` 时强行注入则触发 `__os_unfair_lock_recursive_abort`。
+     - 修复：新增 `FindAppCodeCallerOutsideDyld` 沿 `fp` 链回溯识别 `dyld` 外的应用调用方，并以 `SceneIdleStackMatches(state)` 门控在无锁 `CFRunLoopRun` 边界完成共享 Vulkan `MTLDevice` 与全套 Kit 注册。
+  2. **防止 `mach_make_memory_entry_64` 覆盖 `dyld_shared_cache` 可执行页（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）**：
+     - 根因：对位于 `shared_region` 内的地址无条件执行 `mmap(..., PROT_RW, MAP_SHARED | MAP_FIXED, shmem_fd, 0)`，将 `libsystem_malloc` / `libdispatch` 代码页覆写为 `rw-s /memfd:hm_shmem`，引发 `SEGV_ACCERR`。
+     - 修复：增加 `!in_shared_region` 门控（保留 `CA::Render::Shmem` 的 `VM_PROT_READ` 写回路径，`cargo test mach_hub` 17/17 通过）。
+  3. **`WKWebView` 空 `_page` 保护（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）**：
+     - 根因：Rovio SDK 在 `_page == nullptr` 时调用 `evaluateJavaScript:@"navigator.userAgent"` 并随后 `dealloc`，解引用空指针 `0x188` / `0x48` 触发 `SIGSEGV`。
+     - 修复：新增 `InstallWKWebViewNullPageGuard` 动态查询 `_page` ivar 偏移，`_page == nullptr` 时为 `navigator.userAgent` 返回标准 iOS Safari UA 并在 `dealloc` 中直接调用 `[super dealloc]`；`_page != nullptr` 零侵入透传。
+  4. **`UIAlertController` 空 `_actionViews` 保护（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）**：
+     - 根因：iOS 27.3 `UIKitCore` `-[_UIAlertControllerPhoneTVMacView _associateActionsWithActionViews]` 在 `_actionViews` 为 `nil` 时向 `NSMapTable` 写入 `nil`（静默忽略），随后 `[array addObject:nil]` 抛出 `NSInvalidArgumentException`。
+     - 修复：新增 `InstallAlertActionViewsGuard` 动态定位 `_actionViews` ivar，在 `_associateActionsWithActionViews` 前若为 `nil` 则初始化为 `[[NSMutableArray alloc] init]`（零硬编码偏移）。
+  5. **前景应用主线程与 Metal 渲染线程性能核 + `QOS_USER_INTERACTIVE` 调度优化（[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+     - 根因：`BoostCurrentThreadQoS` 仅放行 `backboardd`/`SpringBoard`，导致 Unity 独立 Metal 渲染线程（`d<pid>:BadPiggies`）长期处于 `nice=+3` 且无 `QOS_USER_INTERACTIVE`，被 HarmonyOS EAS 调度到小核 `cpu=3` 并遭受 **245,677 次非自愿抢占**（CPU 57.1%，单帧 37 draws 编码耗时 16.3ms，叠加 6ms GPU 同步等待错过 16.67ms VSync 跌至 31–39 fps）；主线程也在 600ms 宽限期后恢复为 `allCores` + `nice=+3` 落入小核 `cpu=1`。
+     - 修复：将前景交互式用户应用的主线程与 Metal 渲染线程提升至 `OH_QoS_SetThreadQoS(5)` + `nice=+2`（仍低于 `backboardd`/`SpringBoard` 的 `nice=+1`）并亲和至性能核 `4..N`（`ncpus >= 8` 时启用），后台 daemon/widget/Spotlight 保持在小核。
+  6. **PVRTC 压缩纹理 `bytesPerRow == 0` 上传/读取长度计算修复（[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)，`v1001305`）**：
+     - 根因：Metal 规范规定 PVRTC 格式（`MTLPixelFormat 160..=167`）调用 `replaceRegion:mipmapLevel:withBytes:bytesPerRow:` 时必须传 `bytesPerRow = 0`。桥接层原先直接按 `bytesPerRow * blockRows` 计算上传长度，导致 PVRTC 纹理上传 0 字节，山丘/草地/天空/启动图全部渲染为纯黑。
+     - 修复：新增 `ComputeRegionByteLen`，在 `bytesPerRow == 0` 时按 PVRTC 2bpp/4bpp 最小块规则（至少 32 字节）计算真实字节长度，同步覆盖 `TexReplaceRegion`、`TexReplaceRegionSlice`、`TexGetBytes` 与 `TexGetBytesSlice`。
+- **真机实测证据（`MRT-AL10`, `v1001304`–`v1001305`, `hmruntime payloadSha256=75c559bf4020d5aa` / `7675c630af27cc35`）**：
+  - **完整实机通关**：通过 `harmonios shell` 接受 Rovio 服务条款弹窗、跳过片头、进入第 1 章第 1 关拼装木箱双轮小车并成功发车抵达终点获得 **3 星通关**（0 `VPM fault` / 0 `ObserveSceneException`）。
+  - **PVRTC 纹理修复验证（`v1001305`, `payloadSha256=7675c630af27cc35`）**：第 1 关山丘草地、岩石、天空与启动画面均恢复全彩纹理渲染（0 错误）。
+  - **帧率对比（第 1 关稳态，Unity 60Hz `targetFrameRate`）**：
+    - 优化前（`v1001303`）：`31.2–39.6 fps`，`dtUs p50=25.1–32.8 ms`，`presentUs p50=1.70 ms`，`d87:BadPiggies` 在 `cpu=3`（`prio=23 nice=3`，57.1% CPU）。
+    - 优化后（`v1001304`）：**稳态 `59.0–61.0 fps`**（`dtUs p50=16.5–16.7 ms`，`p95=18.0–24.9 ms`，`presentUs p50=1.07 ms`，1,643–1,719 draws/s），`d86:BadPiggies` 在 `cpu=5`（`prio=-42 nice=2`，~23% CPU），`p86:BadPiggies` 在 `cpu=4`（`prio=-42 nice=2`）。
+
 ### 2026-12-23 实现并真机验证标准 Linux EROFS v1 只读 RootFS 镜像（`rootfs.erofs`，`MRT-AL10` `v1001285`）
 
 - **背景**：此前通过 `hdc shell -b` + `tar -xmof` 往 HarmonyOS `sharefs` 解包 25–36 万个小文件，受限于 `sharefs`/`file_monitor_service`（~250 文件/秒），单 RootFS 阶段需 22–35 分钟，整套 IPSW 安装需 35–45 分钟。

@@ -277,6 +277,315 @@ static void LogDefaultFontChainDiag(GuestSceneCalls &calls, uint64_t pidKey)
         static_cast<unsigned long long>(pidKey), labelDefault, defaultFontSize, buttonFontSize, opticalFont, btnDefault);
 }
 
+static void InstallAlertActionViewsGuard(GuestSceneCalls &calls)
+{
+    struct Entry {
+        void (*origReload)(void *, void *);
+        void *targetCls;
+        ptrdiff_t actionViewsOffset;
+        char ivarName[64];
+    };
+    static std::mutex s_mu;
+    static std::unordered_map<uint64_t, Entry> s_entriesByPid;
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    using CopyIvarsFn = void **(*)(void *, unsigned int *);
+    using IvarNameFn = const char *(*)(void *);
+    using IvarTypeFn = const char *(*)(void *);
+    using IvarOffsetFn = ptrdiff_t (*)(void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    const auto copyIvars = reinterpret_cast<CopyIvarsFn>(GuestObjcRuntimeSymbol("_class_copyIvarList"));
+    const auto ivarNameFn = reinterpret_cast<IvarNameFn>(GuestObjcRuntimeSymbol("_ivar_getName"));
+    const auto ivarTypeFn = reinterpret_cast<IvarTypeFn>(GuestObjcRuntimeSymbol("_ivar_getTypeEncoding"));
+    const auto ivarOffsetFn = reinterpret_cast<IvarOffsetFn>(GuestObjcRuntimeSymbol("_ivar_getOffset"));
+    if (!getMethod || !getImp || !setImp) return;
+
+    void *reloadSel = calls.selector("_associateActionsWithActionViews");
+    if (!reloadSel) return;
+
+    const char *candidates[] = {
+        "_UIAlertControllerPhoneTVMacView",
+        "_UIAlertControllerView",
+        "_UIAlertControllerInterfaceActionGroupView",
+        "UIAlertController",
+    };
+    void *targetCls = nullptr;
+    void *reloadMethod = nullptr;
+    const char *matchedClsName = nullptr;
+    SyncCurrentGuestX18();
+    for (const char *clsName : candidates) {
+        void *cls = calls.getClass(clsName);
+        if (!cls) continue;
+        SyncCurrentGuestX18();
+        void *m = getMethod(cls, reloadSel);
+        if (m) {
+            targetCls = cls;
+            reloadMethod = m;
+            matchedClsName = clsName;
+            break;
+        }
+    }
+    if (!targetCls || !reloadMethod) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosAlertGuard",
+            "No candidate class implements _associateActionsWithActionViews for pid=%{public}llu",
+            static_cast<unsigned long long>(CurrentSession().logicalPid));
+        return;
+    }
+    void *prevImp = getImp(reloadMethod);
+    if (!prevImp) return;
+
+    Entry entry {};
+    entry.origReload = reinterpret_cast<void (*)(void *, void *)>(prevImp);
+    entry.targetCls = targetCls;
+    entry.actionViewsOffset = -1;
+    if (copyIvars && ivarNameFn && ivarOffsetFn) {
+        unsigned int count = 0;
+        SyncCurrentGuestX18();
+        void **ivars = copyIvars(targetCls, &count);
+        for (unsigned int i = 0; ivars && i < count; ++i) {
+            const char *name = ivarNameFn(ivars[i]);
+            const char *type = ivarTypeFn ? ivarTypeFn(ivars[i]) : "";
+            const ptrdiff_t off = ivarOffsetFn(ivars[i]);
+            if (!name) continue;
+            const bool looksLikeActionViews =
+                std::strstr(name, "actionViews") != nullptr ||
+                std::strstr(name, "ActionViews") != nullptr ||
+                std::strstr(name, "actionView") != nullptr ||
+                std::strstr(name, "ActionView") != nullptr;
+            const bool isMutableArray = type && std::strstr(type, "NSMutableArray") != nullptr;
+            if (looksLikeActionViews && (isMutableArray || entry.actionViewsOffset < 0)) {
+                entry.actionViewsOffset = off;
+                std::snprintf(entry.ivarName, sizeof(entry.ivarName), "%s", name);
+                if (isMutableArray) break;
+            }
+        }
+    }
+
+    const uint64_t pidKey = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_entriesByPid[pidKey] = entry;
+    }
+
+    struct Holder {
+        static Entry Lookup(uint64_t key) {
+            std::lock_guard<std::mutex> lock(s_mu);
+            auto it = s_entriesByPid.find(key);
+            return it != s_entriesByPid.end() ? it->second : Entry {};
+        }
+        static void HookReload(void *self, void *_cmd) {
+            GuestX18Guard x18Guard;
+            const uint64_t key = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+            const Entry e = Lookup(key);
+            if (!e.origReload) return;
+            GuestSceneCalls c;
+            uint64_t actionsCount = 0;
+            if (self) {
+                if (void *imp = c.lookup(self, "actions")) {
+                    SyncCurrentGuestX18();
+                    void *actions = reinterpret_cast<void *(*)(void *, void *)>(imp)(self, c.selector("actions"));
+                    if (actions) {
+                        if (void *cntImp = c.lookup(actions, "count")) {
+                            SyncCurrentGuestX18();
+                            actionsCount = reinterpret_cast<uint64_t (*)(void *, void *)>(cntImp)(actions, c.selector("count"));
+                        }
+                    }
+                }
+            }
+            void *curVal = nullptr;
+            if (self && e.actionViewsOffset > 0) {
+                std::memcpy(&curVal,
+                    reinterpret_cast<const uint8_t *>(self) + e.actionViewsOffset,
+                    sizeof(curVal));
+                if (!curVal) {
+                    if (void *arrCls = c.getClass("NSMutableArray")) {
+                        if (void *allocObj = c.callObject(arrCls, "alloc")) {
+                            if (void *initObj = c.callObject(allocObj, "init")) {
+                                std::memcpy(
+                                    reinterpret_cast<uint8_t *>(self) + e.actionViewsOffset,
+                                    &initObj, sizeof(initObj));
+                                curVal = initObj;
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosAlertGuard",
+                                    "Initialized nil %{public}s (+0x%{public}zx) to NSMutableArray=%{public}p before _associateActionsWithActionViews actions=%{public}llu pid=%{public}llu",
+                                    e.ivarName, static_cast<size_t>(e.actionViewsOffset), initObj,
+                                    static_cast<unsigned long long>(actionsCount),
+                                    static_cast<unsigned long long>(key));
+                            }
+                        }
+                    }
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAlertGuard",
+                "_associateActionsWithActionViews self=%{public}p actions=%{public}llu ivar=%{public}s(+0x%{public}zx)=%{public}p pid=%{public}llu",
+                self, static_cast<unsigned long long>(actionsCount),
+                e.ivarName[0] ? e.ivarName : "<none>",
+                e.actionViewsOffset > 0 ? static_cast<size_t>(e.actionViewsOffset) : 0,
+                curVal, static_cast<unsigned long long>(key));
+            SyncCurrentGuestX18();
+            e.origReload(self, _cmd);
+        }
+    };
+    SyncCurrentGuestX18();
+    setImp(reloadMethod, reinterpret_cast<void *>(&Holder::HookReload));
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAlertGuard",
+        "Installed _associateActionsWithActionViews guard on %{public}s ivar=%{public}s(+0x%{public}zx) pid=%{public}llu",
+        matchedClsName, entry.ivarName[0] ? entry.ivarName : "<none>",
+        entry.actionViewsOffset > 0 ? static_cast<size_t>(entry.actionViewsOffset) : 0,
+        static_cast<unsigned long long>(pidKey));
+}
+
+static void InstallWKWebViewNullPageGuard(GuestSceneCalls &calls)
+{
+    struct Entry {
+        void (*origEval)(void *, void *, void *, void *);
+        void (*origDealloc)(void *, void *);
+        void (*superDealloc)(void *, void *);
+        ptrdiff_t pageOffset;
+    };
+    static std::mutex s_mu;
+    static std::unordered_map<uint64_t, Entry> s_entriesByPid;
+    void *wkCls = calls.getClass("WKWebView");
+    if (!wkCls) return;
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    using GetIvarFn = void *(*)(void *, const char *);
+    using IvarOffsetFn = ptrdiff_t (*)(void *);
+    using GetSuperFn = void *(*)(void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    const auto getIvar = reinterpret_cast<GetIvarFn>(GuestObjcRuntimeSymbol("_class_getInstanceVariable"));
+    const auto ivarOffset = reinterpret_cast<IvarOffsetFn>(GuestObjcRuntimeSymbol("_ivar_getOffset"));
+    const auto getSuper = reinterpret_cast<GetSuperFn>(GuestObjcRuntimeSymbol("_class_getSuperclass"));
+    if (!getMethod || !getImp || !setImp || !getIvar || !ivarOffset) return;
+    void *evalSel = calls.selector("evaluateJavaScript:completionHandler:");
+    void *deallocSel = calls.selector("dealloc");
+    if (!evalSel) return;
+    SyncCurrentGuestX18();
+    void *evalMethod = getMethod(wkCls, evalSel);
+    void *deallocMethod = deallocSel ? getMethod(wkCls, deallocSel) : nullptr;
+    void *superCls = getSuper ? getSuper(wkCls) : nullptr;
+    void *superDeallocMethod = (superCls && deallocSel) ? getMethod(superCls, deallocSel) : nullptr;
+    void *pageIvar = getIvar(wkCls, "_page");
+    if (!evalMethod || !pageIvar) return;
+    const ptrdiff_t pageOff = ivarOffset(pageIvar);
+    if (pageOff <= 0) return;
+    void *prevEvalImp = getImp(evalMethod);
+    void *prevDeallocImp = deallocMethod ? getImp(deallocMethod) : nullptr;
+    void *superDeallocImp = superDeallocMethod ? getImp(superDeallocMethod) : nullptr;
+    if (!prevEvalImp) return;
+    const uint64_t pidKey = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_entriesByPid[pidKey] = {
+            reinterpret_cast<void (*)(void *, void *, void *, void *)>(prevEvalImp),
+            reinterpret_cast<void (*)(void *, void *)>(prevDeallocImp),
+            reinterpret_cast<void (*)(void *, void *)>(superDeallocImp),
+            pageOff
+        };
+    }
+    struct Holder {
+        static Entry Lookup(uint64_t key) {
+            std::lock_guard<std::mutex> lock(s_mu);
+            auto it = s_entriesByPid.find(key);
+            return it != s_entriesByPid.end() ? it->second : Entry {nullptr, nullptr, nullptr, 0};
+        }
+        static void HookEval(void *self, void *_cmd, void *jsObj, void *completionBlock) {
+            GuestX18Guard x18Guard;
+            const uint64_t key = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+            const Entry entry = Lookup(key);
+            if (!entry.origEval) return;
+            void *pagePtr = nullptr;
+            if (self && entry.pageOffset > 0) {
+                std::memcpy(&pagePtr,
+                    reinterpret_cast<const uint8_t *>(self) + entry.pageOffset,
+                    sizeof(pagePtr));
+            }
+            if (pagePtr) {
+                SyncCurrentGuestX18();
+                entry.origEval(self, _cmd, jsObj, completionBlock);
+                return;
+            }
+            GuestSceneCalls c;
+            const char *jsUtf8 = "";
+            if (jsObj) {
+                if (void *imp = c.lookup(jsObj, "UTF8String")) {
+                    SyncCurrentGuestX18();
+                    const char *s = reinterpret_cast<const char *(*)(void *, void *)>(imp)(
+                        jsObj, c.selector("UTF8String"));
+                    if (s) jsUtf8 = s;
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosWebKitGuard",
+                "Guarded WKWebView evaluateJavaScript with null _page pid=%{public}llu self=%{public}p js=%{public}.80s",
+                static_cast<unsigned long long>(key), self, jsUtf8);
+            if (completionBlock) {
+                void *resultObj = nullptr;
+                if (jsUtf8 && std::strstr(jsUtf8, "userAgent") != nullptr) {
+                    if (void *nsStrCls = c.getClass("NSString")) {
+                        if (void *imp = c.lookup(nsStrCls, "stringWithUTF8String:")) {
+                            SyncCurrentGuestX18();
+                            resultObj = reinterpret_cast<void *(*)(void *, void *, const char *)>(imp)(
+                                nsStrCls, c.selector("stringWithUTF8String:"),
+                                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148");
+                        }
+                    }
+                }
+                struct GuestBlockLayout {
+                    void *isa;
+                    int32_t flags;
+                    int32_t reserved;
+                    void *invoke;
+                };
+                const auto *blk = reinterpret_cast<const GuestBlockLayout *>(completionBlock);
+                if (blk->invoke) {
+                    const auto fn = reinterpret_cast<void (*)(void *, void *, void *)>(
+                        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(blk->invoke)));
+                    SyncCurrentGuestX18();
+                    fn(completionBlock, resultObj, nullptr);
+                }
+            }
+        }
+        static void HookDealloc(void *self, void *_cmd) {
+            GuestX18Guard x18Guard;
+            const uint64_t key = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+            const Entry entry = Lookup(key);
+            if (!entry.origDealloc) return;
+            void *pagePtr = nullptr;
+            if (self && entry.pageOffset > 0) {
+                std::memcpy(&pagePtr,
+                    reinterpret_cast<const uint8_t *>(self) + entry.pageOffset,
+                    sizeof(pagePtr));
+            }
+            if (pagePtr) {
+                SyncCurrentGuestX18();
+                entry.origDealloc(self, _cmd);
+                return;
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosWebKitGuard",
+                "Guarded WKWebView dealloc with null _page pid=%{public}llu self=%{public}p",
+                static_cast<unsigned long long>(key), self);
+            if (entry.superDealloc) {
+                SyncCurrentGuestX18();
+                entry.superDealloc(self, _cmd);
+            }
+        }
+    };
+    SyncCurrentGuestX18();
+    setImp(evalMethod, reinterpret_cast<void *>(&Holder::HookEval));
+    if (deallocMethod && prevDeallocImp) {
+        setImp(deallocMethod, reinterpret_cast<void *>(&Holder::HookDealloc));
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKitGuard",
+        "Installed WKWebView null-_page guard for pid=%{public}llu pageOff=0x%{public}zx dealloc=%{public}d",
+        static_cast<unsigned long long>(pidKey), static_cast<size_t>(pageOff),
+        (deallocMethod && prevDeallocImp) ? 1 : 0);
+}
+
 static void InstallButtonFontGuard(GuestSceneCalls &calls)
 {
     static std::mutex s_mu;
@@ -729,6 +1038,10 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d err=%{public}s",
                     static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0,
                     err ? err : "");
+                if (profile.has(hm::probe::kProfBackboard)) {
+                    CurrentSession().exceptionObserverInstalled = false;
+                    InstallExceptionObserver();
+                }
                 // Align SpringBoard/app ISDefaults with iconservicesagent so Home Screen
                 // icons don't get a mismatched Solarium corner-radius white rim.
                 const int iconSwizzled = DisableIconServicesGlassInGuest();
@@ -761,7 +1074,8 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         "Installed ControlCenter/Bluetooth IOKit bridge hooks for pid=%{public}llu",
                         static_cast<unsigned long long>(CurrentSession().logicalPid));
                 }
-                if (isSpringBoard || (isUserApp && (linkedKits & kLinkedHaptics))) {
+                if (isSpringBoard || profile.has(hm::probe::kProfAssistiveTouch) ||
+                    (isUserApp && (linkedKits & kLinkedHaptics))) {
                     (void)hm::probe::kits::InstallHapticsKit(ccCalls);
                 }
                 if (isUserApp) {
@@ -808,6 +1122,8 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         ccCalls.EnsureFontsInitialized(CurrentSession().g_guestBegin);
                         InstallButtonFontGuard(ccCalls);
                         InstallLayoutConstraintDiag(ccCalls);
+                        InstallWKWebViewNullPageGuard(ccCalls);
+                        InstallAlertActionViewsGuard(ccCalls);
                     }
                     InstallExceptionObserver();
                     InstallKeyboardNotifDiag(ccCalls);

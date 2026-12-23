@@ -212,6 +212,33 @@ bool SceneIdleStackMatches(const State &state)
     }
     return false;
 }
+
+template<typename State>
+uintptr_t FindAppCodeCallerOutsideDyld(const State &state)
+{
+    constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
+    auto inDyldBootstrap = [&](uintptr_t addr) {
+        return bootstrapBegin && bootstrapEnd && addr >= bootstrapBegin && addr < bootstrapEnd;
+    };
+    const auto lr = static_cast<uintptr_t>(hm_pac_strip_instruction(state.regs[30]) & pointerMask);
+    if (inDyldBootstrap(lr)) return 0;
+    if (InAppCode(lr)) return lr;
+    uint64_t fp = hm_pac_strip_data(state.regs[29]) & pointerMask;
+    for (size_t i = 0; i < 24; ++i) {
+        uint64_t record[2] {};
+        if (!fp || (fp & 15) ||
+            hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(record), sizeof(record))) {
+            break;
+        }
+        const auto caller = static_cast<uintptr_t>(hm_pac_strip_instruction(record[1]) & pointerMask);
+        if (inDyldBootstrap(caller)) return 0;
+        if (InAppCode(caller)) return caller;
+        const auto next = hm_pac_strip_data(record[0]) & pointerMask;
+        if (next <= fp) break;
+        fp = next;
+    }
+    return 0;
+}
 #endif
 
 bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
@@ -1214,15 +1241,25 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     const auto profile = hm::probe::ResolveProcessProfile(
         CurrentSession().profileFlags.load(std::memory_order_relaxed), curExe);
     const bool isUserApp = profile.has(hm::probe::kProfUserApp);
+#if defined(HM_HAS_AOT_TARGET)
+    if (!guestWorker && isUserApp && frame.number == -47 &&
+            !CurrentSession().appCodeExecuted.load(std::memory_order_relaxed)) {
+        if (const uintptr_t appCaller = FindAppCodeCallerOutsideDyld(state)) {
+            MarkAppCodeExecuted(appCaller);
+        }
+    }
+#endif
     const bool idleKitEligible =
         profile.has(hm::probe::kProfIdleKitTrigger) &&
         (!isUserApp || CurrentSession().appCodeExecuted);
     if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
             ((frame.arguments[4] >> 32) == 2862 ||
-             (idleKitEligible && (idleMachReceive ||
-                 ((frame.arguments[1] & 3) == 2 &&
-                  (isUserApp || trapCount.load(std::memory_order_relaxed) >= 600))))) &&
+             (idleKitEligible &&
+              (!isUserApp || SceneIdleStackMatches(state)) &&
+              (idleMachReceive ||
+               ((frame.arguments[1] & 3) == 2 &&
+                (isUserApp || trapCount.load(std::memory_order_relaxed) >= 600))))) &&
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
         simMetalRegisterPending = true;
@@ -1230,12 +1267,14 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
     } else if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
-            (InAppCode(pc) || trapCount.load(std::memory_order_relaxed) >= 2000) &&
+            (InAppCode(pc) || trapCount.load(std::memory_order_relaxed) >= 200) &&
             !CurrentSession().exceptionObserverInstalled &&
             !CurrentSession().customArgv.empty() &&
-            CurrentSession().customArgv[0].size() >= 5 &&
-            CurrentSession().customArgv[0].compare(
-                CurrentSession().customArgv[0].size() - 5, 5, "/dasd") == 0 &&
+            ((CurrentSession().customArgv[0].size() >= 5 &&
+              CurrentSession().customArgv[0].compare(
+                  CurrentSession().customArgv[0].size() - 5, 5, "/dasd") == 0) ||
+             CurrentSession().customArgv[0].find("backboardd") != std::string::npos ||
+             CurrentSession().customArgv[0].find("Carousel") != std::string::npos) &&
             !CurrentSession().simExceptionObserverAttempted.exchange(true, std::memory_order_acq_rel)) {
         simExceptionObserverPending = true;
         sceneResumePc = resumePc;

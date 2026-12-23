@@ -20,6 +20,11 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#if defined(__linux__) || defined(__OHOS__)
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -684,6 +689,11 @@ static void PixelFormatBlockInfo(uint64_t fmt, uint64_t &bw, uint64_t &bh, uint6
         case 198: case 216: case 234: bw = 10; bh = 10; bpb = 16; return;
         case 199: case 217: case 235: bw = 12; bh = 10; bpb = 16; return;
         case 200: case 218: case 236: bw = 12; bh = 12; bpb = 16; return;
+        // PVRTC (Metal requires bytesPerRow=0, bytesPerImage=0; min 2x2 blocks = 32 bytes)
+        case 160: case 161: case 164: case 165:
+            bw = 8; bh = 4; bpb = 8; return;
+        case 162: case 163: case 166: case 167:
+            bw = 4; bh = 4; bpb = 8; return;
         // ETC2 / EAC / BC
         case 130: case 131: case 140: case 141: case 142: case 143: case 170: case 171: case 180: case 181:
             bw = 4; bh = 4; bpb = 8; return;
@@ -2069,12 +2079,33 @@ void *TexNewViewSwizzle(void *self, void *, uint64_t fmt, uint64_t type, NSRange
         HandleOf(self), fmt, type, levels.location, levels.length, slices.location, slices.length, PackSwizzle(swiz)));
 }
 
+static size_t ComputeRegionByteLen(void *texObj, const MTLRegion &r, uint64_t bpr, uint64_t bpi) {
+    uint64_t bw = 1, bh = 1, bpb = 4;
+    const uint64_t fmt = TexFormat(texObj, nullptr);
+    PixelFormatBlockInfo(fmt, bw, bh, bpb);
+    const uint64_t depth = std::max<uint64_t>(1, r.size.depth);
+    const bool isPvrtc = (fmt >= 160 && fmt <= 167);
+    uint64_t bx = (std::max<uint64_t>(1, r.size.width) + bw - 1) / bw;
+    uint64_t by = (std::max<uint64_t>(1, r.size.height) + bh - 1) / bh;
+    if (isPvrtc) {
+        bx = std::max<uint64_t>(2, bx);
+        by = std::max<uint64_t>(2, by);
+    }
+    if (bpi > 0) {
+        return static_cast<size_t>(std::max<uint64_t>(bpi * depth, bpr * by * depth));
+    }
+    if (bpr > 0) {
+        return static_cast<size_t>(bpr * by * depth);
+    }
+    return static_cast<size_t>(bx * by * bpb * depth);
+}
+
 void TexReplaceRegionSlice(void *self, void *, MTLRegion r, uint64_t level, uint64_t slice,
     const void *bytes, uint64_t bpr, uint64_t bpi)
 {
     if (!bytes) return;
     const uint64_t h = HandleOf(self);
-    const size_t len = static_cast<size_t>(std::max<uint64_t>(bpi, bpr * std::max<uint64_t>(1, r.size.height)));
+    const size_t len = ComputeRegionByteLen(self, r, bpr, bpi);
     const uint8_t gid = DetectGlassSentinelId(reinterpret_cast<const uint8_t *>(bytes), len, r.size.width, r.size.height, bpr);
     if (gid != 0) {
         hm_gpu_texture_set_glass_id(h, gid);
@@ -2094,20 +2125,32 @@ void TexReplaceRegionSlice(void *self, void *, MTLRegion r, uint64_t level, uint
         }
     }
     HmMetalRegion reg {r.origin.x, r.origin.y, r.origin.z, r.size.width, r.size.height, r.size.depth};
-    hm_metal_objc_texture_replace_region(h, bytes, len, bpr, bpi, &reg, level, slice);
+    const int32_t rc = hm_metal_objc_texture_replace_region(h, bytes, len, bpr, bpi, &reg, level, slice);
+    if (rc != 0) {
+        static std::atomic<uint32_t> s_repFails {0};
+        if (s_repFails.fetch_add(1, std::memory_order_relaxed) < 32) {
+            const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "TexReplaceRegion FAILED pid=%{public}u fmt=%{public}llu size=%{public}llux%{public}llu lvl=%{public}llu bpr=%{public}llu bpi=%{public}llu len=%{public}zu err=%{public}s",
+                CurrentPid(), (unsigned long long)TexFormat(self, nullptr),
+                (unsigned long long)r.size.width, (unsigned long long)r.size.height,
+                (unsigned long long)level, (unsigned long long)bpr, (unsigned long long)bpi,
+                len, err);
+        }
+    }
 }
 void TexReplaceRegion(void *self, void *, MTLRegion r, uint64_t level, const void *bytes, uint64_t bpr) {
-    TexReplaceRegionSlice(self, nullptr, r, level, 0, bytes, bpr, bpr * std::max<uint64_t>(1, r.size.height));
+    TexReplaceRegionSlice(self, nullptr, r, level, 0, bytes, bpr, 0);
 }
 
 void TexGetBytesSlice(void *self, void *, void *out, uint64_t bpr, uint64_t bpi, MTLRegion r, uint64_t level, uint64_t slice) {
     if (!out) return;
-    const size_t len = static_cast<size_t>(std::max<uint64_t>(bpi, bpr * std::max<uint64_t>(1, r.size.height)));
+    const size_t len = ComputeRegionByteLen(self, r, bpr, bpi);
     HmMetalRegion reg {r.origin.x, r.origin.y, r.origin.z, r.size.width, r.size.height, r.size.depth};
     hm_metal_objc_texture_get_bytes(HandleOf(self), out, len, bpr, bpi, &reg, level, slice);
 }
 void TexGetBytes(void *self, void *, void *out, uint64_t bpr, MTLRegion r, uint64_t level) {
-    TexGetBytesSlice(self, nullptr, out, bpr, bpr * std::max<uint64_t>(1, r.size.height), r, level, 0);
+    TexGetBytesSlice(self, nullptr, out, bpr, 0, r, level, 0);
 }
 
 // ============================================================================
@@ -2176,12 +2219,26 @@ void RecordGpuPidWaitUs(uint32_t pid, uint64_t us) {
 
 void BoostCurrentThreadQoS(uint32_t pid) {
 #if defined(__OHOS__)
-    const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
-    // Only boost backboardd (compositor) and SpringBoard (pid 25) to USER_INTERACTIVE;
-    // do not elevate background wallpaper/widget/Spotlight GPU threads.
-    if (bbPid != 0 && pid != bbPid && pid != 25) return;
     thread_local bool s_boosted = false;
     if (s_boosted) return;
+    const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
+    const bool isCompositor = (bbPid != 0 && pid == bbPid) || pid == 25;
+    bool isInteractiveUserApp = false;
+    if (!isCompositor) {
+        const auto &argv = hm::probe::CurrentSession().customArgv;
+        if (!argv.empty()) {
+            const std::string &exe = argv[0];
+            isInteractiveUserApp =
+                exe.find(".app/") != std::string::npos &&
+                exe.find(".appex/") == std::string::npos &&
+                exe.find("Spotlight.app/") == std::string::npos &&
+                exe.find("PosterBoard") == std::string::npos;
+        }
+    }
+    // Boost backboardd (compositor), SpringBoard (pid 25), and foreground user app
+    // Metal render threads (e.g. Unity GfxDeviceWorker) to USER_INTERACTIVE; keep
+    // background wallpaper/widget/Spotlight/daemon GPU threads on efficiency cores.
+    if (!isCompositor && !isInteractiveUserApp) return;
     s_boosted = true;
     using SetQosFn = int (*)(int);
     static SetQosFn s_setQos = []() -> SetQosFn {
@@ -2192,6 +2249,18 @@ void BoostCurrentThreadQoS(uint32_t pid) {
     }();
     if (s_setQos) {
         (void)s_setQos(5); // QOS_USER_INTERACTIVE
+    }
+    if (isInteractiveUserApp) {
+        (void)setpriority(PRIO_PROCESS, 0, 2);
+        const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpus >= 8) {
+            cpu_set_t perfCores;
+            CPU_ZERO(&perfCores);
+            for (long c = 4; c < ncpus && c < CPU_SETSIZE; ++c) {
+                CPU_SET(static_cast<int>(c), &perfCores);
+            }
+            (void)sched_setaffinity(0, sizeof(perfCores), &perfCores);
+        }
     }
 #else
     (void)pid;

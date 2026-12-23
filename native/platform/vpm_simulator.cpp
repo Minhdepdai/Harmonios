@@ -2456,14 +2456,14 @@ void RunVirtualProcessThread(SpawnJob job)
                                 return;
                             }
                         }
-                        (void)setpriority(PRIO_PROCESS, static_cast<id_t>(appTid), 3);
+                        (void)setpriority(PRIO_PROCESS, static_cast<id_t>(appTid), 2);
                         if (ncpus >= 8) {
-                            cpu_set_t allCores;
-                            CPU_ZERO(&allCores);
-                            for (long c = 0; c < ncpus && c < CPU_SETSIZE; ++c) {
-                                CPU_SET(static_cast<int>(c), &allCores);
+                            cpu_set_t perfCores;
+                            CPU_ZERO(&perfCores);
+                            for (long c = 4; c < ncpus && c < CPU_SETSIZE; ++c) {
+                                CPU_SET(static_cast<int>(c), &perfCores);
                             }
-                            (void)sched_setaffinity(appTid, sizeof(allCores), &allCores);
+                            (void)sched_setaffinity(appTid, sizeof(perfCores), &perfCores);
                         }
                     }).detach();
 #endif
