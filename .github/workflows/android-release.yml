@@ -1,18 +1,7 @@
 name: Harmonios Android Build & Release
 
+# Paused: Android APK build is currently unmaintained; keep workflow_dispatch only for manual runs.
 on:
-  push:
-    branches:
-      - '**'
-    paths:
-      - 'android/**'
-      - '.github/workflows/android-release.yml'
-    tags:
-      - '**'
-  pull_request:
-    paths:
-      - 'android/**'
-      - '.github/workflows/android-release.yml'
   workflow_dispatch:
 
 concurrency:
