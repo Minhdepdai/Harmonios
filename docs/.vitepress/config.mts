@@ -79,7 +79,7 @@ export default defineConfig({
         sidebarMenuLabel: '菜单',
         darkModeSwitchLabel: '外观',
         footer: {
-          message: '「Swarm It」开源计划 · 加油华为，加油 China',
+          message: '「Swarm It」开源计划 · <a href="https://afdian.com/a/oboard" target="_blank" rel="noreferrer">在爱发电支持作者</a>',
           copyright: 'Copyright (C) 2026 the Harmonios authors (each commit\'s author, in the git history).'
         }
       }
@@ -132,7 +132,7 @@ export default defineConfig({
           text: 'Edit this page on GitHub'
         },
         footer: {
-          message: 'Built for the space between platforms · Swarm It Initiative',
+          message: 'Swarm It Initiative · <a href="https://afdian.com/a/oboard" target="_blank" rel="noreferrer">Sponsor on Afdian</a>',
           copyright: 'Copyright (C) 2026 the Harmonios authors (each commit\'s author, in the git history).'
         }
       }

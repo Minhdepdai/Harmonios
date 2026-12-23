@@ -14,6 +14,7 @@
 [![Graphics](https://img.shields.io/badge/Graphics-Metal%20%E2%86%92%20Vulkan-AC162C?style=flat-square)](#device-benchmarks)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-oboard%2FHarmonios-181717?style=flat-square&logo=github)](https://github.com/oboard/Harmonios)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-22C55E?style=flat-square)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/Sponsor-Afdian-946CE6?style=flat-square)](https://afdian.com/a/oboard)
 
 [![Docs](https://img.shields.io/badge/docs-harmonios.oboard.fun-2A5BD7?style=flat-square&logo=readthedocs&logoColor=white)](https://harmonios.oboard.fun)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-Harmonios%20CN-12B7F5?style=flat-square&logo=qq&logoColor=white)](https://qm.qq.com/q/HN3PKWF2cQ)
@@ -270,6 +271,12 @@ Before opening a PR:
 2. **Commit message style**: Follow `<type>(<scope>): <subject>` (`feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`), starting the subject with an imperative verb (≤ 50 chars) and wrapping the body at 72 chars.
 3. **Verify before claiming done**: Run relevant `cargo test` and `hvigorw` builds before opening a PR, and guard hot paths against performance regressions.
 4. **Keep secrets and proprietary assets out**: Never commit signing certificates, debug keys, Apple firmware images, or closed-source IPA binaries.
+
+---
+
+## Sponsor
+
+If Harmonios helps you or you'd like to support ongoing HarmonyOS & Android compatibility and performance work, you can sponsor the project on [Afdian](https://afdian.com/a/oboard).
 
 ---
 

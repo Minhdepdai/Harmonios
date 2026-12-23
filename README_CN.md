@@ -14,6 +14,7 @@
 [![Graphics](https://img.shields.io/badge/Graphics-Metal%20%E2%86%92%20Vulkan-AC162C?style=flat-square)](#真机性能实测)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-oboard%2FHarmonios-181717?style=flat-square&logo=github)](https://github.com/oboard/Harmonios)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-22C55E?style=flat-square)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/%E8%B5%9E%E5%8A%A9-%E7%88%B1%E5%8F%91%E7%94%B5-946CE6?style=flat-square)](https://afdian.com/a/oboard)
 
 [![文档](https://img.shields.io/badge/docs-harmonios.oboard.fun-2A5BD7?style=flat-square&logo=readthedocs&logoColor=white)](https://harmonios.oboard.fun)
 [![QQ 群](https://img.shields.io/badge/QQ%20%E7%BE%A4-Harmonios%20CN-12B7F5?style=flat-square&logo=qq&logoColor=white)](https://qm.qq.com/q/HN3PKWF2cQ)
@@ -270,6 +271,12 @@ EOF
 2. **提交信息规范**：遵循 `<type>(<scope>): <subject>`（`type` 为 `feat`、`fix`、`docs`、`style`、`refactor`、`test`、`chore`），主题行以动词开头并控制在 50 字符内，正文按 72 字符换行并说明修改动机、原理与副作用。
 3. **验证优先**：不将未经过构建/测试验证的能力写成已完成；提交代码前请确保相关 `cargo test` 与 `hvigorw` 构建通过，避免引入热路径性能回归。
 4. **安全与隐私**：切勿提交个人签名证书、调试密钥、苹果专有固件镜像或第三方闭源 IPA 文件。
+
+---
+
+## 赞助支持
+
+如果 Harmonios（果易通）对你有帮助，或者希望支持项目持续优化 HarmonyOS 与 Android 的兼容性与性能，欢迎在 [爱发电](https://afdian.com/a/oboard) 支持作者。
 
 ---
 
