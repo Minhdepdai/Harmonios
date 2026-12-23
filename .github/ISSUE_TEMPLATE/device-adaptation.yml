@@ -1,0 +1,62 @@
+name: Device / GPU Adaptation / 新机型与 GPU 适配
+description: Share test results or request support for a HarmonyOS 6.0+ or Android ARM64 device / GPU.
+title: "[Device] <Model> (<GPU>)"
+labels: ["device-adaptation", "swarm-it"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提交新机型实测结果！对较新 GPU 可启用受支持的 Vulkan 扩展提速，同时请务必保留老机型兼容。
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / 宿主平台
+      options:
+        - HarmonyOS 6.0+
+        - Android (ARM64)
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Device Model & SoC / 机型与芯片
+      placeholder: "e.g. BRE-AL80 (Kirin 8000A)"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & Driver Version / GPU 与驱动版本
+      placeholder: "e.g. Mali-G610 (driver 54.2.0)"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS Version & Harmonios Build / 系统版本与果易通版本
+      placeholder: "e.g. HarmonyOS 6.0 / vCode 1000854"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: Current Status / 当前状态
+      options:
+        - Boots to desktop smoothly / 可流畅进入桌面
+        - Boots with issues (lag/artifacts) / 可启动但有卡顿或异常
+        - Stuck on black screen / white apple / 卡黑屏或白苹果
+        - Crash during startup / 启动崩溃
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Vulkan Extensions / Logs / FPS & PSS Notes / 日志与性能数据
+      description: Paste any Vulkan extension list, crash address/module, or FPS/PSS/VMA observations.
+      render: text

@@ -1,0 +1,74 @@
+name: App Compatibility Report / 应用兼容性反馈
+description: Report an iOS app/IPA that fails to launch, renders incorrectly, stutters, or crashes on HarmonyOS or Android.
+title: "[Compat] <App Name>: <Short Symptom>"
+labels: ["compatibility", "swarm-it"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！信息越完整，社区开发者和 AI Agent 就越容易帮你定位并提交修复 PR。
+        Thanks for reporting! Complete info helps contributors and AI agents reproduce and fix it faster.
+
+  - type: input
+    id: app
+    attributes:
+      label: Target App & Bundle ID / 目标应用与 Bundle ID
+      placeholder: "e.g. Minecraft (com.mojang.minecraftpe) — do NOT attach copyrighted IPAs"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / 宿主平台
+      options:
+        - HarmonyOS 6.0+
+        - Android (ARM64)
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Device Model / SoC / GPU & OS Version / 机型、芯片与系统版本
+      placeholder: "e.g. MRT-AL10 (Maleoon 920C), HarmonyOS 6.0 / Xiaomi 12S, Android 15"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Harmonios Version / Commit / 版本号或 Commit
+      placeholder: "e.g. vCode 1000854 or commit cd5ff93"
+
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: Symptom / 问题现象
+      options:
+        - Crash on launch / 启动闪退
+        - Black screen or rendering artifact / 黑屏或画面异常
+        - Low FPS / stutter / 卡顿掉帧
+        - Touch / layout offset / 触控或布局异常
+        - Audio / haptics / network issue / 音频、震动或网络异常
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction Steps / 复现步骤
+      placeholder: |
+        1. Open ...
+        2. Tap ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Evidence (Optional) / 日志或截图（可选）
+      description: Paste relevant HiLog / logcat / `harmonios debug` output. Never upload certificates or private keys.
+      render: text

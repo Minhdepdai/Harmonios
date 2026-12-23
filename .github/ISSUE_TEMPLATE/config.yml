@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Swarm It Contributor Guide & AI Prompts
+    url: https://harmonios.oboard.fun/swarm-it
+    about: Copy-paste AI prompts to diagnose issues and submit a Pull Request.
+  - name: Harmonios Getting Started
+    url: https://harmonios.oboard.fun/quick-start
+    about: Interactive ohos-installer guide, wireless debugging, and signing FAQ.
