@@ -42,7 +42,7 @@
 ## Features
 
 - **Native ARM64 / ARM64e Execution**: Runs stock iOS `dyld`, system daemons, and ARM64 Mach-O applications natively via AOT ELF packaging, instruction-page adaptation, and hardware Pointer Authentication (PAC) boundary bridging.
-- **Full Multi-Process VPM Environment**: Boots core iOS system processes (`launchd`, `SpringBoard`, `backboardd`, `PosterBoard`, `liveactivitiesd`, `kbd`), supporting iOS 26/27 Liquid Glass materials, native Dynamic Island, and independent HarmonyOS window projection (`HarmoniosSpecifiedAbility`).
+- **Full Multi-Process VPM Environment (iOS & watchOS)**: Boots core iOS (`launchd`, `SpringBoard`, `backboardd`, `PosterBoard`, `liveactivitiesd`, `kbd`) and **watchOS 27** (`Carousel`, `ClockFace`) system processes, supporting iOS 26/27 Liquid Glass materials, native Dynamic Island, 3D Apple Watch case with Digital Crown HID scroll, and independent HarmonyOS window projection (`HarmoniosSpecifiedAbility`).
 - **Metal → Vulkan Rendering Pipeline**: Translates Metal AIR / MSL shaders to Vulkan SPIR-V via `metal2vulkan` with persistent pipeline caching (`vk_cache`), `AtCall` primary command buffer inlining, and per-texture `VkFramebuffer` caching down to **0.25 ms/pass** CPU overhead.
 - **Native Hardware & System Bridges (`HarmoniosKits`)**:
   - Graphics & Media: `Metal` → `Vulkan`, `OpenGL ES` → `EGL/GLES`, `AudioUnit / AVAudioPlayer` → `OHAudio` (48 kHz stereo, 0 underruns), `AVCodec`, and `Haptics`.

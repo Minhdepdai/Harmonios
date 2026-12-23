@@ -6,9 +6,11 @@
 #endif
 #endif
 #include "workers.h"
+#include "process_profile.h"
 #if defined(__linux__) || defined(__OHOS__)
 #include <dlfcn.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #endif
 
 extern "C" void hm_process_wait_dynamic_thread(const HmProcess *process, uint32_t timeout_ms);
@@ -40,11 +42,40 @@ void SetGuestHostThreadName(char prefix, const GuestSessionState *session) {
     (void)session;
 #endif
 }
+void ElevateAssistiveTouchWorkerPriority(const GuestSessionState *session) {
+#if defined(__linux__) || defined(__OHOS__)
+    if (!session) return;
+    const uint32_t flags = session->profileFlags.load(std::memory_order_relaxed);
+    const bool isAssistive = (flags & static_cast<uint32_t>(kProfAssistiveTouch)) != 0 ||
+        (!session->customArgv.empty() &&
+         (session->customArgv[0].find("assistivetouchd") != std::string::npos ||
+          session->customArgv[0].find("AssistiveTouch.app/") != std::string::npos));
+    if (!isAssistive) return;
+    // AssistiveTouch receives AXEventTap HID events and renders menu overlays
+    // on workqueue / dynamic BSD threads; elevate all of them to nice=1 +
+    // QOS_USER_INTERACTIVE (5) so taps are never starved by foreground apps.
+    (void)setpriority(PRIO_PROCESS, 0, 1);
+    using SetQosFn = int (*)(int);
+    static SetQosFn s_setQos = []() -> SetQosFn {
+        if (void *lib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+            return reinterpret_cast<SetQosFn>(dlsym(lib, "OH_QoS_SetThreadQoS"));
+        }
+        return nullptr;
+    }();
+    if (s_setQos) {
+        (void)s_setQos(5);
+    }
+#else
+    (void)session;
+#endif
+}
 bool IsInteractivePrioritySession(const GuestSessionState *session) {
     if (!session || session->customArgv.empty()) return true;
     const std::string &exe = session->customArgv[0];
     if (exe.find("SpringBoard") != std::string::npos ||
         exe.find("backboardd") != std::string::npos ||
+        exe.find("assistivetouchd") != std::string::npos ||
+        exe.find("AssistiveTouch") != std::string::npos ||
         exe.find("/launchd") != std::string::npos ||
         exe.find("runningboardd") != std::string::npos) {
         return true;
@@ -147,6 +178,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
         }
         GuestSessionScope sessionScope(*session);
         SetGuestHostThreadName('w', session);
+        ElevateAssistiveTouchWorkerPriority(session);
 #ifdef HM_HAS_AOT_TARGET
         HmTargetScope targetScope(cache->target.get());
 #endif
@@ -589,6 +621,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
 void GuestWorkers::RunDynamic() {
         GuestSessionScope sessionScope(*session);
         SetGuestHostThreadName('d', session);
+        ElevateAssistiveTouchWorkerPriority(session);
 #ifdef HM_HAS_AOT_TARGET
         HmTargetScope targetScope(cache->target.get());
 #endif
@@ -896,6 +929,8 @@ bool IsInteractivePrioritySession(const GuestSessionState *session) {
     const std::string &exe = session->customArgv[0];
     if (exe.find("SpringBoard") != std::string::npos ||
         exe.find("backboardd") != std::string::npos ||
+        exe.find("assistivetouchd") != std::string::npos ||
+        exe.find("AssistiveTouch") != std::string::npos ||
         exe.find("/launchd") != std::string::npos ||
         exe.find("runningboardd") != std::string::npos) {
         return true;

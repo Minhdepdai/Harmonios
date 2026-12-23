@@ -2704,25 +2704,6 @@ struct Index {
   }
 
   @Builder
-  private envGridCell(
-    title: ResourceStr,
-    detail: ResourceStr,
-    ok: boolean,
-    actionLabel: ResourceStr,
-    canUpdate: boolean,
-    onUpdate: () => void
-  ) {
-    EnvGridCell({
-      title: title,
-      detail: detail,
-      ok: ok,
-      actionLabel: actionLabel,
-      canUpdate: canUpdate,
-      onUpdate: onUpdate
-    })
-  }
-
-  @Builder
   private huaweiAuthSheet() {
     Column({ space: 12 }) {
       Row() {
@@ -4019,70 +4000,70 @@ struct Index {
 
         Column({ space: 10 }) {
           Row({ space: 10 }) {
-            this.envGridCell(
-              $r('app.string.comp_app_title'),
-              this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : $r('app.string.comp_app_not_installed'),
-              this.snapshot.device.hasLauncher,
-              $r('app.string.comp_app_btn'),
-              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              () => this.onUpdateSingleComponent('app')
-            )
-            this.envGridCell(
-              $r('app.string.comp_runtime_title'),
-              this.snapshot.device.hasRuntime ? `runtime · v${this.snapshot.device.versionCode}` : $r('app.string.comp_runtime_not_installed'),
-              this.snapshot.device.hasRuntime,
-              $r('app.string.comp_runtime_btn'),
-              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              () => this.onUpdateSingleComponent('runtime')
-            )
+            EnvGridCell({
+              title: $r('app.string.comp_app_title'),
+              detail: this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : $r('app.string.comp_app_not_installed'),
+              ok: this.snapshot.device.hasLauncher,
+              actionLabel: $r('app.string.comp_app_btn'),
+              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              onUpdate: () => this.onUpdateSingleComponent('app')
+            })
+            EnvGridCell({
+              title: $r('app.string.comp_runtime_title'),
+              detail: this.snapshot.device.hasRuntime ? `runtime · v${this.snapshot.device.versionCode}` : $r('app.string.comp_runtime_not_installed'),
+              ok: this.snapshot.device.hasRuntime,
+              actionLabel: $r('app.string.comp_runtime_btn'),
+              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              onUpdate: () => this.onUpdateSingleComponent('runtime')
+            })
           }
           .width('100%')
 
           Row({ space: 10 }) {
-            this.envGridCell(
-              $r('app.string.comp_ioscache_title'),
-              !this.isActiveVmInstalled()
+            EnvGridCell({
+              title: $r('app.string.comp_ioscache_title'),
+              detail: !this.isActiveVmInstalled()
                 ? '未安装'
                 : ((this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
                   ? `ioscache · v${this.snapshot.device.versionCode}`
                   : (this.snapshot.device.hasIoscache
                     ? $r('app.string.comp_ioscache_pending')
                     : $r('app.string.comp_ioscache_not_installed'))),
-              this.isActiveVmInstalled() && this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
-              $r('app.string.comp_ioscache_btn'),
-              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              () => this.onPickIpswAndUpdateComponent('ioscache')
-            )
-            this.envGridCell(
-              $r('app.string.comp_iossystm_title'),
-              !this.isActiveVmInstalled()
+              ok: this.isActiveVmInstalled() && this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
+              actionLabel: $r('app.string.comp_ioscache_btn'),
+              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              onUpdate: () => this.onPickIpswAndUpdateComponent('ioscache')
+            })
+            EnvGridCell({
+              title: $r('app.string.comp_iossystm_title'),
+              detail: !this.isActiveVmInstalled()
                 ? '未安装'
                 : (this.snapshot.device.hasIossystm ? $r('app.string.comp_iossystm_installed') : $r('app.string.comp_iossystm_not_installed')),
-              this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
-              $r('app.string.comp_iossystm_btn'),
-              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              () => this.onPickIpswAndUpdateComponent('iossystm')
-            )
+              ok: this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
+              actionLabel: $r('app.string.comp_iossystm_btn'),
+              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              onUpdate: () => this.onPickIpswAndUpdateComponent('iossystm')
+            })
           }
           .width('100%')
 
           Row({ space: 10 }) {
-            this.envGridCell(
-              $r('app.string.comp_sysapps_title'),
-              !this.isActiveVmInstalled() ? '未安装' : 'sysapps · /Applications',
-              this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
-              $r('app.string.comp_sysapps_btn'),
-              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              () => this.onPickIpswAndUpdateComponent('sysapps')
-            )
-            this.envGridCell(
-              $r('app.string.comp_fonts_title'),
-              !this.isActiveVmInstalled() ? '未安装' : $r('app.string.comp_fonts_detail'),
-              this.isActiveVmInstalled() && this.snapshot.ioscacheSoReady,
-              $r('app.string.comp_fonts_btn'),
-              this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              () => this.onPickIpswAndUpdateComponent('fonts')
-            )
+            EnvGridCell({
+              title: $r('app.string.comp_sysapps_title'),
+              detail: !this.isActiveVmInstalled() ? '未安装' : 'sysapps · /Applications',
+              ok: this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
+              actionLabel: $r('app.string.comp_sysapps_btn'),
+              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              onUpdate: () => this.onPickIpswAndUpdateComponent('sysapps')
+            })
+            EnvGridCell({
+              title: $r('app.string.comp_fonts_title'),
+              detail: !this.isActiveVmInstalled() ? '未安装' : $r('app.string.comp_fonts_detail'),
+              ok: this.isActiveVmInstalled() && this.snapshot.ioscacheSoReady,
+              actionLabel: $r('app.string.comp_fonts_btn'),
+              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              onUpdate: () => this.onPickIpswAndUpdateComponent('fonts')
+            })
           }
           .width('100%')
 

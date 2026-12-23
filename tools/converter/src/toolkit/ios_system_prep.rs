@@ -1845,6 +1845,17 @@ fn collect_bundles_recursive(
                 && !name.ends_with(".lproj")
                 && !name.ends_with(".xcassets")
                 && !name.ends_with(".framework")
+                && !matches!(
+                    name.as_str(),
+                    "Caches"
+                        | "Assets"
+                        | "AssetsV2"
+                        | "Fonts"
+                        | "LinguisticData"
+                        | "VoiceServices"
+                        | "Speech"
+                        | "PreinstalledAssetsV2"
+                )
             {
                 collect_bundles_recursive(
                     ios_root,
@@ -1875,18 +1886,18 @@ fn collect_system_extension_execs(
         seen_guest_paths,
         extracted_execs,
     );
-    // 1b. System PreferenceBundles (e.g. AboutSettings.bundle, StorageSettings.bundle,
-    //     AccountSettings/*.bundle) loaded lazily via NSBundle/dyld inside Preferences.
-    for bundle_root in [
-        "System/Library/PreferenceBundles",
-        "System/Library/NanoPreferenceBundles",
-    ] {
+    // 1b. Discover ALL standalone Mach-O `.bundle` and `.plugin` binaries under
+    //     `/System/Library` (PreferenceBundles, NanoPreferenceBundles, Carousel
+    //     SystemStates/ControlCenter, NanoTimeKit FaceBundles/ComplicationBundles,
+    //     AccessibilityBundles, HIDPlugins, etc.) in one pass so lazy `dlopen`
+    //     never hits missing AOT bundles across iOS or watchOS versions.
+    for suffix in [".bundle", ".plugin"] {
         collect_bundles_recursive(
             ios_root,
-            &ios_root.join(bundle_root),
-            &format!("/{bundle_root}"),
-            ".bundle",
-            3,
+            &ios_root.join("System/Library"),
+            "/System/Library",
+            suffix,
+            4,
             seen_guest_paths,
             extracted_execs,
         );
@@ -3325,7 +3336,8 @@ fn needs_local_ios_root_stage(guest_rel: &str, name: &str) -> bool {
         || rel_matches_prefix(rel, "System/Applications")
         || rel_matches_prefix(rel, "System/Library/CoreServices")
         || rel_matches_prefix(rel, "System/Library/ExtensionKit/Extensions")
-        || rel_matches_prefix(rel, "System/Library/PreferenceBundles")
+        || (rel_matches_prefix(rel, "System/Library")
+            && (rel.contains(".bundle/") || rel.contains(".plugin/")))
         || rel.contains("/PlugIns/")
         || rel.contains("/Extensions/")
         || rel.contains("/XPCServices/")
@@ -4320,7 +4332,7 @@ pub fn extract_selected_rootfs_from_ipsw_streaming<'a>(
                         super::emit_progress(
                             pct,
                             &format!(
-                                "流式提取 SystemOS ({} 文件 / {:.1} MB)...",
+                                "提取 SystemOS ({} 文件 / {:.1} MB)...",
                                 total_files + s.files,
                                 (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
                             ),
@@ -4410,7 +4422,7 @@ pub fn extract_selected_rootfs_from_ipsw_streaming<'a>(
                     super::emit_progress(
                         pct,
                         &format!(
-                            "流式提取已选目录 ({} 文件 / {:.1} MB)...",
+                            "提取已选目录 ({} 文件 / {:.1} MB)...",
                             total_files + s.files,
                             (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
                         ),
@@ -4517,7 +4529,7 @@ pub fn build_iossystm_only_from_ipsw_streaming_for_module<'a>(
         |_, _| {},
     )?;
     let cache_dir = work_dir.join("extracted_cache");
-    super::emit_progress(12, "正在流式提取 dyld 共享缓存...");
+    super::emit_progress(12, "正在提取 dyld 共享缓存...");
     let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
     let primary_cache = extracted_cache
         .get("dyld_shared_cache_arm64e")

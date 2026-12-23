@@ -2324,85 +2324,106 @@ fn add_virtual_services(reg: &mut SimRegistry) {
         ));
         reg.nodes[platform].children.push(idx);
     }
-    if !has_hid_usage(reg, USAGE_PAGE_SENSOR, USAGE_DEVICE_ORIENTATION) {
-        top += 1;
-        let idx = reg.nodes.len();
-        reg.nodes.push(make_hid_event_service_node(
-            top,
-            platform,
+    if super::sysctl::is_watchos() {
+        // Strip phone-only motion HID services from pre-built watchOS registries
+        // (matching iDroid fwprep/registry.go: a watch only publishes touchscreen + buttons).
+        const WATCH_DROP_HID_NAMES: &[&str] = &[
             "orientation",
-            "DeviceOrientation",
-            USAGE_PAGE_SENSOR,
-            USAGE_DEVICE_ORIENTATION,
-            false,
-        ));
-        reg.nodes[platform].children.push(idx);
-    }
-    if !has_hid_usage(reg, USAGE_PAGE_APPLE_VENDOR, USAGE_ACCEL) {
-        top += 1;
-        let idx = reg.nodes.len();
-        reg.nodes.push(make_hid_event_service_node(
-            top,
-            platform,
             "accel",
-            "Accelerometer",
-            USAGE_PAGE_APPLE_VENDOR,
-            USAGE_ACCEL,
-            false,
-        ));
-        reg.nodes[platform].children.push(idx);
-    }
-    if !has_hid_usage(reg, USAGE_PAGE_APPLE_VENDOR, USAGE_GYRO) {
-        top += 1;
-        let idx = reg.nodes.len();
-        reg.nodes.push(make_hid_event_service_node(
-            top,
-            platform,
             "gyro",
-            "Gyro",
-            USAGE_PAGE_APPLE_VENDOR,
-            USAGE_GYRO,
-            false,
-        ));
-        reg.nodes[platform].children.push(idx);
-    }
-    if !has_hid_usage(reg, USAGE_PAGE_APPLE_VENDOR, 0x0A) {
-        top += 1;
-        let idx = reg.nodes.len();
-        reg.nodes.push(make_hid_event_service_node(
-            top,
-            platform,
             "compass",
-            "Compass",
-            USAGE_PAGE_APPLE_VENDOR,
-            0x0A,
-            false,
-        ));
-        reg.nodes[platform].children.push(idx);
-    }
-    if !has_hid_usage(reg, USAGE_PAGE_APPLE_VENDOR_MOTION, USAGE_DEVICE_MOTION) {
-        top += 1;
-        let idx = reg.nodes.len();
-        let mut dm = make_hid_event_service_node(
-            top,
-            platform,
             "devicemotion",
-            "Device Motion",
-            USAGE_PAGE_APPLE_VENDOR_MOTION,
-            USAGE_DEVICE_MOTION,
-            false,
-        );
-        if let OsValue::Dict(ref mut entries) = dm.props {
-            entries.push((
-                "IOCFPlugInTypes".to_string(),
-                OsValue::dict(vec![(
-                    "0B842ADD-C395-4352-95F6-6585EB515623",
-                    OsValue::str("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin"),
-                )]),
-            ));
+        ];
+        for node in &mut reg.nodes {
+            if node.cls == "IOHIDEventDriver"
+                && WATCH_DROP_HID_NAMES.contains(&node.name.as_str())
+            {
+                node.planes = 0;
+                node.cls = "IOService".to_string();
+                node.chain.clear();
+            }
         }
-        reg.nodes.push(dm);
-        reg.nodes[platform].children.push(idx);
+    } else {
+        if !has_hid_usage(reg, USAGE_PAGE_SENSOR, USAGE_DEVICE_ORIENTATION) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top,
+                platform,
+                "orientation",
+                "DeviceOrientation",
+                USAGE_PAGE_SENSOR,
+                USAGE_DEVICE_ORIENTATION,
+                false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
+        if !has_hid_usage(reg, USAGE_PAGE_APPLE_VENDOR, USAGE_ACCEL) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top,
+                platform,
+                "accel",
+                "Accelerometer",
+                USAGE_PAGE_APPLE_VENDOR,
+                USAGE_ACCEL,
+                false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
+        if !has_hid_usage(reg, USAGE_PAGE_APPLE_VENDOR, USAGE_GYRO) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top,
+                platform,
+                "gyro",
+                "Gyro",
+                USAGE_PAGE_APPLE_VENDOR,
+                USAGE_GYRO,
+                false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
+        if !has_hid_usage(reg, USAGE_PAGE_APPLE_VENDOR, 0x0A) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top,
+                platform,
+                "compass",
+                "Compass",
+                USAGE_PAGE_APPLE_VENDOR,
+                0x0A,
+                false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
+        if !has_hid_usage(reg, USAGE_PAGE_APPLE_VENDOR_MOTION, USAGE_DEVICE_MOTION) {
+            top += 1;
+            let idx = reg.nodes.len();
+            let mut dm = make_hid_event_service_node(
+                top,
+                platform,
+                "devicemotion",
+                "Device Motion",
+                USAGE_PAGE_APPLE_VENDOR_MOTION,
+                USAGE_DEVICE_MOTION,
+                false,
+            );
+            if let OsValue::Dict(ref mut entries) = dm.props {
+                entries.push((
+                    "IOCFPlugInTypes".to_string(),
+                    OsValue::dict(vec![(
+                        "0B842ADD-C395-4352-95F6-6585EB515623",
+                        OsValue::str("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin"),
+                    )]),
+                ));
+            }
+            reg.nodes.push(dm);
+            reg.nodes[platform].children.push(idx);
+        }
     }
 }
 
@@ -2638,6 +2659,11 @@ fn add_network_stack(reg: &mut SimRegistry) {
 }
 
 fn add_backlight_service(reg: &mut SimRegistry) {
+    // Match iDroid `registry.go`: watchOS uses OLED + BacklightServices directly
+    // rather than an LCD `AppleARMBacklight` service node.
+    if super::sysctl::is_watchos() {
+        return;
+    }
     if reg.nodes.iter().any(|n| n.cls == "AppleARMBacklight") {
         return;
     }
@@ -4008,6 +4034,40 @@ pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) 
             .unwrap_or(0x1_0000_0109);
         let ts = mach_time_of(&mut hid.services[svc_idx].input_time_ns, time_ns);
         let elem = hid::keyboard::build_element(ts, node_id, usage_page, usage, down);
+        hid_enqueue_bytes(&mut hid.services[svc_idx], elem.as_wire_bytes(), true)
+    };
+    if let Some((owner_pid, notify_port, msg)) = pending_notify {
+        let _ = crate::mach_hub::MachHub::global().send_kernel_notification(
+            owner_pid,
+            notify_port,
+            msg,
+        );
+    }
+}
+
+/// Inject a scroll wheel / Apple Watch Digital Crown event (`kIOHIDEventTypeScroll = 6`).
+pub fn inject_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
+    if !(dx.is_finite() && dy.is_finite() && dx.abs() < 4096.0 && dy.abs() < 4096.0) {
+        return;
+    }
+    ensure_registry_loaded();
+    let pending_notify = {
+        let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
+        let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(svc_idx) = hid
+            .services
+            .iter()
+            .position(|s| (s.usage_page, s.usage) == (USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL))
+        else {
+            return;
+        };
+        let node_id = reg
+            .nodes
+            .get(hid.services[svc_idx].node)
+            .map(|n| n.id)
+            .unwrap_or(0x1_0000_0109);
+        let ts = mach_time_of(&mut hid.services[svc_idx].input_time_ns, time_ns);
+        let elem = hid::scroll::build_element(ts, node_id, dx, dy);
         hid_enqueue_bytes(&mut hid.services[svc_idx], elem.as_wire_bytes(), true)
     };
     if let Some((owner_pid, notify_port, msg)) = pending_notify {
@@ -6864,6 +6924,22 @@ fn serve_iokit_request(
                 }
                 inband_out = inband.len() - 8;
                 obytes.set_from_slice(&inband[8..]);
+            } else if cls == "AppleKeyStore" && (selector == 17 || selector == 35) {
+                // `aks_get_device_state` (17) / `aks_get_extended_device_state` (35):
+                // DER SET of key/value SEQUENCEs with `sls` = 3 (no passcode / unlocked).
+                const AKS_UNLOCKED_STATE: [u8; 12] = [
+                    0x31, 10, 0x30, 8, 0x0c, 3, b's', b'l', b's', 0x02, 1, 3,
+                ];
+                if scalars.len() != 1 || !inband.is_empty() || scalar_out != 0 {
+                    out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                    return Some(out);
+                }
+                if inband_out < AKS_UNLOCKED_STATE.len() {
+                    out.ret = K_IO_RETURN_NO_SPACE;
+                    return Some(out);
+                }
+                inband_out = AKS_UNLOCKED_STATE.len();
+                obytes.set_from_slice(&AKS_UNLOCKED_STATE);
             } else if cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
                 // `kPMRequestIdleSleepRevert` -> 1 (system awake)
                 oscal[0] = 1;
@@ -7355,6 +7431,11 @@ pub extern "C" fn hm_iokit_hid_touch(finger: u32, phase: u32, x: f32, y: f32, ti
 #[no_mangle]
 pub extern "C" fn hm_iokit_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) {
     inject_hid_button(usage_page, usage, down, time_ns);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
+    inject_hid_scroll(dx, dy, time_ns);
 }
 
 #[no_mangle]

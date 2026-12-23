@@ -42,7 +42,7 @@
 ## 核心特性
 
 - **原生 ARM64 / ARM64e 执行引擎**：通过 AOT 封装、指令页适配与指针认证（PAC）边界桥接，在 ARM64 处理器上直接运行原版 `dyld`、iOS 系统守护进程及第三方应用。
-- **完整 VPM 多进程 iOS 环境**：支持运行 `launchd`、`SpringBoard`、`backboardd`、`PosterBoard`、`liveactivitiesd`、`kbd` 等核心系统进程，支持原生 **iOS 26/27 Liquid Glass** 视觉材质、**灵动岛（Dynamic Island）** 与独立鸿蒙窗口投影（`HarmoniosSpecifiedAbility`）。
+- **完整 VPM 多进程 iOS & watchOS 环境**：支持运行 iOS（`launchd`、`SpringBoard`、`backboardd`、`PosterBoard`、`liveactivitiesd`、`kbd`）与 **watchOS 27**（`Carousel`、`ClockFace` 表盘与蜂窝应用网格）核心系统进程，支持原生 **iOS 26/27 Liquid Glass** 视觉材质、**灵动岛（Dynamic Island）**、3D Apple Watch 表壳与 Digital Crown 硬件滚轮以及独立鸿蒙窗口投影（`HarmoniosSpecifiedAbility`）。
 - **高性能 Metal → Vulkan 图形管线**：基于 `metal2vulkan` 实现 AIR/MSL 到 Vulkan 的即时转译与管线磁盘缓存（`vk_cache`），结合 `AtCall` 主命令缓冲内联与纹理级 `VkFramebuffer` 缓存，单 pass CPU 开销低至 **0.25 ms**。
 - **原生系统与硬件桥接（`HarmoniosKits`）**：
   - 图形与媒体：`Metal` → `Vulkan`、`OpenGL ES` → `EGL/GLES`、`AudioUnit / AVAudioPlayer` → `OHAudio`（48 kHz 立体声 0 underruns）、`AVCodec`、`Haptics`。

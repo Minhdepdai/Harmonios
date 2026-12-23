@@ -107,6 +107,7 @@ export const IPSW_DEVICE_PRESETS: IpswDevicePreset[] = [
 ];
 
 export const VERIFIED_IPSW_BUILD = '24C69';
+export const VERIFIED_WATCH_BUILD = '24S118';
 
 export const FALLBACK_IPSW_FIRMWARES: IpswFirmwareItem[] = [
   {
@@ -118,7 +119,7 @@ export const FALLBACK_IPSW_FIRMWARES: IpswFirmwareItem[] = [
     url: 'https://updates.cdn-apple.com/2026FallFCS/b7ee7ad4-0319-44db-97b7-fdb37260f630/iPhone14,8_27.3_24C69_Restore.ipsw',
     signed: true,
     releaseDate: '',
-    verified: false
+    verified: true
   },
   {
     identifier: 'iPhone14,8',
@@ -140,7 +141,7 @@ export const FALLBACK_IPSW_FIRMWARES: IpswFirmwareItem[] = [
     url: 'https://updates.cdn-apple.com/2026FallFCS/5a9846a4-a676-4a3a-baa3-e8aa88bbe6bc/iPhone14,8_27.0_24A437_Restore.ipsw',
     signed: false,
     releaseDate: '',
-    verified: true
+    verified: false
   },
   {
     identifier: 'iPhone14,8',
@@ -170,23 +171,23 @@ export const FALLBACK_WATCH_FIRMWARES: IpswFirmwareItem[] = [
   {
     identifier: 'Watch7,1',
     deviceName: 'Apple Watch Series 9',
-    version: '27.2.1',
-    buildId: '24S132',
-    filesize: 5578286131,
-    url: 'https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-53761/9EE41FE4-7377-47CF-B3BD-8F1912DE1479/Watch7,1_27.2.1_24S132_Restore.ipsw',
-    signed: true,
-    releaseDate: '2026-11-09',
-    verified: false
-  },
-  {
-    identifier: 'Watch7,1',
-    deviceName: 'Apple Watch Series 9',
     version: '27.2',
     buildId: '24S118',
     filesize: 5578255034,
     url: 'https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/Watch7,1_27.2_24S118_Restore.ipsw',
     signed: true,
     releaseDate: '2026-10-26',
+    verified: true
+  },
+  {
+    identifier: 'Watch7,1',
+    deviceName: 'Apple Watch Series 9',
+    version: '27.2.1',
+    buildId: '24S132',
+    filesize: 5578286131,
+    url: 'https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-53761/9EE41FE4-7377-47CF-B3BD-8F1912DE1479/Watch7,1_27.2.1_24S132_Restore.ipsw',
+    signed: true,
+    releaseDate: '2026-11-09',
     verified: false
   },
   {
@@ -280,6 +281,7 @@ export const FALLBACK_WATCH_FIRMWARES: IpswFirmwareItem[] = [
 ];
 
 export const DEFAULT_IPSW_FIRMWARE: IpswFirmwareItem = FALLBACK_IPSW_FIRMWARES[0]; // iOS 27.3 (24C69)
+export const DEFAULT_WATCH_FIRMWARE: IpswFirmwareItem = FALLBACK_WATCH_FIRMWARES[0]; // watchOS 27.2 (24S118)
 
 const catalogCache: Map<string, IpswFirmwareItem[]> = new Map();
 
@@ -424,7 +426,7 @@ async function fetchWatchFirmwaresFromAppleDb(identifier: string): Promise<IpswF
         url: foundUrl,
         signed: isSigned,
         releaseDate: row.released ? row.released.substring(0, 10) : '',
-        verified: false
+        verified: identifier === 'Watch7,1' && row.build === VERIFIED_WATCH_BUILD
       });
     }
     items.sort((a, b) => b.releaseDate.localeCompare(a.releaseDate));

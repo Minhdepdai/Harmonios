@@ -612,11 +612,21 @@ pub(crate) fn build_ioscache_and_data_pack_from_primary(
     build_ioscache_and_data_pack_from_primary_inner(primary, sysroot_dir, false)
 }
 
-/// Marker written after `libhm_ioscache.so` is built with the full 56-framework
-/// simulator closure (SpringBoard/PosterBoard/ControlCenter/AssistiveTouch/HID),
+/// Marker written after `libhm_ioscache.so` is built with the full simulator
+/// closure including `ContainerManager*`, `Dyld`, `HIDPreferences`, watchOS
+/// `Carousel`/`NanoTimeKit`/`ClockKit`/`PepperUICore`/`WatchKit` + face bundles,
 /// `fast_svc` 16 KiB trampoline overrides, and universal `mrs xN, TPIDR_EL0` ->
-/// `mov xN, #0` rewriting (required for all non-reference IPSW models/builds).
-pub const IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v6_tpidr_16k";
+/// `mov xN, #0` rewriting.
+pub const IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v8_watchos_full_16k";
+
+/// Previous v7 stamp (watchOS Carousel/ContainerManagerCommon subset). Still
+/// accepted for iOS caches so phone installs don't need a forced rebuild.
+const LEGACY_V7_IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v7_watchos_cmr_16k";
+
+/// Previous v6 stamp (universal `TPIDR_EL0` rewrite, before watchOS `Carousel` /
+/// `ContainerManagerCommon` stub closure was added). Still accepted for iOS
+/// caches so existing phone installs don't need a forced rebuild.
+const LEGACY_V6_IOSCACHE_STAMP_NAME: &str = ".ioscache_overrides_v6_tpidr_16k";
 
 /// Previous v5 stamp (only had hardcoded `libdispatch` `TPIDR_EL0` offsets for
 /// `CACHE_DEMAND_OVERRIDES_UUID`).
@@ -642,8 +652,15 @@ fn cache_info_matches_reference_uuid(sysroot_dir: &Path) -> bool {
         .is_some_and(|u| u.eq_ignore_ascii_case(CACHE_DEMAND_OVERRIDES_UUID))
 }
 
+fn cache_info_is_watchos(sysroot_dir: &Path) -> bool {
+    std::fs::read_to_string(sysroot_dir.join("cache-info.json"))
+        .map(|s| s.contains("/Carousel.framework/Carousel"))
+        .unwrap_or(false)
+}
+
 /// Returns `true` if `sysroot_dir` holds an up-to-date `libhm_ioscache.so`:
-/// - v6 stamp: always current (universal `TPIDR_EL0` rewrite for any IPSW),
+/// - v7 stamp: always current (includes watchOS `Carousel`/`ContainerManagerCommon` stubs),
+/// - legacy v6 stamp: current for iOS caches; watchOS caches must rebuild to v7,
 /// - legacy v5 / complete v4: current only if `cache-info.json` matches the
 ///   reference UUID whose `libdispatch` `TPIDR_EL0` sites were already patched
 ///   via `cache-demand-overrides.json`.
@@ -655,6 +672,12 @@ pub fn is_ioscache_so_current(sysroot_dir: &Path) -> bool {
         return false;
     }
     if sysroot_dir.join(IOSCACHE_STAMP_NAME).is_file() {
+        return true;
+    }
+    if (sysroot_dir.join(LEGACY_V7_IOSCACHE_STAMP_NAME).is_file()
+        || sysroot_dir.join(LEGACY_V6_IOSCACHE_STAMP_NAME).is_file())
+        && !cache_info_is_watchos(sysroot_dir)
+    {
         return true;
     }
     let has_legacy_sim56 = sysroot_dir.join(LEGACY_V5_IOSCACHE_STAMP_NAME).is_file()
@@ -697,7 +720,9 @@ fn build_ioscache_and_data_pack_from_primary_inner(
     write_json(&sysroot_dir.join("cache-info.json"), &info)?;
     let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v4_fast_svc_16k"), b"4");
     let _ = std::fs::write(sysroot_dir.join(LEGACY_V5_IOSCACHE_STAMP_NAME), b"5");
-    let _ = std::fs::write(sysroot_dir.join(IOSCACHE_STAMP_NAME), b"6");
+    let _ = std::fs::write(sysroot_dir.join(LEGACY_V6_IOSCACHE_STAMP_NAME), b"6");
+    let _ = std::fs::write(sysroot_dir.join(LEGACY_V7_IOSCACHE_STAMP_NAME), b"7");
+    let _ = std::fs::write(sysroot_dir.join(IOSCACHE_STAMP_NAME), b"8");
     Ok(())
 }
 
@@ -742,7 +767,7 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
         )?;
 
         let cache_dir = work_dir.join("extracted_cache");
-        emit_progress(18, "正在流式提取 dyld 共享缓存...");
+        emit_progress(18, "正在提取 dyld 共享缓存...");
         let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
         let primary = extracted_cache
             .get("dyld_shared_cache_arm64e")
@@ -1077,13 +1102,23 @@ mod tests {
         .unwrap();
         assert!(is_ioscache_so_current(&dir));
 
-        // Non-reference IPSW UUID with v6 stamp is current.
+        // Non-reference iOS IPSW UUID with v6 stamp is current, but watchOS with only v6 must rebuild.
         std::fs::write(
             dir.join("cache-info.json"),
-            r#"{"files":[{"uuid":"deadbeef000011112222333344445555"}]}"#,
+            r#"{"files":[{"uuid":"deadbeef000011112222333344445555"}],"images":[{"path":"/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard"}]}"#,
         )
         .unwrap();
-        std::fs::write(dir.join(IOSCACHE_STAMP_NAME), b"6").unwrap();
+        std::fs::write(dir.join(LEGACY_V6_IOSCACHE_STAMP_NAME), b"6").unwrap();
+        assert!(is_ioscache_so_current(&dir));
+
+        std::fs::write(
+            dir.join("cache-info.json"),
+            r#"{"files":[{"uuid":"deadbeef000011112222333344445555"}],"images":[{"path":"/System/Library/PrivateFrameworks/Carousel.framework/Carousel"}]}"#,
+        )
+        .unwrap();
+        assert!(!is_ioscache_so_current(&dir));
+
+        std::fs::write(dir.join(IOSCACHE_STAMP_NAME), b"7").unwrap();
         assert!(is_ioscache_so_current(&dir));
 
         let _ = std::fs::remove_dir_all(&dir);

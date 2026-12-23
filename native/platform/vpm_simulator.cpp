@@ -18,6 +18,7 @@
 #endif
 #include "mem_probe.h"
 #include "objc_aot.h"
+#include "rootfs_pack.h"
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
 #include <algorithm>
@@ -121,6 +122,7 @@ void hm_iokit_set_gpu_present_callback(HmPresentGpuSurfaceCallback cb);
 uint32_t hm_iokit_front_surface_id();
 void hm_iokit_hid_touch(uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns);
 void hm_iokit_hid_button(uint32_t usage_page, uint32_t usage, bool down, uint64_t time_ns);
+void hm_iokit_hid_scroll(float dx, float dy, uint64_t time_ns);
 int32_t hm_iokit_hid_orientation(uint32_t orientation, uint64_t time_ns,
                                  uint32_t *head_out, uint32_t *tail_out, uint32_t *pid_out);
 void hm_iokit_hid_motion(double ax, double ay, double az, double gx, double gy, double gz, uint64_t time_ns);
@@ -1730,18 +1732,28 @@ const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int fl
     return desc;
 }
 
+bool PreadBundleFdExact(int fd, void *buf, size_t len, uint64_t off)
+{
+    if (hm_rootfs_pack_is_fd(fd)) {
+        size_t got = 0;
+        return hm_rootfs_pack_read(fd, static_cast<uint8_t *>(buf), len, static_cast<int64_t>(off), &got) == 0 &&
+               got == len;
+    }
+    return pread(fd, buf, len, static_cast<off_t>(off)) == static_cast<ssize_t>(len);
+}
+
 uint64_t ReadMachoCodeEndFromFd(int fd, uint64_t fileSize, uint32_t *outSigOff, uint32_t *outSigSize)
 {
     if (outSigOff) *outSigOff = 0;
     if (outSigSize) *outSigSize = 0;
     uint32_t hdr[8] {};
-    if (pread(fd, hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) return fileSize;
+    if (!PreadBundleFdExact(fd, hdr, sizeof(hdr), 0)) return fileSize;
     if (hdr[0] != 0xfeedfacfU) return fileSize; // MH_MAGIC_64
     const uint32_t ncmds = hdr[4];
     const uint32_t sizeofcmds = hdr[5];
     if (ncmds == 0 || sizeofcmds == 0 || sizeofcmds > 1024 * 1024) return fileSize;
     std::vector<uint8_t> cmds(sizeofcmds);
-    if (pread(fd, cmds.data(), sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) return fileSize;
+    if (!PreadBundleFdExact(fd, cmds.data(), sizeofcmds, 32)) return fileSize;
     size_t off = 0;
     for (uint32_t i = 0; i < ncmds && off + 8 <= cmds.size(); ++i) {
         uint32_t cmd = 0, cmdsize = 0;
@@ -1772,13 +1784,18 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
         const std::string &root = sim.config.iosRoot;
         if (root.empty()) return false;
         std::string hp(hostPath);
-        std::string normRoot = root;
-        while (normRoot.size() > 1 && normRoot.back() == '/') normRoot.pop_back();
-        if (hp.size() <= normRoot.size() || hp.compare(0, normRoot.size(), normRoot) != 0 ||
-            hp[normRoot.size()] != '/') {
-            return false;
+        if (hm_rootfs_pack_is_fd(fd)) {
+            if (hp.empty() || hp[0] != '/') return false;
+            guestPath = hp;
+        } else {
+            std::string normRoot = root;
+            while (normRoot.size() > 1 && normRoot.back() == '/') normRoot.pop_back();
+            if (hp.size() <= normRoot.size() || hp.compare(0, normRoot.size(), normRoot) != 0 ||
+                hp[normRoot.size()] != '/') {
+                return false;
+            }
+            guestPath = hp.substr(normRoot.size());
         }
-        guestPath = hp.substr(normRoot.size());
         // Never intercept the calling process's own main executable (which dyld
         // opens to inspect headers/code-signature and already has targetView),
         // nor standalone daemons living under *.framework/Support/ or Executables/.
@@ -1805,7 +1822,7 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
         // into another process (e.g. lsd scanning .appex/app binaries via
         // read-only mmap). Only MH_DYLIB (6) / MH_BUNDLE (8) can be lazy-loaded.
         uint32_t mhHdr[4] {};
-        if (pread(fd, mhHdr, sizeof(mhHdr), 0) == static_cast<ssize_t>(sizeof(mhHdr))) {
+        if (PreadBundleFdExact(fd, mhHdr, sizeof(mhHdr), 0)) {
             if (mhHdr[0] == 0xfeedfacfU && mhHdr[3] == 2U /* MH_EXECUTE */) {
                 return false;
             }
@@ -1834,7 +1851,13 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
         return false;
     }
     struct stat st {};
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (hm_rootfs_pack_is_fd(fd)) {
+        std::string canon;
+        if (hm_rootfs_pack_fstat(fd, st, canon) != 0 || st.st_size <= 0) {
+            out.alias.Clear();
+            return false;
+        }
+    } else if (fstat(fd, &st) != 0 || st.st_size <= 0) {
         out.alias.Clear();
         return false;
     }
@@ -1883,6 +1906,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 e.find("/Bundle/Application/") != std::string::npos;
             if (!inApps) return false;
             if (e.find("SpringBoard") != std::string::npos ||
+                e.find("Carousel") != std::string::npos ||
                 e.find("AssistiveTouch") != std::string::npos ||
                 e.find("InputUI") != std::string::npos ||
                 e.find("Spotlight") != std::string::npos ||
@@ -2053,7 +2077,9 @@ void RunVirtualProcessThread(SpawnJob job)
         auto owner = std::make_unique<HmGuestSessionOwner>();
         owner->foregroundPriority = isForegroundPriority;
         const bool isAssistiveTouch =
-            job.guestExecutable.find("assistivetouchd") != std::string::npos;
+            job.guestExecutable.find("assistivetouchd") != std::string::npos ||
+            job.guestExecutable.find("AssistiveTouch.app/") != std::string::npos ||
+            (isXpcProxy && arg1.find("assistivetouchd") != std::string::npos);
         const bool isWallpaperOrWidget =
             isWallpaperPosterAppex ||
             (job.guestExecutable.find("WidgetRenderer") != std::string::npos);
@@ -2127,6 +2153,8 @@ void RunVirtualProcessThread(SpawnJob job)
                         if (age < kBootProtectNs) continue;
                         if (rec.executable.find("com.apple.WebKit.") != std::string::npos) continue;
                         if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
+                        if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
+                        if (rec.executable.find("Carousel.app/Carousel") != std::string::npos) continue;
                         if (rec.executable.find(".appex/") != std::string::npos) {
                             candidates.emplace_back(0, rec.startedNs, p, rec.executable);
                         } else if (rssMb > 4000 &&
@@ -2309,12 +2337,15 @@ void RunVirtualProcessThread(SpawnJob job)
             if (sim.recentExits.size() > 24) sim.recentExits.pop_front();
             return;
         }
-        const bool isSpringBoard = job.guestExecutable.find("SpringBoard") != std::string::npos;
+        const bool isSpringBoard =
+            job.guestExecutable.find("SpringBoard") != std::string::npos ||
+            job.guestExecutable.find("Carousel") != std::string::npos;
         const bool isBackboard = job.guestExecutable.find("backboardd") != std::string::npos;
         const bool isCriticalBoot =
             job.guestExecutable.find("/launchd") != std::string::npos ||
             isBackboard ||
             isSpringBoard ||
+            isAssistiveTouch ||
             job.guestExecutable.find("runningboardd") != std::string::npos ||
             job.guestExecutable.find("/lsd") != std::string::npos ||
             job.guestExecutable.find("iconservicesagent") != std::string::npos ||
@@ -2379,7 +2410,9 @@ void RunVirtualProcessThread(SpawnJob job)
                 job.guestExecutable.find("PosterBoard") != std::string::npos ||
                 (isXpcProxy && (
                     arg1.find("SpringBoard") != std::string::npos ||
+                    arg1.find("Carousel") != std::string::npos ||
                     arg1.find("backboardd") != std::string::npos ||
+                    arg1.find("assistivetouchd") != std::string::npos ||
                     arg1.find("runningboardd") != std::string::npos ||
                     arg1.find("notifyd") != std::string::npos ||
                     arg1.find("chronod") != std::string::npos ||
@@ -2410,8 +2443,9 @@ void RunVirtualProcessThread(SpawnJob job)
             (void)setpriority(PRIO_PROCESS, 0, 1);
             pinCores(4, CPU_SETSIZE);
             // Match Metal/CADisplayLink threads (QOS_USER_INTERACTIVE=5) so
-            // p25:SpringBoard is never preempted by its own w25 workers.
-            if (isBackboard || isSpringBoard) {
+            // backboardd, SpringBoard, and assistivetouchd are never preempted
+            // by background daemons or user-app animations.
+            {
                 using SetQosFn = int (*)(int);
                 static SetQosFn s_setQos = []() -> SetQosFn {
                     if (void *lib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
@@ -2493,7 +2527,7 @@ void RunVirtualProcessThread(SpawnJob job)
         const bool isRunningboard =
             job.guestExecutable.find("runningboardd") != std::string::npos;
         const bool isFastMemfdApp =
-            isSpringBoard || isBackboard || isLaunchd || isRunningboard ||
+            isSpringBoard || isBackboard || isAssistiveTouch || isLaunchd || isRunningboard ||
             isForegroundApp || isWallpaperPosterAppex ||
             job.guestExecutable.find("PosterBoard") != std::string::npos ||
             job.guestExecutable.find("WidgetRenderer") != std::string::npos ||
@@ -2501,13 +2535,14 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("chronod") != std::string::npos ||
             job.guestExecutable.find("iconservicesagent") != std::string::npos ||
             job.guestExecutable.find("/lsd") != std::string::npos;
-        // Keep 128 KiB (8-page) clusters for SpringBoard (hot-cluster recorder)
-        // and prewarmed foreground slots; use 256 KiB (16-page) for other
-        // boot-critical daemons, 512 KiB (32-page) for fast memfd apps, and
-        // 1 MiB (64-page) for background daemons to minimize mmap_lock
-        // contention and keep VMA count well below vm.max_map_count (65530).
+        // Keep 128 KiB (8-page) clusters for SpringBoard (hot-cluster recorder),
+        // AssistiveTouch (latency-sensitive touch overlay), and prewarmed
+        // foreground slots; use 256 KiB (16-page) for other boot-critical
+        // daemons, 512 KiB (32-page) for fast memfd apps, and 1 MiB (64-page)
+        // for background daemons to minimize mmap_lock contention and keep VMA
+        // count well below vm.max_map_count (65530).
         const uint64_t cfgClusterPages =
-            (usedPrewarmedSlot || isSpringBoard)
+            (usedPrewarmedSlot || isSpringBoard || isAssistiveTouch)
                 ? 8ULL
                 : (isTransientHelper
                        ? 4ULL
@@ -2525,7 +2560,7 @@ void RunVirtualProcessThread(SpawnJob job)
         if (job.pid == 1) {
             EnsurePrewarmThreadStarted(iosRoot);
         }
-        if (isSpringBoard || isInteractiveUserApp) {
+        if (isSpringBoard || isAssistiveTouch || isInteractiveUserApp) {
             hm_cache_set_record_hot_clusters(owner->cache, true);
             if (isSpringBoard) {
                 EnsurePrewarmThreadStarted(iosRoot);
@@ -2599,7 +2634,7 @@ void RunVirtualProcessThread(SpawnJob job)
         if (profile.has(hm::probe::kProfNeedsGlassAndCorners)) {
             owner->session.simEnableGlassAndCorners.store(true, std::memory_order_release);
         }
-        if (isAssistiveTouch) {
+        if (isAssistiveTouch && !isXpcProxy) {
             owner->session.customEnvp.push_back(
                 "FEATUREFLAGS_DISABLED=UIKit/Solarium:SwiftUI/Solarium");
         }
@@ -3306,6 +3341,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                 const uint64_t age = nowNs > rec.startedNs ? (nowNs - rec.startedNs) : 0;
                                 if (age < kGraceNs) continue;
                                 if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
+                                if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
+                                if (rec.executable.find("Carousel.app/Carousel") != std::string::npos) continue;
                                 if (rec.executable.find(".appex/") != std::string::npos &&
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
@@ -3344,11 +3381,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     const bool interesting =
                         (round > 20)
                             ? (rec.executable.find("SpringBoard") != std::string::npos ||
+                               rec.executable.find("Carousel") != std::string::npos ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                pid == s.foregroundAppPid)
                             : (rec.executable.find("/launchd") != std::string::npos ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                rec.executable.find("SpringBoard") != std::string::npos ||
+                               rec.executable.find("Carousel") != std::string::npos ||
                                rec.executable.find("PosterBoard") != std::string::npos ||
                                rec.executable.find("/dasd") != std::string::npos ||
                                rec.executable.find("/configd") != std::string::npos ||
@@ -3587,6 +3626,15 @@ void hm_ios_simulator_button(uint32_t usagePage, uint32_t usage, bool down, uint
         hm_guest_clock(nullptr, 0, &ts);
     }
     hm_iokit_hid_button(usagePage, usage, down, ts);
+}
+
+void hm_ios_simulator_scroll(float dx, float dy, uint64_t timeNs)
+{
+    uint64_t ts = timeNs;
+    if (ts == 0) {
+        hm_guest_clock(nullptr, 0, &ts);
+    }
+    hm_iokit_hid_scroll(dx, dy, ts);
 }
 
 void hm_ios_simulator_orientation(uint32_t orientation, uint64_t timeNs)

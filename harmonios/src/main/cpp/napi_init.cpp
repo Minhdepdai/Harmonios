@@ -1442,6 +1442,30 @@ napi_value DispatchIosSimulatorButton(napi_env env, napi_callback_info info)
     return result;
 }
 
+napi_value DispatchIosSimulatorScroll(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value args[3] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    double dxD = 0.0, dyD = 0.0, timeNsD = 0.0;
+    if (argc < 2 ||
+        napi_get_value_double(env, args[0], &dxD) != napi_ok ||
+        napi_get_value_double(env, args[1], &dyD) != napi_ok ||
+        !std::isfinite(dxD) || !std::isfinite(dyD)) {
+        napi_throw_type_error(env, nullptr, "Expected (dx, dy[, timeNs])");
+        return nullptr;
+    }
+    uint64_t timeNs = 0;
+    if (argc >= 3 && napi_get_value_double(env, args[2], &timeNsD) == napi_ok &&
+        std::isfinite(timeNsD) && timeNsD > 0) {
+        timeNs = static_cast<uint64_t>(timeNsD);
+    }
+    hm_ios_simulator_scroll(static_cast<float>(dxD), static_cast<float>(dyD), timeNs);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
 napi_value DispatchIosSimulatorOrientation(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -1924,6 +1948,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"stopIosSimulator",nullptr,StopIosSimulator,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorTouch",nullptr,DispatchIosSimulatorTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorButton",nullptr,DispatchIosSimulatorButton,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"dispatchIosSimulatorScroll",nullptr,DispatchIosSimulatorScroll,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorOrientation",nullptr,DispatchIosSimulatorOrientation,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorMotion",nullptr,DispatchIosSimulatorMotion,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},

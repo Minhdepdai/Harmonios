@@ -76,7 +76,8 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
 void InstallVpmGlassAndCornerObserver()
 {
     if (CurrentSession().customArgv.empty() ||
-        CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos) {
+        (CurrentSession().customArgv[0].find("SpringBoard") == std::string::npos &&
+         CurrentSession().customArgv[0].find("Carousel") == std::string::npos)) {
         return;
     }
     using Dlsym = void *(*)(void *, const char *);

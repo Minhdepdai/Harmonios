@@ -12,11 +12,13 @@ pub mod digitizer;
 pub mod gyroscope;
 pub mod keyboard;
 pub mod orientation;
+pub mod scroll;
 
 pub use device_motion::{DeviceMotionReport, HidDeviceMotionEvent};
 pub use digitizer::{HidDigitizerElement, HidDigitizerEventData};
 pub use keyboard::{HidKeyboardElement, HidKeyboardEventData};
 pub use orientation::{HidOrientationElement, HidOrientationEventData, HidOrientationHostPacket};
+pub use scroll::{HidScrollElement, HidScrollEventData};
 
 /// Strongly typed HID `(usage_page, usage)` identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

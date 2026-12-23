@@ -48,6 +48,7 @@ enum ProcessProfileFlag : uint32_t {
     kProfDisableIconGlass      = 1u << 23,
     kProfIdleKitTrigger        = 1u << 24,
     kProfForegroundPriority    = 1u << 25,
+    kProfAssistiveTouch        = 1u << 26,
 };
 
 struct ProcessProfile {

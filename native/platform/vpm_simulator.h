@@ -15,6 +15,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
 void hm_ios_simulator_stop();
 void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float normY, uint64_t timeNs);
 void hm_ios_simulator_button(uint32_t usagePage, uint32_t usage, bool down, uint64_t timeNs);
+void hm_ios_simulator_scroll(float dx, float dy, uint64_t timeNs);
 void hm_ios_simulator_orientation(uint32_t orientation, uint64_t timeNs);
 void hm_ios_simulator_motion(double ax, double ay, double az, double gx, double gy, double gz, uint64_t timeNs);
 void hm_ios_simulator_set_battery(uint32_t percent, bool charging, bool external);

@@ -396,6 +396,7 @@ struct GuestSessionState {
     std::atomic<uint64_t> origAnimatorFinishAtPosition {0};
     std::atomic<uint64_t> origFbsSettingsDisplayConfig {0};
     std::atomic<uint64_t> origFbsMonitorMainConfig {0};
+    std::atomic<uint64_t> origCIInitWithOptions {0};
     std::atomic<uint64_t> cachedHostDisplayConfig {0};
     std::atomic<bool> earlyRuntimeHooksInstalled {false};
     std::atomic<bool> simNeedsMetalDevice {false};

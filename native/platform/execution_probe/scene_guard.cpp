@@ -960,6 +960,105 @@ void HookApplyPreferences(void *self, void *cmd, uint32_t reason)
     cycle.applying = false;
 }
 
+using CIInitOptsImp = void *(*)(void *, void *, void *);
+
+void *HookCIInternalContextWithMTL(void *self, void *, void *, void *options)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    return calls.callObjects(self, "internalSWContextWithOptions:", options);
+}
+
+void *HookCIContextInitWithOptions(void *self, void *cmd, void *options)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    void *cls = calls.getClass("CIContext");
+    if (cls) {
+        void *sw = calls.callObjects(cls, "internalSWContextWithOptions:", options);
+        if (sw) {
+            return calls.callObjects(self, "_initWithInternalRepresentation:", sw);
+        }
+    }
+    const uint64_t origPtr = CurrentSession().origCIInitWithOptions.load(std::memory_order_acquire);
+    if (!origPtr) return self;
+    SyncCurrentGuestX18();
+    return reinterpret_cast<CIInitOptsImp>(static_cast<uintptr_t>(origPtr))(self, cmd, options);
+}
+
+void *HookCIContextInitWithMTLOptions(void *self, void *, void *, void *options)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    return calls.callObjects(self, "initWithOptions:", options);
+}
+
+void *HookCIContextWithMTLDevice(void *self, void *, void *)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    void *ctx = calls.callObjects(self, "softwareContextWithOptions:", nullptr);
+    return ctx ? ctx : calls.callObjects(self, "contextWithOptions:", nullptr);
+}
+
+void *HookCIContextWithMTLDeviceOptions(void *self, void *, void *, void *options)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    void *ctx = calls.callObjects(self, "softwareContextWithOptions:", options);
+    return ctx ? ctx : calls.callObjects(self, "contextWithOptions:", options);
+}
+
+int InstallCoreImageSoftwareGuard(GuestSceneCalls &calls)
+{
+    void *cls = calls.getClass("CIContext");
+    if (!cls) return 0;
+    int count = 0;
+    if (!CurrentSession().origCIInitWithOptions.load(std::memory_order_acquire)) {
+        void *orig = hm::probe::kits::SwizzleInstanceMethod(
+            calls, cls, "initWithOptions:", reinterpret_cast<void *>(&HookCIContextInitWithOptions));
+        if (orig) {
+            CurrentSession().origCIInitWithOptions.store(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(orig)),
+                std::memory_order_release);
+            ++count;
+        }
+    }
+    if (hm::probe::kits::SwizzleInstanceMethod(
+            calls, cls, "initWithMTLDevice:options:", reinterpret_cast<void *>(&HookCIContextInitWithMTLOptions))) {
+        ++count;
+    }
+    if (hm::probe::kits::SwizzleInstanceMethod(
+            calls, cls, "initWithMTLCommandQueue:options:", reinterpret_cast<void *>(&HookCIContextInitWithMTLOptions))) {
+        ++count;
+    }
+    if (hm::probe::kits::SwizzleClassMethod(
+            calls, cls, "internalContextWithMTLDevice:options:", reinterpret_cast<void *>(&HookCIInternalContextWithMTL))) {
+        ++count;
+    }
+    if (hm::probe::kits::SwizzleClassMethod(
+            calls, cls, "internalContextWithMTLCommandQueue:options:", reinterpret_cast<void *>(&HookCIInternalContextWithMTL))) {
+        ++count;
+    }
+    if (hm::probe::kits::SwizzleClassMethod(
+            calls, cls, "contextWithMTLDevice:", reinterpret_cast<void *>(&HookCIContextWithMTLDevice))) {
+        ++count;
+    }
+    if (hm::probe::kits::SwizzleClassMethod(
+            calls, cls, "contextWithMTLDevice:options:", reinterpret_cast<void *>(&HookCIContextWithMTLDeviceOptions))) {
+        ++count;
+    }
+    if (hm::probe::kits::SwizzleClassMethod(
+            calls, cls, "contextWithMTLCommandQueue:", reinterpret_cast<void *>(&HookCIContextWithMTLDevice))) {
+        ++count;
+    }
+    if (hm::probe::kits::SwizzleClassMethod(
+            calls, cls, "contextWithMTLCommandQueue:options:", reinterpret_cast<void *>(&HookCIContextWithMTLDeviceOptions))) {
+        ++count;
+    }
+    return count;
+}
+
 void InstallAperturePreferenceGuard(GuestSceneCalls &calls)
 {
     void *cls = calls.getClass("SBSystemApertureViewController");
@@ -1052,6 +1151,14 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 GuestSceneCalls ccCalls;
                 CacheGuestStubSelectors(ccCalls);
+                if (!profile.has(hm::probe::kProfBackboard)) {
+                    const int ciSwizzled = InstallCoreImageSoftwareGuard(ccCalls);
+                    if (ciSwizzled > 0) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                            "Installed CoreImage software renderer guard for pid=%{public}llu swizzled=%{public}d",
+                            static_cast<unsigned long long>(CurrentSession().logicalPid), ciSwizzled);
+                    }
+                }
                 const bool isSpringBoard = profile.has(hm::probe::kProfSpringBoard);
                 const bool isUserApp = profile.has(hm::probe::kProfUserApp);
                 const bool isThirdPartyApp =

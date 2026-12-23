@@ -3,6 +3,7 @@ import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
+import { vibrator } from '@kit.SensorServiceKit';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 import { HostLocationFix, simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
@@ -15,6 +16,13 @@ interface ActiveVmRuntimeConfig {
   iconsDir: string;
   cacheLibPath: string;
   systmModule: string;
+}
+
+interface WatchDisplayConfig {
+  width: number;
+  height: number;
+  ppi: number;
+  hz: number;
 }
 
 interface SimulatorLiveProcess {
@@ -290,11 +298,14 @@ struct SimulatorRunner {
   @State elapsedText: string = '0 ms';
   @State webViews: SimWebViewOverlay[] = [];
   @State isWatchMode: boolean = false;
+  @State watchModelLabel: string = 'Apple Watch Series 9';
   @State watchBandVisible: boolean = true;
   @State watchBandColorIdx: number = 0;
   @State watchCrownOffset: number = 0;
   @State watchCrownPressed: boolean = false;
   @State watchSideBtnPressed: boolean = false;
+  @State watchYaw: number = 0;
+  @State watchPitch: number = 0;
 
   private readonly watchBandColors: string[] = [
     '#20242E', // Midnight
@@ -305,6 +316,18 @@ struct SimulatorRunner {
     '#E4DDCD', // Starlight
     '#E2632B', // Orange
   ];
+  private watchCrownLastY: number = 0;
+  private watchCrownDetentBucket: number = 0;
+  private watchCrownVelocity: number = 0;
+  private watchCrownCoastTimer: number = -1;
+  private watchCrownHoldTimer: number = -1;
+  private watchCrownTurning: boolean = false;
+  private watchCrownHeld: boolean = false;
+  private watchCrownDownY: number = 0;
+  private watchCrownLastMoveMs: number = 0;
+  private watchPoseLastX: number = 0;
+  private watchPoseLastY: number = 0;
+  private watchBgLastTapMs: number = 0;
 
   private runtime: RuntimeExports | undefined = undefined;
   private surfaceId: string = '';
@@ -322,6 +345,7 @@ struct SimulatorRunner {
   private lastLandscape: boolean = false;
   private webViewPollTimer: number = -1;
   private simulatorStarted: boolean = false;
+  private watchModel: string = '';
   private pendingOpenBundleId: string = '';
   private iosRootDir: string = '';
   private isFirstBoot: boolean = true;
@@ -349,8 +373,38 @@ struct SimulatorRunner {
   aboutToAppear(): void {
     this.bootStartedMs = Date.now();
     this.readHostDisplayMetrics();
+    this.detectWatchModeFromActiveVm();
     this.capturePendingOpenAppFromWant();
     this.startBootStatusPoller();
+  }
+
+  private detectWatchModeFromActiveVm(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+      const activeVmPath = `${filesDir}/active_vm.json`;
+      if (fs.accessSync(activeVmPath)) {
+        const parsed = JSON.parse(fs.readTextSync(activeVmPath)) as Record<string, Object>;
+        if (String(parsed['osType'] ?? '').trim().toLowerCase() === 'watch') {
+          this.isWatchMode = true;
+        }
+      }
+      const vmCfg = this.resolveActiveVmConfig(filesDir);
+      this.detectWatchModeFromRoot(vmCfg.iosRoot);
+    } catch (_) {}
+  }
+
+  private resolveWatchDisplayConfig(): WatchDisplayConfig {
+    if (this.watchModel === 'Watch7,5') {
+      return { width: 410, height: 502, ppi: 338, hz: 60 };
+    }
+    if (this.watchModel === 'Watch7,2' || this.watchModel === 'Watch7,4') {
+      return { width: 396, height: 484, ppi: 326, hz: 60 };
+    }
+    if (this.watchModel === 'Watch7,1' || this.watchModel === 'Watch7,3') {
+      return { width: 352, height: 430, ppi: 326, hz: 60 };
+    }
+    return { width: 396, height: 484, ppi: 326, hz: 60 };
   }
 
   private capturePendingOpenAppFromWant(): void {
@@ -371,7 +425,7 @@ struct SimulatorRunner {
   }
 
   private flushPendingOpenApp(): void {
-    if (this.pendingOpenBundleId.length === 0 || !this.simulatorStarted || !this.runtime) {
+    if (this.pendingOpenBundleId.length === 0 || !this.bootCompleted || !this.runtime) {
       return;
     }
     const bid = this.pendingOpenBundleId;
@@ -388,6 +442,8 @@ struct SimulatorRunner {
     this.stopBootStatusPoller();
     this.stopHardwareSyncPoller();
     this.stopWebViewBridgePoller();
+    this.stopWatchCrownCoasting();
+    this.clearWatchCrownHoldTimer();
     simulatorHardwareBridge.stopBluetoothObserver();
     simulatorHardwareBridge.stopWifiObserver();
     simulatorHardwareBridge.stopLocationObserver();
@@ -516,9 +572,6 @@ struct SimulatorRunner {
   }
 
   private detectWatchModeFromRoot(iosRoot: string): void {
-    if (this.isWatchMode) {
-      return;
-    }
     try {
       const featPath = `${iosRoot}/System/Library/Caches/harmonios/features.json`;
       if (fs.accessSync(featPath)) {
@@ -526,45 +579,194 @@ struct SimulatorRunner {
         const model = String(parsed['deviceModel'] ?? '');
         if (model.startsWith('Watch')) {
           this.isWatchMode = true;
+          this.watchModel = model;
+          this.watchModelLabel = this.formatWatchModelLabel(model);
           return;
         }
       }
     } catch (_) {}
+    if (this.isWatchMode && this.watchModel.length > 0) {
+      return;
+    }
     try {
       const svPath = `${iosRoot}/System/Library/CoreServices/SystemVersion.plist`;
       if (fs.accessSync(svPath)) {
         const content = fs.readTextSync(svPath);
         if (content.indexOf('Watch OS') >= 0) {
           this.isWatchMode = true;
+          if (this.watchModel.length === 0) {
+            this.watchModel = 'Watch7,1';
+            this.watchModelLabel = this.formatWatchModelLabel(this.watchModel);
+          }
         }
       }
     } catch (_) {}
   }
 
-  private triggerWatchCrownPress(): void {
-    this.watchCrownPressed = true;
-    try {
-      this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x40, true);
-    } catch (_) {}
-    setTimeout(() => {
-      this.watchCrownPressed = false;
-      try {
-        this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x40, false);
-      } catch (_) {}
-    }, 80);
+  private formatWatchModelLabel(model: string): string {
+    if (model === 'Watch7,5') {
+      return 'Apple Watch Ultra 2';
+    }
+    if (model === 'Watch7,2' || model === 'Watch7,4') {
+      return 'Apple Watch Series 9 · 45mm';
+    }
+    if (model === 'Watch7,1' || model === 'Watch7,3') {
+      return 'Apple Watch Series 9 · 41mm';
+    }
+    return 'Apple Watch';
   }
 
-  private triggerWatchSideButton(): void {
-    this.watchSideBtnPressed = true;
+  private triggerWatchHaptic(strong: boolean): void {
     try {
-      this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x30, true);
+      vibrator.startVibration(
+        {
+          type: 'time',
+          duration: strong ? 14 : 6,
+        },
+        {
+          id: 0,
+          usage: 'touch',
+        }
+      ).catch(() => {});
     } catch (_) {}
-    setTimeout(() => {
-      this.watchSideBtnPressed = false;
-      try {
-        this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x30, false);
-      } catch (_) {}
-    }, 80);
+  }
+
+  private stopWatchCrownCoasting(): void {
+    if (this.watchCrownCoastTimer !== -1) {
+      clearInterval(this.watchCrownCoastTimer);
+      this.watchCrownCoastTimer = -1;
+    }
+    this.watchCrownVelocity = 0;
+  }
+
+  private clearWatchCrownHoldTimer(): void {
+    if (this.watchCrownHoldTimer !== -1) {
+      clearTimeout(this.watchCrownHoldTimer);
+      this.watchCrownHoldTimer = -1;
+    }
+  }
+
+  private setWatchCrownPressed(down: boolean): void {
+    this.watchCrownPressed = down;
+    if (down) {
+      this.triggerWatchHaptic(true);
+    }
+    try {
+      this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x40, down);
+    } catch (_) {}
+  }
+
+  private turnWatchCrown(deltaVp: number): void {
+    if (!Number.isFinite(deltaVp) || Math.abs(deltaVp) < 0.01) {
+      return;
+    }
+    this.watchCrownOffset += deltaVp / 5.0;
+    const detentBucket = Math.floor(this.watchCrownOffset / 2.2);
+    if (detentBucket !== this.watchCrownDetentBucket) {
+      this.watchCrownDetentBucket = detentBucket;
+      this.triggerWatchHaptic(false);
+    }
+    // Mirror iDroid WatchCase: dragging finger down along the crown scrolls watchOS up.
+    const scrollDelta = -deltaVp * 0.9;
+    try {
+      this.runtime?.dispatchIosSimulatorScroll?.(0, scrollDelta);
+    } catch (_) {}
+  }
+
+  private startWatchCrownCoasting(initialVelocityVpPerSec: number): void {
+    this.stopWatchCrownCoasting();
+    if (Math.abs(initialVelocityVpPerSec) < 120) {
+      return;
+    }
+    this.watchCrownVelocity = Math.max(-1800, Math.min(1800, initialVelocityVpPerSec));
+    this.watchCrownCoastTimer = setInterval(() => {
+      const stepVp = this.watchCrownVelocity * 0.016;
+      this.turnWatchCrown(stepVp);
+      this.watchCrownVelocity *= 0.92;
+      if (Math.abs(this.watchCrownVelocity) < 35) {
+        this.stopWatchCrownCoasting();
+      }
+    }, 16);
+  }
+
+  private handleWatchCrownTouch(event: TouchEvent): void {
+    if (!event.touches || event.touches.length === 0) {
+      return;
+    }
+    const y = event.touches[0].windowY;
+    const now = Date.now();
+    if (event.type === TouchType.Down) {
+      this.stopWatchCrownCoasting();
+      this.clearWatchCrownHoldTimer();
+      this.watchCrownDownY = y;
+      this.watchCrownLastY = y;
+      this.watchCrownLastMoveMs = now;
+      this.watchCrownVelocity = 0;
+      this.watchCrownTurning = false;
+      this.watchCrownHeld = false;
+      this.watchCrownHoldTimer = setTimeout(() => {
+        this.watchCrownHoldTimer = -1;
+        if (!this.watchCrownTurning && !this.watchCrownHeld) {
+          this.watchCrownHeld = true;
+          this.setWatchCrownPressed(true);
+        }
+      }, 350);
+    } else if (event.type === TouchType.Move) {
+      const dy = y - this.watchCrownLastY;
+      const dt = Math.max(1, now - this.watchCrownLastMoveMs);
+      this.watchCrownLastY = y;
+      this.watchCrownLastMoveMs = now;
+      if (!this.watchCrownTurning && !this.watchCrownHeld && Math.abs(y - this.watchCrownDownY) > 6) {
+        this.watchCrownTurning = true;
+        this.clearWatchCrownHoldTimer();
+      }
+      if (this.watchCrownTurning) {
+        this.watchCrownVelocity = (dy * 1000.0) / dt;
+        this.turnWatchCrown(dy);
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.clearWatchCrownHoldTimer();
+      if (this.watchCrownHeld) {
+        this.watchCrownHeld = false;
+        this.setWatchCrownPressed(false);
+      } else if (this.watchCrownTurning) {
+        if (event.type === TouchType.Up) {
+          this.startWatchCrownCoasting(this.watchCrownVelocity);
+        }
+      } else if (event.type === TouchType.Up) {
+        this.setWatchCrownPressed(true);
+        setTimeout(() => {
+          this.setWatchCrownPressed(false);
+        }, 90);
+      }
+      this.watchCrownTurning = false;
+    }
+  }
+
+  private handleWatchSideButtonTouch(event: TouchEvent): void {
+    if (event.type === TouchType.Down) {
+      if (!this.watchSideBtnPressed) {
+        this.watchSideBtnPressed = true;
+        this.triggerWatchHaptic(true);
+        try {
+          this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x30, true);
+        } catch (_) {}
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (this.watchSideBtnPressed) {
+        this.watchSideBtnPressed = false;
+        try {
+          this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x30, false);
+        } catch (_) {}
+      }
+    }
+  }
+
+  private resetWatchPose(): void {
+    animateTo({ duration: 300, curve: Curve.EaseOut }, () => {
+      this.watchYaw = 0;
+      this.watchPitch = 0;
+    });
   }
 
   private ensureSimulatorBooted(): void {
@@ -615,13 +817,18 @@ struct SimulatorRunner {
       this.runtime.startIosAppBridgeServer?.(iosRoot, vmCfg.iconsDir);
     } catch (_) {}
     this.ensureCameraProviderInstalled(ctx, iosRoot);
+    const watchDisplay = this.isWatchMode ? this.resolveWatchDisplayConfig() : undefined;
+    const simWidthPx = watchDisplay ? watchDisplay.width : this.surfaceWidthPx;
+    const simHeightPx = watchDisplay ? watchDisplay.height : this.surfaceHeightPx;
+    const simPpi = watchDisplay ? watchDisplay.ppi : this.displayPpi;
+    const simHz = watchDisplay ? watchDisplay.hz : 120;
     const res = startFn(
       iosRoot,
       filesDir,
-      this.surfaceWidthPx,
-      this.surfaceHeightPx,
-      this.displayPpi,
-      120
+      simWidthPx,
+      simHeightPx,
+      simPpi,
+      simHz
     );
     if (!res.success) {
       this.bootErrorText = this.describeBootError(res.error, iosRoot);
@@ -1368,25 +1575,87 @@ struct SimulatorRunner {
   @Builder
   private watchCaseView() {
     Stack({ alignContent: Alignment.Center }) {
+      // Background gesture layer: drag to tilt watch in 3D, double-tap to straighten.
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#090B10')
+        .gesture(
+          PanGesture({ direction: PanDirection.All, distance: 4 })
+            .onActionStart((event: GestureEvent) => {
+              this.watchPoseLastX = event.offsetX;
+              this.watchPoseLastY = event.offsetY;
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              const dx = event.offsetX - this.watchPoseLastX;
+              const dy = event.offsetY - this.watchPoseLastY;
+              this.watchPoseLastX = event.offsetX;
+              this.watchPoseLastY = event.offsetY;
+              this.watchYaw = Math.max(-42, Math.min(42, this.watchYaw + dx * 0.35));
+              this.watchPitch = Math.max(-38, Math.min(38, this.watchPitch - dy * 0.35));
+            })
+        )
+        .onClick(() => {
+          const now = Date.now();
+          if (now - this.watchBgLastTapMs < 320 && (this.watchYaw !== 0 || this.watchPitch !== 0)) {
+            this.resetWatchPose();
+          }
+          this.watchBgLastTapMs = now;
+        })
+
       Column() {
         Blank()
 
         Column() {
-          // Upper Sport Band
+          // Upper Curved Sport Band
           if (this.watchBandVisible) {
-            Column()
-              .width(188)
-              .height(110)
-              .borderRadius({ topLeft: 26, topRight: 26, bottomLeft: 4, bottomRight: 4 })
-              .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
-              .border({ width: 1, color: '#2FFFFFFF' })
-              .margin({ bottom: -14 })
+            Stack({ alignContent: Alignment.Center }) {
+              Column()
+                .width(196)
+                .height(118)
+                .borderRadius({ topLeft: 32, topRight: 32, bottomLeft: 6, bottomRight: 6 })
+                .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
+                .linearGradient({
+                  angle: 90,
+                  colors: [
+                    ['#40000000', 0.0],
+                    ['#18FFFFFF', 0.28],
+                    ['#00000000', 0.55],
+                    ['#4D000000', 1.0]
+                  ]
+                })
+                .border({ width: 1, color: '#2AFFFFFF' })
+              // Top shade curve where band bends behind the wrist
+              Column()
+                .width(196)
+                .height(48)
+                .position({ x: 0, y: 0 })
+                .borderRadius({ topLeft: 32, topRight: 32 })
+                .linearGradient({
+                  angle: 180,
+                  colors: [
+                    ['#88000000', 0.0],
+                    ['#00000000', 1.0]
+                  ]
+                })
+            }
+            .width(196)
+            .height(118)
+            .margin({ bottom: -16 })
           }
 
           // Aluminum Case + Digital Crown + Side Button
           Row({ space: 0 }) {
             Stack({ alignContent: Alignment.Center }) {
-              // Watch Body Bezel
+              // Subtle 3D case depth shadow plate
+              Column()
+                .width(282)
+                .height(337)
+                .borderRadius(56)
+                .backgroundColor('#16181E')
+                .translate({ x: -this.watchYaw * 0.22, y: this.watchPitch * 0.22 })
+
+              // Brushed Aluminum Watch Body Bezel
               Column() {
                 Stack({ alignContent: Alignment.Center }) {
                   this.simulatorSurface()
@@ -1398,82 +1667,138 @@ struct SimulatorRunner {
                 .clip(true)
                 .backgroundColor('#000000')
               }
-              .width(276)
-              .height(331)
-              .borderRadius(54)
-              .backgroundColor('#1C1E24')
-              .border({ width: 2.5, color: '#5A6070' })
+              .width(280)
+              .height(335)
+              .borderRadius(56)
+              .linearGradient({
+                angle: 135,
+                colors: [
+                  ['#4A4E58', 0.0],
+                  ['#2A2D34', 0.48],
+                  ['#191B20', 1.0]
+                ]
+              })
+              .border({ width: 2, color: '#686E7D' })
               .justifyContent(FlexAlign.Center)
-              .shadow({ radius: 32, color: '#99000000', offsetX: 0, offsetY: 16 })
+              .shadow({ radius: 36, color: '#B3000000', offsetX: 0, offsetY: 18 })
             }
             .zIndex(2)
 
             // Right hardware controls: Digital Crown + Side Button
-            Column({ space: 22 }) {
-              // Digital Crown (scrollable + pressable)
+            Column({ space: 20 }) {
+              // Digital Crown (scrollable with momentum + haptic detents + press/hold Home)
               Column() {
                 Column({ space: 3 }) {
-                  ForEach([0, 1, 2, 3, 4], (idx: number) => {
+                  ForEach([0, 1, 2, 3, 4, 5, 6], (idx: number) => {
                     Row()
-                      .width(14)
+                      .width(16)
                       .height(2)
                       .borderRadius(1)
-                      .backgroundColor(((idx + Math.round(this.watchCrownOffset)) % 2 === 0) ? '#9AA0AE' : '#404552')
+                      .backgroundColor(((idx + Math.round(this.watchCrownOffset)) % 2 === 0) ? '#AEB4C2' : '#323640')
                   }, (idx: number) => `${idx}`)
                 }
               }
-              .width(this.watchCrownPressed ? 16 : 20)
-              .height(54)
-              .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 9, bottomRight: 9 })
-              .backgroundColor('#2C303A')
-              .border({ width: 1, color: '#788094' })
+              .width(this.watchCrownPressed ? 17 : 22)
+              .height(62)
+              .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 10, bottomRight: 10 })
+              .linearGradient({
+                angle: 180,
+                colors: [
+                  ['#1E2026', 0.0],
+                  ['#6C7280', 0.32],
+                  ['#8B91A0', 0.50],
+                  ['#6C7280', 0.68],
+                  ['#1E2026', 1.0]
+                ]
+              })
+              .border({ width: 1, color: '#7D8496' })
               .justifyContent(FlexAlign.Center)
-              .margin({ left: -2, top: 24 })
-              .onClick(() => this.triggerWatchCrownPress())
-              .gesture(
-                PanGesture({ direction: PanDirection.Vertical })
-                  .onActionUpdate((event: GestureEvent) => {
-                    this.watchCrownOffset = event.offsetY / 8;
-                  })
-              )
+              .margin({ left: -2, top: 20 })
+              .onTouch((event: TouchEvent) => this.handleWatchCrownTouch(event))
 
-              // Side Button
+              // Side Button (press/release Power/Dock)
               Column()
-                .width(this.watchSideBtnPressed ? 5 : 8)
-                .height(64)
+                .width(this.watchSideBtnPressed ? 5 : 9)
+                .height(68)
                 .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 5, bottomRight: 5 })
-                .backgroundColor('#3A3F4D')
+                .linearGradient({
+                  angle: 90,
+                  colors: [
+                    ['#2B2E36', 0.0],
+                    [this.watchSideBtnPressed ? '#3A3E48' : '#636875', 1.0]
+                  ]
+                })
                 .border({ width: 1, color: '#6E7485' })
                 .margin({ left: -2 })
-                .onClick(() => this.triggerWatchSideButton())
+                .onTouch((event: TouchEvent) => this.handleWatchSideButtonTouch(event))
             }
-            .height(331)
+            .height(335)
             .justifyContent(FlexAlign.Center)
             .alignItems(HorizontalAlign.Start)
           }
           .zIndex(2)
 
-          // Lower Sport Band
+          // Lower Curved Sport Band with Pin-and-Tuck Holes
           if (this.watchBandVisible) {
-            Column()
-              .width(188)
-              .height(110)
-              .borderRadius({ topLeft: 4, topRight: 4, bottomLeft: 26, bottomRight: 26 })
-              .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
-              .border({ width: 1, color: '#2FFFFFFF' })
-              .margin({ top: -14 })
+            Stack({ alignContent: Alignment.Center }) {
+              Column()
+                .width(196)
+                .height(118)
+                .borderRadius({ topLeft: 6, topRight: 6, bottomLeft: 32, bottomRight: 32 })
+                .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
+                .linearGradient({
+                  angle: 90,
+                  colors: [
+                    ['#40000000', 0.0],
+                    ['#18FFFFFF', 0.28],
+                    ['#00000000', 0.55],
+                    ['#4D000000', 1.0]
+                  ]
+                })
+                .border({ width: 1, color: '#2AFFFFFF' })
+              // Pin-and-tuck adjustment holes
+              Column({ space: 9 }) {
+                ForEach([0, 1, 2, 3, 4], (holeIdx: number) => {
+                  Row()
+                    .width(9)
+                    .height(6)
+                    .borderRadius(3)
+                    .backgroundColor('#80000000')
+                    .border({ width: 0.5, color: '#24FFFFFF' })
+                }, (holeIdx: number) => `hole_${holeIdx}`)
+              }
+              .margin({ top: 14 })
+              // Bottom shade curve
+              Column()
+                .width(196)
+                .height(44)
+                .position({ x: 0, y: 74 })
+                .borderRadius({ bottomLeft: 32, bottomRight: 32 })
+                .linearGradient({
+                  angle: 0,
+                  colors: [
+                    ['#88000000', 0.0],
+                    ['#00000000', 1.0]
+                  ]
+                })
+            }
+            .width(196)
+            .height(118)
+            .margin({ top: -16 })
           }
         }
         .alignItems(HorizontalAlign.Center)
+        .rotate({ x: 0, y: 1, z: 0, angle: this.watchYaw, perspective: 800 })
+        .rotate({ x: 1, y: 0, z: 0, angle: this.watchPitch, perspective: 800 })
 
         Blank()
 
         // Bottom Watch Controls Bar
-        Row({ space: 12 }) {
-          Text('Apple Watch Series 9')
+        Row({ space: 10 }) {
+          Text(this.watchModelLabel)
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#B8BCC8')
+            .fontColor('#C6CAD6')
           Button(this.watchBandVisible ? '隐藏表带' : '显示表带')
             .height(28)
             .fontSize(11.5)
@@ -1483,18 +1808,42 @@ struct SimulatorRunner {
             .padding({ left: 10, right: 10 })
             .onClick(() => {
               this.watchBandVisible = !this.watchBandVisible;
+              this.triggerWatchHaptic(false);
             })
-          Button('换色')
+          if (this.watchBandVisible) {
+            Button() {
+              Row({ space: 6 }) {
+                Row()
+                  .width(12)
+                  .height(12)
+                  .borderRadius(6)
+                  .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
+                  .border({ width: 1, color: '#88FFFFFF' })
+                Text('换色')
+                  .fontSize(11.5)
+                  .fontColor('#FFFFFF')
+              }
+            }
             .height(28)
-            .fontSize(11.5)
-            .fontColor('#FFFFFF')
-            .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
-            .border({ width: 1, color: '#66FFFFFF' })
+            .backgroundColor('#252833')
+            .border({ width: 1, color: '#33FFFFFF' })
             .borderRadius(9)
             .padding({ left: 10, right: 10 })
             .onClick(() => {
               this.watchBandColorIdx = (this.watchBandColorIdx + 1) % this.watchBandColors.length;
+              this.triggerWatchHaptic(false);
             })
+          }
+          if (this.watchYaw !== 0 || this.watchPitch !== 0) {
+            Button('回正')
+              .height(28)
+              .fontSize(11.5)
+              .fontColor('#FFFFFF')
+              .backgroundColor('#313646')
+              .borderRadius(9)
+              .padding({ left: 10, right: 10 })
+              .onClick(() => this.resetWatchPose())
+          }
         }
         .padding({ left: 14, right: 14, top: 8, bottom: 8 })
         .borderRadius(16)
@@ -1508,7 +1857,7 @@ struct SimulatorRunner {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#0B0D12')
+    .backgroundColor('#090B10')
     .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
   }

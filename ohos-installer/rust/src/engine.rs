@@ -5232,15 +5232,17 @@ impl OhosInstallerEngine {
                     "vmOsType",
                     &active_os,
                     "--ps",
-                    "vmRootDir",
-                    &desired_root_param,
-                    "--ps",
                     "vmCacheModule",
                     &cache_mod,
                     "--ps",
                     "vmSystmModule",
                     &systm_mod,
                 ];
+                if !desired_root_param.is_empty() {
+                    args.push("--ps");
+                    args.push("vmRootDir");
+                    args.push(&desired_root_param);
+                }
                 if !bundle_id.is_empty() {
                     args.push("--ps");
                     args.push("bundleId");

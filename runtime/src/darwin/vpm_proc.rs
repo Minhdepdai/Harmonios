@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const PERSONA_NONE: u32 = u32::MAX;
+pub const PERSONA_SYSTEM_ID: u32 = 99; // PERSONA_SYSTEM_UID (watchOS default system persona)
 pub const PERSONA_MOBILE_ID: u32 = 1000;
 pub const PERSONA_SYSPROXY_ID: u32 = 1001;
 const PERSONA_INFO_SIZE: usize = 348;
@@ -215,7 +216,14 @@ struct PersonaState {
 impl Default for PersonaState {
     fn default() -> Self {
         let mut entries = Vec::with_capacity(8);
-        entries.push(make_persona_record(PERSONA_MOBILE_ID, 5, 501, "mobile"));
+        // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
+        // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
+        entries.push(make_persona_record(
+            PERSONA_MOBILE_ID,
+            5,
+            501,
+            "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5",
+        ));
         entries.push(make_persona_record(PERSONA_SYSPROXY_ID, 6, 0, "systemproxy"));
         Self {
             next_id: 2,
@@ -1036,10 +1044,16 @@ pub fn persona_of_pid(pid: u32) -> u32 {
         .proc_table
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    t.procs
+    let persona = t
+        .procs
         .get(&pid)
         .map(|e| e.persona)
-        .unwrap_or(PERSONA_NONE)
+        .unwrap_or(PERSONA_NONE);
+    if persona == PERSONA_NONE && super::sysctl::is_watchos() {
+        PERSONA_SYSTEM_ID
+    } else {
+        persona
+    }
 }
 
 pub fn set_sandboxed(pid: u32) {
@@ -1457,6 +1471,17 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
     let current_persona = persona_of_pid(about_pid);
 
     let mut table = kernel().personas.lock().unwrap_or_else(|e| e.into_inner());
+    // watchOS launchd spawns daemons without an explicit persona, yet system
+    // daemons (containermanagerd, lsd, backboardd, pkd, bluetoothd) query the
+    // caller's persona and abort on ESRCH. Mirror XNU/iDroid: expose the
+    // kernel's PERSONA_SYSTEM (id 99, type 4) for watchOS guests.
+    if super::sysctl::is_watchos()
+        && !table.entries.iter().any(|e| persona_id_of(e) == PERSONA_SYSTEM_ID)
+    {
+        table
+            .entries
+            .push(make_persona_record(PERSONA_SYSTEM_ID, 4, 0, "system"));
+    }
     match op {
         1 | 2 => {
             // PERSONA_OP_ALLOC / PALLOC
@@ -3267,6 +3292,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     // keeping VMA count and RSS lean for 120 FPS single-process VPM.
     const EAGER_CORE_BOOT_LABELS: &[&str] = &[
         "com.apple.SpringBoard",
+        "com.apple.Carousel",
         "com.apple.backboardd",
         "com.apple.runningboardd",
         "com.apple.containermanagerd",
@@ -3365,12 +3391,43 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     || key.contains("CalendarWidgetExtension");
                 let is_camera_job = label == "com.apple.cameracaptured"
                     || key.contains("com.apple.cameracaptured");
+                let is_watch = super::sysctl::is_watchos();
+                const WATCH_OWN_LABELS: &[&str] = &[
+                    "com.apple.nanoprefsyncd.2",
+                    "com.apple.wcd",
+                    "com.apple.pairedsyncd",
+                    "com.apple.bulletindistributord",
+                    "com.apple.nanophone",
+                    "com.apple.companioninferenceserviced",
+                    "com.apple.nanotimekitcompaniond",
+                    "com.apple.watchpresenced",
+                ];
+                // Match iDroid `watchDisabledLabels`: healthlited asserts Apple's 125/3
+                // Mach timebase, locationd expects watch motion sensors not present in the
+                // virtual registry, and passd/phone-only services are disabled on watchOS.
+                const WATCH_DISABLED_LABELS: &[&str] = &[
+                    "com.apple.deviceconfigurationd",
+                    "com.apple.DeviceConfigurationAgent",
+                    "com.apple.accessoryd",
+                    "com.apple.biomed",
+                    "com.apple.searchd",
+                    "com.apple.spotlight.IndexAgent",
+                    "com.apple.homed",
+                    "com.apple.rapportd",
+                    "com.apple.healthlited",
+                    "com.apple.locationd",
+                    "com.apple.passd",
+                    "com.apple.CommCenterGizmo",
+                ];
+                let watch_disabled = is_watch && WATCH_DISABLED_LABELS.contains(&label);
+                let label_disabled = watch_disabled
+                    || (DISABLED_HARDWARE_OR_TELEMETRY_LABELS.contains(&label)
+                        && !(is_watch && WATCH_OWN_LABELS.contains(&label)));
                 let key_disabled = (!pkd_daemon_ready && is_pkd)
                     || (!wallpaper_enabled && is_wallpaper_job)
                     || (!widgets_enabled && is_widget_job)
                     || (!camera_enabled && is_camera_job)
-                    || (section != "XPCServices"
-                        && DISABLED_HARDWARE_OR_TELEMETRY_LABELS.contains(&label));
+                    || (section != "XPCServices" && label_disabled);
                 if key_disabled {
                     (true, false)
                 } else {

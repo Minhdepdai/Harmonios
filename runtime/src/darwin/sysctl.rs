@@ -419,6 +419,10 @@ pub(crate) fn current_machine() -> String {
         .to_string()
 }
 
+pub(crate) fn is_watchos() -> bool {
+    current_machine().starts_with("Watch")
+}
+
 pub(crate) fn current_board() -> String {
     let machine = current_machine();
     let (board, _) = device_board_for_model(&machine);

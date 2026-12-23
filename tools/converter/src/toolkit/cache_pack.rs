@@ -1400,7 +1400,7 @@ pub fn pack(
 /// This list belongs to the toolchain, not to a hand-edited JSON demand file:
 /// every entry is a private framework whose mach service UIKit looks up during
 /// scene connection.
-const RUNTIME_SERVICE_IMAGES: [&str; 56] = [
+const RUNTIME_SERVICE_IMAGES: [&str; 63] = [
     // SFSymbols resolves UIImage(systemName:) for every SwiftUI icon; without
     // it mapped the resolve path returns nil and SwiftUICore asserts (BRK #1).
     "/System/Library/PrivateFrameworks/SFSymbols.framework/SFSymbols",
@@ -1463,6 +1463,17 @@ const RUNTIME_SERVICE_IMAGES: [&str; 56] = [
     "/System/Library/PrivateFrameworks/NotesUI.framework/NotesUI",
     "/System/Library/PrivateFrameworks/NotesUIServices.framework/NotesUIServices",
     "/System/Library/PrivateFrameworks/WeatherCore.framework/WeatherCore",
+    // ContainerManager, Dyld, and HID filter frameworks: must be explicitly in
+    // demandImages so `stubs()` scans their `BL` targets into `libobjcMsgSend*.dylib`
+    // (otherwise e.g. `-[MCMResultPromise initWithCompletion:]` gets stripped on
+    // watchOS, causing `containermanagerd` to drop every client reply port).
+    "/System/Library/PrivateFrameworks/ContainerManagerCommon.framework/ContainerManagerCommon",
+    "/System/Library/PrivateFrameworks/ContainerManagerSystem.framework/ContainerManagerSystem",
+    "/System/Library/PrivateFrameworks/ContainerManagerUser.framework/ContainerManagerUser",
+    "/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager",
+    "/System/Library/PrivateFrameworks/Dyld.framework/Dyld",
+    "/System/Library/PrivateFrameworks/HIDPreferences.framework/HIDPreferences",
+    "/System/Library/HIDPlugins/AppleSPUHIDStatistics.plugin/AppleSPUHIDStatistics",
 ];
 
 /// Build the cache demand from the App's own dependency closure.
@@ -1553,17 +1564,34 @@ pub fn derive_standard_demand(primary: &Path, overrides: Option<&Value>) -> Resu
             missing.push((*path).to_string());
         }
     }
-    // Include all ControlCenter module bundles (~650 KiB total) so SpringBoard's
-    // ControlCenterUI instantiates real modules without hitting stripped code,
-    // and all PreferenceBundles (e.g. AirPortSettings, BluetoothSettings) so
-    // Settings opens Wi-Fi / Bluetooth plugins without hitting stripped Swift
-    // metadata accessors.
-    for img in &c.images {
-        if (img.path.starts_with("/System/Library/ControlCenter/Bundles/")
-            || img.path.starts_with("/System/Library/PreferenceBundles/"))
-            && !images.iter().any(|p| p == &img.path)
-        {
-            images.push(img.path.clone());
+    let is_watch_cache = c
+        .images
+        .iter()
+        .any(|i| i.path == "/System/Library/PrivateFrameworks/Carousel.framework/Carousel");
+    if is_watch_cache {
+        // watchOS's entire dyld_shared_cache text is compact (~1.8-2.0 GiB, smaller
+        // than iOS's 2.7 GiB standard demand). Include every image in the watchOS
+        // cache so lazily dlopen()'d Carousel / NanoTimeKit / AlertProvider bundles
+        // never hit stripped functions or stubs.
+        let mut seen: std::collections::HashSet<String> = images.iter().cloned().collect();
+        for img in &c.images {
+            if seen.insert(img.path.clone()) {
+                images.push(img.path.clone());
+            }
+        }
+    } else {
+        // Include all ControlCenter module bundles (~650 KiB total) so SpringBoard's
+        // ControlCenterUI instantiates real modules without hitting stripped code,
+        // and all PreferenceBundles (e.g. AirPortSettings, BluetoothSettings) so
+        // Settings opens Wi-Fi / Bluetooth plugins without hitting stripped Swift
+        // metadata accessors.
+        for img in &c.images {
+            if (img.path.starts_with("/System/Library/ControlCenter/Bundles/")
+                || img.path.starts_with("/System/Library/PreferenceBundles/"))
+                && !images.iter().any(|p| p == &img.path)
+            {
+                images.push(img.path.clone());
+            }
         }
     }
     if images.is_empty() {

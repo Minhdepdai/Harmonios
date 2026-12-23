@@ -108,6 +108,11 @@ export const RECOMMENDED_IPSW_FILENAME = 'iPhone14,8_27.3_24C69_Restore.ipsw';
 export const RECOMMENDED_IPSW_URL =
   'https://updates.cdn-apple.com/2026FallFCS/b7ee7ad4-0319-44db-97b7-fdb37260f630/iPhone14,8_27.3_24C69_Restore.ipsw';
 
+export const RECOMMENDED_WATCH_IPSW_TITLE = 'watchOS 27.2 (24S118) · Apple Watch Series 9';
+export const RECOMMENDED_WATCH_IPSW_FILENAME = 'Watch7,1_27.2_24S118_Restore.ipsw';
+export const RECOMMENDED_WATCH_IPSW_URL =
+  'https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/Watch7,1_27.2_24S118_Restore.ipsw';
+
 const TEMPLATE_FILES: string[] = [
   'harmonios-unsigned.hap',
   'hmruntime-unsigned.hsp',

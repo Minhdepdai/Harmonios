@@ -1,5 +1,6 @@
 #include "objc_aot.h"
 #include "cache_image.h"
+#include "rootfs_pack.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -82,31 +83,54 @@ bool MatchesFile(const HmResolvedIosBoot *boot, int fd)
     return true;
 }
 
-int MatchEmbeddedFd(const HmObjcAotState *state, int fd)
+bool StatFdWithPath(int fd, struct stat &info, std::string &path)
 {
-    if (!state || state->embedded.empty() || fd < 0) return -1;
-    struct stat info {};
-    if (fstat(fd, &info) || !S_ISREG(info.st_mode)) return -1;
-    const uint64_t fsize = static_cast<uint64_t>(info.st_size);
+    path.clear();
+    if (hm_rootfs_pack_is_fd(fd)) {
+        return hm_rootfs_pack_fstat(fd, info, path) == 0 && S_ISREG(info.st_mode);
+    }
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) return false;
     char procPath[64] {};
     std::snprintf(procPath, sizeof(procPath), "/proc/self/fd/%d", fd);
     char linkBuf[1024] {};
     const ssize_t linkLen = readlink(procPath, linkBuf, sizeof(linkBuf) - 1);
-    if (linkLen > 0) linkBuf[linkLen] = '\0';
+    if (linkLen > 0) {
+        path.assign(linkBuf, static_cast<size_t>(linkLen));
+    }
+    return true;
+}
+
+bool PreadFdExact(int fd, void *buf, size_t len, uint64_t off)
+{
+    if (hm_rootfs_pack_is_fd(fd)) {
+        size_t got = 0;
+        return hm_rootfs_pack_read(fd, static_cast<uint8_t *>(buf), len, static_cast<int64_t>(off), &got) == 0 &&
+               got == len;
+    }
+    return pread(fd, buf, len, static_cast<off_t>(off)) == static_cast<ssize_t>(len);
+}
+
+int MatchEmbeddedFd(const HmObjcAotState *state, int fd)
+{
+    if (!state || state->embedded.empty() || fd < 0) return -1;
+    struct stat info {};
+    std::string fdPath;
+    if (!StatFdWithPath(fd, info, fdPath)) return -1;
+    const uint64_t fsize = static_cast<uint64_t>(info.st_size);
     for (size_t i = 0; i < state->embedded.size(); ++i) {
         const auto &e = state->embedded[i].view;
         if (e.fileSize != fsize || !e.image || !e.span) continue;
-        if (linkLen > 0 && !e.relativePath.empty()) {
+        if (!fdPath.empty() && !e.relativePath.empty()) {
             const size_t rlen = e.relativePath.size();
-            if (static_cast<size_t>(linkLen) > rlen &&
-                linkBuf[linkLen - rlen - 1] == '/' &&
-                std::memcmp(linkBuf + linkLen - rlen, e.relativePath.c_str(), rlen) == 0) {
+            if (fdPath.size() > rlen &&
+                fdPath[fdPath.size() - rlen - 1] == '/' &&
+                std::memcmp(fdPath.data() + fdPath.size() - rlen, e.relativePath.c_str(), rlen) == 0) {
                 return static_cast<int>(i);
             }
         }
         uint8_t head[4096] {};
         const size_t checkLen = std::min<size_t>(sizeof(head), static_cast<size_t>(std::min<uint64_t>(e.span, fsize - e.sliceOffset)));
-        if (checkLen >= 32 && pread(fd, head, checkLen, static_cast<off_t>(e.sliceOffset)) == static_cast<ssize_t>(checkLen) &&
+        if (checkLen >= 32 && PreadFdExact(fd, head, checkLen, e.sliceOffset) &&
             std::memcmp(head, e.image, checkLen) == 0) {
             return static_cast<int>(i);
         }
@@ -124,7 +148,8 @@ int ResolveOrMatchEmbeddedFd(HmObjcAotState *state, int fd)
     const auto resolver = gLazyBundleResolver.load(std::memory_order_acquire);
     if (!resolver) return -1;
     struct stat info {};
-    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0) return -1;
+    std::string fdPath;
+    if (!StatFdWithPath(fd, info, fdPath) || info.st_size <= 0 || fdPath.empty()) return -1;
     const uint64_t fileKey = (static_cast<uint64_t>(info.st_dev) << 32) ^ static_cast<uint64_t>(info.st_ino);
     {
         std::lock_guard<std::mutex> lock(state->lazyMutex);
@@ -132,15 +157,9 @@ int ResolveOrMatchEmbeddedFd(HmObjcAotState *state, int fd)
         if (existing >= 0) return existing;
         if (state->lazyMisses.find(fileKey) != state->lazyMisses.end()) return -1;
     }
-    char procPath[64] {};
-    std::snprintf(procPath, sizeof(procPath), "/proc/self/fd/%d", fd);
-    char linkBuf[1024] {};
-    const ssize_t linkLen = readlink(procPath, linkBuf, sizeof(linkBuf) - 1);
-    if (linkLen <= 0) return -1;
-    linkBuf[linkLen] = '\0';
 
     HmLazyAotBundleResult lazyRes {};
-    if (!resolver(linkBuf, fd, lazyRes) || !lazyRes.view.image || !lazyRes.view.span ||
+    if (!resolver(fdPath.c_str(), fd, lazyRes) || !lazyRes.view.image || !lazyRes.view.span ||
         (lazyRes.view.span % Page) != 0) {
         std::lock_guard<std::mutex> lock(state->lazyMutex);
         state->lazyMisses.insert(fileKey);

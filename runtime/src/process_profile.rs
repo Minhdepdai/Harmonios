@@ -33,12 +33,15 @@ pub const PROF_NEEDS_GLASS_AND_CORNERS: u32 = 1 << 22;
 pub const PROF_DISABLE_ICON_GLASS: u32 = 1 << 23;
 pub const PROF_IDLE_KIT_TRIGGER: u32 = 1 << 24;
 pub const PROF_FOREGROUND_PRIORITY: u32 = 1 << 25;
+pub const PROF_ASSISTIVE_TOUCH: u32 = 1 << 26;
 
 const BOOT_CORE_EXE_SUBSTRS: &[&str] = &[
     "/launchd",
     "SpringBoard",
     "Carousel",
     "backboardd",
+    "assistivetouchd",
+    "AssistiveTouch.app/",
     "runningboardd",
     "splashboard",
     "fontservicesd",
@@ -127,6 +130,9 @@ pub fn classify_process(
     if exe.contains("backboardd") {
         f |= PROF_BACKBOARD;
     }
+    if exe.contains("assistivetouchd") || exe.contains("AssistiveTouch.app/") {
+        f |= PROF_ASSISTIVE_TOUCH;
+    }
     if exe.contains("runningboardd") {
         f |= PROF_RUNNINGBOARD;
     }
@@ -180,7 +186,7 @@ pub fn classify_process(
         f |= PROF_WEATHER_WIDGET_OR_DAEMON;
     }
 
-    if has_app_bundle && (f & PROF_SPRINGBOARD) == 0 {
+    if has_app_bundle && (f & (PROF_SPRINGBOARD | PROF_ASSISTIVE_TOUCH)) == 0 {
         f |= PROF_USER_APP;
         if (f & (PROF_POSTER_BOARD | PROF_SPOTLIGHT)) == 0 {
             f |= PROF_FOREGROUND_APP;
@@ -201,6 +207,7 @@ pub fn classify_process(
     }
     if (f & (PROF_BACKBOARD
         | PROF_SPRINGBOARD
+        | PROF_ASSISTIVE_TOUCH
         | PROF_ICON_SERVICES
         | PROF_WALLPAPER_POSTER_APPEX
         | PROF_CONTROL_CENTER
@@ -215,7 +222,7 @@ pub fn classify_process(
     if (f & (PROF_SPRINGBOARD | PROF_CONTROL_CENTER)) != 0 || exe.contains(".app/") {
         f |= PROF_NEEDS_GLASS_AND_CORNERS;
     }
-    if (f & (PROF_WEBKIT_EXT | PROF_USER_APP | PROF_ICON_SERVICES)) != 0 {
+    if (f & (PROF_WEBKIT_EXT | PROF_USER_APP | PROF_ICON_SERVICES | PROF_ASSISTIVE_TOUCH)) != 0 {
         f |= PROF_IDLE_KIT_TRIGGER;
     }
 
@@ -226,7 +233,7 @@ pub fn compute_worker_count(flags: u32, is_heavy_daemon: bool, is_wallpaper_serv
     if (flags & PROF_XPC_PROXY) != 0 {
         return 1;
     }
-    if (flags & (PROF_SPRINGBOARD | PROF_BACKBOARD)) != 0 {
+    if (flags & (PROF_SPRINGBOARD | PROF_BACKBOARD | PROF_ASSISTIVE_TOUCH)) != 0 {
         return 24;
     }
     if (flags
@@ -325,12 +332,29 @@ mod tests {
 
     #[test]
     fn xpcproxy_springboard_respawn_is_foreground_priority() {
-        for arg1 in ["com.apple.SpringBoard", "com.apple.backboardd", "com.apple.Carousel"] {
+        for arg1 in ["com.apple.SpringBoard", "com.apple.backboardd", "com.apple.Carousel", "com.apple.assistivetouchd"] {
             let f = classify_process("/usr/libexec/xpcproxy", arg1, 95, false, false);
             assert_ne!(f & PROF_XPC_PROXY, 0);
             assert_ne!(f & PROF_BOOT_CORE_SERVICE, 0);
             assert_ne!(f & PROF_FOREGROUND_PRIORITY, 0);
             assert_eq!(compute_worker_count(f, false, false), 1);
         }
+    }
+
+    #[test]
+    fn assistivetouch_has_highest_system_priority_profile() {
+        let at = classify_process(
+            "/System/Library/CoreServices/AssistiveTouch.app/assistivetouchd",
+            "",
+            34,
+            false,
+            false,
+        );
+        assert_ne!(at & PROF_ASSISTIVE_TOUCH, 0);
+        assert_ne!(at & PROF_BOOT_CORE_SERVICE, 0);
+        assert_ne!(at & PROF_FOREGROUND_PRIORITY, 0);
+        assert_ne!(at & PROF_NEEDS_METAL_DEVICE, 0);
+        assert_eq!(at & PROF_USER_APP, 0);
+        assert_eq!(compute_worker_count(at, false, false), 24);
     }
 }

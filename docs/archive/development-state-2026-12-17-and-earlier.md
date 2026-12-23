@@ -448,7 +448,7 @@
      - 新增 `spawn_double_buffered_shard_pusher`（2-slot 令牌信号量 + 交替 `.ios-root-shard-{0,1}.tar`），后台双线程并发重叠 `hdc file send`（片 N+1）与 `tar -xmof`（片 N），并将 `pusher_handle.join()` 推迟至签名/安装/同步 `sysroot` 之后以最大化并发重叠；
      - 签名完成 `ioscache.hsp` 后后台并发执行 `hdc install -r ioscache-signed.hsp`，与 `sign_hap_native(iossystm.hsp)` 完全重叠。
    - **流式镜像消除 23s 前置重复提取（[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs) & [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)）**：
-     - 新增 `should_mirror_to_sysroot()`，在流式提取 RootFS 回调中直接把字体、CoreEmoji、Metal 着色器与 28 个 Framework 镜像落盘至 `sysroot/`，跳过 Pass 2 前置 23s 随机 APFS 提取（最后仅零 APFS 读取地从本地 `ios_root` 补齐本地暂存项）。
+     - 新增 `should_mirror_to_sysroot()`，在提取 RootFS 回调中直接把字体、CoreEmoji、Metal 着色器与 28 个 Framework 镜像落盘至 `sysroot/`，跳过 Pass 2 前置 23s 随机 APFS 提取（最后仅零 APFS 读取地从本地 `ios_root` 补齐本地暂存项）。
 2. **单测与真机 `更新 rootfs` 实测验收（`MRT-AL10`，`18:44:02` → `18:52:01`）**：
    - 宿主机单测：`ext/apfs --lib` **65 passed**、`tools/converter --lib` **91 passed**、`ohos-installer/rust` **2 passed**；
    - 真机「更新 rootfs」100% 0 报错完成（4 张组件卡全绿、`ios-root/Applications` **266** 个应用、峰值 `VmRSS = 489 MB`）：
@@ -519,7 +519,7 @@
    - **Toybox `tar -xf` 权限噪音与静默失败**：真机实测鸿蒙 `sharefs` 上 `tar -xf` 会对每个文件报 `tar: settime 0 ...: Operation not permitted`（25 万条错误且残留 474 MB `sysroot-files.tar`），且未校验 `tar` 退出码。
 2. **修复**：
    - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：`ioscache_so_ready` 改为识别 `.ioscache_overrides_v4_fast_svc_16k`（兼容旧 `.ioscache_overrides_v2`）；全部 5 处 `tar -xf` 升级为 `tar -xmof` 并校验 `HM_TAR_OK`；新增 `invalidate_device_lsd_and_legacy_staged_apps()` 在全量/RootFS 更新后清理过期 `.csstore`、`LastBuildInfo.plist` 及遗留 `private/var/staged_system_apps/*.app`。
-   - [ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)：APFS 遍历直接将 `private/var/staged_system_apps` / `var/staged_system_apps` 重映射至 `Applications`，流式提取与本地 Pass 3 编译自动覆盖全部 53 个可卸载系统应用与壁纸扩展。
+   - [ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)：APFS 遍历直接将 `private/var/staged_system_apps` / `var/staged_system_apps` 重映射至 `Applications`，提取与本地 Pass 3 编译自动覆盖全部 53 个可卸载系统应用与壁纸扩展。
    - [ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs) & [mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)：`needs_local_ios_root_stage` 补全 `System/Applications`，加固 `usr/lib/dyld` 与 `libobjc-trampolines.dylib` 非零大小、虚拟软链与 `System/Cryptexes/OS/` 回退。
 
 ### 2026-12-16 避免更新运行时卸载 `harmonios` 主模块导致桌面图标移位
@@ -553,7 +553,7 @@
    - **三项协同加速**：
      1. **[reader.rs](file:///Users/oboard/Development/Harmonios/tools/installer/ext/aea-tools/src/reader.rs)**：新增 `AeaReader::get_segments_parallel(&mut self, keys)`，串行批量读密文后用 `rayon` 多核并行做 AES-256-GCM + LZFSE + SHA-256 校验；`get_segment` 预分配 `Vec::with_capacity(expected_size)`。
      2. **[aea_decrypt.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/aea_decrypt.rs)**：`AeaRandomAccess` 分段缓存提升至 48 MiB，新增自适应顺序预取（顺序扫盘或多段读取触发最多 8 段 `get_segments_parallel` 并行解码；孤立随机 seek 仍只解 1 段不浪费 CPU）。
-     3. **[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)**：`ContainerSlice` 新增独立 8 MiB（2,048 × 4 KiB）Clock 块缓存专供 4 KiB 对齐的 APFS B-tree/OMAP/Fext 元数据读取，避免冲刷 AEA 数据缓存；`ApfsReader::extract_volume_streaming` 升级为全卷先扫目录索引 → 全局按 `oid` 排序 → 单趟顺序流式提取，彻底消除跨批重复解密。
+     3. **[ipsw_fs.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ipsw_fs.rs)**：`ContainerSlice` 新增独立 8 MiB（2,048 × 4 KiB）Clock 块缓存专供 4 KiB 对齐的 APFS B-tree/OMAP/Fext 元数据读取，避免冲刷 AEA 数据缓存；`ApfsReader::extract_volume_streaming` 升级为全卷先扫目录索引 → 全局按 `oid` 排序 → 单趟顺序提取，彻底消除跨批重复解密。
 2. **支持单独更新 `ioscache` / `rootfs` / `runtime` / `app`**：
    - **[mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)**：新增 `rebuild_ioscache_from_ipsw()`（直连 AEA 按需挂载，零 6 GB DMG，强制重建 `libhm_ioscache.so`、`cache-data.pack`、`cache-info.json` 及 `libhm_iosboot.so`）。
    - **[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)**：新增 `build_rootfs_only_from_ipsw_streaming()`（复用本地 `libhm_ioscache.so`，跳过缓存重建，仅流式直写 RootFS 分片并构建 `iossystm-unsigned.hsp`）。
@@ -2139,7 +2139,7 @@
 完成桌面安装器三项关键修复与体验升级，并重新打包验证 macOS arm64 `.dmg` 与 Windows x64 `.zip`：
 1. **自维护纯 Rust APFS 库支持 iOS 27 Sealed Volume（`tools/converter/ext/apfs/`、`tools/converter/src/toolkit/ipsw_fs.rs`）**：
    - 修复 Windows / macOS 62% 报错 `no dyld shared cache or usr/lib/dyld found in APFS image`：基于 MIT 开源 `Dil4rd/dpp` (`apfs 0.5.0`) 内部化维护并补齐 Apple Sealed Volume 三条规则：（a）`BTNODE_NOHEADER | BTNODE_HASHED` 节点跳过 Fletcher-64 校验；（b）根节点相对子节点 OID（`child_oid + apfs_root_tree_oid`）；（c）物理 `fext_tree_oid`（APSB 偏移 1032）文件 extent 查表。
-   - 用 `apfs::ApfsVolume` + `ContainerSlice` 流式提取（`read_file_to`）替换 445 行手写 APFS 解析逻辑，恒定内存即可读取 1.22 GB `dyld_shared_cache_arm64e.symbols`。
+   - 用 `apfs::ApfsVolume` + `ContainerSlice` 提取（`read_file_to`）替换 445 行手写 APFS 解析逻辑，恒定内存即可读取 1.22 GB `dyld_shared_cache_arm64e.symbols`。
    - 经 Apple CDN 真实 iOS 27.0 (`24A437`) 线上 HTTP Range 集成测试（`inspects_real_ios27_apfs_layout_via_cdn_range`）验证：完整枚举全部 80 个 `dyld_shared_cache_arm64e*` 文件并读取合法头 `dyld_v1  arm64e\0`。
 2. **修复 70% `instruction mismatch at 0x1806d8d68`（`tools/converter/src/toolkit/cache_pack.rs`、`tools/installer/ext/harmonios-installer-native/src/backend.rs`）**：
    - `cache_pack.rs`：`PacMode::Strip` 下补丁校验兼容 PAC-strip 后等价指令（`0xd503237f` `PACIBSP` ↔ `0xd503201f` `NOP`）及已满足状态的撤回补丁；
@@ -2602,7 +2602,7 @@
    - 安装器全部图标替换为 `github:huacnlee/nsh-icon`（`nsh-icon` v0.2.4 + `nsh-icon-lucide` v0.2.4），彻底移除 `tools/installer/src/icons.tsx` 中的手绘 `<Canvas>` 图形；
    - `nsh check tools/installer` 0 errors，`nsh test tools/installer` **3 passed / 0 failed**（覆盖 4 步全流转、无线连接展开、3 步签名向导、iOS 27 列表 + Others 与虚线框点选）；`tools/converter` `cargo test --bin harmonios` **69 passed / 0 failed**（含新增 `inspects_tipa_archive_identically_to_ipa`）；
    - 重新打包并校验 `tools/installer/dist/macos/Harmonios Installer.app` 与 `tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`47 MB`，SHA-256 `d00917b5797d33202cf8bef8bc43f0bf602ee422367b98a603f85bfe09363d03`）；
-   - **Windows x64 独立安装包在本机 macOS 交叉编译完成**：修复 `runtime/src/darwin.rs` 中 `dispatch_pipe` 缺失 `#[cfg(unix)]` 导致的 Windows MSVC 链接缺失 `pipe` 符号问题；通过 `nsh package --target windows`（`cargo-xwin` + `x86_64-pc-windows-msvc`）交叉编译出原生 `Harmonios Installer.exe`（`37 MB` PE32+ GUI x86-64），从华为云 OpenHarmony 7.0 SDK 流式提取官方 `hdc.exe`（`5.5 MB` PE32+）与 `libusb_shared.dll`（`198 KB` PE32+ DLL），嵌入 4 个 HAP/HSP 运行时模板与 `hap-sign-tool.jar`，生成绿色免安装压缩包 `tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`44 MB`，`unzip -t` 通过，SHA-256 `bda54ecf352343e9f664273f7bb5b92a95645474f2dbc7ed2611a9d3c8e312e1`）。边界：Windows 真机 GUI 启动与 Inno Setup `.exe` 向导安装包需在 Windows 机器或 GitHub Actions `windows-latest` 上运行验收。
+   - **Windows x64 独立安装包在本机 macOS 交叉编译完成**：修复 `runtime/src/darwin.rs` 中 `dispatch_pipe` 缺失 `#[cfg(unix)]` 导致的 Windows MSVC 链接缺失 `pipe` 符号问题；通过 `nsh package --target windows`（`cargo-xwin` + `x86_64-pc-windows-msvc`）交叉编译出原生 `Harmonios Installer.exe`（`37 MB` PE32+ GUI x86-64），从华为云 OpenHarmony 7.0 SDK 提取官方 `hdc.exe`（`5.5 MB` PE32+）与 `libusb_shared.dll`（`198 KB` PE32+ DLL），嵌入 4 个 HAP/HSP 运行时模板与 `hap-sign-tool.jar`，生成绿色免安装压缩包 `tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`44 MB`，`unzip -t` 通过，SHA-256 `bda54ecf352343e9f664273f7bb5b92a95645474f2dbc7ed2611a9d3c8e312e1`）。边界：Windows 真机 GUI 启动与 Inno Setup `.exe` 向导安装包需在 Windows 机器或 GitHub Actions `windows-latest` 上运行验收。
 
 ### 2026-12-06 Harmonios Installer 独立分发安装包（内置 HAP/HSP 运行时，macOS `.dmg` 已实测构建 + Windows 安装包脚本与 CI）
 

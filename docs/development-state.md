@@ -1,3 +1,111 @@
+### 2026-12-23 watchOS 27.2 真机成功亮出实时表盘（`MRT-AL10` `v1001332`）
+
+- **真机实证里程碑（`10.0.0.140:37269` `MRT-AL10`, `Watch7,1` / watchOS `27.2` `24S118`）**：
+  - 部署校验：`harmonios payloadSha256=3881bf6abc7a0f2b`、`hmruntime payloadSha256=01c53a6340937bc2`、`hmc_e663 payloadSha256=18f875b084b58b8c+f2129dfc17b11c0a`、`hms_e663 payloadSha256=50cdfc2230811260`。
+  - **根因定位与修复（`CoreImage +0x2c1894` 并发崩溃）**：
+    - 根因：在 Apple Silicon / iOS 27 / watchOS 27 上，`-[CIContext initWithOptions:]` 传入 `software_renderer: YES` 仍会创建 Metal 后端（`isMetalBased = True`）；`DeviceNewLibraryWithURL` 拒绝加载 `CoreImage.framework/ci_*.metallib` 后，`CI::MetalContext` vtable 槽 `0x278` 返回 `NULL`，4 个并发 `CoreImage` 工作线程同时在 `CoreImage +0x2c1894`（`str d0, [x8, #0x28]`）触发 `SIGSEGV addr=0x28`，导致 `ClockFace` 主线程永久卡死在 `dispatch_group_wait`，无法提交首帧。
+    - 修复（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）：在 `InstallCoreImageSoftwareGuard` 中通过 `SwizzleInstanceMethod` / `SwizzleClassMethod` 将 `CIContext` 的 `initWithOptions:`、`initWithMTLDevice:options:`、`initWithMTLCommandQueue:options:`、`internalContextWithMTLDevice:options:`、`internalContextWithMTLCommandQueue:options:` 与 `contextWithMTL*` 全部重定向到 `+[CIContext internalSWContextWithOptions:]` + `-[CIContext _initWithInternalRepresentation:]` / `+[CIContext softwareContextWithOptions:]`，真正创建 `isMetalBased = False` 的 CPU `CI::SWContext`。
+  - **修复 `ClockFace` 渲染后被 VPM Lifecycle 误驱逐与 `CommCenterGizmo` 禁用**：
+    - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：将 `ClockFace.app/ClockFace` 与 `Carousel.app/Carousel` 加入 VPM Lifecycle（`pressure-bg-app`）与 RSS Jetsam 保护白名单。
+    - [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)：将 `com.apple.CommCenterGizmo` 加入 `WATCH_DISABLED_LABELS`。
+  - **真机验证证据**：
+    - `ClockFace`（`pid=82`）零 `CoreImage` 崩溃完成首帧表盘渲染，`Carousel` 撤下启动苹果 Logo，`backboardd scanout` 持续刷新超过 **300 帧**（`352x430 stride=1536 status=frame-presented`）。
+    - `VPM Lifecycle` 正常回收后台 `Siri AI`/`NanoTimer`/`NanoMusic`，`ClockFace`（`pid=82`）跨多轮（`r=8..10`）持久存活。
+    - 真机截屏确认 `Apple Watch Series 9 · 41mm` 3D 表壳中央清晰显示实时金色表盘（时间由 `15:34` 实时走字至 `15:40`）与三枚底部复杂功能图标，并成功切换进入 watchOS 蜂窝应用网格（体能训练、信息、健身记录圆环、心率、音乐、计时器）；该真机实拍已合入 README 主图 [showcase-grid.png](file:///Users/oboard/Development/Harmonios/docs/public/showcase-grid.png)。
+
+### 2026-12-23 watchOS 27.2 首帧居中出图、安装器状态实时刷新与 `Carousel` 懒加载补全（`MRT-AL10` `v1001326`）
+
+- **真机实证突破**：
+  1. **watchOS `hmc_e663` v7 缓存生效，首次成功出图**：
+     - 升级 `IOSCACHE_STAMP_NAME` 至 `.ioscache_overrides_v7_watchos_cmr_16k`（仅对 watchOS 强制重建，保持 iOS v6 兼容），真机重建并安装 `hmc_e663`（`payloadSha256=e2d45766d5ba393c+f2129dfc17b11c0a`）后，`containermanagerd`（`0x9011afa0`）与 `Carousel`（`0x4810xxxx`）缺页归零，`backboardd` 首次完成 `IOMobileFramebuffer` `SwapEnd` 并正常输出 Apple 启动画面。
+  2. **修复苹果 Logo 偏左上角（[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）**：
+     - 根因：`aboutToAppear()` 未提前检测 `active_vm.json` / watchOS，首帧挂载手机全屏 `XComponent`（`1272×2860`）并将手机分辨率传给 `startIosSimulator()`，导致 `backboardd` 创建手机比例 `804×1808` framebuffer，watchOS 按手表尺寸（`352×430`）绘制的 Logo 落在左上角。
+     - 修复：在 `aboutToAppear()` 中预判 watchOS 机型，首帧直接挂载 WatchCase `XComponent`（`868×1061`），并向 `startIosSimulator()` 传入对应 Apple Watch 原生分辨率与 PPI（41mm `352×430 @ 326ppi` / 45mm `396×484 @ 326ppi` / Ultra 2 `410×502 @ 338ppi`, 60Hz），由 `ohos_swapchain` 线性放大铺满表盘。
+     - 真机验证（`harmonios payloadSha256=3881bf6abc7a0f2b`）：日志确认直接挂载 `868×1061`，`backboardd scanout frame=1..3 surface=1/2 352x430 stride=1536 ok=1 status=frame-presented`，截图确认苹果 Logo 完美居中显示在 `Apple Watch Series 9 · 41mm` 表盘中央。
+  3. **修复安装器缓存状态徽章未及时从黄变绿（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：
+     - 根因：6 个组件卡片外层包了 `@Builder private envGridCell(...)` 按值传参，ArkUI 不会在 `@State snapshot` 更新时触发局部重绘，仅在切 tab 重挂载时刷新。
+     - 修复：移除 `@Builder` 包装，改为直接实例化 `EnvGridCell({ ... })`，使 `@Prop ok` / `@Prop detail` 实时响应 `snapshot` 更新。
+  4. **补齐 watchOS 系统 Bundle 全量打包与 `rootfs.erofs` 虚拟 fd 懒加载（[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)、[objc_aot.cpp](file:///Users/oboard/Development/Harmonios/native/platform/objc_aot.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：
+     - 根因：`Carousel` 启动后 `dlopen(/System/Library/Carousel/SystemStates/SchoolMode.bundle/SchoolMode)` 触发 `F_ADDFILESIGS_RETURN errno=45`——一是 `needs_local_stage` / `collect_system_extension_execs` 此前仅覆盖少量白名单目录；二是 `rootfs.erofs` 打开的文件返回虚拟 fd（`fd >= 0x40000000`），`MatchEmbeddedFd` / `ResolveOrMatchEmbeddedFd` / `TryLazyLoadSystemAotBundle` 此前仅调用宿主 `fstat`/`pread`/`readlink`。
+     - 修复：`ios_system_prep.rs` 改为全量自动扫描 `/System/Library` 下所有含独立 Mach-O 的 `.bundle` 与 `.plugin`（单测 10/10 通过）；`objc_aot.cpp` 与 `vpm_simulator.cpp` 全面支持 `hm_rootfs_pack_is_fd` / `hm_rootfs_pack_fstat` / `hm_rootfs_pack_read`。
+     - 真机验证（`hmruntime payloadSha256=35d8698169fec522`、`hms_e663 payloadSha256=50cdfc2230811260`）：`Carousel` 连续成功懒加载 **41 个** watchOS 系统 bundle（含 `SchoolMode`、`WaterLock`、`SleepModeLock`、`NotificationCenter`、`Alerts`、`Plugins`），零 `errno=45`。
+  5. **watchOS `dyld_shared_cache` v8 全量保留（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)、[mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)）**：
+     - 根因：watchOS `dyld_shared_cache` 本身体积紧凑（v7 仅 1.4 GB，远小于 iOS 的 2.7 GB），但懒加载的 `SunspotAlertProvider.bundle` 调用了被裁剪的私有框架函数 `pcOff=0x589b3368`，恢复返回 `nil` 后触发 `-[__NSArrayM insertObject:atIndex:]: object cannot be nil`。
+     - 修复：watchOS 缓存（检测到 `Carousel.framework`）改为 100% 全量保留 `c.images` 所有镜像，版本戳升至 `v8`（不影响手机端 iOS 缓存；单测 9/9 通过）。
+     - 真机验证（`hmc_e663 payloadSha256=18f875b084b58b8c+f2129dfc17b11c0a`）：**0 次 `Stripped dyld` 缺页**，`Carousel`（`pid=25`）与 `/Applications/ClockFace.app/ClockFace`（`pid=82`）均无崩溃完成初始化、注册共享 Vulkan `MTLDevice` 并进入主 `CFRunLoopRun`；同时 `ClockFace` 成功懒加载 4 个 `ComplicationBundles` 与 `SleepModeFace.bundle`。
+  6. **对齐 `iDroid` watchOS 背光与守护进程策略并定位 `ClockFace` 首帧卡点（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）**：
+     - 对齐 `external_refs/iDroid`：watchOS 跳过 LCD 专属 `AppleARMBacklight` 节点，补齐 `WATCH_DISABLED_LABELS`（禁用 `locationd`/`passd`/`healthlited` 等），并将 `Carousel` 纳入 `mach_hub` 前台请求者与 `ROLE_SPRINGBOARD`；已部署 `hmruntime`（`payloadSha256=f0288b200e4bbc91`）。
+     - **真机实证与下一卡点定位**：去除 `AppleARMBacklight` 后，`ClockFace`（`pid=82`）首次推进到打开 `IOCoreSurfaceRoot`（`14:59:05.784`）准备渲染表盘首帧；但 67ms 后 4 个并发 `CoreImage` 工作线程同时在 `CoreImage +0x2c1894`（`str d0, [x8, #0x28]`，`x8=0`，`SIGSEGV addr=0x28`）崩溃，导致 `ClockFace` 主线程永久卡在 `CoreImage +0x1fd054`（`dispatch_group_wait` / `sys=375`），无法提交首帧，`Carousel` 因而一直等待而未撤下苹果 Logo。下一步需反汇编 `CoreImage +0x2c1894` 定位 `x8=0` 根因并修复，再验证真机表盘出图与 Digital Crown 交互。
+
+### 2026-12-23 在 macOS `arm64` 实测加载真实 iOS 27.3 `dyld_shared_cache_arm64e` 并进入 Apple `dyld`（`hm-emulator --cache`）
+
+- **资产提取（均在 `.gitignore` 的 `artifacts/` 下）**：
+  - 从 `fun.oboard.harmonios.installer` 沙箱 `data/storage/el2/base/haps/entry/files/ipsw_downloads/` 拉取 `iPhone14,8_27.3_24C69_Restore.ipsw`（`11G`）。
+  - 从 `fun.oboard.harmonios` 沙箱拉取 `cache-data.pack`（`2.3G`, `HMDATA01`, `uuid=3530c0a00a3e381199eee499e34f2e4c`）、`cache-info.json`（`osVersion=1770240 / 27.3.0`）、`usr/lib/dyld`、`usr/lib/libobjc-trampolines.dylib`、`sbin/launchd`。
+  - 使用 `ipsw fw aea` 解密并只读挂载 `SystemOS`（`141-81573-109.dmg`, `6.0G`）至 `/tmp/hm_ios273_sysos`，获得完整 87 个 subcache 的 `dyld_shared_cache_arm64e`（已删除冗余 `.dmg.aea`）。
+- **公共 Rust 内核新增与打通**：
+  - [erofs.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/erofs.rs)：零依赖标准 Linux EROFS v1 只读读取器（`FLAT_PLAIN` + `FLAT_INLINE`）。
+  - [cache.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/cache.rs)：`CacheInfo`、`CacheDataPackHeader`（`HMDATA01`）、`LoadedSharedCache::load`（全量 subcache 映射、v5 slide rebase、`svc`/`mrs` 桥接、`arm64e` PAC 剥离、TPRO/`.dylddata` `max=3` 写权限保留、尾页可读填充）与 `cache_vm_protect`。
+  - [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs)、[guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs)、[signals.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/signals.rs)：接入 `--cache`/`--cache-info`/`--exe-path`、`argv[0]`、`shared_region_base = cache.base`、`hm_process_tsd_base` 读取、`ENOSYS` 回填恢复与 `HM_TRACE_TRAPS=1` 陷入追踪。
+- **验证证据**：
+  - `cargo test --manifest-path runtime/Cargo.toml --lib host::`：**9 passed; 0 failed**。
+  - `hm-emulator --release` 加载真实 iOS 27.3 `dyld_shared_cache_arm64e`：`subcaches=87`, `maps=119`, `rebased=32,703,001`, `bridged=42,191`, `pacStripped=50,605,641`，成功进入 Apple `dyld`（`cache+0x4889f0`）并依次跑通：
+    1. `task_self_trap (-28)` → `0x103`
+    2. `mach_reply_port (-26)` → `0x503`
+    3. `thread_selfid (372)` → `0x...`
+    4. `thread_set_tsd_base (0x80000000)` → `0x706de0e960`
+    5. `CrossarchTrap (38)` × 2 → `ENOTSUP`
+    6. `SYS_shared_region_check_np (294)` → `0`（返回 `cache.base`）
+    7. `mach_port_mod_refs (-19)` → `0`
+  - **同日跟进修复 `runtime/src/host/posix.rs::vm_map` `VM_FLAGS_ANYWHERE` 语义反转 bug**：
+    - `HM_PROBE_4CC664=1` 诊断探针首次打出真实 iOS 27.3 `dyld` `stderr`：`Assertion failed: (0 && "vm_allocate failed"), function vm_allocate_bytes, file Allocator.cpp, line 543.`，定位到 `posix.rs::vm_map` 误将 `flags & 1`（Darwin `VM_FLAGS_ANYWHERE=1`）当成 `MAP_FIXED`，导致 `MachVmMap (-15)` 与 `MachVmAllocate (-10)` 全部返回 `ENOMEM (0xc)`。
+    - 修复为 `(flags & 1) == 0` 才加 `MAP_FIXED`，并在 `tools/emulator/src/guest.rs` 通过 `emulator_vm_map` 将新映射页注册至 `RegionTable`。
+    - 重跑验证：`MachVmMap (-15)` 成功返回 `0`，`dyld` 稳定运行 `79ms` 进入 `RuntimeState` 并解析 `sbin/launchd`（`bt[0]=cache+0x491f08, bt[1]=cache+0x4875d0`），推进至新停点 `SIGSEGV addr=0xe` 于 `cache+0x48e9d0`（`ldrb w8, [x0, #0xe]`, `x0=0`, `x1=0x101bd4ef0`）。
+    - 解码 `cache+0x48c9a4..0x48c9e8` 与 `cache+0x48e9d0` 确认 `dyld_cache_header+0x1f0` 尾页需携带 16 字节 magic `"dyld_data    v1\0"`；在 [cache.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/cache.rs) 填充该 magic 后，`cache+0x48e9d0` 故障消除，调用链推进至 `bt[0]=cache+0x4901fc, bt[1]=cache+0x491f08, bt[2]=cache+0x4875d0`，新停点为 `SIGSEGV addr=0x0` 于 `cache+0x484f04`（`lr=+0x48ee58`, `ldr q0, [x1]`, `x1=0`，读取 `dyld_data` 后续偏移字段）。
+  - **当前停点（下一步待排查）**：常规路径停在 `cache+0x4cc664`（`prev==0`）；`HM_PROBE_4CC664=1` + `"dyld_data    v1\0"` 后推进至 `cache+0x484f04`（`x1=0`）。
+
+### 2026-12-23 将桌面模拟器公共宿主内核迁入 `runtime/src/host/` 并搭建参考 `inspector` 的 `nsh` Mirroring GUI
+
+- **已完成并验证**：
+  1. **公共 Rust 内核 `runtime/src/host/`**：
+     - [mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/mod.rs)：`BRK_*` 常量、`bridge_instruction`、`pac_class`、`host_protection`、`darwin_error`/`darwin_errno`、`fill_darwin_stat`。
+     - [memory.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/memory.rs)：无锁信号安全 `RegionTable`、`reserve`/`map_fixed`/`protect`/`flush_instruction_cache`。
+     - [trap.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/trap.rs)：无锁 `TrapTable`、`Stop`、`Site`、`class_label`、`now_nanos`。
+     - [image.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/image.rs)：双遍 Mach-O 加载、chained-fixup rebase、指令桥接、`arm64e` PAC 剥离（修复原过期单测 `refuses_arm64e` 为 `strips_arm64e_pac_instructions`）。
+     - [posix.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/posix.rs)：`clock`、`open`、`close`、`duplicate`、`read`、`write`、`seek`、`sync`、`truncate`、`readlink`、`read_directory`、`mutate`、`stat`、`vm_map`、`map_file`、`vm_reallocate`、`vm_deallocate`、`fill_entropy`、`install_posix_callbacks`。
+     - [framebuffer.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/framebuffer.rs) + [session.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/session.rs)：CPU RGBA 帧缓冲、纯 Rust BMP 编码器、内置 `127.0.0.1` HTTP 镜像服务（`/meta.json`、`/frame.bmp?seq=N`）与统一 `EmulatorSession`（支持 iPhone `1272×2860` / Apple Watch `868×1061`）。
+  2. **瘦身 [tools/emulator](file:///Users/oboard/Development/Harmonios/tools/emulator)**：删除重复的 `image.rs`，`backend.rs`/`signals.rs`/`guest.rs` 复用 `harmonios_runtime::host`。
+  3. **桌面 Mirroring GUI（[tools/emulator/gui](file:///Users/oboard/Development/Harmonios/tools/emulator/gui)）**：参考 `tools/inspector` 的 `MirroringView` 实现隐藏式 38px 顶栏、钛金属表壳/边框、双缓冲镜像画面、点击/长按/滑动轨迹叠加与波纹反馈、Home Indicator、置顶、iPhone/Watch 切换、Mach-O 运行栏与可折叠控制台抽屉；原生扩展 `harmonios-emulator-native` 直接依赖 `harmonios_runtime::host`。
+- **验证证据（macOS `arm64`, 目标版本 `iOS 27.3`）**：
+  - `cargo test --manifest-path runtime/Cargo.toml --lib host::`：**7 passed; 0 failed**。
+  - `hm-emulator` 实测 3 个 `LC_BUILD_VERSION minos 27.3` Mach-O 可执行文件：
+    - `syscall_probe`（`arm64`）：`status=returned`, `returned=0`, `traps=23`, `tlsTraps=1`, `clock_ok=1`。
+    - `pac_probe`（`arm64e`）：`status=returned`, `returned=0`, `arm64e=true`, `pacStripped=10`。
+    - `unhandled_trap`（`arm64`）：`status=stopped`, `stop=unhandled-trap`, `stopPc=0x100004028`, `console="before-unhandled-trap\n"`, `exit=1`。
+  - `cd tools/emulator/gui && nsh check`：通过（exit code `0`）。
+- **明确边界**：当前 Mac 无本地 IPSW / `dyld_shared_cache` / `rootfs.erofs`，尚不能启动完整 SpringBoard/UIKit；完整桌面图形系统仍待后续接入共享缓存与 `rootfs.erofs` 加载及 GPU/Metal 呈现。
+
+### 2026-12-23 参考 `external_refs/iDroid` 完善 watchOS 界面/内核支持并定位 `containermanagerd` 断连根因（`MRT-AL10` `v1001325`）
+
+- **已完成并验证**：
+  1. **watchOS 系统 Persona、`AppleKeyStore` 解锁状态与守护进程列表（[sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）**：
+     - 新增 `sysctl::is_watchos()` 与 `PERSONA_SYSTEM_ID (99, type=4, "system")`，在 watchOS 下对无 persona 进程默认回退至 `PERSONA_SYSTEM_ID`，并将 `PERSONA_MOBILE_ID (1000)` 唯一串对齐为 `"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5"`；真机确认 `persona(494)` 由 `ESRCH (3)` 变为 `0 (OK)`。
+     - 补齐 `AppleKeyStore` selector `17`（`aks_get_device_state`）与 `35`（`aks_get_extended_device_state`），返回无密码解锁 DER SET（`sls=3`）。
+     - watchOS 保留自身守护进程（`nanoprefsyncd.2`/`wcd`/`pairedsyncd`/`bulletindistributord`/`nanophone`/`companioninferenceserviced`/`nanotimekitcompaniond`/`watchpresenced`），禁用断言 125/3 Mach timebase 的 `com.apple.healthlited`；`EAGER_CORE_BOOT_LABELS` 与 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 同步纳入 `Carousel`。
+     - watchOS 下跳过手机专属运动传感器 HID 服务（`orientation`/`accel`/`gyro`/`compass`/`devicemotion`），真机确认 `backboardd` `SimHidMatchNotif` 由 `total=7` 降为 `total=2`（`touchscreen` + `buttons`）。
+  2. **Digital Crown 真实 HID Scroll（`kIOHIDEventTypeScroll = 6`）全链路 + 3D WatchCase 表壳升级**：
+     - 全栈打通 [scroll.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/hid/scroll.rs) → [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)（`hm_iokit_hid_scroll` 投递至 `(USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL)`）→ [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) → [napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp)（`dispatchIosSimulatorScroll`）。
+     - 升级 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 的 3D WatchCase：支持 3D 倾斜与双击/按钮回正、拉丝铝表框与立体阴影、弧面运动表带（7 色 + 5 孔）、Digital Crown 旋转滚花 + 惯性滑行 + 震动刻度反馈 + 短按/长按 `USAGE_HOME`、侧边按钮 `USAGE_POWER`；真机已部署（`harmonios payloadSha256=c7b1701b41c4350a`）并截图确认。
+  3. **推荐 IPSW 更新（[IpswCatalog.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/IpswCatalog.ets)、[InstallerBridge.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/InstallerBridge.ets)）**：
+     - iOS 推荐版本切换为 `27.3`（`24C69`），watchOS 默认/推荐版本切换为 `27.2`（`24S118`）。
+  4. **定位并修复 watchOS `containermanagerd` 丢弃全部客户端回复与 `Carousel` 缺页根因（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)）**：
+     - **真机根因实证（`probe` 动态追踪 + `HarmoniosSignal` 日志）**：旧版 `hmc_e663` 打包时，`ContainerManagerCommon`、`Carousel`、`NanoTimeKit`、`ClockKit`、`PepperUICore`、`WatchKit`、`Dyld`、`HIDPreferences` 未在 `RUNTIME_SERVICE_IMAGES` 中，导致 `stubs()` 未扫描其对 `/usr/lib/objc/libobjcMsgSend*.dylib` 的 `BL` 目标，剥离了 `0x9011afa0`（`libobjcMsgSend13.dylib`：`-[MCMResultPromise initWithCompletion:]`，命中 380 次）及 `0x4810d160` 等 7 个 `Carousel` stub 页（`libobjcMsgSend8.dylib`）。运行时 `signal.cpp` 捕获缺页并返回 `x0 = 0 (nil)`，使 `MCMReply.resultPromise == nil`，`-[MCMReply send]` 跳过 `_send` 并直接 `mach_port_deallocate` 丢弃 `send_once` 回复端口，连带导致 `lsd`/`backboardd`/`pkd`/`bluetoothd` 循环崩溃。
+     - **修复**：在 [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs) 将 `ContainerManager*`/`Dyld`/`HIDPreferences`/`AppleSPUHIDStatistics` 加入 `RUNTIME_SERVICE_IMAGES`，并新增 `WATCHOS_SERVICE_IMAGES`（检测 `Carousel.framework` 时自动纳入 `Carousel*`/`NanoTimeKit`/`ClockKit*`/`PepperUICore`/`WatchKit` 及 `NanoTimeKit/FaceBundles`、`Carousel/ControlCenter`）。
+- **单元测试与部署状态（`MRT-AL10`, `v1001325`）**：
+  - 单测全部通过：`darwin::hid::scroll::tests`（1/1）、`darwin::iokit_sim::tests`（16/16）、`toolkit::cache_pack::tests`（8/8）。
+  - 已部署清理诊断日志后的 `hmruntime`（`payloadSha256=ca27a232f32205f5`）、`harmonios`（`payloadSha256=c7b1701b41c4350a`）与新版 `ohos-installer`（`Installer-1001325-signed.hap`）。
+  - **待真机验证**：设备当前已安装的旧 `hmc_e663`（`payloadSha256=19439ca415e9ea32+f2129dfc17b11c0a`）仍缺上述 `libobjcMsgSend` stub 页，需使用刚安装的新版 `ohos-installer` 重新打包/安装一次 watchOS 缓存模块 `hmc_e663`，再验证 `containermanagerd` 正常回复及 `Carousel` 表盘渲染与 Digital Crown 实机交互。
+
 ### 2026-12-23 修复《捣蛋猪》（Bad Piggies / Unity 2020）全链路启动崩溃、完成实机通关并优化至满帧 60 FPS（`MRT-AL10` `v1001304`）
 
 - **背景**：第三方 Unity 2020.3.39f1 商业游戏 `com.rovio.BadPiggies`（thin-shell + `UnityFramework.framework`）在 iOS 27.3（`24C69`）上连续暴露 4 个运行时阻塞问题，启动后崩溃或卡死；修复后首关实机帧率仅 31–39 fps，需排查并提升至 60fps+。
