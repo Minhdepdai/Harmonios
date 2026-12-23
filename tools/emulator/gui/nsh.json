@@ -1,0 +1,30 @@
+{
+  "name": "Harmonios Emulator",
+  "id": "org.harmonios.emulator",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "dark",
+  "window": {
+    "title": "Harmonios Emulator",
+    "titleBar": {
+      "style": "hidden",
+      "height": 38
+    }
+  },
+  "capabilities": {
+    "network": {
+      "hosts": [
+        "127.0.0.1",
+        "localhost"
+      ]
+    },
+    "clipboard": true,
+    "application": true,
+    "windows": true
+  },
+  "dependencies": {
+    "harmonios-emulator-native": {
+      "path": "ext/harmonios-emulator-native"
+    }
+  }
+}

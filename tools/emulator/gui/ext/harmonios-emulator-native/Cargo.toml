@@ -1,0 +1,13 @@
+[package]
+name = "harmonios-emulator-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+harmonios-runtime = { path = "../../../../../runtime", default-features = false }
+nsh-core = "0.8.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -10,6 +10,8 @@ pub mod frame_diagnostics;
 mod frame_schedule;
 pub mod graphic_icon_table;
 pub mod guest_semantics;
+#[cfg(unix)]
+pub mod host;
 pub mod ios_apps;
 pub mod iosurface;
 pub mod mach;

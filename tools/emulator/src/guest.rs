@@ -13,6 +13,10 @@ use crate::backend::Backend;
 use crate::image::Image;
 use crate::recover;
 use crate::signals;
+use harmonios_runtime::host::trap::class_label;
+use harmonios_runtime::host::{LoadedSharedCache, Stop};
+use std::ffi::CString;
+use std::path::Path;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -148,17 +152,6 @@ impl Outcome {
     }
 }
 
-fn class_label(class: u8) -> &'static str {
-    match class {
-        1 => "syscall",
-        2 => "tls",
-        3 => "lock-abort",
-        4 => "dispatch-refused",
-        5 => "unhandled",
-        _ => "unknown",
-    }
-}
-
 pub fn run(image: &Image, backend: &Backend, max_traps: u64) -> Result<Outcome, String> {
     let _stack = signals::SignalStack::new()?;
     signals::reset(image, max_traps);
@@ -206,7 +199,7 @@ pub fn run(image: &Image, backend: &Backend, max_traps: u64) -> Result<Outcome, 
 
     let stop = signals::stop();
     let outcome = match (stop, returned) {
-        (signals::Stop::None, Some(value)) => Outcome {
+        (Stop::None, Some(value)) => Outcome {
             status: Status::Returned,
             returned: Some(value as i64),
             detail: String::new(),
@@ -224,6 +217,163 @@ pub fn run(image: &Image, backend: &Backend, max_traps: u64) -> Result<Outcome, 
         },
     };
     backend.note_traps(signals::trap_count());
+    Ok(outcome)
+}
+
+/// Boot a real iOS Mach-O executable (e.g. `/sbin/launchd`) through the mapped
+/// `dyld_shared_cache` and Apple's `dyld` entry point.
+pub fn run_dyld(
+    exe_file: &Path,
+    guest_exe_path: &str,
+    cache: &LoadedSharedCache,
+    backend: &Backend,
+    max_traps: u64,
+) -> Result<Outcome, String> {
+    let _stack = signals::SignalStack::new()?;
+    let exe_bytes = std::fs::read(exe_file)
+        .map_err(|e| format!("read {}: {e}", exe_file.display()))?;
+    let parsed = harmonios_runtime::macho::parse(&exe_bytes)?;
+    let loaded: Vec<_> = parsed
+        .segments
+        .iter()
+        .filter(|s| s.protection != 0 && s.name != "__PAGEZERO" && s.vm_size != 0)
+        .collect();
+    let pref = loaded
+        .iter()
+        .map(|s| s.vm_address)
+        .min()
+        .ok_or("executable has no loadable segments")?;
+    let span = loaded
+        .iter()
+        .map(|s| s.vm_address + s.vm_size - pref)
+        .max()
+        .ok_or("executable has no loadable segments")?;
+    let span = harmonios_runtime::host::memory::round_up_page(span);
+    let app_base = harmonios_runtime::host::memory::reserve(span)?;
+    for seg in &loaded {
+        let start = app_base + (seg.vm_address - pref);
+        let ptr = harmonios_runtime::host::memory::map_fixed(start, seg.vm_size, true)?;
+        if seg.file_size > 0 {
+            let src = &exe_bytes
+                [seg.file_offset as usize..(seg.file_offset + seg.file_size) as usize];
+            let lead = (start - (ptr as u64)) as usize;
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), (ptr as *mut u8).add(lead), src.len());
+            }
+        }
+        let exec = (seg.protection & 4) != 0;
+        let writ = (seg.protection & 2) != 0;
+        unsafe {
+            harmonios_runtime::host::memory::protect(
+                ptr,
+                seg.vm_size,
+                exec,
+                writ,
+            )?;
+        }
+    }
+
+    signals::reset_range(cache.base, cache.base + cache.region_size, max_traps);
+    signals::register_region(app_base, app_base + span, true);
+    signals::install()?;
+    set_process(backend.process());
+
+    let stack = GuestStack::new(GUEST_STACK_SIZE)?;
+    let stack_start = stack.top - GUEST_STACK_SIZE as u64;
+    let c_exe = CString::new(guest_exe_path).map_err(|e| e.to_string())?;
+    let argv = [c_exe.as_ptr()];
+    let mut sp_out = 0u64;
+    let rc = unsafe {
+        harmonios_runtime::bootstrap::hm_build_boot_stack_full(
+            stack_start as *mut u8,
+            GUEST_STACK_SIZE,
+            app_base,
+            c_exe.as_ptr(),
+            argv.as_ptr(),
+            argv.len(),
+            std::ptr::null(),
+            0,
+            &mut sp_out,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("hm_build_boot_stack_full failed: {rc}"));
+    }
+
+    unsafe {
+        harmonios_runtime::darwin::hm_process_set_vm_map(
+            backend.process(),
+            Some(emulator_vm_map),
+        );
+        harmonios_runtime::darwin::hm_process_set_memory(
+            backend.process(),
+            Some(crate::backend::copy_in),
+            Some(crate::backend::copy_out),
+            cache.base,
+        );
+        harmonios_runtime::darwin::hm_process_set_vm_protect(
+            backend.process(),
+            Some(harmonios_runtime::host::cache::cache_vm_protect),
+            cache as *const LoadedSharedCache as *const c_void,
+        );
+        harmonios_runtime::darwin::hm_process_set_resolve_file_id(
+            backend.process(),
+            Some(harmonios_runtime::host::cache::cache_resolve_file_id),
+        );
+        harmonios_runtime::darwin::hm_process_set_executable(
+            backend.process(),
+            c_exe.as_ptr(),
+            guest_exe_path.len(),
+        );
+        harmonios_runtime::darwin::hm_process_set_main_stack(
+            backend.process(),
+            stack.top,
+            GUEST_STACK_SIZE as u64,
+        );
+    }
+    let port = unsafe {
+        harmonios_runtime::darwin::hm_process_attach_thread(
+            backend.process(),
+            backend.process() as u64,
+            tsd_base(),
+        )
+    };
+    if port == 0 {
+        return Err("attach the guest root thread".into());
+    }
+
+    let started = std::time::Instant::now();
+    let recovered = unsafe { recover::protect() };
+    let returned = if recovered == 0 {
+        Some(unsafe { enter_guest(cache.dyld_entry, sp_out, app_base) })
+    } else {
+        None
+    };
+    let elapsed = started.elapsed();
+    unsafe {
+        harmonios_runtime::darwin::hm_process_detach_thread(backend.process());
+    }
+    let stop = signals::stop();
+    backend.note_traps(signals::trap_count());
+    let outcome = match (stop, returned) {
+        (Stop::None, Some(value)) => Outcome {
+            status: Status::Returned,
+            returned: Some(value as i64),
+            detail: String::new(),
+            elapsed,
+        },
+        _ => Outcome {
+            status: Status::Stopped,
+            returned: None,
+            detail: format!(
+                "{} at host pc {:#x} (cache+{:#x})",
+                signals::stop_label(),
+                signals::stop_pc(),
+                signals::stop_pc().wrapping_sub(cache.base)
+            ),
+            elapsed,
+        },
+    };
     Ok(outcome)
 }
 
@@ -287,4 +437,22 @@ extern "C" {
 
 unsafe fn enter_guest(entry: u64, stack: u64, header: u64) -> u64 {
     unsafe { hm_emulator_enter_guest(entry, stack, header) }
+}
+
+unsafe extern "C" fn emulator_vm_map(
+    context: *const c_void,
+    address: *mut u64,
+    size: u64,
+    mask: u64,
+    flags: u32,
+    protection: u32,
+) -> u32 {
+    let rc = unsafe {
+        harmonios_runtime::host::posix::vm_map(context, address, size, mask, flags, protection)
+    };
+    if rc == 0 && !address.is_null() {
+        let base = unsafe { *address };
+        crate::signals::register_region(base, base.saturating_add(size), (protection & 2) != 0);
+    }
+    rc
 }

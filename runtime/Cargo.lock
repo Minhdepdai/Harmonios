@@ -337,6 +337,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "harmonios-format",
+ "libc",
  "metal2vulkan",
  "metal2vulkan-runtime",
  "plist",

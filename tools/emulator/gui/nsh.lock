@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "harmonios-emulator-native",
+      "version": "0.1.0",
+      "path": "ext/harmonios-emulator-native",
+      "module": "harmonios-emulator-native"
+    }
+  ]
+}
