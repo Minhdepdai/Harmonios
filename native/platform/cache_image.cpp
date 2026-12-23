@@ -1448,10 +1448,12 @@ extern "C" uint32_t hm_guest_copy_in(const void *context, uint64_t address, uint
     if (!CanAccess(static_cast<const HmCacheImage *>(context), address, size, 1)) return 14;
     if (!size) return 0;
     if (gInSignalDepth > 0) {
+#if defined(__linux__)
         struct iovec local { bytes, size };
         struct iovec remote { reinterpret_cast<void *>(address), size };
         const ssize_t n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
         return (n == static_cast<ssize_t>(size)) ? 0 : 14;
+#endif
     }
     std::memcpy(bytes, reinterpret_cast<const void *>(address), size);
     return 0;

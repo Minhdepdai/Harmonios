@@ -3696,7 +3696,6 @@ unsafe fn hid_queue_write_bytes(
                 riovcnt: usize,
                 flags: usize,
             ) -> isize;
-            fn __errno_location() -> *mut i32;
         }
         let local = IoVec {
             iov_base: src.as_ptr() as *mut c_void,
@@ -3711,8 +3710,7 @@ unsafe fn hid_queue_write_bytes(
             return true;
         }
         let err = if written < 0 {
-            let p = __errno_location();
-            if p.is_null() { 0 } else { *p }
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
         } else {
             0
         };

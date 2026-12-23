@@ -34,6 +34,7 @@ fn native_network_loopback_and_darwin_abi() {
         .arg(root.join("tests/native_network.cpp"))
         .arg(root.join("native/platform/guest_network.cpp"))
         .arg(root.join("native/platform/guest_files.cpp"))
+        .arg(root.join("native/platform/rootfs_pack.cpp"))
         .arg("-o")
         .arg(&binary)
         .output()
