@@ -424,7 +424,27 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         eprintln!("{s}");
     }
     let process = crate::guest::process();
-    let result = unsafe { hm_darwin_dispatch(process, &mut frame) };
+    let is_dev_oslog = matches!(frame.number, 5 | 398)
+        && frame.arguments[0] != 0
+        && {
+            let mut path_buf = [0u8; 12];
+            for (i, b) in path_buf.iter_mut().enumerate() {
+                let v = unsafe { ((frame.arguments[0] + i as u64) as *const u8).read_volatile() };
+                *b = v;
+                if v == 0 {
+                    break;
+                }
+            }
+            path_buf.starts_with(b"/dev/oslog\0")
+        };
+    let result = if is_dev_oslog {
+        // Avoid falling through to macOS host /dev/oslog (crw------- _logd:_logd -> EACCES).
+        frame.result = [2, 0]; // ENOENT: logd handles ENOENT cleanly by skipping kernel buffer.
+        frame.nzcv |= CARRY as u64;
+        0
+    } else {
+        unsafe { hm_darwin_dispatch(process, &mut frame) }
+    };
     if crate::backend::PENDING_SETEXEC_UNWIND
         .swap(false, std::sync::atomic::Ordering::AcqRel)
         || PENDING_SETEXEC_UNWIND_TLS.with(|c| c.replace(false))
