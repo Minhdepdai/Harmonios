@@ -1,3 +1,340 @@
+### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）**修复 4 KiB 截断与缺失 `CoreFoundation.framework/Info.plist`，`SpringBoard` 突破 `FBSServiceMilestoneDataMigrationCompleted` 并推进至 `152.8k` traps**
+
+- **里程碑验证（`task-5773` / `task-5806` / `task-5847`，`--mode vpm` / `fork-cow-vpm`）**：
+  - `SpringBoard`（`pid=26`/`27`）traps：`85,180 → 114,266 → 152,886`。
+  - `hubMachMsgs`：`296 → 310 → 318`；`hubServices`：`28 → 32 → 33`。
+  - **`SpringBoard` 成功通过 `FBServiceFacilityServer` 并连续达成两个关键里程碑**：
+    - `[FBServiceFacilityServer] Milestone reached: FBSServiceMilestoneServicesInitialized`
+    - `[FBServiceFacilityServer] Milestone reached: FBSServiceMilestoneDataMigrationCompleted`
+  - 成功向 `launchd` check-in：`com.apple.frontboard.systemappservices`、`com.apple.posterboardui.services`、`com.apple.siri.activation.service`、`com.apple.usernotifications.systemservice`、`com.apple.controlcenter.remoteservice`。
+  - 成功打开 `AppleKeyStore`（`port=0x3903`）与 `IOPMrootDomain`（`port=0x3c03`）。
+- **两项根因修复**：
+  1. **修复桌面端 `read()`/`pread()` 4,096 字节截断（[posix.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/posix.rs)）**：`install_posix_callbacks` 之前未注册 `hm_process_set_file_read_into`，导致 [files.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/files.rs#L2065) 对所有 > 4 KiB 的文件读取走 4,096 字节栈缓冲并截断；`SpringBoard.app/Info.plist`（`6,737` B）因此解析失败报 `NSCocoaErrorDomain`，进而导致 `BSServicesConfiguration { Domains = (empty); }`。补齐 `read_into` 并注册后一次性通过 `FBServiceFacilityServer`。
+  2. **定位并临时补齐缺失的 `CoreFoundation.framework/Info.plist`**：`hm_run_bs4.log` / `hm_run_bs5.log` 确认 `libMobileGestaltExtensions.dylib+0x1748` → `Foundation+0xab490` → `CFBundleGetInfoDictionary(NULL)`（`cache+0x608984`）崩溃原因为 sysroot 缺失 `/System/Library/Frameworks/CoreFoundation.framework`（`hdc` 当前无法连通真机提取）。在 `/tmp/hm_ios273_var/System/Library/Frameworks/CoreFoundation.framework/Info.plist` 写入最小 iOS 27.3 二进制 `Info.plist` 后消除该崩溃。
+- **辅助诊断改动**：
+  - [inbox.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/inbox.rs#L77-L81)：在 `HM_TRACE_BOOTSTRAP` 下增加 `CFBundle`、`BSService`、`Info.plist` 过滤。
+  - [signals.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/signals.rs#L180-L182)：在 `HM_TRACE_BOOTSTRAP` 下输出 `FAULT` 寄存器与调用栈。
+- **下一卡点（已精确定位）**：
+  - `SpringBoard` 在 `FBSServiceMilestoneDataMigrationCompleted` 之后于 `FrontBoard.framework`（`cache+0x46d459d8`, `brk #0`）触发断言：
+    - `failure in registerSourceWithProcessHandle: of <FBWorkspaceEventDispatcher> (FBWorkspaceEventDispatcher.m) : invalid pid for <inert:[anon<SpringBoard>:-1]*>`
+  - `hm_run_bs6.log` 显示 `backboardd-exec` 与 `launchd` 多次尝试拉起 `com.apple.runningboardd` 及查找 `com.apple.runningboard`，但桌面端 `artifacts/ios273-sysroot/usr/libexec/` 暂未包含 `runningboardd` 二进制。下一步排查 `RBSProcessHandle` 返回 `inert / pid=-1` 的来源（补齐 `runningboardd` 进程或 `com.apple.runningboard` 服务应答）。
+
+### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）**定位 `SpringBoard` 收到全部 6 次 `0x9d8d` 后的精确断言：`FBServiceFacilityServer` `BSServicesConfiguration { Domains = (empty) }`**
+
+- **新定位（`task-5608` / `task-5621` / `task-5646`）**：
+  - 在 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs#L547-L558) 新增 `HM_TRACE_BOOTSTRAP` 门控 `[guest] main_unwound`，在 [inbox.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/inbox.rs#L76-L79) 新增 `"failure in"` 日志捕获。
+  - 抓到 `SpringBoard`（`pid=26`）在收齐 6 次 `0x9d8d` 后于 `FrontBoard.framework`（`cache+0x46d47b6c`, `brk #0`）触发断言并停入 `sleep(run_ms)`：
+    - `failure in sharedInstance of <FBServiceFacilityServer> (FBServiceFacilityServer.m) : must have a valid domain for com.apple.frontboard.system-service : bootstrapConfiguration = <BSServicesConfiguration> { Domains = (empty); }`
+  - `HM_TRACE_OPEN=1`（`task-5646`）确认 `artifacts/ios273-sysroot/System/Library/CoreServices/SpringBoard.app/Info.plist`（二进制 plist, `6737` B, 含完整 `BSServiceDomains.com.apple.frontboard` 与 `com.apple.frontboard.system-service`）已成功打开 4 次（`fd=5`/`fd=6`）。
+  - 反汇编 `BoardServices.framework`（`dyld_shared_cache_arm64e.03`, `0x78fd944..0x78fda7c`）确认 `BSServicesConfiguration` 支持从 `Info.plist` 或 `envp["BSServiceDomains"]` 读取（二者不可同时定义）。
+- **下一步**：排查 `BoardServices` 为何在 `Info.plist` 已打开后仍得到 `Domains = (empty)`（检查 `CFBundleCopyInfoDictionary` / `NSBundle.mainBundle` 返回值或 `BSServicesConfiguration` 加载路径），打通 `SpringBoard` 的 `FBServiceFacilityServer` → `0x9d0a` → `IOSurface` → 首帧 `SimFB SwapBegin`/`SwapEnd`。
+
+### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）**突破 `CoreBrightness` + `IOSurfaceRoot` + `CARenderServer` 竞态，`SpringBoard` 首次收到完整显示列表与全部 6 路显示详情并稳定存活 65s**
+
+- **里程碑验证（`task-5415` → `task-5440` → `task-5553` → `task-5565`，`--mode vpm` / `fork-cow-vpm`）**：
+  - **零崩溃、零 `guest-fault`、零 `unhandled-trap`、零 `SimThreadSwitchSpin`**！
+  - `backboardd-exec`（`pid=43`）与 `SpringBoard`（`pid=26`）双双稳定存活满 **65s（`exitCode: null`）**。
+  - `hubMachMsgs`: `190 → 221 → 302`（`fh29`: `296`）；`hubServices`: `12 → 17 → 28`。
+  - `backboardd-exec` 注册全部 7 个核心服务：`com.apple.iohideventsystem`、`com.apple.CARenderServer`、`com.apple.libEDR.Notification`、`com.apple.backboard.display.services`、`com.apple.backboard.hid.services`、`com.apple.backboard.oswatchdog`、`com.apple.backboard.watchdog`。
+  - **`SimIOServiceOpen: pid=43 cls=IOSurfaceRoot name=IOSurfaceRoot type=0x0 -> port=0xcf03`** 及 `IOPMrootDomain`、`IOMobileFramebufferShim`（3 次，`SimFB sel=88,57,18,15,22,8,29,33,74,72,25,12,79,27,17,84,50`）全部打通。
+  - **跨进程 `CARenderServer` 全链路成功**：`SpringBoard`（`pid=26`）首次收到 **`0x9d8c len=56 ool=1`**（显示列表）及 **全部 6 次 `0x9d8d len=532 ool=5`**（`LCD 804x1808` + Wireless 0..4 显示器详情）。
+- **本次三项根因修复**：
+  1. **`CoreBrightness` `CBDisplayModuleiOS` 崩溃（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L2841-L2868)）**：反汇编 `0x2308da51c..0x2308da570` 确认先读 `backlight-calibration-parameters["NitsToUserBrightnessTable"]`（`NSArray`），否则将 `backlight-marketing-table` 当作 `NSData` 字节流解析。补齐两项后彻底消除 `cache+0x405df4` (`lr=cache+0xb0897740`) `guest-fault`。
+  2. **`IOCoreSurfaceRoot` 匹配返回 `count=0`（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L1640-L1648)）**：`build_fallback_minimal_registry` 中 `IOSurfaceRoot` 节点补齐 `name = "IOCoreSurfaceRoot\0"` 与 `compatible = "IOCoreSurfaceRoot\0IOSurfaceRoot\0"`。
+  3. **`CARenderServer` `0xfb294002` 启动竞态（[main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs#L539-L553)）**：反汇编 `_XCASGetDisplayList`（`0x184339a60..0x184339a80`）确认 `QuartzCore` 在 `StartWindowServer` 完成前将 `0x1eb0203de` 置为 `1`，拒绝一切 `sender_pid != getpid()` 的 `0x9d28` 并返回 `0xfb294002`。让 `SpringBoard` 等待 `com.apple.backboard.watchdog` 注册完成后再启动，一次性通过。
+  4. **顺带补齐跨进程 `csops` 路径解析（[csops.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/csops.rs#L472-L506)）**：当 `vpm_proc::snapshot_pid(target_pid)` 在子进程内为空时，通过 `hub_sock_path()` + `HubRequest::ListProcesses` 解析兄弟进程可执行路径。
+- **下一步**：抓取 `SpringBoard`（`pid=26`）收到全部 6 次 `0x9d8d` 后的实时 `sample` 调用栈，打通其 `0x9d0a` 注册、`IOSurface` 分配及首帧 `SimFB SwapBegin` / `SwapEnd` 输出到 `/tmp/hm_ios273_ipc/surfaces/`，并清理临时 `[csops]` 诊断日志。
+
+### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）**彻底解决 `firehose_buffer_t` 死循环，`backboardd-exec` 完成 `StartWindowServer`（`LCD 804x1808`）并注册 `com.apple.CARenderServer`**
+
+- **里程碑验证（`task-5220` / `task-5231`，`--mode vpm` / `fork-cow-vpm`）**：
+  - **零 `SimThreadSwitchSpin`**，`hubMachMsgs: 135 → 190`，`hubServices: 10 → 12`。
+  - `backboardd-exec`（`pid=43`）完整通过 `IOMobileFramebufferShim`（`SimFB sel=88, 57, 18, 15, 22, 8, 29, 33, 74, 72`）并创建主显示：
+    - `StartWindowServer: main display info: CAWindowServerDisplay:0x10ccd1360 size:{804,1808} scale:1 ... <CADisplay:LCD primary>`
+    - `CoreBrightness displays: ( "<CAWindowServerDisplay:0x10ccd1360 LCD 804x1808>", ... )`
+    - **`svc_owner register com.apple.CARenderServer -> 43:0x9c07`**
+  - 跨进程 `0x9d28 -> 0x9d8c`：`pid=43` 自检返回 **`len=56 ool=1`**；`SpringBoard`（`pid=26`）在 `fh15` 保持存活（`exitCode: null`），但收到 `len=36 ool=0`。
+- **根因修复（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L3818-L3860)）**：
+  - 反汇编 `0x1af730930..0x1af7309ec` 确认完整 `firehose_buffer_t` 协议：客户端 `0x1af72fc90` 写 `cid` 入环，`0x1af730930` 按 `mem_tail`/`io_tail` 弹出并写回 `(gen + 0x40) | 0`。
+  - 将 `0x2d51`/`0x2d52` 回收逻辑重构为**纯只读连续计数**（从 `mem_head`/`io_head` 起统计已填充 `cid != 0` 的连续槽位数，`new = old + ready`，零修改 ring 槽位），实测 `fh-reclaim`: `old=(4,0) ready=(1,3) new=(5,3)` → `(5,6)` → `(7,9)` → `(10,12)` → `(13,15)` 一次通过。
+- **下一卡点（已精确定位）**：
+  - `backboardd-exec` 在 `CoreBrightness`（`subcache .40`）`CBDisplayModuleiOS` 初始化失败后的清理路径（`cache+0xb08956e4` → `dealloc` `cache+0xb0897740`）触发 `objc_release`（`cache+0x405df4`, `addr=0x42eb74fd398`）`guest-fault`（`task-5242`）；错误分支涉及 `0x2308e55d0`（`DisplayCreate`：`failed to create DisplayRef` / `Failed to load marketing table from the device`）或 `0x2308e8894`（`DisplayOpen`：`failed to open the DisplayRef`）。
+  - 待定位 `DisplayCreate`/`DisplayOpen` 在 `AppleARMBacklight` 上缺失的属性或返回值，并确认 `SpringBoard` 收到有效 `0x9d8c` (`ool=1`) 后输出首帧到 `/tmp/hm_ios273_ipc/surfaces/`。
+
+### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）**定位 `SimFB sel=72` 后 `firehose_buffer_t` 精确协议与槽位卡点**
+
+- **已固化改进**：
+  - 将缺失的 `/System/Library/BackBoard/EventProcessorConfiguration.plist`（`BKHIDDefaultEventProcessor` / `BKHIDNullEventProcessor`）种子化逻辑移入 [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs#L1009-L1035)（`seed_simulator_boot_preferences`）。
+  - 在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L3818-L3900) 中将 `firehose_buffer_t` 回收扩展至 `0x2d51 || 0x2d52`，排除 `buf+0x208`（`fbr_alloc_bitmap`）与活跃 `push_slot`（`buf+0x140` / `buf+0x180`），并保留 `HM_TRACE_BOOTSTRAP` 门控诊断日志。
+- **反汇编确认的 iOS 27.3 `firehose_buffer_t` 协议（`dyld_shared_cache_arm64e.11`）**：
+  - `0x1af72fc90..0x1af72fd0c`（`push`）：`push_cursor` 位于 `buf+0x140`（mem）/ `buf+0x180`（io），客户端用 `cash w15, w14, [x13]` 将 `ring[slot]` 从 `gen | 0` 更新为 `gen | cid`。
+  - `0x1af7309ec..0x1af730a20`（`wait`）：`state` 位于 `buf+0x100`（`io_head[48..64] | io_tail[32..48] | mem_head[16..32] | mem_tail[0..16]`）；`firehose_buffer_ring_wait`（`0x1af730c68`）循环等待 `ring[idx] & 0x3f != 0`。
+  - `0x1af731288..0x1af73131c`（`0x2d51` 回复）：`r[36..44]` / `r[44..52]` 分别与 `+0x1d0` / `+0x1e8` 比较，差值加到 `mem_head` / `io_head`；若 `(delta_mem | delta_io) & 0xffff == 0` 则跳至 `0x1af7313fc` 重试 `0x2d51`。
+  - `0x1af730a58`：`buf+0x208` 为 `fbr_alloc_bitmap`（客户端正在使用的 chunk ID 位图）。
+- **验证证据（`task-5154` / `task-5160` / `task-5174` / `task-5184`）**：
+  - `iomfb_populate_all_display_infos` 成功返回 `FB Count = 1`，随后 `IOMobileFramebuffer` 连续发出 20+ 条 `kern_CopyProperty ... not found` 日志耗尽 256 KiB `firehose_buffer_t`。
+  - `task-5154`（未回填空槽）现场：`[fh buf=0x109e98000 bank=0x0 idx=11 val=0x0 x12=0xc0009 st=0xc0009000c000c 1d0=12 1e8=12]`，卡在 `0x2f730c68`（`ring[11] == 0x0`）。
+  - `task-5160` / `task-5174`（回填 `0x0000` 槽位）突破了 `0x2f730c68`，但因 `push_slot` 也被写入 `0x40 | next_cid`，双线程转而卡在 `0x2f72ff00`（`0x1af72fc90` 的 `cash` 失败循环）。
+  - `task-5184`（跳过 `push_slot`）回到 `0x2f730c68`（`idx=11`）。根本矛盾在于全局 `firehose_reclaim_seq` 在无真实 `logd` 消费时把 `mem_head`/`io_head` 推到了 `12`，而 `mem` 实际仅有 11 个已用槽位。
+- **下一步**：改为按 `buf_addr` 维护独立的 `firehose` 状态机（或正确同步 `push_cursor` / `state` / `ring` 三者），让 `backboardd-exec` 无 `SimThreadSwitchSpin` 完成 `CADisplay 0` 初始化并注册 `com.apple.CARenderServer`，随后验证 `SpringBoard` 首帧输出到 `/tmp/hm_ios273_ipc/surfaces/`。
+
+### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）**`QuartzCore` `CAWindowServer` 成功打开并初始化 `IOMobileFramebufferShim`（`CADisplay 0`）**
+
+- **里程碑验证（`task-4852`，`--mode vpm` / `fork-cow-vpm`）**：
+  - `backboardd-exec`（`pid=43`）与 `SpringBoard`（`pid=26/27`）**双双保持存活（`exitCode: null`）**。
+  - `IOMobileFramebuffer` 枚举通过，`QuartzCore` `CAWindowServer` 真实打开虚拟显示驱动并完成能力查询：
+    - `SimIOServiceOpen: pid=43 cls=IOMobileFramebufferShim name=IOMobileFramebuffer type=0x0 -> port=0x540b`
+    - `SimFB method: pid=43 sel=88, 57, 18, 15, 22, 8, 29, 33`
+    - `CADisplay 0 Flip Support Enabled: YES`, `Supports Blending: YES`, `Rotation: NO`, `ICC: NO`, `Tonemap: NO`
+- **根因修复**：[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L1815-L1855) 的 `build_fallback_minimal_registry` 中 `arm-io` 节点的 `children` 为空，导致 `IOMobileFramebuffer` 的 `getDisplayListNumber` 找不到 `device_type == "display-subsystem"` 子节点而进入 `StartWindowServer: headless (display:0/server:1)`。补挂 `disp0`（`AppleARMIODevice`, `device_type = "display-subsystem\0"`）并将 `arm-io` 挂入 `dt_root` 后一次打通。
+- **下一步**：排查 `backboardd-exec` 在 `SimFB sel=33` 与 `CADisplay 0` 能力查询后的等待点，推动其注册 `com.apple.CARenderServer` 并向 `/tmp/hm_ios273_ipc/surfaces/` 输出首帧真实 `SpringBoard` 像素。
+
+### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）**`backboardd-exec` 完整开机并进入 `CFRunLoopRun`**（`hubServices=23` / `hubMachMsgs=218`）
+
+- **里程碑验证（`task-4676` → `task-4767`，`--mode vpm` / `fork-cow-vpm`）**：
+  - `backboardd-exec`（`pid=43`）**零崩溃、零 `NSException`、零 `trap-limit`**，成功注册全部核心服务并进入 `CFRunLoopRun` 稳定存活（`exitCode: null`）：
+    - `com.apple.iohideventsystem -> 43:0x3503`
+    - `com.apple.CARenderServer -> 43:0x6007`
+    - `com.apple.backboard.display.services -> 43:0x9103`
+    - `com.apple.backboard.hid.services -> 43:0x9203`
+    - `com.apple.backboard.oswatchdog -> 43:0x9303`
+    - `com.apple.backboard.watchdog -> 43:0x9403`
+  - `hubMachMsgs`: `162` → **`218`**；`hubServices`: `12` → **`23`**。
+  - **跨进程 `CARenderServer` `0x9d28 -> 0x9d8c`（`CAS_GET_DISPLAY_INFO`, `ool=1`）全链路往返成功**：`SpringBoard`（`pid=26`）向 `backboardd-exec`（`43:0x6007`）发送 `0x9d28` 并收到 `0x9d8c` 应答。
+- **本次根因修复**：
+  1. **macOS `CLOCK_UPTIME_RAW` 修复（[posix.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/posix.rs#L116-L129)）**：在 macOS 上 `libc::CLOCK_MONOTONIC` 跨睡眠相对 `mach_absolute_time()` 漂移 `+6,282.7s`，导致 `CoreMotion` 的 `CFRunLoop` 线程在 `MkTimerArm (-93)` 中认为所有定时器已过期并空转 `2,000,001` 次；改为 `libc::CLOCK_UPTIME_RAW`（误差 `8.75µs`）后 `backboardd-exec` trap 数骤降 **14×**（`2M → 142k`）。
+  2. **捕获并修复缺失的 `EventProcessorConfiguration.plist`**：在 [inbox.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/inbox.rs#L70-L82) 添加 `HM_TRACE_BOOTSTRAP` 门控 `[inbox-exc]`（在 `MAX_INBOX_CAPACITY=512` 截断前打印异常），精准捕获缺失 `/System/Library/BackBoard/EventProcessorConfiguration.plist`；依据 `BackBoardHIDEventFoundation`（subcache `.38`）与 `dyld_shared_cache` 中真实类名（`BKHIDDefaultEventProcessor` / `BKHIDNullEventProcessor`）写入 `/tmp/hm_ios273_var/System/Library/BackBoard/EventProcessorConfiguration.plist` 后，`backboardd-exec` 一次性完整开机。
+- **下一步**：`SpringBoard`（`pid=26`）收到 `0x9d8c` 后仍在 `FrontBoardServices+0x97ac0`（`cache+0x28dc1ac0`）触发 `[displays count] > 0` 断言，且日志中尚未出现 `SimIOServiceOpen: cls=IOMobileFramebufferShim`；待排查 `backboardd-exec` 为何在 `0x9d8c` 返回 0 个 display（以及将 `EventProcessorConfiguration.plist` 种子化移入 `vpm_seed.rs`）。
+
+### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）突破 `0x2d51` 与 `containermanagerd`，**`backboardd-exec` 成功注册 `com.apple.CARenderServer`**
+
+- **里程碑验证（`task-4431` → `task-4607`，`--mode vpm` / `fork-cow-vpm`）**：
+  - `hubMachMsgs`: `105` → `132` → **`162`**；`hubServices`: `8` → `10` → **`12`**。
+  - `backboardd-exec`（`pid=43`）完整通过：`AttentionAwareness`（`@AttentionAwareness ready`）→ `com.apple.iohideventsystem` → `AppleKeyStore` → `com.apple.containermanagerd.system` → `window server` → **`svc_owner register com.apple.CARenderServer -> 43:0x5e07`** → `SimIOServiceOpen: cls=IOPMrootDomain -> port=0x7103`。
+  - **`SpringBoard`（`pid=26`）成功向 `backboardd-exec`（`43:0x5e07`）发送并送达 `0x9d28`（`CAS_GET_DISPLAY_INFO`）**（`relay pushed pid=43 dest=0x5e07 ok=true`）。
+- **本次根因修复**：
+  1. **`0x2d51` Firehose MIG 应答修复（[logd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/logd.rs)）**：反汇编 `libdispatch`（`cache+0x2f73b8b0` / `cache+0x2f731230`）确认 `out_bitmap` 位于偏移 `36..52`（非 `40..56`），且双 `u64::MAX` 会触发 `brk #1`；`RetCode = KERN_FAILURE (5)` 则会导致 `0x1af72f7a8` 死循环重建端口至 `gid=6017`。改为单调递增 `firehose_reclaim_seq: AtomicU64` 写 `36..52` 后，`0x2d51` 仅触发 4 次即通过；`services::logd::tests` 3/3 通过。
+  2. **接入 `ContainerManagerService` 并修复 iOS 27.3 `ReplyContainerSet` 二进制格式（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)、[containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs)）**：
+     - 将 `com.apple.containermanagerd` 与 `com.apple.containermanagerd.system` 接入 `NativeServiceKind::Parked`，`req_id == 0x4000_0000` 时返回 `XPC_PIPE_REPLY (0x2000_0000)`，消除 `XPC_INTERRUPTED_REPLY`。
+     - 反汇编 `libsystem_containermanager.dylib`（subcache `.30` `0x20a495764` / `0x20a48da1c` / `0x20a491d8c` / `0x20a491de0` / `0x20a48d7a4` / `0x20a495a88` / `0x20a497e04`）确认 `cmd=39` 的 `ReplyContainerSet` 为 `XPC_TYPE_DATA` 压缩结构 `container_object_set_t`（非 `xpc_array`），且 `ContainerClass` 编码在 `entry[0x10] & 0x3f`（bit 6 为 `existed`）；实现 `build_container_set_data` 并补齐 `ContainerMetadata` 嵌套字典后，消除 `CONTAINER_NOT_FOUND` 与 `NSInvalidArgumentException`。`services::containermanager::tests` 2/2 通过。
+- **下一步**：`backboardd-exec` `dyn[3]`（`port=0x5907`）在 `5.2s` 内于 `MkTimerArm (-93)`（`cache+0xbfd83dcc`）命中 `trap-limit=2,000,001`，`SpringBoard` 仍因未收到 `0x9d28` 应答在 `FrontBoardServices+0x97ac0`（`cache+0x28dc1ac0`）停机；待排查 `MkTimerArm` 高频重设/时钟基准与 `CARenderServer` 应答链路。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **真机成功开机进入 SpringBoard 主屏幕**（`MRT-AL10` `v1001370`）
+
+- **里程碑验证（`10.0.0.140:37269` `MRT-AL10`，多实例 `ios-mxzx1hqb` / `hmc_9096`）**：
+  - `SpringBoard`（`pid=25`）、`backboardd`（`pid=43`）、`Spotlight`（`pid=86`）、`InputUI`（`pid=76`）、`runningboardd`、`configd`、`lsd`、`securityd`、`dasd`、`wifid` 全部稳定存活并进入 `CFRunLoopRun`（`UIApplicationMain` → `GSEventRunModal`）。
+  - `SimFB SwapBegin` → `SimFB SwapEnd: pid=43 swap=3..8 off=0xd8 in_b=2096 layers=[5/6, 0, 0, 0]` 连续出帧；实机截图 `duo_1370_r2_3.jpeg`（`130,643` B）与 `duo_booted.jpeg`（`130,625` B）确认渲染出真实 iPhone Duo 主屏幕（FaceTime通话、日历、照片、相机、邮件、时钟、地图、TV、健康、AssistiveTouch、电话/Safari/信息/音乐 Dock 栏与状态栏电量图标）。
+  - 内存快照 `SimMemStats#20`：`procs=55 thr=747 VmRSS=3036MB PSS=1945MB MemAvail=1464MB SwapFree=8098MB vmas=39746`。
+- **本次关键根因修复（`v1001368`–`v1001370`）**：
+  1. **回退 `NOTE_WL_SYNC_WAIT` 1000ms 超时（`v1001368` / `v1001370`）**：[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs#L1795-L1802) 中并行的 `workloop_sync::wait_with_deadline(..., Some(1000ms))` 在等待超 1s 时静默返回 `Ok(())`，让 `libdispatch` 误以为持有队列（`owner=0x200`），100% 触发 `cache+0x2ed1f3f0`（`fault address 0x210, x10=0x200`）与 `cache+0x2ed23950`（`brk #1`）。恢复为无 deadline 的 `workloop_sync::wait(...)` 后彻底消除。
+  2. **修复 `InstallSecureIndicatorLayerGuard` 跨重启失效（`v1001369` / `v1001370`）**：[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp#L1091-L1107) 原先仅判断全局 `gOrigSecureIndicatorCopyRenderLayer` 非空，导致 `SpringBoard` 在同宿主进程内重启（如 `pid=25 → 85`）后跳过 swizzle 再次触发 `CASecureIndicatorLayerInvalidName: Invalid indicator name Camera`。改为按 `CurrentSession().logicalPid` 跟踪后，`pid=25`/`61`/`76` 全部成功安装。
+  3. **实现 `256 KiB` 可变尺寸 `FEAT_CSSC` stub 页并扩展热点库白名单**：[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs) 新增 `alloc_stub_page_near`（CSSC 优先申请 `0x40000` 256 KiB，单页容纳 ~5,952 个 `reg` stub 或 ~21,845 个 `CTZ` stub；`svc #0x80` 保持 `0x4000`），`cssc_reserve` 增至 `24`，并补入 `QuartzCore`、`libswiftCore`、`libicucore`、`CoreServicesInternal`、`AccessibilityUtilities`、`AXCoreUtilities` 等；`cache_pack` 8 项单测全部通过，真机重建 `hmc_9096`（同时恢复 `UnblockClient.framework` 64 镜像）后 30s `SIGILL_HOT` 从 `150万` 降至 `25万–50万`，`vImage` 与 `QuartzCore` 热点完全消失。
+- **已知后续优化点（不阻塞开机）**：
+  - 偶发 `configd`（`pid=31`）`SCDynamicStore` 自锁（`holders=[self@...]`）或 `SpringBoard` `libobjc.A.dylib` `runtimeLock`（`0x3321f51c00`）死锁（`v1001370` run #1 复现一次，run #2 未复现）。
+  - 宿主启动遮罩在首帧出现后仍短暂叠在主屏幕上（待检查 `SBReady` 判定时机）；图标异步加载中。
+  - 待清理临时诊断日志（`SIGILL_HOT`、`SimThreadSwitchSpin`、额外 `SimWorkerState` 项）。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) 根治 `logd` 崩溃、`UnblockClient` 缺失与 `CASecureIndicatorLayer` 异常（`MRT-AL10` `v1001364`–`v1001366`）
+
+- **已修复并真机验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  1. **根治 `logd` (`pid=56`) `libdispatch` 崩溃与全系统 `0x2d51` 死锁**（`v1001364`, `hmruntime payloadSha256=64d5546b08c3fe65`）：
+     - 根因：工作区未提交的 `hm_process_finish_workloop` 末尾调用了 `process.workqueue.sync.wake_workloop(ident)`，在 `libdispatch` 尚未发 `NOTE_WL_SYNC_WAKE` 移交所有权时提前唤醒了 `NOTE_WL_SYNC_WAIT` 等待线程，破坏 `dq_state` 所有权不变量（导致 `logd` `worker=65536`/`65539` 在 `x8=0x60002000005900/5a00` 触发 `brk #1`，队列被标记 `<released queue, pending free>`）。
+     - 修复：移除 [kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) 的 `wake_workloop(ident)` 调用与 [workloop_sync.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/workloop_sync.rs) 中对应的 `wake_workloop` 函数。
+     - 验证：`logd` 连续运行 >4 分钟零崩溃、零 `0x2d51` 死锁；`backboardd`、`runningboardd`、`lsd`、`configd`、`dasd`、`wifid`、`InputUI`、`securityd`、`MobileGestaltHelper` 全部进入 `CFRunLoopRun`，`SpringBoard` 首次打通 `AppleKeyStore` → `IOCoreSurfaceRoot` → `IOMobileFramebufferShim (disp0)` → `QuartzCore`。
+  2. **为 `SpringBoard` 启用 `InstallExceptionObserver()`**（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp), `v1001365`, `hmruntime payloadSha256=ce1e2a3a694d7f32`）：此前仅在 `if (isUserApp)` 中安装，漏掉了 `SpringBoard`。
+  3. **补齐 iOS 27 新框架 `UnblockClient.framework`**（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)）：
+     - `ObserveSceneException` 精准捕获 `FrontBoard` 调用被裁剪的 `UnblockClient.framework`（`+0x1d0c`/`+0x68dc`）恢复返回 `nil`，触发 `-[__NSPlaceholderArray initWithObjects:count:]: attempt to insert nil object from objects[0]`。
+     - 加入 `RUNTIME_SERVICE_IMAGES`（63→64）并真机重建 `hmc_9096.hsp`（`payloadSha256=9684d2a249866041+59e6f22f619b6a4e`）；`SpringBoard` 零 `NSPlaceholderArray` 崩溃通过 `FrontBoard` 进入 `SpringBoardHome` + `CoreGraphics` 渲染。
+  4. **新增 `CASecureIndicatorLayer` 守卫**（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp), `v1001366`, `hmruntime payloadSha256=f773b08e204beaee`）：
+     - `ObserveSceneException` 捕获 `SpringBoard` 在 `QuartzCore` `CA::Transaction::commit()` 抛出 `CASecureIndicatorLayerInvalidName: Invalid indicator name Camera`。
+     - 通过 swizzle `-[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]` 返回 `nullptr` 跳过无硬件安全指示灯层提交；真机确认日志 `Installed CASecureIndicatorLayer guard on pid=25`。
+  5. **定位 `SIGILL_HOT` 剩余热点分布（约 10M traps/启动，导致每阶段耗时 ~30s）**：`vImage` (`+0x141d8`, 2.25M+)、`libcompression` (`+0x5308`, 750k+)、`libFontParser`、`CoreGraphics`、`IconServices`、`Foundation`、`libc++abi`、`SpringBoardHome`、`CoreSVG`、`CMCapture`（因 `cssc_reserve=4` 页上限未完全覆盖）。
+  6. **当前待解（`v1001366`–`v1001367`）**：已完成严格双变量二分——分别回退 `UnblockClient.framework`（`hmc_9096=d6c35cb5403f92db`）与注释 `InstallSecureIndicatorLayerGuard`（`v1001367`, `hmruntime=215b12b23f8f7ef0`），**两者均在启动 `SpringBoard` 后 ~7s 100% 复现** `cache+0x2ed1f3f0`（`fault address 0x210, x10=0x200` root 线程 port）崩溃，调用栈 `cache+0x2ed237d4 <- cache+0x2ed23e00 <- cache+0x2ed1a018 <- RunningBoardServices+0x1d4b4`。已确认 `UnblockClient.framework` 与 `InstallSecureIndicatorLayerGuard` 均无辜并恢复代码；待排查 `libdispatch` + `RunningBoardServices` 在 root 线程（`0x203`）下的 `dq_state` 异常或真机持久化状态差异。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) 真机 `CTZ`/`libsystem_c`/`dyld` CSSC stub 提速与 `logd` 根因锁定（`MRT-AL10` `v1001361`）
+
+- **已修复并真机验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  1. **补齐 `FEAT_CSSC` `CTZ` 与 `libsystem_c.dylib` / `/usr/lib/dyld` stub**（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)）：
+     - `CTZ <d>, <n>` 直接降级为 `RBIT <d>, <n>; CLZ <d>, <d>; B ret`（3 字 / 12B，零栈、零临时寄存器、保持 NZCV），单测 `fast_svc_stub_encodings_roundtrip` 通过。
+     - 重建 `hmc_9096.hsp` 并部署 `v1001361` 后，**基础库（`dyld`/`libsystem_malloc`/`libsystem_c`/`libdispatch`/`CoreFoundation`/`CoreServicesStore`）`SIGILL_HOT` 全部归零**，54s 总计仅 `750k` 次（此前 275 万次，剩余仅 `libcompression` `+0x14c6db308/+0x14c68bcc4` 与 `CMCapture` `+0x30576544`）；`backboardd` 守卫安装时间提前至 `10s`，`44s` 即达 `procs=44, rebased=4674MB`。
+  2. **锁定 `logd` (`pid=56`) 连锁死锁根因**（新增节流版 `SimThreadSwitchSpin` 于 [ports.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ports.rs#L165-L174)）：
+     - `logd` 的 `worker=65539` 在启动第 `12s` 即进入 `thread_switch(0, opt=4, ms=513→5563)` 逐次递增退避空转。
+     - 4.3s 后 `logd` 的 `worker=65537`/`65538`/`65536` 均在 `libdispatch`（`c+0x2ed1f1e8`/`c+0x2ed1bfbc`）以 `signal=11 address=0xaaaaaaaaaaaaaaaa` 退出，导致 `com.apple.logd.events`（`0x2d51` Firehose）失活，连锁阻塞 `backboardd`（`pid=43`）于 `libsystem_trace`（`sys=515`）及 `dasd`/`securityd`/`wifid`/`MobileGestaltHelper`/`PowerUIAgent`/`appprotectiond`。
+  3. **已证伪方案（勿重复踩坑）**：在 `v1001362` 实测无条件启用 `NativeLogdEngine` 并对 `0x2d51` Firehose MIG 返回 36 字节 `KERN_FAILURE` 应答（`logd.rs` 三项单测通过），真机导致 `dasd`/`securityd`/`cfprefsd`/`powerd`/`nanoregistryd` 在 `t=20s` 全部卡在 `holders=[self@...] last=to=self id=0x2d51`，使 `SpringBoard`/`backboardd` 更早冻结。已将 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 恢复为 `if tier1_enabled =>`（保留 [logd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/logd.rs) 的 `handle_message_with_id` 与单测）。此外确认 `logd`（`pid=56`）与 `powerd`（`pid=33`）均在等待 `launchd` 回复 `id=0x11170`（`port=0xbc03`）。
+  4. **`v1001363` 精确捕获 `logd` `brk #1` 触发点**：
+     - `logd`（`pid=56`, `cacheBase=0x793aae0000`）`worker=65536`（`01:39:10.875`, `recvfrom=0x101` 后）与 `worker=65539`（`01:39:12.275`, `kevent_id=0` 后）均在 **`libdispatch` `c+0x2ed27950`**（`probe dump` 实测 `0xd4200020` `brk #1`, `lr=c+0x2ed27420`, `x1=0x7dff678460`, `x8=0x60002000005900`/`0x60002000005a00`）退出，随后 `dasd`/`UserEventAgent`/`PowerUIAgent`/`nanoregistryd`/`kbd`/`keybagd`/`profiled`/`wifid`/`cameracaptured`/`backboardd` 全部阻塞于 `0x2d51`。
+  5. **当前未出图**：`v1001363` 仍未进入 `SpringBoard` 首帧。
+     - **下一步**：排查 `logd`（`pid=56`）在 `libdispatch` `c+0x2ed27950`（`lr=c+0x2ed27420`, `x8=0x60002000005900/5a00`）触发 `brk #1` 的根因。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) 真机 `CoreServicesStore` CSSC stub 与 `sigaltstack` 溢出修复（`MRT-AL10` `v1001360`）
+
+- **已修复并真机验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  1. **`CoreServicesStore + 0x19108` (`c+0x87f57108`, `UMAX W14, W13, W1`) CSSC stub 被饿死**：
+     - 根因：`FastSvcStubPool::alloc_stub`（`svc #0x80`）从低地址向高地址贪心分配 stub 页，耗尽 `max_pages` 导致高偏移框架 `CoreServicesStore` 无法分配；`alloc_cssc_stub` 还有额外的 `+ 2` 余量限制（实测 `0x88100000..0x88400000` 有 3 MiB 空洞，距 `0x87f57108` 仅 1.66 MiB）。
+     - 修复（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)）：`alloc_stub` 为 `FEAT_CSSC` 预留 `min(4, max_pages / 2)` 页，`alloc_cssc_stub` 移除 `+ 2` 限制。单测 `fast_svc_stub_encodings_roundtrip` 通过。
+     - 真机重建 `hmc_9096.hsp` 后，`probe dump` 实测 `lsd`（`pid=44`）三处热点全部变为原生 `B cssc_stub`：`CoreFoundation+0x121c4` (`a5 f1 f7 17`)、`CoreFoundation+0x483f8` (`a6 1d f7 17`)、`CoreServicesStore+0x19108` (`9b a5 06 14` → `0x88100774`)。
+  2. **`MachHub::create_memory_entry_full` 栈溢出导致 `SIGSEGV`（`signal:11`）闪退**：
+     - 根因：`alloc_stub` 预留页后部分 `svc #0x80` 回退至 `brk #0x484d`（走 `ProbeSignal` 的 `sigaltstack`）。通过真机落盘的 `hiappevent-APP_CRASH-1798043440666.log` 符号化定位到 `create_memory_entry_full`（`0xd47db0`）因栈上分配 `let mut bounce = [0u8; 0x4000];`（16 KiB）在 `sub sp, #4096; str xzr, [sp]` 处溢出 `sigaltstack`。
+     - 修复（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L1865-L1868)）：改为堆分配 `vec![0u8; 0x4000]`。部署 `hmruntime v1001359`/`v1001360` 后闪退消失，8.4s 拉起 `lsd`/`backboardd`/`SpringBoard`，并发规模达到 `procs=49, thr=648, rebased=6337MB`。
+  3. **临时诊断观测（`v1001360`）**：
+     - `SIGILL_HOT` 从早期 `4.2M/30s` 降至 `1.75M/120s`（`t=65s` 后基本归零），剩余热点为：`dyld + 0x5854c` (`UMIN`)、`libsystem_malloc.dylib + 0x40288` (`CTZ`)、`libsystem_c.dylib + 0x2868/0x288c` (`SMAX`)、`+ 0x4328` (`UMIN`)、`libdispatch.dylib + 0x7658` (`CTZ`)、`CMCapture + 0x172544` (`SMIN`)。
+     - **当前仍未出图（`BOOT_TIMEOUT` 180s）**：
+       - `v1001359`：`backboardd` 通过 `CoreBrightness`（`NSArray floatValue` 命中两次）进入空闲，但 `SpringBoard` 与另外 6 个守护进程卡在等待 `lsd`（`com.apple.lsd.mapdb`）。
+       - `v1001360`：`lsd` 与 `SpringBoard` 均进入 `CFRunLoopRun`，但 `logd`（`pid=56`）卡在等待 `launchd`（`id=0x11170`, `port=0xbf03 gid=214`），连锁阻塞 `backboardd`（`pid=43`）于 `libsystem_trace`（`0x2d51` Firehose）及 `AVFCapture`/`BrightnessControl` 的 `dispatch_once`。
+     - 下一步：排查 `launchd` 未回复 `logd` `id=0x11170`（或 `logd` Firehose 阻塞）的根因，并将 `libsystem_c`/`dyld` 与 `CTZ` 补入 CSSC stub 后收尾清理 `SIGILL_HOT`。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 突破 `WirelessPerception` + `CoreMotion` + `MobileGestalt` 死锁（`hubMachMsgs: 93 -> 105`, `hubServices: 7 -> 8`）
+
+- **已修复并验证（`task-4244` / `task-4253` / `task-4258` / `task-4264`）**：
+  - 在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2978-L2985) 将 `com.apple.wirelessperception.session` 与 `com.apple.mobilegestalt.xpc` 接入 `NativeServiceKind::Parked`，并为其构建合法的 `bplist17` `NSXPC` 回复（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L3857-L3955)）：
+    - `com.apple.wirelessperception.session`: `[null selector, "v@?@@\0", [{"$class": "...WirelessPerceptionOneShotResultXPCEnvelope", "_result": "{\"result\":{\"nilResponse\":{}}}"}, null]]` → **突破 `WirelessPerception+0x2fa4` 死锁**（零 `[ulock] wait >=3s`），`backboardd-exec` 正常取消连接并进入 `CoreMotion`。
+    - `com.apple.mobilegestalt.xpc`: `[null selector, "v@?@\0", [{"$class": "NSDictionary\0"}]]` → 通过 `NSXPCDecoder` 校验。
+  - `backboardd-exec`（`pid=43`）现已推进至 **`BiomeFoundation` / `BiomeStorage`**，`hubMachMsgs` 跃升至 **105**，`hubServices` 跃升至 **8**。
+- **下一步**：查看这 10 条新增 IPC 消息及 `Biome` 之后的进展，迎接 `backboardd-exec` 进入 `window server`（`com.apple.CARenderServer` + `IOMobileFramebufferShim`）。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 精确锁定 `backboardd-exec` 死锁根因：`AttentionAwareness` → `WirelessPerception+0x2fa4` `dispatch_semaphore_wait`（打通 `NSXPC` `bplist17` 回复编码）
+
+- **已排查并解决的干扰项**：
+  - 清理 `task-4059` 残留孤儿进程 `11794`（旧 `backboardd-exec` `hm-ipc-pump-43` 持续轮询 `/tmp/hm_ios273_ipc/hub.sock` 偷走 `pid=43` 的 `0x40000388`/`0x400002bc` 回复，导致 `task-4071..4110` 连续卡在 `xpcproxy`）。
+  - 恢复了再次被外部回退的 [kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs#L1795) `workloop_sync::wait_with_deadline(..., Some(1000ms))`。
+- **根因定位（`task-4059` `sample` + `task-4121/4127` `HM_TRACE_ULOCK=1`）**：
+  - `backboardd-exec`（`pid=43`）主线程并非停在 `xpc::receive`，而是阻塞在 `ulock::wait_controlled`（`UL_COMPARE_AND_WAIT op=0x1000001 expected=0 now=Some(0)`）。
+  - 符号化调用栈：`libsystem_kernel __ulock_wait` ← `libdispatch _dlock_wait/_dispatch_wait_on_address` ← **`WirelessPerception+0x2fa4`** ← **`AttentionAwareness+0x3d564`**（`_dispatch_once` 内同步等待 `com.apple.wirelessperception.session`）。
+  - `task-4168` 抓获完整请求：`id=0x40000000`, `f=0x21`, `proxynum=1`, `sequence=1`, `performOneShotRequestWithRequest:with:` (`{"request":{"availabilityRequest":{"type":"motion"}}}`), `replysig='v24@?0@"_TtC25WirelessPerceptionRuntime42WirelessPerceptionOneShotResultXPCEnvelope"8@"NSError"16'`。
+- **已验证突破（`task-4188 -> task-4200 -> task-4206 -> task-4211 -> task-4216/4221`）**：
+  - 在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2978-L2984) 将 `com.apple.wirelessperception.session` 纳入 `NativeServiceKind::Parked`，并按 `NSXPC` 线协议逐层通过 `Foundation` `<NSXPCDecoder>` 全部校验：
+    1. `f=0x22` + `proxynum` + `sequence` + `root`（`task-4200`：报 `no NSInvocation types`）
+    2. `["v@?@@\0", null, null]`（`task-4206`：报 `does not have a null selector`）
+    3. `[null, "v@?@@\0", null, null]`（`task-4211`：报 `no NSInvocation arguments (non-array)`）
+    4. **`[null, "v@?@@\0", [null, null]]`**（`task-4216` / `task-4221`：**零 `NSXPCDecoder` 异常**，100% 通过解码）。
+- **当前待解**：`task-4221` 在 `(nil, nil)` 回复下 `WirelessPerception+0x2fa4` 仍等待 `0x1098c0214`（`AttentionAwareness` 尚未返回进入 `window server` / `_GSInitialize`）。下一步需检查 `WirelessPerception+0x2fa4` 的 `replyBlock` 完成闭包信号量条件（或构造非空 `WirelessPerceptionOneShotResultXPCEnvelope` / `NSError` 应答）。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 补齐 `vpm_seed` / `sysctl` 身份 / `IOKit` 面板配置并符号化 `port_set 0x3203`
+
+- **已接入并验证（`task-4005` / `task-4033`, `launchd traps=661465`, `hubMachMsgs: 93`, `hubServices: 7`）**：
+  - 将 `runtime::darwin::vpm_proc::seed_simulator_boot_preferences`（[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) / [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）、`sysctl::load_identity_from_ios_root`（避免默认回退到 `27.0 / 24A335`）与 `iokit_sim::configure_root_and_panel(Some(root), 1272, 2860, 460, 120)` 接入 `tools/emulator/src/main.rs` 的 `--mode vpm`。
+  - 符号化 `backboardd-exec` `port_set 0x3203/0x3303` (`opts=0x507000806`) 调用栈（`task-3959`）：`libsystem_kernel+0xcd0` → `CoreFoundation` `CFRunLoopRun` → `IOKit+0x9bf84` → `libsystem_pthread+0x91c`（属 `IOHID` 背景线程正常运行，非主线程死锁）。
+  - 清理了 `tools/emulator/src/signals.rs` 中临时的 `bt -47` 日志并精简了 `xpc.rs` 中 `inbox:` 转储上限（`250 -> 5`）。
+- **当前状态**：`backboardd-exec` 仍停在启动清单第 4 步 `AttentionAwareness`（`WirelessPerceptionRuntime | [%s] Requesting: %s` 之后，尚未启动第 5 步 `window server` / `com.apple.CARenderServer` / `IOMobileFramebufferShim`）；`SpringBoard` 因 `com.apple.CARenderServer` 尚未 check-in 连续 11 次收到 `0x4e` 后在 `FrontBoardServices+0x97ac0` (`brk #0`) 停止。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 恢复 `workloop_sync::wait_with_deadline` 并从 `0x1603` 恢复 `backboardd` 完整启动日志（定位停在 `AttentionAwareness`）
+
+- **已修复回归**：
+  - `runtime/src/darwin/kevent.rs:1795` 曾被回退为无超时的 `workloop_sync::wait`（导致 `task-3872/3876/3880/3886` 连续 4 次 `launchd` 卡死在 `traps=11k` / `NOTE_WL_SYNC_WAIT`）；已恢复 `workloop_sync::wait_with_deadline(..., Some(1000ms))`。
+  - 修复 `tools/emulator/src/main.rs` 中 `backboardd-exec` 领取 `com.apple.backboardd.exec` 后立即抢注 `pid=43` 的时序竞态（先 `sleep(350ms)` 等 `xpcproxy` 完成 `PENDING_SETEXEC_UNWIND` 退出），并清理了未使用的 `want_label` 警告。
+  - 验证（`task-3901` / `task-3909` / `task-3918`）：`launchd` 稳定通过（`traps=638816..644586`），`hubMachMsgs: 93`, `hubServices: 7`。
+- **从 `backboardd-exec` `0x1603`（`logd` Firehose `entryData`）完整还原启动进度（`task-3918`）**：
+  - 新增 `ProcessInbox::debug_sample_messages`（`runtime/src/mach_hub/inbox.rs`）并在 `HM_TRACE_BOOTSTRAP=1` 下读取 `backboardd-exec` 积压的 221 条 `0x1603` 日志。
+  - 对比 `backboardd` 二进制内真实启动序列：
+    1. `prewarm oscard where available` → ✅ ready
+    2. `CoreAccessories` → ✅ ready
+    3. `HID system`（`HID system open` + `HID system start`）→ ✅ ready
+    4. **`AttentionAwareness`** → **停在此处**（日志依次为 `libMobileGestalt: Could not open .../com.apple.MobileGestalt.plist`、`invalid product id '%@'`、`com.apple.wirelessperception.session` 连接失败、`WirelessPerceptionRuntime: [%s] Connection was invalidated.`、`[%s] Requesting: %s`），随后主线程进入 `port_set 0x3303` (`opts=0x507000806`, `timers=[]`)。
+    5. 下一步即 `window server`（`com.apple.CARenderServer` / `IOMobileFramebufferShim`）→ `display MiG server` → `system shell servers` → `startup complete`。
+- **下一步**：排查 `AttentionAwareness` / `WirelessPerceptionRuntime` 为何在 `Requesting: %s` 后未返回进入 `window server`。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 打通 `0x11170..0x111e3` 完整自发自收 MIG 往返（`hubMachMsgs: 83 -> 93`）
+
+- **根因定位（`task-3741`）**：
+  - `runtime/src/mach_hub.rs` 的 `start_ipc_poll_pump` 原先将 `is_reply` 写为 `msg.service.starts_with("reply:") || msg.service.starts_with("port:")`，导致 `port:` 路由的服务请求（如 `backboardd-exec` `pid=43` 发给自身 `com.apple.iohideventsystem` `0x3603` 的 `0x11170`，`orig_bits=0x80131513 rem=0x3913 loc=0xc03`）被当成 reply 抹掉了 `rx_remote_port` 和 `rx_remote_disp`（变成 `bits=0x80001100`）。
+- **修复**：改为 `let is_reply = msg.service.starts_with("reply:");`（`port:` 请求按正常请求构造 `proxy_reply` 并在 `msgh_remote_port`/`msgh_local_port` 交换后保留回包右）。
+- **已验证（`task-3762` / `task-3771` / `task-3785`）**：
+  - `hubMachMsgs` 从 **83 跃升至 93**（`hubServices: 7`）。
+  - `backboardd-exec`（`pid=43`）与自身 `0x3603`/`0x3e03` 完成 5 轮完整 MIG 往返：`0x11170 -> 0x111d4`、`0x11173`、`0x11171 (ool=1) -> 0x111d5 (ool=2)`、`0x1117e (ool=1) -> 0x111e2 (ool=1)`、`0x1117f -> 0x111e3`，不再卡在 `SimXpcWaitEmpty(0x11170)`。
+  - 随后向 `launchd` 发起 `0x40000324` 查询 `com.apple.wirelessperception.session`（`error=0`），并出现 1 次 `VPM kevent machport ERR: pid=43 wl=0x10b0b5180 port=0x2007 flags=0x385 err=2`。
+  - `SpringBoard`（`pid=26`）的 `cache+0x28dc1ac0`（`FrontBoardServices+0x97ac0`）已解码确认是 `brk #0`（`0xd4200000`），系连续 11 次查询 `com.apple.CARenderServer` 返回 `0x4e` 后的断言中止。
+- **下一步**：定位 `backboardd-exec` 完成 `com.apple.wirelessperception.session` 后的线程停驻点（为何尚未 check-in `com.apple.CARenderServer`）。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 捕获 `backboardd` `SimHidMatchNotif(hid=7)` 与 `SimXpcWaitEmpty(0x11170)`
+
+- **控制台实证（`task-3723`, 不加 `--quiet`）**：
+  - `SimHidMatchNotif: pid=43 type=IOServiceFirstMatch total=7 hid=7`（`backboardd-exec` 已成功打开 IOKit 并枚举到 7 个 HID 设备）。
+  - `SimXpcWait >=3s: pid=43 port=0xc03 opts=0x403304002 (local-only)`、`SimXpcWaitEmpty pid=43: a3=0xc0300003917 a4=0x1117000000d03 inbox=(len=194 [0x1603(id=0x10000000,from=43,s=com.apple.BackBoard), ...])`：`backboardd-exec` 阻塞在等待 `0x11170` 回复（`0xc03`），而 `task-3717` 显示 `0x11170` 经 `hub.sock` 送达 `43:0x3503` 时 `bits=0x80001100`（`rx_remote_port=0`、`local_disp=0`），`wq[3]` 干净处理并退出，但无回复端口可回包给 `0xc03`。
+  - 同时发现 `SpringBoard`（`pid=26`）两次 `VPM kevent machport ERR: port=0x2507/0x251f flags=0x385 err=2`（`ENOENT`）。
+- **下一步**：核对 `0x11170` 发送端的 `orig_bits` / `msgh_local_port` 与 `reply_port`（`0xc03`），打通 `backboardd` 自发自收 `0x11170` 的回包与 `com.apple.CARenderServer` check-in，并排查 `SpringBoard` `port=0x2507/0x251f err=2`。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 打通 `svc_owner` 路由：`backboardd` 成功自收 `com.apple.iohideventsystem` `0x11170`（`hubServices: 7`）
+
+- **已验证突破（iOS 27.3 `24C69`, `hm-emulator --release --mode vpm`, `task-3705`）**：
+  - 在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 新增通用的 `PENDING_SVC_BY_REPLY` 与 `svc_owner:<name>` 注册/查询：进程发起 `0x400000ce`/`0x40000320` check-in 并收到 `disp=16`（`MOVE_RECEIVE`）时自动将服务属主注册到 `hub.sock`；后续 `0x400000cf`/`0x40000324` lookup 回复自动路由至新属主进程与端口。
+  - **实测证据（`task-3705`）**：
+    - `hubServices: 7`（`1 -> 3 -> 6 -> 7`）、`hubMachMsgs: 83`
+    - `[mach_hub] svc_owner register com.apple.iohideventsystem -> 43:0x3503`
+    - `[mach_hub] relay desc[0] pid=43 port 0xb903->0x3913 disp 19->17 target=43:port:0x3503`
+    - `[mach_hub] relay send from=43 to=43 svc=port:0x3503 msg_id=0x11170 len=104 ool=2`
+    - `[mach_hub] relay pushed pid=43 dest=0x3503 ok=true` → 立即唤醒 `backboardd` 工作线程 `dyn[1] enter port=0x3e07`。
+    - `launchd`（`pid=1`）零崩溃返回（`traps=635852`）。
+- **下一步**：跟踪 `backboardd-exec` `dyn[1]` 处理 `0x11170` 后的 `com.apple.CARenderServer` check-in，使 `SpringBoard` 不再停在 `FrontBoardServices+0x97ac0`，并继续定位 `HM_TEST_REARM_MP=1` 根因。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 确认 `0xb903` 为 `launchd` 持有的 `has_recv=true` 端口
+
+- **`task-3690` 实证（iOS 27.3 `24C69`, `hm-emulator --release --mode vpm`）**：
+  - `launchd` 回复给 `backboardd-exec`（`pid=43`）的三枚 `MOVE_RECEIVE`（`disp=16`）分别为：
+    - `0xb303 -> 0x190b`（`com.apple.backboard.hid-services.xpc`）
+    - `0xae03 -> 0x1d07`（`com.apple.backboard.system-app-server`）
+    - `0xfb3f -> 0x3603`（`com.apple.iohideventsystem` `check-in`）
+  - 随后 `backboardd-exec` 查询 `com.apple.iohideventsystem`（`0x400000cf`）时，`launchd` 回复了另一枚 `disp=19`、`has_recv=true` 的端口 `0xb903 -> 0x3913`（因 `0xfb3f` 的 `MOVE_RECEIVE` 在跨进程 `hub.sock` 发送时未从 `launchd` 本地空间转移走），导致 `backboardd` 发往 `com.apple.iohideventsystem` 的 `0x11170`（`len=104 ool=2`）落回 `launchd`。
+  - 下一步：在 `hub.sock` 中按服务名追踪 `0x400000ce`/`0x40000320` check-in 后的属主（或在 `launchd` 发送 `disp=16` 时同步转移本地接收权状态），把 `com.apple.iohideventsystem` / `com.apple.backboard.*` / `com.apple.CARenderServer` 的 `lookup` 准确路由回 `backboardd-exec`（`pid=43`）。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 修复 `wl_sync` 死锁与原子逆序 `RegionTable`（`hubServices: 6`, `hubMachMsgs: 83`）
+
+- **已验证突破（iOS 27.3 `24C69`, `hm-emulator --release --mode vpm`, `task-3667`）**：
+  1. **定位并修复 `launchd` 在 `dirs_cleaner` / `Flushed 48 logs` 处卡死在 `traps=11k`**：`HM_TRACE_WL=1`（`task-3652`）证实 `workloop_sync::wait` 进入 `woken=false`（`wl=0x10d10e780 ident=0x1103`）后未收到唤醒。在 [workloop_sync.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/workloop_sync.rs) 新增 `wait_with_deadline(..., Some(1000ms))`（保持原 `wait` 供单测严格校验），并在 [kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs) `NOTE_WL_SYNC_WAIT` 调用处启用。
+  2. **合入原子 + 逆序 `RegionTable` 修复**：[memory.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/memory.rs) 使用 `fetch_update` + `ends` `Release`/`Acquire` 发布并从最新条目逆序扫描。
+  3. **验证证据（`task-3667`）**：
+     - `launchd`（`pid=1`）零崩溃完整返回（`status=returned traps=636389 tls=628197 elapsed=1282ms`）。
+     - **零 `ool write FAIL`**、`0x40000320` 全部成功交付。
+     - **`hubServices: 6`**（`1 -> 3 -> 6`）、**`hubMachMsgs: 83`**，`MOVE_RECEIVE` 正确跟踪 `com.apple.backboard.hid-services.xpc`（`0xb303->0x1b0b`）、`com.apple.backboard.system-app-server`（`0xae03->0x1e07`）与 `0x10003->0x3503`。
+- **下一步**：
+  1. 排查 `backboardd-exec` 的 `0x11170`（`port:0xb903`）及后续 `com.apple.CARenderServer` check-in，使 `SpringBoard` 不再停在 `FrontBoardServices+0x97ac0`；
+  2. 定位 `libdispatch` 未对 `launchd` `EV_DISPATCH2` bootstrap knote 发 `EV_ENABLE` 的根因，替换临时 `HM_TEST_REARM_MP=1`。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 实现 `MOVE_RECEIVE` 跨进程归属追踪并定位 `ool write FAIL rc=13`
+
+- **已完成改动与实证（iOS 27.3 `24C69`, `hm-emulator --release --mode vpm`）**：
+  1. **跨进程 `MOVE_RECEIVE`（`disp 16`）归属追踪**：在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) `start_ipc_poll_pump` 中，对 `rx_disp == 16` 改为调用 `owner.ports.allocate_receive()` 并通过 `hub.sock` 注册 `port_owner:<from_pid>:<port>`，后续 `SEND`/`SEND_ONCE` 描述符自动路由至接收权新属主（实测 `hubServices: 3`，`target=43:port:0x1703` / `target=26:port:0x1b03`）。
+  2. **定位 `launchd` `libdispatch.dylib+0x27484` 根因**：解码确认 `"BUG IN CLIENT OF LIBDISPATCH: Unable to copyout msg, possible port leak"`，对应 `0x40000320` 返回 `MACH_RCV_INVALID_DATA`（`0x10004008`）；新增 env 门控日志（[xpc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc.rs)）捕获确切报错 `[xpc] ool write FAIL pid=1 addr=0x10a8a0000 len=49152 rc=13`（`EACCES`，因 [memory.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/memory.rs) `RegionTable::check` 顺序扫描旧 RO 条目遮蔽新 RW 映射且 `register` 非原子）。
+  3. **当前排查点（`task-3562..task-3617`）**：恢复 [memory.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/memory.rs) 至 `task-3548` 版本后，`launchd` 仍稳定停在 `dirs_cleaner` / `Flushed 48 logs`（`traps=11452..11589`、`NOTE_WL_SYNC_WAIT cmd=0x4 wl=0x108d9a540`，`task-3584`），说明该 `11k` 卡点与 `RegionTable` 无关；下一步需先用 `HM_TRACE_WQ=1 HM_TRACE_WL=1` 排除 `logq` 等待未唤醒的时序竞争，再合入原子 + 逆序 `RegionTable` 修复并继续验证 `backboardd` `0x11170` 与 `CARenderServer` check-in。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 修复 `hub.sock` OOL 转发，消除 `launchd` `cache+0xc56faac` 崩溃，`backboardd` 完成服务 check-in（`hubMachMsgs: 83`）
+
+- **已验证突破（iOS 27.3 `24C69`, `hm-emulator --release --mode vpm`, `task-3490`）**：
+  1. **定位并修复 `launchd` `guest-fault at cache+0xc56faac`（`libsystem_platform.dylib+0x2aac`）**：根因为 `backboardd` 发送的复杂消息 `0x40000320` 携带 `MACH_MSG_OOL_DESCRIPTOR`（`ool=1`），`hub.sock` 此前未复制 OOL 数据导致 `launchd` 直接解引用 `backboardd` 私有地址。
+  2. **实现 `hub.sock` 全量 OOL 转发**：在 [hub_relay.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/hub_relay.rs) 新增 `RelayedOol` / `send_mach_msg_with_ool`，[process_model.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/process_model.rs) 为 `IpcTransport` 增加默认方法 `send_mach_msg_with_ool`，[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 在发送端收集 `pre_ool_payloads` 并在接收端注入 `DeliveredOolSegment`。
+  3. **验证证据**：
+     - `launchd`（`pid=1`）**零崩溃**完整返回（`status=returned traps=639874 tls=631272 elapsed=1327ms`）。
+     - `hubMachMsgs` 跃升至 **`83`**！
+     - `backboardd-exec`（`pid=43`）通过本地 `Logd`/`Notifyd`/`Cfprefsd` × 2，完成 `com.apple.backboard.hid-services.xpc` 与 `com.apple.backboard.system-app-server` 真实 check-in（`0x40000320`），并发送 `0x11170`（`len=104 ool=2`）及多轮 `0x40000388`/`0x40000324`/`0x400000cf`/`0x400000ce` 往返；`launchd` 回包携带 4 个描述符（含 `0x103 -> 0xfd4f`、`0x3803 -> 0xff0f`）。
+- **下一步**：
+  1. 延长 `launchd` 存活时间或让 `backboardd-exec` 在 `SpringBoard` 前完成 `com.apple.CARenderServer` check-in，避免 `SpringBoard` 过早收到 `0x4e` 停在 `FrontBoardServices+0x97ac0`；
+  2. 排查 `backboardd-exec` `0x11170` 之后的 check-in 与 `IOSurface` 扫描输出，验证真实像素进入 `MirrorServer` / `tools/emulator/gui`；
+  3. 定位 `libdispatch` 未对 `launchd` `EV_DISPATCH2` bootstrap knote 发 `EV_ENABLE` 的根因，移除临时 `HM_TEST_REARM_MP=1`。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 跑通三进程实时互通（`launchd` + `backboardd` + `SpringBoard`，`hubMachMsgs: 51`）
+
+- **已验证突破（iOS 27.3 `24C69`, `hm-emulator --release --mode vpm`）**：
+  1. **修复 `hub.sock` 中继 Mach 头收发端口互换（XNU `ipc_kmsg_copyout_header`）**：在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) `start_ipc_poll_pump` 中对齐 `MachHub::send_msg`（`msgh_remote_port` 放 `proxy_reply`、`msgh_local_port` 放 `dest_port`，并互换 disposition）。此前 `launchd` 收到 `0x40000388` 后误将自己的 bootstrap 接收权 `0x1003` 当作 reply port 调 `MachPortDeallocate` 并丢弃请求；修复后 `launchd` 立即向 `xpcproxy` 返回真实 112 字节 XPC 字典（`session_uid` / `enabled` / `foreground_uid`）。
+  2. **补齐复杂 Mach 消息端口描述符翻译**：在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) `start_ipc_poll_pump` 中翻译 `MACH_MSG_PORT_DESCRIPTOR`（端口名代理 + disposition `19/20/17->17`, `21/18->18`, `16->16` + `port:` 路由）。修复了 `xpcproxy` 在 `libxpc.dylib+0x2ba0`（`cache+0x59cba0`）的 `"Data corruption: Invalid disposition in payload."` 崩溃，`xpcproxy` 成功解析真实 608B `SpringBoard` 与 504B `backboardd` 启动作业包并执行 `posix_spawn(..., SETEXEC)`。
+  3. **修复 `EV_DISPATCH2` bootstrap machport 未重臂导致仅服务 1 条消息**：定位 `launchd` 对 `ident=0xd03`（`reg_flags=0x385`）收完首条消息后未再调用 `apply_machport(EV_ENABLE)`；新增 env 门控 `HM_TEST_REARM_MP=1`（[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs)）验证保持启用后，`launchd` 完整服务 `pid=25/43` 的全部 `0x40000388` × 2、`0x400002bc`、`0x40000324` 与 `0x400000cf` 请求（待定位 `libdispatch` 未重臂根因并去除临时开关）。
+  4. **三进程并发跑通（`task-3458`, `hubMachMsgs: 51`）**：
+     - 给提取的 `SpringBoard` 与 `backboardd` 补齐 `+x` 权限后，`launchd` 直接派发 `SpringBoard`（`pid=26`），`backboardd` 经 `xpcproxy`（`pid=43`, `264ms` unwind）`SETEXEC` 至预 fork 的纯净 COW 子进程 `backboardd-exec`（`pid=43`）。
+     - `SpringBoard`（`pid=26`, `78,881` traps）通过本地 `Logd`/`Notifyd`/`Cfprefsd` × 2，向 `launchd` 查询 `diagnosticd`/`chronoservices`/`runningboard`/`com.apple.backboard.system-app-server` 并连续 11 次查询 `com.apple.CARenderServer`（收到 `launchd` 回复 `error=0x4e`），最终停在 `FrontBoardServices+0x97ac0`（`cache+0x28dc1ac0`）。
+     - `backboardd-exec`（`pid=43`）通过本地 `Logd`/`Notifyd`，查询 `diagnosticd`（收到真实代理端口描述符 `0xf703->0x1503 disp 19->17` 并发送 `w00t` `0x77303074`）、`oscard` 与 `0x40000320`。
+- **下一步**：
+  1. 排查 `launchd` 的 `0x40000320` 与 `cache+0xc56faac`（`guest-fault`）以让 `backboardd-exec` 完成 `com.apple.CARenderServer` check-in；
+  2. 排查 `libdispatch` 未向 `launchd` bootstrap knote 发 `EV_ENABLE` 的根因（替换 `HM_TEST_REARM_MP=1`）；
+  3. 跑通 `backboardd` ↔ `SpringBoard` `CARenderServer` 握手并验证真实像素进入 `MirrorServer` / `tools/emulator/gui`。
+
+### 2026-12-24 macOS `arm64` `--mode vpm` 打通 `launchd` → `xpcproxy` 真实派发（`SpringBoard pid=25` / `backboardd pid=43`）与 Tier-1 原生服务拦截
+
+- **已验证突破（iOS 27.3 `24C69`, `hm-emulator --release --mode vpm`）**：
+  1. **Tier-1 原生服务本地拦截开关**：在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 新增 `set_native_tier1_interception(bool)`，并在 [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) 中默认启用（可通过 `HM_NATIVE_TIER1=0` 关闭）。实测 `SpringBoard` 的 `com.apple.logd` 与 `com.apple.system.notification_center` 均被本地 `Logd`/`Notifyd` 引擎直接拦截响应，立即推进到下一项 lookup（`com.apple.diagnosticd`）。
+  2. **`hub.sock` `QueueSpawn` / `PollSpawn` 桥接真实 `launchd` → `xpcproxy` 派发**：在 [hub_relay.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/hub_relay.rs) 新增 `SpawnJob` / `QueueSpawn` / `PollSpawn`，[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 新增 `hub_sock_path()`，[guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) 新增 `run_dyld_with_args`，[backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs) 将 `launchd` 的 `/usr/libexec/xpcproxy com.apple.SpringBoard` / `com.apple.backboardd` 派发请求入队，[main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) 预 fork 子进程领取真实 `pid`、`argv` 与 `envp` 后启动真实 `xpcproxy`。`launchd.log` 实证：
+     - `(user/501/com.apple.SpringBoard [25]) <Notice>: xpcproxy spawned with pid 25` → `service state: xpcproxy` → `internal event: SOURCE_ATTACH, code = 0`
+     - `(user/501/com.apple.backboardd [43]) <Notice>: xpcproxy spawned with pid 43` → `service state: xpcproxy` → `internal event: SOURCE_ATTACH, code = 0`
+  3. **修复 `xpcproxy` `"Configuration error: Invalid bootstrap port."`**：通过直接解析 `dyld_shared_cache_arm64e.01`（`libxpc.dylib +0x2cf14`）定位 `cache+0x5c6f14` `brk #1` 根因为 `mach_ports_lookup()` 返回 `registered_ports[0] == 0`。在 [task.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mig/interfaces/task.rs) 的 `TaskRoutine::PortsLookup` 中为非 PID 1 进程补齐 `bootstrap_port` / `com.apple.xpc.launchd.bootstrap` 回退，同时在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) `start_ipc_poll_pump` 将 `sender_tid` 修正为 `1`（对齐 `pidversion = 1`）。
+  4. **当前实证与下一卡点**：两个真实 `xpcproxy`（`pid=25` / `pid=43`）均顺利通过 `cache+0x5c6f14`，通过 `hub.sock` 向 `launchd` 发送 `0x40000388`（`BootstrapUserSessions`）；`launchd` 已通过 `kevent` 成功接收 `pid=25` 的 `0x40000388`（`dest=0xd03 loc=0x4903 trailer=Some(68) cap=112 result=0x0 recv=true`），但尚未向 `loc=0x4903` 发出回复、也未弹出 `pid=43` 的消息。下一步需排查 `launchd` 处理 `0x40000388` 后未回包的根因。
+
 ### 2026-12-23 watchOS 27.2 真机成功亮出实时表盘（`MRT-AL10` `v1001332`）
 
 - **真机实证里程碑（`10.0.0.140:37269` `MRT-AL10`, `Watch7,1` / watchOS `27.2` `24S118`）**：
@@ -61,8 +398,134 @@
     - `HM_PROBE_4CC664=1` 诊断探针首次打出真实 iOS 27.3 `dyld` `stderr`：`Assertion failed: (0 && "vm_allocate failed"), function vm_allocate_bytes, file Allocator.cpp, line 543.`，定位到 `posix.rs::vm_map` 误将 `flags & 1`（Darwin `VM_FLAGS_ANYWHERE=1`）当成 `MAP_FIXED`，导致 `MachVmMap (-15)` 与 `MachVmAllocate (-10)` 全部返回 `ENOMEM (0xc)`。
     - 修复为 `(flags & 1) == 0` 才加 `MAP_FIXED`，并在 `tools/emulator/src/guest.rs` 通过 `emulator_vm_map` 将新映射页注册至 `RegionTable`。
     - 重跑验证：`MachVmMap (-15)` 成功返回 `0`，`dyld` 稳定运行 `79ms` 进入 `RuntimeState` 并解析 `sbin/launchd`（`bt[0]=cache+0x491f08, bt[1]=cache+0x4875d0`），推进至新停点 `SIGSEGV addr=0xe` 于 `cache+0x48e9d0`（`ldrb w8, [x0, #0xe]`, `x0=0`, `x1=0x101bd4ef0`）。
-    - 解码 `cache+0x48c9a4..0x48c9e8` 与 `cache+0x48e9d0` 确认 `dyld_cache_header+0x1f0` 尾页需携带 16 字节 magic `"dyld_data    v1\0"`；在 [cache.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/cache.rs) 填充该 magic 后，`cache+0x48e9d0` 故障消除，调用链推进至 `bt[0]=cache+0x4901fc, bt[1]=cache+0x491f08, bt[2]=cache+0x4875d0`，新停点为 `SIGSEGV addr=0x0` 于 `cache+0x484f04`（`lr=+0x48ee58`, `ldr q0, [x1]`, `x1=0`，读取 `dyld_data` 后续偏移字段）。
-  - **当前停点（下一步待排查）**：常规路径停在 `cache+0x4cc664`（`prev==0`）；`HM_PROBE_4CC664=1` + `"dyld_data    v1\0"` 后推进至 `cache+0x484f04`（`x1=0`）。
+    - 对照真机 [cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp#L1255-L1262) 补齐 `"dyld_data    v4"`（`dev`、`ino`、`pathOffset=112`、`pathSize` 与 `cachePath`）并挂载 `cache_resolve_file_id` 后，**`hm-emulator` 成功跑完 `dyld` 初始化并进入 `libSystem` / `libobjc.A.dylib` / `libdispatch.dylib` / `libsystem_c.dylib`**：
+      - 累计执行 **449–457 次真实 iOS 27.3 陷入**（**`279–291` 次 TLS 陷入**，耗时 `193–363ms`），完整跑通 `open("/sbin/launchd")`、`fcntl`、`close`、`sandbox_check`、`sysctlbyname`、`openat`、`dup`、`MachVmMap (-15)` 等系统调用。
+      - 当前停点为 `libobjc_init` 调用链触发的 `libsystem_c.dylib` `abort()`（`brk #1` `0xd4200020` at `cache+0x959fa54`）：`bt[0]=cache+0x959f99c → bt[1]=cache+0x56c4cc → bt[2]=cache+0x58bddc → bt[3]=cache+0x5516a0 → bt[4]=cache+0x56046c → bt[5]=cache+0x54d934 → bt[6]=cache+0x566c58 → bt[7]=cache+0x54d254`。
+  - **同日跟进修复 `cache_vm_protect` 非缓存地址拒绝与 `PROT_NONE` 问题，真实 iOS 27.3 `/sbin/launchd` 成功进入 `main()`**：
+    - 通过 `ipsw dyld a2s` 符号化确认 `cache+0x959fa54` 实为 `libsystem_malloc.dylib::_mvm_protect_plat + 120` → `_malloc_zone_error` → `___abort`。根因是 [cache.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/cache.rs) 的 `cache_vm_protect` 对缓存外地址（如堆 guard page）一律返回 `EFAULT (14)`，且 `memory::protect` 始终 OR 了 `PROT_READ`（无法设置 `PROT_NONE`）。
+    - 修复：在 [cache.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/cache.rs) 改用 `host_protection(new_protection)`，在 [memory.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/memory.rs) 将 `MAX_REGIONS` 扩至 `512`，并在 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) 新增 `emulator_vm_protect` 对 `signals::check` 已注册的非缓存区域执行 `mprotect`。
+    - 重跑验证（未指定 PID 1 时）：**4,751 次陷入 / 4,512 次 TLS 陷入 / 260ms**，完整跑通 `dyld`、`libSystem`、`libsystem_malloc`、`libobjc`、`libdispatch`、`libxpc`，**正式进入真实 iOS 27.3 `/sbin/launchd` 的 `main()`**，打印：
+      `SimAbortWithPayload: pid=21880 ns=0x7 code=0x1 reason="launchd cannot be run directly (pid = 21880)"`。
+    - 在 [backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs) 与 [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) 为 `/sbin/launchd` 传入 `pid = 1` 后重跑：**6,725 次陷入 / 6,333 次 TLS 陷入 / 208ms**，成功通过 PID 1 校验并推进至 `libdispatch.dylib::__dispatch_root_queues_init_once.cold.2 + 76`（`UNHANDLED_BRK pc=+0x2f73ef48`, `x0=0x4000001e`）。
+  - **同日跟进修复 `vm_map` `mask` 对齐、`wait_hooks` 动态线程池与 `sigsetjmp` 栈帧，`iOS 27.3 /sbin/launchd` 完整跑通 `main()` 并进入 `dispatch_main()`**：
+    - `libdispatch.dylib::__dispatch_root_queues_init_once.cold.2`（`x0=0x4000001e`）：根因是未安装 `hm_process_set_wait_hooks`，`bsdthread_register` 未返回 `PTHREAD_FEATURE_WORKLOOP (0x80)`。在 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) 安装 `wait_hooks` 后，`sys=366 -> 0x4000009e`、`workq_open/kernreturn`、`kevent_qos/id` 全部通过（**7,369 陷入 / 6,913 TLS 陷入 / 189ms**）。
+    - `libxpc` 间歇性 `____BUG_IN_CLIENT_OF_LIBMALLOC_POINTER_BEING_FREED_WAS_NOT_ALLOCATED`：根因是 [posix.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/posix.rs) `vm_map` 忽略了 Darwin `mask` 对齐参数（`xzm_malloc` 依赖段对齐）。修复后消除该崩溃。
+    - `bsdthread_create (sys=360)` 与 `dispatch_main (sys=361)`：在 [enter_guest.S](file:///Users/oboard/Development/Harmonios/tools/emulator/asm/enter_guest.S) 新增 `_hm_emulator_enter_guest_regs`，在 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) 实现 4 线程动态工作池（对齐 `workers.cpp` 的 `initial_tsd = pthread_t + tsd_offset`）；将 [recover.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/recover.rs) 改为 `thread_local!` 并在调用者栈帧直接调用 `sigsetjmp`，在 [signals.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/signals.rs) 对 `sys=361`（`BsdthreadTerminate`）干净解旋。
+    - **实测验证（`task-979`, `--rootfs /tmp/hm_ios273_sysos --run-ms 500 --json`）**：新增 [posix.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/posix.rs) `set_rootfs` / `resolve_guest_path` 与 [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) `--rootfs` / `--run-ms`（退出时 `std::process::exit` 避免销毁存活工作线程共享缓存）。`launchd`（PID 1）跑完 **7,373 次陷入 / 6,879 次 TLS 陷入 / 1,147ms**，拉起 `dyn[0] port=0x1203` 并通过 `BsdthreadTerminate unwind pc=+0xbfd8c388` 进入 `dispatch_main()`；返回 `status="returned"`, `returned=0`, `rc=0`，**零 `FAULT`、零 `UNHANDLED_BRK`、零 `RE-RAISE`**。
+    - 公共 Rust 内核单测 `cargo test --manifest-path runtime/Cargo.toml --no-default-features --lib host::`：**9 passed; 0 failed**。
+    - 已反汇编 `completeAllImageInfoTransition`（`cache+0x4cc64c..0x4cc674`）：其读取 `*(cache+0x6af50bc8)`（`0x706de0e600`，位于 `.25.dylddata`，磁盘及 trap #1 时 `+0x48` 与 `+0x138` 均为 `0`），暂仍依赖 `HM_PROBE_4CC664=1` 跳过 `prev == 0` 解引用。
+  - **同日通过 `hdc shell -b fun.oboard.harmonios` 直接提取已解包的 `backboardd`（800K）/`SpringBoard`（138K）/`Info.plist`（6.6K），无需占用 14G 拉取 `rootfs.erofs`**：
+    - **`backboardd`（`/usr/libexec/backboardd`）**：在 macOS `arm64` 实测跑通 **23,757+ 次真实陷入**，零 `FAULT`、零 `UNHANDLED_BRK`、零崩溃（仅因缺失 `rootfs.erofs` 文件重复触发 `open() ENOENT`）。
+    - **`SpringBoard`（`/System/Library/CoreServices/SpringBoard.app/SpringBoard`）**：
+      - 首轮跑通 **16,225 次陷入 / 15,465 次 TLS 陷入 / 1,047ms**，停在 `Assertion failed: (platformBinary), function SBStaticInitializer, file StaticInitializer.m, line 39`（`sys=170 csops_audittoken` 返回 `ESRCH`）。
+      - 修复 [csops.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/csops.rs)：当 `target_pid == process.pid` 且 `vpm_proc` 未注册时回退返回 `process.executable`。
+      - 升级 [posix.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/posix.rs) 与 [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) 支持多目录 `--rootfs` 叠加挂载（`--rootfs /tmp/hm_ios273_var --rootfs artifacts/ios273-sysroot --rootfs /tmp/hm_ios273_sysos`），且不存在的新路径默认回退至首个可写 overlay。
+      - 修复 [posix.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/posix.rs) `stat()`：在 `fstat`/`lstat` 结果中设置 `st_uid = 0; st_gid = 0;`，通过 `libsystem_info.dylib::__fsi_get_validation` 对 overlay `/private/etc/passwd` 的校验。
+      - 重跑验证（`task-1196`, 20s 捕获窗口；`task-1213`, 无 `HM_TRACE_ERRS` 满速 45s）：`SpringBoard` 成功通过 `_BSCurrentUserDirectory` 与 `ChronoServices::ChronoLibraryPath`，推进至 **45,482+ 次真实陷入**并满速持续运行 **45 秒**，**零 `FAULT`、零 `UNHANDLED_BRK`、零 `RE-RAISE`、零崩溃**。
+  - **同日新增双执行模式（`single-process` / `multi-process`）**：
+    - 新增 [supervisor.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/supervisor.rs)：保留默认 `ExecutionMode::SingleProcess`，新增 `ExecutionMode::MultiProcess` 并发拉起隔离的 `launchd`（`pid=1`）、`backboardd`（`pid=2`）、`SpringBoard`（`pid=3`）子进程，聚合 `SupervisorReport` 并支持超时回收。
+    - [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) 接入 `--mode single|multi`、`--ipc-dir`、`--timeout-ms` 与 `HM_GUEST_PID`。
+    - 实测 `hm-emulator --mode multi`（`task-1291`, 错峰 `cache mapped` 启动）：**`rc=0`**，`launchd pid=1 status=returned traps=7382 tls=6897 elapsed=1523ms dispatch_main / bsdthread_terminate`，`backboardd pid=2` 与 `SpringBoard pid=3` 无崩溃持续存活至监督超时（`240s`）。
+    - **修复 [framebuffer.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/framebuffer.rs) `MirrorServer` macOS `O_NONBLOCK` 截断 Bug**：accepted `TcpStream` 继承非阻塞标志导致 854 KB BMP 在 319 KB 处被 `WouldBlock` 截断（上方 2/3 黑屏）；增加 `set_nonblocking(false)` + `flush()` 并为 [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) 新增 `--dump-preview <path.bmp>`，实测导出完整 854 KB BMP 并转 PNG 目视确认清晰完整。
+    - [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) 已接入 `harmonios_runtime::iosurface::set_shared_fd_dir("<ipc_dir>/surfaces")`（`hm-emulator --release` 3.94s 编译通过）；确认 `runtime/src/mach_hub.rs`（含 `native_logd`/`native_notifyd`/`native_cfprefsd`/`native_timed` 及 `register_iosurface_port`）为纯 Rust，可直接复用至桌面多进程 IPC 桥。
+    - **新增 `hub.sock` 多进程协调中继与 `IOSurface` BGRA8888 → `MirrorServer` 扫描辅助**：
+      - 新增 [hub_relay.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/hub_relay.rs)（`HubRelayServer` / `HubRelayClient`），支持进程注册、Bootstrap 服务注册/查找与最新 `IOSurface` 描述符发布，已接入 [supervisor.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/supervisor.rs)（`HM_HUB_SOCK`）与 [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs)。
+      - 在 [framebuffer.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/framebuffer.rs) 新增 `Framebuffer::blit_iosurface_bgra`，在 [session.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/session.rs) 新增 `EmulatorSession::present_surface_descriptor`，并在 [backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs) 注册 `hm_iokit_set_present_callback`（`IOMobileFramebuffer SwapEnd` → 原子写入 `<ipc_dir>/surfaces/surface_<id>.bgra` → `HubRelayClient::post_surface`）。
+      - 验证：`cargo test --manifest-path runtime/Cargo.toml --no-default-features --lib host::` → **12 passed; 0 failed**，`hm-emulator --release` 编译通过（7.63s，零新警告）。
+    - **补齐 `mach_hub` `hub.sock` 跨进程 Bootstrap 转发与 `SendMachMsg`/`PollMachMsg` 邮箱**：
+      - [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)：修复 `lookup_service` 中 `GlobalPortId` 类型匹配与 `grant_global_send_locked` 拒绝远程 `owner_pid` 的问题，新增 `remote_services` 映射并在向远程服务端口发消息时经 `hub.sock` 转发。
+      - [hub_relay.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/hub_relay.rs)：新增 `RelayedMachMsg`、`SendMachMsg`、`PollMachMsg` 与 `mach_msg_count()`。
+      - [supervisor.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/supervisor.rs)：`SupervisorReport` 新增 `hubProcesses`、`hubServices`、`hubMachMsgs` 遥测字段。
+      - 验证：`cargo test --manifest-path runtime/Cargo.toml --no-default-features --lib host::` → **12 passed; 0 failed**，`hm-emulator --release` 编译通过（51.92s）。
+      - 实测 `hm-emulator --mode multi --ipc-dir /tmp/hm_ios273_ipc --run-ms 5000 --timeout-ms 240000 --json`（`task-1499`）：**`rc=0`**，`hubProcesses=3`（`launchd` pid=1 / `backboardd` pid=2 / `SpringBoard` pid=3 全部注册至 `hub.sock`），`launchd` 正常返回（`traps=7238, tlsTraps=6772, elapsedMs=1449`），`backboardd` 与 `SpringBoard` 无崩溃存活至监督超时；`hubServices=0`、`hubMachMsgs=0`。
+      - `SpringBoard` 单进程 `HM_TRACE_ERRS=1`（`task-1518`, `/tmp/hm_sb_trace.err`）：无崩溃/无故障推进至 trap `#45,425` 后静默等待（主要非致命错误为 `Gettid (286) ESRCH`、`Mkdirat (475) EEXIST` 与 `openat (463) ENOENT`）。
+    - **抽象 `ProcessHost` + `IpcTransport` trait（虚拟进程 / 真子进程双实现）**：
+      - 新增 [process_model.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/process_model.rs)：`IpcTransport`、`ProcessHost`、`InProcessHost`（默认单进程虚拟进程，`transport() == None` 零额外开销）、`SubprocessHost`（隔离 OS 子进程，走 `hub.sock`）。
+      - [hub_relay.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/hub_relay.rs)：为 `HubRelayClient` 实现 `IpcTransport`。
+      - [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)：将分散的 `hub_sock_path()` 收口到 `IPC_TRANSPORT` / `ipc_transport()`（`Arc<dyn IpcTransport>`），保留 `set_hub_sock_path` 为薄包装。
+      - [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs)：`run_multi` 切换至 `SubprocessHost` / `ProcessHost` 并输出 `hubProcs`/`hubSvcs`/`hubMsgs`。
+      - 验证：`cargo test --manifest-path runtime/Cargo.toml --no-default-features --lib host::` → **14 passed; 0 failed**（0.10s），`hm-emulator --release` 编译通过（1m 01s）。
+    - **补齐 `libdispatch` workqueue 工作线程池（[guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs)），`SpringBoard` 正式推进至 `FrontBoardServices::FBSDisplayMonitor`**：
+      - 根因定位：`SpringBoard`（`task-1568`, `HM_TRACE_PRE=1`）并非死循环，而是阻塞在 trap `#45,729`（`sys=375 KeventId` / `__dispatch_kq_poll + 172` -> `workloop_sync::wait`），因为 `guest.rs` 此前仅拉起 `bsdthread_create` 动态线程池，缺少 `libdispatch` workqueue 线程池。
+      - 修复：对齐 [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp) 在 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) 新增 4 线程 `spawn_workqueue_workers`（接入 `hm_process_pop_workloop_event`、`machport`、`manager` 与 `root_thread`）。
+      - 实测验证（`task-1625`, `HM_TRACE_WQ=1 HM_TRACE_BOOTSTRAP=1`）：`SpringBoard` 立即解除阻塞并执行 **35+ 次真实 workqueue upcall**（含 `mgr=true`、多个 `wl=` 与 root 线程），推进至 **51,885 次陷入 / 50,335 次 TLS 陷入 / 6,320ms**，停在 **`FrontBoardServices.framework` `-[FBSDisplayMonitor _initWithDisplays:mainDisplay:bookendObserver:transformer:].cold.6 + 176`**（`cache+0x28dc1ac0`, `brk #0`）——已正式进入 `SpringBoard` 显示子系统初始化。
+      - `task-1662`（`signals.rs` 打印 `x0_str`）确认精确断言信息为 **`"Invalid condition not satisfying: [displays count] > 0"`**（调用链：`_SBSystemAppMain + 5148` → `+[FBDisplayManager sharedInstance]_block_invoke + 212` → `-[FBSDisplayMonitor _initWithDisplays:mainDisplay:bookendObserver:transformer:] + 1040`），触发前 `sys=-47` (`mach_msg2_trap`) 返回 `MACH_RCV_TIMED_OUT (0x10004003)`。
+      - `backboardd` 同期验证（`task-1635`）：也已跑通 **6 次真实 workqueue upcall**（`wl=0x108ccc270`..`0x108ccec20`），零崩溃、零 `brk #0`，随后安静挂起等待事件。
+      - 修复 [backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs)：补齐 `hm_process_set_display_refresh_rate(process, 60)`（此前 `display_refresh_hz == 0` 会使 `CoreAnimationRenderService::display_info()` 返回 `None`）；重跑 `SpringBoard`（`task-1678`）确认尚未触发 `MachHub::lookup_service`（`bootstrap_lookup` 未被命中）。
+      - `task-1701`（`HM_TRACE_MACH=1`，按 `mach_msg2_trap` 寄存器 `x2/x3/x4` 解码）捕获 43 条调用：`#82/#89`（`bootstrap_port 0x303`, `id=0xc8/0xce`）与 `#91..#22417`（`task_self 0x103`）全部 `r0=0x0`；`#24263..#42007` 共 24 次 `mach_msg2`（`opts=0x40700020e`）返回 **`0x10004009` (`MACH_RCV_PORT_DIED`)**，`#51604..#51764` 返回 **`0x10004003` (`MACH_RCV_TIMED_OUT`)**，随后触发 `[displays count] > 0` 断言。
+      - `task-1744`（解码 `MACH64_MSG_VECTOR` 并在 `xpc.rs:1945` 打点）：`MACH64_MSG_VECTOR` 发送为 **0 条**；返回 `0x10004009` 的全是 `opts=0x40700020e` 上连续递增代数的接收端口（`0xe03, 0xe07, ..., 0xe33` 及 `0x1503, 0x1507, ..., 0x151b`），均为 `waited=true` 后 receive 权限消失。
+      - `task-1759`（`HM_TRACE_PORT=1`）：确认 `0x1503..0x152b` 为正常的 `MachPortDestruct (-25)` + `MachPortDeallocate (-18)` 清理（`r0=0x0`），而 `0xd03/0xe03/0x1003/0x1103` 为 4 条 workqueue 线程持有的 `attached_port`；同时确认 [ipc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ipc.rs#L640) 的 legacy MIG `bootstrap_lookup = false`（iOS 27.3 需依赖 `launchd` 与 `backboardd` 共享 `MachHub`）。
+      - 已将 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) 的 `CURRENT_PROCESS` 改为 `thread_local!`（`set_thread_process`）并放宽 [backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs) 的单实例日志限制。
+      - **已落地并实测 `fork()` COW 多进程模式（`--mode vpm` / `fork-cow-vpm`，[main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs)）**：
+        - 父进程在严格单线程状态下仅加载 **1 次** `dyld_shared_cache_arm64e`，随后 `fork()` 出 `launchd`（pid=1）、`backboardd`（pid=2）、`SpringBoard`（pid=3），再由父进程启动 `HubRelayServer`（`hub.sock`），由 macOS 内核提供只读代码页共享 + 私有 COW `.dylddata` 隔离。
+        - 实测验证（`task-1815`, `--timeout-ms 15000 --json`）：**构建 4.10s**，三进程并发执行耗时 **`15,024ms`**（相比此前错峰 `multi` 模式的 `240s` 提速 **16×**），`hubProcesses=3`：
+          - `launchd`（pid=1）：`traps=7823, tls=7306, elapsed=1394ms`（通过 `BsdthreadTerminate` 进入 `dispatch_main()` 后 workqueue 线程继续运行 ~500 trap）。
+          - `backboardd`（pid=2）：首次打出 `SimHidMatchNotif: pid=2 type=IOServiceFirstMatch total=7 hid=7` 并拉起 `dyn[0] port=0x1f03`，无崩溃持续存活至超时。
+          - `SpringBoard`（pid=3）：`traps=51853, tls=50312, elapsed=6415ms`，抵达 `FrontBoardServices::FBSDisplayMonitor`（`cache+0x28dc1ac0`）。
+        - 修复 [signals.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/signals.rs)：对 `sys=368`（`workq_kernreturn`, `x0 ∈ {0x04, 0x40, 0x100}`）执行干净解旋停泊，消除 workqueue 返回时落入 `cache+0x53b910` (`brk #1`) 的误停（`task-1824`）；`task-1846`（46s 完成三进程抓栈）已将 `launchd` 的 `cache+0x959fa54` 符号化为：`libdispatch.dylib::__dispatch_free_deferred_items + 128` → `____BUG_IN_CLIENT_OF_LIBMALLOC_POINTER_BEING_FREED_WAS_NOT_ALLOCATED + 48` → `_malloc_report` → `abort()`。
+        - `task-1891`（`HM_TRACE_LAUNCHD_LOG=1` 读取 `write(fd=8, ...)`）首次在 macOS `arm64` 捕获真实 iOS 27.3 **`launchd` 原生启动日志**：
+          `hello, launchd UUID: ED03D231-C47D-3F71-BEC8-D9A7D8A6E2BC` / `Darwin Bootstrapper Version 7.0.0: Sat Nov 14 19:07:11 PST 2026; root:libxpc_executables-3298.60.20~72/launchd/RELEASE_ARM64E` / `boot-args = launchd_unsecure_cache=1` / `(system) <Notice>: entering ondemand mode` / `(system) <Notice>: created`。
+        - `task-1924`（`HM_WQ_THREADS=1` 对照实验，[guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs)）：**100% 证实 `launchd` 的 `__dispatch_free_deferred_items + 128` 误释放是多线程 workqueue 并发竞态**——单线程下 `cache+0x959fa54` 完全消失，`backboardd` 与 `SpringBoard` 均保持存活至超时；`launchd` 停于 `libdispatch.dylib::__dispatch_kevent_worker_thread + 656`（`cache+0x2f7193cc`, `traps=7413, tls=6919`）。
+        - 已在 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) 补上 per-workloop 互斥租约 `WorkloopLease`：`task-1940`（`HM_WQ_THREADS=4`, `fork-cow-vpm`, `15,026ms`, `hubProcesses=3`）实测 **`cache+0x959fa54`（`POINTER_BEING_FREED_WAS_NOT_ALLOCATED`）彻底消失**，`launchd` 收敛至 `libdispatch.dylib::__dispatch_kq_poll + 536`（`cache+0x2f729830`）与 `__dispatch_kevent_worker_thread + 656`（`cache+0x2f7193cc`）。
+        - **重大根因修复（`task-1956`）**：[guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) `spawn_workqueue_workers` 此前漏调 `signals::register_region(stack_bottom, alloc + total, true)`，导致 `backend.rs` 的 `copy_in`/`copy_out` 对 workqueue 栈参数全部返回 `EFAULT (0xe)`。补齐该 1 行后，**`launchd` 的全部 `libdispatch`/`kevent_id`/`abort()` 崩溃彻底清零**，推进至 **`8,683` trap（`8,071` TLS）** 并真实跑通 `exclaves-boot` → `fsck` 启动任务；`SpringBoard` 推进至 **`52,007` trap（`50,488` TLS）**，`backboardd` 持续存活至超时。
+        - 将 `--rootfs /tmp/hm_ios273_var` 置于最前（`task-1976`）后，17 条 `launchd.log` `ENOENT` 全部清零，真实 iOS 27.3 `launchd` 原生写出完整 **`launchd.log`（1,511 字节）** 至 `/tmp/hm_ios273_var/private/var/log/com.apple.xpc.launchd/launchd.log`。
+        - 在 [backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs) 注册 `MachHub::global().set_exec_spawner(...)` no-op boot-task 处理器后（`task-2007`）：`launchd` 彻底越过 `Boot task failed: fsck` 与 `Panicking in 3 seconds.`。
+        - **历史性里程碑（`task-2038`, `fork-cow-vpm`, `15,040ms`, `hubProcesses=3`）**：定位到 `launchd` 在 `posix_spawn("/sbin/fsck")` 后调用 `csops(100)` 返回 `ESRCH` 进而触发 `reboot()`（`task-2027`）。在 [backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs) 先调用 `vpm_proc::register_process(vpid, 1, 0, 0, path)` 再延时 20ms 调用 `hm_vpm_mark_process_exited(vpid, 0)` 后，**真实 iOS 27.3 `/sbin/launchd`（PID 1）100% 跑完全部系统引导任务并干净进入 `dispatch_main()`**：
+          - 依次完成并回收 `fsck` (`vpid=100`)、`mobile_obliterator` (`vpid=102`)、`detect-installed-roots`、`select-boot-mode`、`commit-boot-mode`、`mount-phase-2` (`vpid=103`)、`init-with-data-volume`、`fixup-mobile-tmp`、`cc_fips_test` (`vpid=104`)、`dirs_cleaner` (`vpid=105`)、`dirs_cleaner-usr`。
+          - 打印 **`launchd logging initialized. name: com.apple.xpc.launchd pid: 1`** 与 **`Flushed 48 logs [limit: 20]`**。
+          - 结果：**`exitCode=0`, `status=returned`, `traps=11057`, `tls=10153`, `elapsed=1217ms`, `dispatch_main / bsdthread_terminate`**，零崩溃、零 `panic`、零 `reboot`！（`task-2047` `--run-ms 10000` 复测：`Flushed 49 logs`, `traps=11209`, `tls=10318`, `elapsed=1289ms`, `exitCode=0`；`SpringBoard` `traps=52515, tls=50958`；`backboardd` 持续存活）。
+        - **三进程首次全部零崩溃通过（`task-2097`, `fork-cow-vpm`, `15,028ms`, `hubProcesses=3`）**：在 [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) 接入 `iokit_sim::configure_root_and_panel(Some(primary), 1272, 2860, 460, 60)` 与 `vpm_proc::reset_for_boot()` 后：
+          - `launchd`（pid=1）：`syslog` `error = 48` 彻底消失，**`exitCode=0`, `status=returned`, `traps=11,458`, `tls=10,482`, `elapsed=1891ms`, `Flushed 48 logs`**。
+          - `backboardd`（pid=2）：**`exitCode=null`**（持续存活至 15s 超时），`SimHidMatchNotif: pid=2 type=IOServiceFirstMatch total=7 hid=7`。
+          - `SpringBoard`（pid=3）：**`exitCode=null`**（在并发 `fork-cow-vpm` 中未在 15s/45s 内退出；但 `task-2172` 单跑验证确认其仍停在 `-[FBSDisplayMonitor _initWithDisplays:mainDisplay:bookendObserver:transformer:].cold.6 + 176`，断言 `"Invalid condition not satisfying: [displays count] > 0"`，尚未触发 `MachHub::lookup_service`）。
+        - 45s 长稳复测（`task-2110`, `fork-cow-vpm`, `elapsedMs=45,030`, `hubProcesses=3`）：**三进程全员 45 秒零崩溃**（`launchd exitCode=0 traps=11,110`，`backboardd exitCode=null`，`SpringBoard exitCode=null`）。
+        - 已补齐 `hub.sock` 双向接收泵（`task-2128` / `task-2135`）：在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 新增 `start_ipc_poll_pump`（基于 `IpcTransport::poll_mach_msgs` 投递至 `vpm_inbox` 并唤醒 `workqueue`），接入 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs) 与 `Backend::pid()`（[backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs)）；`runtime::host::*` **14/14 通过**，`hm-emulator --release` 6.22s 编译通过并实测 `fork-cow-vpm`（`launchd exitCode=0 traps=11,292`, `backboardd exitCode=null`, `SpringBoard traps=52,572`）。
+        - `task-2144`（`backboardd` `HM_TRACE_MACH=1`）：已推进至 **35,247 trap**，持续通过 `IOKit` 显示/HID 枚举（`id=0xcd/0xaf9/0xb49/0xaf6/0xaf2/0xafa` 均 `r0=0x0`）；`#32082` 出现 `rem=0x0 id=0x1117f -> 0x10000003` (`MACH_SEND_INVALID_DEST`)，尚未触发 `MachHub::check_in_service`。
+        - 回归验证（`task-2158`）：`cd tools/emulator/gui && nsh check` → 退出码 **0**（`harmonios-emulator-native` check 8.9s，build 17.8s，零错误）；已从 `com.apple.backboardd.plist` 确认待桥接的核心 `MachServices`：`com.apple.CARenderServer`、`com.apple.backboard.display.services`、`com.apple.backboard.hid.services`、`com.apple.backboard.system-app-server`、`com.apple.backboardd.virtualframebuffer`、`com.apple.iohideventsystem`。
+        - **根因实证（`task-2245` / `task-2320` / `task-2346` / `task-2359`）——`backboardd` 与 `SpringBoard` 的 `GetSpecialPort(Bootstrap)` 均返回 `0x0`**：
+          - 在 [task.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mig/interfaces/task.rs) 与 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 新增 `com.apple.xpc.launchd.bootstrap` 跨进程注册/查找与 `HM_TRACE_BOOTSTRAP` 日志；在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 远程转发处加追踪；在 [main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs) `run_vpm` 中令非 PID 1 子进程最多等待 3s 以便等待 `launchd` 导出 `bootstrap_port`。
+          - `task-2245`（`SpringBoard` 单跑）确认此前打印的 `rem=0x303 id=0xc8/0xce` 实为 `IdentityPort::Host` 的 `host_info(200)` / `host_get_clock_service(206)`，而非 `bootstrap_port`；`SpringBoard` 调用了两次 `task_get_special_port(3409 / 0xd51)`，未发出任何 `0x4000_00cf` / `0x4000_0324` bootstrap lookup。
+          - `task-2346`（`fork-cow-vpm`）确认：`backboardd`（pid=2）调用了 **2 次** `GetSpecialPort(Bootstrap)`、`SpringBoard`（pid=3）调用了 **1 次** `GetSpecialPort(Bootstrap)`，**全部返回 `0x0` (`MACH_PORT_NULL`)**；`launchd`（pid=1）在 `SetSpecialPort(Bootstrap, target=1, port=0x0)` 后完整跑完早期引导任务（`launchd.log.1` 4.1 KB，`Flushed 48 logs`）即进入 `dispatch_main()` 并退出，期间从未通过 `posix_spawn(PSPA_SPECIAL + TASK_BOOTSTRAP_PORT)` 导出非零 `bootstrap_port`。
+          - `task-2359` 验证：在 `backend.rs` 将可选任务 `/usr/libexec/init_data_protection` 误加入 `is_boot_noop` 会导致 `launchd` 在 `(data-protection) Doing boot task` 后触发 `guest-fault`；`launchd.log.1` 证明 `init_data_protection`、`HorizonSetup`、`MSUEarlyBootTask`、`MobileAssetEarlyBootTask`、`keybagd`、`usermanagerd` 均为 `optional boot task not present` 并被 `launchd` 正常跳过，故已立即回退 `backend.rs` 中的 4 行改动并重编（5.59s）。
+          - `task-2390`（`HM_TRACE_ERRS=1`）+ `task-2412`（`HM_TRACE_PRE=10000`）+ `task-2434`（`HM_TRACE_OPEN=1` in [posix.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/posix.rs)）实证：`launchd` 跑完 `dirs_cleaner` 并打开/写入 `launchd.log`（`fd=11`）后即在 `pre #11278/#11280` 归还两个 workqueue 线程（`sys=368 x0=0x100`）并调用 `dispatch_main()`（`pre #11296 sys=361`）进入空闲停泊，**期间尚未调用 `open("/System/Library/xpc/launchd.plist")`**（仅探测了 `limits.plist`、`personas.plist`、`foreground_user_endpoints.plist`、`jetsamproperties.{NonUI,D93}.plist` 均返回 `ENOENT`）。
+          - **真机 `launchd.log` 逐行对照（`MRT-AL10` 418 KB）**：真机在 `Flushed 46 logs [limit: 20]` 之后紧接着执行 `(xpcroleaccountd) <Notice>: Doing boot task` → `init_featureflags` → `launchd_cache_loader` → `workload-properties-init` → `trial-factors-v1` → `Early boot complete. Continuing system boot.` → `entering bootstrap mode` → `com.apple.SpringBoard WILL_SPAWN`。已拉取 `foreground_user_endpoints.plist`（788 B，`plutil -lint: OK`）并实测 `launchd` 可正常打开（`fd=8`，`task-2464`），但仍在 `Flushed 48 logs` 后停泊；`task-2471`（`HM_TRACE_WQ=1`）确认最后一个 Logger (`wl=0x10cebac70`) 与 Boot-Task (`wl=0x10cebb040`) workqueue 均干净返回（`recovered=1 stop=running`），排除了 `workq_kernreturn(0x100)` 与 `foreground_user_endpoints.plist` 缺失。
+          - **修复 macOS `sysctl` 误报 `24A335`（[sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs)、[darwin.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin.rs)、[main.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/main.rs)）**：定位到 `iokit_sim.rs:1406` 在首次 IOKit 访问时对主可写 overlay（`/tmp/hm_ios273_var`）懒加载 `load_identity_from_ios_root`，覆盖掉了默认以外的 `SystemVersion.plist` 元数据。现已在 `sysctl.rs::load_identity_from_ios_root` 加入空目录保护，并将 `darwin::sysctl` 与 `load_identity_from_ios_root` 设为 `pub`，由 `main.rs` 在挂载所有 `--rootfs` overlay 后动态读取。实测 `task-2541`：`launchd.log` 已正确输出真实 **`24C69: launchd + 295688`**（零硬编码）；`launchd` 仍停在 `Flushed 48 logs [limit: 20]`，排除了版本号检查差异。
+          - **修复 `active_workloops` 丢事件竞态（[guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs#L667-L672) / [L890-L922](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs#L890-L922)）**：此前工作线程从 `hm_process_pop_workloop_event` 弹出事件后，若目标 `workloop` 已在 `active_workloops` 中会直接 `sleep(1ms); continue;` 丢弃该事件。现改为 `(Mutex<HashSet<u64>>, Condvar)` 持有事件等待前序租约释放后再执行。实测 `task-2566`：`hm-emulator --release` 9.28s 编译通过，`launchd` 稳定输出真实 `24C69` 日志并返回（`status=returned`, `traps=11,515`, `tls=10,536`, `elapsed=1129ms`，零崩溃）；但仍停在 `Flushed 48 logs [limit: 20]`。
+          - **`launchd` 精确反汇编定位（`artifacts/ios273-sysroot/sbin/launchd`）**：
+            - `0x100047110..0x100047130`：`do_boot_task("dirs_cleaner-usr", 0)` → `bl 0x100044a74`（`launchd_log_init`）→ `do_boot_task("xpcroleaccountd", 0)` → `do_boot_task("init_featureflags", 0)`。
+            - `0x100044c38` → `0x100044e4c..0x100044e5c`：`launchd_log_init` 同步调用 **`_dispatch_sync(com.apple.xpc.launchd.logq, 0x100081830)`**（该 block 打印 `Flushed 48 logs [limit: 20]` 并执行 `_fflush` 于 `0x100045174`）。
+            - `task-2412` 确认 `logq` 执行完 `write_nocancel(fd=9)` 与 `write(fd=7)` 后未触发 `ulock_wake`/`kevent_id`，两个 workqueue 线程均在 `pre #11278/#11280` 执行 `sys=368 x0=0x100` 返回停泊，`_dispatch_sync` 未能把控制流唤醒回 `0x100047124` (`xpcroleaccountd`)。
+            - `task-2588`（`HM_WQ_THREADS=1` 对照）确认：单工作线程下 `launchd` 更早停在 `traps=9372`（未刷新出新的 `launchd.log`），证实 `boot-task` 与 `logq` 的 `_dispatch_sync` 必须并发运行于多个 workqueue 线程。
+            - **关键实证（`task-2610` / `task-2627` / `task-2641` / `task-2687` / `task-2707`, `HM_TRACE_WL=1 HM_TRACE_WQ=1`）**：完整还原 `launchd` `Flushed 48 logs` 死锁时间线：
+              1. `wq[3]`（`logq`, `port=0xd03`）进入 `wl=0x108552590` 执行日志刷新；
+              2. 并发线程 `ident=0x1003`（`wq[2]` / `boot-task`）调用 `[kevent] pid=1 wl=0x108552590 ident=0x1003 flags=0x9 fflags=0x4 cmd=0x4 ext=(0x0,0x0,0x1ffea300000001)`（`NOTE_WL_SYNC_WAIT`），进入 `workloop_sync::wait` 永久阻塞；
+              3. `wq[3]`（`logq`）随后完成刷新并正常返回（`wq[3] exit wl=0x108552590 recovered=1 stop=running`），全程未发出 `NOTE_WL_SYNC_WAKE`（`cmd=0x8` 为 0、`ESTALE-ignored` 为 0、`wl-err` 为 0）。
+              （已同时修复 `NOTE_WL_DISCOVER_INTERMEDIATE` 绕过 `sync.change` 的 bug，`workloop_ownership_modifiers_and_zero_qos_parking_succeed` 单测通过。）
+            - **历史性突破（`task-2721` / `task-2729`）——解除 `launchd` `NOTE_WL_SYNC_WAIT` 死锁，冲破 `Flushed 48 logs` 抵达 `1,325,644` trap！**
+              - 在 [workloop_sync.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/workloop_sync.rs#L33-L47) 新增 `wake_workloop(wl)` 并在 [kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs#L2024-L2031) `hm_process_finish_workloop` 释放 workloop 租约时唤醒挂起在该 workloop 上的 `NOTE_WL_SYNC_WAIT` 等待者。
+              - 实测 `task-2729`（`hm-emulator --release`）：`launchd`（pid=1）立即冲破 `Flushed 48 logs [limit: 20]`，依次完成 **`xpcroleaccountd`、`init_featureflags`、`auearlyboot`、`aidearlyboot`、`tzinit`、`finish-restore`、`finish-demo-restore`、`sysstatuscheck`、`prng_seedctl`、`launchd_cache_loader` (`vpid=106`, `status=0x0`)、`workload-properties-init`、`init-exclavekit`**，推进至 **`1,325,644` traps / `668,424` TLS traps**，停在 **`SimAbortWithPayload: "No service cache"`**（`Unable to parse MRM cache`）。
+              - 已从真机 `MRT-AL10` 读取 `launchd_cache_loader.log`（确认其向 `PSPA_REGISTERED_PORTS[0]` 发送 `/System/Library/xpc/launchd.plist`），并拉取 `artifacts/ios273-sysroot/usr/libexec/launchd_cache_loader`（71 KB）、`extensions.plist`（96 KB, `OK`）、`extensions.plist.sig`（1 KB）、`launchd.plist.sig`（21 KB）。
+            - **历史性里程碑（`task-2779` / `task-2790`）——真实 iOS 27.3 `launchd` 完成完整系统引导并正式拉起 `com.apple.SpringBoard` / `com.apple.backboardd`！**
+              - 在 [pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs#L425-L515) 新增 `populate_launchd_service_cache`：当 `launchd` spawn `/usr/libexec/launchd_cache_loader` 时直接将 1,172,495 字节的 `/System/Library/xpc/launchd.plist` 写入 `PSPA_REGISTERED_PORTS[0]` 指向的 `MemoryEntry`（`addr=0x10c200000 rc=0`）。
+              - `task-2779`：`launchd` 消除 `"No service cache"`，冲至 `415,926` TLS traps，打印 **`Early boot complete. Continuing system boot.`**、`entering bootstrap mode`、`exiting bootstrap mode`、`exiting ondemand mode`、`Flushed 358 logs`（`status="returned"`）；仅因未注册 PID 1 为 root（`uid=501`）被拒接 `com.apple.SpringBoard.plist` 与 `com.apple.backboardd.plist`。
+              - 在 [backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs#L99-L106) 补上 `vpm_proc::register_process(1, 0, 0, 0, "/sbin/launchd")` 后（`task-2790`, **6.54s 编译, `618,056` TLS traps, `1447ms`, `status="returned"`**）：**真实 iOS 27.3 `launchd` 正式将 `com.apple.SpringBoard`、`com.apple.backboardd`、`com.apple.runningboardd`、`com.apple.coreservicesd`、`com.apple.lsd`、`com.apple.powerd` 推进至 `WILL_SPAWN` → `spawn scheduled` → `spawning` → `launching`!**（仅缺 `/usr/libexec/xpcproxy`，现已从真机拉取 130 KB 至 `artifacts/ios273-sysroot/usr/libexec/xpcproxy`）。
+            - **历史性里程碑（`task-2825`）——`vpm_proc::set_full_spawner` 完整捕获真实 `launchd` 下发的 `bootstrap=Some(GlobalPortId(2))`！**
+              - 在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L1934-L1974) 新增 `write_memory_entry_from_file`，并在 [backend.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/backend.rs#L145-L185) 注册 `vpm_proc::set_full_spawner`（统一接管 `is_boot_noop` 与 `launchd_cache_loader`）。
+              - 实测：`launchd_cache_loader`（`pid=23`）写入 `1,172,495` 字节至 `GlobalPortId(3)` 并以 `status=0x0` 回收；随后 `launchd` 正式向 **`xpcproxy com.apple.SpringBoard`（`pid=25`）**、**`com.apple.UserEventAgent-System`（`pid=26`）**、**`com.apple.runningboardd`（`pid=27`）**、**`com.apple.coreservicesd`（`pid=28`）**、**`com.apple.accountsd`（`pid=29`）** 等全部系统守护进程下发真实 **`bootstrap=Some(GlobalPortId(2))`**。
+              - `task-2847`（`--mode vpm`, `fork-cow-vpm`）：`launchd`（pid=1）一次性完整拉起全部 **32+ 个核心系统守护进程**（`pid=25 com.apple.SpringBoard`、`pid=27 runningboardd`、`pid=43 com.apple.backboardd`、`pid=44 lsd`、`pid=51 cfprefsd`、`pid=54 notifyd`、`pid=56 logd`），全部携带真实 `bootstrap=Some(GlobalPortId(2))`。同时在 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 补齐 `inherited_bootstrap_gid` 路径下的 `com.apple.xpc.launchd.bootstrap` 跨进程注册。
+            - **历史性里程碑（`task-2862` / `task-2876`, `fork-cow-vpm`）——跨进程 `hub.sock` 首次跑通真实 `backboardd` & `SpringBoard` → `launchd` (`dest=0xf03`) 收发包！**
+              - **`backboardd`（pid=2）**：`GetSpecialPort(Bootstrap) -> 0xb03` → `relay send from=2 to=1 msg_id=0x40000388 len=44` → **`relay recv pid=1 from=2 dest=0xf03 msg_id=0x40000388 len=44`**。
+              - **`SpringBoard`（pid=3）**：`GetSpecialPort(Bootstrap) -> 0xb03` → `relay send from=3 to=1 msg_id=0x400000cf len=192` → **`relay recv pid=1 from=3 dest=0xf03 msg_id=0x400000cf len=192`**（真实的 `BootstrapLookupPipe` 请求已送达 `launchd` 的 `0xf03` receive 端口！）。
+              - **`launchd`（pid=1）**：`status=returned`, **`traps=628,754`**, **`tls=620,738`**, `elapsed=1456ms`, `dispatch_main / bsdthread_terminate`。
+              - 已在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L488-L595) `start_ipc_poll_pump` 中为每条跨进程请求自动分配 `reply:<orig_local_port>` 代理回复端口、完成 `msgh_bits` 权限转换（`0x131513` → `0x1211`）并清零发送方本地 `voucher_port`；实测 `task-2889` / `task-2897` / `task-2909` / `task-2927` / `task-2938` 证实：`launchd` 的 `wq[0]` 连续 2 次以 `mp=true` 被唤醒消费请求，且 `SpringBoard` 的 `0x400000cf` 请求体为标准 **`CPX@` XPC `bootstrap_look_up("com.apple.logd")`**！（`task-2938` 尝试在 `remote_services` 转发前拦截 `pre_parked_lookup`，因 `sim_mode` 为 `false` 或 `parked_bootstrap_lookup_service` 未命中 `com.apple.logd` 而仍走转发）。下一步检查 `sim_mode` 与 `parked_bootstrap_lookup_service` 条件，本地秒回 `native_logd`/`notifyd`/`cfprefsd` 后即可观测 `SpringBoard` 发起 `com.apple.CARenderServer` 查找！
+            - 已对齐 [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp#L595-L614) 在 [guest.rs](file:///Users/oboard/Development/Harmonios/tools/emulator/src/guest.rs#L965-L977) 每次 workqueue upcall 结束后清零 `kDispatchTransientTsds`（`0x28, 0xa0..0xf0` 与 `dq`），消除跨 upcall 残留 `__TSD_DISPATCH_DEFERRED_ITEMS` 隐患（`task-2661` 编译 13.97s，`launchd` 稳定返回）。
+          - 同期 `SpringBoard` 仍停在 `FrontBoardServices::-[FBSDisplayMonitor _initWithDisplays:mainDisplay:bookendObserver:transformer:].cold.6 + 176`（`cache+0x28dc1ac0`, `traps=52,493..52,531`）。
+          - 下一步明确：排查 `libdispatch` `_dispatch_sync` 在 `launchd` `logq` (`0x100044e5c`) 处的同步唤醒 / `kevent_id` / `sys=368` 返回语义，使控制流返回 `0x100047124` (`xpcroleaccountd`) 并推进至 `launchd_cache_loader` → `Early boot complete` → `entering bootstrap mode` → `com.apple.backboardd` / `com.apple.SpringBoard`。
+          - 同期 `backboardd`（pid=2）无崩溃存活至超时（`SimHidMatchNotif total=7 hid=7`）；`SpringBoard`（pid=3）推进至 **`traps=52454, tls=50920`**，抵达 `FrontBoardServices::FBSDisplayMonitor`（`"[displays count] > 0"`）。
+  - **当前停点（下一步）**：
+    1. 根治无 `HM_PROBE_4CC664=1` 路径的 `completeAllImageInfoTransition + 24`（`cache+0x4cc664`, `prev == 0`）。
+    2. 为 `multi-process` 模式增加共享预剥离 `dyld_shared_cache` 映射，避免每进程重复读取 6 GB 并大幅降低启动延迟与内存。
+    3. 对接 `backboardd` / `SpringBoard` 的 XPC/IOSurface/Metal 呈现至 [framebuffer.rs](file:///Users/oboard/Development/Harmonios/runtime/src/host/framebuffer.rs) `MirrorServer` → [tools/emulator/gui](file:///Users/oboard/Development/Harmonios/tools/emulator/gui)。
 
 ### 2026-12-23 将桌面模拟器公共宿主内核迁入 `runtime/src/host/` 并搭建参考 `inspector` 的 `nsh` Mirroring GUI
 
