@@ -194,6 +194,7 @@ impl Backend {
                         if let Some(label) = spec.argv.get(1) {
                             if label == "com.apple.backboardd"
                                 || label == "com.apple.runningboardd"
+                                || label == "com.apple.lsd"
                                 || label == "com.apple.SpringBoard"
                             {
                                 if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
@@ -229,6 +230,7 @@ impl Backend {
                     if spec.executable == "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
                         || spec.executable == "/usr/libexec/backboardd"
                         || spec.executable == "/usr/libexec/runningboardd"
+                        || spec.executable == "/usr/libexec/lsd"
                     {
                         let is_from_xpcproxy = owner_pid != 1 && owner_pid != 0;
                         let label = if spec.executable.ends_with("/SpringBoard") {
@@ -242,6 +244,12 @@ impl Backend {
                                 "com.apple.runningboardd.exec"
                             } else {
                                 "com.apple.runningboardd"
+                            }
+                        } else if spec.executable.ends_with("/lsd") {
+                            if is_from_xpcproxy {
+                                "com.apple.lsd.exec"
+                            } else {
+                                "com.apple.lsd"
                             }
                         } else if is_from_xpcproxy {
                             "com.apple.backboardd.exec"

@@ -446,6 +446,8 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         ("launchd", "/sbin/launchd", 1u32),
         ("runningboardd", "/usr/libexec/runningboardd", 5u32),
         ("runningboardd-exec", "/usr/libexec/runningboardd", 6u32),
+        ("lsd", "/usr/libexec/lsd", 7u32),
+        ("lsd-exec", "/usr/libexec/lsd", 8u32),
         ("backboardd", "/usr/libexec/backboardd", 2u32),
         ("backboardd-exec", "/usr/libexec/backboardd", 4u32),
         (
@@ -505,6 +507,10 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     Some("com.apple.runningboardd")
                 } else if *name == "runningboardd-exec" {
                     Some("com.apple.runningboardd.exec")
+                } else if *name == "lsd" {
+                    Some("com.apple.lsd")
+                } else if *name == "lsd-exec" {
+                    Some("com.apple.lsd.exec")
                 } else if *name == "backboardd" {
                     Some("com.apple.backboardd")
                 } else if *name == "backboardd-exec" {
@@ -515,7 +521,9 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     None
                 };
                 if let Some(label) = want_label {
-                    let is_exec = *name == "backboardd-exec" || *name == "runningboardd-exec";
+                    let is_exec = *name == "backboardd-exec"
+                        || *name == "runningboardd-exec"
+                        || *name == "lsd-exec";
                     let wait_secs = if is_exec { 15 } else { 6 };
                     let sp_wait = std::time::Instant::now();
                     while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
