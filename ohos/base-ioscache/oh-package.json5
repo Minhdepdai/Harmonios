@@ -1,0 +1,7 @@
+{
+  "name": "base_ioscache",
+  "version": "1.0.0",
+  "main": "Index.ets",
+  "description": "Shared dyld_shared_cache and minimal iOS sysroot HSP",
+  "dependencies": {}
+}

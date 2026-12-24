@@ -1,0 +1,4 @@
+D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a/CMakeFiles/lite_runtime_rust_build.dir
+D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a/CMakeFiles/harmonios_lite.dir
+D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a/CMakeFiles/edit_cache.dir
+D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a/CMakeFiles/rebuild_cache.dir

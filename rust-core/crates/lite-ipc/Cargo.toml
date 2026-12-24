@@ -1,0 +1,7 @@
+[package]
+name = "lite-ipc"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight pure-Rust Mach port table, XPC codec, and bootstrap namespace for HarmoniosLite"
+
+[dependencies]

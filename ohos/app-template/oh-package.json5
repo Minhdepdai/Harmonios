@@ -1,0 +1,9 @@
+{
+  "name": "app_template",
+  "version": "1.0.0",
+  "description": "Thin standalone iOS app host using SpecifiedAbility multi-instance isolation",
+  "dependencies": {
+    "base_runtime": "file:../base-runtime",
+    "base_ioscache": "file:../base-ioscache"
+  }
+}

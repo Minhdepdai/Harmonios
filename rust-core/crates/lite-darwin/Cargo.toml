@@ -1,0 +1,9 @@
+[package]
+name = "lite-darwin"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Darwin syscall router, ulock synchronization, and kqueue engine for HarmoniosLite"
+
+[dependencies]
+lite-ipc = { path = "../lite-ipc" }
+lite-services = { path = "../lite-services" }

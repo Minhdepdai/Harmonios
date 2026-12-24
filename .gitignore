@@ -1,0 +1,10 @@
+﻿target/
+build/
+.hvigor/
+oh_modules/
+*.so
+*.a
+*.exe
+*.rlib
+*.hsp
+*.hap

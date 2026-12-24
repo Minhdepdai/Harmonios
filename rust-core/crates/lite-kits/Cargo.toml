@@ -1,0 +1,9 @@
+[package]
+name = "lite-kits"
+version = "0.1.0"
+edition = "2021"
+description = "Direct Rust-to-HMOS kit bridges (Foundation, Security, Network, Audio/Haptics) replacing ObjC/C++ daemon hops"
+
+[dependencies]
+lite-ipc = { path = "../lite-ipc" }
+lite-services = { path = "../lite-services" }

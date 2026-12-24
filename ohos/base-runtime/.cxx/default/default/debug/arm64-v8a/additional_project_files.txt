@@ -1,0 +1,5 @@
+D:\workspace\HarmoniosLite\native-shim\src\enter_guest.S
+D:\workspace\HarmoniosLite\native-shim\src\objc_msg_send.S
+D:\workspace\HarmoniosLite\ohos\base-runtime\.cxx\default\default\debug\arm64-v8a\CMakeFiles\lite_runtime_rust_build
+D:\workspace\HarmoniosLite\ohos\base-runtime\.cxx\default\default\debug\arm64-v8a\CMakeFiles\lite_runtime_rust_build.rule
+D:\workspace\HarmoniosLite\rust-core\target\aarch64-unknown-linux-ohos\release\liblite_runtime.a.rule

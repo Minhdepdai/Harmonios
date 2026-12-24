@@ -1,0 +1,17 @@
+# ninja log v6
+23	330	8198066386871293	D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a/CMakeFiles/cmake.verify_globs	427f4a8ab0cdfc02
+405	27443	8198065577177169	D:/workspace/HarmoniosLite/rust-core/target/aarch64-unknown-linux-ohos/release/liblite_runtime.a	d5d95ffc925f2cd0
+595	7273	8198003761855151	CMakeFiles/harmonios_lite.dir/src/napi_entry.cpp.o	4d7ecb5fbb076110
+18762	22968	8198002374864598	CMakeFiles/harmonios_lite.dir/src/pager_qos_shim.cpp.o	b9f106c6d2947007
+27444	28327	8198065578679718	D:/workspace/HarmoniosLite/ohos/base-runtime/build/default/intermediates/cmake/default/obj/arm64-v8a/libharmonios_lite.so	13ff9db714e58465
+1465	6134	8198081478715774	build.ninja	73a430781aad9b0a
+18803	19497	8198002375280668	CMakeFiles/harmonios_lite.dir/src/enter_guest.S.o	fdfb920a0666ad1c
+10857	13939	8198064466311492	CMakeFiles/harmonios_lite.dir/src/guest_exec_shim.cpp.o	548384d9611dd2c4
+101	264	8198081483699164	D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a/CMakeFiles/cmake.verify_globs	427f4a8ab0cdfc02
+280	16897	8198081647087745	D:/workspace/HarmoniosLite/rust-core/target/aarch64-unknown-linux-ohos/release/liblite_runtime.a	d5d95ffc925f2cd0
+16981	18610	8198081652485609	CMakeFiles/harmonios_lite.dir/src/objc_msg_send.S.o	2b63ce3df952879f
+16955	20463	8198081652225394	CMakeFiles/harmonios_lite.dir/src/guest_exec_shim.cpp.o	548384d9611dd2c4
+16897	22318	8198081651660674	CMakeFiles/harmonios_lite.dir/src/napi_entry.cpp.o	4d7ecb5fbb076110
+16925	22361	8198081651931719	CMakeFiles/harmonios_lite.dir/src/pager_qos_shim.cpp.o	b9f106c6d2947007
+22361	24094	8198081706290484	D:/workspace/HarmoniosLite/ohos/base-runtime/build/default/intermediates/cmake/default/obj/arm64-v8a/libharmonios_lite.so	dcff4c3314ab0166
+51	259	8198082004921614	D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a/CMakeFiles/cmake.verify_globs	427f4a8ab0cdfc02

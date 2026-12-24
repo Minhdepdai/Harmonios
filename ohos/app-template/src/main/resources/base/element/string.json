@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "HarmoniosLite thin standalone iOS app host"
+    },
+    {
+      "name": "entry_ability_desc",
+      "value": "SpecifiedAbility host isolating each iOS bundleId in its own window instance"
+    },
+    {
+      "name": "entry_ability_label",
+      "value": "HarmoniosLite App"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+[package]
+name = "lite-pager"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "16 KiB-page DataPager and dyld_shared_cache / Mach-O segment engine for HarmoniosLite"
+
+[dependencies]

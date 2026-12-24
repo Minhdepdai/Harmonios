@@ -1,0 +1,7 @@
+[package]
+name = "lite-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "HarmonyOS Maleoon Vulkan 1.2 capabilities, partial-eviction pipeline caches, and swapchain config for HarmoniosLite"
+
+[dependencies]

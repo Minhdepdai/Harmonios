@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lite-ipc",
+    "crates/lite-services",
+    "crates/lite-darwin",
+    "crates/lite-pager",
+    "crates/lite-kits",
+    "crates/lite-gpu",
+    "crates/lite-runtime",
+    "crates/lite-pack",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+codegen-units = 2
+panic = "abort"
+strip = true

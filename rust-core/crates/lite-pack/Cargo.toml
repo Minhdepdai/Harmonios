@@ -1,0 +1,12 @@
+[package]
+name = "lite-pack"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency CLI tool for initializing and verifying HarmoniosLite standalone iOS app packages"
+
+[[bin]]
+name = "lite-pack"
+path = "src/main.rs"
+
+[dependencies]
+lite-pager = { path = "../lite-pager" }

@@ -1,0 +1,32 @@
+[
+{
+  "directory": "D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a",
+  "command": "C:\\PROGRA~1\\Huawei\\DEVECO~1\\sdk\\default\\hms\\native\\BiSheng\\bin\\CLANG_~1.EXE --target=aarch64-linux-ohos --gcc-toolchain=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/BiSheng\" --sysroot=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/native/sysroot\" -DHM_LITE_ARCH_ARM64=1 -DHM_LITE_SINGLE_PROCESS=1 -Dharmonios_lite_EXPORTS -I\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/sysroot/usr/include\" -ID:/workspace/HarmoniosLite/native-shim/include -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -fno-addrsig -Wa,--noexecstack -Wformat -Werror=format-security   -D__MUSL__ -O0 -g -fno-limit-debug-info  -std=c++17 -fPIC -fvisibility=hidden -O3 -march=armv8.2-a+lse+dotprod+rcpc -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter -Wno-unused-command-line-argument -o CMakeFiles\\harmonios_lite.dir\\src\\napi_entry.cpp.o -c D:\\workspace\\HarmoniosLite\\native-shim\\src\\napi_entry.cpp",
+  "file": "D:\\workspace\\HarmoniosLite\\native-shim\\src\\napi_entry.cpp",
+  "output": "CMakeFiles\\harmonios_lite.dir\\src\\napi_entry.cpp.o"
+},
+{
+  "directory": "D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a",
+  "command": "C:\\PROGRA~1\\Huawei\\DEVECO~1\\sdk\\default\\hms\\native\\BiSheng\\bin\\CLANG_~1.EXE --target=aarch64-linux-ohos --gcc-toolchain=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/BiSheng\" --sysroot=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/native/sysroot\" -DHM_LITE_ARCH_ARM64=1 -DHM_LITE_SINGLE_PROCESS=1 -Dharmonios_lite_EXPORTS -I\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/sysroot/usr/include\" -ID:/workspace/HarmoniosLite/native-shim/include -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -fno-addrsig -Wa,--noexecstack -Wformat -Werror=format-security   -D__MUSL__ -O0 -g -fno-limit-debug-info  -std=c++17 -fPIC -fvisibility=hidden -O3 -march=armv8.2-a+lse+dotprod+rcpc -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter -Wno-unused-command-line-argument -o CMakeFiles\\harmonios_lite.dir\\src\\pager_qos_shim.cpp.o -c D:\\workspace\\HarmoniosLite\\native-shim\\src\\pager_qos_shim.cpp",
+  "file": "D:\\workspace\\HarmoniosLite\\native-shim\\src\\pager_qos_shim.cpp",
+  "output": "CMakeFiles\\harmonios_lite.dir\\src\\pager_qos_shim.cpp.o"
+},
+{
+  "directory": "D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a",
+  "command": "C:\\PROGRA~1\\Huawei\\DEVECO~1\\sdk\\default\\hms\\native\\BiSheng\\bin\\CLANG_~1.EXE --target=aarch64-linux-ohos --gcc-toolchain=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/BiSheng\" --sysroot=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/native/sysroot\" -DHM_LITE_ARCH_ARM64=1 -DHM_LITE_SINGLE_PROCESS=1 -Dharmonios_lite_EXPORTS -I\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/sysroot/usr/include\" -ID:/workspace/HarmoniosLite/native-shim/include -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -fno-addrsig -Wa,--noexecstack -Wformat -Werror=format-security   -D__MUSL__ -O0 -g -fno-limit-debug-info  -std=c++17 -fPIC -fvisibility=hidden -O3 -march=armv8.2-a+lse+dotprod+rcpc -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter -Wno-unused-command-line-argument -o CMakeFiles\\harmonios_lite.dir\\src\\guest_exec_shim.cpp.o -c D:\\workspace\\HarmoniosLite\\native-shim\\src\\guest_exec_shim.cpp",
+  "file": "D:\\workspace\\HarmoniosLite\\native-shim\\src\\guest_exec_shim.cpp",
+  "output": "CMakeFiles\\harmonios_lite.dir\\src\\guest_exec_shim.cpp.o"
+},
+{
+  "directory": "D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a",
+  "command": "C:\\PROGRA~1\\Huawei\\DEVECO~1\\sdk\\default\\hms\\native\\BiSheng\\bin\\clang.exe --target=aarch64-linux-ohos --gcc-toolchain=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/BiSheng\" --sysroot=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/native/sysroot\" -DHM_LITE_ARCH_ARM64=1 -DHM_LITE_SINGLE_PROCESS=1 -Dharmonios_lite_EXPORTS -I\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/sysroot/usr/include\" -ID:/workspace/HarmoniosLite/native-shim/include -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -fno-addrsig -Wa,--noexecstack -Wformat -Werror=format-security  -D__MUSL__ -O0 -g -fno-limit-debug-info  -fPIC -O3 -march=armv8.2-a+lse+dotprod+rcpc -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter -Wno-unused-command-line-argument -o CMakeFiles\\harmonios_lite.dir\\src\\enter_guest.S.o -c D:\\workspace\\HarmoniosLite\\native-shim\\src\\enter_guest.S",
+  "file": "D:\\workspace\\HarmoniosLite\\native-shim\\src\\enter_guest.S",
+  "output": "CMakeFiles\\harmonios_lite.dir\\src\\enter_guest.S.o"
+},
+{
+  "directory": "D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a",
+  "command": "C:\\PROGRA~1\\Huawei\\DEVECO~1\\sdk\\default\\hms\\native\\BiSheng\\bin\\clang.exe --target=aarch64-linux-ohos --gcc-toolchain=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/BiSheng\" --sysroot=\"C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/native/sysroot\" -DHM_LITE_ARCH_ARM64=1 -DHM_LITE_SINGLE_PROCESS=1 -Dharmonios_lite_EXPORTS -I\"C:/Program Files/Huawei/DevEco Studio/sdk/default/hms/native/sysroot/usr/include\" -ID:/workspace/HarmoniosLite/native-shim/include -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -fno-addrsig -Wa,--noexecstack -Wformat -Werror=format-security  -D__MUSL__ -O0 -g -fno-limit-debug-info  -fPIC -O3 -march=armv8.2-a+lse+dotprod+rcpc -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter -Wno-unused-command-line-argument -o CMakeFiles\\harmonios_lite.dir\\src\\objc_msg_send.S.o -c D:\\workspace\\HarmoniosLite\\native-shim\\src\\objc_msg_send.S",
+  "file": "D:\\workspace\\HarmoniosLite\\native-shim\\src\\objc_msg_send.S",
+  "output": "CMakeFiles\\harmonios_lite.dir\\src\\objc_msg_send.S.o"
+}
+]

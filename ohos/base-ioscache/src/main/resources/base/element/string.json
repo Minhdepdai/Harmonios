@@ -1,0 +1,8 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "HarmoniosLite shared dyld_shared_cache and minimal iOS sysroot"
+    }
+  ]
+}

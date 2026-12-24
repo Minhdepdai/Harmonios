@@ -1,0 +1,69 @@
+{
+	"configurations" : 
+	[
+		{
+			"directories" : 
+			[
+				{
+					"build" : ".",
+					"jsonFile" : "directory-.-Debug-d0094a50bb2071803777.json",
+					"minimumCMakeVersion" : 
+					{
+						"string" : "3.6.0"
+					},
+					"projectIndex" : 0,
+					"source" : ".",
+					"targetIndexes" : 
+					[
+						0,
+						1
+					]
+				}
+			],
+			"name" : "Debug",
+			"projects" : 
+			[
+				{
+					"directoryIndexes" : 
+					[
+						0
+					],
+					"name" : "HarmoniosLiteNativeShim",
+					"targetIndexes" : 
+					[
+						0,
+						1
+					]
+				}
+			],
+			"targets" : 
+			[
+				{
+					"directoryIndex" : 0,
+					"id" : "harmonios_lite::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-harmonios_lite-Debug-b1b1f37c043263318aa2.json",
+					"name" : "harmonios_lite",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "lite_runtime_rust_build::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-lite_runtime_rust_build-Debug-233010630d13197f53db.json",
+					"name" : "lite_runtime_rust_build",
+					"projectIndex" : 0
+				}
+			]
+		}
+	],
+	"kind" : "codemodel",
+	"paths" : 
+	{
+		"build" : "D:/workspace/HarmoniosLite/ohos/base-runtime/.cxx/default/default/debug/arm64-v8a",
+		"source" : "D:/workspace/HarmoniosLite/native-shim"
+	},
+	"version" : 
+	{
+		"major" : 2,
+		"minor" : 6
+	}
+}

@@ -1,0 +1,8 @@
+[package]
+name = "lite-services"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust standalone Apple system services (cfprefsd, securityd, containermanager, lsd, stubs) for HarmoniosLite"
+
+[dependencies]
+lite-ipc = { path = "../lite-ipc" }

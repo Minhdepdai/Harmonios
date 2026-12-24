@@ -1,0 +1,16 @@
+[package]
+name = "lite-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone per-app HarmoniosLite session runtime and C-ABI FFI surface"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+lite-darwin = { path = "../lite-darwin" }
+lite-gpu = { path = "../lite-gpu" }
+lite-ipc = { path = "../lite-ipc" }
+lite-kits = { path = "../lite-kits" }
+lite-pager = { path = "../lite-pager" }
+lite-services = { path = "../lite-services" }

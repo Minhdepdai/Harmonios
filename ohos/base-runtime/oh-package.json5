@@ -1,0 +1,10 @@
+{
+  "name": "base_runtime",
+  "version": "1.0.0",
+  "main": "Index.ets",
+  "description": "Shared HarmoniosLite runtime HSP wrapping libharmonios_lite.so",
+  "dependencies": {
+    "base_ioscache": "file:../base-ioscache",
+    "libharmonios_lite.so": "file:./src/main/cpp/types/libharmonios_lite"
+  }
+}
