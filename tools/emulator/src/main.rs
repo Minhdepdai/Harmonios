@@ -448,6 +448,8 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         ("runningboardd-exec", "/usr/libexec/runningboardd", 6u32),
         ("lsd", "/usr/libexec/lsd", 7u32),
         ("lsd-exec", "/usr/libexec/lsd", 8u32),
+        ("installd", "/usr/libexec/installd", 9u32),
+        ("installd-exec", "/usr/libexec/installd", 10u32),
         ("backboardd", "/usr/libexec/backboardd", 2u32),
         ("backboardd-exec", "/usr/libexec/backboardd", 4u32),
         (
@@ -511,6 +513,10 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     Some("com.apple.lsd")
                 } else if *name == "lsd-exec" {
                     Some("com.apple.lsd.exec")
+                } else if *name == "installd" {
+                    Some("com.apple.mobile.installd")
+                } else if *name == "installd-exec" {
+                    Some("com.apple.mobile.installd.exec")
                 } else if *name == "backboardd" {
                     Some("com.apple.backboardd")
                 } else if *name == "backboardd-exec" {
@@ -523,8 +529,9 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                 if let Some(label) = want_label {
                     let is_exec = *name == "backboardd-exec"
                         || *name == "runningboardd-exec"
-                        || *name == "lsd-exec";
-                    let wait_secs = if is_exec { 15 } else { 6 };
+                        || *name == "lsd-exec"
+                        || *name == "installd-exec";
+                    let wait_secs = if is_exec || *name == "installd" { 25 } else { 8 };
                     let sp_wait = std::time::Instant::now();
                     while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
                         if let Ok(Some(job)) = client.poll_spawn(label) {
