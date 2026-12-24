@@ -1,7 +1,7 @@
 //! Embedded Rust native module bridging the `nsh` Mirroring GUI to the
 //! shared `harmonios_runtime::host::{DeviceProfile, EmulatorSession}` kernel.
 
-use harmonios_runtime::host::{DeviceProfile, EmulatorSession};
+use harmonios_runtime::host::{DeviceProfile, EmulatorSession, ExecutionMode};
 use nsh_core::prelude::*;
 use std::path::PathBuf;
 use std::process::Command;
@@ -16,9 +16,10 @@ fn session() -> &'static EmulatorSession {
 
 fn find_hm_emulator_bin() -> PathBuf {
     let candidates = [
+        PathBuf::from("../target/release/hm-emulator"),
+        PathBuf::from("tools/emulator/target/release/hm-emulator"),
         PathBuf::from("../target/debug/hm-emulator"),
         PathBuf::from("tools/emulator/target/debug/hm-emulator"),
-        PathBuf::from("../target/release/hm-emulator"),
     ];
     for candidate in candidates {
         if candidate.exists() {
@@ -26,6 +27,24 @@ fn find_hm_emulator_bin() -> PathBuf {
         }
     }
     PathBuf::from("hm-emulator")
+}
+
+fn detect_ios273_cache() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let rootfs = PathBuf::from("/tmp/hm_ios273_sysos");
+    let cache = rootfs.join("System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+    let info_candidates = [
+        PathBuf::from("../../../artifacts/ios273-sysroot/cache-info.json"),
+        PathBuf::from("artifacts/ios273-sysroot/cache-info.json"),
+    ];
+    if !cache.exists() {
+        return None;
+    }
+    for info in info_candidates {
+        if info.exists() {
+            return Some((cache, info, rootfs));
+        }
+    }
+    None
 }
 
 #[native_module("harmonios-emulator-native")]
@@ -52,6 +71,14 @@ impl EmulatorNative {
             DeviceProfile::Iphone
         };
         session().set_profile(target);
+        serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Switch kernel execution mode between `"single"` and `"multi"`.
+    pub fn set_mode(mode: String) -> String {
+        if let Some(parsed) = ExecutionMode::parse(&mode) {
+            session().set_execution_mode(parsed);
+        }
         serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
     }
 
@@ -101,10 +128,18 @@ impl EmulatorNative {
             return serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into());
         }
         let bin = find_hm_emulator_bin();
-        match Command::new(&bin)
-            .args([path, "--json", "--quiet"])
-            .output()
-        {
+        let mut cmd = Command::new(&bin);
+        cmd.args([path, "--json", "--quiet"]);
+        if path.ends_with("/launchd") {
+            if let Some((cache, info, rootfs)) = detect_ios273_cache() {
+                cmd.arg("--cache").arg(cache);
+                cmd.arg("--cache-info").arg(info);
+                cmd.arg("--rootfs").arg(rootfs);
+                cmd.args(["--exe-path", "/sbin/launchd", "--run-ms", "500", "--max-traps", "200000"]);
+                cmd.env("HM_PROBE_4CC664", "1");
+            }
+        }
+        match cmd.output() {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 if let Ok(report) = serde_json::from_str::<serde_json::Value>(&stdout) {
@@ -117,7 +152,8 @@ impl EmulatorNative {
                     let tls_traps =
                         report.get("tlsTraps").and_then(|v| v.as_u64()).unwrap_or(0);
                     let pac_stripped = report
-                        .pointer("/image/pacStripped")
+                        .get("pacStripped")
+                        .or_else(|| report.pointer("/image/pacStripped"))
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
                     let elapsed_ms =

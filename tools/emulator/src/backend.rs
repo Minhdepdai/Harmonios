@@ -4,9 +4,28 @@
 use crate::signals;
 use harmonios_runtime::darwin::{
     hm_process_create, hm_process_destroy, hm_process_set_console, hm_process_set_display,
-    hm_process_set_getentropy, hm_process_set_memory, hm_process_set_vm_protect, Process,
+    hm_process_set_display_refresh_rate, hm_process_set_getentropy, hm_process_set_memory,
+    hm_process_set_vm_protect, Process,
 };
 use harmonios_runtime::host::posix;
+use harmonios_runtime::host::HubRelayClient;
+
+extern "C" {
+    fn hm_iokit_set_present_callback(
+        cb: Option<
+            extern "C" fn(
+                swap_id: u32,
+                surface_id: u32,
+                width: u32,
+                height: u32,
+                bytes_per_row: u32,
+                pixel_format: u32,
+                pixels: *const u8,
+                byte_len: usize,
+            ),
+        >,
+    );
+}
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
@@ -20,10 +39,14 @@ const DISPLAY_WIDTH: u32 = 1272;
 const DISPLAY_HEIGHT: u32 = 2860;
 const DISPLAY_SCALE: f32 = 3.5;
 
+pub static PENDING_SETEXEC_UNWIND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct Config {
     pub log: Option<PathBuf>,
     pub max_traps: u64,
     pub echo_console: bool,
+    pub pid: u32,
 }
 
 struct Globals {
@@ -37,6 +60,7 @@ static GLOBALS: OnceLock<Globals> = OnceLock::new();
 
 pub struct Backend {
     process: *mut Process,
+    pid: u32,
     trap_count: AtomicU64,
 }
 
@@ -65,10 +89,9 @@ impl Backend {
         {
             let globals = GLOBALS.get().expect("globals initialised");
             if let Ok(mut slot) = globals.log.lock() {
-                if slot.is_some() {
-                    return Err("only one emulator run per process".into());
+                if slot.is_none() {
+                    *slot = log;
                 }
-                *slot = log;
             }
             if let Ok(mut console) = globals.console.lock() {
                 console.clear();
@@ -76,7 +99,15 @@ impl Backend {
             globals.console_bytes.store(0, Ordering::Relaxed);
         }
 
-        let process = hm_process_create(std::process::id(), 1, 1);
+        let pid = if config.pid != 0 {
+            config.pid
+        } else {
+            std::process::id()
+        };
+        if pid == 1 {
+            harmonios_runtime::darwin::vpm_proc::register_process(1, 0, 0, 0, "/sbin/launchd");
+        }
+        let process = hm_process_create(pid, 1, 1);
         if process.is_null() {
             return Err("hm_process_create returned null".into());
         }
@@ -92,12 +123,183 @@ impl Backend {
                 DISPLAY_SCALE,
                 DISPLAY_SCALE,
             );
+            hm_process_set_display_refresh_rate(process, 60);
             posix::install_posix_callbacks(process);
+            hm_iokit_set_present_callback(Some(on_present_surface));
+        }
+        {
+            static NEXT_BOOT_PID: AtomicU64 = AtomicU64::new(100);
+            let is_boot_noop = |path: &str| {
+                matches!(
+                    path,
+                    "/sbin/fsck"
+                        | "/sbin/fsck_apfs"
+                        | "/sbin/mount"
+                        | "/sbin/mount_apfs"
+                        | "/sbin/umount"
+                        | "/sbin/pfctl"
+                        | "/usr/libexec/cc_fips_test"
+                        | "/usr/libexec/dirs_cleaner"
+                        | "/usr/libexec/dirhelper"
+                        | "/usr/libexec/mobile_obliterator"
+                        | "/usr/libexec/launchd_cache_loader"
+                )
+            };
+            let owner_pid = config.pid;
+            harmonios_runtime::darwin::vpm_proc::set_full_spawner(Some(std::sync::Arc::new(
+                move |spec: &harmonios_runtime::darwin::vpm_proc::VpmSpawnSpec| {
+                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                        eprintln!(
+                            "[vpm_spawner] pid={} ppid={} exec={} argv={:?} bootstrap={:?} reg={:?}",
+                            spec.pid,
+                            spec.ppid,
+                            spec.executable,
+                            spec.argv,
+                            spec.bootstrap_port,
+                            spec.registered_ports
+                        );
+                    }
+                    if is_boot_noop(&spec.executable) {
+                        if spec.executable == "/usr/libexec/launchd_cache_loader" {
+                            if let Some(gid) = spec.registered_ports[0] {
+                                let plist = harmonios_runtime::host::posix::resolve_guest_path(
+                                    "/System/Library/xpc/launchd.plist",
+                                );
+                                match harmonios_runtime::mach_hub::MachHub::global()
+                                    .write_memory_entry_from_file(gid, &plist)
+                                {
+                                    Ok(n) => {
+                                        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                                            eprintln!(
+                                                "[vpm_spawner] launchd_cache_loader wrote {n} bytes to {gid:?}"
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[vpm_spawner] launchd_cache_loader failed: {e}");
+                                    }
+                                }
+                            }
+                        }
+                        let vpid = spec.pid;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            harmonios_runtime::darwin::vpm_proc::hm_vpm_mark_process_exited(
+                                vpid, 0,
+                            );
+                        });
+                        return Ok(vpid);
+                    }
+                    if spec.executable == "/usr/libexec/xpcproxy" {
+                        if let Some(label) = spec.argv.get(1) {
+                            if label == "com.apple.backboardd" || label == "com.apple.SpringBoard" {
+                                if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
+                                    let client = harmonios_runtime::host::HubRelayClient::new(sock);
+                                    let job = harmonios_runtime::host::hub_relay::SpawnJob {
+                                        pid: spec.pid,
+                                        ppid: spec.ppid,
+                                        label: label.clone(),
+                                        executable: spec.executable.clone(),
+                                        argv: spec.argv.clone(),
+                                        envp: spec.envp.clone(),
+                                    };
+                                    match client.queue_spawn(job) {
+                                        Ok(()) => {
+                                            if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                                                eprintln!(
+                                                    "[vpm_spawner] queued xpcproxy label={label} pid={}",
+                                                    spec.pid
+                                                );
+                                            }
+                                            return Ok(spec.pid);
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[vpm_spawner] queue_spawn {label} failed: {e}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if spec.executable == "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+                        || spec.executable == "/usr/libexec/backboardd"
+                    {
+                        let is_from_xpcproxy = owner_pid != 1 && owner_pid != 0;
+                        let label = if spec.executable.ends_with("/SpringBoard") {
+                            if is_from_xpcproxy {
+                                "com.apple.SpringBoard.exec"
+                            } else {
+                                "com.apple.SpringBoard"
+                            }
+                        } else if is_from_xpcproxy {
+                            "com.apple.backboardd.exec"
+                        } else {
+                            "com.apple.backboardd"
+                        };
+                        if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
+                            let client = harmonios_runtime::host::HubRelayClient::new(sock);
+                            let job = harmonios_runtime::host::hub_relay::SpawnJob {
+                                pid: spec.pid,
+                                ppid: spec.ppid,
+                                label: label.to_string(),
+                                executable: spec.executable.clone(),
+                                argv: spec.argv.clone(),
+                                envp: spec.envp.clone(),
+                            };
+                            match client.queue_spawn(job) {
+                                Ok(()) => {
+                                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                                        eprintln!(
+                                            "[vpm_spawner] queued direct exec label={label} pid={} exec={}",
+                                            spec.pid, spec.executable
+                                        );
+                                    }
+                                    if is_from_xpcproxy {
+                                        PENDING_SETEXEC_UNWIND
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                    return Ok(spec.pid);
+                                }
+                                Err(e) => {
+                                    eprintln!("[vpm_spawner] queue_spawn {label} failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Err(2) // ENOENT until guest runner is wired
+                },
+            )));
+            harmonios_runtime::mach_hub::MachHub::global().set_exec_spawner(Some(
+                std::sync::Arc::new(move |path: &str| {
+                    if std::env::var_os("HM_TRACE_LAUNCHD_LOG").is_some() {
+                        eprintln!("[exec_spawner] path={path}");
+                    }
+                    if is_boot_noop(path) {
+                        let vpid = NEXT_BOOT_PID.fetch_add(1, Ordering::Relaxed) as u32;
+                        harmonios_runtime::darwin::vpm_proc::register_process(vpid, 1, 0, 0, path);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            harmonios_runtime::darwin::vpm_proc::hm_vpm_mark_process_exited(
+                                vpid, 0,
+                            );
+                        });
+                        return vpid as u64;
+                    }
+                    0
+                }),
+            ));
         }
         Ok(Self {
             process,
+            pid,
             trap_count: AtomicU64::new(0),
         })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     pub fn process(&self) -> *mut Process {
@@ -184,7 +386,48 @@ pub unsafe extern "C" fn copy_out(
     }
 }
 
-unsafe extern "C" fn console(
+extern "C" fn on_present_surface(
+    swap_id: u32,
+    surface_id: u32,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    _pixel_format: u32,
+    pixels: *const u8,
+    byte_len: usize,
+) {
+    if pixels.is_null() || byte_len == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
+    let ipc_dir = std::env::var_os("HM_IPC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
+    let surfaces = ipc_dir.join("surfaces");
+    let _ = std::fs::create_dir_all(&surfaces);
+    let tmp_path = surfaces.join(format!("surface_{surface_id}_{swap_id}.tmp"));
+    let final_path = surfaces.join(format!("surface_{surface_id}.bgra"));
+    if std::fs::write(&tmp_path, slice).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &final_path);
+        if let Some(hub_sock) = std::env::var_os("HM_HUB_SOCK") {
+            let pid = std::env::var("HM_GUEST_PID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let client = HubRelayClient::new(hub_sock);
+            let _ = client.post_surface(
+                pid,
+                surface_id,
+                width,
+                height,
+                bytes_per_row,
+                final_path.to_string_lossy().into_owned(),
+            );
+        }
+    }
+}
+
+extern "C" fn console(
     _context: *const c_void,
     _descriptor: u32,
     bytes: *const u8,

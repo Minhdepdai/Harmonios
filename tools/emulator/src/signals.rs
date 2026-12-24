@@ -33,6 +33,45 @@ const CARRY: u32 = 1 << 29;
 static REGIONS: RegionTable = RegionTable::new();
 static TRAPS: TrapTable = TrapTable::new();
 
+const TRACE_RING: usize = 32;
+#[derive(Clone, Copy)]
+struct TraceEntry {
+    seq: u64,
+    pc_off: u64,
+    lr_off: u64,
+    sys: i64,
+    x0: u64,
+    x1: u64,
+    rc: i32,
+    r0: u64,
+    carry: u32,
+}
+static mut TRACE_BUF: [TraceEntry; TRACE_RING] = [TraceEntry {
+    seq: 0,
+    pc_off: 0,
+    lr_off: 0,
+    sys: 0,
+    x0: 0,
+    x1: 0,
+    rc: 0,
+    r0: 0,
+    carry: 0,
+}; TRACE_RING];
+static TRACE_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn dump_trace_ring() {
+    let cur = TRACE_IDX.load(std::sync::atomic::Ordering::Relaxed);
+    let start = cur.saturating_sub(TRACE_RING);
+    eprintln!("--- last {} syscalls ---", cur - start);
+    for i in start..cur {
+        let e = unsafe { TRACE_BUF[i % TRACE_RING] };
+        eprintln!(
+            "  #{}: pc=+{:#x} lr=+{:#x} sys={} x0={:#x} x1={:#x} -> rc={} r0={:#x} c={}",
+            e.seq, e.pc_off, e.lr_off, e.sys, e.x0, e.x1, e.rc, e.r0, e.carry
+        );
+    }
+}
+
 pub use harmonios_runtime::host::Stop as TrapStop;
 
 unsafe fn state_from(context: *mut c_void) -> Option<&'static mut ThreadState> {
@@ -138,7 +177,9 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
                 state.pc = pc + 8;
                 return;
             }
-            if std::env::var_os("HM_TRACE_TRAPS").is_some() {
+            if std::env::var_os("HM_TRACE_TRAPS").is_some()
+                || std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+            {
                 eprintln!(
                     "FAULT sig={signal} pc=+{:#x} insn={insn:#010x} addr={fault_addr:#x} x0={:#x} x1={:#x} x8={:#x} x9={:#x} lr=+{:#x} sp={:#x} fp={:#x}",
                     pc.wrapping_sub(base),
@@ -169,14 +210,28 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
                     }
                     fp = saved_fp;
                 }
+                dump_trace_ring();
             }
             stop_here(Stop::GuestFault, pc, fault_addr, signal, insn);
         } else {
+            eprintln!("RE-RAISE sig={signal} pc={pc:#x} addr={fault_addr:#x} lr={:#x}", state.lr);
             re_raise(signal);
         }
         return;
     }
     if !in_image {
+        if std::env::var_os("HM_TRACE_TRAPS").is_some() {
+            let insn = if pc >= 0x1000_0000 && pc < 0x8000_0000_0000 {
+                unsafe { (pc as *const u32).read_volatile() }
+            } else {
+                0
+            };
+            eprintln!(
+                "OUT_OF_IMAGE sig={signal} pc={pc:#x} insn={insn:#010x} lr={:#x} x0={:#x} x1={:#x} sp={:#x}",
+                state.lr, state.x[0], state.x[1], state.sp
+            );
+            dump_trace_ring();
+        }
         stop_here(Stop::GuestFault, pc, 0, signal, 0);
         return;
     }
@@ -220,6 +275,55 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         return;
     }
     if instruction != BRK_SVC {
+        if std::env::var_os("HM_TRACE_TRAPS").is_some()
+            || std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+        {
+            eprintln!(
+                "UNHANDLED_BRK pc=+{:#x} insn={instruction:#010x} x0={:#x} x1={:#x} lr=+{:#x} sp={:#x} fp={:#x}",
+                pc.wrapping_sub(base),
+                state.x[0],
+                state.x[1],
+                state.lr.wrapping_sub(base),
+                state.sp,
+                state.fp,
+            );
+            if state.x[0] >= 0x1000_0000 && state.x[0] < 0x8000_0000_0000 {
+                let mut buf = [0u8; 256];
+                let ptr = state.x[0] as *const u8;
+                let mut len = 0usize;
+                while len < buf.len() {
+                    let b = unsafe { ptr.add(len).read_volatile() };
+                    if b == 0 {
+                        break;
+                    }
+                    buf[len] = b;
+                    len += 1;
+                }
+                if len >= 4 && buf[..len].iter().all(|b| b.is_ascii_graphic() || *b == b' ' || *b == b'\n') {
+                    eprintln!("  x0_str: {:?}", String::from_utf8_lossy(&buf[..len]));
+                }
+            }
+            let mut fp = state.fp;
+            for depth in 0..8 {
+                if fp == 0 || (fp & 7) != 0 {
+                    break;
+                }
+                let saved_fp = unsafe { (fp as *const u64).read_volatile() };
+                let saved_lr = unsafe { ((fp + 8) as *const u64).read_volatile() };
+                if saved_lr == 0 {
+                    break;
+                }
+                eprintln!(
+                    "  bt[{depth}]: {saved_lr:#x} (cache+{:#x})",
+                    saved_lr.wrapping_sub(base)
+                );
+                if saved_fp <= fp {
+                    break;
+                }
+                fp = saved_fp;
+            }
+            dump_trace_ring();
+        }
         stop_here(Stop::UnhandledTrap, pc, instruction.into(), signal, instruction);
         return;
     }
@@ -239,8 +343,197 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         result: [0, 0],
         nzcv: u64::from(state.cpsr),
     };
+    if let Some(pre_val) = std::env::var_os("HM_TRACE_PRE") {
+        let min_traps = pre_val
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 1)
+            .unwrap_or(45400);
+        if traps >= min_traps {
+            eprintln!(
+                "pre #{traps}: pc=+{:#x} lr=+{:#x} sys={} x0={:#x} x1={:#x} x2={:#x}",
+                pc.wrapping_sub(base),
+                state.lr.wrapping_sub(base),
+                frame.number,
+                state.x[0],
+                state.x[1],
+                state.x[2],
+            );
+        }
+    }
+    let m2_bits = state.x[2] as u32;
+    let m2_send_sz = (state.x[2] >> 32) as u32;
+    let m2_rem = state.x[3] as u32;
+    let m2_loc = (state.x[3] >> 32) as u32;
+    let m2_id = (state.x[4] >> 32) as u32;
+    let m2_opts = state.x[1];
+    let m2_data = state.x[0];
+    if matches!(frame.number, 515 | 544)
+        && state.x[0] == 0x100_0001
+        && state.x[2] == 0
+        && state.x[3] == 0
+        && std::env::var_os("HM_TRACE_ULOCK_BT").is_some()
+    {
+        let fmt = |addr: u64| {
+            if base != 0 && addr >= base && addr < end {
+                format!("cache+{:#x}", addr - base)
+            } else {
+                format!("{addr:#x}")
+            }
+        };
+        let mut s = format!(
+            "[ulock_bt num={} op={:#x} addr={:#x} val={:#x}] pc={} lr={}",
+            frame.number, state.x[0], state.x[1], state.x[2], fmt(pc), fmt(state.lr)
+        );
+        let mut fp = state.fp;
+        for _ in 0..8 {
+            if fp == 0 || (fp & 7) != 0 {
+                break;
+            }
+            let next_fp = unsafe { *(fp as *const u64) };
+            let ret = unsafe { *((fp + 8) as *const u64) };
+            s.push_str(&format!(" -> {}", fmt(ret & 0x0000_7fff_ffff_ffff)));
+            if next_fp <= fp || next_fp - fp > 0x10_0000 {
+                break;
+            }
+            fp = next_fp;
+        }
+        eprintln!("{s}");
+    }
     let process = crate::guest::process();
     let result = unsafe { hm_darwin_dispatch(process, &mut frame) };
+    if crate::backend::PENDING_SETEXEC_UNWIND
+        .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
+        unsafe { crate::recover::escape(pc) };
+    }
+    let post_left = harmonios_runtime::darwin::xpc::PID1_DELIVER_TRACE_LEFT
+        .load(std::sync::atomic::Ordering::Acquire);
+    if post_left > 0 && post_left <= 80 {
+        let idx = harmonios_runtime::darwin::xpc::PID1_DELIVER_TRACE_LEFT
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if idx > 0 && idx <= 80 {
+            let carry = ((frame.nzcv >> 29) & 1) as u32;
+            eprintln!(
+                "after_388 #{idx}: sys={} pc=+{:#x} lr=+{:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} -> rc={result} r0={:#x} c={carry}",
+                frame.number,
+                pc.wrapping_sub(base),
+                state.lr.wrapping_sub(base),
+                state.x[0],
+                state.x[1],
+                state.x[2],
+                state.x[3],
+                state.x[4],
+                frame.result[0],
+            );
+        }
+    }
+    if std::env::var_os("HM_TRACE_LAUNCHD_LOG").is_some()
+        && frame.number == 4
+        && state.x[0] == 8
+        && state.x[1] >= 0x1000_0000
+        && state.x[1] < 0x8000_0000_0000
+    {
+        let n = (state.x[2] as usize).min(240);
+        let mut buf = vec![0u8; n];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = unsafe { ((state.x[1] + i as u64) as *const u8).read_volatile() };
+        }
+        eprintln!("[fd8] {}", String::from_utf8_lossy(&buf).trim_end());
+    }
+    if std::env::var_os("HM_TRACE_PORT").is_some()
+        && matches!(frame.number, -26 | -25 | -24 | -19 | -18 | -16)
+    {
+        let interesting = (state.x[1] & 0xff00) == 0x0e00
+            || (frame.result[0] & 0xff00) == 0x0e00
+            || (state.x[1] & 0xff00) == 0x1500
+            || (frame.result[0] & 0xff00) == 0x1500;
+        if interesting {
+            eprintln!(
+                "port #{traps}: sys={} lr=+{:#x} x0={:#x} x1={:#x} x2={:#x} -> r0={:#x}",
+                frame.number,
+                state.lr.wrapping_sub(base),
+                state.x[0],
+                state.x[1],
+                state.x[2],
+                frame.result[0]
+            );
+        }
+    }
+    if std::env::var_os("HM_TRACE_MACH").is_some() && frame.number == -47 {
+        let is_vec = (m2_opts & 0x1_0000_0000) != 0;
+        if is_vec && (m2_opts & 0x1) != 0 && m2_data >= 0x1000_0000 && m2_data < 0x8000_0000_0000 {
+            let vptr = m2_data as *const u64;
+            let msg_ptr = unsafe { vptr.read_volatile() };
+            let msg_sz = unsafe { ((m2_data + 16) as *const u32).read_volatile() } as usize;
+            if msg_ptr >= 0x1000_0000 && msg_ptr < 0x8000_0000_0000 && msg_sz >= 24 {
+                let h = msg_ptr as *const u32;
+                let rem = unsafe { h.add(2).read_volatile() };
+                let loc = unsafe { h.add(3).read_volatile() };
+                let id = unsafe { h.add(5).read_volatile() };
+                let mut svc = String::new();
+                if msg_sz > 24 {
+                    let n = (msg_sz - 24).min(220);
+                    let mut buf = vec![0u8; n];
+                    for (i, b) in buf.iter_mut().enumerate() {
+                        *b = unsafe { ((msg_ptr + 24 + i as u64) as *const u8).read_volatile() };
+                    }
+                    if let Some(pos) = buf.windows(10).position(|w| w == b"com.apple.") {
+                        let end = buf[pos..]
+                            .iter()
+                            .position(|b| *b == 0 || !b.is_ascii_graphic())
+                            .unwrap_or(buf.len() - pos);
+                        svc = String::from_utf8_lossy(&buf[pos..pos + end]).into_owned();
+                    }
+                }
+                eprintln!(
+                    "mach2v #{traps}: opts={m2_opts:#x} sz={msg_sz} rem={rem:#x} loc={loc:#x} id={id:#x} -> r0={:#x} {svc}",
+                    frame.result[0]
+                );
+            }
+        } else if m2_id != 0 || frame.result[0] != 0 {
+            eprintln!(
+                "mach2 #{traps}: opts={m2_opts:#x} bits={m2_bits:#x} ssz={m2_send_sz} rem={m2_rem:#x} loc={m2_loc:#x} id={m2_id:#x} -> r0={:#x}",
+                frame.result[0]
+            );
+        }
+    }
+    let carry = ((frame.nzcv >> 29) & 1) as u32;
+    {
+        let slot = TRACE_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            TRACE_BUF[slot % TRACE_RING] = TraceEntry {
+                seq: traps,
+                pc_off: pc.wrapping_sub(base),
+                lr_off: state.lr.wrapping_sub(base),
+                sys: frame.number,
+                x0: state.x[0],
+                x1: state.x[1],
+                rc: result as i32,
+                r0: frame.result[0],
+                carry,
+            };
+        }
+    }
+    if std::env::var_os("HM_TRACE_ERRS").is_some()
+        && (result != 0
+            || carry != 0
+            || traps >= 7340
+            || matches!(frame.number, 360 | 366 | 367 | 368 | 369 | 374 | 375 | 376))
+    {
+        if traps < 7420 || result != 0 || carry != 0 {
+            eprintln!(
+                "err/wq #{traps}: pc=+{:#x} lr=+{:#x} sys={} x0={:#x} x1={:#x} -> rc={result} r0={:#x} c={carry}",
+                pc.wrapping_sub(base),
+                state.lr.wrapping_sub(base),
+                frame.number,
+                state.x[0],
+                state.x[1],
+                frame.result[0],
+            );
+        }
+    }
     if std::env::var_os("HM_TRACE_TRAPS").is_some() && traps <= 40 {
         let mm_slot = base.wrapping_add(0x6af50bc8);
         let mm_ptr = if mm_slot >= base && mm_slot + 8 <= end {
@@ -268,7 +561,21 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         // errno/carry result (e.g. ENOSYS) back and resume so dyld can probe
         // optional syscalls without terminating the run.
         TRAPS.record_site(pc, instruction, 4, now_nanos().saturating_sub(entered));
-        state.x[0] = frame.result[0];
+        if frame.number == 361 && carry == 0 {
+        eprintln!("BsdthreadTerminate unwind pc=+{:#x}", pc.wrapping_sub(base));
+        // BsdthreadTerminate (e.g. main thread calling dispatch_main() or a
+        // worker pthread exiting): unwind cleanly back to the host frame.
+        TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
+        unsafe { crate::recover::escape(pc) };
+    }
+    if frame.number == 368 && matches!(state.x[0], 0x04 | 0x40 | 0x100) && carry == 0 {
+        // workq_kernreturn(WQOPS_THREAD_RETURN / KEVENT_RETURN / WORKLOOP_RETURN):
+        // park the worker cleanly back into spawn_workqueue_workers instead of
+        // falling through into libpthread's `brk #1` sentinel at start_wqthread.
+        TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
+        unsafe { crate::recover::escape(pc) };
+    }
+    state.x[0] = frame.result[0];
         state.x[1] = frame.result[1];
         if frame.nzcv & 1 << 29 != 0 {
             state.cpsr |= CARRY;
@@ -277,6 +584,20 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         }
         state.pc = pc + 4;
         return;
+    }
+    if frame.number == 361 && carry == 0 {
+        eprintln!("BsdthreadTerminate unwind pc=+{:#x}", pc.wrapping_sub(base));
+        // BsdthreadTerminate (e.g. main thread calling dispatch_main() or a
+        // worker pthread exiting): unwind cleanly back to the host frame.
+        TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
+        unsafe { crate::recover::escape(pc) };
+    }
+    if frame.number == 368 && matches!(state.x[0], 0x04 | 0x40 | 0x100) && carry == 0 {
+        // workq_kernreturn(WQOPS_THREAD_RETURN / KEVENT_RETURN / WORKLOOP_RETURN):
+        // park the worker cleanly back into spawn_workqueue_workers instead of
+        // falling through into libpthread's `brk #1` sentinel at start_wqthread.
+        TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
+        unsafe { crate::recover::escape(pc) };
     }
     state.x[0] = frame.result[0];
     state.x[1] = frame.result[1];

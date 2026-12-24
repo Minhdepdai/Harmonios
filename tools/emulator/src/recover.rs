@@ -1,18 +1,15 @@
 //! Recovering control after a trap the harness cannot answer.
 //!
-//! A guest trap is a `SIGTRAP` delivered while the CPU is inside guest code. To
-//! stop the run and still write a report, the handler must leave the signal
-//! frame and return to the harness. `sigsetjmp`/`siglongjmp` is the mechanism
-//! the device path already uses (`splitjmp` in
-//! `native/platform/execution_probe/execute.cpp`), and it is async-signal-safe,
-//! so the same approach applies here.
+//! Each guest thread (main + dynamic workers) keeps its own `sigjmp_buf` in
+//! thread-local storage so a fault or unhandled trap on a worker thread unwinds
+//! cleanly on that thread instead of jumping to the main thread's stack.
 //!
-//! The jump buffer lives at a fixed address in a `static`, because the handler
-//! cannot be handed extra state. Only one guest thread runs at a time, so one
-//! buffer is enough — the same assumption the device probe makes with
-//! `activeProbe`.
+//! IMPORTANT: `sigsetjmp` must be called directly in the stack frame that
+//! invokes guest code (never inside a wrapper function that returns), so we
+//! expose `sigsetjmp`, `buffer_ptr`, and `set_armed` directly.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `sigjmp_buf` on Darwin arm64 is `int[49]` (196 bytes) with 4-byte alignment.
 /// It is over-sized here so a future header change cannot silently overflow it.
@@ -20,46 +17,40 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub struct JumpBuffer([u8; 256]);
 
 extern "C" {
-    fn sigsetjmp(buffer: *mut JumpBuffer, save_mask: i32) -> i32;
+    pub fn sigsetjmp(buffer: *mut JumpBuffer, save_mask: i32) -> i32;
     fn siglongjmp(buffer: *mut JumpBuffer, value: i32) -> !;
 }
 
-static mut BUFFER: JumpBuffer = JumpBuffer([0; 256]);
-static ARMED: AtomicBool = AtomicBool::new(false);
-static JUMPED_PC: AtomicU64 = AtomicU64::new(0);
-
-/// Publish the recovery point. Returns 0 on the initial call and non-zero when
-/// a signal handler jumped back here. The caller decides what the value means;
-/// this module only guarantees the jump target is valid.
-///
-/// # Safety
-/// Must be called on the guest thread before entering guest code, and the caller
-/// must not move the stack frame it is called from (it is the jump target).
-pub unsafe fn protect() -> i32 {
-    let buffer = &raw mut BUFFER;
-    let value = unsafe { sigsetjmp(buffer, 1) };
-    if value == 0 {
-        ARMED.store(true, Ordering::Release);
-    } else {
-        ARMED.store(false, Ordering::Release);
-    }
-    value
+thread_local! {
+    static BUFFER: Cell<JumpBuffer> = const { Cell::new(JumpBuffer([0; 256])) };
+    static ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Leave the signal handler and resume at the recovery point. Never returns.
+static JUMPED_PC: AtomicU64 = AtomicU64::new(0);
+
+/// Return the current thread's `sigjmp_buf` pointer.
+pub fn buffer_ptr() -> *mut JumpBuffer {
+    BUFFER.with(|cell| cell.as_ptr())
+}
+
+/// Mark whether the current thread's `sigjmp_buf` is armed.
+pub fn set_armed(armed: bool) {
+    ARMED.with(|a| a.set(armed));
+}
+
+/// Leave the signal handler and resume at the current thread's recovery point.
+/// Never returns.
 ///
 /// # Safety
-/// Only valid from a signal handler while a [`protect`] frame is live on the
-/// guest thread's stack.
+/// Only valid from a signal handler while a `sigsetjmp` frame is live on the
+/// current thread's stack.
 pub unsafe fn escape(pc: u64) -> ! {
     JUMPED_PC.store(pc, Ordering::Release);
-    // `escape` must not be reached without a recovery point: jumping to an
-    // uninitialised buffer would return to an arbitrary address.
-    if !ARMED.load(Ordering::Acquire) {
+    if !ARMED.with(|a| a.get()) {
         std::process::abort();
     }
-    let buffer = &raw mut BUFFER;
-    unsafe { siglongjmp(buffer, 1) }
+    let ptr = BUFFER.with(|cell| cell.as_ptr());
+    unsafe { siglongjmp(ptr, 1) }
 }
 
 pub fn jumped_pc() -> u64 {

@@ -25,12 +25,35 @@ const GUEST_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 static PROCESS: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static CURRENT_PROCESS: std::cell::Cell<*mut harmonios_runtime::darwin::Process> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
 pub fn process() -> *mut harmonios_runtime::darwin::Process {
+    let tls = CURRENT_PROCESS.with(|c| c.get());
+    if !tls.is_null() {
+        return tls;
+    }
     PROCESS.load(Ordering::Acquire) as *mut harmonios_runtime::darwin::Process
 }
 
-pub fn set_process(process: *mut harmonios_runtime::darwin::Process) {
+pub fn replace_process(process: *mut harmonios_runtime::darwin::Process) {
     PROCESS.store(process as u64, Ordering::Release);
+}
+
+pub fn set_process(process: *mut harmonios_runtime::darwin::Process) {
+    let _ = PROCESS.compare_exchange(
+        0,
+        process as u64,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    CURRENT_PROCESS.with(|c| c.set(process));
+}
+
+pub fn set_thread_process(process: *mut harmonios_runtime::darwin::Process) {
+    CURRENT_PROCESS.with(|c| c.set(process));
 }
 
 /// The guest's thread-local storage base. `mrs xN, tpidrro_el0` is rewritten to
@@ -186,12 +209,14 @@ pub fn run(image: &Image, backend: &Backend, max_traps: u64) -> Result<Outcome, 
     // Publish the recovery point before guest code can trap. A trap the harness
     // cannot answer jumps back here instead of killing the process, so the run
     // still produces a report with its console output and trap table.
-    let recovered = unsafe { recover::protect() };
+    let recovered = unsafe { recover::sigsetjmp(recover::buffer_ptr(), 1) };
+    recover::set_armed(recovered == 0);
     let returned = if recovered == 0 {
         Some(unsafe { enter_guest(image.entry_address, stack.top, header) })
     } else {
         None
     };
+    recover::set_armed(false);
     let elapsed = started.elapsed();
     unsafe {
         harmonios_runtime::darwin::hm_process_detach_thread(backend.process());
@@ -203,6 +228,12 @@ pub fn run(image: &Image, backend: &Backend, max_traps: u64) -> Result<Outcome, 
             status: Status::Returned,
             returned: Some(value as i64),
             detail: String::new(),
+            elapsed,
+        },
+        (Stop::None, None) => Outcome {
+            status: Status::Returned,
+            returned: Some(0),
+            detail: "dispatch_main / bsdthread_terminate".into(),
             elapsed,
         },
         _ => Outcome {
@@ -222,12 +253,114 @@ pub fn run(image: &Image, backend: &Backend, max_traps: u64) -> Result<Outcome, 
 
 /// Boot a real iOS Mach-O executable (e.g. `/sbin/launchd`) through the mapped
 /// `dyld_shared_cache` and Apple's `dyld` entry point.
+pub fn run_dyld_with_bootstrap(
+    host_image_path: &Path,
+    guest_exe_path: &str,
+    cache: &LoadedSharedCache,
+    backend: &Backend,
+    max_traps: u64,
+    run_ms: u64,
+    bootstrap_gid: Option<harmonios_runtime::mach_hub::GlobalPortId>,
+) -> Result<Outcome, String> {
+    if let Some(gid) = bootstrap_gid {
+        unsafe {
+            let proc_ref = &*backend.process();
+            if let Some(local) = harmonios_runtime::mach_hub::MachHub::global()
+                .import_port_from_spawn(proc_ref, gid)
+            {
+                harmonios_runtime::darwin::vpm_proc::set_pending_bootstrap_gid(
+                    backend.pid(),
+                    Some(gid),
+                );
+                if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                    eprintln!(
+                        "[guest] pid={} imported bootstrap {gid:?} -> local={local:#x}",
+                        backend.pid()
+                    );
+                }
+            }
+        }
+    }
+    run_dyld(host_image_path, guest_exe_path, cache, backend, max_traps, run_ms)
+}
+
+pub fn run_dyld_with_args(
+    exe_file: &Path,
+    guest_exe_path: &str,
+    guest_argv: &[String],
+    guest_envp: &[String],
+    cache: &LoadedSharedCache,
+    backend: &Backend,
+    max_traps: u64,
+    run_ms: u64,
+) -> Result<Outcome, String> {
+    run_dyld_inner(
+        exe_file,
+        guest_exe_path,
+        guest_argv,
+        guest_envp,
+        cache,
+        backend,
+        max_traps,
+        run_ms,
+        true,
+    )
+}
+
 pub fn run_dyld(
     exe_file: &Path,
     guest_exe_path: &str,
     cache: &LoadedSharedCache,
     backend: &Backend,
     max_traps: u64,
+    run_ms: u64,
+) -> Result<Outcome, String> {
+    run_dyld_inner(
+        exe_file,
+        guest_exe_path,
+        &[],
+        &[],
+        cache,
+        backend,
+        max_traps,
+        run_ms,
+        true,
+    )
+}
+
+/// Run a guest Mach-O inside an already-initialized shared `LoadedSharedCache`
+/// and `signals` table, isolating `Process` via TLS (`CURRENT_PROCESS`).
+pub fn run_dyld_in_process(
+    exe_file: &Path,
+    guest_exe_path: &str,
+    cache: &LoadedSharedCache,
+    backend: &Backend,
+    max_traps: u64,
+    run_ms: u64,
+) -> Result<Outcome, String> {
+    run_dyld_inner(
+        exe_file,
+        guest_exe_path,
+        &[],
+        &[],
+        cache,
+        backend,
+        max_traps,
+        run_ms,
+        false,
+    )
+}
+
+fn run_dyld_inner(
+    exe_file: &Path,
+    guest_exe_path: &str,
+    guest_argv: &[String],
+    guest_envp: &[String],
+    cache: &LoadedSharedCache,
+    backend: &Backend,
+    max_traps: u64,
+    run_ms: u64,
+    reset_signals: bool,
 ) -> Result<Outcome, String> {
     let _stack = signals::SignalStack::new()?;
     let exe_bytes = std::fs::read(exe_file)
@@ -273,15 +406,32 @@ pub fn run_dyld(
         }
     }
 
-    signals::reset_range(cache.base, cache.base + cache.region_size, max_traps);
+    if reset_signals {
+        signals::reset_range(cache.base, cache.base + cache.region_size, max_traps);
+        signals::install()?;
+        replace_process(backend.process());
+    } else {
+        set_thread_process(backend.process());
+    }
     signals::register_region(app_base, app_base + span, true);
-    signals::install()?;
-    set_process(backend.process());
 
     let stack = GuestStack::new(GUEST_STACK_SIZE)?;
     let stack_start = stack.top - GUEST_STACK_SIZE as u64;
     let c_exe = CString::new(guest_exe_path).map_err(|e| e.to_string())?;
-    let argv = [c_exe.as_ptr()];
+    let c_argv_owned: Vec<CString> = if guest_argv.is_empty() {
+        vec![c_exe.clone()]
+    } else {
+        guest_argv
+            .iter()
+            .filter_map(|s| CString::new(s.as_str()).ok())
+            .collect()
+    };
+    let c_argv: Vec<*const i8> = c_argv_owned.iter().map(|s| s.as_ptr()).collect();
+    let c_envp_owned: Vec<CString> = guest_envp
+        .iter()
+        .filter_map(|s| CString::new(s.as_str()).ok())
+        .collect();
+    let c_envp: Vec<*const i8> = c_envp_owned.iter().map(|s| s.as_ptr()).collect();
     let mut sp_out = 0u64;
     let rc = unsafe {
         harmonios_runtime::bootstrap::hm_build_boot_stack_full(
@@ -289,10 +439,14 @@ pub fn run_dyld(
             GUEST_STACK_SIZE,
             app_base,
             c_exe.as_ptr(),
-            argv.as_ptr(),
-            argv.len(),
-            std::ptr::null(),
-            0,
+            c_argv.as_ptr(),
+            c_argv.len(),
+            if c_envp.is_empty() {
+                std::ptr::null()
+            } else {
+                c_envp.as_ptr()
+            },
+            c_envp.len(),
             &mut sp_out,
         )
     };
@@ -301,9 +455,26 @@ pub fn run_dyld(
     }
 
     unsafe {
+        harmonios_runtime::darwin::hm_process_set_wait_hooks(
+            backend.process(),
+            Some(emulator_wait_leave),
+            Some(emulator_wait_enter),
+        );
+        harmonios_runtime::darwin::hm_process_set_dynamic_thread_validator(
+            backend.process(),
+            Some(emulator_validate_dynamic_thread),
+        );
         harmonios_runtime::darwin::hm_process_set_vm_map(
             backend.process(),
             Some(emulator_vm_map),
+        );
+        harmonios_runtime::darwin::hm_process_set_map_file(
+            backend.process(),
+            Some(emulator_map_file),
+        );
+        harmonios_runtime::darwin::hm_process_set_vm_reallocate(
+            backend.process(),
+            Some(emulator_vm_reallocate),
         );
         harmonios_runtime::darwin::hm_process_set_memory(
             backend.process(),
@@ -313,7 +484,7 @@ pub fn run_dyld(
         );
         harmonios_runtime::darwin::hm_process_set_vm_protect(
             backend.process(),
-            Some(harmonios_runtime::host::cache::cache_vm_protect),
+            Some(emulator_vm_protect),
             cache as *const LoadedSharedCache as *const c_void,
         );
         harmonios_runtime::darwin::hm_process_set_resolve_file_id(
@@ -342,24 +513,83 @@ pub fn run_dyld(
         return Err("attach the guest root thread".into());
     }
 
+    let stop_workers = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut worker_handles =
+        spawn_dynamic_workers(backend.process() as usize, stop_workers.clone());
+    worker_handles.extend(spawn_workqueue_workers(
+        backend.process() as usize,
+        stop_workers.clone(),
+    ));
+    #[cfg(unix)]
+    if let Some(pump) = harmonios_runtime::mach_hub::start_ipc_poll_pump(
+        harmonios_runtime::mach_hub::MachHub::global(),
+        backend.process() as usize,
+        backend.pid(),
+        stop_workers.clone(),
+    ) {
+        worker_handles.push(pump);
+    }
     let started = std::time::Instant::now();
-    let recovered = unsafe { recover::protect() };
+    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+        eprintln!(
+            "[guest] enter_guest pid={} exec={guest_exe_path} app_base={app_base:#x}",
+            backend.pid()
+        );
+    }
+    let recovered = unsafe { recover::sigsetjmp(recover::buffer_ptr(), 1) };
+    recover::set_armed(recovered == 0);
     let returned = if recovered == 0 {
         Some(unsafe { enter_guest(cache.dyld_entry, sp_out, app_base) })
     } else {
         None
     };
+    recover::set_armed(false);
     let elapsed = started.elapsed();
+    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() && returned.is_none() {
+        let stop_pc = signals::stop_pc();
+        eprintln!(
+            "[guest] main_unwound pid={} exec={guest_exe_path} stop={} pc={stop_pc:#x} (cache+{:#x}) traps={}",
+            backend.pid(),
+            signals::stop_label(),
+            stop_pc.wrapping_sub(cache.base),
+            signals::trap_count(),
+        );
+    }
+    if run_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(run_ms));
+    }
+    stop_workers.store(true, Ordering::Release);
+    // Avoid blocking forever on a worker parked inside mach_msg/kevent after
+    // launchd enters dispatch_main().
+    if run_ms == 0 {
+        for handle in worker_handles {
+            let _ = handle.join();
+        }
+    }
     unsafe {
         harmonios_runtime::darwin::hm_process_detach_thread(backend.process());
     }
     let stop = signals::stop();
     backend.note_traps(signals::trap_count());
+    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+        eprintln!(
+            "[guest] exit_guest pid={} exec={guest_exe_path} traps={} stop={:?} returned={returned:?}",
+            backend.pid(),
+            backend.trap_count(),
+            stop
+        );
+    }
     let outcome = match (stop, returned) {
         (Stop::None, Some(value)) => Outcome {
             status: Status::Returned,
             returned: Some(value as i64),
             detail: String::new(),
+            elapsed,
+        },
+        (Stop::None, None) => Outcome {
+            status: Status::Returned,
+            returned: Some(0),
+            detail: "dispatch_main / bsdthread_terminate".into(),
             elapsed,
         },
         _ => Outcome {
@@ -433,10 +663,540 @@ extern "C" {
     /// Save the host callee-saved registers, switch to `stack`, call `entry`
     /// with `header` in `x0`, restore, and return the guest's `x0`.
     fn hm_emulator_enter_guest(entry: u64, stack: u64, header: u64) -> u64;
+    fn hm_emulator_enter_guest_regs(entry: u64, stack: u64, regs: *const u64) -> u64;
 }
 
 unsafe fn enter_guest(entry: u64, stack: u64, header: u64) -> u64 {
     unsafe { hm_emulator_enter_guest(entry, stack, header) }
+}
+
+unsafe extern "C" fn emulator_wait_leave() {}
+
+unsafe extern "C" fn emulator_wait_enter() {}
+
+unsafe extern "C" fn emulator_validate_dynamic_thread(
+    _context: *const c_void,
+    pc: u64,
+    sp: u64,
+    _flags: u32,
+) -> u32 {
+    if pc == 0 || sp == 0 || (sp & 15) != 0 {
+        return 22; // EINVAL
+    }
+    0
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DynamicThreadState {
+    x: [u64; 29],
+    fp: u64,
+    lr: u64,
+    sp: u64,
+    pc: u64,
+    cpsr: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DynamicThreadStart {
+    id: u64,
+    port: u32,
+    slot: u32,
+    state: DynamicThreadState,
+}
+
+#[allow(improper_ctypes)]
+extern "C" {
+    fn hm_process_get_bsdthread_registration(
+        process: *const harmonios_runtime::darwin::Process,
+        thread_start: *mut u64,
+        workqueue_entry: *mut u64,
+        tsd_offset: *mut u64,
+        dispatch_queue_offset: *mut u64,
+    ) -> bool;
+    fn hm_process_pop_dynamic_thread(
+        process: *const harmonios_runtime::darwin::Process,
+        slot: u32,
+        out: *mut DynamicThreadStart,
+    ) -> bool;
+    fn hm_process_wait_dynamic_thread(
+        process: *const harmonios_runtime::darwin::Process,
+        timeout_ms: u32,
+    );
+    fn hm_process_attach_dynamic_thread(
+        process: *const harmonios_runtime::darwin::Process,
+        slot: u32,
+        tsd: u64,
+    ) -> u32;
+    fn hm_process_finish_dynamic_thread(
+        process: *const harmonios_runtime::darwin::Process,
+        slot: u32,
+    );
+    fn hm_process_pthread_layout(
+        process: *const harmonios_runtime::darwin::Process,
+        size_and_mach_offset: *mut u32,
+    ) -> bool;
+    fn hm_process_attach_thread(
+        process: *const harmonios_runtime::darwin::Process,
+        id: u64,
+        tsd: u64,
+    ) -> u32;
+    fn hm_process_workqueue_epoch(process: *const harmonios_runtime::darwin::Process) -> u64;
+    fn hm_process_wait_workqueue(
+        process: *const harmonios_runtime::darwin::Process,
+        observed_epoch: u64,
+        timeout_ms: u32,
+    );
+    fn hm_process_pop_workloop_event(
+        process: *const harmonios_runtime::darwin::Process,
+        output: *mut u8,
+    ) -> bool;
+    fn hm_process_finish_workloop(
+        process: *const harmonios_runtime::darwin::Process,
+        ident: u64,
+    );
+    fn hm_process_next_machport_workloop(
+        process: *const harmonios_runtime::darwin::Process,
+    ) -> u64;
+    fn hm_process_pop_machport_event_with_data(
+        process: *const harmonios_runtime::darwin::Process,
+        workloop: u64,
+        output: *mut u8,
+        data_bottom: u64,
+        data_size: u64,
+        data_left: *mut u64,
+    ) -> bool;
+    fn hm_process_next_manager_event(process: *const harmonios_runtime::darwin::Process) -> bool;
+    fn hm_process_pop_manager_event_with_data(
+        process: *const harmonios_runtime::darwin::Process,
+        output: *mut u8,
+        data_bottom: u64,
+        data_size: u64,
+        data_left: *mut u64,
+    ) -> bool;
+    fn hm_process_finish_manager(process: *const harmonios_runtime::darwin::Process);
+    fn hm_process_finish_timer(process: *const harmonios_runtime::darwin::Process);
+    fn hm_process_pop_root_thread(
+        process: *const harmonios_runtime::darwin::Process,
+        priority: *mut u32,
+    ) -> bool;
+}
+
+fn spawn_workqueue_workers(
+    proc_addr: usize,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let anon_mutex = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let pop_mutex = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let active_workloops = std::sync::Arc::new((
+        std::sync::Mutex::new(std::collections::HashSet::<u64>::new()),
+        std::sync::Condvar::new(),
+    ));
+    let mut handles = Vec::new();
+    let count: u32 = std::env::var("HM_WQ_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    for slot in 0..count {
+        let stop = stop.clone();
+        let anon_mutex = anon_mutex.clone();
+        let pop_mutex = pop_mutex.clone();
+        let active_workloops = active_workloops.clone();
+        let handle = std::thread::Builder::new()
+            .name(format!("hm-wq-{slot}"))
+            .spawn(move || {
+                const GUARD: usize = 0x4000;
+                const STACK_SIZE: usize = 0x10_0000;
+                const PTHREAD_RESERVE: usize = 0x4000;
+                const KEVENT_DATA_SIZE: u64 = 32 * 1024;
+                let total = GUARD + STACK_SIZE;
+                let alloc = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        total,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON,
+                        -1,
+                        0,
+                    )
+                };
+                if alloc == libc::MAP_FAILED {
+                    return;
+                }
+                let _ = unsafe { libc::mprotect(alloc, GUARD, libc::PROT_NONE) };
+                let self_ptr = (alloc as usize + total - PTHREAD_RESERVE) as u64;
+                let stack_bottom = (alloc as usize + GUARD) as u64;
+                signals::register_region(stack_bottom, (alloc as usize + total) as u64, true);
+                let proc_ptr = proc_addr as *mut harmonios_runtime::darwin::Process;
+                set_thread_process(proc_ptr);
+                let Ok(_sig_stack) = signals::SignalStack::new() else {
+                    let _ = unsafe { libc::munmap(alloc, total) };
+                    return;
+                };
+                let _ = signals::install();
+                let worker_id = 0x10000u64 + slot as u64;
+                let mut attached_port = 0u32;
+                let mut initialized = false;
+
+                while !stop.load(Ordering::Acquire) {
+                    let mut start = 0u64;
+                    let mut entry = 0u64;
+                    let mut tsd = 0u64;
+                    let mut dq = 0u64;
+                    let mut layout = [0u32; 2];
+                    let registered = unsafe {
+                        hm_process_get_bsdthread_registration(
+                            proc_ptr,
+                            &mut start,
+                            &mut entry,
+                            &mut tsd,
+                            &mut dq,
+                        )
+                    };
+                    if !registered
+                        || entry == 0
+                        || tsd == 0
+                        || !unsafe { hm_process_pthread_layout(proc_ptr, layout.as_mut_ptr()) }
+                        || (layout[0] as usize) > PTHREAD_RESERVE
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    let wq_epoch = unsafe { hm_process_workqueue_epoch(proc_ptr) };
+                    let mut event = [0u8; 72];
+                    let mut priority = 0u32;
+                    let mut workloop = 0u64;
+                    let event_list = self_ptr - 0x1000;
+                    let data_top = event_list - 16;
+                    let data_bottom = data_top - KEVENT_DATA_SIZE;
+                    let mut data_left = KEVENT_DATA_SIZE;
+                    let (timer_event, workloop_event, machport_event, manager_event, popped_root) = {
+                        let _pop_guard = pop_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let popped_event =
+                            unsafe { hm_process_pop_workloop_event(proc_ptr, event.as_mut_ptr()) };
+                        let event_filter = if popped_event {
+                            i16::from_le_bytes([event[8], event[9]])
+                        } else {
+                            0
+                        };
+                        let timer_event = popped_event && event_filter == -7;
+                        let workloop_event = popped_event && !timer_event;
+                        if workloop_event {
+                            workloop = u64::from_le_bytes(event[0..8].try_into().unwrap());
+                        }
+                        let mut machport_event = false;
+                        if !popped_event {
+                            let ready = unsafe { hm_process_next_machport_workloop(proc_ptr) };
+                            if ready != 0 {
+                                machport_event = unsafe {
+                                    hm_process_pop_machport_event_with_data(
+                                        proc_ptr,
+                                        ready,
+                                        event.as_mut_ptr(),
+                                        data_bottom,
+                                        KEVENT_DATA_SIZE,
+                                        &mut data_left,
+                                    )
+                                };
+                                if machport_event {
+                                    workloop = ready;
+                                }
+                            }
+                        }
+                        let workloop_upcall = workloop_event || machport_event;
+                        let manager_event = !workloop_upcall
+                            && !timer_event
+                            && unsafe { hm_process_next_manager_event(proc_ptr) }
+                            && unsafe {
+                                hm_process_pop_manager_event_with_data(
+                                    proc_ptr,
+                                    event.as_mut_ptr(),
+                                    data_bottom,
+                                    KEVENT_DATA_SIZE,
+                                    &mut data_left,
+                                )
+                            };
+                        let event_upcall = workloop_upcall || timer_event || manager_event;
+                        let popped_root = !event_upcall
+                            && unsafe { hm_process_pop_root_thread(proc_ptr, &mut priority) };
+                        (timer_event, workloop_event, machport_event, manager_event, popped_root)
+                    };
+                    let workloop_upcall = workloop_event || machport_event;
+                    let anonymous_event = timer_event || manager_event;
+                    let event_upcall = workloop_upcall || anonymous_event;
+                    if !event_upcall && !popped_root {
+                        unsafe { hm_process_wait_workqueue(proc_ptr, wq_epoch, 10) };
+                        continue;
+                    }
+                    if event_upcall {
+                        priority = u32::from_le_bytes(event[12..16].try_into().unwrap());
+                    }
+                    unsafe {
+                        if dq != 0 {
+                            ((self_ptr + tsd + dq) as *mut u64).write_unaligned(workloop);
+                        }
+                        let wlh_ptr = (self_ptr + tsd + 216) as *mut u64;
+                        let wlh = wlh_ptr.read_unaligned();
+                        if (wlh & !1u64) == !3u64 {
+                            wlh_ptr.write_unaligned(0);
+                        }
+                    }
+                    let qos_bits = (priority >> 8) & 0x3f;
+                    let is_event_manager = anonymous_event && (priority & 0x0200_0000) != 0;
+                    let qos = if is_event_manager {
+                        0u32
+                    } else if qos_bits != 0 {
+                        qos_bits.trailing_zeros() + 1
+                    } else {
+                        4u32
+                    };
+                    if event_upcall && !is_event_manager && qos_bits == 0 {
+                        let patched = priority | 0x0800;
+                        event[12..16].copy_from_slice(&patched.to_le_bytes());
+                    }
+                    if attached_port == 0 {
+                        attached_port = unsafe {
+                            hm_process_attach_thread(proc_ptr, worker_id, self_ptr + tsd)
+                        };
+                        if attached_port == 0 {
+                            break;
+                        }
+                        unsafe {
+                            ((self_ptr + tsd + layout[1] as u64) as *mut u64)
+                                .write_unaligned(attached_port as u64);
+                        }
+                    }
+                    unsafe {
+                        ((event_list - 8) as *mut u64).write_unaligned(workloop);
+                        std::ptr::copy_nonoverlapping(
+                            event.as_ptr(),
+                            event_list as *mut u8,
+                            event.len(),
+                        );
+                    }
+                    let worker_sp = if (machport_event || manager_event)
+                        && data_left < KEVENT_DATA_SIZE
+                    {
+                        ((data_bottom + data_left) - 0x100) & !15u64
+                    } else {
+                        (event_list - 0x100) & !15u64
+                    };
+                    let upcall_kind_flags = if workloop_upcall {
+                        0x0040_0000u64 | 0x0008_0000u64
+                    } else if anonymous_event {
+                        if is_event_manager {
+                            0x0010_0000u64 | 0x0008_0000u64
+                        } else {
+                            0x0008_0000u64
+                        }
+                    } else {
+                        0u64
+                    };
+                    let prio_flags = if is_event_manager {
+                        0u64
+                    } else {
+                        0x0000_4000u64 | qos as u64
+                    };
+                    let flags = upcall_kind_flags
+                        | 0x0020_0000u64
+                        | 0x0004_0000u64
+                        | prio_flags
+                        | if initialized { 0x0002_0000u64 } else { 0 }
+                        | if (priority & 0x8000_0000) != 0 {
+                            0x0001_0000u64
+                        } else {
+                            0
+                        }
+                        | if (priority & 0x0800_0000) != 0 {
+                            0x0100_0000u64
+                        } else {
+                            0
+                        };
+                    let _wl_guard = if workloop != 0 {
+                        let (lock, cv) = &*active_workloops;
+                        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !active.insert(workloop) {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let (guard, _) = cv
+                                .wait_timeout(active, std::time::Duration::from_millis(10))
+                                .unwrap_or_else(|e| e.into_inner());
+                            active = guard;
+                        }
+                        struct WorkloopLease(
+                            std::sync::Arc<(
+                                std::sync::Mutex<std::collections::HashSet<u64>>,
+                                std::sync::Condvar,
+                            )>,
+                            u64,
+                        );
+                        impl Drop for WorkloopLease {
+                            fn drop(&mut self) {
+                                let (lock, cv) = &*self.0;
+                                if let Ok(mut set) = lock.lock() {
+                                    set.remove(&self.1);
+                                    cv.notify_all();
+                                }
+                            }
+                        }
+                        Some(WorkloopLease(active_workloops.clone(), workloop))
+                    } else {
+                        None
+                    };
+                    let _anon_guard = if anonymous_event {
+                        Some(anon_mutex.lock().unwrap_or_else(|e| e.into_inner()))
+                    } else {
+                        None
+                    };
+                    let regs = [
+                        self_ptr,
+                        attached_port as u64,
+                        stack_bottom,
+                        if event_upcall { event_list } else { 0 },
+                        flags,
+                        if event_upcall { 1 } else { 0 },
+                    ];
+                    if std::env::var_os("HM_TRACE_WQ").is_some() {
+                        eprintln!(
+                            "wq[{slot}] enter wl={workloop:#x} upcall={event_upcall} mgr={manager_event} tmr={timer_event} mp={machport_event} port={attached_port:#x}"
+                        );
+                    }
+                    let recovered = unsafe { recover::sigsetjmp(recover::buffer_ptr(), 1) };
+                    recover::set_armed(recovered == 0);
+                    if recovered == 0 {
+                        let _ = unsafe {
+                            hm_emulator_enter_guest_regs(entry, worker_sp, regs.as_ptr())
+                        };
+                    }
+                    if std::env::var_os("HM_TRACE_WQ").is_some() {
+                        eprintln!(
+                            "wq[{slot}] exit wl={workloop:#x} recovered={recovered} stop={} pc={:#x}",
+                            signals::stop_label(),
+                            signals::stop_pc()
+                        );
+                    }
+                    recover::set_armed(false);
+                    initialized = true;
+                    unsafe {
+                        if workloop != 0 {
+                            hm_process_finish_workloop(proc_ptr, workloop);
+                        }
+                        if manager_event {
+                            hm_process_finish_manager(proc_ptr);
+                        }
+                        if timer_event {
+                            hm_process_finish_timer(proc_ptr);
+                        }
+                        // Clear per-upcall libdispatch TSD pointers (matches
+                        // native/platform/execution_probe/workers.cpp).
+                        for offset in [
+                            0x28u64, 0xa0, 0xa8, 0xb0, 0xb8, 0xc8, 0xd8, 0xe0, 0xe8, 0xf0,
+                        ] {
+                            ((self_ptr + tsd + offset) as *mut u64).write_unaligned(0);
+                        }
+                        if dq != 0 {
+                            ((self_ptr + tsd + dq) as *mut u64).write_unaligned(0);
+                        }
+                    }
+                }
+                let _ = unsafe { libc::munmap(alloc, total) };
+            });
+        if let Ok(h) = handle {
+            handles.push(h);
+        }
+    }
+    handles
+}
+
+fn spawn_dynamic_workers(
+    proc_addr: usize,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    for slot in 0..32u32 {
+        let stop = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name(format!("hm-dyn-{slot}"))
+            .spawn(move || {
+                let proc_ptr = proc_addr as *mut harmonios_runtime::darwin::Process;
+                set_thread_process(proc_ptr);
+                let Ok(_sig_stack) = signals::SignalStack::new() else {
+                    return;
+                };
+                let _ = signals::install();
+                while !stop.load(Ordering::Acquire) {
+                    let mut start = DynamicThreadStart::default();
+                    let popped = unsafe { hm_process_pop_dynamic_thread(proc_ptr, slot, &mut start) };
+                    if !popped {
+                        unsafe { hm_process_wait_dynamic_thread(proc_ptr, 50) };
+                        continue;
+                    }
+                    let mut ignored_start = 0u64;
+                    let mut ignored_entry = 0u64;
+                    let mut tsd_offset = 224u64;
+                    let mut ignored_dq = 0u64;
+                    unsafe {
+                        hm_process_get_bsdthread_registration(
+                            proc_ptr,
+                            &mut ignored_start,
+                            &mut ignored_entry,
+                            &mut tsd_offset,
+                            &mut ignored_dq,
+                        );
+                    }
+                    let initial_tsd = if (start.slot & 0x8000_0000) != 0 {
+                        start.state.x[0].wrapping_add(tsd_offset)
+                    } else {
+                        0
+                    };
+                    let port = unsafe {
+                        hm_process_attach_dynamic_thread(proc_ptr, slot, initial_tsd)
+                    };
+                    if port != 0 {
+                        eprintln!(
+                            "dyn[{slot}] enter port={port:#x} pc=+{:#x} sp={:#x}",
+                            start.state.pc.wrapping_sub(0),
+                            start.state.sp
+                        );
+                        let regs = [
+                            start.state.x[0],
+                            start.state.x[1],
+                            start.state.x[2],
+                            start.state.x[3],
+                            start.state.x[4],
+                            start.state.x[5],
+                        ];
+                        let recovered = unsafe { recover::sigsetjmp(recover::buffer_ptr(), 1) };
+                        recover::set_armed(recovered == 0);
+                        if recovered == 0 {
+                            let _ = unsafe {
+                                hm_emulator_enter_guest_regs(
+                                    start.state.pc,
+                                    start.state.sp,
+                                    regs.as_ptr(),
+                                )
+                            };
+                        } else {
+                            eprintln!(
+                                "dyn[{slot}] stopped port={port:#x} stop={} pc={:#x}",
+                                signals::stop_label(),
+                                signals::stop_pc()
+                            );
+                        }
+                        recover::set_armed(false);
+                    }
+                    unsafe { hm_process_finish_dynamic_thread(proc_ptr, slot) };
+                }
+            });
+        if let Ok(h) = handle {
+            handles.push(h);
+        }
+    }
+    handles
 }
 
 unsafe extern "C" fn emulator_vm_map(
@@ -455,4 +1215,100 @@ unsafe extern "C" fn emulator_vm_map(
         crate::signals::register_region(base, base.saturating_add(size), (protection & 2) != 0);
     }
     rc
+}
+
+unsafe extern "C" fn emulator_map_file(
+    context: *const c_void,
+    address: *mut u64,
+    size: u64,
+    protection: u32,
+    flags: u32,
+    fd: i32,
+    offset: u64,
+) -> u32 {
+    let rc = unsafe {
+        harmonios_runtime::host::posix::map_file(
+            context, address, size, protection, flags, fd, offset,
+        )
+    };
+    if rc == 0 && !address.is_null() {
+        let base = unsafe { *address };
+        crate::signals::register_region(base, base.saturating_add(size), (protection & 2) != 0);
+    }
+    rc
+}
+
+unsafe extern "C" fn emulator_vm_reallocate(
+    context: *const c_void,
+    old_address: u64,
+    old_size: u64,
+    new_address: *mut u64,
+    new_size: u64,
+    mask: u64,
+    flags: u32,
+    protection: u32,
+) -> u32 {
+    let rc = unsafe {
+        harmonios_runtime::host::posix::vm_reallocate(
+            context,
+            old_address,
+            old_size,
+            new_address,
+            new_size,
+            mask,
+            flags,
+            protection,
+        )
+    };
+    if rc == 0 && !new_address.is_null() {
+        let base = unsafe { *new_address };
+        crate::signals::register_region(base, base.saturating_add(new_size), (protection & 2) != 0);
+    }
+    rc
+}
+
+unsafe extern "C" fn emulator_vm_protect(
+    context: *const c_void,
+    address: u64,
+    size: u64,
+    set_maximum: u32,
+    new_protection: u32,
+) -> u32 {
+    if size == 0 {
+        return 22;
+    }
+    if !context.is_null() {
+        let cache = unsafe { &*(context as *const LoadedSharedCache) };
+        if cache.contains(address, size) {
+            return unsafe {
+                harmonios_runtime::host::cache::cache_vm_protect(
+                    context,
+                    address,
+                    size,
+                    set_maximum,
+                    new_protection,
+                )
+            };
+        }
+    }
+    if unsafe { crate::signals::check(address, size, false) }.is_err() {
+        if std::env::var_os("HM_TRACE_ERRS").is_some() {
+            eprintln!("vm_protect EFAULT addr={address:#x} size={size:#x} prot={new_protection}");
+        }
+        return 14; // EFAULT
+    }
+    let writable = (new_protection & 2) != 0;
+    let executable = (new_protection & 4) != 0;
+    if executable && writable {
+        return 13; // refuse W+X
+    }
+    let page = harmonios_runtime::host::memory::PAGE_SIZE;
+    let down = address & !(page - 1);
+    let mapped = harmonios_runtime::host::memory::round_up_page(address - down + size);
+    let prot = harmonios_runtime::host::host_protection(new_protection);
+    if unsafe { libc::mprotect(down as *mut c_void, mapped as usize, prot) } == 0 {
+        0
+    } else {
+        harmonios_runtime::host::darwin_errno()
+    }
 }

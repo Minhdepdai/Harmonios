@@ -6,7 +6,10 @@
 use harmonios_emulator::backend::{self, Backend};
 use harmonios_emulator::guest::{self, Outcome, Status};
 use harmonios_emulator::image::Image;
-use harmonios_runtime::host::{CacheInfo, LoadedSharedCache};
+use harmonios_runtime::host::{
+    CacheInfo, ExecutionMode, LoadedSharedCache, MultiProcessConfig, ProcessHost, ServiceSpec,
+    SubprocessHost,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,8 +20,13 @@ USAGE:
     hm-emulator <image> [options]
 
 OPTIONS:
+    --mode <single|multi|vpm> Execution mode (default: single; vpm uses fork COW).
     --cache <path>        Primary dyld_shared_cache_arm64e path (enables dyld boot).
     --cache-info <path>   cache-info.json matching --cache.
+    --rootfs <dir>        Guest rootfs overlay directory (repeatable).
+    --ipc-dir <dir>       Shared IPC directory for multi-process mode.
+    --run-ms <ms>         Keep dispatch_main() workers alive for ms before exit.
+    --timeout-ms <ms>     Supervisor timeout in multi-process mode (default: 60000).
     --exe-path <path>     Guest virtual executable path (default: /sbin/launchd).
     --log <path>          Write the run report and console output here.
     --max-traps <n>       Stop after n Darwin traps (default: 2000000).
@@ -48,10 +56,36 @@ fn main() -> ExitCode {
                 options.quiet = true;
                 Ok(())
             }
+            "--mode" => value("--mode").and_then(|v| {
+                if v.eq_ignore_ascii_case("vpm") || v.eq_ignore_ascii_case("in-process") {
+                    options.vpm = true;
+                    options.mode = ExecutionMode::SingleProcess;
+                    Ok(())
+                } else {
+                    ExecutionMode::parse(&v)
+                        .map(|m| options.mode = m)
+                        .ok_or_else(|| format!("--mode: expected single, multi, or vpm, got {v}"))
+                }
+            }),
+            "--ipc-dir" => value("--ipc-dir").map(|v| options.ipc_dir = Some(PathBuf::from(v))),
+            "--timeout-ms" => value("--timeout-ms").and_then(|v| {
+                v.parse()
+                    .map(|n| options.timeout_ms = n)
+                    .map_err(|e| format!("--timeout-ms: {e}"))
+            }),
+            "--dump-preview" => {
+                value("--dump-preview").map(|v| options.dump_preview = Some(PathBuf::from(v)))
+            }
             "--cache" => value("--cache").map(|v| options.cache = Some(PathBuf::from(v))),
             "--cache-info" => {
                 value("--cache-info").map(|v| options.cache_info = Some(PathBuf::from(v)))
             }
+            "--rootfs" => value("--rootfs").map(|v| options.rootfs.push(PathBuf::from(v))),
+            "--run-ms" => value("--run-ms").and_then(|v| {
+                v.parse()
+                    .map(|n| options.run_ms = n)
+                    .map_err(|e| format!("--run-ms: {e}"))
+            }),
             "--exe-path" => value("--exe-path").map(|v| options.exe_path = v),
             "--log" => value("--log").map(|v| options.log = Some(PathBuf::from(v))),
             "--max-traps" => value("--max-traps").and_then(|v| {
@@ -77,15 +111,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let Some(path) = path else {
+    let res = if let Some(out_path) = &options.dump_preview {
+        dump_preview(out_path, options.mode)
+    } else if options.vpm {
+        run_vpm(&options)
+    } else if options.mode == ExecutionMode::MultiProcess {
+        run_multi(&options)
+    } else if let Some(path) = &path {
+        if let Some(cache_path) = &options.cache {
+            run_with_cache(path, cache_path, &options)
+        } else {
+            run(path, &options)
+        }
+    } else {
         eprintln!("error: an image path is required\n");
         print!("{USAGE}");
         return ExitCode::FAILURE;
-    };
-    let res = if let Some(cache_path) = &options.cache {
-        run_with_cache(&path, cache_path, &options)
-    } else {
-        run(&path, &options)
     };
     match res {
         Ok(true) => ExitCode::SUCCESS,
@@ -98,8 +139,15 @@ fn main() -> ExitCode {
 }
 
 struct Options {
+    mode: ExecutionMode,
+    vpm: bool,
+    ipc_dir: Option<PathBuf>,
+    timeout_ms: u64,
+    dump_preview: Option<PathBuf>,
     cache: Option<PathBuf>,
     cache_info: Option<PathBuf>,
+    rootfs: Vec<PathBuf>,
+    run_ms: u64,
     exe_path: String,
     log: Option<PathBuf>,
     max_traps: u64,
@@ -111,8 +159,15 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            mode: ExecutionMode::SingleProcess,
+            vpm: false,
+            ipc_dir: None,
+            timeout_ms: 60_000,
+            dump_preview: None,
             cache: None,
             cache_info: None,
+            rootfs: Vec::new(),
+            run_ms: 0,
             exe_path: "/sbin/launchd".into(),
             log: None,
             max_traps: 2_000_000,
@@ -129,6 +184,7 @@ fn run(path: &PathBuf, options: &Options) -> Result<bool, String> {
         log: options.log.clone(),
         max_traps: options.max_traps,
         echo_console: !options.quiet,
+        pid: 0,
     })?;
     let outcome = guest::run(&image, &backend, options.max_traps)?;
 
@@ -150,6 +206,31 @@ fn run_with_cache(
     cache_path: &PathBuf,
     options: &Options,
 ) -> Result<bool, String> {
+    for rootfs in &options.rootfs {
+        harmonios_runtime::host::posix::set_rootfs(rootfs);
+        eprintln!("rootfs overlay mounted at {}", rootfs.display());
+    }
+    if let Some(primary) = options.rootfs.first() {
+        harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
+            Some(primary.as_path()),
+            1272,
+            2860,
+            460,
+            60,
+        );
+        harmonios_runtime::darwin::vpm_proc::reset_for_boot();
+    }
+    for rootfs in &options.rootfs {
+        if rootfs
+            .join("System/Library/Caches/harmonios/identity")
+            .exists()
+            || rootfs
+                .join("System/Library/CoreServices/SystemVersion.plist")
+                .exists()
+        {
+            harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(rootfs);
+        }
+    }
     let info_path = options
         .cache_info
         .as_ref()
@@ -171,10 +252,31 @@ fn run_with_cache(
         cache.pac_stripped,
         cache.rebased_pointers
     );
+    if let Some(ipc_dir) = options
+        .ipc_dir
+        .clone()
+        .or_else(|| std::env::var_os("HM_IPC_DIR").map(PathBuf::from))
+    {
+        let surfaces = ipc_dir.join("surfaces");
+        let _ = std::fs::create_dir_all(&surfaces);
+        harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces.to_string_lossy());
+    }
+    let pid = std::env::var("HM_GUEST_PID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(|| if options.exe_path == "/sbin/launchd" { 1 } else { 0 });
+    if let Some(hub_sock) = std::env::var_os("HM_HUB_SOCK") {
+        let name = std::env::var("HM_SERVICE_NAME").unwrap_or_else(|_| options.exe_path.clone());
+        let sock_path = PathBuf::from(&hub_sock);
+        harmonios_runtime::mach_hub::set_hub_sock_path(Some(sock_path.clone()));
+        let client = harmonios_runtime::host::HubRelayClient::new(sock_path);
+        let _ = client.register_process(pid, name);
+    }
     let backend = Backend::new(backend::Config {
         log: options.log.clone(),
         max_traps: options.max_traps,
         echo_console: !options.quiet,
+        pid,
     })?;
     let outcome = guest::run_dyld(
         image_path,
@@ -182,6 +284,7 @@ fn run_with_cache(
         &cache,
         &backend,
         options.max_traps,
+        options.run_ms,
     )?;
     let report = serde_json::json!({
         "schemaVersion": 1,
@@ -218,7 +321,443 @@ fn run_with_cache(
         println!("traps      {}", backend.trap_count());
         println!("detail     {}", outcome.detail);
     }
+    if options.run_ms > 0 {
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        std::process::exit(if outcome.status == Status::Returned { 0 } else { 1 });
+    }
     Ok(outcome.status == Status::Returned)
+}
+
+fn dump_preview(out_path: &PathBuf, mode: ExecutionMode) -> Result<bool, String> {
+    let session = harmonios_runtime::host::EmulatorSession::new(
+        harmonios_runtime::host::DeviceProfile::Iphone,
+    )?;
+    session.set_execution_mode(mode);
+    session.record_run_result(
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into(),
+        "running".into(),
+        7382,
+        6897,
+        50_605_641,
+        1523,
+        Some(0),
+        "launchd pid=1 dispatch_main OK\nbackboardd pid=2 alive (23.7k+ traps)\nSpringBoard pid=3 alive (45.4k+ traps)",
+    );
+    let url = format!("{}/frame.bmp?seq=999", session.base_url());
+    let status = std::process::Command::new("curl")
+        .args(["-sf", "-o"])
+        .arg(out_path)
+        .arg(&url)
+        .status()
+        .map_err(|e| format!("curl {url}: {e}"))?;
+    Ok(status.success())
+}
+
+fn run_vpm(options: &Options) -> Result<bool, String> {
+    for rootfs in &options.rootfs {
+        harmonios_runtime::host::posix::set_rootfs(rootfs);
+        eprintln!("rootfs overlay mounted at {}", rootfs.display());
+    }
+    if let Some(primary) = options.rootfs.first() {
+        harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
+            Some(primary.as_path()),
+            1272,
+            2860,
+            460,
+            60,
+        );
+        harmonios_runtime::darwin::vpm_proc::reset_for_boot();
+    }
+    for rootfs in &options.rootfs {
+        if rootfs
+            .join("System/Library/Caches/harmonios/identity")
+            .exists()
+            || rootfs
+                .join("System/Library/CoreServices/SystemVersion.plist")
+                .exists()
+        {
+            harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(rootfs);
+        }
+    }
+    let cache_path = options
+        .cache
+        .as_ref()
+        .ok_or("--cache is required with --mode vpm")?;
+    let info_path = options
+        .cache_info
+        .as_ref()
+        .ok_or("--cache-info is required with --mode vpm")?;
+    let info = CacheInfo::load(info_path)?;
+    let ipc_dir = options
+        .ipc_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
+    let _ = std::fs::create_dir_all(&ipc_dir);
+    let surfaces_dir = ipc_dir.join("surfaces");
+    let _ = std::fs::create_dir_all(&surfaces_dir);
+    let hub_sock = ipc_dir.join("hub.sock");
+    let _ = std::fs::remove_file(&hub_sock);
+    if let Some(writable_root) = options.rootfs.first() {
+        harmonios_runtime::darwin::vpm_proc::seed_simulator_boot_preferences(writable_root);
+    }
+    let sys_root = options
+        .rootfs
+        .iter()
+        .find(|r| r.join("System/Library/CoreServices/SystemVersion.plist").exists())
+        .or_else(|| options.rootfs.last());
+    if let Some(root) = sys_root {
+        harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
+        harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
+            Some(root),
+            1272,
+            2860,
+            460,
+            120,
+        );
+    }
+
+    eprintln!(
+        "loading iOS {} dyld_shared_cache once (fork COW)...",
+        info.os_version_string()
+    );
+    let cache = LoadedSharedCache::load(cache_path, &info)?;
+    eprintln!(
+        "cache mapped base={:#x} size={:#x} subcaches={} maps={} bridged={} pac={} rebased={}",
+        cache.base,
+        cache.region_size,
+        cache.subcache_count,
+        cache.mapping_count,
+        cache.bridged_instructions,
+        cache.pac_stripped,
+        cache.rebased_pointers
+    );
+
+    let find_in_overlays = |rel: &str| -> Option<PathBuf> {
+        for root in &options.rootfs {
+            let candidate = root.join(rel.trim_start_matches('/'));
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+    let specs = [
+        ("launchd", "/sbin/launchd", 1u32),
+        ("backboardd", "/usr/libexec/backboardd", 2u32),
+        ("backboardd-exec", "/usr/libexec/backboardd", 4u32),
+        (
+            "SpringBoard",
+            "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+            3u32,
+        ),
+    ];
+    let mut active = Vec::new();
+    for (name, guest_path, pid) in specs {
+        if let Some(host_binary) = find_in_overlays(guest_path) {
+            active.push((name, guest_path, pid, host_binary));
+        }
+    }
+    if active.is_empty() {
+        return Err("no iOS services found in --rootfs overlays".into());
+    }
+
+    // Fork while the parent is strictly single-threaded so every child inherits
+    // shared read-only TEXT/RO pages and private copy-on-write .dylddata.
+    let started = std::time::Instant::now();
+    let mut children: Vec<(&str, u32, libc::pid_t)> = Vec::new();
+    for (name, guest_path, pid, host_binary) in &active {
+        let child_pid = unsafe { libc::fork() };
+        if child_pid < 0 {
+            return Err(format!("fork {name} failed"));
+        }
+        if child_pid == 0 {
+            // Child process: wait briefly for parent's HubRelayServer to bind.
+            let wait_start = std::time::Instant::now();
+            while !hub_sock.exists() && wait_start.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if hub_sock.exists() {
+                harmonios_runtime::mach_hub::set_hub_sock_path(Some(hub_sock.clone()));
+                let client = harmonios_runtime::host::HubRelayClient::new(hub_sock.clone());
+                let _ = client.register_process(*pid, *name);
+                if *pid != 1 {
+                    let bs_wait = std::time::Instant::now();
+                    while bs_wait.elapsed() < std::time::Duration::from_secs(3) {
+                        if let Ok(Some(_)) = client.lookup_service("com.apple.xpc.launchd.bootstrap")
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+            let mut run_pid = *pid;
+            let mut run_host_binary = host_binary.clone();
+            let mut run_guest_path = (*guest_path).to_string();
+            let mut run_argv: Vec<String> = Vec::new();
+            let mut run_envp: Vec<String> = Vec::new();
+            if *pid != 1 && hub_sock.exists() {
+                let client = harmonios_runtime::host::HubRelayClient::new(hub_sock.clone());
+                let want_label = if *name == "backboardd" {
+                    Some("com.apple.backboardd")
+                } else if *name == "backboardd-exec" {
+                    Some("com.apple.backboardd.exec")
+                } else if *name == "SpringBoard" {
+                    Some("com.apple.SpringBoard")
+                } else {
+                    None
+                };
+                if let Some(label) = want_label {
+                    let wait_secs = if *name == "backboardd-exec" { 15 } else { 6 };
+                    let sp_wait = std::time::Instant::now();
+                    while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
+                        if let Ok(Some(job)) = client.poll_spawn(label) {
+                            run_pid = job.pid;
+                            run_guest_path = job.executable.clone();
+                            run_argv = job.argv;
+                            run_envp = job.envp;
+                            if let Some(bin) = find_in_overlays(&run_guest_path) {
+                                run_host_binary = bin;
+                            }
+                            if *name == "backboardd-exec" {
+                                // Let xpcproxy finish unwinding PENDING_SETEXEC_UNWIND before we
+                                // replace its hub.sock process registration and start polling.
+                                std::thread::sleep(std::time::Duration::from_millis(350));
+                            }
+                            let _ = client.register_process(run_pid, *name);
+                            eprintln!(
+                                "[fork {name}] claimed launchd {label} pid={run_pid} exec={run_guest_path} argv={run_argv:?}"
+                            );
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    if *name == "backboardd-exec" && run_argv.is_empty() {
+                        unsafe { libc::_exit(0) };
+                    }
+                    // Let `backboardd-exec` finish `StartWindowServer` (clearing
+                    // QuartzCore's self-PID-only gate at `0x1eb0203de`) before
+                    // `SpringBoard` issues its first `CARenderServer` `0x9d28`.
+                    if *name == "SpringBoard" {
+                        let ws_wait = std::time::Instant::now();
+                        while ws_wait.elapsed() < std::time::Duration::from_secs(20) {
+                            if let Ok(Some(_)) =
+                                client.lookup_service("com.apple.backboard.watchdog")
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                }
+            }
+            if std::env::var("HM_NATIVE_TIER1").as_deref() != Ok("0") {
+                harmonios_runtime::mach_hub::set_native_tier1_interception(true);
+            }
+            harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces_dir.to_string_lossy());
+            let run_ms = options.run_ms.max(500);
+            let mut exec_count = 0u32;
+            loop {
+                exec_count += 1;
+                let was_xpcproxy = run_guest_path == "/usr/libexec/xpcproxy";
+                let backend = match Backend::new(backend::Config {
+                    log: None,
+                    max_traps: options.max_traps,
+                    echo_console: !options.quiet,
+                    pid: run_pid,
+                }) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("[fork {name}] backend error: {e}");
+                        unsafe { libc::_exit(2) };
+                    }
+                };
+                eprintln!("[fork {name}] launching pid={run_pid} exec={run_guest_path}");
+                match guest::run_dyld_with_args(
+                    &run_host_binary,
+                    &run_guest_path,
+                    &run_argv,
+                    &run_envp,
+                    &cache,
+                    &backend,
+                    options.max_traps,
+                    if was_xpcproxy { 0 } else { run_ms },
+                ) {
+                    Ok(outcome) => {
+                        eprintln!(
+                            "[fork {name}] pid={run_pid} exec={run_guest_path} status={} traps={} tls={} elapsed={}ms {}",
+                            outcome.status_label(),
+                            backend.trap_count(),
+                            harmonios_emulator::signals::tls_trap_count(),
+                            outcome.elapsed.as_millis(),
+                            outcome.detail
+                        );
+                        let _ = std::io::Write::flush(&mut std::io::stderr());
+                        if was_xpcproxy && exec_count < 2 {
+                            // `backboardd-exec` handles `SETEXEC` on a pristine COW cache.
+                            unsafe { libc::_exit(0) };
+                        }
+                        unsafe {
+                            libc::_exit(if outcome.status == Status::Returned { 0 } else { 1 });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[fork {name}] run_dyld error: {e}");
+                        let _ = std::io::Write::flush(&mut std::io::stderr());
+                        unsafe { libc::_exit(3) };
+                    }
+                }
+            }
+        }
+        children.push((*name, *pid, child_pid));
+    }
+
+    // Parent starts HubRelayServer after forking so no threads are active across fork().
+    let hub_server = harmonios_runtime::host::HubRelayServer::start(&hub_sock)?;
+    let deadline = started + std::time::Duration::from_millis(options.timeout_ms.max(5000));
+    let mut results = Vec::new();
+    for (name, pid, os_pid) in children {
+        let exit_code = loop {
+            let mut status: libc::c_int = 0;
+            let got = unsafe { libc::waitpid(os_pid, &mut status, libc::WNOHANG) };
+            if got == os_pid {
+                if libc::WIFEXITED(status) {
+                    break Some(libc::WEXITSTATUS(status));
+                }
+                if libc::WIFSIGNALED(status) {
+                    break Some(128 + libc::WTERMSIG(status));
+                }
+                break Some(-1);
+            }
+            if std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(os_pid, libc::SIGKILL);
+                    libc::waitpid(os_pid, &mut status, 0);
+                }
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        results.push(serde_json::json!({
+            "name": name,
+            "pid": pid,
+            "osPid": os_pid,
+            "exitCode": exit_code,
+        }));
+    }
+    let out = serde_json::json!({
+        "schemaVersion": 1,
+        "mode": "fork-cow-vpm",
+        "osVersion": info.os_version_string(),
+        "elapsedMs": started.elapsed().as_millis() as u64,
+        "hubProcesses": hub_server.process_count(),
+        "hubServices": hub_server.service_count(),
+        "hubMachMsgs": hub_server.mach_msg_count(),
+        "services": results,
+    });
+    println!("{out}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    std::process::exit(0);
+}
+
+fn run_multi(options: &Options) -> Result<bool, String> {
+    let cache = options
+        .cache
+        .clone()
+        .ok_or("--cache is required with --mode multi")?;
+    let cache_info = options
+        .cache_info
+        .clone()
+        .ok_or("--cache-info is required with --mode multi")?;
+    let emulator_bin = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let find_in_overlays = |rel: &str| -> Option<PathBuf> {
+        for root in &options.rootfs {
+            let candidate = root.join(rel.trim_start_matches('/'));
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+    let mut services = Vec::new();
+    let specs = [
+        ("launchd", "/sbin/launchd", 1u32, options.run_ms.max(500)),
+        ("backboardd", "/usr/libexec/backboardd", 2u32, options.run_ms.max(500)),
+        (
+            "SpringBoard",
+            "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+            3u32,
+            options.run_ms.max(500),
+        ),
+    ];
+    for (name, guest_path, pid, run_ms) in specs {
+        if let Some(host_binary) = find_in_overlays(guest_path) {
+            services.push(ServiceSpec {
+                name: name.into(),
+                host_binary,
+                guest_exe_path: guest_path.into(),
+                pid,
+                max_traps: options.max_traps,
+                run_ms,
+            });
+        }
+    }
+    if services.is_empty() {
+        return Err(
+            "no iOS services found in --rootfs overlays (expected launchd/backboardd/SpringBoard)"
+                .into(),
+        );
+    }
+    let config = MultiProcessConfig {
+        emulator_bin,
+        cache,
+        cache_info,
+        rootfs: options.rootfs.clone(),
+        ipc_dir: options
+            .ipc_dir
+            .clone()
+            .or_else(|| Some(PathBuf::from("/tmp/hm_ios273_ipc"))),
+        probe_4cc664: std::env::var_os("HM_PROBE_4CC664").is_some(),
+        timeout_ms: options.timeout_ms,
+        services,
+    };
+    let host = SubprocessHost::new(config);
+    let report = host.run_services(&host.config().services)?;
+    let json = serde_json::to_string(&report).map_err(|e| format!("serialize report: {e}"))?;
+    if options.json {
+        println!("{json}");
+    } else {
+        println!(
+            "mode       {} ({} services, {}ms, totalTraps={}, totalTlsTraps={}, hubProcs={}, hubSvcs={}, hubMsgs={})",
+            report.mode.label(),
+            report.services.len(),
+            report.elapsed_ms,
+            report.total_traps,
+            report.total_tls_traps,
+            report.hub_processes,
+            report.hub_services,
+            report.hub_mach_msgs
+        );
+        for svc in &report.services {
+            println!(
+                "  {:<12} pid={} status={} traps={} tls={} elapsed={}ms {}",
+                svc.name,
+                svc.pid,
+                svc.status,
+                svc.traps,
+                svc.tls_traps,
+                svc.elapsed_ms,
+                svc.detail
+            );
+        }
+    }
+    Ok(report
+        .services
+        .iter()
+        .any(|s| s.status == "returned" || s.traps > 0))
 }
 
 fn print_human(outcome: &Outcome, image: &Image, backend: &Backend) {
