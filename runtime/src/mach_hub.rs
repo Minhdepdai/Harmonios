@@ -3585,6 +3585,36 @@ impl MachHub {
             }
             if !intercept_native_lookup {
                 if let Some(transport) = ipc_transport() {
+                    let (mut target_pid, mut service_name) = (target_pid, service_name);
+                    if let Some(hex) = service_name.strip_prefix("port:") {
+                        let trimmed = hex.strip_prefix("0x").unwrap_or(hex);
+                        if let Ok(mut cur_port) = u32::from_str_radix(trimmed, 16) {
+                            let mut cur_pid = target_pid;
+                            for _ in 0..4 {
+                                let key = format!("port_owner:{cur_pid}:{cur_port:#x}");
+                                let Some((next_pid, next_val)) =
+                                    transport.lookup_service(&key).ok().flatten()
+                                else {
+                                    break;
+                                };
+                                let next_trimmed = next_val.strip_prefix("0x").unwrap_or(&next_val);
+                                let Ok(next_port) = u32::from_str_radix(next_trimmed, 16) else {
+                                    break;
+                                };
+                                if (next_pid, next_port) == (cur_pid, cur_port) {
+                                    break;
+                                }
+                                cur_pid = next_pid;
+                                cur_port = next_port;
+                            }
+                            if cur_pid != target_pid
+                                || format!("port:{cur_port:#x}") != service_name
+                            {
+                                target_pid = cur_pid;
+                                service_name = format!("port:{cur_port:#x}");
+                            }
+                        }
+                    }
                     let remote_disp = orig_bits & 0x1f;
                     let msg_id = read_u32(&bytes, 20);
                     Self::consume_sender_send_once_locked(
@@ -3687,6 +3717,15 @@ impl MachHub {
                         .is_ok()
                     {
                         if let Some(d0) = move_recv_port {
+                            // If this process still holds a send right to `d0`, route future
+                            // sends through the cross-process `port_owner` chain.
+                            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(b) = st.bindings.get(&(from_pid, d0)).copied() {
+                                st.remote_services
+                                    .entry(b.global_id)
+                                    .or_insert_with(|| (from_pid, format!("port:{d0:#x}")));
+                            }
+                            drop(st);
                             let migrated = sender.vpm_inbox.drain_port(d0);
                             for dm in migrated {
                                 let mid = if dm.bytes.len() >= 24 {
