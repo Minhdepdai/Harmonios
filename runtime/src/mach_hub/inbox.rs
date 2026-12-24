@@ -224,6 +224,22 @@ impl ProcessInbox {
         popped.map(|(_, m)| m)
     }
 
+    /// Drain all queued messages addressed directly to `port` in FIFO order.
+    /// Used when `MOVE_RECEIVE` transfers a receive right across OS processes.
+    pub fn drain_port(&self, port: u32) -> Vec<DeliveredMessage> {
+        if self.total_len.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(q) = inner.buckets.remove(&port) else {
+            return Vec::new();
+        };
+        let count = q.len();
+        inner.total_len = inner.total_len.saturating_sub(count);
+        self.total_len.store(inner.total_len, Ordering::Release);
+        q.into_iter().map(|(_, m)| m).collect()
+    }
+
     /// Re-insert a message at the front if copyout failed due to a too-small
     /// receiver buffer.
     #[inline]

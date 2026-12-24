@@ -539,8 +539,18 @@ pub fn start_ipc_poll_pump(
                 }
                 for msg in messages {
                     let is_reply = msg.service.starts_with("reply:");
+                    let is_migrated = msg.service.starts_with("migrated:");
                     let owner = unsafe { &*(process_addr as *const Process) };
-                    let dest_port = if let Some(hex) = msg
+                    let dest_port = if let Some(hex) = msg.service.strip_prefix("migrated:") {
+                        let key = format!("port_owner:{}:{hex}", msg.from_pid);
+                        ipc_transport()
+                            .and_then(|t| t.lookup_service(&key).ok().flatten())
+                            .and_then(|(_, v)| {
+                                let trimmed = v.strip_prefix("0x").unwrap_or(&v);
+                                u32::from_str_radix(trimmed, 16).ok()
+                            })
+                            .unwrap_or(0)
+                    } else if let Some(hex) = msg
                         .service
                         .strip_prefix("reply:")
                         .or_else(|| msg.service.strip_prefix("port:"))
@@ -574,7 +584,9 @@ pub fn start_ipc_poll_pump(
                         continue;
                     }
                     let mut bytes = msg.bytes;
-                    if !is_reply && bytes.len() >= 24 {
+                    if is_migrated && bytes.len() >= 16 {
+                        write_u32(&mut bytes, 12, dest_port);
+                    } else if !is_reply && bytes.len() >= 24 {
                         let orig_bits = read_u32(&bytes, 0);
                         let orig_local = read_u32(&bytes, 12);
                         let orig_remote_disp = orig_bits & 0x1f;
@@ -2986,7 +2998,9 @@ impl MachHub {
             | "com.apple.wirelessperception.session"
             | "com.apple.mobilegestalt.xpc"
             | "com.apple.containermanagerd"
-            | "com.apple.containermanagerd.system" => Some((
+            | "com.apple.containermanagerd.system"
+            | "com.apple.MobileInstallationHelperService"
+            | "com.apple.security.octagon" => Some((
                 name.to_string(),
                 NativeServiceKind::Parked,
             )),
@@ -3656,6 +3670,11 @@ impl MachHub {
                             );
                         }
                     }
+                    let move_recv_port = (complex
+                        && payload.len() >= 40
+                        && payload[39] == 0
+                        && payload[38] == 16)
+                        .then(|| read_u32(&payload, 28));
                     if transport
                         .send_mach_msg_with_ool(
                             from_pid,
@@ -3667,6 +3686,38 @@ impl MachHub {
                         )
                         .is_ok()
                     {
+                        if let Some(d0) = move_recv_port {
+                            let migrated = sender.vpm_inbox.drain_port(d0);
+                            for dm in migrated {
+                                let mid = if dm.bytes.len() >= 24 {
+                                    read_u32(&dm.bytes, 20)
+                                } else {
+                                    0
+                                };
+                                let mool: Vec<crate::host::hub_relay::RelayedOol> = dm
+                                    .ool_segments
+                                    .into_iter()
+                                    .map(|s| crate::host::hub_relay::RelayedOol {
+                                        descriptor_address_offset: s.descriptor_address_offset,
+                                        data: s.data,
+                                    })
+                                    .collect();
+                                if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                                    eprintln!(
+                                        "[mach_hub] migrate MOVE_RECEIVE from={from_pid}:{d0:#x} to={target_pid} msg_id={mid:#x} len={}",
+                                        dm.bytes.len()
+                                    );
+                                }
+                                let _ = transport.send_mach_msg_with_ool(
+                                    from_pid,
+                                    target_pid,
+                                    &format!("migrated:{d0:#x}"),
+                                    mid,
+                                    dm.bytes,
+                                    mool,
+                                );
+                            }
+                        }
                         return Some(0);
                     }
                     return Some(MACH_SEND_INVALID_DEST);
