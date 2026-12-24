@@ -59,6 +59,9 @@ fn service_port(process: &Process, port: &std::sync::atomic::AtomicU32) -> Optio
 }
 
 pub(crate) fn bootstrap_service(process: &Process) -> Option<u32> {
+    if super::xpc::is_standalone_bootstrap() {
+        super::xpc::log_standalone_bootstrap_once(process);
+    }
     let existing = process
         .bootstrap_port
         .load(std::sync::atomic::Ordering::Acquire);
@@ -637,7 +640,10 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     // the 0x40000000 flag and an attached voucher. Report the destination as
     // unavailable so libxpc can take its normal optional-service fallback
     // instead of treating the Darwin trap itself as an implementation failure.
-    let bootstrap_lookup = false;
+    let standalone_bootstrap = super::xpc::is_standalone_bootstrap();
+    let known_bootstrap = process
+        .bootstrap_port
+        .load(std::sync::atomic::Ordering::Acquire);
     let max_mig_size = 4096;
     if !(24..=max_mig_size).contains(&request_size) || !request_size.is_multiple_of(4) {
         return None;
@@ -664,6 +670,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
     let remote = a[3] as u32;
     let local = (a[3] >> 32) as u32;
+    let bootstrap_lookup =
+        standalone_bootstrap && known_bootstrap != 0 && remote == known_bootstrap && id == 207;
     let known_clock = process
         .clock_port
         .load(std::sync::atomic::Ordering::Acquire);
@@ -706,7 +714,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     .kobject(remote)
                     .is_ok_and(|(ktype, _)| ktype == 28 || ktype == 29)))
         || deferred_reclamation
-        || bootstrap_lookup;
+        || bootstrap_lookup
+        || (standalone_bootstrap && process.bootstrap_namespace.has_port(remote));
     let sim_kobject_fallback = (a[1] & MACH64_SEND_KOBJECT_CALL) != 0
         || matches!(
             remote,
@@ -780,6 +789,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
 
     if bootstrap_lookup {
+        super::xpc::log_standalone_bootstrap_once(process);
         let name_bytes = &request[24..request_size];
         let end = name_bytes
             .iter()
@@ -787,10 +797,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             .unwrap_or(name_bytes.len());
         let name = std::str::from_utf8(&name_bytes[..end]).unwrap_or("");
         let service_port = process.mach_hub.lookup_service(process, name).or_else(|| {
-            let service = process.bootstrap_namespace.get_service_by_name(name);
-            service
-                .as_ref()
-                .and_then(|service| service.bootstrap_port(process))
+            process
+                .bootstrap_namespace
+                .lookup_or_create_port(name, process)
         });
         let success = service_port.is_some();
         let length = if success { 52 } else { 36 };
@@ -833,6 +842,70 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // Deferred reclamation is optional. Apple clients handle a real
         // KERN_NOT_SUPPORTED without creating a reply message.
         return Some(KernReturn::NotSupported.code());
+    }
+
+    if standalone_bootstrap && process.bootstrap_namespace.has_port(remote) {
+        let services = process.bootstrap_namespace.all_services();
+        let mut reply_buf = [0u8; 1096];
+        for service in &services {
+            if let Some(result) =
+                service.handle_mach(&request[..request_size], remote, process, &mut reply_buf)
+            {
+                super::xpc::log_standalone_bootstrap_once(process);
+                match result {
+                    crate::services::system_service::MachServiceResult::Accepted => {
+                        return Some(MachMsgReturn::Success.code());
+                    }
+                    crate::services::system_service::MachServiceResult::Reply(len) => {
+                        if !has_rcv {
+                            return Some(MachMsgReturn::Success.code());
+                        }
+                        if super::xpc::queue_mach_service_reply(
+                            process,
+                            local,
+                            &reply_buf[..len],
+                            None,
+                        ) {
+                            service.mach_reply_queued(id);
+                            let mut receive = TrapFrame {
+                                number: frame.number,
+                                arguments: frame.arguments,
+                                ..Default::default()
+                            };
+                            receive.arguments[1] &= !MACH_SEND_MSG;
+                            receive.arguments[2] = 0;
+                            return super::xpc::receive(process, &receive);
+                        }
+                        return Some(MachMsgReturn::SendInvalidData.code());
+                    }
+                    crate::services::system_service::MachServiceResult::ReplyWithOutOfLine(
+                        len,
+                        ool,
+                    ) => {
+                        if !has_rcv {
+                            return Some(MachMsgReturn::Success.code());
+                        }
+                        if super::xpc::queue_mach_service_reply(
+                            process,
+                            local,
+                            &reply_buf[..len],
+                            Some(ool),
+                        ) {
+                            service.mach_reply_queued(id);
+                            let mut receive = TrapFrame {
+                                number: frame.number,
+                                arguments: frame.arguments,
+                                ..Default::default()
+                            };
+                            receive.arguments[1] &= !MACH_SEND_MSG;
+                            receive.arguments[2] = 0;
+                            return super::xpc::receive(process, &receive);
+                        }
+                        return Some(MachMsgReturn::SendInvalidData.code());
+                    }
+                }
+            }
+        }
     }
 
     let msg = crate::mig::MachMessage::parse(&request[..request_size])?;

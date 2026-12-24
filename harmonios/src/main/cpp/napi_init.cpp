@@ -37,6 +37,9 @@ void hm_ios_apps_free_str(char *ptr);
 #include <cmath>
 #include <sstream>
 #include <dlfcn.h>
+#include <unistd.h>
+#include <chrono>
+#include <cstdlib>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #ifdef HM_HAS_AOT_TARGET
@@ -1515,9 +1518,93 @@ napi_value DispatchIosSimulatorMotion(napi_env env, napi_callback_info info)
     return result;
 }
 
+std::string AppendHostMemoryMetricsToStatusJson(std::string json)
+{
+    static std::mutex memMutex;
+    static std::chrono::steady_clock::time_point lastSampleTime{};
+    static long long cachedRssMb = 0;
+    static long long cachedMemAvailMb = 0;
+    static long long cachedSwapUsedMb = 0;
+    static bool hasCached = false;
+
+    long long rssMb = 0;
+    long long memAvailMb = 0;
+    long long swapUsedMb = 0;
+    {
+        std::lock_guard<std::mutex> lock(memMutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (!hasCached ||
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - lastSampleTime).count() >= 1000) {
+            std::ifstream statmFile("/proc/self/statm");
+            long long totalPages = 0;
+            long long rssPages = 0;
+            if (statmFile >> totalPages >> rssPages) {
+                const long pageSize = sysconf(_SC_PAGESIZE);
+                if (pageSize > 0 && rssPages >= 0) {
+                    cachedRssMb = (rssPages * pageSize) / (1024LL * 1024LL);
+                }
+            }
+
+            std::ifstream meminfoFile("/proc/meminfo");
+            std::string line;
+            long long memAvailableKb = -1;
+            long long swapTotalKb = -1;
+            long long swapFreeKb = -1;
+            while (std::getline(meminfoFile, line)) {
+                if (line.rfind("MemAvailable:", 0) == 0) {
+                    memAvailableKb = std::strtoll(line.c_str() + 13, nullptr, 10);
+                } else if (line.rfind("SwapTotal:", 0) == 0) {
+                    swapTotalKb = std::strtoll(line.c_str() + 10, nullptr, 10);
+                } else if (line.rfind("SwapFree:", 0) == 0) {
+                    swapFreeKb = std::strtoll(line.c_str() + 9, nullptr, 10);
+                }
+                if (memAvailableKb >= 0 && swapTotalKb >= 0 && swapFreeKb >= 0) {
+                    break;
+                }
+            }
+            if (memAvailableKb >= 0) {
+                cachedMemAvailMb = memAvailableKb / 1024LL;
+            }
+            if (swapTotalKb >= 0 && swapFreeKb >= 0) {
+                const long long swapUsedKb = swapTotalKb > swapFreeKb ? (swapTotalKb - swapFreeKb) : 0;
+                cachedSwapUsedMb = swapUsedKb / 1024LL;
+            }
+            lastSampleTime = now;
+            hasCached = true;
+        }
+        rssMb = cachedRssMb;
+        memAvailMb = cachedMemAvailMb;
+        swapUsedMb = cachedSwapUsedMb;
+    }
+
+    const auto closeBrace = json.rfind('}');
+    if (closeBrace != std::string::npos) {
+        bool emptyObj = true;
+        for (size_t i = closeBrace; i > 0; --i) {
+            const char c = json[i - 1];
+            if (c == '{') {
+                break;
+            }
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                emptyObj = false;
+                break;
+            }
+        }
+        std::ostringstream oss;
+        if (!emptyObj) {
+            oss << ',';
+        }
+        oss << "\"rssMb\":" << rssMb
+            << ",\"memAvailMb\":" << memAvailMb
+            << ",\"swapUsedMb\":" << swapUsedMb;
+        json.insert(closeBrace, oss.str());
+    }
+    return json;
+}
+
 napi_value GetIosSimulatorStatus(napi_env env, napi_callback_info)
 {
-    return Text(env, hm_ios_simulator_status_json());
+    return Text(env, AppendHostMemoryMetricsToStatusJson(hm_ios_simulator_status_json()));
 }
 
 napi_value GetIosSimulatorBrightness(napi_env env, napi_callback_info)

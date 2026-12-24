@@ -390,10 +390,18 @@ MappingView FindMapping(const HmCacheImage *cache, uint64_t address, uint64_t si
     for (const auto &part : parts) {
         if (!part.base || address < reinterpret_cast<uintptr_t>(part.base)) continue;
         const auto offset = address - reinterpret_cast<uintptr_t>(part.base);
-        for (auto &r : *part.regions) {
-            if (offset >= r.start && size <= r.size && offset - r.start <= r.size - size)
+        auto &regions = *part.regions;
+        auto found = std::upper_bound(regions.begin(), regions.end(), offset,
+            [](uint64_t value, const Range &range) { return value < range.start; });
+        if (found != regions.begin()) {
+            auto &r = *--found;
+            if (size <= r.size && offset - r.start <= r.size - size)
                 return {r.pageProtection.data(), r.protection, offset - r.start};
         }
+    }
+    static std::atomic<bool> sLoggedBsearch {false};
+    if (!sLoggedBsearch.exchange(true, std::memory_order_relaxed)) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCache", "[TUNE] cache_findmapping_bsearch");
     }
     // Fast thread-local 4-entry MRU cache for hot anonymous heap/stack regions
     // (validated against the slot's atomic base/size on every hit).
@@ -509,6 +517,8 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
             range.pageProtection.assign((range.size+0x3fff)/0x4000,range.protection);
             targetRanges.push_back(std::move(range));
         }
+        std::sort(targetRanges.begin(), targetRanges.end(),
+            [](const Range &a, const Range &b) { return a.start < b.start; });
     }
     const auto cacheTemplate = ReadCacheTemplate(image.error);
     if (!cacheTemplate) return image;
@@ -921,6 +931,8 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
                 r.pageProtection.assign((r.size + 0x3fff) / 0x4000, r.protection);
                 bootstrapRanges.push_back(std::move(r));
             }
+            std::sort(bootstrapRanges.begin(), bootstrapRanges.end(),
+                [](const Range &a, const Range &b) { return a.start < b.start; });
         }
         for (auto &r : bootstrapRanges) if (r.protection & 2) {
             if (mprotect(image.bootstrapBase + r.start, r.size, r.protection)) {

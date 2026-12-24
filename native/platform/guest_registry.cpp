@@ -5,6 +5,7 @@
 #include "target_image.h"
 #include "entry_prologue.h"
 #include "execution_probe.h"
+#include "execution_probe/process_profile.h"
 #include "execution_probe/kits/opengles/opengles_kit.h"
 namespace hm::probe::kits { void SetAudioOutputPaused(bool paused); }
 #include "../graphics/frame_diagnostics.h"
@@ -42,6 +43,8 @@ std::atomic<bool> hm_liquidGlassEnabled{true};
 #include <sys/stat.h>
 #include <unistd.h>
 extern "C" bool hm_process_post_scene_event(const HmProcess *);
+extern "C" void hm_vpm_register_process(uint32_t pid, uint32_t ppid, uint32_t uid, uint32_t gid, const char *executable);
+extern "C" uint64_t hm_metal_objc_device_create();
 namespace {
 std::string JsonEscape(const std::string &input) {
     std::string out;
@@ -154,6 +157,48 @@ std::string DeriveHostFilesDir(const std::string &dataRoot, const std::string &s
         return slash != std::string::npos ? sysroot.substr(0, slash) : sysroot;
     }
     return {};
+}
+void EnsureDirRecursive(const std::string &path) {
+    if (path.empty()) return;
+    std::string cur;
+    cur.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && cur.size() > 1) {
+            ::mkdir(cur.c_str(), 0755);
+        }
+    }
+    ::mkdir(cur.c_str(), 0755);
+}
+std::string DeriveFallbackDataRoot(const std::string &executable, const std::string &sysroot) {
+    const std::string filesDir = DeriveHostFilesDir({}, sysroot);
+    if (filesDir.empty()) return {};
+    std::string name = "standalone";
+    const auto slash = executable.rfind('/');
+    if (slash != std::string::npos && slash + 1 < executable.size()) {
+        name = executable.substr(slash + 1);
+    }
+    for (char &ch : name) {
+        if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '-' || ch == '_')) ch = '_';
+    }
+    return filesDir + "/guest-data/" + name;
+}
+void EnsureGuestDataContainerDirs(const std::string &dataRoot) {
+    if (dataRoot.empty()) return;
+    EnsureDirRecursive(dataRoot);
+    static const char *const kSubdirs[] = {
+        "/Documents",
+        "/Library",
+        "/Library/Caches",
+        "/Library/Preferences",
+        "/Library/Application Support",
+        "/Library/Keychain",
+        "/tmp",
+        "/.hm_sys",
+    };
+    for (const char *sub : kSubdirs) {
+        EnsureDirRecursive(dataRoot + sub);
+    }
 }
 bool ReadPersistedLiquidGlassSetting(const std::string &dataRoot, const std::string &sysroot, bool fallback) {
     const std::string filesDir = DeriveHostFilesDir(dataRoot, sysroot);
@@ -291,7 +336,10 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
         owner.cache.dataRoot = headlessDataRoot;
         owner.session.publishedContextId.store(hm::graphics::hm_ca_context_alloc_id(), std::memory_order_relaxed);
     } else if(surface) {
-        owner.cache.dataRoot = surface->dataRoot;
+        owner.cache.dataRoot = surface->dataRoot.empty()
+            ? DeriveFallbackDataRoot(executable, sysroot)
+            : surface->dataRoot;
+        EnsureGuestDataContainerDirs(owner.cache.dataRoot);
         owner.session.hostedInSimulator.store(surface->hostedInSimulator, std::memory_order_relaxed);
         hm::probe::GuestSessionScope scope(owner.session);
         owner.session.hostSurfacePixelRatio=surface->pixelRatio;
@@ -308,6 +356,56 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
         std::lock_guard<std::mutex> lock(legacy.mutex);
         owner.session.surface->window=legacy.window;
         owner.session.surface->width=legacy.width;owner.session.surface->height=legacy.height;
+    }
+    if (!headless) {
+        if (owner.session.customArgv.empty()) {
+            owner.session.customArgv = {executable};
+        }
+        auto ensureEnv = [&](const char *keyPrefix, const char *kv) {
+            for (const auto &e : owner.session.customEnvp) {
+                if (e.rfind(keyPrefix, 0) == 0) return;
+            }
+            owner.session.customEnvp.push_back(kv);
+        };
+        ensureEnv("GIGACAGE_ENABLED=", "GIGACAGE_ENABLED=0");
+        ensureEnv("Malloc=", "Malloc=1");
+        ensureEnv("JSC_useJIT=", "JSC_useJIT=0");
+        ensureEnv("HOME=", "HOME=/HarmoniosData");
+        ensureEnv("CFFIXED_USER_HOME=", "CFFIXED_USER_HOME=/HarmoniosData");
+        ensureEnv("TMPDIR=", "TMPDIR=/HarmoniosData/tmp/");
+        ensureEnv("USER=", "USER=mobile");
+        ensureEnv("LOGNAME=", "LOGNAME=mobile");
+        const auto profile = hm::probe::ClassifyProcess(executable);
+        owner.session.profileFlags.store(profile.flags, std::memory_order_release);
+        if (profile.has(hm::probe::kProfNeedsMetalDevice) ||
+            !(surface && surface->hostedInSimulator)) {
+            owner.session.simNeedsMetalDevice.store(true, std::memory_order_release);
+        }
+        owner.session.workqueueWorkerCount.store(
+            hm::probe::ComputeWorkerCount(profile, false, false),
+            std::memory_order_release);
+        if (!(surface && surface->hostedInSimulator)) {
+            if (!owner.cache.dataRoot.empty()) {
+                owner.session.useConfinedDataRoot.store(true, std::memory_order_release);
+            }
+            owner.session.simNeedsMetalDevice.store(true, std::memory_order_relaxed);
+            (void)hm_metal_objc_device_create();
+            hm_vpm_register_process(
+                static_cast<uint32_t>(owner.session.logicalPid),
+                owner.session.parentLogicalPid,
+                501,
+                501,
+                executable.c_str());
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "[TUNE] standalone_session handle=%{public}llu exe=%{public}s dataRoot=%{public}s profile=0x%{public}x",
+                (unsigned long long)record->id, executable.c_str(),
+                owner.cache.dataRoot.c_str(), profile.flags);
+            static std::atomic<bool> sLoggedStandaloneContainerAndEnv{false};
+            if (!sLoggedStandaloneContainerAndEnv.exchange(true, std::memory_order_relaxed)) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                    "[TUNE] standalone_container_and_env=1");
+            }
+        }
     }
     registry.records.emplace(record->id,record);
     try {

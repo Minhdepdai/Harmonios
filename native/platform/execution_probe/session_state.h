@@ -401,6 +401,8 @@ struct GuestSessionState {
     std::atomic<bool> earlyRuntimeHooksInstalled {false};
     std::atomic<bool> simNeedsMetalDevice {false};
     std::atomic<bool> simMetalDeviceRegistered {false};
+    std::atomic<bool> standaloneSceneKitsLogged {false};
+    std::atomic<bool> sceneRunLoopPortAdded {false};
     std::atomic<bool> simDisableIconGlass {false};
     std::atomic<bool> simEnableGlassAndCorners {false};
     std::atomic<uint32_t> profileFlags {0};
@@ -420,6 +422,7 @@ struct GuestSessionState {
     // offscreen CAContext frames into CaContextRegistry for CALayerHost.
     std::atomic<bool> headless {false};
     std::atomic<uint32_t> workqueueWorkerCount {0};
+    std::shared_ptr<std::atomic<bool>> workerPerfBoostReady {std::make_shared<std::atomic<bool>>(true)};
     std::atomic<bool> isWidgetExtension {false};
     std::atomic<bool> widgetExtListenerStarted {false};
     std::atomic<bool> widgetExtMainCalled {false};
@@ -438,6 +441,10 @@ struct GuestSessionState {
     std::atomic<bool> hostedInSimulator {false};
     // launchd + backboardd + SpringBoard user space running as VPM threads on a single XComponent):
     std::atomic<bool> fullSimulatorProcess {false};
+    // Standalone app session with an isolated container dataRoot: when true,
+    // hm_start_prepared_dyld keeps cache.fullSimulatorRoot = false so guest_files.cpp
+    // resolves /HarmoniosData, /var/mobile, and /private/var/mobile via OpenConfined.
+    std::atomic<bool> useConfinedDataRoot {false};
     uint32_t parentLogicalPid = 1;
     std::vector<std::string> customArgv;
     std::vector<std::string> customEnvp;

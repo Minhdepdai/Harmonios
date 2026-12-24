@@ -120,7 +120,40 @@ void InstallVpmGlassAndCornerObserver()
 #endif
 
 void StopPresentWorker(GuestSessionState &) {}
-bool GuestSceneCalls::RefreshEstablishedWindow() { return false; }
+bool GuestSceneCalls::RefreshEstablishedWindow()
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    auto &session = CurrentSession();
+    if (session.fullSimulatorProcess.load(std::memory_order_acquire) || hm_vpm_simulator_active()) {
+        return false;
+    }
+    const uint64_t established = session.g_establishedWindow.load(std::memory_order_acquire);
+    const uint64_t winAddr = established ? established : uiSnapshot.window;
+    const auto *guest = activeGuest ? activeGuest : session.g_activeGuest;
+    const uint64_t base = guestBegin ? guestBegin : session.g_guestBegin;
+    if (!winAddr || !guest) return false;
+    void *window = reinterpret_cast<void *>(winAddr);
+    void *application = callObject(getClass("UIApplication"), "sharedApplication");
+    if (!application) return false;
+
+    GuestX18Guard x18Guard;
+    auto *previousProbe = activeProbe;
+    const bool previousInspecting = inspectingUiSnapshot;
+    sigjmp_buf refreshJump;
+    bool ok = false;
+    if (sigsetjmp(refreshJump, 1) == 0) {
+        activeProbe = &refreshJump;
+        inspectingUiSnapshot = true;
+        InspectWindow(window, application, guest, base);
+        ok = true;
+    }
+    activeProbe = previousProbe;
+    inspectingUiSnapshot = previousInspecting;
+    return ok;
+#else
+    return false;
+#endif
+}
 bool PrepareGuestImageLayer(GuestSceneCalls &, void *) { return false; }
 bool RememberPreparedGuestImage(GuestSceneCalls &, void *, void *) { return false; }
 

@@ -1688,7 +1688,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "InspectWindow: dispatching pending touches to window=%{public}p", window);
         DispatchPendingTouches(window, application, guest, base);
     }
-    if (window) {
+    if (window && !CurrentSession().sceneRunLoopPortAdded.exchange(true, std::memory_order_acq_rel)) {
         void *runLoopClass = getClass("NSRunLoop");
         void *machPortClass = getClass("NSMachPort");
         if (runLoopClass && machPortClass) {
@@ -2614,6 +2614,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "First frame came from the snapshot fallback; scheduling settled repaints guest=%{public}llu",
                                 (unsigned long long)CurrentSession().logicalPid);
+                        }
+                        if (pres.success) {
+                            CurrentSession().scenePaints.fetch_add(1, std::memory_order_relaxed);
                         }
                     } else {
                         activeProbe = prevProbe;

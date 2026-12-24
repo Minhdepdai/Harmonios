@@ -89,7 +89,7 @@ export interface GuestSurfaceOptions {
 }
 export interface GuestTargetDescriptor { readonly __nativeGuestTarget: boolean; }
 export interface LoadedGuestRuntime { runtime: RuntimeExports; descriptor: GuestTargetDescriptor; }
-export const loadRuntimeSession: (cacheLibraryName: string, systmModuleName?: string) => LoadedGuestRuntime;
+export const loadRuntimeSession: (cacheLibraryName: string, systmModuleName?: string, targetLibraryName?: string) => LoadedGuestRuntime;
 
 export interface IosSimulatorStartResult {
   success: boolean;

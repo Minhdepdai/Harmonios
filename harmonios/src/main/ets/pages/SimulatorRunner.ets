@@ -245,6 +245,7 @@ interface SimulatorHwRuntimeExports extends RuntimeExports {
     subLocality: string, street: string, postalCode: string
   ) => boolean;
   getIosSimulatorBrightness?: () => SimulatorBrightnessPayload;
+  getIosSimulatorStatus?: () => string;
 }
 
 interface SimulatorStatusPayload {
@@ -269,6 +270,9 @@ interface SimulatorStatusPayload {
   recentExits?: SimulatorExitInfo[];
   displayBrightness?: number;
   displayBrightnessSeq?: number;
+  rssMb?: number;
+  memAvailMb?: number;
+  swapUsedMb?: number;
 }
 
 class SimulatorXComponentController extends XComponentController {
@@ -296,6 +300,8 @@ struct SimulatorRunner {
   @State bootDetailText: string = '';
   @State bootErrorText: string = '';
   @State elapsedText: string = '0 ms';
+  @State hudText: string = '';
+  @State showPerfHud: boolean = true;
   @State webViews: SimWebViewOverlay[] = [];
   @State isWatchMode: boolean = false;
   @State watchModelLabel: string = 'Apple Watch Series 9';
@@ -364,6 +370,24 @@ struct SimulatorRunner {
   private lastBootErrorLogged: string = '';
   private deadLaunchdSinceMs: number = 0;
   private deadLaunchdReported: boolean = false;
+  private hudPrevFrameCount: number = -1;
+  private hudPrevSampleMs: number = 0;
+
+  private scaledRenderWidthPx(widthPx: number): number {
+    return this.isWatchMode ? Math.max(1, Math.round(widthPx)) : Math.max(320, Math.round(widthPx * 0.62));
+  }
+
+  private scaledRenderHeightPx(heightPx: number): number {
+    return this.isWatchMode ? Math.max(1, Math.round(heightPx)) : Math.max(480, Math.round(heightPx * 0.62));
+  }
+
+  private scaledRenderPixelRatio(pixelRatio: number): number {
+    return this.isWatchMode ? pixelRatio : Math.max(1.25, pixelRatio * 0.62);
+  }
+
+  private scaledRenderPpi(ppi: number): number {
+    return this.isWatchMode ? Math.max(1, Math.round(ppi)) : Math.max(140, Math.round(ppi * 0.62));
+  }
 
   private readonly xController: SimulatorXComponentController =
     new SimulatorXComponentController((sid: string, rect: SurfaceRect) => {
@@ -488,9 +512,9 @@ struct SimulatorRunner {
       this.runtime.setActiveProjectedWindow?.(0);
       this.runtime.attachRenderSurface(
         this.surfaceId,
-        this.surfaceWidthPx,
-        this.surfaceHeightPx,
-        this.pixelRatio
+        this.scaledRenderWidthPx(this.surfaceWidthPx),
+        this.scaledRenderHeightPx(this.surfaceHeightPx),
+        this.scaledRenderPixelRatio(this.pixelRatio)
       );
     }
   }
@@ -788,14 +812,17 @@ struct SimulatorRunner {
 
     if (this.surfaceId.length > 0) {
       this.runtime.setActiveProjectedWindow?.(0);
+      const renderWidthPx = this.scaledRenderWidthPx(this.surfaceWidthPx);
+      const renderHeightPx = this.scaledRenderHeightPx(this.surfaceHeightPx);
+      const renderPixelRatio = this.scaledRenderPixelRatio(this.pixelRatio);
       const attachRes = this.runtime.attachRenderSurface(
         this.surfaceId,
-        this.surfaceWidthPx,
-        this.surfaceHeightPx,
-        this.pixelRatio
+        renderWidthPx,
+        renderHeightPx,
+        renderPixelRatio
       );
       hilog.info(DOMAIN, TAG, 'Attached simulator XComponent surface=%{public}s %{public}dx%{public}d ok=%{public}s',
-        this.surfaceId, this.surfaceWidthPx, this.surfaceHeightPx, String(attachRes.success));
+        this.surfaceId, renderWidthPx, renderHeightPx, String(attachRes.success));
     }
 
     if (this.simulatorStarted) {
@@ -818,9 +845,9 @@ struct SimulatorRunner {
     } catch (_) {}
     this.ensureCameraProviderInstalled(ctx, iosRoot);
     const watchDisplay = this.isWatchMode ? this.resolveWatchDisplayConfig() : undefined;
-    const simWidthPx = watchDisplay ? watchDisplay.width : this.surfaceWidthPx;
-    const simHeightPx = watchDisplay ? watchDisplay.height : this.surfaceHeightPx;
-    const simPpi = watchDisplay ? watchDisplay.ppi : this.displayPpi;
+    const simWidthPx = watchDisplay ? watchDisplay.width : this.scaledRenderWidthPx(this.surfaceWidthPx);
+    const simHeightPx = watchDisplay ? watchDisplay.height : this.scaledRenderHeightPx(this.surfaceHeightPx);
+    const simPpi = watchDisplay ? watchDisplay.ppi : this.scaledRenderPpi(this.displayPpi);
     const simHz = watchDisplay ? watchDisplay.hz : 120;
     const res = startFn(
       iosRoot,
@@ -1158,9 +1185,9 @@ struct SimulatorRunner {
       if (this.runtime && this.surfaceId.length > 0) {
         this.runtime.attachRenderSurface(
           this.surfaceId,
-          this.surfaceWidthPx,
-          this.surfaceHeightPx,
-          this.pixelRatio
+          this.scaledRenderWidthPx(this.surfaceWidthPx),
+          this.scaledRenderHeightPx(this.surfaceHeightPx),
+          this.scaledRenderPixelRatio(this.pixelRatio)
         );
       }
     }
@@ -1360,12 +1387,37 @@ struct SimulatorRunner {
     }
   }
 
+  private updatePerfHud(snap: SimulatorStatusPayload, now: number): void {
+    if (!this.showPerfHud) {
+      return;
+    }
+    const frames = snap.presentedFrames ?? 0;
+    let fps = 0;
+    if (this.hudPrevSampleMs > 0 && now > this.hudPrevSampleMs && this.hudPrevFrameCount >= 0) {
+      const elapsedSec = (now - this.hudPrevSampleMs) / 1000;
+      const deltaFrames = frames - this.hudPrevFrameCount;
+      if (elapsedSec > 0 && deltaFrames >= 0) {
+        fps = deltaFrames / elapsedSec;
+      }
+    }
+    this.hudPrevFrameCount = frames;
+    this.hudPrevSampleMs = now;
+
+    const rssMb = snap.rssMb ?? 0;
+    const rssText = rssMb >= 1024 ? `${(rssMb / 1024).toFixed(1)}G` : `${Math.round(rssMb)}M`;
+    const availGb = (snap.memAvailMb ?? 0) / 1024;
+    const swapUsedGb = (snap.swapUsedMb ?? 0) / 1024;
+
+    const procs = snap.liveProcessCount ?? snap.liveProcesses?.length ?? 0;
+    this.hudText = `${fps.toFixed(1)} fps · RSS ${rssText} · Avail ${availGb.toFixed(1)}G · Swap ${swapUsedGb.toFixed(1)}G · ${procs}p`;
+  }
+
   private startBootStatusPoller(): void {
     if (this.statusTimer !== -1) {
       return;
     }
     this.statusTimer = setInterval(() => {
-      if (this.bootCompleted) {
+      if (this.bootCompleted && !this.showPerfHud) {
         this.stopBootStatusPoller();
         return;
       }
@@ -1392,20 +1444,25 @@ struct SimulatorRunner {
           this.firstFramePresented = true;
           this.appendBootLog(`FIRST_FRAME frames=${frames}`);
         }
+        this.updatePerfHud(snap, now);
         this.recordRecentExits(snap);
         const hasSbReadyField = typeof snap.springBoardReady === 'boolean';
         const sbReady = hasSbReadyField ? Boolean(snap.springBoardReady) : (frames > 0);
         if (sbReady) {
-          this.bootCompleted = true;
-          this.markBootCompleted();
-          const readyFlagsHex = `0x${(snap.springBoardBootFlags ?? 0).toString(16)}`;
-          this.appendBootLog(
-            `BOOT_READY firstBoot=${this.isFirstBoot ? 1 : 0} elapsedMs=${now - this.bootStartedMs} frames=${frames} flags=${readyFlagsHex}`
-          );
-          hilog.info(DOMAIN, TAG, 'BOOT_READY firstBoot=%{public}d elapsedMs=%{public}d frames=%{public}d flags=%{public}s',
-            this.isFirstBoot ? 1 : 0, now - this.bootStartedMs, frames, readyFlagsHex);
-          this.flushPendingOpenApp();
-          this.stopBootStatusPoller();
+          if (!this.bootCompleted) {
+            this.bootCompleted = true;
+            this.markBootCompleted();
+            const readyFlagsHex = `0x${(snap.springBoardBootFlags ?? 0).toString(16)}`;
+            this.appendBootLog(
+              `BOOT_READY firstBoot=${this.isFirstBoot ? 1 : 0} elapsedMs=${now - this.bootStartedMs} frames=${frames} flags=${readyFlagsHex}`
+            );
+            hilog.info(DOMAIN, TAG, 'BOOT_READY firstBoot=%{public}d elapsedMs=%{public}d frames=%{public}d flags=%{public}s',
+              this.isFirstBoot ? 1 : 0, now - this.bootStartedMs, frames, readyFlagsHex);
+            this.flushPendingOpenApp();
+          }
+          if (!this.showPerfHud) {
+            this.stopBootStatusPoller();
+          }
           return;
         }
         if (snap.bootError && snap.bootError.length > 0) {
@@ -1867,60 +1924,78 @@ struct SimulatorRunner {
       this.watchCaseView()
     } else {
       Stack({ alignContent: Alignment.Center }) {
-        this.simulatorSurface()
+        Stack({ alignContent: Alignment.Center }) {
+          this.simulatorSurface()
 
-        ForEach(this.webViews, (wv: SimWebViewOverlay) => {
-          SimWebViewItem({
-            item: wv,
-            onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
-              try {
-                this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
-              } catch (_) {}
-            },
-            onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
-              this.executeSimWebViewCommand(item, cmd);
-            }
-          })
-        }, (wv: SimWebViewOverlay) => `${wv.id}`)
-
-        if (!this.firstFramePresented) {
-          Column({ space: 14 }) {
-            if (this.bootErrorText.length === 0) {
-              LoadingProgress()
-                .width(40)
-                .height(40)
-                .color('#FFFFFF')
-              Text(this.bootPhaseText)
-                .fontSize(14)
-                .fontColor('#B8B8C0')
-                .textAlign(TextAlign.Center)
-              if (this.bootDetailText.length > 0) {
-                Text(this.bootDetailText)
-                  .fontSize(12)
-                  .fontColor('#787882')
-                  .textAlign(TextAlign.Center)
+          ForEach(this.webViews, (wv: SimWebViewOverlay) => {
+            SimWebViewItem({
+              item: wv,
+              onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
+                try {
+                  this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
+                } catch (_) {}
+              },
+              onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
+                this.executeSimWebViewCommand(item, cmd);
               }
-              Text(this.elapsedText)
-                .fontSize(12)
-                .fontColor('#6E6E77')
-                .margin({ top: 6 })
-            } else {
-              Text('系统模拟器')
-                .fontSize(20)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
-              Text(this.bootErrorText)
-                .fontSize(14)
-                .fontColor('#FF6B6B')
-                .textAlign(TextAlign.Center)
-                .padding({ left: 28, right: 28 })
+            })
+          }, (wv: SimWebViewOverlay) => `${wv.id}`)
+
+          if (!this.firstFramePresented) {
+            Column({ space: 14 }) {
+              if (this.bootErrorText.length === 0) {
+                LoadingProgress()
+                  .width(40)
+                  .height(40)
+                  .color('#FFFFFF')
+                Text(this.bootPhaseText)
+                  .fontSize(14)
+                  .fontColor('#B8B8C0')
+                  .textAlign(TextAlign.Center)
+                if (this.bootDetailText.length > 0) {
+                  Text(this.bootDetailText)
+                    .fontSize(12)
+                    .fontColor('#787882')
+                    .textAlign(TextAlign.Center)
+                }
+                Text(this.elapsedText)
+                  .fontSize(12)
+                  .fontColor('#6E6E77')
+                  .margin({ top: 6 })
+              } else {
+                Text('系统模拟器')
+                  .fontSize(20)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#FFFFFF')
+                Text(this.bootErrorText)
+                  .fontSize(14)
+                  .fontColor('#FF6B6B')
+                  .textAlign(TextAlign.Center)
+                  .padding({ left: 28, right: 28 })
+              }
             }
+            .hitTestBehavior(HitTestMode.None)
           }
-          .hitTestBehavior(HitTestMode.None)
+
+          if (this.showPerfHud && this.hudText.length > 0) {
+            Text(this.hudText)
+              .fontSize(10)
+              .fontColor('#E6FFFFFF')
+              .backgroundColor('#88000000')
+              .borderRadius(8)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .position({ x: 8, y: 8 })
+              .hitTestBehavior(HitTestMode.None)
+          }
         }
+        .width('100%')
+        .height('100%')
+        .borderRadius(26)
+        .clip(true)
       }
       .width('100%')
       .height('100%')
+      .padding({ left: 28, right: 28, top: 32, bottom: 44 })
       .backgroundColor('#000000')
       .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
         [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])

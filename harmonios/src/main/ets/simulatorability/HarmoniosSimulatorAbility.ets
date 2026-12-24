@@ -75,14 +75,10 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
       if (!fs.accessSync(cacheDir)) {
         fs.mkdirSync(cacheDir, true);
       }
-      const locale = i18n.System.getSystemLocale();
-      const region = i18n.System.getSystemRegion();
-      const rawLanguages = i18n.System.getSystemLanguages();
-      const languages = Array.isArray(rawLanguages) ? rawLanguages.slice(0, 2) : [];
       const payload = JSON.stringify({
-        locale: locale ?? '',
-        region: region ?? '',
-        languages: languages
+        locale: 'en-US',
+        region: 'US',
+        languages: ['en-US', 'en']
       });
       const file = fs.openSync(
         `${cacheDir}/host_locale.json`,
@@ -142,21 +138,50 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
     }
   }
 
+  private isStandaloneAppWant(want?: Want): boolean {
+    const params = want?.parameters;
+    if (!params || params['forceSimulator'] === true) {
+      return false;
+    }
+    const rawTarget = params['targetBundleId'] ?? params['bundleId'];
+    const target = rawTarget ? String(rawTarget).trim() : '';
+    return target.length > 0;
+  }
+
+  private standaloneMode: boolean = false;
+
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSimulatorAbility onCreate: %{public}s', JSON.stringify(want.parameters));
     this.persistHostLocaleDefaults();
     this.syncActiveVmFromWant(want);
-    this.localState.setOrCreate('simulatorWant', want);
-    this.localState.setOrCreate('simulatorWantSeq', ++this.incomingWantSeq);
-    this.localState.setOrCreate('simulatorActive', true);
+    this.standaloneMode = this.isStandaloneAppWant(want);
+    if (this.standaloneMode) {
+      this.localState.setOrCreate('currentAppWant', want);
+      this.localState.setOrCreate('guestActive', true);
+      hilog.info(DOMAIN, TAG, '[TUNE] standalone_shortcut_routed=1 bundleId=%{public}s',
+        String(want.parameters?.['targetBundleId'] ?? want.parameters?.['bundleId'] ?? ''));
+    } else {
+      this.localState.setOrCreate('simulatorWant', want);
+      this.localState.setOrCreate('simulatorWantSeq', ++this.incomingWantSeq);
+      this.localState.setOrCreate('simulatorActive', true);
+    }
     this.updateSystemBars();
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSimulatorAbility onNewWant: %{public}s', JSON.stringify(want.parameters));
     this.syncActiveVmFromWant(want);
-    this.localState.setOrCreate('simulatorWant', want);
-    this.localState.setOrCreate('simulatorWantSeq', ++this.incomingWantSeq);
+    if (this.isStandaloneAppWant(want)) {
+      this.standaloneMode = true;
+      this.localState.setOrCreate('currentAppWant', want);
+      this.localState.setOrCreate('guestActive', true);
+      hilog.info(DOMAIN, TAG, '[TUNE] standalone_shortcut_routed=1 bundleId=%{public}s',
+        String(want.parameters?.['targetBundleId'] ?? want.parameters?.['bundleId'] ?? ''));
+    } else {
+      this.standaloneMode = false;
+      this.localState.setOrCreate('simulatorWant', want);
+      this.localState.setOrCreate('simulatorWantSeq', ++this.incomingWantSeq);
+    }
   }
 
   private applyEdgeAntiMistouch(): void {
@@ -198,9 +223,10 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
       });
       this.updateSafeArea();
     } catch (_) {}
-    windowStage.loadContent('pages/SimulatorRunner', this.localState, (err) => {
+    const targetPage = this.standaloneMode ? 'pages/AppRunner' : 'pages/SimulatorRunner';
+    windowStage.loadContent(targetPage, this.localState, (err) => {
       if (err.code) {
-        hilog.error(DOMAIN, TAG, 'Failed to load SimulatorRunner: %{public}s', JSON.stringify(err));
+        hilog.error(DOMAIN, TAG, 'Failed to load %{public}s: %{public}s', targetPage, JSON.stringify(err));
         return;
       }
       this.applyEdgeAntiMistouch();

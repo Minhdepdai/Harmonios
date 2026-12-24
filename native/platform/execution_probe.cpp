@@ -118,7 +118,7 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
     cache.stackSize = stackSize;
     cache.executable = executable.c_str();
     cache.sysroot = sysroot.c_str();
-    cache.fullSimulatorRoot = true;
+    cache.fullSimulatorRoot = !session.useConfinedDataRoot.load(std::memory_order_acquire);
     session.execReplaced = false;
     const auto signature = hm_prepare_code_signature(cache);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared");

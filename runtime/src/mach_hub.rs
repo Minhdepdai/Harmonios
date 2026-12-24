@@ -1634,63 +1634,125 @@ impl MachHub {
                         let mut active_fd = fd;
                         let mut retried_disk = false;
                         if let Some(read_cb) = process.copy_in {
-                            // Copy through a 16 KiB bounce buffer + pwrite() instead of
-                            // memcpy'ing directly into a lazy-backed memfd mmap: on ENOSPC
-                            // (tmpfs/memfd pressure), a direct memcpy crashes inside
-                            // libharmonios.so!hm_guest_copy_in with SIGSEGV/SIGBUS.
-                            let mut bounce = [0u8; 0x4000];
+                            static LOGGED_SHMEM_TUNE: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !LOGGED_SHMEM_TUNE.swap(true, Ordering::Relaxed) {
+                                let msg = "[TUNE] mach_shmem_batched";
+                                #[cfg(all(target_os = "linux", not(test)))]
+                                {
+                                    extern "C" {
+                                        fn hm_hw_log_str(msg: *const std::ffi::c_char);
+                                    }
+                                    if let Ok(cs) = std::ffi::CString::new(msg) {
+                                        hm_hw_log_str(cs.as_ptr());
+                                    }
+                                }
+                                #[cfg(not(all(target_os = "linux", not(test))))]
+                                {
+                                    eprintln!("{msg}");
+                                }
+                            }
+                            // Batch copy_in + pwrite() in chunks up to 256 KiB instead of
+                            // 16 KiB per pwrite syscall, falling back to per-page (16 KiB)
+                            // copy_in + pwrite if a chunk read fails partway. Copying via a
+                            // bounce buffer + pwrite() avoids crashing inside
+                            // libharmonios.so!hm_guest_copy_in with SIGSEGV/SIGBUS on ENOSPC.
+                            const PAGE_BYTES: usize = 0x4000;
+                            const CHUNK_BYTES: usize = 256 * 1024;
+                            let mut bounce = vec![0u8; (alloc_len as usize).min(CHUNK_BYTES)];
+                            let pwrite_all = |fd: i32,
+                                              buf: &[u8],
+                                              file_off: u64,
+                                              hit_enospc: &mut bool|
+                             -> bool {
+                                let mut written = 0usize;
+                                while written < buf.len() {
+                                    let n = pwrite(
+                                        fd,
+                                        buf.as_ptr().add(written).cast(),
+                                        buf.len() - written,
+                                        (file_off + written as u64) as i64,
+                                    );
+                                    if n <= 0 {
+                                        if n < 0 {
+                                            let err = std::io::Error::last_os_error();
+                                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                                continue;
+                                            }
+                                            if err.raw_os_error() == Some(28) {
+                                                *hit_enospc = true;
+                                            } else {
+                                                crate::darwin::xpc::console_line(
+                                                    process,
+                                                    format_args!(
+                                                        "MachHub: pwrite failed off={file_off:#x} len={alloc_len:#x} err={err}"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        return false;
+                                    }
+                                    written += n as usize;
+                                }
+                                true
+                            };
                             loop {
                                 all_pages_valid = true;
                                 pwrite_failed = false;
                                 let mut hit_enospc = false;
                                 let mut off = 0u64;
                                 while off < alloc_len {
+                                    let chunk_len =
+                                        (alloc_len - off).min(bounce.len() as u64) as usize;
                                     let rc = read_cb(
                                         process.host_context,
                                         aligned_addr + off,
                                         bounce.as_mut_ptr(),
-                                        bounce.len(),
+                                        chunk_len,
                                     );
-                                    if rc != 0 {
-                                        all_pages_valid = false;
-                                        off += 0x4000;
-                                        continue;
-                                    }
-                                    let mut written = 0usize;
-                                    while written < bounce.len() {
-                                        let n = pwrite(
+                                    if rc == 0 {
+                                        if !pwrite_all(
                                             active_fd,
-                                            bounce.as_ptr().add(written).cast(),
-                                            bounce.len() - written,
-                                            (off + written as u64) as i64,
-                                        );
-                                        if n <= 0 {
-                                            if n < 0 {
-                                                let err = std::io::Error::last_os_error();
-                                                if err.kind() == std::io::ErrorKind::Interrupted {
-                                                    continue;
-                                                }
-                                                if err.raw_os_error() == Some(28) {
-                                                    hit_enospc = true;
-                                                } else {
-                                                    crate::darwin::xpc::console_line(
-                                                        process,
-                                                        format_args!(
-                                                            "MachHub: pwrite failed off={off:#x} len={alloc_len:#x} err={err}"
-                                                        ),
-                                                    );
-                                                }
-                                            }
+                                            &bounce[..chunk_len],
+                                            off,
+                                            &mut hit_enospc,
+                                        ) {
                                             all_pages_valid = false;
                                             pwrite_failed = true;
                                             break;
                                         }
-                                        written += n as usize;
+                                    } else {
+                                        let mut page_off = 0usize;
+                                        while page_off < chunk_len {
+                                            let page_len = (chunk_len - page_off).min(PAGE_BYTES);
+                                            let page_rc = read_cb(
+                                                process.host_context,
+                                                aligned_addr + off + page_off as u64,
+                                                bounce[page_off..].as_mut_ptr(),
+                                                page_len,
+                                            );
+                                            if page_rc != 0 {
+                                                all_pages_valid = false;
+                                                page_off += page_len;
+                                                continue;
+                                            }
+                                            if !pwrite_all(
+                                                active_fd,
+                                                &bounce[page_off..page_off + page_len],
+                                                off + page_off as u64,
+                                                &mut hit_enospc,
+                                            ) {
+                                                all_pages_valid = false;
+                                                pwrite_failed = true;
+                                                break;
+                                            }
+                                            page_off += page_len;
+                                        }
+                                        if pwrite_failed {
+                                            break;
+                                        }
                                     }
-                                    if pwrite_failed {
-                                        break;
-                                    }
-                                    off += 0x4000;
+                                    off += chunk_len as u64;
                                 }
                                 if pwrite_failed && hit_enospc && !retried_disk {
                                     if let Some(disk_fd) =
@@ -2725,6 +2787,13 @@ impl MachHub {
                 || remote_port == sender.io_display_service_port.load(Ordering::Acquire)
                 || sender.thread_objects.is_live(remote_port)
                 || sender.is_known_thread_port(remote_port)
+            {
+                return None;
+            }
+            if crate::darwin::vpm_proc::default_bootstrap_gid().is_none_or(|gid| gid.0 == 0)
+                && (remote_port == sender.bootstrap_port.load(Ordering::Acquire)
+                    || sender.bootstrap_namespace.has_port(remote_port)
+                    || crate::darwin::xpc::is_standalone_port(sender, remote_port))
             {
                 return None;
             }
