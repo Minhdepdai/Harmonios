@@ -481,19 +481,16 @@ fn run_inproc(options: &Options) -> Result<bool, String> {
         matches!(
             path,
             "/sbin/fsck"
+                | "/sbin/fsck_apfs"
                 | "/sbin/mount"
-                | "/usr/libexec/mobile_obliterator"
+                | "/sbin/mount_apfs"
+                | "/sbin/umount"
+                | "/sbin/pfctl"
                 | "/usr/libexec/cc_fips_test"
-                | "/usr/libexec/init_data_protection"
-                | "/usr/libexec/HorizonSetup"
-                | "/usr/libexec/MSUEarlyBootTask"
-                | "/usr/libexec/MobileAssetEarlyBootTask"
                 | "/usr/libexec/dirs_cleaner"
-                | "/usr/libexec/xpcroleaccountd"
-                | "/usr/libexec/init_featureflags"
-                | "/usr/libexec/aidearlyboot"
-                | "/usr/libexec/tzinit"
-                | "/System/Library/PrivateFrameworks/MobileAccessoryUpdater.framework/Support/auearlyboot"
+                | "/usr/libexec/dirhelper"
+                | "/usr/libexec/mobile_obliterator"
+                | "/usr/libexec/launchd_cache_loader"
         )
     };
     let spawner = Arc::new(
