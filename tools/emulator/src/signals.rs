@@ -594,8 +594,29 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
     }
     if frame.number == 368 && matches!(state.x[0], 0x04 | 0x40 | 0x100) && carry == 0 {
         // workq_kernreturn(WQOPS_THREAD_RETURN / KEVENT_RETURN / WORKLOOP_RETURN):
-        // park the worker cleanly back into spawn_workqueue_workers instead of
-        // falling through into libpthread's `brk #1` sentinel at start_wqthread.
+        // apply any deferred kevent_id/kevent_qos changelist (e.g. NOTE_WL_SYNC_WAKE)
+        // before parking the worker back into spawn_workqueue_workers, mirroring
+        // native/platform/execution_probe/darwin_dispatch.cpp.
+        if frame.arguments[2] != 0 {
+            let wl = crate::guest::worker_workloop();
+            let workloop_return = wl != 0;
+            let mut changes = TrapFrame {
+                number: if workloop_return { 375 } else { 374 },
+                arguments: [
+                    if workloop_return { wl } else { u64::MAX },
+                    frame.arguments[1],
+                    frame.arguments[2],
+                    0,
+                    0,
+                    0,
+                    0,
+                    if workloop_return { 0x403 } else { 0x23 },
+                ],
+                result: [0; 2],
+                nzcv: 0,
+            };
+            let _ = unsafe { hm_darwin_dispatch(process, &mut changes) };
+        }
         TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
         unsafe { crate::recover::escape(pc) };
     }
@@ -618,8 +639,29 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
     }
     if frame.number == 368 && matches!(state.x[0], 0x04 | 0x40 | 0x100) && carry == 0 {
         // workq_kernreturn(WQOPS_THREAD_RETURN / KEVENT_RETURN / WORKLOOP_RETURN):
-        // park the worker cleanly back into spawn_workqueue_workers instead of
-        // falling through into libpthread's `brk #1` sentinel at start_wqthread.
+        // apply any deferred kevent_id/kevent_qos changelist (e.g. NOTE_WL_SYNC_WAKE)
+        // before parking the worker back into spawn_workqueue_workers, mirroring
+        // native/platform/execution_probe/darwin_dispatch.cpp.
+        if frame.arguments[2] != 0 {
+            let wl = crate::guest::worker_workloop();
+            let workloop_return = wl != 0;
+            let mut changes = TrapFrame {
+                number: if workloop_return { 375 } else { 374 },
+                arguments: [
+                    if workloop_return { wl } else { u64::MAX },
+                    frame.arguments[1],
+                    frame.arguments[2],
+                    0,
+                    0,
+                    0,
+                    0,
+                    if workloop_return { 0x403 } else { 0x23 },
+                ],
+                result: [0; 2],
+                nzcv: 0,
+            };
+            let _ = unsafe { hm_darwin_dispatch(process, &mut changes) };
+        }
         TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
         unsafe { crate::recover::escape(pc) };
     }

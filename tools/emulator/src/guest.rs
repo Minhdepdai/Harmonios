@@ -28,6 +28,15 @@ static PROCESS: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static CURRENT_PROCESS: std::cell::Cell<*mut harmonios_runtime::darwin::Process> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
+    static CURRENT_WORKER_WORKLOOP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn worker_workloop() -> u64 {
+    CURRENT_WORKER_WORKLOOP.with(|c| c.get())
+}
+
+pub fn set_worker_workloop(workloop: u64) {
+    CURRENT_WORKER_WORKLOOP.with(|c| c.set(workloop));
 }
 
 pub fn process() -> *mut harmonios_runtime::darwin::Process {
@@ -1097,6 +1106,7 @@ fn spawn_workqueue_workers(
                             "wq[{slot}] enter wl={workloop:#x} upcall={event_upcall} mgr={manager_event} tmr={timer_event} mp={machport_event} port={attached_port:#x}"
                         );
                     }
+                    set_worker_workloop(workloop);
                     let recovered = unsafe { recover::sigsetjmp(recover::buffer_ptr(), 1) };
                     recover::set_armed(recovered == 0);
                     if recovered == 0 {
@@ -1104,6 +1114,7 @@ fn spawn_workqueue_workers(
                             hm_emulator_enter_guest_regs(entry, worker_sp, regs.as_ptr())
                         };
                     }
+                    set_worker_workloop(0);
                     if std::env::var_os("HM_TRACE_WQ").is_some() {
                         eprintln!(
                             "wq[{slot}] exit wl={workloop:#x} recovered={recovered} stop={} pc={:#x}",
