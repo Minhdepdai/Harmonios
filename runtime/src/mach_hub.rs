@@ -541,37 +541,48 @@ pub fn start_ipc_poll_pump(
                     let is_reply = msg.service.starts_with("reply:");
                     let is_migrated = msg.service.starts_with("migrated:");
                     let owner = unsafe { &*(process_addr as *const Process) };
-                    let dest_port = if let Some(hex) = msg.service.strip_prefix("migrated:") {
-                        let key = format!("port_owner:{}:{hex}", msg.from_pid);
-                        ipc_transport()
-                            .and_then(|t| t.lookup_service(&key).ok().flatten())
-                            .and_then(|(_, v)| {
-                                let trimmed = v.strip_prefix("0x").unwrap_or(&v);
-                                u32::from_str_radix(trimmed, 16).ok()
-                            })
-                            .unwrap_or(0)
-                    } else if let Some(hex) = msg
-                        .service
-                        .strip_prefix("reply:")
-                        .or_else(|| msg.service.strip_prefix("port:"))
-                    {
-                        let trimmed = hex.strip_prefix("0x").unwrap_or(hex);
-                        u32::from_str_radix(trimmed, 16).unwrap_or(0)
-                    } else {
-                        let state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        state
-                            .services
-                            .get(&msg.service)
-                            .copied()
-                            .or_else(|| {
-                                (msg.service == "com.apple.xpc.launchd.bootstrap")
-                                    .then(crate::darwin::vpm_proc::default_bootstrap_gid)
-                                    .flatten()
-                            })
-                            .and_then(|gid| state.ports.get(&gid))
-                            .map(|obj| obj.owner_port)
-                            .unwrap_or(0)
-                    };
+                    let (dest_port, desc_from_pid) =
+                        if let Some(rest) = msg.service.strip_prefix("migrated:") {
+                            let (key, owner_pid_num) =
+                                if let Some((owner_pid, hex)) = rest.split_once(':') {
+                                    (
+                                        format!("port_owner:{owner_pid}:{hex}"),
+                                        owner_pid.parse::<u32>().unwrap_or(msg.from_pid),
+                                    )
+                                } else {
+                                    (format!("port_owner:{}:{rest}", msg.from_pid), msg.from_pid)
+                                };
+                            let p = ipc_transport()
+                                .and_then(|t| t.lookup_service(&key).ok().flatten())
+                                .and_then(|(_, v)| {
+                                    let trimmed = v.strip_prefix("0x").unwrap_or(&v);
+                                    u32::from_str_radix(trimmed, 16).ok()
+                                })
+                                .unwrap_or(0);
+                            (p, owner_pid_num)
+                        } else if let Some(hex) = msg
+                            .service
+                            .strip_prefix("reply:")
+                            .or_else(|| msg.service.strip_prefix("port:"))
+                        {
+                            let trimmed = hex.strip_prefix("0x").unwrap_or(hex);
+                            (u32::from_str_radix(trimmed, 16).unwrap_or(0), msg.from_pid)
+                        } else {
+                            let state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let p = state
+                                .services
+                                .get(&msg.service)
+                                .copied()
+                                .or_else(|| {
+                                    (msg.service == "com.apple.xpc.launchd.bootstrap")
+                                        .then(crate::darwin::vpm_proc::default_bootstrap_gid)
+                                        .flatten()
+                                })
+                                .and_then(|gid| state.ports.get(&gid))
+                                .map(|obj| obj.owner_port)
+                                .unwrap_or(0);
+                            (p, msg.from_pid)
+                        };
                     if dest_port == 0 || !owner.ports.has_receive(dest_port) {
                         if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
                             eprintln!(
@@ -584,8 +595,71 @@ pub fn start_ipc_poll_pump(
                         continue;
                     }
                     let mut bytes = msg.bytes;
-                    if is_migrated && bytes.len() >= 16 {
+                    if is_migrated && bytes.len() >= 24 {
+                        // Migrated messages were already copyout-swapped when the previous
+                        // owner received them: `msgh_remote_port` is the reply port (in
+                        // `desc_from_pid`'s namespace) and `msgh_local_port` is the old
+                        // receive port. Do NOT swap them a second time.
+                        let orig_bits = read_u32(&bytes, 0);
+                        let orig_remote = read_u32(&bytes, 8);
+                        let orig_remote_disp = orig_bits & 0x1f;
+                        let orig_local_disp = (orig_bits >> 8) & 0x1f;
+                        let mut rx_remote_port = 0u32;
+                        let mut rx_remote_disp = 0u32;
+                        if orig_remote != 0 && orig_remote_disp != 0 {
+                            let target = ipc_transport()
+                                .and_then(|t| {
+                                    t.lookup_service(&format!(
+                                        "reply_owner:{desc_from_pid}:{orig_remote:#x}"
+                                    ))
+                                    .ok()
+                                    .flatten()
+                                    .or_else(|| {
+                                        t.lookup_service(&format!(
+                                            "port_owner:{desc_from_pid}:{orig_remote:#x}"
+                                        ))
+                                        .ok()
+                                        .flatten()
+                                        .map(|(p, h)| (p, format!("port:{h}")))
+                                    })
+                                })
+                                .unwrap_or((desc_from_pid, format!("port:{orig_remote:#x}")));
+                            if let Some(proxy_reply) = owner.ports.construct_send() {
+                                let gid = hub.alloc_global_id();
+                                let mut state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                state.ports.insert(
+                                    gid,
+                                    PortObject {
+                                        owner_pid: target.0,
+                                        owner_port: orig_remote,
+                                        send_holders: vec![(pid, proxy_reply)],
+                                        port_destroyed_notify: None,
+                                    },
+                                );
+                                state.bindings.insert(
+                                    (pid, proxy_reply),
+                                    PortBinding {
+                                        global_id: gid,
+                                        is_send_once: orig_remote_disp == 21
+                                            || orig_remote_disp == 18,
+                                    },
+                                );
+                                state.remote_services.insert(gid, target);
+                                rx_remote_port = proxy_reply;
+                                rx_remote_disp = match orig_remote_disp {
+                                    21 | 18 => 18u32,
+                                    20 | 17 | 19 => 17u32,
+                                    other => other,
+                                };
+                            }
+                        }
+                        let new_bits = (orig_bits & 0x8000_0000)
+                            | (orig_local_disp << 8)
+                            | (rx_remote_disp & 0x1f);
+                        write_u32(&mut bytes, 0, new_bits);
+                        write_u32(&mut bytes, 8, rx_remote_port);
                         write_u32(&mut bytes, 12, dest_port);
+                        write_u32(&mut bytes, 16, 0);
                     } else if !is_reply && bytes.len() >= 24 {
                         let orig_bits = read_u32(&bytes, 0);
                         let orig_local = read_u32(&bytes, 12);
@@ -695,8 +769,7 @@ pub fn start_ipc_poll_pump(
                                                 // MOVE_RECEIVE: this process now owns the receive right.
                                                 if let Some(transport) = ipc_transport() {
                                                     let key = format!(
-                                                        "port_owner:{}:{orig_name:#x}",
-                                                        msg.from_pid
+                                                        "port_owner:{desc_from_pid}:{orig_name:#x}",
                                                     );
                                                     let _ = transport.register_service(
                                                         pid,
@@ -739,8 +812,7 @@ pub fn start_ipc_poll_pump(
                                                 let moved = moved_by_svc.or_else(|| {
                                                     ipc_transport().and_then(|t| {
                                                         let key = format!(
-                                                            "port_owner:{}:{orig_name:#x}",
-                                                            msg.from_pid
+                                                            "port_owner:{desc_from_pid}:{orig_name:#x}",
                                                         );
                                                         t.lookup_service(&key).ok().flatten()
                                                     })
@@ -748,7 +820,7 @@ pub fn start_ipc_poll_pump(
                                                 if let Some((owner_pid, owner_port_hex)) = moved {
                                                     (owner_pid, format!("port:{owner_port_hex}"))
                                                 } else {
-                                                    (msg.from_pid, format!("port:{orig_name:#x}"))
+                                                    (desc_from_pid, format!("port:{orig_name:#x}"))
                                                 }
                                             };
                                             let mut state =
@@ -1568,6 +1640,7 @@ impl MachHub {
         if id != MachNotifyId::NoSenders as u32
             || owner.ports.has_send(port)
             || Self::has_remote_senders(state, owner, port)
+            || ipc_transport().is_some()
         {
             return;
         }
@@ -3748,9 +3821,76 @@ impl MachHub {
                                     );
                                 }
                                 let _ = transport.send_mach_msg_with_ool(
-                                    from_pid,
+                                // Preserve the already-swapped reply port (`msgh_remote_port`)
+                                // of this migrated message so the new owner replies directly
+                                // to the original client rather than `from_pid`'s stale alias.
+                                if dm.bytes.len() >= 24 {
+                                    let hdr_remote = read_u32(&dm.bytes, 8);
+                                    if hdr_remote != 0 {
+                                        let st =
+                                            self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some(b) = st.bindings.get(&(from_pid, hdr_remote)) {
+                                            if let Some((tp, tsvc)) =
+                                                st.remote_services.get(&b.global_id)
+                                            {
+                                                let key = format!(
+                                                    "reply_owner:{from_pid}:{hdr_remote:#x}"
+                                                );
+                                                let _ = transport.register_service(*tp, &key, tsvc);
+                                            }
+                                        }
+                                        drop(st);
+                                    }
+                                }
+                                if dm.bytes.len() >= 28
+                                    && (read_u32(&dm.bytes, 0) & 0x8000_0000) != 0
+                                {
+                                    let dc = read_u32(&dm.bytes, 24) as usize;
+                                    let mut off = 28usize;
+                                    let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    for _ in 0..dc.min(32) {
+                                        if off + 12 > dm.bytes.len() {
+                                            break;
+                                        }
+                                        match dm.bytes[off + 11] {
+                                            0 => {
+                                                let p = read_u32(&dm.bytes, off);
+                                                let disp = dm.bytes[off + 10];
+                                                if p != 0 && disp != 16 {
+                                                    if let Some(b) = st.bindings.get(&(from_pid, p))
+                                                    {
+                                                        if let Some((tp, tsvc)) =
+                                                            st.remote_services.get(&b.global_id)
+                                                        {
+                                                            if let Some(hex) =
+                                                                tsvc.strip_prefix("port:")
+                                                            {
+                                                                let key = format!(
+                                                                    "port_owner:{from_pid}:{p:#x}"
+                                                                );
+                                                                let _ = transport.register_service(
+                                                                    *tp, &key, hex,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                off += 12;
+                                            }
+                                            1 | 2 => off += 16,
+                                            _ => break,
+                                        }
+                                    }
+                                    drop(st);
+                                }
+                                let orig_sender = if dm.sender_pid != 0 {
+                                    dm.sender_pid
+                                } else {
+                                    from_pid
+                                };
+                                    orig_sender,
                                     target_pid,
-                                    &format!("migrated:{d0:#x}"),
+                                    &format!("migrated:{from_pid}:{d0:#x}"),
                                     mid,
                                     dm.bytes,
                                     mool,
