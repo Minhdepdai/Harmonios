@@ -274,7 +274,6 @@ enum NativeServiceKind {
     Notifyd,
     Cfprefsd,
     Timed,
-    RunningBoard,
 }
 
 #[derive(Default)]
@@ -2961,12 +2960,6 @@ impl MachHub {
             "com.apple.timed.xpc" => {
                 Some(("com.apple.timed.xpc".to_string(), NativeServiceKind::Timed))
             }
-            "com.apple.runningboard" if std::env::var_os("HM_NATIVE_RUNNINGBOARD").is_some() => {
-                Some((
-                    "com.apple.runningboard".to_string(),
-                    NativeServiceKind::RunningBoard,
-                ))
-            }
             "com.apple.DeviceAccess.xpc" => Some((
                 "com.apple.DeviceAccess.xpc".to_string(),
                 NativeServiceKind::Parked,
@@ -3986,69 +3979,6 @@ impl MachHub {
                                 );
                             }
                         }
-                    }
-                }
-                NativeServiceKind::RunningBoard => {
-                    let payload = Self::extract_xpc_payload(&bytes, complex);
-                    let selector = payload.and_then(crate::services::RunningBoardService::selector);
-                    static RBS_LOG_CNT: std::sync::atomic::AtomicU32 =
-                        std::sync::atomic::AtomicU32::new(0);
-                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
-                        && RBS_LOG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 25
-                    {
-                        eprintln!(
-                            "[mach_hub] NativeRunningBoard pid={} sel={:?} reply={reply_port:#x} len={}",
-                            sender.pid,
-                            selector,
-                            bytes.len()
-                        );
-                    }
-                    if reply_port != 0 {
-                        static RBS_ASSERT_SEQ: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(1);
-                        let mut reply_buf = [0u8; 4096];
-                        let len = match selector {
-                            Some(s) if s.starts_with("handshake") => {
-                                let exec_path = crate::darwin::vpm_proc::snapshot_pid(sender.pid)
-                                    .map(|sn| sn.executable);
-                                crate::services::RunningBoardService::build_handshake_reply(
-                                    &mut reply_buf,
-                                    reply_port,
-                                    sender.pid,
-                                    0,
-                                    exec_path.as_deref(),
-                                )
-                            }
-                            Some(s) if s.starts_with("acquireAssertion") => {
-                                let count = RBS_ASSERT_SEQ
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                crate::services::RunningBoardService::build_acquire_assertion_reply(
-                                    &mut reply_buf,
-                                    reply_port,
-                                    sender.pid,
-                                    count,
-                                )
-                            }
-                            Some(s) if s.starts_with("void_") => {
-                                crate::services::RunningBoardService::build_void_ok_reply(
-                                    &mut reply_buf,
-                                    reply_port,
-                                )
-                            }
-                            _ => None,
-                        }
-                        .unwrap_or_else(|| {
-                            crate::xpc::XpcEncoder::build_rbs_unavailable_reply(
-                                &mut reply_buf,
-                                reply_port,
-                            )
-                        });
-                        Self::queue_parked_xpc_reply(
-                            sender,
-                            reply_port,
-                            reply_buf[..len].to_vec(),
-                            0,
-                        );
                     }
                 }
                 NativeServiceKind::Parked => {
