@@ -57,14 +57,20 @@ fn main() -> ExitCode {
                 Ok(())
             }
             "--mode" => value("--mode").and_then(|v| {
-                if v.eq_ignore_ascii_case("vpm") || v.eq_ignore_ascii_case("in-process") {
+                if v.eq_ignore_ascii_case("inproc") {
+                    options.inproc = true;
+                    options.mode = ExecutionMode::SingleProcess;
+                    Ok(())
+                } else if v.eq_ignore_ascii_case("vpm") || v.eq_ignore_ascii_case("in-process") {
                     options.vpm = true;
                     options.mode = ExecutionMode::SingleProcess;
                     Ok(())
                 } else {
                     ExecutionMode::parse(&v)
                         .map(|m| options.mode = m)
-                        .ok_or_else(|| format!("--mode: expected single, multi, or vpm, got {v}"))
+                        .ok_or_else(|| {
+                            format!("--mode: expected single, multi, vpm, or inproc, got {v}")
+                        })
                 }
             }),
             "--ipc-dir" => value("--ipc-dir").map(|v| options.ipc_dir = Some(PathBuf::from(v))),
@@ -113,6 +119,8 @@ fn main() -> ExitCode {
     }
     let res = if let Some(out_path) = &options.dump_preview {
         dump_preview(out_path, options.mode)
+    } else if options.inproc {
+        run_inproc(&options)
     } else if options.vpm {
         run_vpm(&options)
     } else if options.mode == ExecutionMode::MultiProcess {
@@ -141,6 +149,7 @@ fn main() -> ExitCode {
 struct Options {
     mode: ExecutionMode,
     vpm: bool,
+    inproc: bool,
     ipc_dir: Option<PathBuf>,
     timeout_ms: u64,
     dump_preview: Option<PathBuf>,
@@ -161,6 +170,7 @@ impl Default for Options {
         Self {
             mode: ExecutionMode::SingleProcess,
             vpm: false,
+            inproc: false,
             ipc_dir: None,
             timeout_ms: 60_000,
             dump_preview: None,
@@ -352,6 +362,241 @@ fn dump_preview(out_path: &PathBuf, mode: ExecutionMode) -> Result<bool, String>
         .status()
         .map_err(|e| format!("curl {url}: {e}"))?;
     Ok(status.success())
+}
+
+fn run_inproc(options: &Options) -> Result<bool, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    for rootfs in &options.rootfs {
+        harmonios_runtime::host::posix::set_rootfs(rootfs);
+        eprintln!("rootfs overlay mounted at {}", rootfs.display());
+    }
+    if let Some(primary) = options.rootfs.first() {
+        harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
+            Some(primary.as_path()),
+            1272,
+            2860,
+            460,
+            60,
+        );
+        harmonios_runtime::darwin::vpm_proc::reset_for_boot();
+    }
+    for rootfs in &options.rootfs {
+        if rootfs
+            .join("System/Library/Caches/harmonios/identity")
+            .exists()
+            || rootfs
+                .join("System/Library/CoreServices/SystemVersion.plist")
+                .exists()
+        {
+            harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(rootfs);
+        }
+    }
+    let cache_path = options
+        .cache
+        .as_ref()
+        .ok_or("--cache is required with --mode inproc")?;
+    let info_path = options
+        .cache_info
+        .as_ref()
+        .ok_or("--cache-info is required with --mode inproc")?;
+    let info = CacheInfo::load(info_path)?;
+    let ipc_dir = options
+        .ipc_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
+    let _ = std::fs::create_dir_all(&ipc_dir);
+    let surfaces_dir = ipc_dir.join("surfaces");
+    let _ = std::fs::create_dir_all(&surfaces_dir);
+    harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces_dir.to_string_lossy());
+    if let Some(writable_root) = options.rootfs.first() {
+        harmonios_runtime::darwin::vpm_proc::seed_simulator_boot_preferences(writable_root);
+    }
+    let sys_root = options
+        .rootfs
+        .iter()
+        .find(|r| r.join("System/Library/CoreServices/SystemVersion.plist").exists())
+        .or_else(|| options.rootfs.last());
+    if let Some(root) = sys_root {
+        harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
+        harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
+            Some(root),
+            1272,
+            2860,
+            460,
+            120,
+        );
+    }
+
+    eprintln!(
+        "loading iOS {} dyld_shared_cache once (single-process VPM)...",
+        info.os_version_string()
+    );
+    let cache = Arc::new(LoadedSharedCache::load(cache_path, &info)?);
+    eprintln!(
+        "cache mapped base={:#x} size={:#x} subcaches={} maps={} bridged={} pac={} rebased={}",
+        cache.base,
+        cache.region_size,
+        cache.subcache_count,
+        cache.mapping_count,
+        cache.bridged_instructions,
+        cache.pac_stripped,
+        cache.rebased_pointers
+    );
+    // Keep MachHub in pure single-process mode (no hub.sock relay).
+    harmonios_runtime::mach_hub::set_hub_sock_path(None);
+    if std::env::var("HM_NATIVE_TIER1").as_deref() != Ok("0") {
+        harmonios_runtime::mach_hub::set_native_tier1_interception(true);
+    }
+
+    let roots = options.rootfs.clone();
+    let find_in_overlays = Arc::new(move |rel: &str| -> Option<PathBuf> {
+        for root in &roots {
+            let candidate = root.join(rel.trim_start_matches('/'));
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
+    });
+    let launchd_bin = find_in_overlays("/sbin/launchd")
+        .ok_or("/sbin/launchd not found in --rootfs overlays")?;
+
+    let launchd_backend = Backend::new(backend::Config {
+        log: options.log.clone(),
+        max_traps: options.max_traps,
+        echo_console: !options.quiet,
+        pid: 1,
+    })?;
+
+    // Install shared-address-space thread spawner mirroring HarmonyOS vpm_simulator.cpp.
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let spawned_cb = spawned.clone();
+    let cache_cb = cache.clone();
+    let find_cb = find_in_overlays.clone();
+    let run_ms = options.run_ms.max(500);
+    let max_traps = options.max_traps;
+    let is_boot_noop = |path: &str| -> bool {
+        matches!(
+            path,
+            "/sbin/fsck"
+                | "/sbin/mount"
+                | "/usr/libexec/mobile_obliterator"
+                | "/usr/libexec/cc_fips_test"
+                | "/usr/libexec/init_data_protection"
+                | "/usr/libexec/HorizonSetup"
+                | "/usr/libexec/MSUEarlyBootTask"
+                | "/usr/libexec/MobileAssetEarlyBootTask"
+                | "/usr/libexec/dirs_cleaner"
+                | "/usr/libexec/xpcroleaccountd"
+                | "/usr/libexec/init_featureflags"
+                | "/usr/libexec/aidearlyboot"
+                | "/usr/libexec/tzinit"
+                | "/System/Library/PrivateFrameworks/MobileAccessoryUpdater.framework/Support/auearlyboot"
+        )
+    };
+    let spawner = Arc::new(
+        move |spec: &harmonios_runtime::darwin::vpm_proc::VpmSpawnSpec| -> Result<u32, u32> {
+            if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                eprintln!(
+                    "[inproc_spawner] pid={} ppid={} setexec={} exec={} argv={:?}",
+                    spec.pid, spec.ppid, spec.setexec, spec.executable, spec.argv
+                );
+            }
+            if is_boot_noop(&spec.executable) || spec.argv.iter().any(|a| a == "--init") {
+                let vpid = spec.pid;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    harmonios_runtime::darwin::vpm_proc::hm_vpm_mark_process_exited(vpid, 0);
+                });
+                return Ok(vpid);
+            }
+            let Some(host_bin) = find_cb(&spec.executable) else {
+                return Err(2); // ENOENT
+            };
+            let is_setexec = spec.setexec;
+            let vpid = spec.pid;
+            let exe = spec.executable.clone();
+            let argv = spec.argv.clone();
+            let envp = spec.envp.clone();
+            let cache_t = cache_cb.clone();
+            spawned_cb.fetch_add(1, Ordering::Relaxed);
+            let _ = std::thread::Builder::new()
+                .name(format!("hm-vproc-{vpid}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    harmonios_emulator::signals::reset_thread_stop();
+                    let child_backend = match Backend::new(backend::Config {
+                        log: None,
+                        max_traps,
+                        echo_console: false,
+                        pid: vpid,
+                    }) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("[inproc] Backend::new pid={vpid} exec={exe} failed: {e}");
+                            return;
+                        }
+                    };
+                    if exe == "/usr/libexec/xpcproxy" {
+                        harmonios_runtime::darwin::vpm_proc::register_process(
+                            vpid,
+                            1,
+                            0,
+                            0,
+                            "/usr/libexec/xpcproxy",
+                        );
+                    }
+                    let res = guest::run_dyld_in_process_with_args(
+                        &host_bin,
+                        &exe,
+                        &argv,
+                        &envp,
+                        &cache_t,
+                        &child_backend,
+                        max_traps,
+                        run_ms,
+                    );
+                    if let Err(e) = res {
+                        eprintln!("[inproc] pid={vpid} exec={exe} err={e}");
+                    }
+                });
+            if is_setexec {
+                harmonios_emulator::signals::PENDING_SETEXEC_UNWIND_TLS.with(|c| c.set(true));
+            }
+            Ok(vpid)
+        },
+    );
+    harmonios_runtime::darwin::vpm_proc::set_full_spawner(Some(spawner));
+
+    harmonios_emulator::signals::set_inproc_mode(true);
+    harmonios_emulator::signals::reset_range(cache.base, cache.base + cache.region_size, max_traps);
+    harmonios_emulator::signals::install()?;
+    let started = std::time::Instant::now();
+    let launchd_argv = vec!["/sbin/launchd".to_string()];
+    let outcome = guest::run_dyld_in_process_with_args(
+        &launchd_bin,
+        "/sbin/launchd",
+        &launchd_argv,
+        &[],
+        &cache,
+        &launchd_backend,
+        max_traps,
+        run_ms,
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "schemaVersion": 1,
+            "mode": "inproc-vpm",
+            "osVersion": info.os_version_string(),
+            "elapsedMs": started.elapsed().as_millis() as u64,
+            "launchdStatus": outcome.status_label(),
+            "spawnedVirtualProcs": spawned.load(Ordering::Relaxed),
+        })
+    );
+    Ok(true)
 }
 
 fn run_vpm(options: &Options) -> Result<bool, String> {

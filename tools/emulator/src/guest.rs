@@ -351,6 +351,29 @@ pub fn run_dyld_in_process(
     )
 }
 
+pub fn run_dyld_in_process_with_args(
+    exe_file: &Path,
+    guest_exe_path: &str,
+    guest_argv: &[String],
+    guest_envp: &[String],
+    cache: &LoadedSharedCache,
+    backend: &Backend,
+    max_traps: u64,
+    run_ms: u64,
+) -> Result<Outcome, String> {
+    run_dyld_inner(
+        exe_file,
+        guest_exe_path,
+        guest_argv,
+        guest_envp,
+        cache,
+        backend,
+        max_traps,
+        run_ms,
+        false,
+    )
+}
+
 fn run_dyld_inner(
     exe_file: &Path,
     guest_exe_path: &str,

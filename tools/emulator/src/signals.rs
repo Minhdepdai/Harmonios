@@ -32,6 +32,29 @@ const CARRY: u32 = 1 << 29;
 
 static REGIONS: RegionTable = RegionTable::new();
 static TRAPS: TrapTable = TrapTable::new();
+static INPROC_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static THREAD_STOP: std::cell::Cell<Stop> = const { std::cell::Cell::new(Stop::None) };
+    pub static PENDING_SETEXEC_UNWIND_TLS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub fn set_inproc_mode(enabled: bool) {
+    INPROC_MODE.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_inproc_mode() -> bool {
+    INPROC_MODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn reset_thread_stop() {
+    THREAD_STOP.with(|s| s.set(Stop::None));
+}
+
+pub fn thread_stop() -> Stop {
+    THREAD_STOP.with(|s| s.get())
+}
 
 const TRACE_RING: usize = 32;
 #[derive(Clone, Copy)]
@@ -404,6 +427,7 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
     let result = unsafe { hm_darwin_dispatch(process, &mut frame) };
     if crate::backend::PENDING_SETEXEC_UNWIND
         .swap(false, std::sync::atomic::Ordering::AcqRel)
+        || PENDING_SETEXEC_UNWIND_TLS.with(|c| c.replace(false))
     {
         TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
         unsafe { crate::recover::escape(pc) };
@@ -611,7 +635,11 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
 }
 
 fn stop_here(stop: Stop, pc: u64, detail: u64, signal: i32, instruction: u32) {
-    TRAPS.mark_finished(stop, pc, detail, signal as u32);
+    if is_inproc_mode() {
+        THREAD_STOP.with(|s| s.set(stop));
+    } else {
+        TRAPS.mark_finished(stop, pc, detail, signal as u32);
+    }
     if instruction != 0 {
         TRAPS.record_site(pc, instruction, 5, 0);
     }
