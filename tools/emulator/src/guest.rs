@@ -559,6 +559,9 @@ fn run_dyld_inner(
         backend.pid(),
         stop_workers.clone(),
     ) {
+        if let Some(transport) = harmonios_runtime::mach_hub::ipc_transport() {
+            let _ = transport.register_process(backend.pid(), &guest_exe_path);
+        }
         worker_handles.push(pump);
     }
     let started = std::time::Instant::now();
