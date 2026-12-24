@@ -1337,7 +1337,9 @@ impl ApfsReader {
                     .strip_prefix("System/Cryptexes/OS/")
                     .unwrap_or(&raw_rel);
                 let is_dir = entry.kind == apfs::EntryKind::Directory;
-                if should_skip(guest_rel, &entry.name, is_dir) {
+                if should_skip(guest_rel, &entry.name, is_dir)
+                    || (cfg!(windows) && guest_rel.contains([':', '*', '?', '"', '<', '>', '|']))
+                {
                     stats.skipped_entries += 1;
                     continue;
                 }
@@ -1480,6 +1482,13 @@ impl ApfsReader {
                                 if created_path {
                                     let _ = std::fs::remove_file(&dest);
                                 }
+                                #[cfg(windows)]
+                                if let apfs::ApfsError::Io(ref io_err) = e {
+                                    if io_err.raw_os_error() == Some(123) {
+                                        stats.skipped_entries += 1;
+                                        continue;
+                                    }
+                                }
                                 return Err(format!("APFS extract '{guest_rel}': {e}"));
                             }
                         }
@@ -1597,7 +1606,9 @@ impl ApfsReader {
                     .strip_prefix("System/Cryptexes/OS/")
                     .unwrap_or(&raw_rel);
                 let is_dir = entry.kind == apfs::EntryKind::Directory;
-                if should_skip(guest_rel, &entry.name, is_dir) {
+                if should_skip(guest_rel, &entry.name, is_dir)
+                    || (cfg!(windows) && guest_rel.contains([':', '*', '?', '"', '<', '>', '|']))
+                {
                     stats.skipped_entries += 1;
                     continue;
                 }
@@ -2079,7 +2090,9 @@ impl ApfsReader {
                     .strip_prefix("System/Cryptexes/OS/")
                     .unwrap_or(&raw_rel);
                 let is_dir = entry.kind == apfs::EntryKind::Directory;
-                if should_skip(guest_rel, &entry.name, is_dir) {
+                if should_skip(guest_rel, &entry.name, is_dir)
+                    || (cfg!(windows) && guest_rel.contains([':', '*', '?', '"', '<', '>', '|']))
+                {
                     stats.skipped_entries += 1;
                     continue;
                 }
@@ -2206,6 +2219,13 @@ impl ApfsReader {
                             Err(e) => {
                                 if created_path {
                                     let _ = std::fs::remove_file(&dest);
+                                }
+                                #[cfg(windows)]
+                                if let apfs::ApfsError::Io(ref io_err) = e {
+                                    if io_err.raw_os_error() == Some(123) {
+                                        stats.skipped_entries += 1;
+                                        continue;
+                                    }
                                 }
                                 return Err(format!("APFS extract '{guest_rel}': {e}"));
                             }
