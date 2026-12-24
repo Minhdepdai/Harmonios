@@ -191,6 +191,11 @@ impl Backend {
                         return Ok(vpid);
                     }
                     const VPM_DAEMONS: &[(&str, &str)] = &[
+                        ("com.apple.logd", "/usr/libexec/logd"),
+                        ("com.apple.logd_helper", "/usr/libexec/logd_helper"),
+                        ("com.apple.notifyd", "/usr/sbin/notifyd"),
+                        ("com.apple.cfprefsd.xpc.daemon", "/usr/sbin/cfprefsd"),
+                        ("com.apple.distnoted.xpc.daemon", "/usr/sbin/distnoted"),
                         ("com.apple.runningboardd", "/usr/libexec/runningboardd"),
                         ("com.apple.lsd", "/usr/libexec/lsd"),
                         ("com.apple.mobile.installd", "/usr/libexec/installd"),

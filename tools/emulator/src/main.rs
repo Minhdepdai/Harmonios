@@ -444,6 +444,61 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     };
     let specs: &[(&str, &str, u32, Option<&str>)] = &[
         ("launchd", "/sbin/launchd", 1u32, None),
+        ("logd", "/usr/libexec/logd", 17u32, Some("com.apple.logd")),
+        (
+            "logd-exec",
+            "/usr/libexec/logd",
+            18u32,
+            Some("com.apple.logd.exec"),
+        ),
+        (
+            "logd_helper",
+            "/usr/libexec/logd_helper",
+            25u32,
+            Some("com.apple.logd_helper"),
+        ),
+        (
+            "logd_helper-exec",
+            "/usr/libexec/logd_helper",
+            26u32,
+            Some("com.apple.logd_helper.exec"),
+        ),
+        (
+            "notifyd",
+            "/usr/sbin/notifyd",
+            19u32,
+            Some("com.apple.notifyd"),
+        ),
+        (
+            "notifyd-exec",
+            "/usr/sbin/notifyd",
+            20u32,
+            Some("com.apple.notifyd.exec"),
+        ),
+        (
+            "cfprefsd",
+            "/usr/sbin/cfprefsd",
+            21u32,
+            Some("com.apple.cfprefsd.xpc.daemon"),
+        ),
+        (
+            "cfprefsd-exec",
+            "/usr/sbin/cfprefsd",
+            22u32,
+            Some("com.apple.cfprefsd.xpc.daemon.exec"),
+        ),
+        (
+            "distnoted",
+            "/usr/sbin/distnoted",
+            23u32,
+            Some("com.apple.distnoted.xpc.daemon"),
+        ),
+        (
+            "distnoted-exec",
+            "/usr/sbin/distnoted",
+            24u32,
+            Some("com.apple.distnoted.xpc.daemon.exec"),
+        ),
         (
             "keybagd",
             "/usr/libexec/keybagd",
