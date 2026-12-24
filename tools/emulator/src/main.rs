@@ -444,6 +444,8 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     };
     let specs = [
         ("launchd", "/sbin/launchd", 1u32),
+        ("runningboardd", "/usr/libexec/runningboardd", 5u32),
+        ("runningboardd-exec", "/usr/libexec/runningboardd", 6u32),
         ("backboardd", "/usr/libexec/backboardd", 2u32),
         ("backboardd-exec", "/usr/libexec/backboardd", 4u32),
         (
@@ -499,7 +501,11 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             let mut run_envp: Vec<String> = Vec::new();
             if *pid != 1 && hub_sock.exists() {
                 let client = harmonios_runtime::host::HubRelayClient::new(hub_sock.clone());
-                let want_label = if *name == "backboardd" {
+                let want_label = if *name == "runningboardd" {
+                    Some("com.apple.runningboardd")
+                } else if *name == "runningboardd-exec" {
+                    Some("com.apple.runningboardd.exec")
+                } else if *name == "backboardd" {
                     Some("com.apple.backboardd")
                 } else if *name == "backboardd-exec" {
                     Some("com.apple.backboardd.exec")
@@ -509,7 +515,8 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     None
                 };
                 if let Some(label) = want_label {
-                    let wait_secs = if *name == "backboardd-exec" { 15 } else { 6 };
+                    let is_exec = *name == "backboardd-exec" || *name == "runningboardd-exec";
+                    let wait_secs = if is_exec { 15 } else { 6 };
                     let sp_wait = std::time::Instant::now();
                     while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
                         if let Ok(Some(job)) = client.poll_spawn(label) {
@@ -520,7 +527,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                             if let Some(bin) = find_in_overlays(&run_guest_path) {
                                 run_host_binary = bin;
                             }
-                            if *name == "backboardd-exec" {
+                            if is_exec {
                                 // Let xpcproxy finish unwinding PENDING_SETEXEC_UNWIND before we
                                 // replace its hub.sock process registration and start polling.
                                 std::thread::sleep(std::time::Duration::from_millis(350));
@@ -533,7 +540,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    if *name == "backboardd-exec" && run_argv.is_empty() {
+                    if is_exec && run_argv.is_empty() {
                         unsafe { libc::_exit(0) };
                     }
                     // Let `backboardd-exec` finish `StartWindowServer` (clearing
