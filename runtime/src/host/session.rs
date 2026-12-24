@@ -5,6 +5,7 @@
 //! Mach-O run metadata so both CLI and GUI frontends share one state model.
 
 use crate::host::framebuffer::{Framebuffer, MirrorServer};
+use crate::host::supervisor::ExecutionMode;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,7 @@ impl DeviceProfile {
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
     pub profile: DeviceProfile,
+    pub execution_mode: ExecutionMode,
     pub device_name: String,
     pub width: u32,
     pub height: u32,
@@ -67,6 +69,7 @@ pub struct SessionSnapshot {
 
 struct SessionInner {
     profile: DeviceProfile,
+    execution_mode: ExecutionMode,
     status: String,
     image_path: String,
     traps: u64,
@@ -93,6 +96,7 @@ impl EmulatorSession {
         let session = Self {
             inner: Mutex::new(SessionInner {
                 profile,
+                execution_mode: ExecutionMode::SingleProcess,
                 status: "ready".into(),
                 image_path: String::new(),
                 traps: 0,
@@ -126,6 +130,15 @@ impl EmulatorSession {
         if let Ok(mut fb) = self.mirror.frame().lock() {
             fb.resize(pw, ph);
         }
+        self.render_frame();
+    }
+
+    pub fn set_execution_mode(&self, mode: ExecutionMode) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.execution_mode = mode;
+            inner.last_event = format!("Mode -> {}", mode.label());
+        }
+        self.append_log(format!("Execution mode -> {}", mode.label()));
         self.render_frame();
     }
 
@@ -228,6 +241,7 @@ impl EmulatorSession {
             .unwrap_or((0, 0, 0, 0));
         SessionSnapshot {
             profile: inner.profile,
+            execution_mode: inner.execution_mode,
             device_name: inner.profile.label().to_string(),
             width: w,
             height: h,
@@ -246,6 +260,38 @@ impl EmulatorSession {
             console_lines: inner.console.iter().cloned().collect(),
             last_event: inner.last_event.clone(),
         }
+    }
+
+    /// Scan out a BGRA8888 `IOSurface` backing file published via `hub.sock`
+    /// straight into the `MirrorServer` framebuffer.
+    pub fn present_surface_descriptor(
+        &self,
+        desc: &crate::host::hub_relay::SurfaceDescriptor,
+    ) -> Result<(), String> {
+        let bytes = std::fs::read(&desc.backing_path)
+            .map_err(|e| format!("read surface {}: {e}", desc.backing_path))?;
+        let mut fb = self
+            .mirror
+            .frame()
+            .lock()
+            .map_err(|_| "framebuffer mutex poisoned".to_string())?;
+        if !fb.blit_iosurface_bgra(desc.width, desc.height, desc.bytes_per_row, &bytes) {
+            return Err(format!(
+                "invalid surface dimensions/stride ({}x{}, stride={}, bytes={})",
+                desc.width,
+                desc.height,
+                desc.bytes_per_row,
+                bytes.len()
+            ));
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.status = "presenting".into();
+            inner.last_event = format!(
+                "Surface #{} ({}x{}) from pid {}",
+                desc.surface_id, desc.width, desc.height, desc.pid
+            );
+        }
+        Ok(())
     }
 
     pub fn render_frame(&self) {

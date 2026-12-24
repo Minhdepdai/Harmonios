@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Guest virtual page size (16 KiB, matching Apple Silicon / iOS).
 pub const PAGE_SIZE: u64 = 0x4000;
 
-const MAX_REGIONS: usize = 64;
+const MAX_REGIONS: usize = 512;
 
 /// Lock-free, async-signal-safe table of published guest memory regions.
 ///
@@ -43,14 +43,21 @@ impl RegionTable {
     /// Publish one guest memory region. Intended to be called during setup or
     /// sequentially from the guest thread.
     pub fn register(&self, start: u64, end: u64, writable: bool) {
-        let index = self.count.load(Ordering::Relaxed) as usize;
-        if index >= MAX_REGIONS || end <= start {
+        if end <= start {
             return;
         }
+        let Ok(index) = self.count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            let i = c as usize;
+            (i < MAX_REGIONS).then_some(c + 1)
+        }) else {
+            return;
+        };
+        let index = index as usize;
         self.starts[index].store(start, Ordering::Relaxed);
-        self.ends[index].store(end, Ordering::Relaxed);
         self.flags[index].store(u64::from(writable), Ordering::Relaxed);
-        self.count.store(index as u64 + 1, Ordering::Release);
+        // Publish `ends` last with Release so readers seeing non-zero `ends`
+        // observe initialized `starts` and `flags`.
+        self.ends[index].store(end, Ordering::Release);
     }
 
     /// Validate a guest memory range and return the host pointer on success.
@@ -65,10 +72,14 @@ impl RegionTable {
         let Some(end) = address.checked_add(size) else {
             return Err(14); // EFAULT
         };
-        let count = self.count.load(Ordering::Acquire);
-        for index in 0..count as usize {
+        let count = self.count.load(Ordering::Acquire).min(MAX_REGIONS as u64) as usize;
+        // Scan newest-first so remapped/reprotected regions shadow stale entries.
+        for index in (0..count).rev() {
+            let region_end = self.ends[index].load(Ordering::Acquire);
+            if region_end == 0 {
+                continue;
+            }
             let start = self.starts[index].load(Ordering::Relaxed);
-            let region_end = self.ends[index].load(Ordering::Relaxed);
             if address >= start && end <= region_end {
                 if write && self.flags[index].load(Ordering::Relaxed) == 0 {
                     return Err(13); // EACCES

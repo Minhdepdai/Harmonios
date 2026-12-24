@@ -189,6 +189,44 @@ impl Framebuffer {
         self.commit();
     }
 
+    /// Scale and blit a BGRA8888 `IOSurface` buffer (e.g. from `backboardd` /
+    /// `iosurface::table().with_surface_pixels`) into this framebuffer and
+    /// publish a new BMP frame sequence for `MirrorServer`.
+    pub fn blit_iosurface_bgra(
+        &mut self,
+        src_width: u32,
+        src_height: u32,
+        bytes_per_row: u32,
+        bgra: &[u8],
+    ) -> bool {
+        if src_width == 0 || src_height == 0 || self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let stride = bytes_per_row as usize;
+        let min_row = src_width as usize * 4;
+        if stride < min_row || bgra.len() < stride.saturating_mul(src_height as usize) {
+            return false;
+        }
+        let dw = self.width as usize;
+        let dh = self.height as usize;
+        for dy in 0..dh {
+            let sy = (dy as u64 * src_height as u64 / dh as u64) as usize;
+            let src_row = &bgra[sy * stride..sy * stride + min_row];
+            let dst_row = &mut self.pixels[dy * dw * 4..(dy + 1) * dw * 4];
+            for dx in 0..dw {
+                let sx = (dx as u64 * src_width as u64 / dw as u64) as usize;
+                let sp = sx * 4;
+                let dp = dx * 4;
+                dst_row[dp] = src_row[sp + 2];     // R
+                dst_row[dp + 1] = src_row[sp + 1]; // G
+                dst_row[dp + 2] = src_row[sp];     // B
+                dst_row[dp + 3] = 255;             // A
+            }
+        }
+        self.commit();
+        true
+    }
+
     /// Encode the current RGBA pixels into an uncompressed 24-bit bottom-up BMP
     /// and advance the frame sequence number.
     pub fn commit(&mut self) -> u64 {
@@ -312,8 +350,13 @@ fn serve_loop(listener: TcpListener, frame: Arc<Mutex<Framebuffer>>, stop: Arc<A
 }
 
 fn handle_client(stream: &mut TcpStream, frame: &Arc<Mutex<Framebuffer>>) {
+    // On macOS, accepted sockets inherit O_NONBLOCK from a non-blocking
+    // listener. Switch back to blocking mode so large BMP writes never
+    // truncate with WouldBlock.
+    let _ = stream.set_nonblocking(false);
     let mut buf = [0u8; 1024];
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
     let Ok(n) = stream.read(&mut buf) else { return };
     if n == 0 {
         return;
@@ -356,6 +399,7 @@ fn handle_client(stream: &mut TcpStream, frame: &Arc<Mutex<Framebuffer>>) {
         );
         let _ = stream.write_all(header.as_bytes());
         let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
         return;
     }
 

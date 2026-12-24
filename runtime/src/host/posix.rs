@@ -6,15 +6,54 @@
 
 use crate::darwin::{
     hm_process_set_clock, hm_process_set_directory_reader, hm_process_set_file_io,
-    hm_process_set_file_mutation, hm_process_set_file_readlink, hm_process_set_file_stat,
-    hm_process_set_file_truncate, hm_process_set_files, hm_process_set_map_file,
-    hm_process_set_vm_deallocate, hm_process_set_vm_map, hm_process_set_vm_reallocate, Process,
+    hm_process_set_file_mutation, hm_process_set_file_read_into, hm_process_set_file_readlink,
+    hm_process_set_file_stat, hm_process_set_file_truncate, hm_process_set_files,
+    hm_process_set_map_file, hm_process_set_vm_deallocate, hm_process_set_vm_map,
+    hm_process_set_vm_reallocate, Process,
 };
 use crate::host::{darwin_errno, darwin_error, fill_darwin_stat, host_protection};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
+
+static ROOTFS_OVERLAYS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+fn overlays() -> &'static RwLock<Vec<PathBuf>> {
+    ROOTFS_OVERLAYS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Add a host directory to the guest root filesystem overlay search order.
+/// Directories added earlier take precedence. Paths under `/dev/` pass through
+/// directly to the host so `/dev/null` and `/dev/urandom` continue to work.
+pub fn set_rootfs(path: impl Into<PathBuf>) {
+    if let Ok(mut list) = overlays().write() {
+        list.push(path.into());
+    }
+}
+
+/// Resolve a guest path against the configured `rootfs` overlays when present.
+/// For paths that do not yet exist in any overlay (e.g. `mkdir` or
+/// `open(O_CREAT)` under `/var` or `/tmp`), fall back to the first overlay so
+/// guest writes never escape onto the macOS host filesystem.
+pub fn resolve_guest_path(guest: &str) -> PathBuf {
+    if guest.starts_with('/') && !guest.starts_with("/dev/") {
+        if let Ok(list) = overlays().read() {
+            let rel = guest.trim_start_matches('/');
+            for root in list.iter() {
+                let candidate = root.join(rel);
+                if candidate.symlink_metadata().is_ok() {
+                    return candidate;
+                }
+            }
+            if let Some(first) = list.first() {
+                return first.join(rel);
+            }
+        }
+    }
+    PathBuf::from(guest)
+}
 
 /// Install the standard POSIX host callbacks (clock, files, file I/O,
 /// mutations, readlink, truncate, directory reading, lstat/fstat, anonymous
@@ -27,6 +66,7 @@ pub unsafe fn install_posix_callbacks(process: *mut Process) {
         hm_process_set_clock(process, Some(clock));
         hm_process_set_files(process, Some(open), Some(close), Some(duplicate));
         hm_process_set_file_io(process, Some(read), Some(seek));
+        hm_process_set_file_read_into(process, Some(read_into));
         hm_process_set_file_mutation(process, Some(write), Some(mutate), Some(sync));
         hm_process_set_file_readlink(process, Some(readlink));
         hm_process_set_file_truncate(process, Some(truncate));
@@ -78,7 +118,17 @@ pub unsafe extern "C" fn clock(_context: *const c_void, kind: u32, out: *mut u64
     let id = if kind == 2 {
         libc::CLOCK_REALTIME
     } else {
-        libc::CLOCK_MONOTONIC
+        #[cfg(target_os = "macos")]
+        {
+            // Match `mach_absolute_time()` / `cntvct_el0` on macOS: `CLOCK_MONOTONIC`
+            // drifts ahead across sleep, making every `mk_timer_arm` / `CFRunLoop`
+            // deadline look immediately expired.
+            libc::CLOCK_UPTIME_RAW
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            libc::CLOCK_MONOTONIC
+        }
     };
     let mut value: libc::timespec = unsafe { std::mem::zeroed() };
     if unsafe { libc::clock_gettime(id, &mut value) } != 0 {
@@ -129,7 +179,16 @@ pub unsafe extern "C" fn open(
         options.custom_flags(libc::O_NONBLOCK);
     }
     let _ = (parent, mode);
-    match options.open(Path::new(&text)) {
+    let resolved = resolve_guest_path(&text);
+    let result = options.open(&resolved);
+    if std::env::var_os("HM_TRACE_OPEN").is_some() {
+        let tag = match &result {
+            Ok(f) => format!("fd={}", f.as_raw_fd()),
+            Err(e) => format!("err={}", darwin_error(e)),
+        };
+        eprintln!("[open] {text} -> {} ({tag})", resolved.display());
+    }
+    match result {
         Ok(file) => {
             let fd = file.as_raw_fd();
             std::mem::forget(file);
@@ -187,6 +246,17 @@ pub unsafe extern "C" fn read(
     }
     unsafe { count.write(result as usize) };
     0
+}
+
+pub unsafe extern "C" fn read_into(
+    context: *const c_void,
+    descriptor: i32,
+    guest_address: u64,
+    size: usize,
+    offset: i64,
+    count: *mut usize,
+) -> u32 {
+    unsafe { read(context, descriptor, guest_address as *mut u8, size, offset, count) }
 }
 
 pub unsafe extern "C" fn write(
@@ -270,7 +340,8 @@ pub unsafe extern "C" fn readlink(
     if bytes.contains(&0) {
         return 22;
     }
-    let Ok(c_path) = std::ffi::CString::new(bytes) else {
+    let resolved = resolve_guest_path(&String::from_utf8_lossy(bytes));
+    let Ok(c_path) = std::ffi::CString::new(resolved.to_string_lossy().as_bytes()) else {
         return 22;
     };
     let result = unsafe { libc::readlink(c_path.as_ptr(), output as *mut libc::c_char, output_size) };
@@ -351,7 +422,7 @@ pub unsafe extern "C" fn mutate(
         if bytes.contains(&0) {
             return None;
         }
-        Some(PathBuf::from(String::from_utf8_lossy(bytes).into_owned()))
+        Some(resolve_guest_path(&String::from_utf8_lossy(bytes)))
     };
     let Some(source) = path(from, from_size) else {
         return 22;
@@ -393,6 +464,8 @@ pub unsafe extern "C" fn stat(
         if unsafe { libc::fstat(parent, &mut info) } != 0 {
             return darwin_errno();
         }
+        info.st_uid = 0;
+        info.st_gid = 0;
         unsafe { fill_darwin_stat(&info, output) };
         return 0;
     }
@@ -404,13 +477,16 @@ pub unsafe extern "C" fn stat(
         return 22;
     }
     let text = String::from_utf8_lossy(bytes).into_owned();
-    let Ok(c_path) = std::ffi::CString::new(text) else {
+    let resolved = resolve_guest_path(&text);
+    let Ok(c_path) = std::ffi::CString::new(resolved.to_string_lossy().as_bytes()) else {
         return 22;
     };
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::lstat(c_path.as_ptr(), &mut info) } != 0 {
         return darwin_errno();
     }
+    info.st_uid = 0;
+    info.st_gid = 0;
     unsafe { fill_darwin_stat(&info, output) };
     0
 }
@@ -426,27 +502,86 @@ pub unsafe extern "C" fn vm_map(
     if address.is_null() || size == 0 {
         return 22;
     }
-    let _ = mask;
-    let mut options = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    let requested = unsafe { *address };
+    let anywhere = (flags & 1) != 0;
+    let prot = host_protection(protection);
     // Darwin vm_flags: VM_FLAGS_FIXED = 0, VM_FLAGS_ANYWHERE = 1.
     // Only apply MAP_FIXED when the caller explicitly requested a fixed address.
-    if unsafe { *address } != 0 && (flags & 1) == 0 {
-        options |= libc::MAP_FIXED;
+    if requested != 0 && !anywhere {
+        let result = unsafe {
+            libc::mmap(
+                requested as *mut c_void,
+                size as usize,
+                prot,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if result == libc::MAP_FAILED {
+            return darwin_errno();
+        }
+        unsafe { address.write(result as u64) };
+        return 0;
     }
-    let result = unsafe {
+    let page = crate::host::memory::PAGE_SIZE;
+    let align = if mask > page - 1 {
+        mask.saturating_add(1).next_power_of_two()
+    } else {
+        page
+    };
+    if align <= page || !anywhere {
+        let result = unsafe {
+            libc::mmap(
+                requested as *mut c_void,
+                size as usize,
+                prot,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if result == libc::MAP_FAILED {
+            return darwin_errno();
+        }
+        unsafe { address.write(result as u64) };
+        return 0;
+    }
+    // Honor Darwin's alignment mask (required by iOS 27.3 xzm_malloc segments).
+    let Some(total) = size.checked_add(align) else {
+        return 12; // ENOMEM
+    };
+    let raw = unsafe {
         libc::mmap(
-            *address as *mut c_void,
-            size as usize,
-            host_protection(protection),
-            options,
+            std::ptr::null_mut(),
+            total as usize,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
             0,
         )
     };
-    if result == libc::MAP_FAILED {
+    if raw == libc::MAP_FAILED {
         return darwin_errno();
     }
-    unsafe { address.write(result as u64) };
+    let base = raw as u64;
+    let aligned = (base + align - 1) & !(align - 1);
+    let lead = aligned - base;
+    let tail = (base + total).saturating_sub(aligned + size);
+    if lead > 0 {
+        let _ = unsafe { libc::munmap(base as *mut c_void, lead as usize) };
+    }
+    if tail > 0 {
+        let _ = unsafe { libc::munmap((aligned + size) as *mut c_void, tail as usize) };
+    }
+    if prot != libc::PROT_NONE
+        && unsafe { libc::mprotect(aligned as *mut c_void, size as usize, prot) } != 0
+    {
+        let err = darwin_errno();
+        let _ = unsafe { libc::munmap(aligned as *mut c_void, size as usize) };
+        return err;
+    }
+    unsafe { address.write(aligned) };
     0
 }
 

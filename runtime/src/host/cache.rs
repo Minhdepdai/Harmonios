@@ -377,7 +377,8 @@ impl LoadedSharedCache {
 /// Host `VmProtect` callback backed by a live `LoadedSharedCache`.
 ///
 /// Allows `dyld` and guest frameworks to change page protections (e.g.
-/// `__DATA_CONST` RW <-> RO) inside the mapped cache reservation.
+/// Host `VmProtect` callback for page protection transitions (e.g. malloc
+/// guard pages and `dyld` `__DATA_CONST` RW <-> RO).
 ///
 /// # Safety
 /// `context` must point to a live `LoadedSharedCache`.
@@ -400,9 +401,13 @@ pub unsafe extern "C" fn cache_vm_protect(
     if executable && writable {
         return 13; // refuse W+X
     }
-    match unsafe { protect(address as *mut c_void, size, executable, writable) } {
-        Ok(()) => 0,
-        Err(_) => crate::host::darwin_errno(),
+    let down = address & !(crate::host::memory::PAGE_SIZE - 1);
+    let mapped = crate::host::memory::round_up_page(address - down + size);
+    let prot = crate::host::host_protection(new_protection);
+    if unsafe { libc::mprotect(down as *mut c_void, mapped as usize, prot) } == 0 {
+        0
+    } else {
+        crate::host::darwin_errno()
     }
 }
 

@@ -9,18 +9,29 @@
 pub mod cache;
 pub mod erofs;
 pub mod framebuffer;
+pub mod hub_relay;
 pub mod image;
 pub mod memory;
 pub mod posix;
+pub mod process_model;
 pub mod session;
+pub mod supervisor;
 pub mod trap;
 
 pub use cache::{CacheDataPackHeader, CacheInfo, DataMapping, LoadedSharedCache};
 pub use erofs::{ErofsDirent, ErofsImage, ErofsInode};
 pub use framebuffer::{Framebuffer, MirrorServer};
+pub use hub_relay::{
+    HubRelayClient, HubRelayServer, HubRequest, HubResponse, RelayedMachMsg, SurfaceDescriptor,
+};
 pub use image::{Image, MappedSegment, Rewrite};
 pub use memory::{RegionTable, PAGE_SIZE};
+pub use process_model::{InProcessHost, IpcTransport, ProcessHost, SubprocessHost};
 pub use session::{DeviceProfile, EmulatorSession, SessionSnapshot};
+pub use supervisor::{
+    run_multi_process, ExecutionMode, MultiProcessConfig, ServiceReport, ServiceSpec,
+    SupervisorReport,
+};
 pub use trap::{Site, Stop, TrapTable};
 
 /// `brk #0x484d` — the marker the runtime probe recognises as a bridged `svc`.
