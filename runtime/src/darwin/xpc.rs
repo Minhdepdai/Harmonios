@@ -6,7 +6,7 @@
 use super::{Process, TrapFrame};
 #[cfg(test)]
 use crate::services::runningboard::RbsRequestKind;
-use crate::services::system_service::MachOutOfLine;
+use crate::services::system_service::{MachOutOfLine, MachServiceResult};
 #[cfg(test)]
 use crate::services::CfprefsdService;
 #[cfg(test)]
@@ -14,10 +14,10 @@ use crate::services::RunningBoardService;
 #[cfg(test)]
 use crate::xpc::Value;
 use crate::mig::ids::MiscMachRoutine;
-use crate::xpc::{XpcDecoder, XpcEncoder};
+use crate::xpc::{XpcDecoder, XpcEncoder, XpcReplyBuilder};
 use std::cell::UnsafeCell;
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -53,6 +53,39 @@ const LOCAL_MESSAGE_BYTES: usize = LOCAL_MESSAGE_BODY_CAPACITY + MAX_TRAILER_SIZ
 pub(crate) struct FixedWriter<const N: usize> {
     buf: [u8; N],
     len: usize,
+}
+
+fn summarize_xpc_payload(payload: &[u8]) -> String {
+    use crate::xpc::{
+        XpcDecoder, XPC_TYPE_BOOL, XPC_TYPE_INT64, XPC_TYPE_STRING, XPC_TYPE_UINT64,
+    };
+    let Some(root) = XpcDecoder::parse_root(payload) else {
+        return format!("raw_len={}", payload.len());
+    };
+    let mut cursor = 0usize;
+    let mut budget = 1024u32;
+    let mut parts = Vec::new();
+    for _ in 0..root.count.min(8) {
+        let Some(k) = XpcDecoder::key(root.body, &mut cursor) else {
+            break;
+        };
+        let Some(v) = XpcDecoder::parse_value(root.body, &mut cursor, 0, &mut budget) else {
+            break;
+        };
+        let ks = String::from_utf8_lossy(k);
+        let vs = match v.kind {
+            XPC_TYPE_STRING => {
+                let s = v.body.strip_suffix(&[0]).unwrap_or(v.body);
+                format!("\"{}\"", String::from_utf8_lossy(s))
+            }
+            XPC_TYPE_INT64 => format!("{:?}", XpcDecoder::int64(v)),
+            XPC_TYPE_UINT64 => format!("{:?}", XpcDecoder::uint64(v)),
+            XPC_TYPE_BOOL => format!("{:?}", XpcDecoder::bool_val(v)),
+            _ => format!("t={:#x}(n={})", v.kind, v.count),
+        };
+        parts.push(format!("{ks}={vs}"));
+    }
+    parts.join(" ")
 }
 
 /// One-line guest-stderr diagnostic used by trap-path witnesses.
@@ -535,6 +568,53 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
     send_unrouted(process, frame, address, size)
 }
 
+static STANDALONE_BOOTSTRAP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn is_standalone_bootstrap() -> bool {
+    super::vpm_proc::default_bootstrap_gid().is_none_or(|gid| gid.0 == 0)
+}
+
+#[inline]
+pub(crate) fn log_standalone_bootstrap_once(process: &Process) {
+    if !STANDALONE_BOOTSTRAP_LOGGED.swap(true, Ordering::AcqRel) {
+        console_line(
+            process,
+            format_args!("[TUNE] standalone_bootstrap_namespace=1"),
+        );
+    }
+}
+
+pub(crate) fn is_standalone_port(process: &Process, port: u32) -> bool {
+    if port == 0 {
+        return false;
+    }
+    process
+        .xpc
+        .with(|buffers| buffers.pipe_port == port || buffers.connections.contains(&port))
+        .unwrap_or(false)
+}
+
+pub(super) fn queue_mach_service_reply(
+    process: &Process,
+    port: u32,
+    bytes: &[u8],
+    out_of_line: Option<MachOutOfLine>,
+) -> bool {
+    if port == 0 || bytes.len() > MACH_SERVICE_REPLY_CAPACITY {
+        return false;
+    }
+    process
+        .xpc
+        .with(|buffers| {
+            buffers.push_mach_reply(port, ReplySender::Kernel, out_of_line, |dst| {
+                dst[..bytes.len()].copy_from_slice(bytes);
+                bytes.len()
+            })
+        })
+        .unwrap_or(false)
+}
+
 pub(super) fn send_unrouted(
     process: &Process,
     frame: &TrapFrame,
@@ -545,23 +625,317 @@ pub(super) fn send_unrouted(
         return None;
     }
     let remote = frame.arguments[3] as u32;
+    let id = (frame.arguments[4] >> 32) as u32;
+    if !is_standalone_bootstrap() {
+        if remote != 0 && process.ports.has_receive(remote) {
+            return None;
+        }
+        // `/sbin/launchd`, `backboardd`, and all daemons are real: never intercept sends with mock services.
+        if id == 0x7730_3074 || id == 0x7749_4e74 {
+            let info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, remote);
+            console_line(
+                process,
+                format_args!(
+                    "SimSendFail(xpc-unrouted): pid={} id=0x{id:x} remote=0x{remote:x} ({info})",
+                    process.pid
+                ),
+            );
+        }
+        let _ = address;
+        return Some(SEND_INVALID_DEST);
+    }
+
+    let bootstrap_port = process.bootstrap_port.load(Ordering::Acquire);
+    let local = (frame.arguments[3] >> 32) as u32;
+    let Some(read) = process.copy_in else {
+        return Some(INVALID_DATA);
+    };
+    if size > 4096 {
+        if remote != 0 && process.ports.has_receive(remote) {
+            return None;
+        }
+        return Some(SEND_INVALID_DEST);
+    }
+
+    let mut request = [0u8; 4096];
+    if unsafe { read(process.host_context, address, request.as_mut_ptr(), size) } != 0 {
+        return Some(INVALID_DATA);
+    }
+    let req = &request[..size];
+
+    let is_pipe_target = process
+        .xpc
+        .with(|buffers| buffers.pipe_port != 0 && buffers.pipe_port == remote)
+        .unwrap_or(false);
+    if (bootstrap_port != 0 && remote == bootstrap_port) || is_pipe_target {
+        log_standalone_bootstrap_once(process);
+        if id == 0x7730_3074 || id == 0x7749_4e74 {
+            if size >= 32 && word(req, 24).unwrap_or(0) >= 1 {
+                if let Some(pipe) = word(req, 28).filter(|&p| p != 0) {
+                    let _ = process.xpc.with(|buffers| {
+                        buffers.pipe_port = pipe;
+                    });
+                }
+            }
+            if local != 0 {
+                let mut reply_buf = [0u8; 512];
+                if let Some(mut builder) = XpcReplyBuilder::new_simple(&mut reply_buf, local) {
+                    builder.set_message_id(0x2000_0000);
+                    if let Some(len) = builder.finish() {
+                        let _ = process.xpc.with(|buffers| {
+                            buffers.push_reply(local, ReplySender::Bootstrap, |dst| {
+                                dst[..len].copy_from_slice(&reply_buf[..len]);
+                                len
+                            })
+                        });
+                    }
+                }
+            }
+            return Some(0);
+        }
+
+        if let Some(root) = XpcDecoder::parse_root(&req[24..]) {
+            let reply_id: u32 = if id == 207 { 0x3000_0000 } else { 0x2000_0000 };
+            if id == BOOTSTRAP_LOOKUP_PIPE_REQUEST
+                || id == DOMAIN_LOOKUP_PIPE_REQUEST
+                || id == DOMAIN_LOOKUP_ENDPOINT_PIPE_REQUEST
+                || id == 207
+            {
+                let name = XpcDecoder::dictionary_get(root, b"name")
+                    .and_then(XpcDecoder::string)
+                    .unwrap_or("");
+                let service_port = if !name.is_empty() {
+                    process
+                        .bootstrap_namespace
+                        .lookup_or_create_port(name, process)
+                } else {
+                    None
+                };
+                if !name.is_empty() {
+                    console_line(
+                        process,
+                        format_args!(
+                            "[TUNE] standalone_lookup name={} ok={}",
+                            name,
+                            service_port.is_some()
+                        ),
+                    );
+                }
+                if local != 0 {
+                    let mut reply_buf = [0u8; 512];
+                    let len = if let Some(sp) = service_port {
+                        bootstrap_service_reply(&mut reply_buf, local, sp, process.pid, 1)
+                    } else {
+                        bootstrap_lookup_error(&mut reply_buf, local, process)
+                    };
+                    reply_buf[20..24].copy_from_slice(&reply_id.to_le_bytes());
+                    let _ = process.xpc.with(|buffers| {
+                        buffers.push_reply(local, ReplySender::Bootstrap, |dst| {
+                            dst[..len].copy_from_slice(&reply_buf[..len]);
+                            len
+                        })
+                    });
+                }
+                return Some(0);
+            }
+            if id == BOOTSTRAP_CHECK_IN_PIPE_REQUEST || id == DOMAIN_CHECK_IN_PIPE_REQUEST {
+                let name = XpcDecoder::dictionary_get(root, b"name")
+                    .and_then(XpcDecoder::string)
+                    .unwrap_or("");
+                let service_port = if !name.is_empty() {
+                    process
+                        .bootstrap_namespace
+                        .lookup_or_create_port(name, process)
+                } else {
+                    None
+                };
+                if !name.is_empty() {
+                    console_line(
+                        process,
+                        format_args!(
+                            "[TUNE] standalone_lookup name={} ok={}",
+                            name,
+                            service_port.is_some()
+                        ),
+                    );
+                }
+                if local != 0 {
+                    let mut reply_buf = [0u8; 512];
+                    let len = if let Some(sp) = service_port {
+                        bootstrap_checkin_reply(&mut reply_buf, local, sp, process.pid, 1)
+                    } else {
+                        bootstrap_lookup_error(&mut reply_buf, local, process)
+                    };
+                    reply_buf[20..24].copy_from_slice(&reply_id.to_le_bytes());
+                    let _ = process.xpc.with(|buffers| {
+                        buffers.push_reply(local, ReplySender::Bootstrap, |dst| {
+                            dst[..len].copy_from_slice(&reply_buf[..len]);
+                            len
+                        })
+                    });
+                }
+                return Some(0);
+            }
+        } else if id == BOOTSTRAP_USER_SESSIONS_REQUEST
+            || id == BOOTSTRAP_LOOKUP_PIPE_REQUEST
+            || id == DOMAIN_LOOKUP_PIPE_REQUEST
+            || id == DOMAIN_LOOKUP_ENDPOINT_PIPE_REQUEST
+        {
+            return Some(INVALID_DATA);
+        }
+
+        if local != 0 {
+            let mut reply_buf = [0u8; 512];
+            if let Some(mut builder) = XpcReplyBuilder::new_simple(&mut reply_buf, local) {
+                builder.set_message_id(0x2000_0000);
+                if id == BOOTSTRAP_USER_SESSIONS_REQUEST {
+                    let _ = builder.put_bool(b"enabled", false);
+                } else {
+                    let _ = builder.put_int64(b"error", 0);
+                }
+                if let Some(len) = builder.finish() {
+                    let _ = process.xpc.with(|buffers| {
+                        buffers.push_reply(local, ReplySender::Bootstrap, |dst| {
+                            dst[..len].copy_from_slice(&reply_buf[..len]);
+                            len
+                        })
+                    });
+                }
+            }
+        }
+        return Some(0);
+    }
+
+    let is_namespace_port = process.bootstrap_namespace.has_port(remote);
+    if is_namespace_port && (id == 0x7730_3074 || id == 0x7749_4e74) {
+        log_standalone_bootstrap_once(process);
+        if size >= 32 && word(req, 24).unwrap_or(0) >= 1 {
+            if let Some(conn_port) = word(req, 28).filter(|&p| p != 0) {
+                let _ = process.xpc.with(|buffers| {
+                    if !buffers.connections.contains(&conn_port) {
+                        if let Some(slot) = buffers.connections.iter_mut().find(|c| **c == 0) {
+                            *slot = conn_port;
+                        }
+                    }
+                });
+            }
+        }
+        if local != 0 {
+            let mut reply_buf = [0u8; 512];
+            if let Some(mut builder) = XpcReplyBuilder::new_simple(&mut reply_buf, local) {
+                builder.set_message_id(0x2000_0000);
+                if let Some(len) = builder.finish() {
+                    let _ = process.xpc.with(|buffers| {
+                        buffers.push_reply(local, ReplySender::LocalProcess, |dst| {
+                            dst[..len].copy_from_slice(&reply_buf[..len]);
+                            len
+                        })
+                    });
+                }
+            }
+        }
+        return Some(0);
+    }
+
+    let services = process.bootstrap_namespace.all_services();
+    let mut mach_reply_buf = [0u8; MACH_SERVICE_REPLY_CAPACITY];
+    for service in &services {
+        if let Some(result) = service.handle_mach(req, remote, process, &mut mach_reply_buf) {
+            log_standalone_bootstrap_once(process);
+            match result {
+                MachServiceResult::Accepted => return Some(0),
+                MachServiceResult::Reply(len) => {
+                    if local != 0 {
+                        let _ = process.xpc.with(|buffers| {
+                            buffers.push_mach_reply(local, ReplySender::Kernel, None, |dst| {
+                                dst[..len].copy_from_slice(&mach_reply_buf[..len]);
+                                len
+                            })
+                        });
+                        service.mach_reply_queued(id);
+                    }
+                    return Some(0);
+                }
+                MachServiceResult::ReplyWithOutOfLine(len, ool) => {
+                    if local != 0 {
+                        let _ = process.xpc.with(|buffers| {
+                            buffers.push_mach_reply(local, ReplySender::Kernel, Some(ool), |dst| {
+                                dst[..len].copy_from_slice(&mach_reply_buf[..len]);
+                                len
+                            })
+                        });
+                        service.mach_reply_queued(id);
+                    }
+                    return Some(0);
+                }
+            }
+        }
+    }
+
+    let is_known_connection = process
+        .xpc
+        .with(|buffers| buffers.connections.contains(&remote))
+        .unwrap_or(false);
+    if is_namespace_port || is_known_connection {
+        log_standalone_bootstrap_once(process);
+        let handled = process
+            .xpc
+            .with(|buffers| {
+                for service in &services {
+                    if service.can_handle_xpc(&req[24..], remote, process, &buffers.connections) {
+                        let mut reply_buf = [0u8; 512];
+                        if let Some(len) =
+                            service.handle_xpc(&req[24..], local, remote, process, &mut reply_buf)
+                        {
+                            if local != 0 {
+                                buffers.push_reply(local, ReplySender::LocalProcess, |dst| {
+                                    dst[..len].copy_from_slice(&reply_buf[..len]);
+                                    len
+                                });
+                            }
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+        if handled {
+            return Some(0);
+        }
+        if local != 0 {
+            let mut reply_buf = [0u8; 512];
+            let len = if is_standalone_bootstrap() {
+                static UNHANDLED_LOGS: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if UNHANDLED_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    let summary = summarize_xpc_payload(&req[24..]);
+                    console_line(
+                        process,
+                        format_args!(
+                            "[TUNE] standalone_unhandled_xpc id={:#x} remote={:#x} local={:#x} {}",
+                            id, remote, local, summary
+                        ),
+                    );
+                }
+                XpcEncoder::build_connection_invalid_reply(&mut reply_buf, local)
+            } else {
+                XpcEncoder::build_service_unavailable_reply(&mut reply_buf, local)
+            };
+            let _ = process.xpc.with(|buffers| {
+                buffers.push_reply(local, ReplySender::LocalProcess, |dst| {
+                    dst[..len].copy_from_slice(&reply_buf[..len]);
+                    len
+                })
+            });
+        }
+        return Some(0);
+    }
+
     if remote != 0 && process.ports.has_receive(remote) {
         return None;
     }
-    // `/sbin/launchd`, `backboardd`, and all daemons are real: never intercept sends with mock services.
-    let id = (frame.arguments[4] >> 32) as u32;
-    if id == 0x7730_3074 || id == 0x7749_4e74 {
-        let info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, remote);
-        console_line(
-            process,
-            format_args!(
-                "SimSendFail(xpc-unrouted): pid={} id=0x{id:x} remote=0x{remote:x} ({info})",
-                process.pid
-            ),
-        );
-    }
-    let _ = address;
-    return Some(SEND_INVALID_DEST);
+    Some(SEND_INVALID_DEST)
 }
 
 pub(super) fn local_message_waiting(process: &Process, port: u32) -> bool {

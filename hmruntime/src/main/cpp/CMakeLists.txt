@@ -46,10 +46,29 @@ else()
 endif()
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     get_filename_component(HM_CLANG_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(HM_SHORT_SYSROOT "${CMAKE_SYSROOT}")
+    if(CMAKE_HOST_WIN32 AND NOT "${CMAKE_SYSROOT}" STREQUAL "")
+        file(TO_NATIVE_PATH "${CMAKE_SYSROOT}" HM_NATIVE_SYSROOT)
+        execute_process(
+            COMMAND cmd /c for %I in ("${HM_NATIVE_SYSROOT}") do @echo %~sI
+            OUTPUT_VARIABLE HM_SHORT_SYSROOT_RAW
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(NOT "${HM_SHORT_SYSROOT_RAW}" STREQUAL "")
+            file(TO_CMAKE_PATH "${HM_SHORT_SYSROOT_RAW}" HM_SHORT_SYSROOT)
+        endif()
+    endif()
+    if(DEFINED ENV{RUSTFLAGS} AND NOT "$ENV{RUSTFLAGS}" STREQUAL "")
+        set(HM_RUSTFLAGS "$ENV{RUSTFLAGS} -C target-feature=+lse")
+    else()
+        set(HM_RUSTFLAGS "-C target-feature=+lse")
+    endif()
     list(APPEND HM_RUST_ENV
         "CC_aarch64_unknown_linux_ohos=${HM_CLANG_DIR}/clang"
-        "CFLAGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=${CMAKE_SYSROOT}"
-        "AR_aarch64_unknown_linux_ohos=${CMAKE_AR}")
+        "CFLAGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=${HM_SHORT_SYSROOT}"
+        "AR_aarch64_unknown_linux_ohos=${CMAKE_AR}"
+        "RUSTFLAGS=${HM_RUSTFLAGS}")
 endif()
 add_custom_command(OUTPUT "${HM_RUST_LIBRARY}"
     COMMAND "${CMAKE_COMMAND}" -E env ${HM_RUST_ENV}
@@ -205,6 +224,7 @@ if(NOT DEFINED ENV{HM_CA_NO_PENDING_BITMAP})
 endif()
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     target_compile_definitions(harmonios PRIVATE HM_HAS_AOT_TARGET=1 HM_HAS_IOS_CACHE=1 HM_HAS_DYNAMIC_IOS_BOOT=1)
+    target_compile_options(harmonios PRIVATE -O3 -march=armv8.2-a+lse+dotprod+rcpc)
 endif()
 if(DEFINED HM_DARWIN_DIR)
     target_include_directories(harmonios PRIVATE "${HM_DARWIN_DIR}")

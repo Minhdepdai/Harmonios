@@ -78,15 +78,27 @@ class SimulatorHardwareBridgeImpl {
   private btClassicListener: BtClassicDeviceListener | undefined = undefined;
   private btLeScanning: boolean = false;
   private btClassicScanning: boolean = false;
+  private btLeScanWarned: boolean = false;
+  private btScanGuardLogged: boolean = false;
+  private btStateEmitted: boolean = false;
+  private lastBleScanFailMs: number = 0;
+  private readonly emptyArrayBuffer: ArrayBuffer = new ArrayBuffer(0);
   private wifiReportListener: WifiReportListener | undefined = undefined;
   private wifiScanListener: WifiScanLinesListener | undefined = undefined;
   private wifiSubscribed: boolean = false;
   private lastWifiScanMs: number = 0;
+  private wifiScanTimerId: number = -1;
+  private lastWifiReport: HostWifiReport | undefined = undefined;
+  private lastWifiScanLines: string | undefined = undefined;
   private locListener: LocationFixListener | undefined = undefined;
   private locSubscribed: boolean = false;
   private lastGeocodedLat: number = 0;
   private lastGeocodedLon: number = 0;
   private hasGeocoded: boolean = false;
+  private geocodeInFlight: boolean = false;
+  private lastGeocodeAttemptMs: number = 0;
+  private geocodeBackoffMs: number = 10000;
+  private lastGeocodeWarnMs: number = 0;
   private lastFix: HostLocationFix | undefined = undefined;
   private accelSubscribed: boolean = false;
   private gyroSubscribed: boolean = false;
@@ -106,6 +118,13 @@ class SimulatorHardwareBridgeImpl {
   private lastGy: number = 0;
   private lastGz: number = 0;
   private lastMotionEmitMs: number = 0;
+  private hasEmittedMotion: boolean = false;
+  private lastEmittedAx: number = 0;
+  private lastEmittedAy: number = 0;
+  private lastEmittedAz: number = 0;
+  private lastEmittedGx: number = 0;
+  private lastEmittedGy: number = 0;
+  private lastEmittedGz: number = 0;
 
   private readonly onAccelData = (data: sensor.AccelerometerResponse): void => {
     const g = 9.80665;
@@ -171,12 +190,38 @@ class SimulatorHardwareBridgeImpl {
   }
 
   private emitMotionIfDue(): void {
+    const listener = this.motionListener;
+    if (!listener) {
+      return;
+    }
     const now = Date.now();
     if (now - this.lastMotionEmitMs < 50) {
       return;
     }
+    const ax = this.lastAx;
+    const ay = this.lastAy;
+    const az = this.lastAz;
+    const gx = this.lastGx;
+    const gy = this.lastGy;
+    const gz = this.lastGz;
+    if (this.hasEmittedMotion &&
+        Math.abs(ax - this.lastEmittedAx) < 0.002 &&
+        Math.abs(ay - this.lastEmittedAy) < 0.002 &&
+        Math.abs(az - this.lastEmittedAz) < 0.002 &&
+        Math.abs(gx - this.lastEmittedGx) < 0.002 &&
+        Math.abs(gy - this.lastEmittedGy) < 0.002 &&
+        Math.abs(gz - this.lastEmittedGz) < 0.002) {
+      return;
+    }
     this.lastMotionEmitMs = now;
-    this.motionListener?.(this.lastAx, this.lastAy, this.lastAz, this.lastGx, this.lastGy, this.lastGz);
+    this.hasEmittedMotion = true;
+    this.lastEmittedAx = ax;
+    this.lastEmittedAy = ay;
+    this.lastEmittedAz = az;
+    this.lastEmittedGx = gx;
+    this.lastEmittedGy = gy;
+    this.lastEmittedGz = gz;
+    listener(ax, ay, az, gx, gy, gz);
   }
 
   startMotionSensors(onOrientation: OrientationListener, onMotion: MotionListener): void {
@@ -203,6 +248,11 @@ class SimulatorHardwareBridgeImpl {
   stopMotionSensors(): void {
     this.orientListener = undefined;
     this.motionListener = undefined;
+    this.hasFilteredAccel = false;
+    this.pendingOrientation = 0;
+    this.pendingOrientationSinceMs = 0;
+    this.hasEmittedMotion = false;
+    this.lastMotionEmitMs = 0;
     if (this.accelSubscribed) {
       try {
         sensor.off(sensor.SensorId.ACCELEROMETER, this.onAccelData);
@@ -232,7 +282,7 @@ class SimulatorHardwareBridgeImpl {
       }
       const rssi = Number.isFinite(r.rssi) ? Math.round(r.rssi) : -60;
       const connectable = r.connectable !== false;
-      const data = r.data ?? new ArrayBuffer(0);
+      const data = r.data ?? this.emptyArrayBuffer;
       this.btLeAdvListener(r.deviceId, 0, connectable, rssi, data);
     }
   };
@@ -276,11 +326,17 @@ class SimulatorHardwareBridgeImpl {
   };
 
   private readonly onHostWifiStateChange = (_state: number): void => {
+    if (!this.wifiReportListener && !this.wifiScanListener) {
+      return;
+    }
     this.refreshHostWifiState();
     this.refreshHostWifiScans();
   };
 
   private readonly onHostWifiConnChange = (_state: number): void => {
+    if (!this.wifiReportListener && !this.wifiScanListener) {
+      return;
+    }
     this.refreshHostWifiState();
     this.refreshHostWifiScans();
   };
@@ -398,7 +454,9 @@ class SimulatorHardwareBridgeImpl {
         locatingTimeoutMs: 10000,
       };
       geoLocationManager.getCurrentLocation(req).then((loc: geoLocationManager.Location) => {
-        this.handleHostLocation(loc);
+        if (this.locListener) {
+          this.handleHostLocation(loc);
+        }
       }).catch((err: Error) => {
         hilog.warn(DOMAIN, TAG, 'getCurrentLocation failed: %{public}s', err?.message ?? String(err));
       });
@@ -431,6 +489,9 @@ class SimulatorHardwareBridgeImpl {
   }
 
   private handleHostLocation(loc: geoLocationManager.Location): void {
+    if (!this.locListener) {
+      return;
+    }
     if (!Number.isFinite(loc.latitude) || !Number.isFinite(loc.longitude)) {
       return;
     }
@@ -451,18 +512,32 @@ class SimulatorHardwareBridgeImpl {
       street: prev?.street ?? '',
       postalCode: prev?.postalCode ?? '',
     };
+    const sameFix = prev !== undefined &&
+      fix.latitude === prev.latitude &&
+      fix.longitude === prev.longitude &&
+      fix.altitude === prev.altitude &&
+      fix.accuracy === prev.accuracy &&
+      fix.speed === prev.speed &&
+      fix.direction === prev.direction &&
+      fix.timestampMs === prev.timestampMs;
     this.lastFix = fix;
-    hilog.info(DOMAIN, TAG, 'Host location fix: lat=%{public}f lon=%{public}f acc=%{public}f',
-      fix.latitude, fix.longitude, fix.accuracy);
-    this.locListener?.(fix);
+    if (!sameFix) {
+      hilog.info(DOMAIN, TAG, 'Host location fix: lat=%{public}f lon=%{public}f acc=%{public}f',
+        fix.latitude, fix.longitude, fix.accuracy);
+      this.locListener?.(fix);
+    }
 
     const moved = !this.hasGeocoded ||
       Math.abs(fix.latitude - this.lastGeocodedLat) > 0.004 ||
       Math.abs(fix.longitude - this.lastGeocodedLon) > 0.004;
-    if (moved) {
+    const now = Date.now();
+    if (moved && !this.geocodeInFlight &&
+        (this.lastGeocodeAttemptMs === 0 || now - this.lastGeocodeAttemptMs >= this.geocodeBackoffMs)) {
       this.lastGeocodedLat = fix.latitude;
       this.lastGeocodedLon = fix.longitude;
       this.hasGeocoded = true;
+      this.lastGeocodeAttemptMs = now;
+      this.geocodeInFlight = true;
       try {
         if (geoLocationManager.isGeocoderAvailable()) {
           geoLocationManager.getAddressesFromLocation({
@@ -470,6 +545,8 @@ class SimulatorHardwareBridgeImpl {
             longitude: fix.longitude,
             maxItems: 1,
           }).then((addrs: Array<geoLocationManager.GeoAddress>) => {
+            this.geocodeInFlight = false;
+            this.geocodeBackoffMs = 10000;
             if (!addrs || addrs.length === 0) return;
             const a = addrs[0];
             const updated: HostLocationFix = {
@@ -493,15 +570,31 @@ class SimulatorHardwareBridgeImpl {
               updated.city, updated.state, updated.country, updated.countryCode);
             this.locListener?.(updated);
           }).catch((err: Error) => {
-            hilog.warn(DOMAIN, TAG, 'getAddressesFromLocation failed: %{public}s', err?.message ?? String(err));
+            this.geocodeInFlight = false;
+            this.geocodeBackoffMs = Math.min(this.geocodeBackoffMs * 2, 120000);
+            const warnNow = Date.now();
+            if (warnNow - this.lastGeocodeWarnMs >= 30000) {
+              this.lastGeocodeWarnMs = warnNow;
+              hilog.warn(DOMAIN, TAG, 'getAddressesFromLocation failed: %{public}s', err?.message ?? String(err));
+              hilog.info(DOMAIN, TAG, '[TUNE] geocode_backoff_ms=%{public}d', this.geocodeBackoffMs);
+            }
           });
+        } else {
+          this.geocodeInFlight = false;
+          this.geocodeBackoffMs = Math.min(this.geocodeBackoffMs * 2, 120000);
+          hilog.info(DOMAIN, TAG, '[TUNE] geocode_backoff_ms=%{public}d', this.geocodeBackoffMs);
         }
-      } catch (_) {}
+      } catch (_) {
+        this.geocodeInFlight = false;
+        this.geocodeBackoffMs = Math.min(this.geocodeBackoffMs * 2, 120000);
+        hilog.info(DOMAIN, TAG, '[TUNE] geocode_backoff_ms=%{public}d', this.geocodeBackoffMs);
+      }
     }
   }
 
   startBluetoothObserver(listener: BluetoothStateListener): void {
     this.btListener = listener;
+    this.btStateEmitted = false;
     this.refreshHostBluetoothState();
     if (!this.btSubscribed) {
       try {
@@ -515,6 +608,10 @@ class SimulatorHardwareBridgeImpl {
 
   stopBluetoothObserver(): void {
     this.btListener = undefined;
+    this.btStateEmitted = false;
+    this.btScanGuardLogged = false;
+    this.btLeScanWarned = false;
+    this.lastBleScanFailMs = 0;
     this.setBluetoothScanDemand(0);
     this.btLeAdvListener = undefined;
     this.btClassicListener = undefined;
@@ -535,21 +632,56 @@ class SimulatorHardwareBridgeImpl {
   }
 
   setBluetoothScanDemand(wantBits: number): void {
-    const wantLe = (wantBits & 1) !== 0 && this.btGranted && this.btPoweredOn;
-    const wantClassic = (wantBits & 2) !== 0 && this.btGranted && this.btPoweredOn;
+    let hostBtOn = this.btPoweredOn;
+    if ((wantBits & 3) !== 0) {
+      try {
+        const st = access.getState();
+        hostBtOn =
+          st === access.BluetoothState.STATE_ON ||
+          st === access.BluetoothState.STATE_BLE_ON;
+        if (hostBtOn !== this.btPoweredOn) {
+          this.updateBluetoothFromHostState(st);
+        }
+      } catch (_) {
+        hostBtOn = false;
+      }
+    }
+    const wantLe = (wantBits & 1) !== 0 && this.btGranted && hostBtOn;
+    const wantClassic = (wantBits & 2) !== 0 && this.btGranted && hostBtOn;
+    if ((wantBits & 3) !== 0 && (!this.btGranted || !hostBtOn)) {
+      if (!this.btScanGuardLogged) {
+        this.btScanGuardLogged = true;
+        hilog.info(DOMAIN, TAG, '[TUNE] ble_scan_guarded granted=%{public}s hostBtOn=%{public}s wantBits=%{public}d',
+          String(this.btGranted), String(hostBtOn), wantBits);
+      }
+    } else if (wantLe || wantClassic) {
+      this.btScanGuardLogged = false;
+    }
     if (wantLe !== this.btLeScanning) {
       if (wantLe) {
-        try {
-          ble.on('BLEDeviceFind', this.onHostBleDeviceFind);
-          ble.startBLEScan([], {
-            interval: 500,
-            dutyMode: ble.ScanDuty.SCAN_MODE_LOW_LATENCY,
-            matchMode: ble.MatchMode.MATCH_MODE_AGGRESSIVE,
-          });
-          this.btLeScanning = true;
-          hilog.info(DOMAIN, TAG, 'BLE scan started');
-        } catch (err) {
-          hilog.warn(DOMAIN, TAG, 'ble.startBLEScan failed: %{public}s', String(err));
+        const now = Date.now();
+        if (this.lastBleScanFailMs === 0 || now - this.lastBleScanFailMs >= 15000) {
+          try {
+            ble.on('BLEDeviceFind', this.onHostBleDeviceFind);
+            ble.startBLEScan([], {
+              interval: 500,
+              dutyMode: ble.ScanDuty.SCAN_MODE_LOW_LATENCY,
+              matchMode: ble.MatchMode.MATCH_MODE_AGGRESSIVE,
+            });
+            this.btLeScanning = true;
+            this.btLeScanWarned = false;
+            this.lastBleScanFailMs = 0;
+            hilog.info(DOMAIN, TAG, 'BLE scan started');
+          } catch (err) {
+            this.lastBleScanFailMs = now;
+            try {
+              ble.off('BLEDeviceFind', this.onHostBleDeviceFind);
+            } catch (_) {}
+            if (!this.btLeScanWarned) {
+              this.btLeScanWarned = true;
+              hilog.warn(DOMAIN, TAG, 'ble.startBLEScan failed: %{public}s', String(err));
+            }
+          }
         }
       } else {
         try {
@@ -641,6 +773,12 @@ class SimulatorHardwareBridgeImpl {
   stopWifiObserver(): void {
     this.wifiReportListener = undefined;
     this.wifiScanListener = undefined;
+    this.lastWifiReport = undefined;
+    this.lastWifiScanLines = undefined;
+    if (this.wifiScanTimerId !== -1) {
+      clearTimeout(this.wifiScanTimerId);
+      this.wifiScanTimerId = -1;
+    }
     if (this.wifiSubscribed) {
       try {
         wifiManager.off('wifiStateChange', this.onHostWifiStateChange);
@@ -683,7 +821,19 @@ class SimulatorHardwareBridgeImpl {
         hilog.warn(DOMAIN, TAG, 'wifiManager.getLinkedInfoSync failed: %{public}s', String(err));
       }
     }
-    this.wifiReportListener?.({
+    const prev = this.lastWifiReport;
+    if (prev !== undefined &&
+        prev.powered === powered &&
+        prev.associated === associated &&
+        prev.rssi === rssi &&
+        prev.frequency === frequency &&
+        prev.linkSpeed === linkSpeed &&
+        prev.security === security &&
+        prev.ssid === ssid &&
+        prev.bssid === bssid) {
+      return;
+    }
+    const report: HostWifiReport = {
       powered,
       associated,
       rssi,
@@ -692,13 +842,18 @@ class SimulatorHardwareBridgeImpl {
       security,
       ssid,
       bssid,
-    });
+    };
+    this.lastWifiReport = report;
+    this.wifiReportListener?.(report);
   }
 
   refreshHostWifiScans(): void {
     try {
       if (!wifiManager.isWifiActive()) {
-        this.wifiScanListener?.('');
+        if (this.lastWifiScanLines !== '') {
+          this.lastWifiScanLines = '';
+          this.wifiScanListener?.('');
+        }
         return;
       }
       const list = wifiManager.getScanInfoList();
@@ -715,8 +870,12 @@ class SimulatorHardwareBridgeImpl {
         const bssid = ap.bssid ?? '00:00:00:00:00:00';
         lines.push(`${rssi}\t${freq}\t${sec}\t${bssid}\t${cleanSsid}`);
       }
-      hilog.info(DOMAIN, TAG, 'Host Wi-Fi scan list count=%{public}d', lines.length);
-      this.wifiScanListener?.(lines.join('\n'));
+      const joined = lines.join('\n');
+      if (joined !== this.lastWifiScanLines) {
+        this.lastWifiScanLines = joined;
+        hilog.info(DOMAIN, TAG, 'Host Wi-Fi scan list count=%{public}d', lines.length);
+        this.wifiScanListener?.(joined);
+      }
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'wifiManager.getScanInfoList failed: %{public}s', String(err));
     }
@@ -739,8 +898,14 @@ class SimulatorHardwareBridgeImpl {
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'wifiManager.startScan failed: %{public}s', String(err));
     }
-    setTimeout(() => {
-      this.refreshHostWifiScans();
+    if (this.wifiScanTimerId !== -1) {
+      clearTimeout(this.wifiScanTimerId);
+    }
+    this.wifiScanTimerId = setTimeout(() => {
+      this.wifiScanTimerId = -1;
+      if (this.wifiScanListener) {
+        this.refreshHostWifiScans();
+      }
     }, 2500);
   }
 
@@ -768,20 +933,23 @@ class SimulatorHardwareBridgeImpl {
     const poweredOn =
       state === access.BluetoothState.STATE_ON ||
       state === access.BluetoothState.STATE_BLE_ON;
-    this.btPoweredOn = poweredOn;
+    let cbState = CB_STATE_POWERED_OFF;
     if (poweredOn) {
-      this.btCbState = CB_STATE_POWERED_ON;
+      cbState = CB_STATE_POWERED_ON;
     } else if (
       state === access.BluetoothState.STATE_TURNING_ON ||
       state === access.BluetoothState.STATE_BLE_TURNING_ON ||
       state === access.BluetoothState.STATE_TURNING_OFF ||
       state === access.BluetoothState.STATE_BLE_TURNING_OFF
     ) {
-      this.btCbState = CB_STATE_RESETTING;
-    } else {
-      this.btCbState = CB_STATE_POWERED_OFF;
+      cbState = CB_STATE_RESETTING;
     }
-    this.btListener?.(this.btCbState, this.btPoweredOn);
+    if (!this.btStateEmitted || cbState !== this.btCbState || poweredOn !== this.btPoweredOn) {
+      this.btPoweredOn = poweredOn;
+      this.btCbState = cbState;
+      this.btStateEmitted = true;
+      this.btListener?.(this.btCbState, this.btPoweredOn);
+    }
   }
 }
 

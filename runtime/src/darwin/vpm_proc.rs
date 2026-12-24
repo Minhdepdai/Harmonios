@@ -3123,6 +3123,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.SensorKitALSHelper",
         "com.apple.facemetricsd",
         "com.apple.nearbyd",
+        "com.apple.findmy.findmybeaconingd",
         "com.apple.wirelessinsightsd",
         "com.apple.accessoryd",
         "com.apple.caraccessoryd",

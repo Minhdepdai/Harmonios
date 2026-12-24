@@ -132,6 +132,136 @@ bool hm_metal_objc_swapchain_is_landscape();
 
 namespace {
 
+#if defined(__linux__) || defined(__OHOS__)
+struct CpuTopology {
+    bool valid = false;
+    cpu_set_t littleSet{};
+    cpu_set_t perfSet{};
+    cpu_set_t primeSet{};
+};
+
+bool ReadSysfsPositiveLong(const char *path, long &out) {
+    std::ifstream in(path);
+    if (!in.is_open()) return false;
+    long val = 0;
+    if (!(in >> val) || val <= 0) return false;
+    out = val;
+    return true;
+}
+
+const CpuTopology &GetCpuTopology() {
+    static CpuTopology s_topo;
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpus <= 0) return;
+        const long limit = std::min<long>(ncpus, CPU_SETSIZE);
+        std::vector<long> caps(static_cast<size_t>(limit), 0);
+
+        auto probeSysfs = [&](const char *suffix) -> bool {
+            long minVal = -1;
+            long maxVal = -1;
+            long readable = 0;
+            std::fill(caps.begin(), caps.end(), 0);
+            for (long c = 0; c < limit; ++c) {
+                char path[128];
+                std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/%s", c, suffix);
+                long val = 0;
+                if (ReadSysfsPositiveLong(path, val)) {
+                    caps[static_cast<size_t>(c)] = val;
+                    if (minVal < 0 || val < minVal) minVal = val;
+                    if (val > maxVal) maxVal = val;
+                    ++readable;
+                }
+            }
+            if (readable > 0 && minVal < maxVal) {
+                CPU_ZERO(&s_topo.littleSet);
+                CPU_ZERO(&s_topo.perfSet);
+                CPU_ZERO(&s_topo.primeSet);
+                for (long c = 0; c < limit; ++c) {
+                    const long val = caps[static_cast<size_t>(c)];
+                    if (val <= 0) continue;
+                    if (val == minVal) {
+                        CPU_SET(static_cast<int>(c), &s_topo.littleSet);
+                    } else {
+                        CPU_SET(static_cast<int>(c), &s_topo.perfSet);
+                    }
+                    if (val == maxVal) {
+                        CPU_SET(static_cast<int>(c), &s_topo.primeSet);
+                    }
+                }
+                s_topo.valid = true;
+                return true;
+            }
+            return false;
+        };
+
+        if (!probeSysfs("cpu_capacity") &&
+            !probeSysfs("cpufreq/cpuinfo_max_freq") &&
+            ncpus >= 8) {
+            CPU_ZERO(&s_topo.littleSet);
+            CPU_ZERO(&s_topo.perfSet);
+            for (long c = 0; c < 4 && c < limit; ++c) {
+                CPU_SET(static_cast<int>(c), &s_topo.littleSet);
+            }
+            for (long c = 4; c < limit; ++c) {
+                CPU_SET(static_cast<int>(c), &s_topo.perfSet);
+            }
+            s_topo.primeSet = s_topo.perfSet;
+            s_topo.valid = true;
+        }
+        auto fmtSet = [&](const cpu_set_t &cs) -> std::string {
+            std::string out;
+            for (long c = 0; c < limit; ++c) {
+                if (CPU_ISSET(static_cast<int>(c), &cs)) {
+                    if (!out.empty()) out += ',';
+                    out += std::to_string(c);
+                }
+            }
+            return out;
+        };
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "[TUNE] cpu_topo little=[%{public}s] perf=[%{public}s] prime=[%{public}s]",
+            fmtSet(s_topo.littleSet).c_str(),
+            fmtSet(s_topo.perfSet).c_str(),
+            fmtSet(s_topo.primeSet).c_str());
+    });
+    return s_topo;
+}
+#endif
+
+void SetCurrentThreadQos(int level) {
+#if defined(__linux__) || defined(__OHOS__)
+    using SetQosFn = int (*)(int);
+    static SetQosFn s_setQos = []() -> SetQosFn {
+        if (void *lib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+            return reinterpret_cast<SetQosFn>(dlsym(lib, "OH_QoS_SetThreadQoS"));
+        }
+        return nullptr;
+    }();
+    if (s_setQos) {
+        (void)s_setQos(level);
+    }
+#else
+    (void)level;
+#endif
+}
+
+void PinBgThreadToLittleAndLowQos() {
+#if defined(__linux__) || defined(__OHOS__)
+    const CpuTopology &topo = GetCpuTopology();
+    if (topo.valid) {
+        (void)sched_setaffinity(0, sizeof(topo.littleSet), &topo.littleSet);
+    }
+    SetCurrentThreadQos(0);
+#endif
+    static std::atomic<bool> s_loggedBgLittleQos {false};
+    if (!s_loggedBgLittleQos.exchange(true, std::memory_order_relaxed)) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "[TUNE] bg_threads_little_qos=1");
+    }
+}
+
 struct SpawnJob {
     uint32_t pid = 0;
     uint32_t ppid = 0;
@@ -1313,6 +1443,7 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
 #if defined(__linux__) || defined(__OHOS__)
     prctl(PR_SET_NAME, "hm_slot_prewarm", 0, 0, 0);
 #endif
+    PinBgThreadToLittleAndLowQos();
     bool loweredPriority = false;
     bool bootBurstDone = false;
     size_t savedCount = HmDataPager::RecordedHotClusterCount();
@@ -2423,50 +2554,37 @@ void RunVirtualProcessThread(SpawnJob job)
                     arg1.find("localizationswitcherd") != std::string::npos ||
                     arg1.find("iconservices") != std::string::npos ||
                     arg1.find("PosterBoard") != std::string::npos)));
-        auto pinCores = [](long startCore, long endCore) {
+        enum class CpuTier { Little, Perf, Prime };
+        auto pinCores = [](CpuTier tier) {
 #if defined(__linux__) || defined(__OHOS__)
-            const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-            if (ncpus >= 8 && startCore < endCore) {
-                cpu_set_t cpuset;
-                CPU_ZERO(&cpuset);
-                for (long c = startCore; c < endCore && c < ncpus && c < CPU_SETSIZE; ++c) {
-                    CPU_SET(static_cast<int>(c), &cpuset);
-                }
-                (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
+            const CpuTopology &topo = GetCpuTopology();
+            if (topo.valid) {
+                const cpu_set_t &target =
+                    (tier == CpuTier::Little) ? topo.littleSet :
+                    (tier == CpuTier::Prime) ? topo.primeSet : topo.perfSet;
+                (void)sched_setaffinity(0, sizeof(target), &target);
             }
 #else
-            (void)startCore;
-            (void)endCore;
+            (void)tier;
 #endif
         };
         if (isBackboard || isSpringBoard || isAssistiveTouch) {
             (void)setpriority(PRIO_PROCESS, 0, 1);
-            pinCores(4, CPU_SETSIZE);
+            pinCores(CpuTier::Perf);
             // Match Metal/CADisplayLink threads (QOS_USER_INTERACTIVE=5) so
             // backboardd, SpringBoard, and assistivetouchd are never preempted
             // by background daemons or user-app animations.
-            {
-                using SetQosFn = int (*)(int);
-                static SetQosFn s_setQos = []() -> SetQosFn {
-                    if (void *lib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
-                        return reinterpret_cast<SetQosFn>(dlsym(lib, "OH_QoS_SetThreadQoS"));
-                    }
-                    return nullptr;
-                }();
-                if (s_setQos) {
-                    (void)s_setQos(5);
-                }
-            }
+            SetCurrentThreadQos(5);
         } else if (isLaunchd ||
             (isPromotedByXpc && !isSpotlight) || isBootCritical) {
             (void)setpriority(PRIO_PROCESS, 0, 2);
-            pinCores(4, CPU_SETSIZE);
+            pinCores(CpuTier::Perf);
         } else if (isSpotlight) {
             // Spotlight runs background indexing at ~40% CPU; keep it on
             // efficiency cores below SpringBoard/backboardd so it never
             // steals perf cores during 120Hz animations.
             (void)setpriority(PRIO_PROCESS, 0, 10);
-            pinCores(0, 4);
+            pinCores(CpuTier::Little);
         } else if (isInteractiveUserApp || isUiAppLauncher) {
             // During home-screen launch animations (~450ms), run new user app
             // startup on efficiency cores at nice +8 so backboardd and
@@ -2476,13 +2594,14 @@ void RunVirtualProcessThread(SpawnJob job)
             const bool homeReady = g_prewarmHomeReady.load(std::memory_order_acquire);
             if (homeReady) {
                 (void)setpriority(PRIO_PROCESS, 0, 8);
-                pinCores(0, 4);
+                pinCores(CpuTier::Little);
                 if (isInteractiveUserApp) {
 #if defined(__linux__) || defined(__OHOS__)
+                    owner->session.workerPerfBoostReady->store(false, std::memory_order_release);
+                    auto boostReady = owner->session.workerPerfBoostReady;
                     const pid_t appTid = static_cast<pid_t>(syscall(SYS_gettid));
                     const uint32_t appPid = job.pid;
-                    const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-                    std::thread([&sim, appPid, appTid, ncpus]() {
+                    std::thread([&sim, boostReady, appPid, appTid]() {
                         std::this_thread::sleep_for(std::chrono::milliseconds(600));
                         {
                             std::lock_guard<std::mutex> lock(sim.mutex);
@@ -2490,30 +2609,33 @@ void RunVirtualProcessThread(SpawnJob job)
                                 return;
                             }
                         }
+                        boostReady->store(true, std::memory_order_release);
                         (void)setpriority(PRIO_PROCESS, static_cast<id_t>(appTid), 2);
-                        if (ncpus >= 8) {
-                            cpu_set_t perfCores;
-                            CPU_ZERO(&perfCores);
-                            for (long c = 4; c < ncpus && c < CPU_SETSIZE; ++c) {
-                                CPU_SET(static_cast<int>(c), &perfCores);
-                            }
-                            (void)sched_setaffinity(appTid, sizeof(perfCores), &perfCores);
+                        const CpuTopology &topo = GetCpuTopology();
+                        if (topo.valid) {
+                            (void)sched_setaffinity(appTid, sizeof(topo.perfSet), &topo.perfSet);
                         }
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                            "[TUNE] user_app_perf_boost pid=%{public}u tid=%{public}ld",
+                            appPid, static_cast<long>(appTid));
                     }).detach();
 #endif
                 }
             } else {
                 (void)setpriority(PRIO_PROCESS, 0, 4);
+                if (isInteractiveUserApp) {
+                    SetCurrentThreadQos(5);
+                }
             }
         } else if (isWallpaperOrWidget) {
             (void)setpriority(PRIO_PROCESS, 0, 6);
-            pinCores(0, 4);
+            pinCores(CpuTier::Little);
         } else if (isAppex) {
             (void)setpriority(PRIO_PROCESS, 0, 14);
-            pinCores(0, 4);
+            pinCores(CpuTier::Little);
         } else {
             (void)setpriority(PRIO_PROCESS, 0, 5);
-            pinCores(0, 4);
+            pinCores(CpuTier::Little);
         }
         // Use configurable cluster size (default 128 pages = 2 MiB) for long-lived
         // processes to keep VMA count low, but use small 4-page (64 KiB) clusters
@@ -2556,7 +2678,9 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         hm_cache_set_data_cluster_pages(owner->cache, cfgClusterPages);
         hm_cache_set_data_ephemeral_anon(owner->cache, isTransientHelper && !usedPrewarmedSlot);
-        hm_cache_set_data_foreground(owner->cache, isFastMemfdApp);
+        const bool isProtectedForeground =
+            isSpringBoard || isBackboard || isAssistiveTouch || isLaunchd || isForegroundApp;
+        hm_cache_set_data_foreground(owner->cache, isProtectedForeground);
         if (job.pid == 1) {
             EnsurePrewarmThreadStarted(iosRoot);
         }
@@ -3076,6 +3200,11 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             }
             EnsureCacheLinksInIosRoot(sim.config.iosRoot, sim.config.hostFilesDir);
             hm_vpm_hw_init();
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "[TUNE] isa=armv8.2-a+lse+dotprod+rcpc rust_lse=1");
+#if defined(__linux__) || defined(__OHOS__)
+            (void)GetCpuTopology();
+#endif
             sim.targetByGuestPath.clear();
             if (!LoadSystemTargetManifestLocked(sim, bootErr)) {
                 sim.bootError = bootErr;
@@ -3099,6 +3228,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             sim.running = true;
             sim.booting = false;
         }
+        // Tracked outside sim.mutex for lock-free/signal-safe checks.
+        extern std::atomic<bool> gVpmSimulatorActive;
+        gVpmSimulatorActive.store(true, std::memory_order_release);
 
         const std::string shmDir = (cfg.hostFilesDir.empty() ? cfg.iosRoot : cfg.hostFilesDir) + "/sim-shm";
         EnsureDirRecursive(shmDir);
@@ -3153,6 +3285,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         const std::string vkCacheDir = (cfg.hostFilesDir.empty() ? cfg.iosRoot : cfg.hostFilesDir) + "/vk_cache";
         EnsureDirRecursive(vkCacheDir);
         hm_vulkan_set_cache_dir(vkCacheDir.c_str());
+        // Initialize the shared Vulkan MTLDevice synchronously BEFORE launchd/VPM arenas
+        // reserve hundreds of GB of virtual address space: Maleoon hvgr_v200's
+        // `process create 4g` fails with VK_ERROR_OUT_OF_HOST_MEMORY if called after
+        // guest VA arenas fragment the 39-bit address space.
+        const uint64_t prewarmedVkDev = hm_metal_objc_device_create();
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "[TUNE] vk_prewarm_eager=1 ok=%{public}d", prewarmedVkDev ? 1 : 0);
 
         const std::string overlayPath = ResolveOverlayLibraryPath(overlaySo);
         if (!overlayPath.empty()) {
@@ -3222,21 +3361,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         }
         hm_vpm_register_process(1, 0, 0, 0, "/sbin/launchd");
         sim.totalSpawns.store(1, std::memory_order_relaxed);
-        // Pre-initialize shared Vulkan device & internal shaders in parallel
-        // with early launchd helpers so SpringBoard doesn't pay ~360 ms on its
-        // main thread.
-        std::thread([]() {
-#if defined(__linux__) || defined(__OHOS__)
-            prctl(PR_SET_NAME, "hm:vk_prewarm", 0, 0, 0);
-#endif
-            (void)hm_metal_objc_device_create();
-        }).detach();
         std::thread(RunVirtualProcessThread, std::move(launchdJob)).detach();
         std::thread([]() {
             (void)setpriority(PRIO_PROCESS, 0, 19);
 #if defined(__linux__) || defined(__OHOS__)
             prctl(PR_SET_NAME, "hm:simmon", 0, 0, 0);
 #endif
+            PinBgThreadToLittleAndLowQos();
             hm::probe::InstallSampleSignalHandler();
             for (int round = 1;; ++round) {
                 std::this_thread::sleep_for(std::chrono::seconds(8));
@@ -3332,8 +3463,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                             }
                         }
 
-                        // Pass C: Proactive pressure reclaim (RSS >= 3400MB, VMAs >= 46000, or procs >= 52).
-                        const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || s.liveProcs.size() >= 52);
+                        // Pass C: Proactive pressure reclaim (RSS >= 2400MB, VMAs >= 38000, or procs >= 46).
+                        const bool underPressure = (rssMb >= 2400 || vmas >= 38000 || s.liveProcs.size() >= 46);
                         if (underPressure && victims.size() < 2) {
                             std::vector<std::tuple<int, uint64_t, uint32_t, const char *, std::string>> cands;
                             for (const auto &[pid, rec] : s.liveProcs) {
@@ -3347,10 +3478,10 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
-                                           (rssMb >= 3600 || vmas >= 48000) &&
+                                           (rssMb >= 2600 || vmas >= 40000) &&
                                            rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(1, rec.backgroundedNs, pid, "pressure-bg-app", rec.executable);
-                                } else if ((rssMb >= 3700 || vmas >= 50000) &&
+                                } else if ((rssMb >= 2800 || vmas >= 42000) &&
                                            (rec.executable.find("PosterBoard") != std::string::npos ||
                                             rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                             rec.executable.find("Spotlight") != std::string::npos ||
@@ -3359,8 +3490,15 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                 }
                             }
                             std::sort(cands.begin(), cands.end());
+                            size_t passCEvicted = 0;
                             for (size_t i = 0; i < cands.size() && victims.size() < 2; ++i) {
                                 victims.push_back({std::get<2>(cands[i]), std::get<3>(cands[i]), std::get<4>(cands[i])});
+                                ++passCEvicted;
+                            }
+                            if (passCEvicted > 0) {
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                                    "[TUNE] pass_c_reclaim rssMb=%{public}llu vmas=%{public}zu procs=%{public}zu evicted=%{public}zu",
+                                    static_cast<unsigned long long>(rssMb), vmas, liveCount, passCEvicted);
                             }
                         }
                         s.lifecycleEvictions += victims.size();
@@ -3809,6 +3947,25 @@ std::string hm_ios_simulator_status_json()
 extern "C" uint64_t hm_vpm_presented_frame_count()
 {
     return Sim().presentedFrames.load(std::memory_order_acquire);
+}
+
+extern "C" void hm_vpm_pin_perf_cores(int tid)
+{
+#if defined(__linux__) || defined(__OHOS__)
+    const CpuTopology &topo = GetCpuTopology();
+    if (topo.valid) {
+        (void)sched_setaffinity(static_cast<pid_t>(tid), sizeof(topo.perfSet), &topo.perfSet);
+    }
+#else
+    (void)tid;
+#endif
+}
+
+std::atomic<bool> gVpmSimulatorActive {false};
+
+bool hm_vpm_simulator_active()
+{
+    return gVpmSimulatorActive.load(std::memory_order_acquire);
 }
 
 bool hm_ios_simulator_is_landscape()

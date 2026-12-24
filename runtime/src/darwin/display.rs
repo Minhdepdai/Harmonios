@@ -58,8 +58,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if a[2] as u32 != REQUEST_BITS {
         return reject(process, b"local display: unexpected trap flags\n");
     }
-    if a[3] as u32 != 0 {
-        return reject(process, b"local display: unexpected remote port\n");
+    let remote_port = a[3] as u32;
+    if remote_port != 0 && !process.bootstrap_namespace.has_port(remote_port) {
+        return None;
     }
     if reply_port == 0 || reply_port != receive_port {
         return reject(process, b"local display: invalid reply port\n");
@@ -70,7 +71,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if a[5] as u32 != 0 {
         return reject(process, b"local display: unexpected receive flags\n");
     }
-    if a[6] != 68 || a[7] != 0 {
+    if a[6] < 68 || a[7] != 0 {
         return reject(process, b"local display: invalid receive size\n");
     }
     if !process.ports.has_receive(reply_port) {
@@ -94,13 +95,21 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     // libsystem leaves msgh_size zero for this preconstructed scalar request.
     if word(&request, 0) != REQUEST_BITS
         || word(&request, 4) != 0
-        || word(&request, 8) != 0
+        || word(&request, 8) != remote_port
         || word(&request, 12) != reply_port
         || word(&request, 16) != voucher
         || word(&request, 20) != REQUEST_ID
     {
         return reject(process, b"local display: request header mismatch\n");
     }
+
+    super::xpc::console_line(
+        process,
+        format_args!(
+            "[TUNE] standalone_bks_display_info=1 {}x{} scale={}",
+            process.display_width, process.display_height, process.display_scale
+        ),
+    );
 
     let mut reply = [0u8; MESSAGE_SIZE + TRAILER_SIZE];
     put(&mut reply, 0, REPLY_BITS);

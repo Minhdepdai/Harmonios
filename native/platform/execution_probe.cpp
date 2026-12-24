@@ -28,6 +28,7 @@ using namespace hm::probe;
 namespace hm::probe {
 void ConfigureHostDisplay(HmProcess *process)
 {
+    hm_process_set_display_refresh_rate(process, 120);
     uint32_t surfaceWidth = 0, surfaceHeight = 0;
     if (hm_harmony_surface_get_geometry(&surfaceWidth, &surfaceHeight)) {
         const float scale = static_cast<float>(CurrentSession().hostSurfacePixelRatio.load(std::memory_order_acquire));
@@ -60,8 +61,11 @@ void ConfigureHostDisplay(HmProcess *process)
                 refreshRate = 120;
             }
         }
-        hm_process_set_display_refresh_rate(process, refreshRate);
     }
+    if (refreshRate == 0 || refreshRate > 255) {
+        refreshRate = 120;
+    }
+    hm_process_set_display_refresh_rate(process, refreshRate);
     int32_t width = 0, height = 0;
     float scale = 0.0f;
     if (getWidth && getHeight && getScale &&
@@ -118,7 +122,7 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
     cache.stackSize = stackSize;
     cache.executable = executable.c_str();
     cache.sysroot = sysroot.c_str();
-    cache.fullSimulatorRoot = true;
+    cache.fullSimulatorRoot = !session.useConfinedDataRoot.load(std::memory_order_acquire);
     session.execReplaced = false;
     const auto signature = hm_prepare_code_signature(cache);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared");

@@ -1,5 +1,6 @@
 #include "scene.h"
 #include "kit_bridges.h"
+#include "../vpm_simulator.h"
 #include <cmath>
 #include <ctime>
 #if defined(__aarch64__)
@@ -9,6 +10,7 @@
 #endif
 
 namespace hm::probe {
+std::atomic<uint64_t> gStandaloneCrashInfoPtr {0};
 #if !defined(__aarch64__) || !defined(HM_HAS_AOT_TARGET)
 uint64_t GuestObjcRuntimeSymbol(const char *)
 {
@@ -602,7 +604,8 @@ void *GuestFbsSettingsDisplayConfiguration(void *self, void *sel)
     using OrigFn = void *(*)(void *, void *);
     void *res = reinterpret_cast<OrigFn>(origAddr)(self, sel);
     if (res) return res;
-    if (!session.headless.load(std::memory_order_relaxed)) return nullptr;
+    if (!session.headless.load(std::memory_order_relaxed) &&
+        session.fullSimulatorProcess.load(std::memory_order_acquire)) return nullptr;
     GuestSceneCalls calls;
     return EnsureCachedHostDisplayConfiguration(calls);
 }
@@ -615,7 +618,8 @@ void *GuestFbsMonitorMainConfiguration(void *self, void *sel)
     using OrigFn = void *(*)(void *, void *);
     void *res = reinterpret_cast<OrigFn>(origAddr)(self, sel);
     if (res) return res;
-    if (!session.headless.load(std::memory_order_relaxed)) return nullptr;
+    if (!session.headless.load(std::memory_order_relaxed) &&
+        session.fullSimulatorProcess.load(std::memory_order_acquire)) return nullptr;
     GuestSceneCalls calls;
     return EnsureCachedHostDisplayConfiguration(calls);
 }
@@ -1286,6 +1290,14 @@ static void *LocalHidEndpoint(void *self, void *cmd, void *mach, void *service, 
     const auto *machName = static_cast<const char *>(calls.callObject(mach,"UTF8String"));
     const auto *serviceName = static_cast<const char *>(calls.callObject(service,"UTF8String"));
     auto &session = CurrentSession();
+    if (machName && !std::strcmp(machName, "com.apple.frontboard.systemappservices") &&
+        !session.fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !hm_vpm_simulator_active()) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "[TUNE] standalone_fb_endpoint_blocked service=%{public}s",
+            serviceName ? serviceName : "<null>");
+        return nullptr;
+    }
     if (machName && serviceName && !std::strcmp(machName,"com.apple.backboard.hid-services.xpc") && !instance) {
         void *server = nullptr;
         if (!std::strcmp(serviceName,"BKHIDEventDeliveryManager"))
@@ -1389,6 +1401,259 @@ void *CreateAppleHidDeliveryManager(GuestSceneCalls &calls)
         if (method) session.appleHidOriginalEndpointImp.store(reinterpret_cast<uint64_t>(setImp(method,reinterpret_cast<void *>(LocalHidEndpoint))),std::memory_order_release);
     }
     return manager;
+}
+
+static std::atomic<void *> gStandaloneCachedInitCtx {nullptr};
+std::atomic<void *> gStandaloneGuestDladdr {nullptr};
+
+static void *BuildStandaloneApplicationInitializationContext(GuestSceneCalls &calls)
+{
+    void *ctxClass = calls.getClass("UISApplicationInitializationContext");
+    if (!ctxClass) return nullptr;
+    void *baseCtx = calls.callObject(calls.callObject(ctxClass, "alloc"), "init");
+    if (baseCtx) {
+        calls.callObject(baseCtx, "retain");
+        // Publish baseCtx before touching UISDisplayContext/UISDeviceContext so
+        // any re-entrant +initialize lookup returns immediately without looping.
+        if (!gStandaloneCachedInitCtx.load(std::memory_order_acquire)) {
+            gStandaloneCachedInitCtx.store(baseCtx, std::memory_order_release);
+        }
+    }
+    void *displayCtxCls = calls.getClass("UISDisplayContext");
+    void *deviceCtxCls = calls.getClass("UISDeviceContext");
+    void *displayCtx = (displayCtxCls && calls.lookup(displayCtxCls, "defaultContext"))
+        ? calls.callObject(displayCtxCls, "defaultContext") : nullptr;
+    void *deviceCtx = (deviceCtxCls && calls.lookup(deviceCtxCls, "defaultContext"))
+        ? calls.callObject(deviceCtxCls, "defaultContext") : nullptr;
+    void *mutableCtx = nullptr;
+    if (baseCtx && (displayCtx || deviceCtx) && calls.lookup(baseCtx, "mutableCopy")) {
+        mutableCtx = calls.callObject(baseCtx, "mutableCopy");
+    } else if (void *mutCls = calls.getClass("UISMutableApplicationInitializationContext")) {
+        if (displayCtx || deviceCtx) {
+            mutableCtx = calls.callObject(calls.callObject(mutCls, "alloc"), "init");
+        }
+    }
+    if (mutableCtx) {
+        if (displayCtx && calls.lookup(mutableCtx, "setDisplayContext:")) {
+            calls.callObjects(mutableCtx, "setDisplayContext:", displayCtx);
+        }
+        if (deviceCtx && calls.lookup(mutableCtx, "setDeviceContext:")) {
+            calls.callObjects(mutableCtx, "setDeviceContext:", deviceCtx);
+        }
+        calls.callObject(mutableCtx, "retain");
+        gStandaloneCachedInitCtx.store(mutableCtx, std::memory_order_release);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "[TUNE] standalone_uis_init_ctx ctx=%{public}p display=%{public}p device=%{public}p",
+            mutableCtx, displayCtx, deviceCtx);
+        return mutableCtx;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "[TUNE] standalone_uis_init_ctx ctx=%{public}p", baseCtx);
+    return baseCtx;
+}
+
+static uintptr_t StandaloneBeginBackgroundTask(void *, void *, void *)
+{
+    return 1;
+}
+
+static uintptr_t StandaloneBeginBackgroundTaskNamed(void *, void *, void *, void *)
+{
+    return 1;
+}
+
+static void StandaloneEndBackgroundTask(void *, void *, uintptr_t)
+{
+}
+
+static bool StandaloneRbsAcquireWithError(void *, void *, void *)
+{
+    return true;
+}
+
+static bool StandaloneRbsIsValid(void *, void *)
+{
+    return true;
+}
+
+static void StandaloneRbsInvalidate(void *, void *)
+{
+}
+
+static std::atomic<void *> gStandaloneProcessIdentity {nullptr};
+static std::atomic<void *> gStandaloneProcessHandle {nullptr};
+
+static bool StandaloneRbsHandleIsValid(void *, void *)
+{
+    return true;
+}
+
+static void *StandaloneRbsSharedInstance(void *, void *)
+{
+    return nullptr;
+}
+
+static void *StandaloneRbsIdentityOfCurrentProcess(void *, void *)
+{
+    return gStandaloneProcessIdentity.load(std::memory_order_acquire);
+}
+
+static void *StandaloneRbsCurrentProcess(void *, void *)
+{
+    return gStandaloneProcessHandle.load(std::memory_order_acquire);
+}
+
+static void *StandaloneRbsHandleIdentity(void *, void *)
+{
+    return gStandaloneProcessIdentity.load(std::memory_order_acquire);
+}
+
+static int StandaloneRbsHandlePid(void *, void *)
+{
+    return 1000;
+}
+
+static void *StandaloneApplicationInitializationContext(void *, void *, void *)
+{
+    if (void *cached = gStandaloneCachedInitCtx.load(std::memory_order_acquire)) {
+        return cached;
+    }
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    static thread_local bool inBuild = false;
+    if (inBuild) {
+        void *ctxClass = calls.getClass("UISApplicationInitializationContext");
+        return ctxClass ? calls.callObject(calls.callObject(ctxClass, "alloc"), "init") : nullptr;
+    }
+    inBuild = true;
+    void *ctx = BuildStandaloneApplicationInitializationContext(calls);
+    inBuild = false;
+    if (ctx) {
+        gStandaloneCachedInitCtx.store(ctx, std::memory_order_release);
+    }
+    return ctx;
+}
+
+void InstallStandalonePreUiHooks()
+{
+    auto &session = CurrentSession();
+    if (session.fullSimulatorProcess.load(std::memory_order_acquire) || hm_vpm_simulator_active()) {
+        return;
+    }
+    static std::atomic<bool> attempted {false};
+    if (attempted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    GuestX18Guard x18Guard;
+    if (!GuestObjcRuntimeSymbol("_objc_getClass") || !GuestObjcRuntimeSymbol("_sel_registerName")) return;
+    if (uint64_t dlsymAddr = GuestObjcRuntimeSymbol("_dlsym")) {
+        using DlsymFn = void *(*)(void *, const char *);
+        if (void *dladdrPtr = reinterpret_cast<DlsymFn>(dlsymAddr)(reinterpret_cast<void *>(intptr_t(-2)), "dladdr")) {
+            gStandaloneGuestDladdr.store(dladdrPtr, std::memory_order_release);
+        }
+    }
+    GuestSceneCalls calls;
+    InstallGuestDisplayConfigurationFallback(calls);
+    InstallGuestLocalRendering(calls);
+    using GetMethod = void *(*)(void *, void *);
+    using SetImp = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImp = reinterpret_cast<SetImp>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (getMethod && setImp) {
+        if (void *uisClient = calls.getClass("UISApplicationSupportClient")) {
+            if (void *m = getMethod(uisClient, calls.selector("applicationInitializationContextWithParameters:"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneApplicationInitializationContext));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "[TUNE] standalone_uis_client_hooked=1");
+            }
+        }
+        if (void *uiApp = calls.getClass("UIApplication")) {
+            if (void *m = getMethod(uiApp, calls.selector("beginBackgroundTaskWithExpirationHandler:"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneBeginBackgroundTask));
+            }
+            if (void *m = getMethod(uiApp, calls.selector("beginBackgroundTaskWithName:expirationHandler:"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneBeginBackgroundTaskNamed));
+            }
+            if (void *m = getMethod(uiApp, calls.selector("endBackgroundTask:"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneEndBackgroundTask));
+            }
+        }
+        if (void *rbs = calls.getClass("RBSAssertion")) {
+            if (void *m = getMethod(rbs, calls.selector("acquireWithError:"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsAcquireWithError));
+            }
+            if (void *m = getMethod(rbs, calls.selector("isValid"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsIsValid));
+            }
+            if (void *m = getMethod(rbs, calls.selector("invalidate"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsInvalidate));
+            }
+        }
+        if (void *rbsConn = calls.getClass("RBSConnection")) {
+            if (void *m = getMethod(calls.getObjectClass(rbsConn), calls.selector("sharedInstance"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsSharedInstance));
+            }
+        }
+        if (void *rbsIdCls = calls.getClass("RBSProcessIdentity")) {
+            // +alloc gives a real RBSProcessIdentity instance without triggering
+            // RunningBoard assertion traps in factory constructors.
+            void *idObj = calls.callObject(rbsIdCls, "alloc");
+            if (idObj) {
+                calls.callObject(idObj, "retain");
+                gStandaloneProcessIdentity.store(idObj, std::memory_order_release);
+            }
+            if (void *m = getMethod(calls.getObjectClass(rbsIdCls), calls.selector("identityOfCurrentProcess"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsIdentityOfCurrentProcess));
+            }
+        }
+        if (void *rbsHandleCls = calls.getClass("RBSProcessHandle")) {
+            // Do NOT call -init on RBSProcessHandle (it asserts unavailable).
+            // +alloc gives a valid zeroed instance whose identity/pid/isValid we hook.
+            void *handleObj = calls.callObject(rbsHandleCls, "alloc");
+            if (handleObj) {
+                calls.callObject(handleObj, "retain");
+                gStandaloneProcessHandle.store(handleObj, std::memory_order_release);
+            }
+            if (void *m = getMethod(calls.getObjectClass(rbsHandleCls), calls.selector("currentProcess"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsCurrentProcess));
+            }
+            if (void *m = getMethod(rbsHandleCls, calls.selector("identity"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsHandleIdentity));
+            }
+            if (void *m = getMethod(rbsHandleCls, calls.selector("pid"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsHandlePid));
+            }
+            if (void *m = getMethod(rbsHandleCls, calls.selector("isValid"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneRbsHandleIsValid));
+            }
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "[TUNE] standalone_rbs_identity=%{public}p handle=%{public}p",
+            gStandaloneProcessIdentity.load(std::memory_order_acquire),
+            gStandaloneProcessHandle.load(std::memory_order_acquire));
+    }
+    // Pre-build UISApplicationInitializationContext outside UIKitCore's dispatch_once
+    // so worker threads calling applicationInitializationContextWithParameters: never
+    // trigger +initialize recursion back into _UIApplicationConfigurationLoader.
+    if (!gStandaloneCachedInitCtx.load(std::memory_order_acquire)) {
+        if (void *ctx = BuildStandaloneApplicationInitializationContext(calls)) {
+            gStandaloneCachedInitCtx.store(ctx, std::memory_order_release);
+        }
+    }
+    if (!session.appleHidOriginalEndpointImp.load(std::memory_order_acquire)) {
+        void *endpointClass = calls.getClass("BSServiceConnectionEndpoint");
+        if (getMethod && setImp && endpointClass) {
+            void *method = getMethod(calls.getObjectClass(endpointClass),
+                calls.selector("endpointForMachName:service:instance:"));
+            if (method) {
+                session.appleHidOriginalEndpointImp.store(
+                    reinterpret_cast<uint64_t>(setImp(method, reinterpret_cast<void *>(LocalHidEndpoint))),
+                    std::memory_order_release);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "[TUNE] standalone_pre_ui_hooks=1");
+            }
+        }
+    }
 }
 uint64_t AppleHidPermittedRules(void *, void *, void *token)
 {

@@ -39,8 +39,8 @@ struct HmPagerGlobalConfig {
     HmPagerBackingMode backingMode = HmPagerBackingMode::Memfd;
     HmPagerReclaimMode reclaimMode = HmPagerReclaimMode::Adaptive;
     uint64_t clusterPages = 8; // 8 * 16 KiB = 128 KiB (fast cold boot; bg daemons override to 16 = 256 KiB)
-    uint64_t reclaimBudgetMb = 128;
-    uint64_t coldIdleSec = 4;
+    uint64_t reclaimBudgetMb = 160;
+    uint64_t coldIdleSec = 6;
     bool sparseMprotect = true;
 };
 
@@ -112,15 +112,16 @@ public:
 private:
     struct Mapping {
         uint64_t start, size, dataOffset, maximum, slidePage, valueAdd, startsOffset, startsCount, crcOffset;
-        std::vector<uint8_t> permissions, loaded;
+        std::vector<uint8_t> permissions, loaded, pageFlags;
         bool sparseMemfdMapped = false;
     };
     struct ReclaimRun {
         uint8_t *addr = nullptr;
         size_t len = 0;
-        bool zeroRebaseRo = false;
+        bool cleanDontNeed = false;
     };
     Mapping *Find(uint64_t address, uint64_t size);
+    bool OpenTempFileBacking();
     bool Load(Mapping &mapping, uint64_t index);
     size_t ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep);
     static void RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec);

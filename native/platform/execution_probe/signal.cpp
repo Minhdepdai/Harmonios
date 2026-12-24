@@ -1272,6 +1272,66 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                             &byte, 1) || !byte) break;
                     faultSelector[i] = byte >= 32 && byte < 127 ? static_cast<char>(byte) : '?';
                 }
+                if (activeGuest && state.regs[30] >= 4) {
+                    uint32_t callInsn = 0;
+                    const uint64_t callSite = hm_pac_strip_instruction(state.regs[30]) - 4;
+                    if (!hm_guest_copy_in(activeGuest, callSite, reinterpret_cast<uint8_t *>(&callInsn), 4)) {
+                        if ((callInsn & 0xfc000000U) == 0x94000000U) {
+                            int32_t imm26 = static_cast<int32_t>(callInsn & 0x03ffffffU);
+                            if (imm26 & 0x02000000) imm26 |= ~0x03ffffff;
+                            const uint64_t target = callSite + (static_cast<int64_t>(imm26) << 2);
+                            extern std::atomic<void *> gStandaloneGuestDladdr;
+                            if (void *dladdrPtr = gStandaloneGuestDladdr.load(std::memory_order_acquire)) {
+                                struct GuestDlInfo { const char *fname; void *fbase; const char *sname; void *saddr; };
+                                using DladdrFn = int (*)(const void *, GuestDlInfo *);
+                                GuestDlInfo info {};
+                                if (reinterpret_cast<DladdrFn>(dladdrPtr)(reinterpret_cast<const void *>(target), &info)) {
+                                    const char *slash = info.fname ? std::strrchr(info.fname, '/') : nullptr;
+                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                                        "Scene fault lr-4 bl target=0x%{public}llx %{public}s`%{public}s+0x%{public}llx",
+                                        (unsigned long long)target,
+                                        slash ? (slash + 1) : (info.fname ? info.fname : "?"),
+                                        info.sname ? info.sname : "?",
+                                        info.saddr ? (unsigned long long)(target - reinterpret_cast<uint64_t>(info.saddr)) : 0ULL);
+                                } else {
+                                    uint32_t stub[4] {};
+                                    hm_guest_copy_in(activeGuest, target, reinterpret_cast<uint8_t *>(stub), sizeof(stub));
+                                    uint64_t realTarget = 0;
+                                    if ((stub[0] & 0x9f000000U) == 0x90000000U &&
+                                        (stub[1] & 0xffc00000U) == 0x91000000U &&
+                                        (stub[2] & 0xfffffc1fU) == 0xd61f0000U) {
+                                        const int64_t immlo = (stub[0] >> 29) & 3;
+                                        int64_t immhi = (stub[0] >> 5) & 0x7ffff;
+                                        if (immhi & 0x40000) immhi |= ~0x7ffffLL;
+                                        const uint64_t page = (target & ~0xfffULL) + (((immhi << 2) | immlo) << 12);
+                                        const uint64_t imm12 = (stub[1] >> 10) & 0xfffU;
+                                        realTarget = page + imm12;
+                                        if (reinterpret_cast<DladdrFn>(dladdrPtr)(reinterpret_cast<const void *>(realTarget), &info)) {
+                                            const char *slash = info.fname ? std::strrchr(info.fname, '/') : nullptr;
+                                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                                                "Scene fault lr-4 stub->0x%{public}llx %{public}s`%{public}s+0x%{public}llx",
+                                                (unsigned long long)realTarget,
+                                                slash ? (slash + 1) : (info.fname ? info.fname : "?"),
+                                                info.sname ? info.sname : "?",
+                                                info.saddr ? (unsigned long long)(realTarget - reinterpret_cast<uint64_t>(info.saddr)) : 0ULL);
+                                        }
+                                    }
+                                    if (!realTarget) {
+                                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                                            "Scene fault lr-4 bl target=0x%{public}llx (no dladdr) stub=%{public}08x %{public}08x %{public}08x %{public}08x",
+                                            (unsigned long long)target, stub[0], stub[1], stub[2], stub[3]);
+                                    }
+                                }
+                            }
+                        } else {
+                            uint32_t w[8] {};
+                            hm_guest_copy_in(activeGuest, hm_pac_strip_instruction(state.pc) - 16, reinterpret_cast<uint8_t *>(w), sizeof(w));
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                                "Scene fault lr-4 insn=0x%{public}08x window=%{public}08x %{public}08x %{public}08x %{public}08x | %{public}08x %{public}08x %{public}08x %{public}08x",
+                                callInsn, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                        }
+                    }
+                }
                 OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
                     "Scene dispatch fault: stage=%{public}u address=0x%{public}llx x0=0x%{public}llx x1=0x%{public}llx x2=0x%{public}llx x3=0x%{public}llx x9=0x%{public}llx selector=%{public}s",
                     uiSnapshot.stage, (unsigned long long)uiSnapshot.faultAddress,
@@ -1288,6 +1348,26 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                         (unsigned long long)words[2], (unsigned long long)words[3],
                         (unsigned long long)words[4], (unsigned long long)words[5]);
                 }
+                if (uiSnapshot.faultAddress == 0x10 && activeGuest) {
+                    extern std::atomic<void *> gStandaloneGuestDladdr;
+                    void *dladdrPtr = gStandaloneGuestDladdr.load(std::memory_order_acquire);
+                    for (unsigned r = 19; r <= 27; ++r) {
+                        const uint64_t val = hm_pac_strip_data(state.regs[r]);
+                        uint64_t isa = 0;
+                        if (val > 0x100000000ULL && !hm_guest_copy_in(activeGuest, val, reinterpret_cast<uint8_t *>(&isa), 8)) {
+                            isa = hm_pac_strip_data(isa);
+                            struct GuestDlInfo { const char *fname; void *fbase; const char *sname; void *saddr; };
+                            using DladdrFn = int (*)(const void *, GuestDlInfo *);
+                            GuestDlInfo info {};
+                            if (dladdrPtr && isa && reinterpret_cast<DladdrFn>(dladdrPtr)(reinterpret_cast<const void *>(isa), &info)) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                                    "Scene x%{public}u=0x%{public}llx isa=0x%{public}llx sym=%{public}s",
+                                    r, (unsigned long long)val, (unsigned long long)isa,
+                                    info.sname ? info.sname : "?");
+                            }
+                        }
+                    }
+                }
                 uiSnapshot.faultFrameCount = 0;
                 uint64_t frame = state.regs[29];
                 while (uiSnapshot.faultFrameCount < std::size(uiSnapshot.faultFrames)) {
@@ -1301,9 +1381,26 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     frame = next;
                 }
                 for (size_t i = 0; i < uiSnapshot.faultFrameCount; ++i) {
+                    const uint64_t fpc = uiSnapshot.faultFrames[i];
+                    const char *fname = "?";
+                    const char *sname = "?";
+                    uint64_t soff = 0;
+                    extern std::atomic<void *> gStandaloneGuestDladdr;
+                    if (void *dladdrPtr = gStandaloneGuestDladdr.load(std::memory_order_acquire)) {
+                        struct GuestDlInfo { const char *fname; void *fbase; const char *sname; void *saddr; };
+                        using DladdrFn = int (*)(const void *, GuestDlInfo *);
+                        GuestDlInfo info {};
+                        if (reinterpret_cast<DladdrFn>(dladdrPtr)(reinterpret_cast<const void *>(fpc), &info)) {
+                            const char *slash = info.fname ? std::strrchr(info.fname, '/') : nullptr;
+                            if (slash) fname = slash + 1;
+                            else if (info.fname) fname = info.fname;
+                            if (info.sname) sname = info.sname;
+                            if (info.saddr) soff = fpc - reinterpret_cast<uint64_t>(info.saddr);
+                        }
+                    }
                     OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                        "Scene dispatch frame %{public}u pc=0x%{public}llx",
-                        static_cast<unsigned>(i), (unsigned long long)uiSnapshot.faultFrames[i]);
+                        "Scene dispatch frame %{public}u pc=0x%{public}llx %{public}s`%{public}s+0x%{public}llx",
+                        static_cast<unsigned>(i), (unsigned long long)fpc, fname, sname, (unsigned long long)soff);
                 }
             }
 #endif

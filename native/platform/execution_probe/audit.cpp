@@ -190,6 +190,10 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
         }
     }
     const auto *rawText = reinterpret_cast<const char *>(bytes);
+    if (size >= 6 && std::memcmp(rawText, "[TUNE]", 6) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+            "%{public}.*s", static_cast<int>(size), rawText);
+    }
     const bool isOpenTrace = (fd == 2) && (
         (size >= 15 && !std::memcmp(rawText, "[open-attempt] ", 15)) ||
         (size >= 14 && !std::memcmp(rawText, "[open failed] ", 14)) ||

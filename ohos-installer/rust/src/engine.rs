@@ -5489,7 +5489,7 @@ impl OhosInstallerEngine {
         if hdc_connected {
             report.push_str("\n=== 3. DEVICE SYSTEM & PACKAGE INFO ===\n");
             let sys_cmd = format!(
-                "date; echo \"MODEL=$(param get const.product.model 2>/dev/null)\"; echo \"OS=$(param get const.product.software.version 2>/dev/null)\"; echo \"API=$(param get const.ohos.apiversion 2>/dev/null)\"; df -h /data 2>/dev/null; grep -E 'MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree' /proc/meminfo 2>/dev/null; echo '---PS---'; ps -ef 2>/dev/null | grep -i harmonios | grep -v grep; echo '---BM---'; bm dump -n '{bundle}' 2>&1 | grep -E 'versionCode|versionName|moduleName|bundleName' | head -n 60"
+                "date; echo \"MODEL=$(param get const.product.model 2>/dev/null)\"; echo \"OS=$(param get const.product.software.version 2>/dev/null)\"; echo \"API=$(param get const.ohos.apiversion 2>/dev/null)\"; df -h /data 2>/dev/null; grep -E 'MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree' /proc/meminfo 2>/dev/null; echo '---PS---'; ps -ef 2>/dev/null | grep -i harmonios | grep -v grep; echo '---BM---'; bm dump -n '{bundle}' 2>&1 | grep -E 'versionCode|versionName|moduleName|bundleName|payloadSha256' | head -n 60"
             );
             match self.run_hdc(Some(&dev_addr), &["shell", &sys_cmd]) {
                 Ok(out) => {

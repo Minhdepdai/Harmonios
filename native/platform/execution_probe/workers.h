@@ -20,6 +20,9 @@ struct GuestWorkers {
     static constexpr size_t DynamicHostCount = 96;
     std::thread dynamicHosts[DynamicHostCount];
     size_t activeWorkerCount = 16;
+    size_t workersLaunched = 0;
+    size_t workersBusy = 0;
+    std::mutex workerPoolMutex;
     size_t dynamicHostsLaunched = 0;
     size_t dynamicHostsBusy = 0;
     std::mutex dynamicMutex;
@@ -44,6 +47,8 @@ struct GuestWorkers {
     static constexpr size_t Allocation = 2 * Guard + Stack + Pthread;
 
     GuestWorkers(HmProcess *p, const HmCacheImage *c, const uint8_t *a);
+    bool EnsureWorkerSlot(size_t index);
+    void MaybeSpawnWorkerLocked();
     bool Stop();
     void Run(Worker &worker, uint64_t id);
     void RunDynamic();

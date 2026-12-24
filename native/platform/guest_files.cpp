@@ -912,6 +912,9 @@ struct SimResolvedPath {
     uint32_t diskRdev = 0;
     bool isVirtualSymlink = false;
     std::string virtualSymlinkTarget;
+    bool hostStatKnown = false;
+    bool hostExists = false;
+    bool hostIsDir = false;
 };
 
 void PushPathSegments(std::string_view input, std::deque<std::string> &queue, bool front)
@@ -1030,6 +1033,9 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
                 if (out.canonicalGuest.size() > 1 && out.canonicalGuest.back() == '/') {
                     out.canonicalGuest.pop_back();
                 }
+                out.hostStatKnown = true;
+                out.hostExists = true;
+                out.hostIsDir = S_ISDIR(fst.st_mode);
                 return 0;
             }
         }
@@ -1055,6 +1061,11 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
     };
 
     unsigned symlinkHops = 0;
+    std::string lastLstatHost;
+    bool lastLstatOk = false;
+    int lastLstatErrno = 0;
+    struct stat lastLstatBuf {};
+    bool ancestorMissing = false;
     while (!pending.empty()) {
         std::string seg = std::move(pending.front());
         pending.pop_front();
@@ -1079,6 +1090,10 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
         const std::string candidateHost = buildHostForCanonical();
         struct stat st {};
         if (lstat(candidateHost.c_str(), &st) == 0) {
+            lastLstatHost = candidateHost;
+            lastLstatOk = true;
+            lastLstatErrno = 0;
+            lastLstatBuf = st;
             std::string linkTarget;
             const SimLinkKind lk = InspectSimLinkAtFd(-1, candidateHost.c_str(), st, linkTarget);
             if (lk == SimLinkKind::HostBind) {
@@ -1105,24 +1120,34 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
                     out.virtualSymlinkTarget = std::move(linkTarget);
                 }
             }
-        } else if (!isFinal && errno == ENOENT) {
-            // Normalize remaining segments lexically so open(O_CREAT)/mkdir on
-            // a missing path returns ENOENT cleanly at the syscall site.
-            while (!pending.empty()) {
-                std::string rem = std::move(pending.front());
-                pending.pop_front();
-                if (rem.empty() || rem == ".") continue;
-                if (rem == "..") {
-                    if (!canonical.empty()) canonical.pop_back();
-                    if (canonical.size() < activeBindDepth) {
-                        activeBindDepth = 0;
-                        activeBindHost.clear();
+        } else {
+            lastLstatHost = candidateHost;
+            lastLstatOk = false;
+            lastLstatErrno = errno;
+            if (!isFinal && lastLstatErrno == ENOENT) {
+                // Normalize remaining segments lexically so open(O_CREAT)/mkdir on
+                // a missing path returns ENOENT cleanly at the syscall site.
+                bool poppedBack = false;
+                while (!pending.empty()) {
+                    std::string rem = std::move(pending.front());
+                    pending.pop_front();
+                    if (rem.empty() || rem == ".") continue;
+                    if (rem == "..") {
+                        poppedBack = true;
+                        if (!canonical.empty()) canonical.pop_back();
+                        if (canonical.size() < activeBindDepth) {
+                            activeBindDepth = 0;
+                            activeBindHost.clear();
+                        }
+                    } else {
+                        canonical.push_back(std::move(rem));
                     }
-                } else {
-                    canonical.push_back(std::move(rem));
                 }
+                if (!poppedBack) {
+                    ancestorMissing = true;
+                }
+                break;
             }
-            break;
         }
     }
 
@@ -1142,6 +1167,23 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
     }
     out.kind = SimResolvedPath::Kind::Normal;
     out.hostPath = buildHostForCanonical();
+    if (ancestorMissing) {
+        out.hostStatKnown = true;
+        out.hostExists = false;
+        out.hostIsDir = false;
+    } else if (lastLstatHost == out.hostPath) {
+        if (lastLstatOk) {
+            if (!S_ISLNK(lastLstatBuf.st_mode)) {
+                out.hostStatKnown = true;
+                out.hostExists = true;
+                out.hostIsDir = S_ISDIR(lastLstatBuf.st_mode);
+            }
+        } else if (lastLstatErrno == ENOENT || lastLstatErrno == ENOTDIR) {
+            out.hostStatKnown = true;
+            out.hostExists = false;
+            out.hostIsDir = false;
+        }
+    }
     return 0;
 }
 
@@ -1168,6 +1210,15 @@ static bool TryFallbackCMCaptureModelPlist(const char *sysroot, std::string_view
         std::string cand = std::string(sysroot) + std::string(kPrefix) + m + std::string(tail);
         if (lstat(cand.c_str(), &st) == 0) {
             out.hostPath = std::move(cand);
+            if (!S_ISLNK(st.st_mode)) {
+                out.hostStatKnown = true;
+                out.hostExists = true;
+                out.hostIsDir = S_ISDIR(st.st_mode);
+            } else {
+                out.hostStatKnown = false;
+                out.hostExists = false;
+                out.hostIsDir = false;
+            }
             return true;
         }
     }
@@ -1414,9 +1465,14 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         // When `rootfs.pack` is mounted and opening a directory read-only, prefer a
         // merged pack+host directory descriptor so `readdir` sees both upperdir and lowerdir.
         if (hasPack && !wantsWrite && resolved.kind == SimResolvedPath::Kind::Normal && !openSymlink) {
-            struct stat hst {};
-            const bool hostExists = (stat(resolved.hostPath.c_str(), &hst) == 0);
-            if (hostExists && S_ISDIR(hst.st_mode)) {
+            bool hostExists = resolved.hostExists;
+            bool hostIsDir = resolved.hostIsDir;
+            if (!resolved.hostStatKnown) {
+                struct stat hst {};
+                hostExists = (stat(resolved.hostPath.c_str(), &hst) == 0);
+                hostIsDir = hostExists && S_ISDIR(hst.st_mode);
+            }
+            if (hostExists && hostIsDir) {
                 int32_t packFd = -1;
                 if (hm_rootfs_pack_open(
                         image->sysroot, resolved.canonicalGuest, flags,
@@ -1434,8 +1490,12 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
                 }
             }
         } else if (hasPack && wantsWrite && resolved.kind == SimResolvedPath::Kind::Normal) {
-            struct stat hst {};
-            if (stat(resolved.hostPath.c_str(), &hst) != 0) {
+            bool hostExists = resolved.hostExists;
+            if (!resolved.hostStatKnown) {
+                struct stat hst {};
+                hostExists = (stat(resolved.hostPath.c_str(), &hst) == 0);
+            }
+            if (!hostExists) {
                 (void)hm_rootfs_pack_materialize(
                     image->sysroot, resolved.canonicalGuest, resolved.hostPath);
             }

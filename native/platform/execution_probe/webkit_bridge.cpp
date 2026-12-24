@@ -1301,7 +1301,8 @@ void HeadlessWebKitPumpTick(void *)
 
 void ScheduleHeadlessWebKitPumpIfNeeded()
 {
-    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) return;
+    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire)) return;
     auto &hooks = CurrentWebKitHooks();
     if (!hooks.dispatchAfterF) {
         using DlsymFn = void *(*)(void *, const char *);

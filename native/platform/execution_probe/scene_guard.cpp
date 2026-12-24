@@ -18,6 +18,7 @@
 #include "kits/opengles/opengles_kit.h"
 #include "kits/storekit/storekit_kit.h"
 #include "ca_layer_renderer.h"
+#include "../vpm_simulator.h"
 
 extern "C" const char *hm_metal_objc_last_error();
 
@@ -1161,19 +1162,24 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 const bool isSpringBoard = profile.has(hm::probe::kProfSpringBoard);
                 const bool isUserApp = profile.has(hm::probe::kProfUserApp);
+                const bool isStandalone =
+                    !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+                    !hm_vpm_simulator_active();
+                const bool scanKitsForApp = isUserApp || isStandalone;
                 const bool isThirdPartyApp =
                     guestExe.find("/Bundle/Application/") != std::string::npos;
                 const bool isWeatherWidgetOrDaemon = profile.has(hm::probe::kProfWeatherWidgetOrDaemon);
-                const uint32_t linkedKits = isUserApp ? ScanLinkedKits() : kLinkedNone;
-                if (isUserApp) {
+                const uint32_t linkedKits = scanKitsForApp ? ScanLinkedKits() : kLinkedNone;
+                if (scanKitsForApp) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-                        "Scanned linked kits=0x%{public}x for pid=%{public}llu thirdParty=%{public}d exe=%{public}s",
+                        "Scanned linked kits=0x%{public}x for pid=%{public}llu thirdParty=%{public}d standalone=%{public}d exe=%{public}s",
                         linkedKits,
                         static_cast<unsigned long long>(CurrentSession().logicalPid),
                         isThirdPartyApp ? 1 : 0,
+                        isStandalone ? 1 : 0,
                         guestExe.c_str());
                 }
-                const bool btOk = (!isUserApp || (linkedKits & kLinkedBluetooth)) &&
+                const bool btOk = (!scanKitsForApp || (linkedKits & kLinkedBluetooth)) &&
                     hm::probe::kits::InstallBluetoothKit(ccCalls);
                 const bool ccOk = !isThirdPartyApp && hm::probe::kits::InstallControlCenterKit(ccCalls);
                 if (btOk || ccOk) {
@@ -1182,10 +1188,10 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         static_cast<unsigned long long>(CurrentSession().logicalPid));
                 }
                 if (isSpringBoard || profile.has(hm::probe::kProfAssistiveTouch) ||
-                    (isUserApp && (linkedKits & kLinkedHaptics))) {
+                    (scanKitsForApp && (linkedKits & kLinkedHaptics))) {
                     (void)hm::probe::kits::InstallHapticsKit(ccCalls);
                 }
-                if (isUserApp) {
+                if (scanKitsForApp) {
                     (void)hm::probe::kits::InstallIconServicesKit(ccCalls);
                     if ((linkedKits & kLinkedOpenGLES) && hm::probe::kits::InstallOpenGLESKit(ccCalls)) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
@@ -1204,7 +1210,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         }
                     }
                 }
-                if (isWeatherWidgetOrDaemon || (isUserApp && (linkedKits & kLinkedNetwork))) {
+                if (isWeatherWidgetOrDaemon || (scanKitsForApp && (linkedKits & kLinkedNetwork))) {
                     const bool dnsOk = hm::probe::kits::InstallDnsKit(ccCalls);
                     const bool urlOk = hm::probe::kits::InstallUrlSessionKit(ccCalls);
                     if (dnsOk || urlOk) {
@@ -1215,7 +1221,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                             guestExe.c_str());
                     }
                 }
-                if (isWeatherWidgetOrDaemon || (isUserApp && (linkedKits & kLinkedLocation))) {
+                if (isWeatherWidgetOrDaemon || (scanKitsForApp && (linkedKits & kLinkedLocation))) {
                     const bool locOk = hm::probe::kits::InstallLocationKit(ccCalls);
                     if (locOk) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
@@ -1224,7 +1230,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                             guestExe.c_str());
                     }
                 }
-                if (isUserApp) {
+                if (scanKitsForApp) {
                     if (isThirdPartyApp) {
                         ccCalls.EnsureFontsInitialized(CurrentSession().g_guestBegin);
                         InstallButtonFontGuard(ccCalls);
@@ -1248,6 +1254,15 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                             "Installed SecurityKit bridge for simulator pid=%{public}llu exe=%{public}s",
                             static_cast<unsigned long long>(CurrentSession().logicalPid),
                             guestExe.c_str());
+                    }
+                    if (isStandalone) {
+                        InstallGuestEarlyRuntimeHooks();
+                        if (!CurrentSession().standaloneSceneKitsLogged.exchange(true, std::memory_order_acq_rel)) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                                "[TUNE] standalone_scene_kits_active=1 pid=%{public}llu exe=%{public}s",
+                                static_cast<unsigned long long>(CurrentSession().logicalPid),
+                                guestExe.c_str());
+                        }
                     }
                     // WKWebView -> ArkWeb override is disabled in simulator mode:
                     // NWebDelegate::InitializeCef crashes the host main thread and
@@ -1318,6 +1333,47 @@ extern "C" uint64_t hm_scene_probe_from_guest()
         const uint64_t savedResumePc = sceneResumePc;
         auto *previousProbe = activeProbe;
         const bool previousInspecting = inspectingUiSnapshot;
+        if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+            !hm_vpm_simulator_active() &&
+            hm_guest_pac_is_stripped() &&
+            !CurrentSession().appleHidSetupFaulted &&
+            CurrentSession().appleHidManagerServer.load(std::memory_order_acquire) == 0) {
+            sigjmp_buf hidEarlyJump;
+            if (sigsetjmp(hidEarlyJump, 1) == 0) {
+                activeProbe = &hidEarlyJump;
+                inspectingUiSnapshot = true;
+                GuestSceneCalls hidCalls;
+                using Dlopen = void *(*)(const char *, int);
+                auto guestDlopen = reinterpret_cast<Dlopen>(GuestObjcRuntimeSymbol("_dlopen"));
+                if (guestDlopen) {
+                    guestDlopen("/System/Library/PrivateFrameworks/BackBoardHIDEventFoundation.framework/BackBoardHIDEventFoundation", 2);
+                }
+                void *manager = CreateAppleHidDeliveryManager(hidCalls);
+                void *adapterClass = hidCalls.getClass("HarmoniosHIDLocalClientProvider");
+                void *serverClass = hidCalls.getClass("BKHIDEventDeliveryManagerServer");
+                bool hidActivated = false;
+                if (serverClass && manager && adapterClass) {
+                    CurrentSession().appleHidDeliveryManager.store(reinterpret_cast<uint64_t>(manager), std::memory_order_release);
+                    void *adapter = hidCalls.callObject(hidCalls.callObject(adapterClass, "alloc"), "init");
+                    void *server = hidCalls.callObjects(hidCalls.callObject(serverClass, "alloc"),
+                        "initWithDeliveryManagerProvider:ruleChangeAuthority:", adapter, adapter);
+                    CurrentSession().appleHidManagerServer.store(reinterpret_cast<uint64_t>(server), std::memory_order_release);
+                    if (server && hidCalls.lookup(server, "activate")) {
+                        hidCalls.callObject(server, "activate");
+                        hidActivated = true;
+                    }
+                }
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                    "[TUNE] standalone_early_hooks=1 hidActivated=%{public}d",
+                    hidActivated ? 1 : 0);
+            } else {
+                CurrentSession().appleHidSetupFaulted = true;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "Early Apple HID setup faulted; continuing");
+            }
+            activeProbe = previousProbe;
+            inspectingUiSnapshot = previousInspecting;
+        }
         sigjmp_buf hookJump;
         if (sigsetjmp(hookJump, 1) == 0) {
             activeProbe = &hookJump;
@@ -1345,6 +1401,13 @@ extern "C" uint64_t hm_scene_probe_from_guest()
     if (sigsetjmp(sceneJump, 1) == 0) {
         activeProbe = &sceneJump;
         inspectingUiSnapshot = true;
+        if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+            !hm_vpm_simulator_active() &&
+            !CurrentSession().standaloneSceneKitsLogged.exchange(true, std::memory_order_acq_rel)) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "[TUNE] standalone_scene_kits_active=1 pid=%{public}llu",
+                static_cast<unsigned long long>(CurrentSession().logicalPid));
+        }
         HmProbeUiScene();
     } else {
         RestoreExceptionObserver();

@@ -247,11 +247,11 @@ pub fn compute_worker_count(flags: u32, is_heavy_daemon: bool, is_wallpaper_serv
     {
         return 16;
     }
-    if (flags & PROF_USER_APP) != 0 {
-        return 32;
-    }
     if (flags & (PROF_FOREGROUND_APP | PROF_LSD_CORE | PROF_ICON_SERVICES)) != 0 {
         return 12;
+    }
+    if (flags & PROF_USER_APP) != 0 {
+        return 32;
     }
     if is_heavy_daemon || is_wallpaper_service {
         return 8;
@@ -324,6 +324,10 @@ mod tests {
         assert_ne!(proxy & PROF_XPC_PROXY, 0);
         assert_ne!(proxy & PROF_FOREGROUND_PRIORITY, 0);
         assert_eq!(compute_worker_count(proxy, false, false), 1);
+
+        let bg_proxy = classify_process("/usr/libexec/xpcproxy", "com.apple.some.background", 13, false, false);
+        assert_ne!(bg_proxy & PROF_XPC_PROXY, 0);
+        assert_eq!(bg_proxy & PROF_FOREGROUND_PRIORITY, 0);
 
         let radio = classify_process("/usr/sbin/wifid", "", 55, false, false);
         assert_ne!(radio & PROF_RADIO_DAEMON, 0);

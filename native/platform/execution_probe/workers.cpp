@@ -9,8 +9,11 @@
 #include "process_profile.h"
 #if defined(__linux__) || defined(__OHOS__)
 #include <dlfcn.h>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 extern "C" void hm_process_wait_dynamic_thread(const HmProcess *process, uint32_t timeout_ms);
@@ -18,6 +21,7 @@ extern "C" uint64_t hm_process_workqueue_epoch(const HmProcess *process);
 extern "C" void hm_process_wait_workqueue(const HmProcess *process, uint64_t observed_epoch, uint32_t timeout_ms);
 extern "C" void hm_process_wake_workqueue(const HmProcess *process);
 extern "C" uint64_t hm_vpm_presented_frame_count();
+extern "C" void hm_vpm_pin_perf_cores(int tid);
 
 namespace hm::probe {
 
@@ -42,19 +46,8 @@ void SetGuestHostThreadName(char prefix, const GuestSessionState *session) {
     (void)session;
 #endif
 }
-void ElevateAssistiveTouchWorkerPriority(const GuestSessionState *session) {
+void SetCurrentThreadQoS(int qosLevel) {
 #if defined(__linux__) || defined(__OHOS__)
-    if (!session) return;
-    const uint32_t flags = session->profileFlags.load(std::memory_order_relaxed);
-    const bool isAssistive = (flags & static_cast<uint32_t>(kProfAssistiveTouch)) != 0 ||
-        (!session->customArgv.empty() &&
-         (session->customArgv[0].find("assistivetouchd") != std::string::npos ||
-          session->customArgv[0].find("AssistiveTouch.app/") != std::string::npos));
-    if (!isAssistive) return;
-    // AssistiveTouch receives AXEventTap HID events and renders menu overlays
-    // on workqueue / dynamic BSD threads; elevate all of them to nice=1 +
-    // QOS_USER_INTERACTIVE (5) so taps are never starved by foreground apps.
-    (void)setpriority(PRIO_PROCESS, 0, 1);
     using SetQosFn = int (*)(int);
     static SetQosFn s_setQos = []() -> SetQosFn {
         if (void *lib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
@@ -63,8 +56,66 @@ void ElevateAssistiveTouchWorkerPriority(const GuestSessionState *session) {
         return nullptr;
     }();
     if (s_setQos) {
-        (void)s_setQos(5);
+        (void)s_setQos(qosLevel);
     }
+#else
+    (void)qosLevel;
+#endif
+}
+
+void PromoteCurrentThreadToPerfCores(int niceVal, int qosLevel) {
+#if defined(__linux__) || defined(__OHOS__)
+    (void)setpriority(PRIO_PROCESS, 0, niceVal);
+    hm_vpm_pin_perf_cores(0);
+    SetCurrentThreadQoS(qosLevel);
+#else
+    (void)niceVal;
+    (void)qosLevel;
+#endif
+}
+
+void MaybePromoteForegroundWorker(const GuestSessionState *session, bool &applied) {
+    if (applied || !session) return;
+    if (!session->workerPerfBoostReady ||
+        !session->workerPerfBoostReady->load(std::memory_order_acquire)) {
+        return;
+    }
+    applied = true;
+    const uint32_t flags = session->profileFlags.load(std::memory_order_relaxed);
+    if ((flags & static_cast<uint32_t>(kProfForegroundApp)) != 0) {
+        PromoteCurrentThreadToPerfCores(2, 5);
+        static std::atomic<bool> s_perfPromotedLog {false};
+        if (!s_perfPromotedLog.exchange(true, std::memory_order_relaxed)) {
+#if defined(__linux__) || defined(__OHOS__)
+            const long tid = static_cast<long>(syscall(SYS_gettid));
+#else
+            const long tid = 0;
+#endif
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "[TUNE] worker_perf_promoted tid=%{public}ld", tid);
+        }
+    }
+}
+
+void ElevateAssistiveTouchWorkerPriority(const GuestSessionState *session) {
+#if defined(__linux__) || defined(__OHOS__)
+    if (!session) return;
+    const uint32_t flags = session->profileFlags.load(std::memory_order_relaxed);
+    const bool isAssistive = (flags & static_cast<uint32_t>(kProfAssistiveTouch)) != 0 ||
+        (!session->customArgv.empty() &&
+         (session->customArgv[0].find("assistivetouchd") != std::string::npos ||
+          session->customArgv[0].find("AssistiveTouch.app/") != std::string::npos));
+    const bool isCompositor =
+        (flags & (static_cast<uint32_t>(kProfBackboard) | static_cast<uint32_t>(kProfSpringBoard))) != 0;
+    if (!isAssistive && !isCompositor) return;
+    // AssistiveTouch receives AXEventTap HID events and renders menu overlays
+    // on workqueue / dynamic BSD threads; elevate all of them to nice=1 +
+    // QOS_USER_INTERACTIVE (5) so taps are never starved by foreground apps.
+    // Compositor (backboardd / SpringBoard) workers also get QOS_USER_INTERACTIVE (5).
+    if (isAssistive) {
+        (void)setpriority(PRIO_PROCESS, 0, 1);
+    }
+    SetCurrentThreadQoS(5);
 #else
     (void)session;
 #endif
@@ -200,7 +251,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             ? static_cast<uint32_t>(id - 0x10000) : 0xffffffffU;
         stopUnknownSyscall = true;
         uint32_t idleSpins = 0;
+        bool perfBoostApplied = false;
         while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
+            MaybePromoteForegroundWorker(session, perfBoostApplied);
             uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
             uint32_t layout[2] {};
             // Check bsdthread registration outside `guestGate` so idle workers
@@ -296,6 +349,18 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 continue;
             }
             idleSpins = 0;
+            {
+                std::lock_guard<std::mutex> poolLock(workerPoolMutex);
+                ++workersBusy;
+                MaybeSpawnWorkerLocked();
+            }
+            struct WorkerBusyGuard {
+                GuestWorkers *owner;
+                ~WorkerBusyGuard() {
+                    std::lock_guard<std::mutex> poolLock(owner->workerPoolMutex);
+                    if (owner->workersBusy > 0) --owner->workersBusy;
+                }
+            } workerBusyGuard {this};
             if (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
                 hm_game_mode_is_active()) {
                 const char *exe = CurrentSession().customArgv.empty()
@@ -532,6 +597,39 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     faultFrameCount > 4 ? (unsigned long long)faultFrames[4] : 0ULL,
                     faultFrameCount > 5 ? (unsigned long long)faultFrames[5] : 0ULL);
                 {
+                    extern std::atomic<void *> gStandaloneGuestDladdr;
+                    if (void *dladdrPtr = gStandaloneGuestDladdr.load(std::memory_order_acquire)) {
+                        struct GuestDlInfo { const char *fname; void *fbase; const char *sname; void *saddr; };
+                        using DladdrFn = int (*)(const void *, GuestDlInfo *);
+                        auto dladdrFn = reinterpret_cast<DladdrFn>(dladdrPtr);
+                        const size_t maxSym = std::min<size_t>(faultFrameCount, 8);
+                        for (size_t fi = 0; fi < maxSym; ++fi) {
+                            GuestDlInfo info {};
+                            const void *addr = reinterpret_cast<const void *>(faultFrames[fi]);
+                            if (dladdrFn(addr, &info)) {
+                                const char *slash = info.fname ? std::strrchr(info.fname, '/') : nullptr;
+                                const char *img = slash ? (slash + 1) : (info.fname ? info.fname : "?");
+                                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                                    "SimWorkqueue sym worker=%{public}llu f%{public}zu=0x%{public}llx %{public}s : %{public}s (+0x%{public}llx)",
+                                    (unsigned long long)id, fi, (unsigned long long)faultFrames[fi], img,
+                                    info.sname ? info.sname : "?",
+                                    info.saddr ? (unsigned long long)(faultFrames[fi] - reinterpret_cast<uint64_t>(info.saddr)) : 0ULL);
+                            }
+                        }
+                    }
+                    extern std::atomic<uint64_t> gStandaloneCrashInfoPtr;
+                    const uint64_t crAddr = gStandaloneCrashInfoPtr.load(std::memory_order_acquire);
+                    if (crAddr && activeGuest) {
+                        uint64_t strPtr = 0;
+                        char crMsg[256] {};
+                        if (!hm_guest_copy_in(activeGuest, crAddr, reinterpret_cast<uint8_t *>(&strPtr), sizeof(strPtr)) &&
+                            strPtr > 0x100000 &&
+                            !hm_guest_copy_in(activeGuest, hm_pac_strip_data(strPtr), reinterpret_cast<uint8_t *>(crMsg), sizeof(crMsg) - 1)) {
+                            crMsg[sizeof(crMsg) - 1] = '\0';
+                            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                                "[TUNE] crashreporter_info=%{public}s", crMsg);
+                        }
+                    }
                     const std::string fullDiag = detail.str();
                     const std::string diagSnippet = fullDiag.substr(0, 700);
                     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
@@ -637,7 +735,9 @@ void GuestWorkers::RunDynamic() {
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
         guestStopping = &stopping; guestWorker = true; dynamicGuest = true; stopUnknownSyscall = true;
+        bool perfBoostApplied = false;
         while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
+            MaybePromoteForegroundWorker(session, perfBoostApplied);
             HmDynamicThreadStart start {};
             uint32_t slot = 0;
             for (; slot < DynamicSlots; ++slot) {
@@ -839,6 +939,41 @@ void GuestWorkers::RunDynamic() {
         activeGuest = nullptr; activeApp = nullptr; activeProcess = nullptr;
     }
 
+bool GuestWorkers::EnsureWorkerSlot(size_t index) {
+        if (index >= activeWorkerCount || index >= std::size(workers)) return false;
+        auto &worker = workers[index];
+        if (worker.allocation != 0) return true;
+        if (hm_guest_vm_map(cache, &worker.allocation, Allocation, Guard - 1, 1, 3) ||
+            hm_cache_vm_protect(cache, worker.allocation, Guard, 0, 0) ||
+            hm_cache_vm_protect(cache, worker.allocation + Allocation - Guard, Guard, 0, 0)) {
+            return false;
+        }
+        return true;
+    }
+
+void GuestWorkers::MaybeSpawnWorkerLocked() {
+        if (stopping.load(std::memory_order_acquire) ||
+            (session && session->stopRequested.load(std::memory_order_acquire))) {
+            return;
+        }
+        if ((workersBusy + 1) < workersLaunched || workersLaunched >= activeWorkerCount ||
+            workersLaunched >= std::size(workers)) {
+            return;
+        }
+        const size_t nextIdx = workersLaunched;
+        if (!EnsureWorkerSlot(nextIdx)) {
+            return;
+        }
+        ++workersLaunched;
+        static std::atomic<uint32_t> s_expandLogs {0};
+        if (s_expandLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "[TUNE] worker_lazy_expand idx=%{public}zu busy=%{public}zu",
+                nextIdx, workersBusy);
+        }
+        workers[nextIdx].host = std::thread([this, nextIdx] { Run(workers[nextIdx], 0x10000 + nextIdx); });
+    }
+
 bool GuestWorkers::Start() {
         hm_process_set_wait_hooks(process, DarwinWaitLeave, DarwinWaitEnter);
         const uint32_t requestedWorkers = session
@@ -852,12 +987,22 @@ bool GuestWorkers::Start() {
         } else {
             activeWorkerCount = IsInteractivePrioritySession(session) ? 24 : 8;
         }
-        // All mappings are registered before concurrent host threads exist.
-        for (size_t i = 0; i < activeWorkerCount; ++i) {
-            auto &worker = workers[i];
-            if (hm_guest_vm_map(cache, &worker.allocation, Allocation, Guard - 1, 1, 3) ||
-                hm_cache_vm_protect(cache, worker.allocation, Guard, 0, 0) ||
-                hm_cache_vm_protect(cache, worker.allocation + Allocation - Guard, Guard, 0, 0)) {
+        size_t initialCap = 6;
+        if (session && !session->customArgv.empty() &&
+            (session->customArgv[0].find("SpringBoard") != std::string::npos ||
+             session->customArgv[0].find("backboardd") != std::string::npos)) {
+            initialCap = 8;
+        } else if (!IsInteractivePrioritySession(session)) {
+            initialCap = 4;
+        }
+        const size_t initialWorkers = std::min<size_t>(activeWorkerCount, initialCap);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "[TUNE] worker_lazy_start init=%{public}zu max=%{public}zu",
+            initialWorkers, activeWorkerCount);
+        // Map only the initial worker slots upfront; additional slots are mapped
+        // and spawned lazily on demand up to `activeWorkerCount`.
+        for (size_t i = 0; i < initialWorkers; ++i) {
+            if (!EnsureWorkerSlot(i)) {
                 hm_process_set_wait_hooks(process, nullptr, nullptr);
                 return false;
             }
@@ -866,8 +1011,13 @@ bool GuestWorkers::Start() {
         // Main guest enters userspace with guestGate released (matching Run and
         // RunDynamic) and reacquires it on Darwin traps via DynamicGuestGateGuard.
         guestStopping = &stopping;
-        for (size_t i = 0; i < activeWorkerCount; ++i)
-            workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
+        {
+            std::lock_guard<std::mutex> poolLock(workerPoolMutex);
+            workersLaunched = initialWorkers;
+            workersBusy = 0;
+            for (size_t i = 0; i < initialWorkers; ++i)
+                workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
+        }
         {
             std::lock_guard<std::mutex> dynLock(dynamicMutex);
             dynamicHostsLaunched = 1;
@@ -894,7 +1044,15 @@ std::string GuestWorkers::Finish() {
         { std::lock_guard<std::mutex> lock(timerMutex); timerDone = true; }
         timerCondition.notify_all();
         GuestWaitLeave();
-        for (auto &worker : workers) if (worker.host.joinable()) worker.host.join();
+        for (size_t idx = 0; ; ++idx) {
+            std::thread toJoin;
+            {
+                std::lock_guard<std::mutex> poolLock(workerPoolMutex);
+                if (idx >= workersLaunched) break;
+                toJoin = std::move(workers[idx].host);
+            }
+            if (toJoin.joinable()) toJoin.join();
+        }
         for (size_t idx = 0; ; ++idx) {
             std::thread toJoin;
             {

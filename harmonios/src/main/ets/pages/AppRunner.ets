@@ -3,7 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { display, uiMaterial, window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 
@@ -18,6 +18,14 @@ class GuestSurfaceController extends XComponentController {
   onSurfaceChanged(_surfaceId: string, _rect: SurfaceRect): void {
     this.resized();
   }
+}
+
+interface InstalledGuestResolution {
+  manifest: TargetManifest;
+  appDirectory: string;
+  sysrootDirectory: string;
+  targetSoName: string;
+  dataRoot: string;
 }
 
 interface TargetManifest {
@@ -126,6 +134,8 @@ struct AppRunner {
   private surfaceHeight: number = 0;
   private runtime?: RuntimeExports;
   private managedTarget?: GuestTargetDescriptor;
+  private installedTargetSoName?: string;
+  private installedTargetCache?: InstalledGuestResolution;
   private managedHandle: number = 0;
   private managedStateTimer: number = -1;
   private projectedPid: number = 0;
@@ -287,10 +297,9 @@ struct AppRunner {
       }
       const keyIdx = text.indexOf('UISupportedInterfaceOrientations');
       if (keyIdx < 0) return false;
+      if (text.indexOf('UIInterfaceOrientationPortrait') >= 0) return false;
       const landIdx = text.indexOf('UIInterfaceOrientationLandscape', keyIdx);
       if (landIdx < 0) return false;
-      const portIdx = text.indexOf('UIInterfaceOrientationPortrait', keyIdx);
-      if (portIdx >= 0 && portIdx < landIdx) return false;
       const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       if (!hostContext) return false;
       const win = await window.getLastWindow(hostContext);
@@ -473,13 +482,18 @@ struct AppRunner {
     const rawBid = parameters?.bundleId ?? parameters?.targetBundleId;
     const bidStr = rawBid ? String(rawBid) : '';
     const explicitProj = parameters?.simulatorProjectedApp === true || parameters?.simulatorProjectedApp === 'true';
-    if (explicitProj || bidStr.length > 0) {
+    const launchReason = parameters?.['ohos.params.launchReasonMessage'] ? String(parameters['ohos.params.launchReasonMessage']) : '';
+    const isStandaloneShortcut = parameters?.standalone === true || launchReason === 'ReasonMessage_DesktopShortcut';
+    if (explicitProj || (!isStandaloneShortcut && bidStr.length > 0)) {
       this.isProjectedMode = true;
       this.projectedPid = 0;
       this.projectedBundleId = bidStr;
       if (bidStr.length > 0) this.bundleId = bidStr;
       this.splashSpec = null;
       return true;
+    }
+    if (bidStr.length > 0) {
+      this.bundleId = bidStr;
     }
     return false;
   }
@@ -672,7 +686,20 @@ struct AppRunner {
       if (this.isProjectedMode) {
         this.runtime = loadRuntime(cacheLibraryName);
       } else if (this.currentWant?.parameters?.managedGuest !== false && this.currentWant?.parameters?.privateGuest !== true) {
-        const loaded = loadRuntimeSession(cacheLibraryName);
+        if (!this.installedTargetSoName && this.bundleId) {
+          try {
+            const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+            const appFilesDir = hostCtx?.getApplicationContext()?.filesDir;
+            if (appFilesDir) {
+              const resolved = this.resolveInstalledGuestTarget(appFilesDir, this.bundleId);
+              if (resolved) {
+                this.installedTargetCache = resolved;
+                this.installedTargetSoName = resolved.targetSoName;
+              }
+            }
+          } catch (_) {}
+        }
+        const loaded = loadRuntimeSession(cacheLibraryName, undefined, this.installedTargetSoName);
         this.runtime = loaded.runtime;
         this.managedTarget = loaded.descriptor;
       } else {
@@ -762,13 +789,136 @@ struct AppRunner {
     }
   }
 
+  private resolveInstalledGuestTarget(appFilesDir: string, bundleId: string): InstalledGuestResolution | undefined {
+    if (!bundleId) return undefined;
+    const hapsDir = `${appFilesDir}/../haps`;
+    const iosRoot = `${appFilesDir}/ios-root`;
+    try {
+      if (!fs.accessSync(hapsDir)) return undefined;
+      const mods = fs.listFileSync(hapsDir);
+      for (const modName of mods) {
+        if (!modName.startsWith('guest_')) continue;
+        const appsDir = `${hapsDir}/${modName}/files/apps`;
+        if (!fs.accessSync(appsDir)) continue;
+        const entries = fs.listFileSync(appsDir);
+        for (const entry of entries) {
+          if (!entry.endsWith('.app')) continue;
+          const appDir = `${appsDir}/${entry}`;
+          const manifestPath = `${appDir}/manifest.json`;
+          if (!fs.accessSync(manifestPath)) continue;
+          try {
+            const st = fs.statSync(manifestPath);
+            const buf = new ArrayBuffer(Math.min(st.size, 262144));
+            const f = fs.openSync(manifestPath, fs.OpenMode.READ_ONLY);
+            let readLen = 0;
+            try {
+              readLen = fs.readSync(f.fd, buf);
+            } finally {
+              fs.closeSync(f);
+            }
+            const manifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
+              new Uint8Array(buf.slice(0, readLen))
+            )) as TargetManifest;
+            if (manifest.bundleId !== bundleId) continue;
+            let dataRoot = `${appFilesDir}/guest-data/${bundleId}`;
+            const bundleAppsDir = `${iosRoot}/private/var/containers/Bundle/Application`;
+            if (fs.accessSync(bundleAppsDir)) {
+              for (const uuid of fs.listFileSync(bundleAppsDir)) {
+                const linkPath = `${bundleAppsDir}/${uuid}/${entry}`;
+                if (!fs.accessSync(linkPath)) continue;
+                try {
+                  const lst = fs.statSync(linkPath);
+                  if (lst.size > 0 && lst.size < 1024) {
+                    const lbuf = new ArrayBuffer(lst.size);
+                    const lf = fs.openSync(linkPath, fs.OpenMode.READ_ONLY);
+                    let lread = 0;
+                    try { lread = fs.readSync(lf.fd, lbuf); } finally { fs.closeSync(lf); }
+                    const text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(lbuf.slice(0, lread)));
+                    if (text.includes(`/${modName}/`)) {
+                      const containerData = `${iosRoot}/private/var/mobile/Containers/Data/Application/${uuid}`;
+                      if (fs.accessSync(containerData)) {
+                        dataRoot = containerData;
+                      }
+                      break;
+                    }
+                  }
+                } catch (_) {}
+              }
+            }
+            return {
+              manifest,
+              appDirectory: appDir,
+              sysrootDirectory: iosRoot,
+              targetSoName: `libhm_target_${modName}.so`,
+              dataRoot
+            };
+          } catch (_) {}
+        }
+      }
+    } catch (e) {
+      hilog.warn(0x484d, 'AppRunner', 'resolveInstalledGuestTarget failed: %{public}s', String(e));
+    }
+    return undefined;
+  }
+
   private async runApp(): Promise<void> {
     this.frameVisible = false;
     this.startLaunchTimer();
     this.rendererStatus = '加载应用配置';
-    this.watchFrames();
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const appFilesDir = context.getApplicationContext().filesDir;
+      const installed = this.installedTargetCache ?? this.resolveInstalledGuestTarget(appFilesDir, this.bundleId);
+      if (installed) {
+        this.installedTargetSoName = installed.targetSoName;
+        this.appName = installed.manifest.name;
+        this.bundleId = installed.manifest.bundleId;
+        hilog.info(0x484d, 'AppRunner',
+          '[TUNE] standalone_installed_app=1 bundle=%{public}s so=%{public}s dataRoot=%{public}s',
+          this.bundleId, installed.targetSoName, installed.dataRoot);
+      }
+      this.watchFrames();
+      if (installed) {
+        const runtime = this.ensureRuntime();
+        if (!this.managedTarget) {
+          throw new Error(`Missing target descriptor for ${installed.targetSoName}`);
+        }
+        if (!fs.accessSync(installed.dataRoot)) {
+          fs.mkdirSync(installed.dataRoot, true);
+        }
+        this.rendererStatus = '启动独立运行环境';
+        const preLandscape = await this.preOrientFromInfoPlist(installed.appDirectory);
+        this.managedHandle = await runtime.startGuestSession(
+          this.managedTarget,
+          `${installed.appDirectory}/${installed.manifest.executable}`,
+          installed.sysrootDirectory,
+          {
+            id: this.surfaceId,
+            width: this.scaledRenderWidthPx(this.surfaceWidth),
+            height: this.scaledRenderHeightPx(this.surfaceHeight),
+            pixelRatio: this.scaledRenderPixelRatio(this.getUIContext().vp2px(1)),
+            top: preLandscape ? 0 : this.safeTop,
+            left: preLandscape ? 0 : this.safeLeft,
+            bottom: preLandscape ? 0 : this.safeBottom,
+            right: preLandscape ? 0 : this.safeRight,
+            visible: this.guestActive,
+            interfaceStyle: this.guestInterfaceStyle,
+            dataRoot: installed.dataRoot
+          }
+        );
+        this.guestInterfaceStyleChanged();
+        this.attachRenderSurface(true);
+        runtime.setGuestSessionVisible(this.managedHandle, this.guestActive);
+        const firstState = runtime.getGuestSessionState(this.managedHandle);
+        hilog.info(0x484d, 'ManagedGuestState', '%{public}s', firstState);
+        this.syncGuestStatusBarFromRaw(firstState);
+        this.managedStateTimer = setInterval(() => {
+          const state = runtime.getGuestSessionState(this.managedHandle);
+          hilog.info(0x484d, 'ManagedGuestState', '%{public}s', state);
+          this.syncGuestStatusBarFromRaw(state);
+        }, 500);
+        return;
+      }
       const moduleContext = await application.createModuleContext(context, 'harmonios');
       const readRawFile = async (relative: string): Promise<Uint8Array> => {
         try {
@@ -935,15 +1085,22 @@ struct AppRunner {
       if (this.managedTarget) {
         this.rendererStatus = '启动运行环境';
         const preLandscape = await this.preOrientFromInfoPlist(appDirectory);
-        hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed');
+        const guestDataRoot = `${context.filesDir}/guest-data/${manifest.bundleId}`;
+        if (!fs.accessSync(guestDataRoot)) {
+          fs.mkdirSync(guestDataRoot, true);
+        }
+        hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed dataRoot=%{public}s', guestDataRoot);
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
-          id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight,
-          pixelRatio: this.getUIContext().vp2px(1),
+          id: this.surfaceId,
+          width: this.scaledRenderWidthPx(this.surfaceWidth),
+          height: this.scaledRenderHeightPx(this.surfaceHeight),
+          pixelRatio: this.scaledRenderPixelRatio(this.getUIContext().vp2px(1)),
           top: preLandscape ? 0 : this.safeTop,
           left: preLandscape ? 0 : this.safeLeft,
           bottom: preLandscape ? 0 : this.safeBottom,
           right: preLandscape ? 0 : this.safeRight,
-          visible: this.guestActive, interfaceStyle: this.guestInterfaceStyle
+          visible: this.guestActive, interfaceStyle: this.guestInterfaceStyle,
+          dataRoot: guestDataRoot
         });
         this.guestInterfaceStyleChanged();
         this.attachRenderSurface(true);
@@ -998,6 +1155,22 @@ struct AppRunner {
     }
   }
 
+  private scaledRenderWidthPx(widthPx: number): number {
+    return Math.max(320, Math.round(widthPx * 0.62));
+  }
+
+  private scaledRenderHeightPx(heightPx: number): number {
+    return Math.max(480, Math.round(heightPx * 0.62));
+  }
+
+  private scaledRenderPixelRatio(pixelRatio: number): number {
+    return Math.max(1.25, pixelRatio * 0.62);
+  }
+
+  private scaledRenderPpi(ppi: number): number {
+    return Math.max(140, Math.round(ppi * 0.62));
+  }
+
   private attachRenderSurface(force: boolean = false): void {
     if (!this.surfaceReady) return;
     try {
@@ -1009,9 +1182,12 @@ struct AppRunner {
       if (!force && surfaceId === this.surfaceId && width === this.surfaceWidth && height === this.surfaceHeight) return;
       const runtime = this.ensureRuntime();
       const pixelRatio = this.getUIContext().vp2px(1);
+      const renderWidth = this.scaledRenderWidthPx(width);
+      const renderHeight = this.scaledRenderHeightPx(height);
+      const renderPixelRatio = this.scaledRenderPixelRatio(pixelRatio);
       if (this.isProjectedMode) {
         if (this.projectedHandle === 0) {
-          const handle = runtime.createProjectedWindow?.(surfaceId, width, height, pixelRatio) ?? 0;
+          const handle = runtime.createProjectedWindow?.(surfaceId, renderWidth, renderHeight, renderPixelRatio) ?? 0;
           if (handle <= 0) {
             this.rendererStatus = '投影窗口初始化失败';
             return;
@@ -1023,7 +1199,7 @@ struct AppRunner {
               this.projectedPid, handle, String(attached));
           }
         } else {
-          runtime.attachGuestSessionSurface(this.projectedHandle, surfaceId, width, height, pixelRatio);
+          runtime.attachGuestSessionSurface(this.projectedHandle, surfaceId, renderWidth, renderHeight, renderPixelRatio);
         }
         this.surfaceId = surfaceId;
         this.surfaceWidth = width;
@@ -1044,8 +1220,8 @@ struct AppRunner {
         return;
       }
       const result = this.managedHandle > 0 ?
-        runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, width, height, pixelRatio) :
-        runtime.attachRenderSurface(surfaceId, width, height, pixelRatio);
+        runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, renderWidth, renderHeight, renderPixelRatio) :
+        runtime.attachRenderSurface(surfaceId, renderWidth, renderHeight, renderPixelRatio);
       if (!result.success) {
         this.rendererStatus = `表面初始化失败: ${result.status}`;
       } else if (!this.launchStarted) {
@@ -1080,7 +1256,12 @@ struct AppRunner {
       if (!force && surfaceId === this.glesSurfaceId && width === this.glesSurfaceWidth && height === this.glesSurfaceHeight) return;
       const runtime = this.ensureRuntime();
       if (runtime.attachGuestGlesSurface) {
-        const ok = runtime.attachGuestGlesSurface(this.managedHandle, surfaceId, width, height);
+        const ok = runtime.attachGuestGlesSurface(
+          this.managedHandle,
+          surfaceId,
+          this.scaledRenderWidthPx(width),
+          this.scaledRenderHeightPx(height)
+        );
         hilog.info(0x484d, 'AppRunner', 'attachGlesSurface: ok=%{public}d (%{public}d x %{public}d)', ok ? 1 : 0, width, height);
         if (ok) {
           this.glesSurfaceId = surfaceId;
@@ -1123,7 +1304,8 @@ struct AppRunner {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      XComponent({
+      Stack({ alignContent: Alignment.Center }) {
+        XComponent({
         type: XComponentType.SURFACE,
         controller: this.renderController
       })
@@ -1290,9 +1472,15 @@ struct AppRunner {
         .height('100%')
         .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
       }
+      }
+      .width('100%')
+      .height('100%')
+      .borderRadius(26)
+      .clip(true)
     }
     .width('100%')
     .height('100%')
+    .padding({ left: 28, right: 28, top: 32, bottom: 44 })
     .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
   }
 }

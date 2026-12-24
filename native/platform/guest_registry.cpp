@@ -5,6 +5,7 @@
 #include "target_image.h"
 #include "entry_prologue.h"
 #include "execution_probe.h"
+#include "execution_probe/process_profile.h"
 #include "execution_probe/kits/opengles/opengles_kit.h"
 namespace hm::probe::kits { void SetAudioOutputPaused(bool paused); }
 #include "../graphics/frame_diagnostics.h"
@@ -42,6 +43,8 @@ std::atomic<bool> hm_liquidGlassEnabled{true};
 #include <sys/stat.h>
 #include <unistd.h>
 extern "C" bool hm_process_post_scene_event(const HmProcess *);
+extern "C" void hm_vpm_register_process(uint32_t pid, uint32_t ppid, uint32_t uid, uint32_t gid, const char *executable);
+extern "C" uint64_t hm_metal_objc_device_create();
 namespace {
 std::string JsonEscape(const std::string &input) {
     std::string out;
@@ -155,6 +158,48 @@ std::string DeriveHostFilesDir(const std::string &dataRoot, const std::string &s
     }
     return {};
 }
+void EnsureDirRecursive(const std::string &path) {
+    if (path.empty()) return;
+    std::string cur;
+    cur.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && cur.size() > 1) {
+            ::mkdir(cur.c_str(), 0755);
+        }
+    }
+    ::mkdir(cur.c_str(), 0755);
+}
+std::string DeriveFallbackDataRoot(const std::string &executable, const std::string &sysroot) {
+    const std::string filesDir = DeriveHostFilesDir({}, sysroot);
+    if (filesDir.empty()) return {};
+    std::string name = "standalone";
+    const auto slash = executable.rfind('/');
+    if (slash != std::string::npos && slash + 1 < executable.size()) {
+        name = executable.substr(slash + 1);
+    }
+    for (char &ch : name) {
+        if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '-' || ch == '_')) ch = '_';
+    }
+    return filesDir + "/guest-data/" + name;
+}
+void EnsureGuestDataContainerDirs(const std::string &dataRoot) {
+    if (dataRoot.empty()) return;
+    EnsureDirRecursive(dataRoot);
+    static const char *const kSubdirs[] = {
+        "/Documents",
+        "/Library",
+        "/Library/Caches",
+        "/Library/Preferences",
+        "/Library/Application Support",
+        "/Library/Keychain",
+        "/tmp",
+        "/.hm_sys",
+    };
+    for (const char *sub : kSubdirs) {
+        EnsureDirRecursive(dataRoot + sub);
+    }
+}
 bool ReadPersistedLiquidGlassSetting(const std::string &dataRoot, const std::string &sysroot, bool fallback) {
     const std::string filesDir = DeriveHostFilesDir(dataRoot, sysroot);
     if (filesDir.empty()) return fallback;
@@ -201,9 +246,36 @@ std::string ExpectedTarget(const HmTargetDescriptor &d,const std::string &path,s
 }
 }
 namespace {
-uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::string &executable,
+static std::string NormalizeLexicalPath(const std::string &path)
+{
+    if (path.empty() || path[0] != '/') return path;
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < path.size()) {
+        while (i < path.size() && path[i] == '/') ++i;
+        if (i >= path.size()) break;
+        size_t j = i;
+        while (j < path.size() && path[j] != '/') ++j;
+        std::string seg = path.substr(i, j - i);
+        if (seg == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else if (seg != ".") {
+            parts.push_back(std::move(seg));
+        }
+        i = j;
+    }
+    std::string out;
+    for (const auto &p : parts) {
+        out.push_back('/');
+        out.append(p);
+    }
+    return out.empty() ? "/" : out;
+}
+
+uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::string &rawExecutable,
     const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface,
     bool headless,const std::string &headlessDataRoot) {
+    const std::string executable = NormalizeLexicalPath(rawExecutable);
     error.clear();
     if(!hm_target_descriptor_valid(target)||executable.empty()||sysroot.empty()) {error="guest-session-input";return 0;}
     auto &registry=Sessions();
@@ -291,7 +363,10 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
         owner.cache.dataRoot = headlessDataRoot;
         owner.session.publishedContextId.store(hm::graphics::hm_ca_context_alloc_id(), std::memory_order_relaxed);
     } else if(surface) {
-        owner.cache.dataRoot = surface->dataRoot;
+        owner.cache.dataRoot = surface->dataRoot.empty()
+            ? DeriveFallbackDataRoot(executable, sysroot)
+            : surface->dataRoot;
+        EnsureGuestDataContainerDirs(owner.cache.dataRoot);
         owner.session.hostedInSimulator.store(surface->hostedInSimulator, std::memory_order_relaxed);
         hm::probe::GuestSessionScope scope(owner.session);
         owner.session.hostSurfacePixelRatio=surface->pixelRatio;
@@ -308,6 +383,56 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
         std::lock_guard<std::mutex> lock(legacy.mutex);
         owner.session.surface->window=legacy.window;
         owner.session.surface->width=legacy.width;owner.session.surface->height=legacy.height;
+    }
+    if (!headless) {
+        if (owner.session.customArgv.empty()) {
+            owner.session.customArgv = {executable};
+        }
+        auto ensureEnv = [&](const char *keyPrefix, const char *kv) {
+            for (const auto &e : owner.session.customEnvp) {
+                if (e.rfind(keyPrefix, 0) == 0) return;
+            }
+            owner.session.customEnvp.push_back(kv);
+        };
+        ensureEnv("GIGACAGE_ENABLED=", "GIGACAGE_ENABLED=0");
+        ensureEnv("Malloc=", "Malloc=1");
+        ensureEnv("JSC_useJIT=", "JSC_useJIT=0");
+        ensureEnv("HOME=", "HOME=/HarmoniosData");
+        ensureEnv("CFFIXED_USER_HOME=", "CFFIXED_USER_HOME=/HarmoniosData");
+        ensureEnv("TMPDIR=", "TMPDIR=/HarmoniosData/tmp/");
+        ensureEnv("USER=", "USER=mobile");
+        ensureEnv("LOGNAME=", "LOGNAME=mobile");
+        const auto profile = hm::probe::ClassifyProcess(executable);
+        owner.session.profileFlags.store(profile.flags, std::memory_order_release);
+        if (profile.has(hm::probe::kProfNeedsMetalDevice) ||
+            !(surface && surface->hostedInSimulator)) {
+            owner.session.simNeedsMetalDevice.store(true, std::memory_order_release);
+        }
+        owner.session.workqueueWorkerCount.store(
+            hm::probe::ComputeWorkerCount(profile, false, false),
+            std::memory_order_release);
+        if (!(surface && surface->hostedInSimulator)) {
+            if (!owner.cache.dataRoot.empty()) {
+                owner.session.useConfinedDataRoot.store(true, std::memory_order_release);
+            }
+            owner.session.simNeedsMetalDevice.store(true, std::memory_order_relaxed);
+            (void)hm_metal_objc_device_create();
+            hm_vpm_register_process(
+                static_cast<uint32_t>(owner.session.logicalPid),
+                owner.session.parentLogicalPid,
+                501,
+                501,
+                executable.c_str());
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "[TUNE] standalone_session handle=%{public}llu exe=%{public}s dataRoot=%{public}s profile=0x%{public}x",
+                (unsigned long long)record->id, executable.c_str(),
+                owner.cache.dataRoot.c_str(), profile.flags);
+            static std::atomic<bool> sLoggedStandaloneContainerAndEnv{false};
+            if (!sLoggedStandaloneContainerAndEnv.exchange(true, std::memory_order_relaxed)) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                    "[TUNE] standalone_container_and_env=1");
+            }
+        }
     }
     registry.records.emplace(record->id,record);
     try {
@@ -648,6 +773,101 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
                 hm_process_scene_event_generations(session.g_activeProcess,sceneGenerations,2);
             coreAnimationDiagnosticsAvailable = hm_process_core_animation_diagnostics(
                 session.g_activeProcess,coreAnimationDiagnostics,4)==4;
+        }
+    }
+    if (!session.fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !hm_vpm_simulator_active() &&
+        session.appCodeExecuted.load(std::memory_order_acquire) &&
+        !session.g_establishedWindow.load(std::memory_order_acquire)) {
+        static uint64_t sLastTimerNow = 0;
+        static int sStallTicks = 0;
+        if (timerProbe[0] == sLastTimerNow) {
+            ++sStallTicks;
+        } else {
+            sLastTimerNow = timerProbe[0];
+            sStallTicks = 0;
+        }
+        if (sStallTicks == 4 || sStallTicks == 12 || sStallTicks == 28 || sStallTicks == 60) {
+            const uint64_t base = session.g_guestBegin;
+            const int64_t sys = session.activeRootSyscall.load(std::memory_order_acquire);
+            const uint64_t pc = session.activeRootPc.load(std::memory_order_relaxed);
+            const uint64_t lr = session.activeRootLr.load(std::memory_order_relaxed);
+            const uint64_t a0 = session.activeRootArg0.load(std::memory_order_relaxed);
+            const uint64_t a1 = session.activeRootArg1.load(std::memory_order_relaxed);
+            uint64_t fp = session.activeRootFp.load(std::memory_order_relaxed) & 0x0000ffffffffffffULL;
+            std::string bt;
+            for (int f = 0; f < 8 && session.g_activeGuest && fp && (fp & 15ULL) == 0; ++f) {
+                uint64_t rec[2] {};
+                if (hm_guest_copy_in(session.g_activeGuest, fp, reinterpret_cast<uint8_t *>(rec), sizeof(rec)) != 0) break;
+                const uint64_t ret = rec[1] & 0x0000ffffffffffffULL;
+                const uint64_t nextFp = rec[0] & 0x0000ffffffffffffULL;
+                if (!ret) break;
+                char b[32];
+                if (base && ret >= base && ret - base < (1ULL << 34)) {
+                    std::snprintf(b, sizeof(b), "c+0x%llx", (unsigned long long)(ret - base));
+                } else {
+                    std::snprintf(b, sizeof(b), "0x%llx", (unsigned long long)ret);
+                }
+                if (!bt.empty()) bt += "<-";
+                bt += b;
+                if (nextFp <= fp || nextFp - fp > (1ULL << 20)) break;
+                fp = nextFp;
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                "[TUNE] standalone_stall tick=%{public}d sys=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx bt=[%{public}s]",
+                sStallTicks, (long long)sys,
+                (unsigned long long)(base && pc >= base ? pc - base : pc),
+                (unsigned long long)(base && lr >= base ? lr - base : lr),
+                (unsigned long long)a0, (unsigned long long)a1, bt.c_str());
+            if (sys == 375 && a0 > 0x100000 && session.g_activeGuest) {
+                uint64_t qwords[12] {};
+                if (!hm_guest_copy_in(session.g_activeGuest, a0, reinterpret_cast<uint8_t *>(qwords), sizeof(qwords))) {
+                    for (size_t qi = 0; qi < 12; ++qi) {
+                        const uint64_t ptr = qwords[qi] & 0x0000ffffffffffffULL;
+                        if (ptr > 0x10000000ULL) {
+                            char lbl[64] {};
+                            if (!hm_guest_copy_in(session.g_activeGuest, ptr, reinterpret_cast<uint8_t *>(lbl), sizeof(lbl) - 1)) {
+                                lbl[sizeof(lbl) - 1] = '\0';
+                                size_t len = 0; bool ok = true;
+                                while (len < sizeof(lbl) - 1 && lbl[len]) {
+                                    unsigned char c = static_cast<unsigned char>(lbl[len]);
+                                    if (c < 0x20 || c > 0x7e) { ok = false; break; }
+                                    ++len;
+                                }
+                                if (ok && len >= 3) {
+                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                        "[TUNE] stall_q_label +0x%{public}zx: %{public}s", qi * 8, lbl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t wi = 0; wi < std::size(session.activeWorkers); ++wi) {
+                const int64_t wsys = session.activeWorkers[wi].syscall.load(std::memory_order_acquire);
+                if (wsys != 0) {
+                    const uint64_t wlr = session.activeWorkers[wi].lr.load(std::memory_order_relaxed);
+                    uint64_t wfp = session.activeWorkers[wi].fp.load(std::memory_order_relaxed) & 0x0000ffffffffffffULL;
+                    std::string wbt;
+                    for (int f = 0; f < 6 && session.g_activeGuest && wfp && (wfp & 15ULL) == 0; ++f) {
+                        uint64_t rec[2] {};
+                        if (hm_guest_copy_in(session.g_activeGuest, wfp, reinterpret_cast<uint8_t *>(rec), sizeof(rec)) != 0) break;
+                        const uint64_t ret = rec[1] & 0x0000ffffffffffffULL;
+                        const uint64_t nextFp = rec[0] & 0x0000ffffffffffffULL;
+                        if (!ret) break;
+                        char b[32];
+                        std::snprintf(b, sizeof(b), "0x%llx", (unsigned long long)(base && ret >= base && ret - base < (1ULL << 34) ? ret - base : ret));
+                        if (!wbt.empty()) wbt += "<-";
+                        wbt += b;
+                        if (nextFp <= wfp || nextFp - wfp > (1ULL << 20)) break;
+                        wfp = nextFp;
+                    }
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "[TUNE] standalone_stall_worker slot=%{public}zu sys=%{public}lld lr=0x%{public}llx bt=[%{public}s]",
+                        wi, (long long)wsys, (unsigned long long)(base && wlr >= base ? wlr - base : wlr),
+                        wbt.c_str());
+                }
+            }
         }
     }
     const auto frameScheduleStats = hm_frame_schedule_stats(session.frameSchedule);

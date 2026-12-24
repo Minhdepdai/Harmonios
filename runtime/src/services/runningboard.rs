@@ -43,25 +43,31 @@ impl SystemService for RunningBoardService {
 
     fn can_handle_xpc(
         &self,
-        payload: &[u8],
+        _payload: &[u8],
         remote_dest: u32,
         _process: &Process,
         connections: &[u32],
     ) -> bool {
-        connections.contains(&remote_dest) && Self::parse_message(payload).is_some()
+        connections.contains(&remote_dest)
     }
 
     fn handle_xpc(
         &self,
-        _payload: &[u8],
+        payload: &[u8],
         reply_port: u32,
         _remote_dest: u32,
         _process: &Process,
         reply_buf: &mut [u8],
     ) -> Option<usize> {
-        Some(XpcEncoder::build_rbs_unavailable_reply(
-            reply_buf, reply_port,
-        ))
+        if Self::parse_message(payload).is_some() {
+            Some(XpcEncoder::build_rbs_unavailable_reply(
+                reply_buf, reply_port,
+            ))
+        } else {
+            Some(XpcEncoder::build_connection_invalid_reply(
+                reply_buf, reply_port,
+            ))
+        }
     }
 
     fn handle(&self, _request: &XpcMessage) -> Option<XpcMessage> {

@@ -666,8 +666,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     activeProbe = previousWorkspaceProbe;
                     if (!uiSnapshot.workspaceFaultPc) uiSnapshot.workspaceFaultPc = uiSnapshot.faultPc;
                     OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                        "Workspace createScene fault pc=0x%{public}llx; entering pseudo fallback",
-                        (unsigned long long)uiSnapshot.workspaceFaultPc);
+                        "Workspace createScene fault pc=0x%{public}llx sig=%{public}d addr=0x%{public}llx lr=0x%{public}llx; entering pseudo fallback",
+                        (unsigned long long)uiSnapshot.workspaceFaultPc, uiSnapshot.signal,
+                        (unsigned long long)uiSnapshot.faultAddress, (unsigned long long)uiSnapshot.faultLr);
                     fbsScene = nullptr;
                     uiSnapshot.sceneFromWorkspace = false;
                     uiSnapshot.faulted = previousFaulted;
@@ -1108,12 +1109,26 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
                         "scene.factory.begin ns=%{public}llu", (unsigned long long)callStartedNs);
                     if (!scene) {
-                        using CreateScene = void *(*)(void *, void *, void *, bool, void *, void *);
-                        const char *createName = "_sceneForFBSScene:create:withSession:connectionOptions:";
-                        const auto createSelector = selector(createName);
-                        const auto createImplementation = lookup(uiSceneClass, createName);
-                        scene = createImplementation ? reinterpret_cast<CreateScene>(createImplementation)(
-                            uiSceneClass, createSelector, fbsScene, true, session, options) : nullptr;
+                        sigjmp_buf factoryJump;
+                        auto *prevFactoryProbe = activeProbe;
+                        if (sigsetjmp(factoryJump, 1) == 0) {
+                            activeProbe = &factoryJump;
+                            using CreateScene = void *(*)(void *, void *, void *, bool, void *, void *);
+                            const char *createName = "_sceneForFBSScene:create:withSession:connectionOptions:";
+                            const auto createSelector = selector(createName);
+                            const auto createImplementation = lookup(uiSceneClass, createName);
+                            scene = createImplementation ? reinterpret_cast<CreateScene>(createImplementation)(
+                                uiSceneClass, createSelector, fbsScene, true, session, options) : nullptr;
+                            activeProbe = prevFactoryProbe;
+                        } else {
+                            activeProbe = prevFactoryProbe;
+                            scene = nullptr;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "scene.factory faulted pc=0x%{public}llx lr=0x%{public}llx addr=0x%{public}llx; trying initializer",
+                                (unsigned long long)uiSnapshot.faultPc,
+                                (unsigned long long)uiSnapshot.faultLr,
+                                (unsigned long long)uiSnapshot.faultAddress);
+                        }
                     }
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
                         "scene.factory.return ns=%{public}llu elapsedMs=%{public}.3f result=%{public}p",
@@ -1141,6 +1156,20 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     }
                     if (scene && fbsScene) {
                         callObjects(scene, "_setFBSScene:", fbsScene);
+                    }
+                    if (scene && !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+                        void *sceneScreen = lookup(scene, "screen") ? callObject(scene, "screen") : nullptr;
+                        if (!sceneScreen) {
+                            if (void *uiScreenCls = getClass("UIScreen")) {
+                                if (void *mainScreen = callObject(uiScreenCls, "mainScreen")) {
+                                    if (lookup(scene, "_setScreen:")) {
+                                        callObjects(scene, "_setScreen:", mainScreen);
+                                    } else if (lookup(scene, "setScreen:")) {
+                                        callObjects(scene, "setScreen:", mainScreen);
+                                    }
+                                }
+                            }
+                        }
                     }
                     uiSnapshot.uiScene = reinterpret_cast<uint64_t>(scene);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -1171,13 +1200,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         void *curDelegate = reinterpret_cast<void *>(uiSnapshot.sceneDelegate);
                         void *existingWindows = callObject(scene, "windows");
                         bool hasExistingWindow = existingWindows && callCount(existingWindows, "count") > 0;
-                        if (!hasExistingWindow) {
-                            existingWindows = callObject(application, "windows");
-                            hasExistingWindow = existingWindows && callCount(existingWindows, "count") > 0;
-                        }
                         if (hasExistingWindow) {
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "Existing SwiftUI window detected; skipping duplicate willConnect");
+                                "Existing SwiftUI window detected on scene; skipping duplicate willConnect");
                         }
                         EnsureWebKitBridgeInstalled(*this);
                         EnsureJsvmBridgeInstalled(*this);
@@ -1426,9 +1451,32 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 activeProbe = prevProbe;
                 RestoreExceptionObserver();
                 if (cancelledByScheduler) siglongjmp(*prevProbe, 1);
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                    "FBSScene creation faulted at stage %{public}u failureStage=%{public}u pc=0x%{public}llx, continuing without bailing out!",
-                    uiSnapshot.stage, uiSnapshot.failureStage, (unsigned long long)uiSnapshot.faultPc);
+                {
+                    extern std::atomic<void *> gStandaloneGuestDladdr;
+                    auto logSym = [&](const char *tag, uint64_t addr) {
+                        if (!addr) return;
+                        void *dladdrPtr = gStandaloneGuestDladdr.load(std::memory_order_acquire);
+                        if (!dladdrPtr) return;
+                        struct GuestDlInfo { const char *fname; void *fbase; const char *sname; void *saddr; };
+                        using DladdrFn = int (*)(const void *, GuestDlInfo *);
+                        GuestDlInfo info {};
+                        if (reinterpret_cast<DladdrFn>(dladdrPtr)(reinterpret_cast<const void *>(addr), &info)) {
+                            const char *slash = info.fname ? std::strrchr(info.fname, '/') : nullptr;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "%{public}s sym: %{public}s`%{public}s+0x%{public}llx",
+                                tag, slash ? (slash + 1) : (info.fname ? info.fname : "?"),
+                                info.sname ? info.sname : "?",
+                                info.saddr ? (unsigned long long)(addr - reinterpret_cast<uint64_t>(info.saddr)) : 0ULL);
+                        }
+                    };
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "FBSScene creation faulted at stage %{public}u failureStage=%{public}u pc=0x%{public}llx sig=%{public}d addr=0x%{public}llx lr=0x%{public}llx, continuing without bailing out!",
+                        uiSnapshot.stage, uiSnapshot.failureStage, (unsigned long long)uiSnapshot.faultPc,
+                        uiSnapshot.signal, (unsigned long long)uiSnapshot.faultAddress, (unsigned long long)uiSnapshot.faultLr);
+                    logSym("workspaceFault", uiSnapshot.workspaceFaultPc);
+                    logSym("stageFault", uiSnapshot.faultPc);
+                    logSym("stageFaultLr", uiSnapshot.faultLr);
+                }
                 if (CurrentSession().headless.load(std::memory_order_acquire) &&
                     !CurrentSession().syntheticDidFinishLaunchingDone.exchange(true, std::memory_order_acq_rel)) {
                     void *appDel = callObject(application, "delegate");

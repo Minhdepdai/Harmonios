@@ -834,11 +834,15 @@ impl MigSubsystem for TaskSubsystem {
                     TaskSpecialPort::Bootstrap => {
                         let mut port = process.bootstrap_port.load(Ordering::Acquire);
                         if port == 0 && process.pid != 1 {
-                            if let Some(gid) = vpm_proc::default_bootstrap_gid() {
+                            if let Some(gid) = vpm_proc::default_bootstrap_gid().filter(|g| g.0 != 0) {
                                 if let Some(local) =
                                     process.mach_hub.import_port_from_spawn(process, gid)
                                 {
                                     process.bootstrap_port.store(local, Ordering::Release);
+                                    port = local;
+                                }
+                            } else if crate::darwin::xpc::is_standalone_bootstrap() {
+                                if let Some(local) = crate::darwin::ipc::bootstrap_service(process) {
                                     port = local;
                                 }
                             }

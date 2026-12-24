@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "signed_guest_view.h"
+#include "cache_image.h"
+#include "execution_probe/jsvm_bridge.h"
 #include "hm_log.h"
 
 namespace {
@@ -158,6 +160,11 @@ ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregrou
     outAddr = nullptr;
     outSlot = -1;
     if (span < kArenaMinSpan) return ArenaAcquireStatus::Unavailable;
+    static std::once_flag jsvmPrewarmOnce;
+    std::call_once(jsvmPrewarmOnce, []() {
+        (void)hm_prepare_commpage();
+        hm::probe::PrewarmJsvmHostRuntime();
+    });
     auto &a = Arena();
     std::lock_guard<std::mutex> lock(a.mutex);
     const size_t stride = (span + alignment - 1) & ~(alignment - 1);

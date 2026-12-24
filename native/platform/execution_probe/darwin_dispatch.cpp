@@ -2,6 +2,7 @@
 #include "probe_agent.h"
 #include "process_profile.h"
 #include "guest_registry.h"
+#include "../vpm_simulator.h"
 #include "kits/audio/audio_kit.h"
 #include "../objc_aot.h"
 #if defined(__aarch64__)
@@ -12,6 +13,7 @@
 #include "entry_prologue.h"
 #include "mach_receive.h"
 #include "ca_renderer_state.h"
+#include "scene.h"
 #include <sched.h>
 #include <sys/time.h>
 
@@ -184,11 +186,22 @@ bool SceneIdleStackMatches(const State &state)
         return false;
     };
     if (inRunLoopIdle(state.regs[30])) return true;
-    if (sceneBlockingCandidates <= 5) {
+    const bool logNow = (sceneBlockingCandidates == 1);
+    if (logNow) {
         const auto address = hm_pac_strip_instruction(state.regs[30]);
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "RunLoop stack candidate lr=cache+0x%{public}llx",
-            address >= guestBegin + 4 ? (unsigned long long)(address - guestBegin - 4) : 0ULL);
+        uint32_t hdr[6] {};
+        if (state.regs[0] && !hm_guest_copy_in(activeGuest, hm_pac_strip_data(state.regs[0]),
+                reinterpret_cast<uint8_t *>(hdr), sizeof(hdr))) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "RunLoop stack candidate lr=cache+0x%{public}llx opt=0x%{public}llx bits=0x%{public}x size=%{public}u rport=0x%{public}x lport=0x%{public}x id=0x%{public}x",
+                address >= guestBegin + 4 ? (unsigned long long)(address - guestBegin - 4) : 0ULL,
+                (unsigned long long)state.regs[1], hdr[0], hdr[1], hdr[2], hdr[3], hdr[5]);
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "RunLoop stack candidate lr=cache+0x%{public}llx opt=0x%{public}llx",
+                address >= guestBegin + 4 ? (unsigned long long)(address - guestBegin - 4) : 0ULL,
+                (unsigned long long)state.regs[1]);
+        }
     }
     constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
     uint64_t fp = state.regs[29] & pointerMask;
@@ -197,10 +210,22 @@ bool SceneIdleStackMatches(const State &state)
         if (!fp || (fp & 15) ||
             hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
         const auto caller = hm_pac_strip_instruction(record[1]) & pointerMask;
-        if (sceneBlockingCandidates <= 5) {
+        if (logNow) {
+            const char *imgName = "";
+            extern std::atomic<void *> gStandaloneGuestDladdr;
+            if (void *dladdrPtr = gStandaloneGuestDladdr.load(std::memory_order_acquire)) {
+                struct GuestDlInfo { const char *fname; void *fbase; const char *sname; void *saddr; };
+                using DladdrFn = int (*)(const void *, GuestDlInfo *);
+                GuestDlInfo info {};
+                if (reinterpret_cast<DladdrFn>(dladdrPtr)(reinterpret_cast<const void *>(caller), &info) && info.fname) {
+                    const char *slash = std::strrchr(info.fname, '/');
+                    imgName = slash ? (slash + 1) : info.fname;
+                }
+            }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "RunLoop stack candidate frame=%{public}zu cache+0x%{public}llx", i,
-                caller >= guestBegin + 4 ? (unsigned long long)(caller - guestBegin - 4) : 0ULL);
+                "RunLoop stack candidate frame=%{public}zu cache+0x%{public}llx %{public}s", i,
+                caller >= guestBegin + 4 ? (unsigned long long)(caller - guestBegin - 4) : 0ULL,
+                imgName);
         }
         // Never inject while an interrupted caller still owns os_unfair_lock.
         const auto off = caller >= guestBegin + 4 ? caller - guestBegin - 4 : 0;
@@ -251,6 +276,24 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     const bool isHeadless = CurrentSession().headless.load(std::memory_order_relaxed);
     const bool uiKitHeadlessAllowed = !isHeadless ||
         CurrentSession().enteredUIApplicationMain.load(std::memory_order_acquire);
+    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !hm_vpm_simulator_active() &&
+        CurrentSession().appCodeExecuted.load(std::memory_order_relaxed)) {
+        static std::atomic<uint64_t> spinSampleCount {0};
+        const auto n = spinSampleCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 2000 || n == 20000 || (n % 100000) == 0) {
+            const auto pcAddr = hm_pac_strip_instruction(pc) & 0x0000ffffffffffffULL;
+            const auto lrAddr = hm_pac_strip_instruction(state.regs[30]) & 0x0000ffffffffffffULL;
+            const auto pcOff = pcAddr >= guestBegin ? (pcAddr - guestBegin) : pcAddr;
+            const auto lrOff = lrAddr >= guestBegin ? (lrAddr - guestBegin) : lrAddr;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "[TUNE] standalone_spin n=%{public}llu worker=%{public}d x16=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx a3=0x%{public}llx a4=0x%{public}llx",
+                (unsigned long long)n, guestWorker ? 1 : 0, (long long)(int64_t)state.regs[16],
+                (unsigned long long)pcOff, (unsigned long long)lrOff,
+                (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                (unsigned long long)state.regs[3], (unsigned long long)state.regs[4]);
+        }
+    }
 #if defined(HM_HAS_AOT_TARGET)
     const bool sceneInjectionAllowed = uiKitHeadlessAllowed && !inspectingUiSnapshot &&
         !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
@@ -273,6 +316,24 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     trapCount.fetch_add(1, std::memory_order_relaxed);
     const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, std::memory_order_relaxed) + 1;
     (void)fastTraps;
+    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !hm_vpm_simulator_active() &&
+        CurrentSession().appCodeExecuted.load(std::memory_order_relaxed)) {
+        static std::atomic<uint64_t> spinSampleCount {0};
+        const auto n = spinSampleCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 2000 || n == 20000 || (n % 100000) == 0) {
+            const auto pcAddr = hm_pac_strip_instruction(pc) & 0x0000ffffffffffffULL;
+            const auto lrAddr = hm_pac_strip_instruction(state.regs[30]) & 0x0000ffffffffffffULL;
+            const auto pcOff = pcAddr >= guestBegin ? (pcAddr - guestBegin) : pcAddr;
+            const auto lrOff = lrAddr >= guestBegin ? (lrAddr - guestBegin) : lrAddr;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "[TUNE] standalone_spin n=%{public}llu worker=%{public}d x16=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx a3=0x%{public}llx a4=0x%{public}llx",
+                (unsigned long long)n, guestWorker ? 1 : 0, (long long)(int64_t)state.regs[16],
+                (unsigned long long)pcOff, (unsigned long long)lrOff,
+                (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                (unsigned long long)state.regs[3], (unsigned long long)state.regs[4]);
+        }
+    }
 #if defined(HM_HAS_AOT_TARGET)
     if (activeProcess && guestTsdCache.valid &&
             guestTsdCache.process == activeProcess) {
@@ -366,6 +427,24 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         cancelledByScheduler = true;
         return false;
     }
+    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !hm_vpm_simulator_active() &&
+        CurrentSession().appCodeExecuted.load(std::memory_order_relaxed)) {
+        static std::atomic<uint64_t> spinSampleCount {0};
+        const auto n = spinSampleCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 2000 || n == 20000 || (n % 100000) == 0) {
+            const auto pcAddr = hm_pac_strip_instruction(pc) & 0x0000ffffffffffffULL;
+            const auto lrAddr = hm_pac_strip_instruction(state.regs[30]) & 0x0000ffffffffffffULL;
+            const auto pcOff = pcAddr >= guestBegin ? (pcAddr - guestBegin) : pcAddr;
+            const auto lrOff = lrAddr >= guestBegin ? (lrAddr - guestBegin) : lrAddr;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "[TUNE] standalone_spin n=%{public}llu worker=%{public}d x16=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx a3=0x%{public}llx a4=0x%{public}llx",
+                (unsigned long long)n, guestWorker ? 1 : 0, (long long)(int64_t)state.regs[16],
+                (unsigned long long)pcOff, (unsigned long long)lrOff,
+                (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                (unsigned long long)state.regs[3], (unsigned long long)state.regs[4]);
+        }
+    }
 #if defined(HM_HAS_AOT_TARGET)
     // Three lifecycle boundaries share one packed instruction. Testing the
     // instruction once and then the guest offsets keeps the four byte compares
@@ -413,6 +492,15 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
             simMetalRegisterPending = true;
+            sceneResumePc = pc + 4;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else if (!guestWorker &&
+                   CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
+                   !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+                   !hm_vpm_simulator_active() &&
+                   !CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
+                   !sceneBootstrapAttempted) {
+            sceneBootstrapAttempted = true;
             sceneResumePc = pc + 4;
             state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
         } else {
@@ -673,6 +761,30 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastFrame.nzcv = state.pstate;
             if (!guestWorker) {
                 auto &sess = CurrentSession();
+                if (!sess.fullSimulatorProcess.load(std::memory_order_acquire) &&
+                        !hm_vpm_simulator_active() &&
+                        sess.appCodeExecuted.load(std::memory_order_relaxed) &&
+                        (fastNum == 515 || fastNum == 305 || fastNum == -36 || fastNum == -35)) {
+                    const auto lrOff = hm_pac_strip_instruction(state.regs[30]) & 0x0000ffffffffffffULL;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                        "[TUNE] standalone_fastblock num=%{public}lld lr=cache+0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx a2=0x%{public}llx",
+                        (long long)fastNum,
+                        lrOff >= guestBegin ? (unsigned long long)(lrOff - guestBegin) : (unsigned long long)lrOff,
+                        (unsigned long long)fastFrame.arguments[0], (unsigned long long)fastFrame.arguments[1],
+                        (unsigned long long)fastFrame.arguments[2]);
+                    uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
+                    for (int fi = 0; fi < 8; ++fi) {
+                        uint64_t rec[2] {};
+                        if (!fp || (fp & 15) || hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(rec), sizeof(rec))) break;
+                        const auto c = hm_pac_strip_instruction(rec[1]) & 0x0000ffffffffffffULL;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                            "[TUNE] fastblock_bt fi=%{public}d cache+0x%{public}llx",
+                            fi, c >= guestBegin ? (unsigned long long)(c - guestBegin) : (unsigned long long)c);
+                        const auto next = hm_pac_strip_data(rec[0]) & 0x0000ffffffffffffULL;
+                        if (next <= fp) break;
+                        fp = next;
+                    }
+                }
                 sess.activeRootPc.store(pc, std::memory_order_relaxed);
                 sess.activeRootLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
                 sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
@@ -706,6 +818,28 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             }
             const bool wasHeld = guestGateHeld;
             const int fastDispatched = hm_darwin_dispatch(proc, &fastFrame);
+            if (guestWorker) {
+                auto &sess = CurrentSession();
+                if (!sess.fullSimulatorProcess.load(std::memory_order_acquire) &&
+                        !hm_vpm_simulator_active() &&
+                        sess.appCodeExecuted.load(std::memory_order_relaxed) &&
+                        (fastNum == 515 || fastNum == 305 || fastNum == 334 || fastNum == -36 || fastNum == -35 ||
+                         (fastNum == -47 && (fastFrame.arguments[1] & 3) == 3))) {
+                    static std::atomic<uint32_t> wFastLog {0};
+                    static std::atomic<uint32_t> wSemwaitLog {0};
+                    if ((fastNum == 334 && wSemwaitLog.fetch_add(1, std::memory_order_relaxed) < 12) ||
+                        (fastNum != 334 && wFastLog.fetch_add(1, std::memory_order_relaxed) < 60)) {
+                        const auto lrOff = hm_pac_strip_instruction(state.regs[30]) & 0x0000ffffffffffffULL;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                            "[TUNE] standalone_wfastblock num=%{public}lld disp=%{public}d ret=0x%{public}llx lr=cache+0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx a2=0x%{public}llx a3=0x%{public}llx",
+                            (long long)fastNum, fastDispatched,
+                            (unsigned long long)fastFrame.result[0],
+                            lrOff >= guestBegin ? (unsigned long long)(lrOff - guestBegin) : (unsigned long long)lrOff,
+                            (unsigned long long)fastFrame.arguments[0], (unsigned long long)fastFrame.arguments[1],
+                            (unsigned long long)fastFrame.arguments[2], (unsigned long long)fastFrame.arguments[3]);
+                    }
+                }
+            }
             if (!guestWorker) {
                 CurrentSession().activeRootSyscall.store(0, std::memory_order_release);
                 if (!isHeadless) {
@@ -752,14 +886,18 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         return true;
     }
     if (instruction != 0xd42909a0) return false;
-    // A Darwin syscall can change the current guest thread's TSD base. Force
-    // the next TPIDRRO_EL0 hook to read the authoritative runtime value.
-    guestTsdCache.valid = false;
     HmDarwinTrap frame {};
     frame.number = static_cast<int64_t>(state.regs[16]);
+    for (size_t i = 0; i < 8; ++i) frame.arguments[i] = state.regs[i];
+    // Only invalidate the cached TSD base when the syscall can mutate TSD or
+    // thread identity/state (ThreadFastSetCthreadSelf, bsdthread_*, sigreturn).
+    if ((static_cast<int32_t>(frame.number) == INT32_MIN && frame.arguments[3] == 2) ||
+        frame.number == 184 || frame.number == 360 || frame.number == 361 ||
+        frame.number == 366 || frame.number == 368) {
+        guestTsdCache.valid = false;
+    }
     if (inspectingUiSnapshot) uiSnapshot.lastSyscall = frame.number;
     else lastSyscall = frame.number;
-    for (size_t i = 0; i < 8; ++i) frame.arguments[i] = state.regs[i];
     uint64_t indirect = 0;
     if (guestWorker && !dynamicGuest && frame.number == 368 &&
         (frame.arguments[0] == 4 || frame.arguments[0] == 0x40 || frame.arguments[0] == 0x100)) {
@@ -944,7 +1082,23 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         d.fp.store(state.regs[29], std::memory_order_relaxed);
         d.syscall.store(frame.number, std::memory_order_release);
     }
-    {
+    const bool mayBlock =
+        frame.number < 0 ||
+        frame.number == 2 || frame.number == 3 || frame.number == 4 || frame.number == 5 ||
+        frame.number == 7 || frame.number == 27 || frame.number == 28 || frame.number == 29 ||
+        frame.number == 30 || frame.number == 54 || frame.number == 92 || frame.number == 93 ||
+        frame.number == 98 || frame.number == 111 || frame.number == 120 || frame.number == 121 ||
+        frame.number == 133 || frame.number == 153 || frame.number == 154 || frame.number == 173 ||
+        frame.number == 230 || frame.number == 244 || frame.number == 266 || frame.number == 271 ||
+        (frame.number >= 301 && frame.number <= 308) ||
+        frame.number == 334 || frame.number == 336 ||
+        (frame.number >= 344 && frame.number <= 346) ||
+        frame.number == 360 || frame.number == 361 || frame.number == 363 ||
+        frame.number == 368 || frame.number == 369 || frame.number == 371 ||
+        frame.number == 374 || frame.number == 375 || frame.number == 394 ||
+        frame.number == 410 || frame.number == 420 || frame.number == 478 ||
+        frame.number == 515 || frame.number == 544;
+    if (mayBlock) {
         // Keep the thread's live register/SP snapshot up to date before any
         // potentially blocking Darwin syscall (where GuestWaitLeave releases
         // the execution gate) so Boehm/IL2CPP GC thread_get_state scans real
@@ -958,6 +1112,14 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         savedState.cpsr = static_cast<uint32_t>(state.pstate);
         hm_process_save_current_thread_state(proc, &savedState);
     }
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    if (!guestWorker && !inspectingUiSnapshot &&
+            !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+            !hm_vpm_simulator_active() &&
+            CurrentSession().appCodeExecuted.load(std::memory_order_acquire)) {
+        InstallStandalonePreUiHooks();
+    }
+#endif
     const int dispatched = hm_darwin_dispatch(proc, &frame);
     recordSyscallPerf(frame.number, false, frame.arguments[1], frame.arguments[3], frame.result[0]);
     if (!guestWorker) {
@@ -1203,7 +1365,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 (unsigned long long)frame.arguments[2],
                 (unsigned long long)(gBase && pc >= gBase ? pc - gBase : pc),
                 (unsigned long long)(gBase && state.regs[30] >= gBase ? hm_pac_strip_instruction(state.regs[30]) - gBase : state.regs[30]),
-                int(guestWorker), 1);
+                int(guestWorker), CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed) ? 1 : 0);
             if (static_cast<int32_t>(frame.number) == 521) {
                 if (!inspectingUiSnapshot) unsupportedDarwinCall = true;
                 return false;
@@ -1241,6 +1403,24 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     const auto profile = hm::probe::ResolveProcessProfile(
         CurrentSession().profileFlags.load(std::memory_order_relaxed), curExe);
     const bool isUserApp = profile.has(hm::probe::kProfUserApp);
+    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !hm_vpm_simulator_active() &&
+        CurrentSession().appCodeExecuted.load(std::memory_order_relaxed)) {
+        static std::atomic<uint64_t> spinSampleCount {0};
+        const auto n = spinSampleCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 2000 || n == 20000 || (n % 100000) == 0) {
+            const auto pcAddr = hm_pac_strip_instruction(pc) & 0x0000ffffffffffffULL;
+            const auto lrAddr = hm_pac_strip_instruction(state.regs[30]) & 0x0000ffffffffffffULL;
+            const auto pcOff = pcAddr >= guestBegin ? (pcAddr - guestBegin) : pcAddr;
+            const auto lrOff = lrAddr >= guestBegin ? (lrAddr - guestBegin) : lrAddr;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "[TUNE] standalone_spin n=%{public}llu worker=%{public}d x16=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx a3=0x%{public}llx a4=0x%{public}llx",
+                (unsigned long long)n, guestWorker ? 1 : 0, (long long)(int64_t)state.regs[16],
+                (unsigned long long)pcOff, (unsigned long long)lrOff,
+                (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                (unsigned long long)state.regs[3], (unsigned long long)state.regs[4]);
+        }
+    }
 #if defined(HM_HAS_AOT_TARGET)
     if (!guestWorker && isUserApp && frame.number == -47 &&
             !CurrentSession().appCodeExecuted.load(std::memory_order_relaxed)) {
@@ -1287,6 +1467,31 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         probeDrainPending = true;
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+    } else if (!guestWorker && !inspectingUiSnapshot && !earlyHooksPending &&
+               !simExceptionObserverPending && !simMetalRegisterPending &&
+               !probeDrainPending &&
+               frame.number == -47 && idleMachReceive &&
+               CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
+               CurrentSession().simMetalDeviceRegistered.load(std::memory_order_acquire) &&
+               !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+               !hm_vpm_simulator_active() &&
+               !CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
+               !sceneBootstrapAttempted) {
+        bool retryReady = (sceneRetryAfterNs == 0);
+        if (!retryReady) {
+            timespec now {};
+            if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+                const uint64_t nowNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
+                retryReady = (nowNs >= sceneRetryAfterNs);
+            }
+        }
+        if (retryReady) {
+            sceneBootstrapAttempted = true;
+            sceneResumePc = resumePc;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else {
+            state.pc = resumePc;
+        }
     } else {
         state.pc = resumePc;
     }

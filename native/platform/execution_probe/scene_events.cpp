@@ -14,6 +14,8 @@
 #include <ctime>
 #include <sys/syscall.h>
 
+extern "C" void hm_vpm_pin_perf_cores(int tid);
+
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe {
 namespace {
@@ -1230,7 +1232,8 @@ void TickGuestDisplayLinks(GuestSessionState &session, GuestSceneCalls &calls)
         }
     }
     struct ActiveLink { void *link; void *target; void *selector; };
-    std::vector<ActiveLink> active;
+    static thread_local std::vector<ActiveLink> active;
+    active.clear();
     const double now = CurrentGuestMediaTime(session);
     {
         std::lock_guard<std::mutex> lock(session.displayLinksMutex);
@@ -1240,27 +1243,22 @@ void TickGuestDisplayLinks(GuestSessionState &session, GuestSceneCalls &calls)
             if (!e.addedToMainRunLoop || e.paused || e.invalidated || !e.link || !e.target || !e.selector) continue;
             e.timestamp = now;
             e.targetTimestamp = now + e.duration;
+            calls.callObject(e.link, "retain");
             active.push_back({e.link, e.target, e.selector});
         }
     }
     if (active.empty()) return;
+    static std::atomic<bool> sLoggedSingleLock {false};
+    if (!sLoggedSingleLock.exchange(true, std::memory_order_relaxed)) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay", "[TUNE] displaylink_single_lock");
+    }
     if (tickNs != 0) session.lastDisplayLinkTickNs = tickNs;
     if (session.frameSchedule) {
         hm_frame_schedule_arm_settle(session.frameSchedule);
     }
-    for (const auto &item : active) {
-        calls.callObject(item.link, "retain");
-    }
     static std::atomic<unsigned> tickLogs {0};
     for (const auto &item : active) {
-        bool stillActive = false;
-        {
-            std::lock_guard<std::mutex> lock(session.displayLinksMutex);
-            auto it = session.displayLinks.find(item.link);
-            stillActive = it != session.displayLinks.end() && it->second.addedToMainRunLoop &&
-                !it->second.paused && !it->second.invalidated;
-        }
-        if (stillActive && item.target && item.selector) {
+        if (item.target && item.selector) {
             void *cls = calls.getObjectClass(item.target);
             void *imp = cls ? calls.getImplementation(cls, item.selector) : nullptr;
             if (imp) {
@@ -1734,7 +1732,10 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                     (unsigned long long)session->renderer->layerTarget.frames.load(std::memory_order_acquire),
                     int(session->scenePainting));
         }
-        if (visible && session->renderer->layerTarget.frames.load(std::memory_order_acquire)) {
+        const bool hasFrameOutput =
+            session->renderer->layerTarget.frames.load(std::memory_order_acquire) > 0 ||
+            session->scenePaints.load(std::memory_order_relaxed) > 0;
+        if (visible && hasFrameOutput) {
             const uint64_t deliveries = hm_process_timer_delivery_count(session->g_activeProcess);
             const bool timerAdvanced = deliveries != session->sceneLastTimerDelivery;
             if (timerAdvanced) {
@@ -1875,15 +1876,21 @@ void InstallGuestSceneEventSource()
     }
     // Elevate the guest main UI/render thread to QOS_USER_INTERACTIVE (5) on
     // HarmonyOS so EAS keeps it on the big performance cores during 120Hz scroll.
-    {
-        if (void *qLib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
-            using SetQosFn = int (*)(int);
-            if (auto setQos = reinterpret_cast<SetQosFn>(::dlsym(qLib, "OH_QoS_SetThreadQoS"))) {
-                const int rc = setQos(5);
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "Guest main thread QoS set to USER_INTERACTIVE rc=%{public}d", rc);
+    auto setUserInteractiveQoS = []() -> int {
+        using SetQosFn = int (*)(int);
+        static SetQosFn s_setQos = []() -> SetQosFn {
+            if (void *qLib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+                return reinterpret_cast<SetQosFn>(::dlsym(qLib, "OH_QoS_SetThreadQoS"));
             }
-        }
+            return nullptr;
+        }();
+        return s_setQos ? s_setQos(5) : -1;
+    };
+    {
+        const int rc = setUserInteractiveQoS();
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Guest main thread QoS set to USER_INTERACTIVE rc=%{public}d", rc);
+        hm_vpm_pin_perf_cores(0);
     }
     // Display refresh driver: nothing else wakes the guest runloop once its
     // timers are armed, so NSTimer callbacks (whose wait runs inside guest
@@ -1933,6 +1940,19 @@ void InstallGuestSceneEventSource()
         if (pthread_create(&driver, nullptr, [](void *raw) -> void * {
                 auto *ctx = static_cast<DriverContext *>(raw);
                 auto &s = *ctx->session;
+                {
+                    using SetQosFn = int (*)(int);
+                    static SetQosFn s_setQos = []() -> SetQosFn {
+                        if (void *qLib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+                            return reinterpret_cast<SetQosFn>(::dlsym(qLib, "OH_QoS_SetThreadQoS"));
+                        }
+                        return nullptr;
+                    }();
+                    if (s_setQos) {
+                        (void)s_setQos(5);
+                    }
+                    hm_vpm_pin_perf_cores(0);
+                }
 
                 // Try OH_DisplaySoloist first on this clean host pthread:
                 // HarmonyOS HGM honors OH_DisplaySoloist_SetExpectedFrameRateRange

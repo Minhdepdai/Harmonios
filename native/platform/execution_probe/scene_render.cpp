@@ -1557,7 +1557,8 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     using CFArrayCreateFn = void *(*)(void *, const void **, int64_t, void *);
     const auto cfArrayCreate = dlsym ? reinterpret_cast<CFArrayCreateFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayCreate")) : nullptr;
 
-    if (cfArrayCreate && cfStringCreate) {
+    if (cfArrayCreate && cfStringCreate &&
+        CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
         void *zh = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
         void *en = cfStringCreate(nullptr, "en", 0x08000100);
         const void *langsArr[] = { zh, en };
@@ -1652,7 +1653,7 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
                     if (cfRelease) cfRelease(prov);
                 }
             }
-            if (!ok && ctRegister) {
+            if (!ok && ctRegister && CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
                 ok = ctRegister(url, 1 /* kCTFontManagerScopeProcess */, &err);
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "CTFontManagerRegisterFontsForURL(%{public}s): ok=%{public}d err=%{public}p", path, ok ? 1 : 0, err);
@@ -1688,7 +1689,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "InspectWindow: dispatching pending touches to window=%{public}p", window);
         DispatchPendingTouches(window, application, guest, base);
     }
-    if (window) {
+    if (window && !CurrentSession().sceneRunLoopPortAdded.exchange(true, std::memory_order_acq_rel)) {
         void *runLoopClass = getClass("NSRunLoop");
         void *machPortClass = getClass("NSMachPort");
         if (runLoopClass && machPortClass) {
@@ -2614,6 +2615,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "First frame came from the snapshot fallback; scheduling settled repaints guest=%{public}llu",
                                 (unsigned long long)CurrentSession().logicalPid);
+                        }
+                        if (pres.success) {
+                            CurrentSession().scenePaints.fetch_add(1, std::memory_order_relaxed);
                         }
                     } else {
                         activeProbe = prevProbe;

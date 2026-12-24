@@ -270,12 +270,12 @@ bool MapCacheShards(void *handle, std::string &error)
 
 napi_value Load(napi_env env, napi_callback_info info)
 {
-    size_t argc = 2, size = 0;
-    napi_value args[2] {nullptr, nullptr};
+    size_t argc = 3, size = 0;
+    napi_value args[3] {nullptr, nullptr, nullptr};
     void *mode=nullptr;
     napi_get_cb_info(env, info, &argc, args, nullptr, &mode);
     char name[256] {};
-    if (argc < 1 || argc > 2 ||
+    if (argc < 1 || argc > 3 ||
         napi_get_value_string_utf8(env, args[0], name, sizeof(name), &size) != napi_ok) {
         napi_throw_type_error(env, nullptr, "Expected the ioscache HSP library name or path");
         return nullptr;
@@ -344,8 +344,28 @@ napi_value Load(napi_env env, napi_callback_info info)
     // Guest HAPs carry a module-named target library. Its direct DT_NEEDED
     // dependency pulls in the shared runtime before registering the descriptor
     // through a stable C ABI. The launcher intentionally has no target library.
+    std::string targetLibName = HM_TARGET_LIBRARY_NAME;
+    if (argc >= 3 && args[2]) {
+        napi_valuetype arg2Type = napi_undefined;
+        if (napi_typeof(env, args[2], &arg2Type) == napi_ok && arg2Type == napi_string) {
+            char customTarget[128] {};
+            size_t customLen = 0;
+            if (napi_get_value_string_utf8(env, args[2], customTarget, sizeof(customTarget), &customLen) == napi_ok &&
+                customLen > 16 && std::strchr(customTarget, '/') == nullptr && std::strstr(customTarget, "..") == nullptr &&
+                std::strncmp(customTarget, "libhm_target_", 13) == 0) {
+                targetLibName = customTarget;
+            }
+        }
+    }
     dlerror();
-    if (!targetHandle) targetHandle = dlopen(HM_TARGET_LIBRARY_NAME, RTLD_NOW | RTLD_LOCAL);
+    static std::string loadedTargetName;
+    if (!targetHandle || loadedTargetName != targetLibName) {
+        void *opened = dlopen(targetLibName.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (opened) {
+            targetHandle = opened;
+            loadedTargetName = targetLibName;
+        }
+    }
     const void *sessionDescriptor=nullptr;
     if (targetHandle && mode) {
         using Describe = const void *(*)();
