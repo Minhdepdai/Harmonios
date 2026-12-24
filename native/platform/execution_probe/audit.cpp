@@ -77,7 +77,9 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     const size_t capacity = inspectingUiSnapshot ? sizeof(uiSnapshot.console) : sizeof(guestConsole);
     auto &used = inspectingUiSnapshot ? uiSnapshot.consoleSize : guestConsoleSize;
     if (!bytes || !size) return;
-    if (memmem(bytes, size, "containerViewDrawRect", 21) != nullptr) {
+    if (!CurrentSession().g_swiftUIRedLayerReady.load(std::memory_order_relaxed) &&
+        size >= 21 &&
+        memmem(bytes, size, "containerViewDrawRect", 21) != nullptr) {
         CurrentSession().g_swiftUIRedLayerReady.store(true, std::memory_order_release);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Observed containerViewDrawRect in console! SwiftUI layout complete! Arming immediate scene snapshot!");
@@ -110,15 +112,18 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     }
     const bool afterAppEntry = CurrentSession().appEntryNs.load(std::memory_order_relaxed) != 0;
     const auto mirror = CurrentSession().guestConsoleMirrors.fetch_add(1, std::memory_order_relaxed);
-    const bool isEarlyVpmTrace = (fd == 2) && (
-        memmem(bytes, size, "VPM ", 4) != nullptr ||
-        memmem(bytes, size, "SimFB", 5) != nullptr ||
-        memmem(bytes, size, "SimIOServiceOpen", 16) != nullptr ||
-        memmem(bytes, size, "SimXpcWait", 10) != nullptr ||
-        memmem(bytes, size, "SimSendFail", 11) != nullptr ||
-        memmem(bytes, size, "backboardd[", 11) != nullptr ||
-        memmem(bytes, size, "widgetkit", 9) != nullptr ||
-        memmem(bytes, size, "WidgetArchive", 13) != nullptr);
+    const auto contains = [bytes, size](const char *needle, size_t nlen) -> bool {
+        return size >= nlen && memmem(bytes, size, needle, nlen) != nullptr;
+    };
+    const bool isEarlyVpmTrace = !afterAppEntry && (fd == 2) && (
+        contains("VPM ", 4) ||
+        contains("SimFB", 5) ||
+        contains("SimIOServiceOpen", 16) ||
+        contains("SimXpcWait", 10) ||
+        contains("SimSendFail", 11) ||
+        contains("backboardd[", 11) ||
+        contains("widgetkit", 9) ||
+        contains("WidgetArchive", 13));
     if (!afterAppEntry && !isEarlyVpmTrace) {
         if (mirror < 32) {
             OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
@@ -127,64 +132,70 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
         }
     } else {
         const auto *text = reinterpret_cast<const char *>(bytes);
-        const bool isVpmTrace = (fd == 2) && (
-            memmem(bytes, size, "VPM ", 4) != nullptr ||
-            memmem(bytes, size, "SimFB", 5) != nullptr ||
-            memmem(bytes, size, "SimIOServiceOpen", 16) != nullptr ||
-            memmem(bytes, size, "SimXpcWait", 10) != nullptr ||
-            memmem(bytes, size, "SimLaunchd", 10) != nullptr ||
-            memmem(bytes, size, "SimBackboard", 12) != nullptr ||
-            memmem(bytes, size, "SimSpringBoard", 14) != nullptr ||
-            memmem(bytes, size, "backboardd[", 11) != nullptr ||
-            memmem(bytes, size, "SpringBoard[", 12) != nullptr ||
-            memmem(bytes, size, "widgetkit", 9) != nullptr ||
-            memmem(bytes, size, "WidgetArchive", 13) != nullptr ||
-            (memmem(bytes, size, "druid", 5) != nullptr && memmem(bytes, size, "CFPreferences", 13) == nullptr) ||
-            memmem(bytes, size, "containermanagerd", 17) != nullptr);
-        const bool isNoise = !isVpmTrace && (fd == 2) && (
-            (size >= 15 && !std::memcmp(text, "[open-attempt] ", 15)) ||
-            (size >= 14 && !std::memcmp(text, "[open failed] ", 14)) ||
-            (size >= 7 && !std::memcmp(text, "[open] ", 7)) ||
-            (size >= 8 && !std::memcmp(text, " -> err=", 8)) ||
-            (size >= 9 && !std::memcmp(text, "xpc send:", 9)) ||
-            (size >= 10 && !std::memcmp(text, "local XPC:", 10)) ||
-            (size >= 25 && !std::memcmp(text, "bootstrap lookup request:", 25)) ||
-            (size >= 26 && !std::memcmp(text, "SceneReceive undeliverable", 26)) ||
-            (size == 1 && text[0] == '\n') ||
-            (size > 0 && text[0] == '/'));
-        const bool isHighPriority = (fd == 2) && !isNoise && (
-            isVpmTrace ||
-            memmem(bytes, size, "FATAL", 5) != nullptr ||
-            memmem(bytes, size, "Check failed", 12) != nullptr ||
-            memmem(bytes, size, "Impeller", 8) != nullptr ||
-            memmem(bytes, size, "Assertion", 9) != nullptr ||
-            memmem(bytes, size, "Terminating", 11) != nullptr ||
-            memmem(bytes, size, "KV", 2) != nullptr);
-        if (!isNoise || isHighPriority) {
-            static std::atomic<uint64_t> postStdoutMirrors {0};
-            static std::atomic<uint64_t> postStderrMirrors {0};
-            static std::atomic<uint64_t> postHighMirrors {0};
-            static std::atomic<uint64_t> postAppCache {0};
-            const uint64_t cacheBase = CurrentSession().g_guestBegin;
-            if (postAppCache.exchange(cacheBase, std::memory_order_relaxed) != cacheBase) {
-                postStdoutMirrors.store(0, std::memory_order_relaxed);
-                postStderrMirrors.store(0, std::memory_order_relaxed);
-                postHighMirrors.store(0, std::memory_order_relaxed);
-            }
-            if (isHighPriority && postHighMirrors.fetch_add(1, std::memory_order_relaxed) < 2048) {
-                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                    "app stderr[fatal]: %{public}.*s", static_cast<int>(size), text);
-            } else {
-                auto &counter = (fd == 1) ? postStdoutMirrors : postStderrMirrors;
-                const auto postCount = counter.fetch_add(1, std::memory_order_relaxed);
-                if (postCount < 256) {
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
-                        "app %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",
-                        static_cast<int>(size), text);
-                } else if (postCount == 256) {
-                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
-                        "App %{public}s mirror limit reached; recent bytes remain in the final report",
-                        fd == 2 ? "stderr" : "stdout");
+        static std::atomic<uint64_t> postStdoutMirrors {0};
+        static std::atomic<uint64_t> postStderrMirrors {0};
+        static std::atomic<uint64_t> postHighMirrors {0};
+        static std::atomic<uint64_t> postAppCache {0};
+        const uint64_t cacheBase = CurrentSession().g_guestBegin;
+        if (postAppCache.exchange(cacheBase, std::memory_order_relaxed) != cacheBase) {
+            postStdoutMirrors.store(0, std::memory_order_relaxed);
+            postStderrMirrors.store(0, std::memory_order_relaxed);
+            postHighMirrors.store(0, std::memory_order_relaxed);
+        }
+        const bool canLogPost = (fd == 1)
+            ? (postStdoutMirrors.load(std::memory_order_relaxed) <= 256)
+            : (postStderrMirrors.load(std::memory_order_relaxed) <= 256 ||
+               postHighMirrors.load(std::memory_order_relaxed) < 2048);
+        if (canLogPost) {
+            const bool isVpmTrace = (fd == 2) && (
+                contains("VPM ", 4) ||
+                contains("SimFB", 5) ||
+                contains("SimIOServiceOpen", 16) ||
+                contains("SimXpcWait", 10) ||
+                contains("SimLaunchd", 10) ||
+                contains("SimBackboard", 12) ||
+                contains("SimSpringBoard", 14) ||
+                contains("backboardd[", 11) ||
+                contains("SpringBoard[", 12) ||
+                contains("widgetkit", 9) ||
+                contains("WidgetArchive", 13) ||
+                (contains("druid", 5) && !contains("CFPreferences", 13)) ||
+                contains("containermanagerd", 17));
+            const bool isNoise = !isVpmTrace && (fd == 2) && (
+                (size >= 15 && !std::memcmp(text, "[open-attempt] ", 15)) ||
+                (size >= 14 && !std::memcmp(text, "[open failed] ", 14)) ||
+                (size >= 7 && !std::memcmp(text, "[open] ", 7)) ||
+                (size >= 8 && !std::memcmp(text, " -> err=", 8)) ||
+                (size >= 9 && !std::memcmp(text, "xpc send:", 9)) ||
+                (size >= 10 && !std::memcmp(text, "local XPC:", 10)) ||
+                (size >= 25 && !std::memcmp(text, "bootstrap lookup request:", 25)) ||
+                (size >= 26 && !std::memcmp(text, "SceneReceive undeliverable", 26)) ||
+                (size == 1 && text[0] == '\n') ||
+                (size > 0 && text[0] == '/'));
+            const bool isHighPriority = (fd == 2) && !isNoise && (
+                isVpmTrace ||
+                contains("FATAL", 5) ||
+                contains("Check failed", 12) ||
+                contains("Impeller", 8) ||
+                contains("Assertion", 9) ||
+                contains("Terminating", 11) ||
+                contains("KV", 2));
+            if (!isNoise || isHighPriority) {
+                if (isHighPriority && postHighMirrors.fetch_add(1, std::memory_order_relaxed) < 2048) {
+                    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                        "app stderr[fatal]: %{public}.*s", static_cast<int>(size), text);
+                } else {
+                    auto &counter = (fd == 1) ? postStdoutMirrors : postStderrMirrors;
+                    const auto postCount = counter.fetch_add(1, std::memory_order_relaxed);
+                    if (postCount < 256) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
+                            "app %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",
+                            static_cast<int>(size), text);
+                    } else if (postCount == 256) {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
+                            "App %{public}s mirror limit reached; recent bytes remain in the final report",
+                            fd == 2 ? "stderr" : "stdout");
+                    }
                 }
             }
         }

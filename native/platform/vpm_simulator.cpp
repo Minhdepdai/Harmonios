@@ -34,11 +34,16 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <signal.h>
 #include <sstream>
+#if defined(__linux__) || defined(__OHOS__)
+#include <sys/eventfd.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #if defined(__linux__) || defined(__OHOS__)
@@ -287,14 +292,37 @@ std::vector<std::string> ParseJsonStringArray(const char *raw)
     return items;
 }
 
+bool FindJsonValuePos(
+    const std::string &json,
+    const char *key,
+    size_t &valPos,
+    size_t startPos = 0,
+    size_t endLimit = std::string::npos)
+{
+    if (!key || !key[0]) return false;
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t limit = std::min(json.size(), endLimit);
+    size_t pos = startPos;
+    while (pos < limit) {
+        pos = json.find(needle, pos);
+        if (pos == std::string::npos || pos >= limit) return false;
+        size_t cur = pos + needle.size();
+        if (!SkipWs(json, cur) || cur >= limit) return false;
+        if (json[cur] == ':') {
+            ++cur;
+            if (!SkipWs(json, cur) || cur >= limit) return false;
+            valPos = cur;
+            return true;
+        }
+        pos += needle.size();
+    }
+    return false;
+}
+
 std::string ExtractJsonField(const std::string &json, const std::string &key, size_t startPos = 0, size_t endLimit = std::string::npos)
 {
-    const std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle, startPos);
-    if (pos == std::string::npos || (endLimit != std::string::npos && pos >= endLimit)) return {};
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos || (endLimit != std::string::npos && pos >= endLimit)) return {};
-    ++pos;
+    size_t pos = 0;
+    if (!FindJsonValuePos(json, key.c_str(), pos, startPos, endLimit)) return {};
     std::string val;
     if (!ParseJsonStringAt(json, pos, val)) return {};
     return val;
@@ -1244,6 +1272,56 @@ std::mutex g_pendingOpenAppMutex;
 std::string g_pendingOpenAppBundleId;
 std::atomic<uint64_t> g_pendingOpenAppSeq {0};
 std::atomic<uint64_t> g_handledOpenAppSeq {0};
+
+enum : uint32_t {
+    kSimmonWakePressure = 1u << 0,
+    kSimmonWakeFgTransition = 1u << 1,
+    kSimmonWakeAliasExhaust = 1u << 2,
+    kSimmonWakeStop = 1u << 3,
+};
+
+std::atomic<int> g_simmonEventFd {-1};
+std::atomic<uint32_t> g_simmonWakeFlags {0};
+static_assert(std::atomic<int>::is_always_lock_free, "simmon eventfd must be lock-free for SIGSEGV");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "simmon wake flags must be lock-free for SIGSEGV");
+
+uint64_t SimmonNowMs() noexcept {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
+void InitSimmonEventFd() noexcept {
+    if (g_simmonEventFd.load(std::memory_order_acquire) >= 0) return;
+    static std::once_flag once;
+    std::call_once(once, []() {
+#if defined(__linux__) || defined(__OHOS__)
+        const int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (fd >= 0) {
+            g_simmonEventFd.store(fd, std::memory_order_release);
+        }
+#endif
+    });
+}
+
+void NotifySimmon(uint32_t reasonMask) noexcept {
+    g_simmonWakeFlags.fetch_or(reasonMask, std::memory_order_acq_rel);
+    const int fd = g_simmonEventFd.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const uint64_t one = 1;
+        ssize_t rc = 0;
+        do {
+            rc = write(fd, &one, sizeof(one));
+        } while (rc < 0 && errno == EINTR);
+    }
+}
+
+void OnDataPagerPressureNotify() noexcept {
+    const int savedErrno = errno;
+    NotifySimmon(kSimmonWakePressure);
+    errno = savedErrno;
+}
 } // namespace
 
 namespace {
@@ -1583,6 +1661,11 @@ extern "C" bool OnSimulatorPresentSurfaceGpu(
                 topGpu);
             s_winStartNs = nowNs;
             s_winFrames = 0;
+            static uint64_t s_lastCacheFlushNs = 0;
+            if (nowNs - s_lastCacheFlushNs >= 60000000000ULL) {
+                s_lastCacheFlushNs = nowNs;
+                hm_vulkan_flush_pipeline_cache(0);
+            }
             s_dtUs.clear();
         }
     }
@@ -1847,6 +1930,7 @@ void RunVirtualProcessThread(SpawnJob job)
 {
     auto &sim = Sim();
     std::string iosRoot;
+    bool initialFgTransition = false;
     {
         std::lock_guard<std::mutex> lock(sim.mutex);
         iosRoot = sim.config.iosRoot;
@@ -1886,9 +1970,13 @@ void RunVirtualProcessThread(SpawnJob job)
                 }
             }
             sim.foregroundAppPid = job.pid;
+            initialFgTransition = (prevFg != job.pid);
         } else if (job.guestExecutable.find("com.apple.WebKit.") != std::string::npos) {
             sim.liveProcs[job.pid].ownerAppPid = sim.foregroundAppPid;
         }
+    }
+    if (initialFgTransition) {
+        NotifySimmon(kSimmonWakeFgTransition);
     }
 
     HmSignedGuestView reusedCacheView;
@@ -2082,9 +2170,17 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         const bool isWebKitHelper =
             job.guestExecutable.find("com.apple.WebKit.") != std::string::npos;
+        const bool isEssentialXpcProxy =
+            isXpcProxy && job.argv.size() > 1 && (
+                job.argv[1].find("mDNSResponder") != std::string::npos ||
+                job.argv[1].find("featureaccessd") != std::string::npos ||
+                job.argv[1].find("WebKit") != std::string::npos ||
+                job.argv[1].find("networkd") != std::string::npos ||
+                job.argv[1].find("nsurlsessiond") != std::string::npos ||
+                job.argv[1].find("trustd") != std::string::npos);
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-            if (rssMb > 3800) {
+            if (rssMb > 2200) {
                 uint64_t jetsamNowNs = 0;
                 hm_guest_clock(nullptr, 0, &jetsamNowNs);
                 constexpr uint64_t kBootProtectNs = 25ULL * 1000000000ULL;
@@ -2108,7 +2204,7 @@ void RunVirtualProcessThread(SpawnJob job)
                         if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                         if (rec.executable.find(".appex/") != std::string::npos) {
                             candidates.emplace_back(0, rec.startedNs, p, rec.executable);
-                        } else if (rssMb > 4000 &&
+                        } else if (rssMb > 2400 &&
                                    (rec.executable.find("PosterBoard") != std::string::npos ||
                                     rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                     rec.executable.find("Spotlight") != std::string::npos ||
@@ -2148,13 +2244,16 @@ void RunVirtualProcessThread(SpawnJob job)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     rssMb = HmDataPager::CurrentVmRssMb();
                 }
-                if (rssMb > 3300) {
-                    (void)HmDataPager::ReclaimRssEmergency(2900);
+                if (rssMb > 2200) {
+                    (void)HmDataPager::ReclaimRssEmergency(1900);
                 }
             }
         }
         std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
-        if (prepErr == "private-cache-reserve-alias" && isForegroundPriority) {
+        if (prepErr == "private-cache-reserve-alias") {
+            NotifySimmon(kSimmonWakeAliasExhaust);
+        }
+        if (prepErr == "private-cache-reserve-alias" && (isForegroundPriority || isEssentialXpcProxy)) {
             PrewarmedFgSlot reclaimed;
             while (prepErr == "private-cache-reserve-alias" && TryPopPrewarmedFgSlot(reclaimed)) {
                 reclaimed.pager.reset();
@@ -2218,7 +2317,7 @@ void RunVirtualProcessThread(SpawnJob job)
                     // Third pass: when all VA slots are occupied by daemons (no .appex victims),
                     // evict the single oldest non-UI/non-core daemon (p >= 60) so foreground apps
                     // and their transitively promoted XPC dependencies can always start.
-                    if (victimPid == 0) {
+                    if (victimPid == 0 && isForegroundPriority) {
                         for (const auto &kv : sim.liveProcs) {
                             const uint32_t p = kv.first;
                             const auto &rec = kv.second;
@@ -2634,6 +2733,7 @@ void RunVirtualProcessThread(SpawnJob job)
         if (execReplaced) {
             SpawnJob nextJob;
             bool hasNext = false;
+            bool execFgTransition = false;
             {
                 std::lock_guard<std::mutex> lock(sim.mutex);
                 auto it = sim.pendingExecByPid.find(job.pid);
@@ -2673,6 +2773,7 @@ void RunVirtualProcessThread(SpawnJob job)
                                 }
                             }
                             sim.foregroundAppPid = job.pid;
+                            execFgTransition = (prevFg != job.pid);
                             liveIt->second.backgroundedNs = 0;
                         } else if (e.find("com.apple.WebKit.") != std::string::npos) {
                             liveIt->second.ownerAppPid = sim.foregroundAppPid;
@@ -2680,6 +2781,9 @@ void RunVirtualProcessThread(SpawnJob job)
                         }
                     }
                 }
+            }
+            if (execFgTransition) {
+                NotifySimmon(kSimmonWakeFgTransition);
             }
             if (hasNext) {
                 sim.totalExecHandoffs.fetch_add(1, std::memory_order_relaxed);
@@ -2713,13 +2817,23 @@ void RunVirtualProcessThread(SpawnJob job)
         if (owner) {
             hm::probe::UnregisterSimulatorWebViewSession(&owner->session);
         }
+        bool hadWebKitChildren = false;
         {
             std::lock_guard<std::mutex> lock(sim.mutex);
             sim.liveProcs.erase(job.pid);
+            for (const auto &kv : sim.liveProcs) {
+                if (kv.second.ownerAppPid == job.pid) {
+                    hadWebKitChildren = true;
+                    break;
+                }
+            }
             sim.recentExits.push_back({
                 job.pid, job.guestExecutable, res.status, res.signal, res.syscall
             });
             if (sim.recentExits.size() > 24) sim.recentExits.pop_front();
+        }
+        if (hadWebKitChildren) {
+            NotifySimmon(kSimmonWakeFgTransition);
         }
         return;
     }
@@ -2741,19 +2855,39 @@ bool IsHostFilesystemNoopBootTool(const std::string &exe)
 
 bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal)
 {
-    const std::string needle = std::string("\"") + key + "\"";
-    const size_t pos = raw.find(needle);
-    if (pos == std::string::npos) return defaultVal;
-    const size_t colon = raw.find(':', pos + needle.size());
-    if (colon == std::string::npos) return defaultVal;
-    size_t valPos = colon + 1;
-    while (valPos < raw.size() &&
-           (raw[valPos] == ' ' || raw[valPos] == '\t' || raw[valPos] == '\n' || raw[valPos] == '\r')) {
-        ++valPos;
-    }
+    size_t valPos = 0;
+    if (!FindJsonValuePos(raw, key, valPos)) return defaultVal;
     if (raw.compare(valPos, 4, "true") == 0) return true;
     if (raw.compare(valPos, 5, "false") == 0) return false;
     return defaultVal;
+}
+
+int ParseJsonIntField(const std::string &raw, const char *key, int defaultVal)
+{
+    size_t valPos = 0;
+    if (!FindJsonValuePos(raw, key, valPos)) return defaultVal;
+    auto parseExactInt = [&](const char *start, bool allowJsonDelim) -> int {
+        char *endPtr = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(start, &endPtr, 10);
+        if (errno != 0 || endPtr == start) return defaultVal;
+        const char tail = *endPtr;
+        const bool validEnd = allowJsonDelim
+            ? (tail == '\0' || tail == ',' || tail == '}' || tail == ']' ||
+               tail == ' ' || tail == '\t' || tail == '\r' || tail == '\n')
+            : (tail == '\0');
+        if (!validEnd) return defaultVal;
+        return static_cast<int>(std::clamp<long>(
+            parsed,
+            static_cast<long>(std::numeric_limits<int>::min()),
+            static_cast<long>(std::numeric_limits<int>::max())));
+    };
+    if (raw[valPos] == '"') {
+        std::string strVal;
+        if (!ParseJsonStringAt(raw, valPos, strVal) || strVal.empty()) return defaultVal;
+        return parseExactInt(strVal.c_str(), false);
+    }
+    return parseExactInt(raw.c_str() + valPos, true);
 }
 
 const char *DisabledFeatureNameForSpawn(
@@ -3065,6 +3199,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     "Removed stale StatusBarOverrides.archive for live native clock");
             }
         }
+        InitSimmonEventFd();
+        HmDataPager::SetPressureNotifier(&OnDataPagerPressureNotify);
         HmDataPager::StartReclaimThread();
         const std::string probeTrigger = probeDir + "/run_mem_probe";
         if (access(probeTrigger.c_str(), F_OK) == 0) {
@@ -3103,10 +3239,35 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             hm_set_shared_cache_overlay_library(overlayPath.c_str());
         }
 
+        bool wallpaperEnabled = false;
+        bool widgetsEnabled = false;
+        int featRefreshHz = 0;
+        {
+            std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
+            if (featCfg.is_open()) {
+                std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
+                wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
+                widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
+                featRefreshHz = ParseJsonIntField(raw, "refreshHz", 0);
+            }
+        }
+        const uint32_t nativeHz = cfg.refreshHz ? cfg.refreshHz : 120u;
+        const uint32_t panelHz = (featRefreshHz > 0)
+            ? std::clamp<uint32_t>(static_cast<uint32_t>(featRefreshHz), 30u, 120u)
+            : nativeHz;
+        {
+            std::lock_guard<std::mutex> lock(sim.mutex);
+            sim.wallpaperEnabled = wallpaperEnabled;
+            sim.widgetsEnabled = widgetsEnabled;
+            sim.config.refreshHz = panelHz;
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "SimFeatures: wallpaper=%{public}d widgets=%{public}d refreshHz=%{public}u(req=%{public}d)",
+            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0, panelHz, featRefreshHz);
+
         const uint32_t panelW = cfg.width ? cfg.width : 1284;
         const uint32_t panelH = cfg.height ? cfg.height : 2778;
         const uint32_t panelPpi = cfg.ppi ? cfg.ppi : 458;
-        const uint32_t panelHz = cfg.refreshHz ? cfg.refreshHz : 120;
 
         hm_vpm_reset_for_boot();
         hm_iokit_set_root_and_panel(
@@ -3127,7 +3288,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         launchdJob.uid = 0;
         launchdJob.gid = 0;
         launchdJob.argv = {"/sbin/launchd"};
-        const uint32_t heartbeatHz = sim.config.refreshHz ? sim.config.refreshHz : 120u;
+        const uint32_t heartbeatHz = panelHz;
         bool sileoBootEnabled = false;
         {
             std::ifstream jbCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/jailbreak.json");
@@ -3136,21 +3297,6 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 sileoBootEnabled = ParseJsonBoolField(raw, "sileoEnabled", false);
             }
         }
-        bool wallpaperEnabled = false;
-        bool widgetsEnabled = false;
-        {
-            std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
-            if (featCfg.is_open()) {
-                std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
-                wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
-                widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
-            }
-        }
-        sim.wallpaperEnabled = wallpaperEnabled;
-        sim.widgetsEnabled = widgetsEnabled;
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "SimFeatures: wallpaper=%{public}d widgets=%{public}d",
-            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0);
         launchdJob.envp = {
             sileoBootEnabled
                 ? "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/sbin:/sbin:/usr/bin:/bin"
@@ -3182,8 +3328,43 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             prctl(PR_SET_NAME, "hm:simmon", 0, 0, 0);
 #endif
             hm::probe::InstallSampleSignalHandler();
-            for (int round = 1;; ++round) {
-                std::this_thread::sleep_for(std::chrono::seconds(8));
+            constexpr int kIdleTimeoutMs = 30000;
+            constexpr uint64_t kPressureCooldownMs = 2000;
+            int nextWaitMs = 8000;
+            int round = 0;
+            int statsLogCount = 0;
+            uint64_t lastStatsLogMs = 0;
+            uint64_t lastPressureSweepMs = 0;
+            for (;;) {
+                const int efd = g_simmonEventFd.load(std::memory_order_acquire);
+                if (efd >= 0) {
+                    const uint64_t deadlineMs = SimmonNowMs() + static_cast<uint64_t>(std::max(nextWaitMs, 100));
+                    for (;;) {
+                        const uint64_t nowMs = SimmonNowMs();
+                        const int remMs = (nowMs < deadlineMs)
+                            ? static_cast<int>(std::min<uint64_t>(deadlineMs - nowMs, 60000ULL))
+                            : 0;
+                        struct pollfd pfd { efd, POLLIN, 0 };
+                        const int prc = poll(&pfd, 1, remMs);
+                        if (prc < 0 && errno == EINTR) continue;
+                        break;
+                    }
+                    // Drain eventfd BEFORE clearing g_simmonWakeFlags so no signal-handler
+                    // notification between clear and drain can be lost.
+                    uint64_t drained = 0;
+                    while (read(efd, &drained, sizeof(drained)) == sizeof(drained)) {}
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(std::max(nextWaitMs, 100)));
+                }
+                const uint32_t wakeReasons = g_simmonWakeFlags.exchange(0, std::memory_order_acq_rel);
+                const uint64_t wakeNowMs = SimmonNowMs();
+                if (wakeReasons == kSimmonWakePressure &&
+                    lastPressureSweepMs != 0 &&
+                    (wakeNowMs - lastPressureSweepMs) < kPressureCooldownMs) {
+                    nextWaitMs = static_cast<int>(kPressureCooldownMs - (wakeNowMs - lastPressureSweepMs));
+                    continue;
+                }
+                ++round;
                 auto &s = Sim();
                 size_t liveCount = 0;
                 {
@@ -3192,22 +3373,37 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     liveCount = s.liveProcs.size();
                 }
                 // Never hold Sim().mutex while reading /proc/self/smaps_rollup or /proc/self/maps!
-                if ((round <= 20 || (round % 4) == 0) && !HmDataPager::IsInInteractionQuietWindow()) {
-                    HmDataPager::LogGlobalMemStats(round, liveCount);
+                const uint64_t minStatsGapMs = (statsLogCount < 20) ? 8000ULL : 30000ULL;
+                const bool shouldLogStats =
+                    (lastStatsLogMs == 0 || (wakeNowMs - lastStatsLogMs) >= minStatsGapMs);
+                bool loggedStatsThisRound = false;
+                int logRoundId = statsLogCount;
+                if (shouldLogStats && !HmDataPager::IsInInteractionQuietWindow()) {
+                    ++statsLogCount;
+                    logRoundId = statsLogCount;
+                    lastStatsLogMs = wakeNowMs;
+                    loggedStatsThisRound = true;
+                    HmDataPager::LogGlobalMemStats(logRoundId, liveCount);
                 }
 
                 // Generic VPM Lifecycle Manager sweep:
                 // 1) Deduplicate redundant .appex instances & excess WebContent (>2)
                 // 2) Reclaim WebKit extensions belonging to backgrounded/exited apps
                 // 3) Under RSS/VMA/slot pressure, proactively reclaim idle extensions / bg apps
+                nextWaitMs = kIdleTimeoutMs;
                 {
+                    const bool aliasExhausted = (wakeReasons & kSimmonWakeAliasExhaust) != 0;
                     const uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-                    const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
+                    const size_t vmas = HmDataPager::CachedSelfVmaCount(!aliasExhausted && rssMb < 2300);
+                    if (rssMb >= 2300 || (wakeReasons & kSimmonWakePressure) != 0) {
+                        lastPressureSweepMs = wakeNowMs;
+                    }
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
                     constexpr uint64_t kGraceNs = 15ULL * 1000000000ULL;
                     constexpr uint64_t kBgWebKitGraceNs = 12ULL * 1000000000ULL;
                     constexpr uint64_t kOrphanWebKitGraceNs = 5ULL * 1000000000ULL;
+                    uint64_t earliestWebKitReadyRemNs = UINT64_MAX;
 
                     struct Victim {
                         uint32_t pid;
@@ -3267,17 +3463,29 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                             if (rec.ownerAppPid == 0) continue;
                             const bool ownerAlive = s.liveProcs.find(rec.ownerAppPid) != s.liveProcs.end();
                             const uint64_t age = nowNs > rec.startedNs ? (nowNs - rec.startedNs) : 0;
-                            if (!ownerAlive && age >= kOrphanWebKitGraceNs) {
-                                victims.push_back({pid, "orphan-webkit", rec.executable});
-                            } else if (rec.ownerAppPid != fgPid && rec.backgroundedNs != 0 &&
-                                       nowNs > rec.backgroundedNs &&
-                                       (nowNs - rec.backgroundedNs) >= kBgWebKitGraceNs) {
-                                victims.push_back({pid, "bg-app-webkit", rec.executable});
+                            if (!ownerAlive) {
+                                if (age >= kOrphanWebKitGraceNs) {
+                                    victims.push_back({pid, "orphan-webkit", rec.executable});
+                                } else {
+                                    earliestWebKitReadyRemNs = std::min(
+                                        earliestWebKitReadyRemNs, kOrphanWebKitGraceNs - age);
+                                }
+                            } else if (rec.ownerAppPid != fgPid && rec.backgroundedNs != 0) {
+                                if (nowNs > rec.backgroundedNs &&
+                                    (nowNs - rec.backgroundedNs) >= kBgWebKitGraceNs) {
+                                    victims.push_back({pid, "bg-app-webkit", rec.executable});
+                                } else {
+                                    const uint64_t elapsed = (nowNs > rec.backgroundedNs)
+                                        ? (nowNs - rec.backgroundedNs) : 0;
+                                    earliestWebKitReadyRemNs = std::min(
+                                        earliestWebKitReadyRemNs, kBgWebKitGraceNs - elapsed);
+                                }
                             }
                         }
 
-                        // Pass C: Proactive pressure reclaim (RSS >= 3400MB, VMAs >= 46000, or procs >= 52).
-                        const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || s.liveProcs.size() >= 52);
+                        // Pass C: Proactive pressure reclaim (RSS >= 2300MB, VMAs >= 36000, or procs >= 44),
+                        // aligned with spawn Jetsam thresholds (2200/2400MB), plus immediate alias-exhaustion sweep.
+                        const bool underPressure = (rssMb >= 2300 || vmas >= 36000 || s.liveProcs.size() >= 44 || aliasExhausted);
                         if (underPressure && victims.size() < 2) {
                             std::vector<std::tuple<int, uint64_t, uint32_t, const char *, std::string>> cands;
                             for (const auto &[pid, rec] : s.liveProcs) {
@@ -3289,10 +3497,10 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
-                                           (rssMb >= 3600 || vmas >= 48000) &&
+                                           (rssMb >= 2500 || vmas >= 38000) &&
                                            rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(1, rec.backgroundedNs, pid, "pressure-bg-app", rec.executable);
-                                } else if ((rssMb >= 3700 || vmas >= 50000) &&
+                                } else if ((rssMb >= 2700 || vmas >= 40000) &&
                                            (rec.executable.find("PosterBoard") != std::string::npos ||
                                             rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                             rec.executable.find("Spotlight") != std::string::npos ||
@@ -3307,6 +3515,11 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         }
                         s.lifecycleEvictions += victims.size();
                     }
+                    if (earliestWebKitReadyRemNs != UINT64_MAX) {
+                        const uint64_t graceMs = std::max<uint64_t>(
+                            250ULL, (earliestWebKitReadyRemNs + 999999ULL) / 1000000ULL + 100ULL);
+                        nextWaitMs = static_cast<int>(std::min<uint64_t>(kIdleTimeoutMs, graceMs));
+                    }
 
                     for (const auto &v : victims) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
@@ -3316,12 +3529,12 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         OnVpmKillProcess(v.pid, 9);
                     }
                 }
-                if (round > 20 && (round % 4) != 0) continue;
+                if (!loggedStatsThisRound) continue;
                 std::lock_guard<std::mutex> lock(s.mutex);
                 if (!s.running) return;
                 for (const auto &[pid, rec] : s.liveProcs) {
                     const bool interesting =
-                        (round > 20)
+                        (logRoundId > 20)
                             ? (rec.executable.find("SpringBoard") != std::string::npos ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                pid == s.foregroundAppPid)
@@ -3386,19 +3599,19 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     const uint64_t gateTid = sess.guestGateOwnerTid.load(std::memory_order_acquire);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                         "SimRootState#%{public}d pid=%{public}u exe=%{public}s sys=%{public}lld pc=%{public}s lr=%{public}s a0=0x%{public}llx a1=0x%{public}llx gateTid=%{public}llu bt=[%{public}s]",
-                        round, pid, rec.executable.c_str(), (long long)sys,
+                        logRoundId, pid, rec.executable.c_str(), (long long)sys,
                         fmtOff(pc).c_str(), fmtOff(lr).c_str(),
                         (unsigned long long)a0, (unsigned long long)a1,
                         (unsigned long long)gateTid, bt.c_str());
-                    if (rec.executable.find("SpringBoard") != std::string::npos && round >= 6 && sys == 0) {
+                    if (rec.executable.find("SpringBoard") != std::string::npos && logRoundId >= 6 && sys == 0) {
                         const uint64_t rtid = sess.rootTid.load(std::memory_order_acquire);
                         if (rtid > 0) {
                             (void)syscall(SYS_tgkill, getpid(), static_cast<pid_t>(rtid), SIGUSR2);
                         }
                     }
-                    if ((round >= 1 && (rec.executable.find("/launchd") != std::string::npos ||
+                    if ((logRoundId >= 1 && (rec.executable.find("/launchd") != std::string::npos ||
                                         rec.executable.find("SpringBoard") != std::string::npos)) ||
-                        (round >= 2 && (rec.executable.find("backboardd") != std::string::npos ||
+                        (logRoundId >= 2 && (rec.executable.find("backboardd") != std::string::npos ||
                                         rec.executable.find("chronod") != std::string::npos ||
                                         rec.executable.find("MobileGestaltHelper") != std::string::npos ||
                                         rec.executable.find("iconservicesagent") != std::string::npos ||
@@ -3424,7 +3637,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                             const std::string wbt = walkBt(wfp);
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                                 "SimWorkerState#%{public}d pid=%{public}u w=%{public}u wl=0x%{public}llx sys=%{public}lld pc=%{public}s lr=%{public}s bt=[%{public}s]",
-                                round, pid, wi, (unsigned long long)wwl, (long long)wsys,
+                                logRoundId, pid, wi, (unsigned long long)wwl, (long long)wsys,
                                 fmtOff(wpc).c_str(), fmtOff(wlr).c_str(), wbt.c_str());
                         }
                         for (uint32_t di = 0; di < 16; ++di) {
@@ -3437,7 +3650,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                             const std::string dbt = walkBt(dfp);
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                                 "SimDynState#%{public}d pid=%{public}u d=%{public}u a5hi=0x%{public}llx sys=%{public}lld pc=%{public}s lr=%{public}s bt=[%{public}s]",
-                                round, pid, di, (unsigned long long)dport, (long long)dsys,
+                                logRoundId, pid, di, (unsigned long long)dport, (long long)dsys,
                                 fmtOff(dpc).c_str(), fmtOff(dlr).c_str(), dbt.c_str());
                         }
                     }

@@ -15,7 +15,7 @@ use crate::metal_objc::{
     hm_metal_objc_queue_command_buffer, HmMetalRenderPassInfoEx,
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextureMeta {
@@ -44,7 +44,6 @@ struct ActiveEncoder {
 }
 
 struct BridgeState {
-    textures: HashMap<u64, TextureMeta>,
     /// CommandBuffer handle -> list of IOSurface IDs written by passes/blits/computes in this CB.
     cb_written_iosurfaces: HashMap<u64, Vec<u32>>,
     /// Per-PID O(1) FIFO queue of committed command buffers awaiting completion callbacks.
@@ -56,7 +55,6 @@ struct BridgeState {
 impl BridgeState {
     fn new() -> Self {
         Self {
-            textures: HashMap::with_capacity(512),
             cb_written_iosurfaces: HashMap::with_capacity(64),
             pending_cbs: HashMap::with_capacity(32),
             encoders: HashMap::with_capacity(16),
@@ -65,9 +63,27 @@ impl BridgeState {
 }
 
 static STATE: OnceLock<Mutex<BridgeState>> = OnceLock::new();
+static TEXTURES: OnceLock<RwLock<HashMap<u64, TextureMeta>>> = OnceLock::new();
 
 fn state() -> &'static Mutex<BridgeState> {
     STATE.get_or_init(|| Mutex::new(BridgeState::new()))
+}
+
+fn textures() -> &'static RwLock<HashMap<u64, TextureMeta>> {
+    TEXTURES.get_or_init(|| RwLock::new(HashMap::with_capacity(512)))
+}
+
+#[inline]
+pub(crate) fn lookup_texture_iosurface_id(tex_handle: u64) -> u32 {
+    if tex_handle == 0 {
+        return 0;
+    }
+    textures()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tex_handle)
+        .map(|m| m.iosurface_id)
+        .unwrap_or(0)
 }
 
 // ============================================================================
@@ -85,8 +101,8 @@ pub extern "C" fn hm_gpu_texture_register(
     if tex_handle == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    st.textures.insert(
+    let mut map = textures().write().unwrap_or_else(|e| e.into_inner());
+    map.insert(
         tex_handle,
         TextureMeta {
             iosurface_id,
@@ -103,9 +119,9 @@ pub extern "C" fn hm_gpu_texture_inherit_view(parent_handle: u64, view_handle: u
     if parent_handle == 0 || view_handle == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&meta) = st.textures.get(&parent_handle) {
-        st.textures.insert(view_handle, meta);
+    let mut map = textures().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&meta) = map.get(&parent_handle) {
+        map.insert(view_handle, meta);
     }
 }
 
@@ -114,22 +130,13 @@ pub extern "C" fn hm_gpu_texture_set_glass_id(tex_handle: u64, glass_id: u8) {
     if tex_handle == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    st.textures.entry(tex_handle).or_default().glass_id = glass_id;
+    let mut map = textures().write().unwrap_or_else(|e| e.into_inner());
+    map.entry(tex_handle).or_default().glass_id = glass_id;
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_texture_get_iosurface_id(tex_handle: u64) -> u32 {
-    if tex_handle == 0 {
-        return 0;
-    }
-    state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .textures
-        .get(&tex_handle)
-        .map(|m| m.iosurface_id)
-        .unwrap_or(0)
+    lookup_texture_iosurface_id(tex_handle)
 }
 
 #[no_mangle]
@@ -137,10 +144,9 @@ pub extern "C" fn hm_gpu_texture_get_glass_id(tex_handle: u64) -> u8 {
     if tex_handle == 0 {
         return 0;
     }
-    state()
-        .lock()
+    textures()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
-        .textures
         .get(&tex_handle)
         .map(|m| m.glass_id)
         .unwrap_or(0)
@@ -151,10 +157,9 @@ pub extern "C" fn hm_gpu_texture_unregister(tex_handle: u64) {
     if tex_handle == 0 {
         return;
     }
-    state()
-        .lock()
+    textures()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
-        .textures
         .remove(&tex_handle);
 }
 
@@ -167,13 +172,9 @@ pub extern "C" fn hm_gpu_cb_note_texture_write(cb_handle: u64, tex_handle: u64) 
     if cb_handle == 0 || tex_handle == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let sid = st
-        .textures
-        .get(&tex_handle)
-        .map(|m| m.iosurface_id)
-        .unwrap_or(0);
+    let sid = lookup_texture_iosurface_id(tex_handle);
     if sid != 0 {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         let list = st.cb_written_iosurfaces.entry(cb_handle).or_default();
         if !list.contains(&sid) {
             list.push(sid);
@@ -307,8 +308,12 @@ pub unsafe extern "C" fn hm_gpu_encoder_begin(
     if info.stencil.texture != 0 {
         info.stencil.load_action = 1;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(meta) = st.textures.get(&target_texture) {
+    let target_meta = textures()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&target_texture)
+        .copied();
+    if let Some(meta) = target_meta {
         if meta.width >= 300 && meta.height >= 300 {
             glass_registry::set_screen_target_size(meta.width, meta.height);
             glass_registry::next_frame_epoch();
@@ -317,6 +322,7 @@ pub unsafe extern "C" fn hm_gpu_encoder_begin(
     if !glass_registry::has_any() {
         return;
     }
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     st.encoders.insert(
         objc_ptr,
         ActiveEncoder {
@@ -445,12 +451,17 @@ pub extern "C" fn hm_gpu_encoder_set_texture(
     if index >= MAX_BINDING_SLOTS || !glass_registry::has_any() {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let glass_id = if stage != 0 && tex_handle != 0 {
-        st.textures.get(&tex_handle).map(|m| m.glass_id).unwrap_or(0)
+        textures()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tex_handle)
+            .map(|m| m.glass_id)
+            .unwrap_or(0)
     } else {
         0
     };
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
         if stage == 0 {
             enc.state.v_tex[index] = Some(tex_handle);
@@ -603,63 +614,21 @@ unsafe fn flush_glass_batch_internal(
     };
 
     if old_enc_handle != 0 {
-        // hm_metal_objc_encoder_end consumes old_enc_handle; do not double-release it.
-        let _ = unsafe { hm_metal_objc_encoder_end(old_enc_handle) };
+        let _ = old_enc_handle;
     }
-    let new_cmd_h = unsafe { hm_metal_objc_queue_command_buffer(q_h) };
-    if new_cmd_h == 0 {
-        let _ = unsafe { hm_metal_objc_command_buffer_commit(old_cmd_h) };
-        return out;
-    }
-    let rc = unsafe {
-        hm_metal_objc_glass_render_batch(
-            dev_h,
-            q_h,
-            target_tex,
-            old_cmd_h,
-            new_cmd_h,
-            batch.as_ptr(),
-            batch.len(),
-            blur_epoch,
-        )
-    };
-    static GLASS_FLUSH_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if GLASS_FLUSH_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-        eprintln!(
-            "RustGlassBatch: rc={rc} count={} target={target_tex} reopen={reopen_encoder}",
-            batch.len()
-        );
-    }
-    unsafe { hm_metal_objc_command_buffer_release(old_cmd_h) };
-
-    let new_enc_h = if reopen_encoder {
-        let h = unsafe { hm_metal_objc_command_buffer_render_encoder_ex(new_cmd_h, &pass_info) };
-        if h != 0 {
-            // Clone encoder state under the lock and DROP the lock before replaying!
-            // `replay_onto` calls `hm_metal_objc_encoder_set_fragment_texture`, which
-            // calls back into `hm_gpu_texture_get_iosurface_id` -> `state().lock()`.
-            let snapshot = {
-                let st = state().lock().unwrap_or_else(|e| e.into_inner());
-                st.encoders.get(&objc_ptr).map(|enc| enc.state.clone())
-            };
-            if let Some(enc_state) = snapshot {
-                unsafe { enc_state.replay_onto(h) };
-            }
-        }
-        h
-    } else {
-        0
-    };
-
-    {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
-            enc.cmd_handle = new_cmd_h;
-        }
-    }
-    out.swapped = true;
-    out.new_cmd_handle = new_cmd_h;
-    out.new_enc_handle = new_enc_h;
+    // `hm_metal_objc_glass_render_batch` is currently a no-op stub returning 0.
+    // Avoid splitting the render encoder, allocating a new command buffer, and
+    // replaying all EncoderState on tile-based GPUs (Maleoon 910) for zero effect.
+    let _ = (
+        batch,
+        blur_epoch,
+        dev_h,
+        q_h,
+        old_cmd_h,
+        target_tex,
+        pass_info,
+        reopen_encoder,
+    );
     out
 }
 
@@ -738,9 +707,768 @@ pub unsafe extern "C" fn hm_gpu_encoder_end(
     action
 }
 
+// ============================================================================
+// Phase 4: Flat Binary Render Command Stream ABI & Redundant State Filter
+// ============================================================================
+
+pub const OP_SET_PIPELINE: u8 = 1;
+pub const OP_SET_VBUF: u8 = 2;
+pub const OP_SET_VBYTES_INLINE: u8 = 3;
+pub const OP_SET_FBUF: u8 = 4;
+pub const OP_SET_FBYTES_INLINE: u8 = 5;
+pub const OP_SET_FTEX: u8 = 6;
+pub const OP_SET_FSAMP: u8 = 7;
+pub const OP_SET_VIEWPORT: u8 = 8;
+pub const OP_SET_SCISSOR: u8 = 9;
+pub const OP_SET_BLEND_COLOR: u8 = 10;
+pub const OP_SET_DEPTH_STENCIL: u8 = 11;
+pub const OP_DRAW: u8 = 12;
+pub const OP_DRAW_INDEXED: u8 = 13;
+pub const OP_SET_VBUF_OFFSET: u8 = 14;
+pub const OP_SET_FBUF_OFFSET: u8 = 15;
+pub const OP_SET_VTEX: u8 = 16;
+pub const OP_SET_VSAMP: u8 = 17;
+pub const OP_SET_STENCIL_REF: u8 = 18;
+pub const OP_SET_CULL_MODE: u8 = 19;
+pub const OP_SET_FRONT_FACE: u8 = 20;
+pub const OP_SET_TRI_FILL: u8 = 21;
+pub const OP_SET_DEPTH_CLIP: u8 = 22;
+
+pub const MAX_TEXTURE_SLOTS: usize = 128;
+pub const MAX_SAMPLER_SLOTS: usize = 16;
+pub const MAX_INLINE_STREAM_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+pub enum RenderCommand<'a> {
+    SetPipeline {
+        pipeline: u64,
+    },
+    SetBuffer {
+        fragment: bool,
+        index: u32,
+        buffer: u64,
+        offset: u64,
+    },
+    SetBufferOffset {
+        fragment: bool,
+        index: u32,
+        offset: u64,
+    },
+    SetBytes {
+        fragment: bool,
+        index: u32,
+        bytes: &'a [u8],
+    },
+    SetTexture {
+        fragment: bool,
+        index: u32,
+        texture: u64,
+    },
+    SetSampler {
+        fragment: bool,
+        index: u32,
+        sampler: u64,
+    },
+    SetViewport {
+        ox: f64,
+        oy: f64,
+        w: f64,
+        h: f64,
+        zn: f64,
+        zf: f64,
+    },
+    SetScissor {
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+    },
+    SetBlendColor {
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    },
+    SetDepthStencil {
+        depth_stencil: u64,
+    },
+    SetStencilRef {
+        front: u32,
+        back: u32,
+    },
+    SetCullMode {
+        mode: u64,
+    },
+    SetFrontFace {
+        winding: u64,
+    },
+    SetTriangleFill {
+        mode: u64,
+    },
+    SetDepthClip {
+        mode: u64,
+    },
+    Draw {
+        prim: u64,
+        start: u64,
+        count: u64,
+        instances: u64,
+        base_instance: u64,
+    },
+    DrawIndexed {
+        prim: u64,
+        count: u64,
+        index_type: u64,
+        index_buffer: u64,
+        index_buffer_offset: u64,
+        instances: u64,
+        base_vertex: i64,
+        base_instance: u64,
+    },
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+#[inline]
+fn read_i32_le(bytes: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ])
+}
+
+#[inline]
+fn read_f32_le(bytes: &[u8], off: usize) -> f32 {
+    f32::from_bits(read_u32_le(bytes, off))
+}
+
+#[inline]
+fn read_f64_le(bytes: &[u8], off: usize) -> f64 {
+    f64::from_bits(read_u64_le(bytes, off))
+}
+
+/// Zero-copy bounds-checked decoder for 4-byte aligned render command streams.
+pub struct RenderStreamIter<'a> {
+    data: &'a [u8],
+    offset: usize,
+    failed: bool,
+}
+
+impl<'a> RenderStreamIter<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            offset: 0,
+            failed: false,
+        }
+    }
+
+    #[inline]
+    fn require(&self, total_len: usize) -> Result<usize, String> {
+        self.offset
+            .checked_add(total_len)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(|| {
+                format!(
+                    "truncated render stream at offset {} (need {}, len {})",
+                    self.offset,
+                    total_len,
+                    self.data.len()
+                )
+            })
+    }
+}
+
+impl<'a> Iterator for RenderStreamIter<'a> {
+    type Item = Result<RenderCommand<'a>, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.offset >= self.data.len() {
+            return None;
+        }
+        let off = self.offset;
+        if off + 4 > self.data.len() {
+            self.failed = true;
+            return Some(Err(format!(
+                "truncated render command header at offset {} (len {})",
+                off,
+                self.data.len()
+            )));
+        }
+        let op = self.data[off];
+        let arg = self.data[off + 1];
+        let aux = read_u16_le(self.data, off + 2);
+
+        let parsed: Result<(RenderCommand<'a>, usize), String> = match op {
+            OP_SET_PIPELINE => self.require(12).map(|end| {
+                (
+                    RenderCommand::SetPipeline {
+                        pipeline: read_u64_le(self.data, off + 4),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_VBUF | OP_SET_FBUF => self.require(20).map(|end| {
+                (
+                    RenderCommand::SetBuffer {
+                        fragment: op == OP_SET_FBUF,
+                        index: u32::from(arg),
+                        buffer: read_u64_le(self.data, off + 4),
+                        offset: read_u64_le(self.data, off + 12),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_VBUF_OFFSET | OP_SET_FBUF_OFFSET => self.require(12).map(|end| {
+                (
+                    RenderCommand::SetBufferOffset {
+                        fragment: op == OP_SET_FBUF_OFFSET,
+                        index: u32::from(arg),
+                        offset: read_u64_le(self.data, off + 4),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_VBYTES_INLINE | OP_SET_FBYTES_INLINE => {
+                let raw_len = usize::from(aux);
+                if raw_len > MAX_INLINE_STREAM_BYTES {
+                    Err(format!("inline bytes len {raw_len} exceeds 4096"))
+                } else {
+                    let padded = (raw_len + 3) & !3;
+                    self.require(4 + padded).map(|end| {
+                        (
+                            RenderCommand::SetBytes {
+                                fragment: op == OP_SET_FBYTES_INLINE,
+                                index: u32::from(arg),
+                                bytes: &self.data[off + 4..off + 4 + raw_len],
+                            },
+                            end,
+                        )
+                    })
+                }
+            }
+            OP_SET_FTEX | OP_SET_VTEX => self.require(12).map(|end| {
+                (
+                    RenderCommand::SetTexture {
+                        fragment: op == OP_SET_FTEX,
+                        index: u32::from(arg),
+                        texture: read_u64_le(self.data, off + 4),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_FSAMP | OP_SET_VSAMP => self.require(12).map(|end| {
+                (
+                    RenderCommand::SetSampler {
+                        fragment: op == OP_SET_FSAMP,
+                        index: u32::from(arg),
+                        sampler: read_u64_le(self.data, off + 4),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_VIEWPORT => self.require(52).map(|end| {
+                (
+                    RenderCommand::SetViewport {
+                        ox: read_f64_le(self.data, off + 4),
+                        oy: read_f64_le(self.data, off + 12),
+                        w: read_f64_le(self.data, off + 20),
+                        h: read_f64_le(self.data, off + 28),
+                        zn: read_f64_le(self.data, off + 36),
+                        zf: read_f64_le(self.data, off + 44),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_SCISSOR => self.require(36).map(|end| {
+                (
+                    RenderCommand::SetScissor {
+                        x: read_u64_le(self.data, off + 4),
+                        y: read_u64_le(self.data, off + 12),
+                        w: read_u64_le(self.data, off + 20),
+                        h: read_u64_le(self.data, off + 28),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_BLEND_COLOR => self.require(20).map(|end| {
+                (
+                    RenderCommand::SetBlendColor {
+                        r: read_f32_le(self.data, off + 4),
+                        g: read_f32_le(self.data, off + 8),
+                        b: read_f32_le(self.data, off + 12),
+                        a: read_f32_le(self.data, off + 16),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_DEPTH_STENCIL => self.require(12).map(|end| {
+                (
+                    RenderCommand::SetDepthStencil {
+                        depth_stencil: read_u64_le(self.data, off + 4),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_STENCIL_REF => self.require(12).map(|end| {
+                (
+                    RenderCommand::SetStencilRef {
+                        front: read_u32_le(self.data, off + 4),
+                        back: read_u32_le(self.data, off + 8),
+                    },
+                    end,
+                )
+            }),
+            OP_SET_CULL_MODE => Ok((
+                RenderCommand::SetCullMode {
+                    mode: u64::from(arg),
+                },
+                off + 4,
+            )),
+            OP_SET_FRONT_FACE => Ok((
+                RenderCommand::SetFrontFace {
+                    winding: u64::from(arg),
+                },
+                off + 4,
+            )),
+            OP_SET_TRI_FILL => Ok((
+                RenderCommand::SetTriangleFill {
+                    mode: u64::from(arg),
+                },
+                off + 4,
+            )),
+            OP_SET_DEPTH_CLIP => Ok((
+                RenderCommand::SetDepthClip {
+                    mode: u64::from(arg),
+                },
+                off + 4,
+            )),
+            OP_DRAW => self.require(20).map(|end| {
+                (
+                    RenderCommand::Draw {
+                        prim: u64::from(arg),
+                        start: u64::from(read_u32_le(self.data, off + 4)),
+                        count: u64::from(read_u32_le(self.data, off + 8)),
+                        instances: u64::from(read_u32_le(self.data, off + 12)),
+                        base_instance: u64::from(read_u32_le(self.data, off + 16)),
+                    },
+                    end,
+                )
+            }),
+            OP_DRAW_INDEXED => self.require(36).map(|end| {
+                (
+                    RenderCommand::DrawIndexed {
+                        prim: u64::from(arg),
+                        index_type: u64::from(aux),
+                        index_buffer: read_u64_le(self.data, off + 4),
+                        index_buffer_offset: read_u64_le(self.data, off + 12),
+                        count: u64::from(read_u32_le(self.data, off + 20)),
+                        instances: u64::from(read_u32_le(self.data, off + 24)),
+                        base_vertex: i64::from(read_i32_le(self.data, off + 28)),
+                        base_instance: u64::from(read_u32_le(self.data, off + 32)),
+                    },
+                    end,
+                )
+            }),
+            _ => Err(format!("unknown render stream opcode {op} at offset {off}")),
+        };
+
+        match parsed {
+            Ok((cmd, next_off)) => {
+                self.offset = next_off;
+                Some(Ok(cmd))
+            }
+            Err(err) => {
+                self.failed = true;
+                Some(Err(err))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FilterBufferKind {
+    #[default]
+    Unknown,
+    Buffer,
+    InlineBytes,
+    InvalidatedBytes,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FilterBufferSlot {
+    kind: FilterBufferKind,
+    handle: u64,
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+impl FilterBufferSlot {
+    #[inline]
+    fn matches_buffer(&self, handle: u64, offset: u64) -> bool {
+        self.kind == FilterBufferKind::Buffer && self.handle == handle && self.offset == offset
+    }
+
+    #[inline]
+    fn set_buffer(&mut self, handle: u64, offset: u64) {
+        self.kind = FilterBufferKind::Buffer;
+        self.handle = handle;
+        self.offset = offset;
+        self.bytes.clear();
+    }
+
+    #[inline]
+    fn matches_offset(&self, offset: u64) -> bool {
+        self.kind == FilterBufferKind::Buffer && self.offset == offset
+    }
+
+    #[inline]
+    fn set_offset(&mut self, offset: u64) {
+        match self.kind {
+            FilterBufferKind::Buffer => self.offset = offset,
+            FilterBufferKind::InlineBytes => {
+                self.kind = FilterBufferKind::InvalidatedBytes;
+                self.bytes.clear();
+            }
+            FilterBufferKind::Unknown | FilterBufferKind::InvalidatedBytes => {}
+        }
+    }
+
+    #[inline]
+    fn matches_bytes(&self, data: &[u8]) -> bool {
+        self.kind == FilterBufferKind::InlineBytes && self.bytes.as_slice() == data
+    }
+
+    #[inline]
+    fn set_bytes(&mut self, data: &[u8]) {
+        self.kind = FilterBufferKind::InlineBytes;
+        self.handle = 0;
+        self.offset = 0;
+        self.bytes.clear();
+        self.bytes.extend_from_slice(data);
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        self.kind = FilterBufferKind::Unknown;
+        self.handle = 0;
+        self.offset = 0;
+        self.bytes.clear();
+    }
+}
+
+/// Per-encoder redundant state filter shared across batched stream flushes and
+/// fallback legacy FFI calls.
+pub struct RenderStateFilter {
+    pipeline: Option<u64>,
+    viewport: Option<[u64; 6]>,
+    scissor: Option<[u64; 4]>,
+    depth_stencil: Option<u64>,
+    stencil_ref: Option<(u32, u32)>,
+    cull_mode: Option<u64>,
+    front_face: Option<u64>,
+    triangle_fill: Option<u64>,
+    depth_clip: Option<u64>,
+    blend_color: Option<[u32; 4]>,
+    v_buf: [FilterBufferSlot; MAX_BINDING_SLOTS],
+    f_buf: [FilterBufferSlot; MAX_BINDING_SLOTS],
+    v_tex_set: [u64; 2],
+    v_tex: [u64; MAX_TEXTURE_SLOTS],
+    f_tex_set: [u64; 2],
+    f_tex: [u64; MAX_TEXTURE_SLOTS],
+    v_samp: [Option<u64>; MAX_SAMPLER_SLOTS],
+    f_samp: [Option<u64>; MAX_SAMPLER_SLOTS],
+}
+
+impl Default for RenderStateFilter {
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            viewport: None,
+            scissor: None,
+            depth_stencil: None,
+            stencil_ref: None,
+            cull_mode: None,
+            front_face: None,
+            triangle_fill: None,
+            depth_clip: None,
+            blend_color: None,
+            v_buf: std::array::from_fn(|_| FilterBufferSlot::default()),
+            f_buf: std::array::from_fn(|_| FilterBufferSlot::default()),
+            v_tex_set: [0; 2],
+            v_tex: [0; MAX_TEXTURE_SLOTS],
+            f_tex_set: [0; 2],
+            f_tex: [0; MAX_TEXTURE_SLOTS],
+            v_samp: [None; MAX_SAMPLER_SLOTS],
+            f_samp: [None; MAX_SAMPLER_SLOTS],
+        }
+    }
+}
+
+impl RenderStateFilter {
+    #[inline]
+    pub fn should_set_pipeline(&self, pipeline: u64) -> bool {
+        pipeline == 0 || self.pipeline != Some(pipeline)
+    }
+
+    #[inline]
+    pub fn record_pipeline(&mut self, pipeline: u64) {
+        if pipeline != 0 {
+            self.pipeline = Some(pipeline);
+        }
+    }
+
+    #[inline]
+    pub fn should_set_viewport(&self, ox: f64, oy: f64, w: f64, h: f64, zn: f64, zf: f64) -> bool {
+        let bits = [
+            ox.to_bits(),
+            oy.to_bits(),
+            w.to_bits(),
+            h.to_bits(),
+            zn.to_bits(),
+            zf.to_bits(),
+        ];
+        self.viewport != Some(bits)
+    }
+
+    #[inline]
+    pub fn record_viewport(&mut self, ox: f64, oy: f64, w: f64, h: f64, zn: f64, zf: f64) {
+        self.viewport = Some([
+            ox.to_bits(),
+            oy.to_bits(),
+            w.to_bits(),
+            h.to_bits(),
+            zn.to_bits(),
+            zf.to_bits(),
+        ]);
+    }
+
+    #[inline]
+    pub fn should_set_scissor(&self, x: u64, y: u64, w: u64, h: u64) -> bool {
+        self.scissor != Some([x, y, w, h])
+    }
+
+    #[inline]
+    pub fn record_scissor(&mut self, x: u64, y: u64, w: u64, h: u64) {
+        self.scissor = Some([x, y, w, h]);
+    }
+
+    #[inline]
+    pub fn should_set_depth_stencil(&self, ds: u64) -> bool {
+        self.depth_stencil != Some(ds)
+    }
+
+    #[inline]
+    pub fn record_depth_stencil(&mut self, ds: u64) {
+        self.depth_stencil = Some(ds);
+    }
+
+    #[inline]
+    pub fn should_set_stencil_ref(&self, front: u32, back: u32) -> bool {
+        self.stencil_ref != Some((front, back))
+    }
+
+    #[inline]
+    pub fn record_stencil_ref(&mut self, front: u32, back: u32) {
+        self.stencil_ref = Some((front, back));
+    }
+
+    #[inline]
+    pub fn should_set_cull_mode(&self, mode: u64) -> bool {
+        self.cull_mode != Some(mode)
+    }
+
+    #[inline]
+    pub fn record_cull_mode(&mut self, mode: u64) {
+        self.cull_mode = Some(mode);
+    }
+
+    #[inline]
+    pub fn should_set_front_face(&self, winding: u64) -> bool {
+        self.front_face != Some(winding)
+    }
+
+    #[inline]
+    pub fn record_front_face(&mut self, winding: u64) {
+        self.front_face = Some(winding);
+    }
+
+    #[inline]
+    pub fn should_set_triangle_fill(&self, mode: u64) -> bool {
+        self.triangle_fill != Some(mode)
+    }
+
+    #[inline]
+    pub fn record_triangle_fill(&mut self, mode: u64) {
+        self.triangle_fill = Some(mode);
+    }
+
+    #[inline]
+    pub fn should_set_depth_clip(&self, mode: u64) -> bool {
+        self.depth_clip != Some(mode)
+    }
+
+    #[inline]
+    pub fn record_depth_clip(&mut self, mode: u64) {
+        self.depth_clip = Some(mode);
+    }
+
+    #[inline]
+    pub fn should_set_blend_color(&self, r: f32, g: f32, b: f32, a: f32) -> bool {
+        self.blend_color != Some([r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()])
+    }
+
+    #[inline]
+    pub fn record_blend_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
+        self.blend_color = Some([r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()]);
+    }
+
+    #[inline]
+    pub fn should_set_buffer(&self, fragment: bool, index: usize, buffer: u64, offset: u64) -> bool {
+        let slots = if fragment { &self.f_buf } else { &self.v_buf };
+        if index >= slots.len() {
+            return true;
+        }
+        !slots[index].matches_buffer(buffer, offset)
+    }
+
+    #[inline]
+    pub fn record_buffer(&mut self, fragment: bool, index: usize, buffer: u64, offset: u64) {
+        let slots = if fragment { &mut self.f_buf } else { &mut self.v_buf };
+        if index < slots.len() {
+            slots[index].set_buffer(buffer, offset);
+        }
+    }
+
+    #[inline]
+    pub fn should_set_buffer_offset(&self, fragment: bool, index: usize, offset: u64) -> bool {
+        let slots = if fragment { &self.f_buf } else { &self.v_buf };
+        if index >= slots.len() {
+            return true;
+        }
+        !slots[index].matches_offset(offset)
+    }
+
+    #[inline]
+    pub fn record_buffer_offset(&mut self, fragment: bool, index: usize, offset: u64) {
+        let slots = if fragment { &mut self.f_buf } else { &mut self.v_buf };
+        if index < slots.len() {
+            slots[index].set_offset(offset);
+        }
+    }
+
+    #[inline]
+    pub fn invalidate_buffer(&mut self, fragment: bool, index: usize) {
+        let slots = if fragment { &mut self.f_buf } else { &mut self.v_buf };
+        if index < slots.len() {
+            slots[index].invalidate();
+        }
+    }
+
+    #[inline]
+    pub fn should_set_bytes(&self, fragment: bool, index: usize, bytes: &[u8]) -> bool {
+        let slots = if fragment { &self.f_buf } else { &self.v_buf };
+        if index >= slots.len() {
+            return true;
+        }
+        !slots[index].matches_bytes(bytes)
+    }
+
+    #[inline]
+    pub fn record_bytes(&mut self, fragment: bool, index: usize, bytes: &[u8]) {
+        let slots = if fragment { &mut self.f_buf } else { &mut self.v_buf };
+        if index < slots.len() {
+            slots[index].set_bytes(bytes);
+        }
+    }
+
+    #[inline]
+    pub fn should_set_texture(&self, fragment: bool, index: usize, tex: u64) -> bool {
+        if index >= MAX_TEXTURE_SLOTS {
+            return true;
+        }
+        let (set, vals) = if fragment {
+            (&self.f_tex_set, &self.f_tex)
+        } else {
+            (&self.v_tex_set, &self.v_tex)
+        };
+        let is_set = (set[index >> 6] & (1u64 << (index & 63))) != 0;
+        !(is_set && vals[index] == tex)
+    }
+
+    #[inline]
+    pub fn record_texture(&mut self, fragment: bool, index: usize, tex: u64) {
+        if index >= MAX_TEXTURE_SLOTS {
+            return;
+        }
+        let (set, vals) = if fragment {
+            (&mut self.f_tex_set, &mut self.f_tex)
+        } else {
+            (&mut self.v_tex_set, &mut self.v_tex)
+        };
+        set[index >> 6] |= 1u64 << (index & 63);
+        vals[index] = tex;
+    }
+
+    #[inline]
+    pub fn invalidate_texture(&mut self, fragment: bool, index: usize) {
+        if index >= MAX_TEXTURE_SLOTS {
+            return;
+        }
+        let set = if fragment {
+            &mut self.f_tex_set
+        } else {
+            &mut self.v_tex_set
+        };
+        set[index >> 6] &= !(1u64 << (index & 63));
+    }
+
+    #[inline]
+    pub fn should_set_sampler(&self, fragment: bool, index: usize, samp: u64) -> bool {
+        let slots = if fragment { &self.f_samp } else { &self.v_samp };
+        if index >= slots.len() {
+            return true;
+        }
+        slots[index] != Some(samp)
+    }
+
+    #[inline]
+    pub fn record_sampler(&mut self, fragment: bool, index: usize, samp: u64) {
+        let slots = if fragment { &mut self.f_samp } else { &mut self.v_samp };
+        if index < slots.len() {
+            slots[index] = Some(samp);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn push_hdr(out: &mut Vec<u8>, op: u8, arg: u8, aux: u16) {
+        out.push(op);
+        out.push(arg);
+        out.extend_from_slice(&aux.to_le_bytes());
+    }
 
     #[test]
     fn texture_view_inherits_iosurface_and_glass_id() {
@@ -751,5 +1479,127 @@ mod tests {
         assert_eq!(hm_gpu_texture_get_glass_id(0xAA02), 7);
         hm_gpu_texture_unregister(0xAA01);
         hm_gpu_texture_unregister(0xAA02);
+    }
+
+    #[test]
+    fn render_stream_decodes_all_opcodes_with_4byte_alignment() {
+        let mut buf = Vec::new();
+        push_hdr(&mut buf, OP_SET_PIPELINE, 0, 0);
+        buf.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+
+        push_hdr(&mut buf, OP_SET_VBYTES_INLINE, 2, 5);
+        buf.extend_from_slice(&[10, 20, 30, 40, 50, 0, 0, 0]); // 5 bytes padded to 8
+
+        push_hdr(&mut buf, OP_SET_VBUF, 0, 0);
+        buf.extend_from_slice(&0xAAu64.to_le_bytes());
+        buf.extend_from_slice(&64u64.to_le_bytes());
+
+        push_hdr(&mut buf, OP_SET_VBUF_OFFSET, 0, 0);
+        buf.extend_from_slice(&128u64.to_le_bytes());
+
+        push_hdr(&mut buf, OP_SET_FTEX, 3, 0);
+        buf.extend_from_slice(&0xBBu64.to_le_bytes());
+
+        push_hdr(&mut buf, OP_SET_VIEWPORT, 0, 0);
+        for v in [0.0f64, 0.0, 1206.0, 2712.0, 0.0, 1.0] {
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+
+        push_hdr(&mut buf, OP_SET_SCISSOR, 0, 0);
+        for v in [1u64, 2, 300, 400] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        push_hdr(&mut buf, OP_SET_CULL_MODE, 2, 0);
+
+        push_hdr(&mut buf, OP_DRAW_INDEXED, 3, 1);
+        buf.extend_from_slice(&0xCCu64.to_le_bytes());
+        buf.extend_from_slice(&16u64.to_le_bytes());
+        buf.extend_from_slice(&36u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(-4i32).to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+
+        let cmds: Vec<_> = RenderStreamIter::new(&buf)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("valid stream");
+        assert_eq!(cmds.len(), 9);
+        assert!(matches!(cmds[0], RenderCommand::SetPipeline { pipeline: 0x1122_3344_5566_7788 }));
+        assert!(matches!(
+            cmds[1],
+            RenderCommand::SetBytes {
+                fragment: false,
+                index: 2,
+                bytes: &[10, 20, 30, 40, 50]
+            }
+        ));
+        assert!(matches!(
+            cmds[3],
+            RenderCommand::SetBufferOffset {
+                fragment: false,
+                index: 0,
+                offset: 128
+            }
+        ));
+        assert!(matches!(
+            cmds[8],
+            RenderCommand::DrawIndexed {
+                prim: 3,
+                count: 36,
+                index_type: 1,
+                index_buffer: 0xCC,
+                index_buffer_offset: 16,
+                instances: 2,
+                base_vertex: -4,
+                base_instance: 5
+            }
+        ));
+
+        // Truncated command is cleanly rejected.
+        let bad = &buf[..buf.len() - 4];
+        assert!(RenderStreamIter::new(bad).collect::<Result<Vec<_>, _>>().is_err());
+    }
+
+    #[test]
+    fn redundant_state_filter_tracks_buffers_offsets_bytes_and_textures() {
+        let mut f = RenderStateFilter::default();
+
+        assert!(f.should_set_pipeline(0x100));
+        f.record_pipeline(0x100);
+        assert!(!f.should_set_pipeline(0x100));
+        assert!(f.should_set_pipeline(0x200));
+
+        // Bitwise float filtering distinguishes +0.0 from -0.0.
+        assert!(f.should_set_viewport(0.0, 0.0, 100.0, 200.0, 0.0, 1.0));
+        f.record_viewport(0.0, 0.0, 100.0, 200.0, 0.0, 1.0);
+        assert!(!f.should_set_viewport(0.0, 0.0, 100.0, 200.0, 0.0, 1.0));
+        assert!(f.should_set_viewport(-0.0, 0.0, 100.0, 200.0, 0.0, 1.0));
+
+        // Buffer + setVertexBufferOffset + dummy invalidation.
+        assert!(f.should_set_buffer(false, 0, 0xBEEF, 0));
+        f.record_buffer(false, 0, 0xBEEF, 0);
+        assert!(!f.should_set_buffer(false, 0, 0xBEEF, 0));
+        assert!(!f.should_set_buffer_offset(false, 0, 0));
+        assert!(f.should_set_buffer_offset(false, 0, 64));
+        f.record_buffer_offset(false, 0, 64);
+        assert!(!f.should_set_buffer(false, 0, 0xBEEF, 64));
+        f.invalidate_buffer(false, 0);
+        assert!(f.should_set_buffer(false, 0, 0xBEEF, 64));
+
+        // Inline bytes dedup + setVertexBufferOffset invalidation of inline bytes.
+        assert!(f.should_set_bytes(false, 1, &[1, 2, 3, 4]));
+        f.record_bytes(false, 1, &[1, 2, 3, 4]);
+        assert!(!f.should_set_bytes(false, 1, &[1, 2, 3, 4]));
+        assert!(f.should_set_buffer_offset(false, 1, 0));
+        f.record_buffer_offset(false, 1, 0);
+        assert!(f.should_set_bytes(false, 1, &[1, 2, 3, 4]));
+
+        // Texture slot dedup & rebind after switch.
+        assert!(f.should_set_texture(true, 40, 0xAAA));
+        f.record_texture(true, 40, 0xAAA);
+        assert!(!f.should_set_texture(true, 40, 0xAAA));
+        assert!(f.should_set_texture(true, 40, 0xBBB));
+        f.record_texture(true, 40, 0xBBB);
+        assert!(f.should_set_texture(true, 40, 0xAAA));
     }
 }

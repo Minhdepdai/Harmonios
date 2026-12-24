@@ -10,9 +10,14 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
+#include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__linux__) || defined(__OHOS__)
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 #include <array>
 #include <atomic>
@@ -1080,11 +1085,45 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     if (!image.memory || !image.memory->dataPager || !image.base || !image.sysroot) return "cache-data-context-missing";
     auto &dataPager = *image.memory->dataPager;
+    auto buildWorkingSetExeKey = [&]() -> std::string {
+        std::string key;
+        if (image.executable && image.executable[0]) {
+            key = image.executable;
+        }
+        if (image.target && image.target->segments) {
+            Dl_info tInfo {};
+            if (dladdr(image.target->segments, &tInfo) && tInfo.dli_fname && tInfo.dli_fname[0]) {
+                const char *sl = std::strrchr(tInfo.dli_fname, '/');
+                const char *baseName = sl ? (sl + 1) : tInfo.dli_fname;
+                if (!key.empty()) key.push_back('|');
+                key += baseName;
+            }
+            char metaBuf[48];
+            std::snprintf(metaBuf, sizeof(metaBuf), "|%llx|%llx",
+                static_cast<unsigned long long>(image.target->span),
+                static_cast<unsigned long long>(image.target->entryOffset));
+            key += metaBuf;
+        }
+#if defined(__linux__) || defined(__OHOS__)
+        char comm[32] {};
+        if (prctl(PR_GET_NAME, comm, 0, 0, 0) == 0 && comm[0]) {
+            const char *c = comm;
+            if (c[0] == 'p' && std::isdigit(static_cast<unsigned char>(c[1]))) {
+                const char *colon = std::strchr(c + 1, ':');
+                if (colon && colon[1]) c = colon + 1;
+            }
+            if (!key.empty()) key.push_back('|');
+            key += c;
+        }
+#endif
+        return key;
+    };
     if (dataPager.IsAttached()) {
         for (const auto &le : image.memory->lazyExec) {
             dataPager.MarkLoaded(le.start, le.size, 5);
             dataPager.RegisterExecRange(reinterpret_cast<uint64_t>(image.base) + le.start, le.size);
         }
+        dataPager.PrepareWorkingSet(buildWorkingSetExeKey());
         return {};
     }
     auto &ranges = image.memory->ranges;
@@ -1119,6 +1158,7 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     if (!dataPager.ReserveUnloaded(image.memory->legacy)) {
         return dataPager.Error()[0] ? dataPager.Error() : "cache-data-reserve-failed";
     }
+    dataPager.PrepareWorkingSet(buildWorkingSetExeKey());
 #endif
     return {};
 }

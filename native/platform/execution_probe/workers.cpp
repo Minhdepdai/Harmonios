@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "process_profile.h"
 #include "../../graphics/harmony_surface.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
@@ -6,9 +7,13 @@
 #endif
 #endif
 #include "workers.h"
+#include <unordered_map>
 #if defined(__linux__) || defined(__OHOS__)
 #include <dlfcn.h>
 #include <sys/prctl.h>
+#endif
+#ifndef MADV_DONTNEED
+#define MADV_DONTNEED 4
 #endif
 
 extern "C" void hm_process_wait_dynamic_thread(const HmProcess *process, uint32_t timeout_ms);
@@ -125,6 +130,117 @@ uint32_t ValidateDynamicThreadState(const void *context, uint64_t pc, uint64_t s
     return 0;
 }
 
+namespace {
+constexpr auto kWorkerIdleRetireTimeout = std::chrono::seconds(15);
+constexpr uint32_t kVmMemoryStackFlag = (30U << 24) | 1U;
+
+struct WorkerSlotMeta {
+    enum class State : uint8_t { Free = 0, Spawning, Active, Retiring };
+    State state = State::Free;
+    bool initialized = false;
+};
+
+struct DynamicSlotMeta {
+    enum class State : uint8_t { Free = 0, Active, Retiring };
+    State state = State::Free;
+};
+
+struct ElasticPoolState {
+    std::mutex mutex;
+    std::condition_variable exitCv;
+    size_t minWorkers = 1;
+    size_t maxWorkers = 16;
+    size_t activeWorkers = 0;
+    size_t busyWorkers = 0;
+    std::atomic<size_t> spawningInFlight {0};
+    std::atomic<size_t> liveThreads {0};
+    WorkerSlotMeta wqSlots[64] {};
+
+    size_t activeDynamicHosts = 0;
+    std::atomic<size_t> liveDynamicThreads {0};
+    DynamicSlotMeta dynSlots[96] {};
+};
+
+std::mutex gElasticPoolsMutex;
+std::unordered_map<const GuestWorkers *, std::shared_ptr<ElasticPoolState>> gElasticPools;
+
+std::shared_ptr<ElasticPoolState> AcquireElasticPool(const GuestWorkers *self) {
+    std::lock_guard<std::mutex> lock(gElasticPoolsMutex);
+    auto it = gElasticPools.find(self);
+    return it != gElasticPools.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<ElasticPoolState> RegisterElasticPool(const GuestWorkers *self) {
+    auto pool = std::make_shared<ElasticPoolState>();
+    std::lock_guard<std::mutex> lock(gElasticPoolsMutex);
+    gElasticPools[self] = pool;
+    return pool;
+}
+
+void UnregisterElasticPool(const GuestWorkers *self) {
+    std::lock_guard<std::mutex> lock(gElasticPoolsMutex);
+    gElasticPools.erase(self);
+}
+
+class WorkerBusyGuard {
+public:
+    WorkerBusyGuard(std::shared_ptr<ElasticPoolState> pool, size_t slotIdx, const bool &initializedRef) noexcept
+        : pool_(std::move(pool)), slotIdx_(slotIdx), initializedRef_(initializedRef) {}
+
+    void Enter() {
+        if (!pool_ || active_) return;
+        std::lock_guard<std::mutex> lock(pool_->mutex);
+        ++pool_->busyWorkers;
+        active_ = true;
+    }
+
+    bool TryReserveSpare(bool stopping, size_t &outSlot, bool &outNeedsMap,
+                         const GuestWorkers::Worker *workers, size_t workerCount) {
+        outSlot = workerCount;
+        outNeedsMap = false;
+        if (!pool_ || stopping) return false;
+        std::lock_guard<std::mutex> lock(pool_->mutex);
+        if (pool_->busyWorkers < pool_->activeWorkers || pool_->activeWorkers >= pool_->maxWorkers) {
+            return false;
+        }
+        for (size_t s = 0; s < workerCount; ++s) {
+            if (pool_->wqSlots[s].state == WorkerSlotMeta::State::Free) {
+                pool_->wqSlots[s].state = WorkerSlotMeta::State::Spawning;
+                ++pool_->activeWorkers;
+                pool_->spawningInFlight.fetch_add(1, std::memory_order_acq_rel);
+                outSlot = s;
+                outNeedsMap = (workers[s].allocation == 0);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Release() noexcept {
+        if (!pool_ || !active_) return;
+        std::lock_guard<std::mutex> lock(pool_->mutex);
+        if (pool_->busyWorkers > 0) --pool_->busyWorkers;
+        if (initializedRef_ && slotIdx_ < std::size(pool_->wqSlots)) {
+            pool_->wqSlots[slotIdx_].initialized = true;
+        }
+        active_ = false;
+    }
+
+    ~WorkerBusyGuard() {
+        Release();
+    }
+
+    WorkerBusyGuard(const WorkerBusyGuard &) = delete;
+    WorkerBusyGuard &operator=(const WorkerBusyGuard &) = delete;
+
+private:
+    std::shared_ptr<ElasticPoolState> pool_;
+    size_t slotIdx_ = 0;
+    const bool &initializedRef_;
+    bool active_ = false;
+};
+} // namespace
+
 GuestWorkers::GuestWorkers(HmProcess *p, const HmCacheImage *c, const uint8_t *a) : process(p), cache(c), app(a), session(&CurrentSession()) {}
 
 bool GuestWorkers::Stop()
@@ -136,274 +252,359 @@ bool GuestWorkers::Stop()
 }
 
 void GuestWorkers::Run(Worker &worker, uint64_t id) {
-        void *hostStackBase = nullptr;
-        size_t hostStackSize = 0;
-        stack_t hostSignalStack {};
-        sigaltstack(nullptr, &hostSignalStack);
-        pthread_attr_t hostAttributes;
-        if (!pthread_getattr_np(pthread_self(), &hostAttributes)) {
-            pthread_attr_getstack(&hostAttributes, &hostStackBase, &hostStackSize);
-            pthread_attr_destroy(&hostAttributes);
-        }
-        GuestSessionScope sessionScope(*session);
-        SetGuestHostThreadName('w', session);
+        std::shared_ptr<ElasticPoolState> pool = AcquireElasticPool(this);
+        const size_t slotIdx = static_cast<size_t>(&worker - workers);
+        bool retiredCleanly = false;
+        bool initialized = false;
+        bool attached = false;
+        {
+            void *hostStackBase = nullptr;
+            size_t hostStackSize = 0;
+            stack_t hostSignalStack {};
+            sigaltstack(nullptr, &hostSignalStack);
+            pthread_attr_t hostAttributes;
+            if (!pthread_getattr_np(pthread_self(), &hostAttributes)) {
+                pthread_attr_getstack(&hostAttributes, &hostStackBase, &hostStackSize);
+                pthread_attr_destroy(&hostAttributes);
+            }
+            GuestSessionScope sessionScope(*session);
+            SetGuestHostThreadName('w', session);
 #ifdef HM_HAS_AOT_TARGET
-        HmTargetScope targetScope(cache->target.get());
+            HmTargetScope targetScope(cache->target.get());
 #endif
-        bool initialized = false, attached = false;
-        const auto self = worker.allocation + Guard + Stack;
-        activeProcess = process; activeGuest = cache; activeApp = app;
-        sigset_t unblock;
-        sigemptyset(&unblock);
-        sigaddset(&unblock, SIGTRAP);
-        sigaddset(&unblock, SIGSEGV);
-        sigaddset(&unblock, SIGBUS);
-        sigaddset(&unblock, SIGILL);
-        pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
-        guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
-        bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
-        bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
-        guestStopping = &stopping; guestWorker = true;
-        guestWorkerSlot = (id >= 0x10000 && id < 0x10000 + std::size(workers))
-            ? static_cast<uint32_t>(id - 0x10000) : 0xffffffffU;
-        stopUnknownSyscall = true;
-        uint32_t idleSpins = 0;
-        while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
-            uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
-            uint32_t layout[2] {};
-            // Check bsdthread registration outside `guestGate` so idle workers
-            // never contend against the root thread during dyld startup/exec.
-            if (!hm_process_get_bsdthread_registration(process, &start, &entry, &tsd, &dq) ||
-                !hm_process_pthread_layout(process, layout) || !tsd || layout[0] > Pthread) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                continue;
+            if (pool && slotIdx < std::size(workers)) {
+                std::lock_guard<std::mutex> lock(pool->mutex);
+                initialized = pool->wqSlots[slotIdx].initialized;
             }
-            GuestWaitEnter();
-            if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
-            const uint64_t wqEpoch = hm_process_workqueue_epoch(process);
-            alignas(8) uint8_t event[72] {};
-            uint32_t priority = 0;
-            uint64_t workloop = 0;
-            const bool poppedEvent = hm_process_pop_workloop_event(process, event);
-            int16_t eventFilter = 0;
-            if (poppedEvent) std::memcpy(&eventFilter, event + 8, 2);
-            const bool timerEvent = poppedEvent && eventFilter == -7;
-            const bool workloopEvent = poppedEvent && !timerEvent;
-            if (poppedEvent && workloopEvent) std::memcpy(&workloop, event, 8);
-            // Reserve a full page below `self` (`pthread_t`) for the event list so
-            // libdispatch can write multiple deferred kevent_qos_s entries back
-            // in-place without overflowing into `self->sig`. Directly below the
-            // 8-byte workloop ID (`eventList - 8`), reserve a 32 KB stack-data
-            // region for XNU KEVENT_FLAG_STACK_DATA EVFILT_MACHPORT direct receive
-            // when a knote registers ext[0]=0, ext[1]=0.
-            auto *eventList = reinterpret_cast<uint8_t *>(self - 0x1000);
-            constexpr uint64_t KeventDataSize = 32 * 1024;
-            const uint64_t dataTop = reinterpret_cast<uintptr_t>(eventList) - 16;
-            const uint64_t dataBottom = dataTop - KeventDataSize;
-            uint64_t dataLeft = KeventDataSize;
-            bool machportEvent = false;
-            if (!poppedEvent) {
-                if (const uint64_t ready = hm_process_next_machport_workloop(process)) {
-                    // The dynamic workloop ID and the event's port/port-set ident
-                    // are distinct. Never derive one from the other.
-                    machportEvent = hm_process_pop_machport_event_with_data(
-                        process, ready, event, dataBottom, KeventDataSize, &dataLeft);
-                    if (machportEvent) workloop = ready;
+            const auto self = worker.allocation + Guard + Stack;
+            activeProcess = process; activeGuest = cache; activeApp = app;
+            sigset_t unblock;
+            sigemptyset(&unblock);
+            sigaddset(&unblock, SIGTRAP);
+            sigaddset(&unblock, SIGSEGV);
+            sigaddset(&unblock, SIGBUS);
+            sigaddset(&unblock, SIGILL);
+            pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+            guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
+            bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
+            bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
+            guestStopping = &stopping; guestWorker = true;
+            guestWorkerSlot = (id >= 0x10000 && id < 0x10000 + std::size(workers))
+                ? static_cast<uint32_t>(id - 0x10000) : 0xffffffffU;
+            stopUnknownSyscall = true;
+            uint32_t idleSpins = 0;
+            bool idleTiming = false;
+            std::chrono::steady_clock::time_point idleSince {};
+            while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
+                uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
+                uint32_t layout[2] {};
+                // Check bsdthread registration outside `guestGate` so idle workers
+                // never contend against the root thread during dyld startup/exec.
+                if (!hm_process_get_bsdthread_registration(process, &start, &entry, &tsd, &dq) ||
+                    !hm_process_pthread_layout(process, layout) || !tsd || layout[0] > Pthread) {
+                    idleTiming = false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    continue;
                 }
-            }
-            const bool workloopUpcall = workloopEvent || machportEvent;
-            // Do not let a level-triggered manager event starve early dyld /
-            // UIApplication startup. Once the application exists and ordinary
-            // workloop/Machport delivery fails, service the real registered
-            // manager event before root queues; complete its lease after park.
-            const bool managerEvent = !managerPoisoned.load(std::memory_order_acquire) &&
-                (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) ||
-                 CurrentSession().applicationEstablished.load(std::memory_order_acquire) ||
-                 CurrentSession().widgetExtListenerStarted.load(std::memory_order_acquire)
+                GuestWaitEnter();
+                if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
+                const uint64_t wqEpoch = hm_process_workqueue_epoch(process);
+                alignas(8) uint8_t event[72] {};
+                uint32_t priority = 0;
+                uint64_t workloop = 0;
+                const bool poppedEvent = hm_process_pop_workloop_event(process, event);
+                int16_t eventFilter = 0;
+                if (poppedEvent) std::memcpy(&eventFilter, event + 8, 2);
+                const bool timerEvent = poppedEvent && eventFilter == -7;
+                const bool workloopEvent = poppedEvent && !timerEvent;
+                if (poppedEvent && workloopEvent) std::memcpy(&workloop, event, 8);
+                // Reserve a full page below `self` (`pthread_t`) for the event list so
+                // libdispatch can write multiple deferred kevent_qos_s entries back
+                // in-place without overflowing into `self->sig`. Directly below the
+                // 8-byte workloop ID (`eventList - 8`), reserve a 32 KB stack-data
+                // region for XNU KEVENT_FLAG_STACK_DATA EVFILT_MACHPORT direct receive
+                // when a knote registers ext[0]=0, ext[1]=0.
+                auto *eventList = reinterpret_cast<uint8_t *>(self - 0x1000);
+                constexpr uint64_t KeventDataSize = 32 * 1024;
+                const uint64_t dataTop = reinterpret_cast<uintptr_t>(eventList) - 16;
+                const uint64_t dataBottom = dataTop - KeventDataSize;
+                uint64_t dataLeft = KeventDataSize;
+                bool machportEvent = false;
+                if (!poppedEvent) {
+                    if (const uint64_t ready = hm_process_next_machport_workloop(process)) {
+                        // The dynamic workloop ID and the event's port/port-set ident
+                        // are distinct. Never derive one from the other.
+                        machportEvent = hm_process_pop_machport_event_with_data(
+                            process, ready, event, dataBottom, KeventDataSize, &dataLeft);
+                        if (machportEvent) workloop = ready;
+                    }
+                }
+                const bool workloopUpcall = workloopEvent || machportEvent;
+                // Do not let a level-triggered manager event starve early dyld /
+                // UIApplication startup. Once the application exists and ordinary
+                // workloop/Machport delivery fails, service the real registered
+                // manager event before root queues; complete its lease after park.
+                const bool managerEvent = !managerPoisoned.load(std::memory_order_acquire) &&
+                    (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) ||
+                     CurrentSession().applicationEstablished.load(std::memory_order_acquire) ||
+                     CurrentSession().widgetExtListenerStarted.load(std::memory_order_acquire)
 #ifdef HM_HAS_AOT_TARGET
-                || HM_TARGET_ENTRY_OFFSET == 16384
+                    || HM_TARGET_ENTRY_OFFSET == 16384
 #endif
-                ) &&
-                !workloopUpcall && !timerEvent && hm_process_next_manager_event(process) &&
-                hm_process_pop_manager_event_with_data(
-                    process, event, dataBottom, KeventDataSize, &dataLeft);
-            const bool anonymousEvent = timerEvent || managerEvent;
-            if (managerEvent) {
-                const uint64_t call = worker.calls + 1;
-                if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed) &&
-                        (call <= 4 || (call & (call - 1)) == 0)) {
-                    uint64_t evIdent = 0;
-                    int16_t evFilter = 0;
-                    uint16_t evFlags = 0;
-                    uint32_t evFflags = 0;
-                    uint64_t evData = 0;
-                    std::memcpy(&evIdent, event + 0, 8);
-                    std::memcpy(&evFilter, event + 8, 2);
-                    std::memcpy(&evFlags, event + 10, 2);
-                    std::memcpy(&evFflags, event + 24, 4);
-                    std::memcpy(&evData, event + 32, 8);
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                        "Dispatch manager delivery: pid=%{public}llu worker=%{public}llu call=%{public}llu filter=%{public}d ident=0x%{public}llx flags=0x%{public}x fflags=0x%{public}x data=0x%{public}llx",
-                        (unsigned long long)CurrentSession().logicalPid,
-                        (unsigned long long)id, (unsigned long long)call,
-                        (int)evFilter, (unsigned long long)evIdent,
-                        (unsigned)evFlags, (unsigned)evFflags,
-                        (unsigned long long)evData);
+                    ) &&
+                    !workloopUpcall && !timerEvent && hm_process_next_manager_event(process) &&
+                    hm_process_pop_manager_event_with_data(
+                        process, event, dataBottom, KeventDataSize, &dataLeft);
+                const bool anonymousEvent = timerEvent || managerEvent;
+                if (managerEvent) {
+                    const uint64_t call = worker.calls + 1;
+                    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_relaxed) &&
+                            (call <= 4 || (call & (call - 1)) == 0)) {
+                        uint64_t evIdent = 0;
+                        int16_t evFilter = 0;
+                        uint16_t evFlags = 0;
+                        uint32_t evFflags = 0;
+                        uint64_t evData = 0;
+                        std::memcpy(&evIdent, event + 0, 8);
+                        std::memcpy(&evFilter, event + 8, 2);
+                        std::memcpy(&evFlags, event + 10, 2);
+                        std::memcpy(&evFflags, event + 24, 4);
+                        std::memcpy(&evData, event + 32, 8);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Dispatch manager delivery: pid=%{public}llu worker=%{public}llu call=%{public}llu filter=%{public}d ident=0x%{public}llx flags=0x%{public}x fflags=0x%{public}x data=0x%{public}llx",
+                            (unsigned long long)CurrentSession().logicalPid,
+                            (unsigned long long)id, (unsigned long long)call,
+                            (int)evFilter, (unsigned long long)evIdent,
+                            (unsigned)evFlags, (unsigned)evFflags,
+                            (unsigned long long)evData);
+                    }
                 }
-            }
-            const bool eventUpcall = workloopUpcall || anonymousEvent;
-            if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
-                GuestWaitLeave();
-                ++idleSpins;
-                const bool interactive = IsInteractivePrioritySession(session);
-                const bool inEarlyBoot = (hm_vpm_presented_frame_count() < 100);
-                const uint32_t sleepMs = inEarlyBoot
-                    ? (idleSpins <= 16 ? 2 : 10)
-                    : (interactive ? 250 : 500);
-                hm_process_wait_workqueue(process, wqEpoch, sleepMs);
-                continue;
-            }
-            idleSpins = 0;
-            if (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
-                hm_game_mode_is_active()) {
-                const char *exe = CurrentSession().customArgv.empty()
-                    ? "" : CurrentSession().customArgv[0].c_str();
-                const uint32_t delayMs = hm_game_mode_daemon_throttle_delay_ms(
-                    exe, static_cast<uint32_t>(CurrentSession().logicalPid));
-                if (delayMs > 0) {
+                const bool eventUpcall = workloopUpcall || anonymousEvent;
+                if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                     GuestWaitLeave();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-                    GuestWaitEnter();
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!idleTiming) {
+                        idleTiming = true;
+                        idleSince = now;
+                    } else if (pool && slotIdx < std::size(workers) &&
+                               (now - idleSince) >= kWorkerIdleRetireTimeout) {
+                        std::lock_guard<std::mutex> lock(pool->mutex);
+                        if (!stopping.load(std::memory_order_acquire) &&
+                            !session->stopRequested.load(std::memory_order_acquire) &&
+                            pool->activeWorkers > pool->minWorkers &&
+                            pool->activeWorkers > pool->busyWorkers + 1 &&
+                            pool->wqSlots[slotIdx].state == WorkerSlotMeta::State::Active) {
+                            pool->wqSlots[slotIdx].state = WorkerSlotMeta::State::Retiring;
+                            pool->wqSlots[slotIdx].initialized = initialized;
+                            --pool->activeWorkers;
+                            retiredCleanly = true;
+                            break;
+                        }
+                    }
+                    ++idleSpins;
+                    const bool interactive = IsInteractivePrioritySession(session);
+                    const bool inEarlyBoot = (hm_vpm_presented_frame_count() < 100);
+                    const uint32_t sleepMs = inEarlyBoot
+                        ? (idleSpins <= 16 ? 2 : 10)
+                        : (interactive ? 250 : 500);
+                    hm_process_wait_workqueue(process, wqEpoch, sleepMs);
+                    continue;
                 }
-            }
-            if (eventUpcall) std::memcpy(&priority, event + 12, 4);
-            worker.workloop = workerWorkloop = workloop;
-            if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
-                CurrentSession().activeWorkers[guestWorkerSlot].workloop.store(
-                    workloop, std::memory_order_release);
-            }
-            if (dq) {
-                // bsdthread_register's dispatchqueue_offset identifies the TSD
-                // slot used by libdispatch for current-queue identity.
-                std::memcpy(reinterpret_cast<void *>(self + tsd + dq), &workloop, sizeof(workloop));
-            }
-            {
-                // When a worker previously parked via WQOPS_THREAD_KEVENT_RETURN
-                // or exited abnormally during an anonymous timer/manager event,
-                // libdispatch can leave DISPATCH_WLH_ANON (~3, low bit optional)
-                // in TSD+216 (__TSD_DISPATCH_WORKLOOP_WLH). Reusing the worker
-                // with that stale sentinel trips
-                // "BUG IN LIBDISPATCH: Lingering DISPATCH_WLH_ANON" (brk #1).
-                uint64_t wlh = 0;
-                std::memcpy(&wlh, reinterpret_cast<const void *>(self + tsd + 216), sizeof(wlh));
-                if ((wlh & ~1ULL) == ~3ULL) {
-                    const uint64_t zero = 0;
-                    std::memcpy(reinterpret_cast<void *>(self + tsd + 216), &zero, sizeof(zero));
+                idleSpins = 0;
+                idleTiming = false;
+                if (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+                    hm_game_mode_is_active()) {
+                    const char *exe = CurrentSession().customArgv.empty()
+                        ? "" : CurrentSession().customArgv[0].c_str();
+                    const uint32_t delayMs = hm_game_mode_daemon_throttle_delay_ms(
+                        exe, static_cast<uint32_t>(CurrentSession().logicalPid));
+                    if (delayMs > 0) {
+                        GuestWaitLeave();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+                        GuestWaitEnter();
+                    }
                 }
-            }
-            if (eventUpcall && keventCallCount < std::size(keventCalls)) {
-                auto &record = keventCalls[keventCallCount++];
-                record = {};
-                record.workloop = workloop;
-                record.delivery = true;
-                std::memcpy(record.words, event, sizeof(event));
-            }
-            const uint32_t qosBits = (priority >> 8) & 0x3fU;
-            const bool isEventManager = anonymousEvent && ((priority & 0x02000000U) != 0);
-            const uint32_t qos = isEventManager ? 0U : (qosBits ? static_cast<uint32_t>(__builtin_ffs(qosBits)) : 4U);
-            if (eventUpcall && !isEventManager && qosBits == 0) {
-                // Ensure kevent_qos_s.qos carries a valid default QoS bit (THREAD_QOS_LEGACY = 0x0800)
-                // so Swift/SessionCore daemons (e.g. liveactivitiesd) never trap on `unknown qos=0`.
-                const uint32_t patchedPrio = priority | 0x0800U;
-                std::memcpy(event + 12, &patchedPrio, 4);
-            }
-            uint32_t port = 0;
-            if (!attached) {
-                port = hm_process_attach_thread(process, id, self + tsd);
-                if (!port) { worker.diagnostics = "thread-attachment-failed"; Stop(); GuestWaitLeave(); break; }
-                attached = true;
-                const uint64_t machPort = port;
-                std::memcpy(reinterpret_cast<void *>(self + tsd + layout[1]), &machPort, 8);
-            } else {
-                HmDarwinTrap identity {}; identity.number = -27;
-                hm_darwin_dispatch(process, &identity); port = identity.result[0];
-            }
-            // Copy the 8-byte workloop ID immediately before the event list,
-            // and place the worker's initial SP safely below any stack-allocated
-            // Machport message data carved from `[dataBottom, dataTop)`.
-            std::memcpy(eventList - 8, &workloop, 8);
-            std::memcpy(eventList, event, sizeof(event));
-            const uint64_t workerSp = ((machportEvent || managerEvent) && dataLeft < KeventDataSize)
-                ? (((dataBottom + dataLeft) - 0x100) & ~15ULL)
-                : (reinterpret_cast<uintptr_t>(eventList) - 0x100);
-            sigjmp_buf jump;
-            workerParked = false; caughtSignal = 0; trapCount = 0; cancelledByScheduler = false;
-            faultPc = faultLr = 0; lastSyscall = 0; unsupportedDarwinCall = false;
-            trapTraceCount = trapTraceNext = 0; guestConsoleSize = 0;
-            machSendRequestSize = machRequestSize = 0; capturedSendVectors = false;
-            const uint64_t upcallKindFlags = workloopUpcall
-                ? (0x00400000ULL | 0x00080000ULL)
-                : (anonymousEvent
-                    ? (isEventManager ? (0x00100000ULL | 0x00080000ULL) : 0x00080000ULL)
-                    : 0ULL);
-            const uint64_t prioFlags = isEventManager ? 0ULL : (0x00004000ULL | qos);
-            const uint64_t flags = upcallKindFlags | 0x00200000ULL | 0x00040000ULL |
-                prioFlags | (initialized ? 0x00020000ULL : 0ULL) |
-                ((priority & 0x80000000U) ? 0x00010000ULL : 0ULL) |
-                ((priority & 0x08000000U) ? 0x01000000ULL : 0ULL);
-            ++worker.calls;
-            if (!eventUpcall) ++worker.rootCalls;
-            // libdispatch's anonymous kevent/timer/manager path (_dispatch_mgr_invoke,
-            // WQ_FLAG_THREAD_KEVENT) is single-threaded and asserts exclusive ownership
-            // of the manager lock (brk #1 at cache+0x2eb033cc if two workers enter
-            // concurrently). Serialize anonymousEvent deliveries across the worker pool.
-            // Release `guestGate` BEFORE acquiring `anonymousEventMutex` so we never
-            // nest `anonymousEventMutex` inside `guestGate` (AB-BA deadlock if the
-            // holder of `anonymousEventMutex` traps into a syscall and waits for `guestGate`).
-            GuestWaitLeave();
-            std::unique_lock<std::mutex> anonymousLock;
-            if (anonymousEvent) {
-                anonymousLock = std::unique_lock<std::mutex>(anonymousEventMutex);
-                if (stopping.load(std::memory_order_acquire) ||
-                    session->stopRequested.load(std::memory_order_acquire)) {
-                    anonymousLock.unlock();
-                    GuestWaitEnter();
-                    if (managerEvent) hm_process_finish_manager(process);
-                    if (timerEvent) hm_process_finish_timer(process);
-                    GuestWaitLeave();
-                    break;
-                }
-            }
-            if (sigsetjmp(jump, 1) == 0) {
-                activeProbe = &jump;
-                // Registered ARM64e C function pointers use IA/zero. Failed
-                // authentication stays invalid and is caught by this guard.
-                const auto authenticated = hm_pac_auth_function(entry);
-                hm_set_guest_x18(self + tsd);
-                hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated),
-                    reinterpret_cast<void *>(workerSp),
-                    reinterpret_cast<void *>(self), port,
-                    reinterpret_cast<void *>(worker.allocation + Guard), eventUpcall ? eventList : nullptr,
-                    flags, eventUpcall ? 1 : 0);
-                worker.diagnostics = "pthread-entry-returned-unexpectedly";
-            }
-            if (anonymousLock.owns_lock()) anonymousLock.unlock();
-            if (!guestGateHeld) GuestWaitEnter();
-            activeProbe = nullptr;
-            if (workerParked) {
-                initialized = true;
-                ++worker.parks;
-                if (!eventUpcall) ++worker.rootParks;
-                if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
+                if (eventUpcall) std::memcpy(&priority, event + 12, 4);
+                worker.workloop = workerWorkloop = workloop;
                 if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
                     CurrentSession().activeWorkers[guestWorkerSlot].workloop.store(
-                        0, std::memory_order_release);
+                        workloop, std::memory_order_release);
                 }
-                if (managerEvent) hm_process_finish_manager(process);
-                if (timerEvent) hm_process_finish_timer(process);
-            }
-            if (anonymousLock.owns_lock()) anonymousLock.unlock();
-            if (!workerParked) {
+                if (dq) {
+                    // bsdthread_register's dispatchqueue_offset identifies the TSD
+                    // slot used by libdispatch for current-queue identity.
+                    std::memcpy(reinterpret_cast<void *>(self + tsd + dq), &workloop, sizeof(workloop));
+                }
+                {
+                    // When a worker previously parked via WQOPS_THREAD_KEVENT_RETURN
+                    // or exited abnormally during an anonymous timer/manager event,
+                    // libdispatch can leave DISPATCH_WLH_ANON (~3, low bit optional)
+                    // in TSD+216 (__TSD_DISPATCH_WORKLOOP_WLH). Reusing the worker
+                    // with that stale sentinel trips
+                    // "BUG IN LIBDISPATCH: Lingering DISPATCH_WLH_ANON" (brk #1).
+                    uint64_t wlh = 0;
+                    std::memcpy(&wlh, reinterpret_cast<const void *>(self + tsd + 216), sizeof(wlh));
+                    if ((wlh & ~1ULL) == ~3ULL) {
+                        const uint64_t zero = 0;
+                        std::memcpy(reinterpret_cast<void *>(self + tsd + 216), &zero, sizeof(zero));
+                    }
+                }
+                if (eventUpcall && keventCallCount < std::size(keventCalls)) {
+                    auto &record = keventCalls[keventCallCount++];
+                    record = {};
+                    record.workloop = workloop;
+                    record.delivery = true;
+                    std::memcpy(record.words, event, sizeof(event));
+                }
+                const uint32_t qosBits = (priority >> 8) & 0x3fU;
+                const bool isEventManager = anonymousEvent && ((priority & 0x02000000U) != 0);
+                const uint32_t qos = isEventManager ? 0U : (qosBits ? static_cast<uint32_t>(__builtin_ffs(qosBits)) : 4U);
+                if (eventUpcall && !isEventManager && qosBits == 0) {
+                    // Ensure kevent_qos_s.qos carries a valid default QoS bit (THREAD_QOS_LEGACY = 0x0800)
+                    // so Swift/SessionCore daemons (e.g. liveactivitiesd) never trap on `unknown qos=0`.
+                    const uint32_t patchedPrio = priority | 0x0800U;
+                    std::memcpy(event + 12, &patchedPrio, 4);
+                }
+                uint32_t port = 0;
+                if (!attached) {
+                    port = hm_process_attach_thread(process, id, self + tsd);
+                    if (!port) { worker.diagnostics = "thread-attachment-failed"; Stop(); GuestWaitLeave(); break; }
+                    attached = true;
+                    const uint64_t machPort = port;
+                    std::memcpy(reinterpret_cast<void *>(self + tsd + layout[1]), &machPort, 8);
+                } else {
+                    HmDarwinTrap identity {}; identity.number = -27;
+                    hm_darwin_dispatch(process, &identity); port = identity.result[0];
+                }
+                // Copy the 8-byte workloop ID immediately before the event list,
+                // and place the worker's initial SP safely below any stack-allocated
+                // Machport message data carved from `[dataBottom, dataTop)`.
+                std::memcpy(eventList - 8, &workloop, 8);
+                std::memcpy(eventList, event, sizeof(event));
+                const uint64_t workerSp = ((machportEvent || managerEvent) && dataLeft < KeventDataSize)
+                    ? (((dataBottom + dataLeft) - 0x100) & ~15ULL)
+                    : (reinterpret_cast<uintptr_t>(eventList) - 0x100);
+                sigjmp_buf jump;
+                workerParked = false; caughtSignal = 0; trapCount = 0; cancelledByScheduler = false;
+                faultPc = faultLr = 0; lastSyscall = 0; unsupportedDarwinCall = false;
+                trapTraceCount = trapTraceNext = 0; guestConsoleSize = 0;
+                machSendRequestSize = machRequestSize = 0; capturedSendVectors = false;
+                const uint64_t upcallKindFlags = workloopUpcall
+                    ? (0x00400000ULL | 0x00080000ULL)
+                    : (anonymousEvent
+                        ? (isEventManager ? (0x00100000ULL | 0x00080000ULL) : 0x00080000ULL)
+                        : 0ULL);
+                const uint64_t prioFlags = isEventManager ? 0ULL : (0x00004000ULL | qos);
+                const uint64_t flags = upcallKindFlags | 0x00200000ULL | 0x00040000ULL |
+                    prioFlags | (initialized ? 0x00020000ULL : 0ULL) |
+                    ((priority & 0x80000000U) ? 0x00010000ULL : 0ULL) |
+                    ((priority & 0x08000000U) ? 0x01000000ULL : 0ULL);
+                ++worker.calls;
+                if (!eventUpcall) ++worker.rootCalls;
+                // libdispatch's anonymous kevent/timer/manager path (_dispatch_mgr_invoke,
+                // WQ_FLAG_THREAD_KEVENT) is single-threaded and asserts exclusive ownership
+                // of the manager lock (brk #1 at cache+0x2eb033cc if two workers enter
+                // concurrently). Serialize anonymousEvent deliveries across the worker pool.
+                // Release `guestGate` BEFORE acquiring `anonymousEventMutex` or `pool->mutex`
+                // so we never nest `anonymousEventMutex`/`pool->mutex`/`anonMutex` inside `guestGate`.
+                GuestWaitLeave();
+                WorkerBusyGuard busyGuard(pool, slotIdx, initialized);
+                busyGuard.Enter();
+                {
+                    size_t spareSlot = std::size(workers);
+                    bool spareNeedsMap = false;
+                    const bool isStopping =
+                        stopping.load(std::memory_order_acquire) ||
+                        session->stopRequested.load(std::memory_order_acquire);
+                    if (busyGuard.TryReserveSpare(isStopping, spareSlot, spareNeedsMap, workers, std::size(workers))) {
+                        uint64_t mappedAlloc = workers[spareSlot].allocation;
+                        bool mapOk = true;
+                        if (spareNeedsMap) {
+                            mapOk = (hm_guest_vm_map(cache, &mappedAlloc, Allocation, Guard - 1, kVmMemoryStackFlag, 3) == 0) &&
+                                    (hm_cache_vm_protect(cache, mappedAlloc, Guard, 0, 0) == 0) &&
+                                    (hm_cache_vm_protect(cache, mappedAlloc + Allocation - Guard, Guard, 0, 0) == 0);
+                            if (!mapOk && mappedAlloc != 0) {
+                                (void)hm_guest_vm_deallocate(cache, mappedAlloc, Allocation);
+                                mappedAlloc = 0;
+                            }
+                        }
+                        bool needDeallocOnAbort = false;
+                        {
+                            std::lock_guard<std::mutex> lock(pool->mutex);
+                            const bool nowStopping =
+                                stopping.load(std::memory_order_acquire) ||
+                                session->stopRequested.load(std::memory_order_acquire);
+                            if (!mapOk || nowStopping) {
+                                needDeallocOnAbort = (spareNeedsMap && mappedAlloc != 0);
+                                pool->wqSlots[spareSlot].state = WorkerSlotMeta::State::Free;
+                                if (pool->activeWorkers > 0) --pool->activeWorkers;
+                            } else {
+                                if (spareNeedsMap) workers[spareSlot].allocation = mappedAlloc;
+                                pool->wqSlots[spareSlot].state = WorkerSlotMeta::State::Active;
+                                pool->liveThreads.fetch_add(1, std::memory_order_acq_rel);
+                                try {
+                                    workers[spareSlot].host = std::thread([this, spareSlot] {
+                                        Run(workers[spareSlot], 0x10000 + spareSlot);
+                                    });
+                                } catch (...) {
+                                    pool->liveThreads.fetch_sub(1, std::memory_order_acq_rel);
+                                    pool->wqSlots[spareSlot].state = WorkerSlotMeta::State::Free;
+                                    if (pool->activeWorkers > 0) --pool->activeWorkers;
+                                }
+                            }
+                        }
+                        if (needDeallocOnAbort) {
+                            (void)hm_guest_vm_deallocate(cache, mappedAlloc, Allocation);
+                        }
+                        if (pool->spawningInFlight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            std::lock_guard<std::mutex> lock(pool->mutex);
+                            pool->exitCv.notify_all();
+                        }
+                    }
+                }
+                std::unique_lock<std::mutex> anonymousLock;
+                if (anonymousEvent) {
+                    anonymousLock = std::unique_lock<std::mutex>(anonymousEventMutex);
+                    if (stopping.load(std::memory_order_acquire) ||
+                        session->stopRequested.load(std::memory_order_acquire)) {
+                        anonymousLock.unlock();
+                        GuestWaitEnter();
+                        if (managerEvent) hm_process_finish_manager(process);
+                        if (timerEvent) hm_process_finish_timer(process);
+                        GuestWaitLeave();
+                        break;
+                    }
+                }
+                if (sigsetjmp(jump, 1) == 0) {
+                    activeProbe = &jump;
+                    // Registered ARM64e C function pointers use IA/zero. Failed
+                    // authentication stays invalid and is caught by this guard.
+                    const auto authenticated = hm_pac_auth_function(entry);
+                    hm_set_guest_x18(self + tsd);
+                    hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated),
+                        reinterpret_cast<void *>(workerSp),
+                        reinterpret_cast<void *>(self), port,
+                        reinterpret_cast<void *>(worker.allocation + Guard), eventUpcall ? eventList : nullptr,
+                        flags, eventUpcall ? 1 : 0);
+                    worker.diagnostics = "pthread-entry-returned-unexpectedly";
+                }
+                if (anonymousLock.owns_lock()) anonymousLock.unlock();
+                if (!guestGateHeld) GuestWaitEnter();
+                activeProbe = nullptr;
+                if (workerParked) {
+                    initialized = true;
+                    ++worker.parks;
+                    if (!eventUpcall) ++worker.rootParks;
+                    if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
+                    if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+                        CurrentSession().activeWorkers[guestWorkerSlot].workloop.store(
+                            0, std::memory_order_release);
+                    }
+                    if (managerEvent) hm_process_finish_manager(process);
+                    if (timerEvent) hm_process_finish_timer(process);
+                }
+                if (anonymousLock.owns_lock()) anonymousLock.unlock();
+                if (!workerParked) {
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
                 worker.signal = caughtSignal; worker.syscall = lastSyscall;
                 if (lastSyscall == 521 && activeGuest && faultArguments[4]) {
@@ -582,55 +783,149 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             }
             GuestWaitLeave();
         }
+        if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+            CurrentSession().activeWorkers[guestWorkerSlot].workloop.store(0, std::memory_order_release);
+            CurrentSession().activeWorkers[guestWorkerSlot].syscall.store(0, std::memory_order_release);
+        }
         if (attached) hm_process_detach_thread(process);
-        guestWorker = false; guestStopping = nullptr; activeGuest = nullptr; activeProcess = nullptr;
+        guestWorker = false; guestWorkerSlot = 0xffffffffU;
+        guestStopping = nullptr; activeGuest = nullptr; activeProcess = nullptr;
+        if (retiredCleanly && worker.allocation != 0) {
+            if (!initialized) {
+                const uint64_t allocToFree = worker.allocation;
+                worker.allocation = 0;
+                (void)hm_guest_vm_deallocate(cache, allocToFree, Allocation);
+            } else {
+                (void)madvise(reinterpret_cast<void *>(worker.allocation + Guard), Stack, MADV_DONTNEED);
+            }
+        }
     }
+    std::thread selfToDetach;
+    if (pool && slotIdx < std::size(workers)) {
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        if (retiredCleanly && workers[slotIdx].host.joinable()) {
+            selfToDetach = std::move(workers[slotIdx].host);
+            pool->wqSlots[slotIdx].state = WorkerSlotMeta::State::Free;
+        }
+    }
+    if (selfToDetach.joinable()) {
+        selfToDetach.detach();
+    }
+    if (pool && pool->liveThreads.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        pool->exitCv.notify_all();
+    }
+}
 
 void GuestWorkers::RunDynamic() {
-        GuestSessionScope sessionScope(*session);
-        SetGuestHostThreadName('d', session);
+        std::shared_ptr<ElasticPoolState> pool = AcquireElasticPool(this);
+        size_t dynSlotIdx = DynamicHostCount;
+        bool retiredCleanly = false;
+        {
+            GuestSessionScope sessionScope(*session);
+            SetGuestHostThreadName('d', session);
 #ifdef HM_HAS_AOT_TARGET
-        HmTargetScope targetScope(cache->target.get());
+            HmTargetScope targetScope(cache->target.get());
 #endif
-        activeProcess = process; activeGuest = cache; activeApp = app;
-        sigset_t unblock;
-        sigemptyset(&unblock);
-        sigaddset(&unblock, SIGTRAP);
-        sigaddset(&unblock, SIGSEGV);
-        sigaddset(&unblock, SIGBUS);
-        sigaddset(&unblock, SIGILL);
-        pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
-        guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
-        bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
-        bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
-        guestStopping = &stopping; guestWorker = true; dynamicGuest = true; stopUnknownSyscall = true;
-        while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
-            HmDynamicThreadStart start {};
-            uint32_t slot = 0;
-            for (; slot < DynamicSlots; ++slot) {
-                if (hm_process_pop_dynamic_thread(process, slot, &start)) break;
-            }
-            if (slot == DynamicSlots) {
-                hm_process_wait_dynamic_thread(process, 500);
-                continue;
-            }
-            GuestWaitEnter();
-            if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) {
-                hm_process_finish_dynamic_thread(process, slot);
-                GuestWaitLeave();
-                break;
-            }
             {
                 std::lock_guard<std::mutex> dynLock(dynamicMutex);
-                ++dynamicCalls;
-                ++dynamicHostsBusy;
-                if (!stopping.load(std::memory_order_acquire) &&
-                    dynamicHostsBusy >= dynamicHostsLaunched &&
-                    dynamicHostsLaunched < DynamicHostCount) {
-                    const size_t nextIdx = dynamicHostsLaunched++;
-                    dynamicHosts[nextIdx] = std::thread([this] { RunDynamic(); });
+                const auto selfTid = std::this_thread::get_id();
+                for (size_t di = 0; di < DynamicHostCount; ++di) {
+                    if (dynamicHosts[di].get_id() == selfTid) {
+                        dynSlotIdx = di;
+                        break;
+                    }
                 }
             }
+            activeProcess = process; activeGuest = cache; activeApp = app;
+            sigset_t unblock;
+            sigemptyset(&unblock);
+            sigaddset(&unblock, SIGTRAP);
+            sigaddset(&unblock, SIGSEGV);
+            sigaddset(&unblock, SIGBUS);
+            sigaddset(&unblock, SIGILL);
+            pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+            guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
+            bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
+            bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
+            guestStopping = &stopping; guestWorker = true; dynamicGuest = true; stopUnknownSyscall = true;
+            bool idleTiming = false;
+            std::chrono::steady_clock::time_point idleSince {};
+            while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
+                HmDynamicThreadStart start {};
+                uint32_t slot = 0;
+                for (; slot < DynamicSlots; ++slot) {
+                    if (hm_process_pop_dynamic_thread(process, slot, &start)) break;
+                }
+                if (slot == DynamicSlots) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!idleTiming) {
+                        idleTiming = true;
+                        idleSince = now;
+                    } else if (pool && dynSlotIdx < DynamicHostCount &&
+                               (now - idleSince) >= kWorkerIdleRetireTimeout) {
+                        std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                        if (!stopping.load(std::memory_order_acquire) &&
+                            !session->stopRequested.load(std::memory_order_acquire) &&
+                            pool->dynSlots[dynSlotIdx].state == DynamicSlotMeta::State::Active &&
+                            pool->activeDynamicHosts > 1 &&
+                            pool->activeDynamicHosts > dynamicHostsBusy + 1) {
+                            pool->dynSlots[dynSlotIdx].state = DynamicSlotMeta::State::Retiring;
+                            --pool->activeDynamicHosts;
+                            retiredCleanly = true;
+                            break;
+                        }
+                    }
+                    hm_process_wait_dynamic_thread(process, 500);
+                    continue;
+                }
+                idleTiming = false;
+                GuestWaitEnter();
+                if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) {
+                    hm_process_finish_dynamic_thread(process, slot);
+                    GuestWaitLeave();
+                    break;
+                }
+                {
+                    std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                    ++dynamicCalls;
+                    ++dynamicHostsBusy;
+                    const size_t activeCap = pool ? pool->activeDynamicHosts : dynamicHostsLaunched;
+                    if (!stopping.load(std::memory_order_acquire) &&
+                        !session->stopRequested.load(std::memory_order_acquire) &&
+                        dynamicHostsBusy >= activeCap) {
+                        size_t nextIdx = DynamicHostCount;
+                        if (pool) {
+                            for (size_t di = 0; di < DynamicHostCount; ++di) {
+                                if (pool->dynSlots[di].state == DynamicSlotMeta::State::Free) {
+                                    nextIdx = di;
+                                    break;
+                                }
+                            }
+                        } else if (dynamicHostsLaunched < DynamicHostCount) {
+                            nextIdx = dynamicHostsLaunched;
+                        }
+                        if (nextIdx < DynamicHostCount) {
+                            if (pool) {
+                                pool->dynSlots[nextIdx].state = DynamicSlotMeta::State::Active;
+                                ++pool->activeDynamicHosts;
+                                pool->liveDynamicThreads.fetch_add(1, std::memory_order_acq_rel);
+                            }
+                            if (nextIdx >= dynamicHostsLaunched) {
+                                dynamicHostsLaunched = nextIdx + 1;
+                            }
+                            try {
+                                dynamicHosts[nextIdx] = std::thread([this] { RunDynamic(); });
+                            } catch (...) {
+                                if (pool) {
+                                    pool->liveDynamicThreads.fetch_sub(1, std::memory_order_acq_rel);
+                                    pool->dynSlots[nextIdx].state = DynamicSlotMeta::State::Free;
+                                    if (pool->activeDynamicHosts > 0) --pool->activeDynamicHosts;
+                                }
+                            }
+                        }
+                    }
+                }
             uint64_t ignoredStart = 0, ignoredEntry = 0, tsdOffset = 224, ignoredDispatchQueue = 0;
             hm_process_get_bsdthread_registration(process, &ignoredStart, &ignoredEntry, &tsdOffset, &ignoredDispatchQueue);
             const uint64_t initialTsd = start.slot & 0x80000000U ? start.state.x[0] + tsdOffset : 0;
@@ -805,41 +1100,129 @@ void GuestWorkers::RunDynamic() {
         dynamicGuest = false; guestWorker = false; guestStopping = nullptr;
         activeGuest = nullptr; activeApp = nullptr; activeProcess = nullptr;
     }
+    std::thread selfToDetach;
+    if (pool && dynSlotIdx < DynamicHostCount) {
+        std::lock_guard<std::mutex> dynLock(dynamicMutex);
+        if (retiredCleanly && dynamicHosts[dynSlotIdx].joinable()) {
+            selfToDetach = std::move(dynamicHosts[dynSlotIdx]);
+            pool->dynSlots[dynSlotIdx].state = DynamicSlotMeta::State::Free;
+        }
+    }
+    if (selfToDetach.joinable()) {
+        selfToDetach.detach();
+    }
+    if (pool && pool->liveDynamicThreads.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        pool->exitCv.notify_all();
+    }
+}
 
 bool GuestWorkers::Start() {
         hm_process_set_wait_hooks(process, DarwinWaitLeave, DarwinWaitEnter);
+        size_t maxWorkers = 0;
         const uint32_t requestedWorkers = session
             ? session->workqueueWorkerCount.load(std::memory_order_acquire) : 0;
         if (requestedWorkers > 0) {
-            activeWorkerCount = std::min<size_t>(requestedWorkers, std::size(workers));
+            maxWorkers = std::min<size_t>(requestedWorkers, std::size(workers));
         } else if (NeedsDeepWorkerPool(session)) {
-            activeWorkerCount = 16;
+            maxWorkers = 16;
         } else if (session && session->headless.load(std::memory_order_acquire)) {
-            activeWorkerCount = IsInteractivePrioritySession(session) ? 8 : 6;
+            maxWorkers = IsInteractivePrioritySession(session) ? 8 : 6;
         } else {
-            activeWorkerCount = IsInteractivePrioritySession(session) ? 24 : 8;
+            maxWorkers = IsInteractivePrioritySession(session) ? 24 : 8;
         }
-        // All mappings are registered before concurrent host threads exist.
-        for (size_t i = 0; i < activeWorkerCount; ++i) {
+
+        size_t minWorkers = maxWorkers;
+        const uint32_t pflags = session
+            ? session->profileFlags.load(std::memory_order_acquire) : 0;
+        if (maxWorkers > 1) {
+            const bool isSpringOrBackboard = (pflags != 0)
+                ? ((pflags & (kProfSpringBoard | kProfBackboard)) != 0)
+                : (session && !session->customArgv.empty() &&
+                   (session->customArgv[0].find("SpringBoard") != std::string::npos ||
+                    session->customArgv[0].find("backboardd") != std::string::npos));
+            const bool isUserApp = (pflags != 0)
+                ? ((pflags & (kProfForegroundApp | kProfUserApp)) != 0)
+                : (session && IsInteractivePrioritySession(session) && !NeedsDeepWorkerPool(session) &&
+                   (session->customArgv.empty() ||
+                    (session->customArgv[0].find("/launchd") == std::string::npos &&
+                     session->customArgv[0].find("runningboardd") == std::string::npos)));
+            const bool isDeepDaemon = (pflags != 0)
+                ? ((pflags & (kProfLaunchd | kProfRunningboard | kProfDasd | kProfChronod |
+                              kProfLsdCore | kProfIconServices | kProfRadioDaemon)) != 0 ||
+                   NeedsDeepWorkerPool(session))
+                : (NeedsDeepWorkerPool(session) ||
+                   (session && !session->customArgv.empty() &&
+                    (session->customArgv[0].find("/launchd") != std::string::npos ||
+                     session->customArgv[0].find("runningboardd") != std::string::npos)));
+            if (isSpringOrBackboard || (pflags == 0 && session && !session->headless.load(std::memory_order_acquire))) {
+                minWorkers = std::min<size_t>(maxWorkers, 8);
+            } else if (isUserApp) {
+                minWorkers = std::min<size_t>(maxWorkers, 6);
+            } else if (isDeepDaemon) {
+                minWorkers = std::min<size_t>(maxWorkers, 2);
+            } else {
+                minWorkers = std::min<size_t>(maxWorkers, 1);
+            }
+        }
+        activeWorkerCount = maxWorkers;
+
+        // Only pre-map minWorkers slots at startup; remaining slots map on-demand.
+        for (size_t i = 0; i < minWorkers; ++i) {
             auto &worker = workers[i];
-            if (hm_guest_vm_map(cache, &worker.allocation, Allocation, Guard - 1, 1, 3) ||
+            if (hm_guest_vm_map(cache, &worker.allocation, Allocation, Guard - 1, kVmMemoryStackFlag, 3) ||
                 hm_cache_vm_protect(cache, worker.allocation, Guard, 0, 0) ||
                 hm_cache_vm_protect(cache, worker.allocation + Allocation - Guard, Guard, 0, 0)) {
+                for (size_t j = 0; j <= i; ++j) {
+                    if (workers[j].allocation != 0) {
+                        (void)hm_guest_vm_deallocate(cache, workers[j].allocation, Allocation);
+                        workers[j].allocation = 0;
+                    }
+                }
                 hm_process_set_wait_hooks(process, nullptr, nullptr);
                 return false;
             }
+        }
+        auto pool = RegisterElasticPool(this);
+        {
+            std::lock_guard<std::mutex> lock(pool->mutex);
+            pool->minWorkers = minWorkers;
+            pool->maxWorkers = maxWorkers;
+            pool->activeWorkers = minWorkers;
         }
         hm_process_set_dynamic_thread_validator(process, ValidateDynamicThreadState);
         // Main guest enters userspace with guestGate released (matching Run and
         // RunDynamic) and reacquires it on Darwin traps via DynamicGuestGateGuard.
         guestStopping = &stopping;
-        for (size_t i = 0; i < activeWorkerCount; ++i)
-            workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
+        {
+            std::lock_guard<std::mutex> lock(pool->mutex);
+            for (size_t i = 0; i < minWorkers; ++i) {
+                pool->wqSlots[i].state = WorkerSlotMeta::State::Active;
+                pool->liveThreads.fetch_add(1, std::memory_order_acq_rel);
+                try {
+                    workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
+                } catch (...) {
+                    pool->liveThreads.fetch_sub(1, std::memory_order_acq_rel);
+                    pool->wqSlots[i].state = WorkerSlotMeta::State::Free;
+                    if (pool->activeWorkers > 0) --pool->activeWorkers;
+                }
+            }
+        }
         {
             std::lock_guard<std::mutex> dynLock(dynamicMutex);
+            pool->dynSlots[0].state = DynamicSlotMeta::State::Active;
+            pool->activeDynamicHosts = 1;
+            pool->liveDynamicThreads.store(1, std::memory_order_release);
             dynamicHostsLaunched = 1;
             dynamicHostsBusy = 0;
-            dynamicHosts[0] = std::thread([this] { RunDynamic(); });
+            try {
+                dynamicHosts[0] = std::thread([this] { RunDynamic(); });
+            } catch (...) {
+                pool->liveDynamicThreads.store(0, std::memory_order_release);
+                pool->dynSlots[0].state = DynamicSlotMeta::State::Free;
+                pool->activeDynamicHosts = 0;
+                dynamicHostsLaunched = 0;
+            }
         }
         if (session && session->diagnosticTimeoutSeconds > 0) {
             timer = std::thread([this] {
@@ -861,16 +1244,34 @@ std::string GuestWorkers::Finish() {
         { std::lock_guard<std::mutex> lock(timerMutex); timerDone = true; }
         timerCondition.notify_all();
         GuestWaitLeave();
-        for (auto &worker : workers) if (worker.host.joinable()) worker.host.join();
-        for (size_t idx = 0; ; ++idx) {
+        auto pool = AcquireElasticPool(this);
+        for (size_t i = 0; i < std::size(workers); ++i) {
+            std::thread toJoin;
+            if (pool) {
+                std::lock_guard<std::mutex> lock(pool->mutex);
+                toJoin = std::move(workers[i].host);
+            } else {
+                toJoin = std::move(workers[i].host);
+            }
+            if (toJoin.joinable()) toJoin.join();
+        }
+        for (size_t idx = 0; idx < DynamicHostCount; ++idx) {
             std::thread toJoin;
             {
                 std::lock_guard<std::mutex> dynLock(dynamicMutex);
-                if (idx >= dynamicHostsLaunched) break;
                 toJoin = std::move(dynamicHosts[idx]);
             }
             if (toJoin.joinable()) toJoin.join();
         }
+        if (pool) {
+            std::unique_lock<std::mutex> lock(pool->mutex);
+            pool->exitCv.wait(lock, [&] {
+                return pool->liveThreads.load(std::memory_order_acquire) == 0 &&
+                       pool->spawningInFlight.load(std::memory_order_acquire) == 0 &&
+                       pool->liveDynamicThreads.load(std::memory_order_acquire) == 0;
+            });
+        }
+        UnregisterElasticPool(this);
         hm_process_set_dynamic_thread_validator(process, nullptr);
         if (timer.joinable()) timer.join();
         guestStopping = nullptr;

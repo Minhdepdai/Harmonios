@@ -627,6 +627,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastNum == 327 || fastNum == 329 || fastNum == 334 || fastNum == 336 ||
             fastNum == 338 || fastNum == 339 || fastNum == 340 || fastNum == 344 ||
             fastNum == 345 || fastNum == 346 || fastNum == 372 ||
+            fastNum == 374 || fastNum == 375 ||
             fastNum == 396 || fastNum == 397 || fastNum == 398 || fastNum == 399 ||
             fastNum == 406 || fastNum == 408 || fastNum == 414 || fastNum == 415 ||
             fastNum == 420 || fastNum == 423 || fastNum == 441 || fastNum == 442 ||
@@ -644,50 +645,63 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastFrame.number = fastNum;
             for (size_t i = 0; i < 8; ++i) fastFrame.arguments[i] = state.regs[i];
             fastFrame.nzcv = state.pstate;
-            if (!guestWorker) {
-                auto &sess = CurrentSession();
-                sess.activeRootPc.store(pc, std::memory_order_relaxed);
-                sess.activeRootLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
-                sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
-                sess.activeRootArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
-                sess.activeRootArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
-                sess.activeRootSyscall.store(fastNum, std::memory_order_release);
-                if (!isHeadless) {
-                    gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
-                    gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
-                    gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
-                    gRootActiveDarwinFp.store(state.regs[29], std::memory_order_relaxed);
-                    gRootActiveDarwinArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
-                    gRootActiveDarwinArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
-                    gRootActiveDarwinArg2.store(fastFrame.arguments[2], std::memory_order_relaxed);
-                    gRootActiveDarwinSyscall.store(fastNum, std::memory_order_release);
+            // Only publish watchdog tracking for syscalls that can block/park so hot
+            // non-blocking traps (write, close, fstat64, ulock_wake, mutexdrop, etc.)
+            // skip 16 atomic stores + 4 release fences per trap.
+            const bool trackWatchdog =
+                fastNum < 0 || fastNum == 3 || fastNum == 5 || fastNum == 92 ||
+                fastNum == 153 || fastNum == 220 || fastNum == 301 || fastNum == 305 ||
+                fastNum == 307 || fastNum == 334 || fastNum == 372 ||
+                fastNum == 374 || fastNum == 375 || fastNum == 466 ||
+                fastNum == 470 || fastNum == 515;
+            if (trackWatchdog) {
+                if (!guestWorker) {
+                    auto &sess = CurrentSession();
+                    sess.activeRootPc.store(pc, std::memory_order_relaxed);
+                    sess.activeRootLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                    sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
+                    sess.activeRootArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
+                    sess.activeRootArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
+                    sess.activeRootSyscall.store(fastNum, std::memory_order_release);
+                    if (!isHeadless) {
+                        gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
+                        gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
+                        gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                        gRootActiveDarwinFp.store(state.regs[29], std::memory_order_relaxed);
+                        gRootActiveDarwinArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
+                        gRootActiveDarwinArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
+                        gRootActiveDarwinArg2.store(fastFrame.arguments[2], std::memory_order_relaxed);
+                        gRootActiveDarwinSyscall.store(fastNum, std::memory_order_release);
+                    }
+                } else if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+                    auto &w = CurrentSession().activeWorkers[guestWorkerSlot];
+                    w.workloop.store(workerWorkloop, std::memory_order_relaxed);
+                    w.pc.store(pc, std::memory_order_relaxed);
+                    w.lr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                    w.fp.store(state.regs[29], std::memory_order_relaxed);
+                    w.syscall.store(fastNum, std::memory_order_release);
+                } else if (guestDynamicSlot < 16) {
+                    auto &d = CurrentSession().activeDynamic[guestDynamicSlot];
+                    d.workloop.store(fastFrame.arguments[5] >> 32, std::memory_order_relaxed);
+                    d.pc.store(pc, std::memory_order_relaxed);
+                    d.lr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+                    d.fp.store(state.regs[29], std::memory_order_relaxed);
+                    d.syscall.store(fastNum, std::memory_order_release);
                 }
-            } else if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
-                auto &w = CurrentSession().activeWorkers[guestWorkerSlot];
-                w.workloop.store(workerWorkloop, std::memory_order_relaxed);
-                w.pc.store(pc, std::memory_order_relaxed);
-                w.lr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
-                w.fp.store(state.regs[29], std::memory_order_relaxed);
-                w.syscall.store(fastNum, std::memory_order_release);
-            } else if (guestDynamicSlot < 16) {
-                auto &d = CurrentSession().activeDynamic[guestDynamicSlot];
-                d.workloop.store(fastFrame.arguments[5] >> 32, std::memory_order_relaxed);
-                d.pc.store(pc, std::memory_order_relaxed);
-                d.lr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
-                d.fp.store(state.regs[29], std::memory_order_relaxed);
-                d.syscall.store(fastNum, std::memory_order_release);
             }
             const bool wasHeld = guestGateHeld;
             const int fastDispatched = hm_darwin_dispatch(proc, &fastFrame);
-            if (!guestWorker) {
-                CurrentSession().activeRootSyscall.store(0, std::memory_order_release);
-                if (!isHeadless) {
-                    gRootActiveDarwinSyscall.store(0, std::memory_order_release);
+            if (trackWatchdog) {
+                if (!guestWorker) {
+                    CurrentSession().activeRootSyscall.store(0, std::memory_order_release);
+                    if (!isHeadless) {
+                        gRootActiveDarwinSyscall.store(0, std::memory_order_release);
+                    }
+                } else if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
+                    CurrentSession().activeWorkers[guestWorkerSlot].syscall.store(0, std::memory_order_release);
+                } else if (guestDynamicSlot < 16) {
+                    CurrentSession().activeDynamic[guestDynamicSlot].syscall.store(0, std::memory_order_release);
                 }
-            } else if (guestWorkerSlot < std::size(CurrentSession().activeWorkers)) {
-                CurrentSession().activeWorkers[guestWorkerSlot].syscall.store(0, std::memory_order_release);
-            } else if (guestDynamicSlot < 16) {
-                CurrentSession().activeDynamic[guestDynamicSlot].syscall.store(0, std::memory_order_release);
             }
             if (!wasHeld && guestGateHeld) GuestWaitLeave();
             if (fastDispatched == 0) {
@@ -1230,12 +1244,8 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
     } else if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
-            (InAppCode(pc) || trapCount.load(std::memory_order_relaxed) >= 2000) &&
+            (InAppCode(pc) || trapCount.load(std::memory_order_relaxed) >= 100) &&
             !CurrentSession().exceptionObserverInstalled &&
-            !CurrentSession().customArgv.empty() &&
-            CurrentSession().customArgv[0].size() >= 5 &&
-            CurrentSession().customArgv[0].compare(
-                CurrentSession().customArgv[0].size() - 5, 5, "/dasd") == 0 &&
             !CurrentSession().simExceptionObserverAttempted.exchange(true, std::memory_order_acq_rel)) {
         simExceptionObserverPending = true;
         sceneResumePc = resumePc;

@@ -1588,19 +1588,26 @@ fn log_rejected_header(process: &Process, frame: &TrapFrame, workloop: bool, rea
     let Some(console) = process.console else {
         return;
     };
-    let msg = format!(
-        "KVH{} r={} id=0x{:x} nc={} ne={} a5=0x{:x} a6=0x{:x} fl=0x{:x}\n",
-        if workloop { 'W' } else { 'Q' },
-        reason,
-        frame.arguments[0],
-        frame.arguments[2] as i32,
-        frame.arguments[4] as i32,
-        frame.arguments[5],
-        frame.arguments[6],
-        frame.arguments[7] as u32
-    );
+    use std::io::Write;
+    let mut buf = [0u8; 160];
+    let len = {
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(
+            cursor,
+            "KVH{} r={} id=0x{:x} nc={} ne={} a5=0x{:x} a6=0x{:x} fl=0x{:x}\n",
+            if workloop { 'W' } else { 'Q' },
+            reason,
+            frame.arguments[0],
+            frame.arguments[2] as i32,
+            frame.arguments[4] as i32,
+            frame.arguments[5],
+            frame.arguments[6],
+            frame.arguments[7] as u32
+        );
+        cursor.position() as usize
+    };
     unsafe {
-        console(process.host_context, 2, msg.as_ptr(), msg.len());
+        console(process.host_context, 2, buf.as_ptr(), len);
     }
 }
 

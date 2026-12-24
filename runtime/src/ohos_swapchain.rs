@@ -929,7 +929,7 @@ impl PresentCore {
         let t_acq = std::time::Instant::now();
         let acquire_sem = self.acquire_semaphores[slot];
         let mut acquire_result = Err(vk::Result::TIMEOUT);
-        for attempt in 0..8 {
+        for attempt in 0..16 {
             acquire_result = unsafe {
                 self.swapchain_loader.acquire_next_image(
                     self.swapchain,
@@ -941,9 +941,9 @@ impl PresentCore {
             match acquire_result {
                 Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => break,
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY | vk::Result::ERROR_SURFACE_LOST_KHR)
-                    if attempt < 7 =>
+                    if attempt < 15 =>
                 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    std::thread::sleep(std::time::Duration::from_micros(500));
                 }
                 Err(_) => break,
             }

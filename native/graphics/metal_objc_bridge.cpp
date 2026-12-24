@@ -61,8 +61,12 @@ constexpr const char *kFacadeNames[kFacadeCount] = {
     "HMRealMetalComputePipeline", "HMRealMetalComputeEncoder"
 };
 
-extern "C" void GuestWaitLeave();
-extern "C" void GuestWaitEnter();
+extern "C" {
+void GuestWaitLeave();
+void GuestWaitEnter();
+bool hm_metal_submit_render_stream(uint64_t encoder_handle, const uint8_t *stream_ptr, size_t stream_len);
+bool hm_metal_submit_render_stream_and_end(uint64_t encoder_handle, const uint8_t *stream_ptr, size_t stream_len);
+}
 
 struct ScopedGuestWaitRelease {
     bool active;
@@ -89,6 +93,7 @@ static std::atomic<uint64_t> g_bbEndUs {0};
 static std::atomic<uint64_t> g_bbCommitUs {0};
 static std::atomic<uint64_t> g_bbSetUs {0};
 static std::atomic<uint64_t> g_bbResUs {0};
+static std::atomic<uint64_t> g_bbPsoUs {0};
 
 struct ScopedBbTimer {
     std::atomic<uint64_t> *target = nullptr;
@@ -312,7 +317,7 @@ uint64_t HandleOf(void *obj) {
     return LookupHandle(obj, h, k) ? h : 0;
 }
 
-void SyncNoCopyIfNeeded(void *obj, bool hasNoCopy) {
+void SyncNoCopyIfNeeded(void *obj, bool hasNoCopy, uint64_t expectedHandle = 0) {
     if (__builtin_expect(!hasNoCopy || !obj, 1)) return;
     const uint8_t *srcPtr = nullptr;
     uint64_t bufH = 0;
@@ -321,7 +326,9 @@ void SyncNoCopyIfNeeded(void *obj, bool hasNoCopy) {
     {
         std::lock_guard<std::mutex> lock(R().handleMutex);
         auto it = R().handles.find(obj);
-        if (it == R().handles.end() || !it->second.noCopyPtr || !it->second.noCopyBufHandle || it->second.noCopyCopyLen == 0) {
+        if (it == R().handles.end() ||
+            (expectedHandle != 0 && it->second.handle != expectedHandle) ||
+            !it->second.noCopyPtr || !it->second.noCopyBufHandle || it->second.noCopyCopyLen == 0) {
             return;
         }
         srcPtr = reinterpret_cast<const uint8_t *>(it->second.noCopyPtr);
@@ -338,15 +345,281 @@ void SyncNoCopyIfNeeded(void *obj, bool hasNoCopy) {
     }
 }
 
-uint64_t HandleOfSynced(void *obj) {
+uint64_t LookupSynced(void *obj, bool &outHasNoCopy) {
     uint64_t h = 0;
     FacadeKind k = FacadeKind::Count;
-    bool hasNoCopy = false;
-    if (!LookupHandle(obj, h, k, &hasNoCopy)) return 0;
-    if (__builtin_expect(hasNoCopy, 0)) {
-        SyncNoCopyIfNeeded(obj, true);
+    outHasNoCopy = false;
+    if (!LookupHandle(obj, h, k, &outHasNoCopy)) return 0;
+    if (__builtin_expect(outHasNoCopy, 0)) {
+        SyncNoCopyIfNeeded(obj, true, h);
     }
     return h;
+}
+
+uint64_t HandleOfSynced(void *obj) {
+    bool hasNoCopy = false;
+    return LookupSynced(obj, hasNoCopy);
+}
+
+// ---- Phase 4: Per-Encoder Pooled 64KB Flat Binary Stream & Deferred Release ----
+constexpr uint8_t kOpSetPipeline = 1;
+constexpr uint8_t kOpSetVBuf = 2;
+constexpr uint8_t kOpSetVBytesInline = 3;
+constexpr uint8_t kOpSetFBuf = 4;
+constexpr uint8_t kOpSetFBytesInline = 5;
+constexpr uint8_t kOpSetFTex = 6;
+constexpr uint8_t kOpSetFSamp = 7;
+constexpr uint8_t kOpSetViewport = 8;
+constexpr uint8_t kOpSetScissor = 9;
+constexpr uint8_t kOpSetBlendColor = 10;
+constexpr uint8_t kOpSetDepthStencil = 11;
+constexpr uint8_t kOpDraw = 12;
+constexpr uint8_t kOpDrawIndexed = 13;
+constexpr uint8_t kOpSetVBufOffset = 14;
+constexpr uint8_t kOpSetFBufOffset = 15;
+constexpr uint8_t kOpSetVTex = 16;
+constexpr uint8_t kOpSetVSamp = 17;
+constexpr uint8_t kOpSetStencilRef = 18;
+constexpr uint8_t kOpSetCullMode = 19;
+constexpr uint8_t kOpSetFrontFace = 20;
+constexpr uint8_t kOpSetTriFill = 21;
+constexpr uint8_t kOpSetDepthClip = 22;
+
+struct RenderCmdHeader {
+    uint8_t op;
+    uint8_t arg;
+    uint16_t aux;
+};
+static_assert(sizeof(RenderCmdHeader) == 4, "RenderCmdHeader must be 4 bytes");
+
+constexpr size_t kRenderStreamInitialCap = 65536;
+constexpr size_t kRenderStreamMaxPoolKeepCap = 262144;
+constexpr size_t kMaxGlobalPooledStreams = 16;
+
+struct NoCopyRef {
+    void *obj = nullptr;
+    uint64_t handle = 0;
+};
+
+struct RenderStream {
+    uint8_t *buf = nullptr;
+    size_t cap = 0;
+    size_t len = 0;
+    RendererSessionState *ownerSession = nullptr;
+    bool countedInSession = false;
+    uint64_t ownerThreadTag = 0;
+    uint32_t vbufNoCopyMask = 0;
+    uint32_t fbufNoCopyMask = 0;
+    std::array<NoCopyRef, 32> vbufNoCopy {};
+    std::array<NoCopyRef, 32> fbufNoCopy {};
+    std::array<NoCopyRef, 16> texNoCopy {};
+    uint8_t texNoCopySlots[16] {};
+    uint8_t texNoCopyCount = 0;
+
+    RenderStream() : buf(new uint8_t[kRenderStreamInitialCap]), cap(kRenderStreamInitialCap) {}
+    ~RenderStream() { delete[] buf; }
+    RenderStream(const RenderStream &) = delete;
+    RenderStream &operator=(const RenderStream &) = delete;
+
+    void ResetMeta() {
+        len = 0;
+        ownerSession = nullptr;
+        countedInSession = false;
+        ownerThreadTag = 0;
+        vbufNoCopyMask = 0;
+        fbufNoCopyMask = 0;
+        texNoCopyCount = 0;
+    }
+
+    void EnsureSingleCmdSpace(size_t needed) {
+        if (needed <= cap) return;
+        size_t newCap = cap ? cap : kRenderStreamInitialCap;
+        while (newCap < needed) newCap *= 2;
+        auto *nb = new uint8_t[newCap];
+        if (len > 0 && buf) std::memcpy(nb, buf, len);
+        delete[] buf;
+        buf = nb;
+        cap = newCap;
+    }
+};
+
+struct TlsStreamHolder {
+    RenderStream *ptr = nullptr;
+    ~TlsStreamHolder() {
+        delete ptr;
+        ptr = nullptr;
+    }
+};
+
+struct TlsActiveRenderEncoder {
+    void *obj = nullptr;
+    uint64_t handle = 0;
+    uint64_t gen = 0;
+    RenderStream *stream = nullptr;
+};
+
+struct DeferredRustRelease {
+    FacadeKind kind;
+    uint64_t handle;
+};
+
+struct SessionStreamState {
+    uint32_t activeStreamCount = 0;
+    std::vector<DeferredRustRelease> deferredReleases;
+};
+
+static std::mutex g_streamMutex;
+static std::unordered_map<void *, RenderStream *> g_activeStreams;
+static std::unordered_map<RendererSessionState *, SessionStreamState> g_sessionStreams;
+static std::vector<RenderStream *> g_streamPool;
+thread_local TlsStreamHolder t_freeStream {};
+thread_local TlsActiveRenderEncoder t_activeRenderEnc {};
+
+inline uint64_t CurrentThreadTag() {
+    static std::atomic<uint64_t> s_nextTid {1};
+    thread_local uint64_t t_tid = s_nextTid.fetch_add(1, std::memory_order_relaxed);
+    return t_tid;
+}
+
+inline bool IsStreamRefKind(FacadeKind k) {
+    return k == FacadeKind::Pipeline || k == FacadeKind::Buffer ||
+           k == FacadeKind::Texture || k == FacadeKind::Sampler ||
+           k == FacadeKind::DepthStencil;
+}
+
+RenderStream *PoolAcquireStream() {
+    if (t_freeStream.ptr) {
+        RenderStream *s = t_freeStream.ptr;
+        t_freeStream.ptr = nullptr;
+        s->ResetMeta();
+        return s;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_streamMutex);
+        if (!g_streamPool.empty()) {
+            RenderStream *s = g_streamPool.back();
+            g_streamPool.pop_back();
+            s->ResetMeta();
+            return s;
+        }
+    }
+    return new RenderStream();
+}
+
+void PoolReleaseStream(RenderStream *s) {
+    if (!s) return;
+    s->ResetMeta();
+    if (s->cap <= kRenderStreamMaxPoolKeepCap && !t_freeStream.ptr) {
+        t_freeStream.ptr = s;
+        return;
+    }
+    if (s->cap <= kRenderStreamMaxPoolKeepCap) {
+        std::lock_guard<std::mutex> lock(g_streamMutex);
+        if (g_streamPool.size() < kMaxGlobalPooledStreams) {
+            g_streamPool.push_back(s);
+            return;
+        }
+    }
+    delete s;
+}
+
+bool LookupRenderEncoder(void *self, uint64_t &outEncH, RenderStream *&outStream) {
+    if (!self) {
+        outEncH = 0;
+        outStream = nullptr;
+        return false;
+    }
+    InitKindCacheGensOnce();
+    const uint64_t gen = gKindCacheGen[static_cast<size_t>(FacadeKind::RenderEncoder)].load(std::memory_order_acquire);
+    if (__builtin_expect(
+            t_activeRenderEnc.obj == self &&
+            t_activeRenderEnc.gen == gen &&
+            t_activeRenderEnc.handle != 0 &&
+            t_activeRenderEnc.stream != nullptr,
+            1)) {
+        outEncH = t_activeRenderEnc.handle;
+        outStream = t_activeRenderEnc.stream;
+        return true;
+    }
+    FacadeKind k = FacadeKind::Count;
+    if (!LookupHandle(self, outEncH, k) || k != FacadeKind::RenderEncoder || outEncH == 0) {
+        outEncH = 0;
+        outStream = nullptr;
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> slock(g_streamMutex);
+        auto sit = g_activeStreams.find(self);
+        outStream = (sit != g_activeStreams.end()) ? sit->second : nullptr;
+    }
+    if (!outStream) return false;
+    t_activeRenderEnc = {self, outEncH, gen, outStream};
+    return true;
+}
+
+inline void FlushStream(uint64_t encH, RenderStream *s) {
+    if (s && s->len > 0 && encH != 0) {
+        hm_metal_submit_render_stream(encH, s->buf, s->len);
+        s->len = 0;
+    }
+}
+
+inline uint8_t *EmitReserve(uint64_t encH, RenderStream *s, size_t cmdBytes) {
+    if (__builtin_expect(s->len + cmdBytes > s->cap, 0)) {
+        FlushStream(encH, s);
+        s->EnsureSingleCmdSpace(cmdBytes);
+    }
+    uint8_t *dst = s->buf + s->len;
+    s->len += cmdBytes;
+    return dst;
+}
+
+inline void RecordTexNoCopy(RenderStream *s, bool fragment, uint64_t idx, void *texObj, uint64_t texH, bool hasNoCopy) {
+    if (idx >= 128) return;
+    const uint8_t key = static_cast<uint8_t>((fragment ? 0x80U : 0x00U) | (idx & 0x7FU));
+    uint8_t found = s->texNoCopyCount;
+    for (uint8_t i = 0; i < s->texNoCopyCount; ++i) {
+        if (s->texNoCopySlots[i] == key) {
+            found = i;
+            break;
+        }
+    }
+    if (!hasNoCopy || texH == 0) {
+        if (found < s->texNoCopyCount) {
+            const uint8_t last = --s->texNoCopyCount;
+            s->texNoCopySlots[found] = s->texNoCopySlots[last];
+            s->texNoCopy[found] = s->texNoCopy[last];
+        }
+        return;
+    }
+    if (found < s->texNoCopyCount) {
+        s->texNoCopy[found] = {texObj, texH};
+    } else if (s->texNoCopyCount < s->texNoCopy.size()) {
+        const uint8_t pos = s->texNoCopyCount++;
+        s->texNoCopySlots[pos] = key;
+        s->texNoCopy[pos] = {texObj, texH};
+    }
+}
+
+void SyncActiveNoCopy(RenderStream *s) {
+    uint32_t vm = s->vbufNoCopyMask;
+    while (vm) {
+        const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(vm));
+        vm &= (vm - 1);
+        const NoCopyRef &ref = s->vbufNoCopy[bit];
+        if (ref.obj && ref.handle) SyncNoCopyIfNeeded(ref.obj, true, ref.handle);
+    }
+    uint32_t fm = s->fbufNoCopyMask;
+    while (fm) {
+        const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(fm));
+        fm &= (fm - 1);
+        const NoCopyRef &ref = s->fbufNoCopy[bit];
+        if (ref.obj && ref.handle) SyncNoCopyIfNeeded(ref.obj, true, ref.handle);
+    }
+    for (uint8_t i = 0; i < s->texNoCopyCount; ++i) {
+        const NoCopyRef &ref = s->texNoCopy[i];
+        if (ref.obj && ref.handle) SyncNoCopyIfNeeded(ref.obj, true, ref.handle);
+    }
 }
 
 FacadeKind KindOf(void *obj) {
@@ -430,6 +703,9 @@ uint64_t TakeHandle(void *obj, FacadeKind expectedKind) {
             expectedKind == FacadeKind::ComputeEncoder) {
             auto &slot = t_fastCache[FastCacheSlot(obj)];
             if (slot.obj == obj) slot.obj = nullptr;
+            if (expectedKind == FacadeKind::RenderEncoder && t_activeRenderEnc.obj == obj) {
+                t_activeRenderEnc = {};
+            }
         } else {
             InvalidateHandleCache(expectedKind);
         }
@@ -474,7 +750,42 @@ void FacadeDealloc(void *self, void *) {
     }
     if (found) {
         InvalidateHandleCache(entry.kind);
+        RenderStream *abandonedStream = nullptr;
+        std::vector<DeferredRustRelease> toRelease;
+        if (entry.kind == FacadeKind::RenderEncoder) {
+            if (t_activeRenderEnc.obj == self) t_activeRenderEnc = {};
+            std::lock_guard<std::mutex> slock(g_streamMutex);
+            auto sit = g_activeStreams.find(self);
+            if (sit != g_activeStreams.end()) {
+                abandonedStream = sit->second;
+                g_activeStreams.erase(sit);
+                if (abandonedStream && abandonedStream->countedInSession && abandonedStream->ownerSession) {
+                    abandonedStream->countedInSession = false;
+                    auto ssIt = g_sessionStreams.find(abandonedStream->ownerSession);
+                    if (ssIt != g_sessionStreams.end()) {
+                        if (ssIt->second.activeStreamCount > 0) --ssIt->second.activeStreamCount;
+                        if (ssIt->second.activeStreamCount == 0 && !ssIt->second.deferredReleases.empty()) {
+                            toRelease.swap(ssIt->second.deferredReleases);
+                        }
+                    }
+                }
+            }
+        } else if (entry.handle != 0 && IsStreamRefKind(entry.kind)) {
+            RendererSessionState *sess = &R();
+            std::lock_guard<std::mutex> slock(g_streamMutex);
+            auto ssIt = g_sessionStreams.find(sess);
+            if (ssIt != g_sessionStreams.end() && ssIt->second.activeStreamCount > 0) {
+                ssIt->second.deferredReleases.push_back({entry.kind, entry.handle});
+                entry.handle = 0;
+            }
+        }
+        if (abandonedStream) {
+            PoolReleaseStream(abandonedStream);
+        }
         ReleaseRustHandle(entry.kind, entry.handle);
+        for (const auto &dr : toRelease) {
+            ReleaseRustHandle(dr.kind, dr.handle);
+        }
         if (entry.label) MsgVoid(entry.label, "release");
         if (entry.parent) MsgVoid(entry.parent, "release");
         if (entry.iosurface) MsgVoid(entry.iosurface, "release");
@@ -882,13 +1193,18 @@ void *DeviceNewTexture(void *self, void *, void *desc) {
 uint32_t GuestIOSurfaceGetID(void *surface) {
     if (!surface) return 0;
     using GetIdFn = uint32_t (*)(void *);
-    if (R().runtime.dlsym) {
-        if (auto fn = reinterpret_cast<GetIdFn>(R().runtime.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOSurfaceGetID"))) {
-            hm::probe::SyncCurrentGuestX18();
-            const uint32_t id = fn(surface);
-            hm::probe::SyncCurrentGuestX18();
-            return id;
-        }
+    static std::atomic<GetIdFn> s_getIdFn {nullptr};
+    GetIdFn fn = s_getIdFn.load(std::memory_order_acquire);
+    if (!fn && R().runtime.dlsym) {
+        fn = reinterpret_cast<GetIdFn>(
+            R().runtime.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOSurfaceGetID"));
+        if (fn) s_getIdFn.store(fn, std::memory_order_release);
+    }
+    if (fn) {
+        hm::probe::SyncCurrentGuestX18();
+        const uint32_t id = fn(surface);
+        hm::probe::SyncCurrentGuestX18();
+        return id;
     }
     return Responds(surface, "surfaceID") ? Msg<uint32_t>(surface, "surfaceID") : 0;
 }
@@ -963,6 +1279,7 @@ void *DeviceNewBufferNoCopy(void *self, void *, void *bytes, uint64_t len, uint6
 }
 
 void *LoadLibraryFromNSData(void *self, void *data, void **errorOut) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbPsoUs);
     if (!data) return nullptr;
     const uint8_t *bytes = Msg<const uint8_t *>(data, "bytes");
     const uint64_t len = Msg<uint64_t>(data, "length");
@@ -1059,6 +1376,7 @@ void *DeviceNewDefaultLibraryBundle(void *self, void *, void *bundle, void **err
 void *DeviceNewDefaultLibrary(void *self, void *) { return DeviceNewDefaultLibraryBundle(self, nullptr, nullptr, nullptr); }
 
 void *DeviceNewLibraryWithSource(void *self, void *, void *source, void *, void **errorOut) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbPsoUs);
     const std::string src = FromNsString(source);
     if (src.empty()) return nullptr;
     const uint64_t h = hm_metal_objc_device_new_library_with_source(
@@ -1119,7 +1437,7 @@ void *DeviceNewDepthStencil(void *self, void *, void *desc) {
 }
 
 void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbPsoUs);
     if (!desc) return nullptr;
     void *vFn = Msg<void *>(desc, "vertexFunction");
     void *fFn = Msg<void *>(desc, "fragmentFunction");
@@ -1175,7 +1493,8 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
     }
     if (CurrentPid() > 50) {
         static std::atomic<uint32_t> s_appPipeLogs {0};
-        if (s_appPipeLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+        if (s_appPipeLogs.load(std::memory_order_relaxed) < 12 &&
+            s_appPipeLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
             std::string bufIdxList;
             for (const auto &a : attrs) {
                 if (!bufIdxList.empty()) bufIdxList += ",";
@@ -1522,6 +1841,7 @@ void *DeviceNewRenderPipelineOpts(void *self, void *, void *desc, uint64_t, void
 }
 
 void *DeviceNewComputePipelineFn(void *self, void *, void *fn, void **errorOut) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbPsoUs);
     const uint64_t fh = HandleOf(fn);
     if (!fh) return nullptr;
     uint64_t h = 0;
@@ -2495,55 +2815,222 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
     }
     RecordGpuPidPass(CurrentPid());
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encH, self);
+    if (facade) {
+        RenderStream *stream = PoolAcquireStream();
+        RendererSessionState *sess = &R();
+        stream->ownerSession = sess;
+        stream->countedInSession = true;
+        stream->ownerThreadTag = CurrentThreadTag();
+        {
+            std::lock_guard<std::mutex> slock(g_streamMutex);
+            g_activeStreams[facade] = stream;
+            g_sessionStreams[sess].activeStreamCount += 1;
+        }
+        InitKindCacheGensOnce();
+        const uint64_t gen = gKindCacheGen[static_cast<size_t>(FacadeKind::RenderEncoder)].load(std::memory_order_acquire);
+        t_activeRenderEnc = {facade, encH, gen, stream};
+    }
     return Autorelease(facade);
 }
 
-void EncSetPipeline(void *self, void *, void *pipe) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_pipeline(HandleOf(self), HandleOf(pipe));
-}
-void EncSetViewport(void *self, void *, MTLViewport v) {
-    hm_metal_objc_encoder_set_viewport(HandleOf(self), v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
-}
-void EncSetScissor(void *self, void *, MTLScissorRect r) {
-    hm_metal_objc_encoder_set_scissor(HandleOf(self), r.x, r.y, r.width, r.height);
-}
-void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    const uint64_t bh = HandleOfSynced(buf);
-    if (CurrentPid() > 50) {
+inline void EmitSetBuffer(uint64_t eh, RenderStream *s, bool fragment, void *buf, uint64_t off, uint64_t idx) {
+    bool hasNoCopy = false;
+    const uint64_t bh = LookupSynced(buf, hasNoCopy);
+    if (!fragment && CurrentPid() > 50) {
         static std::atomic<uint32_t> s_vbLogs {0};
-        if (s_vbLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+        if (s_vbLogs.load(std::memory_order_relaxed) < 12 &&
+            s_vbLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
                 "AppSetVertexBuf pid=%{public}u idx=%{public}llu off=%{public}llu bh=%{public}llu",
                 CurrentPid(), (unsigned long long)idx, (unsigned long long)off, (unsigned long long)bh);
         }
     }
-    hm_metal_objc_encoder_set_buffer(HandleOf(self), bh, off, idx, 0);
+    if (idx < 32) {
+        uint32_t &mask = fragment ? s->fbufNoCopyMask : s->vbufNoCopyMask;
+        auto &arr = fragment ? s->fbufNoCopy : s->vbufNoCopy;
+        if (hasNoCopy && bh != 0) {
+            mask |= (1U << idx);
+            arr[idx] = {buf, bh};
+        } else {
+            mask &= ~(1U << idx);
+            arr[idx] = {};
+        }
+    }
+    if (idx > 255) {
+        FlushStream(eh, s);
+        hm_metal_objc_encoder_set_buffer(eh, bh, off, idx, fragment ? 1ULL : 0ULL);
+        return;
+    }
+    uint8_t *p = EmitReserve(eh, s, 20);
+    const RenderCmdHeader hdr {fragment ? kOpSetFBuf : kOpSetVBuf, static_cast<uint8_t>(idx), 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &bh, 8);
+    std::memcpy(p + 12, &off, 8);
+}
+
+inline void EmitSetBufferOffset(uint64_t eh, RenderStream *s, bool fragment, uint64_t off, uint64_t idx) {
+    if (idx < 32) {
+        const uint32_t mask = fragment ? s->fbufNoCopyMask : s->vbufNoCopyMask;
+        if (__builtin_expect((mask & (1U << idx)) != 0, 0)) {
+            const NoCopyRef &ref = fragment ? s->fbufNoCopy[idx] : s->vbufNoCopy[idx];
+            SyncNoCopyIfNeeded(ref.obj, true, ref.handle);
+        }
+    }
+    if (idx > 255) {
+        FlushStream(eh, s);
+        hm_metal_objc_encoder_set_buffer_offset(eh, off, idx, fragment ? 1ULL : 0ULL);
+        return;
+    }
+    uint8_t *p = EmitReserve(eh, s, 12);
+    const RenderCmdHeader hdr {fragment ? kOpSetFBufOffset : kOpSetVBufOffset, static_cast<uint8_t>(idx), 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &off, 8);
+}
+
+inline void EmitSetBytes(uint64_t eh, RenderStream *s, bool fragment, const void *bytes, uint64_t len, uint64_t idx) {
+    if (idx < 32) {
+        uint32_t &mask = fragment ? s->fbufNoCopyMask : s->vbufNoCopyMask;
+        auto &arr = fragment ? s->fbufNoCopy : s->vbufNoCopy;
+        mask &= ~(1U << idx);
+        arr[idx] = {};
+    }
+    if (idx > 255 || len > 4096 || (bytes == nullptr && len > 0)) {
+        FlushStream(eh, s);
+        hm_metal_objc_encoder_set_bytes(eh, reinterpret_cast<const uint8_t *>(bytes), len, idx, fragment ? 1ULL : 0ULL);
+        return;
+    }
+    const size_t rawLen = static_cast<size_t>(len);
+    const size_t paddedLen = (rawLen + 3) & ~size_t(3);
+    uint8_t *p = EmitReserve(eh, s, 4 + paddedLen);
+    const RenderCmdHeader hdr {
+        fragment ? kOpSetFBytesInline : kOpSetVBytesInline,
+        static_cast<uint8_t>(idx),
+        static_cast<uint16_t>(rawLen)
+    };
+    std::memcpy(p, &hdr, 4);
+    if (rawLen > 0) {
+        std::memcpy(p + 4, bytes, rawLen);
+    }
+    if (paddedLen > rawLen) {
+        std::memset(p + 4 + rawLen, 0, paddedLen - rawLen);
+    }
+}
+
+inline void EmitSetTexture(uint64_t eh, RenderStream *s, bool fragment, void *tex, uint64_t idx) {
+    bool hasNoCopy = false;
+    const uint64_t th = LookupSynced(tex, hasNoCopy);
+    RecordTexNoCopy(s, fragment, idx, tex, th, hasNoCopy);
+    if (idx > 255) {
+        FlushStream(eh, s);
+        if (fragment) hm_metal_objc_encoder_set_fragment_texture(eh, th, idx);
+        else hm_metal_objc_encoder_set_vertex_texture(eh, th, idx);
+        return;
+    }
+    uint8_t *p = EmitReserve(eh, s, 12);
+    const RenderCmdHeader hdr {fragment ? kOpSetFTex : kOpSetVTex, static_cast<uint8_t>(idx), 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &th, 8);
+}
+
+inline void EmitSetSampler(uint64_t eh, RenderStream *s, bool fragment, void *samp, uint64_t idx) {
+    const uint64_t sh = HandleOf(samp);
+    if (idx > 255) {
+        FlushStream(eh, s);
+        if (fragment) hm_metal_objc_encoder_set_fragment_sampler(eh, sh, idx);
+        else hm_metal_objc_encoder_set_vertex_sampler(eh, sh, idx);
+        return;
+    }
+    uint8_t *p = EmitReserve(eh, s, 12);
+    const RenderCmdHeader hdr {fragment ? kOpSetFSamp : kOpSetVSamp, static_cast<uint8_t>(idx), 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &sh, 8);
+}
+
+void EncSetPipeline(void *self, void *, void *pipe) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    const uint64_t ph = HandleOf(pipe);
+    uint8_t *p = EmitReserve(eh, s, 12);
+    const RenderCmdHeader hdr {kOpSetPipeline, 0, 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &ph, 8);
+}
+void EncSetViewport(void *self, void *, MTLViewport v) {
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    uint8_t *p = EmitReserve(eh, s, 52);
+    const RenderCmdHeader hdr {kOpSetViewport, 0, 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &v.originX, 8);
+    std::memcpy(p + 12, &v.originY, 8);
+    std::memcpy(p + 20, &v.width, 8);
+    std::memcpy(p + 28, &v.height, 8);
+    std::memcpy(p + 36, &v.znear, 8);
+    std::memcpy(p + 44, &v.zfar, 8);
+}
+void EncSetScissor(void *self, void *, MTLScissorRect r) {
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    uint8_t *p = EmitReserve(eh, s, 36);
+    const RenderCmdHeader hdr {kOpSetScissor, 0, 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &r.x, 8);
+    std::memcpy(p + 12, &r.y, 8);
+    std::memcpy(p + 20, &r.width, 8);
+    std::memcpy(p + 28, &r.height, 8);
+}
+void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetBuffer(eh, s, false, buf, off, idx);
 }
 void EncSetFragmentBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOfSynced(buf), off, idx, 1);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetBuffer(eh, s, true, buf, off, idx);
 }
 void EncSetVertexBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
-    const uint64_t eh = HandleOf(self);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_buffer(eh, HandleOfSynced(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 0);
+        EmitSetBuffer(eh, s, false, bufs ? bufs[i] : nullptr, offs ? offs[i] : 0, r.location + i);
 }
 void EncSetFragmentBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
-    const uint64_t eh = HandleOf(self);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_buffer(eh, HandleOfSynced(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 1);
+        EmitSetBuffer(eh, s, true, bufs ? bufs[i] : nullptr, offs ? offs[i] : 0, r.location + i);
 }
 void EncSetVertexBufOff(void *self, void *, uint64_t off, uint64_t idx) {
-    hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 0);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetBufferOffset(eh, s, false, off, idx);
 }
 void EncSetFragmentBufOff(void *self, void *, uint64_t off, uint64_t idx) {
-    hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 1);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetBufferOffset(eh, s, true, off, idx);
 }
 void EncSetVertexBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 0);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetBytes(eh, s, false, bytes, len, idx);
 }
 void EncSetVertexBufferStride(void *self, void *, void *buf, uint64_t off, uint64_t /*stride*/, uint64_t idx) {
     EncSetVertexBuffer(self, nullptr, buf, off, idx);
@@ -2559,71 +3046,184 @@ void EncSetVertexBytesStride(void *self, void *, const void *bytes, uint64_t len
 }
 void EncSetFragmentBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 1);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetBytes(eh, s, true, bytes, len, idx);
 }
 void EncSetVertexTex(void *self, void *, void *tex, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_vertex_texture(HandleOf(self), HandleOfSynced(tex), idx);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetTexture(eh, s, false, tex, idx);
 }
 void EncSetFragmentTex(void *self, void *, void *tex, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_fragment_texture(HandleOf(self), HandleOfSynced(tex), idx);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetTexture(eh, s, true, tex, idx);
 }
 void EncSetVertexTexs(void *self, void *, void **texs, NSRange r) {
-    const uint64_t eh = HandleOf(self);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_vertex_texture(eh, HandleOfSynced(texs ? texs[i] : nullptr), r.location + i);
+        EmitSetTexture(eh, s, false, texs ? texs[i] : nullptr, r.location + i);
 }
 void EncSetFragmentTexs(void *self, void *, void **texs, NSRange r) {
-    const uint64_t eh = HandleOf(self);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_fragment_texture(eh, HandleOfSynced(texs ? texs[i] : nullptr), r.location + i);
+        EmitSetTexture(eh, s, true, texs ? texs[i] : nullptr, r.location + i);
 }
 void EncSetVertexSamp(void *self, void *, void *samp, uint64_t idx) {
-    hm_metal_objc_encoder_set_vertex_sampler(HandleOf(self), HandleOf(samp), idx);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetSampler(eh, s, false, samp, idx);
 }
 void EncSetFragmentSamp(void *self, void *, void *samp, uint64_t idx) {
-    hm_metal_objc_encoder_set_fragment_sampler(HandleOf(self), HandleOf(samp), idx);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    EmitSetSampler(eh, s, true, samp, idx);
 }
 void EncSetVertexSamps(void *self, void *, void **samps, NSRange r) {
-    const uint64_t eh = HandleOf(self);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_vertex_sampler(eh, HandleOf(samps ? samps[i] : nullptr), r.location + i);
+        EmitSetSampler(eh, s, false, samps ? samps[i] : nullptr, r.location + i);
 }
 void EncSetFragmentSamps(void *self, void *, void **samps, NSRange r) {
-    const uint64_t eh = HandleOf(self);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_fragment_sampler(eh, HandleOf(samps ? samps[i] : nullptr), r.location + i);
+        EmitSetSampler(eh, s, true, samps ? samps[i] : nullptr, r.location + i);
 }
 void EncSetVertexSampLod(void *s, void *, void *samp, float, float, uint64_t idx) { EncSetVertexSamp(s, nullptr, samp, idx); }
 void EncSetFragmentSampLod(void *s, void *, void *samp, float, float, uint64_t idx) { EncSetFragmentSamp(s, nullptr, samp, idx); }
 void EncSetDepthStencil(void *self, void *, void *ds) {
-    hm_metal_objc_encoder_set_depth_stencil_state(HandleOf(self), HandleOf(ds));
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    const uint64_t dsh = HandleOf(ds);
+    uint8_t *p = EmitReserve(eh, s, 12);
+    const RenderCmdHeader hdr {kOpSetDepthStencil, 0, 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &dsh, 8);
 }
 void EncSetStencilRef(void *self, void *, uint32_t v) {
-    hm_metal_objc_encoder_set_stencil_reference_value(HandleOf(self), v);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    uint8_t *p = EmitReserve(eh, s, 12);
+    const RenderCmdHeader hdr {kOpSetStencilRef, 0, 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &v, 4);
+    std::memcpy(p + 8, &v, 4);
 }
 void EncSetStencilRefFB(void *self, void *, uint32_t f, uint32_t b) {
-    hm_metal_objc_encoder_set_stencil_reference_values(HandleOf(self), f, b);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    uint8_t *p = EmitReserve(eh, s, 12);
+    const RenderCmdHeader hdr {kOpSetStencilRef, 0, 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &f, 4);
+    std::memcpy(p + 8, &b, 4);
 }
 void EncSetCullMode(void *self, void *, uint64_t m) {
-    hm_metal_objc_encoder_set_cull_mode(HandleOf(self), m);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    if (m > 255) {
+        FlushStream(eh, s);
+        hm_metal_objc_encoder_set_cull_mode(eh, m);
+        return;
+    }
+    uint8_t *p = EmitReserve(eh, s, 4);
+    const RenderCmdHeader hdr {kOpSetCullMode, static_cast<uint8_t>(m), 0};
+    std::memcpy(p, &hdr, 4);
 }
 void EncSetFrontFace(void *self, void *, uint64_t w) {
-    hm_metal_objc_encoder_set_front_facing_winding(HandleOf(self), w);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    if (w > 255) {
+        FlushStream(eh, s);
+        hm_metal_objc_encoder_set_front_facing_winding(eh, w);
+        return;
+    }
+    uint8_t *p = EmitReserve(eh, s, 4);
+    const RenderCmdHeader hdr {kOpSetFrontFace, static_cast<uint8_t>(w), 0};
+    std::memcpy(p, &hdr, 4);
 }
 void EncSetTriFill(void *self, void *, uint64_t m) {
-    hm_metal_objc_encoder_set_triangle_fill_mode(HandleOf(self), m);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    if (m > 255) {
+        FlushStream(eh, s);
+        hm_metal_objc_encoder_set_triangle_fill_mode(eh, m);
+        return;
+    }
+    uint8_t *p = EmitReserve(eh, s, 4);
+    const RenderCmdHeader hdr {kOpSetTriFill, static_cast<uint8_t>(m), 0};
+    std::memcpy(p, &hdr, 4);
 }
 void EncSetDepthClip(void *self, void *, uint64_t m) {
-    hm_metal_objc_encoder_set_depth_clip_mode(HandleOf(self), m);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    if (m > 255) {
+        FlushStream(eh, s);
+        hm_metal_objc_encoder_set_depth_clip_mode(eh, m);
+        return;
+    }
+    uint8_t *p = EmitReserve(eh, s, 4);
+    const RenderCmdHeader hdr {kOpSetDepthClip, static_cast<uint8_t>(m), 0};
+    std::memcpy(p, &hdr, 4);
 }
 void EncSetBlendColor(void *self, void *, float r, float g, float b, float a) {
-    hm_metal_objc_encoder_set_blend_color(HandleOf(self), r, g, b, a);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    uint8_t *p = EmitReserve(eh, s, 20);
+    const RenderCmdHeader hdr {kOpSetBlendColor, 0, 0};
+    std::memcpy(p, &hdr, 4);
+    std::memcpy(p + 4, &r, 4);
+    std::memcpy(p + 8, &g, 4);
+    std::memcpy(p + 12, &b, 4);
+    std::memcpy(p + 16, &a, 4);
 }
-void EncSetColorStore(void *self, void *, uint64_t a, uint64_t i) { hm_metal_objc_encoder_set_color_store_action(HandleOf(self), a, i); }
-void EncSetDepthStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_set_depth_store_action(HandleOf(self), a); }
-void EncSetStencilStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_set_stencil_store_action(HandleOf(self), a); }
+void EncSetColorStore(void *self, void *, uint64_t a, uint64_t i) {
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    FlushStream(eh, s);
+    hm_metal_objc_encoder_set_color_store_action(eh, a, i);
+}
+void EncSetDepthStore(void *self, void *, uint64_t a) {
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    FlushStream(eh, s);
+    hm_metal_objc_encoder_set_depth_store_action(eh, a);
+}
+void EncSetStencilStore(void *self, void *, uint64_t a) {
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    FlushStream(eh, s);
+    hm_metal_objc_encoder_set_stencil_store_action(eh, a);
+}
 
 bool TryBindDummyMissingVertexBuffer(uint64_t eh, const char *err) {
     if (!err) return false;
@@ -2665,7 +3265,27 @@ void EncDrawBaseInst(void *self, void *, uint64_t prim, uint64_t start, uint64_t
     const uint32_t curPid = CurrentPid();
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
-    const uint64_t eh = HandleOf(self);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    if (__builtin_expect((s->vbufNoCopyMask | s->fbufNoCopyMask) != 0 || s->texNoCopyCount != 0, 0)) {
+        SyncActiveNoCopy(s);
+    }
+    if (prim <= 255 && start <= UINT32_MAX && count <= UINT32_MAX && inst <= UINT32_MAX && baseInst <= UINT32_MAX) {
+        uint8_t *p = EmitReserve(eh, s, 20);
+        const RenderCmdHeader hdr {kOpDraw, static_cast<uint8_t>(prim), 0};
+        const uint32_t s32 = static_cast<uint32_t>(start);
+        const uint32_t c32 = static_cast<uint32_t>(count);
+        const uint32_t i32 = static_cast<uint32_t>(inst);
+        const uint32_t bi32 = static_cast<uint32_t>(baseInst);
+        std::memcpy(p, &hdr, 4);
+        std::memcpy(p + 4, &s32, 4);
+        std::memcpy(p + 8, &c32, 4);
+        std::memcpy(p + 12, &i32, 4);
+        std::memcpy(p + 16, &bi32, 4);
+        return;
+    }
+    FlushStream(eh, s);
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst) == 0) return;
         const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
@@ -2687,9 +3307,32 @@ void EncDrawIdxBase(void *self, void *, uint64_t prim, uint64_t count, uint64_t 
     const uint32_t curPid = CurrentPid();
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
-    const uint64_t eh = HandleOf(self);
-    const uint64_t ib = HandleOf(idxBuf);
+    uint64_t eh = 0;
+    RenderStream *s = nullptr;
+    if (!LookupRenderEncoder(self, eh, s)) return;
+    const uint64_t ib = HandleOfSynced(idxBuf);
     if (!ib) return;
+    if (__builtin_expect((s->vbufNoCopyMask | s->fbufNoCopyMask) != 0 || s->texNoCopyCount != 0, 0)) {
+        SyncActiveNoCopy(s);
+    }
+    if (prim <= 255 && idxType <= UINT16_MAX && count <= UINT32_MAX && inst <= UINT32_MAX &&
+        baseInst <= UINT32_MAX && baseVtx >= INT32_MIN && baseVtx <= INT32_MAX) {
+        uint8_t *p = EmitReserve(eh, s, 36);
+        const RenderCmdHeader hdr {kOpDrawIndexed, static_cast<uint8_t>(prim), static_cast<uint16_t>(idxType)};
+        const uint32_t c32 = static_cast<uint32_t>(count);
+        const uint32_t i32 = static_cast<uint32_t>(inst);
+        const int32_t bv32 = static_cast<int32_t>(baseVtx);
+        const uint32_t bi32 = static_cast<uint32_t>(baseInst);
+        std::memcpy(p, &hdr, 4);
+        std::memcpy(p + 4, &ib, 8);
+        std::memcpy(p + 12, &idxOff, 8);
+        std::memcpy(p + 20, &c32, 4);
+        std::memcpy(p + 24, &i32, 4);
+        std::memcpy(p + 28, &bv32, 4);
+        std::memcpy(p + 32, &bi32, 4);
+        return;
+    }
+    FlushStream(eh, s);
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (hm_metal_objc_encoder_draw_indexed(eh, prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst) == 0) return;
         const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
@@ -2712,7 +3355,49 @@ void EncDrawIdx(void *s, void *, uint64_t p, uint64_t c, uint64_t t, void *b, ui
 void EncEnd(void *self, void *) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbEndUs);
     const uint64_t h = TakeHandle(self, FacadeKind::RenderEncoder);
-    if (h) hm_metal_objc_encoder_end(h);
+    RenderStream *stream = nullptr;
+    {
+        std::lock_guard<std::mutex> slock(g_streamMutex);
+        auto sit = g_activeStreams.find(self);
+        if (sit != g_activeStreams.end()) {
+            stream = sit->second;
+            g_activeStreams.erase(sit);
+        }
+    }
+    if (t_activeRenderEnc.obj == self) {
+        t_activeRenderEnc = {};
+    }
+    if (stream && stream->ownerThreadTag != CurrentThreadTag()) {
+        InvalidateHandleCache(FacadeKind::RenderEncoder);
+    }
+    if (h) {
+        hm_metal_submit_render_stream_and_end(
+            h,
+            (stream && stream->len > 0) ? stream->buf : nullptr,
+            stream ? stream->len : 0);
+    }
+    std::vector<DeferredRustRelease> toRelease;
+    if (stream) {
+        RendererSessionState *sess = stream->ownerSession;
+        const bool counted = stream->countedInSession;
+        stream->countedInSession = false;
+        if (counted && sess) {
+            std::lock_guard<std::mutex> slock(g_streamMutex);
+            auto ssIt = g_sessionStreams.find(sess);
+            if (ssIt != g_sessionStreams.end()) {
+                if (ssIt->second.activeStreamCount > 0) {
+                    --ssIt->second.activeStreamCount;
+                }
+                if (ssIt->second.activeStreamCount == 0 && !ssIt->second.deferredReleases.empty()) {
+                    toRelease.swap(ssIt->second.deferredReleases);
+                }
+            }
+        }
+        PoolReleaseStream(stream);
+    }
+    for (const auto &dr : toRelease) {
+        ReleaseRustHandle(dr.kind, dr.handle);
+    }
 }
 
 // ============================================================================
@@ -3520,6 +4205,9 @@ bool EnsureFacades() {
 extern "C" {
 
 bool hm_ca_renderer_register_default_metal_device() {
+    // Ensure guest x18 (Apple TSD/pthread pointer) is synced before EnsureFacades()/EnsureRuntime()
+    // calls guest dlopen/dlsym/ObjC runtime functions; otherwise third-party apps fault with sigjmp.
+    hm::probe::SyncCurrentGuestX18();
     if (!EnsureFacades()) return false;
     auto &r = R();
     if (!r.defaultDevice) {
@@ -3550,9 +4238,37 @@ bool hm_ca_renderer_flush_metal_layers() {
 void hm_ca_renderer_cleanup_session() {
     hm_gpu_pid_cleanup(CurrentPid());
     auto &r = R();
-    std::lock_guard<std::mutex> lock(r.handleMutex);
-    for (auto &kv : r.handles) ReleaseRustHandle(kv.second.kind, kv.second.handle);
-    r.handles.clear();
+    std::vector<RenderStream *> orphanStreams;
+    std::vector<DeferredRustRelease> toRelease;
+    {
+        std::lock_guard<std::mutex> slock(g_streamMutex);
+        for (auto it = g_activeStreams.begin(); it != g_activeStreams.end(); ) {
+            if (it->second && it->second->ownerSession == &r) {
+                it->second->countedInSession = false;
+                orphanStreams.push_back(it->second);
+                it = g_activeStreams.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (auto ssIt = g_sessionStreams.find(&r); ssIt != g_sessionStreams.end()) {
+            ssIt->second.activeStreamCount = 0;
+            toRelease.swap(ssIt->second.deferredReleases);
+            g_sessionStreams.erase(ssIt);
+        }
+    }
+    for (RenderStream *s : orphanStreams) {
+        PoolReleaseStream(s);
+    }
+    t_activeRenderEnc = {};
+    {
+        std::lock_guard<std::mutex> lock(r.handleMutex);
+        for (auto &kv : r.handles) ReleaseRustHandle(kv.second.kind, kv.second.handle);
+        r.handles.clear();
+    }
+    for (const auto &dr : toRelease) {
+        ReleaseRustHandle(dr.kind, dr.handle);
+    }
     InvalidateHandleCache();
 }
 
@@ -3675,13 +4391,15 @@ void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap) {
     const uint64_t comMs = g_bbCommitUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t setMs = g_bbSetUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t resMs = g_bbResUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
-    if ((encMs || drawMs || endMs || comMs || setMs || resMs) && pos + 1 < cap) {
-        const int w = std::snprintf(buf + pos, cap - pos, "%sbbMs(e=%llu/%llu d=%llu n=%llu c=%llu s=%llu r=%llu)",
+    const uint64_t psoMs = g_bbPsoUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    if ((encMs || drawMs || endMs || comMs || setMs || resMs || psoMs) && pos + 1 < cap) {
+        const int w = std::snprintf(buf + pos, cap - pos, "%sbbMs(e=%llu/%llu d=%llu n=%llu c=%llu s=%llu r=%llu p=%llu)",
             pos ? " " : "",
             (unsigned long long)encMs, (unsigned long long)encRustMs,
             (unsigned long long)drawMs,
             (unsigned long long)endMs, (unsigned long long)comMs,
-            (unsigned long long)setMs, (unsigned long long)resMs);
+            (unsigned long long)setMs, (unsigned long long)resMs,
+            (unsigned long long)psoMs);
         if (w > 0) pos = std::min(cap - 1, pos + static_cast<size_t>(w));
     }
     extern size_t hm_metal_objc_work_counts_delta(char *buf, size_t cap);

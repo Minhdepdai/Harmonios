@@ -3945,7 +3945,632 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
         let encoder = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
             .render_command_encoder(&pass)
             .map_err(|e| e.to_string())?;
-        Ok(owned_handle(encoder))
+        crate::gpu::record_render_pass();
+        Ok(owned_handle(HmRenderEncoder::new(encoder)))
+    })
+}
+
+pub(crate) struct HmRenderEncoder {
+    encoder: RenderCommandEncoder,
+    filter: crate::gpu::bridge::RenderStateFilter,
+}
+
+impl HmRenderEncoder {
+    fn new(encoder: RenderCommandEncoder) -> Self {
+        Self {
+            encoder,
+            filter: crate::gpu::bridge::RenderStateFilter::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FlushTexCache {
+    entries: [(u64, u32); 16],
+    len: usize,
+}
+
+impl FlushTexCache {
+    #[inline]
+    fn lookup_sid(&mut self, tex_handle: u64) -> u32 {
+        for &(h, sid) in &self.entries[..self.len] {
+            if h == tex_handle {
+                return sid;
+            }
+        }
+        let sid = crate::gpu::bridge::lookup_texture_iosurface_id(tex_handle);
+        if self.len < self.entries.len() {
+            self.entries[self.len] = (tex_handle, sid);
+            self.len += 1;
+        }
+        sid
+    }
+}
+
+static DUMMY_ZERO_VERTEX_BUFFER: OnceLock<Mutex<Option<Buffer>>> = OnceLock::new();
+
+fn get_or_create_dummy_zero_vertex_buffer() -> Option<Buffer> {
+    let slot = DUMMY_ZERO_VERTEX_BUFFER.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(buf) = guard.as_ref() {
+        return Some(buf.clone());
+    }
+    let dev = get_or_create_shared_device().ok()?;
+    let opts = ResourceOptions::from_raw(0).ok()?;
+    let buf = dev.new_buffer(65536, opts).ok()?;
+    *guard = Some(buf.clone());
+    Some(buf)
+}
+
+fn try_bind_dummy_missing_vertex_buffer(enc: &mut HmRenderEncoder, err: &str) -> bool {
+    let Some(pos) = err.find("UnboundVertexBuffer") else {
+        return false;
+    };
+    let rest = &err[pos..];
+    let Some(idx_pos) = rest.find("index:") else {
+        return false;
+    };
+    let after = rest[idx_pos + 6..].trim_start();
+    let digits_len = after
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return false;
+    }
+    let Ok(slot) = after[..digits_len].parse::<u32>() else {
+        return false;
+    };
+    if slot > 30 {
+        return false;
+    }
+    let Some(dummy) = get_or_create_dummy_zero_vertex_buffer() else {
+        return false;
+    };
+    if enc.encoder.set_vertex_buffer(Some(&dummy), 0, slot).is_err() {
+        return false;
+    }
+    enc.filter.invalidate_buffer(false, slot as usize);
+    static DUMMY_LOGS: AtomicU64 = AtomicU64::new(0);
+    if DUMMY_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!("RustStream: auto-bound 64KB zero dummy vertex buffer slot={slot}");
+    }
+    true
+}
+
+#[inline]
+fn apply_set_pipeline(enc: &mut HmRenderEncoder, pipeline: u64) -> Result<(), String> {
+    if !enc.filter.should_set_pipeline(pipeline) {
+        return Ok(());
+    }
+    let p = unsafe { handle_ref::<RenderPipelineState>(pipeline, "pipeline")? };
+    enc.encoder
+        .set_render_pipeline_state(p)
+        .map_err(|e| e.to_string())?;
+    enc.filter.record_pipeline(pipeline);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_buffer(
+    enc: &mut HmRenderEncoder,
+    fragment: bool,
+    index: u32,
+    buffer: u64,
+    offset: u64,
+) -> Result<(), String> {
+    if !enc
+        .filter
+        .should_set_buffer(fragment, index as usize, buffer, offset)
+    {
+        return Ok(());
+    }
+    let buf_ref = if buffer == 0 {
+        None
+    } else {
+        Some(unsafe { handle_ref::<Buffer>(buffer, "buffer")? })
+    };
+    let res = if fragment {
+        enc.encoder.set_fragment_buffer(buf_ref, offset, index)
+    } else {
+        enc.encoder.set_vertex_buffer(buf_ref, offset, index)
+    };
+    res.map_err(|e| e.to_string())?;
+    enc.filter
+        .record_buffer(fragment, index as usize, buffer, offset);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_buffer_offset(
+    enc: &mut HmRenderEncoder,
+    fragment: bool,
+    index: u32,
+    offset: u64,
+) -> Result<(), String> {
+    if !enc
+        .filter
+        .should_set_buffer_offset(fragment, index as usize, offset)
+    {
+        return Ok(());
+    }
+    let res = if fragment {
+        enc.encoder.set_fragment_buffer_offset(offset, index)
+    } else {
+        enc.encoder.set_vertex_buffer_offset(offset, index)
+    };
+    res.map_err(|e| e.to_string())?;
+    enc.filter
+        .record_buffer_offset(fragment, index as usize, offset);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_bytes(
+    enc: &mut HmRenderEncoder,
+    fragment: bool,
+    index: u32,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if !enc
+        .filter
+        .should_set_bytes(fragment, index as usize, bytes)
+    {
+        return Ok(());
+    }
+    let res = if fragment {
+        enc.encoder.set_fragment_bytes(bytes, index)
+    } else {
+        enc.encoder.set_vertex_bytes(bytes, index)
+    };
+    res.map_err(|e| e.to_string())?;
+    enc.filter.record_bytes(fragment, index as usize, bytes);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_texture(
+    enc: &mut HmRenderEncoder,
+    fragment: bool,
+    index: u32,
+    texture: u64,
+    sid_cache: Option<&mut FlushTexCache>,
+) -> Result<(), String> {
+    if !enc
+        .filter
+        .should_set_texture(fragment, index as usize, texture)
+    {
+        return Ok(());
+    }
+    let tex_ref = if texture == 0 {
+        None
+    } else {
+        let t = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        // Fast path: Private textures (offscreen blur/backdrop targets) can never
+        // be CPU-written IOSurfaces, so skip texture metadata lookups!
+        if t.storage_mode() != StorageMode::Private {
+            let sid = match sid_cache {
+                Some(cache) => cache.lookup_sid(texture),
+                None => crate::gpu::bridge::lookup_texture_iosurface_id(texture),
+            };
+            if sid != 0 {
+                maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
+            }
+        }
+        Some(t)
+    };
+    let res = if fragment {
+        enc.encoder.set_fragment_texture(tex_ref, index)
+    } else {
+        enc.encoder.set_vertex_texture(tex_ref, index)
+    };
+    res.map_err(|e| e.to_string())?;
+    enc.filter.record_texture(fragment, index as usize, texture);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_sampler(
+    enc: &mut HmRenderEncoder,
+    fragment: bool,
+    index: u32,
+    sampler: u64,
+) -> Result<(), String> {
+    if !enc
+        .filter
+        .should_set_sampler(fragment, index as usize, sampler)
+    {
+        return Ok(());
+    }
+    let samp_ref = if sampler == 0 {
+        None
+    } else {
+        Some(unsafe { handle_ref::<SamplerState>(sampler, "sampler")? })
+    };
+    let res = if fragment {
+        enc.encoder.set_fragment_sampler_state(samp_ref, index)
+    } else {
+        enc.encoder.set_vertex_sampler_state(samp_ref, index)
+    };
+    res.map_err(|e| e.to_string())?;
+    enc.filter.record_sampler(fragment, index as usize, sampler);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_viewport(
+    enc: &mut HmRenderEncoder,
+    origin_x: f64,
+    origin_y: f64,
+    width: f64,
+    height: f64,
+    znear: f64,
+    zfar: f64,
+) -> Result<(), String> {
+    if !enc
+        .filter
+        .should_set_viewport(origin_x, origin_y, width, height, znear, zfar)
+    {
+        return Ok(());
+    }
+    enc.encoder
+        .set_viewport(Viewport::new(
+            origin_x, origin_y, width, height, znear, zfar,
+        ))
+        .map_err(|e| e.to_string())?;
+    enc.filter
+        .record_viewport(origin_x, origin_y, width, height, znear, zfar);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_scissor(
+    enc: &mut HmRenderEncoder,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+) -> Result<(), String> {
+    if !enc.filter.should_set_scissor(x, y, width, height) {
+        return Ok(());
+    }
+    enc.encoder
+        .set_scissor_rect(ScissorRect::new(x, y, width, height))
+        .map_err(|e| e.to_string())?;
+    enc.filter.record_scissor(x, y, width, height);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_depth_stencil(enc: &mut HmRenderEncoder, state: u64) -> Result<(), String> {
+    if !enc.filter.should_set_depth_stencil(state) {
+        return Ok(());
+    }
+    let state_ref = if state == 0 {
+        None
+    } else {
+        Some(unsafe { handle_ref::<DepthStencilState>(state, "depth stencil state")? })
+    };
+    enc.encoder
+        .set_depth_stencil_state(state_ref)
+        .map_err(|e| e.to_string())?;
+    enc.filter.record_depth_stencil(state);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_stencil_ref(enc: &mut HmRenderEncoder, front: u32, back: u32) {
+    if !enc.filter.should_set_stencil_ref(front, back) {
+        return;
+    }
+    enc.encoder.set_stencil_reference_values(front, back);
+    enc.filter.record_stencil_ref(front, back);
+}
+
+#[inline]
+fn apply_set_cull_mode(enc: &mut HmRenderEncoder, mode: u64) -> Result<(), String> {
+    if !enc.filter.should_set_cull_mode(mode) {
+        return Ok(());
+    }
+    let parsed = CullMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    enc.encoder.set_cull_mode(parsed);
+    enc.filter.record_cull_mode(mode);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_front_face(enc: &mut HmRenderEncoder, winding: u64) -> Result<(), String> {
+    if !enc.filter.should_set_front_face(winding) {
+        return Ok(());
+    }
+    let parsed = Winding::try_from(u32::try_from(winding).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    enc.encoder.set_front_facing_winding(parsed);
+    enc.filter.record_front_face(winding);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_triangle_fill(enc: &mut HmRenderEncoder, mode: u64) -> Result<(), String> {
+    if !enc.filter.should_set_triangle_fill(mode) {
+        return Ok(());
+    }
+    let parsed = TriangleFillMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    enc.encoder
+        .set_triangle_fill_mode(parsed)
+        .map_err(|e| e.to_string())?;
+    enc.filter.record_triangle_fill(mode);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_depth_clip(enc: &mut HmRenderEncoder, mode: u64) -> Result<(), String> {
+    if !enc.filter.should_set_depth_clip(mode) {
+        return Ok(());
+    }
+    let parsed = DepthClipMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    enc.encoder
+        .set_depth_clip_mode(parsed)
+        .map_err(|e| e.to_string())?;
+    enc.filter.record_depth_clip(mode);
+    Ok(())
+}
+
+#[inline]
+fn apply_set_blend_color(enc: &mut HmRenderEncoder, r: f32, g: f32, b: f32, a: f32) {
+    if !enc.filter.should_set_blend_color(r, g, b, a) {
+        return;
+    }
+    enc.encoder.set_blend_color(r, g, b, a);
+    enc.filter.record_blend_color(r, g, b, a);
+}
+
+#[inline]
+fn apply_draw(
+    enc: &mut HmRenderEncoder,
+    primitive_type: u64,
+    vertex_start: u64,
+    vertex_count: u64,
+    instance_count: u64,
+    base_instance: u64,
+    with_dummy_retry: bool,
+) -> Result<(), String> {
+    let primitive_type =
+        PrimitiveType::try_from(u32::try_from(primitive_type).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let vertex_start = u32::try_from(vertex_start).map_err(|e| e.to_string())?;
+    let vertex_count = u32::try_from(vertex_count).map_err(|e| e.to_string())?;
+    let instance_count = u32::try_from(instance_count).map_err(|e| e.to_string())?;
+    let base_instance = u32::try_from(base_instance).map_err(|e| e.to_string())?;
+    let max_attempts = if with_dummy_retry { 5 } else { 1 };
+    for attempt in 0..max_attempts {
+        match enc.encoder.draw_primitives(
+            primitive_type,
+            vertex_start,
+            vertex_count,
+            instance_count,
+            base_instance,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                if with_dummy_retry
+                    && attempt + 1 < max_attempts
+                    && try_bind_dummy_missing_vertex_buffer(enc, &msg)
+                {
+                    continue;
+                }
+                return Err(msg);
+            }
+        }
+    }
+    unreachable!()
+}
+
+#[inline]
+fn apply_draw_indexed(
+    enc: &mut HmRenderEncoder,
+    primitive_type: u64,
+    index_count: u64,
+    index_type: u64,
+    index_buffer: u64,
+    index_buffer_offset: u64,
+    instance_count: u64,
+    base_vertex: i64,
+    base_instance: u64,
+    with_dummy_retry: bool,
+) -> Result<(), String> {
+    let primitive_type =
+        PrimitiveType::try_from(u32::try_from(primitive_type).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let index_count = u32::try_from(index_count).map_err(|e| e.to_string())?;
+    let index_type = IndexType::try_from(u32::try_from(index_type).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let index_buffer = unsafe { handle_ref::<Buffer>(index_buffer, "index buffer")? };
+    let instance_count = u32::try_from(instance_count).map_err(|e| e.to_string())?;
+    let base_vertex = i32::try_from(base_vertex).map_err(|e| e.to_string())?;
+    let base_instance = u32::try_from(base_instance).map_err(|e| e.to_string())?;
+    let max_attempts = if with_dummy_retry { 5 } else { 1 };
+    for attempt in 0..max_attempts {
+        match enc.encoder.draw_indexed_primitives(
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            instance_count,
+            base_vertex,
+            base_instance,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                if with_dummy_retry
+                    && attempt + 1 < max_attempts
+                    && try_bind_dummy_missing_vertex_buffer(enc, &msg)
+                {
+                    continue;
+                }
+                return Err(msg);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn decode_and_execute_stream(enc: &mut HmRenderEncoder, stream: &[u8]) -> Result<(), String> {
+    use crate::gpu::bridge::{RenderCommand, RenderStreamIter};
+    let mut sid_cache = FlushTexCache::default();
+    let mut draw_count = 0u64;
+    for item in RenderStreamIter::new(stream) {
+        let cmd = item?;
+        let res = match cmd {
+            RenderCommand::SetPipeline { pipeline } => apply_set_pipeline(enc, pipeline),
+            RenderCommand::SetBuffer {
+                fragment,
+                index,
+                buffer,
+                offset,
+            } => apply_set_buffer(enc, fragment, index, buffer, offset),
+            RenderCommand::SetBufferOffset {
+                fragment,
+                index,
+                offset,
+            } => apply_set_buffer_offset(enc, fragment, index, offset),
+            RenderCommand::SetBytes {
+                fragment,
+                index,
+                bytes,
+            } => apply_set_bytes(enc, fragment, index, bytes),
+            RenderCommand::SetTexture {
+                fragment,
+                index,
+                texture,
+            } => apply_set_texture(enc, fragment, index, texture, Some(&mut sid_cache)),
+            RenderCommand::SetSampler {
+                fragment,
+                index,
+                sampler,
+            } => apply_set_sampler(enc, fragment, index, sampler),
+            RenderCommand::SetViewport {
+                ox,
+                oy,
+                w,
+                h,
+                zn,
+                zf,
+            } => apply_set_viewport(enc, ox, oy, w, h, zn, zf),
+            RenderCommand::SetScissor { x, y, w, h } => apply_set_scissor(enc, x, y, w, h),
+            RenderCommand::SetBlendColor { r, g, b, a } => {
+                apply_set_blend_color(enc, r, g, b, a);
+                Ok(())
+            }
+            RenderCommand::SetDepthStencil { depth_stencil } => {
+                apply_set_depth_stencil(enc, depth_stencil)
+            }
+            RenderCommand::SetStencilRef { front, back } => {
+                apply_set_stencil_ref(enc, front, back);
+                Ok(())
+            }
+            RenderCommand::SetCullMode { mode } => apply_set_cull_mode(enc, mode),
+            RenderCommand::SetFrontFace { winding } => apply_set_front_face(enc, winding),
+            RenderCommand::SetTriangleFill { mode } => apply_set_triangle_fill(enc, mode),
+            RenderCommand::SetDepthClip { mode } => apply_set_depth_clip(enc, mode),
+            RenderCommand::Draw {
+                prim,
+                start,
+                count,
+                instances,
+                base_instance,
+            } => {
+                draw_count += 1;
+                apply_draw(enc, prim, start, count, instances, base_instance, true)
+            }
+            RenderCommand::DrawIndexed {
+                prim,
+                count,
+                index_type,
+                index_buffer,
+                index_buffer_offset,
+                instances,
+                base_vertex,
+                base_instance,
+            } => {
+                draw_count += 1;
+                apply_draw_indexed(
+                    enc,
+                    prim,
+                    count,
+                    index_type,
+                    index_buffer,
+                    index_buffer_offset,
+                    instances,
+                    base_vertex,
+                    base_instance,
+                    true,
+                )
+            }
+        };
+        if let Err(err) = res {
+            static CMD_ERR_LOGS: AtomicU64 = AtomicU64::new(0);
+            if CMD_ERR_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+                eprintln!("RustStream command error: {err}");
+            }
+            set_error(err);
+        }
+    }
+    for _ in 0..draw_count {
+        crate::gpu::record_draw();
+    }
+    Ok(())
+}
+
+/// Submit a C++ flat binary render command stream onto a live `encoder_handle`.
+/// Preserves state tracking across mid-pass flushes.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_submit_render_stream(
+    encoder_handle: u64,
+    stream_ptr: *const u8,
+    stream_len: usize,
+) -> bool {
+    protect(false, || {
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder_handle, "render encoder")? };
+        if stream_len == 0 {
+            return Ok(true);
+        }
+        if stream_ptr.is_null() {
+            return Err("null render stream pointer".into());
+        }
+        let stream = unsafe { std::slice::from_raw_parts(stream_ptr, stream_len) };
+        decode_and_execute_stream(enc, stream)?;
+        Ok(true)
+    })
+}
+
+/// Single-shot flush + `endEncoding` at the end of a render pass. Always consumes `encoder_handle`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_submit_render_stream_and_end(
+    encoder_handle: u64,
+    stream_ptr: *const u8,
+    stream_len: usize,
+) -> bool {
+    protect(false, || {
+        if encoder_handle == 0 || encoder_handle > usize::MAX as u64 {
+            return Err(format!("invalid render encoder handle {encoder_handle:#x}"));
+        }
+        let mut enc = unsafe { Box::from_raw(encoder_handle as usize as *mut HmRenderEncoder) };
+        if stream_len > 0 {
+            if stream_ptr.is_null() {
+                return Err("null render stream pointer".into());
+            }
+            let stream = unsafe { std::slice::from_raw_parts(stream_ptr, stream_len) };
+            decode_and_execute_stream(&mut enc, stream)?;
+        }
+        enc.encoder.end_encoding().map_err(|e| e.to_string())?;
+        Ok(true)
     })
 }
 
@@ -3953,7 +4578,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_release(encoder: u64) {
     protect((), || {
-        unsafe { release_handle::<RenderCommandEncoder>(encoder) };
+        unsafe { release_handle::<HmRenderEncoder>(encoder) };
         Ok(())
     });
 }
@@ -3961,10 +4586,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_release(encoder: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 {
     protect(1, || {
-        let pipeline = unsafe { handle_ref::<RenderPipelineState>(pipeline, "pipeline")? };
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_render_pipeline_state(pipeline)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_pipeline(enc, pipeline)?;
         Ok(0)
     })
 }
@@ -3978,19 +4601,9 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_buffer(
     fragment: u64,
 ) -> i32 {
     protect(1, || {
-        let buffer = if buffer == 0 {
-            None
-        } else {
-            Some(unsafe { handle_ref::<Buffer>(buffer, "buffer")? })
-        };
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
-        let encoder = unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? };
-        if fragment != 0 {
-            encoder.set_fragment_buffer(buffer, offset, index)
-        } else {
-            encoder.set_vertex_buffer(buffer, offset, index)
-        }
-        .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_buffer(enc, fragment != 0, index, buffer, offset)?;
         Ok(0)
     })
 }
@@ -4007,24 +4620,9 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_fragment_texture(
     index: u64,
 ) -> i32 {
     protect(1, || {
-        let texture = if texture == 0 {
-            None
-        } else {
-            let t = unsafe { handle_ref::<Texture>(texture, "texture")? };
-            // Fast path: Private textures (offscreen blur/backdrop targets) can never
-            // be CPU-written IOSurfaces, so skip 5 mutex lookups per setFragmentTexture!
-            if t.storage_mode() != StorageMode::Private {
-                let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(texture);
-                if sid != 0 {
-                    maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
-                }
-            }
-            Some(t)
-        };
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_fragment_texture(texture, index)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_texture(enc, true, index, texture, None)?;
         Ok(0)
     })
 }
@@ -4033,16 +4631,17 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_fragment_texture(
 pub unsafe extern "C" fn hm_metal_objc_probe_bind_target_copy(encoder: u64, texture: u64) -> i32 {
     use metal2vulkan::metal::{BarrierScope, RenderStages};
     protect(1, || {
-        let texture = unsafe { handle_ref::<Texture>(texture, "texture")? };
-        let encoder = unsafe { handle_mut::<RenderCommandEncoder>(encoder, "encoder")? };
-        encoder.memory_barrier_with_scope(
+        let tex_ref = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "encoder")? };
+        enc.encoder.memory_barrier_with_scope(
             BarrierScope::RENDER_TARGETS,
             RenderStages::FRAGMENT,
             RenderStages::FRAGMENT,
         );
-        encoder
-            .set_fragment_texture(Some(texture), 31)
+        enc.encoder
+            .set_fragment_texture(Some(tex_ref), 31)
             .map_err(|e| e.to_string())?;
+        enc.filter.record_texture(true, 31, texture);
         Ok(0)
     })
 }
@@ -4058,15 +4657,9 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_fragment_sampler(
     index: u64,
 ) -> i32 {
     protect(1, || {
-        let sampler = if sampler == 0 {
-            None
-        } else {
-            Some(unsafe { handle_ref::<SamplerState>(sampler, "sampler")? })
-        };
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_fragment_sampler_state(sampler, index)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_sampler(enc, true, index, sampler)?;
         Ok(0)
     })
 }
@@ -4082,11 +4675,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_viewport(
     zfar: f64,
 ) -> i32 {
     protect(1, || {
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_viewport(Viewport::new(
-                origin_x, origin_y, width, height, znear, zfar,
-            ))
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_viewport(enc, origin_x, origin_y, width, height, znear, zfar)?;
         Ok(0)
     })
 }
@@ -4101,22 +4691,17 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw(
     base_instance: u64,
 ) -> i32 {
     protect(1, || {
-        let primitive_type =
-            PrimitiveType::try_from(u32::try_from(primitive_type).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        let vertex_start = u32::try_from(vertex_start).map_err(|e| e.to_string())?;
-        let vertex_count = u32::try_from(vertex_count).map_err(|e| e.to_string())?;
-        let instance_count = u32::try_from(instance_count).map_err(|e| e.to_string())?;
-        let base_instance = u32::try_from(base_instance).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .draw_primitives(
-                primitive_type,
-                vertex_start,
-                vertex_count,
-                instance_count,
-                base_instance,
-            )
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_draw(
+            enc,
+            primitive_type,
+            vertex_start,
+            vertex_count,
+            instance_count,
+            base_instance,
+            false,
+        )?;
+        crate::gpu::record_draw();
         Ok(0)
     })
 }
@@ -4129,8 +4714,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_end(encoder: u64) -> i32 {
         if encoder == 0 || encoder > usize::MAX as u64 {
             return Err(format!("invalid render encoder handle {encoder:#x}"));
         }
-        let encoder = unsafe { Box::from_raw(encoder as usize as *mut RenderCommandEncoder) };
-        (*encoder).end_encoding().map_err(|e| e.to_string())?;
+        let enc = unsafe { Box::from_raw(encoder as usize as *mut HmRenderEncoder) };
+        enc.encoder.end_encoding().map_err(|e| e.to_string())?;
         Ok(0)
     })
 }
@@ -4144,9 +4729,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_scissor(
     height: u64,
 ) -> i32 {
     protect(1, || {
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_scissor_rect(ScissorRect::new(x, y, width, height))
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_scissor(enc, x, y, width, height)?;
         Ok(0)
     })
 }
@@ -4160,13 +4744,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_buffer_offset(
 ) -> i32 {
     protect(1, || {
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
-        let encoder = unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? };
-        if fragment != 0 {
-            encoder.set_fragment_buffer_offset(offset, index)
-        } else {
-            encoder.set_vertex_buffer_offset(offset, index)
-        }
-        .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_buffer_offset(enc, fragment != 0, index, offset)?;
         Ok(0)
     })
 }
@@ -4184,28 +4763,20 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw_indexed(
     base_instance: u64,
 ) -> i32 {
     protect(1, || {
-        let primitive_type =
-            PrimitiveType::try_from(u32::try_from(primitive_type).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        let index_count = u32::try_from(index_count).map_err(|e| e.to_string())?;
-        let index_type = IndexType::try_from(u32::try_from(index_type).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        let index_buffer = unsafe { handle_ref::<Buffer>(index_buffer, "index buffer")? };
-        let instance_count = u32::try_from(instance_count).map_err(|e| e.to_string())?;
-        let base_vertex = i32::try_from(base_vertex).map_err(|e| e.to_string())?;
-        let base_instance = u32::try_from(base_instance).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .draw_indexed_primitives(
-                primitive_type,
-                index_count,
-                index_type,
-                index_buffer,
-                index_buffer_offset,
-                instance_count,
-                base_vertex,
-                base_instance,
-            )
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_draw_indexed(
+            enc,
+            primitive_type,
+            index_count,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            instance_count,
+            base_vertex,
+            base_instance,
+            false,
+        )?;
+        crate::gpu::record_draw();
         Ok(0)
     })
 }
@@ -4995,7 +5566,8 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder_ex(
         let encoder = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
             .render_command_encoder(&pass)
             .map_err(|e| e.to_string())?;
-        Ok(owned_handle(encoder))
+        crate::gpu::record_render_pass();
+        Ok(owned_handle(HmRenderEncoder::new(encoder)))
     })
 }
 
@@ -5018,13 +5590,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_bytes(
             unsafe { std::slice::from_raw_parts(bytes, len) }
         };
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
-        let encoder = unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? };
-        if fragment != 0 {
-            encoder.set_fragment_bytes(slice, index)
-        } else {
-            encoder.set_vertex_bytes(slice, index)
-        }
-        .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_bytes(enc, fragment != 0, index, slice)?;
         Ok(0)
     })
 }
@@ -5036,24 +5603,9 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_vertex_texture(
     index: u64,
 ) -> i32 {
     protect(1, || {
-        let texture = if texture == 0 {
-            None
-        } else {
-            let t = unsafe { handle_ref::<Texture>(texture, "texture")? };
-            // Fast path: Private textures (offscreen blur/backdrop targets) can never
-            // be CPU-written IOSurfaces, so skip 5 mutex lookups per setFragmentTexture!
-            if t.storage_mode() != StorageMode::Private {
-                let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(texture);
-                if sid != 0 {
-                    maybe_sync_cpu_iosurface_to_texture(sid, t, texture);
-                }
-            }
-            Some(t)
-        };
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_vertex_texture(texture, index)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_texture(enc, false, index, texture, None)?;
         Ok(0)
     })
 }
@@ -5065,15 +5617,9 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_vertex_sampler(
     index: u64,
 ) -> i32 {
     protect(1, || {
-        let sampler = if sampler == 0 {
-            None
-        } else {
-            Some(unsafe { handle_ref::<SamplerState>(sampler, "sampler")? })
-        };
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_vertex_sampler_state(sampler, index)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_sampler(enc, false, index, sampler)?;
         Ok(0)
     })
 }
@@ -5084,14 +5630,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_depth_stencil_state(
     state: u64,
 ) -> i32 {
     protect(1, || {
-        let state = if state == 0 {
-            None
-        } else {
-            Some(unsafe { handle_ref::<DepthStencilState>(state, "depth stencil state")? })
-        };
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_depth_stencil_state(state)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_depth_stencil(enc, state)?;
         Ok(0)
     })
 }
@@ -5102,8 +5642,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_reference_value(
     value: u32,
 ) -> i32 {
     protect(1, || {
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_stencil_reference_value(value);
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_stencil_ref(enc, value, value);
         Ok(0)
     })
 }
@@ -5115,8 +5655,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_reference_values(
     back: u32,
 ) -> i32 {
     protect(1, || {
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_stencil_reference_values(front, back);
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_stencil_ref(enc, front, back);
         Ok(0)
     })
 }
@@ -5124,10 +5664,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_reference_values(
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_set_cull_mode(encoder: u64, mode: u64) -> i32 {
     protect(1, || {
-        let mode = CullMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_cull_mode(mode);
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_cull_mode(enc, mode)?;
         Ok(0)
     })
 }
@@ -5138,10 +5676,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_front_facing_winding(
     winding: u64,
 ) -> i32 {
     protect(1, || {
-        let winding = Winding::try_from(u32::try_from(winding).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_front_facing_winding(winding);
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_front_face(enc, winding)?;
         Ok(0)
     })
 }
@@ -5152,11 +5688,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_triangle_fill_mode(
     mode: u64,
 ) -> i32 {
     protect(1, || {
-        let mode = TriangleFillMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_triangle_fill_mode(mode)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_triangle_fill(enc, mode)?;
         Ok(0)
     })
 }
@@ -5167,11 +5700,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_depth_clip_mode(
     mode: u64,
 ) -> i32 {
     protect(1, || {
-        let mode = DepthClipMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_depth_clip_mode(mode)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_depth_clip(enc, mode)?;
         Ok(0)
     })
 }
@@ -5185,8 +5715,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_blend_color(
     alpha: f32,
 ) -> i32 {
     protect(1, || {
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
-            .set_blend_color(red, green, blue, alpha);
+        let enc = unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? };
+        apply_set_blend_color(enc, red, green, blue, alpha);
         Ok(0)
     })
 }
@@ -5628,7 +6158,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_color_store_action(
     protect(1, || {
         let parsed = StoreAction::from_raw(action).map_err(|e| e.to_string())?;
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+        unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? }
+            .encoder
             .set_color_store_action(parsed, idx)
             .map_err(|e| e.to_string())?;
         Ok(0)
@@ -5642,7 +6173,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_depth_store_action(
 ) -> i32 {
     protect(1, || {
         let parsed = StoreAction::from_raw(action).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+        unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? }
+            .encoder
             .set_depth_store_action(parsed)
             .map_err(|e| e.to_string())?;
         Ok(0)
@@ -5656,7 +6188,8 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_store_action(
 ) -> i32 {
     protect(1, || {
         let parsed = StoreAction::from_raw(action).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+        unsafe { handle_mut::<HmRenderEncoder>(encoder, "render encoder")? }
+            .encoder
             .set_stencil_store_action(parsed)
             .map_err(|e| e.to_string())?;
         Ok(0)

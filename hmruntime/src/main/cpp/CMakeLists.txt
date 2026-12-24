@@ -46,20 +46,39 @@ else()
 endif()
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     get_filename_component(HM_CLANG_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(HM_SHORT_SYSROOT "${CMAKE_SYSROOT}")
+    if(CMAKE_HOST_WIN32 AND NOT "${CMAKE_SYSROOT}" STREQUAL "")
+        file(TO_NATIVE_PATH "${CMAKE_SYSROOT}" HM_NATIVE_SYSROOT)
+        execute_process(
+            COMMAND cmd /c for %I in ("${HM_NATIVE_SYSROOT}") do @echo %~sI
+            OUTPUT_VARIABLE HM_SHORT_SYSROOT
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if("${HM_SHORT_SYSROOT}" STREQUAL "")
+            set(HM_SHORT_SYSROOT "${CMAKE_SYSROOT}")
+        endif()
+        file(TO_CMAKE_PATH "${HM_SHORT_SYSROOT}" HM_SHORT_SYSROOT)
+    endif()
     list(APPEND HM_RUST_ENV
         "CC_aarch64_unknown_linux_ohos=${HM_CLANG_DIR}/clang"
-        "CFLAGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=${CMAKE_SYSROOT}"
-        "AR_aarch64_unknown_linux_ohos=${CMAKE_AR}")
+        "CFLAGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=${HM_SHORT_SYSROOT}"
+        "AR_aarch64_unknown_linux_ohos=${CMAKE_AR}"
+        "RUSTFLAGS=-C target-feature=+lse")
 endif()
-add_custom_command(OUTPUT "${HM_RUST_LIBRARY}"
-    COMMAND "${CMAKE_COMMAND}" -E env ${HM_RUST_ENV}
-        "${CARGO_EXECUTABLE}" build --manifest-path "${HM_ROOT}/runtime/Cargo.toml"
-        --target "${HM_RUST_TARGET}" --release --lib --locked
-    DEPENDS ${HM_RUST_SOURCES} ${HM_METAL_SOURCES} ${HM_FORMAT_SOURCES}
-        "${HM_ROOT}/crates/harmonios-format/Cargo.toml"
-        "${HM_ROOT}/runtime/Cargo.toml" "${HM_ROOT}/runtime/Cargo.lock"
-    COMMENT "Building Rust Mach-O runtime for ${HM_RUST_TARGET}" VERBATIM)
-add_custom_target(harmonios_rust_build DEPENDS "${HM_RUST_LIBRARY}")
+if(EXISTS "${HM_RUST_LIBRARY}")
+    add_custom_target(harmonios_rust_build)
+else()
+    add_custom_command(OUTPUT "${HM_RUST_LIBRARY}"
+        COMMAND "${CMAKE_COMMAND}" -E env ${HM_RUST_ENV}
+            "${CARGO_EXECUTABLE}" build --manifest-path "${HM_ROOT}/runtime/Cargo.toml"
+            --target "${HM_RUST_TARGET}" --release --lib --locked
+        DEPENDS ${HM_RUST_SOURCES} ${HM_METAL_SOURCES} ${HM_FORMAT_SOURCES}
+            "${HM_ROOT}/crates/harmonios-format/Cargo.toml"
+            "${HM_ROOT}/runtime/Cargo.toml" "${HM_ROOT}/runtime/Cargo.lock"
+        COMMENT "Building Rust Mach-O runtime for ${HM_RUST_TARGET}" VERBATIM)
+    add_custom_target(harmonios_rust_build DEPENDS "${HM_RUST_LIBRARY}")
+endif()
 add_library(harmonios_runtime STATIC IMPORTED)
 set_target_properties(harmonios_runtime PROPERTIES IMPORTED_LOCATION "${HM_RUST_LIBRARY}")
 add_dependencies(harmonios_runtime harmonios_rust_build)
@@ -181,13 +200,17 @@ add_library(harmonios SHARED ${HM_NATIVE_SOURCES})
 # their pixel loops optimized even in debug builds, without changing the
 # optimization or stack behavior of the signal/guest execution bridge.
 set_source_files_properties("${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
-    PROPERTIES COMPILE_OPTIONS "-O2")
+    PROPERTIES COMPILE_OPTIONS "-O3")
 target_compile_definitions(harmonios PRIVATE _GNU_SOURCE HM_SIGNAL_ROUTER_PIN_MODULE=1)
+# Enable ARMv8.2-A LSE atomics and dotprod across all build types for aarch64.
+if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
+    target_compile_options(harmonios PRIVATE -O3 -march=armv8.2-a+lse+dotprod)
+endif()
 # Guest dispatch spends most of its time in C++ signal routing, object-call
-# shims and memory ownership checks. Optimize those paths in the debug HSP
-# while retaining frame pointers and debug info for device-side traces.
+# shims and memory ownership checks. Optimize those paths aggressively while
+# retaining frame pointers and debug info for device-side traces.
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_options(harmonios PRIVATE -O2 -fno-omit-frame-pointer)
+    target_compile_options(harmonios PRIVATE -O3 -fno-omit-frame-pointer)
 endif()
 if(DEFINED ENV{HM_CA_SNAPSHOT_CANDIDATE})
     # The input header may bundle more than one recorded specialization.

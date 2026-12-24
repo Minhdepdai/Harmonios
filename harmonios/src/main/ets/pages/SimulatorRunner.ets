@@ -397,6 +397,22 @@ struct SimulatorRunner {
     }
   }
 
+  private scaledRenderWidthPx(): number {
+    return Math.max(320, Math.round(this.surfaceWidthPx * 0.75));
+  }
+
+  private scaledRenderHeightPx(): number {
+    return Math.max(480, Math.round(this.surfaceHeightPx * 0.75));
+  }
+
+  private scaledRenderPixelRatio(): number {
+    return Math.max(1.5, Number((this.pixelRatio * 0.75).toFixed(2)));
+  }
+
+  private scaledRenderPpi(): number {
+    return Math.max(160, Math.round(this.displayPpi * 0.75));
+  }
+
   private readHostDisplayMetrics(): void {
     try {
       const d = display.getDefaultDisplaySync();
@@ -507,14 +523,16 @@ struct SimulatorRunner {
 
     if (this.surfaceId.length > 0) {
       this.runtime.setActiveProjectedWindow?.(0);
+      const rw = this.scaledRenderWidthPx();
+      const rh = this.scaledRenderHeightPx();
       const attachRes = this.runtime.attachRenderSurface(
         this.surfaceId,
-        this.surfaceWidthPx,
-        this.surfaceHeightPx,
-        this.pixelRatio
+        rw,
+        rh,
+        this.scaledRenderPixelRatio()
       );
-      hilog.info(DOMAIN, TAG, 'Attached simulator XComponent surface=%{public}s %{public}dx%{public}d ok=%{public}s',
-        this.surfaceId, this.surfaceWidthPx, this.surfaceHeightPx, String(attachRes.success));
+      hilog.info(DOMAIN, TAG, 'Attached simulator XComponent surface=%{public}s %{public}dx%{public}d (raw %{public}dx%{public}d) ok=%{public}s',
+        this.surfaceId, rw, rh, this.surfaceWidthPx, this.surfaceHeightPx, String(attachRes.success));
     }
 
     if (this.simulatorStarted) {
@@ -541,9 +559,9 @@ struct SimulatorRunner {
     const res = startFn(
       iosRoot,
       filesDir,
-      this.surfaceWidthPx,
-      this.surfaceHeightPx,
-      this.displayPpi,
+      this.scaledRenderWidthPx(),
+      this.scaledRenderHeightPx(),
+      this.scaledRenderPpi(),
       120
     );
     if (!res.success) {
@@ -873,9 +891,9 @@ struct SimulatorRunner {
       if (this.runtime && this.surfaceId.length > 0) {
         this.runtime.attachRenderSurface(
           this.surfaceId,
-          this.surfaceWidthPx,
-          this.surfaceHeightPx,
-          this.pixelRatio
+          this.scaledRenderWidthPx(),
+          this.scaledRenderHeightPx(),
+          this.scaledRenderPixelRatio()
         );
       }
     }
@@ -1250,6 +1268,8 @@ struct SimulatorRunner {
       })
       .width('100%')
       .height('100%')
+      .borderRadius(26)
+      .clip(true)
       .backgroundColor('#000000')
   }
 
@@ -1493,6 +1513,7 @@ struct SimulatorRunner {
       }
       .width('100%')
       .height('100%')
+      .padding({ left: 16, right: 16, top: 24, bottom: 28 })
       .backgroundColor('#000000')
       .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
         [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])

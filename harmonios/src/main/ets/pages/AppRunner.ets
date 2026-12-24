@@ -3,7 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { display, uiMaterial, window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 
@@ -887,6 +887,7 @@ struct AppRunner {
         const preLandscape = await this.preOrientFromInfoPlist(appDirectory);
         hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed');
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
+          dataRoot: `${context.getApplicationContext().filesDir}/guest-data/${manifest.bundleId}`,
           id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight,
           pixelRatio: this.getUIContext().vp2px(1),
           top: preLandscape ? 0 : this.safeTop,
@@ -948,6 +949,18 @@ struct AppRunner {
     }
   }
 
+  private scaledRenderWidthPx(rawWidth: number): number {
+    return Math.max(320, Math.round(rawWidth * 0.75));
+  }
+
+  private scaledRenderHeightPx(rawHeight: number): number {
+    return Math.max(480, Math.round(rawHeight * 0.75));
+  }
+
+  private scaledRenderPixelRatio(rawPixelRatio: number): number {
+    return Math.max(1.5, Number((rawPixelRatio * 0.75).toFixed(2)));
+  }
+
   private attachRenderSurface(force: boolean = false): void {
     if (!this.surfaceReady) return;
     try {
@@ -959,9 +972,12 @@ struct AppRunner {
       if (!force && surfaceId === this.surfaceId && width === this.surfaceWidth && height === this.surfaceHeight) return;
       const runtime = this.ensureRuntime();
       const pixelRatio = this.getUIContext().vp2px(1);
+      const renderW = this.scaledRenderWidthPx(width);
+      const renderH = this.scaledRenderHeightPx(height);
+      const renderPr = this.scaledRenderPixelRatio(pixelRatio);
       if (this.isProjectedMode) {
         if (this.projectedHandle === 0) {
-          const handle = runtime.createProjectedWindow?.(surfaceId, width, height, pixelRatio) ?? 0;
+          const handle = runtime.createProjectedWindow?.(surfaceId, renderW, renderH, renderPr) ?? 0;
           if (handle <= 0) {
             this.rendererStatus = '投影窗口初始化失败';
             return;
@@ -969,11 +985,11 @@ struct AppRunner {
           this.projectedHandle = handle;
           if (this.projectedPid > 0) {
             const attached = runtime.attachIosSimulatorAppWindow?.(this.projectedPid, handle, this.projectedBundleId) ?? false;
-            hilog.info(0x484d, 'AppRunner', 'Projected window pid=%{public}d handle=%{public}d attached=%{public}s',
-              this.projectedPid, handle, String(attached));
+            hilog.info(0x484d, 'AppRunner', 'Projected window pid=%{public}d handle=%{public}d attached=%{public}s (%{public}dx%{public}d raw=%{public}dx%{public}d)',
+              this.projectedPid, handle, String(attached), renderW, renderH, width, height);
           }
         } else {
-          runtime.attachGuestSessionSurface(this.projectedHandle, surfaceId, width, height, pixelRatio);
+          runtime.attachGuestSessionSurface(this.projectedHandle, surfaceId, renderW, renderH, renderPr);
         }
         this.surfaceId = surfaceId;
         this.surfaceWidth = width;
@@ -994,14 +1010,15 @@ struct AppRunner {
         return;
       }
       const result = this.managedHandle > 0 ?
-        runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, width, height, pixelRatio) :
-        runtime.attachRenderSurface(surfaceId, width, height, pixelRatio);
+        runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, renderW, renderH, renderPr) :
+        runtime.attachRenderSurface(surfaceId, renderW, renderH, renderPr);
       if (!result.success) {
         this.rendererStatus = `表面初始化失败: ${result.status}`;
       } else if (!this.launchStarted) {
         this.rendererStatus = '加载应用配置';
       }
-      hilog.info(0x484d, 'AppRunner', 'attachRenderSurface: %{public}s (%{public}d x %{public}d)', result.status, width, height);
+      hilog.info(0x484d, 'AppRunner', 'attachRenderSurface: %{public}s (%{public}dx%{public}d, raw %{public}dx%{public}d)',
+        result.status, renderW, renderH, width, height);
       if (result.success) {
         this.surfaceId = surfaceId;
         this.surfaceWidth = width;
@@ -1079,6 +1096,8 @@ struct AppRunner {
       })
         .width('100%')
         .height('100%')
+        .borderRadius(26)
+        .clip(true)
         .onLoad(() => {
           this.surfaceReady = true;
           this.attachRenderSurface();
@@ -1243,6 +1262,7 @@ struct AppRunner {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
+    .padding({ left: 16, right: 16, top: 24, bottom: 28 })
+    .backgroundColor(this.frameVisible ? '#000000' : $r('sys.color.ohos_id_color_sub_background'))
   }
 }

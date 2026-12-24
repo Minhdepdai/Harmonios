@@ -227,13 +227,28 @@ fn open_file(path: &str, nofollow: bool) -> Result<std::fs::File, &'static str> 
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         const O_NOFOLLOW_FLAG: i32 = 0x0100;
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(all(not(any(target_os = "macos", target_os = "ios")), target_arch = "aarch64"))]
+        const O_NOFOLLOW_FLAG: i32 = 0o100000;
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "aarch64")))]
         const O_NOFOLLOW_FLAG: i32 = 0x20000;
         options.custom_flags(O_NOFOLLOW_FLAG);
     }
     #[cfg(not(unix))]
     let _ = nofollow;
-    options.open(path).map_err(|_| "code-signature-open-failed")
+    match options.open(path) {
+        Ok(f) => Ok(f),
+        Err(e) => {
+            eprintln!("code_signature open_file failed path={} nofollow={} err={:?}", path, nofollow, e);
+            if nofollow {
+                OpenOptions::new()
+                    .read(true)
+                    .open(path)
+                    .map_err(|_| "code-signature-open-failed")
+            } else {
+                Err("code-signature-open-failed")
+            }
+        }
+    }
 }
 
 pub type EntitlementsBlobFn =

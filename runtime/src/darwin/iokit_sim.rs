@@ -4618,7 +4618,7 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
         // bandwidth on frames popped & discarded here during folder open).
         if !guard.is_empty() {
             let (g, _) = cv
-                .wait_timeout_while(guard, std::time::Duration::from_millis(24), |q| {
+                .wait_timeout_while(guard, std::time::Duration::from_millis(12), |q| {
                     !q.is_empty()
                 })
                 .unwrap_or_else(|e| e.into_inner());

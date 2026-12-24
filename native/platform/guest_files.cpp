@@ -1455,6 +1455,16 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (flags & 0x0800) native |= O_EXCL;
         if (flags & 0x00100000) native |= O_DIRECTORY;
         const uint32_t openErr = OpenBelow(image->dataRoot.c_str(), relative, native, descriptor, mode & 0700);
+        if (openErr == 2 && (flags & mutationFlags) == 0 &&
+            (!std::strncmp(path, "/var/jb/", 8) || !std::strncmp(path, "/private/var/jb/", 16))) {
+            int confFd = -1;
+            int roNative = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+            if (flags & 0x00100000U) roNative |= O_DIRECTORY;
+            if (OpenConfined(image, path, roNative, &confFd) == 0) {
+                *descriptor = confFd;
+                return 0;
+            }
+        }
         if (openErr == 13 && (flags & 0x0100U) == 0) {
             static thread_local int symlinkDepth = 0;
             if (symlinkDepth < 8) {
@@ -1642,6 +1652,22 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
                     return targetErr;
                 }
             }
+        }
+    }
+    if (error == 2 && (!std::strncmp(guest, "/var/jb/", 8) || !std::strncmp(guest, "/private/var/jb/", 16))) {
+        int confFd = -1;
+        const std::string subPath = !std::strncmp(guest, "/private/var/jb/", 16)
+            ? std::string(guest + 8)
+            : std::string(guest);
+        if (OpenConfined(image, subPath.c_str(), statOpenFlags, &confFd) == 0) {
+            const int rc = fstat(confFd, &info);
+            const int stErr = errno;
+            close(confFd);
+            if (rc == 0 && !S_ISLNK(info.st_mode)) {
+                FillDarwinStat(info, output);
+                return 0;
+            }
+            if (rc != 0) error = DarwinError(stErr);
         }
     }
 

@@ -1,9 +1,25 @@
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+
+struct HmFutexLock {
+    std::atomic<uint32_t> state {0};
+    void lock() noexcept;
+    void unlock() noexcept;
+};
+
+struct HmRwFutexLock {
+    std::atomic<uint32_t> state {0};
+    void lock_shared() noexcept;
+    void unlock_shared() noexcept;
+    void lock() noexcept;
+    void unlock() noexcept;
+};
 
 struct HmDataMapping {
     uint64_t start, size, dataOffset, maximum, slidePage, valueAdd;
@@ -55,6 +71,7 @@ struct HmHotCluster {
 class HmDataPager {
 public:
     using Signer = uint64_t (*)(uint64_t, uint64_t, uint32_t);
+    using PressureNotifyFn = void (*)();
     ~HmDataPager();
     static std::shared_ptr<const HmDataIndex> OpenIndex(const char *path, uint8_t *base,
         uint64_t span, const uint8_t *uuid, uint64_t expectedPreferred, const char *&error);
@@ -66,11 +83,16 @@ public:
 
     static constexpr uint64_t kMaxClusterPages = 256;      // 4 MiB (256 * 16 KiB)
     static constexpr uint64_t kStagingChunkPages = 16;     // 256 KiB pooled chunk
+    static constexpr size_t kClusterLockStripes = 16;
+    static constexpr size_t kMaxWsEntries = 4096;
+    static constexpr uint64_t kWsRecordWindowMs = 5000;
 
     static void ConfigureGlobal(const HmPagerGlobalConfig &cfg);
     static HmPagerGlobalConfig GetGlobalConfig();
     static void LoadExperimentConfig(const std::string &cfgPath);
     static void SetBackingDir(const std::string &dir);
+    static void SetWorkingSetDir(const std::string &dir);
+    static void SetPressureNotifier(PressureNotifyFn fn) noexcept;
     static void StartReclaimThread();
     static void StopReclaimThread();
 
@@ -88,6 +110,7 @@ public:
     void SetEphemeralAnon(bool ephemeral);
     void SetForeground(bool foreground);
     void SetRecordHotClusters(bool record);
+    void PrepareWorkingSet(const std::string &exeKey);
     bool IsAttached() const { return base_ != nullptr && index_ != nullptr; }
     static size_t RecordedHotClusterCount();
     static std::vector<HmHotCluster> SnapshotHotClusters(size_t maxCount = 512);
@@ -104,24 +127,51 @@ public:
     bool Fault(uint64_t address);
     bool Access(uint64_t address, uint64_t size, uint8_t protection);
     uint32_t Protect(uint64_t address, uint64_t size, uint32_t protection);
-    uint64_t Pages() const { return pages_; }
-    uint64_t SharedCleanClusters() const { return sharedCleanClusters_; }
-    uint64_t RebasedMemfdClusters() const { return rebasedMemfdClusters_; }
-    uint64_t AnonFallbackClusters() const { return anonFallbackClusters_; }
-    const char *Error() const { return error_; }
+    uint64_t Pages() const { return pages_.load(std::memory_order_relaxed); }
+    uint64_t SharedCleanClusters() const { return sharedCleanClusters_.load(std::memory_order_relaxed); }
+    uint64_t RebasedMemfdClusters() const { return rebasedMemfdClusters_.load(std::memory_order_relaxed); }
+    uint64_t AnonFallbackClusters() const { return anonFallbackClusters_.load(std::memory_order_relaxed); }
+    const char *Error() const { return error_.load(std::memory_order_acquire); }
 private:
     struct Mapping {
-        uint64_t start, size, dataOffset, maximum, slidePage, valueAdd, startsOffset, startsCount, crcOffset;
-        std::vector<uint8_t> permissions, loaded;
+        uint64_t start = 0, size = 0, dataOffset = 0, maximum = 0;
+        uint64_t slidePage = 0, valueAdd = 0, startsOffset = 0, startsCount = 0, crcOffset = 0;
+        size_t pageCount = 0;
+        size_t residentWords = 0;
+        std::unique_ptr<std::atomic<uint8_t>[]> permissions;
+        std::vector<uint8_t> loaded;
+        std::unique_ptr<std::atomic<uint64_t>[]> residentBits;
+        HmFutexLock initLock;
+        std::atomic<uint8_t> initState {0}; // 0=uninit, 1=cluster-mode, 2=whole-RO-mapped
+        std::atomic<bool> allowWholeRo {false};
         bool sparseMemfdMapped = false;
+
+        bool IsResidentLockFree(uint64_t pageIdx) const noexcept {
+            const size_t word = static_cast<size_t>(pageIdx >> 6);
+            if (!residentBits || word >= residentWords) return false;
+            return (residentBits[word].load(std::memory_order_acquire) & (1ULL << (pageIdx & 63U))) != 0;
+        }
+        void SetResidentBit(uint64_t pageIdx) noexcept {
+            const size_t word = static_cast<size_t>(pageIdx >> 6);
+            if (!residentBits || word >= residentWords) return;
+            residentBits[word].fetch_or(1ULL << (pageIdx & 63U), std::memory_order_release);
+        }
+        void SetResidentRange(uint64_t startPage, uint64_t endPage) noexcept;
     };
     struct ReclaimRun {
         uint8_t *addr = nullptr;
         size_t len = 0;
         bool zeroRebaseRo = false;
     };
-    Mapping *Find(uint64_t address, uint64_t size);
-    bool Load(Mapping &mapping, uint64_t index);
+    Mapping *FindLocked(uint64_t address, uint64_t size, uint32_t *outIdx = nullptr) const;
+    bool ContainsLocked(uint64_t address, uint64_t size) const;
+    bool EnsureMappingInit(Mapping &mapping, uint32_t mappingIdx, bool &outLoadedByWholeRo);
+    bool LoadClusterLocked(Mapping &mapping, uint32_t mappingIdx, uint64_t index, uint64_t kClusterPages);
+    void RecordHotAndWs(uint32_t mappingIdx, uint64_t clusterIdx, uint64_t clusterStartPage) noexcept;
+    void FlushWorkingSetToDisk();
+    static void FlushPendingWorkingSets();
+    void PrefetchWorker(std::vector<uint64_t> packedEntries, uint32_t recClusterPages);
+    void StopAndJoinPrefetch();
     size_t ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep);
     static void RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec);
     void WaitReclaimIdle();
@@ -130,18 +180,31 @@ private:
     int backingFd_ = -1;
     bool backingIsTempFile_ = false;
     bool backingSparse_ = false;
+    std::atomic<bool> backingDisabled_ {false};
+    HmFutexLock backingGrowLock_;
     uint64_t backingSize_ = 0;
     std::string backingPath_;
 
     uint8_t *base_ = nullptr;
-    uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 8, clusterPagesOverride_ = 0;
-    bool ephemeralAnon_ = false;
-    bool recordHotClusters_ = false;
-    uint64_t sharedCleanClusters_ = 0, rebasedMemfdClusters_ = 0, anonFallbackClusters_ = 0;
+    uint64_t span_ = 0, preferred_ = 0;
+    std::atomic<uint64_t> pages_ {0};
+    std::atomic<uint64_t> clusterPages_ {8};
+    uint64_t clusterPagesOverride_ = 0;
+    bool sparseMprotect_ = true;
+    uint64_t reclaimBudgetMb_ = 128;
+    std::atomic<bool> ephemeralAnon_ {false};
+    std::atomic<bool> recordHotClusters_ {false};
+    std::atomic<uint64_t> sharedCleanClusters_ {0};
+    std::atomic<uint64_t> rebasedMemfdClusters_ {0};
+    std::atomic<uint64_t> anonFallbackClusters_ {0};
     Signer signer_ = nullptr;
     std::shared_ptr<const HmDataIndex> index_;
-    const char *error_ = "";
-    std::vector<Mapping> mappings_;
+    std::atomic<const char *> error_ {""};
+    std::unique_ptr<Mapping[]> mappings_;
+    size_t mappingCount_ = 0;
+    mutable HmRwFutexLock mappingsTableLock_;
+    std::array<HmFutexLock, kClusterLockStripes> clusterLocks_;
+    HmFutexLock execRangesLock_;
     std::vector<std::pair<uint64_t, uint64_t>> execRanges_;
     std::atomic<uint64_t> lastExecTrimSec_ {0};
 
@@ -151,7 +214,18 @@ private:
     std::atomic<bool> dirtySinceSync_ {false};
     std::atomic<bool> closing_ {false};
     std::atomic<int> inReclaim_ {0};
+    HmFutexLock reclaimPlanLock_;
     size_t reclaimMappingCursor_ = 0;
     bool registered_ = false;
-    std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+
+    std::string wsPath_;
+    std::unique_ptr<std::atomic<uint64_t>[]> wsBuf_;
+    std::atomic<bool> wsReady_ {false};
+    std::atomic<bool> wsRecording_ {false};
+    std::atomic<bool> wsSaved_ {false};
+    std::atomic<uint32_t> wsCount_ {0};
+    uint64_t wsRecordDeadlineMs_ = 0;
+    uint64_t wsRecordClusterPages_ = 8;
+    std::thread prefetchThread_;
+    std::atomic<bool> prefetchRunning_ {false};
 };

@@ -3261,6 +3261,13 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.assetsd.nebulad",
         "com.apple.uiintelligencesupport.agent",
         "com.apple.email.maild",
+        // Hardware-absent FindMy beacons, calibration/repair, and UWB perception
+        // (keeping `wifid`, `WirelessRadioManager`, and `aonsensed` enabled).
+        "com.apple.icloud.findmydeviced",
+        "com.apple.findmy.findmylocated",
+        "com.apple.findmybeaconingd",
+        "com.apple.mobilerepaird",
+        "com.apple.wirelessperceptiond",
     ];
     // Strict allowlist of core boot daemons allowed to keep eager RunAtLoad/KeepAlive
     // at second 0. Every other compiled daemon stays on-demand via its MachServices,

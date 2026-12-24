@@ -346,6 +346,7 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
 }
 
 void hm_harmony_surface_detach() {
+    hm_vulkan_flush_pipeline_cache(0);
     auto &surface = Surface();
     std::lock_guard<std::mutex> lock(surface.mutex);
     DestroySwapchainLocked(surface);
@@ -358,6 +359,7 @@ void hm_harmony_surface_detach() {
 }
 
 HmRenderSurfaceResult hm_harmony_surface_set_visible(bool visible) {
+    if (!visible) hm_vulkan_flush_pipeline_cache(0);
     auto &surface = Surface();
     std::lock_guard<std::mutex> lock(surface.mutex);
     surface.visible = visible;
