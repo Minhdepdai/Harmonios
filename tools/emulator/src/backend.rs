@@ -190,14 +190,25 @@ impl Backend {
                         });
                         return Ok(vpid);
                     }
+                    const VPM_DAEMONS: &[(&str, &str)] = &[
+                        ("com.apple.runningboardd", "/usr/libexec/runningboardd"),
+                        ("com.apple.lsd", "/usr/libexec/lsd"),
+                        ("com.apple.mobile.installd", "/usr/libexec/installd"),
+                        ("com.apple.mobile.keybagd", "/usr/libexec/keybagd"),
+                        ("com.apple.mobile.usermanagerd", "/usr/libexec/usermanagerd"),
+                        (
+                            "com.apple.containermanagerd",
+                            "/usr/libexec/containermanagerd",
+                        ),
+                        ("com.apple.backboardd", "/usr/libexec/backboardd"),
+                        (
+                            "com.apple.SpringBoard",
+                            "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+                        ),
+                    ];
                     if spec.executable == "/usr/libexec/xpcproxy" {
                         if let Some(label) = spec.argv.get(1) {
-                            if label == "com.apple.backboardd"
-                                || label == "com.apple.runningboardd"
-                                || label == "com.apple.lsd"
-                                || label == "com.apple.mobile.installd"
-                                || label == "com.apple.SpringBoard"
-                            {
+                            if VPM_DAEMONS.iter().any(|(l, _)| *l == label.as_str()) {
                                 if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
                                     let client = harmonios_runtime::host::HubRelayClient::new(sock);
                                     let job = harmonios_runtime::host::hub_relay::SpawnJob {
@@ -228,41 +239,24 @@ impl Backend {
                             }
                         }
                     }
-                    if spec.executable == "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
-                        || spec.executable == "/usr/libexec/backboardd"
-                        || spec.executable == "/usr/libexec/runningboardd"
-                        || spec.executable == "/usr/libexec/lsd"
-                        || spec.executable == "/usr/libexec/installd"
+                    if let Some((base_label, _)) =
+                        VPM_DAEMONS.iter().find(|(_, exe)| *exe == spec.executable)
                     {
+                        if spec.argv.iter().any(|a| a == "--init") {
+                            let vpid = spec.pid;
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                harmonios_runtime::darwin::vpm_proc::hm_vpm_mark_process_exited(
+                                    vpid, 0,
+                                );
+                            });
+                            return Ok(vpid);
+                        }
                         let is_from_xpcproxy = owner_pid != 1 && owner_pid != 0;
-                        let label = if spec.executable.ends_with("/SpringBoard") {
-                            if is_from_xpcproxy {
-                                "com.apple.SpringBoard.exec"
-                            } else {
-                                "com.apple.SpringBoard"
-                            }
-                        } else if spec.executable.ends_with("/runningboardd") {
-                            if is_from_xpcproxy {
-                                "com.apple.runningboardd.exec"
-                            } else {
-                                "com.apple.runningboardd"
-                            }
-                        } else if spec.executable.ends_with("/lsd") {
-                            if is_from_xpcproxy {
-                                "com.apple.lsd.exec"
-                            } else {
-                                "com.apple.lsd"
-                            }
-                        } else if spec.executable.ends_with("/installd") {
-                            if is_from_xpcproxy {
-                                "com.apple.mobile.installd.exec"
-                            } else {
-                                "com.apple.mobile.installd"
-                            }
-                        } else if is_from_xpcproxy {
-                            "com.apple.backboardd.exec"
+                        let label = if is_from_xpcproxy {
+                            format!("{base_label}.exec")
                         } else {
-                            "com.apple.backboardd"
+                            (*base_label).to_string()
                         };
                         if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
                             let client = harmonios_runtime::host::HubRelayClient::new(sock);

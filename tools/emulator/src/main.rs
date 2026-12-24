@@ -442,26 +442,98 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         }
         None
     };
-    let specs = [
-        ("launchd", "/sbin/launchd", 1u32),
-        ("runningboardd", "/usr/libexec/runningboardd", 5u32),
-        ("runningboardd-exec", "/usr/libexec/runningboardd", 6u32),
-        ("lsd", "/usr/libexec/lsd", 7u32),
-        ("lsd-exec", "/usr/libexec/lsd", 8u32),
-        ("installd", "/usr/libexec/installd", 9u32),
-        ("installd-exec", "/usr/libexec/installd", 10u32),
-        ("backboardd", "/usr/libexec/backboardd", 2u32),
-        ("backboardd-exec", "/usr/libexec/backboardd", 4u32),
+    let specs: &[(&str, &str, u32, Option<&str>)] = &[
+        ("launchd", "/sbin/launchd", 1u32, None),
+        (
+            "keybagd",
+            "/usr/libexec/keybagd",
+            11u32,
+            Some("com.apple.mobile.keybagd"),
+        ),
+        (
+            "keybagd-exec",
+            "/usr/libexec/keybagd",
+            12u32,
+            Some("com.apple.mobile.keybagd.exec"),
+        ),
+        (
+            "usermanagerd",
+            "/usr/libexec/usermanagerd",
+            13u32,
+            Some("com.apple.mobile.usermanagerd"),
+        ),
+        (
+            "usermanagerd-exec",
+            "/usr/libexec/usermanagerd",
+            14u32,
+            Some("com.apple.mobile.usermanagerd.exec"),
+        ),
+        (
+            "containermanagerd",
+            "/usr/libexec/containermanagerd",
+            15u32,
+            Some("com.apple.containermanagerd"),
+        ),
+        (
+            "containermanagerd-exec",
+            "/usr/libexec/containermanagerd",
+            16u32,
+            Some("com.apple.containermanagerd.exec"),
+        ),
+        (
+            "runningboardd",
+            "/usr/libexec/runningboardd",
+            5u32,
+            Some("com.apple.runningboardd"),
+        ),
+        (
+            "runningboardd-exec",
+            "/usr/libexec/runningboardd",
+            6u32,
+            Some("com.apple.runningboardd.exec"),
+        ),
+        ("lsd", "/usr/libexec/lsd", 7u32, Some("com.apple.lsd")),
+        (
+            "lsd-exec",
+            "/usr/libexec/lsd",
+            8u32,
+            Some("com.apple.lsd.exec"),
+        ),
+        (
+            "installd",
+            "/usr/libexec/installd",
+            9u32,
+            Some("com.apple.mobile.installd"),
+        ),
+        (
+            "installd-exec",
+            "/usr/libexec/installd",
+            10u32,
+            Some("com.apple.mobile.installd.exec"),
+        ),
+        (
+            "backboardd",
+            "/usr/libexec/backboardd",
+            2u32,
+            Some("com.apple.backboardd"),
+        ),
+        (
+            "backboardd-exec",
+            "/usr/libexec/backboardd",
+            4u32,
+            Some("com.apple.backboardd.exec"),
+        ),
         (
             "SpringBoard",
             "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
             3u32,
+            Some("com.apple.SpringBoard"),
         ),
     ];
     let mut active = Vec::new();
-    for (name, guest_path, pid) in specs {
+    for &(name, guest_path, pid, want_label) in specs {
         if let Some(host_binary) = find_in_overlays(guest_path) {
-            active.push((name, guest_path, pid, host_binary));
+            active.push((name, guest_path, pid, want_label, host_binary));
         }
     }
     if active.is_empty() {
@@ -472,7 +544,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     // shared read-only TEXT/RO pages and private copy-on-write .dylddata.
     let started = std::time::Instant::now();
     let mut children: Vec<(&str, u32, libc::pid_t)> = Vec::new();
-    for (name, guest_path, pid, host_binary) in &active {
+    for (name, guest_path, pid, want_label, host_binary) in &active {
         let child_pid = unsafe { libc::fork() };
         if child_pid < 0 {
             return Err(format!("fork {name} failed"));
@@ -505,32 +577,8 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             let mut run_envp: Vec<String> = Vec::new();
             if *pid != 1 && hub_sock.exists() {
                 let client = harmonios_runtime::host::HubRelayClient::new(hub_sock.clone());
-                let want_label = if *name == "runningboardd" {
-                    Some("com.apple.runningboardd")
-                } else if *name == "runningboardd-exec" {
-                    Some("com.apple.runningboardd.exec")
-                } else if *name == "lsd" {
-                    Some("com.apple.lsd")
-                } else if *name == "lsd-exec" {
-                    Some("com.apple.lsd.exec")
-                } else if *name == "installd" {
-                    Some("com.apple.mobile.installd")
-                } else if *name == "installd-exec" {
-                    Some("com.apple.mobile.installd.exec")
-                } else if *name == "backboardd" {
-                    Some("com.apple.backboardd")
-                } else if *name == "backboardd-exec" {
-                    Some("com.apple.backboardd.exec")
-                } else if *name == "SpringBoard" {
-                    Some("com.apple.SpringBoard")
-                } else {
-                    None
-                };
-                if let Some(label) = want_label {
-                    let is_exec = *name == "backboardd-exec"
-                        || *name == "runningboardd-exec"
-                        || *name == "lsd-exec"
-                        || *name == "installd-exec";
+                if let Some(label) = *want_label {
+                    let is_exec = label.ends_with(".exec");
                     let wait_secs = if is_exec || *name == "installd" { 30 } else { 8 };
                     let sp_wait = std::time::Instant::now();
                     while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
