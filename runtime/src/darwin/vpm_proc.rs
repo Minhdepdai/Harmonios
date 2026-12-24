@@ -2003,7 +2003,7 @@ pub fn dispatch_terminate_with_payload(
         let mut reason = String::new();
         if str_ptr != 0 {
             if let Some(read) = process.copy_in {
-                let mut buf = [0u8; 256];
+                let mut buf = [0u8; 768];
                 if unsafe { read(process.host_context, str_ptr, buf.as_mut_ptr(), buf.len()) } == 0
                 {
                     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -2014,10 +2014,19 @@ pub fn dispatch_terminate_with_payload(
         super::xpc::console_line(
             process,
             format_args!(
-                "SimAbortWithPayload: pid={} ns=0x{ns:x} code=0x{code:x} reason={reason:?}",
-                process.pid
+                "SimAbortWithPayload: pid={} ns=0x{ns:x} code=0x{code:x} len={}",
+                process.pid,
+                reason.len()
             ),
         );
+        let bytes = reason.as_bytes();
+        for (idx, chunk) in bytes.chunks(140).enumerate() {
+            let text = String::from_utf8_lossy(chunk);
+            super::xpc::console_line(
+                process,
+                format_args!("SimAbortWithPayload[{idx}]: {text:?}"),
+            );
+        }
     }
     mark_process_exited(process.pid, 6); // SIGABRT
     process.stopping.store(true, Ordering::Release);
@@ -2190,6 +2199,19 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
                             };
                             if process.pid == 1 && exported.is_some() && default_bootstrap_gid().is_none() {
                                 set_default_bootstrap_gid(exported);
+                                #[cfg(unix)]
+                                if let Some(transport) = crate::mach_hub::ipc_transport() {
+                                    let _ = transport.register_service(
+                                        1,
+                                        "com.apple.xpc.launchd.bootstrap",
+                                        &format!("port:{port:#x}"),
+                                    );
+                                }
+                                if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                                    eprintln!(
+                                        "[vpm_proc] pid=1 exported default_bootstrap_gid port={port:#x} gid={exported:?}"
+                                    );
+                                }
                             }
                             bootstrap_gid = exported
                                 .or(inherited_bootstrap_gid)
@@ -2292,6 +2314,16 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     // export the parent's `bootstrap_port` so the child talks to `launchd`!
     if !explicit_bootstrap && bootstrap_gid.is_none() {
         bootstrap_gid = default_bootstrap_gid();
+    }
+    if process.pid == 1 && bootstrap_gid.is_some() {
+        #[cfg(unix)]
+        if let Some(transport) = crate::mach_hub::ipc_transport() {
+            let _ = transport.register_service(
+                1,
+                "com.apple.xpc.launchd.bootstrap",
+                &format!("gid:{bootstrap_gid:?}"),
+            );
+        }
     }
 
     let setexec = (flags & POSIX_SPAWN_SETEXEC) != 0;
@@ -2932,7 +2964,7 @@ pub extern "C" fn hm_vpm_reset_for_boot() {
 
 #[path = "vpm_seed.rs"]
 mod vpm_seed;
-pub(crate) use vpm_seed::seed_simulator_boot_preferences;
+pub use vpm_seed::seed_simulator_boot_preferences;
 
 /// Prune `LaunchDaemons` entries from `<ios_root>/System/Library/xpc/launchd.plist`
 /// whose executable is not present in `ios-system-targets.json` (preserving a full

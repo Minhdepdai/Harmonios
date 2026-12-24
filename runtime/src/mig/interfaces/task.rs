@@ -841,7 +841,19 @@ impl MigSubsystem for TaskSubsystem {
                                     process.bootstrap_port.store(local, Ordering::Release);
                                     port = local;
                                 }
+                            } else if let Some(local) = process
+                                .mach_hub
+                                .lookup_service(process, "com.apple.xpc.launchd.bootstrap")
+                            {
+                                process.bootstrap_port.store(local, Ordering::Release);
+                                port = local;
                             }
+                        }
+                        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                            eprintln!(
+                                "[task] pid={} GetSpecialPort(Bootstrap) -> {port:#x}",
+                                process.pid
+                            );
                         }
                         if port == 0 {
                             // XNU starts PID 1 (`/sbin/launchd`) with `TASK_BOOTSTRAP_PORT == MACH_PORT_NULL`;
@@ -951,6 +963,14 @@ impl MigSubsystem for TaskSubsystem {
                                 .flatten();
                             if process.pid == 1 && gid.is_some() && vpm_proc::default_bootstrap_gid().is_none() {
                                 vpm_proc::set_default_bootstrap_gid(gid);
+                                #[cfg(unix)]
+                                if let Some(transport) = crate::mach_hub::ipc_transport() {
+                                    let _ = transport.register_service(
+                                        1,
+                                        "com.apple.xpc.launchd.bootstrap",
+                                        &format!("port:{port:#x}"),
+                                    );
+                                }
                             }
                             vpm_proc::set_pending_bootstrap_gid(target_pid, gid);
                         } else {
@@ -959,8 +979,22 @@ impl MigSubsystem for TaskSubsystem {
                                 let gid = process.mach_hub.export_port_for_spawn(process, port);
                                 if process.pid == 1 {
                                     vpm_proc::set_default_bootstrap_gid(gid);
+                                    #[cfg(unix)]
+                                    if let Some(transport) = crate::mach_hub::ipc_transport() {
+                                        let _ = transport.register_service(
+                                            1,
+                                            "com.apple.xpc.launchd.bootstrap",
+                                            &format!("port:{port:#x}"),
+                                        );
+                                    }
                                 }
                             }
+                        }
+                        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                            eprintln!(
+                                "[task] pid={} SetSpecialPort(Bootstrap, target={target_pid}, port={port:#x})",
+                                process.pid
+                            );
                         }
                         Some(MigReply::kern_return(KernReturn::Success))
                     }
@@ -1337,8 +1371,37 @@ impl MigSubsystem for TaskSubsystem {
                 MigEncoder::write_word(&mut reply, 24, 3);
                 for i in 0..3 {
                     let mut p = process.registered_ports[i].load(Ordering::Acquire);
+                    if i == 0 && p == 0 && process.pid != 1 {
+                        let mut bs = process.bootstrap_port.load(Ordering::Acquire);
+                        if bs == 0 {
+                            if let Some(gid) = vpm_proc::default_bootstrap_gid() {
+                                if let Some(local) =
+                                    process.mach_hub.import_port_from_spawn(process, gid)
+                                {
+                                    process.bootstrap_port.store(local, Ordering::Release);
+                                    bs = local;
+                                }
+                            } else if let Some(local) = process
+                                .mach_hub
+                                .lookup_service(process, "com.apple.xpc.launchd.bootstrap")
+                            {
+                                process.bootstrap_port.store(local, Ordering::Release);
+                                bs = local;
+                            }
+                        }
+                        if bs != 0 {
+                            process.registered_ports[0].store(bs, Ordering::Release);
+                            p = bs;
+                        }
+                    }
                     if p != 0 && !process.ports.acquire_send(p) {
                         p = 0;
+                    }
+                    if i == 0 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                        eprintln!(
+                            "[task] pid={} PortsLookup[0] -> {p:#x}",
+                            process.pid
+                        );
                     }
                     MigEncoder::write_port_descriptor(
                         &mut reply,

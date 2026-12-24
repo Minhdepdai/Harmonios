@@ -110,7 +110,7 @@ pub unsafe extern "C" fn hm_pac_strip_macho_bytes(data: *mut u8, len: usize) -> 
     let Ok(image) = macho::parse(bytes) else {
         return -2;
     };
-    if (image.cpu_subtype & 0x00ff_ffff) != 2 {
+    if (image.cpu_subtype & 0x00ff_ffff) != 2 && (image.cpu_subtype & 0x8000_0000) == 0 {
         return 0;
     }
     let slice_offset = image.slice_offset;

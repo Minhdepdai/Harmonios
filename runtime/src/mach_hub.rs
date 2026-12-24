@@ -110,6 +110,12 @@ const ROLE_CHECKED: u8 = 1 << 7;
 static NATIVE_TIER1_INTERCEPTION_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Enables or disables Tier-1 in-process native service interception
+/// (`logd`, `notifyd`, `cfprefsd`).
+pub fn set_native_tier1_interception(enabled: bool) {
+    NATIVE_TIER1_INTERCEPTION_ENABLED.store(enabled, Ordering::Release);
+}
+
 static PROMOTED_FG_SERVICES: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
     OnceLock::new();
 
@@ -268,6 +274,7 @@ enum NativeServiceKind {
     Notifyd,
     Cfprefsd,
     Timed,
+    RunningBoard,
 }
 
 #[derive(Default)]
@@ -290,6 +297,9 @@ struct HubState {
     parked_ports: HashSet<GlobalPortId>,
     /// Native in-process service handler kind associated with each parked/native port.
     native_port_kinds: FxHashMap<GlobalPortId, NativeServiceKind>,
+    /// Multi-process proxy ports resolved through `hub.sock`, mapping local
+    /// `GlobalPortId` -> `(remote_pid, service_name)`.
+    remote_services: FxHashMap<GlobalPortId, (u32, String)>,
     /// Optional on-demand daemon spawner hook (registered by native host).
     spawner: Option<OnDemandSpawner>,
     /// Optional executable spawner hook for Darwin `posix_spawn`.
@@ -303,6 +313,11 @@ struct HubState {
     /// Shared VM memory entries (`mach_make_memory_entry_64`) keyed by `GlobalPortId`
     /// so `CA::Render::Shmem` and `xpc_shmem_t` share live physical pages across VPM.
     memory_entries: HashMap<GlobalPortId, MemoryEntry>,
+    /// Client `firehose_buffer_t` shared-memory mappings `(src_addr, size)`
+    /// registered via `logd` `0x2d50` so `NativeLogdEngine` can reclaim ring
+    /// slots on `0x2d51`/`0x2d52` instead of stalling callers in
+    /// `firehose_buffer_ring_wait`.
+    firehose_buffers: FxHashMap<GlobalPortId, (u64, u64)>,
     /// Kernel-owned Darwin fileports (`fileport_makeport` / `fileport_makefd`)
     /// keyed by `GlobalPortId` so `NSFileHandle` / `xpc_fd_t` transfers cleanly
     /// across virtual processes via `MACH_MSG_PORT_DESCRIPTOR`.
@@ -421,6 +436,418 @@ impl Default for MachHub {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg(unix)]
+static IPC_TRANSPORT: OnceLock<Mutex<Option<Arc<dyn crate::host::IpcTransport>>>> =
+    OnceLock::new();
+
+#[cfg(unix)]
+pub fn set_ipc_transport(transport: Option<Arc<dyn crate::host::IpcTransport>>) {
+    let lock = IPC_TRANSPORT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = transport;
+    }
+}
+
+#[cfg(unix)]
+pub fn ipc_transport() -> Option<Arc<dyn crate::host::IpcTransport>> {
+    IPC_TRANSPORT
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+#[cfg(unix)]
+static PENDING_SVC_BY_REPLY: OnceLock<Mutex<HashMap<(u32, u32), (bool, String)>>> =
+    OnceLock::new();
+
+#[cfg(unix)]
+fn record_pending_svc_reply(pid: u32, reply_port: u32, is_checkin: bool, name: String) {
+    if reply_port == 0 || name.is_empty() {
+        return;
+    }
+    let map = PENDING_SVC_BY_REPLY.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert((pid, reply_port), (is_checkin, name));
+    }
+}
+
+#[cfg(unix)]
+fn take_pending_svc_reply(pid: u32, reply_port: u32) -> Option<(bool, String)> {
+    PENDING_SVC_BY_REPLY
+        .get()
+        .and_then(|map| map.lock().ok())
+        .and_then(|mut guard| guard.remove(&(pid, reply_port)))
+}
+
+#[cfg(unix)]
+static HUB_SOCK_PATH: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+
+#[cfg(unix)]
+pub fn set_hub_sock_path(path: Option<std::path::PathBuf>) {
+    let lock = HUB_SOCK_PATH.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = path.clone();
+    }
+    let transport = path.map(|p| -> Arc<dyn crate::host::IpcTransport> {
+        Arc::new(crate::host::HubRelayClient::new(p))
+    });
+    set_ipc_transport(transport);
+}
+
+#[cfg(unix)]
+pub fn hub_sock_path() -> Option<std::path::PathBuf> {
+    HUB_SOCK_PATH
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+/// Start a lightweight background receive pump that polls the installed
+/// [`crate::host::IpcTransport`] mailbox for `pid` and delivers incoming
+/// cross-process Mach messages into `vpm_inbox`.
+///
+/// No-op in single-process mode when `ipc_transport()` is `None`.
+#[cfg(unix)]
+pub fn start_ipc_poll_pump(
+    hub: Arc<MachHub>,
+    process_addr: usize,
+    pid: u32,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let transport = ipc_transport()?;
+    if process_addr == 0 || pid == 0 {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name(format!("hm-ipc-pump-{pid}"))
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let messages = match transport.poll_mach_msgs(pid, 16) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                            eprintln!("[mach_hub] relay poll ERR pid={pid}: {e}");
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                };
+                if messages.is_empty() {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                for msg in messages {
+                    let is_reply = msg.service.starts_with("reply:");
+                    let owner = unsafe { &*(process_addr as *const Process) };
+                    let dest_port = if let Some(hex) = msg
+                        .service
+                        .strip_prefix("reply:")
+                        .or_else(|| msg.service.strip_prefix("port:"))
+                    {
+                        let trimmed = hex.strip_prefix("0x").unwrap_or(hex);
+                        u32::from_str_radix(trimmed, 16).unwrap_or(0)
+                    } else {
+                        let state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        state
+                            .services
+                            .get(&msg.service)
+                            .copied()
+                            .or_else(|| {
+                                (msg.service == "com.apple.xpc.launchd.bootstrap")
+                                    .then(crate::darwin::vpm_proc::default_bootstrap_gid)
+                                    .flatten()
+                            })
+                            .and_then(|gid| state.ports.get(&gid))
+                            .map(|obj| obj.owner_port)
+                            .unwrap_or(0)
+                    };
+                    if dest_port == 0 || !owner.ports.has_receive(dest_port) {
+                        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                            eprintln!(
+                                "[mach_hub] relay drop pid={pid} from={} svc={} dest={dest_port:#x} has_recv={}",
+                                msg.from_pid,
+                                msg.service,
+                                dest_port != 0 && owner.ports.has_receive(dest_port)
+                            );
+                        }
+                        continue;
+                    }
+                    let mut bytes = msg.bytes;
+                    if !is_reply && bytes.len() >= 24 {
+                        let orig_bits = read_u32(&bytes, 0);
+                        let orig_local = read_u32(&bytes, 12);
+                        let orig_remote_disp = orig_bits & 0x1f;
+                        let orig_local_disp = (orig_bits >> 8) & 0x1f;
+                        let rx_local_disp = match orig_remote_disp {
+                            21 | 18 => 18u32,
+                            20 | 17 | 19 => 17u32,
+                            other => other,
+                        };
+                        let mut rx_remote_disp = 0u32;
+                        let mut rx_remote_port = 0u32;
+                        if orig_local != 0 && orig_local_disp != 0 {
+                            if let Some(proxy_reply) = owner.ports.construct_send() {
+                                let gid = hub.alloc_global_id();
+                                let mut state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                state.ports.insert(
+                                    gid,
+                                    PortObject {
+                                        owner_pid: msg.from_pid,
+                                        owner_port: orig_local,
+                                        send_holders: vec![(pid, proxy_reply)],
+                                        port_destroyed_notify: None,
+                                    },
+                                );
+                                state.bindings.insert(
+                                    (pid, proxy_reply),
+                                    PortBinding {
+                                        global_id: gid,
+                                        is_send_once: orig_local_disp == 21 || orig_local_disp == 18,
+                                    },
+                                );
+                                state.remote_services.insert(
+                                    gid,
+                                    (msg.from_pid, format!("reply:{orig_local:#x}")),
+                                );
+                                rx_remote_port = proxy_reply;
+                                rx_remote_disp = match orig_local_disp {
+                                    21 | 18 => 18u32,
+                                    20 | 17 | 19 => 17u32,
+                                    other => other,
+                                };
+                            }
+                        }
+                        // XNU `ipc_kmsg_copyout_header`: swap remote/local ports & dispositions.
+                        // Receiver sees `dest_port` in `msgh_local_port` (offset 12) and the
+                        // reply right in `msgh_remote_port` (offset 8). Clear foreign voucher.
+                        let new_bits = (orig_bits & 0x8000_0000)
+                            | (rx_local_disp << 8)
+                            | (rx_remote_disp & 0x1f);
+                        write_u32(&mut bytes, 0, new_bits);
+                        write_u32(&mut bytes, 8, rx_remote_port);
+                        write_u32(&mut bytes, 12, dest_port);
+                        write_u32(&mut bytes, 16, 0);
+                    } else if is_reply && bytes.len() >= 24 {
+                        let orig_bits = read_u32(&bytes, 0);
+                        let orig_remote_disp = orig_bits & 0x1f;
+                        let rx_local_disp = match orig_remote_disp {
+                            21 | 18 => 18u32,
+                            20 | 17 | 19 => 17u32,
+                            other => other,
+                        };
+                        let new_bits = (orig_bits & 0x8000_0000) | (rx_local_disp << 8);
+                        write_u32(&mut bytes, 0, new_bits);
+                        write_u32(&mut bytes, 8, 0);
+                        write_u32(&mut bytes, 12, dest_port);
+                        write_u32(&mut bytes, 16, 0);
+                    } else if bytes.len() >= 12 {
+                        write_u32(&mut bytes, 12, dest_port);
+                    }
+                    // Translate complex Mach port descriptor dispositions & names
+                    // (e.g. `launchd` -> `xpcproxy` `0x400002bc` job payload).
+                    let reply_svc = if is_reply {
+                        take_pending_svc_reply(pid, dest_port)
+                    } else {
+                        None
+                    };
+                    if bytes.len() >= 28 && (read_u32(&bytes, 0) & 0x8000_0000) != 0 {
+                        let desc_count = read_u32(&bytes, 24) as usize;
+                        let mut off = 28usize;
+                        for idx in 0..desc_count.min(64) {
+                            if off + 12 > bytes.len() {
+                                break;
+                            }
+                            let desc_type = bytes[off + 11];
+                            match desc_type {
+                                0 => {
+                                    // MACH_MSG_PORT_DESCRIPTOR (12 bytes)
+                                    let orig_name = read_u32(&bytes, off);
+                                    let orig_disp = bytes[off + 10];
+                                    let rx_disp = match orig_disp {
+                                        21 | 18 => 18u8,
+                                        20 | 17 | 19 => 17u8,
+                                        16 => 16u8,
+                                        other => other,
+                                    };
+                                    bytes[off + 10] = rx_disp;
+                                    if orig_name != 0 {
+                                        let new_name = if rx_disp == 16 {
+                                            owner.ports.allocate_receive().unwrap_or(0)
+                                        } else {
+                                            owner.ports.construct_send().unwrap_or(0)
+                                        };
+                                        if new_name != 0 {
+                                            let gid = hub.alloc_global_id();
+                                            let (target_pid, target_svc) = if rx_disp == 16 {
+                                                // MOVE_RECEIVE: this process now owns the receive right.
+                                                if let Some(transport) = ipc_transport() {
+                                                    let key = format!(
+                                                        "port_owner:{}:{orig_name:#x}",
+                                                        msg.from_pid
+                                                    );
+                                                    let _ = transport.register_service(
+                                                        pid,
+                                                        &key,
+                                                        &format!("{new_name:#x}"),
+                                                    );
+                                                    if let Some((true, ref svc_name)) = reply_svc {
+                                                        let svc_key =
+                                                            format!("svc_owner:{svc_name}");
+                                                        let _ = transport.register_service(
+                                                            pid,
+                                                            &svc_key,
+                                                            &format!("{new_name:#x}"),
+                                                        );
+                                                        if std::env::var_os("HM_TRACE_BOOTSTRAP")
+                                                            .is_some()
+                                                        {
+                                                            eprintln!(
+                                                                "[mach_hub] svc_owner register {svc_name} -> {pid}:{new_name:#x}"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                (pid, format!("port:{new_name:#x}"))
+                                            } else {
+                                                // SEND / SEND_ONCE: check if checked-in service or receive right moved.
+                                                let moved_by_svc = if let Some((false, ref svc_name)) =
+                                                    reply_svc
+                                                {
+                                                    ipc_transport().and_then(|t| {
+                                                        t.lookup_service(&format!(
+                                                            "svc_owner:{svc_name}"
+                                                        ))
+                                                        .ok()
+                                                        .flatten()
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                let moved = moved_by_svc.or_else(|| {
+                                                    ipc_transport().and_then(|t| {
+                                                        let key = format!(
+                                                            "port_owner:{}:{orig_name:#x}",
+                                                            msg.from_pid
+                                                        );
+                                                        t.lookup_service(&key).ok().flatten()
+                                                    })
+                                                });
+                                                if let Some((owner_pid, owner_port_hex)) = moved {
+                                                    (owner_pid, format!("port:{owner_port_hex}"))
+                                                } else {
+                                                    (msg.from_pid, format!("port:{orig_name:#x}"))
+                                                }
+                                            };
+                                            let mut state =
+                                                hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                            state.ports.insert(
+                                                gid,
+                                                PortObject {
+                                                    owner_pid: target_pid,
+                                                    owner_port: if rx_disp == 16 {
+                                                        new_name
+                                                    } else {
+                                                        orig_name
+                                                    },
+                                                    send_holders: if rx_disp == 16 {
+                                                        Vec::new()
+                                                    } else {
+                                                        vec![(pid, new_name)]
+                                                    },
+                                                    port_destroyed_notify: None,
+                                                },
+                                            );
+                                            if rx_disp != 16 {
+                                                state.bindings.insert(
+                                                    (pid, new_name),
+                                                    PortBinding {
+                                                        global_id: gid,
+                                                        is_send_once: rx_disp == 18,
+                                                    },
+                                                );
+                                                state
+                                                    .remote_services
+                                                    .insert(gid, (target_pid, target_svc.clone()));
+                                            }
+                                            write_u32(&mut bytes, off, new_name);
+                                            if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                                                eprintln!(
+                                                    "[mach_hub] relay desc[{idx}] pid={pid} port {orig_name:#x}->{new_name:#x} disp {orig_disp}->{rx_disp} target={target_pid}:{target_svc}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    off += 12;
+                                }
+                                1 | 2 => off += 16, // OOL / OOL_PORTS
+                                _ => break,
+                            }
+                        }
+                    }
+                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                        let msg_id = if bytes.len() >= 24 {
+                            read_u32(&bytes, 20)
+                        } else {
+                            0
+                        };
+                        let bits = if bytes.len() >= 4 {
+                            read_u32(&bytes, 0)
+                        } else {
+                            0
+                        };
+                        let loc = if bytes.len() >= 16 {
+                            read_u32(&bytes, 12)
+                        } else {
+                            0
+                        };
+                        eprintln!(
+                            "[mach_hub] relay recv pid={pid} from={} svc={} dest={dest_port:#x} bits={bits:#x} loc={loc:#x} msg_id={msg_id:#x} len={}",
+                            msg.from_pid,
+                            msg.service,
+                            bytes.len()
+                        );
+                        if bytes.len() > 24 {
+                            let preview: String = bytes[24..]
+                                .iter()
+                                .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+                                .collect();
+                            eprintln!("[mach_hub] relay body: {preview}");
+                        }
+                    }
+                    let ool_segments: Vec<DeliveredOolSegment> = msg
+                        .ool_segments
+                        .into_iter()
+                        .map(|s| DeliveredOolSegment {
+                            descriptor_address_offset: s.descriptor_address_offset,
+                            data: s.data,
+                        })
+                        .collect();
+                    let pushed = owner.vpm_inbox.push(DeliveredMessage {
+                        dest_port,
+                        bytes,
+                        ool_segments,
+                        auxiliary: Vec::new(),
+                        sender_pid: msg.from_pid,
+                        sender_uid: 0,
+                        sender_tid: 1,
+                    });
+                    if pushed {
+                        owner
+                            .workqueue
+                            .machport_message_arrived(&owner.ports, dest_port);
+                        owner.xpc.notify();
+                    }
+                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                        eprintln!(
+                            "[mach_hub] relay pushed pid={pid} dest={dest_port:#x} ok={pushed}"
+                        );
+                    }
+                }
+            }
+        })
+        .ok()
 }
 
 impl MachHub {
@@ -1638,7 +2065,10 @@ impl MachHub {
                             // memcpy'ing directly into a lazy-backed memfd mmap: on ENOSPC
                             // (tmpfs/memfd pressure), a direct memcpy crashes inside
                             // libharmonios.so!hm_guest_copy_in with SIGSEGV/SIGBUS.
-                            let mut bounce = [0u8; 0x4000];
+                            // Heap-allocate the 16 KiB bounce buffer so `create_memory_entry_full`
+                            // never overflows the signal handler's `sigaltstack` when entered via
+                            // `brk #0x484d` (`ProbeSignal`).
+                            let mut bounce = vec![0u8; 0x4000];
                             loop {
                                 all_pages_valid = true;
                                 pwrite_failed = false;
@@ -1826,6 +2256,49 @@ impl MachHub {
             base_offset: e.base_offset,
             immutable: e.immutable,
         })
+    }
+
+    /// Populate a Mach memory entry referenced by `global_id` directly from a
+    /// host file (used by macOS `hm-emulator`'s `launchd_cache_loader` handler).
+    pub fn write_memory_entry_from_file(
+        &self,
+        global_id: GlobalPortId,
+        path: &std::path::Path,
+    ) -> Result<usize, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let (src_addr, fd, base_offset, size) = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = state
+                .memory_entries
+                .get(&global_id)
+                .ok_or_else(|| format!("missing memory entry {global_id:?}"))?;
+            (entry.src_addr, entry.fd, entry.base_offset, entry.size)
+        };
+        if bytes.len() as u64 > size {
+            return Err(format!("file {} exceeds memory entry size {size}", bytes.len()));
+        }
+        if src_addr != 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), src_addr as *mut u8, bytes.len());
+            }
+            return Ok(bytes.len());
+        }
+        #[cfg(unix)]
+        if fd >= 0 {
+            let n = unsafe {
+                libc::pwrite(
+                    fd,
+                    bytes.as_ptr() as *const libc::c_void,
+                    bytes.len(),
+                    base_offset as i64,
+                )
+            };
+            if n == bytes.len() as isize {
+                return Ok(bytes.len());
+            }
+            return Err(format!("pwrite returned {n}"));
+        }
+        Err("memory entry has no writable backing".into())
     }
 
     /// Register a cross-process `IOSurface` Mach port (`IOSurfaceCreateMachPort`).
@@ -2073,6 +2546,9 @@ impl MachHub {
     /// (`bootstrap_check_in` / `xpc_connection_create_mach_service(..., LISTENER)`).
     /// Returns the newly allocated receive right in `process`'s port space.
     pub fn check_in_service(&self, process: &Process, name: &str) -> Result<u32, u32> {
+        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            eprintln!("[mach_hub] pid={} check_in_service({name})", process.pid);
+        }
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Auto-register the calling process if not yet registered.
         state
@@ -2114,6 +2590,11 @@ impl MachHub {
         state.activating.remove(name);
         state.failed_services.remove(name);
         self.service_ready.notify_all();
+        drop(state);
+        #[cfg(unix)]
+        if let Some(transport) = ipc_transport() {
+            let _ = transport.register_service(process.pid, name, &format!("port:{recv_port:#x}"));
+        }
         Ok(recv_port)
     }
 
@@ -2141,6 +2622,9 @@ impl MachHub {
     /// (`bootstrap_look_up`). Grants a send right in `process`'s port space
     /// bound to the owning daemon's `GlobalPortId`.
     pub fn lookup_service(&self, process: &Process, name: &str) -> Option<u32> {
+        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            eprintln!("[mach_hub] pid={} lookup_service({name})", process.pid);
+        }
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state
             .processes
@@ -2149,6 +2633,48 @@ impl MachHub {
 
         if let Some(port) = Self::grant_service_send_locked(&mut state, process, name) {
             return Some(port);
+        }
+
+        // In multi-process mode, consult the supervisor's `hub.sock` relay
+        // after releasing `MachHub::inner` so peer OS processes can discover
+        // each other's checked-in bootstrap services.
+        #[cfg(unix)]
+        if let Some(transport) = ipc_transport() {
+            drop(state);
+            if let Ok(Some((remote_pid, _endpoint))) = transport.lookup_service(name) {
+                if remote_pid != 0 && remote_pid != process.pid {
+                    let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let global_id = match state.services.get(name).copied() {
+                        Some(gid) => gid,
+                        None => {
+                            let gid = self.alloc_global_id();
+                            state.ports.insert(
+                                gid,
+                                PortObject {
+                                    owner_pid: remote_pid,
+                                    owner_port: 0,
+                                    send_holders: Vec::new(),
+                                    port_destroyed_notify: None,
+                                },
+                            );
+                            state.services.insert(name.to_string(), gid);
+                            state
+                                .remote_services
+                                .insert(gid, (remote_pid, name.to_string()));
+                            gid
+                        }
+                    };
+                    if let Some(proxy_port) =
+                        Self::grant_global_send_locked(&mut state, process, global_id)
+                    {
+                        return Some(proxy_port);
+                    }
+                }
+            }
+            state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(port) = Self::grant_service_send_locked(&mut state, process, name) {
+                return Some(port);
+            }
         }
 
         // Fail fast if this service's virtual daemon recently crashed or timed out.
@@ -2262,8 +2788,9 @@ impl MachHub {
         global_id: GlobalPortId,
     ) -> Option<u32> {
         let is_parked = state.parked_ports.contains(&global_id);
+        let is_remote = state.remote_services.contains_key(&global_id);
         let obj = state.ports.get_mut(&global_id)?;
-        if !is_parked && !state.processes.contains_key(&obj.owner_pid) {
+        if !is_parked && !is_remote && !state.processes.contains_key(&obj.owner_pid) {
             return None;
         }
         // If caller owns the receive right itself, acquire a send ref on its own port.
@@ -2434,6 +2961,12 @@ impl MachHub {
             "com.apple.timed.xpc" => {
                 Some(("com.apple.timed.xpc".to_string(), NativeServiceKind::Timed))
             }
+            "com.apple.runningboard" if std::env::var_os("HM_NATIVE_RUNNINGBOARD").is_some() => {
+                Some((
+                    "com.apple.runningboard".to_string(),
+                    NativeServiceKind::RunningBoard,
+                ))
+            }
             "com.apple.DeviceAccess.xpc" => Some((
                 "com.apple.DeviceAccess.xpc".to_string(),
                 NativeServiceKind::Parked,
@@ -2456,7 +2989,11 @@ impl MachHub {
             | "com.apple.kvsd"
             | "com.apple.spotlight.IndexAgent"
             | "com.apple.uiintelligencesupport.agent"
-            | "com.apple.email.maild" => Some((
+            | "com.apple.email.maild"
+            | "com.apple.wirelessperception.session"
+            | "com.apple.mobilegestalt.xpc"
+            | "com.apple.containermanagerd"
+            | "com.apple.containermanagerd.system" => Some((
                 name.to_string(),
                 NativeServiceKind::Parked,
             )),
@@ -2977,6 +3514,13 @@ impl MachHub {
         let remote_binding = if let Some(&b) = state.bindings.get(&(sender.pid, remote_port)) {
             b
         } else if sim_mode {
+            if sender.pid == 1 && pre_msg_id == 0x2000_0000 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                eprintln!(
+                    "[mach_hub] pid=1 send_msg reply remote={remote_port:#x} NOT in bindings (has_recv={} send_once={:?})",
+                    sender.ports.has_receive(remote_port),
+                    sender.ports.send_once_target(remote_port),
+                );
+            }
             if let Some(target) = sender.ports.send_once_target(remote_port) {
                 let Ok(gid) = self.ensure_global_port_locked(&mut state, sender, target) else {
                     return Some(MACH_SEND_INVALID_DEST);
@@ -3005,6 +3549,137 @@ impl MachHub {
         } else {
             return Some(MACH_SEND_INVALID_DEST);
         };
+        if (pre_msg_id == 0x2d51 || pre_msg_id == 0x2d52)
+            && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+        {
+            eprintln!(
+                "[mach_hub] trace 0x{pre_msg_id:x} pid={} remote={remote_port:#x} local={pre_local_port:#x} complex={complex} parked={} gid={}",
+                sender.pid,
+                state.parked_ports.contains(&remote_binding.global_id),
+                remote_binding.global_id.0
+            );
+        }
+        #[cfg(unix)]
+        if let Some((target_pid, service_name)) =
+            state.remote_services.get(&remote_binding.global_id).cloned()
+        {
+            // Intercept built-in pure-Rust system services (logd, notifyd, cfprefsd,
+            // timed, etc.) locally instead of forwarding their lookup to a remote
+            // launchd that hasn't spawned xpcproxy for them.
+            let intercept_native_lookup =
+                sim_mode && target_pid == 1 && pre_parked_lookup.is_some();
+            if intercept_native_lookup && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                if let Some((ref svc, ref kind)) = pre_parked_lookup {
+                    eprintln!(
+                        "[mach_hub] intercept_native_lookup from={} svc={svc} kind={kind:?}",
+                        sender.pid
+                    );
+                }
+            }
+            if !intercept_native_lookup {
+                if let Some(transport) = ipc_transport() {
+                    let remote_disp = orig_bits & 0x1f;
+                    let msg_id = read_u32(&bytes, 20);
+                    Self::consume_sender_send_once_locked(
+                        &mut state,
+                        sender,
+                        remote_port,
+                        remote_binding,
+                        remote_disp,
+                    );
+                    let payload = bytes.clone();
+                    let mut relay_ool: Vec<crate::host::hub_relay::RelayedOol> = Vec::new();
+                    if complex && payload.len() >= 28 {
+                        let desc_count = read_u32(&payload, 24) as usize;
+                        let mut off = 28usize;
+                        let mut ool_iter = pre_ool_payloads;
+                        for _ in 0..desc_count {
+                            if off + 12 > payload.len() {
+                                break;
+                            }
+                            let desc_type = payload[off + 11];
+                            match desc_type {
+                                MACH_MSG_PORT_DESCRIPTOR => off += 12,
+                                MACH_MSG_GUARDED_PORT_DESCRIPTOR => off += 16,
+                                MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
+                                    if off + 16 > payload.len() {
+                                        break;
+                                    }
+                                    if let Some(data) = ool_iter.pop_front() {
+                                        relay_ool.push(crate::host::hub_relay::RelayedOol {
+                                            descriptor_address_offset: off,
+                                            data,
+                                        });
+                                    }
+                                    off += 16;
+                                }
+                                MACH_MSG_OOL_PORTS_DESCRIPTOR => {
+                                    let _ = ool_iter.pop_front();
+                                    off += 16;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    let from_pid = sender.pid;
+                    if target_pid == 1
+                        && matches!(msg_id, 0x4000_00ce | 0x4000_0320 | 0x4000_00cf | 0x4000_0324)
+                    {
+                        if let Some(svc_name) = Self::extract_bootstrap_lookup_name(&payload, complex)
+                        {
+                            let is_checkin = matches!(msg_id, 0x4000_00ce | 0x4000_0320);
+                            record_pending_svc_reply(
+                                from_pid,
+                                pre_local_port,
+                                is_checkin,
+                                svc_name.to_string(),
+                            );
+                        }
+                    }
+                    drop(state);
+                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                        eprintln!(
+                            "[mach_hub] relay send from={from_pid} to={target_pid} svc={service_name} msg_id={msg_id:#x} len={} ool={}",
+                            payload.len(),
+                            relay_ool.len()
+                        );
+                        if msg_id == 0x11170 && payload.len() >= 28 {
+                            eprintln!(
+                                "[mach_hub]   0x11170 orig_bits={:#x} rem={:#x} loc={:#x} vouch={:#x} dcnt={}",
+                                read_u32(&payload, 0),
+                                read_u32(&payload, 8),
+                                read_u32(&payload, 12),
+                                read_u32(&payload, 16),
+                                read_u32(&payload, 24),
+                            );
+                        }
+                        if from_pid == 1 && complex && payload.len() >= 40 && payload[39] == 0 {
+                            let d0 = read_u32(&payload, 28);
+                            let d0_disp = payload[38];
+                            eprintln!(
+                                "[mach_hub]   pid=1 reply desc[0]={d0:#x} disp={d0_disp} has_recv={} has_so={}",
+                                sender.ports.has_receive(d0),
+                                sender.ports.send_once_target(d0).is_some()
+                            );
+                        }
+                    }
+                    if transport
+                        .send_mach_msg_with_ool(
+                            from_pid,
+                            target_pid,
+                            &service_name,
+                            msg_id,
+                            payload,
+                            relay_ool,
+                        )
+                        .is_ok()
+                    {
+                        return Some(0);
+                    }
+                    return Some(MACH_SEND_INVALID_DEST);
+                }
+            }
+        }
         if state.parked_ports.contains(&remote_binding.global_id) {
             let svc_kind = state
                 .native_port_kinds
@@ -3027,50 +3702,90 @@ impl MachHub {
                 remote_binding,
                 remote_disp,
             );
-            if (msg_id == 0x7730_3074 || msg_id == 0x7749_4e74) && complex && bytes.len() >= 40 {
-                let desc_type = bytes[39];
-                let desc_disp = bytes[38] as u32;
-                let conn_port = read_u32(&bytes, 28);
-                if desc_type == MACH_MSG_PORT_DESCRIPTOR
-                    && desc_disp == MACH_MSG_TYPE_MOVE_RECEIVE
-                    && conn_port != 0
-                {
-                    if sender.ports.has_send(conn_port) {
-                        let _ = sender.ports.revoke_receive_keep_send(conn_port);
+            if (msg_id == 0x7730_3074
+                || msg_id == 0x7749_4e74
+                || (msg_id == 0x2d50 && svc_kind == NativeServiceKind::Logd))
+                && complex
+                && bytes.len() >= 40
+            {
+                let desc_count = if msg_id == 0x2d50 {
+                    read_u32(&bytes, 24).min(8) as usize
+                } else {
+                    1
+                };
+                let mut off = 28usize;
+                let mut fh_mem: Option<(u64, u64)> = None;
+                for di in 0..desc_count {
+                    if off + 12 > bytes.len() {
+                        break;
                     }
-                    let conn_gid = self.alloc_global_id();
-                    let kept_send = sender.ports.has_send(conn_port);
-                    state.ports.insert(
-                        conn_gid,
-                        PortObject {
-                            owner_pid: 0,
-                            owner_port: 0,
-                            send_holders: if kept_send {
-                                vec![(sender.pid, conn_port)]
-                            } else {
-                                Vec::new()
-                            },
-                            port_destroyed_notify: None,
-                        },
-                    );
-                    state.parked_ports.insert(conn_gid);
-                    state.native_port_kinds.insert(conn_gid, svc_kind);
-                    if let Some(svc_name) = state
-                        .port_lookup_names
-                        .get(&remote_binding.global_id)
-                        .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
-                        .cloned()
+                    let desc_type = bytes[off + 11];
+                    let desc_disp = bytes[off + 10] as u32;
+                    let conn_port = read_u32(&bytes, off);
+                    if msg_id == 0x2d50 && di == 0 && conn_port != 0 {
+                        fh_mem = state
+                            .bindings
+                            .get(&(sender.pid, conn_port))
+                            .and_then(|b| state.memory_entries.get(&b.global_id))
+                            .filter(|e| e.src_addr != 0 && e.size >= 0x1000)
+                            .map(|e| (e.src_addr, e.size));
+                    }
+                    if desc_type == MACH_MSG_PORT_DESCRIPTOR
+                        && desc_disp == MACH_MSG_TYPE_MOVE_RECEIVE
+                        && conn_port != 0
                     {
-                        state.port_lookup_names.insert(conn_gid, format!("conn:{}", svc_name));
-                    }
-                    if kept_send {
-                        state.bindings.insert(
-                            (sender.pid, conn_port),
-                            PortBinding {
-                                global_id: conn_gid,
-                                is_send_once: false,
+                        if sender.ports.has_send(conn_port) {
+                            let _ = sender.ports.revoke_receive_keep_send(conn_port);
+                        }
+                        let conn_gid = self.alloc_global_id();
+                        let kept_send = sender.ports.has_send(conn_port);
+                        state.ports.insert(
+                            conn_gid,
+                            PortObject {
+                                owner_pid: 0,
+                                owner_port: 0,
+                                send_holders: if kept_send {
+                                    vec![(sender.pid, conn_port)]
+                                } else {
+                                    Vec::new()
+                                },
+                                port_destroyed_notify: None,
                             },
                         );
+                        state.parked_ports.insert(conn_gid);
+                        state.native_port_kinds.insert(conn_gid, svc_kind);
+                        if msg_id == 0x2d50 {
+                            if let Some(mem) = fh_mem {
+                                state.firehose_buffers.insert(conn_gid, mem);
+                            }
+                        }
+                        if let Some(svc_name) = state
+                            .port_lookup_names
+                            .get(&remote_binding.global_id)
+                            .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
+                            .cloned()
+                        {
+                            state
+                                .port_lookup_names
+                                .insert(conn_gid, format!("conn:{}", svc_name));
+                        }
+                        if kept_send {
+                            state.bindings.insert(
+                                (sender.pid, conn_port),
+                                PortBinding {
+                                    global_id: conn_gid,
+                                    is_send_once: false,
+                                },
+                            );
+                        }
+                    }
+                    match desc_type {
+                        MACH_MSG_PORT_DESCRIPTOR => off += 12,
+                        MACH_MSG_GUARDED_PORT_DESCRIPTOR
+                        | MACH_MSG_OOL_DESCRIPTOR
+                        | MACH_MSG_OOL_VOLATILE_DESCRIPTOR
+                        | MACH_MSG_OOL_PORTS_DESCRIPTOR => off += 16,
+                        _ => break,
                     }
                 }
                 drop(state);
@@ -3089,8 +3804,85 @@ impl MachHub {
             };
             match svc_kind {
                 NativeServiceKind::Logd => {
+                    let req_id = if bytes.len() >= 24 {
+                        u32::from_le_bytes(bytes[20..24].try_into().unwrap_or([0; 4]))
+                    } else {
+                        0x1000_0000
+                    };
+                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+                        && (req_id != 0x1000_0000 || complex)
+                    {
+                        eprintln!(
+                            "[mach_hub] NativeLogd pid={} remote={remote_port:#x} id={req_id:#x} reply={reply_port:#x} complex={complex} len={}",
+                            sender.pid,
+                            bytes.len()
+                        );
+                    }
                     let payload = Self::extract_xpc_payload(&bytes, complex);
-                    if let Some(reply) = self.native_logd.handle_message(payload, reply_port) {
+                    let mut reply = self
+                        .native_logd
+                        .handle_message_with_id(payload, req_id, reply_port);
+                    if req_id == 0x2d51 || req_id == 0x2d52 {
+                        let fh_mem = {
+                            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            st.firehose_buffers.get(&remote_binding.global_id).copied()
+                        };
+                        if let Some((buf_addr, buf_size)) = fh_mem {
+                            if buf_addr != 0 && buf_size >= 0x2000 && (buf_addr & 7) == 0 {
+                                use std::sync::atomic::AtomicU16;
+                                let ring_ptr = buf_addr as *const AtomicU16;
+                                let state_word = unsafe { ((buf_addr + 0x100) as *const u64).read_volatile() };
+                                let old0 = unsafe { ((buf_addr + 0x1d0) as *const u64).read_volatile() };
+                                let old1 = unsafe { ((buf_addr + 0x1e8) as *const u64).read_volatile() };
+                                let mem_head = ((state_word >> 16) & 0xffff) as usize;
+                                let io_head = ((state_word >> 48) & 0xffff) as usize;
+                                // Advance each bank's reclaimed cursor strictly by the
+                                // contiguous slots starting at `mem_head`/`io_head` that
+                                // the client actually populated (`cid != 0`). Never modify
+                                // ring entries or overshoot past an empty slot.
+                                let mut ready = [0u64; 2];
+                                for (bank, head) in [(0usize, mem_head), (1usize, io_head)] {
+                                    let base_slot = bank * 64;
+                                    for step in 0..64usize {
+                                        let slot = base_slot + ((head + step) & 0x3f);
+                                        let val = unsafe { (*ring_ptr.add(slot)).load(Ordering::Acquire) };
+                                        if (val & 0x3f) == 0 {
+                                            break;
+                                        }
+                                        ready[bank] += 1;
+                                    }
+                                }
+                                if let Some(ref mut r) = reply {
+                                    if r.len() >= 56 {
+                                        let new0 = old0.wrapping_add(ready[0]);
+                                        let new1 = old1.wrapping_add(ready[1]);
+                                        static FH_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+                                            && FH_LOG.fetch_add(1, Ordering::Relaxed) < 16
+                                        {
+                                            eprintln!(
+                                                "[mach_hub] fh-reclaim pid={} state={state_word:#x} old=({old0},{old1}) ready=({},{}) new=({new0},{new1})",
+                                                sender.pid,
+                                                ready[0],
+                                                ready[1],
+                                            );
+                                        }
+                                        r[36..44].copy_from_slice(&new0.to_le_bytes());
+                                        r[44..52].copy_from_slice(&new1.to_le_bytes());
+                                    }
+                                }
+                            }
+                        } else if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                            static FH_MISS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if FH_MISS.fetch_add(1, Ordering::Relaxed) < 6 {
+                                eprintln!(
+                                    "[mach_hub] fh-reclaim MISS pid={} gid={}",
+                                    sender.pid, remote_binding.global_id.0
+                                );
+                            }
+                        }
+                    }
+                    if let Some(reply) = reply {
                         Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
                     }
                 }
@@ -3196,8 +3988,210 @@ impl MachHub {
                         }
                     }
                 }
-                NativeServiceKind::Parked => {
+                NativeServiceKind::RunningBoard => {
+                    let payload = Self::extract_xpc_payload(&bytes, complex);
+                    let selector = payload.and_then(crate::services::RunningBoardService::selector);
+                    static RBS_LOG_CNT: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+                        && RBS_LOG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 25
+                    {
+                        eprintln!(
+                            "[mach_hub] NativeRunningBoard pid={} sel={:?} reply={reply_port:#x} len={}",
+                            sender.pid,
+                            selector,
+                            bytes.len()
+                        );
+                    }
                     if reply_port != 0 {
+                        static RBS_ASSERT_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let mut reply_buf = [0u8; 4096];
+                        let len = match selector {
+                            Some(s) if s.starts_with("handshake") => {
+                                let exec_path = crate::darwin::vpm_proc::snapshot_pid(sender.pid)
+                                    .map(|sn| sn.executable);
+                                crate::services::RunningBoardService::build_handshake_reply(
+                                    &mut reply_buf,
+                                    reply_port,
+                                    sender.pid,
+                                    0,
+                                    exec_path.as_deref(),
+                                )
+                            }
+                            Some(s) if s.starts_with("acquireAssertion") => {
+                                let count = RBS_ASSERT_SEQ
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                crate::services::RunningBoardService::build_acquire_assertion_reply(
+                                    &mut reply_buf,
+                                    reply_port,
+                                    sender.pid,
+                                    count,
+                                )
+                            }
+                            Some(s) if s.starts_with("void_") => {
+                                crate::services::RunningBoardService::build_void_ok_reply(
+                                    &mut reply_buf,
+                                    reply_port,
+                                )
+                            }
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| {
+                            crate::xpc::XpcEncoder::build_rbs_unavailable_reply(
+                                &mut reply_buf,
+                                reply_port,
+                            )
+                        });
+                        Self::queue_parked_xpc_reply(
+                            sender,
+                            reply_port,
+                            reply_buf[..len].to_vec(),
+                            0,
+                        );
+                    }
+                }
+                NativeServiceKind::Parked => {
+                    let is_cm = parked_svc_name
+                        .as_deref()
+                        .is_some_and(|s| s.contains("containermanagerd"));
+                    if is_cm && reply_port != 0 {
+                        if let Some(payload) = Self::extract_xpc_payload(&bytes, complex) {
+                            use crate::services::SystemService;
+                            let mut reply_buf = [0u8; 4096];
+                            let handled = crate::services::ContainerManagerService::default()
+                                .handle_xpc(payload, reply_port, remote_port, sender, &mut reply_buf);
+                            if let Some(len) = handled {
+                                if msg_id == 0x4000_0000 && len >= 24 {
+                                    reply_buf[20..24].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+                                }
+                                Self::queue_parked_xpc_reply(
+                                    sender,
+                                    reply_port,
+                                    reply_buf[..len].to_vec(),
+                                    0,
+                                );
+                            }
+                        }
+                        Self::dealloc_sender_ool(sender, &sender_deallocs);
+                        return Some(0);
+                    }
+                    let is_wp = parked_svc_name
+                        .as_deref()
+                        .is_some_and(|s| s.contains("wirelessperception"));
+                    let is_mg = parked_svc_name
+                        .as_deref()
+                        .is_some_and(|s| s.contains("mobilegestalt"));
+                    if (is_wp || is_mg) && msg_id == 0x4000_0000 && reply_port != 0 {
+                        let req_root = Self::extract_xpc_payload(&bytes, complex)
+                            .and_then(crate::xpc::XpcDecoder::parse_root);
+                        let req_f = req_root
+                            .and_then(|r| crate::xpc::XpcDecoder::dictionary_get(r, b"f"))
+                            .and_then(crate::xpc::XpcDecoder::uint64)
+                            .unwrap_or(0);
+                        let seq = req_root
+                            .and_then(|r| crate::xpc::XpcDecoder::dictionary_get(r, b"sequence"))
+                            .and_then(crate::xpc::XpcDecoder::uint64)
+                            .unwrap_or(1);
+                        let proxy = req_root
+                            .and_then(|r| crate::xpc::XpcDecoder::dictionary_get(r, b"proxynum"))
+                            .and_then(crate::xpc::XpcDecoder::uint64)
+                            .unwrap_or(1);
+                        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                            eprintln!(
+                                "[mach_hub] NSXPC reply svc={} f={req_f:#x}->0x22 proxy={proxy} seq={seq} reply_port={reply_port:#x}",
+                                parked_svc_name.as_deref().unwrap_or("?")
+                            );
+                        }
+                        let push_cstr = |v: &mut Vec<u8>, s: &[u8]| {
+                            if s.len() < 15 {
+                                v.push(0x70 | (s.len() as u8));
+                            } else {
+                                v.push(0x7f);
+                                v.push(0x11);
+                                v.push(s.len() as u8);
+                            }
+                            v.extend_from_slice(s);
+                        };
+                        let push_data = |v: &mut Vec<u8>, d: &[u8]| {
+                            if d.len() < 15 {
+                                v.push(0x40 | (d.len() as u8));
+                            } else {
+                                v.push(0x4f);
+                                v.push(0x11);
+                                v.push(d.len() as u8);
+                            }
+                            v.extend_from_slice(d);
+                        };
+                        let mut bplist = Vec::with_capacity(192);
+                        bplist.extend_from_slice(b"bplist17");
+                        let outer_end_pos = bplist.len() + 1;
+                        bplist.push(0xa0); // outer array
+                        bplist.extend_from_slice(&0u64.to_le_bytes());
+                        bplist.push(0xe0); // null selector (reply)
+                        if is_wp {
+                            push_cstr(&mut bplist, b"v@?@@\0");
+                            let args_end_pos = bplist.len() + 1;
+                            bplist.push(0xa0); // arguments array
+                            bplist.extend_from_slice(&0u64.to_le_bytes());
+                            let dict_end_pos = bplist.len() + 1;
+                            bplist.push(0xd0); // envelope dict
+                            bplist.extend_from_slice(&0u64.to_le_bytes());
+                            push_cstr(&mut bplist, b"$class\0");
+                            push_cstr(
+                                &mut bplist,
+                                b"WirelessPerceptionRuntime.WirelessPerceptionOneShotResultXPCEnvelope\0",
+                            );
+                            push_cstr(&mut bplist, b"_result\0");
+                            push_data(&mut bplist, br#"{"result":{"nilResponse":{}}}"#);
+                            let dict_end = (bplist.len() - 1) as u64;
+                            bplist[dict_end_pos..dict_end_pos + 8]
+                                .copy_from_slice(&dict_end.to_le_bytes());
+                            bplist.push(0xe0); // null error
+                            let total_end = (bplist.len() - 1) as u64;
+                            bplist[args_end_pos..args_end_pos + 8]
+                                .copy_from_slice(&total_end.to_le_bytes());
+                            bplist[outer_end_pos..outer_end_pos + 8]
+                                .copy_from_slice(&total_end.to_le_bytes());
+                        } else {
+                            // com.apple.mobilegestalt.xpc: `v16@?0@"NSDictionary"8`
+                            push_cstr(&mut bplist, b"v@?@\0");
+                            let args_end_pos = bplist.len() + 1;
+                            bplist.push(0xa0); // arguments array
+                            bplist.extend_from_slice(&0u64.to_le_bytes());
+                            let dict_end_pos = bplist.len() + 1;
+                            bplist.push(0xd0); // empty NSDictionary
+                            bplist.extend_from_slice(&0u64.to_le_bytes());
+                            push_cstr(&mut bplist, b"$class\0");
+                            push_cstr(&mut bplist, b"NSDictionary\0");
+                            let dict_end = (bplist.len() - 1) as u64;
+                            bplist[dict_end_pos..dict_end_pos + 8]
+                                .copy_from_slice(&dict_end.to_le_bytes());
+                            let total_end = dict_end;
+                            bplist[args_end_pos..args_end_pos + 8]
+                                .copy_from_slice(&total_end.to_le_bytes());
+                            bplist[outer_end_pos..outer_end_pos + 8]
+                                .copy_from_slice(&total_end.to_le_bytes());
+                        }
+                        let mut reply_buf = [0u8; 512];
+                        if let Some(mut builder) =
+                            crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)
+                        {
+                            builder.set_message_id(0x2000_0000);
+                            let _ = builder.put_uint64(b"f", 0x22);
+                            let _ = builder.put_uint64(b"proxynum", proxy);
+                            let _ = builder.put_uint64(b"sequence", seq);
+                            let _ = builder.put_data(b"root", &bplist);
+                            if let Some(len) = builder.finish() {
+                                Self::queue_parked_xpc_reply(
+                                    sender,
+                                    reply_port,
+                                    reply_buf[..len].to_vec(),
+                                    0,
+                                );
+                            }
+                        }
+                    } else if reply_port != 0 {
                         let mut reply_buf = [0u8; 128];
                         if let Some(mut builder) =
                             crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)

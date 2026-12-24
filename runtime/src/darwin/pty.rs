@@ -423,6 +423,95 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
 }
 
 #[cfg(unix)]
+fn populate_launchd_service_cache(process: &Process, adesc_ptr: u64) {
+    if adesc_ptr == 0 {
+        return;
+    }
+    let Some(copy_in) = process.copy_in else {
+        return;
+    };
+    let Some(copy_out) = process.copy_out else {
+        return;
+    };
+    let mut desc_bytes = [0u8; 96];
+    if unsafe { copy_in(process.host_context, adesc_ptr, desc_bytes.as_mut_ptr(), 96) } != 0 {
+        return;
+    }
+    let pa_ptr = u64::from_le_bytes(desc_bytes[40..48].try_into().unwrap());
+    if pa_ptr == 0 {
+        return;
+    }
+    let mut pahdr = [0u8; 8];
+    if unsafe { copy_in(process.host_context, pa_ptr, pahdr.as_mut_ptr(), 8) } != 0 {
+        return;
+    }
+    let count = i32::from_le_bytes(pahdr[4..8].try_into().unwrap()).clamp(0, 64) as u64;
+    let mut mem_port = 0u32;
+    for i in 0..count {
+        let mut act = [0u8; 24];
+        if unsafe { copy_in(process.host_context, pa_ptr + 8 + i * 24, act.as_mut_ptr(), 24) } != 0
+        {
+            break;
+        }
+        let ptype = i32::from_le_bytes(act[0..4].try_into().unwrap());
+        let port = u32::from_le_bytes(act[8..12].try_into().unwrap());
+        let which = i32::from_le_bytes(act[20..24].try_into().unwrap());
+        if ptype == 4 && which == 0 && port != 0 {
+            mem_port = port;
+            break;
+        }
+    }
+    if mem_port == 0 {
+        return;
+    }
+    let Some(info) = process.mach_hub.lookup_memory_entry_info(process.pid, mem_port) else {
+        return;
+    };
+    let plist_path = crate::host::posix::resolve_guest_path("/System/Library/xpc/launchd.plist");
+    let Ok(bytes) = std::fs::read(&plist_path) else {
+        return;
+    };
+    if bytes.len() as u64 > info.size {
+        eprintln!(
+            "[launchd_cache_loader] plist too large: {} > {}",
+            bytes.len(),
+            info.size
+        );
+        return;
+    }
+    if info.src_addr != 0 {
+        let rc = unsafe { copy_out(process.host_context, info.src_addr, bytes.as_ptr(), bytes.len()) };
+        if std::env::var_os("HM_TRACE_LAUNCHD_LOG").is_some() {
+            eprintln!(
+                "[launchd_cache_loader] wrote {} bytes to port={mem_port:#x} addr={:#x} rc={rc}",
+                bytes.len(),
+                info.src_addr
+            );
+        }
+    } else if info.fd >= 0 {
+        extern "C" {
+            fn pwrite(fd: i32, buf: *const std::ffi::c_void, count: usize, offset: i64) -> isize;
+        }
+        let n = unsafe {
+            pwrite(
+                info.fd,
+                bytes.as_ptr() as *const std::ffi::c_void,
+                bytes.len(),
+                info.base_offset as i64,
+            )
+        };
+        if std::env::var_os("HM_TRACE_LAUNCHD_LOG").is_some() {
+            eprintln!(
+                "[launchd_cache_loader] pwrite {n}/{} bytes to port={mem_port:#x} fd={} off={}",
+                bytes.len(),
+                info.fd,
+                info.base_offset
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     let pid_ptr = frame.arguments[0];
     let path_ptr = frame.arguments[1];
@@ -434,6 +523,9 @@ pub(crate) fn posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         if let Ok(total) = super::Process::copy_in_cstr(process, path_ptr, &mut path_buf) {
             if let Ok(path_str) = std::str::from_utf8(&path_buf[..total]) {
                 if let Some(vpid) = process.mach_hub.spawn_executable(path_str) {
+                    if path_str == "/usr/libexec/launchd_cache_loader" {
+                        populate_launchd_service_cache(process, frame.arguments[2]);
+                    }
                     if pid_ptr != 0 {
                         if let Some(copy_out) = process.copy_out {
                             let raw = (vpid as i32).to_le_bytes();

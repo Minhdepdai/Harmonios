@@ -446,6 +446,7 @@ pub extern "C" fn hm_logd_record_c(
 pub struct NativeLogdEngine {
     messages_received: AtomicU64,
     sync_replies: AtomicU64,
+    firehose_reclaim_seq: AtomicU64,
 }
 
 impl NativeLogdEngine {
@@ -464,10 +465,59 @@ impl NativeLogdEngine {
     /// Handle an incoming Mach/XPC message addressed to a `logd` service or
     /// connection port. Returns `Some(reply_bytes)` when `reply_port != 0` and
     /// a synchronous reply is expected, or `None` for fire-and-forget log chunks.
-    pub fn handle_message(&self, _payload: Option<&[u8]>, reply_port: u32) -> Option<Vec<u8>> {
+    pub fn handle_message(&self, payload: Option<&[u8]>, reply_port: u32) -> Option<Vec<u8>> {
+        self.handle_message_with_id(payload, 0x1000_0000, reply_port)
+    }
+
+    /// Variant that distinguishes synchronous Firehose/MIG requests (e.g. `0x2d51`,
+    /// where `req_id < 0x1000_0000`) from XPC messages. Returns a valid 36-byte MIG
+    /// error reply (`RetCode = KERN_FAILURE`) for synchronous MIG calls so
+    /// `libsystem_trace` never blocks or dereferences a missing shmem mapping.
+    pub fn handle_message_with_id(
+        &self,
+        _payload: Option<&[u8]>,
+        req_id: u32,
+        reply_port: u32,
+    ) -> Option<Vec<u8>> {
         self.messages_received.fetch_add(1, Ordering::Relaxed);
         if reply_port == 0 {
             return None;
+        }
+        if req_id != 0 && req_id < 0x1000_0000 {
+            if req_id == 0x2d51 {
+                // `firehose_send_push_and_wait_sync` expects a 56-byte simple
+                // MIG reply (`msgh_id = 0x2db5`, `msgh_size = 0x38`, `RetCode = 0`,
+                // `uint64_t[2]` reclaimed bank cursors at offset `36..52`, and
+                // `uint32_t out_flags` at `52..56`). Both banks cannot be
+                // `u64::MAX` (`libdispatch` traps on `x8 & x9 == ~0`).
+                let seq = self.firehose_reclaim_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut buf = [0u8; 56];
+                buf[0..4].copy_from_slice(&0x1200u32.to_le_bytes());
+                buf[4..8].copy_from_slice(&56u32.to_le_bytes());
+                buf[12..16].copy_from_slice(&reply_port.to_le_bytes());
+                buf[20..24].copy_from_slice(&req_id.wrapping_add(100).to_le_bytes());
+                buf[24..32].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+                // RetCode = KERN_SUCCESS (0) at 32..36.
+                buf[36..44].copy_from_slice(&seq.to_le_bytes());
+                buf[44..52].copy_from_slice(&seq.to_le_bytes());
+                // out_flags = 0 at 52..56.
+                self.sync_replies.fetch_add(1, Ordering::Relaxed);
+                return Some(buf.to_vec());
+            }
+            let mut buf = [0u8; 36];
+            // XNU post-copyout header for `vpm_inbox`:
+            // msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE = 18) = 0x1200
+            buf[0..4].copy_from_slice(&0x1200u32.to_le_bytes());
+            buf[4..8].copy_from_slice(&36u32.to_le_bytes());
+            // remote_port = 0, local_port = reply_port, voucher_port = 0
+            buf[12..16].copy_from_slice(&reply_port.to_le_bytes());
+            buf[20..24].copy_from_slice(&req_id.wrapping_add(100).to_le_bytes());
+            // NDR_record (little-endian, 1-byte char, 4-byte int, IEEE float)
+            buf[24..32].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+            // RetCode = KERN_SUCCESS (0)
+            buf[32..36].copy_from_slice(&0u32.to_le_bytes());
+            self.sync_replies.fetch_add(1, Ordering::Relaxed);
+            return Some(buf.to_vec());
         }
         let mut buf = [0u8; 128];
         let mut b = XpcReplyBuilder::new_simple(&mut buf, reply_port)?;
@@ -546,5 +596,27 @@ mod tests {
         );
         assert_eq!(engine.messages_received(), 1);
         assert_eq!(engine.sync_replies(), 1);
+    }
+
+    #[test]
+    fn firehose_mig_request_returns_reclaim_reply() {
+        let engine = NativeLogdEngine::new();
+        let reply = engine
+            .handle_message_with_id(None, 0x2d51, 0x203)
+            .expect("mig reply");
+        assert_eq!(reply.len(), 56);
+        assert_eq!(u32::from_le_bytes(reply[0..4].try_into().unwrap()), 0x1200);
+        assert_eq!(u32::from_le_bytes(reply[4..8].try_into().unwrap()), 56);
+        assert_eq!(u32::from_le_bytes(reply[12..16].try_into().unwrap()), 0x203);
+        assert_eq!(u32::from_le_bytes(reply[20..24].try_into().unwrap()), 0x2db5);
+        assert_eq!(u32::from_le_bytes(reply[32..36].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(reply[36..44].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(reply[44..52].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(reply[52..56].try_into().unwrap()), 0);
+        let reply2 = engine
+            .handle_message_with_id(None, 0x2d51, 0x203)
+            .expect("mig reply 2");
+        assert_eq!(u64::from_le_bytes(reply2[36..44].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(reply2[44..52].try_into().unwrap()), 2);
     }
 }

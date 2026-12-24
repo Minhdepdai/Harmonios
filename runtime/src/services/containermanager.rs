@@ -198,6 +198,72 @@ impl ContainerManagerService {
         request.get(payload_offset..)
     }
 
+    fn build_container_set_data(
+        out: &mut [u8],
+        class: u64,
+        identifier: &[u8],
+        path: &[u8],
+        uuid: &[u8; 16],
+        uuid_str: &[u8; 36],
+    ) -> Option<usize> {
+        // Binary `container_object_set_t` layout verified from iOS 27.3
+        // `libsystem_containermanager.dylib` (`0x20a48da1c`, `0x20a491d8c`,
+        // `0x20a48d7a4`, `0x20a495764`):
+        // - `0x00..0x18`: header (`count = 1` at `0x08..0x0c`)
+        // - `0x18..0x4c`: 1 entry of 0x34 bytes (padded to 0x38 -> table at 0x50)
+        //   - `entry[0x00..0x10]`: UUID
+        //   - `entry[0x10]`: flags (`0x40` = existed)
+        //   - `entry[0x11]`: null/deleted mask (`0x00` = all string slots present)
+        //   - `entry[0x18..0x20]`: ContainerClass
+        // - `0x50..0x68`: string table header (`flags = 0` at +0x06,
+        //   `bit_width = 64` at +0x07, `string_count = 6` at +0x08..0x0c)
+        // - `0x68..0x98`: 6 * u64 LE offsets relative to `0x98`
+        //   - slot 0: identifier
+        //   - slot 1: path
+        //   - slot 2: unique path component (UUID string)
+        //   - slots 3..5: empty string
+        // - `0x98..`: NUL-terminated UTF-8 strings
+        const HDR_LEN: usize = 0x18;
+        const ENTRY_STRIDE: usize = 0x34;
+        const TABLE_OFF: usize = HDR_LEN + ((ENTRY_STRIDE + 7) & !7); // 0x50
+        const STRINGS_HDR: usize = 0x18;
+        const NUM_SLOTS: usize = 6;
+        const STRINGS_DATA_OFF: usize = TABLE_OFF + STRINGS_HDR + NUM_SLOTS * 8; // 0x98
+
+        let id_off = 0usize;
+        let path_off = id_off + identifier.len() + 1;
+        let uuid_off = path_off + path.len() + 1;
+        let empty_off = uuid_off + uuid_str.len() + 1;
+        let total_len = STRINGS_DATA_OFF + empty_off + 1;
+        if total_len > out.len() {
+            return None;
+        }
+        out[..total_len].fill(0);
+        // Set header
+        out[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes());
+        // Entry 0
+        out[HDR_LEN..HDR_LEN + 16].copy_from_slice(uuid);
+        out[HDR_LEN + 0x10] = 0x40 | ((class as u8) & 0x3f); // existed (bit 6) | class (bits 0..5)
+        out[HDR_LEN + 0x11] = 0x00; // no deleted/missing string slots
+        out[HDR_LEN + 0x18..HDR_LEN + 0x20].copy_from_slice(&class.to_le_bytes());
+        // String table header
+        out[TABLE_OFF + 0x06] = 0; // uncompressed raw offsets
+        out[TABLE_OFF + 0x07] = 64; // 64-bit offsets
+        out[TABLE_OFF + 0x08..TABLE_OFF + 0x0c].copy_from_slice(&(NUM_SLOTS as u32).to_le_bytes());
+        let offsets = [id_off, path_off, uuid_off, path_off, empty_off, empty_off];
+        for (i, &off) in offsets.iter().enumerate() {
+            let pos = TABLE_OFF + STRINGS_HDR + i * 8;
+            out[pos..pos + 8].copy_from_slice(&(off as u64).to_le_bytes());
+        }
+        out[STRINGS_DATA_OFF + id_off..STRINGS_DATA_OFF + id_off + identifier.len()]
+            .copy_from_slice(identifier);
+        out[STRINGS_DATA_OFF + path_off..STRINGS_DATA_OFF + path_off + path.len()]
+            .copy_from_slice(path);
+        out[STRINGS_DATA_OFF + uuid_off..STRINGS_DATA_OFF + uuid_off + uuid_str.len()]
+            .copy_from_slice(uuid_str);
+        Some(total_len)
+    }
+
     pub fn build_reply(
         reply_buf: &mut [u8],
         reply_port: u32,
@@ -211,7 +277,15 @@ impl ContainerManagerService {
         let mut uuid_str = [0u8; 36];
         Self::format_uuid_component(&uuid, &mut uuid_str);
 
-        let mut container_dict_buf = [0u8; 512];
+        let mut meta_dict_buf = [0u8; 384];
+        let mut mdict = XpcDictValueBuilder::new(&mut meta_dict_buf)?;
+        mdict.put_string(b"ContainerMetadataPath", path)?;
+        mdict.put_bool(b"ContainerMetadataExisted", true)?;
+        mdict.put_bool(b"ContainerMetadataTransient", false)?;
+        mdict.put_string(b"ContainerMetadataSandboxToken", b"")?;
+        let mdict_len = mdict.finish();
+
+        let mut container_dict_buf = [0u8; 896];
         let mut cdict = XpcDictValueBuilder::new(&mut container_dict_buf)?;
         cdict.put_uint64(b"ContainerClass", class)?;
         cdict.put_string(b"ContainerIdentifier", identifier)?;
@@ -222,9 +296,10 @@ impl ContainerManagerService {
         cdict.put_bool(b"ContainerMetadataExisted", true)?;
         cdict.put_bool(b"ContainerMetadataTransient", false)?;
         cdict.put_string(b"ContainerMetadataSandboxToken", b"")?;
+        cdict.put_raw_value(b"ContainerMetadata", &meta_dict_buf[..mdict_len])?;
         let cdict_len = cdict.finish();
 
-        let mut arr_buf = [0u8; 544];
+        let mut arr_buf = [0u8; 960];
         let mut arr = XpcArrayValueBuilder::new(&mut arr_buf)?;
         arr.push_raw_value(&container_dict_buf[..cdict_len])?;
         let arr_len = arr.finish();
@@ -241,10 +316,21 @@ impl ContainerManagerService {
         builder.put_uuid(b"UUID", &uuid)?;
         builder.put_string(b"ReplySandboxToken", b"")?;
         if cmd == 39 {
-            // container_query_execute (Command 39) reads ReplyContainerSet + ReplyFlags + ReplyGeneration.
+            // container_query_execute (Command 39) reads ReplyContainerSet as a
+            // packed binary `xpc_data` (`container_object_set_t`), plus
+            // ReplyFlags and ReplyGeneration.
+            let mut set_buf = [0u8; 512];
+            let set_len = Self::build_container_set_data(
+                &mut set_buf,
+                class,
+                identifier,
+                path,
+                &uuid,
+                &uuid_str,
+            )?;
             builder.put_uint64(b"ReplyGeneration", 1)?;
             builder.put_uint64(b"ReplyFlags", 0)?;
-            builder.put_raw_value(b"ReplyContainerSet", &arr_buf[..arr_len])?;
+            builder.put_data(b"ReplyContainerSet", &set_buf[..set_len])?;
         } else {
             builder.put_raw_value(b"ReplyContainersArray", &arr_buf[..arr_len])?;
         }
@@ -470,7 +556,8 @@ mod tests {
         assert_eq!(word(&buf, 20), Some(XPC_CONN_REPLY));
         let root = XpcDecoder::parse_root(&buf[24..len]).expect("parse_root");
         let set = XpcDecoder::dictionary_get(root, b"ReplyContainerSet").expect("ReplyContainerSet");
-        assert_eq!(set.kind, XPC_TYPE_ARRAY);
-        assert_eq!(set.count, 1);
+        assert_eq!(set.kind, crate::xpc::XPC_TYPE_DATA);
+        assert_eq!(word(set.body, 0x08), Some(1));
+        assert_eq!(set.body[0x18 + 0x10], 0x40 | 13);
     }
 }

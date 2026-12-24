@@ -203,6 +203,78 @@ static PANEL_WIDTH: AtomicU32 = AtomicU32::new(1284);
 static PANEL_HEIGHT: AtomicU32 = AtomicU32::new(2778);
 static PANEL_PPI: AtomicU32 = AtomicU32::new(458);
 static PANEL_REFRESH_HZ: AtomicU32 = AtomicU32::new(120);
+
+/// iPhone Duo (`iPhone19,4`) posture constants for lock-free hinge state.
+pub const DUO_POSTURE_FOLDED: u32 = 0;
+pub const DUO_POSTURE_HALF_FOLDED: u32 = 1;
+pub const DUO_POSTURE_EXPANDED: u32 = 2;
+
+static DUO_HINGE_ANGLE_MILLIDEG: AtomicU32 = AtomicU32::new(180_000);
+static DUO_POSTURE: AtomicU32 = AtomicU32::new(DUO_POSTURE_EXPANDED);
+static DUO_CREASE_RECT_BITS: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
+/// Update iPhone Duo hinge angle (`0.0..=180.0` deg) and posture (`0..=2`).
+/// Lock-free and safe to call from NAPI or UI threads.
+pub fn set_duo_hinge_state(angle_deg: f32, posture: u32) {
+    let angle = if angle_deg.is_finite() {
+        angle_deg.clamp(0.0, 180.0)
+    } else {
+        180.0
+    };
+    let millideg = (angle * 1000.0).round() as u32;
+    DUO_HINGE_ANGLE_MILLIDEG.store(millideg, Ordering::Release);
+    DUO_POSTURE.store(posture.clamp(DUO_POSTURE_FOLDED, DUO_POSTURE_EXPANDED), Ordering::Release);
+}
+
+/// Update iPhone Duo hinge crease rect (`x, y, w, h` in guest pt).
+/// Sanitizes NaN/Inf to `0.0` and negative width/height to `0.0`.
+pub fn set_duo_crease_rect(x: f32, y: f32, w: f32, h: f32) {
+    let sanitize_pos = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let sanitize_dim = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let vals = [
+        sanitize_pos(x),
+        sanitize_pos(y),
+        sanitize_dim(w),
+        sanitize_dim(h),
+    ];
+    for (slot, val) in DUO_CREASE_RECT_BITS.iter().zip(vals) {
+        slot.store(val.to_bits(), Ordering::Release);
+    }
+}
+
+/// Return `(angle_deg, posture, [x, y, w, h])` snapshot of iPhone Duo hinge state.
+pub fn duo_state_snapshot() -> (f32, u32, [f32; 4]) {
+    let angle_deg = DUO_HINGE_ANGLE_MILLIDEG.load(Ordering::Acquire) as f32 / 1000.0;
+    let posture = DUO_POSTURE.load(Ordering::Acquire);
+    let rect = [
+        f32::from_bits(DUO_CREASE_RECT_BITS[0].load(Ordering::Acquire)),
+        f32::from_bits(DUO_CREASE_RECT_BITS[1].load(Ordering::Acquire)),
+        f32::from_bits(DUO_CREASE_RECT_BITS[2].load(Ordering::Acquire)),
+        f32::from_bits(DUO_CREASE_RECT_BITS[3].load(Ordering::Acquire)),
+    ];
+    (angle_deg, posture, rect)
+}
+
+/// Update active panel geometry atomically with range guards.
+pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
+    if width_px >= 64 {
+        PANEL_WIDTH.store(width_px, Ordering::Release);
+    }
+    if height_px >= 64 {
+        PANEL_HEIGHT.store(height_px, Ordering::Release);
+    }
+    if (72..=1000).contains(&ppi) {
+        PANEL_PPI.store(ppi, Ordering::Release);
+    }
+    if (24..=240).contains(&hz) {
+        PANEL_REFRESH_HZ.store(hz, Ordering::Release);
+    }
+}
 static PANEL_ON: AtomicBool = AtomicBool::new(true);
 static RINGER_ON: AtomicBool = AtomicBool::new(true);
 static CURRENT_ORIENTATION: AtomicU32 = AtomicU32::new(1); // UIDeviceOrientationPortrait
@@ -481,6 +553,11 @@ pub fn display_render_scale() -> f32 {
 /// Compute the active [`ScaledDisplayMetrics`] for `IOMobileFramebufferShim`.
 pub(crate) fn device_profile_for_machine(machine: &str) -> (&'static [u8], u32, Option<u32>, &'static [u8]) {
     match machine {
+        // Outer 1398×2034 (466×678 pt @3x, 460 ppi, ArtworkDeviceSubType = 2034,
+        // corners UL/LL=8pt hinge, UR/LR=59pt outer); inner 2007×2853 (669×951 pt @3x,
+        // 460 ppi, nativeOrientation=270 -> 2853×2007 landscape, corner=55pt).
+        // Verified against Xcode iPhone Duo.simdevicetype capabilities.plist.
+        "iPhone19,4" => (b"iPhone Duo\0", 2034, Some(144), b"phone\0"),
         "iPhone18,2" => (b"iPhone 17 Pro Max\0", 2868, Some(144), b"phone\0"),
         "iPhone18,1" => (b"iPhone 17 Pro\0", 2622, Some(144), b"phone\0"),
         "iPhone17,2" => (b"iPhone 16 Pro Max\0", 2868, Some(144), b"phone\0"),
@@ -1560,7 +1637,14 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         ],
         id: 0x1_0000_0104,
         planes: PLANE_IO_SERVICE,
-        props: OsValue::dict(vec![("IOClass", OsValue::str("IOSurfaceRoot"))]),
+        props: OsValue::dict(vec![
+            ("IOClass", OsValue::str("IOSurfaceRoot")),
+            ("name", OsValue::data(b"IOCoreSurfaceRoot\0".to_vec())),
+            (
+                "compatible",
+                OsValue::data(b"IOCoreSurfaceRoot\0IOSurfaceRoot\0".to_vec()),
+            ),
+        ]),
         parent: Some(1),
         children: Vec::new(),
     };
@@ -1709,7 +1793,14 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         ),
         (
             "display-corner-radius",
-            OsValue::data(0u32.to_le_bytes().to_vec()),
+            if crate::darwin::sysctl::is_iphone_duo() {
+                // 59 pt corner radius at @3x scale (matches iDroid's island_phones.inc).
+                let mut v = (59u32 * 3u32).to_le_bytes().to_vec();
+                v.extend_from_slice(&3u32.to_le_bytes());
+                OsValue::data(v)
+            } else {
+                OsValue::data(0u32.to_le_bytes().to_vec())
+            },
         ),
     ];
     if let Some(loc) = island_loc {
@@ -1743,7 +1834,32 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         root, arm_pe, dt_root, io_res, surf_root, disp0, aks, pm, touch, buttons, chosen, product,
         arm_io, orientation,
     ];
-    let orient_idx = reg.nodes.len() - 1;
+    let arm_io_idx = 12;
+    reg.nodes[2].children.push(arm_io_idx);
+    let dt_disp0_idx = reg.nodes.len();
+    reg.nodes.push(RegNode {
+        name: "disp0".to_string(),
+        cls: "AppleARMIODevice".to_string(),
+        chain: vec![
+            "AppleARMIODevice".to_string(),
+            "IOPlatformDevice".to_string(),
+            "IOService".to_string(),
+            "IORegistryEntry".to_string(),
+            "OSObject".to_string(),
+        ],
+        id: 0x1_0000_010e,
+        planes: PLANE_IO_DEVICE_TREE,
+        props: OsValue::dict(vec![
+            ("name", OsValue::data(b"disp0\0".to_vec())),
+            ("device_type", OsValue::data(b"display-subsystem\0".to_vec())),
+            ("compatible", OsValue::data(b"disp0,t8140\0".to_vec())),
+            ("IONameMatch", OsValue::str("IOMobileFramebuffer")),
+        ]),
+        parent: Some(arm_io_idx),
+        children: Vec::new(),
+    });
+    reg.nodes[arm_io_idx].children.push(dt_disp0_idx);
+    let orient_idx = 13;
     reg.nodes[1].children.push(orient_idx);
 }
 
@@ -1850,6 +1966,11 @@ fn post_process_registry(reg: &mut SimRegistry) {
                         "island-notch-location",
                         OsValue::data(loc.to_le_bytes().to_vec()),
                     );
+                }
+                if crate::darwin::sysctl::is_iphone_duo() {
+                    let mut v = (59u32 * 3u32).to_le_bytes().to_vec();
+                    v.extend_from_slice(&3u32.to_le_bytes());
+                    dict_set(d, "display-corner-radius", OsValue::data(v));
                 }
                 dict_set(
                     d,
@@ -2734,7 +2855,24 @@ fn add_backlight_service(reg: &mut SimRegistry) {
                     ("lMidPanel", OsValue::num64(mid)),
                     ("lMinPanel", OsValue::num64(least)),
                     ("milliAmps2NitsScaleFactor", OsValue::num64(1 << 16)),
+                    (
+                        "NitsToUserBrightnessTable",
+                        OsValue::Array(vec![
+                            OsValue::num64(least),
+                            OsValue::num64(mid),
+                            OsValue::num64(most),
+                        ]),
+                    ),
                 ]),
+            ),
+            (
+                "backlight-marketing-table",
+                OsValue::data(
+                    [least as u32, mid as u32, most as u32]
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<u8>>(),
+                ),
             ),
         ]),
         parent: Some(parent_idx),
@@ -5110,6 +5248,14 @@ fn serve_iokit_request(
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
                 match_all(&reg, &m)
             };
+            if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                eprintln!(
+                    "[iokit_sim] matching pid={} id={} query={m:?} -> count={}",
+                    process.pid,
+                    rq.id,
+                    found.len()
+                );
+            }
             const IO_SERVICE_GET_MATCHING_SERVICE: u32 =
                 crate::mig::ids::IOKitRoutine::ServiceGetMatchingService.raw();
             const IO_SERVICE_GET_MATCHING_SERVICE_BIN: u32 =
@@ -5175,6 +5321,14 @@ fn serve_iokit_request(
                 if let Ok(m) = parse_os_prop(&raw_match) {
                     let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
                     let matches = match_all(&reg, &m);
+                    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                        eprintln!(
+                            "[iokit_sim] notif pid={} id={} type={notif_type} query={m:?} -> count={}",
+                            process.pid,
+                            rq.id,
+                            matches.len()
+                        );
+                    }
                     let hid_count = matches
                         .iter()
                         .filter(|&&idx| {
@@ -7121,6 +7275,9 @@ fn serve_iokit_request(
         | 2875
         | 2876
         | 2891 => {
+            if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                eprintln!("[iokit_sim] unsupported pid={} id={}", process.pid, rq.id);
+            }
             out.ret = IOReturn::Unsupported.code() as i32;
             Some(out)
         }
@@ -7434,6 +7591,21 @@ pub extern "C" fn hm_iokit_hid_button(usage_page: u32, usage: u32, down: bool, t
 #[no_mangle]
 pub extern "C" fn hm_iokit_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
     inject_hid_scroll(dx, dy, time_ns);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_duo_hinge(angle_deg: f32, posture: u32) {
+    set_duo_hinge_state(angle_deg, posture);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_duo_crease(x: f32, y: f32, w: f32, h: f32) {
+    set_duo_crease_rect(x, y, w, h);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
+    set_display_geometry(width_px, height_px, ppi, hz);
 }
 
 #[no_mangle]
@@ -8585,5 +8757,92 @@ mod tests {
         unregister_shared_event(31, sig_port, sig_id);
         assert_eq!(lookup_shared_event(31, wait_port), 0);
         assert_eq!(lookup_shared_event(31, sig_port), 0);
+    }
+
+    #[test]
+    fn iphone_duo_profile_and_state_guards() {
+        static DUO_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = DUO_LOCK.lock().unwrap();
+
+        let (name, subtype, island, idiom) = device_profile_for_machine("iPhone19,4");
+        assert_eq!(name, b"iPhone Duo\0");
+        assert_eq!(subtype, 2034);
+        assert_eq!(island, Some(144));
+        assert_eq!(idiom, b"phone\0");
+
+        let (prev_angle, prev_posture, prev_crease) = duo_state_snapshot();
+        let prev_w = PANEL_WIDTH.load(Ordering::SeqCst);
+        let prev_h = PANEL_HEIGHT.load(Ordering::SeqCst);
+        let prev_ppi = PANEL_PPI.load(Ordering::SeqCst);
+        let prev_hz = PANEL_REFRESH_HZ.load(Ordering::SeqCst);
+
+        // Hinge clamping and posture clamping
+        set_duo_hinge_state(-12.5, DUO_POSTURE_FOLDED);
+        let (angle, posture, _) = duo_state_snapshot();
+        assert_eq!(angle, 0.0);
+        assert_eq!(posture, DUO_POSTURE_FOLDED);
+
+        set_duo_hinge_state(245.0, 99);
+        let (angle, posture, _) = duo_state_snapshot();
+        assert_eq!(angle, 180.0);
+        assert_eq!(posture, DUO_POSTURE_EXPANDED);
+
+        set_duo_hinge_state(92.25, DUO_POSTURE_HALF_FOLDED);
+        let (angle, posture, _) = duo_state_snapshot();
+        assert!((angle - 92.25).abs() < 0.002);
+        assert_eq!(posture, DUO_POSTURE_HALF_FOLDED);
+
+        set_duo_hinge_state(f32::NAN, DUO_POSTURE_EXPANDED);
+        let (angle, posture, _) = duo_state_snapshot();
+        assert_eq!(angle, 180.0);
+        assert_eq!(posture, DUO_POSTURE_EXPANDED);
+
+        // Crease rect sanitization
+        set_duo_crease_rect(f32::NAN, f32::INFINITY, -10.0, f32::NEG_INFINITY);
+        let (_, _, crease) = duo_state_snapshot();
+        assert_eq!(crease, [0.0, 0.0, 0.0, 0.0]);
+
+        set_duo_crease_rect(300.0, 0.0, 26.0, 890.0);
+        let (_, _, crease) = duo_state_snapshot();
+        assert_eq!(crease, [300.0, 0.0, 26.0, 890.0]);
+
+        // Display geometry range guards
+        set_display_geometry(1878, 2670, 458, 120);
+        assert_eq!(PANEL_WIDTH.load(Ordering::SeqCst), 1878);
+        assert_eq!(PANEL_HEIGHT.load(Ordering::SeqCst), 2670);
+        assert_eq!(PANEL_PPI.load(Ordering::SeqCst), 458);
+        assert_eq!(PANEL_REFRESH_HZ.load(Ordering::SeqCst), 120);
+
+        // Out-of-range values leave existing geometry intact
+        set_display_geometry(32, 0, 50, 15);
+        assert_eq!(PANEL_WIDTH.load(Ordering::SeqCst), 1878);
+        assert_eq!(PANEL_HEIGHT.load(Ordering::SeqCst), 2670);
+        assert_eq!(PANEL_PPI.load(Ordering::SeqCst), 458);
+        assert_eq!(PANEL_REFRESH_HZ.load(Ordering::SeqCst), 120);
+
+        set_display_geometry(63, 63, 1001, 241);
+        assert_eq!(PANEL_WIDTH.load(Ordering::SeqCst), 1878);
+        assert_eq!(PANEL_HEIGHT.load(Ordering::SeqCst), 2670);
+        assert_eq!(PANEL_PPI.load(Ordering::SeqCst), 458);
+        assert_eq!(PANEL_REFRESH_HZ.load(Ordering::SeqCst), 120);
+
+        // C ABI entry points forward properly
+        hm_iokit_set_duo_hinge(45.5, DUO_POSTURE_HALF_FOLDED);
+        hm_iokit_set_duo_crease(10.0, 20.0, 30.0, 40.0);
+        hm_iokit_set_display_geometry(1398, 2034, 458, 120);
+        let (angle, posture, crease) = duo_state_snapshot();
+        assert!((angle - 45.5).abs() < 0.002);
+        assert_eq!(posture, DUO_POSTURE_HALF_FOLDED);
+        assert_eq!(crease, [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(PANEL_WIDTH.load(Ordering::SeqCst), 1398);
+        assert_eq!(PANEL_HEIGHT.load(Ordering::SeqCst), 2034);
+
+        // Restore globals
+        set_duo_hinge_state(prev_angle, prev_posture);
+        set_duo_crease_rect(prev_crease[0], prev_crease[1], prev_crease[2], prev_crease[3]);
+        PANEL_WIDTH.store(prev_w, Ordering::SeqCst);
+        PANEL_HEIGHT.store(prev_h, Ordering::SeqCst);
+        PANEL_PPI.store(prev_ppi, Ordering::SeqCst);
+        PANEL_REFRESH_HZ.store(prev_hz, Ordering::SeqCst);
     }
 }

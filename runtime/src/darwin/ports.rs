@@ -163,6 +163,15 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 next_cnt
             });
             if option != 0 && option_time_ms > 0 && burst > 64 {
+                if burst == 513 || (burst > 513 && burst % 2048 == 0) {
+                    crate::darwin::xpc::console_line(
+                        process,
+                        format_args!(
+                            "SimThreadSwitchSpin: pid={} target={:#x} opt={} ms={} burst={}",
+                            process.pid, frame.arguments[0], option, option_time_ms, burst
+                        ),
+                    );
+                }
                 let sleep_us = if burst > 512 { 2000 } else { 500 };
                 if let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) {
                     unsafe { leave() };

@@ -49,7 +49,7 @@ pub(crate) mod semwait;
 mod signals;
 #[cfg(unix)]
 mod sim_socket;
-pub(crate) mod sysctl;
+pub mod sysctl;
 pub(crate) mod threads;
 mod time;
 pub use threads::{
@@ -60,7 +60,7 @@ pub mod vpm_proc;
 pub(crate) mod wifi;
 mod workloop_sync;
 mod workqueue;
-pub(crate) mod xpc;
+pub mod xpc;
 
 pub type VmProtect = unsafe extern "C" fn(*const c_void, u64, u64, u32, u32) -> u32;
 pub type GetEntropy = unsafe extern "C" fn(*const c_void, u64, u64) -> u32;

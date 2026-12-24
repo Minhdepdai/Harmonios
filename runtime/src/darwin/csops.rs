@@ -460,8 +460,61 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
     let guest_path = if let Some(entry) = vpm_proc::snapshot_pid(target_pid) {
         entry.executable
-    } else if target_pid == process.pid && target_pid == 1 {
-        "/sbin/launchd".to_string()
+    } else if target_pid == process.pid {
+        if !process.executable.is_null() && process.executable_len > 0 {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    process.executable as *const u8,
+                    process.executable_len,
+                )
+            };
+            String::from_utf8_lossy(bytes).into_owned()
+        } else if target_pid == 1 {
+            "/sbin/launchd".to_string()
+        } else if let Some(remote_path) = {
+            #[cfg(unix)]
+            {
+                crate::mach_hub::hub_sock_path().and_then(|sock| {
+                    let client = crate::host::HubRelayClient::new(sock);
+                    client
+                        .call(&crate::host::HubRequest::ListProcesses)
+                        .ok()
+                        .and_then(|resp| match resp {
+                            crate::host::HubResponse::Processes { entries } => entries
+                                .into_iter()
+                                .find(|(pid, _)| *pid == target_pid)
+                                .map(|(_, name)| name),
+                            _ => None,
+                        })
+                        .map(|name| match name.as_str() {
+                            "SpringBoard" => {
+                                "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+                                    .to_string()
+                            }
+                            "backboardd" | "backboardd-exec" => {
+                                "/usr/libexec/backboardd".to_string()
+                            }
+                            "launchd" => "/sbin/launchd".to_string(),
+                            other if other.starts_with('/') => other.to_string(),
+                            other => format!("/usr/libexec/{other}"),
+                        })
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                None::<String>
+            }
+        } {
+            if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                eprintln!(
+                    "[csops] remote pid={} -> target={target_pid} op={operation} path={remote_path}",
+                    process.pid
+                );
+            }
+            remote_path
+        } else {
+            return Some(Errno::Esrch.code());
+        }
     } else {
         return Some(Errno::Esrch.code());
     };

@@ -1005,9 +1005,35 @@ fn seed_control_center(var_dir: &Path) {
 /// `SpringBoard` goes straight to the Home Screen (skipping Setup Assistant,
 /// Lock Screen auto-lock, and DataMigrator) and CoreAnimation renders 8-bit BGRA
 /// (`CAEnableDeepFramebuffer=false`) matching our Vulkan zero-copy swapchain.
-pub(crate) fn seed_simulator_boot_preferences(ios_root: &Path) {
+pub fn seed_simulator_boot_preferences(ios_root: &Path) {
     let var_dir = ios_root.join("private/var");
     crate::darwin::sysctl::load_identity_from_ios_root(ios_root);
+    // Ensure partial/extracted sysroots still provide BackBoard's HID event
+    // processor configuration so `backboardd-exec` can complete boot without
+    // aborting on missing `/System/Library/BackBoard/EventProcessorConfiguration.plist`.
+    let bb_cfg = ios_root.join("System/Library/BackBoard/EventProcessorConfiguration.plist");
+    if !bb_cfg.exists() {
+        if let Some(parent) = bb_cfg.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CreationOrder".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("BKHIDDefaultEventProcessor".into()),
+                plist::Value::String("BKHIDNullEventProcessor".into()),
+            ]),
+        );
+        dict.insert(
+            "DefaultProcessor".into(),
+            plist::Value::String("BKHIDDefaultEventProcessor".into()),
+        );
+        dict.insert(
+            "ProcessorChains".into(),
+            plist::Value::Dictionary(plist::Dictionary::new()),
+        );
+        let _ = plist::Value::Dictionary(dict).to_file_xml(&bb_cfg);
+    }
     // Clear transient scene/snapshot state left dirty across force-stops so
     // SpringBoard never restores a stale black FBScene/SplashBoard snapshot on
     // subsequent boots (preserves all user data, Preferences, Containers, lsd,

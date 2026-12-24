@@ -68,6 +68,24 @@ impl ProcessInbox {
 
     #[inline]
     pub fn push(&self, msg: DeliveredMessage) -> bool {
+        if msg.bytes.len() > 160 && {
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE.get_or_init(|| std::env::var_os("HM_TRACE_BOOTSTRAP").is_some())
+        } && (msg.bytes.windows(15).any(|w| w == b"Terminating app")
+            || msg.bytes.windows(5).any(|w| w == b"IOMFB")
+            || msg.bytes.windows(12).any(|w| w == b"WindowServer")
+            || msg.bytes.windows(10).any(|w| w == b"failure in")
+            || msg.bytes.windows(8).any(|w| w == b"CFBundle")
+            || msg.bytes.windows(9).any(|w| w == b"BSService")
+            || msg.bytes.windows(10).any(|w| w == b"Info.plist")
+            || msg.bytes.windows(19).any(|w| w == b"IOMobileFramebuffer"))
+        {
+            let mut s = String::new();
+            for &b in msg.bytes.iter().skip(120) {
+                s.push(if (0x20..=0x7e).contains(&b) { b as char } else { ' ' });
+            }
+            eprintln!("[inbox-exc] pid={} dest={:#x} {s}", msg.sender_pid, msg.dest_port);
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.total_len >= MAX_INBOX_CAPACITY {
             return false;
@@ -299,6 +317,53 @@ impl ProcessInbox {
             }
         }
         format!("len={} [{}]", inner.total_len, items.join(", "))
+    }
+
+    pub fn debug_sample_messages(&self, limit: usize) -> Vec<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ordered: Vec<(u64, &DeliveredMessage)> = inner
+            .buckets
+            .values()
+            .flat_map(|q| q.iter().map(|(seq, m)| (*seq, m)))
+            .collect();
+        ordered.sort_by_key(|(seq, _)| *seq);
+        let skip_n = ordered.len().saturating_sub(limit);
+        let mut out = Vec::new();
+        for (_, m) in ordered.into_iter().skip(skip_n) {
+            let id = if m.bytes.len() >= 24 {
+                read_u32(&m.bytes, 20)
+            } else {
+                0
+            };
+            let mut ascii = String::new();
+            let mut run = String::new();
+            for &b in m.bytes.iter().skip(120) {
+                if (0x20..=0x7e).contains(&b) {
+                    run.push(b as char);
+                } else {
+                    if run.len() >= 4 {
+                        if !ascii.is_empty() {
+                            ascii.push_str(" | ");
+                        }
+                        ascii.push_str(&run);
+                    }
+                    run.clear();
+                }
+            }
+            if run.len() >= 4 {
+                if !ascii.is_empty() {
+                    ascii.push_str(" | ");
+                }
+                ascii.push_str(&run);
+            }
+            out.push(format!(
+                "dest={:#x} id={id:#x} from={} len={} {ascii}",
+                m.dest_port,
+                m.sender_pid,
+                m.bytes.len()
+            ));
+        }
+        out
     }
 
     pub fn peek_ports_and_senders(&self, limit: usize) -> Vec<(u32, u32)> {

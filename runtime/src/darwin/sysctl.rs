@@ -315,6 +315,45 @@ fn identity_store() -> &'static RwLock<DeviceIdentity> {
     STORE.get_or_init(|| RwLock::new(DeviceIdentity::default()))
 }
 
+fn device_model_override_store() -> &'static RwLock<Option<String>> {
+    static STORE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn set_device_model_override(model: &str) {
+    let trimmed = model.trim();
+    let mut ov = device_model_override_store()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if trimmed.is_empty() {
+        *ov = None;
+        return;
+    }
+    *ov = Some(trimmed.to_string());
+    let mut id = identity_store()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let (board, target) = device_board_for_model(trimmed);
+    id.machine = cstr_bytes(trimmed);
+    if !board.is_empty() {
+        id.board = cstr_bytes(board);
+    }
+    if !target.is_empty() {
+        id.target_type = cstr_bytes(target);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_sysctl_set_device_model_override(model: *const std::ffi::c_char) {
+    if model.is_null() {
+        set_device_model_override("");
+        return;
+    }
+    if let Ok(s) = std::ffi::CStr::from_ptr(model).to_str() {
+        set_device_model_override(s);
+    }
+}
+
 pub(crate) fn device_board_for_model(model: &str) -> (&'static str, &'static str) {
     match model {
         "iPhone18,2" => ("D94AP", "D94"),
@@ -423,6 +462,10 @@ pub(crate) fn is_watchos() -> bool {
     current_machine().starts_with("Watch")
 }
 
+pub(crate) fn is_iphone_duo() -> bool {
+    current_machine() == "iPhone19,4"
+}
+
 pub(crate) fn current_board() -> String {
     let machine = current_machine();
     let (board, _) = device_board_for_model(&machine);
@@ -442,12 +485,21 @@ pub(crate) fn current_board() -> String {
     }
 }
 
-pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
+pub fn load_identity_from_ios_root(ios_root: &Path) {
+    let id_path = ios_root.join("System/Library/Caches/harmonios/identity");
+    let feat_path = ios_root.join("System/Library/Caches/harmonios/features.json");
+    let sys_ver_path = ios_root.join("System/Library/CoreServices/SystemVersion.plist");
+    let has_override = device_model_override_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if !id_path.exists() && !feat_path.exists() && !sys_ver_path.exists() && !has_override {
+        return;
+    }
     let mut id = DeviceIdentity::default();
     let mut has_os_build = false;
     let mut has_os_version = false;
 
-    let id_path = ios_root.join("System/Library/Caches/harmonios/identity");
     if let Ok(text) = std::fs::read_to_string(&id_path) {
         for line in text.lines() {
             let line = line.trim();
@@ -476,7 +528,6 @@ pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
     }
 
     // Apply user-selected device model from installer `features.json` if present.
-    let feat_path = ios_root.join("System/Library/Caches/harmonios/features.json");
     if let Ok(raw) = std::fs::read_to_string(&feat_path) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(model) = val
@@ -494,6 +545,23 @@ pub(crate) fn load_identity_from_ios_root(ios_root: &Path) {
                     id.target_type = cstr_bytes(target);
                 }
             }
+        }
+    }
+
+    // Apply explicit runtime launch override (e.g. `vmDeviceModel=iPhone19,4` from Want)
+    // without mutating `features.json` on disk.
+    if let Some(model) = device_model_override_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        let (board, target) = device_board_for_model(&model);
+        id.machine = cstr_bytes(&model);
+        if !board.is_empty() {
+            id.board = cstr_bytes(board);
+        }
+        if !target.is_empty() {
+            id.target_type = cstr_bytes(target);
         }
     }
 

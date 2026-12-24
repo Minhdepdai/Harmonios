@@ -748,6 +748,9 @@ fn complete_vpm_machport_event_with_data(
         let Some((dest_port, _, _)) = process.vpm_inbox.peek_matching(&process.ports, ident) else {
             return false;
         };
+        if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            eprintln!("[xpc] pid=1 kevent peek ident={ident:#x} dest={dest_port:#x}");
+        }
         event[24..28].fill(0);
         event[32..40].copy_from_slice(&u64::from(dest_port).to_le_bytes());
         event[64..72].fill(0);
@@ -759,6 +762,10 @@ fn complete_vpm_machport_event_with_data(
     };
     let length = msg.bytes.len();
     let aux_len = msg.auxiliary.len();
+    let trace_pid1 = process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some();
+    let trace_from_pid = if trace_pid1 { msg.sender_pid } else { 0 };
+    let trace_msg_id = if trace_pid1 { word(&msg.bytes, 20).unwrap_or(0) } else { 0 };
+    let trace_loc = if trace_pid1 { word(&msg.bytes, 12).unwrap_or(0) } else { 0 };
     let trailer = requested_trailer(u64::from(effective_options));
     let mut result = RCV_TOO_LARGE;
     let mut received = false;
@@ -830,6 +837,14 @@ fn complete_vpm_machport_event_with_data(
     if result == RCV_TOO_LARGE {
         // Peek failed due to insufficient buffer: leave message at front for retry.
         process.vpm_inbox.push_front(msg);
+    }
+    if trace_pid1 {
+        eprintln!(
+            "[xpc] pid=1 kevent deliver ident={ident:#x} dest={msg_dest:#x} from_pid={trace_from_pid} loc={trace_loc:#x} msg_id={trace_msg_id:#x} len={length} trailer={trailer:?} cap={effective_cap} result={result:#x} recv={received}"
+        );
+        if trace_msg_id == 0x4000_0388 && std::env::var_os("HM_TRACE_AFTER_388").is_some() {
+            PID1_DELIVER_TRACE_LEFT.store(80, Ordering::Release);
+        }
     }
     const LOG_VPM_IPC: bool = false;
     static VPM_RX_KEVENT_LOGS: std::sync::atomic::AtomicU64 =
@@ -1664,6 +1679,9 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     Some(0)
 }
 
+pub static PID1_DELIVER_TRACE_LEFT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn encode_trailer_explicit(
     bytes: &mut [u8],
     length: usize,
@@ -1729,7 +1747,11 @@ fn copy_out_of_line_sized(
     if unsafe { map(process.host_context, &mut address, alloc_size, page - 1, 1, 3) } != 0 {
         return Err(RCV_BODY_VM_SPACE);
     }
-    if unsafe { write(process.host_context, address, bytes.as_ptr(), bytes.len()) } != 0 {
+    let wrc = unsafe { write(process.host_context, address, bytes.as_ptr(), bytes.len()) };
+    if wrc != 0 {
+        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            eprintln!("[xpc] ool write FAIL pid={} addr={address:#x} len={} rc={wrc}", process.pid, bytes.len());
+        }
         unsafe { deallocate(process.host_context, address, alloc_size) };
         return Err(RCV_INVALID_DATA);
     }
@@ -1777,15 +1799,18 @@ fn deliver_vpm_message_bytes(
         msg.sender_tid,
         port_context,
     );
-    if unsafe {
+    let wrc = unsafe {
         write(
             process.host_context,
             dest_address,
             msg.bytes.as_ptr(),
             msg.bytes.len(),
         )
-    } != 0
-    {
+    };
+    if wrc != 0 {
+        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            eprintln!("[xpc] msg write FAIL pid={} addr={dest_address:#x} len={} rc={wrc}", process.pid, msg.bytes.len());
+        }
         if let Some(deallocate) = process.vm_deallocate {
             for (_, addr, alloc_size) in mappings {
                 unsafe { deallocate(process.host_context, addr, alloc_size) };
@@ -1809,6 +1834,16 @@ fn receive_vpm_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let trailer = requested_trailer(a[1])?;
     let write = process.copy_out?;
     let mut msg = process.vpm_inbox.pop_matching(&process.ports, port)?;
+    if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+        let msg_id = word(&msg.bytes, 20).unwrap_or(0);
+        let loc = word(&msg.bytes, 12).unwrap_or(0);
+        eprintln!(
+            "[xpc] pid=1 mach_msg pop port={port:#x} dest={:#x} from_pid={} loc={loc:#x} msg_id={msg_id:#x} len={}",
+            msg.dest_port,
+            msg.sender_pid,
+            msg.bytes.len()
+        );
+    }
     let length = msg.bytes.len();
     if layout.capacity < length + trailer {
         let dest_port = msg.dest_port;
@@ -1943,6 +1978,12 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(0x10004003);
         }
         if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
+            if std::env::var_os("HM_TRACE_MACH").is_some() {
+                eprintln!(
+                    "[xpc] rcv port={port:#x} gone waited={waited} opts={:#x} a5={:#x}",
+                    a[1], a[5]
+                );
+            }
             return Some(if waited {
                 0x1000_4009 // MACH_RCV_PORT_DIED
             } else {
@@ -1999,6 +2040,23 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             started.elapsed(),
         ) {
             return Some(0x1000_4006);
+        }
+        if !logged_sim_wait
+            && process.pid == 43
+            && started.elapsed() >= Duration::from_secs(3)
+            && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+        {
+            logged_sim_wait = true;
+            let (p_in, p_kq) =
+                crate::mach_hub::MachHub::global().debug_process_ipc_state(process.pid);
+            eprintln!(
+                "[xpc] pid=43 wait >=3s is_ps={is_port_set} port={port:#x} opts={:#x} tid={} {p_in} {p_kq}",
+                a[1],
+                super::threads::id(process)
+            );
+            for line in process.vpm_inbox.debug_sample_messages(15) {
+                eprintln!("[xpc]   inbox: {line}");
+            }
         }
         if !is_port_set
             && !logged_sim_wait

@@ -243,7 +243,19 @@ pub(super) fn wait_controlled(
         }
     }
     let control = WaitGuard(control);
+    let wait_started = Instant::now();
+    let mut logged_wait = false;
     loop {
+        if !logged_wait
+            && wait_started.elapsed() >= Duration::from_secs(3)
+            && std::env::var_os("HM_TRACE_ULOCK").is_some()
+        {
+            logged_wait = true;
+            let now_val = read_lock_value(copy_in, context, address, size).ok();
+            eprintln!(
+                "[ulock] wait >=3s owner={owner} op={operation:#x} opcode={opcode} addr={address:#x} expected={expected:#x} now={now_val:?}"
+            );
+        }
         if control
             .0
             .as_ref()

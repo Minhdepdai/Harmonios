@@ -93,7 +93,20 @@ pub(super) fn wait(
     leave: Hook,
     enter: Hook,
 ) -> Result<(), u32> {
+    wait_with_deadline(note, stopping, leave, enter, None)
+}
+
+pub(super) fn wait_with_deadline(
+    note: &Waiter,
+    stopping: &AtomicBool,
+    leave: Hook,
+    enter: Hook,
+    max_wait: Option<Duration>,
+) -> Result<(), u32> {
     let mut status = note.status.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("HM_TRACE_WL").is_some() {
+        eprintln!("[wl_sync] wait enter woken={}", status.woken);
+    }
     if status.woken {
         return Ok(());
     }
@@ -102,12 +115,18 @@ pub(super) fn wait(
     if let Some(leave) = leave {
         unsafe { leave() };
     }
+    let started = std::time::Instant::now();
     let result = loop {
         if stopping.load(Ordering::Acquire) {
             break Err(4); // EINTR, never a successful handoff.
         }
         if status.woken {
             break Ok(());
+        }
+        if let Some(limit) = max_wait {
+            if started.elapsed() >= limit {
+                break Ok(());
+            }
         }
         status = note
             .condition
@@ -120,6 +139,9 @@ pub(super) fn wait(
     drop(status);
     if let Some(enter) = enter {
         unsafe { enter() };
+    }
+    if std::env::var_os("HM_TRACE_WL").is_some() {
+        eprintln!("[wl_sync] wait exit res={result:?}");
     }
     result
 }

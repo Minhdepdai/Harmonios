@@ -884,9 +884,26 @@ impl State {
             && (super::xpc::local_message_waiting(process, port)
                 || process.vpm_inbox.has_pending_for(&process.ports, port));
         if enabled && has_waiting {
+            if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                eprintln!(
+                    "[kevent] pid=1 mp rearm wl={workloop:#x} port={port:#x} flags={:#x} cur={cur_flags:#x}",
+                    note.flags
+                );
+            }
             registration.ready.store(true, Ordering::Release);
             if workloop != Self::ANON_MACHPORT_WORKLOOP {
                 self.wake_workers();
+            }
+        } else if process.pid == 1
+            && existing.is_some()
+            && note.flags & (EV_ENABLE | EV_DELETE | EV_ADD) != 0
+            && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+        {
+            if process.vpm_inbox.has_pending_for(&process.ports, port) {
+                eprintln!(
+                    "[kevent] pid=1 mp update-with-pending wl={workloop:#x} port={port:#x} flags={:#x} cur={cur_flags:#x} enabled={enabled} valid={port_valid}",
+                    note.flags
+                );
             }
         }
         const LOG_VPM_IPC: bool = false;
@@ -1055,11 +1072,25 @@ impl State {
             ) {
                 continue;
             }
+            let has_more = ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident);
+            if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                eprintln!(
+                    "[kevent] pid=1 mp fire wl=mgr ident={ident:#x} reg_flags={reg_flags:#x} has_more={has_more}"
+                );
+            }
             if reg_flags & (u32::from(EV_DISPATCH) | u32::from(EV_ONESHOT)) != 0 {
-                registration
-                    .flags
-                    .fetch_or(u32::from(EV_DISABLE), Ordering::Release);
-            } else if ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident) {
+                if std::env::var_os("HM_TEST_REARM_MP").is_some()
+                    && reg_flags & u32::from(EV_ONESHOT) == 0
+                {
+                    if has_more {
+                        registration.ready.store(true, Ordering::Release);
+                    }
+                } else {
+                    registration
+                        .flags
+                        .fetch_or(u32::from(EV_DISABLE), Ordering::Release);
+                }
+            } else if has_more {
                 registration.ready.store(true, Ordering::Release);
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
@@ -1683,6 +1714,12 @@ fn dispatch_changes(
                 let res = process
                     .workqueue
                     .apply_machport(process, wl_id, note, &event);
+                if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                    eprintln!(
+                        "[kevent] pid=1 apply_machport wl={wl_id:#x} port={:#x} flags={:#x} res={res:?}",
+                        note.ident, note.flags
+                    );
+                }
                 if let Err(err) = res {
                     super::xpc::console_line(
                         process,
@@ -1698,8 +1735,42 @@ fn dispatch_changes(
                 return process.workqueue.apply_timer(process, &event);
             }
             let command = note.fflags & NOTE_WL_COMMANDS_MASK;
+            if std::env::var_os("HM_TRACE_WL").is_some()
+                && note.filter == EVFILT_WORKLOOP
+                && matches!(command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)
+            {
+                let ext0 = read_u64(&event, 48);
+                let ext1 = read_u64(&event, 56);
+                let ext2 = read_u64(&event, 64);
+                let mut cur = [0u8; 8];
+                if ext0 != 0 && ext0.is_multiple_of(8) {
+                    let _ = unsafe { read(process.host_context, ext0, cur.as_mut_ptr(), 8) };
+                }
+                eprintln!(
+                    "[kevent] pid={} wl={:#x} ident={:#x} flags={:#x} fflags={:#x} cmd={command:#x} ext=({ext0:#x},{ext1:#x},{ext2:#x}) cur={:#x}",
+                    process.pid,
+                    frame.arguments[0],
+                    note.ident,
+                    note.flags,
+                    note.fflags,
+                    u64::from_le_bytes(cur)
+                );
+            }
+            if note.filter == EVFILT_WORKLOOP
+                && note.fflags & NOTE_WL_DISCOVER_INTERMEDIATE != 0
+            {
+                if command == NOTE_WL_SYNC_WAKE && workloop && frame.arguments[0] != note.ident {
+                    let _ = process.workqueue.sync.change(
+                        (frame.arguments[0], note.ident),
+                        note.flags,
+                        command,
+                        threads::id(process),
+                    );
+                }
+                let wl_id = if workloop { frame.arguments[0] } else { 0 };
+                return process.workqueue.apply_event(wl_id, note, &event);
+            }
             if note.filter != EVFILT_WORKLOOP
-                || note.fflags & NOTE_WL_DISCOVER_INTERMEDIATE != 0
                 || !matches!(command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)
             {
                 let wl_id = if workloop { frame.arguments[0] } else { 0 };
@@ -1722,11 +1793,12 @@ fn dispatch_changes(
                 threads::id(process),
             )?;
             if let Some(waiter) = waiter {
-                workloop_sync::wait(
+                workloop_sync::wait_with_deadline(
                     &waiter,
                     &process.stopping,
                     process.wait_leave,
                     process.wait_enter,
+                    Some(std::time::Duration::from_millis(1000)),
                 )?;
             }
             Ok(())
@@ -1747,8 +1819,26 @@ fn dispatch_changes(
                 None
             };
             match error {
-                Some(70) if note.fflags & 0x100 != 0 => Ok(()),
-                Some(error) => Err(error),
+                Some(70) if note.fflags & 0x100 != 0 => {
+                    if std::env::var_os("HM_TRACE_WL").is_some()
+                        && (note.fflags & NOTE_WL_COMMANDS_MASK) == NOTE_WL_SYNC_WAKE
+                    {
+                        eprintln!(
+                            "[kevent] ESTALE-ignored SYNC_WAKE pid={} wl={:#x} ident={:#x} fflags={:#x}",
+                            process.pid, frame.arguments[0], note.ident, note.fflags
+                        );
+                    }
+                    Ok(())
+                }
+                Some(error) => {
+                    if std::env::var_os("HM_TRACE_WL").is_some() {
+                        eprintln!(
+                            "[kevent] wl-err={error} pid={} wl={:#x} ident={:#x} fflags={:#x}",
+                            process.pid, frame.arguments[0], note.ident, note.fflags
+                        );
+                    }
+                    Err(error)
+                }
                 None => apply(),
             }
         } else {
@@ -2078,11 +2168,25 @@ impl State {
             ) {
                 continue;
             }
+            let has_more = ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident);
+            if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                eprintln!(
+                    "[kevent] pid=1 mp fire wl=mgr ident={ident:#x} reg_flags={reg_flags:#x} has_more={has_more}"
+                );
+            }
             if reg_flags & (u32::from(EV_DISPATCH) | u32::from(EV_ONESHOT)) != 0 {
-                registration
-                    .flags
-                    .fetch_or(u32::from(EV_DISABLE), Ordering::Release);
-            } else if ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident) {
+                if std::env::var_os("HM_TEST_REARM_MP").is_some()
+                    && reg_flags & u32::from(EV_ONESHOT) == 0
+                {
+                    if has_more {
+                        registration.ready.store(true, Ordering::Release);
+                    }
+                } else {
+                    registration
+                        .flags
+                        .fetch_or(u32::from(EV_DISABLE), Ordering::Release);
+                }
+            } else if has_more {
                 registration.ready.store(true, Ordering::Release);
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
