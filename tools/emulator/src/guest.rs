@@ -530,6 +530,15 @@ fn run_dyld_inner(
         worker_handles.push(pump);
     }
     let started = std::time::Instant::now();
+    if guest_exe_path == "/usr/libexec/xpcproxy" {
+        harmonios_runtime::darwin::vpm_proc::register_process(
+            backend.pid(),
+            1,
+            0,
+            0,
+            "/usr/libexec/xpcproxy",
+        );
+    }
     if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
         eprintln!(
             "[guest] enter_guest pid={} exec={guest_exe_path} app_base={app_base:#x}",

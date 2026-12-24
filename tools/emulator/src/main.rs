@@ -531,7 +531,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                         || *name == "runningboardd-exec"
                         || *name == "lsd-exec"
                         || *name == "installd-exec";
-                    let wait_secs = if is_exec || *name == "installd" { 25 } else { 8 };
+                    let wait_secs = if is_exec || *name == "installd" { 30 } else { 8 };
                     let sp_wait = std::time::Instant::now();
                     while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
                         if let Ok(Some(job)) = client.poll_spawn(label) {
