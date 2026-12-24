@@ -5,11 +5,11 @@
 //! VM mapping, clocks, and errno mapping per host.
 
 use crate::darwin::{
-    hm_process_set_clock, hm_process_set_directory_reader, hm_process_set_file_io,
-    hm_process_set_file_mutation, hm_process_set_file_read_into, hm_process_set_file_readlink,
-    hm_process_set_file_stat, hm_process_set_file_truncate, hm_process_set_files,
-    hm_process_set_map_file, hm_process_set_vm_deallocate, hm_process_set_vm_map,
-    hm_process_set_vm_reallocate, Process,
+    hm_process_set_aot_map_file, hm_process_set_clock, hm_process_set_directory_reader,
+    hm_process_set_file_io, hm_process_set_file_mutation, hm_process_set_file_read_into,
+    hm_process_set_file_readlink, hm_process_set_file_stat, hm_process_set_file_truncate,
+    hm_process_set_files, hm_process_set_map_file, hm_process_set_vm_deallocate,
+    hm_process_set_vm_map, hm_process_set_vm_reallocate, hm_process_set_vm_remap, Process,
 };
 use crate::host::{darwin_errno, darwin_error, fill_darwin_stat, host_protection};
 use std::ffi::c_void;
@@ -74,7 +74,9 @@ pub unsafe fn install_posix_callbacks(process: *mut Process) {
         hm_process_set_file_stat(process, Some(stat));
         hm_process_set_vm_map(process, Some(vm_map));
         hm_process_set_map_file(process, Some(map_file));
+        hm_process_set_aot_map_file(process, Some(aot_map_file));
         hm_process_set_vm_reallocate(process, Some(vm_reallocate));
+        hm_process_set_vm_remap(process, Some(vm_remap));
         hm_process_set_vm_deallocate(process, Some(vm_deallocate));
     }
 }
@@ -620,6 +622,133 @@ pub unsafe extern "C" fn map_file(
     }
     unsafe { address.write(result as u64) };
     0
+}
+
+pub unsafe extern "C" fn aot_map_file(
+    context: *const c_void,
+    address: *mut u64,
+    size: u64,
+    protection: u32,
+    flags: u32,
+    fd: i32,
+    offset: u64,
+) -> u32 {
+    let err = unsafe { map_file(context, address, size, protection, flags, fd, offset) };
+    if err == 0 || protection & 4 == 0 {
+        return err;
+    }
+    if address.is_null() || size == 0 || fd < 0 {
+        return 22;
+    }
+    let mut options = libc::MAP_PRIVATE | libc::MAP_ANON;
+    if unsafe { *address } != 0 && flags & 0x0010 != 0 {
+        options |= libc::MAP_FIXED;
+    }
+    let mapped = unsafe {
+        libc::mmap(
+            *address as *mut c_void,
+            size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            options,
+            -1,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return darwin_errno();
+    }
+    let mut filled = 0usize;
+    let total = size as usize;
+    while filled < total {
+        let got = unsafe {
+            libc::pread(
+                fd,
+                (mapped as *mut u8).add(filled) as *mut c_void,
+                total - filled,
+                (offset + filled as u64) as libc::off_t,
+            )
+        };
+        if got <= 0 {
+            break;
+        }
+        filled += got as usize;
+    }
+    if unsafe { libc::mprotect(mapped, total, host_protection(protection)) } != 0 {
+        let mprot_err = darwin_errno();
+        unsafe { libc::munmap(mapped, total) };
+        return mprot_err;
+    }
+    unsafe { address.write(mapped as u64) };
+    0
+}
+
+pub unsafe extern "C" fn vm_remap(
+    _context: *const c_void,
+    target_address: *mut u64,
+    size: u64,
+    mask: u64,
+    flags: u32,
+    src_address: u64,
+    copy: u32,
+    cur_protection: *mut u32,
+    max_protection: *mut u32,
+    inheritance: u32,
+) -> u32 {
+    if target_address.is_null() || size == 0 {
+        return 4; // KERN_INVALID_ARGUMENT
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        extern "C" {
+            fn mach_vm_remap(
+                target_task: libc::mach_port_t,
+                target_address: *mut u64,
+                size: u64,
+                mask: u64,
+                flags: libc::c_int,
+                src_task: libc::mach_port_t,
+                src_address: u64,
+                copy: libc::boolean_t,
+                cur_protection: *mut libc::vm_prot_t,
+                max_protection: *mut libc::vm_prot_t,
+                inheritance: libc::vm_inherit_t,
+            ) -> libc::kern_return_t;
+        }
+        let mut target = unsafe { *target_address };
+        let mut cur: libc::vm_prot_t = 0;
+        let mut max: libc::vm_prot_t = 0;
+        let self_task = unsafe { libc::mach_task_self() };
+        let kr = unsafe {
+            mach_vm_remap(
+                self_task,
+                &mut target,
+                size,
+                mask,
+                flags as libc::c_int,
+                self_task,
+                src_address,
+                copy as libc::boolean_t,
+                &mut cur,
+                &mut max,
+                inheritance as libc::vm_inherit_t,
+            )
+        };
+        if kr == 0 {
+            unsafe { target_address.write(target) };
+            if !cur_protection.is_null() {
+                unsafe { cur_protection.write(cur as u32) };
+            }
+            if !max_protection.is_null() {
+                unsafe { max_protection.write(max as u32) };
+            }
+        }
+        kr as u32
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (mask, flags, src_address, copy, cur_protection, max_protection, inheritance);
+        46 // KERN_NOT_SUPPORTED
+    }
 }
 
 pub unsafe extern "C" fn vm_reallocate(
